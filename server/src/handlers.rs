@@ -102,6 +102,9 @@ pub struct AnswerRequest {
     /// Clamped by `resolve_today`.
     #[serde(default)]
     pub today: Option<chrono::NaiveDate>,
+    /// The wiki facts of the vault. Optional. The server caps it again.
+    #[serde(default)]
+    pub vault_context: Option<crate::vault_context::VaultContext>,
 }
 
 #[derive(Debug, Serialize)]
@@ -417,6 +420,7 @@ pub async fn answer_handler(
                 &history,
                 top_k,
                 Some(today),
+                request.vault_context.as_ref(),
                 &|_| {},
             )
             .await
@@ -489,6 +493,7 @@ pub async fn answer_stream_handler(
             &history,
             top_k,
             Some(today),
+            request.vault_context.as_ref(),
             &on_step,
         );
         let result = tokio::select! {
@@ -811,6 +816,24 @@ mod tests {
     }
 
     #[test]
+    fn answer_request_parses_without_a_vault_context() {
+        let r: AnswerRequest = serde_json::from_str(r#"{"vault_id":"v1","query":"q"}"#).unwrap();
+        assert!(r.vault_context.is_none());
+    }
+
+    #[test]
+    fn answer_request_parses_with_a_vault_context() {
+        let r: AnswerRequest = serde_json::from_str(
+            r#"{"vault_id":"v1","query":"q","vault_context":{"declaration":{"wiki":"/w"},
+            "schema":"Short pages."}}"#,
+        )
+        .unwrap();
+        let ctx = r.vault_context.unwrap();
+        assert_eq!(ctx.declaration.wiki, "/w");
+        assert_eq!(ctx.schema.as_deref(), Some("Short pages."));
+    }
+
+    #[test]
     fn answer_request_parses_today() {
         let r: AnswerRequest =
             serde_json::from_str(r#"{"vault_id":"v1","query":"q","today":"2026-11-25"}"#).unwrap();
@@ -974,6 +997,7 @@ mod tests {
                 context_size: None,
                 history: vec![],
                 today: None,
+                vault_context: None,
             }),
         )
         .await

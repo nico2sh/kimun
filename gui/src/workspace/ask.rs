@@ -79,6 +79,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, StrikethroughStyle, Styled as _, StyledText, Subscription,
     Window, div, point, px, rems,
 };
+use kimun_core::NoteVault;
 use kimun_core::nfs::VaultPath;
 use kimun_notes::ask::{AskSource, Thread, Turn, TurnStatus, jobs, markdown, save};
 use kimun_notes::logic::input::{Key, KeyInput, Mods};
@@ -294,6 +295,9 @@ pub(crate) struct AskView {
     /// The live client while the server can answer questions; `None`
     /// disables the composer, never the thread.
     client: Option<Arc<RagClient>>,
+    /// The vault the questions are about. The ask job builds the vault
+    /// context of the thread from it.
+    vault: Arc<NoteVault>,
     /// Why the server cannot answer now (the TUI's words), `None` when it
     /// can: the disabled Send and Regenerate say it.
     unavailable: Option<&'static str>,
@@ -328,7 +332,12 @@ pub(crate) struct AskView {
 impl EventEmitter<AskEvent> for AskView {}
 
 impl AskView {
-    pub(crate) fn new(tx: AppTx, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(
+        tx: AppTx,
+        vault: Arc<NoteVault>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let composer = cx.new(|cx| InputState::new(window, cx));
         // Send's enabled state follows whether the text is blank, so only
         // that flipping redraws the Thread: a keystroke in a long
@@ -345,6 +354,7 @@ impl AskView {
         Self {
             thread: Thread::default(),
             client: None,
+            vault,
             unavailable: rag_caps::ask_unavailable_message(RagStatus::Disabled),
             composer,
             composer_has_text: false,
@@ -569,6 +579,8 @@ impl AskView {
     ) {
         tokio::spawn(jobs::ask(
             client,
+            Some(self.vault.clone()),
+            self.thread.context_slot(),
             question,
             history,
             turn_id,
@@ -1306,8 +1318,14 @@ impl Workspace {
     /// until the status says one can answer). The sources part follows the
     /// selected turn whether the view shows or not (`AskFlow` held showing:
     /// the part is the view's own, never a second surface to enter).
-    pub(super) fn start_ask(&mut self, tx: AppTx, window: &mut Window, cx: &mut Context<Self>) {
-        let view = cx.new(|cx| AskView::new(tx, window, cx));
+    pub(super) fn start_ask(
+        &mut self,
+        vault: Arc<NoteVault>,
+        tx: AppTx,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let view = cx.new(|cx| AskView::new(tx, vault, window, cx));
         self._ask_events = Some(cx.subscribe_in(&view, window, Self::on_ask_event));
         self.ask = Some(view);
         self.ask_flow.enter();

@@ -76,6 +76,7 @@ impl AskCoordinator {
     pub async fn refresh_capability(&self, panels: &mut PanelSet, rag_status: RagStatus) {
         let client =
             crate::logic::rag_caps::ask_client(&self.settings, &self.vault, rag_status).await;
+        panels.set_ask_vault(self.vault.clone());
         panels.set_ask_client(client);
     }
 

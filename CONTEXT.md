@@ -516,6 +516,14 @@ The **GUI** edits it in Preferences, Wiki, and in the "Set up wiki" palette row.
 A normal, visible note that holds the wiki conventions in prose for the AI. It says, for example, how to name pages and what a page starts with. The **Wiki declaration** names its path. The user edits it like any note, and an agent or the **Kimün server**'s model reads it as guidance.
 _Avoid_: CLAUDE.md (that is one agent's file name, the schema note serves every agent), instructions.
 
+**Vault context**:
+The facts about a wiki that the app sends with a question to the **Kimün server**. They are the **Wiki declaration**, the text of the **Wiki schema note** (cut at 8,000 characters on a line boundary), and a summary of the findings of `wiki check`. It lets the model know which notes are wiki pages and sources, and which pages have known problems. It changes only what the model knows. The search still covers the whole **Vault**, so a journal entry or any other note stays in scope. The app builds it once for each **Thread**. A vault with no declaration sends none. It is not pushed with the notes, so it never causes re-embedding.
+_Avoid_: wiki index (no index note exists), prompt (the server decides where the context goes).
+
+**Note role**:
+What a note is in a wiki: a wiki page, a source, or neither. It follows from the note's path and the **Wiki declaration**. The Sources view of the **Ask workspace** shows a small word for the first two. A note with neither role shows nothing.
+_Avoid_: type (that names the `type` property of a wiki page), category.
+
 ### Indexing
 
 **NoteIndex**:

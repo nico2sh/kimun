@@ -826,6 +826,7 @@ api_key = "gemini-key"
             context_size: None,
             history: vec![],
             today: None,
+            vault_context: None,
         };
         let err = crate::handlers::answer_handler(axum::extract::State(state), axum::Json(req))
             .await

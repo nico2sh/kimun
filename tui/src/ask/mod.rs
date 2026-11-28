@@ -2,11 +2,18 @@ pub mod citations;
 pub mod jobs;
 pub mod locate;
 pub mod markdown;
+pub mod role;
 pub mod save;
+pub mod vault_context;
+
+use std::sync::Arc;
 
 use crate::server_client::dto::ChunkResult;
+use kimun_core::NoteVault;
 use kimun_core::nfs::VaultPath;
 use kimun_core::note::BREADCRUMB_SEP;
+
+pub use role::NoteRole;
 
 /// How many trailing `Done` turns feed conversation history sent to the server.
 const HISTORY_WINDOW: usize = 5;
@@ -43,6 +50,9 @@ pub struct AskSource {
     /// be non-zero at construction (see [`AskSource::from_chunk`]), so no
     /// downstream lookup ever sees the wire's `0` "absent" sentinel.
     pub ordinal: usize,
+    /// The role of the note in a wiki vault, for the Sources view. `None` in
+    /// a plain vault and for a note with no role.
+    pub role: Option<NoteRole>,
 }
 
 impl AskSource {
@@ -77,6 +87,7 @@ impl AskSource {
             } else {
                 c.ordinal
             },
+            role: None,
         }
     }
 
@@ -145,6 +156,33 @@ impl Turn {
     }
 }
 
+/// The vault context of one thread. The first question builds it, and every
+/// later question and regenerate of the thread reuses it. A vault that is no
+/// wiki stores `None`, and that also holds for the thread. Two questions that
+/// arrive at the same time build it once.
+#[derive(Default)]
+pub struct ContextSlot {
+    built: tokio::sync::OnceCell<Option<Arc<vault_context::BuiltContext>>>,
+}
+
+impl ContextSlot {
+    /// The stored context. The first call builds it from `vault`, with
+    /// [`vault_context::CHECK_LIMIT`] for the wiki check.
+    pub async fn get_or_build(
+        &self,
+        vault: &NoteVault,
+    ) -> Option<Arc<vault_context::BuiltContext>> {
+        self.built
+            .get_or_init(|| async {
+                vault_context::build(vault, vault_context::CHECK_LIMIT)
+                    .await
+                    .map(Arc::new)
+            })
+            .await
+            .clone()
+    }
+}
+
 /// The running ask conversation (CONTEXT.md: **Thread**): an ordered list of
 /// turns plus which one is selected for viewing.
 #[derive(Default)]
@@ -152,6 +190,8 @@ pub struct Thread {
     turns: Vec<Turn>,
     next_id: u64,
     selected: usize,
+    /// The vault context of this thread. Clearing the thread replaces it.
+    context: Arc<ContextSlot>,
 }
 
 impl Thread {
@@ -258,10 +298,17 @@ impl Thread {
         self.selected = idx.min(self.turns.len() - 1);
     }
 
-    /// Drop all turns, resetting the thread.
+    /// Drop all turns and the vault context, resetting the thread.
     pub fn clear(&mut self) {
         self.turns.clear();
         self.selected = 0;
+        self.context = Arc::default();
+    }
+
+    /// The vault context slot of this thread. An ask job holds it while it
+    /// runs, so a job that started before a clear keeps the old slot.
+    pub fn context_slot(&self) -> Arc<ContextSlot> {
+        self.context.clone()
     }
 
     /// All turns, oldest first.
@@ -300,6 +347,7 @@ mod tests {
             score: 1.0,
             text: String::new(),
             ordinal,
+            role: None,
         }
     }
 
@@ -568,6 +616,7 @@ mod tests {
             score: 0.9,
             text: "body".into(),
             ordinal: 1,
+            role: None,
         };
         t.complete(id, "a".into(), vec![src]);
         assert_eq!(t.regenerate(id).as_deref(), Some("q"));

@@ -37,6 +37,9 @@ pub struct RichRow {
     secondary: Option<(String, Option<Style>)>,
     /// Dim italic filename line.
     filename: Option<String>,
+    /// A dim word after the filename (the Ask Sources row's note role). It
+    /// goes after the title line's meta when the row has no filename line.
+    tag: Option<String>,
 }
 
 impl RichRow {
@@ -80,6 +83,12 @@ impl RichRow {
         self
     }
 
+    /// A dim word after the filename, or after the meta without one.
+    pub fn tag(mut self, tag: impl Into<String>) -> Self {
+        self.tag = Some(tag.into());
+        self
+    }
+
     /// Terminal rows this row occupies when rendered.
     pub fn height(&self) -> u16 {
         1 + u16::from(self.secondary.is_some()) + u16::from(self.filename.is_some())
@@ -109,6 +118,13 @@ impl RichRow {
         if let Some(meta) = self.meta {
             main.push(Span::styled(format!("  {meta}"), gray));
         }
+        let tag = self.tag.map(|tag| Span::styled(format!("  {tag}"), gray));
+        let (tag_on_main, tag_on_filename) = if self.filename.is_some() {
+            (None, tag)
+        } else {
+            (tag, None)
+        };
+        main.extend(tag_on_main);
 
         let mut lines = vec![Line::from(main)];
         if let Some((text, style)) = self.secondary {
@@ -118,10 +134,9 @@ impl RichRow {
             )));
         }
         if let Some(filename) = self.filename {
-            lines.push(Line::from(Span::styled(
-                format!("  {filename}"),
-                secondary_default,
-            )));
+            let mut spans = vec![Span::styled(format!("  {filename}"), secondary_default)];
+            spans.extend(tag_on_filename);
+            lines.push(Line::from(spans));
         }
         ListItem::new(Text::from(lines))
     }
@@ -176,6 +191,20 @@ mod tests {
         assert!(text.contains("2026-04-08"), "date present: {text}");
         assert!(text.contains('\u{00b7}'), "separator present: {text}");
         assert!(text.contains("Afternoon"), "heading present: {text}");
+    }
+
+    #[test]
+    fn a_tag_follows_the_filename_or_the_title_line() {
+        let theme = Theme::default();
+        let text = render_row(
+            RichRow::new("1", "Bees").filename("a.md").tag("Wiki"),
+            &theme,
+        );
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(!lines[0].contains("Wiki"), "{text}");
+        assert!(lines[1].contains("a.md  Wiki"), "{text}");
+        let text = render_row(RichRow::new("1", "Bees").meta("42%").tag("Wiki"), &theme);
+        assert!(text.lines().next().unwrap().contains("42%  Wiki"), "{text}");
     }
 
     #[test]

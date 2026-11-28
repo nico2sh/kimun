@@ -107,6 +107,7 @@ mod tests {
             score: 1.0,
             text: String::new(),
             ordinal,
+            role: None,
         }
     }
 

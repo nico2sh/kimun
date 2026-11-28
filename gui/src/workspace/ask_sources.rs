@@ -51,7 +51,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, AppContext as _, Context, Div, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
     InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, SharedString,
-    Stateful, StyleRefinement, Styled as _, Subscription, Window, div,
+    Stateful, StatefulInteractiveElement as _, StyleRefinement, Styled as _, Subscription, Window,
+    div,
 };
 use kimun_core::NoteVault;
 use kimun_core::nfs::VaultPath;
@@ -96,6 +97,11 @@ pub(crate) fn source_row_id(rank: usize) -> SharedString {
 /// The element id of the journal date on the row `row_id` (tests).
 pub(crate) fn date_id(row_id: &SharedString) -> SharedString {
     format!("{row_id}:date").into()
+}
+
+/// The element id of the role word on the row `row_id` (tests).
+pub(crate) fn role_id(row_id: &SharedString) -> SharedString {
+    format!("{row_id}:role").into()
 }
 
 /// How readily a row's journal date gives way, next to its title's 1: a
@@ -169,9 +175,9 @@ impl DrawerRow for SourceRow {
             .text_color(theme::accent(t))
             .child(self.rank.to_string());
         let id = self.element_id();
-        // The title gives way (an ellipsis) first, then the date; the score
-        // never does. The line stops short of the chevron's zone and clips
-        // there, however narrow the drawer.
+        // The title gives way (an ellipsis) first, then the date and the role
+        // word. The score never does. The line stops short of the chevron's
+        // zone and clips there, however narrow the drawer.
         let heading = clear_of_zone_while_shown(
             div()
                 .id(first_line_id(&id))
@@ -194,6 +200,16 @@ impl DrawerRow for SourceRow {
             let mut date = ellipsis(date).text_xs().text_color(theme::journal_date(t));
             date.style().flex_shrink = Some(DATE_SHRINK);
             line.child(date.id(date_id(&id)).test_support())
+        })
+        .when_some(source.role, |line, role| {
+            // The role word gives way like the date, before the score.
+            let mut word = ellipsis(role.label()).text_xs().text_color(theme::muted(t));
+            word.style().flex_shrink = Some(DATE_SHRINK);
+            line.child(
+                word.id(role_id(&id))
+                    .aria_label(role.label())
+                    .test_support(),
+            )
         })
         .child(score_beside_title(
             score_id(&id),

@@ -74,6 +74,57 @@ pub struct QueryRequest {
     /// an unfiltered request is byte-identical to one from an older client.
     #[serde(flatten)]
     pub filter: SearchFilter,
+    /// The wiki facts of the vault. Only `/api/answer` sends them, and only
+    /// for a wiki. A request without them is byte-identical to one from an
+    /// older client.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vault_context: Option<VaultContext>,
+}
+
+/// The wiki facts that go with one Ask question (field `vault_context` of
+/// `POST /api/answer`). The server reads them as its own `VaultContext`, so the
+/// field names here must match the server type.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct VaultContext {
+    pub declaration: Declaration,
+    /// The text of the schema note.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub schema: Option<String>,
+    /// The result of `wiki check`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub check: Option<CheckSummary>,
+}
+
+/// The five values of the wiki declaration.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Declaration {
+    pub sources: String,
+    pub wiki: String,
+    pub log: String,
+    pub schema: String,
+    pub required_properties: Vec<String>,
+}
+
+/// The count for each rule and the first findings.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct CheckSummary {
+    pub counts: Vec<RuleCount>,
+    pub findings: Vec<Finding>,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct RuleCount {
+    pub rule: String,
+    pub count: usize,
+}
+
+/// One finding. It has no message text, because a message can quote a note.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct Finding {
+    pub rule: String,
+    /// `problem` or `info`.
+    pub severity: String,
+    pub path: String,
 }
 
 /// Narrows a search to notes with a date in a range, in a folder, or with all
@@ -227,6 +278,7 @@ mod tests {
             history: vec![],
             today: None,
             filter: SearchFilter::default(),
+            vault_context: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(
@@ -247,6 +299,7 @@ mod tests {
             }],
             today: Some("2026-11-25".into()),
             filter: SearchFilter::default(),
+            vault_context: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(json.contains(r#""history":[{"question":"q1","answer":"a1"}]"#));
@@ -262,6 +315,7 @@ mod tests {
             history: vec![],
             today: None,
             filter: SearchFilter::default(),
+            vault_context: None,
         };
         assert!(!serde_json::to_string(&req).unwrap().contains("today"));
     }

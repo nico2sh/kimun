@@ -481,6 +481,7 @@ fn source(p: &str, heading: &str, text: &str, ordinal: usize) -> AskSource {
         score: 0.5,
         text: text.to_string(),
         ordinal,
+        role: None,
     }
 }
 

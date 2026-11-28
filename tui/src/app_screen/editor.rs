@@ -4255,6 +4255,10 @@ mod tests {
             !screen.panels.ask().has_client(),
             "the resident Ask panel loses its client without an LLM server"
         );
+        assert!(
+            screen.panels.ask().has_vault(),
+            "the resident Ask panel gets the vault for the vault context"
+        );
     }
 
     /// An answer that lands while the user is browsing FILES (Ask not shown) is

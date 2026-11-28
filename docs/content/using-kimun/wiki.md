@@ -269,6 +269,20 @@ To set up a wiki with the defaults, open the command palette and run `Set up wik
 
 If you deleted the wiki folder by accident, open Preferences, Wiki and click `Apply`. You can also run `Set up wiki` in the palette. Both make the folder again.
 
+## Ask and the wiki
+
+When the vault is a wiki, Ask knows it. Ask knows which folder holds the pages and which holds the sources. It also knows the text of the schema note. A very long schema note is cut at 8,000 characters, so Ask sees only the first part. Ask knows the count for each rule of `kimun wiki check` and the first 20 findings, problems first.
+
+Ask is told to warn you when it relies on a page that has a finding, such as a stale page. It is also told to warn you when a page and a source disagree. The model decides this from the notes it read, so the warning is not guaranteed.
+
+In the Sources view of an answer, a note under the wiki folder shows the word `Wiki`. A note under the sources folder shows the word `Source`. The log note and the schema note show `Wiki`, because they are in the wiki folder. Other notes show no word.
+
+Ask still searches the whole vault. This includes your journal. A note that is not in the wiki can still answer the question.
+
+The app collects these facts once for each thread. If you change a note or fix a finding during a thread, the thread does not see it. Start a new thread to see the change. If the check takes more than two seconds, the thread has no findings. It still has the roles and the schema.
+
+A vault that is not a wiki does not change. Ask needs the [server](@/using-kimun/server.md), so a wiki without a server has no Ask.
+
 ## Work with an AI agent
 
 The [MCP server](@/using-kimun/ai-mcp-server.md) has one tool for each wiki command: `wiki_init`, `wiki_check`, `wiki_catalogue`, `wiki_stamp`, and `wiki_clip`. The tool `vault_info` tells the agent whether the vault is a wiki and where the folders are. The tools give the same text as the commands.
