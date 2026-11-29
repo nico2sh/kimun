@@ -325,29 +325,7 @@ Ask still searches the whole vault. This includes your journal. A note that is n
 
 The app collects these facts once for each thread. If you change a note or fix a finding during a thread, the thread does not see it. Start a new thread to see the change. If the check takes more than two seconds, the thread has no findings. It still has the roles and the schema.
 
-### Proposed changes
-
-Ask can propose changes to your notes. It can create a note, add text to a note, rename or move a note, set a property, or remove a property. The proposals show in one card under the answer. The card has the title `Proposed changes`. It has one line for each change. A line starts with `[x]` when the change is ticked and `[ ]` when it is not. Below the lines are two chips, `Confirm` and `Dismiss`.
-
-Nothing runs before you press `Confirm`. Read the lines first and untick the changes that you do not want.
-
-When the answer has an open card, these keys work:
-
-- `1` to `9` tick or untick the change with that number.
-- `c` runs the ticked changes.
-- `x` dismisses the card.
-
-You can also click a line to tick or untick it, and click a chip to press it. A card holds at most 15 changes. To change line 10 to 15, click it.
-
-If Ask proposed more changes, or a change that Kimün cannot use, the card shows a line such as `3 proposed items were not valid and are hidden`.
-
-When you confirm, Kimün runs the ticked changes in order. It stops at the first change that fails. After the run, each line shows `done`, `failed:` with the reason, or `not run`. When you dismiss the card, it goes away and nothing changes.
-
-Before Ask changes a note, it makes a backup of the note. Backups are the way back, because the card has no undo button. Ask never edits or creates a file in the sources folder, so your sources stay as they were.
-
-Ask cannot see the result of a change in the same answer. To go on, ask a new question after the run.
-
-The server must be new enough to send proposals. If the server is older, Ask shows no card. The desktop app does not show the card yet.
+Ask can [propose changes](@/using-kimun/server.md#proposed-changes) to your notes in every vault. In a wiki, Ask never creates or edits a file in the sources folder, so your sources stay as they were.
 
 A vault that is not a wiki does not change. Ask needs the [server](@/using-kimun/server.md), so a wiki without a server has no Ask.
 

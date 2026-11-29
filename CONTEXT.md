@@ -507,7 +507,7 @@ A change to the **Vault** that a **Turn**'s answer asks for, shown in the **Thre
 _Avoid_: tool call (the model fetching data inside the answer loop, which never changes the vault), command, suggestion (it has no action behind it).
 
 **Action group**:
-The ordered list of **Proposed actions** that one **Turn**'s answer carries, shown as one card under the answer. It holds at most 15 items, and each item has a tick. Confirm runs the ticked items in order and stops at the first failure. The server drops items that are not valid and reports the count (`proposals_dropped`). The app asks for a group with the request field `allow_actions`, and the model fills it with the server tool `propose_action`.
+The ordered list of **Proposed actions** that one **Turn**'s answer carries, shown as one card under the answer. It holds at most 15 items, and each item has a tick. Confirm runs the ticked items in order and stops at the first failure. The server drops the items over the limit and the items that touch the sources folder, and reports the count (`proposals_dropped`). The app adds each item that it cannot read, such as a kind from a newer server, to that count. The app asks for a group with the request field `allow_actions`, and the model fills it with the server tool `propose_action`.
 _Avoid_: batch (it suggests all-or-nothing, but a group stops at the first failure and keeps what ran), plan.
 
 **Wiki declaration**:

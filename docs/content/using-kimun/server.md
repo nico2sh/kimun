@@ -29,6 +29,30 @@ Ask can also answer questions about time, such as "what did I write last week?".
 
 When the vault is a [wiki](@/using-kimun/wiki.md#ask-and-the-wiki), Kimün sends the facts of the wiki with each question in the optional field `vault_context`. An older server ignores the field, and a newer server without the field answers as before.
 
+### Proposed changes
+
+Ask can propose changes to your notes. It can create a note, add text to a note, rename or move a note, set a property, or remove a property. The proposals show in one card under the answer. The card has the title `Proposed changes`. It has one line for each change. A line shows its number (1 to 9), then `[x]` when the change is ticked or `[ ]` when it is not, then the change in plain words. For a new note or added text, the line shows the first line of the text. When the text is longer than that, the line also shows the number of characters. For a property, it shows the key and the value. Below the lines are two chips, `Confirm` and `Dismiss`.
+
+Nothing runs before you press `Confirm`. Read the lines first and untick the changes that you do not want.
+
+The keys act on the card of the selected answer. After you ask, the cursor stays in the question box, so press `Esc` first to leave it. When the selected answer has an open card, these keys work:
+
+- `1` to `9` tick or untick the change with that number.
+- `c` runs the ticked changes.
+- `x` dismisses the card.
+
+You can also click a line to tick or untick it, and click a chip to press it. A card holds at most 15 changes. To tick or untick line 10 to 15, click it.
+
+If Ask proposed more than 15 changes, or a change that Kimün cannot use, the card shows a line such as `3 proposed items are hidden (over the limit of 15, or not valid)`. If no change is left to show, the card has only the `Dismiss` chip.
+
+When you confirm, Kimün runs the ticked changes in order. It stops at the first change that fails. After the run, each line shows `done`, `failed:` with the reason, or `not run`. When you dismiss the card, it goes away and nothing changes. While the changes run, `r` does not ask again.
+
+Before Ask changes a note, it makes a backup of the note. Backups are the way back, because the card has no undo button. A note that is open in the editor loads the change at once. If you typed in the note and the text is not saved yet, the editor keeps your text and tells you that the note changed on disk.
+
+Ask cannot see the result of a change in the same answer. To go on, ask a new question after the run.
+
+The server must be new enough to send proposals. If the server is older, Ask shows no card. The desktop app does not show the card yet.
+
 ## Set up
 
 Install the server with the script. The option `--service` starts the server at login. If the server stops, the option restarts it:
