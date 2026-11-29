@@ -249,19 +249,57 @@ pub struct JobStatus {
 }
 
 /// The `result` payload of a completed answer job.
+///
+/// The proposals are read one by one: an element this client cannot parse (a
+/// kind from a newer server, or a broken one) is counted in
+/// `proposals_dropped` instead of failing the whole answer.
 #[derive(Debug, Deserialize)]
+#[serde(from = "AnswerResultWire")]
 pub struct AnswerResult {
     pub answer: String,
     pub sources: Vec<ChunkResult>,
     /// What the assistant did, step by step. Absent from older servers.
-    #[serde(default)]
     pub trail: Vec<String>,
     /// Note actions the model proposes. Absent from older servers.
-    #[serde(default)]
     pub proposals: Vec<ProposedAction>,
-    /// How many proposals the server dropped. Absent from older servers.
-    #[serde(default)]
+    /// How many proposals were dropped: by the server, plus each one this
+    /// client could not parse. Absent from older servers.
     pub proposals_dropped: usize,
+}
+
+/// [`AnswerResult`] as the server sends it, with the proposals still raw.
+#[derive(Deserialize)]
+struct AnswerResultWire {
+    answer: String,
+    sources: Vec<ChunkResult>,
+    #[serde(default)]
+    trail: Vec<String>,
+    #[serde(default)]
+    proposals: serde_json::Value,
+    #[serde(default)]
+    proposals_dropped: usize,
+}
+
+impl From<AnswerResultWire> for AnswerResult {
+    fn from(w: AnswerResultWire) -> Self {
+        let raw = match w.proposals {
+            serde_json::Value::Null => Vec::new(),
+            serde_json::Value::Array(items) => items,
+            other => vec![other],
+        };
+        let total = raw.len();
+        let proposals: Vec<ProposedAction> = raw
+            .into_iter()
+            .filter_map(|v| serde_json::from_value(v).ok())
+            .collect();
+        AnswerResult {
+            answer: w.answer,
+            sources: w.sources,
+            trail: w.trail,
+            proposals_dropped: w.proposals_dropped + (total - proposals.len()),
+            proposals,
+        }
+    }
 }
 
 /// One note action the server proposes. Mirrors the server `Proposal`: the
@@ -388,6 +426,85 @@ mod tests {
             }]
         );
         assert_eq!(r.proposals_dropped, 2);
+    }
+
+    #[test]
+    fn answer_result_keeps_the_answer_when_a_proposal_is_unknown_or_malformed() {
+        // A newer server can send a kind this client does not know, and a
+        // broken element must not cost the answer either: each one that
+        // does not parse is counted as dropped.
+        let r: AnswerResult = serde_json::from_str(
+            r#"{"answer":"a","sources":[],"proposals":[
+                {"kind":"revise_page","path":"x","text":"y"},
+                {"kind":"create_note","path":"p"},
+                {"kind":"create_note","path":"n","text":"t"}
+            ],"proposals_dropped":1}"#,
+        )
+        .unwrap();
+        assert_eq!(r.answer, "a");
+        assert_eq!(
+            r.proposals,
+            vec![ProposedAction::CreateNote {
+                path: "n".into(),
+                text: "t".into()
+            }]
+        );
+        assert_eq!(r.proposals_dropped, 3);
+    }
+
+    #[test]
+    fn answer_result_keeps_the_answer_when_proposals_is_not_a_list() {
+        let r: AnswerResult =
+            serde_json::from_str(r#"{"answer":"a","sources":[],"proposals":{"kind":"x"}}"#)
+                .unwrap();
+        assert_eq!(r.answer, "a");
+        assert!(r.proposals.is_empty());
+        assert_eq!(r.proposals_dropped, 1);
+        let r: AnswerResult =
+            serde_json::from_str(r#"{"answer":"a","sources":[],"proposals":null}"#).unwrap();
+        assert!(r.proposals.is_empty());
+        assert_eq!(r.proposals_dropped, 0);
+    }
+
+    /// The server's wire form of every proposal kind. The server test
+    /// `the_shared_fixture_holds_every_kind_in_the_wire_form`
+    /// (server/src/proposal.rs) checks that the server writes exactly this, so
+    /// a field renamed on one side only fails one of the two tests.
+    const PROPOSAL_FIXTURE: &str = include_str!("../../../server/src/proposal_fixture.json");
+
+    #[test]
+    fn the_shared_fixture_parses_every_kind() {
+        let r: AnswerResult = serde_json::from_str(&format!(
+            r#"{{"answer":"a","sources":[],"proposals":{PROPOSAL_FIXTURE}}}"#
+        ))
+        .unwrap();
+        assert_eq!(r.proposals_dropped, 0, "every kind parses");
+        assert_eq!(
+            r.proposals,
+            vec![
+                ProposedAction::CreateNote {
+                    path: "notes/idea.md".into(),
+                    text: "First line".into(),
+                },
+                ProposedAction::AppendNote {
+                    path: "notes/log.md".into(),
+                    text: "More text".into(),
+                },
+                ProposedAction::RenameNote {
+                    from: "notes/old.md".into(),
+                    to: "notes/new.md".into(),
+                },
+                ProposedAction::SetProperty {
+                    path: "notes/idea.md".into(),
+                    key: "status".into(),
+                    value: "draft".into(),
+                },
+                ProposedAction::RemoveProperty {
+                    path: "notes/idea.md".into(),
+                    key: "status".into(),
+                },
+            ]
+        );
     }
 
     #[test]

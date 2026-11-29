@@ -1,0 +1,7 @@
+[
+  {"kind": "create_note", "path": "notes/idea.md", "text": "First line"},
+  {"kind": "append_note", "path": "notes/log.md", "text": "More text"},
+  {"kind": "rename_note", "from": "notes/old.md", "to": "notes/new.md"},
+  {"kind": "set_property", "path": "notes/idea.md", "key": "status", "value": "draft"},
+  {"kind": "remove_property", "path": "notes/idea.md", "key": "status"}
+]

@@ -87,6 +87,31 @@ mod tests {
         }
     }
 
+    /// The wire form of every kind. The TUI test
+    /// `the_shared_fixture_parses_every_kind` (tui/src/server_client/dto.rs)
+    /// reads the same file, so a field renamed on one side only fails a test.
+    const FIXTURE: &str = include_str!("proposal_fixture.json");
+
+    #[test]
+    fn the_shared_fixture_holds_every_kind_in_the_wire_form() {
+        let parsed: Vec<Proposal> = serde_json::from_str(FIXTURE).unwrap();
+        let mut kinds = [false; 5];
+        for p in &parsed {
+            let n = match p {
+                Proposal::CreateNote { .. } => 0,
+                Proposal::AppendNote { .. } => 1,
+                Proposal::RenameNote { .. } => 2,
+                Proposal::SetProperty { .. } => 3,
+                Proposal::RemoveProperty { .. } => 4,
+            };
+            kinds[n] = true;
+        }
+        assert_eq!(kinds, [true; 5], "the fixture holds every kind");
+        // What the server sends is exactly the fixture, field names included.
+        let fixture: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
+        assert_eq!(serde_json::to_value(&parsed).unwrap(), fixture);
+    }
+
     #[test]
     fn filter_drops_a_path_inside_the_sources_folder() {
         let inside_all = vec![
