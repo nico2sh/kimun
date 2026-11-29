@@ -18,7 +18,9 @@ use crate::components::hint_row::HintRow;
 use crate::components::panel::{ModalSpec, modal_chrome};
 use crate::keys::KeyBindings;
 use crate::keys::action_shortcuts::ActionShortcuts;
+use crate::keys::leader::LeaderAction;
 use crate::logic::message::{AppMessage, AppTx, FileOp};
+use crate::settings::AppSettings;
 use crate::settings::themes::Theme;
 
 pub struct NewMenuDialog {
@@ -29,6 +31,9 @@ pub struct NewMenuDialog {
     /// The chords that make each directly, as bound now (`None`: unbound).
     note_chord: Option<String>,
     directory_chord: Option<String>,
+    /// The leader sequence of the clip row (`Ctrl+G n c`); `None` when no
+    /// leaf runs it.
+    clip_chord: Option<String>,
     shell: ModalShell,
     /// Each action's cell from the last render, with its key.
     action_rects: Vec<(Rect, KeyCode)>,
@@ -36,8 +41,17 @@ pub struct NewMenuDialog {
 }
 
 impl NewMenuDialog {
-    pub fn new(base: VaultPath, key_bindings: &KeyBindings) -> Self {
+    pub fn new(base: VaultPath, settings: &AppSettings) -> Self {
+        let key_bindings: &KeyBindings = &settings.key_bindings;
+        let gateway = key_bindings
+            .first_combo_for(&ActionShortcuts::Leader)
+            .unwrap_or_else(|| "leader".to_string());
         Self {
+            clip_chord: crate::logic::palette::leaf_sequence(
+                &settings.leader_tree(),
+                &gateway,
+                LeaderAction::NoteClip,
+            ),
             base_display: format!("  in {base}"),
             base,
             note_chord: key_bindings.first_combo_for(&ActionShortcuts::NewNote),
@@ -141,8 +155,9 @@ impl Component for NewMenuDialog {
                 .constraints([Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)])
                 .split(row)
         };
-        let (first, second) = (split(rows[3]), split(rows[4]));
-        let cols = [first[0], first[1], second[0]];
+        let first = split(rows[3]);
+        // The clip row has the second row to itself: its sequence is long.
+        let cols = [first[0], first[1], rows[4]];
         let key_style = Style::default()
             .bg(bg)
             .patch(theme.action())
@@ -164,7 +179,12 @@ impl Component for NewMenuDialog {
                 self.directory_chord.as_deref(),
                 KeyCode::Char('d'),
             ),
-            ("[C]", " Clip web page", None, KeyCode::Char('c')),
+            (
+                "[C]",
+                " Clip web page",
+                self.clip_chord.as_deref(),
+                KeyCode::Char('c'),
+            ),
         ];
         for (col, (key, label, chord, code)) in cols.iter().zip(actions) {
             // The drawn text, chord included, is the target: what is drawn
@@ -201,9 +221,9 @@ mod tests {
 
     fn menu() -> (NewMenuDialog, AppTx, mpsc::UnboundedReceiver<AppMessage>) {
         let (tx, rx) = mpsc::unbounded_channel();
-        let bindings = crate::settings::AppSettings::default().key_bindings.clone();
+        let settings = AppSettings::default();
         (
-            NewMenuDialog::new(VaultPath::new("/notes"), &bindings),
+            NewMenuDialog::new(VaultPath::new("/notes"), &settings),
             tx,
             rx,
         )
@@ -267,6 +287,25 @@ mod tests {
             rx.try_recv(),
             Ok(AppMessage::FileOp(FileOp::ShowClip { .. }))
         ));
+    }
+
+    #[test]
+    fn the_clip_row_shows_its_leader_sequence() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let (mut d, _tx, _rx) = menu();
+        let theme = Theme::gruvbox_dark();
+        let mut t = Terminal::new(TestBackend::new(100, 40)).unwrap();
+        t.draw(|f| d.render(f, f.area(), &theme, true)).unwrap();
+        let buf = t.backend().buffer();
+        let (_, row) = crate::test_support::find_text(buf, "Clip web page").unwrap();
+        let line: String = (0..buf.area.width)
+            .map(|x| buf[(x, row)].symbol().to_string())
+            .collect();
+        let gateway = AppSettings::default()
+            .key_bindings
+            .first_combo_for(&ActionShortcuts::Leader)
+            .expect("the leader is bound by default");
+        assert!(line.contains(&format!("{gateway} n c")), "{line}");
     }
 
     #[test]

@@ -89,10 +89,10 @@ In FILES, the menu has no Reveal in file browser item. If the note or file was m
 
 Clipping saves the text of a web page as a note. Press `Ctrl+P` and pick "+note · clip web page", or click the `+` button in FILES and pick Clip web page. You can also press `Ctrl+Shift+B n c`. Type an https address and click `Clip`.
 
-- If the clipboard holds one https address, the window shows "Paste from clipboard: ADDRESS (Tab)". Press `Tab` to fill the field. Kimün reads the clipboard only when the window opens.
+- If the clipboard holds one https address, the window shows "Paste from clipboard: ADDRESS (Tab)" under the field. Click it, or press `Tab` to fill the field. Kimün reads the clipboard only when the window opens.
 - A plain note goes in the folder that a new note would use. Its name comes from the page title. It has the property `source_url`, which holds the address. Click `Change…` to pick another folder.
 - A plain note opens when the clip is done.
-- In a vault that is [set up as a wiki](@/using-kimun/wiki.md), the window saves a source by default. A source is a raw note in the sources folder. Press `F2`, or click the destination, to save a plain note instead. A source does not open. A message appears with an `Open` button.
+- In a vault that is [set up as a wiki](@/using-kimun/wiki.md), the window saves a source by default. A source is a raw note in the sources folder. The window shows both choices, `Wiki source` and `Plain note`. Click one, or press `F2`, to switch. A source does not open. A message appears with an `Open` button.
 - If you clipped the address before, a message says "Already clipped as PATH". The message has an `Open` button. Kimün makes no second note.
 
 Kimün loads only https addresses of public sites. It stops after 20 MB, 60 seconds, or 5 redirects. It saves text only. Images stay as links to the web. A page that needs a login or a script can fail with a message. It can also save as a very short note with a warning. In both cases, copy the text of the page and paste it into a new note.

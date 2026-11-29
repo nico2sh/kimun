@@ -1,5 +1,5 @@
 //! **Clip web page** (`ClipWebPage`, leader `n c`, FILES' `New` menu, the
-//! palette): an address field, the address on the clipboard offered above
+//! palette): an address field, the address on the clipboard offered under
 //! it, and where the clip goes. The rules (the suggestion, the destination,
 //! what Enter asks for) are [`ClipPrompt`], shared with the TUI.
 //!
@@ -17,26 +17,31 @@
 use std::sync::Arc;
 
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonGroup};
 use gpui_kit::component::input::{
     Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp,
 };
+use gpui_kit::component::kbd::Kbd;
+use gpui_kit::component::{Selectable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AppContext as _, ClickEvent, Context, Entity, InteractiveElement as _, IntoElement,
-    KeyDownEvent, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, WeakEntity, Window, div,
+    KeyDownEvent, Keystroke, ParentElement as _, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, WeakEntity, Window, div,
 };
 use kimun_core::NoteVault;
 use kimun_core::nfs::VaultPath;
 use kimun_notes::clip::{ClipDestination, ClipFailure, ClipResult, FetchPolicy, clip_for_app};
-use kimun_notes::logic::clip_flow::{ClipPrompt, ClipRequest, Submit, result_message, should_open};
+use kimun_notes::logic::clip_flow::{
+    ADDRESS_LABEL, ClipPrompt, ClipRequest, Submit, result_message, should_open,
+};
 use kimun_notes::logic::message::{AppMessage, FileOp};
 
 use super::ToastAction;
 use super::Workspace;
 use super::directory_choice::{DirectoryChoice, DirectoryChoiceEvent, directory_label};
 use super::file_dialogs::footer;
+use super::files::{ClickPolicy, with_click_cursor};
 use super::modal::{self, ModalKind, Slot};
 use super::route::NO_WORKSPACE;
 use crate::theme;
@@ -46,6 +51,8 @@ pub(crate) const CLIP_ENTRY_ID: &str = "clip-entry";
 pub(crate) const CLIP_ENTRY_INPUT_ID: &str = "clip-entry-input";
 pub(crate) const CLIP_ENTRY_SUGGESTION_ID: &str = "clip-entry-suggestion";
 pub(crate) const CLIP_ENTRY_TOGGLE_ID: &str = "clip-entry-toggle";
+pub(crate) const CLIP_ENTRY_WIKI_ID: &str = "clip-entry-wiki";
+pub(crate) const CLIP_ENTRY_PLAIN_ID: &str = "clip-entry-plain";
 pub(crate) const CLIP_ENTRY_ERROR_ID: &str = "clip-entry-error";
 pub(crate) const CLIP_ENTRY_CHANGE_ID: &str = "clip-entry-change";
 
@@ -150,10 +157,10 @@ impl ClipEntryDialog {
     #[cfg(test)]
     pub(crate) fn copy(&self) -> String {
         [
-            self.suggestion_line(),
             self.prompt
                 .can_toggle()
-                .then(|| destination_label(&self.prompt.destination()).to_string()),
+                .then(|| format!("{WIKI_LABEL}\n{PLAIN_LABEL}\n{DESTINATION_KEY}")),
+            self.suggestion_line(),
             self.folder_applies().then(|| folder_line(&self.folder)),
             self.error.clone(),
         ]
@@ -222,6 +229,16 @@ impl ClipEntryDialog {
     /// an open folder choice goes).
     fn toggle_destination(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.prompt.toggle_destination();
+        self.destination_changed(window, cx);
+    }
+
+    /// Choose a source (`true`) or a plain note: a click on an option.
+    fn choose_destination(&mut self, source: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.prompt.choose_source(source);
+        self.destination_changed(window, cx);
+    }
+
+    fn destination_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !self.folder_applies() {
             self.close_choice(window, cx);
         }
@@ -271,13 +288,16 @@ impl ClipEntryDialog {
     }
 }
 
-/// The toggle's label: where the clip goes now.
-fn destination_label(destination: &ClipDestination) -> &'static str {
-    match destination {
-        ClipDestination::Source => "Save as wiki source",
-        ClipDestination::Note { .. } => "Save as plain note",
-    }
-}
+/// The two options of the destination choice, both always shown.
+const WIKI_LABEL: &str = "Wiki source";
+const PLAIN_LABEL: &str = "Plain note";
+
+/// The key that switches the destination, shown beside the choice (the text
+/// the tests read; the chip is drawn from the stroke below).
+#[cfg(test)]
+const DESTINATION_KEY: &str = "F2";
+/// The same key as GPUI names it.
+const DESTINATION_KEY_STROKE: &str = "f2";
 
 fn folder_line(folder: &VaultPath) -> String {
     format!("Saving in: {}", directory_label(folder))
@@ -341,20 +361,6 @@ impl Render for ClipEntryDialog {
                     cx.stop_propagation();
                 }
             }))
-            .when_some(suggestion, |column, line| {
-                column.child(
-                    div()
-                        .id(CLIP_ENTRY_SUGGESTION_ID)
-                        .test_support()
-                        .text_sm()
-                        .text_color(theme::foreground(t))
-                        .truncate()
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.accept(window, cx);
-                        }))
-                        .child(line),
-                )
-            })
             .child(
                 div()
                     .flex()
@@ -364,12 +370,12 @@ impl Render for ClipEntryDialog {
                         div()
                             .text_xs()
                             .text_color(theme::muted(t))
-                            .child("Web address"),
+                            .child(ADDRESS_LABEL),
                     )
                     .child(
                         Input::new(&self.input)
                             .id(CLIP_ENTRY_INPUT_ID)
-                            .aria_label("Web address"),
+                            .aria_label(ADDRESS_LABEL),
                     ),
             )
             .when_some(self.error.clone(), |column, reason| {
@@ -382,13 +388,57 @@ impl Render for ClipEntryDialog {
                         .child(SharedString::from(reason)),
                 )
             })
+            .when_some(suggestion, |column, line| {
+                let quiet = theme::muted(t);
+                let hover = theme::foreground(t);
+                let row = div()
+                    .id(CLIP_ENTRY_SUGGESTION_ID)
+                    .text_sm()
+                    .text_color(quiet)
+                    .truncate()
+                    .hover(move |style| style.text_color(hover))
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.accept(window, cx);
+                    }))
+                    .child(line);
+                column.child(with_click_cursor(row, ClickPolicy::Open, true).test_support())
+            })
             .when(self.prompt.can_toggle(), |column| {
+                let source = !self.folder_applies();
                 column.child(
-                    Button::new(CLIP_ENTRY_TOGGLE_ID)
-                        .label(destination_label(&self.prompt.destination()))
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.toggle_destination(window, cx)
-                        })),
+                    div()
+                        .id(CLIP_ENTRY_TOGGLE_ID)
+                        .test_support()
+                        .flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
+                            ButtonGroup::new("clip-entry-options")
+                                .compact()
+                                .outline()
+                                .small()
+                                .child(
+                                    Button::new(CLIP_ENTRY_WIKI_ID)
+                                        .label(WIKI_LABEL)
+                                        .selected(source)
+                                        .on_click(cx.listener(
+                                            |this, _: &ClickEvent, window, cx| {
+                                                this.choose_destination(true, window, cx)
+                                            },
+                                        )),
+                                )
+                                .child(
+                                    Button::new(CLIP_ENTRY_PLAIN_ID)
+                                        .label(PLAIN_LABEL)
+                                        .selected(!source)
+                                        .on_click(cx.listener(
+                                            |this, _: &ClickEvent, window, cx| {
+                                                this.choose_destination(false, window, cx)
+                                            },
+                                        )),
+                                ),
+                        )
+                        .children(Keystroke::parse(DESTINATION_KEY_STROKE).ok().map(Kbd::new)),
                 )
             })
             .when(self.folder_applies(), |column| {

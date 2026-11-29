@@ -314,9 +314,9 @@ impl ActiveDialog {
     /// `base`.
     pub fn new_menu(
         base: kimun_core::nfs::VaultPath,
-        key_bindings: &crate::keys::KeyBindings,
+        settings: &crate::settings::AppSettings,
     ) -> Self {
-        ActiveDialog::NewMenu(NewMenuDialog::new(base, key_bindings))
+        ActiveDialog::NewMenu(NewMenuDialog::new(base, settings))
     }
 
     pub fn move_to(path: kimun_core::nfs::VaultPath, vault: Arc<NoteVault>, tx: &AppTx) -> Self {
@@ -655,9 +655,9 @@ mod tests {
     #[test]
     fn new_menu_actions_are_clickable() {
         use crate::logic::message::FileOp;
-        let bindings = crate::settings::AppSettings::default().key_bindings;
+        let settings = crate::settings::AppSettings::default();
         let base = kimun_core::nfs::VaultPath::new("/notes");
-        let mut d = ActiveDialog::new_menu(base.clone(), &bindings);
+        let mut d = ActiveDialog::new_menu(base.clone(), &settings);
         assert!(has(&click_text(&mut d, "[N]"), |e| matches!(
             e,
             AppMessage::FileOp(FileOp::ShowNewNote { base: b, initial: None }) if *b == base

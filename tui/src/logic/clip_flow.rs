@@ -15,6 +15,10 @@ use crate::clip::{
 };
 use crate::logic::message::{AppMessage, AppTx, FileOp};
 
+/// The caption of the address field, in words. The terminal app draws it in
+/// capitals (`WEB ADDRESS`), as its other captions are.
+pub const ADDRESS_LABEL: &str = "Web address";
+
 /// The longest clipboard text that is offered as an address.
 const MAX_SUGGESTION_CHARS: usize = 2048;
 
@@ -85,6 +89,15 @@ impl ClipPrompt {
     pub fn toggle_destination(&mut self) {
         if self.wiki_declared {
             self.to_source = !self.to_source;
+        }
+    }
+
+    /// Choose where the clip goes: a source (`true`) or a plain note. It does
+    /// nothing when the vault has no wiki declaration. Choosing the current
+    /// destination changes nothing.
+    pub fn choose_source(&mut self, source: bool) {
+        if self.wiki_declared {
+            self.to_source = source;
         }
     }
 
@@ -250,6 +263,32 @@ mod tests {
 
     fn folder() -> VaultPath {
         VaultPath::new("/notes")
+    }
+
+    #[test]
+    fn choosing_a_destination_sets_it_and_never_toggles() {
+        let mut declared = ClipPrompt::new(true, folder());
+        declared.choose_source(false);
+        assert!(matches!(
+            declared.destination(),
+            ClipDestination::Note { .. }
+        ));
+        declared.choose_source(false);
+        assert!(matches!(
+            declared.destination(),
+            ClipDestination::Note { .. }
+        ));
+        declared.choose_source(true);
+        declared.choose_source(true);
+        assert_eq!(declared.destination(), ClipDestination::Source);
+        let mut plain = ClipPrompt::new(false, folder());
+        plain.choose_source(true);
+        assert!(matches!(plain.destination(), ClipDestination::Note { .. }));
+    }
+
+    #[test]
+    fn the_address_caption_is_one_phrase_for_both_apps() {
+        assert_eq!(ADDRESS_LABEL, "Web address");
     }
 
     #[test]

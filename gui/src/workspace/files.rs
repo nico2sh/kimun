@@ -51,6 +51,7 @@ use gpui_kit::{
 };
 use kimun_core::NoteVault;
 use kimun_core::nfs::VaultPath;
+use kimun_notes::keys::leader::LeaderAction;
 use kimun_notes::logic::actions::ActionShortcuts;
 use kimun_notes::logic::file_ops::{self, NewEntryKind};
 use kimun_notes::logic::files::{Activation, FileListEntry, FilesModel};
@@ -59,6 +60,7 @@ use kimun_notes::logic::message::PinnedRow;
 use kimun_notes::logic::message::SortTarget;
 use kimun_notes::logic::message::{AppMessage, AppTx, FileOp};
 use kimun_notes::logic::nav::DrawerView;
+use kimun_notes::logic::palette::leaf_sequence;
 use kimun_notes::logic::pinned;
 use kimun_notes::logic::session::Saved;
 use kimun_notes::logic::sort::{SortField, SortOrder, SortState};
@@ -191,6 +193,12 @@ pub(crate) enum FilesEvent {
 /// Notes under each child folder of a folder, by the folder's path.
 type NoteCounts = HashMap<VaultPath, usize>;
 
+/// What a `New` menu row shows at its right: a chord, or a leader sequence.
+enum RowHint {
+    Chord(ActionShortcuts),
+    Sequence(Option<String>),
+}
+
 /// The FILES view. See the module docs.
 pub(crate) struct FilesPane {
     model: FilesModel,
@@ -223,16 +231,29 @@ pub(crate) struct FilesPane {
     /// Counts a load finished with, taken up by [`Self::poll`] on the UI
     /// thread, each with the folder and the generation it was loaded for.
     counts_inbox: Arc<Mutex<Vec<(VaultPath, u64, NoteCounts)>>>,
+    /// The keys after the leader gateway that clip a web page (`n c`), from
+    /// the settings' leader tree; `None` when no leaf runs it.
+    clip_keys: Option<String>,
     _filter_events: Subscription,
 }
 
 impl EventEmitter<FilesEvent> for FilesPane {}
 
 impl FilesPane {
+    /// The clip row's hint: the leader sequence that does the same
+    /// (`Ctrl+Shift+B n c`), the gateway as the keymap in effect names it.
+    /// `None` when no leaf runs the clip.
+    #[cfg(test)]
+    pub(crate) fn clip_hint(&self, cx: &gpui_kit::App) -> Option<String> {
+        clip_hint(self.clip_keys.as_deref(), cx)
+    }
+
     /// Take the sort defaults `settings` name now (the preferences were
     /// saved): see `FilesModel::set_sort_defaults`.
     pub(crate) fn set_sort_defaults(&mut self, settings: &AppSettings, cx: &mut Context<Self>) {
         self.model.set_sort_defaults(settings);
+        // The same save may have moved the clip leaf.
+        self.clip_keys = clip_keys(settings);
         self.reveal_selection();
         cx.notify();
     }
@@ -257,6 +278,19 @@ impl FilesPane {
     }
 }
 
+/// The keys after the gateway that clip a web page, from `settings`' leader
+/// tree (the user's overrides applied).
+fn clip_keys(settings: &AppSettings) -> Option<String> {
+    leaf_sequence(&settings.leader_tree(), "", LeaderAction::NoteClip)
+        .map(|keys| keys.trim().to_string())
+}
+
+/// `keys` after the leader gateway the active keymap names.
+fn clip_hint(keys: Option<&str>, cx: &gpui_kit::App) -> Option<String> {
+    let gateway = super::leader::gateway_label(keymap::chord_label(cx, &ActionShortcuts::Leader));
+    keys.map(|keys| format!("{gateway} {keys}"))
+}
+
 impl FilesPane {
     pub(crate) fn new(
         vault: Arc<NoteVault>,
@@ -275,6 +309,7 @@ impl FilesPane {
         });
         Self {
             model: FilesModel::new(vault.clone(), settings),
+            clip_keys: clip_keys(settings),
             vault,
             pins: Vec::new(),
             pins_gen: 0,
@@ -797,6 +832,7 @@ impl FilesPane {
     /// item with its chord.
     fn render_new_button(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let owner = cx.entity().downgrade();
+        let clip_keys = self.clip_keys.clone();
         Button::new(FILES_NEW_ID)
             .icon(IconName::Plus)
             .label("New")
@@ -808,43 +844,41 @@ impl FilesPane {
                 cx,
             ))
             .dropdown_menu(move |menu, _, _| {
-                let item = |title: &'static str,
-                            id: &'static str,
-                            action: Option<ActionShortcuts>,
-                            event: FilesEvent| {
-                    let owner = owner.clone();
-                    let hint_action = action.clone();
-                    PopupMenuItem::element(move |_, cx| {
-                        let theme = theme::current(cx);
-                        let hint = hint_action
-                            .as_ref()
-                            .and_then(|action| keymap::chord_label(cx, action));
-                        div()
-                            .id(id)
-                            .test_support()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap_4()
-                            .w_full()
-                            .child(title)
-                            .children(hint.map(|chord| {
-                                div()
-                                    .text_xs()
-                                    .text_color(theme::muted(&theme))
-                                    .child(chord)
-                            }))
-                    })
-                    .on_click(move |_, window, cx| {
-                        // After the menu has given the keyboard back, so the
-                        // dialog it opens returns it there too.
+                let item =
+                    |title: &'static str, id: &'static str, hint: RowHint, event: FilesEvent| {
                         let owner = owner.clone();
-                        let event = event.clone();
-                        window.defer(cx, move |_, cx| {
-                            owner.update(cx, |_, cx| cx.emit(event)).ok();
-                        });
-                    })
-                };
+                        PopupMenuItem::element(move |_, cx| {
+                            let theme = theme::current(cx);
+                            let hint = match &hint {
+                                RowHint::Chord(action) => keymap::chord_label(cx, action),
+                                RowHint::Sequence(keys) => clip_hint(keys.as_deref(), cx),
+                            };
+                            div()
+                                .id(id)
+                                .test_support()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap_4()
+                                .w_full()
+                                .child(title)
+                                .children(hint.map(|chord| {
+                                    div()
+                                        .text_xs()
+                                        .text_color(theme::muted(&theme))
+                                        .child(chord)
+                                }))
+                        })
+                        .on_click(move |_, window, cx| {
+                            // After the menu has given the keyboard back, so the
+                            // dialog it opens returns it there too.
+                            let owner = owner.clone();
+                            let event = event.clone();
+                            window.defer(cx, move |_, cx| {
+                                owner.update(cx, |_, cx| cx.emit(event)).ok();
+                            });
+                        })
+                    };
                 let entry = |kind: NewEntryKind| FilesEvent::NewEntry {
                     kind,
                     initial: None,
@@ -852,32 +886,32 @@ impl FilesPane {
                 menu.item(item(
                     NewEntryKind::Note.title(),
                     FILES_NEW_NOTE_ID,
-                    Some(ActionShortcuts::NewNote),
+                    RowHint::Chord(ActionShortcuts::NewNote),
                     entry(NewEntryKind::Note),
                 ))
                 .item(item(
                     NewEntryKind::Directory.title(),
                     FILES_NEW_DIRECTORY_ID,
-                    Some(ActionShortcuts::NewDirectory),
+                    RowHint::Chord(ActionShortcuts::NewDirectory),
                     entry(NewEntryKind::Directory),
                 ))
                 .separator()
                 .item(item(
                     JOURNAL_LABEL,
                     FILES_NEW_JOURNAL_ID,
-                    Some(ActionShortcuts::NewJournal),
+                    RowHint::Chord(ActionShortcuts::NewJournal),
                     FilesEvent::Command(ActionShortcuts::NewJournal),
                 ))
                 .item(item(
                     QUICK_NOTE_LABEL,
                     FILES_NEW_QUICK_NOTE_ID,
-                    Some(ActionShortcuts::QuickNote),
+                    RowHint::Chord(ActionShortcuts::QuickNote),
                     FilesEvent::Command(ActionShortcuts::QuickNote),
                 ))
                 .item(item(
                     CLIP_LABEL,
                     FILES_NEW_CLIP_ID,
-                    None,
+                    RowHint::Sequence(clip_keys.clone()),
                     FilesEvent::ClipWebPage,
                 ))
             })

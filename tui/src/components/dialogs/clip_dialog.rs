@@ -1,5 +1,5 @@
 //! The clip web page dialog: an address field, the address on the clipboard
-//! offered above it, where the clip goes, and the keys. The rules (the
+//! offered under it, where the clip goes, and the keys. The rules (the
 //! suggestion, the destination, what Enter asks for) live in
 //! [`ClipPrompt`]; this file draws them and runs the keys.
 //!
@@ -29,7 +29,7 @@ use crate::components::event_state::EventState;
 use crate::components::hint_row::HintRow;
 use crate::components::panel::{ModalSpec, modal_chrome};
 use crate::components::single_line_input::{InputOutcome, SingleLineInput};
-use crate::logic::clip_flow::{ClipPrompt, ClipRequest, Submit, start_clip};
+use crate::logic::clip_flow::{ADDRESS_LABEL, ClipPrompt, ClipRequest, Submit, start_clip};
 use crate::logic::message::{AppMessage, AppTx, OverlayData};
 use crate::settings::themes::Theme;
 
@@ -56,6 +56,9 @@ pub struct ClipDialog {
     focus: Focus,
     /// The folder line from the last render, a click target.
     folder_rect: Rect,
+    /// The suggestion's text from the last render, a click target (empty
+    /// when none is shown).
+    suggestion_rect: Rect,
     hints: HintRow,
     folder_hints: HintRow,
 }
@@ -80,6 +83,7 @@ impl ClipDialog {
             picker: DirectoryPicker::new(),
             focus: Focus::Address,
             folder_rect: Rect::default(),
+            suggestion_rect: Rect::default(),
             hints: HintRow::new(&[]),
             folder_hints: HintRow::new(&[
                 (KeyCode::Enter, "Enter", "Choose"),
@@ -128,6 +132,16 @@ impl ClipDialog {
         }
         chips.push((KeyCode::Esc, "Esc", "Cancel"));
         self.hints = HintRow::new(&chips).with_gap(3);
+    }
+
+    /// Put the suggested address in the field (Tab, or a click on it).
+    fn accept_suggestion(&mut self) {
+        if let Some(address) = self.prompt.suggestion.clone() {
+            self.prompt.accept_suggestion();
+            self.input.set_value(address);
+            self.error = None;
+            self.rebuild_hints();
+        }
     }
 
     /// True when the clip would be a plain note, which has a folder.
@@ -193,7 +207,12 @@ impl ClipDialog {
                 }
             }
             Focus::Address => {
-                if self.folder_applies()
+                if self.prompt.suggestion.is_some()
+                    && crate::components::clickable::rect_hit(self.suggestion_rect, m)
+                    && crate::components::clickable::is_left_press(m)
+                {
+                    self.accept_suggestion();
+                } else if self.folder_applies()
                     && crate::components::clickable::rect_hit(self.folder_rect, m)
                     && crate::components::clickable::is_left_press(m)
                 {
@@ -219,12 +238,7 @@ impl ClipDialog {
         }
         match key.code {
             KeyCode::Tab => {
-                if let Some(address) = self.prompt.suggestion.clone() {
-                    self.prompt.accept_suggestion();
-                    self.input.set_value(address);
-                    self.error = None;
-                    self.rebuild_hints();
-                }
+                self.accept_suggestion();
                 return EventState::Consumed;
             }
             KeyCode::F(2) if self.declared => {
@@ -256,6 +270,27 @@ impl ClipDialog {
             InputOutcome::NotConsumed => EventState::NotConsumed,
         }
     }
+}
+
+fn width(text: &str) -> usize {
+    unicode_width::UnicodeWidthStr::width(text)
+}
+
+/// `text` cut at its end to fit `budget` cells, with `...` where it was cut.
+fn fit_end(text: &str, budget: usize) -> String {
+    if width(text) <= budget {
+        return text.to_string();
+    }
+    let keep = budget.saturating_sub(3);
+    let mut out = String::new();
+    for c in text.chars() {
+        if width(&out) + unicode_width::UnicodeWidthChar::width(c).unwrap_or(0) > keep {
+            break;
+        }
+        out.push(c);
+    }
+    out.push_str("...");
+    out
 }
 
 /// Look up, off the UI thread, whether the vault has a wiki declaration.
@@ -296,10 +331,10 @@ impl Component for ClipDialog {
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Length(1),             // 0: spacer
-                Constraint::Length(1),             // 1: suggestion
-                Constraint::Length(1),             // 2: label
-                Constraint::Length(3),             // 3: input
-                Constraint::Length(1),             // 4: error
+                Constraint::Length(1),             // 1: label
+                Constraint::Length(3),             // 2: input
+                Constraint::Length(1),             // 3: error
+                Constraint::Length(1),             // 4: suggestion
                 Constraint::Length(1),             // 5: destination
                 Constraint::Length(1),             // 6: folder
                 Constraint::Length(picker_height), // 7: folder choice
@@ -313,23 +348,47 @@ impl Component for ClipDialog {
         let fg = theme.fg.to_ratatui();
         let gray = theme.gray.to_ratatui();
 
-        if let Some(address) = &self.prompt.suggestion {
-            f.render_widget(
-                Paragraph::new(format!("  Paste from clipboard: {address} (Tab)"))
-                    .style(Style::default().fg(gray).bg(bg)),
-                rows[1],
-            );
-        }
         f.render_widget(
-            Paragraph::new("  WEB PAGE ADDRESS").style(Style::default().fg(gray).bg(bg)),
-            rows[2],
+            Paragraph::new(format!("  {}", ADDRESS_LABEL.to_uppercase()))
+                .style(Style::default().fg(gray).bg(bg)),
+            rows[1],
         );
-        super::render_name_field(f, rows[3], &mut self.input, ValidationState::Idle, theme);
+        super::render_name_field(f, rows[2], &mut self.input, ValidationState::Idle, theme);
 
         if let Some(reason) = &self.error {
             f.render_widget(
                 Paragraph::new(format!("  {reason}"))
                     .style(Style::default().fg(theme.red.to_ratatui()).bg(bg)),
+                rows[3],
+            );
+        }
+        self.suggestion_rect = Rect::default();
+        if let Some(address) = &self.prompt.suggestion {
+            // Dim, with the phrase and address (the click target) in the
+            // action style. Cut at the end to fit the row, never wrapped.
+            let (lead, label, tail) = ("  ", "Paste from clipboard: ", " (Tab)");
+            let budget = (rows[4].width as usize)
+                .saturating_sub(width(lead) + width(label) + width(tail))
+                .max(1);
+            let shown = fit_end(address, budget);
+            let target = Rect::new(
+                rows[4].x + width(lead) as u16,
+                rows[4].y,
+                ((width(label) + width(&shown)) as u16).min(rows[4].width),
+                1,
+            );
+            crate::components::clickable::register(target);
+            self.suggestion_rect = target;
+            f.render_widget(
+                Paragraph::new(Line::from(vec![
+                    Span::styled(lead, Style::default().fg(gray)),
+                    Span::styled(
+                        format!("{label}{shown}"),
+                        Style::default().bg(bg).patch(theme.action()),
+                    ),
+                    Span::styled(tail, Style::default().fg(gray)),
+                ]))
+                .style(Style::default().bg(bg)),
                 rows[4],
             );
         }
@@ -430,6 +489,67 @@ mod tests {
         );
         press(&mut d, KeyCode::Tab, &tx);
         assert_eq!(d.field(), ADDRESS);
+    }
+
+    fn row_of(text: &str, needle: &str) -> usize {
+        text.lines()
+            .position(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("no {needle:?} in\n{text}"))
+    }
+
+    #[tokio::test]
+    async fn the_suggestion_renders_below_the_field_and_the_caption_is_shared() {
+        let _clip = set_test_clipboard_text(Ok(ADDRESS.to_string()));
+        let vault = crate::test_support::temp_vault("clip-dialog").await;
+        let (mut d, tx, _rx) = open(vault).await;
+        let text = screen(&mut d);
+        assert!(text.contains("WEB ADDRESS"), "{text}");
+        assert!(!text.contains("WEB PAGE"), "{text}");
+        let label = row_of(&text, "WEB ADDRESS");
+        let suggestion = row_of(&text, "Paste from clipboard");
+        // The caption, the three rows of the field, then the error row (empty
+        // here), then the suggestion.
+        assert_eq!(suggestion, label + 5, "{text}");
+        // A bad address puts its reason directly under the field, above the
+        // suggestion, and nothing moves.
+        d.on_declaration(false);
+        for c in "http://x.test".chars() {
+            press(&mut d, KeyCode::Char(c), &tx);
+        }
+        press(&mut d, KeyCode::Enter, &tx);
+        let text = screen(&mut d);
+        assert_eq!(row_of(&text, "Only https addresses"), label + 4, "{text}");
+        assert_eq!(row_of(&text, "Paste from clipboard"), suggestion, "{text}");
+    }
+
+    #[tokio::test]
+    async fn a_click_on_the_suggestion_fills_the_field() {
+        let _clip = set_test_clipboard_text(Ok(ADDRESS.to_string()));
+        let vault = crate::test_support::temp_vault("clip-dialog").await;
+        let (mut d, tx, _rx) = open(vault).await;
+        let theme = Theme::gruvbox_dark();
+        let mut t = Terminal::new(TestBackend::new(100, 40)).unwrap();
+        t.draw(|f| d.render(f, f.area(), &theme, true)).unwrap();
+        let (col, row) =
+            crate::test_support::find_text(t.backend().buffer(), "Paste from clipboard").unwrap();
+        let crate::components::events::InputEvent::Mouse(click) =
+            crate::test_support::mouse_down_at(col + 2, row)
+        else {
+            unreachable!()
+        };
+        d.handle_mouse(&click, &tx);
+        assert_eq!(d.field(), ADDRESS);
+    }
+
+    #[tokio::test]
+    async fn a_long_address_is_cut_to_the_line() {
+        let long = format!("https://example.com/{}", "a".repeat(300));
+        let _clip = set_test_clipboard_text(Ok(long));
+        let vault = crate::test_support::temp_vault("clip-dialog").await;
+        let (mut d, _tx, _rx) = open(vault).await;
+        let text = screen(&mut d);
+        let line = text.lines().find(|l| l.contains("Paste from")).unwrap();
+        assert!(line.contains("(Tab)"), "{line}");
     }
 
     #[tokio::test]

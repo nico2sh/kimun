@@ -99,7 +99,7 @@ You can pin up to nine notes. Press `Ctrl+B m p` to pin or unpin the open note. 
 
 Clipping saves the text of a web page as a note. Press `Ctrl+B n c`, or click `[+]` in the FILES header and pick Clip web page (`C`). Type an https address and press `Enter`.
 
-- If the clipboard holds one https address, the dialog shows "Paste from clipboard: ADDRESS (Tab)". Press `Tab` to fill the field. Kimün reads the clipboard only when the dialog opens.
+- If the clipboard holds one https address, the dialog shows "Paste from clipboard: ADDRESS (Tab)" under the field. Click it, or press `Tab` to fill the field. Kimün reads the clipboard only when the dialog opens.
 - A plain note goes in the folder that a new note would use. Its name comes from the page title. It has the property `source_url`, which holds the address. Press `F3` to change the folder.
 - A plain note opens when the clip is done.
 - In a vault that is [set up as a wiki](@/using-kimun/wiki.md), the dialog saves a source by default. A source is a raw note in the sources folder. Press `F2` to save a plain note instead. A source does not open. A message names the note.

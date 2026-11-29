@@ -64,6 +64,15 @@ pub fn palette_rows(tree: &LeaderNode, gateway: &str) -> Vec<PaletteRow> {
     out
 }
 
+/// The key sequence of the leaf for `action`, after `gateway` (`Ctrl+G n c`),
+/// for a hint beside a button that does the same. `None` when no leaf runs it.
+pub fn leaf_sequence(tree: &LeaderNode, gateway: &str, action: LeaderAction) -> Option<String> {
+    palette_rows(tree, gateway)
+        .into_iter()
+        .find(|row| row.action == action)
+        .map(|row| row.keys)
+}
+
 /// The rows matching `query`, as indices into `rows`, best first — the TUI
 /// palette's fuzzy filter (a blank query keeps every row, in tree order).
 pub fn filter_rows(rows: &[PaletteRow], query: &str) -> Vec<usize> {

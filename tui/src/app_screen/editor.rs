@@ -1290,7 +1290,7 @@ impl EditorScreen {
             FileOp::ShowNewMenu { base } => {
                 let menu = {
                     let s = self.settings.read().unwrap();
-                    ActiveDialog::new_menu(base, &s.key_bindings)
+                    ActiveDialog::new_menu(base, &s)
                 };
                 self.present_overlay(Box::new(menu));
             }

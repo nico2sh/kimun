@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use gpui_kit::test::TestWindowExt;
+use gpui_kit::test::{TestQueryExt as _, TestWindowExt};
 use gpui_kit::{AppContext as _, ClipboardItem, Entity, TestAppContext};
 use kimun_core::NoteVault;
 use kimun_core::nfs::VaultPath;
@@ -14,7 +14,8 @@ use kimun_notes::clip::{ClipDestination, ClipOutcome, ClipResult};
 use tokio::runtime::Runtime;
 
 use super::clip_entry::{
-    CLIP_ENTRY_CHANGE_ID, CLIP_ENTRY_SUGGESTION_ID, CLIP_ENTRY_TOGGLE_ID, ClipEntryDialog,
+    CLIP_ENTRY_CHANGE_ID, CLIP_ENTRY_ERROR_ID, CLIP_ENTRY_INPUT_ID, CLIP_ENTRY_PLAIN_ID,
+    CLIP_ENTRY_SUGGESTION_ID, CLIP_ENTRY_TOGGLE_ID, CLIP_ENTRY_WIKI_ID, ClipEntryDialog,
 };
 use super::directory_choice::{choice_row_id, directory_label};
 use super::files::{FILES_NEW_CLIP_ID, FILES_NEW_ID, FILES_NEW_QUICK_NOTE_ID, NEW_MENU_LABEL};
@@ -210,15 +211,117 @@ fn a_wiki_vault_has_the_toggle_once_the_declaration_is_read(cx: &mut TestAppCont
         cx.read(|cx| dialog(&s, cx).read(cx).declaration_known())
     });
     assert!(present(&s, CLIP_ENTRY_TOGGLE_ID, cx));
+    // Both options show at once, the active one marked, and the key to
+    // switch is named.
+    assert!(present(&s, CLIP_ENTRY_WIKI_ID, cx));
+    assert!(present(&s, CLIP_ENTRY_PLAIN_ID, cx));
+    let copy = copy(&s, cx);
+    assert!(copy.contains("Wiki source"), "{copy}");
+    assert!(copy.contains("Plain note"), "{copy}");
+    assert!(copy.contains("F2"), "{copy}");
+    assert_eq!(marked(&s, CLIP_ENTRY_WIKI_ID, cx), Some(true));
+    assert_eq!(marked(&s, CLIP_ENTRY_PLAIN_ID, cx), Some(false));
+    // A click chooses the option clicked; clicking the active one again
+    // changes nothing.
+    click(&s, CLIP_ENTRY_WIKI_ID, cx);
     assert_eq!(
         cx.read(|cx| dialog(&s, cx).read(cx).destination()),
         ClipDestination::Source
     );
-    click(&s, CLIP_ENTRY_TOGGLE_ID, cx);
+    click(&s, CLIP_ENTRY_PLAIN_ID, cx);
     assert!(matches!(
         cx.read(|cx| dialog(&s, cx).read(cx).destination()),
         ClipDestination::Note { .. }
     ));
+    assert_eq!(marked(&s, CLIP_ENTRY_WIKI_ID, cx), Some(false));
+    assert_eq!(marked(&s, CLIP_ENTRY_PLAIN_ID, cx), Some(true));
+    click(&s, CLIP_ENTRY_PLAIN_ID, cx);
+    assert!(matches!(
+        cx.read(|cx| dialog(&s, cx).read(cx).destination()),
+        ClipDestination::Note { .. }
+    ));
+    click(&s, CLIP_ENTRY_WIKI_ID, cx);
+    assert_eq!(
+        cx.read(|cx| dialog(&s, cx).read(cx).destination()),
+        ClipDestination::Source
+    );
+}
+
+/// Whether the option `id` is drawn as the chosen one.
+fn marked(s: &Started, id: &'static str, cx: &mut TestAppContext) -> Option<bool> {
+    cx.update_window(s.handle, |_, window, cx| {
+        window.render_frame(cx);
+        let option = window.find(id);
+        option.selected().or(option.checked())
+    })
+    .unwrap()
+}
+
+fn top_of(s: &Started, id: &'static str, cx: &mut TestAppContext) -> f32 {
+    cx.update_window(s.handle, |_, window, cx| {
+        window.render_frame(cx);
+        f32::from(window.find(id).bounds().origin.y)
+    })
+    .unwrap()
+}
+
+/// The suggestion is under the address field, and under the reason when
+/// there is one: the reason stays next to the field.
+#[gpui_kit::test]
+fn the_suggestion_is_under_the_field_and_the_error(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = started(cx, &rt, false);
+    cx.write_to_clipboard(ClipboardItem::new_string(ADDRESS.into()));
+    open_dialog(&s, cx);
+    known(&s, &rt, cx);
+    let field_top = top_of(&s, CLIP_ENTRY_INPUT_ID, cx);
+    let suggestion_top = top_of(&s, CLIP_ENTRY_SUGGESTION_ID, cx);
+    assert!(suggestion_top > field_top, "{suggestion_top} > {field_top}");
+    let input = cx.read(|cx| dialog(&s, cx).read(cx).input.clone());
+    cx.update_window(s.handle, |_, window, cx| {
+        input.update(cx, |input, cx| {
+            input.set_value("http://example.com/a", window, cx)
+        })
+    })
+    .unwrap();
+    press(&s, "enter", cx);
+    let error_top = top_of(&s, CLIP_ENTRY_ERROR_ID, cx);
+    assert!(error_top > field_top);
+    assert!(top_of(&s, CLIP_ENTRY_SUGGESTION_ID, cx) > error_top);
+}
+
+#[gpui_kit::test]
+fn the_field_has_the_shared_caption(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = started(cx, &rt, false);
+    open_dialog(&s, cx);
+    let found = cx
+        .update_window(s.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window
+                .try_find_by_label(kimun_notes::logic::clip_flow::ADDRESS_LABEL)
+                .is_some()
+        })
+        .unwrap();
+    assert!(found);
+}
+
+/// The Files `New` menu's clip row names the leader sequence, as the
+/// sibling rows name their chords.
+#[gpui_kit::test]
+fn the_new_menu_clip_row_names_its_leader_sequence(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = started(cx, &rt, false);
+    let hint = cx.read(|cx| {
+        let files = s.workspace.read(cx).files.clone().expect("files");
+        files.read(cx).clip_hint(cx)
+    });
+    let hint = hint.expect("a hint");
+    assert!(hint.ends_with(" n c"), "{hint}");
+    assert!(hint.len() > " n c".len(), "{hint}");
 }
 
 /// Enter before the declaration is read must not clip: in a wiki vault it
@@ -367,7 +470,7 @@ fn the_change_control_shows_only_for_a_plain_note(cx: &mut TestAppContext) {
         !present(&s, CLIP_ENTRY_CHANGE_ID, cx),
         "a source has no folder"
     );
-    click(&s, CLIP_ENTRY_TOGGLE_ID, cx);
+    click(&s, CLIP_ENTRY_PLAIN_ID, cx);
     assert!(present(&s, CLIP_ENTRY_CHANGE_ID, cx));
 }
 
