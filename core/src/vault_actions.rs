@@ -46,9 +46,15 @@ impl NoteVault {
                 vault.create_note(path, text).await?;
             }
             VaultAction::AppendNote { path, text } => {
+                // Stricter than append's own guard: a missing path in the
+                // sources folder would become a new source.
+                vault.ensure_not_protected(path).await?;
                 vault.append_to_note(path, text, None).await?;
             }
             VaultAction::RenameNote { from, to } => {
+                // `rename_note` guards only `from`; a move into the sources
+                // folder would create a new source.
+                vault.ensure_not_protected(to).await?;
                 vault.rename_note(from, to).await?;
             }
             VaultAction::SetProperty { path, key, value } => {

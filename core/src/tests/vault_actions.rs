@@ -165,3 +165,45 @@ async fn remove_of_a_missing_property_is_an_error() {
 
     assert!(err.to_string().contains("nokey"), "{err}");
 }
+
+#[tokio::test]
+async fn append_to_a_missing_note_in_the_sources_folder_is_refused() {
+    let (_d, vault) = vault_with(false, true).await;
+    let p = VaultPath::new("/sources/new.md");
+
+    let res = vault
+        .apply_action(&VaultAction::AppendNote {
+            path: p.clone(),
+            text: "x".into(),
+        })
+        .await;
+
+    assert!(
+        matches!(res, Err(VaultError::SourceProtected { .. })),
+        "{res:?}"
+    );
+    assert!(!vault.exists(&p).await);
+}
+
+#[tokio::test]
+async fn rename_into_the_sources_folder_is_refused() {
+    let (_d, vault) = vault_with(false, true).await;
+    let from = VaultPath::new("/n.md");
+    let to = VaultPath::new("/sources/n.md");
+    vault.create_note(&from, "keep").await.unwrap();
+
+    let res = vault
+        .apply_action(&VaultAction::RenameNote {
+            from: from.clone(),
+            to: to.clone(),
+        })
+        .await;
+
+    assert!(
+        matches!(res, Err(VaultError::SourceProtected { .. })),
+        "{res:?}"
+    );
+    assert!(vault.exists(&from).await);
+    assert!(!vault.exists(&to).await);
+    assert_eq!(vault.get_note_text(&from).await.unwrap(), "keep");
+}
