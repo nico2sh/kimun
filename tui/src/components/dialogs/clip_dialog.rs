@@ -709,7 +709,8 @@ mod tests {
         press(&mut d, KeyCode::Enter, &tx);
         let mut flashes = Vec::new();
         let mut closed = false;
-        while flashes.len() < 2 {
+        let mut result = None;
+        while flashes.is_empty() || result.is_none() {
             let msg = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
                 .await
                 .expect("timed out")
@@ -717,12 +718,18 @@ mod tests {
             match msg {
                 AppMessage::CloseOverlay => closed = true,
                 AppMessage::FlashMessage(m) => flashes.push(m),
+                AppMessage::ClipFinished { text, notice, open } => {
+                    result = Some((text, notice, open))
+                }
                 _ => {}
             }
         }
         assert!(closed);
         assert_eq!(flashes[0], "Clipping localhost…");
-        assert!(!flashes[1].starts_with("Clipping"), "{flashes:?}");
+        let (text, notice, open) = result.unwrap();
+        assert!(!text.starts_with("Clipping"), "{text}");
+        // A failure is a notice and opens nothing.
+        assert!(notice && open.is_none());
     }
 
     /// A vault whose `.kimun/wiki.toml` does not parse.

@@ -314,23 +314,33 @@ fn spawn_reported(
     });
 }
 
-/// Report a finished clip: flash the message, tell FILES about a new note
-/// (the quick note does the same), and open a saved plain note.
+/// Report a finished clip: tell the editor, tell FILES about a new note
+/// (the quick note does the same), and ask to open a saved plain note.
 fn finish_clip(
     destination: &ClipDestination,
     result: &Result<ClipResult, ClipFailure>,
     tx: &AppTx,
 ) {
-    tx.send(AppMessage::FlashMessage(result_message(result)))
-        .ok();
+    let open = match result {
+        Ok(saved @ ClipResult::Saved(outcome)) if should_open(destination, saved) => {
+            Some(outcome.path.clone())
+        }
+        _ => None,
+    };
+    // A plain saved note opens, which is its own answer. Everything else
+    // (a failure, a thin page, a source, an address clipped before) has no
+    // other place to be read.
+    let thin = matches!(result, Ok(ClipResult::Saved(outcome)) if outcome.is_thin());
+    let notice = open.is_none() || thin;
+    tx.send(AppMessage::ClipFinished {
+        text: result_message(result),
+        notice,
+        open,
+    })
+    .ok();
     if let Ok(ClipResult::Saved(outcome)) = result {
         tx.send(AppMessage::FileOp(FileOp::Created(outcome.path.clone())))
             .ok();
-        if let Ok(saved) = result
-            && should_open(destination, saved)
-        {
-            tx.send(AppMessage::open(outcome.path.clone())).ok();
-        }
     }
 }
 
@@ -673,6 +683,45 @@ mod tests {
                 .iter()
                 .any(|m| matches!(m, AppMessage::FileOp(_)))
         );
+    }
+
+    fn finished(
+        destination: &ClipDestination,
+        result: &Result<ClipResult, ClipFailure>,
+    ) -> (String, bool, Option<VaultPath>) {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        finish_clip(destination, result, &tx);
+        drain(&mut rx)
+            .into_iter()
+            .find_map(|m| match m {
+                AppMessage::ClipFinished { text, notice, open } => Some((text, notice, open)),
+                _ => None,
+            })
+            .expect("a ClipFinished message")
+    }
+
+    #[test]
+    fn a_plain_saved_note_opens_without_a_notice() {
+        let note = ClipDestination::Note { folder: folder() };
+        let (_, notice, open) = finished(&note, &saved(250));
+        assert!(!notice);
+        assert_eq!(open, Some(VaultPath::new("/notes/a-page")));
+    }
+
+    #[test]
+    fn results_that_need_reading_are_notices() {
+        let note = ClipDestination::Note { folder: folder() };
+        // A thin page opens and still warns.
+        let (_, notice, open) = finished(&note, &saved(5));
+        assert!(notice && open.is_some());
+        // A source save does not open.
+        let (_, notice, open) = finished(&ClipDestination::Source, &saved(250));
+        assert!(notice && open.is_none());
+        // A failure does not open.
+        let failed = Err(ClipFailure::Clip(ClipError::Timeout));
+        let (text, notice, open) = finished(&note, &failed);
+        assert!(notice && open.is_none());
+        assert_eq!(text, result_message(&failed));
     }
 
     #[test]

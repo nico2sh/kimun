@@ -85,7 +85,7 @@ pub enum FooterTarget {
 }
 
 pub struct FooterBar {
-    key_flash: Option<(String, Instant)>,
+    key_flash: Option<(String, Instant, Duration)>,
     /// Clickable segments from the last render, clipped to the row.
     targets: Vec<(Rect, FooterTarget)>,
 }
@@ -101,16 +101,21 @@ impl FooterBar {
     /// The flash message being shown, if any (expiry not checked).
     #[cfg(test)]
     pub fn flash_text(&self) -> Option<&str> {
-        self.key_flash.as_ref().map(|(t, _)| t.as_str())
+        self.key_flash.as_ref().map(|(t, _, _)| t.as_str())
     }
 
     /// Show a key-flash message for 2 seconds. Schedules a delayed redraw so
     /// the message disappears even when no user input arrives in the meantime.
     pub fn flash(&mut self, text: String, tx: &AppTx) {
-        self.key_flash = Some((text, Instant::now()));
+        self.flash_for(text, FLASH_DURATION, tx);
+    }
+
+    /// Like [`Self::flash`], for a message that takes longer to read.
+    pub fn flash_for(&mut self, text: String, duration: Duration, tx: &AppTx) {
+        self.key_flash = Some((text, Instant::now(), duration));
         let tx2 = tx.clone();
         tokio::spawn(async move {
-            tokio::time::sleep(FLASH_DURATION).await;
+            tokio::time::sleep(duration).await;
             let _ = tx2.send(AppMessage::Redraw);
         });
     }
@@ -125,8 +130,8 @@ impl FooterBar {
         } = ctx;
 
         // Expire stale key flash
-        if let Some((_, instant)) = &self.key_flash
-            && instant.elapsed() >= FLASH_DURATION
+        if let Some((_, instant, duration)) = &self.key_flash
+            && instant.elapsed() >= *duration
         {
             self.key_flash = None;
         }
@@ -141,7 +146,7 @@ impl FooterBar {
         let keycap = Style::default().fg(theme.yellow.to_ratatui());
 
         // ── Line 1: focus context + hints (or the key flash) ────────────────
-        if let Some((flash, _)) = &self.key_flash {
+        if let Some((flash, _, _)) = &self.key_flash {
             f.render_widget(
                 Paragraph::new(Line::from(Span::styled(
                     flash.as_str(),

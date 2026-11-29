@@ -128,6 +128,15 @@ pub enum AppMessage {
     ExecuteLeaderAction(crate::keys::leader::LeaderAction),
     /// Show a transient footer flash — async tasks report results with it.
     FlashMessage(String),
+    /// A background web clip ended. The editor shows `text` where it can be
+    /// read in full (a notice dialog when `notice` is set and no dialog is
+    /// open, a longer flash otherwise) and opens `open` only when no dialog is
+    /// open, so a late clip never closes a dialog the user is typing in.
+    ClipFinished {
+        text: String,
+        notice: bool,
+        open: Option<kimun_core::nfs::VaultPath>,
+    },
     /// A flash for the next screen that can show one. Sent while a screen
     /// that drops flashes is live (Start, before any editor exists); the app
     /// parks it and delivers it on the next switch to the editor.
