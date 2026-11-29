@@ -115,16 +115,18 @@ fn make_wiki(rt: &Runtime, v: &TestVault) {
 /// Point the current workspace at another folder, in memory: the window
 /// now names another vault.
 fn move_vault(v: &TestVault, to: &std::path::Path) {
-    v.settings
-        .write()
-        .unwrap()
+    let mut settings = v.settings.write().unwrap();
+    let entry = settings
         .workspace_config
         .as_mut()
         .unwrap()
         .workspaces
         .get_mut(NAME)
-        .unwrap()
-        .path = to.to_path_buf();
+        .unwrap();
+    entry.path = to.to_path_buf();
+    // Loading resolves the path on macOS and Windows and keeps the result in
+    // `resolved_path`, which the window reads first. Drop it so `path` wins.
+    entry.resolved_path = None;
 }
 
 /// The section list has ten sections and Wiki follows Server; the
