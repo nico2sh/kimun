@@ -503,8 +503,12 @@ A real vault note created from a **Turn**'s answer: question as title, answer as
 _Avoid_: exported answer (it is not an export format, it is a note), answer note (ambiguous with a note that merely contains an answer).
 
 **Proposed action**:
-A change to the **Vault** that a **Turn**'s answer asks for, shown in the **Thread** as a card the user confirms or dismisses. The **Kimün server**'s model only proposes it, because the server never reads or writes the vault. The app runs it after confirmation. It uses the same core operation as the matching **agent connector** tool. It counts as an **automated edit**, so it produces a **backup**. Nothing runs before the user confirms.
+A change to the **Vault** that a **Turn**'s answer asks for, shown in the **Thread** as a card the user confirms or dismisses. The **Kimün server**'s model only proposes it, because the server never reads or writes the vault. The app runs it after confirmation. It uses the same core operation as the matching **agent connector** tool. It counts as an **automated edit**, so it produces a **backup**. Ask runs it with backup and source protection forced on, whatever the vault setting says, so it never writes a new file into the sources folder of a wiki. Nothing runs before the user confirms. It travels in an **Action group**.
 _Avoid_: tool call (the model fetching data inside the answer loop, which never changes the vault), command, suggestion (it has no action behind it).
+
+**Action group**:
+The ordered list of **Proposed actions** that one **Turn**'s answer carries, shown as one card under the answer. It holds at most 15 items, and each item has a tick. Confirm runs the ticked items in order and stops at the first failure. The server drops items that are not valid and reports the count (`proposals_dropped`). The app asks for a group with the request field `allow_actions`, and the model fills it with the server tool `propose_action`.
+_Avoid_: batch (it suggests all-or-nothing, but a group stops at the first failure and keeps what ran), plan.
 
 **Wiki declaration**:
 The optional file `.kimun/wiki.toml` that marks a **Vault** as an LLM-kept wiki. It names the folder of sources and the folder of wiki pages. It lists the properties that a wiki page requires. It gives the path of the **Wiki schema note**. It holds machine rules only and has a strict format. A vault with no declaration behaves as it does without the feature. It is hidden like the other per-vault files in `.kimun/`, so it never appears as a note.
