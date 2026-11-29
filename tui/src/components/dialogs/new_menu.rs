@@ -1,7 +1,8 @@
-//! The small menu behind FILES' `[+]` chip: what can be made here, a note
-//! or a directory or a clipped web page, each with its own chord when bound. Picking one
-//! hands over to the new-entry dialog on the same directory (the menu gives
-//! way to it, as the file operations menu does).
+//! The small menu behind FILES' `[+]` chip: what can be made here, with its
+//! own chord when bound: `[N]` a note, `[D]` a directory, or `[C]` a clipped
+//! web page. Picking a note or a directory hands over to the new-entry dialog
+//! on the same directory; picking the clip opens the clip dialog there. Either
+//! way the menu gives way to it, as the file operations menu does.
 
 use kimun_core::nfs::VaultPath;
 use ratatui::Frame;

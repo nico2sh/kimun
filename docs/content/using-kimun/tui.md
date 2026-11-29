@@ -54,7 +54,7 @@ If you wait after `Ctrl+B`, a panel shows the keys that you can press next. See 
 ## New notes and directories
 
 - Press `Ctrl+N` and pick Note (`N`) to make a note, or use `Ctrl+B n n`. Type its name and press `Enter`. The note goes in the folder that FILES shows, or in the folder of the open note. A name with slashes, such as `projects/ideas`, makes the folders for you. Start the name with `/` to begin at the top of the vault.
-- Click `[+]` in the FILES header for a small menu with both choices. It shows their keys. Press `N` for a note or `D` for a directory.
+- Click `[+]` in the FILES header for a small menu with three choices. It shows their keys. Press `N` for a note, `D` for a directory, or `C` to clip a web page.
 - The dialog shows the directory under the title. Press `Tab` to choose another one: type to filter the list, use `Up` and `Down`, and press `Enter` to pick. `Tab` or `Esc` takes you back to the name.
 - Press `Ctrl+B n d` to make a directory. It works the same way. Pick Directory (`D`) in the `Ctrl+N` menu for the same.
 - The dialog shows where the entry will go and tells you if the name is already taken or is not allowed.
@@ -102,6 +102,7 @@ Clipping saves the text of a web page as a note. Press `Ctrl+B n c`, or click `[
 - If the clipboard holds one https address, the dialog shows "Paste from clipboard: ADDRESS (Tab)" under the field. Click it, or press `Tab` to fill the field. Kimün reads the clipboard only when the dialog opens.
 - A plain note goes in the folder that a new note would use. Its name comes from the page title. It has the property `source_url`, which holds the address. Press `F3` to change the folder.
 - A plain note opens when the clip is done.
+- The message "Clipping HOST…" is brief. The result appears when the fetch ends. A result that needs reading, such as a failure, opens a small window. Press `Esc` to close it. If another dialog is open at that time, Kimün leaves it as it is and shows the result in the footer.
 - In a vault that is [set up as a wiki](@/using-kimun/wiki.md), the dialog saves a source by default. A source is a raw note in the sources folder. Press `F2` to save a plain note instead. A source does not open. A message names the note.
 - If you clipped the address before, a message says "Already clipped as PATH." Kimün makes no second note.
 
