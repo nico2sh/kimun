@@ -609,7 +609,7 @@ impl AskView {
         let selected = self.thread.selected().map(|t| t.id) == Some(turn_id);
         let landed = match result {
             Ok((answer, sources)) => {
-                let done = self.thread.complete(turn_id, answer, sources);
+                let done = self.thread.complete(turn_id, answer, sources, None);
                 // Accepted only: a stale id does no work.
                 if done && let Some(turn) = self.turn(turn_id) {
                     let drawn = DrawnAnswer::of(turn);
@@ -1586,7 +1586,9 @@ impl Workspace {
     /// lists its new sources (`AskFlow::answer_ready`).
     pub(super) fn ask_data(&mut self, data: AskData, cx: &mut Context<Self>) {
         match data {
-            AskData::AnswerReady { turn_id, result } => {
+            AskData::AnswerReady {
+                turn_id, result, ..
+            } => {
                 let Some(view) = self.ask.clone() else {
                     return;
                 };
@@ -1601,6 +1603,8 @@ impl Workspace {
             // The GUI's reader reads its note itself (the preview's task);
             // nothing sends this here.
             AskData::ReaderNote { .. } => {}
+            // The GUI has no action card yet.
+            AskData::ActionsDone { .. } => {}
         }
     }
 

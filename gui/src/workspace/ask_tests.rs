@@ -136,6 +136,8 @@ impl QueryTransport for Stub {
                     ordinal: 1,
                 }],
                 trail: vec![],
+                proposals: vec![],
+                proposals_dropped: 0,
             }),
             Err(e) => Err(RagError::Protocol(e)),
         }
@@ -542,6 +544,7 @@ fn a_stale_answer_is_dropped(cx: &mut TestAppContext) {
         AppMessage::Ask(AskData::AnswerReady {
             turn_id,
             result: Ok(("stale".to_string(), Vec::new())),
+            actions: None,
         })
     };
     send(&started, stale(id + 99), cx);

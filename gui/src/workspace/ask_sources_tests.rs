@@ -139,6 +139,8 @@ impl QueryTransport for Stub {
             answer,
             sources,
             trail: vec![],
+            proposals: vec![],
+            proposals_dropped: 0,
         })
     }
 }
