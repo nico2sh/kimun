@@ -207,3 +207,41 @@ async fn rename_into_the_sources_folder_is_refused() {
     assert!(!vault.exists(&to).await);
     assert_eq!(vault.get_note_text(&from).await.unwrap(), "keep");
 }
+
+/// Runs `action` on the note `/sources/s.md`, which exists before the action,
+/// and checks that core refuses it and leaves the note as it was.
+async fn assert_source_note_unchanged_after(action: impl Fn(VaultPath) -> VaultAction) {
+    let (_d, vault) = vault_with(false, true).await;
+    let p = VaultPath::new("/sources/s.md");
+    let text = "+++\nstatus = \"raw\"\n+++\nbody\n";
+    // Written before the guard applies: the fixture vault does not protect
+    // sources, only `apply_action` forces it.
+    vault.create_note(&p, text).await.unwrap();
+
+    let res = vault.apply_action(&action(p.clone())).await;
+
+    assert!(
+        matches!(res, Err(VaultError::SourceProtected { .. })),
+        "{res:?}"
+    );
+    assert_eq!(vault.get_note_text(&p).await.unwrap(), text);
+}
+
+#[tokio::test]
+async fn set_property_on_a_source_is_refused() {
+    assert_source_note_unchanged_after(|path| VaultAction::SetProperty {
+        path,
+        key: "status".into(),
+        value: "done".into(),
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn remove_property_on_a_source_is_refused() {
+    assert_source_note_unchanged_after(|path| VaultAction::RemoveProperty {
+        path,
+        key: "status".into(),
+    })
+    .await;
+}

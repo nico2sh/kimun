@@ -875,15 +875,15 @@ mod tests {
             &json!({"kind": "rename_note", "from": "a.md"}),
         )
         .unwrap_err();
-        assert!(err.contains("to"), "{err}");
+        assert!(err.contains("argument `to` is required"), "{err}");
         let err = parse_call(
             "propose_action",
             &json!({"kind": "set_property", "path": "a.md", "key": "k"}),
         )
         .unwrap_err();
-        assert!(err.contains("value"), "{err}");
+        assert!(err.contains("argument `value` is required"), "{err}");
         let err = parse_call("propose_action", &json!({})).unwrap_err();
-        assert!(err.contains("kind"), "{err}");
+        assert!(err.contains("argument `kind` is required"), "{err}");
     }
 
     #[test]

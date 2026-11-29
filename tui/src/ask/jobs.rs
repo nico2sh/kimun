@@ -672,43 +672,39 @@ mod tests {
         assert!(count >= 1, "an append leaves a backup");
     }
 
+    /// Answers with one create proposal and two dropped by the server.
+    struct WithProposal;
+
+    #[async_trait]
+    impl QueryTransport for WithProposal {
+        async fn search(
+            &self,
+            _: &str,
+            _: Option<ContextSize>,
+        ) -> Result<Vec<ChunkResult>, RagError> {
+            Ok(Vec::new())
+        }
+        async fn ask(
+            &self,
+            _: &str,
+            _: &[(String, String)],
+            _: Option<ContextSize>,
+        ) -> Result<AnswerResult, RagError> {
+            Ok(AnswerResult {
+                answer: "ok".into(),
+                sources: vec![],
+                trail: vec![],
+                proposals: vec![crate::server_client::ProposedAction::CreateNote {
+                    path: "idea".into(),
+                    text: "t".into(),
+                }],
+                proposals_dropped: 2,
+            })
+        }
+    }
+
     #[tokio::test]
     async fn an_answer_with_proposals_carries_its_group() {
-        use crate::server_client::ProposedAction;
-        let stub = Arc::new(Stub {
-            reply: Some(("ok".into(), vec![])),
-            asked: Mutex::new(Vec::new()),
-        });
-        // Same stub, but a reply with a proposal.
-        struct WithProposal;
-        #[async_trait]
-        impl QueryTransport for WithProposal {
-            async fn search(
-                &self,
-                _: &str,
-                _: Option<ContextSize>,
-            ) -> Result<Vec<ChunkResult>, RagError> {
-                Ok(Vec::new())
-            }
-            async fn ask(
-                &self,
-                _: &str,
-                _: &[(String, String)],
-                _: Option<ContextSize>,
-            ) -> Result<AnswerResult, RagError> {
-                Ok(AnswerResult {
-                    answer: "ok".into(),
-                    sources: vec![],
-                    trail: vec![],
-                    proposals: vec![ProposedAction::CreateNote {
-                        path: "idea".into(),
-                        text: "t".into(),
-                    }],
-                    proposals_dropped: 2,
-                })
-            }
-        }
-        let _ = stub;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let client = Arc::new(RagClient::with_transport(Arc::new(WithProposal)));
         ask(

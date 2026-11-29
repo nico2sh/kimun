@@ -265,10 +265,16 @@ impl Thread {
     }
 
     /// Rewind a `Done`/`Error` turn back to `Thinking`, keeping its sources, and
-    /// return its question so the caller can re-issue the request.
+    /// return its question so the caller can re-issue the request. Refused
+    /// while the turn's action group runs: the job still writes, its result
+    /// would find no group, and the new answer could propose the same change.
     pub fn regenerate(&mut self, id: u64) -> Option<String> {
         let turn = self.turns.iter_mut().find(|t| t.id == id)?;
-        if matches!(turn.status, TurnStatus::Thinking) {
+        let running = turn
+            .actions
+            .as_ref()
+            .is_some_and(|g| g.state == actions::GroupState::Running);
+        if matches!(turn.status, TurnStatus::Thinking) || running {
             return None;
         }
         turn.status = TurnStatus::Thinking;
@@ -381,6 +387,28 @@ mod tests {
         assert!(t.selected().unwrap().actions.is_some());
         assert!(t.regenerate(id).is_some());
         assert!(t.selected().unwrap().actions.is_none());
+    }
+
+    #[test]
+    fn regenerate_is_refused_while_the_group_runs() {
+        let mut t = Thread::default();
+        let id = t.ask("q".into());
+        let create = crate::server_client::ProposedAction::CreateNote {
+            path: "n".into(),
+            text: "t".into(),
+        };
+        let group = actions::ActionGroup::from_proposals(vec![create], 0);
+        assert!(t.complete(id, "a".into(), vec![], group));
+        assert!(t.group_mut(id).unwrap().begin().is_some());
+        assert!(t.regenerate(id).is_none(), "the job is still writing");
+        let turn = t.selected().unwrap();
+        assert!(matches!(turn.status, TurnStatus::Done));
+        assert_eq!(
+            turn.actions.as_ref().unwrap().state,
+            actions::GroupState::Running
+        );
+        t.group_mut(id).unwrap().finish(vec![(0, Ok(()))]);
+        assert!(t.regenerate(id).is_some(), "a finished group allows it");
     }
 
     use super::*;

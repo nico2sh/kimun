@@ -654,8 +654,9 @@ impl ThreadPanel {
     /// targets, and saved-note wikilinks aligned. (`Thread::regenerate` leaves
     /// the old sources in place while the turn is `Thinking`, so the previous
     /// evidence stays visible during regeneration; only completion swaps them.)
-    /// No-op without a client, or when the selected turn is currently in
-    /// flight (`Thread::regenerate` rejects that case). The client is checked
+    /// No-op without a client, when the selected turn is currently in
+    /// flight, or while its action group runs (`Thread::regenerate` rejects
+    /// both cases). The client is checked
     /// first, before any rewind, so a clientless regenerate leaves the turn
     /// `Done` rather than orphaning it as `Thinking`. Leader `a r`.
     pub(crate) fn regenerate_selected(&mut self, tx: &AppTx) {
