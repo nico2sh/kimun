@@ -79,6 +79,11 @@ pub struct QueryRequest {
     /// older client.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vault_context: Option<VaultContext>,
+    /// Asks the server to let the model propose note actions. Sent only when
+    /// true, so a request without it is byte-identical to one from an older
+    /// client.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub allow_actions: bool,
 }
 
 /// The wiki facts that go with one Ask question (field `vault_context` of
@@ -251,6 +256,40 @@ pub struct AnswerResult {
     /// What the assistant did, step by step. Absent from older servers.
     #[serde(default)]
     pub trail: Vec<String>,
+    /// Note actions the model proposes. Absent from older servers.
+    #[serde(default)]
+    pub proposals: Vec<ProposedAction>,
+    /// How many proposals the server dropped. Absent from older servers.
+    #[serde(default)]
+    pub proposals_dropped: usize,
+}
+
+/// One note action the server proposes. Mirrors the server `Proposal`: the
+/// same `kind` tag and field names.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProposedAction {
+    CreateNote {
+        path: String,
+        text: String,
+    },
+    AppendNote {
+        path: String,
+        text: String,
+    },
+    RenameNote {
+        from: String,
+        to: String,
+    },
+    SetProperty {
+        path: String,
+        key: String,
+        value: String,
+    },
+    RemoveProperty {
+        path: String,
+        key: String,
+    },
 }
 
 /// One event of a streamed answer (`POST /api/answer/stream`). A stream is any
@@ -279,6 +318,7 @@ mod tests {
             today: None,
             filter: SearchFilter::default(),
             vault_context: None,
+            allow_actions: false,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(
@@ -300,6 +340,7 @@ mod tests {
             today: Some("2026-11-25".into()),
             filter: SearchFilter::default(),
             vault_context: None,
+            allow_actions: false,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(json.contains(r#""history":[{"question":"q1","answer":"a1"}]"#));
@@ -316,6 +357,7 @@ mod tests {
             today: None,
             filter: SearchFilter::default(),
             vault_context: None,
+            allow_actions: false,
         };
         assert!(!serde_json::to_string(&req).unwrap().contains("today"));
     }
@@ -327,6 +369,50 @@ mod tests {
         assert_eq!(with.trail, vec!["Searched".to_string()]);
         let without: AnswerResult = serde_json::from_str(r#"{"answer":"a","sources":[]}"#).unwrap();
         assert!(without.trail.is_empty());
+    }
+
+    #[test]
+    fn answer_result_parses_without_a_proposals_field() {
+        let r: AnswerResult = serde_json::from_str(r#"{"answer":"a","sources":[]}"#).unwrap();
+        assert!(r.proposals.is_empty());
+        assert_eq!(r.proposals_dropped, 0);
+        let r: AnswerResult = serde_json::from_str(
+            r#"{"answer":"a","sources":[],"proposals":[{"kind":"rename_note","from":"a","to":"b"}],"proposals_dropped":2}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            r.proposals,
+            vec![ProposedAction::RenameNote {
+                from: "a".into(),
+                to: "b".into()
+            }]
+        );
+        assert_eq!(r.proposals_dropped, 2);
+    }
+
+    #[test]
+    fn query_request_omits_allow_actions_when_false() {
+        let mut req = QueryRequest {
+            vault_id: "v".into(),
+            query: "q".into(),
+            context_size: None,
+            history: vec![],
+            today: None,
+            filter: SearchFilter::default(),
+            vault_context: None,
+            allow_actions: false,
+        };
+        assert!(
+            !serde_json::to_string(&req)
+                .unwrap()
+                .contains("allow_actions")
+        );
+        req.allow_actions = true;
+        assert!(
+            serde_json::to_string(&req)
+                .unwrap()
+                .contains(r#""allow_actions":true"#)
+        );
     }
 
     #[test]

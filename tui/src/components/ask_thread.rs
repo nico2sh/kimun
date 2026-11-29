@@ -228,7 +228,8 @@ impl ThreadPanel {
             let completed_is_selected = self.thread.selected().map(|t| t.id) == Some(turn_id);
             match result {
                 Ok((answer, sources)) => {
-                    if self.thread.complete(turn_id, answer, sources) && completed_is_selected {
+                    if self.thread.complete(turn_id, answer, sources, None) && completed_is_selected
+                    {
                         // The answer landed: bring its (now full) content into
                         // view so a long answer doesn't complete off-screen.
                         self.follow_bottom();
@@ -1082,9 +1083,9 @@ mod tests {
     fn jk_in_turns_moves_selection() {
         let mut p = ThreadPanel::new();
         let first = p.thread_mut().ask("a".into());
-        p.thread_mut().complete(first, "a!".into(), vec![]);
+        p.thread_mut().complete(first, "a!".into(), vec![], None);
         let second = p.thread_mut().ask("b".into());
-        p.thread_mut().complete(second, "b!".into(), vec![]);
+        p.thread_mut().complete(second, "b!".into(), vec![], None);
         p.focus = ThreadFocus::Turns;
 
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1099,7 +1100,7 @@ mod tests {
         // client check comes before the rewind, so no orphaned Thinking turn.
         let mut p = ThreadPanel::new();
         let id = p.thread_mut().ask("q".into());
-        p.thread_mut().complete(id, "a".into(), vec![]);
+        p.thread_mut().complete(id, "a".into(), vec![], None);
         p.focus = ThreadFocus::Turns;
 
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1198,9 +1199,10 @@ mod tests {
                 ordinal: 1,
                 role: None,
             }],
+            None,
         );
         let second = p.thread_mut().ask("b".into());
-        p.thread_mut().complete(second, "b!".into(), vec![]);
+        p.thread_mut().complete(second, "b!".into(), vec![], None);
         // Currently selected: `second`. Simulate a render so row_map/turns_rect exist.
         p.turns_rect = Rect::new(0, 0, 40, 20);
         let answer_slice = "See [1] for it";
@@ -1248,9 +1250,9 @@ mod tests {
 
         let mut thread = Thread::default();
         let a = thread.ask("first".into());
-        thread.complete(a, "ans a".into(), vec![]);
+        thread.complete(a, "ans a".into(), vec![], None);
         let b = thread.ask("second".into());
-        thread.complete(b, "ans b".into(), vec![]);
+        thread.complete(b, "ans b".into(), vec![], None);
 
         let mut rows: Vec<(RowSlot, Line<'static>)> = Vec::new();
         for (i, turn) in thread.turns().iter().enumerate() {
@@ -1300,9 +1302,9 @@ mod tests {
             let theme = Theme::default();
             let mut p = ThreadPanel::new();
             let a = p.thread_mut().ask("first".into());
-            p.thread_mut().complete(a, "aaa".into(), vec![]);
+            p.thread_mut().complete(a, "aaa".into(), vec![], None);
             let b = p.thread_mut().ask("second".into());
-            p.thread_mut().complete(b, "bbb".into(), vec![]);
+            p.thread_mut().complete(b, "bbb".into(), vec![], None);
             p.focus = ThreadFocus::Turns;
             // Select the first turn so a separator click can move selection.
             p.thread_mut().select_index(0);
@@ -1343,6 +1345,7 @@ mod tests {
                  wrapped lines to exercise citation styling."
                     .into(),
                 vec![],
+                None,
             );
             draw(&mut p, &theme, 40, 10, true); // Done, focused on Turns
             p.focus = ThreadFocus::Turns;
@@ -1390,6 +1393,7 @@ mod tests {
                     ordinal: 1,
                     role: None,
                 }],
+                None,
             );
             p.focus = ThreadFocus::Turns;
             draw(&mut p, &theme, 60, 12, true);
@@ -1431,7 +1435,7 @@ mod tests {
             let mut p = ThreadPanel::new();
             p.set_client(Some(test_client()));
             let id = p.thread_mut().ask("q".into());
-            p.thread_mut().complete(id, "answer".into(), vec![]);
+            p.thread_mut().complete(id, "answer".into(), vec![], None);
             p.focus = ThreadFocus::Composer;
             let ev = click_text(&mut p, "[e] Save as note");
             assert!(
@@ -1487,9 +1491,11 @@ mod tests {
             let mut p = ThreadPanel::new();
             p.set_client(Some(test_client()));
             let old = p.thread_mut().ask("old".into());
-            p.thread_mut().complete(old, "old answer".into(), vec![]);
+            p.thread_mut()
+                .complete(old, "old answer".into(), vec![], None);
             let new = p.thread_mut().ask("new".into());
-            p.thread_mut().complete(new, "new answer".into(), vec![]);
+            p.thread_mut()
+                .complete(new, "new answer".into(), vec![], None);
             // Read the newer turn; take a manual scroll position so we can prove
             // it survives.
             p.thread_mut().select_last();
@@ -1526,7 +1532,7 @@ mod tests {
             let mut p = ThreadPanel::new();
             for i in 0..8 {
                 let id = p.thread_mut().ask(format!("q{i}"));
-                p.thread_mut().complete(id, format!("a{i}"), vec![]);
+                p.thread_mut().complete(id, format!("a{i}"), vec![], None);
             }
             p.focus = ThreadFocus::Turns;
             // First turn: question(1)+answer(1)+blank(1) = 3 rows. Each later

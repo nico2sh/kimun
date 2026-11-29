@@ -1,3 +1,4 @@
+pub mod actions;
 pub mod citations;
 pub mod jobs;
 pub mod locate;
@@ -143,6 +144,8 @@ pub struct Turn {
     pub answer: String,
     pub sources: Vec<AskSource>,
     pub status: TurnStatus,
+    /// The note actions the model proposed, awaiting or past the user's choice.
+    pub actions: Option<actions::ActionGroup>,
 }
 
 impl Turn {
@@ -204,6 +207,7 @@ impl Thread {
             answer: String::new(),
             sources: vec![],
             status: TurnStatus::Thinking,
+            actions: None,
         });
         self.selected = self.turns.len() - 1;
         id
@@ -211,12 +215,19 @@ impl Thread {
 
     /// Resolve a `Thinking` turn into `Done`. Returns `false` (no-op) for an
     /// unknown id or a turn that isn't currently `Thinking` (stale completion).
-    pub fn complete(&mut self, id: u64, answer: String, sources: Vec<AskSource>) -> bool {
+    pub fn complete(
+        &mut self,
+        id: u64,
+        answer: String,
+        sources: Vec<AskSource>,
+        actions: Option<actions::ActionGroup>,
+    ) -> bool {
         let Some(turn) = self.thinking_turn_mut(id) else {
             return false;
         };
         turn.answer = answer;
         turn.sources = sources;
+        turn.actions = actions;
         turn.status = TurnStatus::Done;
         true
     }
@@ -238,6 +249,7 @@ impl Thread {
             return None;
         }
         turn.status = TurnStatus::Thinking;
+        turn.actions = None;
         Some(turn.question.clone())
     }
 
@@ -336,6 +348,18 @@ impl Thread {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn regenerate_clears_the_group() {
+        let mut t = Thread::default();
+        let id = t.ask("q".into());
+        let group = actions::ActionGroup::from_proposals(vec![], 1);
+        assert!(group.is_some());
+        assert!(t.complete(id, "a".into(), vec![], group));
+        assert!(t.selected().unwrap().actions.is_some());
+        assert!(t.regenerate(id).is_some());
+        assert!(t.selected().unwrap().actions.is_none());
+    }
+
     use super::*;
     use crate::server_client::dto::ChunkResult;
 
@@ -358,6 +382,7 @@ mod tests {
             answer: String::new(),
             sources,
             status: TurnStatus::Done,
+            actions: None,
         }
     }
 
@@ -502,7 +527,7 @@ mod tests {
 
     fn done(thread: &mut Thread, q: &str, a: &str) {
         let id = thread.ask(q.to_string());
-        assert!(thread.complete(id, a.to_string(), vec![]));
+        assert!(thread.complete(id, a.to_string(), vec![], None));
     }
 
     #[test]
@@ -532,7 +557,7 @@ mod tests {
         let mut t = Thread::default();
         let id = t.ask("q".into());
         t.clear();
-        assert!(!t.complete(id, "late".into(), vec![]));
+        assert!(!t.complete(id, "late".into(), vec![], None));
         assert!(t.is_empty());
     }
 
@@ -618,7 +643,7 @@ mod tests {
             ordinal: 1,
             role: None,
         };
-        t.complete(id, "a".into(), vec![src]);
+        t.complete(id, "a".into(), vec![src], None);
         assert_eq!(t.regenerate(id).as_deref(), Some("q"));
         let turn = t.selected().unwrap();
         assert!(matches!(turn.status, TurnStatus::Thinking));

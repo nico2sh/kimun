@@ -90,6 +90,7 @@ mod tests {
             answer: answer.to_string(),
             sources,
             status: TurnStatus::Done,
+            actions: None,
         }
     }
 

@@ -134,6 +134,8 @@ mod tests {
                     answer: answer.clone(),
                     sources: sources.clone(),
                     trail: vec![],
+                    proposals: vec![],
+                    proposals_dropped: 0,
                 }),
                 None => Err(RagError::Protocol("answer job failed".into())),
             }
@@ -241,6 +243,8 @@ mod tests {
                 answer: "ok".into(),
                 sources: vec![],
                 trail: vec![],
+                proposals: vec![],
+                proposals_dropped: 0,
             })
         }
     }
@@ -321,7 +325,7 @@ mod tests {
         let mut thread = Thread::default();
         let id = thread.ask("why?".into());
         ask_once(&stub, &vault, thread.context_slot()).await;
-        thread.complete(id, "ok".into(), vec![]);
+        thread.complete(id, "ok".into(), vec![], None);
         write_schema(&vault, "New text.").await;
         assert!(thread.regenerate(id).is_some());
         ask_once(&stub, &vault, thread.context_slot()).await;

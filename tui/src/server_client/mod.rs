@@ -28,7 +28,9 @@ use dto::{
     JobStatus, LabelRequest, QueryRequest, WireDoc,
 };
 
-pub use dto::{AnswerEvent, AnswerResult, ChunkResult, SearchFilter, VaultContext, WireSection};
+pub use dto::{
+    AnswerEvent, AnswerResult, ChunkResult, ProposedAction, SearchFilter, VaultContext, WireSection,
+};
 pub use observer::{DirtyOp, DirtySet, RagObserver};
 pub use reconcile::{ReconcilePlan, diff as reconcile_diff};
 
@@ -374,6 +376,7 @@ impl RagClient {
             today: None,
             filter: filter.clone(),
             vault_context: None,
+            allow_actions: false,
         };
         let resp = self
             .auth(self.http.post(self.url("/api/embeddings")).json(&body))
@@ -413,7 +416,7 @@ impl RagClient {
                 .ask_with_context(query, history, context_size, context)
                 .await;
         }
-        let body = answer_request(
+        let mut body = answer_request(
             &self.vault_id,
             query,
             history,
@@ -421,6 +424,7 @@ impl RagClient {
             chrono::Local::now().date_naive(),
             context,
         );
+        body.allow_actions = true;
         let resp = self
             .auth(self.http.post(self.url("/api/answer")).json(&body))
             .send()
@@ -623,6 +627,7 @@ fn answer_request(
         today: Some(today.format("%Y-%m-%d").to_string()),
         filter: SearchFilter::default(),
         vault_context: vault_context.cloned(),
+        allow_actions: false,
     }
 }
 
