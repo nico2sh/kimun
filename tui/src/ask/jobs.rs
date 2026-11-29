@@ -5,22 +5,29 @@
 
 use std::sync::Arc;
 
+use kimun_core::NoteVault;
+
 use crate::logic::message::{AppMessage, AppTx, AskData};
 use crate::server_client::RagClient;
 
-use super::AskSource;
+use super::role::note_role;
+use super::vault_context::BuiltContext;
+use super::{AskSource, ContextSlot};
 
 /// Ask the server `question` with `history` and map the reply: the answer text
 /// plus its freshly retrieved sources, each normalised through
 /// [`AskSource::from_chunk`] (so a `0` wire ordinal becomes the 1-based
-/// position). A failure is the error's display text.
+/// position). The request carries the vault context when there is one. With
+/// a context, each source gets the role of its note from the declaration. A
+/// failure is the error's display text.
 pub async fn answer(
     client: &RagClient,
     question: &str,
     history: &[(String, String)],
+    context: Option<&BuiltContext>,
 ) -> Result<(String, Vec<AskSource>), String> {
     client
-        .ask(question, history, None)
+        .ask_with_context(question, history, None, context.map(|c| &c.context))
         .await
         .map(|a| {
             // Normalize the wire ordinal ONCE here (position → 1-based
@@ -29,7 +36,11 @@ pub async fn answer(
                 .sources
                 .into_iter()
                 .enumerate()
-                .map(|(i, c)| AskSource::from_chunk(i, c))
+                .map(|(i, c)| {
+                    let mut source = AskSource::from_chunk(i, c);
+                    source.role = context.and_then(|c| note_role(&c.declaration, &source.path));
+                    source
+                })
                 .collect();
             (a.answer, sources)
         })
@@ -41,14 +52,24 @@ pub async fn answer(
 /// new turn and a regenerate run it — both re-retrieve, so both take the fresh
 /// sources from the response. Spawn it (`tokio::spawn(ask(..))`); a closed
 /// channel drops the result.
+///
+/// The job reads the vault context from `slot`, the slot of the thread. The
+/// first job of a thread builds it from `vault`. Without a vault the question
+/// goes without a context.
 pub async fn ask(
     client: Arc<RagClient>,
+    vault: Option<Arc<NoteVault>>,
+    slot: Arc<ContextSlot>,
     question: String,
     history: Vec<(String, String)>,
     turn_id: u64,
     tx: AppTx,
 ) {
-    let result = answer(&client, &question, &history).await;
+    let context = match &vault {
+        Some(vault) => slot.get_or_build(vault).await,
+        None => None,
+    };
+    let result = answer(&client, &question, &history, context.as_deref()).await;
     let _ = tx.send(AppMessage::Ask(AskData::AnswerReady { turn_id, result }));
 }
 
@@ -59,7 +80,14 @@ mod tests {
     use async_trait::async_trait;
 
     use super::*;
-    use crate::server_client::{AnswerResult, ChunkResult, ContextSize, QueryTransport, RagError};
+    use crate::ask::vault_context::CHECK_LIMIT;
+    use crate::ask::{ContextSlot, NoteRole, Thread};
+    use crate::server_client::{
+        AnswerResult, ChunkResult, ContextSize, QueryTransport, RagError, VaultContext,
+    };
+    use crate::test_support::temp_vault;
+    use kimun_core::nfs::VaultPath;
+    use kimun_core::{NoteVault, WikiInitOptions};
 
     fn chunk(name: &str, ordinal: usize) -> ChunkResult {
         ChunkResult {
@@ -126,7 +154,16 @@ mod tests {
         });
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let history = vec![("q0".to_string(), "a0".to_string())];
-        ask(client(stub.clone()), "why?".into(), history.clone(), 42, tx).await;
+        ask(
+            client(stub.clone()),
+            None,
+            Arc::default(),
+            "why?".into(),
+            history.clone(),
+            42,
+            tx,
+        )
+        .await;
 
         let Some(AppMessage::Ask(AskData::AnswerReady { turn_id, result })) = rx.recv().await
         else {
@@ -151,7 +188,16 @@ mod tests {
             asked: Mutex::new(Vec::new()),
         });
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        ask(client(stub), "why?".into(), Vec::new(), 3, tx).await;
+        ask(
+            client(stub),
+            None,
+            Arc::default(),
+            "why?".into(),
+            Vec::new(),
+            3,
+            tx,
+        )
+        .await;
 
         let Some(AppMessage::Ask(AskData::AnswerReady { turn_id, result })) = rx.recv().await
         else {
@@ -159,5 +205,227 @@ mod tests {
         };
         assert_eq!(turn_id, 3);
         assert_eq!(result.unwrap_err(), "answer job failed");
+    }
+    /// Answers every question and records the vault context it carried.
+    #[derive(Default)]
+    struct ContextStub {
+        contexts: Mutex<Vec<Option<VaultContext>>>,
+    }
+
+    #[async_trait]
+    impl QueryTransport for ContextStub {
+        async fn search(
+            &self,
+            _query: &str,
+            _context_size: Option<ContextSize>,
+        ) -> Result<Vec<ChunkResult>, RagError> {
+            Ok(Vec::new())
+        }
+        async fn ask(
+            &self,
+            _query: &str,
+            _history: &[(String, String)],
+            _context_size: Option<ContextSize>,
+        ) -> Result<AnswerResult, RagError> {
+            panic!("the job must call ask_with_context");
+        }
+        async fn ask_with_context(
+            &self,
+            _query: &str,
+            _history: &[(String, String)],
+            _context_size: Option<ContextSize>,
+            context: Option<&VaultContext>,
+        ) -> Result<AnswerResult, RagError> {
+            self.contexts.lock().unwrap().push(context.cloned());
+            Ok(AnswerResult {
+                answer: "ok".into(),
+                sources: vec![],
+                trail: vec![],
+            })
+        }
+    }
+
+    async fn wiki_vault() -> Arc<NoteVault> {
+        let vault = temp_vault("ask_jobs").await;
+        vault.wiki_init(WikiInitOptions::default()).await.unwrap();
+        vault
+    }
+
+    async fn write_schema(vault: &NoteVault, text: &str) {
+        vault
+            .save_note(&VaultPath::new("/wiki/schema.md"), text)
+            .await
+            .unwrap();
+    }
+
+    /// Run one ask job on `vault` with `slot` and wait for its answer.
+    async fn ask_once(stub: &Arc<ContextStub>, vault: &Arc<NoteVault>, slot: Arc<ContextSlot>) {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = Arc::new(RagClient::with_transport(stub.clone()));
+        ask(
+            client,
+            Some(vault.clone()),
+            slot,
+            "why?".into(),
+            Vec::new(),
+            1,
+            tx,
+        )
+        .await;
+        assert!(matches!(
+            rx.recv().await,
+            Some(AppMessage::Ask(AskData::AnswerReady { .. }))
+        ));
+    }
+
+    fn schemas(stub: &ContextStub) -> Vec<Option<String>> {
+        stub.contexts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| c.as_ref().and_then(|c| c.schema.clone()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn the_first_question_builds_and_sends_the_context() {
+        let vault = wiki_vault().await;
+        write_schema(&vault, "Pages are short.").await;
+        let stub = Arc::new(ContextStub::default());
+        let thread = Thread::default();
+        ask_once(&stub, &vault, thread.context_slot()).await;
+        let contexts = stub.contexts.lock().unwrap();
+        let context = contexts[0].as_ref().expect("a wiki sends its context");
+        assert_eq!(context.declaration.wiki, "/wiki");
+        assert_eq!(context.schema.as_deref(), Some("Pages are short."));
+    }
+
+    #[tokio::test]
+    async fn a_second_question_reuses_the_stored_context() {
+        let vault = wiki_vault().await;
+        write_schema(&vault, "Old text.").await;
+        let stub = Arc::new(ContextStub::default());
+        let thread = Thread::default();
+        ask_once(&stub, &vault, thread.context_slot()).await;
+        write_schema(&vault, "New text.").await;
+        ask_once(&stub, &vault, thread.context_slot()).await;
+        let old = Some("Old text.".to_string());
+        assert_eq!(schemas(&stub), vec![old.clone(), old]);
+    }
+
+    #[tokio::test]
+    async fn regenerate_reuses_the_stored_context() {
+        let vault = wiki_vault().await;
+        write_schema(&vault, "Old text.").await;
+        let stub = Arc::new(ContextStub::default());
+        let mut thread = Thread::default();
+        let id = thread.ask("why?".into());
+        ask_once(&stub, &vault, thread.context_slot()).await;
+        thread.complete(id, "ok".into(), vec![]);
+        write_schema(&vault, "New text.").await;
+        assert!(thread.regenerate(id).is_some());
+        ask_once(&stub, &vault, thread.context_slot()).await;
+        let old = Some("Old text.".to_string());
+        assert_eq!(schemas(&stub), vec![old.clone(), old]);
+    }
+
+    #[tokio::test]
+    async fn clearing_the_thread_builds_a_new_context() {
+        let vault = wiki_vault().await;
+        write_schema(&vault, "Old text.").await;
+        let stub = Arc::new(ContextStub::default());
+        let mut thread = Thread::default();
+        ask_once(&stub, &vault, thread.context_slot()).await;
+        write_schema(&vault, "New text.").await;
+        thread.clear();
+        ask_once(&stub, &vault, thread.context_slot()).await;
+        assert_eq!(
+            schemas(&stub),
+            vec![Some("Old text.".to_string()), Some("New text.".to_string())]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_plain_vault_sends_no_context() {
+        let vault = temp_vault("ask_jobs").await;
+        let stub = Arc::new(ContextStub::default());
+        let thread = Thread::default();
+        ask_once(&stub, &vault, thread.context_slot()).await;
+        // The stored `None` holds for the thread, even after the vault
+        // becomes a wiki.
+        vault.wiki_init(WikiInitOptions::default()).await.unwrap();
+        ask_once(&stub, &vault, thread.context_slot()).await;
+        assert_eq!(*stub.contexts.lock().unwrap(), vec![None, None]);
+    }
+
+    #[tokio::test]
+    async fn two_questions_at_once_build_one_context() {
+        let vault = wiki_vault().await;
+        let slot = Thread::default().context_slot();
+        let (a, b) = tokio::join!(slot.get_or_build(&vault), slot.get_or_build(&vault));
+        let (a, b) = (a.expect("built"), b.expect("built"));
+        assert!(Arc::ptr_eq(&a, &b), "one build serves both questions");
+    }
+
+    /// A reply with a wiki page, a source, a journal entry and another note.
+    fn mixed_reply() -> Arc<Stub> {
+        Arc::new(Stub {
+            reply: Some((
+                "ok".into(),
+                vec![
+                    chunk("/wiki/bees", 1),
+                    chunk("/sources/article", 2),
+                    chunk("/journal/2026-11-28", 3),
+                    chunk("/inbox/idea", 4),
+                ],
+            )),
+            asked: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn roles(sources: &[AskSource]) -> Vec<Option<NoteRole>> {
+        sources.iter().map(|s| s.role).collect()
+    }
+
+    #[tokio::test]
+    async fn answer_marks_the_roles_of_the_sources() {
+        let vault = wiki_vault().await;
+        let context = crate::ask::vault_context::build(&vault, CHECK_LIMIT)
+            .await
+            .expect("a wiki has a context");
+        let (_, sources) = answer(&client(mixed_reply()), "why?", &[], Some(&context))
+            .await
+            .expect("ok");
+        assert_eq!(
+            roles(&sources),
+            vec![Some(NoteRole::WikiPage), Some(NoteRole::Source), None, None]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_plain_vault_marks_nothing() {
+        let (_, sources) = answer(&client(mixed_reply()), "why?", &[], None)
+            .await
+            .expect("ok");
+        assert_eq!(roles(&sources), vec![None, None, None, None]);
+    }
+
+    #[tokio::test]
+    async fn without_a_vault_no_context_is_sent() {
+        let stub = Arc::new(ContextStub::default());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = Arc::new(RagClient::with_transport(stub.clone()));
+        ask(
+            client,
+            None,
+            Arc::default(),
+            "why?".into(),
+            Vec::new(),
+            1,
+            tx,
+        )
+        .await;
+        assert!(rx.recv().await.is_some());
+        assert_eq!(*stub.contexts.lock().unwrap(), vec![None]);
     }
 }

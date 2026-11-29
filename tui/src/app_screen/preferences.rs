@@ -24,6 +24,7 @@ use crate::components::preferences::editor_section::EditorSection;
 use crate::components::preferences::indexing_section::IndexingSection;
 use crate::components::preferences::server_section::ServerSection;
 use crate::components::preferences::sorting_section::SortingSection;
+use crate::components::preferences::wiki_section::WikiSection;
 use crate::components::preferences::workspaces_section::{
     Mode as WorkspaceMode, WorkspacesSection,
 };
@@ -76,6 +77,7 @@ enum PreferencesSection {
     Indexing,
     Editor,
     Server,
+    Wiki,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -103,6 +105,7 @@ pub struct PreferencesScreen {
     indexing_section: IndexingSection,
     editor_section: EditorSection,
     server_section: ServerSection,
+    wiki_section: WikiSection,
     pub overlay: Overlay,
     pub pending_save_after_index: bool,
     throbber_state: ThrobberState,
@@ -153,6 +156,7 @@ impl PreferencesScreen {
             indexing_section: IndexingSection::new(vault_available),
             editor_section: EditorSection::new(),
             server_section: ServerSection::new(&model),
+            wiki_section: WikiSection::new(),
             settings,
             initial_settings,
             model,
@@ -296,8 +300,38 @@ impl PreferencesScreen {
             PreferencesSection::Server => self
                 .model
                 .apply_server(&mut self.settings.write().expect("settings lock poisoned")),
-            PreferencesSection::Workspaces | PreferencesSection::Indexing => {}
+            // Workspaces, Indexing and Wiki act through their own flows and
+            // have nothing to sync here.
+            PreferencesSection::Workspaces
+            | PreferencesSection::Indexing
+            | PreferencesSection::Wiki => {}
         }
+    }
+
+    /// Show `section`. Opening the Wiki section reads the declaration of the
+    /// vault the settings name now (the section keeps unapplied edits for the
+    /// same vault).
+    fn goto(&mut self, section: PreferencesSection, tx: &AppTx) {
+        let was = std::mem::replace(&mut self.section, section);
+        if section == PreferencesSection::Wiki && was != section {
+            let target = self.wiki_target();
+            self.wiki_section.enter(target, tx);
+        }
+    }
+
+    /// The vault and index file the settings name now.
+    fn wiki_target(
+        &self,
+    ) -> Option<(
+        kimun_core::system::SystemPath,
+        Option<kimun_core::IndexFile>,
+    )> {
+        prefs::reindex_target(&self.settings.read().expect("settings lock poisoned"))
+    }
+
+    /// Whether the settings still name the vault at `workspace`.
+    fn names_vault(&self, workspace: &kimun_core::system::SystemPath) -> bool {
+        self.wiki_target().is_some_and(|(w, _)| &w == workspace)
     }
 
     /// Run `code` through the key path, exactly as if it had been pressed.
@@ -330,7 +364,7 @@ impl PreferencesScreen {
         if press && self.sidebar_rows.contains(pos) {
             self.focus = PreferencesFocus::Sidebar;
             if let Some(idx) = list_index_at(m, self.sidebar_rows, 0, SECTIONS.len()) {
-                self.section = SECTIONS[idx];
+                self.goto(SECTIONS[idx], tx);
             }
             return EventState::Consumed;
         }
@@ -351,6 +385,7 @@ impl PreferencesScreen {
             PreferencesSection::Editor => self.editor_section.handle_mouse(m),
             // A click on the field just focuses it; typing edits it.
             PreferencesSection::Server => None,
+            PreferencesSection::Wiki => self.wiki_section.handle_mouse(m),
         };
         // A key runs through the key path, which syncs settings itself. The
         // one selection-only click that changes a setting is a theme row
@@ -456,7 +491,7 @@ fn button_line(inner: Rect) -> Rect {
 }
 
 /// The sections in sidebar order.
-const SECTIONS: [PreferencesSection; 7] = [
+const SECTIONS: [PreferencesSection; 8] = [
     PreferencesSection::Workspaces,
     PreferencesSection::Appearance,
     PreferencesSection::Display,
@@ -464,6 +499,7 @@ const SECTIONS: [PreferencesSection; 7] = [
     PreferencesSection::Indexing,
     PreferencesSection::Editor,
     PreferencesSection::Server,
+    PreferencesSection::Wiki,
 ];
 
 // ── AppScreen impl ────────────────────────────────────────────────────────────
@@ -650,6 +686,17 @@ impl AppScreen for PreferencesScreen {
                 }
                 EventState::Consumed
             }
+            // In the Wiki section Tab and Shift+Tab walk its fields and button;
+            // past either end they hand the keyboard back to the section list.
+            KeyCode::Tab | KeyCode::BackTab
+                if self.focus == PreferencesFocus::Content
+                    && self.section == PreferencesSection::Wiki =>
+            {
+                if !self.wiki_section.handle_input(event, tx).is_consumed() {
+                    self.focus = PreferencesFocus::Sidebar;
+                }
+                EventState::Consumed
+            }
             KeyCode::Tab => {
                 self.focus = match self.focus {
                     PreferencesFocus::Sidebar => PreferencesFocus::Content,
@@ -660,27 +707,31 @@ impl AppScreen for PreferencesScreen {
             _ => match self.focus {
                 PreferencesFocus::Sidebar => match key.code {
                     KeyCode::Down | KeyCode::Char('j') => {
-                        self.section = match self.section {
+                        let next = match self.section {
                             PreferencesSection::Workspaces => PreferencesSection::Appearance,
                             PreferencesSection::Appearance => PreferencesSection::Display,
                             PreferencesSection::Display => PreferencesSection::Sorting,
                             PreferencesSection::Sorting => PreferencesSection::Indexing,
                             PreferencesSection::Indexing => PreferencesSection::Editor,
                             PreferencesSection::Editor => PreferencesSection::Server,
-                            PreferencesSection::Server => PreferencesSection::Workspaces,
+                            PreferencesSection::Server => PreferencesSection::Wiki,
+                            PreferencesSection::Wiki => PreferencesSection::Workspaces,
                         };
+                        self.goto(next, tx);
                         EventState::Consumed
                     }
                     KeyCode::Up | KeyCode::Char('k') => {
-                        self.section = match self.section {
-                            PreferencesSection::Workspaces => PreferencesSection::Server,
+                        let prev = match self.section {
+                            PreferencesSection::Workspaces => PreferencesSection::Wiki,
                             PreferencesSection::Appearance => PreferencesSection::Workspaces,
                             PreferencesSection::Display => PreferencesSection::Appearance,
                             PreferencesSection::Sorting => PreferencesSection::Display,
                             PreferencesSection::Indexing => PreferencesSection::Sorting,
                             PreferencesSection::Editor => PreferencesSection::Indexing,
                             PreferencesSection::Server => PreferencesSection::Editor,
+                            PreferencesSection::Wiki => PreferencesSection::Server,
                         };
+                        self.goto(prev, tx);
                         EventState::Consumed
                     }
                     KeyCode::Enter => {
@@ -820,6 +871,7 @@ impl AppScreen for PreferencesScreen {
                             }
                             r
                         }
+                        PreferencesSection::Wiki => self.wiki_section.handle_input(&app_event, tx),
                     }
                 }
             },
@@ -859,6 +911,20 @@ impl AppScreen for PreferencesScreen {
                 self.overlay = Overlay::ConfirmFullReindex {
                     focused_button: ConfirmButton::Cancel,
                 };
+            }
+            AppMessage::WikiLoaded { workspace, loaded } => {
+                if self.names_vault(&workspace) {
+                    self.wiki_section.on_loaded(&workspace, loaded);
+                } else {
+                    self.wiki_section.stale_result();
+                }
+            }
+            AppMessage::WikiApplied { workspace, result } => {
+                if self.names_vault(&workspace) {
+                    self.wiki_section.on_applied(&workspace, result, tx);
+                } else {
+                    self.wiki_section.stale_result();
+                }
             }
             AppMessage::VaultIndexed(outcome) => match outcome {
                 IndexOutcome::Done(duration) => {
@@ -939,6 +1005,7 @@ impl AppScreen for PreferencesScreen {
             PreferencesSection::Indexing => 4,
             PreferencesSection::Editor => 5,
             PreferencesSection::Server => 6,
+            PreferencesSection::Wiki => 7,
         };
         let items: Vec<ListItem> = [
             "Workspaces",
@@ -948,6 +1015,7 @@ impl AppScreen for PreferencesScreen {
             "Indexing",
             "Editor",
             "Server",
+            "Wiki",
         ]
         .iter()
         .enumerate()
@@ -1000,6 +1068,10 @@ impl AppScreen for PreferencesScreen {
             }
             PreferencesSection::Server => {
                 self.server_section
+                    .render(f, cols[1], &theme, content_focused)
+            }
+            PreferencesSection::Wiki => {
+                self.wiki_section
                     .render(f, cols[1], &theme, content_focused)
             }
         }
@@ -1284,6 +1356,106 @@ mod settings_screen_tests {
 
     fn make_screen() -> PreferencesScreen {
         PreferencesScreen::new(shared_defaults())
+    }
+
+    #[tokio::test]
+    async fn the_wiki_section_follows_server_in_the_sidebar() {
+        let (tx, _rx) = unbounded_channel();
+        let mut screen = make_screen();
+        assert_eq!(SECTIONS.last(), Some(&PreferencesSection::Wiki));
+        screen.section = PreferencesSection::Server;
+        screen.focus = PreferencesFocus::Sidebar;
+        screen.handle_input(&key(KeyCode::Down), &tx);
+        assert_eq!(screen.section, PreferencesSection::Wiki);
+        screen.handle_input(&key(KeyCode::Down), &tx);
+        assert_eq!(screen.section, PreferencesSection::Workspaces);
+        screen.handle_input(&key(KeyCode::Up), &tx);
+        assert_eq!(screen.section, PreferencesSection::Wiki);
+    }
+
+    #[tokio::test]
+    async fn the_wiki_section_without_a_vault_says_so_and_tab_returns_to_the_sidebar() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let (tx, mut rx) = unbounded_channel();
+        let mut screen = make_screen();
+        screen.section = PreferencesSection::Server;
+        screen.handle_input(&key(KeyCode::Down), &tx);
+        screen.handle_input(&key(KeyCode::Enter), &tx);
+        assert_eq!(screen.focus, PreferencesFocus::Content);
+        let mut terminal = Terminal::new(TestBackend::new(100, 50)).unwrap();
+        terminal.draw(|f| screen.render(f)).unwrap();
+        let flat: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(flat.contains("Needs an open workspace."));
+        // The section is off without a vault: Tab leaves it.
+        screen.handle_input(&key(KeyCode::Tab), &tx);
+        assert_eq!(screen.focus, PreferencesFocus::Sidebar);
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn tab_walks_the_wiki_fields_before_it_leaves_the_section() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (tx, mut rx) = unbounded_channel();
+        let mut screen = make_screen();
+        let target = kimun_core::system::SystemPath::try_absolute(dir.path()).unwrap();
+        screen.section = PreferencesSection::Wiki;
+        screen.wiki_section.enter(Some((target, None)), &tx);
+        let Some(AppMessage::WikiLoaded { workspace, loaded }) = rx.recv().await else {
+            panic!("expected a read result");
+        };
+        screen.wiki_section.on_loaded(&workspace, loaded);
+        screen.focus = PreferencesFocus::Content;
+        for want in 1..=5 {
+            screen.handle_input(&key(KeyCode::Tab), &tx);
+            assert_eq!(screen.focus, PreferencesFocus::Content);
+            assert_eq!(screen.wiki_section.focus(), want);
+        }
+        screen.handle_input(&key(KeyCode::Tab), &tx);
+        assert_eq!(screen.focus, PreferencesFocus::Sidebar);
+    }
+
+    #[tokio::test]
+    async fn esc_after_typing_in_a_wiki_field_leaves_without_applying() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (tx, mut rx) = unbounded_channel();
+        let mut screen = make_screen();
+        let target = kimun_core::system::SystemPath::try_absolute(dir.path()).unwrap();
+        screen.section = PreferencesSection::Wiki;
+        screen.wiki_section.enter(Some((target, None)), &tx);
+        let Some(AppMessage::WikiLoaded { workspace, loaded }) = rx.recv().await else {
+            panic!("expected a read result");
+        };
+        screen.wiki_section.on_loaded(&workspace, loaded);
+        screen.focus = PreferencesFocus::Content;
+        screen.handle_input(&key(KeyCode::Char('x')), &tx);
+        assert!(screen.wiki_section.settings().is_edited());
+        let before = screen.settings.read().unwrap().clone();
+        screen.handle_input(&key(KeyCode::Esc), &tx);
+        assert_eq!(*screen.settings.read().unwrap(), before);
+        assert!(matches!(rx.try_recv(), Ok(AppMessage::ClosePreferences)));
+        assert!(rx.try_recv().is_err(), "nothing applied, no error");
+        assert!(!dir.path().join(".kimun/wiki.toml").exists());
+    }
+
+    #[tokio::test]
+    async fn a_wiki_result_for_a_vault_the_settings_no_longer_name_unlocks_the_section() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (tx, mut rx) = unbounded_channel();
+        let mut screen = make_screen();
+        let target = kimun_core::system::SystemPath::try_absolute(dir.path()).unwrap();
+        screen.section = PreferencesSection::Wiki;
+        screen.wiki_section.enter(Some((target, None)), &tx);
+        let msg = rx.recv().await.unwrap();
+        // The settings name no vault, so the screen drops every result.
+        screen.handle_app_message(msg, &tx).await;
+        assert!(!screen.wiki_section.busy(), "a dropped read unlocks");
     }
 
     #[test]

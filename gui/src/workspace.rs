@@ -1125,7 +1125,7 @@ impl Workspace {
             self.start_find(vault.clone(), tx.clone(), window, cx);
             self.start_tags(vault.clone(), tx.clone(), window, cx);
             self.start_semantic(vault.clone(), settings.clone(), tx.clone(), window, cx);
-            self.start_ask(tx.clone(), window, cx);
+            self.start_ask(vault.clone(), tx.clone(), window, cx);
             self.start_ask_sources(vault.clone(), tx.clone(), window, cx);
             self.start_rag_sync(vault.clone(), &settings, tx.clone());
             self.status.indexing = true;
@@ -4131,6 +4131,8 @@ mod preferences_keyboard_tests;
 mod preferences_remote_images_tests;
 #[cfg(test)]
 mod preferences_tests;
+#[cfg(test)]
+mod preferences_wiki_tests;
 #[cfg(test)]
 mod preferences_workspaces_tests;
 #[cfg(test)]

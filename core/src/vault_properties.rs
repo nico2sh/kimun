@@ -178,7 +178,7 @@ impl NoteVault {
 
     /// The key as the user spelled it (casing kept; matching is
     /// case-insensitive, see `properties::match_key`).
-    fn property_key(key: &str) -> Result<String, VaultError> {
+    pub(crate) fn property_key(key: &str) -> Result<String, VaultError> {
         properties::clean_key(key).ok_or_else(|| VaultError::InvalidProperty {
             key: key.to_string(),
             message: "key must be non-empty and on one line".to_string(),
@@ -188,7 +188,7 @@ impl NoteVault {
     /// A malformed existing block is the note's problem
     /// ([`FSError::InvalidFrontmatter`]); a refused edit of a sound block is the
     /// request's ([`VaultError::InvalidProperty`]).
-    fn frontmatter_error(
+    pub(crate) fn frontmatter_error(
         path: &VaultPath,
         key: &str,
         e: properties::FrontmatterError,

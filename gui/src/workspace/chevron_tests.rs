@@ -17,12 +17,12 @@ use gpui_kit::{
     VisualTestContext, Window, div, px, size,
 };
 use kimun_core::nfs::VaultPath;
-use kimun_notes::ask::AskSource;
+use kimun_notes::ask::{AskSource, NoteRole};
 use kimun_notes::logic::list::ListRow;
 use kimun_notes::logic::preview::PreviewModel;
 use kimun_notes::settings::themes::Theme;
 
-use super::ask_sources::{SourceRow, date_id};
+use super::ask_sources::{SourceRow, date_id, role_id};
 use super::chevron::{
     ChevronLook, Reach, ZONE_REMS, ZoneOn, chevron, chevron_hover, preview_header,
 };
@@ -315,6 +315,7 @@ fn source(rank: usize) -> SourceRow {
             score: 0.87,
             text: "the chunk".into(),
             ordinal: rank,
+            role: None,
         },
     )
 }
@@ -804,6 +805,90 @@ fn a_dated_source_row_stays_clear_of_the_zone_when_narrow(cx: &mut TestAppContex
             for (part, at) in [
                 ("title", bounds(title_id(&id), cx).expect("title")),
                 ("date", bounds(date_id(&id), cx).expect("date")),
+                ("score", score),
+            ] {
+                assert!(
+                    at.right() <= zone.left() && !at.intersects(&zone),
+                    "{id} at {width:?}: the {part} {at:?} reaches the zone {zone:?}"
+                );
+            }
+        }
+    }
+}
+
+/// [`source`] with `role`.
+fn role_source(rank: usize, role: Option<NoteRole>) -> SourceRow {
+    let mut row = source(rank);
+    row.source.role = role;
+    row
+}
+
+/// The role word drawn on the row `id`, `None` when the row has none.
+fn role_word(id: &SharedString, cx: &mut VisualTestContext) -> Option<String> {
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        window
+            .try_find(role_id(id))
+            .filter(|e| e.visible())
+            .and_then(|e| e.label().map(str::to_string))
+    })
+}
+
+/// A wiki page row shows `Wiki`, a source row shows `Source`, and any other
+/// note shows no word.
+#[gpui_kit::test]
+fn a_source_row_shows_the_role_of_its_note(cx: &mut TestAppContext) {
+    let (_, cx) = list_of(
+        cx,
+        vec![
+            role_source(1, Some(NoteRole::WikiPage)),
+            role_source(2, Some(NoteRole::Source)),
+            role_source(3, None),
+        ],
+    );
+    let id = |rank| source(rank).element_id();
+    assert_eq!(role_word(&id(1), cx).as_deref(), Some("Wiki"));
+    assert_eq!(role_word(&id(2), cx).as_deref(), Some("Source"));
+    assert_eq!(role_word(&id(3), cx), None);
+    // The word sits between the title and the score.
+    let title = bounds(title_id(&id(1)), cx).expect("title");
+    let role = bounds(role_id(&id(1)), cx).expect("role");
+    let score = bounds(score_id(&id(1)), cx).expect("score");
+    assert!(role.left() >= title.right(), "{role:?} after {title:?}");
+    assert!(score.left() >= role.right(), "{score:?} after {role:?}");
+}
+
+/// In a very narrow drawer the role word gives way before the score does:
+/// the score keeps its whole width, and nothing of the line reaches under
+/// the zone.
+#[gpui_kit::test]
+fn a_role_word_gives_way_before_the_score(cx: &mut TestAppContext) {
+    let dated = |rank| {
+        let mut row = role_source(rank, Some(NoteRole::WikiPage));
+        row.source.date = Some("2026-04-08".into());
+        row
+    };
+    let (_, cx) = list_of(cx, vec![dated(1), dated(2)]);
+    let wide_score = bounds(score_id(&dated(1).element_id()), cx)
+        .expect("score")
+        .size
+        .width;
+    for width in [px(360.), px(240.), px(180.), px(150.)] {
+        cx.simulate_resize(size(width, px(600.)));
+        cx.run_until_parked();
+        hover(dated(2).element_id(), cx);
+        for rank in [1, 2] {
+            let id = dated(rank).element_id();
+            let zone = bounds(chevron_id(&id), cx).expect("zone");
+            let score = bounds(score_id(&id), cx).expect("score");
+            assert_eq!(
+                score.size.width, wide_score,
+                "{id} at {width:?}: whole score"
+            );
+            for (part, at) in [
+                ("title", bounds(title_id(&id), cx).expect("title")),
+                ("date", bounds(date_id(&id), cx).expect("date")),
+                ("role", bounds(role_id(&id), cx).expect("role")),
                 ("score", score),
             ] {
                 assert!(

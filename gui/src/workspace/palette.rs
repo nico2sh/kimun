@@ -47,6 +47,8 @@ use kimun_notes::logic::layout_tree::RailPosition;
 use kimun_notes::logic::list::{ListRow, fuzzy_rank};
 use kimun_notes::logic::nav::DrawerView;
 use kimun_notes::logic::palette::palette_rows;
+use kimun_notes::logic::preferences as prefs;
+use kimun_notes::logic::wiki_settings;
 
 use super::Workspace;
 use super::files::ClickPolicy;
@@ -565,5 +567,36 @@ impl Workspace {
             },
         }
         cx.notify();
+    }
+}
+
+impl Workspace {
+    /// Run the Set up wiki leaf: `setup_defaults` off the UI thread, then
+    /// flash what it did.
+    pub(super) fn run_wiki_setup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self
+            .settings
+            .as_ref()
+            .and_then(|s| prefs::reindex_target(&s.read().unwrap_or_else(|e| e.into_inner())));
+        let Some((workspace, cache)) = target else {
+            self.flash(NO_WORKSPACE, cx);
+            return;
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let result = match tokio::spawn(wiki_settings::setup_defaults(workspace, cache)).await {
+                Ok(result) => result,
+                Err(e) => Err(e.to_string()),
+            };
+            this.update(cx, |workspace, cx| {
+                // The GUI has no file watcher: FILES learns of the new
+                // folders only here.
+                if matches!(result, Ok(wiki_settings::PaletteOutcome::Created(_))) {
+                    workspace.index_rebuilt(cx);
+                }
+                workspace.flash(wiki_settings::setup_message(result), cx)
+            })
+            .ok();
+        })
+        .detach();
     }
 }

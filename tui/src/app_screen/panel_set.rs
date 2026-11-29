@@ -6,6 +6,7 @@
 use std::sync::Arc;
 
 use crate::server_client::RagClient;
+use kimun_core::NoteVault;
 use ratatui::Frame;
 use ratatui::crossterm::event::{MouseButton, MouseEventKind};
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
@@ -196,6 +197,12 @@ impl PanelSet {
     /// resident, one call keeps it correct whether or not Ask is on screen.
     pub fn set_ask_client(&mut self, client: Option<Arc<RagClient>>) {
         self.ask.set_client(client);
+    }
+
+    /// Hand the vault of the questions to the resident Ask panel. Its ask
+    /// jobs build the vault context of the thread from it.
+    pub fn set_ask_vault(&mut self, vault: Arc<NoteVault>) {
+        self.ask.set_vault(Some(vault));
     }
 
     // ── Order / focus / visibility (delegate to PanelLayout) ────────────────

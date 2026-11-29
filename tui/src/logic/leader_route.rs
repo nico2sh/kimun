@@ -100,6 +100,8 @@ pub enum LeaderJob {
     JumpToPinned(u8),
     /// Fast reindex ([`jobs::reindex`]).
     Reindex,
+    /// Set up the default wiki layout (`wiki_settings::setup_defaults`).
+    WikiSetup,
     /// Show the cached update notice, else run a forced check
     /// ([`jobs::check_updates`]).
     CheckUpdates,
@@ -117,6 +119,7 @@ impl LeaderJob {
     pub fn announce(&self) -> Option<&'static str> {
         match self {
             LeaderJob::Reindex => Some("reindexing…"),
+            LeaderJob::WikiSetup => Some("setting up wiki…"),
             LeaderJob::TogglePin(_) | LeaderJob::JumpToPinned(_) | LeaderJob::CheckUpdates => None,
         }
     }
@@ -207,6 +210,7 @@ pub fn route(action: LeaderAction, facts: &RouteFacts) -> LeaderRoute {
         // +vault
         A::VaultSwitch => R::Overlay(OverlayOpen::WorkspaceSwitcher),
         A::VaultReindex => R::Job(LeaderJob::Reindex),
+        A::VaultWikiSetup => R::Job(LeaderJob::WikiSetup),
         A::VaultConfig => R::Drawer(DrawerView::Config),
         A::VaultTheme => R::Overlay(OverlayOpen::ThemePicker),
         A::VaultPreferences => R::OpenPreferences,

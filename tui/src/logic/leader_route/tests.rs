@@ -44,6 +44,7 @@ fn with_note(action: LeaderAction, note: &VaultPath) -> LeaderRoute {
         A::GitSync | A::GitLog | A::GitDiff => R::Soon("git is display-only for now"),
         A::VaultSwitch => R::Overlay(OverlayOpen::WorkspaceSwitcher),
         A::VaultReindex => R::Job(LeaderJob::Reindex),
+        A::VaultWikiSetup => R::Job(LeaderJob::WikiSetup),
         A::VaultConfig => R::Drawer(DrawerView::Config),
         A::VaultTheme => R::Overlay(OverlayOpen::ThemePicker),
         A::VaultPreferences => R::OpenPreferences,
@@ -270,10 +271,11 @@ async fn reindex_reports_its_duration() {
 }
 
 #[test]
-fn announce_is_the_shared_text_for_reindex_only() {
+fn announce_is_the_shared_text_for_reindex_and_wiki_setup() {
     let note = VaultPath::new("a.md");
     let table = [
         (LeaderJob::Reindex, Some("reindexing…")),
+        (LeaderJob::WikiSetup, Some("setting up wiki…")),
         (LeaderJob::TogglePin(note), None),
         (LeaderJob::JumpToPinned(3), None),
         (LeaderJob::CheckUpdates, None),

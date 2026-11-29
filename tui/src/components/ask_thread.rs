@@ -18,6 +18,7 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::server_client::RagClient;
+use kimun_core::NoteVault;
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
@@ -90,6 +91,10 @@ pub struct ThreadPanel {
     /// evicting the thread (the answers are already local — CONTEXT.md:
     /// **Ask workspace**).
     client: Option<Arc<RagClient>>,
+    /// The vault the questions are about. The ask job builds the vault
+    /// context of the thread from it. `None` until the screen sets it, and a
+    /// question without it goes without a context.
+    vault: Option<Arc<NoteVault>>,
     focus: ThreadFocus,
     /// Topmost visible row of the flattened turn-lines list. While
     /// `follow_selection` is set the render keeps the selected turn in view;
@@ -130,6 +135,7 @@ impl ThreadPanel {
             thread: Thread::default(),
             composer: SingleLineInput::new(),
             client: None,
+            vault: None,
             focus: ThreadFocus::Composer,
             scroll: 0,
             follow_selection: true,
@@ -162,6 +168,18 @@ impl ThreadPanel {
     /// composer; `None` disables it without touching the thread.
     pub fn set_client(&mut self, client: Option<Arc<RagClient>>) {
         self.client = client;
+    }
+
+    /// Set the vault the questions are about. `PanelSet::set_ask_vault`
+    /// drives it.
+    pub fn set_vault(&mut self, vault: Option<Arc<NoteVault>>) {
+        self.vault = vault;
+    }
+
+    /// Whether the vault of the questions is set.
+    #[cfg(test)]
+    pub fn has_vault(&self) -> bool {
+        self.vault.is_some()
     }
 
     /// Whether a live RAG client is set — i.e. the composer can submit.
@@ -473,7 +491,7 @@ impl ThreadPanel {
         let Some(client) = self.client.clone() else {
             return;
         };
-        Self::spawn_ask(tx, &client, question, history, turn_id);
+        self.spawn_ask(tx, &client, question, history, turn_id);
     }
 
     /// Rewind the selected turn back to `Thinking` and re-ask its question.
@@ -498,15 +516,17 @@ impl ThreadPanel {
             return;
         };
         let history = self.thread.history();
-        Self::spawn_ask(tx, &client, question, history, id);
+        self.spawn_ask(tx, &client, question, history, id);
     }
 
     /// Spawn the ask job ([`crate::ask::jobs::ask`]) for `turn_id`: it calls
     /// the RAG client with the question and history and delivers an
     /// `AskData::AnswerReady` on completion. Shared verbatim by `submit` and
     /// `regenerate_selected` — both re-retrieve, so both take the fresh
-    /// sources from the response.
+    /// sources from the response. The job gets the vault and the context slot
+    /// of the thread, so the thread sends the same vault context each time.
     fn spawn_ask(
+        &self,
         tx: &AppTx,
         client: &Arc<RagClient>,
         question: String,
@@ -515,6 +535,8 @@ impl ThreadPanel {
     ) {
         tokio::spawn(crate::ask::jobs::ask(
             client.clone(),
+            self.vault.clone(),
+            self.thread.context_slot(),
             question,
             history,
             turn_id,
@@ -1174,6 +1196,7 @@ mod tests {
                 score: 1.0,
                 text: String::new(),
                 ordinal: 1,
+                role: None,
             }],
         );
         let second = p.thread_mut().ask("b".into());
@@ -1365,6 +1388,7 @@ mod tests {
                     score: 1.0,
                     text: String::new(),
                     ordinal: 1,
+                    role: None,
                 }],
             );
             p.focus = ThreadFocus::Turns;

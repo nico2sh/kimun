@@ -27,6 +27,8 @@ With an answer selected, press `y` to copy it, `e` to save it as a new note, or 
 
 Ask can also answer questions about time, such as "what did I write last week?". It uses the dates of your notes. After you upgrade the server, Kimün sends your notes to it again once, so the server can store dates, tags and links. This takes a while on a large vault.
 
+When the vault is a [wiki](@/using-kimun/wiki.md#ask-and-the-wiki), Kimün sends the facts of the wiki with each question in the optional field `vault_context`. An older server ignores the field, and a newer server without the field answers as before.
+
 ## Set up
 
 Install the server with the script. The option `--service` starts the server at login. If the server stops, the option restarts it:

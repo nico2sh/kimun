@@ -48,6 +48,7 @@ use crate::logic::message::{
     UpdateFlow,
 };
 use crate::logic::nav::DrawerView;
+use crate::logic::preferences::reindex_target;
 use crate::logic::rag_caps::{self, Caps};
 use crate::logic::session::{
     NoteSession, OpenKind, OpenOutcome, ReloadOutcome, RemovedOutcome, RenameOutcome,
@@ -56,6 +57,7 @@ use crate::logic::session::{
 use crate::logic::sort::SortField;
 use crate::logic::sort::SortState;
 use crate::logic::text_action::TextAction;
+use crate::logic::wiki_settings::{self, PaletteOutcome};
 use crate::settings::SharedSettings;
 use crate::settings::icons::Icons;
 use crate::settings::themes::Theme;
@@ -106,6 +108,8 @@ pub struct EditorScreen {
     /// The active overlay, if any. An open overlay intercepts input ahead of
     /// the panels; closing it restores focus to the panel that opened it.
     overlays: OverlayHost<PanelKind>,
+    /// A Set up wiki job is running; a second press does nothing.
+    wiki_setup_running: bool,
 }
 
 impl EditorScreen {
@@ -177,6 +181,7 @@ impl EditorScreen {
             clicks: Default::default(),
             app_tx: None,
             overlays: OverlayHost::new(),
+            wiki_setup_running: false,
         }
     }
 }
@@ -1432,6 +1437,7 @@ impl EditorScreen {
             AppMessage::FlashMessage(msg) => {
                 self.footer.flash(msg, tx);
             }
+            AppMessage::WikiSetupDone(result) => self.finish_wiki_setup(result, tx),
             AppMessage::OpenAttachmentExternally => self.open_attachment_externally(tx),
             AppMessage::OpenQueryHelp => {
                 // Over the Ctrl+K browser it stacks on top of it; from the
@@ -2083,6 +2089,7 @@ impl EditorScreen {
                 }
                 tokio::spawn(jobs::reindex(self.vault.clone(), tx.clone()));
             }
+            LeaderJob::WikiSetup => self.start_wiki_setup(announce, tx),
             LeaderJob::CheckUpdates => {
                 if let Some(status) = self.update.clone() {
                     self.present_overlay(Box::new(ActiveDialog::update(&status)));
@@ -2094,6 +2101,40 @@ impl EditorScreen {
                 }
             }
         }
+    }
+
+    /// Leader `v w`: run `wiki_settings::setup_defaults` off the UI thread.
+    /// The result returns as `WikiSetupDone`. A press while one runs does
+    /// nothing; with no workspace it flashes instead.
+    fn start_wiki_setup(&mut self, announce: Option<&'static str>, tx: &AppTx) {
+        if self.wiki_setup_running {
+            return;
+        }
+        let target = reindex_target(&self.settings.read().unwrap());
+        let Some((workspace, cache)) = target else {
+            self.footer.flash("No workspace open".to_string(), tx);
+            return;
+        };
+        if let Some(text) = announce {
+            self.footer.flash(text.to_string(), tx);
+        }
+        self.wiki_setup_running = true;
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let result = wiki_settings::setup_defaults(workspace, cache).await;
+            tx.send(AppMessage::WikiSetupDone(result)).ok();
+        });
+    }
+
+    /// The Set up wiki job ended: say what it did and, when it made folders,
+    /// list the sidebar's folder again.
+    fn finish_wiki_setup(&mut self, result: Result<PaletteOutcome, String>, tx: &AppTx) {
+        self.wiki_setup_running = false;
+        if matches!(result, Ok(PaletteOutcome::Created(_))) {
+            let dir = self.panels.sidebar().current_dir().clone();
+            self.refresh_sidebar_if_showing(&dir, tx);
+        }
+        self.footer.flash(wiki_settings::setup_message(result), tx);
     }
 
     /// `+ask` — the Ask workspace's conversation actions.
@@ -2542,6 +2583,82 @@ mod tests {
             .unwrap();
         screen.open_path(VaultPath::new("n.md"), None, &tx).await;
         (screen, vault, tx, rx, dir)
+    }
+
+    async fn next_wiki_setup(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<AppMessage>,
+    ) -> Result<PaletteOutcome, String> {
+        loop {
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(20), rx.recv())
+                .await
+                .expect("the job reports")
+                .expect("channel open");
+            if let AppMessage::WikiSetupDone(result) = msg {
+                return result;
+            }
+        }
+    }
+
+    /// Settings that point at the temp vault, as a real session has them.
+    fn point_settings_at(settings: &SharedSettings, dir: &tempfile::TempDir) {
+        use crate::settings::workspace_config::WorkspaceConfig;
+        let mut wc = WorkspaceConfig::new_empty();
+        wc.add_workspace("main".to_string(), dir.path().to_path_buf())
+            .unwrap();
+        wc.global.current_workspace = "main".to_string();
+        settings.write().unwrap().workspace_config = Some(wc);
+    }
+
+    #[tokio::test]
+    async fn wiki_setup_job_creates_the_wiki_and_flashes_the_message() {
+        let (mut screen, _vault, settings, dir) = test_screen().await;
+        point_settings_at(&settings, &dir);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        screen.run_leader_job(LeaderJob::WikiSetup, &tx);
+        assert_eq!(screen.footer.flash_text(), Some("setting up wiki…"));
+        let result = next_wiki_setup(&mut rx).await;
+        assert!(
+            matches!(result, Ok(PaletteOutcome::Created(_))),
+            "{result:?}"
+        );
+        let expected = wiki_settings::setup_message(result.clone());
+        screen
+            .handle_app_message(AppMessage::WikiSetupDone(result), &tx)
+            .await;
+        assert_eq!(screen.footer.flash_text(), Some(expected.as_str()));
+        assert!(dir.path().join(".kimun").join("wiki.toml").is_file());
+        assert!(!screen.wiki_setup_running);
+    }
+
+    #[tokio::test]
+    async fn wiki_setup_job_ignores_a_second_press_while_it_runs() {
+        let (mut screen, _vault, settings, dir) = test_screen().await;
+        point_settings_at(&settings, &dir);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        screen.run_leader_job(LeaderJob::WikiSetup, &tx);
+        screen.run_leader_job(LeaderJob::WikiSetup, &tx);
+        let _ = next_wiki_setup(&mut rx).await;
+        // Only one job ran: no second result follows.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        while let Ok(msg) = rx.try_recv() {
+            assert!(
+                !matches!(msg, AppMessage::WikiSetupDone(_)),
+                "second job ran"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn wiki_setup_job_without_a_workspace_flashes_and_runs_nothing() {
+        let (mut screen, _vault, _settings, _dir) = test_screen().await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        screen.run_leader_job(LeaderJob::WikiSetup, &tx);
+        assert_eq!(screen.footer.flash_text(), Some("No workspace open"));
+        assert!(!screen.wiki_setup_running);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        while let Ok(msg) = rx.try_recv() {
+            assert!(!matches!(msg, AppMessage::WikiSetupDone(_)));
+        }
     }
 
     #[tokio::test]
@@ -4254,6 +4371,10 @@ mod tests {
         assert!(
             !screen.panels.ask().has_client(),
             "the resident Ask panel loses its client without an LLM server"
+        );
+        assert!(
+            screen.panels.ask().has_vault(),
+            "the resident Ask panel gets the vault for the vault context"
         );
     }
 

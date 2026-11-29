@@ -823,13 +823,21 @@ fn source_row(rank: usize, source: &AskSource, theme: &Theme) -> RichRow {
         }
         r
     };
-    row = row.glyph_style(rank_style).meta(pct);
-    row.filename(source.path.to_string())
+    row = row
+        .glyph_style(rank_style)
+        .meta(pct)
+        .filename(source.path.to_string());
+    // The role word sits dim after the path. A row with no role is unchanged.
+    match source.role {
+        Some(role) => row.tag(role.label()),
+        None => row,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ask::NoteRole;
     use kimun_core::VaultConfig;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -844,6 +852,7 @@ mod tests {
             score,
             text: text.to_string(),
             ordinal: 0,
+            role: None,
         }
     }
 
@@ -855,6 +864,7 @@ mod tests {
             score,
             text: String::new(),
             ordinal: 0,
+            role: None,
         }
     }
 
@@ -1504,6 +1514,111 @@ mod tests {
             "date \u{b7} heading separation: {text}"
         );
         assert!(text.contains("Afternoon"), "heading kept: {text}");
+    }
+
+    /// Render one Sources row into a buffer, cells and styles both.
+    fn row_buffer(item: ListItem<'static>) -> ratatui::buffer::Buffer {
+        let mut term = Terminal::new(TestBackend::new(50, 2)).unwrap();
+        term.draw(|f| f.render_widget(ratatui::widgets::List::new(vec![item]), f.area()))
+            .unwrap();
+        term.backend().buffer().clone()
+    }
+
+    /// The row as it was drawn before roles: the reference a row with no role
+    /// must still match.
+    fn row_before_roles(rank: usize, source: &AskSource, theme: &Theme) -> ListItem<'static> {
+        let bold = Style::default()
+            .fg(theme.fg_bright.to_ratatui())
+            .add_modifier(Modifier::BOLD);
+        let date_style = Style::default().fg(theme.color_journal_date.to_ratatui());
+        let rank_style = Style::default()
+            .fg(theme.accent.to_ratatui())
+            .add_modifier(Modifier::BOLD);
+        let mut row = RichRow::new(rank.to_string(), source.heading.clone()).title_style(bold);
+        if let Some(date) = &source.date {
+            row = row.date(date.clone(), Some(date_style));
+        }
+        row.glyph_style(rank_style)
+            .meta(format!("{}%", score_percent(source.score)))
+            .filename(source.path.to_string())
+            .into_list_item(theme)
+    }
+
+    fn with_role(mut source: AskSource, role: NoteRole) -> AskSource {
+        source.role = Some(role);
+        source
+    }
+
+    #[test]
+    fn a_row_with_no_role_is_unchanged() {
+        let theme = Theme::default();
+        for source in [
+            source("b.md", "Beta section", 0.42, "beta body"),
+            dated_source("journal/2026-04-08.md", "Afternoon", "2026-04-08", 0.9),
+        ] {
+            assert_eq!(
+                row_buffer(source_row(2, &source, &theme).into_list_item(&theme)),
+                row_buffer(row_before_roles(2, &source, &theme)),
+                "{source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_row_shows_the_word_of_its_role_dim_after_the_path() {
+        let theme = Theme::default();
+        for (role, word) in [(NoteRole::WikiPage, "Wiki"), (NoteRole::Source, "Source")] {
+            let marked = with_role(source("kb/bees.md", "Bees", 0.42, "x"), role);
+            let buf = row_buffer(source_row(1, &marked, &theme).into_list_item(&theme));
+            let (x, y) = crate::test_support::find_text(&buf, word).expect("the word is drawn");
+            let (path_x, path_y) =
+                crate::test_support::find_text(&buf, "kb/bees.md").expect("the path is drawn");
+            assert_eq!(y, path_y, "{word} sits on the path line");
+            assert!(x > path_x, "{word} comes after the path");
+            let cell = &buf[(x, y)];
+            assert_eq!(cell.fg, theme.gray.to_ratatui(), "{word} is dim");
+            assert!(
+                !cell.modifier.contains(Modifier::UNDERLINED),
+                "{word} has no underline"
+            );
+            // The title line and its score are the same as with no role.
+            let plain = row_buffer(
+                source_row(1, &source("kb/bees.md", "Bees", 0.42, "x"), &theme)
+                    .into_list_item(&theme),
+            );
+            for col in 0..buf.area.width {
+                assert_eq!(buf[(col, 0)], plain[(col, 0)], "{word}: title line kept");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_panel_shows_the_role_words() {
+        let mut p = test_panel().await;
+        p.set_turn(
+            1,
+            vec![
+                with_role(source("wiki/bees.md", "Bees", 0.9, "x"), NoteRole::WikiPage),
+                with_role(
+                    source("sources/article.md", "Article", 0.5, "x"),
+                    NoteRole::Source,
+                ),
+                source("inbox/idea.md", "Idea", 0.4, "x"),
+            ],
+            &noop_tx(),
+        );
+        p.settle().await;
+        let text = buffer_text(&mut p, 60, 12);
+        let line_of = |needle: &str| {
+            text.lines()
+                .find(|l| l.contains(needle))
+                .unwrap_or_else(|| panic!("{needle} drawn: {text}"))
+                .to_string()
+        };
+        assert!(line_of("wiki/bees.md").contains("Wiki"), "{text}");
+        assert!(line_of("sources/article.md").contains("Source"), "{text}");
+        let idea = line_of("inbox/idea.md");
+        assert!(!idea.contains("Wiki") && !idea.contains("Source"), "{text}");
     }
 
     /// Converged with FIND (query_panel.rs): the filter field is a bordered

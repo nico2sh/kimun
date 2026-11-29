@@ -16,7 +16,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use color_eyre::eyre::{Result, eyre};
-use kimun_core::note::{FrontmatterFormat, NoteMetadata, PropertyInput, PropertyKind};
+use kimun_core::note::{
+    ContentChunk, FrontmatterFormat, NoteMetadata, PropertyInput, PropertyKind,
+};
 use kimun_core::{NoteVault, nfs::VaultPath};
 use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler, ServiceExt,
@@ -88,6 +90,26 @@ pub struct SemanticSearchParams {
     pub limit: Option<u32>,
 }
 
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+pub struct WikiInitParams {
+    /// Folder for the raw source notes (default: sources)
+    pub sources: Option<String>,
+    /// Folder for the wiki pages (default: wiki)
+    pub wiki: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
+pub struct WikiCatalogueParams {
+    /// Most pages to list (default 200)
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct WikiClipParams {
+    /// The https address of the page to save
+    pub url: String,
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ListNotesParams {
     pub path: Option<String>,
@@ -107,6 +129,61 @@ pub struct BacklinksParams {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ChunksParams {
     pub path: String,
+    /// A heading name, or a heading path as the listing prints it, such as
+    /// `Title > Alpha`. Only the chunks under that heading come back, its
+    /// subsections included. The match ignores case and surrounding spaces.
+    /// An empty text lists the headings of the note and returns no body text.
+    #[serde(default)]
+    pub section: Option<String>,
+}
+
+/// The heading path of a chunk, as `A > B > C`. Empty when it has no heading.
+fn breadcrumb_text(chunk: &ContentChunk) -> String {
+    chunk
+        .breadcrumb
+        .replace(kimun_core::note::BREADCRUMB_SEP, " > ")
+}
+
+/// Whether the chunk is under the section `name`, ignoring case and
+/// surrounding spaces. A bare name matches one heading anywhere in the chunk's
+/// path. A path such as `A > B` matches a chunk whose path starts with those
+/// headings, so the subsections of `B` come with it.
+fn breadcrumb_has(chunk: &ContentChunk, name: &str) -> bool {
+    let headings: Vec<String> = chunk
+        .breadcrumb
+        .split(kimun_core::note::BREADCRUMB_SEP)
+        .map(|heading| heading.trim().to_lowercase())
+        .collect();
+    let name = name.trim().to_lowercase();
+    if headings.contains(&name) {
+        return true;
+    }
+    let wanted: Vec<String> = name
+        .split('>')
+        .map(|part| part.trim().to_string())
+        .collect();
+    wanted.len() > 1 && headings.starts_with(&wanted)
+}
+
+/// The chunks as text: each one after its heading path, blank line between.
+fn chunk_lines(chunks: &[&ContentChunk]) -> String {
+    chunks
+        .iter()
+        .map(|c| format!("[{}] {}", breadcrumb_text(c), c.text.trim()))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// The heading paths of the chunks, one for each line, each path once, in
+/// the order of the note. `None` when no chunk has a heading.
+fn heading_lines(chunks: &[&ContentChunk]) -> Option<String> {
+    let mut seen = std::collections::HashSet::new();
+    let paths: Vec<String> = chunks
+        .iter()
+        .map(|c| breadcrumb_text(c))
+        .filter(|path| !path.is_empty() && seen.insert(path.clone()))
+        .collect();
+    (!paths.is_empty()).then(|| paths.join("\n"))
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -237,6 +314,8 @@ pub struct KimunHandler {
     settings: Option<crate::settings::SharedSettings>,
     /// The config folder and system the server report reads. `None` means the real ones.
     server_env: Option<info::ServerEnv>,
+    /// The limits and switches for `wiki_clip`. Strict unless a test says otherwise.
+    fetch_policy: crate::clip::FetchPolicy,
     // Read at runtime by the `#[tool_handler]` / `#[prompt_handler]` generated
     // impls (see below); clippy can't see through the macro expansion, so it
     // flags these as unread despite being the live tool/prompt dispatch tables.
@@ -262,6 +341,43 @@ fn vault_err(e: kimun_core::error::VaultError) -> Result<CallToolResult, McpErro
     }
 }
 
+/// `true` when a rename or move failed because the source note is missing or the
+/// destination is taken. Only these two cases keep the short "not found or
+/// destination already exists" text. Every other failure, such as a protection
+/// refusal, goes through [`vault_err`] with core's own message.
+fn is_missing_or_taken(e: &kimun_core::error::VaultError) -> bool {
+    use kimun_core::error::{FSError, VaultError};
+    e.is_not_found()
+        || match e {
+            VaultError::NoteExists { .. }
+            | VaultError::DirectoryExists { .. }
+            | VaultError::FSError(FSError::AlreadyExists { .. })
+            // `rename_dest_err` turns a taken destination into this variant.
+            | VaultError::FSError(FSError::InvalidPath { .. }) => true,
+            // The source file is gone: the raw IO error of the rename.
+            VaultError::FSError(FSError::ReadFileError(io)) => {
+                io.kind() == std::io::ErrorKind::NotFound
+            }
+            _ => false,
+        }
+}
+
+/// The result of a failed rename or move.
+fn rename_err(
+    e: kimun_core::error::VaultError,
+    from: &VaultPath,
+    to: &VaultPath,
+) -> Result<CallToolResult, McpError> {
+    if is_missing_or_taken(&e) {
+        Ok(CallToolResult::error(vec![Content::text(format!(
+            "Note not found or destination already exists: {} → {}",
+            from, to
+        ))]))
+    } else {
+        vault_err(e)
+    }
+}
+
 #[tool_router]
 impl KimunHandler {
     pub fn new(vault: NoteVault) -> Self {
@@ -275,6 +391,7 @@ impl KimunHandler {
             vault,
             settings: None,
             server_env: None,
+            fetch_policy: crate::clip::FetchPolicy::strict(),
             tool_router: Self::tool_router(),
             prompt_router: Self::prompt_router(),
         }
@@ -295,7 +412,7 @@ impl KimunHandler {
     }
 
     #[tool(
-        description = "Report today's date (local), the date keys the search tools accept as date_key, and whether semantic_search is available. Call it before a dated search."
+        description = "Report today's date (local), the date keys the search tools accept as date_key, whether semantic_search is available, and whether the vault is a wiki: when it is, the reply names the wiki folders, the log note, the schema note and the required properties. Call it before a dated search, and read the schema note before you write wiki pages."
     )]
     async fn vault_info(&self) -> Result<CallToolResult, McpError> {
         match info::render(
@@ -336,6 +453,94 @@ impl KimunHandler {
         VaultPath::note_path_from(path)
     }
 
+    /// Gives the handler a fetch policy for `wiki_clip`, so a test can reach a local server.
+    #[cfg(test)]
+    fn with_fetch_policy(mut self, policy: crate::clip::FetchPolicy) -> Self {
+        self.fetch_policy = policy;
+        self
+    }
+
+    #[tool(
+        description = "Set up a wiki in this vault: the declaration file, the sources folder, the wiki folder, and the schema and log notes. Call it first, before the other wiki tools. Anything that already exists is kept, so a second call changes nothing. Optional: sources and wiki name the two folders (defaults: sources and wiki).",
+        annotations(destructive_hint = false)
+    )]
+    async fn wiki_init(
+        &self,
+        Parameters(p): Parameters<WikiInitParams>,
+    ) -> Result<CallToolResult, McpError> {
+        let options = kimun_core::WikiInitOptions {
+            sources: p.sources.as_deref().map(VaultPath::new),
+            wiki: p.wiki.as_deref().map(VaultPath::new),
+        };
+        match self.vault.wiki_init(options).await {
+            Ok(report) => Ok(CallToolResult::success(vec![Content::text(
+                super::wiki::init_text(&report),
+            )])),
+            Err(e) => vault_err(e),
+        }
+    }
+
+    #[tool(
+        description = "Check the vault against the wiki rules and list every finding as a line: `problem` or `info`, the rule, the note, and a message. The call succeeds even when it finds problems, because the tool ran. Works with or without a wiki declaration; with one, the wiki rules apply too (see wiki_init).",
+        annotations(read_only_hint = true)
+    )]
+    async fn wiki_check(&self) -> Result<CallToolResult, McpError> {
+        match self.vault.wiki_check().await {
+            Ok(report) => Ok(CallToolResult::success(vec![Content::text(
+                super::wiki::check_text(&report),
+            )])),
+            Err(e) => vault_err(e),
+        }
+    }
+
+    #[tool(
+        description = "List the wiki pages with their title, type and summary, one per line. Needs a declared wiki: call wiki_init first. limit sets the most pages (default 200); when there are more, the last line says so.",
+        annotations(read_only_hint = true)
+    )]
+    async fn wiki_catalogue(
+        &self,
+        Parameters(p): Parameters<WikiCatalogueParams>,
+    ) -> Result<CallToolResult, McpError> {
+        match self.vault.wiki_catalogue(p.limit.unwrap_or(200)).await {
+            Ok(catalogue) => Ok(CallToolResult::success(vec![Content::text(
+                super::wiki::catalogue_text(&catalogue),
+            )])),
+            Err(e) => vault_err(e),
+        }
+    }
+
+    #[tool(
+        description = "Give every source note that has no content hash its hash and ingest date. Needs a declared wiki: call wiki_init first. A source that cannot be stamped is skipped and listed in the reply; the call still succeeds.",
+        annotations(destructive_hint = false)
+    )]
+    async fn wiki_stamp(&self) -> Result<CallToolResult, McpError> {
+        match self.vault.wiki_stamp().await {
+            Ok(report) => Ok(CallToolResult::success(vec![Content::text(
+                super::wiki::stamp_text(&report),
+            )])),
+            Err(e) => vault_err(e),
+        }
+    }
+
+    #[tool(
+        description = "Fetch a web page and save it as a source note in the wiki. Needs a declared wiki (call wiki_init first) and an https address. Pages on private or local networks are refused. The reply gives the note path and the page title.",
+        annotations(open_world_hint = true, destructive_hint = false)
+    )]
+    async fn wiki_clip(
+        &self,
+        Parameters(p): Parameters<WikiClipParams>,
+    ) -> Result<CallToolResult, McpError> {
+        match crate::clip::clip_url(&self.vault, &p.url, &self.fetch_policy).await {
+            Ok(outcome) => Ok(CallToolResult::success(vec![Content::text(
+                super::wiki::clip_text(&outcome),
+            )])),
+            Err(crate::clip::ClipFailure::Vault(e)) => vault_err(e),
+            Err(crate::clip::ClipFailure::Clip(e)) => {
+                Ok(CallToolResult::error(vec![Content::text(e.to_string())]))
+            }
+        }
+    }
+
     #[tool(
         description = "Create a new note at the given vault path with the given markdown content. Fails if the note already exists."
     )]
@@ -359,10 +564,13 @@ impl KimunHandler {
         Parameters(p): Parameters<AppendNoteParams>,
     ) -> Result<CallToolResult, McpError> {
         let vault_path = Self::resolve_path(&p.path);
-        self.vault
+        if let Err(e) = self
+            .vault
             .append_to_note(&vault_path, &p.content, None)
             .await
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        {
+            return vault_err(e);
+        }
         Ok(CallToolResult::success(vec![Content::text(format!(
             "Note saved: {}",
             vault_path
@@ -670,10 +878,13 @@ impl KimunHandler {
             .journal_path()
             .append(&VaultPath::note_path_from(&date_str))
             .absolute();
-        self.vault
+        if let Err(e) = self
+            .vault
             .append_to_note(&vault_path, &p.text, Some(format!("# {}\n\n", date_str)))
             .await
-            .map_err(|e| McpError::internal_error(e.to_string(), None))?;
+        {
+            return vault_err(e);
+        }
 
         Ok(CallToolResult::success(vec![Content::text(format!(
             "Note saved: {}",
@@ -706,7 +917,9 @@ impl KimunHandler {
         )]))
     }
 
-    #[tool(description = "Return the content chunks (sections) of a note as JSON.")]
+    #[tool(
+        description = "Return the content chunks (sections) of a note, each after its heading path. Without section, every chunk comes back. To read one part of a long note, pass section with a heading name: only the chunks under that heading come back, its subsections included (case does not matter). Pass an empty section to list the headings of the note, with no body text."
+    )]
     async fn get_chunks(
         &self,
         Parameters(p): Parameters<ChunksParams>,
@@ -718,24 +931,34 @@ impl KimunHandler {
             .await
             .map_err(|e| McpError::internal_error(e.to_string(), None))?;
 
-        let mut lines: Vec<String> = Vec::new();
-        for chunks in chunks_map.values() {
-            for chunk in chunks {
-                let breadcrumb = chunk
-                    .breadcrumb
-                    .replace(kimun_core::note::BREADCRUMB_SEP, " > ");
-                lines.push(format!("[{}] {}", breadcrumb, chunk.text.trim()));
-            }
-        }
-
-        if lines.is_empty() {
+        let chunks: Vec<&ContentChunk> = chunks_map.values().flatten().collect();
+        if chunks.is_empty() {
             return Ok(CallToolResult::success(vec![Content::text(
                 "No chunks found.",
             )]));
         }
-        Ok(CallToolResult::success(vec![Content::text(
-            lines.join("\n\n"),
-        )]))
+        let text = match p.section.as_deref().map(str::trim) {
+            None => chunk_lines(&chunks),
+            Some("") => {
+                heading_lines(&chunks).unwrap_or_else(|| "This note has no headings.".to_string())
+            }
+            Some(name) => {
+                let picked: Vec<&ContentChunk> = chunks
+                    .iter()
+                    .copied()
+                    .filter(|c| breadcrumb_has(c, name))
+                    .collect();
+                if picked.is_empty() {
+                    let headings = heading_lines(&chunks)
+                        .unwrap_or_else(|| "This note has no headings.".to_string());
+                    return Ok(CallToolResult::error(vec![Content::text(format!(
+                        "No section named \"{name}\". Headings of this note:\n{headings}"
+                    ))]));
+                }
+                chunk_lines(&picked)
+            }
+        };
+        Ok(CallToolResult::success(vec![Content::text(text)]))
     }
 
     #[tool(
@@ -803,11 +1026,7 @@ impl KimunHandler {
                 "Note renamed: {} → {}",
                 from, to
             ))])),
-            Err(e) if e.is_user_error() => Ok(CallToolResult::error(vec![Content::text(format!(
-                "Note not found or destination already exists: {} → {}",
-                from, to
-            ))])),
-            Err(e) => Err(McpError::internal_error(e.to_string(), None)),
+            Err(e) => rename_err(e, &from, &to),
         }
     }
 
@@ -826,11 +1045,7 @@ impl KimunHandler {
                 "Note moved: {} → {}",
                 from, to
             ))])),
-            Err(e) if e.is_user_error() => Ok(CallToolResult::error(vec![Content::text(format!(
-                "Note not found or destination already exists: {} → {}",
-                from, to
-            ))])),
-            Err(e) => Err(McpError::internal_error(e.to_string(), None)),
+            Err(e) => rename_err(e, &from, &to),
         }
     }
 
@@ -1086,6 +1301,160 @@ mod tests {
         vault.validate_and_init().await.unwrap();
         let handler = KimunHandler::new(vault);
         (handler, dir)
+    }
+
+    /// A handler over a vault with source protection on and a wiki declared.
+    /// `/sources/a` exists and is protected.
+    async fn make_protected_handler() -> (KimunHandler, TempDir) {
+        let dir = TempDir::new().unwrap();
+        let vault = NoteVault::new(
+            VaultConfig::new(crate::test_support::sys(dir.path())).with_protected_sources(true),
+        )
+        .await
+        .unwrap();
+        vault.validate_and_init().await.unwrap();
+        vault
+            .wiki_init(kimun_core::WikiInitOptions::default())
+            .await
+            .unwrap();
+        vault
+            .create_note(&VaultPath::note_path_from("/sources/a"), "# A\n\nraw text")
+            .await
+            .unwrap();
+        (KimunHandler::new(vault), dir)
+    }
+
+    #[tokio::test]
+    async fn append_note_on_a_protected_source_is_a_recoverable_error() {
+        let (handler, _dir) = make_protected_handler().await;
+        let result = handler
+            .append_note(Parameters(AppendNoteParams {
+                path: "/sources/a".to_string(),
+                content: "more".to_string(),
+            }))
+            .await
+            .expect("a protection refusal is a tool error, not a protocol error");
+        assert!(!is_success(&result));
+        assert!(result_text(&result).contains(".kimun/wiki.toml"));
+    }
+
+    #[tokio::test]
+    async fn rename_note_on_a_protected_source_names_the_protection_not_a_missing_note() {
+        let (handler, _dir) = make_protected_handler().await;
+        let result = handler
+            .rename_note(Parameters(RenameNoteParams {
+                path: "/sources/a".to_string(),
+                new_name: "b".to_string(),
+            }))
+            .await
+            .unwrap();
+        assert!(!is_success(&result));
+        let text = result_text(&result);
+        assert!(text.contains(".kimun/wiki.toml"), "{text}");
+        assert!(!text.contains("not found"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn move_note_on_a_protected_source_names_the_protection() {
+        let (handler, _dir) = make_protected_handler().await;
+        let result = handler
+            .move_note(Parameters(MoveNoteParams {
+                path: "/sources/a".to_string(),
+                new_path: "/elsewhere/a".to_string(),
+            }))
+            .await
+            .unwrap();
+        assert!(!is_success(&result));
+        let text = result_text(&result);
+        assert!(text.contains(".kimun/wiki.toml"), "{text}");
+        assert!(!text.contains("not found"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn rename_of_a_page_that_a_source_links_to_names_the_link_reason() {
+        let (handler, _dir) = make_protected_handler().await;
+        handler
+            .create_note(Parameters(CreateNoteParams {
+                path: "/wiki/page".to_string(),
+                content: "# Page\n\nbody".to_string(),
+            }))
+            .await
+            .unwrap();
+        handler
+            .vault
+            .create_note(
+                &VaultPath::note_path_from("/sources/linker"),
+                "# Linker\n\nsee [[page]]",
+            )
+            .await
+            .unwrap();
+        let result = handler
+            .rename_note(Parameters(RenameNoteParams {
+                path: "/wiki/page".to_string(),
+                new_name: "renamed".to_string(),
+            }))
+            .await
+            .unwrap();
+        assert!(!is_success(&result));
+        let text = result_text(&result);
+        assert!(text.contains("would rewrite a link"), "{text}");
+        assert!(text.contains("linker"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn journal_with_a_malformed_declaration_is_a_recoverable_error() {
+        let (handler, dir) = make_protected_handler().await;
+        std::fs::write(
+            dir.path().join(".kimun").join("wiki.toml"),
+            "not_a_known_key = 1\n",
+        )
+        .unwrap();
+        let result = handler
+            .journal(Parameters(JournalParams {
+                text: "entry".to_string(),
+                date: Some("2026-01-02".to_string()),
+            }))
+            .await
+            .expect("a bad declaration is a tool error, not a protocol error");
+        assert!(!is_success(&result));
+        assert!(result_text(&result).contains(".kimun/wiki.toml"));
+    }
+
+    #[tokio::test]
+    async fn rename_note_still_says_not_found_for_a_missing_note() {
+        let (handler, _dir) = make_handler().await;
+        let result = handler
+            .rename_note(Parameters(RenameNoteParams {
+                path: "ghost".to_string(),
+                new_name: "other".to_string(),
+            }))
+            .await
+            .unwrap();
+        assert!(!is_success(&result));
+        assert!(result_text(&result).contains("Note not found or destination already exists"));
+    }
+
+    #[tokio::test]
+    async fn rename_note_still_says_destination_exists_for_a_taken_name() {
+        let (handler, _dir) = make_handler().await;
+        for name in ["one", "two"] {
+            handler
+                .create_note(Parameters(CreateNoteParams {
+                    path: name.to_string(),
+                    content: "# N\n\nbody".to_string(),
+                }))
+                .await
+                .unwrap();
+        }
+        let result = handler
+            .rename_note(Parameters(RenameNoteParams {
+                path: "one".to_string(),
+                new_name: "two".to_string(),
+            }))
+            .await
+            .unwrap();
+        assert!(!is_success(&result));
+        assert!(result_text(&result).contains("Note not found or destination already exists"));
     }
 
     async fn set_prop(
@@ -1930,6 +2299,7 @@ mod tests {
         let result = handler
             .get_chunks(Parameters(ChunksParams {
                 path: "chunked".to_string(),
+                section: None,
             }))
             .await
             .unwrap();
@@ -1949,10 +2319,130 @@ mod tests {
         let result = handler
             .get_chunks(Parameters(ChunksParams {
                 path: "missing/note".to_string(),
+                section: None,
             }))
             .await;
         // Just verify it returned something without panicking
         let _ = result;
+    }
+
+    /// A note with nested headings, for the `section` tests.
+    const SECTIONED: &str = "# Title\n\n## Alpha\n\ntext of alpha\n\n### Alpha child\n\ntext of the child\n\n## Beta\n\ntext of beta";
+
+    async fn chunks_of(
+        handler: &KimunHandler,
+        path: &str,
+        section: Option<&str>,
+    ) -> CallToolResult {
+        handler
+            .get_chunks(Parameters(ChunksParams {
+                path: path.to_string(),
+                section: section.map(str::to_string),
+            }))
+            .await
+            .unwrap()
+    }
+
+    async fn sectioned_handler() -> (KimunHandler, tempfile::TempDir) {
+        let (handler, dir) = make_handler().await;
+        handler
+            .create_note(Parameters(CreateNoteParams {
+                path: "sectioned".to_string(),
+                content: SECTIONED.to_string(),
+            }))
+            .await
+            .unwrap();
+        (handler, dir)
+    }
+
+    #[tokio::test]
+    async fn get_chunks_with_a_section_returns_only_that_section_and_its_children() {
+        let (handler, _dir) = sectioned_handler().await;
+        let result = chunks_of(&handler, "sectioned", Some("Alpha")).await;
+        assert!(is_success(&result));
+        let text = plain_text(&result);
+        assert!(text.contains("text of alpha"), "{text}");
+        assert!(text.contains("text of the child"), "{text}");
+        assert!(!text.contains("text of beta"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn get_chunks_section_matches_a_child_heading_alone() {
+        let (handler, _dir) = sectioned_handler().await;
+        let text = plain_text(&chunks_of(&handler, "sectioned", Some("Alpha child")).await);
+        assert!(text.contains("text of the child"), "{text}");
+        assert!(!text.contains("text of alpha"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn get_chunks_section_ignores_case_and_surrounding_spaces() {
+        let (handler, _dir) = sectioned_handler().await;
+        let text = plain_text(&chunks_of(&handler, "sectioned", Some("  bETa ")).await);
+        assert!(text.contains("text of beta"), "{text}");
+        assert!(!text.contains("text of alpha"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn get_chunks_section_accepts_a_heading_path_from_the_listing() {
+        let (handler, _dir) = sectioned_handler().await;
+        let listing = plain_text(&chunks_of(&handler, "sectioned", Some("")).await);
+        assert!(listing.contains("Title > Alpha > Alpha child"), "{listing}");
+        let text = plain_text(
+            &chunks_of(&handler, "sectioned", Some("Title > Alpha > Alpha child")).await,
+        );
+        assert!(text.contains("text of the child"), "{text}");
+        assert!(!text.contains("text of alpha"), "{text}");
+        let text = plain_text(&chunks_of(&handler, "sectioned", Some(" title>ALPHA ")).await);
+        assert!(text.contains("text of alpha"), "{text}");
+        assert!(text.contains("text of the child"), "{text}");
+        assert!(!text.contains("text of beta"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn get_chunks_with_an_unknown_section_path_is_an_error() {
+        let (handler, _dir) = sectioned_handler().await;
+        for name in [
+            "Title > Gamma",
+            "Alpha > Alpha child",
+            "Title > Alpha > Beta",
+        ] {
+            let result = chunks_of(&handler, "sectioned", Some(name)).await;
+            assert_eq!(result.is_error, Some(true), "{name}");
+            let text = plain_text(&result);
+            assert!(text.contains("No section named"), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn get_chunks_with_an_unknown_section_is_an_error_that_lists_the_headings() {
+        let (handler, _dir) = sectioned_handler().await;
+        let result = chunks_of(&handler, "sectioned", Some("Gamma")).await;
+        assert_eq!(result.is_error, Some(true));
+        let text = plain_text(&result);
+        assert!(text.contains("No section named \"Gamma\""), "{text}");
+        for heading in ["Title", "Alpha", "Alpha child", "Beta"] {
+            assert!(text.contains(heading), "{heading} missing: {text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn get_chunks_with_an_empty_section_lists_the_headings_without_the_text() {
+        let (handler, _dir) = sectioned_handler().await;
+        let result = chunks_of(&handler, "sectioned", Some("")).await;
+        assert!(is_success(&result));
+        let text = plain_text(&result);
+        assert!(text.contains("Title > Alpha > Alpha child"), "{text}");
+        assert!(text.contains("Title > Beta"), "{text}");
+        assert!(!text.contains("text of"), "no body text: {text}");
+    }
+
+    #[tokio::test]
+    async fn get_chunks_without_a_section_still_returns_every_chunk() {
+        let (handler, _dir) = sectioned_handler().await;
+        let text = plain_text(&chunks_of(&handler, "sectioned", None).await);
+        for body in ["text of alpha", "text of the child", "text of beta"] {
+            assert!(text.contains(body), "{body} missing: {text}");
+        }
     }
 
     // ---- Resource tests ----
@@ -2338,5 +2828,261 @@ mod tests {
             "should not include journal: {}",
             text
         );
+    }
+
+    // ---- wiki tools ----
+
+    /// A handler over a vault with the test fetch policy. `declared` runs
+    /// wiki_init first. `protected` turns source protection on.
+    async fn wiki_handler(declared: bool, protected: bool) -> (KimunHandler, TempDir) {
+        let dir = TempDir::new().unwrap();
+        let vault = NoteVault::new(
+            VaultConfig::new(crate::test_support::sys(dir.path()))
+                .with_protected_sources(protected),
+        )
+        .await
+        .unwrap();
+        vault.validate_and_init().await.unwrap();
+        let handler =
+            KimunHandler::new(vault).with_fetch_policy(crate::clip::FetchPolicy::for_tests());
+        if declared {
+            let result = handler
+                .wiki_init(Parameters(WikiInitParams::default()))
+                .await
+                .unwrap();
+            assert!(is_success(&result), "{}", plain_text(&result));
+        }
+        (handler, dir)
+    }
+
+    #[tokio::test]
+    async fn wiki_tools_are_listed_with_descriptions_that_name_the_precondition() {
+        let (handler, _dir) = make_handler().await;
+        let tools = handler.tool_router.list_all();
+        let find = |name: &str| {
+            tools
+                .iter()
+                .find(|t| t.name == name)
+                .unwrap_or_else(|| panic!("no tool {name}"))
+        };
+        let desc = |name: &str| find(name).description.as_ref().unwrap().to_string();
+        assert!(desc("wiki_init").contains("Call it first"));
+        for name in ["wiki_catalogue", "wiki_stamp", "wiki_clip"] {
+            let d = desc(name);
+            assert!(d.contains("Needs a declared wiki"), "{name}: {d}");
+            assert!(d.contains("wiki_init"), "{name}: {d}");
+        }
+        assert!(desc("wiki_clip").contains("https"));
+        assert!(desc("wiki_check").contains("succeeds even when it finds problems"));
+        let open_world = |name: &str| {
+            find(name)
+                .annotations
+                .as_ref()
+                .and_then(|a| a.open_world_hint)
+        };
+        assert_eq!(open_world("wiki_clip"), Some(true));
+        let destructive = |name: &str| {
+            find(name)
+                .annotations
+                .as_ref()
+                .and_then(|a| a.destructive_hint)
+        };
+        assert_eq!(destructive("wiki_init"), Some(false));
+        assert_eq!(destructive("wiki_stamp"), Some(false));
+    }
+
+    #[tokio::test]
+    async fn wiki_init_creates_the_structure_and_a_second_call_keeps_it() {
+        let (handler, dir) = wiki_handler(false, false).await;
+        let first = handler
+            .wiki_init(Parameters(WikiInitParams {
+                sources: Some("raw".to_string()),
+                wiki: None,
+            }))
+            .await
+            .unwrap();
+        assert!(is_success(&first));
+        let text = plain_text(&first);
+        assert!(text.contains("created"), "{text}");
+        assert!(dir.path().join("raw").is_dir());
+        assert!(dir.path().join("wiki").is_dir());
+        let second = handler
+            .wiki_init(Parameters(WikiInitParams {
+                sources: Some("raw".to_string()),
+                wiki: None,
+            }))
+            .await
+            .unwrap();
+        let text = plain_text(&second);
+        assert!(text.contains("kept") && !text.contains("created"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn wiki_check_reports_problems_as_success_with_the_cli_text() {
+        let (handler, _dir) = wiki_handler(true, false).await;
+        handler
+            .vault
+            .create_note(
+                &VaultPath::note_path_from("/wiki/page"),
+                "# Page\n\n[[no such note]]\n",
+            )
+            .await
+            .unwrap();
+        let result = handler.wiki_check().await.unwrap();
+        assert!(is_success(&result));
+        let text = plain_text(&result);
+        assert!(text.contains("problem  unresolved_link  "), "{text}");
+        let report = handler.vault.wiki_check().await.unwrap();
+        assert_eq!(text, crate::cli::commands::wiki::check_text(&report));
+    }
+
+    #[tokio::test]
+    async fn wiki_catalogue_respects_limit_and_prints_the_more_line() {
+        let (handler, _dir) = wiki_handler(true, false).await;
+        for n in ["a", "b", "c"] {
+            handler
+                .vault
+                .create_note(
+                    &VaultPath::note_path_from(format!("/wiki/{n}")),
+                    &format!("---\nsummary: Page {n}\n---\n# Page {n}\n"),
+                )
+                .await
+                .unwrap();
+        }
+        let result = handler
+            .wiki_catalogue(Parameters(WikiCatalogueParams { limit: Some(1) }))
+            .await
+            .unwrap();
+        assert!(is_success(&result));
+        let text = plain_text(&result);
+        assert!(
+            text.contains("Page a") && !text.contains("Page b"),
+            "{text}"
+        );
+        assert!(text.trim_end().ends_with("2 more pages"), "{text}");
+        let all = handler
+            .wiki_catalogue(Parameters(WikiCatalogueParams::default()))
+            .await
+            .unwrap();
+        assert!(plain_text(&all).contains("Page c"));
+    }
+
+    #[tokio::test]
+    async fn wiki_stamp_stamps_and_reports_skipped_sources() {
+        let (handler, dir) = wiki_handler(true, false).await;
+        std::fs::write(dir.path().join("sources/a.md"), "# A\n\ntext\n").unwrap();
+        std::fs::write(
+            dir.path().join("sources/b.md"),
+            "---\nkey: [unclosed\n---\nbody\n",
+        )
+        .unwrap();
+        let result = handler.wiki_stamp().await.unwrap();
+        assert!(
+            is_success(&result),
+            "a skipped source is not a tool failure"
+        );
+        let text = plain_text(&result);
+        assert!(text.contains("/sources/a\n"), "{text}");
+        assert!(text.contains("skipped  /sources/b  "), "{text}");
+        let stamped = handler
+            .vault
+            .get_note_text(&VaultPath::note_path_from("/sources/a"))
+            .await
+            .unwrap();
+        assert!(stamped.contains("content_hash:"), "{stamped}");
+    }
+
+    #[tokio::test]
+    async fn wiki_clip_saves_a_source_from_a_local_page_with_the_test_policy() {
+        use crate::clip::test_server::{ok_page, serve};
+        let (handler, _dir) = wiki_handler(true, false).await;
+        let server = serve(false, |_| {
+            vec![ok_page(
+                "<html><head><title>My Post</title></head><body><p>Hello there, this is a page.</p></body></html>",
+            )]
+        });
+        let url = format!("{}/post", server.base);
+        let result = handler
+            .wiki_clip(Parameters(WikiClipParams { url: url.clone() }))
+            .await
+            .unwrap();
+        assert!(is_success(&result), "{}", plain_text(&result));
+        let text = plain_text(&result);
+        assert!(text.starts_with("Saved /sources/"), "{text}");
+        assert!(text.contains("Title: My Post"), "{text}");
+        assert!(text.contains(" words)"), "{text}");
+        let report = handler.vault.wiki_check().await.unwrap();
+        assert_eq!(report.problems(), 0, "{:?}", report.findings);
+    }
+
+    #[tokio::test]
+    async fn wiki_clip_refuses_http_with_a_recoverable_error() {
+        let (handler, _dir) = wiki_handler(true, false).await;
+        // The strict policy, as the server uses it.
+        let handler = handler.with_fetch_policy(crate::clip::FetchPolicy::strict());
+        let result = handler
+            .wiki_clip(Parameters(WikiClipParams {
+                url: "http://example.com/page".to_string(),
+            }))
+            .await
+            .unwrap();
+        assert!(!is_success(&result));
+        assert!(
+            plain_text(&result).contains("https"),
+            "{}",
+            plain_text(&result)
+        );
+    }
+
+    #[tokio::test]
+    async fn wiki_catalogue_and_stamp_without_a_declaration_are_recoverable_errors_with_the_message()
+     {
+        let (handler, _dir) = wiki_handler(false, false).await;
+        let catalogue = handler
+            .wiki_catalogue(Parameters(WikiCatalogueParams::default()))
+            .await
+            .unwrap();
+        let stamp = handler.wiki_stamp().await.unwrap();
+        let clip = handler
+            .wiki_clip(Parameters(WikiClipParams {
+                url: "https://example.com/".to_string(),
+            }))
+            .await
+            .unwrap();
+        for result in [catalogue, stamp, clip] {
+            assert!(!is_success(&result));
+            assert!(
+                plain_text(&result).contains("wiki init"),
+                "{}",
+                plain_text(&result)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn wiki_tools_on_a_protected_vault_work() {
+        use crate::clip::test_server::{ok_page, serve};
+        let (handler, dir) = wiki_handler(true, true).await;
+        // A source written outside the tools, as a person would add one.
+        std::fs::write(dir.path().join("sources/a.md"), "# A\n\ntext\n").unwrap();
+        let stamp = handler.wiki_stamp().await.unwrap();
+        assert!(is_success(&stamp), "{}", plain_text(&stamp));
+        let server = serve(false, |_| {
+            vec![ok_page(
+                "<html><body><p>Hello there, a page.</p></body></html>",
+            )]
+        });
+        let clip = handler
+            .wiki_clip(Parameters(WikiClipParams {
+                url: format!("{}/x", server.base),
+            }))
+            .await
+            .unwrap();
+        assert!(is_success(&clip), "{}", plain_text(&clip));
+        let again = handler
+            .wiki_init(Parameters(WikiInitParams::default()))
+            .await
+            .unwrap();
+        assert!(is_success(&again), "{}", plain_text(&again));
     }
 }

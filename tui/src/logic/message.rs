@@ -212,6 +212,22 @@ pub enum AppMessage {
     /// An async result addressed to the SEM (semantic search) drawer view.
     Semantic(SemanticData),
 
+    /// The Set up wiki leader job ended with this result.
+    WikiSetupDone(Result<crate::logic::wiki_settings::PaletteOutcome, String>),
+
+    /// The Preferences Wiki section read the declaration of the vault at
+    /// `workspace`. The section drops it when it names another vault now.
+    WikiLoaded {
+        workspace: kimun_core::system::SystemPath,
+        loaded: crate::logic::wiki_settings::Loaded,
+    },
+    /// The Preferences Wiki section applied its draft to the vault at
+    /// `workspace`: the report lines, or the core's error.
+    WikiApplied {
+        workspace: kimun_core::system::SystemPath,
+        result: Result<Vec<String>, String>,
+    },
+
     /// An indexing pass ended (see `startup::IndexOutcome`).
     VaultIndexed(crate::logic::startup::IndexOutcome),
 

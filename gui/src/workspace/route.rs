@@ -128,13 +128,13 @@ impl Workspace {
                 self.resize_block()
             }
             LeaderRoute::Job(LeaderJob::TogglePin(_) | LeaderJob::JumpToPinned(_))
-            | LeaderRoute::Job(LeaderJob::Reindex)
+            | LeaderRoute::Job(LeaderJob::Reindex | LeaderJob::WikiSetup)
                 if has_vault =>
             {
                 None
             }
             LeaderRoute::Job(LeaderJob::TogglePin(_) | LeaderJob::JumpToPinned(_))
-            | LeaderRoute::Job(LeaderJob::Reindex) => Some(NO_WORKSPACE),
+            | LeaderRoute::Job(LeaderJob::Reindex | LeaderJob::WikiSetup) => Some(NO_WORKSPACE),
             // Leader `v u`: the update dialog or a manual check, vault or not.
             LeaderRoute::Job(LeaderJob::CheckUpdates) => None,
             LeaderRoute::Soon(_) => Some(SOON),
@@ -232,6 +232,7 @@ impl Workspace {
             LeaderRoute::Save => self.save_note(cx),
             LeaderRoute::Layout(step) => self.layout_step(step, window, cx),
             LeaderRoute::Job(LeaderJob::CheckUpdates) => self.check_for_updates(window, cx),
+            LeaderRoute::Job(LeaderJob::WikiSetup) => self.run_wiki_setup(window, cx),
             LeaderRoute::Job(job) => self.run_leader_job(job, cx),
             LeaderRoute::NoNoteOpen => self.flash("No note open", cx),
             LeaderRoute::Overlay(OverlayOpen::CommandPalette) => self.open_palette(window, cx),
@@ -350,6 +351,8 @@ impl Workspace {
             }
             // Needs the window (`perform_route` runs it).
             LeaderJob::CheckUpdates => {}
+            // Needs the window (`perform_route` runs it).
+            LeaderJob::WikiSetup => {}
         }
     }
 }

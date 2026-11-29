@@ -46,6 +46,7 @@ pub enum LeaderAction {
     // +vault
     VaultSwitch,
     VaultReindex,
+    VaultWikiSetup,
     VaultConfig,
     VaultTheme,
     VaultPreferences,
@@ -115,7 +116,7 @@ impl LeaderAction {
             LeaderAction::FindSaved => "find.saved",
             LeaderAction::FindHeadings => "find.headings",
             LeaderAction::NoteNew => "note.new",
-            LeaderAction::NoteNewDirectory => "note.new_directory",
+            LeaderAction::NoteNewDirectory => "note.new-directory",
             LeaderAction::NoteDaily => "note.daily",
             LeaderAction::NoteFromTemplate => "note.template",
             LeaderAction::NoteRename => "note.rename",
@@ -132,6 +133,7 @@ impl LeaderAction {
             LeaderAction::GitDiff => "git.diff",
             LeaderAction::VaultSwitch => "vault.switch",
             LeaderAction::VaultReindex => "vault.reindex",
+            LeaderAction::VaultWikiSetup => "vault.wiki-setup",
             LeaderAction::VaultConfig => "vault.config",
             LeaderAction::VaultTheme => "vault.theme",
             LeaderAction::VaultPreferences => "vault.settings",
@@ -175,7 +177,7 @@ impl LeaderAction {
     }
 
     /// Every action, for id lookup and docs.
-    pub const ALL: [LeaderAction; 68] = [
+    pub const ALL: [LeaderAction; 69] = [
         LeaderAction::OpenDrawer(DrawerView::Files),
         LeaderAction::OpenDrawer(DrawerView::Find),
         LeaderAction::OpenDrawer(DrawerView::Tags),
@@ -207,6 +209,7 @@ impl LeaderAction {
         LeaderAction::GitDiff,
         LeaderAction::VaultSwitch,
         LeaderAction::VaultReindex,
+        LeaderAction::VaultWikiSetup,
         LeaderAction::VaultConfig,
         LeaderAction::VaultTheme,
         LeaderAction::VaultPreferences,
@@ -257,6 +260,11 @@ impl LeaderAction {
         if id == "vault.preferences" {
             return Some(LeaderAction::VaultPreferences);
         }
+        // "note.new-directory" is the stable id; an earlier release spelled it
+        // with an underscore, and a keymap file can still use that.
+        if id == "note.new_directory" {
+            return Some(LeaderAction::NoteNewDirectory);
+        }
         Self::ALL.into_iter().find(|a| a.id() == id)
     }
 
@@ -289,6 +297,7 @@ impl LeaderAction {
             LeaderAction::GitDiff => "git diff",
             LeaderAction::VaultSwitch => "switch vault",
             LeaderAction::VaultReindex => "reindex",
+            LeaderAction::VaultWikiSetup => "set up wiki",
             LeaderAction::VaultConfig => "config",
             LeaderAction::VaultTheme => "theme picker",
             LeaderAction::VaultPreferences => "preferences",
@@ -515,6 +524,7 @@ pub fn leader_tree() -> LeaderNode {
                         ('t', leaf("theme picker", A::VaultTheme)),
                         ('p', leaf("preferences", A::VaultPreferences)),
                         ('o', leaf("guided setup", A::AppOnboarding)),
+                        ('w', leaf("set up wiki", A::VaultWikiSetup)),
                         ('u', leaf("check for updates", A::AppCheckUpdates)),
                     ],
                 },
@@ -974,6 +984,22 @@ mod tests {
     }
 
     #[test]
+    fn vault_w_is_the_wiki_setup_leaf() {
+        let mut e = LeaderEngine::new();
+        e.start();
+        e.feed('v');
+        assert_eq!(
+            e.feed('w'),
+            LeaderOutcome::Fired(LeaderAction::VaultWikiSetup)
+        );
+        assert_eq!(LeaderAction::VaultWikiSetup.id(), "vault.wiki-setup");
+        let tree = leader_tree();
+        let leaf = tree.child('v').and_then(|g| g.child('w')).unwrap();
+        assert_eq!(leaf.label(), "set up wiki");
+        assert_eq!(LeaderAction::VaultWikiSetup.default_label(), "set up wiki");
+    }
+
+    #[test]
     fn tree_matches_spec_groups() {
         let tree = leader_tree();
         let groups: Vec<char> = tree.children().iter().map(|(k, _)| *k).collect();
@@ -1086,6 +1112,18 @@ mod tests {
         }
         assert_eq!(LeaderAction::from_id("help"), Some(LeaderAction::Help));
         assert_eq!(LeaderAction::from_id("nope"), None);
+        // Every id is lowercase words joined by hyphens, with dots between the
+        // group and the name.
+        for action in LeaderAction::ALL {
+            let id = action.id();
+            assert!(!id.contains('_'), "{id} must use hyphens");
+        }
+        // The old underscore spelling still resolves.
+        assert_eq!(
+            LeaderAction::from_id("note.new_directory"),
+            Some(LeaderAction::NoteNewDirectory)
+        );
+        assert_eq!(LeaderAction::NoteNewDirectory.id(), "note.new-directory");
     }
 
     #[test]

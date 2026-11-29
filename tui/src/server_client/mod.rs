@@ -28,7 +28,7 @@ use dto::{
     JobStatus, LabelRequest, QueryRequest, WireDoc,
 };
 
-pub use dto::{AnswerEvent, AnswerResult, ChunkResult, SearchFilter, WireSection};
+pub use dto::{AnswerEvent, AnswerResult, ChunkResult, SearchFilter, VaultContext, WireSection};
 pub use observer::{DirtyOp, DirtySet, RagObserver};
 pub use reconcile::{ReconcilePlan, diff as reconcile_diff};
 
@@ -104,6 +104,19 @@ pub trait QueryTransport: Send + Sync {
         history: &[(String, String)],
         context_size: Option<ContextSize>,
     ) -> Result<AnswerResult, RagError>;
+
+    /// [`QueryTransport::ask`] with the vault context of the question. The
+    /// default drops the context and runs `ask`, so a stub need not implement
+    /// it.
+    async fn ask_with_context(
+        &self,
+        query: &str,
+        history: &[(String, String)],
+        context_size: Option<ContextSize>,
+        _context: Option<&VaultContext>,
+    ) -> Result<AnswerResult, RagError> {
+        self.ask(query, history, context_size).await
+    }
 
     /// Streamed variant of [`QueryTransport::ask`]. The default runs `ask` and
     /// emits one `Answer` or `Error` event, so a stub need not implement it.
@@ -360,6 +373,7 @@ impl RagClient {
             history: vec![],
             today: None,
             filter: filter.clone(),
+            vault_context: None,
         };
         let resp = self
             .auth(self.http.post(self.url("/api/embeddings")).json(&body))
@@ -380,8 +394,24 @@ impl RagClient {
         history: &[(String, String)],
         context_size: Option<ContextSize>,
     ) -> Result<AnswerResult, RagError> {
+        self.ask_with_context(query, history, context_size, None)
+            .await
+    }
+
+    /// [`Self::ask`] with the vault context of the question. The request
+    /// carries the context when there is one. A stub client hands the context
+    /// to the stub.
+    pub async fn ask_with_context(
+        &self,
+        query: &str,
+        history: &[(String, String)],
+        context_size: Option<ContextSize>,
+        context: Option<&VaultContext>,
+    ) -> Result<AnswerResult, RagError> {
         if let Some(stub) = &self.stub {
-            return stub.ask(query, history, context_size).await;
+            return stub
+                .ask_with_context(query, history, context_size, context)
+                .await;
         }
         let body = answer_request(
             &self.vault_id,
@@ -389,6 +419,7 @@ impl RagClient {
             history,
             context_size,
             chrono::Local::now().date_naive(),
+            context,
         );
         let resp = self
             .auth(self.http.post(self.url("/api/answer")).json(&body))
@@ -411,6 +442,7 @@ impl RagClient {
     /// `REQUEST_TIMEOUT` of the short calls: reqwest's timeout covers reading
     /// the body, and an answer can take minutes. A stream that ends without a
     /// final event (dropped connection, timeout) yields an `Error` event.
+    // `ask_stream` sends no vault context. A host that adopts streaming must add it.
     pub async fn ask_stream(
         &self,
         query: &str,
@@ -426,6 +458,7 @@ impl RagClient {
             history,
             context_size,
             chrono::Local::now().date_naive(),
+            None,
         );
         let resp = self
             .auth(self.http.post(self.url("/api/answer/stream")).json(&body))
@@ -565,14 +598,16 @@ fn label_status(status: u16, body: String) -> Result<(), RagError> {
     }
 }
 
-/// The `/api/answer` request body: the question, its history, and the
-/// client's local date so "yesterday" means the user's yesterday.
+/// The `/api/answer` request body: the question, its history, the client's
+/// local date so "yesterday" means the user's yesterday, and the vault context
+/// when there is one.
 fn answer_request(
     vault_id: &str,
     query: &str,
     history: &[(String, String)],
     context_size: Option<ContextSize>,
     today: chrono::NaiveDate,
+    vault_context: Option<&VaultContext>,
 ) -> QueryRequest {
     QueryRequest {
         vault_id: vault_id.to_string(),
@@ -587,6 +622,7 @@ fn answer_request(
             .collect(),
         today: Some(today.format("%Y-%m-%d").to_string()),
         filter: SearchFilter::default(),
+        vault_context: vault_context.cloned(),
     }
 }
 
@@ -597,11 +633,46 @@ mod tests {
     #[test]
     fn answer_request_carries_the_local_date() {
         let today = chrono::NaiveDate::from_ymd_opt(2026, 11, 25).unwrap();
-        let body = answer_request("v", "q", &[("q1".into(), "a1".into())], None, today);
+        let body = answer_request("v", "q", &[("q1".into(), "a1".into())], None, today, None);
         assert_eq!(body.today.as_deref(), Some("2026-11-25"));
         assert_eq!(body.history.len(), 1);
         let json = serde_json::to_string(&body).unwrap();
         assert!(json.contains(r#""today":"2026-11-25""#), "{json}");
+    }
+
+    #[test]
+    fn answer_request_without_a_context_is_unchanged() {
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 11, 25).unwrap();
+        let history = [("q1".to_string(), "a1".to_string())];
+        let body = answer_request("v", "q", &history, Some(ContextSize::Small), today, None);
+        // The request as it was before the vault context, key for key.
+        let today_request = r#"{"vault_id":"v","query":"q","context_size":"small","history":[{"question":"q1","answer":"a1"}],"today":"2026-11-25"}"#;
+        assert_eq!(serde_json::to_string(&body).unwrap(), today_request);
+    }
+
+    #[test]
+    fn answer_request_with_a_context_carries_it() {
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 11, 25).unwrap();
+        let context = VaultContext {
+            declaration: dto::Declaration {
+                sources: "/sources".into(),
+                wiki: "/wiki".into(),
+                log: "/wiki/log.md".into(),
+                schema: "/wiki/schema.md".into(),
+                required_properties: vec!["summary".into()],
+            },
+            schema: Some("Pages are short.".into()),
+            check: None,
+        };
+        let body = answer_request("v", "q", &[], None, today, Some(&context));
+        let json = serde_json::to_value(&body).unwrap();
+        assert_eq!(
+            json["vault_context"],
+            serde_json::to_value(&context).unwrap()
+        );
+        assert_eq!(json["vault_context"]["declaration"]["wiki"], "/wiki");
+        assert_eq!(json["vault_context"]["schema"], "Pages are short.");
+        assert_eq!(json["today"], "2026-11-25");
     }
 
     #[test]
