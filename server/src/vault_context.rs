@@ -118,6 +118,16 @@ fn one_line(text: &str) -> String {
         .to_string()
 }
 
+/// How early a finding goes in the list. Findings that tell the model a page
+/// may be wrong come first, then the other problems, then notes.
+fn trust_rank(f: &Finding) -> u8 {
+    match f.rule.as_str() {
+        "stale_page" | "source_modified" | "missing_source" => 0,
+        _ if f.severity == "problem" => 1,
+        _ => 2,
+    }
+}
+
 impl VaultContext {
     /// Apply every size limit.
     pub fn capped(mut self) -> Self {
@@ -136,7 +146,7 @@ impl VaultContext {
                 cut_chars(&mut count.rule, MAX_RULE_CHARS);
             }
             // The sort is stable, so the order inside a group stays.
-            check.findings.sort_by_key(|f| f.severity != "problem");
+            check.findings.sort_by_key(trust_rank);
             check.findings.truncate(MAX_FINDINGS);
             for f in &mut check.findings {
                 cut_chars(&mut f.rule, MAX_RULE_CHARS);
@@ -189,9 +199,16 @@ impl VaultContext {
                 out.push_str(&format!("{}: {}\n", one_line(&count.rule), count.count));
             }
             if !check.findings.is_empty() {
-                out.push_str("The first findings, as rule and path:\n");
+                out.push_str("The first findings, as rule, path and severity. \
+                     Only a finding with severity problem is a known problem. \
+                     A finding with severity info is a note.\n");
                 for f in &check.findings {
-                    out.push_str(&format!("{} {}\n", one_line(&f.rule), one_line(&f.path)));
+                    out.push_str(&format!(
+                        "{} {} ({})\n",
+                        one_line(&f.rule),
+                        one_line(&f.path),
+                        one_line(&f.severity)
+                    ));
                 }
             }
         }
@@ -282,6 +299,32 @@ mod tests {
         assert_eq!(out.len(), MAX_FINDINGS);
         assert!(out[..15].iter().all(|f| f.severity == "problem"));
         assert!(out[15..].iter().all(|f| f.severity == "info"));
+    }
+
+    #[test]
+    fn capped_keeps_a_stale_page_among_many_orphans() {
+        let mut findings: Vec<Finding> = (0..25)
+            .map(|i| finding("orphan", "problem", &format!("/wiki/o{i}.md")))
+            .collect();
+        findings.push(finding("stale_page", "problem", "/wiki/old.md"));
+        let mut ctx = context();
+        ctx.check.as_mut().unwrap().findings = findings;
+        let out = ctx.capped().check.unwrap().findings;
+        assert_eq!(out.len(), MAX_FINDINGS);
+        assert_eq!(out[0].rule, "stale_page");
+        assert_eq!(out[1].rule, "orphan");
+    }
+
+    #[test]
+    fn render_shows_the_severity_of_each_finding() {
+        let mut ctx = context();
+        ctx.check.as_mut().unwrap().findings = vec![
+            finding("stale_page", "problem", "/wiki/bees.md"),
+            finding("unstamped", "info", "/sources/a.md"),
+        ];
+        let text = ctx.render();
+        assert!(text.contains("stale_page /wiki/bees.md (problem)"), "{text}");
+        assert!(text.contains("unstamped /sources/a.md (info)"), "{text}");
     }
 
     #[test]

@@ -8,7 +8,7 @@
 
 use std::time::Duration;
 
-use kimun_core::{NoteVault, Severity, WikiDeclaration, WikiReport};
+use kimun_core::{NoteVault, Severity, WikiDeclaration, WikiReport, WikiRule};
 
 // The wire types live with the other request types of the server client.
 pub use crate::server_client::dto::{CheckSummary, Declaration, Finding, RuleCount, VaultContext};
@@ -55,6 +55,16 @@ fn cut_schema(text: String, max: usize) -> String {
     cut
 }
 
+/// How early a finding goes in the summary. Findings that tell the model a
+/// page may be wrong come first, then the other problems, then notes.
+fn trust_rank(rule: WikiRule, severity: Severity) -> u8 {
+    match rule {
+        WikiRule::StalePage | WikiRule::SourceModified | WikiRule::MissingSource => 0,
+        _ if severity == Severity::Problem => 1,
+        _ => 2,
+    }
+}
+
 fn summarize(report: &WikiReport) -> CheckSummary {
     let mut counts: Vec<RuleCount> = Vec::new();
     for finding in &report.findings {
@@ -66,7 +76,7 @@ fn summarize(report: &WikiReport) -> CheckSummary {
     }
     let mut findings: Vec<&kimun_core::WikiFinding> = report.findings.iter().collect();
     // The sort is stable, so the order of the report stays inside a group.
-    findings.sort_by_key(|f| f.severity != Severity::Problem);
+    findings.sort_by_key(|f| trust_rank(f.rule, f.severity));
     let findings = findings
         .into_iter()
         .take(MAX_FINDINGS)
@@ -295,6 +305,31 @@ mod tests {
         assert!(total > MAX_FINDINGS, "counts cover all findings: {total}");
         let unstamped = check.counts.iter().find(|c| c.rule == "unstamped").unwrap();
         assert_eq!(unstamped.count, 15);
+    }
+
+    #[test]
+    fn a_stale_page_survives_the_cap_among_many_orphans() {
+        use kimun_core::WikiFinding;
+        let finding = |rule: WikiRule, name: &str| WikiFinding {
+            rule,
+            severity: Severity::Problem,
+            path: VaultPath::new(format!("/wiki/{name}.md")),
+            message: String::new(),
+        };
+        let mut findings: Vec<WikiFinding> = (0..25)
+            .map(|i| finding(WikiRule::Orphan, &format!("o{i}")))
+            .collect();
+        findings.push(finding(WikiRule::StalePage, "old"));
+        let report = WikiReport {
+            declared: true,
+            notes_checked: 26,
+            findings,
+        };
+        let summary = summarize(&report);
+        assert_eq!(summary.findings.len(), MAX_FINDINGS);
+        assert_eq!(summary.findings[0].rule, "stale_page");
+        assert_eq!(summary.findings[0].path, "/wiki/old.md");
+        assert_eq!(summary.findings[1].rule, "orphan");
     }
 
     #[tokio::test]
