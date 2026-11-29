@@ -5,11 +5,12 @@
 
 use std::sync::Arc;
 
-use kimun_core::NoteVault;
+use kimun_core::{NoteVault, VaultAction};
 
 use crate::logic::message::{AppMessage, AppTx, AskData};
 use crate::server_client::RagClient;
 
+use super::actions::ActionGroup;
 use super::role::note_role;
 use super::vault_context::BuiltContext;
 use super::{AskSource, ContextSlot};
@@ -19,13 +20,14 @@ use super::{AskSource, ContextSlot};
 /// [`AskSource::from_chunk`] (so a `0` wire ordinal becomes the 1-based
 /// position). The request carries the vault context when there is one. With
 /// a context, each source gets the role of its note from the declaration. A
-/// failure is the error's display text.
+/// failure is the error's display text. The proposals of the reply become the
+/// action group of the turn, `None` when there is none.
 pub async fn answer(
     client: &RagClient,
     question: &str,
     history: &[(String, String)],
     context: Option<&BuiltContext>,
-) -> Result<(String, Vec<AskSource>), String> {
+) -> Result<(String, Vec<AskSource>, Option<ActionGroup>), String> {
     client
         .ask_with_context(question, history, None, context.map(|c| &c.context))
         .await
@@ -42,7 +44,8 @@ pub async fn answer(
                     source
                 })
                 .collect();
-            (a.answer, sources)
+            let actions = ActionGroup::from_proposals(a.proposals, a.proposals_dropped);
+            (a.answer, sources, actions)
         })
         .map_err(|e| e.to_string())
 }
@@ -69,8 +72,48 @@ pub async fn ask(
         Some(vault) => slot.get_or_build(vault).await,
         None => None,
     };
-    let result = answer(&client, &question, &history, context.as_deref()).await;
-    let _ = tx.send(AppMessage::Ask(AskData::AnswerReady { turn_id, result }));
+    let (result, actions) = match answer(&client, &question, &history, context.as_deref()).await {
+        Ok((text, sources, actions)) => (Ok((text, sources)), actions),
+        Err(e) => (Err(e), None),
+    };
+    let _ = tx.send(AppMessage::Ask(AskData::AnswerReady {
+        turn_id,
+        result,
+        actions,
+    }));
+}
+
+/// Run the ticked actions of turn `turn_id` through core, in order, and stop at
+/// the first failure. Delivers one `AskData::ActionsDone` with a result for each
+/// item that ran; the items after a failure are absent. Every write goes through
+/// `NoteVault::apply_action`, which forces a backup and source protection.
+pub async fn run_actions(
+    vault: Arc<NoteVault>,
+    turn_id: u64,
+    items: Vec<(usize, VaultAction)>,
+    tx: AppTx,
+) {
+    let mut results = Vec::with_capacity(items.len());
+    for (index, action) in items {
+        let result = vault.apply_action(&action).await.map_err(|e| e.to_string());
+        let failed = result.is_err();
+        results.push((index, result));
+        if failed {
+            break;
+        }
+    }
+    let _ = tx.send(AppMessage::Ask(AskData::ActionsDone { turn_id, results }));
+}
+
+/// Start [`run_actions`] on the tokio runtime. The screen calls it with the items
+/// from `ActionGroup::begin`.
+pub fn spawn_run_actions(
+    vault: Arc<NoteVault>,
+    turn_id: u64,
+    items: Vec<(usize, VaultAction)>,
+    tx: AppTx,
+) {
+    tokio::spawn(run_actions(vault, turn_id, items, tx));
 }
 
 #[cfg(test)]
@@ -167,7 +210,9 @@ mod tests {
         )
         .await;
 
-        let Some(AppMessage::Ask(AskData::AnswerReady { turn_id, result })) = rx.recv().await
+        let Some(AppMessage::Ask(AskData::AnswerReady {
+            turn_id, result, ..
+        })) = rx.recv().await
         else {
             panic!("expected AnswerReady");
         };
@@ -201,7 +246,9 @@ mod tests {
         )
         .await;
 
-        let Some(AppMessage::Ask(AskData::AnswerReady { turn_id, result })) = rx.recv().await
+        let Some(AppMessage::Ask(AskData::AnswerReady {
+            turn_id, result, ..
+        })) = rx.recv().await
         else {
             panic!("expected AnswerReady");
         };
@@ -397,7 +444,7 @@ mod tests {
         let context = crate::ask::vault_context::build(&vault, CHECK_LIMIT)
             .await
             .expect("a wiki has a context");
-        let (_, sources) = answer(&client(mixed_reply()), "why?", &[], Some(&context))
+        let (_, sources, _) = answer(&client(mixed_reply()), "why?", &[], Some(&context))
             .await
             .expect("ok");
         assert_eq!(
@@ -408,7 +455,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_plain_vault_marks_nothing() {
-        let (_, sources) = answer(&client(mixed_reply()), "why?", &[], None)
+        let (_, sources, _) = answer(&client(mixed_reply()), "why?", &[], None)
             .await
             .expect("ok");
         assert_eq!(roles(&sources), vec![None, None, None, None]);
@@ -431,5 +478,156 @@ mod tests {
         .await;
         assert!(rx.recv().await.is_some());
         assert_eq!(*stub.contexts.lock().unwrap(), vec![None]);
+    }
+
+    /// A vault in a temp dir that the test keeps, with backups off so a backup
+    /// can only come from `apply_action`.
+    async fn dir_vault() -> (tempfile::TempDir, Arc<NoteVault>) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let vault = NoteVault::new(
+            kimun_core::VaultConfig::new(crate::test_support::sys(dir.path())).with_backup(false),
+        )
+        .await
+        .unwrap();
+        vault.validate_and_init().await.unwrap();
+        (dir, Arc::new(vault))
+    }
+
+    fn np(s: &str) -> VaultPath {
+        VaultPath::note_path_from(s)
+    }
+
+    async fn done(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<AppMessage>,
+    ) -> (u64, Vec<(usize, Result<(), String>)>) {
+        let Some(AppMessage::Ask(AskData::ActionsDone { turn_id, results })) = rx.recv().await
+        else {
+            panic!("expected ActionsDone");
+        };
+        (turn_id, results)
+    }
+
+    #[tokio::test]
+    async fn run_actions_runs_in_order_and_stops_at_the_first_failure() {
+        let (_dir, vault) = dir_vault().await;
+        vault.create_note(&np("taken"), "x").await.unwrap();
+        let items = vec![
+            (
+                0,
+                VaultAction::CreateNote {
+                    path: np("a"),
+                    text: "one".into(),
+                },
+            ),
+            (
+                2,
+                VaultAction::AppendNote {
+                    path: np("a"),
+                    text: "two".into(),
+                },
+            ),
+            (
+                3,
+                VaultAction::RenameNote {
+                    from: np("a"),
+                    to: np("taken"),
+                },
+            ),
+            (
+                5,
+                VaultAction::CreateNote {
+                    path: np("never"),
+                    text: "no".into(),
+                },
+            ),
+        ];
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        run_actions(vault.clone(), 7, items, tx).await;
+        let (turn_id, results) = done(&mut rx).await;
+        assert_eq!(turn_id, 7);
+        let idx: Vec<usize> = results.iter().map(|(i, _)| *i).collect();
+        assert_eq!(idx, vec![0, 2, 3]);
+        assert!(results[0].1.is_ok() && results[1].1.is_ok());
+        assert!(results[2].1.is_err());
+        assert!(vault.get_note_text(&np("a")).await.unwrap().contains("two"));
+        assert!(!vault.exists(&np("never")).await);
+        assert!(rx.try_recv().is_err(), "exactly one message");
+    }
+
+    #[tokio::test]
+    async fn run_actions_makes_a_backup_for_an_append() {
+        let (dir, vault) = dir_vault().await;
+        vault.create_note(&np("n"), "one\n").await.unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let items = vec![(
+            0,
+            VaultAction::AppendNote {
+                path: np("n"),
+                text: "two".into(),
+            },
+        )];
+        run_actions(vault, 1, items, tx).await;
+        let (_, results) = done(&mut rx).await;
+        assert!(results[0].1.is_ok());
+        let mut count = 0;
+        let mut stack = vec![dir.path().join(".kimun").join("backups")];
+        while let Some(d) = stack.pop() {
+            for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
+                if e.path().is_dir() {
+                    stack.push(e.path());
+                } else {
+                    count += 1;
+                }
+            }
+        }
+        assert!(count >= 1, "an append leaves a backup");
+    }
+
+    #[tokio::test]
+    async fn an_answer_with_proposals_carries_its_group() {
+        use crate::server_client::ProposedAction;
+        let stub = Arc::new(Stub {
+            reply: Some(("ok".into(), vec![])),
+            asked: Mutex::new(Vec::new()),
+        });
+        // Same stub, but a reply with a proposal.
+        struct WithProposal;
+        #[async_trait]
+        impl QueryTransport for WithProposal {
+            async fn search(
+                &self,
+                _: &str,
+                _: Option<ContextSize>,
+            ) -> Result<Vec<ChunkResult>, RagError> {
+                Ok(Vec::new())
+            }
+            async fn ask(
+                &self,
+                _: &str,
+                _: &[(String, String)],
+                _: Option<ContextSize>,
+            ) -> Result<AnswerResult, RagError> {
+                Ok(AnswerResult {
+                    answer: "ok".into(),
+                    sources: vec![],
+                    trail: vec![],
+                    proposals: vec![ProposedAction::CreateNote {
+                        path: "idea".into(),
+                        text: "t".into(),
+                    }],
+                    proposals_dropped: 2,
+                })
+            }
+        }
+        let _ = stub;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = Arc::new(RagClient::with_transport(Arc::new(WithProposal)));
+        ask(client, None, Arc::default(), "q".into(), vec![], 9, tx).await;
+        let Some(AppMessage::Ask(AskData::AnswerReady { actions, .. })) = rx.recv().await else {
+            panic!("expected AnswerReady");
+        };
+        let group = actions.expect("a group");
+        assert_eq!(group.items.len(), 1);
+        assert_eq!(group.dropped, 2);
     }
 }

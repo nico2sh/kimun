@@ -104,6 +104,9 @@ impl AskCoordinator {
                     panels.ask_sources_mut().refresh(turn_id, sources, tx);
                 }
             }
+            AskData::ActionsDone { .. } => {
+                panels.ask_mut().handle_data(data);
+            }
             AskData::ReaderNote { .. } => {
                 panels.ask_sources_mut().handle_data(data);
             }

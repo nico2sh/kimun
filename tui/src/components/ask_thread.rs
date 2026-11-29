@@ -221,14 +221,24 @@ impl ThreadPanel {
     }
 
     pub fn handle_data(&mut self, data: AskData) {
-        if let AskData::AnswerReady { turn_id, result } = data {
+        if let AskData::ActionsDone { turn_id, results } = data {
+            self.thread.finish_actions(turn_id, results);
+            return;
+        }
+        if let AskData::AnswerReady {
+            turn_id,
+            result,
+            actions,
+        } = data
+        {
             // Bottom-follow only when the turn that just completed is the one
             // being read: regenerating an older turn while reading another must
             // not yank the scroll to the completed (unselected) turn's end.
             let completed_is_selected = self.thread.selected().map(|t| t.id) == Some(turn_id);
             match result {
                 Ok((answer, sources)) => {
-                    if self.thread.complete(turn_id, answer, sources, None) && completed_is_selected
+                    if self.thread.complete(turn_id, answer, sources, actions)
+                        && completed_is_selected
                     {
                         // The answer landed: bring its (now full) content into
                         // view so a long answer doesn't complete off-screen.
@@ -1015,6 +1025,51 @@ mod tests {
         ));
     }
 
+    fn panel_with_running_group() -> (ThreadPanel, u64) {
+        let mut p = test_panel_online();
+        let id = p.thread_mut().ask("q".into());
+        let mut group = crate::ask::actions::ActionGroup::from_proposals(
+            vec![crate::server_client::ProposedAction::CreateNote {
+                path: "idea".into(),
+                text: "t".into(),
+            }],
+            0,
+        )
+        .unwrap();
+        group.begin();
+        p.handle_data(AskData::AnswerReady {
+            turn_id: id,
+            result: Ok(("a".into(), vec![])),
+            actions: Some(group),
+        });
+        (p, id)
+    }
+
+    #[test]
+    fn actions_done_updates_the_group_on_the_right_turn() {
+        use crate::ask::actions::{GroupState, ItemState};
+        let (mut p, id) = panel_with_running_group();
+        p.handle_data(AskData::ActionsDone {
+            turn_id: id,
+            results: vec![(0, Ok(()))],
+        });
+        let group = p.thread().turns()[0].actions.as_ref().unwrap();
+        assert_eq!(group.state, GroupState::Finished);
+        assert_eq!(group.items[0].state, ItemState::Done);
+    }
+
+    #[test]
+    fn actions_done_for_a_removed_turn_is_ignored() {
+        use crate::ask::actions::GroupState;
+        let (mut p, id) = panel_with_running_group();
+        p.handle_data(AskData::ActionsDone {
+            turn_id: id + 100,
+            results: vec![(0, Ok(()))],
+        });
+        let group = p.thread().turns()[0].actions.as_ref().unwrap();
+        assert_eq!(group.state, GroupState::Running);
+    }
+
     #[test]
     fn answer_ready_completes_matching_turn_only() {
         let mut p = test_panel_online();
@@ -1022,6 +1077,7 @@ mod tests {
         p.handle_data(AskData::AnswerReady {
             turn_id: 999,
             result: Ok(("x".into(), vec![])),
+            actions: None,
         });
         assert!(matches!(
             p.thread().selected().unwrap().status,
@@ -1030,6 +1086,7 @@ mod tests {
         p.handle_data(AskData::AnswerReady {
             turn_id: id,
             result: Ok(("a".into(), vec![])),
+            actions: None,
         });
         assert!(matches!(
             p.thread().selected().unwrap().status,
@@ -1475,6 +1532,7 @@ mod tests {
             p.handle_data(AskData::AnswerReady {
                 turn_id: id,
                 result: Ok((answer, vec![])),
+                actions: None,
             });
             // Terminal height 8 − actions(1) − composer(3) = 4 turn rows. Rows
             // total 12 (question 1 + 10 answer + trailing blank 1) → end pins
@@ -1507,6 +1565,7 @@ mod tests {
             p.handle_data(AskData::AnswerReady {
                 turn_id: old,
                 result: Ok(("regenerated".into(), vec![])),
+                actions: None,
             });
             assert_eq!(p.scroll, 4, "unselected completion must not move scroll");
             assert!(!p.follow_selection, "follow flags untouched");
@@ -1517,6 +1576,7 @@ mod tests {
             p.handle_data(AskData::AnswerReady {
                 turn_id: newer,
                 result: Ok(("visible".into(), vec![])),
+                actions: None,
             });
             assert!(
                 p.bottom_follow_pending,

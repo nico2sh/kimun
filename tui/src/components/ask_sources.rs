@@ -1420,6 +1420,7 @@ mod tests {
         p.handle_data(AskData::AnswerReady {
             turn_id: 1,
             result: Ok(("x".into(), vec![])),
+            actions: None,
         });
         assert!(p.reader.is_loading());
     }

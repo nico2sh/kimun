@@ -4244,6 +4244,7 @@ mod tests {
                 AppMessage::Ask(crate::logic::message::AskData::AnswerReady {
                     turn_id: id,
                     result: Ok(("the answer".into(), vec![])),
+                    actions: None,
                 }),
                 &tx,
             )
@@ -4482,6 +4483,7 @@ mod tests {
             crate::logic::message::AskData::AnswerReady {
                 turn_id,
                 result: Ok(("the answer".into(), vec![])),
+                actions: None,
             },
             &tx,
         );

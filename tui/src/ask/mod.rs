@@ -232,6 +232,21 @@ impl Thread {
         true
     }
 
+    /// Record the outcome of the action group of turn `id`. Returns `false`
+    /// for a turn that no longer exists or has no group.
+    pub fn finish_actions(&mut self, id: u64, results: Vec<(usize, Result<(), String>)>) -> bool {
+        let Some(group) = self
+            .turns
+            .iter_mut()
+            .find(|t| t.id == id)
+            .and_then(|t| t.actions.as_mut())
+        else {
+            return false;
+        };
+        group.finish(results);
+        true
+    }
+
     /// Resolve a `Thinking` turn into `Error`. Same stale-completion rules as `complete`.
     pub fn fail(&mut self, id: u64, error: String) -> bool {
         let Some(turn) = self.thinking_turn_mut(id) else {

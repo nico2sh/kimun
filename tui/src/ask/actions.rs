@@ -175,7 +175,12 @@ impl ActionGroup {
 
     /// Records the results, in order. The first failure marks every later
     /// ticked item `NotRun`. An unticked item is `NotRun` too.
+    /// Ignored unless the group is `Running`, so a repeat cannot overwrite the
+    /// real results.
     pub fn finish(&mut self, results: Vec<(usize, Result<(), String>)>) {
+        if self.state != GroupState::Running {
+            return;
+        }
         for item in &mut self.items {
             item.state = ItemState::NotRun;
         }
@@ -336,5 +341,17 @@ mod tests {
         assert_eq!(g.items[2].state, ItemState::NotRun);
         assert_eq!(g.items[3].state, ItemState::NotRun);
         assert_eq!(g.state, GroupState::Finished);
+    }
+
+    #[test]
+    fn finish_is_ignored_unless_the_group_is_running() {
+        let mut g = group(1);
+        g.finish(vec![(0, Ok(()))]);
+        assert_eq!(g.state, GroupState::Open);
+        assert_eq!(g.items[0].state, ItemState::Pending);
+        g.begin();
+        g.finish(vec![(0, Err("boom".into()))]);
+        g.finish(vec![(0, Ok(()))]);
+        assert_eq!(g.items[0].state, ItemState::Failed("boom".into()));
     }
 }
