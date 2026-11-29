@@ -20,16 +20,24 @@ use super::{AskSource, ContextSlot};
 /// [`AskSource::from_chunk`] (so a `0` wire ordinal becomes the 1-based
 /// position). The request carries the vault context when there is one. With
 /// a context, each source gets the role of its note from the declaration. A
-/// failure is the error's display text. The proposals of the reply become the
+/// failure is the error's display text. `allow_actions` says whether the
+/// server may propose note actions. The proposals of the reply become the
 /// action group of the turn, `None` when there is none.
 pub async fn answer(
     client: &RagClient,
     question: &str,
     history: &[(String, String)],
     context: Option<&BuiltContext>,
+    allow_actions: bool,
 ) -> Result<(String, Vec<AskSource>, Option<ActionGroup>), String> {
     client
-        .ask_with_context(question, history, None, context.map(|c| &c.context))
+        .ask_with_context(
+            question,
+            history,
+            None,
+            context.map(|c| &c.context),
+            allow_actions,
+        )
         .await
         .map(|a| {
             // Normalize the wire ordinal ONCE here (position → 1-based
@@ -58,7 +66,9 @@ pub async fn answer(
 ///
 /// The job reads the vault context from `slot`, the slot of the thread. The
 /// first job of a thread builds it from `vault`. Without a vault the question
-/// goes without a context.
+/// goes without a context. `allow_actions` is the frontend's choice: whether
+/// the server may propose note actions.
+#[allow(clippy::too_many_arguments)]
 pub async fn ask(
     client: Arc<RagClient>,
     vault: Option<Arc<NoteVault>>,
@@ -66,13 +76,22 @@ pub async fn ask(
     question: String,
     history: Vec<(String, String)>,
     turn_id: u64,
+    allow_actions: bool,
     tx: AppTx,
 ) {
     let context = match &vault {
         Some(vault) => slot.get_or_build(vault).await,
         None => None,
     };
-    let (result, actions) = match answer(&client, &question, &history, context.as_deref()).await {
+    let (result, actions) = match answer(
+        &client,
+        &question,
+        &history,
+        context.as_deref(),
+        allow_actions,
+    )
+    .await
+    {
         Ok((text, sources, actions)) => (Ok((text, sources)), actions),
         Err(e) => (Err(e), None),
     };
@@ -189,6 +208,71 @@ mod tests {
         Arc::new(RagClient::with_transport(stub))
     }
 
+    /// Records the `allow_actions` argument of each call.
+    struct FlagStub {
+        flags: Mutex<Vec<bool>>,
+    }
+
+    #[async_trait]
+    impl QueryTransport for FlagStub {
+        async fn search(
+            &self,
+            _query: &str,
+            _context_size: Option<ContextSize>,
+        ) -> Result<Vec<ChunkResult>, RagError> {
+            Ok(Vec::new())
+        }
+        async fn ask(
+            &self,
+            _query: &str,
+            _history: &[(String, String)],
+            _context_size: Option<ContextSize>,
+        ) -> Result<AnswerResult, RagError> {
+            panic!("the job must call ask_with_context");
+        }
+        async fn ask_with_context(
+            &self,
+            _query: &str,
+            _history: &[(String, String)],
+            _context_size: Option<ContextSize>,
+            _context: Option<&VaultContext>,
+            allow_actions: bool,
+        ) -> Result<AnswerResult, RagError> {
+            self.flags.lock().unwrap().push(allow_actions);
+            Ok(AnswerResult {
+                answer: "ok".into(),
+                sources: vec![],
+                trail: vec![],
+                proposals: vec![],
+                proposals_dropped: 0,
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn the_job_hands_the_allow_actions_flag_to_the_client() {
+        for flag in [true, false] {
+            let stub = Arc::new(FlagStub {
+                flags: Mutex::new(Vec::new()),
+            });
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let client = Arc::new(RagClient::with_transport(stub.clone()));
+            ask(
+                client,
+                None,
+                Arc::default(),
+                "q".into(),
+                vec![],
+                1,
+                flag,
+                tx,
+            )
+            .await;
+            assert!(rx.recv().await.is_some());
+            assert_eq!(*stub.flags.lock().unwrap(), vec![flag]);
+        }
+    }
+
     #[tokio::test]
     async fn an_answer_lands_with_normalised_ordinals_and_its_turn_id() {
         let stub = Arc::new(Stub {
@@ -206,6 +290,7 @@ mod tests {
             "why?".into(),
             history.clone(),
             42,
+            true,
             tx,
         )
         .await;
@@ -242,6 +327,7 @@ mod tests {
             "why?".into(),
             Vec::new(),
             3,
+            true,
             tx,
         )
         .await;
@@ -284,6 +370,7 @@ mod tests {
             _history: &[(String, String)],
             _context_size: Option<ContextSize>,
             context: Option<&VaultContext>,
+            _allow_actions: bool,
         ) -> Result<AnswerResult, RagError> {
             self.contexts.lock().unwrap().push(context.cloned());
             Ok(AnswerResult {
@@ -320,6 +407,7 @@ mod tests {
             "why?".into(),
             Vec::new(),
             1,
+            true,
             tx,
         )
         .await;
@@ -444,7 +532,7 @@ mod tests {
         let context = crate::ask::vault_context::build(&vault, CHECK_LIMIT)
             .await
             .expect("a wiki has a context");
-        let (_, sources, _) = answer(&client(mixed_reply()), "why?", &[], Some(&context))
+        let (_, sources, _) = answer(&client(mixed_reply()), "why?", &[], Some(&context), true)
             .await
             .expect("ok");
         assert_eq!(
@@ -455,7 +543,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_plain_vault_marks_nothing() {
-        let (_, sources, _) = answer(&client(mixed_reply()), "why?", &[], None)
+        let (_, sources, _) = answer(&client(mixed_reply()), "why?", &[], None, true)
             .await
             .expect("ok");
         assert_eq!(roles(&sources), vec![None, None, None, None]);
@@ -473,6 +561,7 @@ mod tests {
             "why?".into(),
             Vec::new(),
             1,
+            true,
             tx,
         )
         .await;
@@ -622,7 +711,17 @@ mod tests {
         let _ = stub;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let client = Arc::new(RagClient::with_transport(Arc::new(WithProposal)));
-        ask(client, None, Arc::default(), "q".into(), vec![], 9, tx).await;
+        ask(
+            client,
+            None,
+            Arc::default(),
+            "q".into(),
+            vec![],
+            9,
+            true,
+            tx,
+        )
+        .await;
         let Some(AppMessage::Ask(AskData::AnswerReady { actions, .. })) = rx.recv().await else {
             panic!("expected AnswerReady");
         };

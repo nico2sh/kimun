@@ -109,13 +109,14 @@ pub trait QueryTransport: Send + Sync {
 
     /// [`QueryTransport::ask`] with the vault context of the question. The
     /// default drops the context and runs `ask`, so a stub need not implement
-    /// it.
+    /// it. `allow_actions` says whether the server may propose note actions.
     async fn ask_with_context(
         &self,
         query: &str,
         history: &[(String, String)],
         context_size: Option<ContextSize>,
         _context: Option<&VaultContext>,
+        _allow_actions: bool,
     ) -> Result<AnswerResult, RagError> {
         self.ask(query, history, context_size).await
     }
@@ -397,34 +398,36 @@ impl RagClient {
         history: &[(String, String)],
         context_size: Option<ContextSize>,
     ) -> Result<AnswerResult, RagError> {
-        self.ask_with_context(query, history, context_size, None)
+        self.ask_with_context(query, history, context_size, None, false)
             .await
     }
 
     /// [`Self::ask`] with the vault context of the question. The request
     /// carries the context when there is one. A stub client hands the context
-    /// to the stub.
+    /// to the stub. `allow_actions` is the frontend's choice: it sends the
+    /// field only when true, so a frontend with no action card passes false.
     pub async fn ask_with_context(
         &self,
         query: &str,
         history: &[(String, String)],
         context_size: Option<ContextSize>,
         context: Option<&VaultContext>,
+        allow_actions: bool,
     ) -> Result<AnswerResult, RagError> {
         if let Some(stub) = &self.stub {
             return stub
-                .ask_with_context(query, history, context_size, context)
+                .ask_with_context(query, history, context_size, context, allow_actions)
                 .await;
         }
-        let mut body = answer_request(
+        let body = answer_request(
             &self.vault_id,
             query,
             history,
             context_size,
             chrono::Local::now().date_naive(),
             context,
+            allow_actions,
         );
-        body.allow_actions = true;
         let resp = self
             .auth(self.http.post(self.url("/api/answer")).json(&body))
             .send()
@@ -463,6 +466,7 @@ impl RagClient {
             context_size,
             chrono::Local::now().date_naive(),
             None,
+            false,
         );
         let resp = self
             .auth(self.http.post(self.url("/api/answer/stream")).json(&body))
@@ -604,7 +608,7 @@ fn label_status(status: u16, body: String) -> Result<(), RagError> {
 
 /// The `/api/answer` request body: the question, its history, the client's
 /// local date so "yesterday" means the user's yesterday, and the vault context
-/// when there is one.
+/// when there is one. `allow_actions` lets the server propose note actions.
 fn answer_request(
     vault_id: &str,
     query: &str,
@@ -612,6 +616,7 @@ fn answer_request(
     context_size: Option<ContextSize>,
     today: chrono::NaiveDate,
     vault_context: Option<&VaultContext>,
+    allow_actions: bool,
 ) -> QueryRequest {
     QueryRequest {
         vault_id: vault_id.to_string(),
@@ -627,7 +632,7 @@ fn answer_request(
         today: Some(today.format("%Y-%m-%d").to_string()),
         filter: SearchFilter::default(),
         vault_context: vault_context.cloned(),
-        allow_actions: false,
+        allow_actions,
     }
 }
 
@@ -638,7 +643,15 @@ mod tests {
     #[test]
     fn answer_request_carries_the_local_date() {
         let today = chrono::NaiveDate::from_ymd_opt(2026, 11, 25).unwrap();
-        let body = answer_request("v", "q", &[("q1".into(), "a1".into())], None, today, None);
+        let body = answer_request(
+            "v",
+            "q",
+            &[("q1".into(), "a1".into())],
+            None,
+            today,
+            None,
+            false,
+        );
         assert_eq!(body.today.as_deref(), Some("2026-11-25"));
         assert_eq!(body.history.len(), 1);
         let json = serde_json::to_string(&body).unwrap();
@@ -649,10 +662,35 @@ mod tests {
     fn answer_request_without_a_context_is_unchanged() {
         let today = chrono::NaiveDate::from_ymd_opt(2026, 11, 25).unwrap();
         let history = [("q1".to_string(), "a1".to_string())];
-        let body = answer_request("v", "q", &history, Some(ContextSize::Small), today, None);
+        let body = answer_request(
+            "v",
+            "q",
+            &history,
+            Some(ContextSize::Small),
+            today,
+            None,
+            false,
+        );
         // The request as it was before the vault context, key for key.
         let today_request = r#"{"vault_id":"v","query":"q","context_size":"small","history":[{"question":"q1","answer":"a1"}],"today":"2026-11-25"}"#;
         assert_eq!(serde_json::to_string(&body).unwrap(), today_request);
+    }
+
+    #[test]
+    fn answer_request_sends_allow_actions_only_when_asked() {
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 11, 25).unwrap();
+        let off = answer_request("v", "q", &[], None, today, None, false);
+        assert!(
+            !serde_json::to_string(&off)
+                .unwrap()
+                .contains("allow_actions")
+        );
+        let on = answer_request("v", "q", &[], None, today, None, true);
+        assert!(
+            serde_json::to_string(&on)
+                .unwrap()
+                .contains(r#""allow_actions":true"#)
+        );
     }
 
     #[test]
@@ -669,7 +707,7 @@ mod tests {
             schema: Some("Pages are short.".into()),
             check: None,
         };
-        let body = answer_request("v", "q", &[], None, today, Some(&context));
+        let body = answer_request("v", "q", &[], None, today, Some(&context), false);
         let json = serde_json::to_value(&body).unwrap();
         assert_eq!(
             json["vault_context"],

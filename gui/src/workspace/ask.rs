@@ -584,6 +584,8 @@ impl AskView {
             question,
             history,
             turn_id,
+            // The GUI has no action card yet, so the server must not propose.
+            false,
             self.tx.clone(),
         ));
     }

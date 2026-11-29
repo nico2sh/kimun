@@ -551,6 +551,7 @@ impl ThreadPanel {
             question,
             history,
             turn_id,
+            true,
             tx.clone(),
         ));
     }
