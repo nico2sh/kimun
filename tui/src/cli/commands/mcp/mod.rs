@@ -129,7 +129,8 @@ pub struct BacklinksParams {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 pub struct ChunksParams {
     pub path: String,
-    /// A heading name. Only the chunks under that heading come back, its
+    /// A heading name, or a heading path as the listing prints it, such as
+    /// `Title > Alpha`. Only the chunks under that heading come back, its
     /// subsections included. The match ignores case and surrounding spaces.
     /// An empty text lists the headings of the note and returns no body text.
     #[serde(default)]
@@ -143,13 +144,25 @@ fn breadcrumb_text(chunk: &ContentChunk) -> String {
         .replace(kimun_core::note::BREADCRUMB_SEP, " > ")
 }
 
-/// Whether one heading of the chunk's path is `name`, ignoring case and
-/// surrounding spaces.
+/// Whether the chunk is under the section `name`, ignoring case and
+/// surrounding spaces. A bare name matches one heading anywhere in the chunk's
+/// path. A path such as `A > B` matches a chunk whose path starts with those
+/// headings, so the subsections of `B` come with it.
 fn breadcrumb_has(chunk: &ContentChunk, name: &str) -> bool {
-    chunk
+    let headings: Vec<String> = chunk
         .breadcrumb
         .split(kimun_core::note::BREADCRUMB_SEP)
-        .any(|heading| heading.trim().to_lowercase() == name.to_lowercase())
+        .map(|heading| heading.trim().to_lowercase())
+        .collect();
+    let name = name.trim().to_lowercase();
+    if headings.contains(&name) {
+        return true;
+    }
+    let wanted: Vec<String> = name
+        .split('>')
+        .map(|part| part.trim().to_string())
+        .collect();
+    wanted.len() > 1 && headings.starts_with(&wanted)
 }
 
 /// The chunks as text: each one after its heading path, blank line between.
@@ -2367,6 +2380,37 @@ mod tests {
         let text = plain_text(&chunks_of(&handler, "sectioned", Some("  bETa ")).await);
         assert!(text.contains("text of beta"), "{text}");
         assert!(!text.contains("text of alpha"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn get_chunks_section_accepts_a_heading_path_from_the_listing() {
+        let (handler, _dir) = sectioned_handler().await;
+        let listing = plain_text(&chunks_of(&handler, "sectioned", Some("")).await);
+        assert!(listing.contains("Title > Alpha > Alpha child"), "{listing}");
+        let text = plain_text(
+            &chunks_of(&handler, "sectioned", Some("Title > Alpha > Alpha child")).await,
+        );
+        assert!(text.contains("text of the child"), "{text}");
+        assert!(!text.contains("text of alpha"), "{text}");
+        let text = plain_text(&chunks_of(&handler, "sectioned", Some(" title>ALPHA ")).await);
+        assert!(text.contains("text of alpha"), "{text}");
+        assert!(text.contains("text of the child"), "{text}");
+        assert!(!text.contains("text of beta"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn get_chunks_with_an_unknown_section_path_is_an_error() {
+        let (handler, _dir) = sectioned_handler().await;
+        for name in [
+            "Title > Gamma",
+            "Alpha > Alpha child",
+            "Title > Alpha > Beta",
+        ] {
+            let result = chunks_of(&handler, "sectioned", Some(name)).await;
+            assert_eq!(result.is_error, Some(true), "{name}");
+            let text = plain_text(&result);
+            assert!(text.contains("No section named"), "{text}");
+        }
     }
 
     #[tokio::test]

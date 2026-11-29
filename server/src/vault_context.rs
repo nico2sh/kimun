@@ -199,9 +199,11 @@ impl VaultContext {
                 out.push_str(&format!("{}: {}\n", one_line(&count.rule), count.count));
             }
             if !check.findings.is_empty() {
-                out.push_str("The first findings, as rule, path and severity. \
+                out.push_str(
+                    "The first findings, as rule, path and severity. \
                      Only a finding with severity problem is a known problem. \
-                     A finding with severity info is a note.\n");
+                     A finding with severity info is a note.\n",
+                );
                 for f in &check.findings {
                     out.push_str(&format!(
                         "{} {} ({})\n",
@@ -323,7 +325,10 @@ mod tests {
             finding("unstamped", "info", "/sources/a.md"),
         ];
         let text = ctx.render();
-        assert!(text.contains("stale_page /wiki/bees.md (problem)"), "{text}");
+        assert!(
+            text.contains("stale_page /wiki/bees.md (problem)"),
+            "{text}"
+        );
         assert!(text.contains("unstamped /sources/a.md (info)"), "{text}");
     }
 
