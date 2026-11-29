@@ -41,7 +41,7 @@ pub async fn clip_for_app(
     if let Some(existing) = vault.note_by_source_url(url).await? {
         return Ok(ClipResult::AlreadyClipped(existing));
     }
-    let (article, content_type, _final_url) = fetch_article(url, policy).await?;
+    let (article, content_type) = fetch_article(url, policy).await?;
     let title = article.title.clone().or_else(|| host_of(url));
     let words = article.markdown.split_whitespace().count();
     let path = match destination {

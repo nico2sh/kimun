@@ -3,13 +3,11 @@
 //! save is in `vault_wiki.rs`.
 
 use crate::error::VaultError;
-use crate::nfs::{self, VaultPath};
+use crate::nfs::VaultPath;
 use crate::note::properties::NoteProperties;
 use crate::note::{FrontmatterFormat, PropertyValue};
-use crate::wiki::{source_slug, url_host};
+use crate::wiki::{clip_title, source_slug, url_host, with_heading, SOURCE_URL};
 use crate::{NoteVault, SaveClipRequest};
-
-const SOURCE_URL: &str = "source_url";
 
 impl NoteVault {
     /// Saves `request` as a new note in `folder`. The name is a slug of the
@@ -23,24 +21,12 @@ impl NoteVault {
         folder: &VaultPath,
         request: &SaveClipRequest,
     ) -> Result<VaultPath, VaultError> {
-        let title = request
-            .title
-            .as_deref()
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .map(str::to_string)
-            .or_else(|| url_host(&request.url))
-            .unwrap_or_else(|| "clip".to_string());
+        let title = clip_title(request.title.as_deref(), &request.url, "clip");
         let fallback = url_host(&request.url).unwrap_or_else(|| request.url.clone());
         let slug = source_slug(&title, &fallback);
         let path = folder.append(&VaultPath::note_path_from(slug));
 
-        let markdown = nfs::to_lf(&request.markdown);
-        let body = if markdown.starts_with("# ") || markdown.starts_with("#\t") {
-            markdown
-        } else {
-            format!("# {title}\n\n{markdown}")
-        };
+        let body = with_heading(&request.markdown, &title);
         let frontmatter = NoteProperties::new("", FrontmatterFormat::Yaml)
             .set(SOURCE_URL, &PropertyValue::Text(request.url.clone()))
             .map_err(|e| Self::frontmatter_error(&path, SOURCE_URL, e))?;

@@ -370,8 +370,8 @@ pub enum OverlayData {
     /// ignored.
     NewEntryValidation { target: VaultPath, available: bool },
     /// Clip dialog: whether the vault has a wiki declaration, so a clip
-    /// can go to a source.
-    ClipDeclaration(bool),
+    /// can go to a source, or the vault's words when it cannot be read.
+    ClipDeclaration(Result<bool, String>),
     /// Move dialog: the directory list has loaded (or could not be listed).
     MoveDirectoriesLoaded(Result<Vec<VaultPath>, String>),
     /// Move dialog: destination existence check result.

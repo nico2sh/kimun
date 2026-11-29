@@ -504,7 +504,7 @@ impl Started {
         cx.read(|cx| self.workspace.read(cx).closing.clone())
     }
 
-    fn flash_is_error(&self, cx: &TestAppContext) -> bool {
+    pub(super) fn flash_is_error(&self, cx: &TestAppContext) -> bool {
         cx.read(|cx| {
             self.workspace
                 .read(cx)

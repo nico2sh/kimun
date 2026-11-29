@@ -7,17 +7,41 @@ use std::sync::Arc;
 use kimun_core::NoteVault;
 use kimun_core::nfs::VaultPath;
 
-use crate::cli::commands::wiki::thin_page_warning;
 use url::Url;
 
 use crate::clip::{
     ClipDestination, ClipError, ClipFailure, ClipResult, FetchPolicy, check_url, clip_for_app,
+    thin_page_warning,
 };
 use crate::logic::message::{AppMessage, AppTx, FileOp};
 
 /// The caption of the address field, in words. The terminal app draws it in
 /// capitals (`WEB ADDRESS`), as its other captions are.
 pub const ADDRESS_LABEL: &str = "Web address";
+
+/// The words before the suggested address, and after it.
+pub const SUGGESTION_LEAD: &str = "Paste from clipboard: ";
+pub const SUGGESTION_TAIL: &str = " (Tab)";
+
+/// The two destinations, as the dialogs name them.
+pub const WIKI_SOURCE_LABEL: &str = "Wiki source";
+pub const PLAIN_NOTE_LABEL: &str = "Plain note";
+
+/// The words before the folder of a plain note.
+pub const FOLDER_LEAD: &str = "Saving in: ";
+
+/// What a clip that stopped without an answer (its task panicked) says.
+pub const CLIP_STOPPED: &str = "The clip stopped with an error.";
+
+/// The suggestion line: `Paste from clipboard: ADDRESS (Tab)`.
+pub fn suggestion_line(address: &str) -> String {
+    format!("{SUGGESTION_LEAD}{address}{SUGGESTION_TAIL}")
+}
+
+/// The folder line: `Saving in: FOLDER`.
+pub fn folder_line(folder: &str) -> String {
+    format!("{FOLDER_LEAD}{folder}")
+}
 
 /// The longest clipboard text that is offered as an address.
 const MAX_SUGGESTION_CHARS: usize = 2048;
@@ -54,23 +78,54 @@ pub struct ClipPrompt {
     pub field: String,
     /// An address found on the clipboard, offered to the user.
     pub suggestion: Option<String>,
-    wiki_declared: bool,
+    /// Whether the vault has a wiki declaration; `None` until it is known.
+    declared: Option<bool>,
+    /// Why the declaration could not be read, for the error line.
+    declaration_problem: Option<String>,
     to_source: bool,
     folder: VaultPath,
 }
 
 impl ClipPrompt {
-    /// A prompt for a vault. `folder` is the absolute folder for a plain note.
-    /// A vault with a wiki declaration starts on a source. Any other vault
+    /// A prompt for a vault whose wiki declaration is not read yet.
+    /// `folder` is the absolute folder for a plain note. Until
+    /// [`Self::set_declared`] is called the prompt is not [`Self::ready`] and
     /// can only make plain notes.
-    pub fn new(wiki_declared: bool, folder: VaultPath) -> Self {
+    pub fn new(folder: VaultPath) -> Self {
         Self {
             field: String::new(),
             suggestion: None,
-            wiki_declared,
-            to_source: wiki_declared,
+            declared: None,
+            declaration_problem: None,
+            to_source: false,
             folder,
         }
+    }
+
+    /// The vault's declaration was read. A vault with one starts on a source;
+    /// any other can only make plain notes. The field, the suggestion and
+    /// the folder stay.
+    pub fn set_declared(&mut self, wiki_declared: bool) {
+        self.declared = Some(wiki_declared);
+        self.declaration_problem = None;
+        self.to_source = wiki_declared;
+    }
+
+    /// The declaration could not be read. `message` is the vault's own
+    /// words. The prompt is ready for a plain note and offers no source.
+    pub fn set_declaration_problem(&mut self, message: String) {
+        self.set_declared(false);
+        self.declaration_problem = Some(message);
+    }
+
+    /// Why the declaration could not be read, when it could not.
+    pub fn declaration_problem(&self) -> Option<&str> {
+        self.declaration_problem.as_deref()
+    }
+
+    /// True once the declaration is known, so the destination is.
+    pub fn ready(&self) -> bool {
+        self.declared.is_some()
     }
 
     pub fn set_clipboard(&mut self, text: Option<&str>) {
@@ -87,7 +142,7 @@ impl ClipPrompt {
     /// Switch between a source and a plain note. It does nothing when the
     /// vault has no wiki declaration.
     pub fn toggle_destination(&mut self) {
-        if self.wiki_declared {
+        if self.can_toggle() {
             self.to_source = !self.to_source;
         }
     }
@@ -96,7 +151,7 @@ impl ClipPrompt {
     /// nothing when the vault has no wiki declaration. Choosing the current
     /// destination changes nothing.
     pub fn choose_source(&mut self, source: bool) {
-        if self.wiki_declared {
+        if self.can_toggle() {
             self.to_source = source;
         }
     }
@@ -117,7 +172,7 @@ impl ClipPrompt {
 
     /// True when the vault has a wiki declaration, so a choice exists.
     pub fn can_toggle(&self) -> bool {
-        self.wiki_declared
+        self.declared == Some(true)
     }
 
     /// True when the field has something other than blanks.
@@ -158,31 +213,17 @@ pub enum Submit {
     Ready(ClipRequest),
 }
 
-/// The text to show after a clip.
+/// The text to show after a clip, the same in both apps. A saved page is
+/// named by its note path, because the terminal has no Open action.
 pub fn result_message(result: &Result<ClipResult, ClipFailure>) -> String {
-    message(result, false)
-}
-
-/// The text to show after a clip in the terminal app. A saved page also
-/// names its note path, because the terminal has no Open action.
-pub fn terminal_message(result: &Result<ClipResult, ClipFailure>) -> String {
-    message(result, true)
-}
-
-fn message(result: &Result<ClipResult, ClipFailure>, name_path: bool) -> String {
     match result {
         Ok(ClipResult::Saved(outcome)) => {
             let unit = if outcome.words == 1 { "word" } else { "words" };
-            let mut text = if name_path {
-                format!(
-                    "Saved {} as {} ({} {unit}).",
-                    outcome.title,
-                    outcome.path.to_bare_string(),
-                    outcome.words
-                )
-            } else {
-                format!("Saved {} ({} {unit}).", outcome.title, outcome.words)
-            };
+            let mut text = format!(
+                "Saved {} ({} {unit}).",
+                outcome.path.to_bare_string(),
+                outcome.words
+            );
             if outcome.is_thin() {
                 text.push(' ');
                 text.push_str(&thin_page_warning(outcome.words));
@@ -190,7 +231,7 @@ fn message(result: &Result<ClipResult, ClipFailure>, name_path: bool) -> String 
             text
         }
         Ok(ClipResult::AlreadyClipped(path)) => {
-            format!("Already clipped as {}", path.to_bare_string())
+            format!("Already clipped as {}.", path.to_bare_string())
         }
         Err(failure) => {
             let mut text = failure.to_string();
@@ -203,6 +244,25 @@ fn message(result: &Result<ClipResult, ClipFailure>, name_path: bool) -> String 
                 text.push_str(" You can paste the text of the page into a new note.");
             }
             text
+        }
+    }
+}
+
+/// Read the vault's wiki declaration for the prompt: whether it has one, or
+/// the vault's own words when the declaration is broken.
+pub async fn read_declaration(vault: &NoteVault) -> Result<bool, String> {
+    match vault.wiki_declaration().await {
+        Ok(declaration) => Ok(declaration.is_some()),
+        Err(error) => Err(ClipFailure::from(error).to_string()),
+    }
+}
+
+impl ClipPrompt {
+    /// Apply what [`read_declaration`] found.
+    pub fn apply_declaration(&mut self, read: Result<bool, String>) {
+        match read {
+            Ok(declared) => self.set_declared(declared),
+            Err(message) => self.set_declaration_problem(message),
         }
     }
 }
@@ -222,16 +282,35 @@ pub fn start_clip(vault: Arc<NoteVault>, request: ClipRequest, tx: &AppTx) {
     let host = crate::clip::host_of(&request.address).unwrap_or_else(|| request.address.clone());
     tx.send(AppMessage::FlashMessage(format!("Clipping {host}…")))
         .ok();
-    let tx = tx.clone();
-    tokio::spawn(async move {
-        let result = clip_for_app(
+    let destination = request.destination.clone();
+    let job = async move {
+        clip_for_app(
             &vault,
             &request.address,
             &FetchPolicy::strict(),
             &request.destination,
         )
-        .await;
-        finish_clip(&request.destination, &result, &tx);
+        .await
+    };
+    spawn_reported(job, destination, tx.clone());
+}
+
+/// Run `job` as its own task and report its end. A job that panics ends in
+/// [`CLIP_STOPPED`] rather than silence.
+fn spawn_reported(
+    job: impl std::future::Future<Output = Result<ClipResult, ClipFailure>> + Send + 'static,
+    destination: ClipDestination,
+    tx: AppTx,
+) {
+    let inner = tokio::spawn(job);
+    tokio::spawn(async move {
+        match inner.await {
+            Ok(result) => finish_clip(&destination, &result, &tx),
+            Err(_) => {
+                tx.send(AppMessage::FlashMessage(CLIP_STOPPED.to_string()))
+                    .ok();
+            }
+        }
     });
 }
 
@@ -242,7 +321,7 @@ fn finish_clip(
     result: &Result<ClipResult, ClipFailure>,
     tx: &AppTx,
 ) {
-    tx.send(AppMessage::FlashMessage(terminal_message(result)))
+    tx.send(AppMessage::FlashMessage(result_message(result)))
         .ok();
     if let Ok(ClipResult::Saved(outcome)) = result {
         tx.send(AppMessage::FileOp(FileOp::Created(outcome.path.clone())))
@@ -265,9 +344,16 @@ mod tests {
         VaultPath::new("/notes")
     }
 
+    /// A prompt whose declaration is known.
+    fn prompt_for(declared: bool) -> ClipPrompt {
+        let mut prompt = ClipPrompt::new(folder());
+        prompt.set_declared(declared);
+        prompt
+    }
+
     #[test]
     fn choosing_a_destination_sets_it_and_never_toggles() {
-        let mut declared = ClipPrompt::new(true, folder());
+        let mut declared = prompt_for(true);
         declared.choose_source(false);
         assert!(matches!(
             declared.destination(),
@@ -281,9 +367,75 @@ mod tests {
         declared.choose_source(true);
         declared.choose_source(true);
         assert_eq!(declared.destination(), ClipDestination::Source);
-        let mut plain = ClipPrompt::new(false, folder());
+        let mut plain = prompt_for(false);
         plain.choose_source(true);
         assert!(matches!(plain.destination(), ClipDestination::Note { .. }));
+    }
+
+    #[test]
+    fn a_new_prompt_is_not_ready_until_the_declaration_is_known() {
+        let mut prompt = ClipPrompt::new(folder());
+        assert!(!prompt.ready());
+        assert!(!prompt.can_toggle());
+        prompt.set_declared(false);
+        assert!(prompt.ready());
+    }
+
+    #[test]
+    fn set_declared_keeps_the_field_the_suggestion_and_the_folder() {
+        let mut prompt = ClipPrompt::new(folder());
+        prompt.field = "https://typed.example/".into();
+        prompt.set_clipboard(Some("https://clip.example/"));
+        prompt.set_folder(VaultPath::new("/other"));
+        prompt.set_declared(true);
+        assert_eq!(prompt.field, "https://typed.example/");
+        assert_eq!(prompt.suggestion.as_deref(), Some("https://clip.example/"));
+        assert_eq!(prompt.destination(), ClipDestination::Source);
+        prompt.toggle_destination();
+        assert_eq!(
+            prompt.destination(),
+            ClipDestination::Note {
+                folder: VaultPath::new("/other")
+            }
+        );
+    }
+
+    #[test]
+    fn a_declaration_problem_leaves_a_ready_plain_note_prompt_with_the_message() {
+        let mut prompt = ClipPrompt::new(folder());
+        prompt.apply_declaration(Err("The wiki file is broken.".into()));
+        assert!(prompt.ready());
+        assert!(!prompt.can_toggle());
+        assert_eq!(
+            prompt.declaration_problem(),
+            Some("The wiki file is broken.")
+        );
+        assert!(matches!(prompt.destination(), ClipDestination::Note { .. }));
+        prompt.apply_declaration(Ok(true));
+        assert_eq!(prompt.declaration_problem(), None);
+        assert!(prompt.can_toggle());
+    }
+
+    #[test]
+    fn the_copy_is_one_set_of_words() {
+        assert_eq!(
+            suggestion_line("https://a.com/"),
+            "Paste from clipboard: https://a.com/ (Tab)"
+        );
+        assert_eq!(folder_line("/notes"), "Saving in: /notes");
+        assert_eq!(
+            (WIKI_SOURCE_LABEL, PLAIN_NOTE_LABEL),
+            ("Wiki source", "Plain note")
+        );
+        assert_eq!(CLIP_STOPPED, "The clip stopped with an error.");
+    }
+
+    #[tokio::test]
+    async fn a_clip_that_panics_flashes_the_stopped_message() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        spawn_reported(async { panic!("forced") }, ClipDestination::Source, tx);
+        let message = rx.recv().await.unwrap();
+        assert!(matches!(message, AppMessage::FlashMessage(t) if t == CLIP_STOPPED));
     }
 
     #[test]
@@ -325,7 +477,7 @@ mod tests {
 
     #[test]
     fn a_vault_without_a_declaration_cannot_toggle_and_defaults_to_a_plain_note() {
-        let mut prompt = ClipPrompt::new(false, folder());
+        let mut prompt = prompt_for(false);
         assert!(!prompt.can_toggle());
         let plain = ClipDestination::Note { folder: folder() };
         assert_eq!(prompt.destination(), plain);
@@ -335,7 +487,7 @@ mod tests {
 
     #[test]
     fn a_wiki_vault_defaults_to_source_and_the_toggle_switches_to_a_plain_note_and_back() {
-        let mut prompt = ClipPrompt::new(true, folder());
+        let mut prompt = prompt_for(true);
         assert!(prompt.can_toggle());
         assert_eq!(prompt.destination(), ClipDestination::Source);
         prompt.toggle_destination();
@@ -356,7 +508,7 @@ mod tests {
 
     #[test]
     fn the_field_starts_empty_and_accept_suggestion_fills_it() {
-        let mut prompt = ClipPrompt::new(false, folder());
+        let mut prompt = prompt_for(false);
         assert_eq!(prompt.field, "");
         assert_eq!(prompt.suggestion, None);
         prompt.set_clipboard(Some("not an address"));
@@ -369,7 +521,7 @@ mod tests {
 
     #[test]
     fn submit_on_an_empty_field_is_empty() {
-        let mut prompt = ClipPrompt::new(false, folder());
+        let mut prompt = prompt_for(false);
         assert_eq!(prompt.submit(), Submit::Empty);
         prompt.field = "   ".into();
         assert_eq!(prompt.submit(), Submit::Empty);
@@ -377,7 +529,7 @@ mod tests {
 
     #[test]
     fn submit_refuses_a_bad_address_with_the_reason() {
-        let mut prompt = ClipPrompt::new(true, folder());
+        let mut prompt = prompt_for(true);
         for (text, error) in [
             (
                 "http://example.com/a",
@@ -407,7 +559,7 @@ mod tests {
 
     #[test]
     fn submit_trims_the_field() {
-        let mut prompt = ClipPrompt::new(true, folder());
+        let mut prompt = prompt_for(true);
         prompt.field = "  https://example.com/a \n".into();
         assert_eq!(
             prompt.submit(),
@@ -427,9 +579,12 @@ mod tests {
     }
 
     #[test]
-    fn result_message_shows_the_title_and_word_count_of_a_plain_note() {
-        let text = result_message(&saved(250));
-        assert_eq!(text, "Saved A page (250 words).");
+    fn result_message_names_the_note_path_and_the_word_count() {
+        assert_eq!(
+            result_message(&saved(250)),
+            "Saved /notes/a-page (250 words)."
+        );
+        assert!(result_message(&saved(1)).contains("(1 word)"));
         assert!(
             result_message(&saved(THIN_PAGE_WORDS + 1))
                 .find("Warning")
@@ -438,21 +593,9 @@ mod tests {
     }
 
     #[test]
-    fn terminal_message_names_the_note_path() {
-        assert_eq!(
-            terminal_message(&saved(250)),
-            "Saved A page as /notes/a-page (250 words)."
-        );
-        assert!(terminal_message(&saved(1)).contains("(1 word)"));
-    }
-
-    #[test]
     fn result_message_adds_the_thin_page_warning() {
-        let text = terminal_message(&saved(8));
-        assert!(
-            text.starts_with("Saved A page as /notes/a-page (8 words)."),
-            "{text}"
-        );
+        let text = result_message(&saved(8));
+        assert!(text.starts_with("Saved /notes/a-page (8 words)."), "{text}");
         assert!(text.ends_with(&thin_page_warning(8)), "{text}");
         assert!(text.contains("login page or a block page"), "{text}");
     }
@@ -460,7 +603,7 @@ mod tests {
     #[test]
     fn result_message_for_already_clipped_reads_already_clipped_as_path() {
         let result = Ok(ClipResult::AlreadyClipped(VaultPath::new("/notes/a-page")));
-        assert_eq!(result_message(&result), "Already clipped as /notes/a-page");
+        assert_eq!(result_message(&result), "Already clipped as /notes/a-page.");
     }
 
     #[test]

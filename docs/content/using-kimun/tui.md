@@ -103,7 +103,7 @@ Clipping saves the text of a web page as a note. Press `Ctrl+B n c`, or click `[
 - A plain note goes in the folder that a new note would use. Its name comes from the page title. It has the property `source_url`, which holds the address. Press `F3` to change the folder.
 - A plain note opens when the clip is done.
 - In a vault that is [set up as a wiki](@/using-kimun/wiki.md), the dialog saves a source by default. A source is a raw note in the sources folder. Press `F2` to save a plain note instead. A source does not open. A message names the note.
-- If you clipped the address before, a message says "Already clipped as PATH". Kimün makes no second note.
+- If you clipped the address before, a message says "Already clipped as PATH." Kimün makes no second note.
 
 Kimün loads only https addresses of public sites. It stops after 20 MB, 60 seconds, or 5 redirects. It saves text only. Images stay as links to the web. A page that needs a login or a script can fail with a message. It can also save as a very short note with a warning. In both cases, copy the text of the page and paste it into a new note.
 

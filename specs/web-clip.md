@@ -1,6 +1,6 @@
 # Web clip: save a web page from the apps
 
-Status: design, agreed with the owner in conversation on 2026-11-29. Not built.
+Status: design, agreed with the owner in conversation on 2026-11-29. Built.
 
 ## Intent
 
@@ -61,14 +61,14 @@ A user can save a web page into the vault from the GUI or the TUI. The user give
 
 ### Duplicates
 
-- Before the fetch, the app looks for a note in the vault whose `source_url` equals the address. If one exists, no fetch runs and no second note is made. The message says "Already clipped as PATH" and offers "Open".
+- Before the fetch, the app looks for a note in the vault whose `source_url` equals the address. If one exists, no fetch runs and no second note is made. The message says "Already clipped as PATH." and offers "Open".
 - The match covers sources and plain notes. The match is exact, on the address as the user gave it after the spaces at both ends are trimmed. A trailing slash or a different letter case counts as another address.
 
 ### The fetch
 
 - The apps call `clip_url` with `FetchPolicy::strict()`: https only, public addresses only, 20 MB, 60 seconds to finish, 15 seconds to connect, 5 redirects. There is no override in version 1.
 - Core stays network-free. Core gains one function that saves a plain clip with its properties. It lives in the same module as `save_source`. It uses `VaultPath` and the existing name cleanup. No frontend builds a path.
-- The fetch is one function, so `clip_url` takes a destination (source or plain note) and the CLI and MCP keep passing source.
+- The fetch is one function. `clip_for_app` is the entry point for the apps: it takes a destination (source or plain note). `clip_url` is unchanged, so the CLI and MCP keep saving a source with no duplicate check.
 
 ### Glossary
 

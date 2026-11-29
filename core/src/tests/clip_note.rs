@@ -178,3 +178,36 @@ async fn note_by_source_url_survives_search_syntax_characters() {
         );
     }
 }
+
+/// Entries under `dir`, as names, for a before/after comparison.
+fn entries(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+#[tokio::test]
+async fn plain_clip_cannot_write_outside_the_vault() {
+    let parent = TempDir::new().unwrap();
+    let root = parent.path().join("vault");
+    std::fs::create_dir(&root).unwrap();
+    let ws = crate::system::sys(&root);
+    let vault = NoteVault::new(VaultConfig::new(ws)).await.unwrap();
+    vault.validate_and_init().await.unwrap();
+    let before = entries(parent.path());
+    let result = vault
+        .save_clip_note(
+            &VaultPath::new("/../escaped"),
+            &clip("https://example.com/a", Some("A page")),
+        )
+        .await;
+    assert_eq!(entries(parent.path()), before, "wrote outside the vault");
+    // `VaultPath` keeps the `..` but the vault flattens it at the root, so the
+    // note lands inside the vault and nothing is written outside it.
+    let path = result.unwrap();
+    assert!(root.join("escaped").join("a-page.md").exists());
+    assert!(vault.get_note_text(&path).await.is_ok(), "{path}");
+}

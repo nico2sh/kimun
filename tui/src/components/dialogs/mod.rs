@@ -373,7 +373,7 @@ impl Overlay for ActiveDialog {
             }
             OverlayData::ClipDeclaration(declared) => {
                 if let ActiveDialog::Clip(d) = self {
-                    d.on_declaration(*declared);
+                    d.on_declaration(declared.clone());
                 }
                 OverlayMsg::Consumed
             }

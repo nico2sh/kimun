@@ -132,6 +132,16 @@ impl ClipOutcome {
     }
 }
 
+/// The warning for a page with very few words. The CLI and the apps show this
+/// same text, so it lives in one place. It has no trailing newline.
+pub fn thin_page_warning(words: usize) -> String {
+    let noun = if words == 1 { "word" } else { "words" };
+    format!(
+        "Warning: the page has only {words} {noun}. It may be a login page or a block page. \
+         Open the note and make sure that it has the text you wanted."
+    )
+}
+
 /// Why `clip_url` failed: the page could not be used, or the vault refused it.
 #[derive(Debug)]
 pub enum ClipFailure {
@@ -187,12 +197,11 @@ async fn blocking_within<T: Send + 'static>(
 }
 
 /// Fetch `url` and turn the page into markdown. It returns the article, the
-/// `Content-Type` header the server sent, and the final address after
-/// redirects.
+/// `Content-Type` header the server sent.
 async fn fetch_article(
     url: &str,
     policy: &FetchPolicy,
-) -> Result<(Article, Option<String>, String), ClipError> {
+) -> Result<(Article, Option<String>), ClipError> {
     let (fetch_url, fetch_policy) = (url.to_string(), policy.clone());
     let fetched = blocking_within(policy.total_timeout + FETCH_SLACK, move || {
         fetch(&fetch_url, &fetch_policy)
@@ -200,12 +209,11 @@ async fn fetch_article(
     .await??;
     let content_type = fetched.content_type.clone();
     let final_url = fetched.final_url.clone();
-    let result_url = final_url.clone();
     let article = blocking_within(CONVERT_TIMEOUT, move || {
         extract_markdown(&fetched.body, content_type.as_deref(), &final_url)
     })
     .await??;
-    Ok((article, fetched.content_type, result_url))
+    Ok((article, fetched.content_type))
 }
 
 /// Fetch `url`, turn the page into markdown, and save it as a source note.
@@ -220,7 +228,7 @@ pub async fn clip_url(
     if vault.wiki_declaration().await?.is_none() {
         return Err(VaultError::WikiNotDeclared.into());
     }
-    let (article, content_type, _final_url) = fetch_article(url, policy).await?;
+    let (article, content_type) = fetch_article(url, policy).await?;
     let title = article.title.clone().or_else(|| host_of(url));
     let words = article.markdown.split_whitespace().count();
     let path = vault
@@ -248,7 +256,9 @@ fn media_type(header: Option<&str>) -> String {
         .unwrap_or_else(|| "text/html".to_string())
 }
 
-pub(crate) fn host_of(url: &str) -> Option<String> {
+/// The host of an address, as the `url` crate reads it (no port, no user
+/// info), or `None` when it does not parse or has none.
+pub fn host_of(url: &str) -> Option<String> {
     url::Url::parse(url)
         .ok()
         .and_then(|u| u.host_str().map(str::to_string))
@@ -257,6 +267,15 @@ pub(crate) fn host_of(url: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_of_drops_the_port_and_the_user_info() {
+        assert_eq!(
+            host_of("https://user:pw@example.com:8443/x?y#z").as_deref(),
+            Some("example.com")
+        );
+        assert_eq!(host_of("not an address"), None);
+    }
 
     #[test]
     fn strict_policy_values() {

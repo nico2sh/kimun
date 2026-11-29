@@ -31,9 +31,12 @@ use gpui_kit::{
 };
 use kimun_core::NoteVault;
 use kimun_core::nfs::VaultPath;
-use kimun_notes::clip::{ClipDestination, ClipFailure, ClipResult, FetchPolicy, clip_for_app};
+use kimun_notes::clip::{
+    ClipDestination, ClipFailure, ClipResult, FetchPolicy, clip_for_app, host_of,
+};
 use kimun_notes::logic::clip_flow::{
-    ADDRESS_LABEL, ClipPrompt, ClipRequest, Submit, result_message, should_open,
+    ADDRESS_LABEL, CLIP_STOPPED, ClipPrompt, ClipRequest, PLAIN_NOTE_LABEL, Submit,
+    WIKI_SOURCE_LABEL, folder_line, read_declaration, result_message, should_open, suggestion_line,
 };
 use kimun_notes::logic::message::{AppMessage, FileOp};
 
@@ -65,8 +68,6 @@ const OPEN_LABEL: &str = "Open";
 /// The dialog's body. The title is the kit dialog's.
 pub(crate) struct ClipEntryDialog {
     prompt: ClipPrompt,
-    /// Whether the vault has a wiki declaration; `None` until it is read.
-    declared: Option<bool>,
     /// Why the last Enter was refused, until the field changes.
     error: Option<String>,
     pub(crate) input: Entity<InputState>,
@@ -88,7 +89,7 @@ impl ClipEntryDialog {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let mut prompt = ClipPrompt::new(false, folder.clone());
+        let mut prompt = ClipPrompt::new(folder.clone());
         // Read once. Empty or not text: nothing is offered.
         let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
         prompt.set_clipboard(clipboard.as_deref());
@@ -100,16 +101,15 @@ impl ClipEntryDialog {
         });
         let read = {
             let vault = vault.clone();
-            tokio::spawn(async move { matches!(vault.wiki_declaration().await, Ok(Some(_))) })
+            tokio::spawn(async move { read_declaration(&vault).await })
         };
         let declaration = cx.spawn(async move |this, cx| {
-            let declared = read.await.unwrap_or(false);
-            this.update(cx, |dialog, cx| dialog.on_declaration(declared, cx))
+            let read = read.await.unwrap_or_else(|_| Err(CLIP_STOPPED.to_string()));
+            this.update(cx, |dialog, cx| dialog.on_declaration(read, cx))
                 .ok();
         });
         Self {
             prompt,
-            declared: None,
             error: None,
             _input_events: events,
             input,
@@ -123,13 +123,18 @@ impl ClipEntryDialog {
     }
 
     /// The wiki declaration was read: with one, a clip can go to a source,
-    /// and does by default.
-    fn on_declaration(&mut self, declared: bool, cx: &mut Context<Self>) {
-        let mut prompt = ClipPrompt::new(declared, self.folder.clone());
-        prompt.suggestion = self.prompt.suggestion.clone();
-        self.prompt = prompt;
-        self.declared = Some(declared);
+    /// and does by default. A broken one leaves plain notes and its message
+    /// on the error line.
+    fn on_declaration(&mut self, read: Result<bool, String>, cx: &mut Context<Self>) {
+        self.prompt.apply_declaration(read);
         cx.notify();
+    }
+
+    /// The error line: the last refusal, else why the declaration is broken.
+    fn error_line(&self) -> Option<String> {
+        self.error
+            .clone()
+            .or_else(|| self.prompt.declaration_problem().map(str::to_string))
     }
 
     #[cfg(test)]
@@ -139,7 +144,7 @@ impl ClipEntryDialog {
 
     #[cfg(test)]
     pub(crate) fn declaration_known(&self) -> bool {
-        self.declared.is_some()
+        self.prompt.ready()
     }
 
     #[cfg(test)]
@@ -159,10 +164,11 @@ impl ClipEntryDialog {
         [
             self.prompt
                 .can_toggle()
-                .then(|| format!("{WIKI_LABEL}\n{PLAIN_LABEL}\n{DESTINATION_KEY}")),
+                .then(|| format!("{WIKI_SOURCE_LABEL}\n{PLAIN_NOTE_LABEL}\n{DESTINATION_KEY}")),
             self.suggestion_line(),
-            self.folder_applies().then(|| folder_line(&self.folder)),
-            self.error.clone(),
+            self.folder_applies()
+                .then(|| folder_line(&directory_label(&self.folder))),
+            self.error_line(),
         ]
         .into_iter()
         .flatten()
@@ -171,10 +177,7 @@ impl ClipEntryDialog {
     }
 
     fn suggestion_line(&self) -> Option<String> {
-        self.prompt
-            .suggestion
-            .as_ref()
-            .map(|address| format!("Paste from clipboard: {address} (Tab)"))
+        self.prompt.suggestion.as_deref().map(suggestion_line)
     }
 
     /// True when the clip would be a plain note, which has a folder.
@@ -197,7 +200,9 @@ impl ClipEntryDialog {
     /// The request Enter would make, when it may be made now.
     pub(crate) fn request(&mut self, cx: &gpui_kit::App) -> Option<ClipRequest> {
         // Before the declaration is known the destination is not.
-        self.declared?;
+        if !self.prompt.ready() {
+            return None;
+        }
         self.prompt.field = self.input.read(cx).value().to_string();
         match self.prompt.submit() {
             Submit::Ready(request) => Some(request),
@@ -208,7 +213,7 @@ impl ClipEntryDialog {
     pub(crate) fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(request) = self.request(cx) else {
             // A bad address stays in the dialog with its reason.
-            if self.declared.is_some()
+            if self.prompt.ready()
                 && let Submit::Refused(reason) = self.prompt.submit()
             {
                 self.error = Some(reason);
@@ -288,10 +293,6 @@ impl ClipEntryDialog {
     }
 }
 
-/// The two options of the destination choice, both always shown.
-const WIKI_LABEL: &str = "Wiki source";
-const PLAIN_LABEL: &str = "Plain note";
-
 /// The key that switches the destination, shown beside the choice (the text
 /// the tests read; the chip is drawn from the stroke below).
 #[cfg(test)]
@@ -299,15 +300,11 @@ const DESTINATION_KEY: &str = "F2";
 /// The same key as GPUI names it.
 const DESTINATION_KEY_STROKE: &str = "f2";
 
-fn folder_line(folder: &VaultPath) -> String {
-    format!("Saving in: {}", directory_label(folder))
-}
-
 impl Render for ClipEntryDialog {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme::current(cx);
         let t = &*theme;
-        let ready = self.declared.is_some() && !self.input.read(cx).value().trim().is_empty();
+        let ready = self.prompt.ready() && !self.input.read(cx).value().trim().is_empty();
         let confirm = cx.entity().downgrade();
         let cancel = cx.entity().downgrade();
         let suggestion = self.suggestion_line();
@@ -378,7 +375,7 @@ impl Render for ClipEntryDialog {
                             .aria_label(ADDRESS_LABEL),
                     ),
             )
-            .when_some(self.error.clone(), |column, reason| {
+            .when_some(self.error_line(), |column, reason| {
                 column.child(
                     div()
                         .id(CLIP_ENTRY_ERROR_ID)
@@ -419,7 +416,7 @@ impl Render for ClipEntryDialog {
                                 .small()
                                 .child(
                                     Button::new(CLIP_ENTRY_WIKI_ID)
-                                        .label(WIKI_LABEL)
+                                        .label(WIKI_SOURCE_LABEL)
                                         .selected(source)
                                         .on_click(cx.listener(
                                             |this, _: &ClickEvent, window, cx| {
@@ -429,7 +426,7 @@ impl Render for ClipEntryDialog {
                                 )
                                 .child(
                                     Button::new(CLIP_ENTRY_PLAIN_ID)
-                                        .label(PLAIN_LABEL)
+                                        .label(PLAIN_NOTE_LABEL)
                                         .selected(!source)
                                         .on_click(cx.listener(
                                             |this, _: &ClickEvent, window, cx| {
@@ -460,7 +457,9 @@ impl Render for ClipEntryDialog {
                                         .text_sm()
                                         .text_color(theme::muted(t))
                                         .truncate()
-                                        .child(SharedString::from(folder_line(&self.folder))),
+                                        .child(SharedString::from(folder_line(&directory_label(
+                                            &self.folder,
+                                        )))),
                                 )
                                 .child(
                                     Button::new(CLIP_ENTRY_CHANGE_ID)
@@ -535,16 +534,20 @@ impl Workspace {
 
     /// Run a clip in the background with the strict fetch policy. The result
     /// comes back to [`Self::clip_finished`] with the vault that started it.
+    /// It does not use `clip_flow::start_clip`: that one reports to the app
+    /// whichever vault is open, but here the result must belong to the vault
+    /// that started the clip, and its message has an `Open` button.
     pub(crate) fn start_clip(
         &mut self,
         vault: Arc<NoteVault>,
         request: ClipRequest,
         cx: &mut Context<Self>,
     ) {
-        self.flash(format!("Clipping {}…", host_of(&request.address)), cx);
+        let host = host_of(&request.address).unwrap_or_else(|| request.address.clone());
+        self.flash(format!("Clipping {host}…"), cx);
         let started = vault.clone();
         let destination = request.destination.clone();
-        let job = tokio::spawn(async move {
+        let job = async move {
             clip_for_app(
                 &vault,
                 &request.address,
@@ -552,14 +555,27 @@ impl Workspace {
                 &request.destination,
             )
             .await
-        });
+        };
+        self.run_clip_job(job, started, destination, cx);
+    }
+
+    /// Run `job` as its own task and report its end. A job that panics ends
+    /// in [`CLIP_STOPPED`] as an error flash.
+    pub(crate) fn run_clip_job(
+        &mut self,
+        job: impl std::future::Future<Output = Result<ClipResult, ClipFailure>> + Send + 'static,
+        started: Arc<NoteVault>,
+        destination: ClipDestination,
+        cx: &mut Context<Self>,
+    ) {
+        let job = tokio::spawn(job);
         cx.spawn(async move |this, cx| {
             let result = job.await;
             this.update(cx, |workspace, cx| match result {
                 Ok(result) => workspace.clip_finished(&started, &destination, result, cx),
-                Err(error) => {
+                Err(_) => {
                     if workspace.is_clip_vault(&started) {
-                        workspace.flash_error(error.to_string(), cx);
+                        workspace.flash_error(CLIP_STOPPED, cx);
                     }
                 }
             })
@@ -624,14 +640,4 @@ impl Workspace {
             cx,
         );
     }
-}
-
-/// The host of an address, for "Clipping HOST…": the text between the scheme
-/// and the first `/`, `?` or `#`. The whole text when it has no scheme.
-fn host_of(address: &str) -> String {
-    let rest = address.split_once("://").map_or(address, |(_, rest)| rest);
-    rest.split(['/', '?', '#'])
-        .next()
-        .unwrap_or(rest)
-        .to_string()
 }

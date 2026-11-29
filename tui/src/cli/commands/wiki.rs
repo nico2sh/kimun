@@ -12,7 +12,7 @@ use kimun_core::{
 
 use crate::cli::output::OutputFormat;
 use crate::cli::{CheckFailed, UserError};
-use crate::clip::{ClipFailure, ClipOutcome, FetchPolicy, clip_url};
+use crate::clip::{ClipFailure, ClipOutcome, FetchPolicy, clip_url, thin_page_warning};
 
 /// The widest a summary gets in the text listing, in characters.
 const SUMMARY_WIDTH: usize = 100;
@@ -124,16 +124,6 @@ pub(crate) fn clip_text(outcome: &ClipOutcome) -> String {
         out.push('\n');
     }
     out
-}
-
-/// The warning for a page with very few words. The CLI and the apps show this
-/// same text, so it lives in one place. It has no trailing newline.
-pub(crate) fn thin_page_warning(words: usize) -> String {
-    format!(
-        "Warning: the page has only {}. It may be a login page or a block page. \
-         Open the note and make sure that it has the text you wanted.",
-        count(words, "word", "words")
-    )
 }
 
 pub(crate) fn init_text(report: &WikiInitReport) -> String {

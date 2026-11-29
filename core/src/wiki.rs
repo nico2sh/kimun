@@ -84,6 +84,31 @@ fn clean_slug(text: &str) -> String {
     cut.trim_matches('-').to_string()
 }
 
+/// The property that holds the address a note was clipped from.
+pub(crate) const SOURCE_URL: &str = "source_url";
+
+/// The title for a clip: the page title when it has letters, else the host of
+/// the address, else `default`.
+pub(crate) fn clip_title(title: Option<&str>, url: &str, default: &str) -> String {
+    title
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .or_else(|| url_host(url))
+        .unwrap_or_else(|| default.to_string())
+}
+
+/// The body of a clip: `markdown` with LF line ends, under a heading from
+/// `title` unless it already starts with one.
+pub(crate) fn with_heading(markdown: &str, title: &str) -> String {
+    let markdown = crate::nfs::to_lf(markdown);
+    if markdown.starts_with("# ") || markdown.starts_with("#\t") {
+        markdown
+    } else {
+        format!("# {title}\n\n{markdown}")
+    }
+}
+
 /// The host of `url`, or `None` when it does not parse or has no host.
 pub(crate) fn url_host(url: &str) -> Option<String> {
     url::Url::parse(url.trim())

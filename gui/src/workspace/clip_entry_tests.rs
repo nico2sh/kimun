@@ -383,7 +383,7 @@ fn a_saved_plain_note_opens_in_the_editor(cx: &mut TestAppContext) {
         cx,
     );
     drive(&rt, cx, |cx| open_note(&s, cx) == Some(path("/b.md")));
-    assert_eq!(s.flash(cx).as_deref(), Some("Saved B page (250 words)."));
+    assert_eq!(s.flash(cx).as_deref(), Some("Saved /b (250 words)."));
 }
 
 #[gpui_kit::test]
@@ -401,7 +401,10 @@ fn a_saved_source_leaves_the_open_note_and_flashes_the_message(cx: &mut TestAppC
     );
     drive(&rt, cx, |_| true);
     assert_eq!(open_note(&s, cx), Some(path("a.md")));
-    assert_eq!(s.flash(cx).as_deref(), Some("Saved B page (250 words)."));
+    assert_eq!(
+        s.flash(cx).as_deref(),
+        Some("Saved /sources/b (250 words).")
+    );
 }
 
 #[gpui_kit::test]
@@ -525,4 +528,83 @@ fn f2_toggles_the_destination(cx: &mut TestAppContext) {
         cx.read(|cx| dialog(&s, cx).read(cx).destination()),
         ClipDestination::Note { .. }
     ));
+}
+
+#[gpui_kit::test]
+fn a_broken_wiki_declaration_shows_its_message_and_keeps_the_plain_note(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let v = rt.block_on(test_vault(&[("a.md", "alpha"), ("b.md", "beta")], &[]));
+    let root = v.workspace.clone().into_path_buf();
+    std::fs::create_dir_all(root.join(".kimun")).unwrap();
+    std::fs::write(root.join(".kimun").join("wiki.toml"), "not = [valid").unwrap();
+    let s = open_started(
+        cx,
+        vault_start(&v, FirstNote::Note(path("a.md"))),
+        v.settings.clone(),
+    );
+    drive(&rt, cx, |cx| s.text(cx) == "alpha" && !s.indexing(cx));
+    open_dialog(&s, cx);
+    drive(&rt, cx, |cx| {
+        cx.read(|cx| dialog(&s, cx).read(cx).declaration_known())
+    });
+    // The message shows, with no source and no toggle.
+    assert!(present(&s, CLIP_ENTRY_ERROR_ID, cx));
+    let text = copy(&s, cx);
+    assert!(text.contains("wiki.toml"), "{text}");
+    assert!(!present(&s, CLIP_ENTRY_TOGGLE_ID, cx));
+    assert!(!text.contains("Wiki source"), "{text}");
+    // Typing keeps the message, and Enter makes a plain note request.
+    cx.update_window(s.handle, |_, window, cx| {
+        let input = dialog(&s, cx).read(cx).input.clone();
+        input.update(cx, |input, cx| input.set_value(ADDRESS, window, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(copy(&s, cx).contains("wiki.toml"));
+    let request = cx
+        .update_window(s.handle, |_, _, cx| {
+            dialog(&s, cx).update(cx, |d, cx| d.request(cx))
+        })
+        .unwrap()
+        .expect("Enter still works for a plain note");
+    assert!(matches!(request.destination, ClipDestination::Note { .. }));
+}
+
+#[gpui_kit::test]
+fn a_clip_that_panics_flashes_the_stopped_message_as_an_error(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = started(cx, &rt, false);
+    let vault = vault_of(&s, cx);
+    cx.update_window(s.handle, |_, _, cx| {
+        s.workspace.update(cx, |w, cx| {
+            w.run_clip_job(
+                async { panic!("forced") },
+                vault.clone(),
+                ClipDestination::Source,
+                cx,
+            )
+        })
+    })
+    .unwrap();
+    drive(&rt, cx, |cx| {
+        s.flash(cx).as_deref() == Some("The clip stopped with an error.")
+    });
+    assert!(s.flash_is_error(cx));
+}
+
+#[gpui_kit::test]
+fn the_clipping_message_names_the_host_without_port_or_user_info(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = started(cx, &rt, false);
+    let vault = vault_of(&s, cx);
+    let request = kimun_notes::logic::clip_flow::ClipRequest {
+        address: "https://user:pw@localhost:8443/x".into(),
+        destination: ClipDestination::Note { folder: path("/") },
+    };
+    s.workspace
+        .update(cx, |w, cx| w.start_clip(vault, request, cx));
+    assert_eq!(s.flash(cx).as_deref(), Some("Clipping localhost…"));
 }

@@ -29,7 +29,10 @@ use crate::components::event_state::EventState;
 use crate::components::hint_row::HintRow;
 use crate::components::panel::{ModalSpec, modal_chrome};
 use crate::components::single_line_input::{InputOutcome, SingleLineInput};
-use crate::logic::clip_flow::{ADDRESS_LABEL, ClipPrompt, ClipRequest, Submit, start_clip};
+use crate::logic::clip_flow::{
+    ADDRESS_LABEL, ClipPrompt, ClipRequest, FOLDER_LEAD, PLAIN_NOTE_LABEL, SUGGESTION_LEAD,
+    SUGGESTION_TAIL, Submit, WIKI_SOURCE_LABEL, read_declaration, start_clip,
+};
 use crate::logic::message::{AppMessage, AppTx, OverlayData};
 use crate::settings::themes::Theme;
 
@@ -43,9 +46,6 @@ enum Focus {
 pub struct ClipDialog {
     vault: Arc<NoteVault>,
     prompt: ClipPrompt,
-    /// Whether the wiki declaration has been read. Until then Enter, F2 and
-    /// F3 do nothing, so a quick key cannot clip to the wrong place.
-    declared: bool,
     /// Why the last Enter was refused, until the field changes.
     error: Option<String>,
     /// The folder of a plain note (absolute): the one the dialog opened on
@@ -69,14 +69,13 @@ impl ClipDialog {
     /// directories in the background.
     pub fn new(base: VaultPath, vault: Arc<NoteVault>, tx: &AppTx) -> Self {
         let folder = base.absolute();
-        let mut prompt = ClipPrompt::new(false, folder.clone());
+        let mut prompt = ClipPrompt::new(folder.clone());
         prompt.set_clipboard(crate::logic::clipboard::read_text_quiet().as_deref());
         spawn_declaration_check(&vault, tx);
         super::new_entry_dialog::spawn_directory_load(&vault, tx);
         let mut dialog = Self {
             vault,
             prompt,
-            declared: false,
             error: None,
             folder,
             input: SingleLineInput::new(),
@@ -103,13 +102,11 @@ impl ClipDialog {
     }
 
     /// The vault's wiki declaration was looked up: with one, a clip can go
-    /// to a source, and it does by default.
-    pub fn on_declaration(&mut self, declared: bool) {
-        let mut prompt = ClipPrompt::new(declared, self.folder.clone());
-        prompt.field = self.prompt.field.clone();
-        prompt.suggestion = self.prompt.suggestion.clone();
-        self.prompt = prompt;
-        self.declared = true;
+    /// to a source, and it does by default. A broken one leaves plain notes
+    /// and its message on the error line. Until this arrives Enter, F2 and F3
+    /// do nothing, so a quick key cannot clip to the wrong place.
+    pub fn on_declaration(&mut self, read: Result<bool, String>) {
+        self.prompt.apply_declaration(read);
         self.rebuild_hints();
     }
 
@@ -168,7 +165,7 @@ impl ClipDialog {
     /// The request Enter makes, when it may be made now. A bad address sets
     /// the error line and keeps the text.
     fn try_submit(&mut self) -> Option<ClipRequest> {
-        if !self.declared {
+        if !self.prompt.ready() {
             return None;
         }
         self.prompt.field = self.input.value().to_string();
@@ -241,12 +238,12 @@ impl ClipDialog {
                 self.accept_suggestion();
                 return EventState::Consumed;
             }
-            KeyCode::F(2) if self.declared => {
+            KeyCode::F(2) if self.prompt.ready() => {
                 self.prompt.toggle_destination();
                 self.rebuild_hints();
                 return EventState::Consumed;
             }
-            KeyCode::F(3) if self.declared => {
+            KeyCode::F(3) if self.prompt.ready() => {
                 self.set_focus(Focus::Folder);
                 return EventState::Consumed;
             }
@@ -297,11 +294,9 @@ fn fit_end(text: &str, budget: usize) -> String {
 fn spawn_declaration_check(vault: &Arc<NoteVault>, tx: &AppTx) {
     let (vault, tx) = (Arc::clone(vault), tx.clone());
     tokio::spawn(async move {
-        let declared = matches!(vault.wiki_declaration().await, Ok(Some(_)));
-        tx.send(AppMessage::OverlayData(OverlayData::ClipDeclaration(
-            declared,
-        )))
-        .ok();
+        let read = read_declaration(&vault).await;
+        tx.send(AppMessage::OverlayData(OverlayData::ClipDeclaration(read)))
+            .ok();
     });
 }
 
@@ -355,7 +350,11 @@ impl Component for ClipDialog {
         );
         super::render_name_field(f, rows[2], &mut self.input, ValidationState::Idle, theme);
 
-        if let Some(reason) = &self.error {
+        let shown = self
+            .error
+            .as_deref()
+            .or_else(|| self.prompt.declaration_problem());
+        if let Some(reason) = shown {
             f.render_widget(
                 Paragraph::new(format!("  {reason}"))
                     .style(Style::default().fg(theme.red.to_ratatui()).bg(bg)),
@@ -366,7 +365,7 @@ impl Component for ClipDialog {
         if let Some(address) = &self.prompt.suggestion {
             // Dim, with the phrase and address (the click target) in the
             // action style. Cut at the end to fit the row, never wrapped.
-            let (lead, label, tail) = ("  ", "Paste from clipboard: ", " (Tab)");
+            let (lead, label, tail) = ("  ", SUGGESTION_LEAD, SUGGESTION_TAIL);
             let budget = (rows[4].width as usize)
                 .saturating_sub(width(lead) + width(label) + width(tail))
                 .max(1);
@@ -394,9 +393,9 @@ impl Component for ClipDialog {
         }
         if self.prompt.can_toggle() {
             let kind = if self.folder_applies() {
-                "Plain note"
+                PLAIN_NOTE_LABEL
             } else {
-                "Wiki source"
+                WIKI_SOURCE_LABEL
             };
             f.render_widget(
                 Paragraph::new(Line::from(vec![
@@ -411,7 +410,7 @@ impl Component for ClipDialog {
         if self.folder_applies() {
             f.render_widget(
                 Paragraph::new(Line::from(vec![
-                    Span::styled("  Saving in: ", Style::default().fg(gray)),
+                    Span::styled(format!("  {FOLDER_LEAD}"), Style::default().fg(gray)),
                     Span::styled(self.folder.to_string(), Style::default().fg(fg)),
                 ]))
                 .style(Style::default().bg(bg)),
@@ -423,7 +422,7 @@ impl Component for ClipDialog {
             self.folder_hints
                 .render(f, rows[9], Style::default().fg(gray).bg(bg), theme);
         } else {
-            let can_clip = self.declared && self.prompt.has_address();
+            let can_clip = self.prompt.ready() && self.prompt.has_address();
             super::render_confirm_hints(f, rows[9], &mut self.hints, can_clip, can_clip, fg, theme);
         }
     }
@@ -512,7 +511,7 @@ mod tests {
         assert_eq!(suggestion, label + 5, "{text}");
         // A bad address puts its reason directly under the field, above the
         // suggestion, and nothing moves.
-        d.on_declaration(false);
+        d.on_declaration(Ok(false));
         for c in "http://x.test".chars() {
             press(&mut d, KeyCode::Char(c), &tx);
         }
@@ -583,7 +582,7 @@ mod tests {
         let _clip = set_test_clipboard_text(Err("none".into()));
         let vault = crate::test_support::temp_vault("clip-dialog").await;
         let (mut d, tx, mut rx) = open(vault).await;
-        d.on_declaration(false);
+        d.on_declaration(Ok(false));
         type_text(&mut d, "http://example.com/a", &tx).await;
         press(&mut d, KeyCode::Enter, &tx);
         tokio::task::yield_now().await;
@@ -631,7 +630,7 @@ mod tests {
         let vault = crate::test_support::temp_vault("clip-dialog").await;
         let (mut d, tx, _rx) = open(vault).await;
         type_text(&mut d, ADDRESS, &tx).await;
-        d.on_declaration(true);
+        d.on_declaration(Ok(true));
         let request = d.try_submit().expect("a request");
         assert_eq!(request.destination, ClipDestination::Source);
         assert_eq!(request.address, ADDRESS);
@@ -669,7 +668,7 @@ mod tests {
         let _clip = set_test_clipboard_text(Err("none".into()));
         let vault = crate::test_support::temp_vault("clip-dialog").await;
         let (mut d, tx, _rx) = open(vault).await;
-        d.on_declaration(true);
+        d.on_declaration(Ok(true));
         let text = screen(&mut d);
         assert!(text.contains("Wiki source"), "{text}");
         assert!(text.contains("[F2]"), "{text}");
@@ -691,7 +690,7 @@ mod tests {
         let (mut d, tx, _rx) = open(vault).await;
         press(&mut d, KeyCode::Char('x'), &tx);
         screen(&mut d);
-        d.on_declaration(true);
+        d.on_declaration(Ok(true));
         screen(&mut d);
         assert_eq!(test_clipboard_reads() - before, 1);
     }
@@ -703,7 +702,7 @@ mod tests {
         let (mut d, tx, mut rx) = open(vault).await;
         // A host name passes the address check and the resolver refuses it
         // before any request leaves the machine.
-        d.on_declaration(false);
+        d.on_declaration(Ok(false));
         for c in "https://localhost/x".chars() {
             press(&mut d, KeyCode::Char(c), &tx);
         }
@@ -724,5 +723,48 @@ mod tests {
         assert!(closed);
         assert_eq!(flashes[0], "Clipping localhost…");
         assert!(!flashes[1].starts_with("Clipping"), "{flashes:?}");
+    }
+
+    /// A vault whose `.kimun/wiki.toml` does not parse.
+    async fn broken_wiki_vault() -> Arc<NoteVault> {
+        let dir = tempfile::tempdir().unwrap().keep();
+        std::fs::create_dir_all(dir.join(".kimun")).unwrap();
+        std::fs::write(dir.join(".kimun").join("wiki.toml"), "not = [valid").unwrap();
+        let ws = crate::test_support::sys(&dir);
+        Arc::new(
+            NoteVault::new(kimun_core::VaultConfig::new(ws))
+                .await
+                .unwrap(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_broken_wiki_declaration_shows_its_message_and_still_clips_a_plain_note() {
+        let _clip = set_test_clipboard_text(Err("none".into()));
+        let vault = broken_wiki_vault().await;
+        let (mut d, tx, mut rx) = open(vault).await;
+        let read = loop {
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            if let AppMessage::OverlayData(crate::logic::message::OverlayData::ClipDeclaration(
+                read,
+            )) = msg
+            {
+                break read;
+            }
+        };
+        let message = read.clone().expect_err("the declaration is broken");
+        assert!(message.contains("wiki.toml"), "{message}");
+        d.on_declaration(read);
+        type_text(&mut d, ADDRESS, &tx).await;
+        // The message stays while the user types.
+        let text = screen(&mut d);
+        assert!(text.contains(message.lines().next().unwrap()), "{text}");
+        assert!(!text.contains("Wiki source"), "{text}");
+        assert!(!text.contains("[F2]"), "{text}");
+        let request = d.try_submit().expect("a plain note request");
+        assert!(matches!(request.destination, ClipDestination::Note { .. }));
     }
 }
