@@ -153,20 +153,11 @@ pub(crate) fn check_text(report: &WikiReport) -> String {
     let mut problems = 0;
     let mut infos = 0;
     for f in &report.findings {
-        let label = match f.severity {
-            Severity::Problem => {
-                problems += 1;
-                "problem"
-            }
-            Severity::Info => {
-                infos += 1;
-                "info"
-            }
-        };
-        let rule = serde_json::to_value(f.rule)
-            .ok()
-            .and_then(|v| v.as_str().map(str::to_owned))
-            .unwrap_or_default();
+        match f.severity {
+            Severity::Problem => problems += 1,
+            Severity::Info => infos += 1,
+        }
+        let (label, rule) = (f.severity.as_str(), f.rule.as_str());
         out.push_str(&format!(
             "{label}  {rule}  {}  {}\n",
             f.path.to_bare_string(),

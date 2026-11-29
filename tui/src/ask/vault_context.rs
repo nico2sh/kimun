@@ -55,25 +55,10 @@ fn cut_schema(text: String, max: usize) -> String {
     cut
 }
 
-/// The name of a rule as `wiki check` prints it.
-fn rule_name(rule: kimun_core::WikiRule) -> String {
-    match serde_json::to_value(rule) {
-        Ok(serde_json::Value::String(name)) => name,
-        _ => format!("{rule:?}"),
-    }
-}
-
-fn severity_name(severity: Severity) -> &'static str {
-    match severity {
-        Severity::Problem => "problem",
-        Severity::Info => "info",
-    }
-}
-
 fn summarize(report: &WikiReport) -> CheckSummary {
     let mut counts: Vec<RuleCount> = Vec::new();
     for finding in &report.findings {
-        let rule = rule_name(finding.rule);
+        let rule = finding.rule.as_str().to_string();
         match counts.iter_mut().find(|c| c.rule == rule) {
             Some(count) => count.count += 1,
             None => counts.push(RuleCount { rule, count: 1 }),
@@ -86,8 +71,8 @@ fn summarize(report: &WikiReport) -> CheckSummary {
         .into_iter()
         .take(MAX_FINDINGS)
         .map(|f| Finding {
-            rule: rule_name(f.rule),
-            severity: severity_name(f.severity).to_string(),
+            rule: f.rule.as_str().to_string(),
+            severity: f.severity.as_str().to_string(),
             path: f.path.to_string(),
         })
         .collect();
@@ -120,8 +105,8 @@ pub async fn build(vault: &NoteVault, check_limit: Duration) -> Option<BuiltCont
         declaration: Declaration {
             sources: declaration.sources_path().to_string(),
             wiki: declaration.wiki_path().to_string(),
-            log: declaration.log.clone(),
-            schema: declaration.schema.clone(),
+            log: declaration.log_path().to_string(),
+            schema: declaration.schema_path().to_string(),
             required_properties: declaration.required_properties.clone(),
         },
         schema,
@@ -210,6 +195,8 @@ mod tests {
         let ctx = build(&vault, CHECK_LIMIT).await.unwrap().context;
         assert_eq!(ctx.declaration.wiki, "/kb");
         assert_eq!(ctx.declaration.sources, "/src");
+        assert_eq!(ctx.declaration.log, "/kb/log.md");
+        assert_eq!(ctx.declaration.schema, "/kb/schema.md");
     }
 
     #[tokio::test]

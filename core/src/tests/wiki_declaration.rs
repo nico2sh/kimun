@@ -206,3 +206,44 @@ fn with_folders_stores_flat_absolute_paths() {
     );
     assert!(d.validate().is_ok());
 }
+
+#[test]
+fn defaults_are_the_default_folders() {
+    let d = WikiDeclaration::defaults();
+    assert_eq!(d.sources, "/sources");
+    assert_eq!(d.wiki, "/wiki");
+    assert_eq!(d.log, "/wiki/log.md");
+    assert_eq!(d.schema, "/wiki/schema.md");
+    assert_eq!(d.required_properties, ["summary", "sources", "updated"]);
+}
+
+#[test]
+fn path_text_is_made_flat_and_absolute() {
+    assert_eq!(normalize_path_text(" ./raw "), "/raw");
+    assert_eq!(normalize_path_text("a/../wiki"), "/wiki");
+}
+
+#[test]
+fn a_bad_path_text_stays_as_written() {
+    assert_eq!(normalize_path_text(" wiki|x "), "wiki|x");
+}
+
+#[test]
+fn rule_and_severity_names_match_their_json() {
+    let rules = [
+        WikiRule::Orphan,
+        WikiRule::UnresolvedLink,
+        WikiRule::AmbiguousLink,
+        WikiRule::MissingProperty,
+        WikiRule::MissingSource,
+        WikiRule::SourceModified,
+        WikiRule::StalePage,
+        WikiRule::Unstamped,
+    ];
+    for rule in rules {
+        assert_eq!(serde_json::to_value(rule).unwrap(), rule.as_str());
+    }
+    for severity in [Severity::Problem, Severity::Info] {
+        assert_eq!(serde_json::to_value(severity).unwrap(), severity.as_str());
+    }
+}

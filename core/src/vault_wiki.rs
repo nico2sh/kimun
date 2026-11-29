@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 
 use crate::error::{FSError, VaultError};
-use crate::nfs::wiki_declaration;
+use crate::nfs::wiki_declaration::{self, PROP_SOURCES, PROP_SUMMARY, PROP_TYPE, PROP_UPDATED};
 use crate::nfs::{self, VaultPath};
 use crate::note::properties::NoteProperties;
 use crate::note::property_keys_match;
@@ -24,8 +24,6 @@ const DECLARATION_LABEL: &str = ".kimun/wiki.toml";
 const INGESTED_AT: &str = "ingested_at";
 const CONTENT_TYPE: &str = "content_type";
 const SOURCE_URL: &str = "source_url";
-const SOURCES: &str = "sources";
-const UPDATED: &str = "updated";
 
 impl NoteVault {
     /// The vault's wiki declaration, or `None` when the vault is not a wiki.
@@ -284,8 +282,8 @@ impl NoteVault {
             };
             entries.push(CatalogueEntry {
                 title: NoteDetails::get_title_from_text(&text),
-                summary: text_of("summary"),
-                page_type: text_of("type"),
+                summary: text_of(PROP_SUMMARY),
+                page_type: text_of(PROP_TYPE),
                 path,
             });
         }
@@ -401,13 +399,13 @@ impl NoteVault {
                 ));
             }
         }
-        let items = match value_of(&properties, SOURCES) {
+        let items = match value_of(&properties, PROP_SOURCES) {
             Some(PropertyValue::List(items)) => items.clone(),
             Some(PropertyValue::Text(item)) => vec![item.clone()],
             _ => Vec::new(),
         };
         if NoteProperties::new(&page.raw_text, FrontmatterFormat::Yaml)
-            .has_non_scalar_items(SOURCES)
+            .has_non_scalar_items(PROP_SOURCES)
         {
             findings.push(finding(
                 WikiRule::MissingSource,
@@ -416,7 +414,7 @@ impl NoteVault {
                     .to_string(),
             ));
         }
-        let updated = value_of(&properties, UPDATED);
+        let updated = value_of(&properties, PROP_UPDATED);
         let mut seen = HashSet::new();
         for item in items {
             if !seen.insert(item.clone()) {

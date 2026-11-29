@@ -2,6 +2,9 @@
 //! `vault_wiki.rs`.
 
 use crate::nfs;
+use crate::nfs::wiki_declaration::{
+    DEFAULT_REQUIRED_PROPERTIES, PROP_SOURCES, PROP_SUMMARY, PROP_TYPE, PROP_UPDATED,
+};
 use crate::nfs::VaultPath;
 use crate::note::{text_below_frontmatter, PropertyValue};
 use crate::WikiDeclaration;
@@ -168,6 +171,21 @@ pub enum WikiRule {
 }
 
 impl WikiRule {
+    /// The name of the rule in `wiki check` output and in JSON. It is the
+    /// `snake_case` name that serde writes, and a test keeps the two equal.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            WikiRule::Orphan => "orphan",
+            WikiRule::UnresolvedLink => "unresolved_link",
+            WikiRule::AmbiguousLink => "ambiguous_link",
+            WikiRule::MissingProperty => "missing_property",
+            WikiRule::MissingSource => "missing_source",
+            WikiRule::SourceModified => "source_modified",
+            WikiRule::StalePage => "stale_page",
+            WikiRule::Unstamped => "unstamped",
+        }
+    }
+
     /// How serious a finding of this rule is.
     pub(crate) fn severity(self) -> Severity {
         match self {
@@ -185,6 +203,17 @@ pub enum Severity {
     Problem,
     /// Something to know about. It is not a problem.
     Info,
+}
+
+impl Severity {
+    /// The name of the severity in `wiki check` output and in JSON. It is the
+    /// `snake_case` name that serde writes, and a test keeps the two equal.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Severity::Problem => "problem",
+            Severity::Info => "info",
+        }
+    }
 }
 
 /// One thing `wiki check` found.
@@ -243,19 +272,19 @@ fn date_part(value: &PropertyValue) -> Option<chrono::NaiveDate> {
 /// The example line and the bullet for a property that has its own text.
 fn known_property(name: &str) -> Option<(&'static str, &'static str)> {
     match name {
-        "summary" => Some((
+        PROP_SUMMARY => Some((
             "summary: One sentence that says what the page is about.",
             "- `summary` is one short sentence.",
         )),
-        "sources" => Some((
+        PROP_SOURCES => Some((
             "sources: [\"[[a-source]]\", \"[[another-source]]\"]",
             "- `sources` lists the source notes the page draws on. Quote every wikilink in a property, as in the example.",
         )),
-        "updated" => Some((
+        PROP_UPDATED => Some((
             "updated: 2026-01-31",
             "- `updated` is the date of the last change.",
         )),
-        "type" => Some((
+        PROP_TYPE => Some((
             "type: concept",
             "- `type` says what kind of page it is, such as `concept`, `person` or `topic`.",
         )),
@@ -282,13 +311,13 @@ fn page_format_parts(required: &[String]) -> (String, String) {
         }
         example.push('\n');
     }
-    if !required.iter().any(|n| n == "type") {
-        let (line, bullet) = known_property("type").expect("type is known");
+    if !required.iter().any(|n| n == PROP_TYPE) {
+        let (line, bullet) = known_property(PROP_TYPE).expect("type is known");
         example.push_str(line);
         example.push('\n');
         // The default list keeps the long-standing wording. A custom list
         // says that `type` is optional.
-        let is_default = required == ["summary", "sources", "updated"];
+        let is_default = required == DEFAULT_REQUIRED_PROPERTIES;
         bullets.push(if is_default {
             bullet.to_string()
         } else {

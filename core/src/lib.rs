@@ -85,7 +85,7 @@ pub use index::{
 pub use nfs::pinned_notes::{PinOutcome, PinToggle, PINNED_NOTES_CAP};
 pub use nfs::saved_searches::{saved_search_name_matches, SavedSearch};
 pub use nfs::vault_id::VaultId;
-pub use nfs::wiki_declaration::WikiDeclaration;
+pub use nfs::wiki_declaration::{normalize_path_text, WikiDeclaration};
 pub use nfs::EntryKind;
 pub use system::{image_extension, Host, ImageCache, SystemPath, IMAGE_CACHE_CAP};
 pub use vault_browse::{NotesValidation, VaultBrowseOptions, VaultBrowseOptionsBuilder};

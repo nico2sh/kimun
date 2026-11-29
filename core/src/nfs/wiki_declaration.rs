@@ -27,22 +27,20 @@ pub struct WikiDeclaration {
     pub required_properties: Vec<String>,
 }
 
+/// The names of the properties a wiki page can carry with its own text.
+/// Every other file refers to these, so a name is spelled once.
+pub const PROP_SUMMARY: &str = "summary";
+pub const PROP_SOURCES: &str = "sources";
+pub const PROP_UPDATED: &str = "updated";
+pub const PROP_TYPE: &str = "type";
+
+/// The properties a new wiki requires on every page, in order.
+pub const DEFAULT_REQUIRED_PROPERTIES: [&str; 3] = [PROP_SUMMARY, PROP_SOURCES, PROP_UPDATED];
+
 impl WikiDeclaration {
     /// The default layout: `/sources`, `/wiki`, `/wiki/log.md`, `/wiki/schema.md`.
     pub fn defaults() -> Self {
-        let wiki = VaultPath::new("/wiki");
-        Self {
-            sources: "/sources".to_string(),
-            log: wiki.append(&VaultPath::note_path_from("log")).to_string(),
-            schema: wiki
-                .append(&VaultPath::note_path_from("schema"))
-                .to_string(),
-            wiki: wiki.to_string(),
-            required_properties: ["summary", "sources", "updated"]
-                .into_iter()
-                .map(String::from)
-                .collect(),
-        }
+        Self::with_folders(&VaultPath::new("/sources"), &VaultPath::new("/wiki"))
     }
 
     /// The default declaration with other folders. The log and schema notes
@@ -50,14 +48,18 @@ impl WikiDeclaration {
     /// `./raw` is written as `/raw`.
     pub fn with_folders(sources: &VaultPath, wiki: &VaultPath) -> Self {
         let wiki = wiki.flatten().absolute();
-        let mut d = Self::defaults();
-        d.sources = sources.flatten().absolute().to_string();
-        d.log = wiki.append(&VaultPath::note_path_from("log")).to_string();
-        d.schema = wiki
-            .append(&VaultPath::note_path_from("schema"))
-            .to_string();
-        d.wiki = wiki.to_string();
-        d
+        Self {
+            sources: sources.flatten().absolute().to_string(),
+            log: wiki.append(&VaultPath::note_path_from("log")).to_string(),
+            schema: wiki
+                .append(&VaultPath::note_path_from("schema"))
+                .to_string(),
+            wiki: wiki.to_string(),
+            required_properties: DEFAULT_REQUIRED_PROPERTIES
+                .into_iter()
+                .map(String::from)
+                .collect(),
+        }
     }
 
     /// The sources folder.
@@ -127,6 +129,18 @@ impl WikiDeclaration {
             return Err("log and schema must not be inside the sources folder".to_string());
         }
         Ok(())
+    }
+}
+
+/// A path text made flat and absolute, as the declaration stores it. A text
+/// with a character that a path cannot hold stays as written, so `validate`
+/// can name it.
+pub fn normalize_path_text(text: &str) -> String {
+    let text = text.trim();
+    if VaultPath::is_valid(text) {
+        normalized(text).to_string()
+    } else {
+        text.to_string()
     }
 }
 

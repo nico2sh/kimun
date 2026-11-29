@@ -9,7 +9,9 @@
 use kimun_core::error::VaultError;
 use kimun_core::nfs::VaultPath;
 use kimun_core::system::SystemPath;
-use kimun_core::{IndexFile, NoteVault, WikiDeclaration, WikiInitOptions, WikiInitReport};
+use kimun_core::{
+    IndexFile, NoteVault, WikiDeclaration, WikiInitOptions, WikiInitReport, normalize_path_text,
+};
 
 use crate::logic::preferences::vault_config;
 
@@ -56,17 +58,6 @@ impl WikiDraft {
 fn notes_in(wiki: &VaultPath) -> (VaultPath, VaultPath) {
     let d = WikiDeclaration::with_folders(&VaultPath::root(), wiki);
     (d.log_path(), d.schema_path())
-}
-
-/// A path text made flat and absolute. A text with a character that a path
-/// cannot hold stays as written, so `validate` can name it.
-fn clean(text: &str) -> String {
-    let text = text.trim();
-    if VaultPath::is_valid(text) {
-        VaultPath::new(text).flatten().absolute().to_string()
-    } else {
-        text.to_string()
-    }
 }
 
 /// The property names in a text: split on commas and spaces, empty names and
@@ -124,7 +115,7 @@ impl WikiSettings {
         self.draft.wiki = text.to_string();
         let trimmed = text.trim();
         if !self.draft.log_schema_edited && !trimmed.is_empty() && VaultPath::is_valid(trimmed) {
-            let (log, schema) = notes_in(&VaultPath::new(clean(trimmed)));
+            let (log, schema) = notes_in(&VaultPath::new(normalize_path_text(trimmed)));
             self.draft.log = log.to_string();
             self.draft.schema = schema.to_string();
         }
@@ -147,10 +138,10 @@ impl WikiSettings {
     /// The draft as a declaration, or the first message from `validate`.
     pub fn declaration(&self) -> Result<WikiDeclaration, String> {
         let d = WikiDeclaration {
-            sources: clean(&self.draft.sources),
-            wiki: clean(&self.draft.wiki),
-            log: clean(&self.draft.log),
-            schema: clean(&self.draft.schema),
+            sources: normalize_path_text(&self.draft.sources),
+            wiki: normalize_path_text(&self.draft.wiki),
+            log: normalize_path_text(&self.draft.log),
+            schema: normalize_path_text(&self.draft.schema),
             required_properties: split_properties(&self.draft.properties),
         };
         d.validate()?;
