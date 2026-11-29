@@ -324,7 +324,7 @@ pub fn sort_chip_label(field: &SortField, order: SortOrder) -> String {
 pub const SORT_CHIP_MAX_NAME: usize = 12;
 
 /// `s` cut to at most `max` display cells, ending in `…` when cut.
-fn truncate_cells(s: &str, max: usize) -> std::borrow::Cow<'_, str> {
+pub(crate) fn truncate_cells(s: &str, max: usize) -> std::borrow::Cow<'_, str> {
     use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
     if s.width() <= max {
         return std::borrow::Cow::Borrowed(s);

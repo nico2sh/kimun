@@ -6,6 +6,7 @@
 use kimun_core::VaultAction;
 use kimun_core::nfs::VaultPath;
 
+use crate::logic::sort::truncate_cells;
 use crate::server_client::ProposedAction;
 
 /// Where one action stands.
@@ -21,7 +22,7 @@ pub enum ItemState {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActionItem {
     pub action: VaultAction,
-    /// Plain words for the card, such as `Create notes/idea`.
+    /// Plain words for the card, such as `Create notes/idea: "First line"`.
     pub label: String,
     pub ticked: bool,
     pub state: ItemState,
@@ -90,10 +91,46 @@ fn convert(p: ProposedAction) -> Option<VaultAction> {
     })
 }
 
+/// Widest text preview a label shows, in terminal cells.
+const PREVIEW_CELLS: usize = 40;
+
+/// The text a create or append writes, as one short line for the card: the
+/// first line that is not blank, cut to [`PREVIEW_CELLS`] on a character
+/// boundary, in quotes. The character count follows when the preview does not
+/// show the whole text.
+fn preview(text: &str) -> String {
+    let first = text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    let shown = truncate_cells(first, PREVIEW_CELLS);
+    if shown == text.trim() {
+        return format!("\"{shown}\"");
+    }
+    let count = text.chars().count();
+    let unit = if count == 1 {
+        "character"
+    } else {
+        "characters"
+    };
+    format!("\"{shown}\" ({count} {unit})")
+}
+
+/// A property value on one short line, cut like a preview but with no quotes.
+fn one_line(value: &str) -> String {
+    let first = value.lines().map(str::trim).next().unwrap_or("");
+    truncate_cells(first, PREVIEW_CELLS).into_owned()
+}
+
 fn label(action: &VaultAction) -> String {
     match action {
-        VaultAction::CreateNote { path, .. } => format!("Create {}", path.to_bare_string()),
-        VaultAction::AppendNote { path, .. } => format!("Append to {}", path.to_bare_string()),
+        VaultAction::CreateNote { path, text } => {
+            format!("Create {}: {}", path.to_bare_string(), preview(text))
+        }
+        VaultAction::AppendNote { path, text } => {
+            format!("Append to {}: {}", path.to_bare_string(), preview(text))
+        }
         VaultAction::RenameNote { from, to } => {
             format!(
                 "Rename {} to {}",
@@ -101,8 +138,12 @@ fn label(action: &VaultAction) -> String {
                 to.to_bare_string()
             )
         }
-        VaultAction::SetProperty { path, key, .. } => {
-            format!("Set {key} on {}", path.to_bare_string())
+        VaultAction::SetProperty { path, key, value } => {
+            format!(
+                "Set {key} = {} on {}",
+                one_line(value),
+                path.to_bare_string()
+            )
         }
         VaultAction::RemoveProperty { path, key } => {
             format!("Remove {key} from {}", path.to_bare_string())
@@ -157,9 +198,10 @@ impl ActionGroup {
     }
 
     /// The ticked items with their index, and the group becomes `Running`.
-    /// Returns `None` unless the group is `Open`, so a double press runs once.
+    /// Returns `None` unless the group is `Open`, so a double press runs once,
+    /// and `None` for a group with no item, which has nothing to confirm.
     pub fn begin(&mut self) -> Option<Vec<(usize, VaultAction)>> {
-        if self.state != GroupState::Open {
+        if self.state != GroupState::Open || self.items.is_empty() {
             return None;
         }
         self.state = GroupState::Running;
@@ -301,6 +343,93 @@ mod tests {
         assert_eq!(g.dropped, 4);
     }
 
+    fn label_of(p: ProposedAction) -> String {
+        ActionGroup::from_proposals(vec![p], 0)
+            .unwrap()
+            .items
+            .remove(0)
+            .label
+    }
+
+    fn bare(s: &str) -> String {
+        note(s).to_bare_string()
+    }
+
+    #[test]
+    fn a_create_label_shows_a_short_text_whole() {
+        let l = label_of(ProposedAction::CreateNote {
+            path: "notes/idea".into(),
+            text: "Buy milk".into(),
+        });
+        assert_eq!(l, format!("Create {}: \"Buy milk\"", bare("notes/idea")));
+    }
+
+    #[test]
+    fn an_append_label_cuts_a_long_text_and_counts_its_characters() {
+        let text = "word ".repeat(48);
+        let l = label_of(ProposedAction::AppendNote {
+            path: "log".into(),
+            text: text.clone(),
+        });
+        let head = format!("Append to {}: \"", bare("log"));
+        assert!(l.starts_with(&head), "{l}");
+        assert!(l.ends_with("\" (240 characters)"), "{l}");
+        let shown = &l[head.len()..l.len() - "\" (240 characters)".len()];
+        assert!(shown.ends_with('…'), "{l}");
+        assert!(
+            unicode_width::UnicodeWidthStr::width(shown) <= PREVIEW_CELLS,
+            "{l}"
+        );
+    }
+
+    #[test]
+    fn a_text_with_a_line_break_shows_only_its_first_line() {
+        let l = label_of(ProposedAction::CreateNote {
+            path: "n".into(),
+            text: "\nFirst line\nSecond line".into(),
+        });
+        assert!(!l.contains('\n'), "{l}");
+        assert_eq!(
+            l,
+            format!("Create {}: \"First line\" (23 characters)", bare("n"))
+        );
+    }
+
+    #[test]
+    fn a_unicode_text_is_cut_on_a_character_boundary() {
+        let text = "日本語のテキスト".repeat(10);
+        let l = label_of(ProposedAction::AppendNote {
+            path: "n".into(),
+            text,
+        });
+        assert!(l.ends_with("\" (80 characters)"), "{l}");
+        assert!(l.contains('…'), "{l}");
+    }
+
+    #[test]
+    fn a_property_label_shows_the_key_and_the_value() {
+        let l = label_of(ProposedAction::SetProperty {
+            path: "n".into(),
+            key: "status".into(),
+            value: "draft".into(),
+        });
+        assert_eq!(l, format!("Set status = draft on {}", bare("n")));
+        let l = label_of(ProposedAction::RemoveProperty {
+            path: "n".into(),
+            key: "status".into(),
+        });
+        assert_eq!(l, format!("Remove status from {}", bare("n")));
+    }
+
+    #[test]
+    fn a_rename_label_names_both_notes() {
+        let l = label_of(ProposedAction::RenameNote {
+            from: "a".into(),
+            to: "b/c".into(),
+        });
+        assert_eq!(l, format!("Rename {} to {}", bare("a"), bare("b/c")));
+    }
+
     #[test]
     fn toggle_flips_one_item_and_ignores_an_index_out_of_range() {
         let mut g = group(2);
@@ -319,6 +448,13 @@ mod tests {
         assert_eq!(run.iter().map(|(i, _)| *i).collect::<Vec<_>>(), vec![0, 2]);
         assert_eq!(g.state, GroupState::Running);
         assert!(g.begin().is_none());
+    }
+
+    #[test]
+    fn begin_returns_none_for_a_group_with_no_item() {
+        let mut g = ActionGroup::from_proposals(vec![], 3).unwrap();
+        assert!(g.begin().is_none());
+        assert_eq!(g.state, GroupState::Open);
     }
 
     #[test]

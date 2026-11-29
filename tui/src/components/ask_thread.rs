@@ -411,6 +411,14 @@ impl ThreadPanel {
             .is_some_and(|g| g.state == GroupState::Open)
     }
 
+    /// Whether the selected turn's action group has an item to confirm.
+    fn selected_group_has_items(&self) -> bool {
+        self.thread
+            .selected()
+            .and_then(|t| t.actions.as_ref())
+            .is_some_and(|g| !g.items.is_empty())
+    }
+
     /// The action group of turn `id`, when it exists.
     fn group_mut(&mut self, id: u64) -> Option<&mut ActionGroup> {
         self.thread.group_mut(id)
@@ -795,7 +803,7 @@ impl ThreadPanel {
                 RowSlot::CardChips {
                     confirm, dismiss, ..
                 } => {
-                    for c in [confirm, dismiss] {
+                    for c in [confirm, dismiss].into_iter().filter(|c| !c.is_empty()) {
                         crate::components::clickable::register(Rect::new(
                             rect.x + c.start,
                             row_rect.y,
@@ -884,6 +892,17 @@ impl Component for ThreadPanel {
                 ("Enter".into(), "Ask".into()),
                 ("Esc".into(), "Turns".into()),
             ],
+            ThreadFocus::Turns
+                if self.selected_group_open() && !self.selected_group_has_items() =>
+            {
+                vec![
+                    ("j/k".into(), "Select".into()),
+                    ("x".into(), "Dismiss".into()),
+                    ("y".into(), "Copy".into()),
+                    ("e".into(), "Save as note".into()),
+                    ("r".into(), "Regenerate".into()),
+                ]
+            }
             ThreadFocus::Turns if self.selected_group_open() => vec![
                 ("j/k".into(), "Select".into()),
                 ("1-9".into(), "Toggle".into()),
@@ -1040,10 +1059,10 @@ fn render_card(
     }
     if group.dropped > 0 {
         let note = if group.dropped == 1 {
-            "1 proposed item was not valid and is hidden".to_string()
+            "1 proposed item is hidden (over the limit of 15, or not valid)".to_string()
         } else {
             format!(
-                "{} proposed items were not valid and are hidden",
+                "{} proposed items are hidden (over the limit of 15, or not valid)",
                 group.dropped
             )
         };
@@ -1055,6 +1074,16 @@ fn render_card(
         }
     }
     match group.state {
+        // With no item (all were hidden) there is nothing to confirm: only
+        // `Dismiss`, in the place of `Confirm`.
+        GroupState::Open if group.items.is_empty() => out.push((
+            RowSlot::CardChips {
+                turn_id,
+                confirm: 0..0,
+                dismiss: CONFIRM_COLS,
+            },
+            Line::from(vec![Span::raw("  "), Span::styled("Dismiss", action)]),
+        )),
         GroupState::Open => out.push((
             RowSlot::CardChips {
                 turn_id,
@@ -1937,12 +1966,25 @@ mod tests {
         #[test]
         fn card_shows_the_hidden_count_when_items_were_dropped() {
             let (mut p, _) = card_panel(1, 1);
-            assert!(has(&mut p, "1 proposed item was not valid and is hidden"));
+            assert!(has(&mut p, "1 proposed item is hidden"));
+            assert!(has(&mut p, "(over the limit of 15, or not valid)"));
             let (mut p, _) = card_panel(1, 3);
-            assert!(has(
-                &mut p,
-                "3 proposed items were not valid and are hidden"
-            ));
+            assert!(has(&mut p, "3 proposed items are hidden"));
+        }
+
+        #[test]
+        fn a_card_with_no_item_shows_only_the_hidden_count_and_dismiss() {
+            use crate::ask::actions::GroupState;
+            let (mut p, _) = card_panel(0, 2);
+            assert!(has(&mut p, "2 proposed items are hidden"));
+            assert!(has(&mut p, "Dismiss"));
+            assert!(!has(&mut p, "Confirm"));
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            click_text(&mut p, "Dismiss");
+            assert_eq!(group_of(&p).state, GroupState::Dismissed);
+            let (mut p, _) = card_panel(0, 2);
+            press(&mut p, 'c', &tx);
+            assert_eq!(group_of(&p).state, GroupState::Open, "nothing to confirm");
         }
 
         #[tokio::test]
