@@ -116,7 +116,7 @@ impl LeaderAction {
             LeaderAction::FindSaved => "find.saved",
             LeaderAction::FindHeadings => "find.headings",
             LeaderAction::NoteNew => "note.new",
-            LeaderAction::NoteNewDirectory => "note.new_directory",
+            LeaderAction::NoteNewDirectory => "note.new-directory",
             LeaderAction::NoteDaily => "note.daily",
             LeaderAction::NoteFromTemplate => "note.template",
             LeaderAction::NoteRename => "note.rename",
@@ -133,7 +133,7 @@ impl LeaderAction {
             LeaderAction::GitDiff => "git.diff",
             LeaderAction::VaultSwitch => "vault.switch",
             LeaderAction::VaultReindex => "vault.reindex",
-            LeaderAction::VaultWikiSetup => "vault.wiki_setup",
+            LeaderAction::VaultWikiSetup => "vault.wiki-setup",
             LeaderAction::VaultConfig => "vault.config",
             LeaderAction::VaultTheme => "vault.theme",
             LeaderAction::VaultPreferences => "vault.settings",
@@ -259,6 +259,11 @@ impl LeaderAction {
         // as an alias.
         if id == "vault.preferences" {
             return Some(LeaderAction::VaultPreferences);
+        }
+        // "note.new-directory" is the stable id; an earlier release spelled it
+        // with an underscore, and a keymap file can still use that.
+        if id == "note.new_directory" {
+            return Some(LeaderAction::NoteNewDirectory);
         }
         Self::ALL.into_iter().find(|a| a.id() == id)
     }
@@ -987,7 +992,7 @@ mod tests {
             e.feed('w'),
             LeaderOutcome::Fired(LeaderAction::VaultWikiSetup)
         );
-        assert_eq!(LeaderAction::VaultWikiSetup.id(), "vault.wiki_setup");
+        assert_eq!(LeaderAction::VaultWikiSetup.id(), "vault.wiki-setup");
         let tree = leader_tree();
         let leaf = tree.child('v').and_then(|g| g.child('w')).unwrap();
         assert_eq!(leaf.label(), "set up wiki");
@@ -1107,6 +1112,18 @@ mod tests {
         }
         assert_eq!(LeaderAction::from_id("help"), Some(LeaderAction::Help));
         assert_eq!(LeaderAction::from_id("nope"), None);
+        // Every id is lowercase words joined by hyphens, with dots between the
+        // group and the name.
+        for action in LeaderAction::ALL {
+            let id = action.id();
+            assert!(!id.contains('_'), "{id} must use hyphens");
+        }
+        // The old underscore spelling still resolves.
+        assert_eq!(
+            LeaderAction::from_id("note.new_directory"),
+            Some(LeaderAction::NoteNewDirectory)
+        );
+        assert_eq!(LeaderAction::NoteNewDirectory.id(), "note.new-directory");
     }
 
     #[test]

@@ -554,6 +554,16 @@ impl Component for WikiSection {
                     EventState::NotConsumed
                 };
             }
+            // Up and Down move between the rows and wrap, as in the sibling
+            // sections. Left and Right stay with the field's cursor.
+            KeyCode::Down if key.modifiers.is_empty() => {
+                self.focus = (self.focus + 1) % (BUTTON + 1);
+                return EventState::Consumed;
+            }
+            KeyCode::Up if key.modifiers.is_empty() => {
+                self.focus = (self.focus + BUTTON) % (BUTTON + 1);
+                return EventState::Consumed;
+            }
             KeyCode::BackTab => {
                 return if self.focus > 0 {
                     self.focus -= 1;
@@ -1168,6 +1178,58 @@ mod tests {
             s.handle_input(&key(KeyCode::BackTab), &tx),
             EventState::Consumed
         );
+    }
+
+    #[tokio::test]
+    async fn down_walks_the_fields_and_the_button_and_up_walks_back_and_both_wrap() {
+        let dir = not_a_wiki();
+        let (mut s, tx, _rx) = opened(Some(&dir)).await;
+        for want in 1..=5 {
+            assert!(s.handle_input(&key(KeyCode::Down), &tx).is_consumed());
+            assert_eq!(s.focus(), want);
+        }
+        // Like the sibling sections, Down on the last row wraps to the first.
+        assert!(s.handle_input(&key(KeyCode::Down), &tx).is_consumed());
+        assert_eq!(s.focus(), 0);
+        // Up on the first row wraps to the last.
+        assert!(s.handle_input(&key(KeyCode::Up), &tx).is_consumed());
+        assert_eq!(s.focus(), BUTTON);
+        for want in (0..5).rev() {
+            assert!(s.handle_input(&key(KeyCode::Up), &tx).is_consumed());
+            assert_eq!(s.focus(), want);
+        }
+    }
+
+    #[tokio::test]
+    async fn left_and_right_still_move_the_cursor_in_a_field() {
+        let dir = not_a_wiki();
+        let (mut s, tx, _rx) = opened(Some(&dir)).await;
+        let before = s.inputs[0].value().to_string();
+        assert!(s.handle_input(&key(KeyCode::Left), &tx).is_consumed());
+        type_text(&mut s, &tx, "Z");
+        assert_eq!(s.focus(), 0);
+        let mut want = before.clone();
+        want.insert(want.len() - 1, 'Z');
+        assert_eq!(s.inputs[0].value(), want);
+        assert!(s.handle_input(&key(KeyCode::Right), &tx).is_consumed());
+    }
+
+    #[tokio::test]
+    async fn up_and_down_do_nothing_without_a_vault_or_while_busy() {
+        let (mut s, tx, _rx) = opened(None).await;
+        for code in [KeyCode::Up, KeyCode::Down] {
+            assert_eq!(s.handle_input(&key(code), &tx), EventState::NotConsumed);
+            assert_eq!(s.focus(), 0);
+        }
+        let dir = not_a_wiki();
+        let (mut s, tx, _rx) = opened(Some(&dir)).await;
+        s.handle_input(&key(KeyCode::Enter), &tx);
+        assert!(s.busy());
+        let at = s.focus();
+        for code in [KeyCode::Up, KeyCode::Down] {
+            assert_eq!(s.handle_input(&key(code), &tx), EventState::NotConsumed);
+            assert_eq!(s.focus(), at);
+        }
     }
 
     #[test]

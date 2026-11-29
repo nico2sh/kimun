@@ -283,7 +283,7 @@ To set up a wiki, open Preferences and choose Wiki. The section comes after Serv
 
 Each field has a hint under its name. Separate the required properties with commas. If you change the wiki folder, the log note and the schema note follow it, unless you edited them.
 
-Press `Tab` to move from one field to the next. The last stop is the button. Press `Shift+Tab` to go back.
+Press `Tab` or `Down` to move to the next field. The last stop is the button. Press `Shift+Tab` or `Up` to go back. `Left` and `Right` move the cursor in a field.
 
 If the vault is not a wiki, two lines explain what a wiki is. The button reads `Set up wiki`. Press `Enter` on it, or click it, to create the declaration, the folders, and the two notes. Below the button, one line for each folder and note says `Created` or `Kept`.
 
