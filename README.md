@@ -75,6 +75,7 @@ The [documentation site](https://nico2sh.github.io/kimun/) has guides for both a
 - Vim keys: use the built-in vim mode, or your own Neovim, in the terminal app.
 - Themes: choose from 67 built-in themes, or make your own.
 - Command line: use `kimun` in scripts. For example, `kimun journal "Finished the deploy"` adds a line to today's journal.
+- Wiki: build a knowledge base that your AI assistant writes and keeps up to date, with the [Karpathy method](#a-wiki-that-your-ai-assistant-keeps) as a built-in feature.
 - AI (optional): let an AI assistant read and write your notes through an [MCP server or a skill](https://nico2sh.github.io/kimun/using-kimun/ai/). The optional [Kimün server](server/README.md) adds search by meaning and Ask, which answers questions from your notes.
 
 <div align="center">
@@ -119,6 +120,22 @@ npx skills add nico2sh/kimun
 Without Node, run `kimun skill install` instead.
 
 The [documentation](https://nico2sh.github.io/kimun/using-kimun/ai-mcp-server/) has setup steps for other tools.
+
+---
+
+## A wiki that your AI assistant keeps
+
+Kimün supports the wiki method that Andrej Karpathy described, as a built-in feature. You collect raw sources, such as web pages and articles. An AI assistant reads them and writes wiki pages that sum them up and link to each other. Later you ask the wiki your questions. You do not dig through a pile of raw files. The pages are plain notes, so you can read, edit, and search them like any other note.
+
+Kimün gives you the frame for it:
+
+- Layout: `kimun wiki init` builds the folders, the rules note, and the log note. The apps do the same from Preferences, Wiki. You choose the folder names.
+- Skills: the `kimun-wiki` skill teaches your assistant the routine. It saves a source, updates the pages, answers from the wiki, and checks it.
+- Tools: your assistant can save a web page as a source and check the wiki for stale pages, broken links, and missing facts.
+- Protection: Kimün refuses edits to the sources folder, so the sources stay as you saved them.
+- Retrieval: search, search by meaning, and Ask all work on the pages. Ask knows which notes are pages and which are sources, and it warns you about a page with a known problem.
+
+Your assistant writes and judges. Kimün saves, protects, and checks. Kimün makes no call to an AI model for the wiki. To set up the skills, see [AI assistants](#ai-assistants). The [wiki guide](https://nico2sh.github.io/kimun/using-kimun/wiki/) has the full steps.
 
 ---
 

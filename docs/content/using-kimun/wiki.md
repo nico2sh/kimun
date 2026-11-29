@@ -19,6 +19,18 @@ Kimün does the parts that need no judgment. It saves web pages as sources, prot
 
 A vault that is not a wiki does not change. Kimün treats a vault as a wiki only after you set it up.
 
+## What Kimün provides
+
+Kimün supports this method as a built-in feature. It gives you a frame for a knowledge base that an AI agent builds and maintains. You search it and ask it questions later.
+
+- Layout: one command, one click in Preferences, or one key sequence builds the folders and the notes. You choose the folder names.
+- Skills: the `kimun-wiki` skill teaches an agent the routine. The agent learns to save a source, update pages, answer from the wiki, and check it.
+- Tools: an agent can save a web page as a source, stamp a source, list the pages, and check the wiki. The same steps work from the command line.
+- Protection: Kimün refuses edits to the sources folder, so the sources stay as you saved them.
+- Retrieval: the pages are normal notes. You find them with search, search by meaning, and Ask. Ask knows which notes are pages and which are sources. It warns you about a page with a known problem.
+
+The agent writes the pages and judges the facts. Kimün saves, protects, and checks. The agent keeps the pages tidy and linked, so the knowledge base is easy to search.
+
 ## Set up
 
 Run this command in a workspace:
