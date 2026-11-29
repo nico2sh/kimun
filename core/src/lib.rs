@@ -57,6 +57,7 @@ pub(crate) mod sync;
 /// Host-scoped paths and file operations: the machine kimün runs on, its
 /// directories, and the file operations carrying OS-specific knowledge.
 pub mod system;
+mod vault_actions;
 mod vault_attachments;
 mod vault_browse;
 mod vault_clip;
@@ -89,6 +90,7 @@ pub use nfs::vault_id::VaultId;
 pub use nfs::wiki_declaration::{normalize_path_text, WikiDeclaration};
 pub use nfs::EntryKind;
 pub use system::{image_extension, Host, ImageCache, SystemPath, IMAGE_CACHE_CAP};
+pub use vault_actions::VaultAction;
 pub use vault_browse::{NotesValidation, VaultBrowseOptions, VaultBrowseOptionsBuilder};
 pub use vault_config::{
     VaultConfig, DEFAULT_ASSETS_PATH, DEFAULT_INBOX_PATH, DEFAULT_JOURNAL_PATH,

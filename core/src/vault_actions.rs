@@ -1,0 +1,71 @@
+//! The note actions the Ask model may propose, and the one place that runs
+//! them. Every action runs as an automated edit: backed up, and refused inside
+//! the wiki sources folder, whatever the vault's own configuration says.
+
+use crate::error::VaultError;
+use crate::nfs::VaultPath;
+use crate::note::{FrontmatterFormat, PropertyInput};
+use crate::NoteVault;
+
+/// One change to the vault that the user confirmed.
+#[derive(Debug, Clone, PartialEq)]
+pub enum VaultAction {
+    /// Create a new note. Fails when the note exists.
+    CreateNote { path: VaultPath, text: String },
+    /// Append text to a note, creating it when absent.
+    AppendNote { path: VaultPath, text: String },
+    /// Rename or move a note, rewriting the links to it.
+    RenameNote { from: VaultPath, to: VaultPath },
+    /// Set one frontmatter property from typed text.
+    SetProperty {
+        path: VaultPath,
+        key: String,
+        value: String,
+    },
+    /// Remove one frontmatter property.
+    RemoveProperty { path: VaultPath, key: String },
+}
+
+impl NoteVault {
+    /// A handle on the same vault with backups and source protection forced
+    /// on. Cloning shares the index pool, the write locks and the id cache, so
+    /// it is cheap and sees the same state.
+    pub fn automated(&self) -> NoteVault {
+        let mut vault = self.clone();
+        vault.backup = true;
+        vault.protect_sources = true;
+        vault
+    }
+
+    /// Runs `action` as an automated edit; see [`Self::automated`].
+    pub async fn apply_action(&self, action: &VaultAction) -> Result<(), VaultError> {
+        let vault = self.automated();
+        match action {
+            VaultAction::CreateNote { path, text } => {
+                vault.ensure_not_protected(path).await?;
+                vault.create_note(path, text).await?;
+            }
+            VaultAction::AppendNote { path, text } => {
+                vault.append_to_note(path, text, None).await?;
+            }
+            VaultAction::RenameNote { from, to } => {
+                vault.rename_note(from, to).await?;
+            }
+            VaultAction::SetProperty { path, key, value } => {
+                let input = PropertyInput::new(vec![value.clone()]);
+                vault
+                    .set_property_from_input(path, key, &input, FrontmatterFormat::Toml)
+                    .await?;
+            }
+            VaultAction::RemoveProperty { path, key } => {
+                if !vault.remove_property(path, key).await? {
+                    return Err(VaultError::InvalidProperty {
+                        key: key.clone(),
+                        message: format!("{path} has no property '{key}'"),
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}

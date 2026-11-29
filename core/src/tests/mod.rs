@@ -9,6 +9,7 @@ mod property_api;
 mod saved_search;
 mod suggest_api;
 mod vault;
+mod vault_actions;
 mod vault_config;
 mod wiki_catalogue;
 mod wiki_check;
