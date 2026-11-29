@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.0](https://github.com/nico2sh/kimun/compare/kimun_server-v0.8.0...kimun_server-v0.9.0) - 2026-11-29
+
+### Added
+
+- ask tie in for wiki
+
+### Fixed
+
+- MCP get_chunks accepts the heading paths it lists
+- Ask keeps stale pages in the wiki summary and shows finding severity
+
 ## [0.8.0](https://github.com/nico2sh/kimun/compare/kimun_server-v0.7.0...kimun_server-v0.8.0) - 2026-11-26
 
 ### Added

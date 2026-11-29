@@ -7,6 +7,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.25.7](https://github.com/nico2sh/kimun/compare/kimun-notes-v0.25.6...kimun-notes-v0.25.7) - 2026-11-29
+
+### Added
+
+- wiki options in tui
+- ask tie in for wiki
+- wiki clip warns about thin pages, titles Markdown and text pages, hints on refused requests
+- get_chunks takes a section to read one part of a long note
+- wiki preferences
+- the Wiki section keeps unapplied edits when you leave it
+- Wiki section in Preferences and a Set up wiki palette row
+- wiki docs page and the kimun-wiki skill
+- automatic writes protection
+
+### Fixed
+
+- MCP get_chunks accepts the heading paths it lists
+- Ask keeps stale pages in the wiki summary and shows finding severity
+- doc style
+- consistency on normalization and other fixes
+- wiki check --format paths lists the notes with findings
+- stop the terminal app probe test from failing at random
+- wiki declarations
+- wiki stamp gap
+
+### Other
+
+- link to Karpathy's article
+- wiki
+- consistency in leader keys, preferences in tui with arrow keys
+- update page2md to 0.2.1
+- implement use of page2md
+- use page2md
+
 ## [0.25.6](https://github.com/nico2sh/kimun/compare/kimun-notes-v0.25.5...kimun-notes-v0.25.6) - 2026-11-26
 
 ### Added

@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0](https://github.com/nico2sh/kimun/compare/kimun_core-v0.10.0...kimun_core-v0.11.0) - 2026-11-29
+
+### Added
+
+- wiki_configure replaces the declaration and keeps notes in place
+- automatic writes protection
+
+### Fixed
+
+- consistency on normalization and other fixes
+- wiki declarations
+- wiki stamp gap
+
+### Other
+
+- use page2md
+
 ## [0.10.0](https://github.com/nico2sh/kimun/compare/kimun_core-v0.9.1...kimun_core-v0.10.0) - 2026-11-26
 
 ### Added
