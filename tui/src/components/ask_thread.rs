@@ -20,7 +20,9 @@ use std::sync::Arc;
 use crate::server_client::RagClient;
 use kimun_core::NoteVault;
 use ratatui::Frame;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -29,6 +31,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[cfg(test)]
 use crate::ask::AskSource;
+use crate::ask::actions::{ActionGroup, GroupState, ItemState};
 use crate::ask::{Thread, Turn, TurnStatus, citations, save};
 use crate::components::Component;
 use crate::components::event_state::EventState;
@@ -78,6 +81,40 @@ enum RowSlot {
         range: Range<usize>,
         col_map: Vec<usize>,
     },
+    /// One line of an open action group's item list. A click toggles the item.
+    CardItem { turn_id: u64, index: usize },
+    /// The line holding the `Confirm` and `Dismiss` chips, with the columns
+    /// (relative to the turn list) each chip covers.
+    CardChips {
+        turn_id: u64,
+        confirm: Range<u16>,
+        dismiss: Range<u16>,
+    },
+}
+
+impl RowSlot {
+    fn turn_id(&self) -> u64 {
+        match self {
+            RowSlot::Turn(id) => *id,
+            RowSlot::Answer { turn_id, .. }
+            | RowSlot::CardItem { turn_id, .. }
+            | RowSlot::CardChips { turn_id, .. } => *turn_id,
+        }
+    }
+}
+
+/// What a click on a row of the turn list landed on, beyond selecting the turn.
+enum CardHit {
+    Answer(Range<usize>, Vec<usize>),
+    Item(usize),
+    Confirm,
+    Dismiss,
+}
+
+/// A key press with no Ctrl or Alt held (Shift only changes the character).
+fn plain(key: &KeyEvent) -> bool {
+    !key.modifiers
+        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
 }
 
 /// The Ask workspace's editor-area content: the conversation `Thread` plus
@@ -348,8 +385,78 @@ impl ThreadPanel {
                 self.regenerate_selected(tx);
                 EventState::Consumed
             }
+            // The action group card keys only exist while the selected turn
+            // has an open group; otherwise they stay unhandled.
+            KeyCode::Char(c @ '1'..='9') if plain(key) && self.selected_group_open() => {
+                self.toggle_item(c as usize - '1' as usize);
+                EventState::Consumed
+            }
+            KeyCode::Char('c') if plain(key) && self.selected_group_open() => {
+                self.confirm_selected(tx);
+                EventState::Consumed
+            }
+            KeyCode::Char('x') if plain(key) && self.selected_group_open() => {
+                self.dismiss_selected();
+                EventState::Consumed
+            }
             _ => EventState::NotConsumed,
         }
+    }
+
+    /// True when the selected turn holds an `Open` action group.
+    fn selected_group_open(&self) -> bool {
+        self.thread
+            .selected()
+            .and_then(|t| t.actions.as_ref())
+            .is_some_and(|g| g.state == GroupState::Open)
+    }
+
+    /// The action group of turn `id`, when it exists.
+    fn group_mut(&mut self, id: u64) -> Option<&mut ActionGroup> {
+        self.thread.group_mut(id)
+    }
+
+    fn toggle_item(&mut self, index: usize) {
+        let Some(id) = self.thread.selected().map(|t| t.id) else {
+            return;
+        };
+        self.toggle_item_of(id, index);
+    }
+
+    fn toggle_item_of(&mut self, id: u64, index: usize) {
+        if let Some(group) = self.group_mut(id) {
+            group.toggle(index);
+        }
+    }
+
+    fn dismiss_selected(&mut self) {
+        if let Some(id) = self.thread.selected().map(|t| t.id) {
+            self.dismiss_group(id);
+        }
+    }
+
+    fn dismiss_group(&mut self, id: u64) {
+        if let Some(group) = self.group_mut(id) {
+            group.dismiss();
+        }
+    }
+
+    fn confirm_selected(&mut self, tx: &AppTx) {
+        if let Some(id) = self.thread.selected().map(|t| t.id) {
+            self.confirm_group(id, tx);
+        }
+    }
+
+    /// Start the job for the ticked items of turn `id`. Without a vault the
+    /// group stays open; `begin` itself refuses a second start.
+    fn confirm_group(&mut self, id: u64, tx: &AppTx) {
+        let Some(vault) = self.vault.clone() else {
+            return;
+        };
+        let Some(items) = self.group_mut(id).and_then(|g| g.begin()) else {
+            return;
+        };
+        crate::ask::jobs::spawn_run_actions(vault, id, items, tx.clone());
     }
 
     fn handle_mouse(&mut self, mouse: &MouseEvent, tx: &AppTx) -> EventState {
@@ -371,7 +478,7 @@ impl ThreadPanel {
                     return EventState::NotConsumed;
                 }
                 self.focus = ThreadFocus::Turns;
-                self.click_turns(mouse);
+                self.click_turns(mouse, tx);
                 EventState::Consumed
             }
             MouseEventKind::ScrollUp if self.turns_rect.contains(pos) => {
@@ -424,24 +531,51 @@ impl ThreadPanel {
     /// `row_map`: selects the clicked turn, and — for a click landing on an
     /// answer line — resolves the column to a citation, marking
     /// `citation_target` when it's in range of the turn's sources.
-    fn click_turns(&mut self, mouse: &MouseEvent) {
+    fn click_turns(&mut self, mouse: &MouseEvent, tx: &AppTx) {
         let idx = (mouse.row - self.turns_rect.y) as usize;
+        let col = mouse.column.saturating_sub(self.turns_rect.x);
         let hit = self.row_map.get(idx).map(|slot| match slot {
             RowSlot::Turn(id) => (*id, None),
             RowSlot::Answer {
                 turn_id,
                 range,
                 col_map,
-            } => (*turn_id, Some((range.clone(), col_map.clone()))),
+            } => (
+                *turn_id,
+                Some(CardHit::Answer(range.clone(), col_map.clone())),
+            ),
+            RowSlot::CardItem { turn_id, index } => (*turn_id, Some(CardHit::Item(*index))),
+            RowSlot::CardChips {
+                turn_id,
+                confirm,
+                dismiss,
+            } => {
+                let chip = if confirm.contains(&col) {
+                    Some(CardHit::Confirm)
+                } else if dismiss.contains(&col) {
+                    Some(CardHit::Dismiss)
+                } else {
+                    None
+                };
+                (*turn_id, chip)
+            }
         });
-        let Some((turn_id, answer_hit)) = hit else {
+        let Some((turn_id, card_hit)) = hit else {
             return;
         };
         self.select_turn(turn_id);
-        let Some((range, col_map)) = answer_hit else {
-            return;
-        };
-        let col = mouse.column.saturating_sub(self.turns_rect.x);
+        match card_hit {
+            Some(CardHit::Item(index)) => self.toggle_item_of(turn_id, index),
+            Some(CardHit::Confirm) => self.confirm_group(turn_id, tx),
+            Some(CardHit::Dismiss) => self.dismiss_group(turn_id),
+            Some(CardHit::Answer(range, col_map)) => self.click_answer(range, col_map, col),
+            None => {}
+        }
+    }
+
+    /// Resolve a click on an answer line to a citation, marking
+    /// `citation_target` when it is in range of the turn's sources.
+    fn click_answer(&mut self, range: Range<usize>, col_map: Vec<usize>, col: u16) {
         let Some(turn) = self.thread.selected() else {
             return;
         };
@@ -599,6 +733,7 @@ impl ThreadPanel {
                 .add_modifier(Modifier::DIM),
             dim: Style::default().fg(theme.gray.to_ratatui()),
             err: Style::default().fg(theme.red.to_ratatui()),
+            action: theme.action(),
             md: &md,
         };
         let prompt = self.icons.question_prompt;
@@ -652,10 +787,25 @@ impl ThreadPanel {
             .skip(self.scroll as usize)
             .take(height as usize)
         {
-            let row_turn_id = match &slot {
-                RowSlot::Turn(id) => *id,
-                RowSlot::Answer { turn_id, .. } => *turn_id,
-            };
+            let row_turn_id = slot.turn_id();
+            // Hover: the clickable chips and item lines register their rects.
+            let row_rect = Rect::new(rect.x, rect.y + lines.len() as u16, rect.width, 1);
+            match &slot {
+                RowSlot::CardItem { .. } => crate::components::clickable::register(row_rect),
+                RowSlot::CardChips {
+                    confirm, dismiss, ..
+                } => {
+                    for c in [confirm, dismiss] {
+                        crate::components::clickable::register(Rect::new(
+                            rect.x + c.start,
+                            row_rect.y,
+                            c.end - c.start,
+                            1,
+                        ));
+                    }
+                }
+                _ => {}
+            }
             let line = if focused && Some(row_turn_id) == selected_id {
                 line.style(Style::default().bg(theme.selection_bg.to_ratatui()))
             } else {
@@ -734,6 +884,15 @@ impl Component for ThreadPanel {
                 ("Enter".into(), "Ask".into()),
                 ("Esc".into(), "Turns".into()),
             ],
+            ThreadFocus::Turns if self.selected_group_open() => vec![
+                ("j/k".into(), "Select".into()),
+                ("1-9".into(), "Toggle".into()),
+                ("c".into(), "Confirm".into()),
+                ("x".into(), "Dismiss".into()),
+                ("y".into(), "Copy".into()),
+                ("e".into(), "Save as note".into()),
+                ("r".into(), "Regenerate".into()),
+            ],
             ThreadFocus::Turns => vec![
                 ("j/k".into(), "Select".into()),
                 ("PgUp/PgDn".into(), "Scroll".into()),
@@ -757,6 +916,7 @@ struct TurnStyles<'a> {
     separator: Style,
     dim: Style,
     err: Style,
+    action: Style,
     md: &'a crate::components::markdown_lines::MdStyles,
 }
 
@@ -776,6 +936,7 @@ fn render_turn(
         separator: sep_style,
         dim,
         err,
+        action,
         md,
     } = *styles;
     // A theme-dimmed rule parts each turn from the one above (never before the
@@ -810,9 +971,109 @@ fn render_turn(
                 Line::from(Span::styled("  [r] retry", dim)),
             ));
         }
-        TurnStatus::Done => render_answer(turn, width, md, out),
+        TurnStatus::Done => {
+            render_answer(turn, width, md, out);
+            if let Some(group) = &turn.actions {
+                render_card(turn.id, group, width, dim, err, action, out);
+            }
+        }
     }
     out.push((RowSlot::Turn(turn.id), Line::default()));
+}
+
+/// Columns of the two chips on the card's last line: `  Confirm  Dismiss`.
+const CONFIRM_COLS: Range<u16> = 2..9;
+const DISMISS_COLS: Range<u16> = 11..18;
+
+/// Render the action group card under a turn's answer: a heading, one line per
+/// item, a note for hidden proposals, and the chips (or `Running`). A
+/// dismissed group draws nothing.
+fn render_card(
+    turn_id: u64,
+    group: &ActionGroup,
+    width: u16,
+    dim: Style,
+    err: Style,
+    action: Style,
+    out: &mut Vec<(RowSlot, Line<'static>)>,
+) {
+    if group.state == GroupState::Dismissed {
+        return;
+    }
+    let open = group.state == GroupState::Open;
+    out.push((RowSlot::Turn(turn_id), Line::default()));
+    out.push((
+        RowSlot::Turn(turn_id),
+        Line::from(Span::styled(
+            "Proposed changes",
+            dim.add_modifier(Modifier::BOLD),
+        )),
+    ));
+    for (index, item) in group.items.iter().enumerate() {
+        let key = if open && index < 9 {
+            format!("{} ", index + 1)
+        } else {
+            "  ".to_string()
+        };
+        let mark = if item.ticked { "[x]" } else { "[ ]" };
+        let (state, style) = match &item.state {
+            ItemState::Pending => (String::new(), dim),
+            ItemState::Done => ("  done".to_string(), dim),
+            ItemState::Failed(m) => (format!("  failed: {m}"), err),
+            ItemState::NotRun => ("  not run".to_string(), dim),
+        };
+        let text = format!("{key}{mark} {}{state}", item.label);
+        let slot = |_: &()| {
+            if open {
+                RowSlot::CardItem { turn_id, index }
+            } else {
+                RowSlot::Turn(turn_id)
+            }
+        };
+        for r in wrap_text(&text, width) {
+            let style = if open { Style::default() } else { style };
+            out.push((
+                slot(&()),
+                Line::from(Span::styled(text[r].to_string(), style)),
+            ));
+        }
+    }
+    if group.dropped > 0 {
+        let note = if group.dropped == 1 {
+            "1 proposed item was not valid and is hidden".to_string()
+        } else {
+            format!(
+                "{} proposed items were not valid and are hidden",
+                group.dropped
+            )
+        };
+        for r in wrap_text(&note, width) {
+            out.push((
+                RowSlot::Turn(turn_id),
+                Line::from(Span::styled(note[r].to_string(), dim)),
+            ));
+        }
+    }
+    match group.state {
+        GroupState::Open => out.push((
+            RowSlot::CardChips {
+                turn_id,
+                confirm: CONFIRM_COLS,
+                dismiss: DISMISS_COLS,
+            },
+            Line::from(vec![
+                Span::raw("  "),
+                Span::styled("Confirm", action),
+                Span::raw("  "),
+                Span::styled("Dismiss", action),
+            ]),
+        )),
+        GroupState::Running => out.push((
+            RowSlot::Turn(turn_id),
+            Line::from(Span::styled("  Running", dim)),
+        )),
+        GroupState::Finished | GroupState::Dismissed => {}
+    }
 }
 
 /// A full-width theme-dimmed horizontal rule (`─`) parting two turns.
@@ -1280,7 +1541,8 @@ mod tests {
             row: 1,
             modifiers: ratatui::crossterm::event::KeyModifiers::NONE,
         };
-        p.click_turns(&mouse);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        p.click_turns(&mouse, &tx);
         assert_eq!(p.thread().selected().unwrap().id, first);
         // Stores the citation ordinal (`[1]`), resolved through the pairing seam.
         assert_eq!(p.take_citation_target(), Some(1));
@@ -1303,6 +1565,7 @@ mod tests {
                 .add_modifier(Modifier::DIM),
             dim: Style::default(),
             err: Style::default(),
+            action: Style::default(),
             md: &md,
         };
 
@@ -1616,6 +1879,197 @@ mod tests {
             turns_key(&mut p, KeyCode::End);
             draw(&mut p, &theme, 60, 9, true);
             assert_eq!(p.scroll, 26, "content scroll clamps to the last page");
+        }
+
+        // ── Action group card ────────────────────────────────────────────
+
+        fn create(path: &str) -> crate::server_client::ProposedAction {
+            crate::server_client::ProposedAction::CreateNote {
+                path: path.into(),
+                text: "t".into(),
+            }
+        }
+
+        /// A panel on Turns focus whose one answered turn holds an open group
+        /// of `n` create items (plus `dropped` hidden ones).
+        fn card_panel(n: usize, dropped: usize) -> (ThreadPanel, u64) {
+            let mut p = ThreadPanel::new();
+            p.set_client(Some(test_client()));
+            let id = p.thread_mut().ask("q".into());
+            let items = (0..n).map(|i| create(&format!("note{i}"))).collect();
+            let group = crate::ask::actions::ActionGroup::from_proposals(items, dropped);
+            p.thread_mut().complete(id, "answer".into(), vec![], group);
+            p.focus = ThreadFocus::Turns;
+            (p, id)
+        }
+
+        fn screen(p: &mut ThreadPanel) -> ratatui::buffer::Buffer {
+            use ratatui::{Terminal, backend::TestBackend};
+            let theme = Theme::default();
+            let mut t = Terminal::new(TestBackend::new(80, 14)).unwrap();
+            t.draw(|f| p.render(f, f.area(), &theme, true)).unwrap();
+            t.backend().buffer().clone()
+        }
+
+        fn has(p: &mut ThreadPanel, text: &str) -> bool {
+            crate::test_support::find_text(&screen(p), text).is_some()
+        }
+
+        fn press(p: &mut ThreadPanel, c: char, tx: &AppTx) -> EventState {
+            let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+            p.handle_input(&InputEvent::Key(key), tx)
+        }
+
+        fn group_of(p: &ThreadPanel) -> &crate::ask::actions::ActionGroup {
+            p.thread().turns()[0].actions.as_ref().unwrap()
+        }
+
+        #[test]
+        fn card_renders_items_and_both_chips_for_an_open_group() {
+            let (mut p, _) = card_panel(2, 0);
+            assert!(has(&mut p, "Proposed changes"));
+            assert!(has(&mut p, "[x] Create note0"));
+            assert!(has(&mut p, "[x] Create note1"));
+            assert!(has(&mut p, "Confirm"));
+            assert!(has(&mut p, "Dismiss"));
+        }
+
+        #[test]
+        fn card_shows_the_hidden_count_when_items_were_dropped() {
+            let (mut p, _) = card_panel(1, 1);
+            assert!(has(&mut p, "1 proposed item was not valid and is hidden"));
+            let (mut p, _) = card_panel(1, 3);
+            assert!(has(
+                &mut p,
+                "3 proposed items were not valid and are hidden"
+            ));
+        }
+
+        #[tokio::test]
+        async fn pressing_a_digit_toggles_that_item_and_c_confirms_only_ticked_items() {
+            use crate::ask::actions::GroupState;
+            let (mut p, _) = card_panel(2, 0);
+            p.set_vault(Some(crate::test_support::temp_vault("card_c").await));
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            press(&mut p, '1', &tx);
+            assert!(!group_of(&p).items[0].ticked);
+            assert!(has(&mut p, "[ ] Create note0"));
+            assert!(has(&mut p, "[x] Create note1"));
+            press(&mut p, 'c', &tx);
+            assert_eq!(group_of(&p).state, GroupState::Running);
+            assert!(has(&mut p, "Running"));
+            assert!(!has(&mut p, "Confirm"));
+        }
+
+        #[tokio::test]
+        async fn confirm_runs_only_the_ticked_items() {
+            use crate::ask::actions::ItemState;
+            let (mut p, id) = card_panel(2, 0);
+            p.set_vault(Some(crate::test_support::temp_vault("card_only").await));
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            press(&mut p, '1', &tx);
+            press(&mut p, 'c', &tx);
+            let msg = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+                .await
+                .expect("the job reports back")
+                .expect("channel open");
+            let AppMessage::Ask(AskData::ActionsDone { turn_id, results }) = msg else {
+                panic!("expected ActionsDone");
+            };
+            assert_eq!(turn_id, id);
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].0, 1, "only item 1 ran");
+            p.handle_data(AskData::ActionsDone { turn_id, results });
+            assert_eq!(group_of(&p).items[0].state, ItemState::NotRun);
+            assert_eq!(group_of(&p).items[1].state, ItemState::Done);
+        }
+
+        #[test]
+        fn x_dismisses_and_the_chips_disappear() {
+            use crate::ask::actions::GroupState;
+            let (mut p, _) = card_panel(1, 0);
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            press(&mut p, 'x', &tx);
+            assert_eq!(group_of(&p).state, GroupState::Dismissed);
+            assert!(!has(&mut p, "Confirm"));
+            assert!(!has(&mut p, "Dismiss"));
+        }
+
+        #[test]
+        fn card_keys_do_nothing_without_an_open_group() {
+            let mut p = ThreadPanel::new();
+            let id = p.thread_mut().ask("q".into());
+            p.thread_mut().complete(id, "a".into(), vec![], None);
+            p.focus = ThreadFocus::Turns;
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            for c in ['1', 'c', 'x'] {
+                assert_eq!(press(&mut p, c, &tx), EventState::NotConsumed);
+            }
+        }
+
+        #[test]
+        fn confirm_without_a_vault_leaves_the_group_open() {
+            use crate::ask::actions::GroupState;
+            let (mut p, _) = card_panel(1, 0);
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            press(&mut p, 'c', &tx);
+            assert_eq!(group_of(&p).state, GroupState::Open);
+        }
+
+        #[tokio::test]
+        async fn a_second_c_after_confirm_sends_no_second_job() {
+            let (mut p, _) = card_panel(1, 0);
+            p.set_vault(Some(crate::test_support::temp_vault("card_cc").await));
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            press(&mut p, 'c', &tx);
+            press(&mut p, 'c', &tx);
+            let first = tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+                .await
+                .expect("the job reports back")
+                .expect("channel open");
+            assert!(matches!(
+                first,
+                AppMessage::Ask(AskData::ActionsDone { .. })
+            ));
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            assert!(rx.try_recv().is_err(), "no second job");
+        }
+
+        #[tokio::test]
+        async fn clicking_an_item_toggles_it_and_clicking_confirm_sends_the_job() {
+            use crate::ask::actions::GroupState;
+            let (mut p, _) = card_panel(2, 0);
+            p.set_vault(Some(crate::test_support::temp_vault("card_click").await));
+            click_text(&mut p, "Create note0");
+            assert!(!group_of(&p).items[0].ticked);
+            assert!(group_of(&p).items[1].ticked);
+            click_text(&mut p, "Dismiss");
+            assert_eq!(group_of(&p).state, GroupState::Dismissed);
+
+            let (mut p, _) = card_panel(1, 0);
+            p.set_vault(Some(crate::test_support::temp_vault("card_click2").await));
+            click_text(&mut p, "Confirm");
+            assert_eq!(group_of(&p).state, GroupState::Running);
+        }
+
+        #[test]
+        fn a_finished_group_shows_done_failed_and_not_run_words() {
+            let mut p = ThreadPanel::new();
+            let id = p.thread_mut().ask("q".into());
+            let items = (0..3).map(|i| create(&format!("note{i}"))).collect();
+            let mut group = crate::ask::actions::ActionGroup::from_proposals(items, 0).unwrap();
+            group.begin();
+            p.thread_mut()
+                .complete(id, "answer".into(), vec![], Some(group));
+            p.handle_data(AskData::ActionsDone {
+                turn_id: id,
+                results: vec![(0, Ok(())), (1, Err("boom".into()))],
+            });
+            assert!(has(&mut p, "done"));
+            assert!(has(&mut p, "failed: boom"));
+            assert!(has(&mut p, "not run"));
+            assert!(!has(&mut p, "Confirm"));
+            assert!(!has(&mut p, "Dismiss"));
         }
     }
 }

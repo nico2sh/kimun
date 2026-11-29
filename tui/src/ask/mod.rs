@@ -247,6 +247,14 @@ impl Thread {
         true
     }
 
+    /// The action group of turn `id`, when it has one.
+    pub fn group_mut(&mut self, id: u64) -> Option<&mut actions::ActionGroup> {
+        self.turns
+            .iter_mut()
+            .find(|t| t.id == id)
+            .and_then(|t| t.actions.as_mut())
+    }
+
     /// Resolve a `Thinking` turn into `Error`. Same stale-completion rules as `complete`.
     pub fn fail(&mut self, id: u64, error: String) -> bool {
         let Some(turn) = self.thinking_turn_mut(id) else {
