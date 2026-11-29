@@ -151,7 +151,7 @@ Then open Preferences, go to Server, and enter `http://localhost:7573`. The firs
 
 The script works on Linux and on macOS with Apple silicon. On Windows, run the server with Docker, or inside WSL2 with the same command. There is no Windows install script.
 
-To update the server, run the same command again. The desktop app also offers an `Update now` button when you installed the server with `--service` on the same computer.
+To update the server, run the same command again. If you installed the server with `--service` on the same computer, the desktop app also offers an `Update now` button.
 
 ---
 

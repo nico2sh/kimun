@@ -130,7 +130,7 @@ The note name is the date and a short form of the title. The note starts with th
 | `content_type` | The kind of content, such as `text/html`. |
 | `content_hash` | A fingerprint of the text. |
 
-The first heading of the note is the title of the page. For a Markdown page, the title is the `title` of its front matter block, or else its first heading, or else the file name of the address. For a plain text page, the title is the `title` of a front matter block, if the text starts with one. Otherwise it is the file name of the address, such as `rfc2616.txt`. If the address has no file name, the title is the host. Kimün removes a front matter block from the saved text of both kinds, because the note has its own properties.
+The first heading of the note is the title of the page. For a Markdown page, the title is the first of these that exists: the `title` of its front matter block, its first heading, or the file name of the address. For a plain text page, the rule is shorter. If the text starts with a front matter block, the title is its `title`. Otherwise the title is the file name of the address, such as `rfc2616.txt`. If the address has no file name, the title is the host. Kimün removes a front matter block from the saved text of both kinds, because the note has its own properties.
 
 If you clip the same address again, Kimün saves a second note with the ending `_0`. It does not check for duplicates. Look at the sources folder first.
 
@@ -203,7 +203,7 @@ kimun wiki check --format json
 
 The JSON has the fields `declared`, `notes_checked`, and `findings`. Each finding has `rule`, `severity`, `path`, and `message`.
 
-To list only the notes that have a finding, add `--format paths`. The command prints each path once, one on each line, and prints nothing when the wiki is clean. The exit code stays the same.
+To list only the notes that have a finding, add `--format paths`. The command prints each path once, one on each line. If the wiki is clean, it prints nothing. The exit code stays the same.
 
 Kimün cannot find contradictions, claims that are out of date, or topics that the wiki covers too thinly. These need judgment. The AI agent checks them with the [skill](@/using-kimun/ai-skills.md).
 
@@ -315,7 +315,7 @@ To set up a wiki with the defaults, press `Ctrl+B v w`. The leaf `set up wiki` i
 
 When the vault is a wiki, Ask knows it. Ask knows which folder holds the pages and which holds the sources. It also knows the text of the schema note. A very long schema note is cut at 8,000 characters, so Ask sees only the first part. Ask knows the count for each rule of `kimun wiki check` and the first 20 findings, problems first.
 
-Ask is told to warn you when it relies on a page that has a finding, such as a stale page. It is also told to warn you when a page and a source disagree. The model decides this from the notes it read, so the warning is not guaranteed.
+If Ask relies on a page that has a finding, such as a stale page, it is told to warn you. If a page and a source disagree, it is told to warn you too. The model decides this from the notes it read, so the warning is not guaranteed.
 
 In the Sources view of an answer, a note under the wiki folder shows the word `Wiki`. A note under the sources folder shows the word `Source`. The log note and the schema note show `Wiki`, because they are in the wiki folder. Other notes show no word.
 
