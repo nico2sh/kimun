@@ -6,9 +6,9 @@
 //! do nothing.
 //!
 //! **Layout.** A section list on the left (Workspaces, Appearance, Display,
-//! Sorting, Indexing, Editor, Server: the TUI's order, and like the TUI they
-//! open on Workspaces; Wiki after Indexing, and Remote images and Keyboard at
-//! the end, which the TUI does not have),
+//! Sorting, Indexing, Editor, Server, Wiki: the TUI's order, and like the TUI
+//! they open on Workspaces; Remote images and Keyboard at the end, which the
+//! TUI does not have),
 //! the selected section's controls on the right, a
 //! footer with `Cancel` and `Save`. In a narrow window the section list
 //! becomes a row of section tabs above the controls, so the controls keep
@@ -201,9 +201,9 @@ pub(crate) enum Section {
     Display,
     Sorting,
     Indexing,
-    Wiki,
     Editor,
     Server,
+    Wiki,
     RemoteImages,
     Keyboard,
 }
@@ -215,9 +215,9 @@ impl Section {
         Section::Display,
         Section::Sorting,
         Section::Indexing,
-        Section::Wiki,
         Section::Editor,
         Section::Server,
+        Section::Wiki,
         Section::RemoteImages,
         Section::Keyboard,
     ];

@@ -46,6 +46,7 @@ pub enum LeaderAction {
     // +vault
     VaultSwitch,
     VaultReindex,
+    VaultWikiSetup,
     VaultConfig,
     VaultTheme,
     VaultPreferences,
@@ -132,6 +133,7 @@ impl LeaderAction {
             LeaderAction::GitDiff => "git.diff",
             LeaderAction::VaultSwitch => "vault.switch",
             LeaderAction::VaultReindex => "vault.reindex",
+            LeaderAction::VaultWikiSetup => "vault.wiki_setup",
             LeaderAction::VaultConfig => "vault.config",
             LeaderAction::VaultTheme => "vault.theme",
             LeaderAction::VaultPreferences => "vault.settings",
@@ -175,7 +177,7 @@ impl LeaderAction {
     }
 
     /// Every action, for id lookup and docs.
-    pub const ALL: [LeaderAction; 68] = [
+    pub const ALL: [LeaderAction; 69] = [
         LeaderAction::OpenDrawer(DrawerView::Files),
         LeaderAction::OpenDrawer(DrawerView::Find),
         LeaderAction::OpenDrawer(DrawerView::Tags),
@@ -207,6 +209,7 @@ impl LeaderAction {
         LeaderAction::GitDiff,
         LeaderAction::VaultSwitch,
         LeaderAction::VaultReindex,
+        LeaderAction::VaultWikiSetup,
         LeaderAction::VaultConfig,
         LeaderAction::VaultTheme,
         LeaderAction::VaultPreferences,
@@ -289,6 +292,7 @@ impl LeaderAction {
             LeaderAction::GitDiff => "git diff",
             LeaderAction::VaultSwitch => "switch vault",
             LeaderAction::VaultReindex => "reindex",
+            LeaderAction::VaultWikiSetup => "set up wiki",
             LeaderAction::VaultConfig => "config",
             LeaderAction::VaultTheme => "theme picker",
             LeaderAction::VaultPreferences => "preferences",
@@ -515,6 +519,7 @@ pub fn leader_tree() -> LeaderNode {
                         ('t', leaf("theme picker", A::VaultTheme)),
                         ('p', leaf("preferences", A::VaultPreferences)),
                         ('o', leaf("guided setup", A::AppOnboarding)),
+                        ('w', leaf("set up wiki", A::VaultWikiSetup)),
                         ('u', leaf("check for updates", A::AppCheckUpdates)),
                     ],
                 },
@@ -971,6 +976,22 @@ mod tests {
         e.cancel();
         assert!(!e.is_pending());
         assert!(e.path().is_empty());
+    }
+
+    #[test]
+    fn vault_w_is_the_wiki_setup_leaf() {
+        let mut e = LeaderEngine::new();
+        e.start();
+        e.feed('v');
+        assert_eq!(
+            e.feed('w'),
+            LeaderOutcome::Fired(LeaderAction::VaultWikiSetup)
+        );
+        assert_eq!(LeaderAction::VaultWikiSetup.id(), "vault.wiki_setup");
+        let tree = leader_tree();
+        let leaf = tree.child('v').and_then(|g| g.child('w')).unwrap();
+        assert_eq!(leaf.label(), "set up wiki");
+        assert_eq!(LeaderAction::VaultWikiSetup.default_label(), "set up wiki");
     }
 
     #[test]

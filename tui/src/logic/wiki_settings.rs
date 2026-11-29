@@ -300,6 +300,22 @@ pub enum PaletteOutcome {
     BrokenDeclaration(String),
 }
 
+/// The notice for what setting up a wiki did.
+pub fn setup_message(result: Result<PaletteOutcome, String>) -> String {
+    match result {
+        Ok(PaletteOutcome::Created(what)) => {
+            format!("Wiki set up: created {}.", what.join(", "))
+        }
+        Ok(PaletteOutcome::AlreadyAWiki) => {
+            "This vault is already a wiki. Change its folders in Preferences, Wiki.".into()
+        }
+        Ok(PaletteOutcome::BrokenDeclaration(_)) => {
+            "The wiki declaration has a mistake. Fix it in Preferences, Wiki.".into()
+        }
+        Err(text) => text,
+    }
+}
+
 /// Set up a wiki with the default folders, or repair the one that exists.
 pub async fn setup_defaults(
     workspace: SystemPath,
@@ -353,6 +369,25 @@ mod tests {
 
     fn wiki() -> WikiSettings {
         WikiSettings::new(WikiState::Wiki(saved()))
+    }
+
+    #[test]
+    fn setup_message_names_what_was_created() {
+        let created = PaletteOutcome::Created(vec!["a".into(), "b".into()]);
+        assert_eq!(setup_message(Ok(created)), "Wiki set up: created a, b.");
+    }
+
+    #[test]
+    fn setup_message_for_the_other_outcomes() {
+        assert_eq!(
+            setup_message(Ok(PaletteOutcome::AlreadyAWiki)),
+            "This vault is already a wiki. Change its folders in Preferences, Wiki."
+        );
+        assert_eq!(
+            setup_message(Ok(PaletteOutcome::BrokenDeclaration("x".into()))),
+            "The wiki declaration has a mistake. Fix it in Preferences, Wiki."
+        );
+        assert_eq!(setup_message(Err("boom".into())), "boom");
     }
 
     #[test]

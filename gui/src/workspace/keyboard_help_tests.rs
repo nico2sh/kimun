@@ -372,6 +372,8 @@ fn it_lists_every_bound_action_once_under_its_heading(cx: &mut TestAppContext) {
     };
     assert_eq!(leader("v p").label, "+vault · preferences");
     assert_eq!(leader("v p").note, None);
+    assert_eq!(leader("v w").label, "+vault · set up wiki");
+    assert_eq!(leader("v w").note, None);
     assert_eq!(leader("n t").note.as_deref(), Some(SOON));
     assert_eq!(
         s.kh_read(cx, |h| h.gateway().to_string()),

@@ -239,7 +239,7 @@ With an AI agent that has a scheduler, give it a task such as this one:
 
 The desktop app sets up a wiki and changes its folders. It has no screen for the other wiki commands.
 
-To set up a wiki, open Preferences and choose Wiki. The section comes after Indexing. It shows five fields:
+To set up a wiki, open Preferences and choose Wiki. The section comes after Server. It shows five fields:
 
 - Sources folder
 - Wiki folder
@@ -261,13 +261,43 @@ If the vault already has a folder with the name of the sources folder, Kimün us
 
 The section acts at once. Save and Cancel do not apply to it, because the declaration is stored with your notes.
 
-To set up a wiki with the defaults, open the command palette and run `Set up wiki`. The palette tells you the result in one line:
+To set up a wiki with the defaults, press `Ctrl+Shift+B v w`. You can also open the command palette and run `+vault · set up wiki`. The app tells you the result in one line:
 
 - `Wiki set up: created ...` lists the items that it made.
 - `This vault is already a wiki. Change its folders in Preferences, Wiki.` means that nothing was missing.
 - `The wiki declaration has a mistake. Fix it in Preferences, Wiki.` means that the file needs a repair.
 
-If you deleted the wiki folder by accident, open Preferences, Wiki and click `Apply`. You can also run `Set up wiki` in the palette. Both make the folder again.
+If you deleted the wiki folder by accident, open Preferences, Wiki and click `Apply`. You can also run `+vault · set up wiki` in the palette. Both make the folder again.
+
+## In the terminal app
+
+The terminal app sets up a wiki and changes its folders, like the desktop app. It has no screen for the other wiki commands.
+
+To set up a wiki, open Preferences and choose Wiki. The section comes after Server. It shows the same five fields as the desktop app:
+
+- Sources folder
+- Wiki folder
+- Log note
+- Schema note
+- Required properties
+
+Each field has a hint under its name. Separate the required properties with commas. If you change the wiki folder, the log note and the schema note follow it, unless you edited them.
+
+Press `Tab` to move from one field to the next. The last stop is the button. Press `Shift+Tab` to go back.
+
+If the vault is not a wiki, two lines explain what a wiki is. The button reads `Set up wiki`. Press `Enter` on it, or click it, to create the declaration, the folders, and the two notes. Below the button, one line for each folder and note says `Created` or `Kept`.
+
+If the vault is a wiki, the fields show the saved declaration and the button reads `Apply`. Press `Enter` on it to save your changes. Apply creates what is missing and never moves a note.
+
+Press `Enter` in a field to apply too. After an apply, the keyboard focus moves to the button.
+
+If you change the sources folder, the section tells you before you apply. The old folder is no longer protected, and the new folder is.
+
+If the file `.kimun/wiki.toml` has a mistake, the section shows the words of the file reader in a box. Fix the fields and apply. The button replaces the file.
+
+The section acts at once. The Save command does not apply to it, because the declaration is stored with your notes. If you press `Esc` before you apply, the app drops the values that you typed.
+
+To set up a wiki with the defaults, press `Ctrl+B v w`. The leaf `set up wiki` is in the `+vault` group. It also shows in the command palette, the help, and the panel that lists your choices. The app tells you the result in one line. The lines are the same as in the desktop app.
 
 ## Ask and the wiki
 

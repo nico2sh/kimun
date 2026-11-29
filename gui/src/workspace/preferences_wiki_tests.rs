@@ -127,10 +127,10 @@ fn move_vault(v: &TestVault, to: &std::path::Path) {
         .path = to.to_path_buf();
 }
 
-/// The section list has ten sections and Wiki follows Indexing; the
+/// The section list has ten sections and Wiki follows Server; the
 /// section is listed and opens.
 #[gpui_kit::test]
-fn the_section_list_has_ten_sections_and_wiki_follows_indexing(cx: &mut TestAppContext) {
+fn the_section_list_has_ten_sections_and_wiki_follows_server(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
     let v = vault(&rt);
@@ -138,7 +138,7 @@ fn the_section_list_has_ten_sections_and_wiki_follows_indexing(cx: &mut TestAppC
     assert_eq!(Section::ALL.len(), 10);
     let ix = Section::ALL
         .iter()
-        .position(|s| *s == Section::Indexing)
+        .position(|s| *s == Section::Server)
         .unwrap();
     assert_eq!(Section::ALL[ix + 1], Section::Wiki);
     assert!(s.pf_shows(section_id(Section::Wiki), cx));

@@ -349,9 +349,9 @@ fn workspaces_and_indexing_sit_in_the_tui_order(cx: &mut TestAppContext) {
             Section::Display,
             Section::Sorting,
             Section::Indexing,
-            Section::Wiki,
             Section::Editor,
             Section::Server,
+            Section::Wiki,
             Section::RemoteImages,
             Section::Keyboard,
         ]

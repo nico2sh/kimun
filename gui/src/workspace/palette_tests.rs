@@ -763,7 +763,7 @@ fn the_palette_lists_the_tab_commands_with_their_chords(cx: &mut TestAppContext)
 
 // ---- the "Set up wiki" row -------------------------------------------------
 
-const SET_UP_WIKI: &str = "Set up wiki";
+const SET_UP_WIKI: &str = "+vault · set up wiki";
 
 /// The `Set up wiki` entry of the open palette: its run and block reason.
 fn wiki_row(shell: &Shell, cx: &mut TestAppContext) -> Option<(PaletteRun, Option<&'static str>)> {
@@ -825,8 +825,23 @@ fn the_palette_has_a_set_up_wiki_row(cx: &mut TestAppContext) {
     let (_started, shell) = wiki_palette(cx, &rt, &v);
     assert_eq!(
         wiki_row(&shell, cx),
-        Some((PaletteRun::WikiSetup, None)),
+        Some((PaletteRun::Leaf(LeaderAction::VaultWikiSetup), None)),
         "a vault is open, so the row runs"
+    );
+    let (sequence, count) = cx.read(|cx| {
+        let palette = palette(&shell.workspace, cx).unwrap();
+        let palette = palette.read(cx);
+        let rows: Vec<_> = palette
+            .entries()
+            .iter()
+            .filter(|e| e.label().to_lowercase().contains("set up wiki"))
+            .collect();
+        (rows[0].sequence().map(str::to_string), rows.len())
+    });
+    assert_eq!(count, 1, "the leaf is the only row named Set up wiki");
+    assert!(
+        sequence.is_some_and(|s| !s.is_empty()),
+        "the leaf shows its chord"
     );
 }
 
@@ -836,7 +851,10 @@ fn the_row_is_blocked_without_a_vault_with_the_no_workspace_reason(cx: &mut Test
     open_palette(&shell, cx);
     assert_eq!(
         wiki_row(&shell, cx),
-        Some((PaletteRun::WikiSetup, Some(NO_WORKSPACE)))
+        Some((
+            PaletteRun::Leaf(LeaderAction::VaultWikiSetup),
+            Some(NO_WORKSPACE)
+        ))
     );
 }
 

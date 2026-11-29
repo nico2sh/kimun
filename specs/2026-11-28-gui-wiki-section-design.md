@@ -90,7 +90,7 @@ The logic goes in the `kimun_notes::logic` module, with no GUI types. A new `wik
 
 ### GUI
 
-- Add `Section::Wiki` after Indexing. Its title is "Wiki" and its slug is `wiki`. `Section::ALL` grows to ten. Every test that counts the sections or indexes them changes with it.
+- Add `Section::Wiki` after Server. Its title is "Wiki" and its slug is `wiki`. `Section::ALL` grows to ten. Every test that counts the sections or indexes them changes with it.
 - The view follows Indexing. It acts at once, outside the draft. When there is no vault, or while another action runs, it is disabled. It runs the core call off the UI thread with `blocking`.
 - When the section opens, it reads the declaration off the UI thread, as the Terminal app row reads its state. It reads again when the vault changes and after every apply. This is my call.
 - The layout has five parts, from top to bottom: one line of state, five labeled fields, the effect note, the button, and the result of the last apply.
