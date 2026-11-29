@@ -125,7 +125,7 @@ The [documentation](https://nico2sh.github.io/kimun/using-kimun/ai-mcp-server/) 
 
 ## A wiki that your AI assistant keeps
 
-Kimün supports the wiki method that Andrej Karpathy described, as a built-in feature. You collect raw sources, such as web pages and articles. An AI assistant reads them and writes wiki pages that sum them up and link to each other. Later you ask the wiki your questions. You do not dig through a pile of raw files. The pages are plain notes, so you can read, edit, and search them like any other note.
+Kimün supports the wiki method that Andrej Karpathy [described](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f), as a built-in feature. You collect raw sources, such as web pages and articles. An AI assistant reads them and writes wiki pages that sum them up and link to each other. Later you ask the wiki your questions. You do not dig through a pile of raw files. The pages are plain notes, so you can read, edit, and search them like any other note.
 
 Kimün gives you the frame for it:
 

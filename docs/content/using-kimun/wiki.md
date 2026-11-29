@@ -7,7 +7,7 @@ weight = 24
 
 > This feature is experimental. It can change between releases.
 
-A wiki is a set of notes that an AI agent writes and keeps up to date for you. The idea comes from a method that Andrej Karpathy described. You collect raw sources, such as web pages and articles. The agent reads each source and writes wiki pages that sum it up. Over time the pages link to each other and form a body of knowledge about your topics.
+A wiki is a set of notes that an AI agent writes and keeps up to date for you. The idea comes from a method that Andrej Karpathy [described](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f). You collect raw sources, such as web pages and articles. The agent reads each source and writes wiki pages that sum it up. Over time the pages link to each other and form a body of knowledge about your topics.
 
 The method has three parts:
 
