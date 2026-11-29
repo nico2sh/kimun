@@ -43,8 +43,21 @@ pub struct ActionGroup {
     pub state: GroupState,
 }
 
+/// A note path from the model's raw string. `None` when the raw string is not
+/// usable: empty, or not valid on every supported filesystem (checked before
+/// `note_path_from`, which would silently repair it). A missing note extension
+/// is added.
 fn path(s: &str) -> Option<VaultPath> {
-    s.parse().ok()
+    if s.trim().is_empty() || !VaultPath::is_valid(s) {
+        return None;
+    }
+    // A path that climbs out of its folder is not a note the model may name.
+    let raw = VaultPath::new(s);
+    if raw.is_root_or_empty() || raw.flatten() != raw {
+        return None;
+    }
+    let p = VaultPath::note_path_from(s);
+    p.ensure_note().is_ok().then_some(p)
 }
 
 fn convert(p: ProposedAction) -> Option<VaultAction> {
@@ -210,6 +223,68 @@ mod tests {
         assert_eq!(g.dropped, 3);
         assert!(g.items[0].label.starts_with("Create "));
         assert!(g.items[0].ticked);
+    }
+
+    fn only(p: ProposedAction) -> VaultAction {
+        ActionGroup::from_proposals(vec![p], 0)
+            .unwrap()
+            .items
+            .remove(0)
+            .action
+    }
+
+    fn note(s: &str) -> VaultPath {
+        VaultPath::note_path_from(s)
+    }
+
+    #[test]
+    fn an_extensionless_path_becomes_a_note_path() {
+        let VaultAction::CreateNote { path, .. } = only(create("projects/todo")) else {
+            panic!()
+        };
+        assert!(path.ensure_note().is_ok());
+        assert_eq!(path, note("projects/todo"));
+        let VaultAction::AppendNote { path, .. } = only(ProposedAction::AppendNote {
+            path: "projects/todo".into(),
+            text: "t".into(),
+        }) else {
+            panic!()
+        };
+        assert!(path.ensure_note().is_ok());
+        let VaultAction::RenameNote { from, to } = only(ProposedAction::RenameNote {
+            from: "a/x".into(),
+            to: "b/y".into(),
+        }) else {
+            panic!()
+        };
+        assert!(from.ensure_note().is_ok() && to.ensure_note().is_ok());
+        assert_eq!((from, to), (note("a/x"), note("b/y")));
+    }
+
+    #[test]
+    fn a_path_with_the_extension_stays_unchanged() {
+        let with_ext = note("projects/todo").to_string();
+        let VaultAction::CreateNote { path, .. } = only(create(&with_ext)) else {
+            panic!()
+        };
+        assert_eq!(path.to_string(), with_ext);
+        assert_eq!(path, note("projects/todo"));
+    }
+
+    #[test]
+    fn an_unusable_raw_path_is_dropped_and_counted() {
+        for bad in ["", "  ", "/", "//a", "bad?name", "a/../b"] {
+            let g = ActionGroup::from_proposals(vec![create(bad), create("ok")], 0).unwrap();
+            assert_eq!(g.items.len(), 1, "{bad:?}");
+            assert_eq!(g.dropped, 1, "{bad:?}");
+        }
+        let rename = ProposedAction::RenameNote {
+            from: "a".into(),
+            to: "b?".into(),
+        };
+        let g = ActionGroup::from_proposals(vec![rename], 0).unwrap();
+        assert!(g.items.is_empty());
+        assert_eq!(g.dropped, 1);
     }
 
     #[test]
