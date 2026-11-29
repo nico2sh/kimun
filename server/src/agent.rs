@@ -15,7 +15,8 @@ use crate::llmclients::{
     ChatMessage, FOLLOWUP_INSTRUCTION, LLMClient, ModelReply, ModelToolCall, ToolsUnsupported,
     first_line, recap_line, render_context,
 };
-use crate::tools::{TRUNCATED_MARKER, ToolOutput, ToolRunner, parse_call, tool_specs};
+use crate::proposal::{self, Proposal};
+use crate::tools::{TRUNCATED_MARKER, ToolCall, ToolOutput, ToolRunner, parse_call, tool_specs};
 use crate::vault_context::VaultContext;
 use crate::{CollectionKey, KimunRag, RagError, ScoredChunk, build_retrieval_query};
 
@@ -47,6 +48,12 @@ pub struct AgentOutcome {
     /// The merged chunks, each with the `[n]` number the model saw.
     pub sources: Vec<(usize, ScoredChunk)>,
     pub trail: Vec<TrailStep>,
+    /// The actions the model proposed, after the filter. The server never
+    /// runs them.
+    pub proposals: Vec<Proposal>,
+    /// How many proposals the filter dropped (over the cap, or in the sources
+    /// folder).
+    pub proposals_dropped: usize,
 }
 
 const FIRST_SEARCH_STEP: &str = "Searching your notes";
@@ -145,6 +152,9 @@ impl Fallback {
 /// at most `MAX_CALLS_PER_ROUND` of its tool calls; each extra call gets an
 /// error result and does not run. An answer gets [`NO_MATCH_NOTICE`] when no chunk was gathered
 /// and [`NO_CITATION_NOTICE`] when it cites none of the gathered chunks.
+/// With `allow_actions` the model is also offered `propose_action`; its calls
+/// are queued, never run, and filtered once at the end. The single-pass
+/// fallback returns no proposals.
 #[allow(clippy::too_many_arguments)]
 pub async fn run(
     rag: &KimunRag,
@@ -155,6 +165,7 @@ pub async fn run(
     today: NaiveDate,
     top_k: usize,
     vault_context: Option<&VaultContext>,
+    allow_actions: bool,
     on_step: &(dyn Fn(&TrailStep) + Send + Sync),
 ) -> Result<AgentOutcome, RagError> {
     let mut trail = Trail {
@@ -176,11 +187,12 @@ pub async fn run(
     // adds no block.
     let vault_context = vault_context.map(|c| c.clone().capped());
     let vault_context = vault_context.as_ref().filter(|c| !c.is_empty());
-    let system = system_prompt(today, !history.is_empty(), vault_context);
+    let system = system_prompt(today, !history.is_empty(), vault_context, allow_actions);
     let mut messages = history_messages(history);
     messages.push(ChatMessage::User(first_message(question, history, &first)));
 
-    let specs = tool_specs(false);
+    let specs = tool_specs(allow_actions);
+    let mut queued: Vec<Proposal> = Vec::new();
     let runner = ToolRunner::new(rag, collection);
     let mut rounds = 0;
     let mut malformed_in_a_row = 0;
@@ -233,6 +245,17 @@ pub async fn run(
         let (run_now, dropped) = calls.split_at(calls.len().min(MAX_CALLS_PER_ROUND));
         for call in run_now {
             let result = match parse_model_call(call) {
+                Ok(ToolCall::Propose(proposal)) => {
+                    malformed_in_a_row = 0;
+                    if allow_actions {
+                        queued.push(proposal);
+                        trail.push("Proposed an action");
+                        QUEUED_RESULT.to_string()
+                    } else {
+                        // Not offered, so not honored.
+                        format!("error: unknown tool {PROPOSE_TOOL}")
+                    }
+                }
                 Ok(parsed) => {
                     malformed_in_a_row = 0;
                     let out = runner.run(&parsed).await;
@@ -277,6 +300,8 @@ pub async fn run(
                 .map(|c| format!("{}\nThe question:\n", c.render()))
                 .unwrap_or_default();
             let dated = format!("Today is {}.\n\n{block}{question}", today_line(today));
+            // The single-pass answer has no tools, so nothing is proposed.
+            queued.clear();
             match llm.ask(&dated, history, &sources.list).await {
                 Ok(text) => text,
                 Err(e) if sources.list.len() > first_count => {
@@ -304,12 +329,21 @@ pub async fn run(
     } else {
         text
     };
+    let sources_folder = vault_context
+        .map(|c| c.declaration.sources.trim())
+        .filter(|s| !s.is_empty());
+    let (proposals, proposals_dropped) = proposal::filter(queued, sources_folder);
     Ok(AgentOutcome {
         text,
         sources: sources.list,
         trail: trail.steps,
+        proposals,
+        proposals_dropped,
     })
 }
+
+const PROPOSE_TOOL: &str = "propose_action";
+const QUEUED_RESULT: &str = "queued for confirmation. You cannot see the outcome in this turn.";
 
 /// Most characters of a model error line that go to the log.
 const ERROR_LOG_CHARS: usize = 200;
@@ -487,7 +521,13 @@ fn system_prompt(
     today: NaiveDate,
     mid_conversation: bool,
     vault_context: Option<&VaultContext>,
+    allow_actions: bool,
 ) -> String {
+    let actions = if allow_actions {
+        "\nYou may call propose_action to suggest a change to the notes. Propose only what the user asked for, never repeat a proposal, and say in your answer what each proposal does. The user confirms each one; you cannot see the outcome."
+    } else {
+        ""
+    };
     let today_line = today_line(today);
     // Panic-free at the calendar's ends: fall back to `today`.
     let date_guide = date_guide(today);
@@ -507,7 +547,7 @@ The user's message holds the question and the numbered results of a first search
 {followup}Every claim drawn from the notes MUST carry an inline citation in the form [n], where n is the number of the supporting note entry, from the first search or from a tool result. A sentence may carry several citations. Cite only numbers you were shown.
 You may supplement with accurate, widely accepted common knowledge when the notes fall short. Start each such passage with the label "{MODEL_ONLY_LABEL}" and never cite [n] for it.
 Preserve any [[wikilinks]] and #tags that appear in the notes verbatim when you quote or reference them.
-If neither the notes nor common knowledge suffices, respond with: 'I don't have enough information to answer.'{wiki_block}"#
+If neither the notes nor common knowledge suffices, respond with: 'I don't have enough information to answer.'{actions}{wiki_block}"#
     )
 }
 
@@ -688,6 +728,16 @@ mod tests {
         history: &[(String, String)],
         vault_context: Option<&VaultContext>,
     ) -> Result<Run, RagError> {
+        try_ask_actions(rag, llm, history, vault_context, false).await
+    }
+
+    async fn try_ask_actions(
+        rag: &KimunRag,
+        llm: &FakeLlm,
+        history: &[(String, String)],
+        vault_context: Option<&VaultContext>,
+        allow_actions: bool,
+    ) -> Result<Run, RagError> {
         let seen = Mutex::new(Vec::new());
         let on_step = |s: &TrailStep| seen.lock().unwrap().push(s.text.clone());
         let outcome = run(
@@ -699,6 +749,7 @@ mod tests {
             day("2026-11-25"),
             1,
             vault_context,
+            allow_actions,
             &on_step,
         )
         .await?;
@@ -1250,8 +1301,8 @@ mod tests {
 
     #[test]
     fn system_prompt_survives_the_calendar_ends() {
-        assert!(system_prompt(NaiveDate::MIN, false, None).contains("Today is"));
-        assert!(system_prompt(NaiveDate::MAX, true, None).contains("Today is"));
+        assert!(system_prompt(NaiveDate::MIN, false, None, false).contains("Today is"));
+        assert!(system_prompt(NaiveDate::MAX, true, None, false).contains("Today is"));
     }
 
     #[tokio::test]
@@ -1268,6 +1319,96 @@ mod tests {
             "the default range is the seven days ending yesterday: {system}"
         );
         assert!(system.contains("[n]"), "{system}");
+    }
+
+    fn propose(id: &str, path: &str) -> ModelToolCall {
+        call(
+            id,
+            "propose_action",
+            json!({"kind": "create_note", "path": path, "text": "body"}),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_propose_call_is_queued_and_the_model_gets_a_queued_result() {
+        let (rag, _dir) = rag_with(&vault()).await;
+        let llm = FakeLlm::new(vec![calls(vec![propose("p1", "/wiki/a")]), text("done")]);
+        let run = try_ask_actions(&rag, &llm, &[], None, true).await.unwrap();
+        assert_eq!(run.outcome.proposals.len(), 1);
+        assert_eq!(run.outcome.proposals_dropped, 0);
+        let chats = llm.chats.lock().unwrap();
+        let results = tool_results(&chats[1].messages);
+        assert_eq!(results.len(), 1);
+        assert!(
+            results[0].1.contains("queued for confirmation"),
+            "{results:?}"
+        );
+        assert_eq!(chats[0].tools, 5);
+    }
+
+    #[tokio::test]
+    async fn without_the_flag_the_propose_tool_is_not_offered() {
+        let (rag, _dir) = rag_with(&vault()).await;
+        let llm = FakeLlm::new(vec![calls(vec![propose("p1", "/wiki/a")]), text("done")]);
+        let run = try_ask_actions(&rag, &llm, &[], None, false).await.unwrap();
+        let chats = llm.chats.lock().unwrap();
+        assert_eq!(chats[0].tools, 4);
+        assert!(!chats[0].system.contains("propose_action"));
+        // A model that calls it anyway gets an error and nothing is queued.
+        assert!(run.outcome.proposals.is_empty());
+        let results = tool_results(&chats[1].messages);
+        assert!(results[0].1.starts_with("error:"), "{results:?}");
+        assert!(
+            results[0].1.contains("unknown tool propose_action"),
+            "{results:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn proposals_over_the_cap_are_dropped_and_the_answer_says_so() {
+        let (rag, _dir) = rag_with(&vault()).await;
+        let round = |r: usize| {
+            calls(
+                (0..4)
+                    .map(|i| propose(&format!("p{r}{i}"), &format!("/wiki/n{r}{i}")))
+                    .collect(),
+            )
+        };
+        let llm = FakeLlm::new(vec![round(0), round(1), round(2), round(3), text("done")]);
+        let run = try_ask_actions(&rag, &llm, &[], None, true).await.unwrap();
+        assert_eq!(run.outcome.proposals.len(), crate::proposal::MAX_PROPOSALS);
+        assert_eq!(run.outcome.proposals_dropped, 1);
+        assert!(run.outcome.text.contains("done"));
+    }
+
+    #[tokio::test]
+    async fn a_proposal_in_the_sources_folder_is_dropped() {
+        let (rag, _dir) = rag_with(&vault()).await;
+        let llm = FakeLlm::new(vec![
+            calls(vec![propose("p1", "/sources/a"), propose("p2", "/wiki/b")]),
+            text("done"),
+        ]);
+        let ctx = wiki_context("schema");
+        let run = try_ask_actions(&rag, &llm, &[], Some(&ctx), true)
+            .await
+            .unwrap();
+        assert_eq!(run.outcome.proposals.len(), 1);
+        assert_eq!(run.outcome.proposals_dropped, 1);
+    }
+
+    #[tokio::test]
+    async fn the_single_pass_fallback_returns_no_proposals() {
+        let (rag, _dir) = rag_with(&vault()).await;
+        let llm = FakeLlm::new(vec![calls(vec![propose("p1", "/wiki/a")]), Script::Fail]);
+        let run = try_ask_actions(&rag, &llm, &[], None, true).await.unwrap();
+        assert!(run.outcome.proposals.is_empty());
+        assert_eq!(run.outcome.proposals_dropped, 0);
+    }
+
+    #[test]
+    fn system_prompt_mentions_proposals_only_with_the_flag() {
+        assert!(system_prompt(day("2026-11-25"), false, None, true).contains("propose_action"));
+        assert!(!system_prompt(day("2026-11-25"), false, None, false).contains("propose_action"));
     }
 
     fn wiki_context(schema: &str) -> VaultContext {
@@ -1342,7 +1483,7 @@ mod tests {
         let llm = FakeLlm::new(vec![text("ok [1]")]);
         try_ask_with(&rag, &llm, &[], None).await.unwrap();
         let system = llm.chats.lock().unwrap()[0].system.clone();
-        assert_eq!(system, system_prompt(day("2026-11-25"), false, None));
+        assert_eq!(system, system_prompt(day("2026-11-25"), false, None, false));
         assert!(!system.contains("keeps a wiki"), "{system}");
         // An empty context adds no block either.
         let llm = FakeLlm::new(vec![text("ok [1]")]);
@@ -1386,7 +1527,7 @@ mod tests {
         // default and the claim that no range was specified. The guide now
         // spells out each common phrase for a known today (Wednesday).
         let today = NaiveDate::from_ymd_opt(2026, 11, 25).unwrap();
-        let system = system_prompt(today, false, None);
+        let system = system_prompt(today, false, None, false);
         for (what, expected) in [
             ("yesterday", "yesterday: 2026-11-24"),
             ("the last week", "2026-11-18 to 2026-11-24"),
@@ -1435,7 +1576,7 @@ mod tests {
         // be told to search the whole period at once and to pair each period
         // name with its own dates.
         let today = NaiveDate::from_ymd_opt(2026, 11, 25).unwrap();
-        let system = system_prompt(today, false, None);
+        let system = system_prompt(today, false, None, false);
         assert_eq!(
             system.matches("2026-11-18 to 2026-11-24").count(),
             1,
@@ -1461,7 +1602,7 @@ mod tests {
         // weekday>" is exactly seven days back, never today.
         for offset in 0..7 {
             let today = NaiveDate::from_ymd_opt(2026, 11, 23).unwrap() + Duration::days(offset);
-            let system = system_prompt(today, false, None);
+            let system = system_prompt(today, false, None, false);
             let name = today.format("%A").to_string();
             let a_week_ago = (today - Duration::days(7)).format("%Y-%m-%d").to_string();
             assert!(
@@ -1474,19 +1615,34 @@ mod tests {
     #[test]
     fn the_guide_handles_month_and_year_edges() {
         // January: "last month" is December of the year before.
-        let jan = system_prompt(NaiveDate::from_ymd_opt(2026, 1, 5).unwrap(), false, None);
+        let jan = system_prompt(
+            NaiveDate::from_ymd_opt(2026, 1, 5).unwrap(),
+            false,
+            None,
+            false,
+        );
         assert!(
             jan.contains("last month: 2025-12-01 to 2025-12-31"),
             "{jan}"
         );
         // March after a leap year: February has 29 days.
-        let mar = system_prompt(NaiveDate::from_ymd_opt(2028, 3, 2).unwrap(), false, None);
+        let mar = system_prompt(
+            NaiveDate::from_ymd_opt(2028, 3, 2).unwrap(),
+            false,
+            None,
+            false,
+        );
         assert!(
             mar.contains("last month: 2028-02-01 to 2028-02-29"),
             "{mar}"
         );
         // A Monday: "this week" is just today.
-        let monday = system_prompt(NaiveDate::from_ymd_opt(2026, 11, 23).unwrap(), false, None);
+        let monday = system_prompt(
+            NaiveDate::from_ymd_opt(2026, 11, 23).unwrap(),
+            false,
+            None,
+            false,
+        );
         assert!(
             monday.contains("this week (from Monday): 2026-11-23 to 2026-11-23"),
             "{monday}"
@@ -1497,8 +1653,8 @@ mod tests {
     fn the_date_guide_is_panic_free_at_the_calendar_ends() {
         // Same guarantee as `system_prompt_survives_the_calendar_ends`, for
         // every worked range in the guide.
-        let min = system_prompt(NaiveDate::MIN, false, None);
-        let max = system_prompt(NaiveDate::MAX, false, None);
+        let min = system_prompt(NaiveDate::MIN, false, None, false);
+        let max = system_prompt(NaiveDate::MAX, false, None, false);
         assert!(min.contains("A period with a length is a clear range"));
         assert!(max.contains("A period with a length is a clear range"));
     }
@@ -1537,7 +1693,7 @@ mod tests {
         rag.index(&key(), &vault()).await.unwrap();
         let before = chrono::Local::now().date_naive();
         let answer = rag
-            .answer(&key(), "q", &[], 1, None, None, &|_: &TrailStep| {})
+            .answer(&key(), "q", &[], 1, None, None, false, &|_: &TrailStep| {})
             .await
             .unwrap();
         let after = chrono::Local::now().date_naive();

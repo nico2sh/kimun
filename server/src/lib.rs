@@ -89,6 +89,10 @@ pub struct Answer {
     pub sources: Vec<(usize, ScoredChunk)>,
     /// What the assistant did, step by step (the **Trail**).
     pub trail: Vec<agent::TrailStep>,
+    /// Actions the model proposed; the frontend asks the user and applies them.
+    pub proposals: Vec<Proposal>,
+    /// Proposals the server dropped (over the cap or in the sources folder).
+    pub proposals_dropped: usize,
 }
 
 /// Preview of where the **context cut** slices an answer's LLM context on a
@@ -438,7 +442,7 @@ impl KimunRag {
     ///
     /// `today` is the asker's local date for the prompt; `None` uses the
     /// server clock. `vault_context` holds the wiki facts of the vault. It is
-    /// capped again and only adds to the prompt. `on_step` is called with each trail step as it happens.
+    /// capped again and only adds to the prompt. `allow_actions` offers the model `propose_action`. `on_step` is called with each trail step as it happens.
     #[allow(clippy::too_many_arguments)]
     pub async fn answer(
         &self,
@@ -448,6 +452,7 @@ impl KimunRag {
         top_k: usize,
         today: Option<chrono::NaiveDate>,
         vault_context: Option<&vault_context::VaultContext>,
+        allow_actions: bool,
         on_step: &(dyn Fn(&agent::TrailStep) + Send + Sync),
     ) -> Result<Answer, RagError> {
         let llm = self.llm_client.clone().ok_or(RagError::SemanticOnly)?;
@@ -461,6 +466,7 @@ impl KimunRag {
             today,
             top_k,
             vault_context,
+            allow_actions,
             on_step,
         )
         .await?;
@@ -468,6 +474,8 @@ impl KimunRag {
             text: outcome.text,
             sources: outcome.sources,
             trail: outcome.trail,
+            proposals: outcome.proposals,
+            proposals_dropped: outcome.proposals_dropped,
         })
     }
 
@@ -1421,7 +1429,7 @@ mod tests {
         // drop, even though the request asked for top_k = 2.
         let rag = rag(section_heavy_store(), true);
         let answer = rag
-            .answer(&key("vault-1"), "q", &[], 2, None, None, &|_| {})
+            .answer(&key("vault-1"), "q", &[], 2, None, None, false, &|_| {})
             .await
             .unwrap();
         // The fake answer cites nothing, so it carries the notice.
@@ -1454,7 +1462,7 @@ mod tests {
             ..Default::default()
         };
         let answer = rag(store, true)
-            .answer(&key("vault-1"), "q", &[], 2, None, None, &|_| {})
+            .answer(&key("vault-1"), "q", &[], 2, None, None, false, &|_| {})
             .await
             .unwrap();
         assert_eq!(answer.sources.len(), 1);
@@ -1606,7 +1614,7 @@ mod tests {
         // answer: same fallback, same cut → 3 chunks of context.
         let answerer = rag(section_heavy_store(), true).with_reranker(Arc::new(FailingReranker));
         let answer = answerer
-            .answer(&key("v"), "q", &[], 2, None, None, &|_| {})
+            .answer(&key("v"), "q", &[], 2, None, None, false, &|_| {})
             .await
             .unwrap();
         assert_eq!(answer.sources.len(), 3);
@@ -1678,7 +1686,7 @@ mod tests {
         };
         let ragged = rag(store, true).with_reranker(Arc::new(LogitReranker));
         let answer = ragged
-            .answer(&key("v"), "q", &[], 2, None, None, &|_| {})
+            .answer(&key("v"), "q", &[], 2, None, None, false, &|_| {})
             .await
             .unwrap();
         assert_eq!(answer.sources.len(), 2, "normalized scores keep the cut");
@@ -1727,7 +1735,7 @@ mod tests {
         };
         let ragged = rag(store, true).with_reranker(Arc::new(NanReranker));
         let answer = ragged
-            .answer(&key("v"), "q", &[], 3, None, None, &|_| {})
+            .answer(&key("v"), "q", &[], 3, None, None, false, &|_| {})
             .await
             .unwrap();
         assert!(!answer.sources.is_empty(), "NaN must not empty the results");
@@ -1789,7 +1797,7 @@ mod tests {
         assert_eq!(fixed.search(&key("v"), "q", 0).await.unwrap().len(), 1);
         assert_eq!(
             fixed
-                .answer(&key("v"), "q", &[], 0, None, None, &|_| {})
+                .answer(&key("v"), "q", &[], 0, None, None, false, &|_| {})
                 .await
                 .unwrap()
                 .sources
@@ -1809,7 +1817,7 @@ mod tests {
         };
         let adaptive = rag(store(), true).with_reranker(Arc::new(SpikyReranker));
         let answer = adaptive
-            .answer(&key("v"), "q", &[], 4, None, None, &|_| {})
+            .answer(&key("v"), "q", &[], 4, None, None, false, &|_| {})
             .await
             .unwrap();
         assert_eq!(answer.sources.len(), 1, "cut on reranked scores");
@@ -1820,7 +1828,7 @@ mod tests {
             .with_reranker(Arc::new(SpikyReranker))
             .with_context_cut(ContextCut::Fixed);
         let answer = fixed
-            .answer(&key("v"), "q", &[], 4, None, None, &|_| {})
+            .answer(&key("v"), "q", &[], 4, None, None, false, &|_| {})
             .await
             .unwrap();
         assert_eq!(answer.sources.len(), 4);
@@ -1884,7 +1892,7 @@ mod tests {
         let default_cut = rag(store(), true);
         assert_eq!(
             default_cut
-                .answer(&key("v"), "q", &[], 2, None, None, &|_| {})
+                .answer(&key("v"), "q", &[], 2, None, None, false, &|_| {})
                 .await
                 .unwrap()
                 .sources
@@ -1896,7 +1904,7 @@ mod tests {
         let elbow = rag(store(), true).with_context_cut(ContextCut::LargestDrop);
         assert_eq!(
             elbow
-                .answer(&key("v"), "q", &[], 2, None, None, &|_| {})
+                .answer(&key("v"), "q", &[], 2, None, None, false, &|_| {})
                 .await
                 .unwrap()
                 .sources
@@ -1910,7 +1918,7 @@ mod tests {
         let rag = rag(section_heavy_store(), false);
         assert!(!rag.can_answer());
         match rag
-            .answer(&key("vault-1"), "q", &[], 5, None, None, &|_| {})
+            .answer(&key("vault-1"), "q", &[], 5, None, None, false, &|_| {})
             .await
         {
             Err(RagError::SemanticOnly) => {}
@@ -2063,9 +2071,18 @@ mod tests {
             "What is the retention policy?".to_string(),
             "Snapshots are kept 30 days.".to_string(),
         )];
-        rag.answer(&key("vault-1"), "yes", &history, 2, None, None, &|_| {})
-            .await
-            .unwrap();
+        rag.answer(
+            &key("vault-1"),
+            "yes",
+            &history,
+            2,
+            None,
+            None,
+            false,
+            &|_| {},
+        )
+        .await
+        .unwrap();
 
         let embedded_query = embedded.lock().unwrap()[0].clone();
         assert!(
@@ -2098,6 +2115,7 @@ mod tests {
             2,
             None,
             None,
+            false,
             &|_| {},
         )
         .await
