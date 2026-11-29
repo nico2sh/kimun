@@ -54,7 +54,13 @@ impl NoteVault {
             format!("prop:{SOURCE_URL}")
         };
         for (entry, _) in self.search_notes(query).await? {
-            let value = self.get_property(&entry.path, SOURCE_URL).await?;
+            // The index can list a note whose file is gone (deleted outside
+            // Kimün). It cannot be the clip's twin, so skip it.
+            let value = match self.get_property(&entry.path, SOURCE_URL).await {
+                Ok(value) => value,
+                Err(error) if error.is_not_found() => continue,
+                Err(error) => return Err(error),
+            };
             if let Some(Some(PropertyValue::Text(found))) = value {
                 if found.trim() == url {
                     return Ok(Some(entry.path));

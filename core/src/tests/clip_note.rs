@@ -211,3 +211,21 @@ async fn plain_clip_cannot_write_outside_the_vault() {
     assert!(root.join("escaped").join("a-page.md").exists());
     assert!(vault.get_note_text(&path).await.is_ok(), "{path}");
 }
+
+#[tokio::test]
+async fn note_by_source_url_skips_an_indexed_note_whose_file_is_gone() {
+    let (dir, vault) = vault_with(false).await;
+    let url = "https://example.com/stale";
+    let stale = save(&vault, url, "Stale").await;
+    std::fs::remove_file(stale.to_pathbuf(dir.path())).unwrap();
+    // The index still lists the deleted note.
+    assert_eq!(vault.note_by_source_url(url).await.unwrap(), None);
+
+    // A real note with the same address is still found.
+    let live = VaultPath::new("/projects/live.md");
+    vault
+        .create_note(&live, &format!("---\nsource_url: {url}\n---\ntext\n"))
+        .await
+        .unwrap();
+    assert_eq!(vault.note_by_source_url(url).await.unwrap(), Some(live));
+}
