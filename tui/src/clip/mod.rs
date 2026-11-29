@@ -2,6 +2,7 @@
 //! and the address filter that keeps clips off private networks.
 
 mod address;
+mod app;
 mod extract;
 mod fetch;
 #[cfg(test)]
@@ -16,6 +17,7 @@ use kimun_core::{NoteVault, SaveSourceRequest};
 
 pub(crate) use address::check_url;
 pub use address::is_public_address;
+pub use app::{ClipDestination, ClipResult, clip_for_app};
 pub use extract::{Article, extract_markdown};
 pub use fetch::{Fetched, fetch};
 
@@ -184,6 +186,28 @@ async fn blocking_within<T: Send + 'static>(
     }
 }
 
+/// Fetch `url` and turn the page into markdown. It returns the article, the
+/// `Content-Type` header the server sent, and the final address after
+/// redirects.
+async fn fetch_article(
+    url: &str,
+    policy: &FetchPolicy,
+) -> Result<(Article, Option<String>, String), ClipError> {
+    let (fetch_url, fetch_policy) = (url.to_string(), policy.clone());
+    let fetched = blocking_within(policy.total_timeout + FETCH_SLACK, move || {
+        fetch(&fetch_url, &fetch_policy)
+    })
+    .await??;
+    let content_type = fetched.content_type.clone();
+    let final_url = fetched.final_url.clone();
+    let result_url = final_url.clone();
+    let article = blocking_within(CONVERT_TIMEOUT, move || {
+        extract_markdown(&fetched.body, content_type.as_deref(), &final_url)
+    })
+    .await??;
+    Ok((article, fetched.content_type, result_url))
+}
+
 /// Fetch `url`, turn the page into markdown, and save it as a source note.
 ///
 /// The wiki declaration is read first, so a vault without a wiki fails before
@@ -196,24 +220,14 @@ pub async fn clip_url(
     if vault.wiki_declaration().await?.is_none() {
         return Err(VaultError::WikiNotDeclared.into());
     }
-    let (fetch_url, fetch_policy) = (url.to_string(), policy.clone());
-    let fetched = blocking_within(policy.total_timeout + FETCH_SLACK, move || {
-        fetch(&fetch_url, &fetch_policy)
-    })
-    .await??;
-    let content_type = fetched.content_type.clone();
-    let final_url = fetched.final_url.clone();
-    let article = blocking_within(CONVERT_TIMEOUT, move || {
-        extract_markdown(&fetched.body, content_type.as_deref(), &final_url)
-    })
-    .await??;
+    let (article, content_type, _final_url) = fetch_article(url, policy).await?;
     let title = article.title.clone().or_else(|| host_of(url));
     let words = article.markdown.split_whitespace().count();
     let path = vault
         .save_source(&SaveSourceRequest {
             url: url.to_string(),
             title: article.title,
-            content_type: media_type(fetched.content_type.as_deref()),
+            content_type: media_type(content_type.as_deref()),
             markdown: article.markdown,
         })
         .await?;
@@ -234,7 +248,7 @@ fn media_type(header: Option<&str>) -> String {
         .unwrap_or_else(|| "text/html".to_string())
 }
 
-fn host_of(url: &str) -> Option<String> {
+pub(crate) fn host_of(url: &str) -> Option<String> {
     url::Url::parse(url)
         .ok()
         .and_then(|u| u.host_str().map(str::to_string))

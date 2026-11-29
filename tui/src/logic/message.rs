@@ -331,6 +331,9 @@ pub enum FileOp {
     /// Request to show the new-directory dialog for directories typed into
     /// `base`.
     ShowNewDirectory { base: VaultPath },
+    /// Request to show the clip web page dialog, with `base` as the folder
+    /// a plain note goes into.
+    ShowClip { base: VaultPath },
     /// Notification that a note was just created at this path. The current
     /// screen refreshes its sidebar if it is browsing the note's directory.
     /// Opening the note is a separate concern (the creator emits `OpenPath`).
@@ -366,6 +369,9 @@ pub enum OverlayData {
     /// to) is free. A result for a path the input has since moved off is
     /// ignored.
     NewEntryValidation { target: VaultPath, available: bool },
+    /// Clip dialog: whether the vault has a wiki declaration, so a clip
+    /// can go to a source.
+    ClipDeclaration(bool),
     /// Move dialog: the directory list has loaded (or could not be listed).
     MoveDirectoriesLoaded(Result<Vec<VaultPath>, String>),
     /// Move dialog: destination existence check result.

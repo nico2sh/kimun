@@ -277,7 +277,7 @@ impl NewEntryDialog {
 
 /// Load the vault's directories off the UI thread (they come from walking
 /// the disk) for the directory choice.
-fn spawn_directory_load(vault: &Arc<NoteVault>, tx: &AppTx) {
+pub(super) fn spawn_directory_load(vault: &Arc<NoteVault>, tx: &AppTx) {
     let (vault, tx) = (Arc::clone(vault), tx.clone());
     tokio::spawn(async move {
         let listed = tokio::task::spawn_blocking(move || file_ops::list_directories(&vault))

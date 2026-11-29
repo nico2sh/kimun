@@ -90,6 +90,9 @@ pub(crate) enum ModalKind {
     NewNote,
     /// The new directory dialog (`NewDirectory`, leader `n d`, FILES' `+`).
     NewDirectory,
+    /// The clip web page dialog (`ClipWebPage`, leader `n c`, FILES' `New`
+    /// menu, the palette).
+    ClipWebPage,
     /// The open note's properties (with its delete confirmation stacked on
     /// it while one asks).
     Properties,
@@ -282,6 +285,7 @@ impl Workspace {
         self.picker = None;
         self.quick_note = None;
         self.new_entry = None;
+        self.clip_entry = None;
         self.note_status = None;
         // A property write in flight still lands: its reload is the window's
         // own message, not the dialog's.

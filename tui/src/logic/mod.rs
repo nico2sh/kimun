@@ -5,6 +5,7 @@
 pub mod actions;
 pub mod ask_flow;
 pub mod autocomplete;
+pub mod clip_flow;
 pub mod clipboard;
 pub mod input;
 pub mod keyboard_help;

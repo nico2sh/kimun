@@ -1,0 +1,587 @@
+//! **Clip web page** (`ClipWebPage`, leader `n c`, FILES' `New` menu, the
+//! palette): an address field, the address on the clipboard offered above
+//! it, and where the clip goes. The rules (the suggestion, the destination,
+//! what Enter asks for) are [`ClipPrompt`], shared with the TUI.
+//!
+//! The clipboard is read once, when the dialog opens. A vault with a wiki
+//! declaration can clip to a source or a plain note; any other vault can only
+//! make plain notes and the dialog never mentions a wiki. Enter does nothing
+//! until the declaration has been read, so a quick Enter cannot make a plain
+//! note in a wiki vault.
+//!
+//! Enter closes the dialog and the clip runs in the background. The result
+//! applies only to the vault that started it ([`Workspace::clip_finished`]):
+//! a plain note opens in the editor, a source stays closed and the message
+//! carries an `Open` button.
+
+use std::sync::Arc;
+
+use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::component::button::Button;
+use gpui_kit::component::input::{
+    Enter, Escape, IndentInline, Input, InputEvent, InputState, MoveDown, MoveUp,
+};
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::{
+    AppContext as _, ClickEvent, Context, Entity, InteractiveElement as _, IntoElement,
+    KeyDownEvent, ParentElement as _, Render, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Subscription, Task, WeakEntity, Window, div,
+};
+use kimun_core::NoteVault;
+use kimun_core::nfs::VaultPath;
+use kimun_notes::clip::{ClipDestination, ClipFailure, ClipResult, FetchPolicy, clip_for_app};
+use kimun_notes::logic::clip_flow::{ClipPrompt, ClipRequest, Submit, result_message, should_open};
+use kimun_notes::logic::message::{AppMessage, FileOp};
+
+use super::ToastAction;
+use super::Workspace;
+use super::directory_choice::{DirectoryChoice, DirectoryChoiceEvent, directory_label};
+use super::file_dialogs::footer;
+use super::modal::{self, ModalKind, Slot};
+use super::route::NO_WORKSPACE;
+use crate::theme;
+
+/// Element ids, for tests.
+pub(crate) const CLIP_ENTRY_ID: &str = "clip-entry";
+pub(crate) const CLIP_ENTRY_INPUT_ID: &str = "clip-entry-input";
+pub(crate) const CLIP_ENTRY_SUGGESTION_ID: &str = "clip-entry-suggestion";
+pub(crate) const CLIP_ENTRY_TOGGLE_ID: &str = "clip-entry-toggle";
+pub(crate) const CLIP_ENTRY_ERROR_ID: &str = "clip-entry-error";
+pub(crate) const CLIP_ENTRY_CHANGE_ID: &str = "clip-entry-change";
+
+/// The dialog's width, in rems.
+const DIALOG_REMS: f32 = 32.;
+
+/// The button of a message that does not open the page by itself.
+const OPEN_LABEL: &str = "Open";
+
+/// The dialog's body. The title is the kit dialog's.
+pub(crate) struct ClipEntryDialog {
+    prompt: ClipPrompt,
+    /// Whether the vault has a wiki declaration; `None` until it is read.
+    declared: Option<bool>,
+    /// Why the last Enter was refused, until the field changes.
+    error: Option<String>,
+    pub(crate) input: Entity<InputState>,
+    vault: Arc<NoteVault>,
+    folder: VaultPath,
+    workspace: WeakEntity<Workspace>,
+    /// The folder choice, while it is open.
+    choice: Option<Entity<DirectoryChoice>>,
+    _choice_events: Option<Subscription>,
+    _declaration: Task<()>,
+    _input_events: Subscription,
+}
+
+impl ClipEntryDialog {
+    fn new(
+        vault: Arc<NoteVault>,
+        folder: VaultPath,
+        workspace: WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut prompt = ClipPrompt::new(false, folder.clone());
+        // Read once. Empty or not text: nothing is offered.
+        let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
+        prompt.set_clipboard(clipboard.as_deref());
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("https://"));
+        let events = cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) && this.error.take().is_some() {
+                cx.notify();
+            }
+        });
+        let read = {
+            let vault = vault.clone();
+            tokio::spawn(async move { matches!(vault.wiki_declaration().await, Ok(Some(_))) })
+        };
+        let declaration = cx.spawn(async move |this, cx| {
+            let declared = read.await.unwrap_or(false);
+            this.update(cx, |dialog, cx| dialog.on_declaration(declared, cx))
+                .ok();
+        });
+        Self {
+            prompt,
+            declared: None,
+            error: None,
+            _input_events: events,
+            input,
+            vault,
+            folder,
+            workspace,
+            choice: None,
+            _choice_events: None,
+            _declaration: declaration,
+        }
+    }
+
+    /// The wiki declaration was read: with one, a clip can go to a source,
+    /// and does by default.
+    fn on_declaration(&mut self, declared: bool, cx: &mut Context<Self>) {
+        let mut prompt = ClipPrompt::new(declared, self.folder.clone());
+        prompt.suggestion = self.prompt.suggestion.clone();
+        self.prompt = prompt;
+        self.declared = Some(declared);
+        cx.notify();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn choice(&self) -> Option<&Entity<DirectoryChoice>> {
+        self.choice.as_ref()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn declaration_known(&self) -> bool {
+        self.declared.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn destination(&self) -> ClipDestination {
+        self.prompt.destination()
+    }
+
+    /// The text in the address field.
+    #[cfg(test)]
+    pub(crate) fn field(&self, cx: &gpui_kit::App) -> String {
+        self.input.read(cx).value().to_string()
+    }
+
+    /// Every line of copy the dialog shows besides the buttons (tests).
+    #[cfg(test)]
+    pub(crate) fn copy(&self) -> String {
+        [
+            self.suggestion_line(),
+            self.prompt
+                .can_toggle()
+                .then(|| destination_label(&self.prompt.destination()).to_string()),
+            self.folder_applies().then(|| folder_line(&self.folder)),
+            self.error.clone(),
+        ]
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n")
+    }
+
+    fn suggestion_line(&self) -> Option<String> {
+        self.prompt
+            .suggestion
+            .as_ref()
+            .map(|address| format!("Paste from clipboard: {address} (Tab)"))
+    }
+
+    /// True when the clip would be a plain note, which has a folder.
+    fn folder_applies(&self) -> bool {
+        matches!(self.prompt.destination(), ClipDestination::Note { .. })
+    }
+
+    /// Put the suggested address in the field.
+    fn accept(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(address) = self.prompt.suggestion.clone() else {
+            return false;
+        };
+        self.prompt.accept_suggestion();
+        self.input
+            .update(cx, |input, cx| input.set_value(address, window, cx));
+        cx.notify();
+        true
+    }
+
+    /// The request Enter would make, when it may be made now.
+    pub(crate) fn request(&mut self, cx: &gpui_kit::App) -> Option<ClipRequest> {
+        // Before the declaration is known the destination is not.
+        self.declared?;
+        self.prompt.field = self.input.read(cx).value().to_string();
+        match self.prompt.submit() {
+            Submit::Ready(request) => Some(request),
+            Submit::Empty | Submit::Refused(_) => None,
+        }
+    }
+
+    pub(crate) fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(request) = self.request(cx) else {
+            // A bad address stays in the dialog with its reason.
+            if self.declared.is_some()
+                && let Submit::Refused(reason) = self.prompt.submit()
+            {
+                self.error = Some(reason);
+                cx.notify();
+            }
+            return;
+        };
+        let vault = self.vault.clone();
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace.close_modal(window, cx);
+                workspace.start_clip(vault, request, cx);
+            })
+            .ok();
+    }
+
+    /// Switch between a source and a plain note (a source has no folder, so
+    /// an open folder choice goes).
+    fn toggle_destination(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prompt.toggle_destination();
+        if !self.folder_applies() {
+            self.close_choice(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// `Change…`: open the folder choice (or close it), the keyboard in its
+    /// filter.
+    fn toggle_choice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.choice.is_some() {
+            self.close_choice(window, cx);
+            return;
+        }
+        if !self.folder_applies() {
+            return;
+        }
+        let (vault, folder) = (self.vault.clone(), self.folder.clone());
+        let choice = cx.new(|cx| DirectoryChoice::new(vault, folder, window, cx));
+        self._choice_events = Some(cx.subscribe_in(
+            &choice,
+            window,
+            |this, _, event: &DirectoryChoiceEvent, window, cx| {
+                let DirectoryChoiceEvent::Chosen(dir) = event;
+                this.folder = dir.clone().absolute();
+                this.prompt.set_folder(this.folder.clone());
+                this.close_choice(window, cx);
+            },
+        ));
+        choice.update(cx, |choice, cx| choice.focus(window, cx));
+        self.choice = Some(choice);
+        cx.notify();
+    }
+
+    /// Close the folder choice, the keyboard back in the address.
+    fn close_choice(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.choice.take().is_some() {
+            self._choice_events = None;
+            self.input.update(cx, |input, cx| input.focus(window, cx));
+            cx.notify();
+        }
+    }
+
+    fn cancel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.workspace
+            .update(cx, |workspace, cx| workspace.close_modal(window, cx))
+            .ok();
+    }
+}
+
+/// The toggle's label: where the clip goes now.
+fn destination_label(destination: &ClipDestination) -> &'static str {
+    match destination {
+        ClipDestination::Source => "Save as wiki source",
+        ClipDestination::Note { .. } => "Save as plain note",
+    }
+}
+
+fn folder_line(folder: &VaultPath) -> String {
+    format!("Saving in: {}", directory_label(folder))
+}
+
+impl Render for ClipEntryDialog {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = theme::current(cx);
+        let t = &*theme;
+        let ready = self.declared.is_some() && !self.input.read(cx).value().trim().is_empty();
+        let confirm = cx.entity().downgrade();
+        let cancel = cx.entity().downgrade();
+        let suggestion = self.suggestion_line();
+        div()
+            .id(CLIP_ENTRY_ID)
+            .flex()
+            .flex_col()
+            .gap_3()
+            .capture_action(cx.listener(|this, _: &Enter, window, cx| {
+                match this.choice.clone() {
+                    // With nothing to choose, Enter closes the list rather
+                    // than leave the keyboard dead.
+                    Some(choice) => {
+                        if !choice.update(cx, |choice, cx| choice.choose(cx)) {
+                            this.close_choice(window, cx);
+                        }
+                    }
+                    None => this.confirm(window, cx),
+                }
+                cx.stop_propagation();
+            }))
+            .capture_action(cx.listener(|this, _: &Escape, window, cx| {
+                if this.choice.is_some() {
+                    this.close_choice(window, cx);
+                } else {
+                    this.cancel(window, cx);
+                }
+                cx.stop_propagation();
+            }))
+            .capture_action(cx.listener(|this, _: &MoveUp, _, cx| {
+                if let Some(choice) = this.choice.clone() {
+                    choice.update(cx, |choice, cx| choice.step(false, cx));
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &MoveDown, _, cx| {
+                if let Some(choice) = this.choice.clone() {
+                    choice.update(cx, |choice, cx| choice.step(true, cx));
+                    cx.stop_propagation();
+                }
+            }))
+            // F2 switches the destination, as in the terminal app.
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "f2" && this.prompt.can_toggle() {
+                    this.toggle_destination(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &IndentInline, window, cx| {
+                if this.accept(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .when_some(suggestion, |column, line| {
+                column.child(
+                    div()
+                        .id(CLIP_ENTRY_SUGGESTION_ID)
+                        .test_support()
+                        .text_sm()
+                        .text_color(theme::foreground(t))
+                        .truncate()
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.accept(window, cx);
+                        }))
+                        .child(line),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(theme::muted(t))
+                            .child("Web address"),
+                    )
+                    .child(
+                        Input::new(&self.input)
+                            .id(CLIP_ENTRY_INPUT_ID)
+                            .aria_label("Web address"),
+                    ),
+            )
+            .when_some(self.error.clone(), |column, reason| {
+                column.child(
+                    div()
+                        .id(CLIP_ENTRY_ERROR_ID)
+                        .test_support()
+                        .text_sm()
+                        .text_color(theme::error(t))
+                        .child(SharedString::from(reason)),
+                )
+            })
+            .when(self.prompt.can_toggle(), |column| {
+                column.child(
+                    Button::new(CLIP_ENTRY_TOGGLE_ID)
+                        .label(destination_label(&self.prompt.destination()))
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.toggle_destination(window, cx)
+                        })),
+                )
+            })
+            .when(self.folder_applies(), |column| {
+                let choosing = self.choice.is_some();
+                column.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_sm()
+                                        .text_color(theme::muted(t))
+                                        .truncate()
+                                        .child(SharedString::from(folder_line(&self.folder))),
+                                )
+                                .child(
+                                    Button::new(CLIP_ENTRY_CHANGE_ID)
+                                        .label(if choosing { "Done" } else { "Change…" })
+                                        .on_click(cx.listener(
+                                            |this, _: &ClickEvent, window, cx| {
+                                                this.toggle_choice(window, cx)
+                                            },
+                                        )),
+                                ),
+                        )
+                        .children(self.choice.clone()),
+                )
+            })
+            .child(footer(
+                "Clip",
+                ready,
+                false,
+                move |_, window, cx| {
+                    confirm
+                        .update(cx, |dialog, cx| dialog.confirm(window, cx))
+                        .ok();
+                },
+                move |_, window, cx| {
+                    cancel
+                        .update(cx, |dialog, cx| dialog.cancel(window, cx))
+                        .ok();
+                },
+            ))
+    }
+}
+
+// ---- The workspace's side ----------------------------------------------------------
+
+impl Workspace {
+    /// `ClipWebPage` (leader `n c`, the palette, FILES' `New` menu): the
+    /// dialog, plain notes going into the folder a new note would. Refused
+    /// while a modal is open; says so without a workspace.
+    pub(crate) fn open_clip_entry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if modal::dialog_open(window, cx) {
+            return;
+        }
+        let Some(vault) = self.vault() else {
+            self.flash(NO_WORKSPACE, cx);
+            return;
+        };
+        let folder = self.new_entry_base(cx).absolute();
+        let workspace = cx.entity().downgrade();
+        let view = cx.new(|cx| ClipEntryDialog::new(vault, folder, workspace, window, cx));
+        self.clip_entry = Some(view.downgrade());
+        let input = view.read(cx).input.clone();
+        self.show_modal(
+            Slot::Own(ModalKind::ClipWebPage),
+            DIALOG_REMS,
+            move |window, cx| input.update(cx, |input, cx| input.focus(window, cx)),
+            move |dialog, _, _| {
+                let ok = view.downgrade();
+                dialog
+                    .title("Clip web page")
+                    // Enter reaches the body's own capture first; this is
+                    // the kit's fallback for a click-focused dialog.
+                    .on_ok(move |_, window, cx| {
+                        ok.update(cx, |dialog, cx| dialog.confirm(window, cx)).ok();
+                        false
+                    })
+                    .child(view.clone())
+            },
+            window,
+            cx,
+        );
+    }
+
+    /// Run a clip in the background with the strict fetch policy. The result
+    /// comes back to [`Self::clip_finished`] with the vault that started it.
+    pub(crate) fn start_clip(
+        &mut self,
+        vault: Arc<NoteVault>,
+        request: ClipRequest,
+        cx: &mut Context<Self>,
+    ) {
+        self.flash(format!("Clipping {}…", host_of(&request.address)), cx);
+        let started = vault.clone();
+        let destination = request.destination.clone();
+        let job = tokio::spawn(async move {
+            clip_for_app(
+                &vault,
+                &request.address,
+                &FetchPolicy::strict(),
+                &request.destination,
+            )
+            .await
+        });
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            this.update(cx, |workspace, cx| match result {
+                Ok(result) => workspace.clip_finished(&started, &destination, result, cx),
+                Err(error) => {
+                    if workspace.is_clip_vault(&started) {
+                        workspace.flash_error(error.to_string(), cx);
+                    }
+                }
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// Whether `vault` is the one open now.
+    fn is_clip_vault(&self, vault: &Arc<NoteVault>) -> bool {
+        self.vault().is_some_and(|open| Arc::ptr_eq(&open, vault))
+    }
+
+    /// A clip ended. It applies only when `vault`, the one that started it,
+    /// is still open: after a switch nothing opens and nothing is said. A
+    /// saved plain note opens; any other saved or already clipped page is
+    /// named in a message with an `Open` button.
+    pub(crate) fn clip_finished(
+        &mut self,
+        vault: &Arc<NoteVault>,
+        destination: &ClipDestination,
+        result: Result<ClipResult, ClipFailure>,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.is_clip_vault(vault) {
+            return;
+        }
+        let text = result_message(&result);
+        let page = match &result {
+            Ok(ClipResult::Saved(outcome)) => Some((outcome.path.clone(), true)),
+            Ok(ClipResult::AlreadyClipped(path)) => Some((path.clone(), false)),
+            Err(_) => None,
+        };
+        let Some((path, fresh)) = page else {
+            self.flash_error(text, cx);
+            return;
+        };
+        if fresh && let Some(tx) = self.tx.as_ref() {
+            // FILES learns of the new note (the GUI has no file watcher).
+            tx.send(AppMessage::FileOp(FileOp::Created(path.clone())))
+                .ok();
+        }
+        if let Ok(saved) = &result
+            && should_open(destination, saved)
+        {
+            self.flash(text, cx);
+            if let Some(tx) = self.tx.as_ref() {
+                tx.send(AppMessage::open(path)).ok();
+            }
+            return;
+        }
+        let vault = vault.clone();
+        self.flash_with_action(
+            text,
+            ToastAction::new(OPEN_LABEL, move |workspace, _, _| {
+                if workspace.is_clip_vault(&vault)
+                    && let Some(tx) = workspace.tx.as_ref()
+                {
+                    tx.send(AppMessage::open(path.clone())).ok();
+                }
+            }),
+            cx,
+        );
+    }
+}
+
+/// The host of an address, for "Clipping HOST…": the text between the scheme
+/// and the first `/`, `?` or `#`. The whole text when it has no scheme.
+fn host_of(address: &str) -> String {
+    let rest = address.split_once("://").map_or(address, |(_, rest)| rest);
+    rest.split(['/', '?', '#'])
+        .next()
+        .unwrap_or(rest)
+        .to_string()
+}

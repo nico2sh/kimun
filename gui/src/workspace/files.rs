@@ -87,11 +87,13 @@ pub(crate) const FILES_NEW_NOTE_ID: &str = "files-new-note";
 pub(crate) const FILES_NEW_DIRECTORY_ID: &str = "files-new-directory";
 pub(crate) const FILES_NEW_JOURNAL_ID: &str = "files-new-journal";
 pub(crate) const FILES_NEW_QUICK_NOTE_ID: &str = "files-new-quick-note";
+pub(crate) const FILES_NEW_CLIP_ID: &str = "files-new-clip";
 /// The `New` button's tooltip and accessibility label.
-pub(crate) const NEW_MENU_LABEL: &str = "New note, directory, journal or quick note";
-/// The `New` menu's journal and quick note rows.
+pub(crate) const NEW_MENU_LABEL: &str = "New note, directory, journal, quick note or clip web page";
+/// The `New` menu's journal, quick note and clip rows.
 pub(crate) const JOURNAL_LABEL: &str = "Today's journal";
 pub(crate) const QUICK_NOTE_LABEL: &str = "Quick note";
+pub(crate) const CLIP_LABEL: &str = "Clip web page";
 
 /// The pinned section: its heading, its `Manage` link and a row (keyed by
 /// the pin's path).
@@ -165,6 +167,8 @@ pub(crate) enum FilesEvent {
     /// The `New` menu's journal and quick note rows: run what the chord
     /// runs.
     Command(ActionShortcuts),
+    /// The `New` menu's clip row: the clip web page dialog.
+    ClipWebPage,
     /// The pinned section's `Manage` link: the pinned notes dialog.
     ManagePins,
     /// The `+` menu or a `Create:` row asked for the new note / directory
@@ -806,13 +810,15 @@ impl FilesPane {
             .dropdown_menu(move |menu, _, _| {
                 let item = |title: &'static str,
                             id: &'static str,
-                            action: ActionShortcuts,
+                            action: Option<ActionShortcuts>,
                             event: FilesEvent| {
                     let owner = owner.clone();
                     let hint_action = action.clone();
                     PopupMenuItem::element(move |_, cx| {
                         let theme = theme::current(cx);
-                        let hint = keymap::chord_label(cx, &hint_action);
+                        let hint = hint_action
+                            .as_ref()
+                            .and_then(|action| keymap::chord_label(cx, action));
                         div()
                             .id(id)
                             .test_support()
@@ -846,27 +852,33 @@ impl FilesPane {
                 menu.item(item(
                     NewEntryKind::Note.title(),
                     FILES_NEW_NOTE_ID,
-                    ActionShortcuts::NewNote,
+                    Some(ActionShortcuts::NewNote),
                     entry(NewEntryKind::Note),
                 ))
                 .item(item(
                     NewEntryKind::Directory.title(),
                     FILES_NEW_DIRECTORY_ID,
-                    ActionShortcuts::NewDirectory,
+                    Some(ActionShortcuts::NewDirectory),
                     entry(NewEntryKind::Directory),
                 ))
                 .separator()
                 .item(item(
                     JOURNAL_LABEL,
                     FILES_NEW_JOURNAL_ID,
-                    ActionShortcuts::NewJournal,
+                    Some(ActionShortcuts::NewJournal),
                     FilesEvent::Command(ActionShortcuts::NewJournal),
                 ))
                 .item(item(
                     QUICK_NOTE_LABEL,
                     FILES_NEW_QUICK_NOTE_ID,
-                    ActionShortcuts::QuickNote,
+                    Some(ActionShortcuts::QuickNote),
                     FilesEvent::Command(ActionShortcuts::QuickNote),
+                ))
+                .item(item(
+                    CLIP_LABEL,
+                    FILES_NEW_CLIP_ID,
+                    None,
+                    FilesEvent::ClipWebPage,
                 ))
             })
     }
@@ -1555,6 +1567,7 @@ impl Workspace {
                 self.open_new_entry_here(*kind, initial.clone(), window, cx)
             }
             FilesEvent::ManagePins => self.open_pinned_notes(window, cx),
+            FilesEvent::ClipWebPage => self.open_clip_entry(window, cx),
             FilesEvent::Command(action) => {
                 self.workspace_command(action, None, window, cx);
             }

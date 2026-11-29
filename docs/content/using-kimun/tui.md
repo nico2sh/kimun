@@ -95,6 +95,18 @@ Press `Ctrl+D` in a search to save it under a name. Press `F3` to see your saved
 
 You can pin up to nine notes. Press `Ctrl+B m p` to pin or unpin the open note. Press `Ctrl+B 1` to `Ctrl+B 9` to open a pinned note.
 
+## Clip a web page
+
+Clipping saves the text of a web page as a note. Press `Ctrl+B n c`, or click `[+]` in the FILES header and pick Clip web page (`C`). Type an https address and press `Enter`.
+
+- If the clipboard holds one https address, the dialog shows "Paste from clipboard: ADDRESS (Tab)". Press `Tab` to fill the field. Kimün reads the clipboard only when the dialog opens.
+- A plain note goes in the folder that a new note would use. Its name comes from the page title. It has the property `source_url`, which holds the address. Press `F3` to change the folder.
+- A plain note opens when the clip is done.
+- In a vault that is [set up as a wiki](@/using-kimun/wiki.md), the dialog saves a source by default. A source is a raw note in the sources folder. Press `F2` to save a plain note instead. A source does not open. A message names the note.
+- If you clipped the address before, a message says "Already clipped as PATH". Kimün makes no second note.
+
+Kimün loads only https addresses of public sites. It stops after 20 MB, 60 seconds, or 5 redirects. It saves text only. Images stay as links to the web. A page that needs a login or a script can fail with a message. It can also save as a very short note with a warning. In both cases, copy the text of the page and paste it into a new note.
+
 ## Quick note and journal
 
 - `Ctrl+W` opens a box. Type a thought and press `Enter`. Kimün saves it in your inbox. Press `Shift+Enter` to save it and open it.

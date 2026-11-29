@@ -29,6 +29,7 @@ pub enum LeaderAction {
     // +note
     NoteNew,
     NoteNewDirectory,
+    NoteClip,
     NoteDaily,
     NoteFromTemplate,
     NoteRename,
@@ -117,6 +118,7 @@ impl LeaderAction {
             LeaderAction::FindHeadings => "find.headings",
             LeaderAction::NoteNew => "note.new",
             LeaderAction::NoteNewDirectory => "note.new-directory",
+            LeaderAction::NoteClip => "note.clip",
             LeaderAction::NoteDaily => "note.daily",
             LeaderAction::NoteFromTemplate => "note.template",
             LeaderAction::NoteRename => "note.rename",
@@ -177,7 +179,7 @@ impl LeaderAction {
     }
 
     /// Every action, for id lookup and docs.
-    pub const ALL: [LeaderAction; 69] = [
+    pub const ALL: [LeaderAction; 70] = [
         LeaderAction::OpenDrawer(DrawerView::Files),
         LeaderAction::OpenDrawer(DrawerView::Find),
         LeaderAction::OpenDrawer(DrawerView::Tags),
@@ -193,6 +195,7 @@ impl LeaderAction {
         LeaderAction::FindHeadings,
         LeaderAction::NoteNew,
         LeaderAction::NoteNewDirectory,
+        LeaderAction::NoteClip,
         LeaderAction::NoteDaily,
         LeaderAction::NoteFromTemplate,
         LeaderAction::NoteRename,
@@ -283,6 +286,7 @@ impl LeaderAction {
             LeaderAction::FindHeadings => "headings",
             LeaderAction::NoteNew => "new note",
             LeaderAction::NoteNewDirectory => "new directory",
+            LeaderAction::NoteClip => "clip web page",
             LeaderAction::NoteDaily => "daily",
             LeaderAction::NoteFromTemplate => "from template",
             LeaderAction::NoteRename => "rename",
@@ -466,6 +470,7 @@ pub fn leader_tree() -> LeaderNode {
                     children: vec![
                         ('n', leaf("new", A::NoteNew)),
                         ('d', leaf("new directory", A::NoteNewDirectory)),
+                        ('c', leaf("clip web page", A::NoteClip)),
                         ('j', leaf("daily", A::NoteDaily)),
                         ('t', leaf("from template", A::NoteFromTemplate)),
                         ('r', leaf("rename", A::NoteRename)),
@@ -1018,6 +1023,21 @@ mod tests {
         e.start();
         e.feed('n');
         assert_eq!(e.feed('n'), LeaderOutcome::Fired(LeaderAction::NoteNew));
+    }
+
+    #[test]
+    fn the_note_group_has_a_clip_web_page_leaf() {
+        let tree = leader_tree();
+        let group = tree.child('n').expect("+note group");
+        assert!(matches!(
+            group.child('c'),
+            Some(LeaderNode::Leaf {
+                label: "clip web page",
+                action: LeaderAction::NoteClip
+            })
+        ));
+        assert_eq!(LeaderAction::NoteClip.id(), "note.clip");
+        assert_eq!(LeaderAction::NoteClip.default_label(), "clip web page");
     }
 
     #[test]

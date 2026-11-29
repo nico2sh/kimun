@@ -1,0 +1,425 @@
+//! UI integration tests for the clip web page dialog: a real `Workspace` on
+//! a real temp vault, the dialog driven through the window's keys and
+//! pointer. The network is never used: a clip's result is handed to
+//! `Workspace::clip_finished` directly.
+#![cfg(test)]
+
+use std::sync::Arc;
+
+use gpui_kit::test::TestWindowExt;
+use gpui_kit::{AppContext as _, ClipboardItem, Entity, TestAppContext};
+use kimun_core::NoteVault;
+use kimun_core::nfs::VaultPath;
+use kimun_notes::clip::{ClipDestination, ClipOutcome, ClipResult};
+use tokio::runtime::Runtime;
+
+use super::clip_entry::{
+    CLIP_ENTRY_CHANGE_ID, CLIP_ENTRY_SUGGESTION_ID, CLIP_ENTRY_TOGGLE_ID, ClipEntryDialog,
+};
+use super::directory_choice::{choice_row_id, directory_label};
+use super::files::{FILES_NEW_CLIP_ID, FILES_NEW_ID, FILES_NEW_QUICK_NOTE_ID, NEW_MENU_LABEL};
+use super::modal::ModalKind;
+use super::start_tests::{Started, drive, open_started, runtime, vault_start};
+use crate::startup::FirstNote;
+use crate::test_vault::{TestVault, test_vault};
+
+const ADDRESS: &str = "https://example.com/a-page";
+
+fn path(p: &str) -> VaultPath {
+    VaultPath::new(p)
+}
+
+fn started(cx: &mut TestAppContext, rt: &Runtime, declared: bool) -> (TestVault, Started) {
+    let v = rt.block_on(test_vault(&[("a.md", "alpha"), ("b.md", "beta")], &[]));
+    if declared {
+        rt.block_on(v.vault.wiki_init(kimun_core::WikiInitOptions::default()))
+            .unwrap();
+    }
+    let s = open_started(
+        cx,
+        vault_start(&v, FirstNote::Note(path("a.md"))),
+        v.settings.clone(),
+    );
+    drive(rt, cx, |cx| s.text(cx) == "alpha" && !s.indexing(cx));
+    (v, s)
+}
+
+fn press(s: &Started, key: &str, cx: &mut TestAppContext) {
+    cx.update_window(s.handle, |_, window, cx| window.press(key, cx))
+        .unwrap();
+    cx.run_until_parked();
+}
+
+fn click(s: &Started, id: &'static str, cx: &mut TestAppContext) {
+    cx.update_window(s.handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(id, cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+fn present(s: &Started, id: &'static str, cx: &mut TestAppContext) -> bool {
+    cx.update_window(s.handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.try_find(id).is_some()
+    })
+    .unwrap()
+}
+
+fn open_dialog(s: &Started, cx: &mut TestAppContext) {
+    cx.update_window(s.handle, |_, window, cx| {
+        s.workspace
+            .update(cx, |w, cx| w.open_clip_entry(window, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+fn dialog(s: &Started, cx: &gpui_kit::App) -> Entity<ClipEntryDialog> {
+    s.workspace
+        .read(cx)
+        .clip_entry
+        .clone()
+        .and_then(|d| d.upgrade())
+        .expect("the clip dialog is up")
+}
+
+fn field(s: &Started, cx: &TestAppContext) -> String {
+    cx.read(|cx| dialog(s, cx).read(cx).field(cx))
+}
+
+fn open_note(s: &Started, cx: &TestAppContext) -> Option<VaultPath> {
+    cx.read(|cx| s.workspace.read(cx).status.note.clone())
+}
+
+fn vault_of(s: &Started, cx: &TestAppContext) -> Arc<NoteVault> {
+    cx.read(|cx| s.workspace.read(cx).vault().unwrap())
+}
+
+fn saved(p: &str) -> Result<ClipResult, kimun_notes::clip::ClipFailure> {
+    Ok(ClipResult::Saved(ClipOutcome {
+        path: path(p),
+        title: "B page".into(),
+        words: 250,
+    }))
+}
+
+fn finish(
+    s: &Started,
+    vault: Arc<NoteVault>,
+    destination: ClipDestination,
+    result: Result<ClipResult, kimun_notes::clip::ClipFailure>,
+    cx: &mut TestAppContext,
+) {
+    s.workspace.update(cx, |w, cx| {
+        w.clip_finished(&vault, &destination, result, cx)
+    });
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn the_files_new_menu_has_a_clip_row_after_the_quick_note(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = started(cx, &rt, false);
+    assert!(
+        NEW_MENU_LABEL.to_lowercase().contains("clip"),
+        "{NEW_MENU_LABEL}"
+    );
+    click(&s, FILES_NEW_ID, cx);
+    assert!(present(&s, FILES_NEW_CLIP_ID, cx));
+    assert!(present(&s, FILES_NEW_QUICK_NOTE_ID, cx));
+    click(&s, FILES_NEW_CLIP_ID, cx);
+    assert_eq!(s.shown_modal(cx), Some(ModalKind::ClipWebPage));
+}
+
+#[gpui_kit::test]
+fn a_https_address_on_the_clipboard_is_offered_and_the_field_starts_empty(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = started(cx, &rt, false);
+    cx.write_to_clipboard(ClipboardItem::new_string(ADDRESS.into()));
+    open_dialog(&s, cx);
+    assert_eq!(field(&s, cx), "");
+    assert!(present(&s, CLIP_ENTRY_SUGGESTION_ID, cx));
+    click(&s, CLIP_ENTRY_SUGGESTION_ID, cx);
+    assert_eq!(field(&s, cx), ADDRESS);
+    assert!(!present(&s, CLIP_ENTRY_SUGGESTION_ID, cx));
+}
+
+#[gpui_kit::test]
+fn tab_fills_the_field_from_the_suggestion(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = started(cx, &rt, false);
+    cx.write_to_clipboard(ClipboardItem::new_string(ADDRESS.into()));
+    open_dialog(&s, cx);
+    press(&s, "tab", cx);
+    assert_eq!(field(&s, cx), ADDRESS);
+}
+
+#[gpui_kit::test]
+fn text_that_is_not_an_address_is_not_offered(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = started(cx, &rt, false);
+    cx.write_to_clipboard(ClipboardItem::new_string("just some words".into()));
+    open_dialog(&s, cx);
+    assert!(!present(&s, CLIP_ENTRY_SUGGESTION_ID, cx));
+}
+
+#[gpui_kit::test]
+fn enter_on_an_empty_field_does_nothing_and_escape_closes(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = started(cx, &rt, false);
+    open_dialog(&s, cx);
+    drive(&rt, cx, |cx| {
+        cx.read(|cx| dialog(&s, cx).read(cx).declaration_known())
+    });
+    press(&s, "enter", cx);
+    assert_eq!(s.shown_modal(cx), Some(ModalKind::ClipWebPage));
+    assert_eq!(s.flash(cx), None);
+    press(&s, "escape", cx);
+    s.settle_dialog(cx);
+    assert_eq!(s.shown_modal(cx), None);
+}
+
+#[gpui_kit::test]
+fn a_vault_without_a_declaration_has_no_toggle(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = started(cx, &rt, false);
+    open_dialog(&s, cx);
+    drive(&rt, cx, |cx| {
+        cx.read(|cx| dialog(&s, cx).read(cx).declaration_known())
+    });
+    assert!(!present(&s, CLIP_ENTRY_TOGGLE_ID, cx));
+    let text = cx.read(|cx| dialog(&s, cx).read(cx).copy().to_lowercase());
+    assert!(!text.contains("wiki"), "{text}");
+}
+
+#[gpui_kit::test]
+fn a_wiki_vault_has_the_toggle_once_the_declaration_is_read(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = started(cx, &rt, true);
+    open_dialog(&s, cx);
+    drive(&rt, cx, |cx| {
+        cx.read(|cx| dialog(&s, cx).read(cx).declaration_known())
+    });
+    assert!(present(&s, CLIP_ENTRY_TOGGLE_ID, cx));
+    assert_eq!(
+        cx.read(|cx| dialog(&s, cx).read(cx).destination()),
+        ClipDestination::Source
+    );
+    click(&s, CLIP_ENTRY_TOGGLE_ID, cx);
+    assert!(matches!(
+        cx.read(|cx| dialog(&s, cx).read(cx).destination()),
+        ClipDestination::Note { .. }
+    ));
+}
+
+/// Enter before the declaration is read must not clip: in a wiki vault it
+/// would make a plain note.
+#[gpui_kit::test]
+fn enter_waits_for_the_declaration(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = started(cx, &rt, true);
+    cx.write_to_clipboard(ClipboardItem::new_string(ADDRESS.into()));
+    open_dialog(&s, cx);
+    press(&s, "tab", cx);
+    assert!(!cx.read(|cx| dialog(&s, cx).read(cx).declaration_known()));
+    press(&s, "enter", cx);
+    assert_eq!(s.shown_modal(cx), Some(ModalKind::ClipWebPage));
+    assert_eq!(s.flash(cx), None);
+}
+
+/// A bad address is refused in the dialog: its reason shows, the text stays,
+/// and editing the field clears the reason.
+#[gpui_kit::test]
+fn a_bad_address_stays_in_the_dialog_with_its_reason(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = started(cx, &rt, false);
+    open_dialog(&s, cx);
+    known(&s, &rt, cx);
+    let input = cx.read(|cx| dialog(&s, cx).read(cx).input.clone());
+    cx.update_window(s.handle, |_, window, cx| {
+        input.update(cx, |input, cx| {
+            input.set_value("http://example.com/a", window, cx)
+        })
+    })
+    .unwrap();
+    press(&s, "enter", cx);
+    assert_eq!(s.shown_modal(cx), Some(ModalKind::ClipWebPage));
+    assert_eq!(s.flash(cx), None);
+    assert_eq!(field(&s, cx), "http://example.com/a");
+    assert!(
+        copy(&s, cx).contains("Only https addresses can be clipped"),
+        "{}",
+        copy(&s, cx)
+    );
+    press(&s, "x", cx);
+    assert!(!copy(&s, cx).contains("Only https"), "{}", copy(&s, cx));
+}
+
+#[gpui_kit::test]
+fn a_saved_plain_note_opens_in_the_editor(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = started(cx, &rt, false);
+    let vault = vault_of(&s, cx);
+    finish(
+        &s,
+        vault,
+        ClipDestination::Note { folder: path("/") },
+        saved("/b.md"),
+        cx,
+    );
+    drive(&rt, cx, |cx| open_note(&s, cx) == Some(path("/b.md")));
+    assert_eq!(s.flash(cx).as_deref(), Some("Saved B page (250 words)."));
+}
+
+#[gpui_kit::test]
+fn a_saved_source_leaves_the_open_note_and_flashes_the_message(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = started(cx, &rt, true);
+    let vault = vault_of(&s, cx);
+    finish(
+        &s,
+        vault,
+        ClipDestination::Source,
+        saved("/sources/b.md"),
+        cx,
+    );
+    drive(&rt, cx, |_| true);
+    assert_eq!(open_note(&s, cx), Some(path("a.md")));
+    assert_eq!(s.flash(cx).as_deref(), Some("Saved B page (250 words)."));
+}
+
+#[gpui_kit::test]
+fn a_result_after_a_vault_switch_opens_nothing_and_says_nothing(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = started(cx, &rt, false);
+    let other = rt.block_on(test_vault(&[("b.md", "beta")], &[]));
+    finish(
+        &s,
+        other.vault.clone(),
+        ClipDestination::Note { folder: path("/") },
+        saved("/b.md"),
+        cx,
+    );
+    drive(&rt, cx, |_| true);
+    assert_eq!(open_note(&s, cx), Some(path("a.md")));
+    assert_eq!(s.flash(cx), None);
+}
+
+fn known(s: &Started, rt: &Runtime, cx: &mut TestAppContext) {
+    drive(rt, cx, |cx| {
+        cx.read(|cx| dialog(s, cx).read(cx).declaration_known())
+    });
+}
+
+fn copy(s: &Started, cx: &TestAppContext) -> String {
+    cx.read(|cx| dialog(s, cx).read(cx).copy())
+}
+
+/// Open the folder choice, wait for it to load, and pick `dir`.
+fn pick_folder(s: &Started, rt: &Runtime, dir: &str, cx: &mut TestAppContext) {
+    click(s, CLIP_ENTRY_CHANGE_ID, cx);
+    let choice = cx
+        .read(|cx| dialog(s, cx).read(cx).choice().cloned())
+        .expect("the choice is open");
+    drive(rt, cx, |cx| !cx.read(|cx| choice.read(cx).is_loading()));
+    let id = choice_row_id(&path(dir));
+    cx.update_window(s.handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(id, cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+fn started_with_dirs(
+    cx: &mut TestAppContext,
+    rt: &Runtime,
+    declared: bool,
+) -> (TestVault, Started) {
+    let (v, s) = started(cx, rt, declared);
+    rt.block_on(v.vault.create_directory(&path("other")))
+        .unwrap();
+    (v, s)
+}
+
+#[gpui_kit::test]
+fn the_change_control_shows_only_for_a_plain_note(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = started_with_dirs(cx, &rt, true);
+    open_dialog(&s, cx);
+    known(&s, &rt, cx);
+    assert!(
+        !present(&s, CLIP_ENTRY_CHANGE_ID, cx),
+        "a source has no folder"
+    );
+    click(&s, CLIP_ENTRY_TOGGLE_ID, cx);
+    assert!(present(&s, CLIP_ENTRY_CHANGE_ID, cx));
+}
+
+#[gpui_kit::test]
+fn a_chosen_folder_changes_the_saving_in_line(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = started_with_dirs(cx, &rt, false);
+    open_dialog(&s, cx);
+    known(&s, &rt, cx);
+    assert!(copy(&s, cx).starts_with("Saving in:"), "{}", copy(&s, cx));
+    pick_folder(&s, &rt, "/other", cx);
+    let want = format!("Saving in: {}", directory_label(&path("/other")));
+    assert!(copy(&s, cx).contains(&want), "{}", copy(&s, cx));
+    assert!(cx.read(|cx| dialog(&s, cx).read(cx).choice().is_none()));
+}
+
+#[gpui_kit::test]
+fn the_request_carries_the_chosen_absolute_folder(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = started_with_dirs(cx, &rt, false);
+    cx.write_to_clipboard(ClipboardItem::new_string(ADDRESS.into()));
+    open_dialog(&s, cx);
+    known(&s, &rt, cx);
+    pick_folder(&s, &rt, "/other", cx);
+    press(&s, "tab", cx);
+    let request = cx
+        .update_window(s.handle, |_, _, cx| {
+            dialog(&s, cx).update(cx, |d, cx| d.request(cx))
+        })
+        .unwrap()
+        .expect("a request");
+    assert_eq!(request.address, ADDRESS);
+    assert_eq!(
+        request.destination,
+        ClipDestination::Note {
+            folder: path("/other")
+        }
+    );
+}
+
+#[gpui_kit::test]
+fn f2_toggles_the_destination(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = started(cx, &rt, true);
+    open_dialog(&s, cx);
+    known(&s, &rt, cx);
+    press(&s, "f2", cx);
+    assert!(matches!(
+        cx.read(|cx| dialog(&s, cx).read(cx).destination()),
+        ClipDestination::Note { .. }
+    ));
+}

@@ -31,6 +31,18 @@ pub struct SaveSourceRequest {
     pub markdown: String,
 }
 
+/// A web page to save as a plain note. Unlike a [`SaveSourceRequest`], it
+/// needs no wiki declaration and gets no stamp.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveClipRequest {
+    /// Where the text came from. It is stored as `source_url`.
+    pub url: String,
+    /// The title of the page. When `None`, the host of the URL is used.
+    pub title: Option<String>,
+    /// The text of the page, as Markdown.
+    pub markdown: String,
+}
+
 /// The longest slug, in characters.
 const SLUG_MAX_CHARS: usize = 60;
 

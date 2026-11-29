@@ -59,6 +59,7 @@ pub(crate) mod sync;
 pub mod system;
 mod vault_attachments;
 mod vault_browse;
+mod vault_clip;
 mod vault_config;
 mod vault_dates;
 mod vault_entries;
@@ -99,8 +100,9 @@ pub use vault_results::{
 };
 pub use vault_search::{DateFilter, DateSource};
 pub use wiki::{
-    source_slug, Catalogue, CatalogueEntry, SaveSourceRequest, Severity, SkippedSource,
-    StampReport, WikiFinding, WikiInitEntry, WikiInitOptions, WikiInitReport, WikiReport, WikiRule,
+    source_slug, Catalogue, CatalogueEntry, SaveClipRequest, SaveSourceRequest, Severity,
+    SkippedSource, StampReport, WikiFinding, WikiInitEntry, WikiInitOptions, WikiInitReport,
+    WikiReport, WikiRule,
 };
 
 use std::{

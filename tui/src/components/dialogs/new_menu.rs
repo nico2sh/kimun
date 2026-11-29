@@ -1,5 +1,5 @@
 //! The small menu behind FILES' `[+]` chip: what can be made here, a note
-//! or a directory, each with its own chord when bound. Picking one
+//! or a directory or a clipped web page, each with its own chord when bound. Picking one
 //! hands over to the new-entry dialog on the same directory (the menu gives
 //! way to it, as the file operations menu does).
 
@@ -80,6 +80,12 @@ impl NewMenuDialog {
                 }))
                 .ok();
             }
+            KeyCode::Char('c') | KeyCode::Char('C') => {
+                tx.send(AppMessage::FileOp(FileOp::ShowClip {
+                    base: self.base.clone(),
+                }))
+                .ok();
+            }
             KeyCode::Esc => {
                 tx.send(AppMessage::CloseOverlay).ok();
             }
@@ -96,7 +102,7 @@ fn width(text: &str) -> usize {
 
 impl Component for NewMenuDialog {
     fn render(&mut self, f: &mut Frame, rect: Rect, theme: &Theme, _focused: bool) {
-        let popup_area = super::fixed_centered_rect(56, 9, rect);
+        let popup_area = super::fixed_centered_rect(56, 10, rect);
         self.shell.set(popup_area);
         let inner = modal_chrome(
             f,
@@ -116,8 +122,9 @@ impl Component for NewMenuDialog {
                 Constraint::Length(1), // 1: where
                 Constraint::Length(1), // 2: separator
                 Constraint::Length(1), // 3: actions
-                Constraint::Length(1), // 4: spacer
-                Constraint::Length(1), // 5: hint
+                Constraint::Length(1), // 4: more actions
+                Constraint::Length(1), // 5: spacer
+                Constraint::Length(1), // 6: hint
                 Constraint::Min(0),
             ])
             .split(inner);
@@ -128,10 +135,14 @@ impl Component for NewMenuDialog {
         super::render_path_row(f, rows[1], &self.base_display, fg, bg);
         super::render_separator(f, rows[2], gray, bg);
 
-        let cols = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)])
-            .split(rows[3]);
+        let split = |row: Rect| {
+            Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Ratio(1, 2), Constraint::Ratio(1, 2)])
+                .split(row)
+        };
+        let (first, second) = (split(rows[3]), split(rows[4]));
+        let cols = [first[0], first[1], second[0]];
         let key_style = Style::default()
             .bg(bg)
             .patch(theme.action())
@@ -153,6 +164,7 @@ impl Component for NewMenuDialog {
                 self.directory_chord.as_deref(),
                 KeyCode::Char('d'),
             ),
+            ("[C]", " Clip web page", None, KeyCode::Char('c')),
         ];
         for (col, (key, label, chord, code)) in cols.iter().zip(actions) {
             // The drawn text, chord included, is the target: what is drawn
@@ -175,7 +187,7 @@ impl Component for NewMenuDialog {
         }
 
         self.hints
-            .render(f, rows[5], Style::default().fg(gray).bg(bg), theme);
+            .render(f, rows[6], Style::default().fg(gray).bg(bg), theme);
     }
 }
 
@@ -220,6 +232,40 @@ mod tests {
             rx.try_recv(),
             Ok(AppMessage::FileOp(FileOp::ShowNewDirectory { base }))
                 if base == VaultPath::new("/notes")
+        ));
+    }
+
+    #[test]
+    fn c_asks_for_the_clip_dialog_on_the_menus_directory() {
+        let (mut d, tx, mut rx) = menu();
+        press(&mut d, KeyCode::Char('c'), &tx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AppMessage::FileOp(FileOp::ShowClip { base })) if base == VaultPath::new("/notes")
+        ));
+    }
+
+    #[test]
+    fn the_clip_row_is_drawn_after_the_existing_rows_and_clickable() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let (mut d, tx, mut rx) = menu();
+        let theme = Theme::gruvbox_dark();
+        let mut t = Terminal::new(TestBackend::new(100, 40)).unwrap();
+        t.draw(|f| d.render(f, f.area(), &theme, true)).unwrap();
+        let buf = t.backend().buffer();
+        let (_, note_row) = crate::test_support::find_text(buf, "Note").unwrap();
+        let (_, dir_row) = crate::test_support::find_text(buf, "Directory").unwrap();
+        let (col, clip_row) = crate::test_support::find_text(buf, "Clip web page").unwrap();
+        assert!(clip_row > note_row && clip_row > dir_row);
+        let crate::components::events::InputEvent::Mouse(click) =
+            crate::test_support::mouse_down_at(col, clip_row)
+        else {
+            unreachable!()
+        };
+        d.handle_mouse(&click, &tx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AppMessage::FileOp(FileOp::ShowClip { .. }))
         ));
     }
 

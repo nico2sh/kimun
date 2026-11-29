@@ -120,12 +120,20 @@ pub(crate) fn clip_text(outcome: &ClipOutcome) -> String {
         outcome.title
     );
     if outcome.is_thin() {
-        out.push_str(&format!(
-            "Warning: the page has only {words}. It may be a login page or a block page. \
-             Open the note and make sure that it has the text you wanted.\n"
-        ));
+        out.push_str(&thin_page_warning(outcome.words));
+        out.push('\n');
     }
     out
+}
+
+/// The warning for a page with very few words. The CLI and the apps show this
+/// same text, so it lives in one place. It has no trailing newline.
+pub(crate) fn thin_page_warning(words: usize) -> String {
+    format!(
+        "Warning: the page has only {}. It may be a login page or a block page. \
+         Open the note and make sure that it has the text you wanted.",
+        count(words, "word", "words")
+    )
 }
 
 pub(crate) fn init_text(report: &WikiInitReport) -> String {

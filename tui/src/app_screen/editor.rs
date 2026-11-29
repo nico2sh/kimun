@@ -937,6 +937,14 @@ impl EditorScreen {
         .ok();
     }
 
+    /// Open the clip web page dialog on [`Self::new_entry_base`].
+    fn request_clip(&self, tx: &AppTx) {
+        tx.send(AppMessage::FileOp(FileOp::ShowClip {
+            base: self.new_entry_base(),
+        }))
+        .ok();
+    }
+
     /// Open the new-directory dialog on [`Self::new_entry_base`].
     fn request_new_directory(&self, tx: &AppTx) {
         tx.send(AppMessage::FileOp(FileOp::ShowNewDirectory {
@@ -1294,6 +1302,9 @@ impl EditorScreen {
                     self.vault.clone(),
                     tx,
                 )));
+            }
+            FileOp::ShowClip { base } => {
+                self.present_overlay(Box::new(ActiveDialog::clip(base, self.vault.clone(), tx)));
             }
             FileOp::ShowCreateWithContent { path, content } => {
                 // The suggested path is derived from a title (an Ask question),
@@ -2020,6 +2031,7 @@ impl EditorScreen {
             }
             LeaderRoute::NewNote => self.request_new_note(None, tx),
             LeaderRoute::NewDirectory => self.request_new_directory(tx),
+            LeaderRoute::ClipWebPage => self.request_clip(tx),
             LeaderRoute::OpenJournal => {
                 tx.send(AppMessage::OpenJournal).ok();
             }
