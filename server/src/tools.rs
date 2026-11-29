@@ -8,6 +8,7 @@
 
 use crate::dbembeddings::{DateFilter, QueryFilter};
 use crate::document::JOURNAL_DATE_FORMAT;
+use crate::proposal::Proposal;
 use crate::{CollectionKey, KimunRag, ScoredChunk};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
@@ -35,6 +36,8 @@ pub enum ToolCall {
     RelatedNotes {
         path: String,
     },
+    /// A note action for the user to confirm. The server never runs it.
+    Propose(Proposal),
 }
 
 /// What a tool hands back to the loop.
@@ -54,7 +57,39 @@ pub const TOOL_RESULT_CAP: usize = 12_000;
 
 pub(crate) const TRUNCATED_MARKER: &str = "[truncated]";
 
-pub fn tool_specs() -> Vec<ToolSpec> {
+pub fn tool_specs(allow_actions: bool) -> Vec<ToolSpec> {
+    let mut specs = read_tool_specs();
+    if allow_actions {
+        specs.push(propose_action_spec());
+    }
+    specs
+}
+
+fn propose_action_spec() -> ToolSpec {
+    ToolSpec {
+        name: "propose_action",
+        description: "Propose one change to the notes. Nothing changes until the user \
+                      confirms. Call it once per change. Give only the fields the kind \
+                      needs: create_note and append_note take path and text; rename_note \
+                      takes from and to; set_property takes path, key and value; \
+                      remove_property takes path and key.",
+        schema: json!({
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string", "enum": ["create_note", "append_note", "rename_note", "set_property", "remove_property"]},
+                "path": {"type": "string", "description": "Path of the note to change or create."},
+                "text": {"type": "string", "description": "The note body (create_note) or the text to add at the end (append_note)."},
+                "from": {"type": "string", "description": "Current path of the note (rename_note)."},
+                "to": {"type": "string", "description": "New path of the note (rename_note)."},
+                "key": {"type": "string", "description": "Property name (set_property, remove_property)."},
+                "value": {"type": "string", "description": "Property value (set_property)."}
+            },
+            "required": ["kind"]
+        }),
+    }
+}
+
+fn read_tool_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "search",
@@ -210,8 +245,37 @@ pub fn parse_call(name: &str, args: &Value) -> Result<ToolCall, String> {
         "related_notes" => Ok(ToolCall::RelatedNotes {
             path: required_str(args, "path")?,
         }),
+        "propose_action" => parse_proposal(args).map(ToolCall::Propose),
         other => Err(format!("unknown tool `{other}`")),
     }
+}
+
+fn parse_proposal(args: &Value) -> Result<Proposal, String> {
+    let kind = required_str(args, "kind")?;
+    Ok(match kind.as_str() {
+        "create_note" => Proposal::CreateNote {
+            path: required_str(args, "path")?,
+            text: required_str(args, "text")?,
+        },
+        "append_note" => Proposal::AppendNote {
+            path: required_str(args, "path")?,
+            text: required_str(args, "text")?,
+        },
+        "rename_note" => Proposal::RenameNote {
+            from: required_str(args, "from")?,
+            to: required_str(args, "to")?,
+        },
+        "set_property" => Proposal::SetProperty {
+            path: required_str(args, "path")?,
+            key: required_str(args, "key")?,
+            value: required_str(args, "value")?,
+        },
+        "remove_property" => Proposal::RemoveProperty {
+            path: required_str(args, "path")?,
+            key: required_str(args, "key")?,
+        },
+        other => return Err(format!("unknown action kind `{other}`")),
+    })
 }
 
 fn error_output(message: impl std::fmt::Display, trail: String) -> ToolOutput {
@@ -282,6 +346,11 @@ impl<'a> ToolRunner<'a> {
             ToolCall::ListDateKeys => self.list_date_keys().await,
             ToolCall::ReadNote { path, section } => self.read_note(path, section.as_deref()).await,
             ToolCall::RelatedNotes { path } => self.related_notes(path).await,
+            // The agent loop collects proposals itself; it never runs one.
+            ToolCall::Propose(_) => error_output(
+                "propose_action is not run as a read tool",
+                "Proposed an action".to_string(),
+            ),
         }
     }
 
@@ -524,7 +593,7 @@ fn section_matches(title: &str, wanted: &str) -> bool {
 
 /// A path or link target in comparison form: lowercase, no leading `/`, no
 /// `.md`.
-fn path_key(path: &str) -> String {
+pub(crate) fn path_key(path: &str) -> String {
     let lower = path.trim().to_lowercase();
     let trimmed = lower.trim_start_matches('/');
     trimmed.strip_suffix(".md").unwrap_or(trimmed).to_string()
@@ -736,6 +805,98 @@ mod tests {
     }
 
     #[test]
+    fn tool_specs_without_the_flag_has_four_tools() {
+        let names: Vec<_> = tool_specs(false).iter().map(|s| s.name).collect();
+        assert_eq!(
+            names,
+            ["search", "list_date_keys", "read_note", "related_notes"]
+        );
+    }
+
+    #[test]
+    fn tool_specs_with_the_flag_adds_propose_action() {
+        let names: Vec<_> = tool_specs(true).iter().map(|s| s.name).collect();
+        assert_eq!(names.len(), 5);
+        assert_eq!(names[4], "propose_action");
+    }
+
+    #[test]
+    fn parse_call_reads_a_propose_action() {
+        let cases = [
+            (
+                json!({"kind": "create_note", "path": "a.md", "text": "hi"}),
+                Proposal::CreateNote {
+                    path: "a.md".into(),
+                    text: "hi".into(),
+                },
+            ),
+            (
+                json!({"kind": "append_note", "path": "a.md", "text": "hi"}),
+                Proposal::AppendNote {
+                    path: "a.md".into(),
+                    text: "hi".into(),
+                },
+            ),
+            (
+                json!({"kind": "rename_note", "from": "a.md", "to": "b.md"}),
+                Proposal::RenameNote {
+                    from: "a.md".into(),
+                    to: "b.md".into(),
+                },
+            ),
+            (
+                json!({"kind": "set_property", "path": "a.md", "key": "k", "value": "v"}),
+                Proposal::SetProperty {
+                    path: "a.md".into(),
+                    key: "k".into(),
+                    value: "v".into(),
+                },
+            ),
+            (
+                json!({"kind": "remove_property", "path": "a.md", "key": "k"}),
+                Proposal::RemoveProperty {
+                    path: "a.md".into(),
+                    key: "k".into(),
+                },
+            ),
+        ];
+        for (args, want) in cases {
+            let ToolCall::Propose(got) = parse_call("propose_action", &args).unwrap() else {
+                panic!("not a proposal: {args}");
+            };
+            assert_eq!(got, want);
+        }
+    }
+
+    #[test]
+    fn parse_call_rejects_a_propose_action_with_a_missing_field() {
+        let err = parse_call(
+            "propose_action",
+            &json!({"kind": "rename_note", "from": "a.md"}),
+        )
+        .unwrap_err();
+        assert!(err.contains("to"), "{err}");
+        let err = parse_call(
+            "propose_action",
+            &json!({"kind": "set_property", "path": "a.md", "key": "k"}),
+        )
+        .unwrap_err();
+        assert!(err.contains("value"), "{err}");
+        let err = parse_call("propose_action", &json!({})).unwrap_err();
+        assert!(err.contains("kind"), "{err}");
+    }
+
+    #[test]
+    fn parse_call_rejects_an_unknown_kind() {
+        let err = parse_call(
+            "propose_action",
+            &json!({"kind": "delete_note", "path": "a.md"}),
+        )
+        .unwrap_err();
+        assert!(err.contains("delete_note"), "{err}");
+    }
+
+    #[test]
     fn parse_call_rejects_bad_input() {
         assert!(parse_call("delete_everything", &json!({})).is_err());
         assert!(parse_call("search", &json!({})).is_err());
@@ -785,12 +946,12 @@ mod tests {
 
     #[test]
     fn specs_name_the_four_tools() {
-        let names: Vec<_> = tool_specs().iter().map(|s| s.name).collect();
+        let names: Vec<_> = tool_specs(false).iter().map(|s| s.name).collect();
         assert_eq!(
             names,
             ["search", "list_date_keys", "read_note", "related_notes"]
         );
-        let specs = tool_specs();
+        let specs = tool_specs(false);
         for spec in &specs {
             assert_eq!(spec.schema["type"], "object", "{}", spec.name);
             assert!(spec.schema["properties"].is_object(), "{}", spec.name);

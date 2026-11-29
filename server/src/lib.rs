@@ -13,11 +13,13 @@ use crate::document::{FlattenedChunk, KimunDoc};
 // Re-export commonly used types and functions
 use crate::reranker::{Reranker, sigmoid, validate_scored};
 pub use document::{KimunSection, split_chunks_for_rag};
+pub use proposal::Proposal;
 
 pub mod agent;
 pub mod dbembeddings;
 pub mod document;
 pub mod llmclients;
+pub mod proposal;
 pub mod reranker;
 pub mod tools;
 pub mod vault_context;

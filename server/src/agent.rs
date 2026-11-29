@@ -180,7 +180,7 @@ pub async fn run(
     let mut messages = history_messages(history);
     messages.push(ChatMessage::User(first_message(question, history, &first)));
 
-    let specs = tool_specs();
+    let specs = tool_specs(false);
     let runner = ToolRunner::new(rag, collection);
     let mut rounds = 0;
     let mut malformed_in_a_row = 0;
