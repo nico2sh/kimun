@@ -6,11 +6,12 @@
 
 use std::sync::Arc;
 
-use kimun_core::NoteVault;
+use kimun_core::{NoteVault, VaultAction};
 
 use crate::app_screen::panel_set::PanelSet;
+use crate::ask::actions::{ActionGroup, GroupState};
 use crate::logic::ask_flow::{AskFlow, Transition};
-use crate::logic::message::{AppTx, AskData};
+use crate::logic::message::{AppMessage, AppTx, AskData, FileOp};
 use crate::logic::nav::DrawerView;
 use crate::rag::RagStatus;
 use crate::settings::SharedSettings;
@@ -104,8 +105,22 @@ impl AskCoordinator {
                     panels.ask_sources_mut().refresh(turn_id, sources, tx);
                 }
             }
-            AskData::ActionsDone { .. } => {
+            AskData::ActionsDone { turn_id, results } => {
+                // Read the notices before the panel records the results: they
+                // need the group while it is still `Running`.
+                let notices = panels
+                    .ask()
+                    .thread()
+                    .turns()
+                    .iter()
+                    .find(|t| t.id == *turn_id)
+                    .and_then(|t| t.actions.as_ref())
+                    .map(|g| action_notices(g, results))
+                    .unwrap_or_default();
                 panels.ask_mut().handle_data(data);
+                for notice in notices {
+                    tx.send(notice).ok();
+                }
             }
             AskData::ReaderNote { .. } => {
                 panels.ask_sources_mut().handle_data(data);
@@ -155,5 +170,144 @@ impl AskCoordinator {
             panels.ask_sources_mut().set_turn(id, sources, tx);
             self.flow.synced(id);
         }
+    }
+}
+
+/// The messages that tell the editor and the file list about the confirmed
+/// actions that succeeded, the same messages the sibling flows send: a
+/// property write and an append reload the note from disk, a create and an
+/// append report `FileOp::Created` (an append can create its note, and on an
+/// existing note `Created` only refreshes a listing), a rename reports
+/// `FileOp::Renamed`. Mirrors `ActionGroup::finish`: nothing unless the group
+/// is `Running`, and nothing from the first failure on.
+fn action_notices(group: &ActionGroup, results: &[(usize, Result<(), String>)]) -> Vec<AppMessage> {
+    if group.state != GroupState::Running {
+        return Vec::new();
+    }
+    let mut notices = Vec::new();
+    for (index, result) in results {
+        if result.is_err() {
+            break;
+        }
+        let Some(item) = group.items.get(*index) else {
+            continue;
+        };
+        match &item.action {
+            VaultAction::CreateNote { path, .. } => {
+                notices.push(AppMessage::FileOp(FileOp::Created(path.clone())));
+            }
+            VaultAction::AppendNote { path, .. } => {
+                notices.push(AppMessage::NoteReloadFromDisk(path.clone()));
+                notices.push(AppMessage::FileOp(FileOp::Created(path.clone())));
+            }
+            VaultAction::RenameNote { from, to } => {
+                notices.push(AppMessage::FileOp(FileOp::Renamed {
+                    from: from.clone(),
+                    to: to.clone(),
+                }));
+            }
+            VaultAction::SetProperty { path, .. } | VaultAction::RemoveProperty { path, .. } => {
+                notices.push(AppMessage::NoteReloadFromDisk(path.clone()));
+            }
+        }
+    }
+    notices
+}
+
+#[cfg(test)]
+mod tests {
+    use kimun_core::nfs::VaultPath;
+
+    use super::*;
+    use crate::server_client::ProposedAction;
+
+    fn np(s: &str) -> VaultPath {
+        VaultPath::note_path_from(s)
+    }
+
+    /// A `Running` group built from `proposals`, every item ticked.
+    fn running(proposals: Vec<ProposedAction>) -> ActionGroup {
+        let mut group = ActionGroup::from_proposals(proposals, 0).unwrap();
+        group.begin();
+        group
+    }
+
+    fn append(path: &str) -> ProposedAction {
+        ProposedAction::AppendNote {
+            path: path.into(),
+            text: "t".into(),
+        }
+    }
+
+    /// The notices as comparable words: `reload a`, `created a`, `renamed a b`.
+    fn words(notices: Vec<AppMessage>) -> Vec<String> {
+        notices
+            .into_iter()
+            .map(|m| match m {
+                AppMessage::NoteReloadFromDisk(p) => format!("reload {p}"),
+                AppMessage::FileOp(FileOp::Created(p)) => format!("created {p}"),
+                AppMessage::FileOp(FileOp::Renamed { from, to }) => {
+                    format!("renamed {from} {to}")
+                }
+                other => format!("unexpected {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_successful_append_reloads_its_note_and_reports_it_created() {
+        let group = running(vec![append("a")]);
+        let a = np("a");
+        assert_eq!(
+            words(action_notices(&group, &[(0, Ok(()))])),
+            vec![format!("reload {a}"), format!("created {a}")]
+        );
+    }
+
+    #[test]
+    fn create_rename_and_property_writes_send_the_sibling_messages() {
+        let group = running(vec![
+            ProposedAction::CreateNote {
+                path: "c".into(),
+                text: "t".into(),
+            },
+            ProposedAction::RenameNote {
+                from: "old".into(),
+                to: "new".into(),
+            },
+            ProposedAction::SetProperty {
+                path: "s".into(),
+                key: "k".into(),
+                value: "v".into(),
+            },
+            ProposedAction::RemoveProperty {
+                path: "r".into(),
+                key: "k".into(),
+            },
+        ]);
+        let results: Vec<_> = (0..4).map(|i| (i, Ok(()))).collect();
+        let (c, old, new, s, r) = (np("c"), np("old"), np("new"), np("s"), np("r"));
+        assert_eq!(
+            words(action_notices(&group, &results)),
+            vec![
+                format!("created {c}"),
+                format!("renamed {old} {new}"),
+                format!("reload {s}"),
+                format!("reload {r}"),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_failed_item_and_the_items_after_it_send_nothing() {
+        let group = running(vec![append("a"), append("b"), append("c")]);
+        let results = vec![(0, Err("boom".to_string())), (1, Ok(())), (2, Ok(()))];
+        assert!(action_notices(&group, &results).is_empty());
+    }
+
+    #[test]
+    fn a_group_that_is_not_running_sends_nothing() {
+        let group = ActionGroup::from_proposals(vec![append("a")], 0).unwrap();
+        assert!(action_notices(&group, &[(0, Ok(()))]).is_empty());
     }
 }
