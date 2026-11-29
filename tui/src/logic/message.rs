@@ -128,6 +128,15 @@ pub enum AppMessage {
     ExecuteLeaderAction(crate::keys::leader::LeaderAction),
     /// Show a transient footer flash — async tasks report results with it.
     FlashMessage(String),
+    /// A background web clip ended. The editor shows `text` where it can be
+    /// read in full (a notice dialog when `notice` is set and no dialog is
+    /// open, a longer flash otherwise) and opens `open` only when no dialog is
+    /// open, so a late clip never closes a dialog the user is typing in.
+    ClipFinished {
+        text: String,
+        notice: bool,
+        open: Option<kimun_core::nfs::VaultPath>,
+    },
     /// A flash for the next screen that can show one. Sent while a screen
     /// that drops flashes is live (Start, before any editor exists); the app
     /// parks it and delivers it on the next switch to the editor.
@@ -331,6 +340,9 @@ pub enum FileOp {
     /// Request to show the new-directory dialog for directories typed into
     /// `base`.
     ShowNewDirectory { base: VaultPath },
+    /// Request to show the clip web page dialog, with `base` as the folder
+    /// a plain note goes into.
+    ShowClip { base: VaultPath },
     /// Notification that a note was just created at this path. The current
     /// screen refreshes its sidebar if it is browsing the note's directory.
     /// Opening the note is a separate concern (the creator emits `OpenPath`).
@@ -366,6 +378,9 @@ pub enum OverlayData {
     /// to) is free. A result for a path the input has since moved off is
     /// ignored.
     NewEntryValidation { target: VaultPath, available: bool },
+    /// Clip dialog: whether the vault has a wiki declaration, so a clip
+    /// can go to a source, or the vault's words when it cannot be read.
+    ClipDeclaration(Result<bool, String>),
     /// Move dialog: the directory list has loaded (or could not be listed).
     MoveDirectoriesLoaded(Result<Vec<VaultPath>, String>),
     /// Move dialog: destination existence check result.

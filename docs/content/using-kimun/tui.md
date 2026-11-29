@@ -54,7 +54,7 @@ If you wait after `Ctrl+B`, a panel shows the keys that you can press next. See 
 ## New notes and directories
 
 - Press `Ctrl+N` and pick Note (`N`) to make a note, or use `Ctrl+B n n`. Type its name and press `Enter`. The note goes in the folder that FILES shows, or in the folder of the open note. A name with slashes, such as `projects/ideas`, makes the folders for you. Start the name with `/` to begin at the top of the vault.
-- Click `[+]` in the FILES header for a small menu with both choices. It shows their keys. Press `N` for a note or `D` for a directory.
+- Click `[+]` in the FILES header for a small menu with three choices. It shows their keys. Press `N` for a note, `D` for a directory, or `C` to clip a web page.
 - The dialog shows the directory under the title. Press `Tab` to choose another one: type to filter the list, use `Up` and `Down`, and press `Enter` to pick. `Tab` or `Esc` takes you back to the name.
 - Press `Ctrl+B n d` to make a directory. It works the same way. Pick Directory (`D`) in the `Ctrl+N` menu for the same.
 - The dialog shows where the entry will go and tells you if the name is already taken or is not allowed.
@@ -94,6 +94,19 @@ Press `Ctrl+D` in a search to save it under a name. Press `F3` to see your saved
 ## Pinned notes
 
 You can pin up to nine notes. Press `Ctrl+B m p` to pin or unpin the open note. Press `Ctrl+B 1` to `Ctrl+B 9` to open a pinned note.
+
+## Clip a web page
+
+Clipping saves the text of a web page as a note. Press `Ctrl+B n c`, or click `[+]` in the FILES header and pick Clip web page (`C`). Type an https address and press `Enter`.
+
+- If the clipboard holds one https address, the dialog shows "Paste from clipboard: ADDRESS (Tab)" under the field. Click it, or press `Tab` to fill the field. Kimün reads the clipboard only when the dialog opens.
+- A plain note goes in the folder that a new note would use. Its name comes from the page title. It has the property `source_url`, which holds the address. Press `F3` to change the folder.
+- A plain note opens when the clip is done.
+- The message "Clipping HOST…" is brief. The result appears when the fetch ends. A result that needs reading, such as a failure, opens a small window. Press `Esc` to close it. If another dialog is open at that time, Kimün leaves it as it is and shows the result in the footer.
+- In a vault that is [set up as a wiki](@/using-kimun/wiki.md), the dialog saves a source by default. A source is a raw note in the sources folder. Press `F2` to save a plain note instead. A source does not open. A message names the note.
+- If you clipped the address before, a message says "Already clipped as PATH." Kimün makes no second note.
+
+Kimün loads only https addresses of public sites. It stops after 20 MB, 60 seconds, or 5 redirects. It saves text only. Images stay as links to the web. A page that needs a login or a script can fail with a message. It can also save as a very short note with a warning. In both cases, copy the text of the page and paste it into a new note.
 
 ## Quick note and journal
 

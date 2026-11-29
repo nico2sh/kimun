@@ -31,6 +31,18 @@ pub struct SaveSourceRequest {
     pub markdown: String,
 }
 
+/// A web page to save as a plain note. Unlike a [`SaveSourceRequest`], it
+/// needs no wiki declaration and gets no stamp.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SaveClipRequest {
+    /// Where the text came from. It is stored as `source_url`.
+    pub url: String,
+    /// The title of the page. When `None`, the host of the URL is used.
+    pub title: Option<String>,
+    /// The text of the page, as Markdown.
+    pub markdown: String,
+}
+
 /// The longest slug, in characters.
 const SLUG_MAX_CHARS: usize = 60;
 
@@ -70,6 +82,31 @@ fn clean_slug(text: &str) -> String {
     }
     let cut: String = out.chars().take(SLUG_MAX_CHARS).collect();
     cut.trim_matches('-').to_string()
+}
+
+/// The property that holds the address a note was clipped from.
+pub(crate) const SOURCE_URL: &str = "source_url";
+
+/// The title for a clip: the page title when it has letters, else the host of
+/// the address, else `default`.
+pub(crate) fn clip_title(title: Option<&str>, url: &str, default: &str) -> String {
+    title
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(str::to_string)
+        .or_else(|| url_host(url))
+        .unwrap_or_else(|| default.to_string())
+}
+
+/// The body of a clip: `markdown` with LF line ends, under a heading from
+/// `title` unless it already starts with one.
+pub(crate) fn with_heading(markdown: &str, title: &str) -> String {
+    let markdown = crate::nfs::to_lf(markdown);
+    if markdown.starts_with("# ") || markdown.starts_with("#\t") {
+        markdown
+    } else {
+        format!("# {title}\n\n{markdown}")
+    }
 }
 
 /// The host of `url`, or `None` when it does not parse or has no host.

@@ -917,3 +917,23 @@ fn the_row_on_a_broken_declaration_flashes_the_fix_message_and_changes_nothing(
     assert!(!root.join("wiki").exists());
     assert!(!root.join("sources").exists());
 }
+
+// ---- the "Clip web page" row -----------------------------------------------
+
+const CLIP_WEB_PAGE: &str = "+note · clip web page";
+
+#[gpui_kit::test]
+fn the_palette_lists_clip_web_page_and_running_it_opens_the_dialog(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let v = rt.block_on(test_vault(&[("a.md", "alpha")], &[]));
+    let (started, shell) = wiki_palette(cx, &rt, &v);
+    type_text(&shell, "clip web page", cx);
+    assert_eq!(
+        visible(&shell, cx).first().map(String::as_str),
+        Some(CLIP_WEB_PAGE)
+    );
+    press(&shell, "enter", cx);
+    settle(&shell, cx);
+    assert_eq!(started.shown_modal(cx), Some(ModalKind::ClipWebPage));
+}

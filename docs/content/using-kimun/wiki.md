@@ -108,6 +108,8 @@ The command exits with code 2. Creating a new source is allowed. You can still e
 
 ## Save a web page
 
+The terminal app and the desktop app can also clip a page. See [Clip a web page](@/using-kimun/tui.md#clip-a-web-page) and [Clip a web page](@/using-kimun/desktop-app.md#clip-a-web-page). In a wiki vault, the clip defaults to a source. One toggle makes it a plain note.
+
 ```sh
 kimun wiki clip https://example.com/article
 ```

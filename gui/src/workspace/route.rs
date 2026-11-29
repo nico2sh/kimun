@@ -107,6 +107,8 @@ impl Workspace {
             LeaderRoute::NewNote => Some(NO_WORKSPACE),
             LeaderRoute::NewDirectory if self.files.is_some() => None,
             LeaderRoute::NewDirectory => Some(NO_WORKSPACE),
+            LeaderRoute::ClipWebPage if self.files.is_some() => None,
+            LeaderRoute::ClipWebPage => Some(NO_WORKSPACE),
             LeaderRoute::Quit => None,
             LeaderRoute::NoNoteOpen => Some(NO_NOTE),
             LeaderRoute::Yank { .. } => None,
@@ -219,6 +221,7 @@ impl Workspace {
             LeaderRoute::NewDirectory if self.files.is_some() => {
                 self.open_new_entry_here(NewEntryKind::Directory, None, window, cx)
             }
+            LeaderRoute::ClipWebPage if self.files.is_some() => self.open_clip_entry(window, cx),
             LeaderRoute::Quit => self.request_quit(window, cx),
             LeaderRoute::Yank { text, label } => {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -274,6 +277,7 @@ impl Workspace {
             LeaderRoute::Drawer(_)
             | LeaderRoute::NewNote
             | LeaderRoute::NewDirectory
+            | LeaderRoute::ClipWebPage
             | LeaderRoute::Overlay(_)
             | LeaderRoute::Soon(_) => {}
             LeaderRoute::GitStatus => self.show_git_status(cx),

@@ -524,6 +524,10 @@ _Avoid_: wiki index (no index note exists), prompt (the server decides where the
 What a note is in a wiki: a wiki page, a source, or neither. It follows from the note's path and the **Wiki declaration**. The Sources view of the **Ask workspace** shows a small word for the first two. A note with neither role shows nothing.
 _Avoid_: type (that names the `type` property of a wiki page), category.
 
+**Clip**:
+A web page saved into the **Vault** as markdown, from an https address. One fetch and one conversion serve every destination, and the user picks where the clip lands. In a vault with a **Wiki declaration** the default destination is the sources folder, and the clip becomes a source that carries the ingest properties (`source_url`, `ingested_at`, `content_type`, `content_hash`). In a vault without one, or when the user picks it, the clip is a plain note in a folder the user chooses. A plain note keeps `source_url` only, and no wiki check reads it. The user starts a clip with one named action that asks for an address. The prompt offers an address found on the **OS clipboard**, and never reads the clipboard before the prompt opens.
+_Avoid_: capture, import, download (a clip saves readable text, not the page file), source (that names one destination of a clip).
+
 ### Indexing
 
 **NoteIndex**:

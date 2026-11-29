@@ -12,7 +12,10 @@ use crate::note::property_keys_match;
 use crate::note::{
     FrontmatterFormat, LinkType, NoteDetails, NoteTarget, PropertyEntry, PropertyValue,
 };
-use crate::wiki::{body_hash, is_stale, log_template, schema_template, source_slug, url_host};
+use crate::wiki::{
+    body_hash, clip_title, is_stale, log_template, schema_template, source_slug, with_heading,
+    SOURCE_URL,
+};
 use crate::{
     Catalogue, CatalogueEntry, LinkResolution, NoteVault, ResultType, SaveSourceRequest,
     SkippedSource, StampReport, VaultBrowseOptionsBuilder, WikiDeclaration, WikiFinding,
@@ -23,7 +26,6 @@ const CONTENT_HASH: &str = "content_hash";
 const DECLARATION_LABEL: &str = ".kimun/wiki.toml";
 const INGESTED_AT: &str = "ingested_at";
 const CONTENT_TYPE: &str = "content_type";
-const SOURCE_URL: &str = "source_url";
 
 impl NoteVault {
     /// The vault's wiki declaration, or `None` when the vault is not a wiki.
@@ -175,24 +177,12 @@ impl NoteVault {
             .wiki_declaration()
             .await?
             .ok_or(VaultError::WikiNotDeclared)?;
-        let title = request
-            .title
-            .as_deref()
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
-            .map(str::to_string)
-            .or_else(|| url_host(&request.url))
-            .unwrap_or_else(|| "source".to_string());
+        let title = clip_title(request.title.as_deref(), &request.url, "source");
         let slug = source_slug(&title, &request.url);
         let name = VaultPath::note_path_from(format!("{}-{slug}", today.format("%Y-%m-%d")));
         let path = declaration.sources_path().append(&name);
 
-        let markdown = nfs::to_lf(&request.markdown);
-        let body = if markdown.starts_with("# ") || markdown.starts_with("#\t") {
-            markdown
-        } else {
-            format!("# {title}\n\n{markdown}")
-        };
+        let body = with_heading(&request.markdown, &title);
         // The hash covers the text below the frontmatter. Build the block
         // with a placeholder, hash the whole text, then build it again with
         // the real hash. A body that starts with `---` is read as body, as

@@ -1,3 +1,4 @@
+pub use clip_dialog::ClipDialog;
 pub use create_note_dialog::CreateNoteDialog;
 pub use delete_dialog::DeleteConfirmDialog;
 pub use file_ops_menu::FileOpsMenuDialog;
@@ -94,6 +95,7 @@ macro_rules! impl_dialog {
     };
 }
 
+pub mod clip_dialog;
 pub mod create_note_dialog;
 pub mod delete_dialog;
 pub mod directory_picker;
@@ -121,6 +123,7 @@ pub enum ActiveDialog {
     Move(MoveDialog),
     CreateNote(CreateNoteDialog),
     NewEntry(NewEntryDialog),
+    Clip(ClipDialog),
     NewMenu(NewMenuDialog),
     Help(HelpDialog),
     QuickNote(QuickNoteModal),
@@ -144,6 +147,7 @@ impl ActiveDialog {
             ActiveDialog::Move(d) => d,
             ActiveDialog::CreateNote(d) => d,
             ActiveDialog::NewEntry(d) => d,
+            ActiveDialog::Clip(d) => d,
             ActiveDialog::NewMenu(d) => d,
             ActiveDialog::Help(d) => d,
             ActiveDialog::QuickNote(d) => d,
@@ -301,13 +305,18 @@ impl ActiveDialog {
         ActiveDialog::NewEntry(NewEntryDialog::new(kind, base, initial, vault, tx))
     }
 
+    /// The clip web page dialog; a plain note goes into `base`.
+    pub fn clip(base: kimun_core::nfs::VaultPath, vault: Arc<NoteVault>, tx: &AppTx) -> Self {
+        ActiveDialog::Clip(ClipDialog::new(base, vault, tx))
+    }
+
     /// The menu behind FILES' `[+]` chip: a new note or a new directory in
     /// `base`.
     pub fn new_menu(
         base: kimun_core::nfs::VaultPath,
-        key_bindings: &crate::keys::KeyBindings,
+        settings: &crate::settings::AppSettings,
     ) -> Self {
-        ActiveDialog::NewMenu(NewMenuDialog::new(base, key_bindings))
+        ActiveDialog::NewMenu(NewMenuDialog::new(base, settings))
     }
 
     pub fn move_to(path: kimun_core::nfs::VaultPath, vault: Arc<NoteVault>, tx: &AppTx) -> Self {
@@ -355,8 +364,16 @@ impl Overlay for ActiveDialog {
                 OverlayMsg::Consumed
             }
             OverlayData::NewEntryDirectories(directories) => {
-                if let ActiveDialog::NewEntry(d) = self {
-                    d.on_directories(directories.clone());
+                match self {
+                    ActiveDialog::NewEntry(d) => d.on_directories(directories.clone()),
+                    ActiveDialog::Clip(d) => d.on_directories(directories.clone()),
+                    _ => {}
+                }
+                OverlayMsg::Consumed
+            }
+            OverlayData::ClipDeclaration(declared) => {
+                if let ActiveDialog::Clip(d) = self {
+                    d.on_declaration(declared.clone());
                 }
                 OverlayMsg::Consumed
             }
@@ -638,9 +655,9 @@ mod tests {
     #[test]
     fn new_menu_actions_are_clickable() {
         use crate::logic::message::FileOp;
-        let bindings = crate::settings::AppSettings::default().key_bindings;
+        let settings = crate::settings::AppSettings::default();
         let base = kimun_core::nfs::VaultPath::new("/notes");
-        let mut d = ActiveDialog::new_menu(base.clone(), &bindings);
+        let mut d = ActiveDialog::new_menu(base.clone(), &settings);
         assert!(has(&click_text(&mut d, "[N]"), |e| matches!(
             e,
             AppMessage::FileOp(FileOp::ShowNewNote { base: b, initial: None }) if *b == base

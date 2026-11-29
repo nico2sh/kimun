@@ -624,6 +624,34 @@ enum TitleTarget {
 }
 
 impl EditorScreen {
+    /// A background clip ended, possibly long after it started. With a dialog
+    /// open (a second clip, a quick note, a rename), leave it alone: no open,
+    /// no notice, only a footer flash that lasts long enough to read.
+    async fn on_clip_finished(
+        &mut self,
+        text: String,
+        notice: bool,
+        open: Option<VaultPath>,
+        tx: &AppTx,
+    ) {
+        if self.overlays.is_open() {
+            self.footer.flash_for(text, CLIP_FLASH, tx);
+            return;
+        }
+        if let Some(path) = open {
+            self.try_open_path(path, None, tx).await;
+        }
+        if notice {
+            self.present_overlay(Box::new(ActiveDialog::info(
+                "Web clip",
+                "Clip finished",
+                text,
+            )));
+        } else {
+            self.footer.flash(text, tx);
+        }
+    }
+
     /// Run the title-bar or status-bar target at (col,row), if any.
     fn click_chrome(&mut self, col: u16, row: u16, tx: &AppTx) -> bool {
         if let Some(target) = self.title_target_at(col, row) {
@@ -932,6 +960,14 @@ impl EditorScreen {
     /// Open the note-or-directory menu on [`Self::new_entry_base`].
     fn request_new_menu(&self, tx: &AppTx) {
         tx.send(AppMessage::FileOp(FileOp::ShowNewMenu {
+            base: self.new_entry_base(),
+        }))
+        .ok();
+    }
+
+    /// Open the clip web page dialog on [`Self::new_entry_base`].
+    fn request_clip(&self, tx: &AppTx) {
+        tx.send(AppMessage::FileOp(FileOp::ShowClip {
             base: self.new_entry_base(),
         }))
         .ok();
@@ -1282,7 +1318,7 @@ impl EditorScreen {
             FileOp::ShowNewMenu { base } => {
                 let menu = {
                     let s = self.settings.read().unwrap();
-                    ActiveDialog::new_menu(base, &s.key_bindings)
+                    ActiveDialog::new_menu(base, &s)
                 };
                 self.present_overlay(Box::new(menu));
             }
@@ -1294,6 +1330,9 @@ impl EditorScreen {
                     self.vault.clone(),
                     tx,
                 )));
+            }
+            FileOp::ShowClip { base } => {
+                self.present_overlay(Box::new(ActiveDialog::clip(base, self.vault.clone(), tx)));
             }
             FileOp::ShowCreateWithContent { path, content } => {
                 // The suggested path is derived from a title (an Ask question),
@@ -1436,6 +1475,9 @@ impl EditorScreen {
             // through to the catch-all and are dropped.
             AppMessage::FlashMessage(msg) => {
                 self.footer.flash(msg, tx);
+            }
+            AppMessage::ClipFinished { text, notice, open } => {
+                self.on_clip_finished(text, notice, open, tx).await;
             }
             AppMessage::WikiSetupDone(result) => self.finish_wiki_setup(result, tx),
             AppMessage::OpenAttachmentExternally => self.open_attachment_externally(tx),
@@ -2020,6 +2062,7 @@ impl EditorScreen {
             }
             LeaderRoute::NewNote => self.request_new_note(None, tx),
             LeaderRoute::NewDirectory => self.request_new_directory(tx),
+            LeaderRoute::ClipWebPage => self.request_clip(tx),
             LeaderRoute::OpenJournal => {
                 tx.send(AppMessage::OpenJournal).ok();
             }
@@ -2528,6 +2571,9 @@ impl AppScreen for EditorScreen {
         self.apply_save_outcome(outcome);
     }
 }
+
+/// How long a clip result stays in the footer when a dialog holds the screen.
+const CLIP_FLASH: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[cfg(test)]
 mod tests {
@@ -3084,6 +3130,46 @@ mod tests {
             screen.overlays.active_kind(),
             Some(crate::components::overlay::OverlayKind::Dialog)
         );
+    }
+
+    /// A clip that ends while a dialog is open leaves that dialog and its
+    /// text alone: no open, no notice, a flash only.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_clip_finishing_under_a_dialog_keeps_the_dialog() {
+        let (mut screen, vault, _, _dir) = test_screen().await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let note = VaultPath::new("clipped.md");
+        vault.create_note(&note, "hi").await.unwrap();
+        screen.present_overlay(Box::new(ActiveDialog::info("T", "H", "typing")));
+        screen
+            .on_clip_finished("Saved clipped.".into(), true, Some(note.clone()), &tx)
+            .await;
+        assert_eq!(
+            screen.overlays.active_kind(),
+            Some(crate::components::overlay::OverlayKind::Dialog)
+        );
+        assert!(screen.session.path() != &note, "the note must not open");
+        assert_eq!(screen.footer.flash_text(), Some("Saved clipped."));
+        assert!(rx.try_recv().is_err());
+    }
+
+    /// With no dialog open, a plain clip opens its note; a notice-worthy
+    /// result shows a dialog that holds the whole text.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_clip_finishing_with_no_dialog_opens_or_shows_a_notice() {
+        let (mut screen, vault, _, _dir) = test_screen().await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let note = VaultPath::new("clipped.md");
+        vault.create_note(&note, "hi").await.unwrap();
+        screen
+            .on_clip_finished("Saved.".into(), false, Some(note.clone()), &tx)
+            .await;
+        assert!(!screen.overlays.is_open());
+        assert_eq!(screen.session.path(), &note);
+        screen
+            .on_clip_finished("The page timed out.".into(), true, None, &tx)
+            .await;
+        assert!(screen.overlays.is_open());
     }
 
     /// Leader `m p` pins the open note, flashing its 1-based position, then

@@ -141,6 +141,9 @@ pub enum LeaderRoute {
     NewNote,
     /// Ask for a new directory's name, in the directory being browsed.
     NewDirectory,
+    /// Ask for a web page address to clip, with the directory being browsed
+    /// as the folder for a plain note.
+    ClipWebPage,
     OpenJournal,
     Quit,
     OpenPreferences,
@@ -192,6 +195,7 @@ pub fn route(action: LeaderAction, facts: &RouteFacts) -> LeaderRoute {
         // +note
         A::NoteNew => R::NewNote,
         A::NoteNewDirectory => R::NewDirectory,
+        A::NoteClip => R::ClipWebPage,
         A::NoteDaily => R::OpenJournal,
         A::NoteFromTemplate => R::Soon("templates — coming soon"),
         A::NoteRename => note_dialog(NoteDialog::Rename),

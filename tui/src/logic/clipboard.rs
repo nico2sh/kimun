@@ -51,9 +51,18 @@ pub(crate) fn with_clipboard<T>(
 
 #[cfg(test)]
 thread_local! {
-    /// What a test says the clipboard holds; consulted by [`read_text`] only.
+    /// What a test says the clipboard holds; consulted by [`read_text`] and
+    /// [`read_text_quiet`] only.
     static TEST_TEXT: std::cell::RefCell<Option<Result<String, String>>> =
         const { std::cell::RefCell::new(None) };
+    /// How many reads the text readers made on this thread.
+    static TEST_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Test seam: how many clipboard text reads this thread has made.
+#[cfg(test)]
+pub(crate) fn test_clipboard_reads() -> usize {
+    TEST_READS.with(|n| n.get())
 }
 
 /// Test seam: make [`read_text`] see `text` instead of the OS clipboard, on
@@ -91,14 +100,7 @@ pub fn yank(text: String, done_msg: impl Into<String>, tx: &AppTx) {
 /// read are both reported on `tx` and yield `None` — silence here is what made
 /// the vim-mode paste bug so hard to place.
 pub(crate) fn read_text(tx: &AppTx) -> Option<String> {
-    #[cfg(test)]
-    let read = match TEST_TEXT.with(|t| t.borrow().clone()) {
-        Some(injected) => injected,
-        None => with_clipboard(|c| c.get_text()).map_err(|e| e.to_string()),
-    };
-    #[cfg(not(test))]
-    let read = with_clipboard(|c| c.get_text()).map_err(|e| e.to_string());
-    match read {
+    match read_raw() {
         Ok(t) if !t.is_empty() => Some(t),
         Ok(_) => {
             tx.send(AppMessage::FlashMessage("clipboard is empty".into()))
@@ -111,6 +113,25 @@ pub(crate) fn read_text(tx: &AppTx) -> Option<String> {
             None
         }
     }
+}
+
+/// The clipboard's text, or `None` when it is empty or cannot be read. No
+/// flash: this is a probe for a suggestion (the clip dialog asks when it
+/// opens), where "nothing there" is the ordinary case and not a failure.
+pub(crate) fn read_text_quiet() -> Option<String> {
+    read_raw().ok().filter(|t| !t.is_empty())
+}
+
+/// One read of the clipboard's text, from the test override when set.
+fn read_raw() -> Result<String, String> {
+    #[cfg(test)]
+    {
+        TEST_READS.with(|n| n.set(n.get() + 1));
+        if let Some(injected) = TEST_TEXT.with(|t| t.borrow().clone()) {
+            return injected;
+        }
+    }
+    with_clipboard(|c| c.get_text()).map_err(|e| e.to_string())
 }
 
 /// Snapshot of the clipboard image, if any: owned RGBA bytes plus dimensions.

@@ -12,7 +12,7 @@ use kimun_core::{
 
 use crate::cli::output::OutputFormat;
 use crate::cli::{CheckFailed, UserError};
-use crate::clip::{ClipFailure, ClipOutcome, FetchPolicy, clip_url};
+use crate::clip::{ClipFailure, ClipOutcome, FetchPolicy, clip_url, thin_page_warning};
 
 /// The widest a summary gets in the text listing, in characters.
 const SUMMARY_WIDTH: usize = 100;
@@ -120,10 +120,8 @@ pub(crate) fn clip_text(outcome: &ClipOutcome) -> String {
         outcome.title
     );
     if outcome.is_thin() {
-        out.push_str(&format!(
-            "Warning: the page has only {words}. It may be a login page or a block page. \
-             Open the note and make sure that it has the text you wanted.\n"
-        ));
+        out.push_str(&thin_page_warning(outcome.words));
+        out.push('\n');
     }
     out
 }

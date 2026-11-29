@@ -42,7 +42,7 @@ Press `Ctrl+B`, then the keys of a group. If you wait, a panel shows your choice
 | Group | Keys |
 |---|---|
 | `f` find | `f f` notes · `f g` search · `f t` tags · `f b` backlinks · `f r` recent · `f s` saved searches · `f h` headings · `f p` pinned notes |
-| `n` note | `n n` new · `n d` new directory · `n j` today's journal · `n r` rename · `n m` move · `n p` properties · `n D` delete · `n w` save now |
+| `n` note | `n n` new · `n d` new directory · `n c` clip web page · `n j` today's journal · `n r` rename · `n m` move · `n p` properties · `n D` delete · `n w` save now |
 | `l` links | `l b` backlinks · `l o` outgoing · `l u` unlinked mentions |
 | `o` open | `o f` files · `o s` search · `o t` tags · `o l` links · `o o` outline |
 | `v` workspace | `v s` switch · `v r` rebuild index · `v c` config · `v t` theme · `v p` preferences · `v o` guided setup · `v w` set up wiki · `v u` check for updates |

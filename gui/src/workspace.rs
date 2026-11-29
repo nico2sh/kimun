@@ -646,6 +646,8 @@ pub(crate) struct Workspace {
     pub(crate) quick_note: Option<WeakEntity<create::QuickNoteDialog>>,
     /// The new note / directory dialog while it is up.
     pub(crate) new_entry: Option<WeakEntity<new_entry::NewEntryDialog>>,
+    /// The clip web page dialog while it is up.
+    pub(crate) clip_entry: Option<WeakEntity<clip_entry::ClipEntryDialog>>,
     /// The progress of the create dialog's or the quick note's note.
     note_status: Option<Entity<file_dialogs::OpStatus>>,
     /// A note being made from a modal (`Create:`, the create dialog, the
@@ -925,6 +927,7 @@ impl Workspace {
             picker: None,
             quick_note: None,
             new_entry: None,
+            clip_entry: None,
             note_status: None,
             note_task: None,
             properties: None,
@@ -3957,6 +3960,9 @@ mod ask_sources;
 mod attachment;
 mod chevron;
 mod chrome;
+mod clip_entry;
+#[cfg(test)]
+mod clip_entry_tests;
 mod collection_group;
 mod config;
 mod create;
