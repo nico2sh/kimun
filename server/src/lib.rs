@@ -18,6 +18,7 @@ pub use proposal::Proposal;
 pub mod agent;
 pub mod dbembeddings;
 pub mod document;
+pub mod lint;
 pub mod llmclients;
 pub mod proposal;
 pub mod reranker;

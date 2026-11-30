@@ -4,7 +4,7 @@
 //! has its own types for them. It does not trust the sizes. `capped` applies
 //! every limit again, and `render` turns the context into prompt text.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// The most characters of schema text, the cut mark included.
 pub const MAX_SCHEMA_CHARS: usize = 8000;
@@ -55,7 +55,7 @@ pub struct CheckSummary {
     pub findings: Vec<Finding>,
 }
 
-#[derive(Deserialize, Debug, Clone, Default)]
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
 pub struct RuleCount {
     #[serde(default)]
     pub rule: String,
