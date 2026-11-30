@@ -7,6 +7,7 @@ pub(crate) mod facets;
 pub(crate) mod image_embed;
 pub(crate) mod link_target;
 pub(crate) mod properties;
+mod property_links;
 pub(crate) mod tasks;
 mod walk;
 
@@ -31,6 +32,7 @@ pub use image_embed::{
     normalize_image_url, resolve_image_embed, AllowedHosts, FoundEmbed, ImageEmbed,
     RemoteImageEmbed,
 };
+pub use property_links::{property_link_targets, wikilink_targets};
 pub use tasks::toggle_task;
 
 pub(crate) use link_target::unique_wikilink;
