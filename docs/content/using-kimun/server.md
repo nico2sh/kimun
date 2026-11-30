@@ -29,7 +29,7 @@ Ask can also answer questions about time, such as "what did I write last week?".
 
 When the vault is a [wiki](@/using-kimun/wiki.md#ask-and-the-wiki), Kimün sends the facts of the wiki with each question in the optional field `vault_context`. An older server ignores the field, and a newer server without the field answers as before.
 
-In a wiki, you can also ask Ask to [lint your wiki](@/using-kimun/wiki.md#lint-your-wiki).
+In a wiki, you can also ask Ask to [lint your wiki](@/using-kimun/wiki.md#lint-your-wiki). In any vault, you can [ingest a source](@/using-kimun/wiki.md#ingest-a-source) with the question `ingest <URL or note>`.
 
 ### Proposed changes
 

@@ -327,7 +327,7 @@ Ask still searches the whole vault. This includes your journal. A note that is n
 
 The app collects these facts once for each thread. If you change a note or fix a finding during a thread, the thread does not see it. Start a new thread to see the change. If the check takes more than two seconds, the thread has no findings. It still has the roles and the schema.
 
-Ask can [propose changes](@/using-kimun/server.md#proposed-changes) to your notes in every vault. In a wiki, Ask never creates or edits a file in the sources folder, so your sources stay as they were.
+Ask can [propose changes](@/using-kimun/server.md#proposed-changes) to your notes in every vault. In a wiki, the model never creates or edits a file in the sources folder, so your sources stay as they were. The only write into that folder is the save step of an [ingest](#ingest-a-source), which you confirm.
 
 A vault that is not a wiki does not change. Ask needs the [server](@/using-kimun/server.md), so a wiki without a server has no Ask.
 
@@ -349,15 +349,51 @@ The report holds the count of every kind of problem. It holds up to 10 findings 
 
 The answer explains the findings in groups. The model reads the pages that the findings name. It mentions a contradiction or a stale claim only if it sees one in those pages. It does not scan the whole vault for contradictions, and the answer says so. If the report is empty, the answer says that the wiki is clean. A clean answer is not proof that the wiki has no contradictions. The check looks for rule problems, and the model reads only the pages that the findings name.
 
-Only three kinds of problems get a fix card:
+Five kinds of problems get a fix card:
 
 - A page that lacks a required property (`missing_property`). The fix sets the property.
 - A page that no other page links to (`orphan`). The fix adds a link to an index page.
-- A link to a page that does not exist (`unresolved_link`). The fix creates the page.
+- A link to a page that does not exist (`unresolved_link`). The fix creates the page, or it edits the link text when the model is sure which note you meant.
+- A link that points to several notes (`ambiguous_link`). The fix edits the link text when the model is sure which note you meant.
+- A source that has no stamp (`unstamped`). The fix stamps every unstamped source.
 
-The card works like the one in Ask. Tick the changes that you want, then press `Confirm`. See [proposed changes](@/using-kimun/server.md#proposed-changes). For all other kinds of problems, the answer only explains. The model is told never to set `updated` to hide a stale page, and you confirm every change on the card.
+The card works like the one in Ask. Tick the changes that you want, then press `Confirm`. See [proposed changes](@/using-kimun/server.md#proposed-changes). The model is told never to set `updated` to hide a stale page, and you confirm every change on the card.
+
+Three kinds of problems are only explained: `stale_page`, `source_modified`, and `missing_source`. Each one needs your judgment about the content. After a lint answer, the answer ends with a line such as `Pages to review: /wiki/old.md [7], /wiki/other.md [8]`. Click a number, or select it in the Sources view and press `o`, to open the note.
 
 When you ask again with `r` on a lint answer, Kimün runs a fresh check. The desktop app has no lint yet. Its palette shows a disabled `lint wiki` row.
+
+### Ingest a source
+
+Ingest takes a web page or a note and asks the model to fold it into your wiki. It needs the [server](@/using-kimun/server.md) and a language model (LLM) on the server. You confirm every change.
+
+To start an ingest, use one of these:
+
+- Type `ingest` and a URL or a note path in the question box, then send it. Any letter case works.
+- Press the leader chord `a i`, the leaf `ingest` of the `ask` group. It fills the question box with `ingest ` and does not send. Type the URL or the note path, then send it.
+
+The word `ingest` alone is a normal question. So is `ingest` followed by more than one word.
+
+The first card saves the source. In a wiki, a URL gives the card `Save <url> as a source`. A note outside the sources folder gives the card `Copy <note> into the sources folder as a source`. A note that is already in the sources folder gives no card, and the second step starts at once. When you press `Confirm`, or click the chip, Kimün saves the page. If you dismiss the card or the save fails, nothing follows. Kimün refuses a page that is not https or that has a private address, with a plain message.
+
+A URL that you saved before is not saved again. The line of the card then says `done (already saved)`.
+
+When the first card ran, the second step starts by itself. Its title is `Ingest <name>: wiki changes`, with ` (already saved)` added when the page was saved before. Kimün sends the model the text of the source, up to 30,000 characters. If Kimün cut the text, the answer says so. The model proposes one group of up to 15 changes as cards. In a wiki, the group can hold these changes:
+
+- Updates to existing pages. A revise card shows `Revise <page>: "<old>" becomes "<new>"`. Each text is cut to 60 characters.
+- New pages.
+- The source added to the `sources` property of each page that it touches.
+- A new date in `updated` on each page that it touches.
+- New pages added to the index.
+- A line added to the log.
+
+A revise fails with a plain message when the old text is missing, when it appears twice, or when the change would break the properties block of the page. The group stops at the first failure. If the source needs more than 15 changes, type `ingest` with the same source again. The model then looks for the pages that already cite the source.
+
+Ask never changes a source. The save on the first card is the only write into the sources folder, and you confirm it.
+
+A vault without a wiki works too. A URL gives the card `Save <url> as a note in <inbox>`, where `<inbox>` is your inbox folder. A note gives no card. The second step is titled `Ingest <name>: summary note`. The model proposes one new summary note, linked to the saved note and placed in a folder near related notes. It can also append links to related notes. It does not revise your notes.
+
+The desktop app has no ingest yet.
 
 ## Work with an AI agent
 

@@ -507,8 +507,16 @@ A change to the **Vault** that a **Turn**'s answer asks for, shown in the **Thre
 _Avoid_: tool call (the model fetching data inside the answer loop, which never changes the vault), command, suggestion (it has no action behind it).
 
 **Lint run**:
-One fresh `wiki check` that the client sends with a question, so that the model can explain the findings and propose fixes for three kinds of problems. The report holds the count of every rule, at most 10 findings for each rule and 50 in all. It travels in the request field `lint` and takes the place of the cached check summary of the **Vault context**. Each run starts fresh and has no "continue".
+One fresh `wiki check` that the client sends with a question, so that the model can explain the findings and propose fixes for five kinds of problems. The report holds the count of every rule, at most 10 findings for each rule and 50 in all. It travels in the request field `lint` and takes the place of the cached check summary of the **Vault context**. Each run starts fresh and has no "continue".
 _Avoid_: lint tool (the model gets no tool, the report travels in the request), vault context (that is the small summary that goes with every question).
+
+**Ingest run**:
+A source that the client saves after one confirmation, then a follow-up turn in which the model proposes the wiki changes as one **Action group**. The user starts it with `ingest <URL or note>`. The source text travels in the request field `ingest`, at most 30,000 characters. The follow-up turn starts on its own after the first card ran. It gets 4 closing rounds, like a **Lint run**. In a vault without a wiki, the model proposes one summary note and no revise.
+_Avoid_: import (nothing is imported without a confirmation, and the model never edits a source).
+
+**Client-only action**:
+A step of the Ask card that the client builds and runs itself, such as saving a page as a source or copying a note into the sources folder. The model never proposes it, and the server never sees it. It exists because the fetch code lives in the terminal app.
+_Avoid_: proposed action (that kind comes from the model and runs through core), client action (too broad, since every confirmed card runs in the client).
 
 **Action group**:
 The ordered list of **Proposed actions** that one **Turn**'s answer carries, shown as one card under the answer. It holds at most 15 items, and each item has a tick. Confirm runs the ticked items in order and stops at the first failure. The server drops the items over the limit and the items that touch the sources folder, and reports the count (`proposals_dropped`). The app adds each item that it cannot read, such as a kind from a newer server, to that count. The app asks for a group with the request field `allow_actions`, and the model fills it with the server tool `propose_action`.
