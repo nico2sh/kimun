@@ -781,7 +781,7 @@ fn declaration_lines(ctx: &VaultContext) -> String {
 /// The wiki variant of the ingest rules.
 fn ingest_wiki_actions(ctx: &VaultContext) -> String {
     format!(
-        "{}Follow the schema note. Update the pages that the source touches: call propose_action with kind revise_note, or with kind append_note. Create a page for a new concept: call propose_action with kind create_note. Write sources only on a page that you create, with the new source in it. Write each item of sources as quoted text, for example \"[[name]]\", using the link in the source block. On an existing page, do not call propose_action with kind set_property for sources, because it replaces the whole list. Say in the answer which existing pages need the new source added to sources, so that the user can add it. Set updated to today on every page that you touch. Add each new page to the index. Add a line to the log note named above. Never write into the sources folder. Search for related pages first, then read at most the pages that you need. Before you propose a change, check which pages already cite the source, and propose only what is missing. If the source needs more than 15 actions, propose the most important 15 and say what is left. {REVISE_RULE}",
+        "{}Follow the schema note. Update the pages that the source touches: call propose_action with kind revise_note, or with kind append_note. Create a page for a new concept: call propose_action with kind create_note. On a page that you create, write sources in the text of the page, with the new source in it. Write each item of sources as quoted text, for example \"[[name]]\", using the link in the source block. On an existing page that the source touches, call propose_action with kind add_to_list, key sources, and the quoted link as the item. Never call propose_action with kind set_property for sources, because it replaces the whole list. Set updated to today on every page that you touch. Add each new page to the index. Add a line to the log note named above. Never write into the sources folder. Search for related pages first, then read at most the pages that you need. Before you propose a change, check which pages already cite the source, and propose only what is missing. If the source needs more than 15 actions, propose the most important 15 and say what is left. {REVISE_RULE}",
         declaration_lines(ctx)
     )
 }
@@ -2639,19 +2639,26 @@ mod tests {
     const REVISE_RULE_TEXT: &str = "When you call propose_action with kind revise_note, keep old short and copy it exactly from one line of body text as the page shows it, never from a heading or a frontmatter line. To add text, call propose_action with kind append_note instead. Propose the revise_note calls after the create_note and append_note calls of the same group, because a failed revise stops the group.";
 
     #[tokio::test]
-    async fn the_wiki_ingest_sets_sources_only_on_a_new_page_and_names_the_rest() {
+    async fn the_wiki_ingest_adds_the_source_to_existing_pages_with_add_to_list() {
         let ctx = wiki_with_log();
         let system = system_with_ingest(Some(&ctx), true, &ingest_source()).await;
         for sentence in [
-            "Write sources only on a page that you create, with the new source in it.",
-            "On an existing page, do not call propose_action with kind set_property for sources, because it replaces the whole list.",
-            "Say in the answer which existing pages need the new source added to sources, so that the user can add it.",
+            "On a page that you create, write sources in the text of the page, with the new source in it.",
+            "On an existing page that the source touches, call propose_action with kind add_to_list, key sources, and the quoted link as the item. Never call propose_action with kind set_property for sources, because it replaces the whole list.",
             "Set updated to today on every page that you touch.",
         ] {
             assert!(system.contains(sentence), "{sentence} in {system}");
         }
         assert!(
             !system.contains("Add the source to sources on every touched page"),
+            "{system}"
+        );
+        assert!(
+            !system.contains("Say in the answer which existing pages"),
+            "{system}"
+        );
+        assert!(
+            !system.contains("Write sources only on a page that you create"),
             "{system}"
         );
     }
@@ -2667,6 +2674,7 @@ mod tests {
         let plain = system_with_ingest(None, true, &ingest_source()).await;
         assert!(!plain.contains("keep old short"), "{plain}");
         assert!(!plain.contains("set_property for sources"), "{plain}");
+        assert!(!plain.contains("add_to_list"), "{plain}");
     }
 
     #[tokio::test]
