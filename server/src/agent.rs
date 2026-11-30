@@ -17,7 +17,9 @@ use crate::llmclients::{
     first_line, recap_line, render_context,
 };
 use crate::proposal::{self, Proposal};
-use crate::tools::{TRUNCATED_MARKER, ToolCall, ToolOutput, ToolRunner, parse_call, tool_specs};
+use crate::tools::{
+    TRUNCATED_MARKER, ToolCall, ToolOutput, ToolRunner, ToolSpec, parse_call, tool_specs,
+};
 use crate::vault_context::VaultContext;
 use crate::{CollectionKey, KimunRag, RagError, ScoredChunk, build_retrieval_query};
 
@@ -143,7 +145,9 @@ impl Fallback {
 /// the conversation-conditioned query (`build_retrieval_query`) before the
 /// model is asked anything; the model then gets at most [`MAX_TOOL_ROUNDS`]
 /// tool rounds and one last request with no tools. If that last request is
-/// refused or still asks for tools, the cap fallback answers. A
+/// refused or still asks for tools, the cap fallback answers. A lint run with
+/// `allow_actions` keeps `propose_action` as the only tool for up to
+/// `CLOSING_ROUNDS` (2) more rounds, so that its fixes can still be queued. A
 /// `ToolsUnsupported` on the first request, any model error in a later round,
 /// or two malformed calls in a row, also end the loop. Every fallback is the
 /// single-pass [`LLMClient::ask`] on the chunks gathered so far, with today's
@@ -215,12 +219,21 @@ pub async fn run(
     let runner = ToolRunner::new(rag, collection);
     let mut rounds = 0;
     let mut malformed_in_a_row = 0;
+    // A lint run reads many pages. After the read rounds it keeps offering
+    // `propose_action` alone, so that the model can still queue its fixes.
+    let closing_tools: &[ToolSpec] = match specs.iter().position(|s| s.name == PROPOSE_TOOL) {
+        Some(at) if lint.is_some() => &specs[at..=at],
+        _ => &[],
+    };
+    let mut closing_rounds = 0;
+    // The names of the tools the model called, for the log.
+    let mut called: Vec<String> = Vec::new();
 
     let answer: Result<String, Fallback> = 'turns: loop {
         let tools = if rounds < MAX_TOOL_ROUNDS {
             &specs[..]
         } else {
-            &[]
+            closing_tools
         };
         let reply = match llm.chat(&system, &messages, tools).await {
             Ok(reply) => reply,
@@ -250,13 +263,25 @@ pub async fn run(
             ModelReply::Text(text) => break Ok(text),
             ModelReply::Calls { text, calls } => (text, calls),
         };
-        if rounds >= MAX_TOOL_ROUNDS {
-            // Tools were not offered, yet the model asked for them. Any text
-            // with the calls is a preamble ("Let me search..."), not an
-            // answer.
-            break Err(Fallback::Cap);
+        let names: Vec<String> = calls.iter().map(|c| c.name.clone()).collect();
+        log::debug!(
+            "Ask round {}: the model called {}",
+            rounds + closing_rounds + 1,
+            call_summary(&names)
+        );
+        called.extend(names);
+        let past_cap = rounds >= MAX_TOOL_ROUNDS;
+        if past_cap {
+            if closing_tools.is_empty() || closing_rounds >= CLOSING_ROUNDS {
+                // Tools were not offered, or the closing rounds are used up,
+                // yet the model asked for them. Any text with the calls is a
+                // preamble ("Let me search..."), not an answer.
+                break Err(Fallback::Cap);
+            }
+            closing_rounds += 1;
+        } else {
+            rounds += 1;
         }
-        rounds += 1;
         messages.push(ChatMessage::Assistant {
             text,
             calls: calls.clone(),
@@ -274,6 +299,11 @@ pub async fn run(
                         // Not offered, so not honored.
                         format!("error: unknown tool {PROPOSE_TOOL}")
                     }
+                }
+                Ok(_) if past_cap => {
+                    // Only `propose_action` is offered after the read rounds.
+                    malformed_in_a_row = 0;
+                    CLOSED_READ_RESULT.to_string()
                 }
                 Ok(parsed) => {
                     malformed_in_a_row = 0;
@@ -314,6 +344,11 @@ pub async fn run(
         Ok(text) => text,
         Err(fallback) => {
             trail.push(fallback.step());
+            log::info!(
+                "Ask fell back to the single-pass answer ({}); {} queued proposal(s) are dropped",
+                fallback.step(),
+                queued.len()
+            );
             // The single-pass prompt has no date; the question carries it.
             let mut block = lint
                 .as_ref()
@@ -361,7 +396,17 @@ pub async fn run(
     let sources_folder = vault_context
         .map(|c| c.declaration.sources.trim())
         .filter(|s| !s.is_empty());
+    let queued_count = queued.len();
     let (proposals, proposals_dropped) = proposal::filter(queued, sources_folder);
+    log::info!(
+        "Ask answered: lint={}, allow_actions={allow_actions}, tool_rounds={rounds}, \
+         closing_rounds={closing_rounds}, tool_calls=[{}], proposals_queued={queued_count}, \
+         proposals_kept={}, proposals_dropped={proposals_dropped}, chunks={}",
+        lint.is_some(),
+        call_summary(&called),
+        proposals.len(),
+        sources.list.len()
+    );
     Ok(AgentOutcome {
         text,
         sources: sources.list,
@@ -371,7 +416,33 @@ pub async fn run(
     })
 }
 
+/// The tool calls of one answer as counts, in the order of first use, for the
+/// log: `search=2, read_note=1`. Names only: no argument and no note text ever
+/// reach the log.
+fn call_summary(names: &[String]) -> String {
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    for name in names {
+        match counts.iter_mut().find(|(n, _)| *n == name.as_str()) {
+            Some((_, count)) => *count += 1,
+            None => counts.push((name.as_str(), 1)),
+        }
+    }
+    if counts.is_empty() {
+        return "none".to_string();
+    }
+    counts
+        .iter()
+        .map(|(name, count)| format!("{name}={count}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 const PROPOSE_TOOL: &str = "propose_action";
+
+/// Rounds a lint run gets after [`MAX_TOOL_ROUNDS`], with `propose_action` as
+/// the only tool.
+const CLOSING_ROUNDS: usize = 2;
+const CLOSED_READ_RESULT: &str = "error: reading is closed for this turn. Call propose_action for each fix, or write your answer.";
 const QUEUED_RESULT: &str = "queued for confirmation. You cannot see the outcome in this turn.";
 
 /// Most characters of a model error line that go to the log.
@@ -574,7 +645,7 @@ const LINT_READ_INSTRUCTIONS: &str =
 const LINT_EXPLAIN_ONLY: &str =
     "You can only explain the findings. You cannot change notes, so do not offer or promise a fix.";
 
-const LINT_ACTION_INSTRUCTIONS: &str = "Propose a fix only for the rules missing_property, orphan and unresolved_link, and only through propose_action. For every other rule, only explain the finding. Never set updated to clear stale_page.";
+const LINT_ACTION_INSTRUCTIONS: &str = "Propose a fix only for the rules missing_property, orphan and unresolved_link, and only through propose_action. For every other rule, only explain the finding. Never set updated to clear stale_page. A missing_property finding whose message says that the frontmatter does not parse is not a missing property: do not call propose_action for it, explain it, and show the corrected line (quotes around a value that has a colon). Running lint is the user's request for these fixes, so the rule to propose only what the user asked for does not hold back a fix for those three rules. Call propose_action right away for each fix: the app shows each one as a card, and the user confirms it there. Never write a list of proposed changes instead of calling the tool, and never ask the user to approve a change in the chat. After you call it, say in one line what you queued. If you did not call propose_action, never say that you queued or proposed a change. You have a small budget of tool rounds. Read only the pages that you need, and call propose_action for each fix as soon as you know it, together with your last reads. After the budget ends you can still call propose_action, but you cannot read.";
 
 /// The lint section: the fixed rules and the rendered report.
 fn lint_block(lint: &LintReport, tools: LintTools) -> String {
@@ -1443,6 +1514,223 @@ mod tests {
             "{results:?}"
         );
         assert_eq!(chats[0].tools, 5);
+    }
+
+    /// `MAX_TOOL_ROUNDS` replies that each ask for one search.
+    fn read_rounds() -> Vec<Script> {
+        (0..MAX_TOOL_ROUNDS)
+            .map(|i| {
+                calls(vec![call(
+                    &format!("c{i}"),
+                    "search",
+                    json!({"query": "standup"}),
+                )])
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_lint_run_can_still_propose_after_the_read_rounds_are_used_up() {
+        // A lint run reads many pages. The model must still be able to queue
+        // its fixes once the read rounds are gone, and not be pushed into the
+        // single-pass fallback.
+        let (rag, _dir) = rag_with(&vault()).await;
+        let mut script = read_rounds();
+        script.push(calls(vec![propose("p1", "/wiki/a")]));
+        script.push(text("done"));
+        let llm = FakeLlm::new(script);
+        let report = lint_report();
+        let run = try_ask_actions(&rag, &llm, &[], None, true, Some(&report))
+            .await
+            .unwrap();
+
+        assert_eq!(run.outcome.proposals.len(), 1);
+        assert_eq!(
+            run.outcome.text, "done",
+            "the loop answered, not the fallback"
+        );
+        assert!(!trail(&run.outcome).contains(&CAP_STEP));
+        let chats = llm.chats.lock().unwrap();
+        assert_eq!(chats.len(), MAX_TOOL_ROUNDS + 2);
+        assert_eq!(chats[MAX_TOOL_ROUNDS].tools, 1, "only propose_action");
+        assert_eq!(chats[MAX_TOOL_ROUNDS + 1].tools, 1, "still offered");
+        assert!(llm.asks.lock().unwrap().is_empty(), "no single-pass answer");
+    }
+
+    #[tokio::test]
+    async fn after_the_read_rounds_a_lint_run_cannot_read_again() {
+        let (rag, _dir) = rag_with(&vault()).await;
+        let mut script = read_rounds();
+        script.push(calls(vec![
+            call("late", "search", json!({"query": "standup"})),
+            propose("p1", "/wiki/a"),
+        ]));
+        script.push(text("done"));
+        let llm = FakeLlm::new(script);
+        let report = lint_report();
+        let run = try_ask_actions(&rag, &llm, &[], None, true, Some(&report))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            run.outcome.proposals.len(),
+            1,
+            "the propose call still runs"
+        );
+        let chats = llm.chats.lock().unwrap();
+        let results = tool_results(&chats[MAX_TOOL_ROUNDS + 1].messages);
+        let late = results.iter().find(|(id, _)| *id == "late").unwrap();
+        assert!(late.1.starts_with("error:"), "{late:?}");
+        assert!(late.1.contains("propose_action"), "{late:?}");
+    }
+
+    #[tokio::test]
+    async fn a_lint_run_that_keeps_calling_tools_after_the_cap_ends_in_the_cap_fallback() {
+        let (rag, _dir) = rag_with(&vault()).await;
+        let mut script = read_rounds();
+        for i in 0..3 {
+            script.push(calls(vec![propose(&format!("p{i}"), "/wiki/a")]));
+        }
+        let llm = FakeLlm::new(script);
+        let report = lint_report();
+        let run = try_ask_actions(&rag, &llm, &[], None, true, Some(&report))
+            .await
+            .unwrap();
+
+        assert_eq!(trail(&run.outcome).last(), Some(&CAP_STEP));
+        assert!(
+            run.outcome.proposals.is_empty(),
+            "the fallback proposes nothing"
+        );
+        assert_eq!(llm.asks.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_normal_turn_with_actions_keeps_the_toolless_cap_request() {
+        let (rag, _dir) = rag_with(&vault()).await;
+        // The model asks for one more search once no tool is offered.
+        let mut script = read_rounds();
+        script.push(calls(vec![call("late", "search", json!({"query": "x"}))]));
+        let llm = FakeLlm::new(script);
+        let run = try_ask_actions(&rag, &llm, &[], None, true, None)
+            .await
+            .unwrap();
+        assert_eq!(trail(&run.outcome).last(), Some(&CAP_STEP));
+        let chats = llm.chats.lock().unwrap();
+        assert_eq!(chats[MAX_TOOL_ROUNDS].tools, 0);
+    }
+
+    #[tokio::test]
+    async fn a_lint_run_without_actions_keeps_the_toolless_cap_request() {
+        let (rag, _dir) = rag_with(&vault()).await;
+        let mut script = read_rounds();
+        script.push(calls(vec![call("late", "search", json!({"query": "x"}))]));
+        let llm = FakeLlm::new(script);
+        let report = lint_report();
+        let run = try_ask_actions(&rag, &llm, &[], None, false, Some(&report))
+            .await
+            .unwrap();
+        assert_eq!(trail(&run.outcome).last(), Some(&CAP_STEP));
+        let chats = llm.chats.lock().unwrap();
+        assert_eq!(chats[MAX_TOOL_ROUNDS].tools, 0);
+    }
+
+    #[tokio::test]
+    async fn the_lint_prompt_with_actions_says_to_call_the_tool_and_not_to_ask_in_the_chat() {
+        // A model that lists "Proposed changes" in its answer and waits for
+        // the user to say "confirm" queues nothing, and no card appears.
+        let with = system_with_lint_actions(true).await;
+        assert!(
+            with.contains("Call propose_action right away for each fix"),
+            "{with}"
+        );
+        assert!(with.contains("the user confirms it there"), "{with}");
+        assert!(
+            with.contains("Never write a list of proposed changes instead of calling the tool"),
+            "{with}"
+        );
+        assert!(
+            with.contains("never ask the user to approve a change in the chat"),
+            "{with}"
+        );
+        let without = system_with_lint_actions(false).await;
+        assert!(
+            !without.contains("Call propose_action right away"),
+            "{without}"
+        );
+    }
+
+    #[test]
+    fn call_summary_counts_the_calls_by_name_in_the_order_of_first_use() {
+        let names: Vec<String> = ["search", "read_note", "search", "propose_action"]
+            .iter()
+            .map(|n| n.to_string())
+            .collect();
+        assert_eq!(
+            call_summary(&names),
+            "search=2, read_note=1, propose_action=1"
+        );
+        assert_eq!(call_summary(&[]), "none");
+    }
+
+    #[tokio::test]
+    async fn the_lint_prompt_counts_a_lint_run_as_the_request_for_the_fixes() {
+        // The general prompt says to propose only what the user asked for. A
+        // lint question does not name a fix, so a model that obeys that rule
+        // alone explains the findings, queues nothing, and may even claim
+        // that it queued something.
+        let with = system_with_lint_actions(true).await;
+        assert!(
+            with.contains("Running lint is the user's request for these fixes"),
+            "{with}"
+        );
+        assert!(
+            with.contains(
+                "If you did not call propose_action, never say that you queued or proposed a change"
+            ),
+            "{with}"
+        );
+        let without = system_with_lint_actions(false).await;
+        assert!(
+            !without.contains("Running lint is the user's request"),
+            "{without}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_lint_prompt_does_not_fix_a_parse_error_with_set_property() {
+        // `wiki check` reports a page whose frontmatter does not parse as a
+        // `missing_property` finding. Core refuses to edit a block that does
+        // not parse, so a set_property card for it can only fail.
+        let with = system_with_lint_actions(true).await;
+        assert!(
+            with.contains(
+                "A missing_property finding whose message says that the frontmatter does not parse"
+            ),
+            "{with}"
+        );
+        assert!(with.contains("do not call propose_action for it"), "{with}");
+        assert!(with.contains("show the corrected line"), "{with}");
+    }
+
+    #[tokio::test]
+    async fn the_lint_prompt_with_actions_names_the_round_budget() {
+        let with = system_with_lint_actions(true).await;
+        assert!(with.contains("small budget of tool rounds"), "{with}");
+        assert!(with.contains("together with your last reads"), "{with}");
+        let without = system_with_lint_actions(false).await;
+        assert!(!without.contains("budget of tool rounds"), "{without}");
+    }
+
+    async fn system_with_lint_actions(allow_actions: bool) -> String {
+        let (rag, _dir) = rag_with(&vault()).await;
+        let llm = FakeLlm::default();
+        let report = lint_report();
+        try_ask_actions(&rag, &llm, &[], None, allow_actions, Some(&report))
+            .await
+            .unwrap();
+        let chats = llm.chats.lock().unwrap();
+        chats[0].system.clone()
     }
 
     #[tokio::test]

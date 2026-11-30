@@ -425,6 +425,55 @@ async fn source_with_broken_frontmatter_is_a_problem() {
 }
 
 #[tokio::test]
+async fn a_page_whose_frontmatter_does_not_parse_gets_one_clear_finding() {
+    // A colon followed by a space in an unquoted YAML value breaks the whole
+    // block. Core then reads no property, and three "has no property"
+    // findings would send the author looking for a property that is there.
+    let (_d, vault) = vault_with(true).await;
+    add(
+        &vault,
+        "/wiki/p.md",
+        "---\nsummary: Mites: how to count them.\nsources: []\nupdated: 2026-11-30\n---\nBody\n",
+    )
+    .await;
+    add(&vault, "/wiki/index.md", "See [[p]].\n").await;
+    let report = vault.wiki_check().await.unwrap();
+    let missing: Vec<&WikiFinding> = of_rule(&report, WikiRule::MissingProperty)
+        .into_iter()
+        .filter(|f| f.path == VaultPath::new("/wiki/p.md"))
+        .collect();
+    assert_eq!(missing.len(), 1, "{missing:?}");
+    assert!(
+        missing[0].message.contains("frontmatter does not parse"),
+        "{}",
+        missing[0].message
+    );
+    assert!(
+        missing[0].message.contains("quotes"),
+        "{}",
+        missing[0].message
+    );
+    assert_eq!(missing[0].severity, Severity::Problem);
+}
+
+#[tokio::test]
+async fn a_page_with_no_frontmatter_still_gets_one_finding_for_each_missing_property() {
+    let (_d, vault) = vault_with(true).await;
+    add(&vault, "/wiki/p.md", "Body only\n").await;
+    add(&vault, "/wiki/index.md", "See [[p]].\n").await;
+    let report = vault.wiki_check().await.unwrap();
+    let missing: Vec<&WikiFinding> = of_rule(&report, WikiRule::MissingProperty)
+        .into_iter()
+        .filter(|f| f.path == VaultPath::new("/wiki/p.md"))
+        .collect();
+    assert_eq!(missing.len(), 3, "{missing:?}");
+    assert!(
+        missing.iter().all(|f| f.message.contains("has no")),
+        "{missing:?}"
+    );
+}
+
+#[tokio::test]
 async fn source_item_with_an_alias_resolves() {
     let (_d, vault) = vault_with(true).await;
     add(&vault, "/sources/s.md", "Text\n").await;

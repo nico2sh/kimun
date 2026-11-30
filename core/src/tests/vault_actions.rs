@@ -245,3 +245,47 @@ async fn remove_property_on_a_source_is_refused() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn create_refuses_frontmatter_that_does_not_parse_and_writes_nothing() {
+    let (dir, vault) = vault_with(false, false).await;
+    let p = VaultPath::new("page.md");
+    let err = vault
+        .apply_action(&VaultAction::CreateNote {
+            path: p.clone(),
+            text: "---\nsummary: Mites: how to count them.\n---\nBody\n".into(),
+        })
+        .await
+        .unwrap_err();
+    match err {
+        VaultError::InvalidProperty { key, message } => {
+            assert_eq!(key, "frontmatter");
+            assert!(message.contains("does not parse"), "{message}");
+            assert!(message.contains("quotes"), "{message}");
+        }
+        other => panic!("expected InvalidProperty, got {other:?}"),
+    }
+    assert!(!vault.exists(&p).await, "no file was written");
+    assert!(!dir.path().join("page.md").exists());
+}
+
+#[tokio::test]
+async fn create_accepts_quoted_frontmatter_and_a_note_without_frontmatter() {
+    let (_dir, vault) = vault_with(false, false).await;
+    vault
+        .apply_action(&VaultAction::CreateNote {
+            path: VaultPath::new("quoted.md"),
+            text: "---\nsummary: \"Mites: how to count them.\"\nsources: []\n---\nBody\n".into(),
+        })
+        .await
+        .unwrap();
+    vault
+        .apply_action(&VaultAction::CreateNote {
+            path: VaultPath::new("plain.md"),
+            text: "Just text: with a colon\n".into(),
+        })
+        .await
+        .unwrap();
+    assert!(vault.exists(&VaultPath::new("quoted.md")).await);
+    assert!(vault.exists(&VaultPath::new("plain.md")).await);
+}

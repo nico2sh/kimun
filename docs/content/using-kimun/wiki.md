@@ -189,11 +189,13 @@ A vault without a wiki declaration gets the first three rules. A wiki gets all o
 | `orphan` | A note that no other note links to. | problem |
 | `unresolved_link` | A link that points to no note. This is also a page that is missing. | problem |
 | `ambiguous_link` | A link that matches more than one note. | problem |
-| `missing_property` | A wiki page that lacks a required property. | problem |
+| `missing_property` | A wiki page that lacks a required property. A page whose properties do not parse gets one finding that says so. | problem |
 | `missing_source` | An item in the `sources` property of a page that names no note. | problem |
 | `source_modified` | A source whose text no longer matches its `content_hash`. | problem |
 | `stale_page` | A page with an `updated` date before the `ingested_at` date of a source that it cites. The same day is not stale. | problem |
 | `unstamped` | A source with no `content_hash`, so Kimün has nothing to compare. | info |
+
+Put quotes around a property value that has a colon and a space, such as `summary: "Mites: how to count them"`. Without the quotes, the whole properties block fails to parse. Kimün then reports one `missing_property` finding that says so.
 
 Give sources and wiki pages different names. If `/sources/bees` and `/wiki/bees` both exist, the link `[[bees]]` is ambiguous. Then the stale check cannot use that source.
 

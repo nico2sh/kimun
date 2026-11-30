@@ -4,6 +4,7 @@
 
 use crate::error::VaultError;
 use crate::nfs::VaultPath;
+use crate::note::properties::NoteProperties;
 use crate::note::{FrontmatterFormat, PropertyInput};
 use crate::NoteVault;
 
@@ -43,6 +44,17 @@ impl NoteVault {
         match action {
             VaultAction::CreateNote { path, text } => {
                 vault.ensure_not_protected(path).await?;
+                // A model writes the text. An unquoted value with a colon
+                // breaks the whole YAML block, and the page would then read
+                // as having no property at all. Refuse it before any write.
+                if !NoteProperties::new(text, FrontmatterFormat::Yaml).parses() {
+                    return Err(VaultError::InvalidProperty {
+                        key: "frontmatter".to_string(),
+                        message: "The frontmatter of the new note does not parse as YAML. \
+                                  Put quotes around a value that has a colon."
+                            .to_string(),
+                    });
+                }
                 vault.create_note(path, text).await?;
             }
             VaultAction::AppendNote { path, text } => {

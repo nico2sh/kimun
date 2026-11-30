@@ -54,3 +54,22 @@ Auto-apply, undo, overwrite and delete from Ask, tools the server calls back int
 - Slice 1 keeps the group state in `tui/src/ask/`, free of drawing code, so the GUI can share it under ADR 0049. When the GUI step starts, make sure that this reuse works.
 - Both frontends possibly lack a trail UI. Before slice 2, make sure that it exists, because lint progress needs it.
 - ADR 0067 needs an amendment for decisions 4, 5, 6, 8, and 12. The `adr/` directory is outside this worktree, in the main working copy. The slice 1 plan includes the ADR edit as a last task.
+
+## Amendment, 2026-11-30: lint decisions (slice 2)
+
+These decisions came from a second design interview. They settle the open part of decision 7 and change decision 13 and the open items.
+
+1. **Wire.** Lint uses one new optional request field, `lint`. It holds a fresh grouped report with the message of each finding. An older server ignores the field. The thread's cached vault context stays unchanged. When `lint` is present, the server uses it in place of `vault_context.check`, so the prompt never holds two lists of findings. The server adds a lint section to the prompt.
+2. **Caps.** The report has the count for every rule, up to 10 findings for each rule, and at most 50 findings in total. It says how many findings were left out, and the answer says so too. A lint run has no "continue". Each run starts fresh. The user fixes findings and runs lint again, and fixed findings drop out of the report.
+3. **Fresh check.** Every lint run runs `wiki check` again, off the UI thread, with a limit of 30 seconds. If the check runs out of time or fails, the turn fails with a plain message and nothing goes to the model.
+4. **Fixes in slice 2.** The model proposes fixes only for `missing_property` (set the property), `orphan` (append a link to an index page), and `unresolved_link` (create the missing page). For `ambiguous_link`, `source_modified`, `unstamped`, `stale_page`, and "claims the sources do not support", the model only explains. It never sets `updated` to clear `stale_page`, because that hides the problem. These rules get fixes in slice 3, with the "revise page" and stamp actions.
+5. **Entry points in the TUI.** A leader leaf `lint wiki` in the `+ask` group, which also shows in the palette. The exact word `lint` (trimmed, any case) in the question box also starts a lint run, but only in a vault with a wiki. In a vault without a wiki, the typed word is a normal question. The leaf in a vault without a wiki fails the turn with the plain message "This vault has no wiki. Lint needs a wiki.", because the wiki check is asynchronous and a flash would need a synchronous test. This replaces the flash that the interview proposed.
+6. **The GUI.** Slices 2 and 3 are TUI only. After them, one GUI slice builds the proposal card, the "Lint wiki" button, and the "Ingest" button together, on the same state module. This replaces the GUI buttons in the slice lists above.
+7. **The trail.** Slice 2 needs no trail UI. A lint turn shows its normal Thinking state. The open item about the trail is dropped. The trail stays a separate effort.
+8. **What the model judges.** The model explains the findings and reads the pages that the findings name, within the usual tool limits. It mentions a contradiction or a stale claim only if it sees one in those pages. There is no scan of the whole vault for contradictions. The answer says so.
+
+Rulings that follow from these decisions:
+
+- Regenerating a lint turn runs a fresh check and sends a fresh report.
+- The turn shows the question `Lint wiki`. The text sent to the server is a fixed instruction that tells the model to use the lint report and to say that the server cannot lint if it received no report. An older server that ignores `lint` then answers honestly and does not invent findings.
+- Plan: `specs/2026-11-30-ask-lint-slice-2-plan.md`.

@@ -78,7 +78,7 @@ fn propose_action_spec() -> ToolSpec {
             "properties": {
                 "kind": {"type": "string", "enum": ["create_note", "append_note", "rename_note", "set_property", "remove_property"]},
                 "path": {"type": "string", "description": "Path of the note to change or create."},
-                "text": {"type": "string", "description": "The note body (create_note) or the text to add at the end (append_note)."},
+                "text": {"type": "string", "description": "The note body (create_note) or the text to add at the end (append_note). If the body starts with YAML frontmatter between --- lines, put quotes around every value that has a colon, for example summary: \"A note: with a colon\"."},
                 "from": {"type": "string", "description": "Current path of the note (rename_note)."},
                 "to": {"type": "string", "description": "New path of the note (rename_note)."},
                 "key": {"type": "string", "description": "Property name (set_property, remove_property)."},
@@ -818,6 +818,21 @@ mod tests {
         let names: Vec<_> = tool_specs(true).iter().map(|s| s.name).collect();
         assert_eq!(names.len(), 5);
         assert_eq!(names[4], "propose_action");
+    }
+
+    #[test]
+    fn the_propose_action_text_field_tells_the_model_to_quote_yaml_values_with_a_colon() {
+        // An unquoted value such as `summary: Mites: how to count them` breaks
+        // the whole YAML block, so the page reads as having no property.
+        let specs = tool_specs(true);
+        let propose = specs.iter().find(|s| s.name == "propose_action").unwrap();
+        let text = propose.schema["properties"]["text"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(
+            text.contains("put quotes around every value that has a colon"),
+            "{text}"
+        );
     }
 
     #[test]
