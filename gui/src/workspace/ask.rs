@@ -86,13 +86,15 @@ use gpui_kit::{
     InteractiveElement as _, InteractiveText, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, ParentElement as _, Render, Role, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, StrikethroughStyle, Styled as _, StyledText, Subscription,
-    Window, div, point, px, rems,
+    Task, Window, div, point, px, rems,
 };
 use kimun_core::NoteVault;
 use kimun_core::nfs::VaultPath;
 use kimun_notes::ask::actions::{ActionGroup, GroupState, hidden_note};
+use kimun_notes::ask::lint::LintError;
 use kimun_notes::ask::session::{self, TurnRequest};
 use kimun_notes::ask::{AskSource, Thread, Turn, TurnStatus, jobs, markdown, save};
+use kimun_notes::logic::clip_flow::read_declaration;
 use kimun_notes::logic::input::{Key, KeyInput, Mods};
 use kimun_notes::logic::layout_tree::{Focus, Leaf};
 use kimun_notes::logic::leader_route::AskStep;
@@ -112,6 +114,9 @@ use crate::input;
 use crate::tasks;
 use crate::theme;
 
+/// The wiki read ended without an answer (its task was dropped).
+const WIKI_READ_STOPPED: &str = "Kimün could not read the wiki declaration.";
+
 /// Element ids, for tests.
 pub(crate) const ASK_ID: &str = "ask";
 pub(crate) const TURNS_ID: &str = "ask-turns";
@@ -122,6 +127,7 @@ pub(crate) const COPY_ID: &str = "ask-copy";
 pub(crate) const SAVE_ID: &str = "ask-save";
 pub(crate) const REGENERATE_ID: &str = "ask-regenerate";
 pub(crate) const NEW_ID: &str = "ask-new";
+pub(crate) const LINT_ID: &str = "ask-lint";
 /// The zoom / restore button: one id, its label follows the state.
 pub(crate) const ZOOM_ID: &str = "ask-zoom";
 /// The selected turn's `Sources (n)` toggle, and the part it expands.
@@ -297,7 +303,7 @@ pub(crate) struct Actions {
 }
 
 /// What the Thread asks of the workspace.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AskEvent {
     /// Copy the selected turn's answer.
     Copy,
@@ -314,6 +320,9 @@ pub(crate) enum AskEvent {
     /// regenerate), and a click on a citation names the source `[n]` of
     /// the selected turn: the Sources view follows.
     Input(Option<usize>),
+    /// A plain message for the user (the flash): a Lint run in a vault
+    /// that has no wiki.
+    Notice(String),
 }
 
 /// Where the keyboard goes when the view gets it (the TUI's
@@ -362,6 +371,10 @@ pub(crate) struct AskView {
     /// cleared.
     answers: HashMap<u64, DrawnAnswer>,
     tx: AppTx,
+    /// Whether the vault declares a wiki, as the last read found it: read
+    /// when the view opens, and again on each Lint request.
+    wiki: bool,
+    _wiki_read: Option<Task<()>>,
     _composer_events: Subscription,
 }
 
@@ -387,7 +400,7 @@ impl AskView {
                 cx.notify();
             }
         });
-        Self {
+        let mut view = Self {
             thread: Thread::default(),
             client: None,
             vault,
@@ -403,8 +416,83 @@ impl AskView {
             wide: false,
             answers: HashMap::new(),
             tx,
+            wiki: false,
+            _wiki_read: None,
             _composer_events: composer_events,
+        };
+        view.read_wiki(false, cx);
+        view
+    }
+
+    /// Read the wiki declaration off the UI thread and cache whether the
+    /// vault has one. With `then_lint`, a vault with a wiki then starts a
+    /// Lint run, and any other vault gets the plain message (a broken
+    /// declaration, the vault's own words).
+    fn read_wiki(&mut self, then_lint: bool, cx: &mut Context<Self>) {
+        let vault = self.vault.clone();
+        let read = tokio::spawn(async move { read_declaration(&vault).await });
+        self._wiki_read = Some(cx.spawn(async move |this, cx| {
+            let read = read
+                .await
+                .unwrap_or_else(|_| Err(WIKI_READ_STOPPED.to_string()));
+            this.update(cx, |view, cx| view.wiki_read(read, then_lint, cx))
+                .ok();
+        }));
+    }
+
+    fn wiki_read(&mut self, read: Result<bool, String>, then_lint: bool, cx: &mut Context<Self>) {
+        let declared = matches!(read, Ok(true));
+        if std::mem::replace(&mut self.wiki, declared) != declared {
+            cx.notify();
         }
+        if !then_lint {
+            return;
+        }
+        match read {
+            Ok(true) => self.submit_lint(cx),
+            Ok(false) => cx.emit(AskEvent::Notice(LintError::NoWiki.to_string())),
+            Err(message) => cx.emit(AskEvent::Notice(message)),
+        }
+    }
+
+    /// Lint the wiki (the button, leader `a l`): the declaration is read
+    /// again first, so a wiki declared since the view opened is found.
+    pub(crate) fn lint(&mut self, cx: &mut Context<Self>) {
+        if self.busy() {
+            return;
+        }
+        self.read_wiki(true, cx);
+    }
+
+    /// Start the Lint turn (the shared `session::submit_lint`).
+    fn submit_lint(&mut self, cx: &mut Context<Self>) {
+        if self.busy()
+            || !session::submit_lint(
+                &mut self.thread,
+                self.client.as_ref(),
+                Some(&self.vault),
+                &self.tx,
+            )
+        {
+            return;
+        }
+        self.follow_selected();
+        cx.emit(AskEvent::Input(None));
+        cx.notify();
+    }
+
+    /// Whether a turn waits for its answer or an action group runs.
+    fn busy(&self) -> bool {
+        self.thread
+            .turns()
+            .iter()
+            .any(|t| is_pending(t) || group_runs(t))
+    }
+
+    /// A Lint turn without a job (tests: the answer is sent by hand).
+    #[cfg(test)]
+    pub(crate) fn begin_lint_turn(&mut self) -> u64 {
+        self.thread.ask_lint()
     }
 
     /// Fold `sources` (the workspace's, over the vault) in: drawn beside
@@ -646,12 +734,15 @@ impl AskView {
         turn_id: u64,
         result: Result<(String, Vec<AskSource>), String>,
         actions: Option<ActionGroup>,
+        review: Vec<VaultPath>,
         cx: &mut Context<Self>,
     ) {
         let selected = self.thread.selected().map(|t| t.id) == Some(turn_id);
         let landed = match result {
             Ok((answer, sources)) => {
-                let done = self.thread.complete(turn_id, answer, sources, actions);
+                let done = self
+                    .thread
+                    .complete_with_review(turn_id, answer, sources, actions, &review);
                 // Accepted only: a stale id does no work.
                 if done && let Some(turn) = self.turn(turn_id) {
                     let drawn = DrawnAnswer::of(turn);
@@ -1296,6 +1387,13 @@ impl AskView {
                     .when_some(reason, |b, why| b.tooltip(why))
                     .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(AskEvent::New))),
             )
+            .when(self.wiki, |row| {
+                row.child(
+                    button(LINT_ID, "Lint wiki", !self.busy() && self.client.is_some())
+                        .when_some(reason, |b, why| b.tooltip(why))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.lint(cx))),
+                )
+            })
             .child(self.render_zoom_button(cx))
     }
 
@@ -1602,6 +1700,7 @@ impl Workspace {
             AskEvent::ToggleZoom => self.toggle_zoom(window, cx),
             AskEvent::Dismiss => self.focus_ask_composer(window, cx),
             AskEvent::Input(citation) => self.after_ask_input(*citation, window, cx),
+            AskEvent::Notice(text) => self.flash(text.clone(), cx),
         }
     }
 
@@ -1626,8 +1725,9 @@ impl Workspace {
         }
         match step {
             AskStep::Copy | AskStep::Save => None,
-            // The wiki check is a terminal feature in this slice.
-            AskStep::Lint => Some("lint wiki is only in the terminal app"),
+            // A vault with no wiki is answered with the plain message, not
+            // blocked here: the declaration is read when the step runs.
+            AskStep::Lint => self.ask_unavailable(),
             AskStep::Ingest => Some("ingest is only in the terminal app"),
             AskStep::Focus | AskStep::Source if self.ask_shown() => None,
             AskStep::Focus | AskStep::Source | AskStep::New | AskStep::Regenerate => {
@@ -1678,8 +1778,14 @@ impl Workspace {
             AskStep::Copy => self.copy_answer(cx),
             AskStep::Save => self.save_answer(cx),
             AskStep::Source => self.enter_ask(AskThen::Source, window, cx),
+            AskStep::Lint => {
+                self.enter_ask(AskThen::Composer, window, cx);
+                if let Some(view) = self.ask.clone() {
+                    view.update(cx, |view, cx| view.lint(cx));
+                }
+            }
             // Refused by `ask_block` above.
-            AskStep::Lint | AskStep::Ingest => {}
+            AskStep::Ingest => {}
         }
     }
 
@@ -1852,13 +1958,13 @@ impl Workspace {
                 turn_id,
                 result,
                 actions,
-                ..
+                review,
             } => {
                 let Some(view) = self.ask.clone() else {
                     return;
                 };
                 view.update(cx, |view, cx| {
-                    view.answer_ready(turn_id, result, actions, cx)
+                    view.answer_ready(turn_id, result, actions, review, cx)
                 });
                 let selected = view.read(cx).selected_id();
                 if self.ask_flow.answer_ready(turn_id, selected) {

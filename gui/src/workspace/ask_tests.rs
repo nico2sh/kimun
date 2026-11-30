@@ -33,9 +33,10 @@ use tokio::runtime::Runtime;
 
 use super::ask::{
     ASK_ID, AskView, BACK_ID, COMPOSER_DISABLED, COMPOSER_ID, COMPOSER_LABEL_ID, COMPOSER_TITLE,
-    COPIED, COPY_ID, LineKind, NEW_ID, REGENERATE_ID, RunStyle, SAVE_ID, SEND_ID, SOURCES_PART_ID,
-    SOURCES_TOGGLE_ID, THINKING, TURNS_ID, ZOOM_ID, answer_lines, card_confirm_id, card_dismiss_id,
-    card_hidden_id, card_id, card_row_id, turn_answer_id, turn_element_id, turn_status_id,
+    COPIED, COPY_ID, LINT_ID, LineKind, NEW_ID, REGENERATE_ID, RunStyle, SAVE_ID, SEND_ID,
+    SOURCES_PART_ID, SOURCES_TOGGLE_ID, THINKING, TURNS_ID, ZOOM_ID, answer_lines, card_confirm_id,
+    card_dismiss_id, card_hidden_id, card_id, card_row_id, turn_answer_id, turn_element_id,
+    turn_status_id,
 };
 use super::ask_sources::READER_ID;
 use super::files::row_id;
@@ -84,6 +85,8 @@ struct Stub {
     proposals: Mutex<VecDeque<(Vec<ProposedAction>, usize)>>,
     /// The `allow_actions` flag of each question.
     flags: Mutex<Vec<bool>>,
+    /// Whether each question came with a lint report.
+    lints: Mutex<Vec<bool>>,
 }
 
 impl Stub {
@@ -112,6 +115,10 @@ impl Stub {
 
     fn flags(&self) -> Vec<bool> {
         self.flags.lock().unwrap().clone()
+    }
+
+    fn lints(&self) -> Vec<bool> {
+        self.lints.lock().unwrap().clone()
     }
 
     fn asked(&self) -> Asked {
@@ -172,10 +179,11 @@ impl QueryTransport for Stub {
         context_size: Option<ContextSize>,
         _context: Option<&VaultContext>,
         allow_actions: bool,
-        _lint: Option<&LintReport>,
+        lint: Option<&LintReport>,
         _ingest: Option<&IngestSource>,
     ) -> Result<AnswerResult, RagError> {
         self.flags.lock().unwrap().push(allow_actions);
+        self.lints.lock().unwrap().push(lint.is_some());
         let mut result = self.ask(query, history, context_size).await?;
         if allow_actions
             && let Some((proposals, dropped)) = self.proposals.lock().unwrap().pop_front()
@@ -192,7 +200,21 @@ impl QueryTransport for Stub {
 /// A vault holding [`NOTES`], started on `a.md`, indexed; the Thread asks
 /// `stub` once the server can answer, which it now can.
 fn ready(cx: &mut TestAppContext, rt: &Runtime, stub: Arc<Stub>) -> (TestVault, Started) {
+    ready_with(cx, rt, stub, false)
+}
+
+/// [`ready`], the vault declaring a wiki first when `wiki`.
+fn ready_with(
+    cx: &mut TestAppContext,
+    rt: &Runtime,
+    stub: Arc<Stub>,
+    wiki: bool,
+) -> (TestVault, Started) {
     let v = rt.block_on(test_vault(NOTES, &[]));
+    if wiki {
+        rt.block_on(v.vault.wiki_init(kimun_core::WikiInitOptions::default()))
+            .unwrap();
+    }
     let started = open_started(
         cx,
         vault_start(&v, FirstNote::Note(path("a.md"))),
@@ -1604,4 +1626,122 @@ fn the_ask_job_allows_actions(cx: &mut TestAppContext) {
     let stub = Stub::with(vec![]);
     let (_v, _s, _id) = with_card(cx, &rt, stub.clone());
     assert_eq!(stub.flags(), [true]);
+}
+
+// ---- Lint wiki -----------------------------------------------------------------
+
+/// The plain message of a vault with no wiki (the terminal app's words).
+const NO_WIKI: &str = "This vault has no wiki. Lint needs a wiki.";
+
+/// Show the view and let the wiki read settle.
+fn open_view(s: &Started, rt: &Runtime, cx: &mut TestAppContext) {
+    press(s, "f6", cx);
+    drive(rt, cx, |cx| shown(s, cx));
+    rt.block_on(tokio::time::sleep(std::time::Duration::from_millis(50)));
+    cx.run_until_parked();
+}
+
+/// The Lint wiki button shows only in a vault that declares a wiki.
+#[gpui_kit::test]
+fn lint_wiki_shows_only_in_a_wiki_vault(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, plain) = ready_with(cx, &rt, Stub::with(Vec::new()), false);
+    open_view(&plain, &rt, cx);
+    assert!(!drawn_el(&plain, LINT_ID, cx));
+    let (_w, wiki) = ready_with(cx, &rt, Stub::with(Vec::new()), true);
+    open_view(&wiki, &rt, cx);
+    assert!(drawn_el(&wiki, LINT_ID, cx));
+}
+
+/// A click starts a Lint turn: it shows `Lint wiki` and the server gets a
+/// lint report.
+#[gpui_kit::test]
+fn clicking_lint_wiki_starts_a_lint_turn(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::with(Vec::new());
+    let (_v, started) = ready_with(cx, &rt, stub.clone(), true);
+    open_view(&started, &rt, cx);
+    click(&started, LINT_ID, cx);
+    drive(&rt, cx, |cx| {
+        !turns(&started, cx).is_empty() && !pending(&started, cx)
+    });
+    assert_eq!(turns(&started, cx)[0].0, "Lint wiki");
+    assert_eq!(stub.lints(), [true]);
+}
+
+/// The leader leaf `a l` runs the same code as the button.
+#[gpui_kit::test]
+fn the_lint_leaf_starts_a_lint_turn(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::with(Vec::new());
+    let (_v, started) = ready_with(cx, &rt, stub.clone(), true);
+    leader(&started, LeaderAction::AskLint, cx);
+    drive(&rt, cx, |cx| {
+        shown(&started, cx) && !turns(&started, cx).is_empty() && !pending(&started, cx)
+    });
+    assert_eq!(turns(&started, cx)[0].0, "Lint wiki");
+    assert_eq!(stub.lints(), [true]);
+}
+
+/// In a vault without a wiki the leaf starts nothing and says why.
+#[gpui_kit::test]
+fn the_lint_leaf_in_a_plain_vault_shows_the_plain_message(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::with(Vec::new());
+    let (_v, started) = ready_with(cx, &rt, stub.clone(), false);
+    leader(&started, LeaderAction::AskLint, cx);
+    drive(&rt, cx, |cx| started.flash(cx).is_some());
+    assert_eq!(started.flash(cx).as_deref(), Some(NO_WIKI));
+    assert!(turns(&started, cx).is_empty());
+    assert!(stub.asked().is_empty());
+}
+
+/// A wiki declared after the view opened is found when the user asks.
+#[gpui_kit::test]
+fn a_wiki_declared_after_opening_is_found_on_click(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::with(Vec::new());
+    let (v, started) = ready_with(cx, &rt, stub.clone(), false);
+    open_view(&started, &rt, cx);
+    assert!(!drawn_el(&started, LINT_ID, cx));
+    rt.block_on(v.vault.wiki_init(kimun_core::WikiInitOptions::default()))
+        .unwrap();
+    leader(&started, LeaderAction::AskLint, cx);
+    drive(&rt, cx, |cx| {
+        !turns(&started, cx).is_empty() && !pending(&started, cx)
+    });
+    assert_eq!(turns(&started, cx)[0].0, "Lint wiki");
+    assert_eq!(stub.lints(), [true]);
+    assert!(started.flash(cx).as_deref() != Some(NO_WIKI));
+    // The click found the wiki, so the button shows now.
+    assert!(drawn_el(&started, LINT_ID, cx));
+}
+
+/// While a turn waits for its answer the button is disabled.
+#[gpui_kit::test]
+fn lint_wiki_is_disabled_while_a_turn_runs(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, started) = ready_with(cx, &rt, Stub::with(Vec::new()), true);
+    open_view(&started, &rt, cx);
+    let disabled = |cx: &mut TestAppContext| {
+        cx.update_window(started.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.find(LINT_ID).disabled()
+        })
+        .unwrap()
+    };
+    assert_ne!(disabled(cx), Some(true));
+    type_in(&started, "why?", cx);
+    press(&started, "enter", cx);
+    // Before the runtime runs, the answer has not landed.
+    assert!(pending(&started, cx));
+    assert_eq!(disabled(cx), Some(true));
+    drive(&rt, cx, |cx| !pending(&started, cx));
+    assert_ne!(disabled(cx), Some(true));
 }
