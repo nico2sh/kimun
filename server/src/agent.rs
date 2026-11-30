@@ -658,7 +658,7 @@ const LINT_READ_INSTRUCTIONS: &str =
 const LINT_EXPLAIN_ONLY: &str =
     "You can only explain the findings. You cannot change notes, so do not offer or promise a fix.";
 
-const LINT_ACTION_INSTRUCTIONS: &str = "Propose a fix only for the rules missing_property, orphan and unresolved_link, and only through propose_action. For every other rule, only explain the finding. Never set updated to clear stale_page. Two exceptions to that rule: for an unstamped finding, call propose_action with kind stamp_sources. For an unresolved_link or an ambiguous_link finding, call propose_action with kind revise_note to change the link text, only when you are sure which note was meant. Only explain stale_page, source_modified and missing_source. A missing_property finding whose message says that the frontmatter does not parse is not a missing property: do not call propose_action for it, explain it, and show the corrected line (quotes around a value that has a colon). Running lint is the user's request for these fixes, so the rule to propose only what the user asked for does not hold back a fix for the rules above. Call propose_action right away for each fix: the app shows each one as a card, and the user confirms it there. Never write a list of proposed changes instead of calling the tool, and never ask the user to approve a change in the chat. After you call it, say in one line what you queued. If you did not call propose_action, never say that you queued or proposed a change. You have a small budget of tool rounds. Read only the pages that you need, and call propose_action for each fix as soon as you know it, together with your last reads. After the budget ends you can still call propose_action, but you cannot read.";
+const LINT_ACTION_INSTRUCTIONS: &str = "Propose a fix only for the rules missing_property, orphan and unresolved_link, and only through propose_action. For every other rule, only explain the finding. Never set updated to clear stale_page. The list of rules above has these additions: for an unstamped finding, call propose_action with kind stamp_sources. For an ambiguous_link finding, or an unresolved_link finding when you are sure which note was meant, call propose_action with kind revise_note to change the link text. For an unresolved_link finding you can also create the missing page with create_note, as before. Only explain stale_page, source_modified and missing_source. A missing_property finding whose message says that the frontmatter does not parse is not a missing property: do not call propose_action for it, explain it, and show the corrected line (quotes around a value that has a colon). Running lint is the user's request for these fixes, so the rule to propose only what the user asked for does not hold back a fix for these rules. Call propose_action right away for each fix: the app shows each one as a card, and the user confirms it there. Never write a list of proposed changes instead of calling the tool, and never ask the user to approve a change in the chat. After you call it, say in one line what you queued. If you did not call propose_action, never say that you queued or proposed a change. You have a small budget of tool rounds. Read only the pages that you need, and call propose_action for each fix as soon as you know it, together with your last reads. After the budget ends you can still call propose_action, but you cannot read.";
 
 /// The lint section: the fixed rules and the rendered report.
 fn lint_block(lint: &LintReport, tools: SectionTools) -> String {
@@ -2205,6 +2205,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_lint_additions_sentence_is_pinned_and_does_not_say_exception() {
+        let system = system_with_lint(None, Some(&lint_report())).await;
+        assert!(
+            system.contains("The list of rules above has these additions:"),
+            "{system}"
+        );
+        assert!(!system.contains("exceptions to that rule"), "{system}");
+    }
+
+    #[tokio::test]
+    async fn the_lint_explain_only_rules_are_pinned() {
+        let system = system_with_lint(None, Some(&lint_report())).await;
+        assert!(
+            system.contains("Only explain stale_page, source_modified and missing_source."),
+            "{system}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unresolved_link_can_still_be_fixed_by_creating_the_page() {
+        let system = system_with_lint(None, Some(&lint_report())).await;
+        assert!(
+            system.contains("create the missing page with create_note"),
+            "{system}"
+        );
+    }
+
+    #[tokio::test]
     async fn the_fallback_never_proposes_fixes_with_or_without_actions() {
         for allow in [false, true] {
             let (rag, _dir) = rag_with(&vault()).await;
@@ -2550,9 +2578,9 @@ mod tests {
     async fn the_lint_prompt_offers_stamp_and_link_fixes_and_keeps_the_explain_only_rules() {
         let system = system_with_lint(None, Some(&lint_report())).await;
         for sentence in [
-            "for an unstamped finding, call propose_action with kind stamp_sources",
-            "unresolved_link or an ambiguous_link finding, call propose_action with kind revise_note to change the link text, only when you are sure which note was meant",
+            "The list of rules above has these additions: for an unstamped finding, call propose_action with kind stamp_sources. For an ambiguous_link finding, or an unresolved_link finding when you are sure which note was meant, call propose_action with kind revise_note to change the link text.",
             "Only explain stale_page, source_modified and missing_source.",
+            "For an unresolved_link finding you can also create the missing page with create_note, as before.",
             // The old sentences stay.
             "Propose a fix only for the rules missing_property, orphan and unresolved_link, and only through propose_action. For every other rule, only explain the finding. Never set updated to clear stale_page.",
         ] {
