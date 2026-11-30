@@ -524,7 +524,7 @@ fn system_prompt(
     allow_actions: bool,
 ) -> String {
     let actions = if allow_actions {
-        "\nYou may call propose_action to suggest a change to the notes. Propose only what the user asked for, never repeat a proposal, and say in your answer what each proposal does. The user confirms each one; you cannot see the outcome."
+        "\nYou may call propose_action to suggest a change to the notes. Propose only what the user asked for, never repeat a proposal, and say in your answer what each proposal does. Propose the actions in the order they must run: create a note before you add to it. The user confirms the actions; you cannot see the outcome."
     } else {
         ""
     };

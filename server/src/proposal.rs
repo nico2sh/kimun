@@ -60,11 +60,48 @@ fn inside(path: &str, folder: &str) -> bool {
         .is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// Drops the proposals that touch the sources folder, then keeps at most
-/// [`MAX_PROPOSALS`], in order. Returns the kept list and how many were dropped.
+impl Proposal {
+    /// The note that this action needs to exist already, when it has one to
+    /// name. A rename is left out on purpose: renaming a note away and then
+    /// creating a new note at its old path is a valid order.
+    fn needs_existing(&self) -> Option<&str> {
+        match self {
+            Proposal::AppendNote { path, .. }
+            | Proposal::SetProperty { path, .. }
+            | Proposal::RemoveProperty { path, .. } => Some(path),
+            Proposal::CreateNote { .. } | Proposal::RenameNote { .. } => None,
+        }
+    }
+}
+
+/// Moves each create in front of the first earlier action that needs the same
+/// note to exist. The model can queue an append and then a create, for example
+/// when its first create call is rejected for a missing body. Run in that order,
+/// the append fails and the group stops. Everything else keeps its order.
+fn creates_first(proposals: Vec<Proposal>) -> Vec<Proposal> {
+    let mut ordered: Vec<Proposal> = Vec::with_capacity(proposals.len());
+    for p in proposals {
+        if let Proposal::CreateNote { path, .. } = &p {
+            let key = path_key(path);
+            let first_needing = ordered
+                .iter()
+                .position(|q| q.needs_existing().is_some_and(|n| path_key(n) == key));
+            if let Some(at) = first_needing {
+                ordered.insert(at, p);
+                continue;
+            }
+        }
+        ordered.push(p);
+    }
+    ordered
+}
+
+/// Puts each create before the actions that need its note, drops the proposals
+/// that touch the sources folder, then keeps at most [`MAX_PROPOSALS`], in
+/// order. Returns the kept list and how many were dropped.
 pub fn filter(proposals: Vec<Proposal>, sources_folder: Option<&str>) -> (Vec<Proposal>, usize) {
     let total = proposals.len();
-    let kept: Vec<Proposal> = proposals
+    let kept: Vec<Proposal> = creates_first(proposals)
         .into_iter()
         .filter(|p| match sources_folder {
             Some(folder) => !p.paths().into_iter().any(|path| inside(path, folder)),
@@ -110,6 +147,69 @@ mod tests {
         // What the server sends is exactly the fixture, field names included.
         let fixture: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
         assert_eq!(serde_json::to_value(&parsed).unwrap(), fixture);
+    }
+
+    fn append(path: &str) -> Proposal {
+        Proposal::AppendNote {
+            path: path.into(),
+            text: "t".into(),
+        }
+    }
+
+    fn set(path: &str) -> Proposal {
+        Proposal::SetProperty {
+            path: path.into(),
+            key: "k".into(),
+            value: "v".into(),
+        }
+    }
+
+    #[test]
+    fn a_create_moves_before_an_earlier_append_to_the_same_note() {
+        // The model's first create call can be rejected, so its retry arrives
+        // after the append. The append would fail on a note that does not exist.
+        let (kept, dropped) = filter(vec![append("test.md"), create("test.md")], None);
+        assert_eq!(kept, vec![create("test.md"), append("test.md")]);
+        assert_eq!(dropped, 0);
+    }
+
+    #[test]
+    fn a_create_moves_before_the_first_earlier_action_on_its_note() {
+        let (kept, _) = filter(vec![set("a.md"), append("a.md"), create("a.md")], None);
+        assert_eq!(kept, vec![create("a.md"), set("a.md"), append("a.md")]);
+    }
+
+    #[test]
+    fn the_match_ignores_case_a_leading_slash_and_the_extension() {
+        let (kept, _) = filter(vec![append("/Notes/A.md"), create("notes/a")], None);
+        assert_eq!(kept, vec![create("notes/a"), append("/Notes/A.md")]);
+    }
+
+    #[test]
+    fn a_create_stays_after_actions_on_other_notes() {
+        let (kept, _) = filter(vec![append("b.md"), create("a.md"), append("a.md")], None);
+        assert_eq!(kept, vec![append("b.md"), create("a.md"), append("a.md")]);
+    }
+
+    #[test]
+    fn a_create_stays_after_a_rename_from_the_same_path() {
+        // Rename away, then create a new note at the old path: a valid order.
+        let rename = Proposal::RenameNote {
+            from: "a.md".into(),
+            to: "b.md".into(),
+        };
+        let (kept, _) = filter(vec![rename.clone(), create("a.md")], None);
+        assert_eq!(kept, vec![rename, create("a.md")]);
+    }
+
+    #[test]
+    fn the_order_is_fixed_before_the_cap_cuts_the_list() {
+        let mut list: Vec<Proposal> = (0..MAX_PROPOSALS).map(|_| append("x.md")).collect();
+        list.push(create("x.md"));
+        let (kept, dropped) = filter(list, None);
+        assert_eq!(kept.len(), MAX_PROPOSALS);
+        assert_eq!(kept[0], create("x.md"), "the create survives the cap");
+        assert_eq!(dropped, 1);
     }
 
     #[test]
