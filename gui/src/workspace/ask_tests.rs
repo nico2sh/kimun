@@ -1633,12 +1633,21 @@ fn the_ask_job_allows_actions(cx: &mut TestAppContext) {
 /// The plain message of a vault with no wiki (the terminal app's words).
 const NO_WIKI: &str = "This vault has no wiki. Lint needs a wiki.";
 
+/// Whether every wiki read of the view has landed.
+fn wiki_settled(s: &Started, cx: &TestAppContext) -> bool {
+    view(s, cx).read_with(cx, |view, _| view.wiki_settled())
+}
+
+/// Drive until the wiki reads have landed.
+fn settle_wiki(s: &Started, rt: &Runtime, cx: &mut TestAppContext) {
+    drive(rt, cx, |cx| wiki_settled(s, cx));
+}
+
 /// Show the view and let the wiki read settle.
 fn open_view(s: &Started, rt: &Runtime, cx: &mut TestAppContext) {
     press(s, "f6", cx);
     drive(rt, cx, |cx| shown(s, cx));
-    rt.block_on(tokio::time::sleep(std::time::Duration::from_millis(50)));
-    cx.run_until_parked();
+    settle_wiki(s, rt, cx);
 }
 
 /// The Lint wiki button shows only in a vault that declares a wiki.
@@ -1682,6 +1691,7 @@ fn the_lint_leaf_starts_a_lint_turn(cx: &mut TestAppContext) {
     drive(&rt, cx, |cx| {
         shown(&started, cx) && !turns(&started, cx).is_empty() && !pending(&started, cx)
     });
+    settle_wiki(&started, &rt, cx);
     assert_eq!(turns(&started, cx)[0].0, "Lint wiki");
     assert_eq!(stub.lints(), [true]);
 }
@@ -1700,9 +1710,10 @@ fn the_lint_leaf_in_a_plain_vault_shows_the_plain_message(cx: &mut TestAppContex
     assert!(stub.asked().is_empty());
 }
 
-/// A wiki declared after the view opened is found when the user asks.
+/// A wiki declared after the view opened is found when lint is asked for
+/// (the leaf reads the declaration again).
 #[gpui_kit::test]
-fn a_wiki_declared_after_opening_is_found_on_click(cx: &mut TestAppContext) {
+fn a_wiki_declared_after_opening_is_found_when_lint_is_asked(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
     let stub = Stub::with(Vec::new());
@@ -1718,7 +1729,8 @@ fn a_wiki_declared_after_opening_is_found_on_click(cx: &mut TestAppContext) {
     assert_eq!(turns(&started, cx)[0].0, "Lint wiki");
     assert_eq!(stub.lints(), [true]);
     assert!(started.flash(cx).as_deref() != Some(NO_WIKI));
-    // The click found the wiki, so the button shows now.
+    // The request found the wiki, so the button shows now.
+    settle_wiki(&started, &rt, cx);
     assert!(drawn_el(&started, LINT_ID, cx));
 }
 
@@ -1744,4 +1756,37 @@ fn lint_wiki_is_disabled_while_a_turn_runs(cx: &mut TestAppContext) {
     assert_eq!(disabled(cx), Some(true));
     drive(&rt, cx, |cx| !pending(&started, cx));
     assert_ne!(disabled(cx), Some(true));
+}
+
+/// A wiki applied in Preferences (the window's views load again) shows the
+/// button without the user asking for lint.
+#[gpui_kit::test]
+fn a_wiki_applied_in_preferences_shows_the_button(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (v, started) = ready_with(cx, &rt, Stub::with(Vec::new()), false);
+    open_view(&started, &rt, cx);
+    assert!(!drawn_el(&started, LINT_ID, cx));
+    rt.block_on(v.vault.wiki_init(kimun_core::WikiInitOptions::default()))
+        .unwrap();
+    // The handler of `PreferencesEvent::Reindexed`.
+    started.workspace.update(cx, |w, cx| w.index_rebuilt(cx));
+    settle_wiki(&started, &rt, cx);
+    assert!(drawn_el(&started, LINT_ID, cx));
+}
+
+/// Showing the view again reads the declaration again, so a wiki made by
+/// other means appears too.
+#[gpui_kit::test]
+fn showing_the_view_again_finds_a_wiki_made_meanwhile(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (v, started) = ready_with(cx, &rt, Stub::with(Vec::new()), false);
+    open_view(&started, &rt, cx);
+    assert!(!drawn_el(&started, LINT_ID, cx));
+    rt.block_on(v.vault.wiki_init(kimun_core::WikiInitOptions::default()))
+        .unwrap();
+    leader(&started, LeaderAction::AskFocus, cx);
+    settle_wiki(&started, &rt, cx);
+    assert!(drawn_el(&started, LINT_ID, cx));
 }

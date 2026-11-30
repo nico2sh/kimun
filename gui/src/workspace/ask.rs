@@ -374,7 +374,10 @@ pub(crate) struct AskView {
     /// Whether the vault declares a wiki, as the last read found it: read
     /// when the view opens, and again on each Lint request.
     wiki: bool,
-    _wiki_read: Option<Task<()>>,
+    /// The reads under way (each lands on its own: a refresh never drops
+    /// a lint request's read). Emptied when the last one lands.
+    _wiki_reads: Vec<Task<()>>,
+    wiki_pending: usize,
     _composer_events: Subscription,
 }
 
@@ -417,7 +420,8 @@ impl AskView {
             answers: HashMap::new(),
             tx,
             wiki: false,
-            _wiki_read: None,
+            _wiki_reads: Vec::new(),
+            wiki_pending: 0,
             _composer_events: composer_events,
         };
         view.read_wiki(false, cx);
@@ -431,13 +435,32 @@ impl AskView {
     fn read_wiki(&mut self, then_lint: bool, cx: &mut Context<Self>) {
         let vault = self.vault.clone();
         let read = tokio::spawn(async move { read_declaration(&vault).await });
-        self._wiki_read = Some(cx.spawn(async move |this, cx| {
+        self.wiki_pending += 1;
+        self._wiki_reads.push(cx.spawn(async move |this, cx| {
             let read = read
                 .await
                 .unwrap_or_else(|_| Err(WIKI_READ_STOPPED.to_string()));
-            this.update(cx, |view, cx| view.wiki_read(read, then_lint, cx))
-                .ok();
+            this.update(cx, |view, cx| {
+                view.wiki_pending -= 1;
+                if view.wiki_pending == 0 {
+                    view._wiki_reads.clear();
+                }
+                view.wiki_read(read, then_lint, cx)
+            })
+            .ok();
         }));
+    }
+
+    /// Read the declaration again, off the UI thread: the vault's wiki may
+    /// have changed (applied in Preferences, or by other means).
+    pub(crate) fn refresh_wiki(&mut self, cx: &mut Context<Self>) {
+        self.read_wiki(false, cx);
+    }
+
+    /// Whether every wiki read has landed (tests).
+    #[cfg(test)]
+    pub(crate) fn wiki_settled(&self) -> bool {
+        self.wiki_pending == 0
     }
 
     fn wiki_read(&mut self, read: Result<bool, String>, then_lint: bool, cx: &mut Context<Self>) {
@@ -1799,6 +1822,9 @@ impl Workspace {
         if self.closing != Closing::Open {
             return;
         }
+        // The vault's wiki may have changed since the last read: the
+        // Lint button follows.
+        view.update(cx, |view, cx| view.refresh_wiki(cx));
         match then {
             AskThen::Composer => view.update(cx, |view, cx| view.want_composer(cx)),
             AskThen::New => {
