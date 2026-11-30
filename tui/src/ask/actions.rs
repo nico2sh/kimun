@@ -148,6 +148,9 @@ fn label(action: &VaultAction) -> String {
         VaultAction::RemoveProperty { path, key } => {
             format!("Remove {key} from {}", path.to_bare_string())
         }
+        // Placeholder labels until the ingest plan's TUI task replaces them.
+        VaultAction::ReviseNote { path, .. } => format!("Revise {}", path.to_bare_string()),
+        VaultAction::StampSources => "Stamp sources".to_string(),
     }
 }
 

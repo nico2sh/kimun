@@ -72,17 +72,20 @@ fn propose_action_spec() -> ToolSpec {
                       confirms. Call it once per change. Give only the fields the kind \
                       needs: create_note and append_note take path and text; rename_note \
                       takes from and to; set_property takes path, key and value; \
-                      remove_property takes path and key.",
+                      remove_property takes path and key; revise_note takes path, old and new \
+                      (old is replaced once by new); stamp_sources takes nothing.",
         schema: json!({
             "type": "object",
             "properties": {
-                "kind": {"type": "string", "enum": ["create_note", "append_note", "rename_note", "set_property", "remove_property"]},
+                "kind": {"type": "string", "enum": ["create_note", "append_note", "rename_note", "set_property", "remove_property", "revise_note", "stamp_sources"]},
                 "path": {"type": "string", "description": "Path of the note to change or create."},
                 "text": {"type": "string", "description": "The note body (create_note) or the text to add at the end (append_note). If the body starts with YAML frontmatter between --- lines, put quotes around every value that has a colon, for example summary: \"A note: with a colon\"."},
                 "from": {"type": "string", "description": "Current path of the note (rename_note)."},
                 "to": {"type": "string", "description": "New path of the note (rename_note)."},
                 "key": {"type": "string", "description": "Property name (set_property, remove_property)."},
-                "value": {"type": "string", "description": "Property value (set_property)."}
+                "value": {"type": "string", "description": "Property value (set_property)."},
+                "old": {"type": "string", "description": "The exact text to replace, once (revise_note)."},
+                "new": {"type": "string", "description": "The replacement text (revise_note)."}
             },
             "required": ["kind"]
         }),
@@ -274,6 +277,13 @@ fn parse_proposal(args: &Value) -> Result<Proposal, String> {
             path: required_str(args, "path")?,
             key: required_str(args, "key")?,
         },
+        "revise_note" => Proposal::ReviseNote {
+            path: required_str(args, "path")?,
+            old: required_str(args, "old")?,
+            // An empty `new` deletes the text, so it is not required.
+            new: str_arg(args, "new")?.unwrap_or_default(),
+        },
+        "stamp_sources" => Proposal::StampSources,
         other => return Err(format!("unknown action kind `{other}`")),
     })
 }
@@ -899,6 +909,61 @@ mod tests {
         assert!(err.contains("argument `value` is required"), "{err}");
         let err = parse_call("propose_action", &json!({})).unwrap_err();
         assert!(err.contains("argument `kind` is required"), "{err}");
+    }
+
+    #[test]
+    fn parse_call_reads_a_revise_note_and_a_stamp_sources() {
+        let ToolCall::Propose(got) = parse_call(
+            "propose_action",
+            &json!({"kind": "revise_note", "path": "a.md", "old": "x", "new": "y"}),
+        )
+        .unwrap() else {
+            panic!("not a proposal");
+        };
+        assert_eq!(
+            got,
+            Proposal::ReviseNote {
+                path: "a.md".into(),
+                old: "x".into(),
+                new: "y".into(),
+            }
+        );
+        let ToolCall::Propose(got) =
+            parse_call("propose_action", &json!({"kind": "stamp_sources"})).unwrap()
+        else {
+            panic!("not a proposal");
+        };
+        assert_eq!(got, Proposal::StampSources);
+    }
+
+    #[test]
+    fn a_revise_note_without_old_is_an_error_that_names_old() {
+        let err = parse_call(
+            "propose_action",
+            &json!({"kind": "revise_note", "path": "a.md", "new": "y"}),
+        )
+        .unwrap_err();
+        assert!(err.contains("error:") || err.contains("`old`"), "{err}");
+        assert!(err.contains("old"), "{err}");
+    }
+
+    #[test]
+    fn a_revise_note_with_an_empty_new_is_accepted() {
+        let ToolCall::Propose(got) = parse_call(
+            "propose_action",
+            &json!({"kind": "revise_note", "path": "a.md", "old": "x", "new": ""}),
+        )
+        .unwrap() else {
+            panic!("not a proposal");
+        };
+        assert_eq!(
+            got,
+            Proposal::ReviseNote {
+                path: "a.md".into(),
+                old: "x".into(),
+                new: String::new(),
+            }
+        );
     }
 
     #[test]

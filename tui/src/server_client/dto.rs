@@ -560,7 +560,10 @@ mod tests {
             r#"{{"answer":"a","sources":[],"proposals":{PROPOSAL_FIXTURE}}}"#
         ))
         .unwrap();
-        assert_eq!(r.proposals_dropped, 0, "every kind parses");
+        // The fixture also holds `revise_note` and `stamp_sources`, which the
+        // mirror enum does not know yet, so they count as dropped. Task 4 of
+        // the ingest plan adds the variants and replaces this with 0.
+        assert_eq!(r.proposals_dropped, 2, "the two new kinds are dropped");
         assert_eq!(
             r.proposals,
             vec![

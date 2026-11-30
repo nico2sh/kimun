@@ -33,6 +33,14 @@ pub enum Proposal {
         path: String,
         key: String,
     },
+    /// Replaces `old` with `new` once in a page.
+    ReviseNote {
+        path: String,
+        old: String,
+        new: String,
+    },
+    /// Stamps the sources the answer used into the wiki.
+    StampSources,
 }
 
 impl Proposal {
@@ -42,7 +50,9 @@ impl Proposal {
             Proposal::CreateNote { path, .. }
             | Proposal::AppendNote { path, .. }
             | Proposal::SetProperty { path, .. }
-            | Proposal::RemoveProperty { path, .. } => vec![path],
+            | Proposal::RemoveProperty { path, .. }
+            | Proposal::ReviseNote { path, .. } => vec![path],
+            Proposal::StampSources => vec![],
             Proposal::RenameNote { from, to } => vec![from, to],
         }
     }
@@ -68,8 +78,11 @@ impl Proposal {
         match self {
             Proposal::AppendNote { path, .. }
             | Proposal::SetProperty { path, .. }
-            | Proposal::RemoveProperty { path, .. } => Some(path),
-            Proposal::CreateNote { .. } | Proposal::RenameNote { .. } => None,
+            | Proposal::RemoveProperty { path, .. }
+            | Proposal::ReviseNote { path, .. } => Some(path),
+            Proposal::CreateNote { .. } | Proposal::RenameNote { .. } | Proposal::StampSources => {
+                None
+            }
         }
     }
 }
@@ -132,7 +145,7 @@ mod tests {
     #[test]
     fn the_shared_fixture_holds_every_kind_in_the_wire_form() {
         let parsed: Vec<Proposal> = serde_json::from_str(FIXTURE).unwrap();
-        let mut kinds = [false; 5];
+        let mut kinds = [false; 7];
         for p in &parsed {
             let n = match p {
                 Proposal::CreateNote { .. } => 0,
@@ -140,10 +153,12 @@ mod tests {
                 Proposal::RenameNote { .. } => 2,
                 Proposal::SetProperty { .. } => 3,
                 Proposal::RemoveProperty { .. } => 4,
+                Proposal::ReviseNote { .. } => 5,
+                Proposal::StampSources => 6,
             };
             kinds[n] = true;
         }
-        assert_eq!(kinds, [true; 5], "the fixture holds every kind");
+        assert_eq!(kinds, [true; 7], "the fixture holds every kind");
         // What the server sends is exactly the fixture, field names included.
         let fixture: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
         assert_eq!(serde_json::to_value(&parsed).unwrap(), fixture);
@@ -272,5 +287,33 @@ mod tests {
         let (kept, dropped) = filter(p, Some("sources"));
         assert_eq!(dropped, 1);
         assert_eq!(kept, vec![create("c.md"), create("a.md"), create("b.md")]);
+    }
+
+    fn revise(path: &str) -> Proposal {
+        Proposal::ReviseNote {
+            path: path.into(),
+            old: "a".into(),
+            new: "b".into(),
+        }
+    }
+
+    #[test]
+    fn filter_drops_a_revise_inside_the_sources_folder() {
+        let (kept, dropped) = filter(vec![revise("sources/a.md")], Some("sources/"));
+        assert!(kept.is_empty());
+        assert_eq!(dropped, 1);
+    }
+
+    #[test]
+    fn a_create_moves_before_an_earlier_revise_of_the_same_page() {
+        let (kept, _) = filter(vec![revise("a.md"), create("a.md")], None);
+        assert_eq!(kept, vec![create("a.md"), revise("a.md")]);
+    }
+
+    #[test]
+    fn stamp_sources_has_no_paths_so_the_sources_filter_keeps_it() {
+        let (kept, dropped) = filter(vec![Proposal::StampSources], Some("sources/"));
+        assert_eq!(kept, vec![Proposal::StampSources]);
+        assert_eq!(dropped, 0);
     }
 }

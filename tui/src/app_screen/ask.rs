@@ -206,9 +206,13 @@ fn action_notices(group: &ActionGroup, results: &[(usize, Result<(), String>)]) 
                     to: to.clone(),
                 }));
             }
-            VaultAction::SetProperty { path, .. } | VaultAction::RemoveProperty { path, .. } => {
+            VaultAction::SetProperty { path, .. }
+            | VaultAction::RemoveProperty { path, .. }
+            | VaultAction::ReviseNote { path, .. } => {
                 notices.push(AppMessage::NoteReloadFromDisk(path.clone()));
             }
+            // Task 4/5 of the ingest plan give stamping its own notice.
+            VaultAction::StampSources => {}
         }
     }
     notices
