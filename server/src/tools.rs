@@ -86,7 +86,7 @@ fn propose_action_spec() -> ToolSpec {
                 "to": {"type": "string", "description": "New path of the note (rename_note)."},
                 "key": {"type": "string", "description": "Property name (set_property, remove_property, add_to_list)."},
                 "value": {"type": "string", "description": "Property value (set_property)."},
-                "item": {"type": "string", "description": "The one item to add to the list (add_to_list)."},
+                "item": {"type": "string", "description": "One item to add to a list property (add_to_list), for example [[name]]. Send it without quote marks."},
                 "old": {"type": "string", "description": "The exact text to replace. It must appear once in the page, copied as it is in the page (revise_note)."},
                 "new": {"type": "string", "description": "The replacement text. An empty string deletes the old text (revise_note)."}
             },
