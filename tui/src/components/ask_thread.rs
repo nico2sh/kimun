@@ -2575,10 +2575,9 @@ mod ingest_tests {
         deliver(&mut p, &mut rx).await;
         let calls = stub.calls.lock().unwrap();
         assert_eq!(calls.len(), 1);
-        assert!(
-            calls[0]
-                .0
-                .starts_with("Ingest the source \"bees\": Bees sting.")
+        assert_eq!(
+            calls[0].0,
+            "Ingest the source \"bees\": Bees sting. If you received no ingest source, say that the server cannot ingest."
         );
         assert!(calls[0].1, "the server may propose");
         assert_eq!(calls[0].2.as_ref().unwrap().text, "Bees sting.");

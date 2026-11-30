@@ -39,7 +39,8 @@ pub enum Proposal {
         old: String,
         new: String,
     },
-    /// Stamps the sources the answer used into the wiki.
+    /// Stamps every source in the sources folder that has no content hash
+    /// yet.
     StampSources,
 }
 

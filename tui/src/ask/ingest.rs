@@ -83,7 +83,9 @@ pub async fn read_source(vault: &NoteVault, path: &VaultPath) -> Result<IngestSo
     })
 }
 
-/// The question that retrieves the wiki pages near the source.
+/// The question that retrieves the wiki pages near the source. Its last
+/// sentence covers a server too old to read the `ingest` field: the model then
+/// sees only this question and says so instead of making up a summary.
 pub fn retrieval_question(source: &IngestSource) -> String {
     let excerpt: String = source
         .text
@@ -91,7 +93,11 @@ pub fn retrieval_question(source: &IngestSource) -> String {
         .take(EXCERPT_CHARS)
         .map(|c| if c.is_whitespace() { ' ' } else { c })
         .collect();
-    format!("Ingest the source \"{}\": {}", source.title, excerpt.trim())
+    format!(
+        "Ingest the source \"{}\": {} If you received no ingest source, say that the server cannot ingest.",
+        source.title,
+        excerpt.trim()
+    )
 }
 
 /// Whether `path` is a note inside the sources folder of the wiki.
@@ -265,7 +271,11 @@ mod tests {
         let q = retrieval_question(&source);
         assert!(q.starts_with("Ingest the source \"Bees\": line one line two xxx"));
         assert!(!q.contains('\n'));
-        let excerpt = q.strip_prefix("Ingest the source \"Bees\": ").unwrap();
+        let excerpt = q
+            .strip_prefix("Ingest the source \"Bees\": ")
+            .unwrap()
+            .strip_suffix(" If you received no ingest source, say that the server cannot ingest.")
+            .expect("the old-server sentence ends the question");
         assert_eq!(excerpt.chars().count(), EXCERPT_CHARS);
     }
 

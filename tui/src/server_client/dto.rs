@@ -551,7 +551,7 @@ mod tests {
     }
 
     /// The ingest source in the wire form. The server test
-    /// `the_ingest_fixture_parses_on_both_sides` (server/src/ingest.rs) reads
+    /// `the_shared_fixture_parses_and_keeps_every_field` (server/src/ingest.rs) reads
     /// the same file, so a field renamed on one side only fails a test.
     const INGEST_FIXTURE: &str = include_str!("../../../server/src/ingest_fixture.json");
 

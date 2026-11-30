@@ -641,6 +641,19 @@ The lint report needs no [n] citation. A claim about the content of a page that 
 #[cfg(test)]
 const LINT_CITATION_RULE: &str = "The lint report needs no [n] citation. A claim about the content of a page that you read still needs one.";
 
+/// The first sentence of [`LINT_ACTION_INSTRUCTIONS`]: the fixable and the
+/// explain-only rules.
+#[cfg(test)]
+const LINT_FIRST_SENTENCE: &str = "Propose a fix only for the rules missing_property, orphan, unresolved_link, unstamped and ambiguous_link, and only through propose_action, and only explain the findings of stale_page, source_modified, missing_source and every other rule.";
+
+/// The sentence of [`LINT_ACTION_INSTRUCTIONS`] that lists the call kinds.
+#[cfg(test)]
+const LINT_KINDS_SENTENCE: &str = "Call propose_action with these kinds: set_property for missing_property, append_note for orphan to add a link to the page on an index page, stamp_sources for unstamped, and revise_note for ambiguous_link to change the link text.";
+
+/// The sentence of [`LINT_ACTION_INSTRUCTIONS`] for an unresolved link.
+#[cfg(test)]
+const LINT_CREATE_SENTENCE: &str = "For an unresolved_link finding, call propose_action with kind revise_note to change the link text when you are sure which note was meant, or call propose_action with kind create_note to create the missing page.";
+
 /// What the model can do while it reads a lint or ingest section.
 #[derive(Clone, Copy, PartialEq)]
 enum SectionTools {
@@ -658,7 +671,12 @@ const LINT_READ_INSTRUCTIONS: &str =
 const LINT_EXPLAIN_ONLY: &str =
     "You can only explain the findings. You cannot change notes, so do not offer or promise a fix.";
 
-const LINT_ACTION_INSTRUCTIONS: &str = "Propose a fix only for the rules missing_property, orphan and unresolved_link, and only through propose_action. For every other rule, only explain the finding. Never set updated to clear stale_page. The list of rules above has these additions: for an unstamped finding, call propose_action with kind stamp_sources. For an ambiguous_link finding, or an unresolved_link finding when you are sure which note was meant, call propose_action with kind revise_note to change the link text. For an unresolved_link finding you can also create the missing page with create_note, as before. Only explain stale_page, source_modified and missing_source. A missing_property finding whose message says that the frontmatter does not parse is not a missing property: do not call propose_action for it, explain it, and show the corrected line (quotes around a value that has a colon). Running lint is the user's request for these fixes, so the rule to propose only what the user asked for does not hold back a fix for these rules. Call propose_action right away for each fix: the app shows each one as a card, and the user confirms it there. Never write a list of proposed changes instead of calling the tool, and never ask the user to approve a change in the chat. After you call it, say in one line what you queued. If you did not call propose_action, never say that you queued or proposed a change. You have a small budget of tool rounds. Read only the pages that you need, and call propose_action for each fix as soon as you know it, together with your last reads. After the budget ends you can still call propose_action, but you cannot read.";
+/// How to propose a revise so that it applies: `old` must match the page text.
+const REVISE_RULE: &str = "When you call propose_action with kind revise_note, keep old short and copy it exactly from one line of body text as the page shows it, never from a heading or a frontmatter line. To add text, call propose_action with kind append_note instead. Propose the revise_note calls after the create_note and append_note calls of the same group, because a failed revise stops the group.";
+
+/// The lint rules when the model can propose fixes. [`lint_block`] puts
+/// [`REVISE_RULE`] after them.
+const LINT_ACTION_INSTRUCTIONS: &str = "Propose a fix only for the rules missing_property, orphan, unresolved_link, unstamped and ambiguous_link, and only through propose_action, and only explain the findings of stale_page, source_modified, missing_source and every other rule. Never set updated to clear stale_page. Call propose_action with these kinds: set_property for missing_property, append_note for orphan to add a link to the page on an index page, stamp_sources for unstamped, and revise_note for ambiguous_link to change the link text. For an unresolved_link finding, call propose_action with kind revise_note to change the link text when you are sure which note was meant, or call propose_action with kind create_note to create the missing page. A missing_property finding whose message says that the frontmatter does not parse is not a missing property: do not call propose_action for it, explain it, and show the corrected line (quotes around a value that has a colon). Running lint is the user's request for these fixes, so the rule to propose only what the user asked for does not hold back a fix for these rules. Call propose_action right away for each fix: the app shows each one as a card, and the user confirms it there. Never write a list of proposed changes instead of calling the tool, and never ask the user to approve a change in the chat. After you call it, say in one line what you queued. If you did not call propose_action, never say that you queued or proposed a change. You have a small budget of tool rounds. Read only the pages that you need, and call propose_action for each fix as soon as you know it, together with your last reads. After the budget ends you can still call propose_action, but you cannot read.";
 
 /// The lint section: the fixed rules and the rendered report.
 fn lint_block(lint: &LintReport, tools: SectionTools) -> String {
@@ -667,11 +685,13 @@ fn lint_block(lint: &LintReport, tools: SectionTools) -> String {
         extra.push_str(LINT_READ_INSTRUCTIONS);
         extra.push('\n');
     }
-    extra.push_str(if tools == SectionTools::Actions {
-        LINT_ACTION_INSTRUCTIONS
+    if tools == SectionTools::Actions {
+        extra.push_str(LINT_ACTION_INSTRUCTIONS);
+        extra.push(' ');
+        extra.push_str(REVISE_RULE);
     } else {
-        LINT_EXPLAIN_ONLY
-    });
+        extra.push_str(LINT_EXPLAIN_ONLY);
+    }
     format!(
         "{LINT_INSTRUCTIONS}\n{extra}\nLint report:\n{}",
         lint.render()
@@ -731,7 +751,7 @@ fn declaration_lines(ctx: &VaultContext) -> String {
 /// The wiki variant of the ingest rules.
 fn ingest_wiki_actions(ctx: &VaultContext) -> String {
     format!(
-        "{}Follow the schema note. Update the pages that the source touches: call propose_action with kind revise_note, or with kind append_note. Create a page for a new concept: call propose_action with kind create_note. Add the source to sources on every touched page, and set updated to today. Add each new page to the index. Add a line to the log note named above. Never write into the sources folder. Search for related pages first, then read at most the pages that you need. Before you propose a change, check which pages already cite the source, and propose only what is missing. If the source needs more than 15 actions, propose the most important 15 and say what is left.",
+        "{}Follow the schema note. Update the pages that the source touches: call propose_action with kind revise_note, or with kind append_note. Create a page for a new concept: call propose_action with kind create_note. Write sources only on a page that you create, with the new source in it. On an existing page, do not call propose_action with kind set_property for sources, because it replaces the whole list. Say in the answer which existing pages need the new source added to sources, so that the user can add it. Set updated to today on every page that you touch. Add each new page to the index. Add a line to the log note named above. Never write into the sources folder. Search for related pages first, then read at most the pages that you need. Before you propose a change, check which pages already cite the source, and propose only what is missing. If the source needs more than 15 actions, propose the most important 15 and say what is left. {REVISE_RULE}",
         declaration_lines(ctx)
     )
 }
@@ -2169,10 +2189,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_lint_prompt_names_the_three_fixable_rules_and_forbids_updated_for_stale_page() {
+    async fn the_lint_prompt_names_the_five_fixable_rules_and_forbids_updated_for_stale_page() {
         let system = system_with_lint(None, Some(&lint_report())).await;
+        assert!(system.contains(LINT_FIRST_SENTENCE), "{system}");
         assert!(
-            system.contains("Propose a fix only for the rules missing_property, orphan and unresolved_link, and only through propose_action. For every other rule, only explain the finding. Never set updated to clear stale_page."),
+            system.contains("Never set updated to clear stale_page."),
             "{system}"
         );
     }
@@ -2194,31 +2215,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lint_with_actions_still_names_the_three_fixable_rules() {
+    async fn lint_with_actions_still_names_the_five_fixable_rules() {
         let system = system_with_lint(None, Some(&lint_report())).await;
         assert!(system.contains(LINT_ACTION_INSTRUCTIONS), "{system}");
-        assert!(
-            system.contains("Propose a fix only for the rules missing_property, orphan and unresolved_link, and only through propose_action. For every other rule, only explain the finding. Never set updated to clear stale_page."),
-            "{system}"
-        );
+        assert!(system.contains(LINT_FIRST_SENTENCE), "{system}");
         assert!(!system.contains(LINT_EXPLAIN_ONLY), "{system}");
     }
 
     #[tokio::test]
-    async fn the_lint_additions_sentence_is_pinned_and_does_not_say_exception() {
+    async fn the_lint_call_kinds_are_one_list_and_no_exception() {
         let system = system_with_lint(None, Some(&lint_report())).await;
-        assert!(
-            system.contains("The list of rules above has these additions:"),
-            "{system}"
-        );
+        assert!(system.contains(LINT_KINDS_SENTENCE), "{system}");
+        assert!(!system.contains("additions"), "{system}");
         assert!(!system.contains("exceptions to that rule"), "{system}");
+        assert!(!system.contains("For every other rule"), "{system}");
     }
 
     #[tokio::test]
     async fn the_lint_explain_only_rules_are_pinned() {
         let system = system_with_lint(None, Some(&lint_report())).await;
         assert!(
-            system.contains("Only explain stale_page, source_modified and missing_source."),
+            system.contains("only explain the findings of stale_page, source_modified, missing_source and every other rule"),
             "{system}"
         );
     }
@@ -2226,10 +2243,7 @@ mod tests {
     #[tokio::test]
     async fn an_unresolved_link_can_still_be_fixed_by_creating_the_page() {
         let system = system_with_lint(None, Some(&lint_report())).await;
-        assert!(
-            system.contains("create the missing page with create_note"),
-            "{system}"
-        );
+        assert!(system.contains(LINT_CREATE_SENTENCE), "{system}");
     }
 
     #[tokio::test]
@@ -2402,6 +2416,41 @@ mod tests {
         assert!(system.contains("/sources"), "{system}");
         assert!(system.contains("more than 15 actions"), "{system}");
         assert!(system.contains("sources, updated"), "{system}");
+    }
+
+    /// The revise rule, pinned word for word. It is in the wiki ingest text
+    /// and in the lint text.
+    const REVISE_RULE_TEXT: &str = "When you call propose_action with kind revise_note, keep old short and copy it exactly from one line of body text as the page shows it, never from a heading or a frontmatter line. To add text, call propose_action with kind append_note instead. Propose the revise_note calls after the create_note and append_note calls of the same group, because a failed revise stops the group.";
+
+    #[tokio::test]
+    async fn the_wiki_ingest_sets_sources_only_on_a_new_page_and_names_the_rest() {
+        let ctx = wiki_with_log();
+        let system = system_with_ingest(Some(&ctx), true, &ingest_source()).await;
+        for sentence in [
+            "Write sources only on a page that you create, with the new source in it.",
+            "On an existing page, do not call propose_action with kind set_property for sources, because it replaces the whole list.",
+            "Say in the answer which existing pages need the new source added to sources, so that the user can add it.",
+            "Set updated to today on every page that you touch.",
+        ] {
+            assert!(system.contains(sentence), "{sentence} in {system}");
+        }
+        assert!(
+            !system.contains("Add the source to sources on every touched page"),
+            "{system}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_revise_rule_is_in_the_wiki_ingest_and_the_lint_text_only() {
+        assert_eq!(REVISE_RULE, REVISE_RULE_TEXT);
+        let ctx = wiki_with_log();
+        let wiki = system_with_ingest(Some(&ctx), true, &ingest_source()).await;
+        assert!(wiki.contains(REVISE_RULE_TEXT), "{wiki}");
+        let lint = system_with_lint(None, Some(&lint_report())).await;
+        assert!(lint.contains(REVISE_RULE_TEXT), "{lint}");
+        let plain = system_with_ingest(None, true, &ingest_source()).await;
+        assert!(!plain.contains("keep old short"), "{plain}");
+        assert!(!plain.contains("set_property for sources"), "{plain}");
     }
 
     #[tokio::test]
@@ -2578,11 +2627,13 @@ mod tests {
     async fn the_lint_prompt_offers_stamp_and_link_fixes_and_keeps_the_explain_only_rules() {
         let system = system_with_lint(None, Some(&lint_report())).await;
         for sentence in [
-            "The list of rules above has these additions: for an unstamped finding, call propose_action with kind stamp_sources. For an ambiguous_link finding, or an unresolved_link finding when you are sure which note was meant, call propose_action with kind revise_note to change the link text.",
-            "Only explain stale_page, source_modified and missing_source.",
-            "For an unresolved_link finding you can also create the missing page with create_note, as before.",
-            // The old sentences stay.
-            "Propose a fix only for the rules missing_property, orphan and unresolved_link, and only through propose_action. For every other rule, only explain the finding. Never set updated to clear stale_page.",
+            LINT_FIRST_SENTENCE,
+            LINT_KINDS_SENTENCE,
+            LINT_CREATE_SENTENCE,
+            "Never set updated to clear stale_page.",
+            "A missing_property finding whose message says that the frontmatter does not parse is not a missing property",
+            "Running lint is the user's request for these fixes",
+            REVISE_RULE,
         ] {
             assert!(system.contains(sentence), "{sentence} in {system}");
         }
