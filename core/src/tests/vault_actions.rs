@@ -607,3 +607,43 @@ async fn add_to_list_gives_a_note_without_a_block_a_new_one() {
         .unwrap()
         .ends_with("just body\n"));
 }
+
+#[tokio::test]
+async fn add_to_list_refuses_a_list_with_an_unquoted_link_item_and_keeps_the_file() {
+    let text = "---\nsources:\n  - [[a]]\n---\nbody\n";
+    let (_d, vault, p) = note_with(text).await;
+    let res = vault.apply_action(&add(&p, "sources", "[[b]]")).await;
+    match res {
+        Err(VaultError::InvalidProperty { message, .. }) => {
+            assert!(message.contains("\"[[name]]\""), "{message}")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(vault.get_note_text(&p).await.unwrap(), text);
+}
+
+#[tokio::test]
+async fn add_to_list_appends_inside_a_toml_block_and_keeps_it_toml() {
+    let (_d, vault, p) = note_with("+++\nsources = [\"a\"]\n+++\nbody\n").await;
+    vault.apply_action(&add(&p, "sources", "b")).await.unwrap();
+    assert_eq!(
+        vault.get_property(&p, "sources").await.unwrap(),
+        list(&["a", "b"])
+    );
+    let text = vault.get_note_text(&p).await.unwrap();
+    assert!(text.starts_with("+++\n"), "{text}");
+    assert!(!text.contains("---"), "{text}");
+}
+
+#[tokio::test]
+async fn add_to_list_skips_a_text_value_equal_to_the_item() {
+    let text = "---\nsources: Alpha\n---\nbody\n";
+    let (d, vault, p) = note_with(text).await;
+    let before = backup_files(&d);
+    vault
+        .apply_action(&add(&p, "sources", "  aLPHA "))
+        .await
+        .unwrap();
+    assert_eq!(vault.get_note_text(&p).await.unwrap(), text);
+    assert_eq!(backup_files(&d), before);
+}

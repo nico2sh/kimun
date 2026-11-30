@@ -118,6 +118,16 @@ impl NoteVault {
         }
         let _guard = self.lock_note(path).await;
         let text = nfs::to_lf(&self.get_note_text(path).await?);
+        // The readers drop a nested-list item such as an unquoted
+        // `- [[name]]`, and the rewrite would delete it. Refuse instead.
+        if properties::NoteProperties::new(&text, new_block_format).has_non_scalar_items(&key) {
+            return Err(VaultError::InvalidProperty {
+                key,
+                message: "the list has an item that is not quoted text, and adding to it would \
+                          delete that item. Put quotes around the link, for example \"[[name]]\"."
+                    .to_string(),
+            });
+        }
         let current = NoteDetails::properties_of(text.clone())
             .into_iter()
             .find_map(|(k, v)| properties::keys_match(&k, &key).then_some(v));
