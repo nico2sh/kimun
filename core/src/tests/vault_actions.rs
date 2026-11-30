@@ -4,7 +4,7 @@
 use crate::error::VaultError;
 use crate::nfs::wiki_declaration::write_wiki_declaration;
 use crate::nfs::VaultPath;
-use crate::note::PropertyValue;
+use crate::note::{property_link_targets, FrontmatterFormat, PropertyValue};
 use crate::{NoteVault, VaultAction, VaultConfig, WikiDeclaration};
 use tempfile::TempDir;
 
@@ -437,4 +437,173 @@ async fn stamp_sources_without_a_wiki_fails() {
         .await
         .unwrap_err();
     assert!(matches!(err, VaultError::WikiNotDeclared), "{err:?}");
+}
+
+// ---- add_to_list ----
+
+fn add(path: &VaultPath, key: &str, item: &str) -> VaultAction {
+    VaultAction::AddToList {
+        path: path.clone(),
+        key: key.into(),
+        item: item.into(),
+    }
+}
+
+fn list(items: &[&str]) -> Option<Option<PropertyValue>> {
+    Some(Some(PropertyValue::List(
+        items.iter().map(|s| s.to_string()).collect(),
+    )))
+}
+
+/// A note with the given text in a fresh vault with backups off.
+async fn note_with(text: &str) -> (TempDir, NoteVault, VaultPath) {
+    let (d, vault) = vault_with(false, true).await;
+    let p = VaultPath::new("/wiki/page.md");
+    vault.create_note(&p, text).await.unwrap();
+    (d, vault, p)
+}
+
+#[tokio::test]
+async fn add_to_list_creates_a_one_item_list_for_a_missing_key() {
+    let (_d, vault, p) = note_with("---\ntitle: T\n---\nbody\n").await;
+    vault.apply_action(&add(&p, "sources", "a")).await.unwrap();
+    assert_eq!(
+        vault.get_property(&p, "sources").await.unwrap(),
+        list(&["a"])
+    );
+}
+
+#[tokio::test]
+async fn add_to_list_fills_a_key_with_no_value() {
+    let (_d, vault, p) = note_with("---\nsources:\n---\nbody\n").await;
+    vault.apply_action(&add(&p, "sources", "a")).await.unwrap();
+    assert_eq!(
+        vault.get_property(&p, "sources").await.unwrap(),
+        list(&["a"])
+    );
+}
+
+#[tokio::test]
+async fn add_to_list_appends_to_a_list() {
+    let (_d, vault, p) = note_with("---\nsources:\n  - a\n  - b\n---\nbody\n").await;
+    vault.apply_action(&add(&p, "Sources", "c")).await.unwrap();
+    assert_eq!(
+        vault.get_property(&p, "sources").await.unwrap(),
+        list(&["a", "b", "c"])
+    );
+}
+
+#[tokio::test]
+async fn add_to_list_turns_a_text_value_into_a_list() {
+    let (_d, vault, p) = note_with("---\nsources: old\n---\nbody\n").await;
+    vault
+        .apply_action(&add(&p, "sources", "new"))
+        .await
+        .unwrap();
+    assert_eq!(
+        vault.get_property(&p, "sources").await.unwrap(),
+        list(&["old", "new"])
+    );
+}
+
+#[tokio::test]
+async fn add_to_list_refuses_a_number_a_bool_and_a_date() {
+    for value in ["3", "true", "2024-01-02"] {
+        let text = format!("---\nk: {value}\n---\nbody\n");
+        let (_d, vault, p) = note_with(&text).await;
+        let res = vault.apply_action(&add(&p, "k", "x")).await;
+        assert!(
+            matches!(res, Err(VaultError::InvalidProperty { .. })),
+            "{value}: {res:?}"
+        );
+        assert_eq!(vault.get_note_text(&p).await.unwrap(), text);
+    }
+}
+
+#[tokio::test]
+async fn add_to_list_skips_an_item_already_there_ignoring_case_and_spaces() {
+    let text = "---\nsources:\n  - Alpha\n---\nbody\n";
+    let (d, vault, p) = note_with(text).await;
+    let before = backup_files(&d);
+    let changed = vault
+        .automated()
+        .add_to_list_property(&p, "sources", "  alpha ", FrontmatterFormat::Toml)
+        .await
+        .unwrap();
+    assert!(!changed);
+    vault
+        .apply_action(&add(&p, "sources", "ALPHA"))
+        .await
+        .unwrap();
+    assert_eq!(vault.get_note_text(&p).await.unwrap(), text);
+    assert_eq!(backup_files(&d), before);
+}
+
+#[tokio::test]
+async fn add_to_list_writes_a_wikilink_item_in_quotes() {
+    let (_d, vault, p) = note_with("---\nsources:\n  - a\n---\nbody\n").await;
+    vault
+        .apply_action(&add(&p, "sources", "[[name]]"))
+        .await
+        .unwrap();
+    let got = vault.get_property(&p, "sources").await.unwrap();
+    assert_eq!(got, list(&["a", "[[name]]"]));
+    let value = got.unwrap().unwrap();
+    assert_eq!(property_link_targets(&value), ["name"]);
+    assert!(vault
+        .get_note_text(&p)
+        .await
+        .unwrap()
+        .contains("\"[[name]]\""));
+}
+
+#[tokio::test]
+async fn add_to_list_refuses_an_empty_item_and_a_line_break() {
+    let text = "---\nsources: []\n---\nbody\n";
+    let (_d, vault, p) = note_with(text).await;
+    for item in ["", "   ", "a\nb"] {
+        let res = vault.apply_action(&add(&p, "sources", item)).await;
+        assert!(
+            matches!(res, Err(VaultError::InvalidProperty { .. })),
+            "{item:?}: {res:?}"
+        );
+    }
+    assert_eq!(vault.get_note_text(&p).await.unwrap(), text);
+}
+
+#[tokio::test]
+async fn add_to_list_refuses_a_page_in_the_sources_folder() {
+    assert_source_note_unchanged_after(|path| add(&path, "sources", "a")).await;
+}
+
+#[tokio::test]
+async fn add_to_list_refuses_a_block_that_does_not_parse() {
+    let text = "---\nsources: [unclosed\n  bad: : :\n---\nbody\n";
+    let (_d, vault, p) = note_with(text).await;
+    let res = vault.apply_action(&add(&p, "sources", "a")).await;
+    assert!(
+        matches!(
+            res,
+            Err(VaultError::FSError(
+                crate::error::FSError::InvalidFrontmatter { .. }
+            ))
+        ),
+        "{res:?}"
+    );
+    assert_eq!(vault.get_note_text(&p).await.unwrap(), text);
+}
+
+#[tokio::test]
+async fn add_to_list_gives_a_note_without_a_block_a_new_one() {
+    let (_d, vault, p) = note_with("just body\n").await;
+    vault.apply_action(&add(&p, "sources", "a")).await.unwrap();
+    assert_eq!(
+        vault.get_property(&p, "sources").await.unwrap(),
+        list(&["a"])
+    );
+    assert!(vault
+        .get_note_text(&p)
+        .await
+        .unwrap()
+        .ends_with("just body\n"));
 }

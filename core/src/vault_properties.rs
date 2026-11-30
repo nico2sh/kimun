@@ -92,6 +92,70 @@ impl NoteVault {
         Ok(())
     }
 
+    /// Adds one item to the list property `key`, stored as written (trimmed,
+    /// never type-inferred, so `[[name]]` stays a quoted, followable link).
+    /// A missing key or one with no value becomes a one-item list; a text
+    /// value becomes a list of the old value and the item; a number, boolean
+    /// or date is refused with [`VaultError::InvalidProperty`], as are an
+    /// empty item and an item with a line break. An item already in the list
+    /// (ignoring case, after trimming) writes nothing. Returns whether the
+    /// note changed. Same locking and refusal rules as [`Self::set_property`];
+    /// the read and the write share one note lock.
+    pub async fn add_to_list_property(
+        &self,
+        path: &VaultPath,
+        key: &str,
+        item: &str,
+        new_block_format: FrontmatterFormat,
+    ) -> Result<bool, VaultError> {
+        let key = Self::property_key(key)?;
+        let item = item.trim();
+        if item.is_empty() || item.contains(['\n', '\r']) {
+            return Err(VaultError::InvalidProperty {
+                key,
+                message: "item must be non-empty and on one line".to_string(),
+            });
+        }
+        let _guard = self.lock_note(path).await;
+        let text = nfs::to_lf(&self.get_note_text(path).await?);
+        let current = NoteDetails::properties_of(text.clone())
+            .into_iter()
+            .find_map(|(k, v)| properties::keys_match(&k, &key).then_some(v));
+        let items = match current {
+            None | Some(None) => vec![item.to_string()],
+            Some(Some(PropertyValue::List(mut items))) => {
+                if items
+                    .iter()
+                    .any(|i| i.trim().to_lowercase() == item.to_lowercase())
+                {
+                    return Ok(false);
+                }
+                items.push(item.to_string());
+                items
+            }
+            Some(Some(PropertyValue::Text(old))) => {
+                if old.trim().to_lowercase() == item.to_lowercase() {
+                    return Ok(false);
+                }
+                vec![old, item.to_string()]
+            }
+            Some(Some(other)) => {
+                return Err(VaultError::InvalidProperty {
+                    key,
+                    message: format!("is a {}, not a list", other.kind().as_str()),
+                });
+            }
+        };
+        let updated = properties::NoteProperties::new(&text, new_block_format)
+            .set(&key, &PropertyValue::List(items))
+            .map_err(|e| Self::frontmatter_error(path, &key, e))?;
+        if updated == text {
+            return Ok(false);
+        }
+        self.save_note_unlocked(path, updated).await?;
+        Ok(true)
+    }
+
     /// Sets a property from user-typed input, as the CLI and MCP server take
     /// it; see [`PropertyInput::resolve`] for how its type is decided. Without
     /// a forced type the input must fit the type most other notes give `key`,

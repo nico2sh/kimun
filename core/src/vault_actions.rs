@@ -32,6 +32,15 @@ pub enum VaultAction {
         old: String,
         new: String,
     },
+    /// Add one item to a list property. A missing key becomes a one-item
+    /// list, a text value becomes a list of the old value and the item, and
+    /// an item already in the list (ignoring case and edge spaces) leaves the
+    /// note unwritten and counts as done. Fails for a number, boolean or date.
+    AddToList {
+        path: VaultPath,
+        key: String,
+        item: String,
+    },
     /// Stamp every source that has no content hash yet.
     StampSources,
 }
@@ -82,6 +91,11 @@ impl NoteVault {
                 let input = PropertyInput::new(vec![value.clone()]);
                 vault
                     .set_property_from_input(path, key, &input, FrontmatterFormat::Toml)
+                    .await?;
+            }
+            VaultAction::AddToList { path, key, item } => {
+                vault
+                    .add_to_list_property(path, key, item, FrontmatterFormat::Toml)
                     .await?;
             }
             VaultAction::RemoveProperty { path, key } => {
