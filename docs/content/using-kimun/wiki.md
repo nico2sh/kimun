@@ -391,9 +391,9 @@ When the first card ran, the follow-up turn starts by itself. Its title is `Inge
 
 Kimün matches the old text the way Ask read it. A revise therefore works on a line that holds a link, bold or italic text, a tag, or a list bullet. Ask reads `[[hive-health]]` as `hive-health`. The new text replaces the whole matched text in the file, link included. If the new text leaves out the link, the link is gone.
 
-The card shows the changes in the order that Kimün runs them. New pages come first. The other changes come next. The revises come last. A rename keeps its place, and no change moves across it. A failed revise does not stop the other changes. If the group is over 15 changes, Kimün cuts the revises first.
+The card shows the changes in the order that Kimün runs them. New pages come first. The other changes come next. The revises come last. A rename keeps its place, and no change moves across it. The changes still run in the order of the card and stop at the first failure. Kimün puts the revises last in each part of the card between renames. A failed revise therefore usually leaves the new pages and the other changes done. If the group is over 15 changes, Kimün usually cuts the revises at the end.
 
-A revise fails with a plain message when the old text is missing, when it appears twice, or when the change would break the properties block of the page. The old text must match exactly one place in the page. A failure stops the changes after it, but the revises are last. Ask never replaces a whole `sources` list. It adds one source at a time. A source that is already in the list is not added twice.
+A revise fails with a plain message when the old text is missing, when it appears twice, or when the change would break the properties block of the page. The old text must match exactly one place in the page. Ask never replaces a whole `sources` list. It adds one source at a time. A source that is already in the list is not added twice.
 
 If the source needs more than 15 changes, type `ingest` with the same source again. Kimün shows the first card again. Confirm it. Kimün does not save the source again, the line of the card reads `done (already saved)`, and the follow-up turn starts. The model then looks for the pages that already cite the source.
 
