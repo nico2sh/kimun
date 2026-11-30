@@ -117,7 +117,7 @@ fn by_kind(proposals: Vec<Proposal>) -> Vec<Proposal> {
     sorted
 }
 
-/// Sorts the actions by kind ([`by_kind`]), drops the proposals that touch the
+/// Sorts the actions by kind (`by_kind`), drops the proposals that touch the
 /// sources folder, then keeps at most [`MAX_PROPOSALS`], in order, so the cap
 /// cuts the revises first. Returns the kept list and how many were dropped.
 pub fn filter(proposals: Vec<Proposal>, sources_folder: Option<&str>) -> (Vec<Proposal>, usize) {
