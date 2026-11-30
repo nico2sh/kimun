@@ -107,6 +107,7 @@ impl AskCoordinator {
                 }
             }
             AskData::ActionsDone { turn_id, results } => {
+                let turn_id = *turn_id;
                 // Read the notices before the panel records the results: they
                 // need the group while it is still `Running`.
                 let notices = panels
@@ -114,13 +115,20 @@ impl AskCoordinator {
                     .thread()
                     .turns()
                     .iter()
-                    .find(|t| t.id == *turn_id)
+                    .find(|t| t.id == turn_id)
                     .and_then(|t| t.actions.as_ref())
                     .map(|g| action_notices(g, results))
                     .unwrap_or_default();
                 panels.ask_mut().handle_data(data);
                 for notice in notices {
                     tx.send(notice).ok();
+                }
+                // A first ingest card that finished well starts the follow-up.
+                panels.ask_mut().continue_ingest(turn_id, tx);
+            }
+            AskData::IngestStart { .. } => {
+                if let AskData::IngestStart { turn_id, start } = data {
+                    panels.ask_mut().handle_ingest_start(turn_id, start, tx);
                 }
             }
             AskData::ReaderNote { .. } => {
@@ -352,6 +360,29 @@ mod tests {
             (2, Ok(ItemDone::default())),
         ];
         assert!(action_notices(&group, &results).is_empty());
+    }
+
+    #[test]
+    fn a_client_step_that_saved_a_note_reports_it_created_and_none_saved_sends_nothing() {
+        use crate::ask::actions::ClientStep;
+        let mut group = ActionGroup::client(
+            ClientStep::ClipSource {
+                url: "https://a.example/x".into(),
+            },
+            "Save it".into(),
+        );
+        group.begin();
+        let saved = np("sources/page");
+        let done = ItemDone {
+            saved: Some(saved.clone()),
+            already: false,
+        };
+        assert_eq!(
+            words(action_notices(&group, &[(0, Ok(done))])),
+            vec![format!("created {saved}")]
+        );
+        assert!(action_notices(&group, &[(0, Ok(ItemDone::default()))]).is_empty());
+        assert!(action_notices(&group, &[(0, Err("boom".into()))]).is_empty());
     }
 
     #[test]

@@ -151,6 +151,21 @@ pub struct Turn {
     /// How the turn relates to the wiki lint report. A regenerate runs the
     /// check again with this mode.
     pub lint: jobs::LintMode,
+    /// Set on the turn that starts an ingest: it has a first card, or it
+    /// failed. It makes no server call, so it cannot be regenerated.
+    pub ingest_start: bool,
+    /// The first card of an ingest is open or running. The follow-up starts
+    /// when it finishes well.
+    pub pending_ingest: Option<PendingIngest>,
+    /// The note an ingest follow-up reads. A regenerate reads it again.
+    pub ingest_path: Option<VaultPath>,
+}
+
+/// What a turn with a first card remembers for the follow-up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingIngest {
+    /// The vault is a wiki: the follow-up proposes wiki changes.
+    pub wiki: bool,
 }
 
 impl Turn {
@@ -225,9 +240,83 @@ impl Thread {
             status: TurnStatus::Thinking,
             actions: None,
             lint,
+            ingest_start: false,
+            pending_ingest: None,
+            ingest_path: None,
         });
         self.selected = self.turns.len() - 1;
         id
+    }
+
+    /// Append a `Thinking` turn titled `title` for the start of an ingest. The
+    /// vault is asked what the first card is, and the answer settles the turn
+    /// ([`Thread::ingest_card`], [`Thread::ingest_now`] or `fail`). No server call.
+    pub fn ask_ingest_start(&mut self, title: String) -> u64 {
+        let id = self.ask_with(title, jobs::LintMode::Off);
+        if let Some(turn) = self.turns.last_mut() {
+            turn.ingest_start = true;
+        }
+        id
+    }
+
+    /// Settle the start turn `id` with its first card: a finished turn with a
+    /// short answer, `group` and the follow-up to come.
+    pub fn ingest_card(
+        &mut self,
+        id: u64,
+        answer: String,
+        group: actions::ActionGroup,
+        wiki: bool,
+    ) -> bool {
+        if !self.complete(id, answer, vec![], Some(group)) {
+            return false;
+        }
+        if let Some(turn) = self.turns.iter_mut().find(|t| t.id == id) {
+            turn.pending_ingest = Some(PendingIngest { wiki });
+        }
+        true
+    }
+
+    /// Turn the start turn `id` into the follow-up at once, for a note that
+    /// needs no first card: it takes the follow-up title and reads `path`.
+    pub fn ingest_now(&mut self, id: u64, title: String, path: VaultPath) -> bool {
+        let Some(turn) = self.thinking_turn_mut(id) else {
+            return false;
+        };
+        turn.question = title;
+        turn.ingest_start = false;
+        turn.ingest_path = Some(path);
+        true
+    }
+
+    /// Append the `Thinking` follow-up turn of an ingest that reads `path`.
+    pub fn ask_ingest(&mut self, title: String, path: VaultPath) -> u64 {
+        let id = self.ask_with(title, jobs::LintMode::Off);
+        if let Some(turn) = self.turns.last_mut() {
+            turn.ingest_path = Some(path);
+        }
+        id
+    }
+
+    /// Forget the follow-up of turn `id`. Returns it when the first card
+    /// finished well: the saved note and whether it was saved before.
+    pub fn take_pending_ingest(&mut self, id: u64) -> Option<(PendingIngest, VaultPath, bool)> {
+        let turn = self.turns.iter_mut().find(|t| t.id == id)?;
+        let pending = turn.pending_ingest.take()?;
+        let item = turn.actions.as_ref()?.items.first()?;
+        let already = match item.state {
+            actions::ItemState::Done => false,
+            actions::ItemState::DoneAlready => true,
+            _ => return None,
+        };
+        Some((pending, item.saved.clone()?, already))
+    }
+
+    /// Drop the follow-up of turn `id`, for a card that was dismissed.
+    pub fn clear_pending_ingest(&mut self, id: u64) {
+        if let Some(turn) = self.turns.iter_mut().find(|t| t.id == id) {
+            turn.pending_ingest = None;
+        }
     }
 
     /// Resolve a `Thinking` turn into `Done`. Returns `false` (no-op) for an
@@ -301,7 +390,7 @@ impl Thread {
             .actions
             .as_ref()
             .is_some_and(|g| g.state == actions::GroupState::Running);
-        if matches!(turn.status, TurnStatus::Thinking) || running {
+        if matches!(turn.status, TurnStatus::Thinking) || running || turn.ingest_start {
             return None;
         }
         turn.status = TurnStatus::Thinking;
@@ -464,6 +553,9 @@ mod tests {
             status: TurnStatus::Done,
             actions: None,
             lint: jobs::LintMode::Off,
+            ingest_start: false,
+            pending_ingest: None,
+            ingest_path: None,
         }
     }
 

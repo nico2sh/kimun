@@ -5,6 +5,7 @@
 use kimun_core::nfs::VaultPath;
 use kimun_core::{NoteVault, WikiDeclaration};
 
+use super::actions::{ActionGroup, ClientStep};
 use crate::server_client::IngestSource;
 
 /// The most characters of a source the TUI sends. It must equal
@@ -96,6 +97,87 @@ pub fn retrieval_question(source: &IngestSource) -> String {
 /// Whether `path` is a note inside the sources folder of the wiki.
 pub fn in_sources(declaration: &WikiDeclaration, path: &VaultPath) -> bool {
     VaultPath::new(&declaration.sources).is_ancestor_of(path)
+}
+
+/// What the start of an ingest decided. `wiki` says whether the vault is a
+/// wiki, which sets the follow-up title.
+#[derive(Debug)]
+pub enum IngestStart {
+    /// A first card must be confirmed before the follow-up.
+    Card { group: ActionGroup, wiki: bool },
+    /// The note is a source already: the follow-up starts at once.
+    Now { path: VaultPath, wiki: bool },
+}
+
+/// The title the user sees for the turn that starts an ingest.
+pub fn start_title(arg: &IngestArg) -> String {
+    match arg {
+        IngestArg::Url(url) => format!("Ingest {url}"),
+        IngestArg::Note(path) => format!("Ingest {}", path.get_clean_name()),
+    }
+}
+
+/// The title of the follow-up turn that proposes the changes.
+pub fn follow_up_title(source: &VaultPath, wiki: bool, already: bool) -> String {
+    let what = if wiki { "wiki changes" } else { "summary note" };
+    let saved = if already { " (already saved)" } else { "" };
+    format!("Ingest {}: {what}{saved}", source.get_clean_name())
+}
+
+/// The short answer of a turn that waits for its first card.
+pub fn card_answer(wiki: bool) -> &'static str {
+    if wiki {
+        "Confirm the card to save the source. Then I will propose the wiki changes."
+    } else {
+        "Confirm the card to save the page. Then I will propose a summary note."
+    }
+}
+
+/// Decides how an ingest of `arg` starts. A broken wiki declaration, or a note
+/// that does not exist, is an error with a plain message.
+pub async fn plan_start(vault: &NoteVault, arg: IngestArg) -> Result<IngestStart, String> {
+    let declaration = vault.wiki_declaration().await.map_err(|e| e.to_string())?;
+    let wiki = declaration.is_some();
+    match arg {
+        IngestArg::Url(url) => {
+            let (step, label) = if wiki {
+                (
+                    ClientStep::ClipSource { url: url.clone() },
+                    format!("Save {url} as a source"),
+                )
+            } else {
+                let folder = vault.inbox_path().clone();
+                let label = format!("Save {url} as a note in {}", folder.to_bare_string());
+                (ClientStep::ClipNote { url, folder }, label)
+            };
+            Ok(IngestStart::Card {
+                group: ActionGroup::client(step, label),
+                wiki,
+            })
+        }
+        IngestArg::Note(path) => {
+            if !vault.exists(&path).await {
+                return Err(format!(
+                    "I cannot find that note: {}",
+                    path.to_bare_string()
+                ));
+            }
+            match declaration {
+                Some(d) if !in_sources(&d, &path) => {
+                    let label = format!(
+                        "Copy {} into the sources folder as a source",
+                        path.to_bare_string()
+                    );
+                    let step = ClientStep::CopyToSources { from: path };
+                    Ok(IngestStart::Card {
+                        group: ActionGroup::client(step, label),
+                        wiki,
+                    })
+                }
+                _ => Ok(IngestStart::Now { path, wiki }),
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -194,5 +276,156 @@ mod tests {
         assert!(in_sources(&d, &VaultPath::note_path_from("/sources/x/a")));
         assert!(!in_sources(&d, &VaultPath::note_path_from("wiki/a")));
         assert!(!in_sources(&d, &VaultPath::note_path_from("sourcesx/a")));
+    }
+
+    use crate::ask::actions::ItemAction;
+    use crate::test_support::temp_vault;
+    use kimun_core::WikiInitOptions;
+
+    fn first_step(start: IngestStart) -> (ClientStep, String, bool) {
+        let IngestStart::Card { group, wiki } = start else {
+            panic!("expected a card, got {start:?}");
+        };
+        let item = group.items.into_iter().next().unwrap();
+        let ItemAction::Client(step) = item.action else {
+            panic!()
+        };
+        (step, item.label, wiki)
+    }
+
+    #[tokio::test]
+    async fn a_url_in_a_wiki_vault_starts_with_a_clip_source_card() {
+        let v = temp_vault("ing").await;
+        v.wiki_init(WikiInitOptions::default()).await.unwrap();
+        let start = plan_start(&v, IngestArg::Url("https://a.example/x".into()))
+            .await
+            .unwrap();
+        let (step, label, wiki) = first_step(start);
+        assert_eq!(
+            step,
+            ClientStep::ClipSource {
+                url: "https://a.example/x".into()
+            }
+        );
+        assert_eq!(label, "Save https://a.example/x as a source");
+        assert!(wiki);
+    }
+
+    #[tokio::test]
+    async fn a_url_in_a_plain_vault_starts_with_a_note_card_for_the_inbox() {
+        let v = temp_vault("ing").await;
+        let start = plan_start(&v, IngestArg::Url("https://a.example/x".into()))
+            .await
+            .unwrap();
+        let (step, label, wiki) = first_step(start);
+        let inbox = v.inbox_path().clone();
+        assert_eq!(
+            step,
+            ClientStep::ClipNote {
+                url: "https://a.example/x".into(),
+                folder: inbox.clone()
+            }
+        );
+        assert_eq!(
+            label,
+            format!(
+                "Save https://a.example/x as a note in {}",
+                inbox.to_bare_string()
+            )
+        );
+        assert!(!wiki);
+    }
+
+    #[tokio::test]
+    async fn a_note_in_the_sources_folder_starts_the_follow_up_at_once() {
+        let v = temp_vault("ing").await;
+        v.wiki_init(WikiInitOptions::default()).await.unwrap();
+        let p = VaultPath::note_path_from("sources/a");
+        v.create_note(&p, "text").await.unwrap();
+        match plan_start(&v, IngestArg::Note(p.clone())).await.unwrap() {
+            IngestStart::Now { path, wiki } => assert_eq!((path, wiki), (p, true)),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_note_outside_the_sources_folder_makes_a_copy_card_in_a_wiki_vault() {
+        let v = temp_vault("ing").await;
+        v.wiki_init(WikiInitOptions::default()).await.unwrap();
+        let p = VaultPath::note_path_from("notes/a");
+        v.create_note(&p, "text").await.unwrap();
+        let (step, label, wiki) =
+            first_step(plan_start(&v, IngestArg::Note(p.clone())).await.unwrap());
+        assert_eq!(step, ClientStep::CopyToSources { from: p.clone() });
+        assert_eq!(
+            label,
+            format!(
+                "Copy {} into the sources folder as a source",
+                p.to_bare_string()
+            )
+        );
+        assert!(wiki);
+    }
+
+    #[tokio::test]
+    async fn a_note_in_a_plain_vault_starts_the_follow_up_at_once() {
+        let v = temp_vault("ing").await;
+        let p = VaultPath::note_path_from("notes/a");
+        v.create_note(&p, "text").await.unwrap();
+        match plan_start(&v, IngestArg::Note(p.clone())).await.unwrap() {
+            IngestStart::Now { path, wiki } => assert_eq!((path, wiki), (p, false)),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_missing_note_fails_with_a_plain_message() {
+        let v = temp_vault("ing").await;
+        let p = VaultPath::note_path_from("nope");
+        let e = plan_start(&v, IngestArg::Note(p.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            e,
+            format!("I cannot find that note: {}", p.to_bare_string())
+        );
+    }
+
+    #[tokio::test]
+    async fn a_broken_declaration_fails_the_start_with_its_error() {
+        let v = temp_vault("ing").await;
+        v.wiki_init(WikiInitOptions::default()).await.unwrap();
+        let file = v
+            .workspace_path()
+            .clone()
+            .into_path_buf()
+            .join(".kimun/wiki.toml");
+        std::fs::write(file, "not [valid").unwrap();
+        let e = plan_start(&v, IngestArg::Url("https://a.example".into()))
+            .await
+            .unwrap_err();
+        assert!(!e.is_empty());
+    }
+
+    #[test]
+    fn the_titles_name_the_source() {
+        let p = VaultPath::note_path_from("sources/bees");
+        assert_eq!(
+            follow_up_title(&p, true, false),
+            "Ingest bees: wiki changes"
+        );
+        assert_eq!(
+            follow_up_title(&p, false, false),
+            "Ingest bees: summary note"
+        );
+        assert_eq!(
+            follow_up_title(&p, true, true),
+            "Ingest bees: wiki changes (already saved)"
+        );
+        assert_eq!(start_title(&IngestArg::Note(p)), "Ingest bees");
+        assert_eq!(
+            start_title(&IngestArg::Url("https://a.example".into())),
+            "Ingest https://a.example"
+        );
     }
 }

@@ -13,7 +13,7 @@ use crate::logic::message::{AppMessage, AppTx, AskData};
 use crate::server_client::{IngestSource, LintReport, RagClient};
 
 use super::actions::{ActionGroup, ClientStep, ItemAction, ItemDone};
-use super::ingest::heading_or;
+use super::ingest::{heading_or, read_source, retrieval_question};
 use super::lint::{self, LINT_LIMIT, LINT_QUESTION, LintError};
 use super::role::note_role;
 use super::vault_context::BuiltContext;
@@ -161,6 +161,40 @@ pub async fn ask(job: AskJob) {
         result,
         actions,
     }));
+}
+
+/// The ask job of an ingest follow-up turn. It reads the note at `path` from
+/// disk, so a regenerate sees what the note holds now. The server gets the
+/// source and a retrieval question made from it. A note that cannot be read
+/// fails the turn.
+pub async fn ask_ingest(job: AskJob, path: kimun_core::nfs::VaultPath) {
+    let Some(vault) = job.vault.clone() else {
+        let _ = job.tx.send(AppMessage::Ask(AskData::AnswerReady {
+            turn_id: job.turn_id,
+            result: Err("There is no vault to read the source from.".to_string()),
+            actions: None,
+        }));
+        return;
+    };
+    match read_source(&vault, &path).await {
+        Ok(source) => {
+            ask(AskJob {
+                question: retrieval_question(&source),
+                ingest: Some(source),
+                allow_actions: true,
+                lint: LintMode::Off,
+                ..job
+            })
+            .await
+        }
+        Err(e) => {
+            let _ = job.tx.send(AppMessage::Ask(AskData::AnswerReady {
+                turn_id: job.turn_id,
+                result: Err(e),
+                actions: None,
+            }));
+        }
+    }
 }
 
 /// The report a run of `mode` sends. `Ok(None)` means a normal question.

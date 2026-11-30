@@ -1375,6 +1375,7 @@ impl Workspace {
             AskStep::Copy | AskStep::Save => None,
             // The wiki check is a terminal feature in this slice.
             AskStep::Lint => Some("lint wiki is only in the terminal app"),
+            AskStep::Ingest => Some("ingest is only in the terminal app"),
             AskStep::Focus | AskStep::Source if self.ask_shown() => None,
             AskStep::Focus | AskStep::Source | AskStep::New | AskStep::Regenerate => {
                 self.ask_unavailable()
@@ -1425,7 +1426,7 @@ impl Workspace {
             AskStep::Save => self.save_answer(cx),
             AskStep::Source => self.enter_ask(AskThen::Source, window, cx),
             // Refused by `ask_block` above.
-            AskStep::Lint => {}
+            AskStep::Lint | AskStep::Ingest => {}
         }
     }
 
@@ -1612,7 +1613,7 @@ impl Workspace {
             // nothing sends this here.
             AskData::ReaderNote { .. } => {}
             // The GUI has no action card yet.
-            AskData::ActionsDone { .. } => {}
+            AskData::ActionsDone { .. } | AskData::IngestStart { .. } => {}
         }
     }
 

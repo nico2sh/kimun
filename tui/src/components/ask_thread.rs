@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use crate::server_client::RagClient;
 use kimun_core::NoteVault;
+use kimun_core::nfs::VaultPath;
 use ratatui::Frame;
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -32,6 +33,9 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 #[cfg(test)]
 use crate::ask::AskSource;
 use crate::ask::actions::{ActionGroup, GroupState, ItemState};
+use crate::ask::ingest::{
+    IngestArg, IngestStart, card_answer, follow_up_title, parse_ingest, plan_start, start_title,
+};
 use crate::ask::jobs::LintMode;
 use crate::ask::lint::{LINT_TITLE, is_lint_word};
 use crate::ask::{Thread, Turn, TurnStatus, citations, save};
@@ -230,6 +234,19 @@ impl ThreadPanel {
     /// shortcut land here).
     pub fn focus_composer(&mut self) {
         self.focus = ThreadFocus::Composer;
+    }
+
+    /// Put `text` in the composer, focus it, and send nothing. The leader's
+    /// `+ask` `ingest` leaf fills it with the command word.
+    pub(crate) fn prefill_composer(&mut self, text: &str) {
+        self.composer.set_value(text);
+        self.focus = ThreadFocus::Composer;
+    }
+
+    /// The text in the composer.
+    #[cfg(test)]
+    pub(crate) fn composer_value(&self) -> &str {
+        self.composer.value()
     }
 
     pub fn thread(&self) -> &Thread {
@@ -449,6 +466,7 @@ impl ThreadPanel {
         if let Some(group) = self.group_mut(id) {
             group.dismiss();
         }
+        self.thread.clear_pending_ingest(id);
     }
 
     fn confirm_selected(&mut self, tx: &AppTx) {
@@ -645,6 +663,10 @@ impl ThreadPanel {
     /// client is present (else it pushes no turn), so this spawns the ask job,
     /// delivering `AppMessage::Ask(AskData::AnswerReady)` on completion.
     fn submit(&mut self, tx: &AppTx) {
+        if let Some(arg) = parse_ingest(self.composer.value()) {
+            self.submit_ingest_start(arg, tx);
+            return;
+        }
         let Some((question, history, turn_id)) = self.begin_turn() else {
             return;
         };
@@ -675,6 +697,92 @@ impl ThreadPanel {
         );
     }
 
+    /// Start `ingest <arg>`: a turn that asks the vault how the ingest begins.
+    /// The answer comes back as `AskData::IngestStart`. With no client or no
+    /// vault nothing happens, and the typed text stays in the composer.
+    fn submit_ingest_start(&mut self, arg: IngestArg, tx: &AppTx) {
+        if self.client.is_none() {
+            return;
+        }
+        let Some(vault) = self.vault.clone() else {
+            return;
+        };
+        self.composer.take_text();
+        let turn_id = self.thread.ask_ingest_start(start_title(&arg));
+        self.follow_bottom();
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let start = plan_start(&vault, arg).await;
+            let _ = tx.send(AppMessage::Ask(AskData::IngestStart { turn_id, start }));
+        });
+    }
+
+    /// Settle the start turn `turn_id` with what the vault found: the first
+    /// card, the follow-up at once, or the error as the turn's message.
+    pub(crate) fn handle_ingest_start(
+        &mut self,
+        turn_id: u64,
+        start: Result<IngestStart, String>,
+        tx: &AppTx,
+    ) {
+        match start {
+            Ok(IngestStart::Card { group, wiki }) => {
+                self.thread
+                    .ingest_card(turn_id, card_answer(wiki).to_string(), group, wiki);
+            }
+            Ok(IngestStart::Now { path, wiki }) => {
+                let title = follow_up_title(&path, wiki, false);
+                let history = self.thread.history();
+                if self.thread.ingest_now(turn_id, title, path.clone()) {
+                    self.spawn_ingest(tx, turn_id, history, path);
+                }
+            }
+            Err(e) => {
+                self.thread.fail(turn_id, e);
+            }
+        }
+        self.follow_bottom();
+    }
+
+    /// After the first card ran: when it finished well, start the follow-up
+    /// with the note it saved. A failed or dismissed card starts nothing.
+    pub(crate) fn continue_ingest(&mut self, turn_id: u64, tx: &AppTx) {
+        let Some((pending, path, already)) = self.thread.take_pending_ingest(turn_id) else {
+            return;
+        };
+        self.submit_ingest(path, pending.wiki, already, tx);
+    }
+
+    /// Start the follow-up turn of an ingest: it reads `path` and asks the
+    /// server for the changes. With no client nothing happens.
+    pub(crate) fn submit_ingest(&mut self, path: VaultPath, wiki: bool, already: bool, tx: &AppTx) {
+        if self.client.is_none() {
+            return;
+        }
+        let history = self.thread.history();
+        let turn_id = self
+            .thread
+            .ask_ingest(follow_up_title(&path, wiki, already), path.clone());
+        self.follow_bottom();
+        self.spawn_ingest(tx, turn_id, history, path);
+    }
+
+    /// Spawn the job of an ingest follow-up turn. A new turn and a regenerate
+    /// both come here, so both read the note again.
+    fn spawn_ingest(
+        &self,
+        tx: &AppTx,
+        turn_id: u64,
+        history: Vec<(String, String)>,
+        path: VaultPath,
+    ) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let job = self.ask_job(tx, &client, String::new(), history, turn_id, LintMode::Off);
+        tokio::spawn(crate::ask::jobs::ask_ingest(job, path));
+    }
+
     /// Rewind the selected turn back to `Thinking` and re-ask its question.
     /// The server always re-retrieves context, so the completion carries fresh
     /// sources — the `[n]` markers in the new answer are numbered against that
@@ -694,11 +802,18 @@ impl ThreadPanel {
         let Some(id) = self.thread.selected().map(|t| t.id) else {
             return;
         };
+        let ingest_path = self.thread.selected().and_then(|t| t.ingest_path.clone());
+        if ingest_path.is_some() && self.vault.is_none() {
+            return;
+        }
         let Some((question, lint)) = self.thread.regenerate_run(id) else {
             return;
         };
         let history = self.thread.history();
-        self.spawn_ask(tx, &client, question, history, id, lint);
+        match ingest_path {
+            Some(path) => self.spawn_ingest(tx, id, history, path),
+            None => self.spawn_ask(tx, &client, question, history, id, lint),
+        }
     }
 
     /// Spawn the ask job ([`crate::ask::jobs::ask`]) for `turn_id`: it calls
@@ -716,7 +831,23 @@ impl ThreadPanel {
         turn_id: u64,
         lint: LintMode,
     ) {
-        tokio::spawn(crate::ask::jobs::ask(crate::ask::jobs::AskJob {
+        tokio::spawn(crate::ask::jobs::ask(
+            self.ask_job(tx, client, question, history, turn_id, lint),
+        ));
+    }
+
+    /// The job of a turn: the client, the vault and context slot of the
+    /// thread, and the request values.
+    fn ask_job(
+        &self,
+        tx: &AppTx,
+        client: &Arc<RagClient>,
+        question: String,
+        history: Vec<(String, String)>,
+        turn_id: u64,
+        lint: LintMode,
+    ) -> crate::ask::jobs::AskJob {
+        crate::ask::jobs::AskJob {
             client: client.clone(),
             vault: self.vault.clone(),
             slot: self.thread.context_slot(),
@@ -727,7 +858,7 @@ impl ThreadPanel {
             lint,
             ingest: None,
             tx: tx.clone(),
-        }));
+        }
     }
 
     /// Copy the selected turn's answer (citation markers stripped) to the OS
@@ -2184,5 +2315,416 @@ mod tests {
             assert!(!has(&mut p, "Confirm"));
             assert!(!has(&mut p, "Dismiss"));
         }
+    }
+}
+
+#[cfg(test)]
+mod ingest_tests {
+    use std::sync::Mutex;
+
+    use async_trait::async_trait;
+    use kimun_core::WikiInitOptions;
+
+    use super::*;
+    use crate::ask::actions::{ClientStep, ItemAction, ItemDone};
+    use crate::logic::message::AppMessage;
+    use crate::server_client::{
+        AnswerResult, ChunkResult, ContextSize, IngestSource, LintReport, QueryTransport, RagError,
+        VaultContext,
+    };
+
+    type Call = (String, bool, Option<IngestSource>, Vec<(String, String)>);
+
+    /// Records what each ask call sent.
+    #[derive(Default)]
+    struct Stub {
+        calls: Mutex<Vec<Call>>,
+    }
+
+    #[async_trait]
+    impl QueryTransport for Stub {
+        async fn search(
+            &self,
+            _q: &str,
+            _c: Option<ContextSize>,
+        ) -> Result<Vec<ChunkResult>, RagError> {
+            Ok(Vec::new())
+        }
+        async fn ask(
+            &self,
+            _q: &str,
+            _h: &[(String, String)],
+            _c: Option<ContextSize>,
+        ) -> Result<AnswerResult, RagError> {
+            panic!("the job must call ask_with_context");
+        }
+        async fn ask_with_context(
+            &self,
+            query: &str,
+            history: &[(String, String)],
+            _c: Option<ContextSize>,
+            _ctx: Option<&VaultContext>,
+            allow_actions: bool,
+            _lint: Option<&LintReport>,
+            ingest: Option<&IngestSource>,
+        ) -> Result<AnswerResult, RagError> {
+            self.calls.lock().unwrap().push((
+                query.to_string(),
+                allow_actions,
+                ingest.cloned(),
+                history.to_vec(),
+            ));
+            Ok(AnswerResult {
+                answer: "Done.".into(),
+                sources: vec![],
+                trail: vec![],
+                proposals: vec![],
+                proposals_dropped: 0,
+            })
+        }
+    }
+
+    type Rx = tokio::sync::mpsc::UnboundedReceiver<AppMessage>;
+
+    /// A panel with a stub client and a vault, a wiki when `wiki` is set.
+    async fn panel(wiki: bool) -> (ThreadPanel, Arc<Stub>, Arc<NoteVault>, AppTx, Rx) {
+        let vault = crate::test_support::temp_vault("ingest_panel").await;
+        if wiki {
+            vault.wiki_init(WikiInitOptions::default()).await.unwrap();
+        }
+        let stub = Arc::new(Stub::default());
+        let mut p = ThreadPanel::new();
+        p.set_client(Some(Arc::new(RagClient::with_transport(stub.clone()))));
+        p.set_vault(Some(vault.clone()));
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        (p, stub, vault, tx, rx)
+    }
+
+    /// Type `text` and submit it, then deliver the start of the ingest.
+    async fn type_ingest(p: &mut ThreadPanel, tx: &AppTx, rx: &mut Rx, text: &str) {
+        p.composer.set_value(text);
+        p.submit(tx);
+        let Some(AppMessage::Ask(AskData::IngestStart { turn_id, start })) = rx.recv().await else {
+            panic!("expected IngestStart");
+        };
+        p.handle_ingest_start(turn_id, start, tx);
+    }
+
+    /// Deliver the next answer of a job to the panel.
+    async fn deliver(p: &mut ThreadPanel, rx: &mut Rx) {
+        let Some(AppMessage::Ask(data @ AskData::AnswerReady { .. })) = rx.recv().await else {
+            panic!("expected AnswerReady");
+        };
+        p.handle_data(data);
+    }
+
+    fn first_item(p: &ThreadPanel) -> (ClientStep, String) {
+        let item = p.thread().turns()[0]
+            .actions
+            .as_ref()
+            .expect("a card")
+            .items[0]
+            .clone();
+        let ItemAction::Client(step) = item.action else {
+            panic!()
+        };
+        (step, item.label)
+    }
+
+    /// Run the card of turn `id` by hand: it saved `saved`.
+    fn finish_card(p: &mut ThreadPanel, id: u64, result: Result<ItemDone, String>) {
+        p.thread_mut().group_mut(id).unwrap().begin().unwrap();
+        p.handle_data(AskData::ActionsDone {
+            turn_id: id,
+            results: vec![(0, result)],
+        });
+    }
+
+    #[tokio::test]
+    async fn typing_ingest_with_a_url_in_a_wiki_vault_makes_a_clip_source_card_and_no_server_call()
+    {
+        let (mut p, stub, _v, tx, mut rx) = panel(true).await;
+        type_ingest(&mut p, &tx, &mut rx, "ingest https://a.example/x").await;
+        let turn = &p.thread().turns()[0];
+        assert_eq!(turn.question, "Ingest https://a.example/x");
+        assert!(matches!(turn.status, TurnStatus::Done));
+        assert!(turn.answer.contains("Confirm the card"));
+        assert!(turn.pending_ingest.is_some_and(|i| i.wiki));
+        let (step, label) = first_item(&p);
+        assert_eq!(
+            step,
+            ClientStep::ClipSource {
+                url: "https://a.example/x".into()
+            }
+        );
+        assert_eq!(label, "Save https://a.example/x as a source");
+        assert!(stub.calls.lock().unwrap().is_empty());
+        assert!(p.composer.value().is_empty());
+    }
+
+    #[tokio::test]
+    async fn typing_ingest_with_a_url_in_a_plain_vault_makes_a_note_card_for_the_inbox() {
+        let (mut p, stub, v, tx, mut rx) = panel(false).await;
+        type_ingest(&mut p, &tx, &mut rx, "ingest https://a.example/x").await;
+        let (step, _) = first_item(&p);
+        assert_eq!(
+            step,
+            ClientStep::ClipNote {
+                url: "https://a.example/x".into(),
+                folder: v.inbox_path().clone()
+            }
+        );
+        assert!(
+            p.thread().turns()[0]
+                .pending_ingest
+                .is_some_and(|i| !i.wiki)
+        );
+        assert!(stub.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ingest_of_a_note_in_the_sources_folder_starts_the_follow_up_at_once() {
+        let (mut p, stub, v, tx, mut rx) = panel(true).await;
+        v.create_note(&VaultPath::note_path_from("sources/bees"), "Bees sting.")
+            .await
+            .unwrap();
+        type_ingest(&mut p, &tx, &mut rx, "ingest sources/bees").await;
+        assert_eq!(p.thread().turns().len(), 1, "no card, one turn");
+        assert_eq!(p.thread().turns()[0].question, "Ingest bees: wiki changes");
+        assert!(matches!(p.thread().turns()[0].status, TurnStatus::Thinking));
+        deliver(&mut p, &mut rx).await;
+        let calls = stub.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(
+            calls[0]
+                .0
+                .starts_with("Ingest the source \"bees\": Bees sting.")
+        );
+        assert!(calls[0].1, "the server may propose");
+        assert_eq!(calls[0].2.as_ref().unwrap().text, "Bees sting.");
+    }
+
+    #[tokio::test]
+    async fn ingest_of_a_note_outside_the_sources_folder_makes_a_copy_card_in_a_wiki_vault() {
+        let (mut p, stub, v, tx, mut rx) = panel(true).await;
+        let note = VaultPath::note_path_from("notes/bees");
+        v.create_note(&note, "Bees sting.").await.unwrap();
+        type_ingest(&mut p, &tx, &mut rx, "ingest notes/bees").await;
+        let (step, label) = first_item(&p);
+        assert_eq!(step, ClientStep::CopyToSources { from: note.clone() });
+        assert_eq!(
+            label,
+            format!(
+                "Copy {} into the sources folder as a source",
+                note.to_bare_string()
+            )
+        );
+        assert!(stub.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ingest_of_a_note_in_a_plain_vault_starts_the_follow_up_at_once() {
+        let (mut p, stub, v, tx, mut rx) = panel(false).await;
+        v.create_note(&VaultPath::note_path_from("notes/bees"), "Bees sting.")
+            .await
+            .unwrap();
+        type_ingest(&mut p, &tx, &mut rx, "ingest notes/bees").await;
+        assert_eq!(p.thread().turns().len(), 1);
+        assert_eq!(p.thread().turns()[0].question, "Ingest bees: summary note");
+        deliver(&mut p, &mut rx).await;
+        assert_eq!(stub.calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn ingest_of_a_missing_note_fails_the_turn_with_a_plain_message() {
+        let (mut p, stub, _v, tx, mut rx) = panel(true).await;
+        type_ingest(&mut p, &tx, &mut rx, "ingest notes/nope").await;
+        let turn = &p.thread().turns()[0];
+        let TurnStatus::Error(e) = &turn.status else {
+            panic!("expected an error");
+        };
+        assert!(e.starts_with("I cannot find that note: "), "{e}");
+        assert!(stub.calls.lock().unwrap().is_empty());
+        // Nothing to regenerate: the turn made no server call.
+        let (tx2, _rx2) = tokio::sync::mpsc::unbounded_channel();
+        p.regenerate_selected(&tx2);
+        assert!(matches!(p.thread().turns()[0].status, TurnStatus::Error(_)));
+    }
+
+    /// A wiki panel after the first card of an ingest of `https://a.example/x`,
+    /// with the saved source on disk.
+    async fn after_card(
+        text: &str,
+    ) -> (
+        ThreadPanel,
+        Arc<Stub>,
+        Arc<NoteVault>,
+        AppTx,
+        Rx,
+        VaultPath,
+        u64,
+    ) {
+        let (mut p, stub, v, tx, mut rx) = panel(true).await;
+        let saved = VaultPath::note_path_from("sources/page");
+        v.create_note(&saved, text).await.unwrap();
+        type_ingest(&mut p, &tx, &mut rx, "ingest https://a.example/x").await;
+        let id = p.thread().turns()[0].id;
+        (p, stub, v, tx, rx, saved, id)
+    }
+
+    #[tokio::test]
+    async fn confirming_the_first_card_starts_the_follow_up_with_the_saved_path() {
+        let (mut p, stub, _v, tx, mut rx, saved, id) = after_card("Bees sting.").await;
+        finish_card(
+            &mut p,
+            id,
+            Ok(ItemDone {
+                saved: Some(saved),
+                already: false,
+            }),
+        );
+        p.continue_ingest(id, &tx);
+        assert_eq!(p.thread().turns().len(), 2);
+        let follow = p.thread().selected().unwrap();
+        assert_eq!(follow.question, "Ingest page: wiki changes");
+        assert!(p.thread().turns()[0].pending_ingest.is_none());
+        deliver(&mut p, &mut rx).await;
+        let calls = stub.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        let source = calls[0].2.as_ref().expect("the source text");
+        assert_eq!(source.text, "Bees sting.");
+        assert!(calls[0].0.starts_with("Ingest the source"));
+        assert!(calls[0].1);
+    }
+
+    #[tokio::test]
+    async fn an_already_clipped_source_starts_the_follow_up_and_says_so() {
+        let (mut p, _stub, _v, tx, _rx, saved, id) = after_card("Bees sting.").await;
+        finish_card(
+            &mut p,
+            id,
+            Ok(ItemDone {
+                saved: Some(saved),
+                already: true,
+            }),
+        );
+        p.continue_ingest(id, &tx);
+        assert_eq!(
+            p.thread().selected().unwrap().question,
+            "Ingest page: wiki changes (already saved)"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_clip_starts_no_follow_up() {
+        let (mut p, stub, _v, tx, _rx, _saved, id) = after_card("x").await;
+        finish_card(&mut p, id, Err("page not found".into()));
+        p.continue_ingest(id, &tx);
+        assert_eq!(p.thread().turns().len(), 1);
+        assert!(p.thread().turns()[0].pending_ingest.is_none());
+        assert!(stub.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn dismissing_the_first_card_starts_no_follow_up() {
+        let (mut p, stub, _v, tx, _rx, _saved, id) = after_card("x").await;
+        p.dismiss_group(id);
+        assert!(p.thread().turns()[0].pending_ingest.is_none());
+        p.continue_ingest(id, &tx);
+        assert_eq!(p.thread().turns().len(), 1);
+        assert!(stub.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn regenerating_the_follow_up_reads_the_source_again() {
+        let (mut p, stub, v, tx, mut rx, saved, id) = after_card("Old text.").await;
+        finish_card(
+            &mut p,
+            id,
+            Ok(ItemDone {
+                saved: Some(saved.clone()),
+                already: false,
+            }),
+        );
+        p.continue_ingest(id, &tx);
+        deliver(&mut p, &mut rx).await;
+        v.save_note(&saved, "New text.").await.unwrap();
+        p.regenerate_selected(&tx);
+        deliver(&mut p, &mut rx).await;
+        let calls = stub.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].2.as_ref().unwrap().text, "Old text.");
+        assert_eq!(calls[1].2.as_ref().unwrap().text, "New text.");
+        assert!(calls[1].1);
+        // The start turn never regenerates.
+        drop(calls);
+        p.thread_mut().select_index(0);
+        p.regenerate_selected(&tx);
+        assert!(matches!(p.thread().turns()[0].status, TurnStatus::Done));
+    }
+
+    #[tokio::test]
+    async fn history_after_an_ingest_holds_no_source_text() {
+        let (mut p, _stub, _v, tx, mut rx, saved, id) = after_card("Secret source text.").await;
+        finish_card(
+            &mut p,
+            id,
+            Ok(ItemDone {
+                saved: Some(saved),
+                already: false,
+            }),
+        );
+        p.continue_ingest(id, &tx);
+        deliver(&mut p, &mut rx).await;
+        p.thread_mut().ask("next question".into());
+        let history = p.thread().history();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[1].0, "Ingest page: wiki changes");
+        assert_eq!(history[1].1, "Done.");
+        for (q, a) in &history {
+            assert!(!q.contains("Secret source text."), "{q}");
+            assert!(!a.contains("Secret source text."), "{a}");
+            assert!(!q.starts_with("Ingest the source"), "{q}");
+        }
+    }
+
+    #[tokio::test]
+    async fn typing_ingest_with_no_argument_is_a_normal_question() {
+        let (mut p, _stub, _v, tx, _rx) = {
+            let (p, s, v, tx, rx) = panel(true).await;
+            (p, s, v, tx, rx)
+        };
+        p.composer.set_value("ingest");
+        p.submit(&tx);
+        let turn = p.thread().selected().unwrap();
+        assert_eq!(turn.question, "ingest");
+        assert!(!turn.ingest_start);
+    }
+
+    #[tokio::test]
+    async fn typing_ingest_with_two_words_is_a_normal_question() {
+        let (mut p, _stub, _v, tx, _rx) = panel(true).await;
+        p.composer.set_value("ingest the news");
+        p.submit(&tx);
+        let turn = p.thread().selected().unwrap();
+        assert_eq!(turn.question, "ingest the news");
+        assert!(!turn.ingest_start);
+    }
+
+    #[tokio::test]
+    async fn an_ingest_with_no_vault_or_no_client_does_nothing() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut p = ThreadPanel::new();
+        p.set_client(Some(Arc::new(RagClient::with_transport(Arc::new(
+            Stub::default(),
+        )))));
+        p.composer.set_value("ingest https://a.example/x");
+        p.submit(&tx);
+        assert!(p.thread().is_empty(), "no vault");
+        let (mut p, _s, _v, tx, _rx) = panel(true).await;
+        p.set_client(None);
+        p.composer.set_value("ingest https://a.example/x");
+        p.submit(&tx);
+        assert!(p.thread().is_empty(), "no client");
     }
 }

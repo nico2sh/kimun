@@ -277,6 +277,12 @@ pub enum AskData {
         turn_id: u64,
         results: Vec<(usize, Result<crate::ask::actions::ItemDone, String>)>,
     },
+    /// What the start of an ingest found out about the vault: the first card,
+    /// or the note to read at once. `Err` is a plain message for the turn.
+    IngestStart {
+        turn_id: u64,
+        start: Result<crate::ask::ingest::IngestStart, String>,
+    },
     /// The note text the source reader asked for. `None` = load failed.
     ReaderNote {
         path: VaultPath,

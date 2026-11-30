@@ -2205,6 +2205,10 @@ impl EditorScreen {
                 self.with_ask_panel(tx, |panel, tx| panel.submit_lint(tx));
                 self.ask.sync_sources(&mut self.panels, tx);
             }
+            AskStep::Ingest => {
+                // The word, ready for its argument. Nothing is sent.
+                self.with_ask_panel(tx, |panel, _tx| panel.prefill_composer("ingest "));
+            }
             AskStep::Source => {
                 self.ensure_ask_workspace(tx);
                 // The top source of the selected turn — sync the drawer to the
@@ -4255,6 +4259,18 @@ mod tests {
         let turn = screen.panels.ask().thread().selected().expect("a turn");
         assert_eq!(turn.question, "Lint wiki");
         assert_eq!(turn.lint, crate::ask::jobs::LintMode::Command);
+    }
+
+    /// The `+ask` ingest leaf opens the Ask workspace and puts the word in
+    /// the question box, with a trailing space. It sends nothing.
+    #[tokio::test]
+    async fn performing_the_ingest_step_fills_the_question_box() {
+        let (mut screen, _, _, _dir) = test_screen().await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        screen.perform_ask_step(AskStep::Ingest, &tx);
+        assert!(screen.panels.is_showing_ask());
+        assert_eq!(screen.panels.ask().composer_value(), "ingest ");
+        assert!(screen.panels.ask().thread().is_empty());
     }
 
     /// An `AskData::AnswerReady` delivered through the screen's real message

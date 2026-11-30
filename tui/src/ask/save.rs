@@ -92,6 +92,9 @@ mod tests {
             status: TurnStatus::Done,
             actions: None,
             lint: crate::ask::jobs::LintMode::Off,
+            ingest_start: false,
+            pending_ingest: None,
+            ingest_path: None,
         }
     }
 
