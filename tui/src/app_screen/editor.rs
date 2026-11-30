@@ -4339,6 +4339,97 @@ mod tests {
         assert_eq!(turn.answer, "the answer");
     }
 
+    /// A screen in the Ask workspace whose first turn holds an ingest card
+    /// that runs: the card saves `sources/page`. The client never answers.
+    async fn screen_with_a_running_ingest_card() -> (EditorScreen, AppTx, u64, VaultPath) {
+        use crate::ask::actions::{ActionGroup, ClientStep};
+        let (mut screen, _vault, tx, _rx, _dir) = screen_on_note().await;
+        std::mem::forget(_dir);
+        screen.open_drawer_view(DrawerView::Ask, &tx);
+        let panel = screen.panels.ask_mut();
+        panel.set_client(Some(Arc::new(crate::server_client::RagClient::new(
+            "http://localhost:0".to_string(),
+            None,
+            "vault".to_string(),
+        ))));
+        let thread = panel.thread_mut();
+        let id = thread.ask_ingest_start("Ingest https://a.example/x".into());
+        let group = ActionGroup::client(
+            ClientStep::ClipSource {
+                url: "https://a.example/x".into(),
+            },
+            "Save it".into(),
+        );
+        thread.ingest_card(id, "Confirm".into(), group, true);
+        thread.group_mut(id).unwrap().begin().unwrap();
+        (screen, tx, id, VaultPath::note_path_from("sources/page"))
+    }
+
+    async fn actions_done(
+        screen: &mut EditorScreen,
+        tx: &AppTx,
+        id: u64,
+        result: Result<crate::ask::actions::ItemDone, String>,
+    ) {
+        screen
+            .handle_app_message(
+                AppMessage::Ask(crate::logic::message::AskData::ActionsDone {
+                    turn_id: id,
+                    results: vec![(0, result)],
+                }),
+                tx,
+            )
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_finished_ingest_card_starts_the_follow_up_through_the_screen() {
+        let (mut screen, tx, id, saved) = screen_with_a_running_ingest_card().await;
+        let done = crate::ask::actions::ItemDone {
+            saved: Some(saved),
+            already: false,
+        };
+        actions_done(&mut screen, &tx, id, Ok(done.clone())).await;
+        let turns = screen.panels.ask().thread().turns();
+        assert_eq!(turns.len(), 2, "the follow-up starts");
+        assert_eq!(turns[1].question, "Ingest page: wiki changes");
+        // A second report for the same turn starts nothing more.
+        actions_done(&mut screen, &tx, id, Ok(done)).await;
+        assert_eq!(screen.panels.ask().thread().turns().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_failed_ingest_card_starts_nothing_through_the_screen() {
+        let (mut screen, tx, id, _saved) = screen_with_a_running_ingest_card().await;
+        actions_done(&mut screen, &tx, id, Err("page not found".into())).await;
+        assert_eq!(screen.panels.ask().thread().turns().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_dismissed_ingest_card_starts_nothing_through_the_screen() {
+        use crate::ask::actions::ItemDone;
+        let (mut screen, tx, id, saved) = screen_with_a_running_ingest_card().await;
+        // Dismissed before it ran: the group is open again, then dismissed.
+        {
+            let thread = screen.panels.ask_mut().thread_mut();
+            let group = thread.group_mut(id).unwrap();
+            group.state = crate::ask::actions::GroupState::Open;
+            group.dismiss();
+            thread.clear_pending_ingest(id);
+        }
+        actions_done(
+            &mut screen,
+            &tx,
+            id,
+            Ok(ItemDone {
+                saved: Some(saved),
+                already: false,
+            }),
+        )
+        .await;
+        assert_eq!(screen.panels.ask().thread().turns().len(), 1);
+    }
+
     /// Opening a note from the browser while the Ask workspace is shown must
     /// swap the editor area to the note (carry-forward: `open_path` calls
     /// `clear_attachment`, which no-ops on Ask, so the stash is the only thing

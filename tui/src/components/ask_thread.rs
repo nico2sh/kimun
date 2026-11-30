@@ -741,6 +741,10 @@ impl ThreadPanel {
         start: Result<IngestStart, String>,
         tx: &AppTx,
     ) {
+        // Bottom-follow only when the turn is the one being read, as for an
+        // answer: a start for another turn (or one that is gone) must not
+        // move the scroll.
+        let start_is_selected = self.thread.selected().map(|t| t.id) == Some(turn_id);
         match start {
             Ok(IngestStart::Card { group, wiki }) => {
                 self.thread
@@ -757,7 +761,9 @@ impl ThreadPanel {
                 self.thread.fail(turn_id, e);
             }
         }
-        self.follow_bottom();
+        if start_is_selected {
+            self.follow_bottom();
+        }
     }
 
     /// After the first card ran: when it finished well, start the follow-up
@@ -2702,6 +2708,68 @@ mod ingest_tests {
         assert_eq!(p.thread().turns().len(), 1);
         assert!(p.thread().turns()[0].pending_ingest.is_none());
         assert!(stub.calls.lock().unwrap().is_empty());
+    }
+
+    /// The start of an ingest for a turn that is not being read (or is gone)
+    /// leaves the scroll alone, like an unselected completion.
+    #[tokio::test]
+    async fn an_ingest_start_of_an_unselected_turn_leaves_scroll_untouched() {
+        let mut p = ThreadPanel::new();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let start = p.thread_mut().ask_ingest_start("Ingest x".into());
+        let other = p.thread_mut().ask("other".into());
+        p.thread_mut().complete(other, "a".into(), vec![], None);
+        p.thread_mut().select_last();
+        p.scroll = 4;
+        p.follow_selection = false;
+        p.bottom_follow_pending = false;
+        p.handle_ingest_start(start, Err("no such note".into()), &tx);
+        p.handle_ingest_start(9999, Err("gone".into()), &tx);
+        assert_eq!(p.scroll, 4, "an unselected start must not move scroll");
+        assert!(!p.follow_selection && !p.bottom_follow_pending);
+        // The selected turn does follow the bottom.
+        let selected = p.thread_mut().ask_ingest_start("Ingest y".into());
+        p.handle_ingest_start(selected, Err("no such note".into()), &tx);
+        assert!(p.bottom_follow_pending, "the selected start follows bottom");
+    }
+
+    /// A call while the card still runs must not use up the follow-up: the
+    /// call after the card finished still starts it.
+    #[tokio::test]
+    async fn a_follow_up_call_while_the_card_runs_keeps_the_follow_up() {
+        let (mut p, _stub, _v, tx, _rx, saved, id) = after_card("Bees sting.").await;
+        p.thread_mut().group_mut(id).unwrap().begin().unwrap();
+        p.continue_ingest(id, &tx);
+        assert_eq!(p.thread().turns().len(), 1, "nothing starts while it runs");
+        assert!(p.thread().turns()[0].pending_ingest.is_some());
+        p.handle_data(AskData::ActionsDone {
+            turn_id: id,
+            results: vec![(
+                0,
+                Ok(ItemDone {
+                    saved: Some(saved),
+                    already: false,
+                }),
+            )],
+        });
+        p.continue_ingest(id, &tx);
+        assert_eq!(p.thread().turns().len(), 2, "the follow-up starts");
+    }
+
+    #[tokio::test]
+    async fn calling_the_follow_up_twice_starts_it_once() {
+        let (mut p, _stub, _v, tx, _rx, saved, id) = after_card("Bees sting.").await;
+        finish_card(
+            &mut p,
+            id,
+            Ok(ItemDone {
+                saved: Some(saved),
+                already: false,
+            }),
+        );
+        p.continue_ingest(id, &tx);
+        p.continue_ingest(id, &tx);
+        assert_eq!(p.thread().turns().len(), 2);
     }
 
     #[tokio::test]

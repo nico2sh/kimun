@@ -992,7 +992,11 @@ mod tests {
             }),
         )];
         run_actions(vault, 2, items, tx).await;
-        assert!(done(&mut rx).await.1[0].1.is_err());
+        assert_eq!(
+            done(&mut rx).await.1[0].1,
+            Err(crate::clip::ClipError::PrivateAddress("127.0.0.1".into()).to_string()),
+            "the strict policy refuses the private address"
+        );
     }
 
     #[tokio::test]

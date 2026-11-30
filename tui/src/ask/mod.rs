@@ -298,18 +298,24 @@ impl Thread {
         id
     }
 
-    /// Forget the follow-up of turn `id`. Returns it when the first card
-    /// finished well: the saved note and whether it was saved before.
+    /// Take the follow-up of turn `id` when its first card has finished: the
+    /// saved note and whether it was saved before. A card that finished badly
+    /// forgets the follow-up. While the card has not run yet, or still runs,
+    /// the follow-up stays and this returns `None`.
     pub fn take_pending_ingest(&mut self, id: u64) -> Option<(PendingIngest, VaultPath, bool)> {
         let turn = self.turns.iter_mut().find(|t| t.id == id)?;
-        let pending = turn.pending_ingest.take()?;
+        turn.pending_ingest.as_ref()?;
         let item = turn.actions.as_ref()?.items.first()?;
-        let already = match item.state {
-            actions::ItemState::Done => false,
-            actions::ItemState::DoneAlready => true,
-            _ => return None,
+        let done = match item.state {
+            actions::ItemState::Done => Some((item.saved.clone(), false)),
+            actions::ItemState::DoneAlready => Some((item.saved.clone(), true)),
+            // Not run yet, or the group still runs.
+            actions::ItemState::Pending => return None,
+            actions::ItemState::Failed(_) | actions::ItemState::NotRun => None,
         };
-        Some((pending, item.saved.clone()?, already))
+        let pending = turn.pending_ingest.take()?;
+        let (saved, already) = done?;
+        Some((pending, saved?, already))
     }
 
     /// Drop the follow-up of turn `id`, for a card that was dismissed.

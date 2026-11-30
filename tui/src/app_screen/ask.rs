@@ -6,7 +6,6 @@
 
 use std::sync::Arc;
 
-use kimun_core::nfs::VaultPath;
 use kimun_core::{NoteVault, VaultAction};
 
 use crate::app_screen::panel_set::PanelSet;
@@ -233,13 +232,10 @@ fn action_notices(
             | VaultAction::ReviseNote { path, .. } => {
                 notices.push(AppMessage::NoteReloadFromDisk(path.clone()));
             }
-            // A stamp rewrites the frontmatter of notes this screen does not
-            // know by path, and the declaration is not at hand here, so the
-            // notice names the vault root: `Created` of the root refreshes
-            // the file list listing it.
-            VaultAction::StampSources => {
-                notices.push(AppMessage::FileOp(FileOp::Created(VaultPath::root())));
-            }
+            // A stamp rewrites only the frontmatter of sources: no file is
+            // added or moved, so the file list needs no notice. A `Created` of
+            // the vault root would make the Files drawer jump to the root.
+            VaultAction::StampSources => {}
         }
     }
     notices
@@ -345,7 +341,8 @@ mod tests {
                 &group,
                 &[(0, Ok(ItemDone::default())), (1, Ok(ItemDone::default()))]
             )),
-            vec![format!("reload {bees}"), "created /".to_string()]
+            vec![format!("reload {bees}")],
+            "a stamp sends no notice: a Created of the root would jump the Files drawer"
         );
         // A failed stamp refreshes nothing.
         assert!(words(action_notices(&group, &[(1, Err("boom".into()))])).is_empty());
