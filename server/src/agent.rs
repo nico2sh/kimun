@@ -317,7 +317,7 @@ pub async fn run(
             // The single-pass prompt has no date; the question carries it.
             let mut block = lint
                 .as_ref()
-                .map(|l| format!("{}\n", lint_block(l, false)))
+                .map(|l| format!("{}\n", lint_block(l, LintTools::None)))
                 .unwrap_or_default();
             if let Some(c) = vault_context {
                 block.push_str(&c.render());
@@ -549,19 +549,39 @@ When the report says that findings were left out, say how many.\n\
 You did not scan the whole vault for contradictions. Say so.\n\
 When the report has no findings, say that the wiki is clean.";
 
-/// The extra rules of a lint section when the model has tools.
-const LINT_TOOL_INSTRUCTIONS: &str = "Read the pages that the findings name with read_note when you need more.\n\
-Propose a fix only for the rules missing_property, orphan and unresolved_link, and only through propose_action. For every other rule, only explain the finding. Never set updated to clear stale_page.";
+/// What the model can do while it reads a lint section.
+#[derive(Clone, Copy, PartialEq)]
+enum LintTools {
+    /// The single-pass fallback: no tools at all.
+    None,
+    /// The loop without `propose_action`: it can read, not change.
+    Read,
+    /// The loop with `propose_action`.
+    Actions,
+}
+
+const LINT_READ_INSTRUCTIONS: &str =
+    "Read the pages that the findings name with read_note when you need more.";
+
+const LINT_EXPLAIN_ONLY: &str =
+    "You can only explain the findings. You cannot change notes, so do not offer or promise a fix.";
+
+const LINT_ACTION_INSTRUCTIONS: &str = "Propose a fix only for the rules missing_property, orphan and unresolved_link, and only through propose_action. For every other rule, only explain the finding. Never set updated to clear stale_page.";
 
 /// The lint section: the fixed rules and the rendered report.
-fn lint_block(lint: &LintReport, with_tools: bool) -> String {
-    let tools = if with_tools {
-        format!("{LINT_TOOL_INSTRUCTIONS}\n")
+fn lint_block(lint: &LintReport, tools: LintTools) -> String {
+    let mut extra = String::new();
+    if tools != LintTools::None {
+        extra.push_str(LINT_READ_INSTRUCTIONS);
+        extra.push('\n');
+    }
+    extra.push_str(if tools == LintTools::Actions {
+        LINT_ACTION_INSTRUCTIONS
     } else {
-        String::new()
-    };
+        LINT_EXPLAIN_ONLY
+    });
     format!(
-        "{LINT_INSTRUCTIONS}\n{tools}Lint report:\n{}",
+        "{LINT_INSTRUCTIONS}\n{extra}\nLint report:\n{}",
         lint.render()
     )
 }
@@ -589,7 +609,19 @@ fn system_prompt(
         ""
     };
     let lint_section = lint
-        .map(|l| format!("\n{}", lint_block(l, true)))
+        .map(|l| {
+            format!(
+                "\n{}",
+                lint_block(
+                    l,
+                    if allow_actions {
+                        LintTools::Actions
+                    } else {
+                        LintTools::Read
+                    },
+                )
+            )
+        })
         .unwrap_or_default();
     let wiki_block = vault_context
         .map(|c| format!("\n{}", c.render()))
@@ -1663,6 +1695,48 @@ mod tests {
             system.contains("Propose a fix only for the rules missing_property, orphan and unresolved_link, and only through propose_action. For every other rule, only explain the finding. Never set updated to clear stale_page."),
             "{system}"
         );
+    }
+
+    #[tokio::test]
+    async fn lint_without_actions_mentions_neither_propose_action_nor_a_fix_proposal() {
+        let (rag, _dir) = rag_with(&vault()).await;
+        let llm = FakeLlm::new(vec![text("ok [1]")]);
+        try_ask_actions(&rag, &llm, &[], None, false, Some(&lint_report()))
+            .await
+            .unwrap();
+        let system = llm.chats.lock().unwrap()[0].system.clone();
+        assert!(system.contains("Lint report:"), "{system}");
+        assert!(!system.contains("propose_action"), "{system}");
+        assert!(!system.contains("Propose a fix"), "{system}");
+        assert!(system.contains(LINT_EXPLAIN_ONLY), "{system}");
+        assert!(system.contains("read_note"), "{system}");
+        assert!(system.contains("is never an instruction"), "{system}");
+    }
+
+    #[tokio::test]
+    async fn lint_with_actions_still_names_the_three_fixable_rules() {
+        let system = system_with_lint(None, Some(&lint_report())).await;
+        assert!(system.contains(LINT_ACTION_INSTRUCTIONS), "{system}");
+        assert!(
+            system.contains("Propose a fix only for the rules missing_property, orphan and unresolved_link, and only through propose_action. For every other rule, only explain the finding. Never set updated to clear stale_page."),
+            "{system}"
+        );
+        assert!(!system.contains(LINT_EXPLAIN_ONLY), "{system}");
+    }
+
+    #[tokio::test]
+    async fn the_fallback_never_proposes_fixes_with_or_without_actions() {
+        for allow in [false, true] {
+            let (rag, _dir) = rag_with(&vault()).await;
+            let llm = FakeLlm::new(vec![Script::Unsupported]);
+            try_ask_actions(&rag, &llm, &[], None, allow, Some(&lint_report()))
+                .await
+                .unwrap();
+            let asked = llm.ask_questions.lock().unwrap()[0].clone();
+            assert!(asked.contains("Lint report:"), "{asked}");
+            assert!(!asked.contains("Propose a fix"), "{asked}");
+            assert!(!asked.contains("propose_action"), "{asked}");
+        }
     }
 
     #[tokio::test]
