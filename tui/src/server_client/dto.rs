@@ -383,6 +383,11 @@ pub enum ProposedAction {
         new: String,
     },
     StampSources,
+    AddToList {
+        path: String,
+        key: String,
+        item: String,
+    },
 }
 
 /// One event of a streamed answer (`POST /api/answer/stream`). A stream is any
@@ -588,13 +593,13 @@ mod tests {
     }
 
     #[test]
-    fn the_shared_proposal_fixture_parses_the_two_new_kinds() {
+    fn the_shared_proposal_fixture_parses_the_revise_and_stamp_kinds() {
         let r: AnswerResult = serde_json::from_str(&format!(
             r#"{{"answer":"a","sources":[],"proposals":{PROPOSAL_FIXTURE}}}"#
         ))
         .unwrap();
         assert_eq!(
-            &r.proposals[5..],
+            &r.proposals[5..7],
             &[
                 ProposedAction::ReviseNote {
                     path: "notes/idea.md".into(),
@@ -647,7 +652,7 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(r.proposals_dropped, 0, "every kind of the fixture parses");
-        assert_eq!(r.proposals.len(), 7);
+        assert_eq!(r.proposals.len(), 8);
         assert_eq!(
             r.proposals[..5],
             [
@@ -673,6 +678,14 @@ mod tests {
                     key: "status".into(),
                 },
             ]
+        );
+        assert_eq!(
+            r.proposals[7],
+            ProposedAction::AddToList {
+                path: "notes/idea.md".into(),
+                key: "sources".into(),
+                item: "[[source]]".into(),
+            }
         );
     }
 

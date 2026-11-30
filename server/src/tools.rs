@@ -73,17 +73,20 @@ fn propose_action_spec() -> ToolSpec {
                       needs: create_note and append_note take path and text; rename_note \
                       takes from and to; set_property takes path, key and value; \
                       remove_property takes path and key; revise_note takes path, old and new \
-                      (old is replaced once by new); stamp_sources takes nothing.",
+                      (old is replaced once by new); add_to_list takes path, key and item \
+                      (it adds one item to a list property and does not replace the list); \
+                      stamp_sources takes nothing.",
         schema: json!({
             "type": "object",
             "properties": {
-                "kind": {"type": "string", "enum": ["create_note", "append_note", "rename_note", "set_property", "remove_property", "revise_note", "stamp_sources"]},
+                "kind": {"type": "string", "enum": ["create_note", "append_note", "rename_note", "set_property", "remove_property", "revise_note", "stamp_sources", "add_to_list"]},
                 "path": {"type": "string", "description": "Path of the note to change or create."},
                 "text": {"type": "string", "description": "The note body (create_note) or the text to add at the end (append_note). If the body starts with YAML frontmatter between --- lines, put quotes around every value that has a colon, for example summary: \"A note: with a colon\"."},
                 "from": {"type": "string", "description": "Current path of the note (rename_note)."},
                 "to": {"type": "string", "description": "New path of the note (rename_note)."},
-                "key": {"type": "string", "description": "Property name (set_property, remove_property)."},
+                "key": {"type": "string", "description": "Property name (set_property, remove_property, add_to_list)."},
                 "value": {"type": "string", "description": "Property value (set_property)."},
+                "item": {"type": "string", "description": "The one item to add to the list (add_to_list)."},
                 "old": {"type": "string", "description": "The exact text to replace. It must appear once in the page, copied as it is in the page (revise_note)."},
                 "new": {"type": "string", "description": "The replacement text. An empty string deletes the old text (revise_note)."}
             },
@@ -284,6 +287,11 @@ fn parse_proposal(args: &Value) -> Result<Proposal, String> {
             new: str_arg(args, "new")?.unwrap_or_default(),
         },
         "stamp_sources" => Proposal::StampSources,
+        "add_to_list" => Proposal::AddToList {
+            path: required_str(args, "path")?,
+            key: required_str(args, "key")?,
+            item: required_str(args, "item")?,
+        },
         other => return Err(format!("unknown action kind `{other}`")),
     })
 }
@@ -884,6 +892,14 @@ mod tests {
                     key: "k".into(),
                 },
             ),
+            (
+                json!({"kind": "add_to_list", "path": "a.md", "key": "sources", "item": "[[s]]"}),
+                Proposal::AddToList {
+                    path: "a.md".into(),
+                    key: "sources".into(),
+                    item: "[[s]]".into(),
+                },
+            ),
         ];
         for (args, want) in cases {
             let ToolCall::Propose(got) = parse_call("propose_action", &args).unwrap() else {
@@ -907,6 +923,12 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("argument `value` is required"), "{err}");
+        let err = parse_call(
+            "propose_action",
+            &json!({"kind": "add_to_list", "path": "a.md", "key": "sources"}),
+        )
+        .unwrap_err();
+        assert!(err.contains("argument `item` is required"), "{err}");
         let err = parse_call("propose_action", &json!({})).unwrap_err();
         assert!(err.contains("argument `kind` is required"), "{err}");
     }

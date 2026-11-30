@@ -127,6 +127,11 @@ fn convert(p: ProposedAction) -> Option<VaultAction> {
             key,
             value,
         },
+        ProposedAction::AddToList { path: p, key, item } => VaultAction::AddToList {
+            path: path(&p)?,
+            key,
+            item,
+        },
         ProposedAction::RemoveProperty { path: p, key } => VaultAction::RemoveProperty {
             path: path(&p)?,
             key,
@@ -251,6 +256,13 @@ fn label(action: &VaultAction) -> String {
             format!(
                 "Set {key} = {} on {}",
                 one_line(value),
+                path.to_bare_string()
+            )
+        }
+        VaultAction::AddToList { path, key, item } => {
+            format!(
+                "Add \"{}\" to {key} on {}",
+                one_line(item),
                 path.to_bare_string()
             )
         }
@@ -560,6 +572,40 @@ mod tests {
             key: "status".into(),
         });
         assert_eq!(l, format!("Remove status from {}", bare("n")));
+    }
+
+    #[test]
+    fn the_add_to_list_label_names_the_item_the_key_and_the_page() {
+        let l = label_of(ProposedAction::AddToList {
+            path: "n".into(),
+            key: "sources".into(),
+            item: "[[a]]\nb".into(),
+        });
+        assert_eq!(l, format!("Add \"[[a]]\" to sources on {}", bare("n")));
+    }
+
+    #[test]
+    fn convert_add_to_list_uses_a_note_path_and_drops_a_bad_path() {
+        let VaultAction::AddToList { path, key, item } = only(ProposedAction::AddToList {
+            path: "wiki/bees".into(),
+            key: "sources".into(),
+            item: "[[a]]".into(),
+        }) else {
+            panic!()
+        };
+        assert_eq!(path, note("wiki/bees"));
+        assert_eq!((key.as_str(), item.as_str()), ("sources", "[[a]]"));
+        let g = ActionGroup::from_proposals(
+            vec![ProposedAction::AddToList {
+                path: "bad?name".into(),
+                key: "k".into(),
+                item: "i".into(),
+            }],
+            0,
+        )
+        .unwrap();
+        assert!(g.items.is_empty());
+        assert_eq!(g.dropped, 1);
     }
 
     #[test]

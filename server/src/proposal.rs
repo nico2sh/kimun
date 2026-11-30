@@ -42,6 +42,12 @@ pub enum Proposal {
     /// Stamps every source in the sources folder that has no content hash
     /// yet.
     StampSources,
+    /// Adds one item to a list property; the list is not replaced.
+    AddToList {
+        path: String,
+        key: String,
+        item: String,
+    },
 }
 
 impl Proposal {
@@ -52,7 +58,8 @@ impl Proposal {
             | Proposal::AppendNote { path, .. }
             | Proposal::SetProperty { path, .. }
             | Proposal::RemoveProperty { path, .. }
-            | Proposal::ReviseNote { path, .. } => vec![path],
+            | Proposal::ReviseNote { path, .. }
+            | Proposal::AddToList { path, .. } => vec![path],
             Proposal::StampSources => vec![],
             Proposal::RenameNote { from, to } => vec![from, to],
         }
@@ -80,7 +87,8 @@ impl Proposal {
             Proposal::AppendNote { path, .. }
             | Proposal::SetProperty { path, .. }
             | Proposal::RemoveProperty { path, .. }
-            | Proposal::ReviseNote { path, .. } => Some(path),
+            | Proposal::ReviseNote { path, .. }
+            | Proposal::AddToList { path, .. } => Some(path),
             Proposal::CreateNote { .. } | Proposal::RenameNote { .. } | Proposal::StampSources => {
                 None
             }
@@ -146,7 +154,7 @@ mod tests {
     #[test]
     fn the_shared_fixture_holds_every_kind_in_the_wire_form() {
         let parsed: Vec<Proposal> = serde_json::from_str(FIXTURE).unwrap();
-        let mut kinds = [false; 7];
+        let mut kinds = [false; 8];
         for p in &parsed {
             let n = match p {
                 Proposal::CreateNote { .. } => 0,
@@ -156,10 +164,11 @@ mod tests {
                 Proposal::RemoveProperty { .. } => 4,
                 Proposal::ReviseNote { .. } => 5,
                 Proposal::StampSources => 6,
+                Proposal::AddToList { .. } => 7,
             };
             kinds[n] = true;
         }
-        assert_eq!(kinds, [true; 7], "the fixture holds every kind");
+        assert_eq!(kinds, [true; 8], "the fixture holds every kind");
         // What the server sends is exactly the fixture, field names included.
         let fixture: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
         assert_eq!(serde_json::to_value(&parsed).unwrap(), fixture);
@@ -309,6 +318,27 @@ mod tests {
     fn a_create_moves_before_an_earlier_revise_of_the_same_page() {
         let (kept, _) = filter(vec![revise("a.md"), create("a.md")], None);
         assert_eq!(kept, vec![create("a.md"), revise("a.md")]);
+    }
+
+    fn add_to_list(path: &str) -> Proposal {
+        Proposal::AddToList {
+            path: path.into(),
+            key: "sources".into(),
+            item: "[[a]]".into(),
+        }
+    }
+
+    #[test]
+    fn a_create_moves_before_an_earlier_add_to_list_of_the_same_page() {
+        let (kept, _) = filter(vec![add_to_list("a.md"), create("a.md")], None);
+        assert_eq!(kept, vec![create("a.md"), add_to_list("a.md")]);
+    }
+
+    #[test]
+    fn filter_drops_an_add_to_list_inside_the_sources_folder() {
+        let (kept, dropped) = filter(vec![add_to_list("sources/a.md")], Some("sources/"));
+        assert!(kept.is_empty());
+        assert_eq!(dropped, 1);
     }
 
     #[test]

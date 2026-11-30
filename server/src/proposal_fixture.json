@@ -5,5 +5,6 @@
   {"kind": "set_property", "path": "notes/idea.md", "key": "status", "value": "draft"},
   {"kind": "remove_property", "path": "notes/idea.md", "key": "status"},
   {"kind": "revise_note", "path": "notes/idea.md", "old": "First line", "new": "Second line"},
-  {"kind": "stamp_sources"}
+  {"kind": "stamp_sources"},
+  {"kind": "add_to_list", "path": "notes/idea.md", "key": "sources", "item": "[[source]]"}
 ]

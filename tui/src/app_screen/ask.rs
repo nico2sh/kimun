@@ -228,6 +228,7 @@ fn action_notices(
                 }));
             }
             VaultAction::SetProperty { path, .. }
+            | VaultAction::AddToList { path, .. }
             | VaultAction::RemoveProperty { path, .. }
             | VaultAction::ReviseNote { path, .. } => {
                 notices.push(AppMessage::NoteReloadFromDisk(path.clone()));
