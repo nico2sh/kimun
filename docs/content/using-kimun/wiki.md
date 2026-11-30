@@ -374,7 +374,9 @@ To start an ingest, use one of these:
 
 The word `ingest` alone is a normal question. So is `ingest` followed by more than one word.
 
-The first card saves the source. In a wiki, a URL gives the card `Save <url> as a source`. A note outside the sources folder gives the card `Copy <note> into the sources folder as a source`. A note that is already in the sources folder gives no card, and the second step starts at once. When you press `Confirm`, or click the chip, Kimün saves the page. If you dismiss the card or the save fails, nothing follows. Kimün refuses a page that is not https or that has a private address, with a plain message.
+The first card saves the source. In a wiki, a URL gives the card `Save <url> as a source`. A note outside the sources folder gives the card `Copy <note> into the sources folder as a source`. A note that is already in the sources folder gives no card, and the second step starts at once. When you press `Confirm`, or click the chip, Kimün saves the page. If you dismiss the card, nothing follows.
+
+A URL always gets its card. Kimün refuses the page only after you confirm. If the page is not https, the line shows `failed: Only https addresses can be clipped:` and the address. If the host is on a private or local network, the line shows `failed:` and the message that the host is not allowed. Any other failed save also shows `failed:` with the reason. When a save fails, nothing follows.
 
 A URL that you saved before is not saved again. The line of the card then says `done (already saved)`.
 
