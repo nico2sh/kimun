@@ -327,6 +327,21 @@ mod tests {
     }
 
     #[test]
+    fn an_add_to_list_reloads_the_page_after_the_run() {
+        let group = running(vec![ProposedAction::AddToList {
+            path: "wiki/bees".into(),
+            key: "sources".into(),
+            item: "[[s]]".into(),
+        }]);
+        let bees = np("wiki/bees");
+        assert_eq!(
+            words(action_notices(&group, &[(0, Ok(ItemDone::default()))])),
+            vec![format!("reload {bees}")]
+        );
+        assert!(words(action_notices(&group, &[(0, Err("boom".into()))])).is_empty());
+    }
+
+    #[test]
     fn action_notices_for_a_revise_and_a_stamp() {
         let group = running(vec![
             ProposedAction::ReviseNote {
