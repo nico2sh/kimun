@@ -687,16 +687,17 @@ impl ThreadPanel {
         history: Vec<(String, String)>,
         turn_id: u64,
     ) {
-        tokio::spawn(crate::ask::jobs::ask(
-            client.clone(),
-            self.vault.clone(),
-            self.thread.context_slot(),
+        tokio::spawn(crate::ask::jobs::ask(crate::ask::jobs::AskJob {
+            client: client.clone(),
+            vault: self.vault.clone(),
+            slot: self.thread.context_slot(),
             question,
             history,
             turn_id,
-            true,
-            tx.clone(),
-        ));
+            allow_actions: true,
+            lint: crate::ask::jobs::LintMode::Off,
+            tx: tx.clone(),
+        }));
     }
 
     /// Copy the selected turn's answer (citation markers stripped) to the OS

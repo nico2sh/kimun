@@ -577,17 +577,18 @@ impl AskView {
         history: Vec<(String, String)>,
         turn_id: u64,
     ) {
-        tokio::spawn(jobs::ask(
+        tokio::spawn(jobs::ask(jobs::AskJob {
             client,
-            Some(self.vault.clone()),
-            self.thread.context_slot(),
+            vault: Some(self.vault.clone()),
+            slot: self.thread.context_slot(),
             question,
             history,
             turn_id,
             // The GUI has no action card yet, so the server must not propose.
-            false,
-            self.tx.clone(),
-        ));
+            allow_actions: false,
+            lint: jobs::LintMode::Off,
+            tx: self.tx.clone(),
+        }));
     }
 
     /// Start over: no turns, the sources shut, the composer wanted.

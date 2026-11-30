@@ -59,6 +59,27 @@ pub async fn answer(
         .map_err(|e| e.to_string())
 }
 
+/// How a run relates to the wiki lint report. Only `Off` is used so far.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LintMode {
+    Off,
+    Typed,
+    Command,
+}
+
+/// Everything one ask job needs, so the call sites name each value.
+pub struct AskJob {
+    pub client: Arc<RagClient>,
+    pub vault: Option<Arc<NoteVault>>,
+    pub slot: Arc<ContextSlot>,
+    pub question: String,
+    pub history: Vec<(String, String)>,
+    pub turn_id: u64,
+    pub allow_actions: bool,
+    pub lint: LintMode,
+    pub tx: AppTx,
+}
+
 /// The ask job for turn `turn_id`: [`answer`], then deliver
 /// `AppMessage::Ask(AskData::AnswerReady { turn_id, result })` on `tx`. Both a
 /// new turn and a regenerate run it — both re-retrieve, so both take the fresh
@@ -69,17 +90,18 @@ pub async fn answer(
 /// first job of a thread builds it from `vault`. Without a vault the question
 /// goes without a context. `allow_actions` is the frontend's choice: whether
 /// the server may propose note actions.
-#[allow(clippy::too_many_arguments)]
-pub async fn ask(
-    client: Arc<RagClient>,
-    vault: Option<Arc<NoteVault>>,
-    slot: Arc<ContextSlot>,
-    question: String,
-    history: Vec<(String, String)>,
-    turn_id: u64,
-    allow_actions: bool,
-    tx: AppTx,
-) {
+pub async fn ask(job: AskJob) {
+    let AskJob {
+        client,
+        vault,
+        slot,
+        question,
+        history,
+        turn_id,
+        allow_actions,
+        lint: _,
+        tx,
+    } = job;
     let context = match &vault {
         Some(vault) => slot.get_or_build(vault).await,
         None => None,
@@ -259,16 +281,17 @@ mod tests {
             });
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
             let client = Arc::new(RagClient::with_transport(stub.clone()));
-            ask(
+            ask(AskJob {
                 client,
-                None,
-                Arc::default(),
-                "q".into(),
-                vec![],
-                1,
-                flag,
+                vault: None,
+                slot: Arc::default(),
+                question: "q".into(),
+                history: vec![],
+                turn_id: 1,
+                allow_actions: flag,
+                lint: LintMode::Off,
                 tx,
-            )
+            })
             .await;
             assert!(rx.recv().await.is_some());
             assert_eq!(*stub.flags.lock().unwrap(), vec![flag]);
@@ -285,16 +308,17 @@ mod tests {
         });
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let history = vec![("q0".to_string(), "a0".to_string())];
-        ask(
-            client(stub.clone()),
-            None,
-            Arc::default(),
-            "why?".into(),
-            history.clone(),
-            42,
-            true,
+        ask(AskJob {
+            client: client(stub.clone()),
+            vault: None,
+            slot: Arc::default(),
+            question: "why?".into(),
+            history: history.clone(),
+            turn_id: 42,
+            allow_actions: true,
+            lint: LintMode::Off,
             tx,
-        )
+        })
         .await;
 
         let Some(AppMessage::Ask(AskData::AnswerReady {
@@ -322,16 +346,17 @@ mod tests {
             asked: Mutex::new(Vec::new()),
         });
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        ask(
-            client(stub),
-            None,
-            Arc::default(),
-            "why?".into(),
-            Vec::new(),
-            3,
-            true,
+        ask(AskJob {
+            client: client(stub),
+            vault: None,
+            slot: Arc::default(),
+            question: "why?".into(),
+            history: Vec::new(),
+            turn_id: 3,
+            allow_actions: true,
+            lint: LintMode::Off,
             tx,
-        )
+        })
         .await;
 
         let Some(AppMessage::Ask(AskData::AnswerReady {
@@ -403,16 +428,17 @@ mod tests {
     async fn ask_once(stub: &Arc<ContextStub>, vault: &Arc<NoteVault>, slot: Arc<ContextSlot>) {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let client = Arc::new(RagClient::with_transport(stub.clone()));
-        ask(
+        ask(AskJob {
             client,
-            Some(vault.clone()),
+            vault: Some(vault.clone()),
             slot,
-            "why?".into(),
-            Vec::new(),
-            1,
-            true,
+            question: "why?".into(),
+            history: Vec::new(),
+            turn_id: 1,
+            allow_actions: true,
+            lint: LintMode::Off,
             tx,
-        )
+        })
         .await;
         assert!(matches!(
             rx.recv().await,
@@ -557,16 +583,17 @@ mod tests {
         let stub = Arc::new(ContextStub::default());
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let client = Arc::new(RagClient::with_transport(stub.clone()));
-        ask(
+        ask(AskJob {
             client,
-            None,
-            Arc::default(),
-            "why?".into(),
-            Vec::new(),
-            1,
-            true,
+            vault: None,
+            slot: Arc::default(),
+            question: "why?".into(),
+            history: Vec::new(),
+            turn_id: 1,
+            allow_actions: true,
+            lint: LintMode::Off,
             tx,
-        )
+        })
         .await;
         assert!(rx.recv().await.is_some());
         assert_eq!(*stub.contexts.lock().unwrap(), vec![None]);
@@ -710,16 +737,17 @@ mod tests {
     async fn an_answer_with_proposals_carries_its_group() {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let client = Arc::new(RagClient::with_transport(Arc::new(WithProposal)));
-        ask(
+        ask(AskJob {
             client,
-            None,
-            Arc::default(),
-            "q".into(),
-            vec![],
-            9,
-            true,
+            vault: None,
+            slot: Arc::default(),
+            question: "q".into(),
+            history: vec![],
+            turn_id: 9,
+            allow_actions: true,
+            lint: LintMode::Off,
             tx,
-        )
+        })
         .await;
         let Some(AppMessage::Ask(AskData::AnswerReady { actions, .. })) = rx.recv().await else {
             panic!("expected AnswerReady");
