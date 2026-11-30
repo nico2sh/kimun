@@ -1684,6 +1684,56 @@ fn clicking_lint_wiki_starts_a_lint_turn(cx: &mut TestAppContext) {
     assert_eq!(stub.lints(), [true]);
 }
 
+/// Typing the word `lint` in a wiki vault starts a typed Lint turn (the
+/// terminal app's rule), not a normal question.
+#[gpui_kit::test]
+fn typing_lint_in_a_wiki_vault_starts_a_lint_turn(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::with(Vec::new());
+    let (_v, started) = ready_with(cx, &rt, stub.clone(), true);
+    open_view(&started, &rt, cx);
+    type_in(&started, "lint", cx);
+    press(&started, "enter", cx);
+    drive(&rt, cx, |cx| {
+        !turns(&started, cx).is_empty() && !pending(&started, cx)
+    });
+    assert_eq!(turns(&started, cx)[0].0, "lint");
+    assert_eq!(stub.lints(), [true]);
+}
+
+/// A sentence with the word `lint` in it stays a normal question.
+#[gpui_kit::test]
+fn a_sentence_with_lint_in_it_stays_a_normal_question(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::with(Vec::new());
+    let (_v, started) = ready_with(cx, &rt, stub.clone(), true);
+    open_view(&started, &rt, cx);
+    type_in(&started, "lint the wiki", cx);
+    press(&started, "enter", cx);
+    drive(&rt, cx, |cx| {
+        !turns(&started, cx).is_empty() && !pending(&started, cx)
+    });
+    assert_eq!(turns(&started, cx)[0].0, "lint the wiki");
+    assert_eq!(stub.lints(), [false]);
+}
+
+/// The lint leaf while a turn runs says the same as the ingest leaf.
+#[gpui_kit::test]
+fn the_lint_leaf_while_a_turn_runs_says_busy(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, started) = ready_with(cx, &rt, Stub::with(Vec::new()), true);
+    open_view(&started, &rt, cx);
+    type_in(&started, "why?", cx);
+    press(&started, "enter", cx);
+    assert!(pending(&started, cx));
+    leader(&started, LeaderAction::AskLint, cx);
+    assert_eq!(started.flash(cx).as_deref(), Some(super::ask::BUSY));
+    drive(&rt, cx, |cx| !pending(&started, cx));
+}
+
 /// The leader leaf `a l` runs the same code as the button.
 #[gpui_kit::test]
 fn the_lint_leaf_starts_a_lint_turn(cx: &mut TestAppContext) {

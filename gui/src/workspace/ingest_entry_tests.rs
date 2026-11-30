@@ -109,6 +109,25 @@ fn a_url_in_the_chooser_starts_an_ingest_with_a_save_card(cx: &mut TestAppContex
     assert!(stub.asked().is_empty());
 }
 
+/// Typing `ingest <url>` in the question box does what the chooser does.
+#[gpui_kit::test]
+fn typing_ingest_with_a_url_starts_an_ingest_with_a_save_card(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::with(Vec::new());
+    let (_v, s) = ready_with(cx, &rt, stub.clone(), true);
+    super::ask_tests::open_view(&s, &rt, cx);
+    type_in(&s, "ingest https://example.com/page", cx);
+    press(&s, "enter", cx);
+    drive(&rt, cx, |cx| {
+        !turn_ids(&s, cx).is_empty() && !pending(&s, cx)
+    });
+    assert_eq!(turns(&s, cx)[0].0, "Ingest https://example.com/page");
+    let id = turn_ids(&s, cx)[0];
+    assert_eq!(group_state(&s, id, cx), Some(GroupState::Open));
+    assert!(stub.asked().is_empty());
+}
+
 #[gpui_kit::test]
 fn a_picked_note_starts_an_ingest_of_that_note(cx: &mut TestAppContext) {
     let rt = runtime();

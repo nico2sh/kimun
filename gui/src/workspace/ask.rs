@@ -93,7 +93,7 @@ use kimun_core::nfs::VaultPath;
 use kimun_notes::ask::actions::{ActionGroup, GroupState, hidden_note};
 use kimun_notes::ask::ingest::{IngestArg, IngestStart};
 use kimun_notes::ask::lint::LintError;
-use kimun_notes::ask::session::{self, TurnRequest};
+use kimun_notes::ask::session::{self, TurnRequest, Typed};
 use kimun_notes::ask::{AskSource, Thread, Turn, TurnStatus, jobs, markdown, save};
 use kimun_notes::logic::clip_flow::read_declaration;
 use kimun_notes::logic::input::{Key, KeyInput, Mods};
@@ -489,6 +489,7 @@ impl AskView {
     /// again first, so a wiki declared since the view opened is found.
     pub(crate) fn lint(&mut self, cx: &mut Context<Self>) {
         if self.busy() {
+            cx.emit(AskEvent::Notice(BUSY.to_string()));
             return;
         }
         self.read_wiki(true, cx);
@@ -731,6 +732,30 @@ impl AskView {
         };
         let question = self.composer_text(cx).trim().to_string();
         if question.is_empty() {
+            return;
+        }
+        // The typed `lint` and `ingest <x>` start their runs (the shared
+        // check of both apps). Busy, they say so and keep the typed text.
+        if self.busy() && session::is_typed_run(&question) {
+            cx.emit(AskEvent::Notice(BUSY.to_string()));
+            return;
+        }
+        let typed = session::start_typed(
+            &mut self.thread,
+            Some(&client),
+            Some(&self.vault),
+            &question,
+            &self.tx,
+        );
+        if !matches!(typed, Typed::Question) {
+            if matches!(typed, Typed::Lint(true) | Typed::Ingest(true)) {
+                self.composer_has_text = false;
+                self.composer
+                    .update(cx, |composer, cx| composer.set_value("", window, cx));
+                self.follow_selected();
+                cx.emit(AskEvent::Input(None));
+                cx.notify();
+            }
             return;
         }
         // `set_value` emits no `Change`, so the flag that gates Send's

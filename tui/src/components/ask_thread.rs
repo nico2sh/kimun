@@ -34,9 +34,9 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 #[cfg(test)]
 use crate::ask::AskSource;
 use crate::ask::actions::{ActionGroup, GroupState, ItemState};
-use crate::ask::ingest::{IngestArg, IngestStart, parse_ingest};
+use crate::ask::ingest::IngestStart;
 use crate::ask::jobs::LintMode;
-use crate::ask::lint::is_lint_word;
+use crate::ask::session::Typed;
 use crate::ask::{Thread, Turn, TurnStatus, citations, save, session};
 use crate::components::Component;
 use crate::components::event_state::EventState;
@@ -289,6 +289,8 @@ impl ThreadPanel {
     }
 
     pub fn handle_data(&mut self, data: AskData) {
+        // Only tests reach this branch. Production code must use
+        // `session::actions_done`, because this branch sends no notices.
         if let AskData::ActionsDone { turn_id, results } = data {
             self.thread.finish_actions(turn_id, results);
             return;
@@ -647,12 +649,7 @@ impl ThreadPanel {
         // already excludes the in-flight turn either way, so this ordering
         // isn't load-bearing, but it matches the eventual spawn's intent.
         let history = self.thread.history();
-        let lint = if is_lint_word(&question) {
-            LintMode::Typed
-        } else {
-            LintMode::Off
-        };
-        let turn_id = self.thread.ask_with(question.clone(), lint);
+        let turn_id = self.thread.ask_with(question.clone(), LintMode::Off);
         // The new turn is selected; bring it (and its incoming answer) into view.
         self.follow_bottom();
         Some((question, history, turn_id))
@@ -662,9 +659,22 @@ impl ThreadPanel {
     /// client is present (else it pushes no turn), so this spawns the ask job,
     /// delivering `AppMessage::Ask(AskData::AnswerReady)` on completion.
     fn submit(&mut self, tx: &AppTx) {
-        if let Some(arg) = parse_ingest(self.composer.value()) {
-            self.submit_ingest_start(arg, tx);
-            return;
+        let typed = session::start_typed(
+            &mut self.thread,
+            self.client.as_ref(),
+            self.vault.as_ref(),
+            self.composer.value(),
+            tx,
+        );
+        match typed {
+            Typed::Ingest(started) | Typed::Lint(started) => {
+                if started {
+                    self.composer.take_text();
+                    self.follow_bottom();
+                }
+                return;
+            }
+            Typed::Question => {}
         }
         let Some((question, history, turn_id)) = self.begin_turn() else {
             return;
@@ -672,8 +682,7 @@ impl ThreadPanel {
         let Some(client) = self.client.clone() else {
             return;
         };
-        let lint = self.thread.selected().map_or(LintMode::Off, |t| t.lint);
-        self.spawn_ask(tx, &client, question, history, turn_id, lint);
+        self.spawn_ask(tx, &client, question, history, turn_id, LintMode::Off);
     }
 
     /// Start the lint turn of the leader menu: the turn shows `Lint wiki` and
@@ -686,22 +695,6 @@ impl ThreadPanel {
             self.vault.as_ref(),
             tx,
         ) {
-            self.follow_bottom();
-        }
-    }
-
-    /// Start `ingest <arg>`: a turn that asks the vault how the ingest begins.
-    /// The answer comes back as `AskData::IngestStart`. With no client or no
-    /// vault nothing happens, and the typed text stays in the composer.
-    fn submit_ingest_start(&mut self, arg: IngestArg, tx: &AppTx) {
-        if session::submit_ingest_start(
-            &mut self.thread,
-            self.client.as_ref(),
-            self.vault.as_ref(),
-            arg,
-            tx,
-        ) {
-            self.composer.take_text();
             self.follow_bottom();
         }
     }

@@ -13,10 +13,10 @@ use kimun_core::{NoteVault, VaultAction};
 use crate::ask::Thread;
 use crate::ask::actions::{ActionGroup, GroupState, ItemAction, ItemDone};
 use crate::ask::ingest::{
-    IngestArg, IngestStart, card_answer, follow_up_title, plan_start, start_title,
+    IngestArg, IngestStart, card_answer, follow_up_title, parse_ingest, plan_start, start_title,
 };
 use crate::ask::jobs::{AskJob, LintMode};
-use crate::ask::lint::LINT_TITLE;
+use crate::ask::lint::{LINT_TITLE, is_lint_word};
 use crate::logic::message::{AppMessage, AppTx, AskData, FileOp};
 use crate::server_client::RagClient;
 
@@ -120,6 +120,62 @@ pub fn submit_lint(
         },
     );
     true
+}
+
+/// What typed text did: the shared check of both question boxes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Typed {
+    /// A plain question: nothing started, the caller sends it as usual.
+    Question,
+    /// A typed `lint` run: `true` when its turn started (without a client
+    /// nothing happens and the caller leaves the box as it is).
+    Lint(bool),
+    /// A typed `ingest <arg>`: `true` when its start turn began (without a
+    /// client or vault nothing happens).
+    Ingest(bool),
+}
+
+/// Whether the typed text starts a Lint or an Ingest run, not a question.
+pub fn is_typed_run(text: &str) -> bool {
+    is_lint_word(text) || parse_ingest(text).is_some()
+}
+
+/// Check the typed text. The word `lint` alone starts a typed Lint run (a
+/// turn that shows the typed text, `LintMode::Typed`). `ingest <url or note>`
+/// starts an ingest. Anything else is left to the caller as a question. On a
+/// started run the caller clears its box and follows the new turn.
+pub fn start_typed(
+    thread: &mut Thread,
+    client: Option<&Arc<RagClient>>,
+    vault: Option<&Arc<NoteVault>>,
+    text: &str,
+    tx: &AppTx,
+) -> Typed {
+    if let Some(arg) = parse_ingest(text) {
+        return Typed::Ingest(submit_ingest_start(thread, client, vault, arg, tx));
+    }
+    if !is_lint_word(text) {
+        return Typed::Question;
+    }
+    let Some(client) = client else {
+        return Typed::Lint(false);
+    };
+    let question = text.trim().to_string();
+    let history = thread.history();
+    let turn_id = thread.ask_with(question.clone(), LintMode::Typed);
+    spawn_ask(
+        thread,
+        client,
+        vault,
+        tx,
+        TurnRequest {
+            question,
+            history,
+            turn_id,
+            lint: LintMode::Typed,
+        },
+    );
+    Typed::Lint(true)
 }
 
 /// Start `ingest <arg>`: a turn that asks the vault how the ingest begins.
@@ -490,9 +546,10 @@ mod tests {
         );
         assert!(thread.group_mut(id).unwrap().begin().is_none());
         confirm_group(&mut thread, Some(&vault), id, &tx);
-        tokio::task::yield_now().await;
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        assert!(rx.try_recv().is_err(), "no second job");
+        // Once every sender is gone the channel ends: a second job would
+        // have delivered a message first.
+        drop(tx);
+        assert!(rx.recv().await.is_none(), "no second job");
     }
 
     #[tokio::test]
@@ -557,6 +614,62 @@ mod tests {
         let turn = thread.selected().unwrap();
         assert_eq!(turn.question, "Lint wiki");
         assert_eq!(turn.lint, LintMode::Command);
+    }
+
+    #[tokio::test]
+    async fn typed_lint_starts_a_typed_lint_turn() {
+        let (_stub, client, vault, tx, _rx) = setup(true).await;
+        let mut thread = Thread::default();
+        let typed = start_typed(&mut thread, Some(&client), Some(&vault), " Lint ", &tx);
+        assert_eq!(typed, Typed::Lint(true));
+        let turn = thread.selected().unwrap();
+        assert_eq!(turn.question, "Lint");
+        assert_eq!(turn.lint, LintMode::Typed);
+        let mut empty = Thread::default();
+        assert_eq!(
+            start_typed(&mut empty, None, None, "lint", &tx),
+            Typed::Lint(false)
+        );
+        assert!(empty.is_empty());
+    }
+
+    #[tokio::test]
+    async fn typed_ingest_starts_an_ingest_start_turn() {
+        let (_stub, client, vault, tx, mut rx) = setup(true).await;
+        let mut thread = Thread::default();
+        let typed = start_typed(
+            &mut thread,
+            Some(&client),
+            Some(&vault),
+            "ingest https://a.example/x",
+            &tx,
+        );
+        assert_eq!(typed, Typed::Ingest(true));
+        assert_eq!(thread.turns().len(), 1);
+        assert!(matches!(
+            rx.recv().await,
+            Some(AppMessage::Ask(AskData::IngestStart { .. }))
+        ));
+        let mut none = Thread::default();
+        assert_eq!(
+            start_typed(&mut none, None, Some(&vault), "ingest b", &tx),
+            Typed::Ingest(false)
+        );
+        assert!(none.is_empty());
+    }
+
+    #[tokio::test]
+    async fn other_text_is_left_as_a_question() {
+        let (_stub, client, vault, tx, _rx) = setup(true).await;
+        let mut thread = Thread::default();
+        for text in ["lint the wiki", "what is ingest", "ingest a b", "", "why?"] {
+            assert_eq!(
+                start_typed(&mut thread, Some(&client), Some(&vault), text, &tx),
+                Typed::Question,
+                "{text}"
+            );
+        }
+        assert!(thread.is_empty());
     }
 
     async fn start(
