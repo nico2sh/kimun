@@ -108,6 +108,10 @@ pub struct AnswerRequest {
     /// True when the client can confirm and apply proposed note actions.
     #[serde(default)]
     pub allow_actions: bool,
+    /// The result of a lint run of the wiki. Optional. The server caps it
+    /// again. Only `None` means that no lint ran.
+    #[serde(default)]
+    pub lint: Option<crate::lint::LintReport>,
 }
 
 #[derive(Debug, Serialize)]
@@ -427,6 +431,7 @@ pub async fn answer_handler(
                 Some(today),
                 request.vault_context.as_ref(),
                 request.allow_actions,
+                request.lint.as_ref(),
                 &|_| {},
             )
             .await
@@ -501,6 +506,7 @@ pub async fn answer_stream_handler(
             Some(today),
             request.vault_context.as_ref(),
             request.allow_actions,
+            request.lint.as_ref(),
             &on_step,
         );
         let result = tokio::select! {
@@ -946,6 +952,16 @@ mod tests {
     }
 
     #[test]
+    fn answer_request_defaults_lint_to_none() {
+        let r: AnswerRequest = serde_json::from_str(r#"{"vault_id":"v1","query":"q"}"#).unwrap();
+        assert!(r.lint.is_none());
+        let r: AnswerRequest =
+            serde_json::from_str(r#"{"vault_id":"v1","query":"q","lint":{"notes_checked":3}}"#)
+                .unwrap();
+        assert_eq!(r.lint.unwrap().notes_checked, 3);
+    }
+
+    #[test]
     fn answer_request_defaults_allow_actions_to_false() {
         let r: AnswerRequest = serde_json::from_str(r#"{"vault_id":"v1","query":"q"}"#).unwrap();
         assert!(!r.allow_actions);
@@ -1045,6 +1061,7 @@ mod tests {
                 today: None,
                 vault_context: None,
                 allow_actions: false,
+                lint: None,
             }),
         )
         .await

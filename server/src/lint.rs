@@ -54,7 +54,13 @@ fn cut_chars(text: &mut String, max: usize) {
 /// text above the server rules.
 fn one_line(text: &str) -> String {
     text.chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| {
+            if c.is_control() || c == '\u{2028}' || c == '\u{2029}' {
+                ' '
+            } else {
+                c
+            }
+        })
         .collect::<String>()
         .trim()
         .to_string()
@@ -93,7 +99,7 @@ impl LintReport {
     /// The prompt block.
     pub fn render(&self) -> String {
         let mut out = format!("Notes checked: {}\n", self.notes_checked);
-        if self.counts.is_empty() && self.findings.is_empty() {
+        if self.counts.is_empty() && self.findings.is_empty() && self.left_out == 0 {
             out.push_str("No findings. The wiki check found nothing.\n");
             return out;
         }
@@ -226,6 +232,34 @@ mod tests {
         );
         assert!(text.contains("7"), "{text}");
         assert!(text.to_lowercase().contains("no findings"), "{text}");
+    }
+
+    #[test]
+    fn render_of_a_report_with_only_left_out_findings_does_not_say_none_were_found() {
+        let text = LintReport {
+            left_out: 4,
+            ..Default::default()
+        }
+        .render();
+        assert!(text.contains("left out: 4 findings"), "{text}");
+        assert!(!text.to_lowercase().contains("no findings"), "{text}");
+    }
+
+    #[test]
+    fn render_keeps_a_message_with_line_breaks_on_one_line() {
+        let mut f = finding("a", 0);
+        f.message = "one\ntwo\rthree\tfour\u{2028}five\u{2029}six".into();
+        let text = LintReport {
+            findings: vec![f],
+            ..Default::default()
+        }
+        .render();
+        let line = text.lines().find(|l| l.starts_with("a ")).expect("line");
+        assert!(line.ends_with("one two three four five six"), "{text}");
+        assert_eq!(text.lines().count(), 2, "{text}");
+        for c in ['\r', '\t', '\u{2028}', '\u{2029}'] {
+            assert!(!text.contains(c), "{text:?}");
+        }
     }
 
     #[test]
