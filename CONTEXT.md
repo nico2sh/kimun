@@ -637,6 +637,10 @@ _Avoid_: span helpers / zone helpers (each names a part), parser utilities
 **Property**:
 A typed key/value pair in a note's frontmatter block (`+++` TOML or `---` YAML): text, number, bool, date, date-time or list of text. Keys are matched case-insensitively but spelled as written (in the note, and in what `get_properties` returns); the index stores them lowercase. Indexed in the `properties` table and queried with `prop:`/`%`. The `tags` property also feeds **Labels**. Read leniently (a malformed block yields none); written strictly (a malformed block refuses the write).
 
+**Property link**:
+A `[[wikilink]]` inside a **Property** value. The user can follow it from the properties dialog. It is not a note link: it gives no backlink, the orphan check ignores it, and a rename does not change it. The `sources` property of a page that Ask creates holds one, which is how the user opens the source.
+_Avoid_: frontmatter link (the user sees properties, not frontmatter).
+
 ### Note editing
 
 **Auto-surround**:
