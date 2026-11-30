@@ -29,7 +29,8 @@ use dto::{
 };
 
 pub use dto::{
-    AnswerEvent, AnswerResult, ChunkResult, ProposedAction, SearchFilter, VaultContext, WireSection,
+    AnswerEvent, AnswerResult, ChunkResult, LintReport, ProposedAction, SearchFilter, VaultContext,
+    WireSection,
 };
 pub use observer::{DirtyOp, DirtySet, RagObserver};
 pub use reconcile::{ReconcilePlan, diff as reconcile_diff};
@@ -117,6 +118,7 @@ pub trait QueryTransport: Send + Sync {
         context_size: Option<ContextSize>,
         _context: Option<&VaultContext>,
         _allow_actions: bool,
+        _lint: Option<&LintReport>,
     ) -> Result<AnswerResult, RagError> {
         self.ask(query, history, context_size).await
     }
@@ -378,6 +380,7 @@ impl RagClient {
             filter: filter.clone(),
             vault_context: None,
             allow_actions: false,
+            lint: None,
         };
         let resp = self
             .auth(self.http.post(self.url("/api/embeddings")).json(&body))
@@ -398,7 +401,7 @@ impl RagClient {
         history: &[(String, String)],
         context_size: Option<ContextSize>,
     ) -> Result<AnswerResult, RagError> {
-        self.ask_with_context(query, history, context_size, None, false)
+        self.ask_with_context(query, history, context_size, None, false, None)
             .await
     }
 
@@ -413,10 +416,11 @@ impl RagClient {
         context_size: Option<ContextSize>,
         context: Option<&VaultContext>,
         allow_actions: bool,
+        lint: Option<&LintReport>,
     ) -> Result<AnswerResult, RagError> {
         if let Some(stub) = &self.stub {
             return stub
-                .ask_with_context(query, history, context_size, context, allow_actions)
+                .ask_with_context(query, history, context_size, context, allow_actions, lint)
                 .await;
         }
         let body = answer_request(
@@ -427,6 +431,7 @@ impl RagClient {
             chrono::Local::now().date_naive(),
             context,
             allow_actions,
+            lint,
         );
         let resp = self
             .auth(self.http.post(self.url("/api/answer")).json(&body))
@@ -467,6 +472,7 @@ impl RagClient {
             chrono::Local::now().date_naive(),
             None,
             false,
+            None,
         );
         let resp = self
             .auth(self.http.post(self.url("/api/answer/stream")).json(&body))
@@ -609,6 +615,7 @@ fn label_status(status: u16, body: String) -> Result<(), RagError> {
 /// The `/api/answer` request body: the question, its history, the client's
 /// local date so "yesterday" means the user's yesterday, and the vault context
 /// when there is one. `allow_actions` lets the server propose note actions.
+#[allow(clippy::too_many_arguments)]
 fn answer_request(
     vault_id: &str,
     query: &str,
@@ -617,6 +624,7 @@ fn answer_request(
     today: chrono::NaiveDate,
     vault_context: Option<&VaultContext>,
     allow_actions: bool,
+    lint: Option<&LintReport>,
 ) -> QueryRequest {
     QueryRequest {
         vault_id: vault_id.to_string(),
@@ -633,6 +641,7 @@ fn answer_request(
         filter: SearchFilter::default(),
         vault_context: vault_context.cloned(),
         allow_actions,
+        lint: lint.cloned(),
     }
 }
 
@@ -651,6 +660,7 @@ mod tests {
             today,
             None,
             false,
+            None,
         );
         assert_eq!(body.today.as_deref(), Some("2026-11-25"));
         assert_eq!(body.history.len(), 1);
@@ -670,6 +680,7 @@ mod tests {
             today,
             None,
             false,
+            None,
         );
         // The request as it was before the vault context, key for key.
         let today_request = r#"{"vault_id":"v","query":"q","context_size":"small","history":[{"question":"q1","answer":"a1"}],"today":"2026-11-25"}"#;
@@ -679,13 +690,13 @@ mod tests {
     #[test]
     fn answer_request_sends_allow_actions_only_when_asked() {
         let today = chrono::NaiveDate::from_ymd_opt(2026, 11, 25).unwrap();
-        let off = answer_request("v", "q", &[], None, today, None, false);
+        let off = answer_request("v", "q", &[], None, today, None, false, None);
         assert!(
             !serde_json::to_string(&off)
                 .unwrap()
                 .contains("allow_actions")
         );
-        let on = answer_request("v", "q", &[], None, today, None, true);
+        let on = answer_request("v", "q", &[], None, today, None, true, None);
         assert!(
             serde_json::to_string(&on)
                 .unwrap()
@@ -707,7 +718,7 @@ mod tests {
             schema: Some("Pages are short.".into()),
             check: None,
         };
-        let body = answer_request("v", "q", &[], None, today, Some(&context), false);
+        let body = answer_request("v", "q", &[], None, today, Some(&context), false, None);
         let json = serde_json::to_value(&body).unwrap();
         assert_eq!(
             json["vault_context"],

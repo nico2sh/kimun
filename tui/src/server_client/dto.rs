@@ -84,6 +84,35 @@ pub struct QueryRequest {
     /// client.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub allow_actions: bool,
+    /// The capped result of a lint run. Sent only for a lint turn, so a
+    /// request without it is byte-identical to one from an older client.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lint: Option<LintReport>,
+}
+
+/// One finding of `wiki check`, as the server reads it (field `lint` of
+/// `POST /api/answer`). The field names must match `server/src/lint.rs`; the
+/// shared fixture `server/src/lint_fixture.json` pins both sides.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct LintFinding {
+    pub rule: String,
+    pub severity: String,
+    pub path: String,
+    pub message: String,
+}
+
+/// The capped result of one `wiki check` run.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct LintReport {
+    #[serde(default)]
+    pub notes_checked: usize,
+    #[serde(default)]
+    pub counts: Vec<RuleCount>,
+    #[serde(default)]
+    pub findings: Vec<LintFinding>,
+    /// The findings that the report does not list.
+    #[serde(default)]
+    pub left_out: usize,
 }
 
 /// The wiki facts that go with one Ask question (field `vault_context` of
@@ -117,7 +146,7 @@ pub struct CheckSummary {
     pub findings: Vec<Finding>,
 }
 
-#[derive(Serialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct RuleCount {
     pub rule: String,
     pub count: usize,
@@ -357,6 +386,7 @@ mod tests {
             filter: SearchFilter::default(),
             vault_context: None,
             allow_actions: false,
+            lint: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(
@@ -379,6 +409,7 @@ mod tests {
             filter: SearchFilter::default(),
             vault_context: None,
             allow_actions: false,
+            lint: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(json.contains(r#""history":[{"question":"q1","answer":"a1"}]"#));
@@ -396,6 +427,7 @@ mod tests {
             filter: SearchFilter::default(),
             vault_context: None,
             allow_actions: false,
+            lint: None,
         };
         assert!(!serde_json::to_string(&req).unwrap().contains("today"));
     }
@@ -472,6 +504,56 @@ mod tests {
     /// a field renamed on one side only fails one of the two tests.
     const PROPOSAL_FIXTURE: &str = include_str!("../../../server/src/proposal_fixture.json");
 
+    /// The lint report in the wire form. The server test
+    /// `the_shared_fixture_parses_and_keeps_every_field` (server/src/lint.rs)
+    /// reads the same file, so a field renamed on one side only fails a test.
+    const LINT_FIXTURE: &str = include_str!("../../../server/src/lint_fixture.json");
+
+    #[test]
+    fn the_lint_fixture_parses_on_both_sides() {
+        let report: LintReport = serde_json::from_str(LINT_FIXTURE).unwrap();
+        assert_eq!(report.notes_checked, 12);
+        assert_eq!(report.counts.len(), 2);
+        assert_eq!(report.findings.len(), 2);
+        assert_eq!(report.findings[0].message, "no page links to this page");
+        assert_eq!(report.left_out, 3);
+        let fixture: serde_json::Value = serde_json::from_str(LINT_FIXTURE).unwrap();
+        assert_eq!(serde_json::to_value(&report).unwrap(), fixture);
+    }
+
+    fn bare_request() -> QueryRequest {
+        QueryRequest {
+            vault_id: "v".into(),
+            query: "q".into(),
+            context_size: None,
+            history: vec![],
+            today: None,
+            filter: SearchFilter::default(),
+            vault_context: None,
+            allow_actions: false,
+            lint: None,
+        }
+    }
+
+    #[test]
+    fn query_request_omits_lint_when_none() {
+        let json = serde_json::to_string(&bare_request()).unwrap();
+        assert!(!json.contains("lint"), "{json}");
+    }
+
+    #[test]
+    fn query_request_carries_lint_when_set() {
+        let mut req = bare_request();
+        req.lint = Some(LintReport {
+            notes_checked: 3,
+            left_out: 1,
+            ..Default::default()
+        });
+        let json: serde_json::Value = serde_json::to_value(&req).unwrap();
+        assert_eq!(json["lint"]["notes_checked"], 3);
+        assert_eq!(json["lint"]["left_out"], 1);
+    }
+
     #[test]
     fn the_shared_fixture_parses_every_kind() {
         let r: AnswerResult = serde_json::from_str(&format!(
@@ -518,6 +600,7 @@ mod tests {
             filter: SearchFilter::default(),
             vault_context: None,
             allow_actions: false,
+            lint: None,
         };
         assert!(
             !serde_json::to_string(&req)

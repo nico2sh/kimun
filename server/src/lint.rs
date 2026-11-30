@@ -262,6 +262,23 @@ mod tests {
         }
     }
 
+    /// The wire form of a report. The TUI test
+    /// `the_lint_fixture_parses_on_both_sides` (tui/src/server_client/dto.rs)
+    /// reads the same file, so a field renamed on one side only fails a test.
+    const FIXTURE: &str = include_str!("lint_fixture.json");
+
+    #[test]
+    fn the_shared_fixture_parses_and_keeps_every_field() {
+        let report: LintReport = serde_json::from_str(FIXTURE).unwrap();
+        assert_eq!(report.notes_checked, 12);
+        assert_eq!(report.counts.len(), 2);
+        assert_eq!(report.findings.len(), 2);
+        assert_eq!(report.findings[0].message, "no page links to this page");
+        assert_eq!(report.left_out, 3);
+        let fixture: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
+        assert_eq!(serde_json::to_value(&report).unwrap(), fixture);
+    }
+
     #[test]
     fn a_report_parses_when_fields_are_missing() {
         let report: LintReport = serde_json::from_str("{}").unwrap();

@@ -1,6 +1,7 @@
 pub mod actions;
 pub mod citations;
 pub mod jobs;
+pub mod lint;
 pub mod locate;
 pub mod markdown;
 pub mod role;

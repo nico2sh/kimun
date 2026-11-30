@@ -37,6 +37,7 @@ pub async fn answer(
             None,
             context.map(|c| &c.context),
             allow_actions,
+            None,
         )
         .await
         .map(|a| {
@@ -145,7 +146,7 @@ mod tests {
     use crate::ask::vault_context::CHECK_LIMIT;
     use crate::ask::{ContextSlot, NoteRole, Thread};
     use crate::server_client::{
-        AnswerResult, ChunkResult, ContextSize, QueryTransport, RagError, VaultContext,
+        AnswerResult, ChunkResult, ContextSize, LintReport, QueryTransport, RagError, VaultContext,
     };
     use crate::test_support::temp_vault;
     use kimun_core::nfs::VaultPath;
@@ -237,6 +238,7 @@ mod tests {
             _context_size: Option<ContextSize>,
             _context: Option<&VaultContext>,
             allow_actions: bool,
+            _lint: Option<&LintReport>,
         ) -> Result<AnswerResult, RagError> {
             self.flags.lock().unwrap().push(allow_actions);
             Ok(AnswerResult {
@@ -371,6 +373,7 @@ mod tests {
             _context_size: Option<ContextSize>,
             context: Option<&VaultContext>,
             _allow_actions: bool,
+            _lint: Option<&LintReport>,
         ) -> Result<AnswerResult, RagError> {
             self.contexts.lock().unwrap().push(context.cloned());
             Ok(AnswerResult {
