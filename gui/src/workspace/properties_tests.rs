@@ -733,7 +733,7 @@ fn yaml_frontmatter_takes_new_properties(cx: &mut TestAppContext) {
 
 // ── links in a value ──────────────────────────────────────────────────────
 
-const LINKED: &str = "---\ntitle: Plan\nrelated: \"see [[b]]\"\nrefs:\n  - \"[[b]]\"\n  - \"[[c|text]]\"\n  - plain\n---\nbody\n";
+const LINKED: &str = "---\ntitle: Plan\nrelated: \"see [[b]]\"\nrefs:\n  - \"[[b]]\"\n  - \"[[c|text]]\"\n  - plain\nother: \"[[c]]\"\n---\nbody\n";
 
 fn linked(cx: &mut TestAppContext, rt: &Runtime) -> (TestVault, Started) {
     let (v, s) = started_on(
@@ -774,7 +774,10 @@ fn a_list_with_two_links_has_two_clickable_items(cx: &mut TestAppContext) {
     let (_v, s) = linked(cx, &rt);
     // The cell holds the first link and a `+1` marker for the other.
     assert!(shows(&s, link_id("refs", 0), cx));
-    assert_eq!(with_dialog(&s, cx, |d, _| d.more_links("refs")), Some(1));
+    assert_eq!(
+        with_dialog(&s, cx, |d, _| d.more_links("refs")).as_deref(),
+        Some("+1")
+    );
     click(&s, more_id("refs"), cx);
     assert!(shows(&s, pick_id(0), cx));
     assert!(shows(&s, pick_id(1), cx));
@@ -874,7 +877,10 @@ fn a_row_with_three_links_shows_a_marker_with_the_count(cx: &mut TestAppContext)
     let rt = runtime();
     let _guard = rt.enter();
     let (_v, s) = sourced(cx, &rt);
-    assert_eq!(with_dialog(&s, cx, |d, _| d.more_links("sources")), Some(2));
+    assert_eq!(
+        with_dialog(&s, cx, |d, _| d.more_links("sources")).as_deref(),
+        Some("+2")
+    );
     assert!(shows(&s, more_id("sources"), cx));
     // Only the first link is drawn in the cell.
     assert!(shows(&s, link_id("sources", 0), cx));
@@ -886,8 +892,8 @@ fn a_row_with_one_link_shows_no_marker(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
     let (_v, s) = linked(cx, &rt);
-    assert_eq!(with_dialog(&s, cx, |d, _| d.more_links("related")), None);
-    assert!(!shows(&s, more_id("related"), cx));
+    assert_eq!(with_dialog(&s, cx, |d, _| d.more_links("other")), None);
+    assert!(!shows(&s, more_id("other"), cx));
 }
 
 #[gpui_kit::test]
@@ -922,4 +928,41 @@ fn escape_leaves_the_list_of_links_before_the_dialog(cx: &mut TestAppContext) {
     press(&s, "escape", cx);
     assert!(with_dialog(&s, cx, |d, _| d.picking().is_none()));
     assert_eq!(s.shown_modal(cx), Some(ModalKind::Properties));
+}
+
+#[gpui_kit::test]
+fn the_list_of_links_ignores_enter_and_the_table_keys(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = sourced(cx, &rt);
+    click(&s, more_id("sources"), cx);
+    for key in ["enter", "e", "a", "d"] {
+        press(&s, key, cx);
+        assert!(
+            !with_dialog(&s, cx, |d, _| d.in_form()),
+            "{key} opened a form"
+        );
+        assert_eq!(
+            with_dialog(&s, cx, |d, _| d.picking().map(String::from)).as_deref(),
+            Some("sources"),
+            "{key} left the list"
+        );
+    }
+    assert!(shows(&s, pick_id(0), cx));
+}
+
+#[gpui_kit::test]
+fn a_single_link_after_text_has_a_marker_that_lists_it(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = linked(cx, &rt);
+    // "related" is `see [[b]]`: text first, then the link.
+    assert!(shows(&s, more_id("related"), cx));
+    // A single link with nothing before it keeps the plain cell.
+    assert!(!shows(&s, more_id("other"), cx));
+    click(&s, more_id("related"), cx);
+    assert!(shows(&s, pick_id(0), cx));
+    assert!(!shows(&s, pick_id(1), cx));
+    click(&s, pick_id(0), cx);
+    drive(&rt, cx, |cx| open_note_is(&s, "b.md", cx));
 }

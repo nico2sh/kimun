@@ -154,6 +154,19 @@ struct Row {
 }
 
 impl Row {
+    /// The marker beside the cell, when the cell cannot be trusted to show
+    /// every link: `+N` for the links after the first, `link` for a single
+    /// link that has text before it (it could be clipped away).
+    fn marker(&self) -> Option<String> {
+        let total = self.links().len();
+        match total {
+            0 => None,
+            1 if matches!(self.parts.first(), Some(ValuePart::Text(_))) => Some("link".into()),
+            1 => None,
+            n => Some(format!("+{}", n - 1)),
+        }
+    }
+
     /// The links of the value: text as written and target, in order.
     fn links(&self) -> Vec<(SharedString, String)> {
         self.parts
@@ -321,7 +334,7 @@ impl PropertiesDialog {
 
     /// Whether a write may start: loaded, writable, nothing in flight.
     fn can_write(&self) -> bool {
-        !self.busy && !self.read_only() && !self.loading
+        !self.busy && !self.read_only() && !self.loading && self.pick.is_none()
     }
 
     /// The dialog's title: the note, or what the form does.
@@ -744,6 +757,10 @@ impl PropertiesDialog {
     /// Enter: edit the selected row, take the highlighted suggestion, or
     /// save the form.
     pub(crate) fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The list of a row's links acts on no row: Enter does nothing.
+        if self.pick.is_some() {
+            return;
+        }
         match self.form.as_ref() {
             None => self.open_edit(window, cx),
             Some(form) => match form.suggestions.highlighted() {
@@ -790,9 +807,8 @@ impl PropertiesDialog {
 
     /// The `+N` count a row with several links shows (tests).
     #[cfg(test)]
-    pub(crate) fn more_links(&self, key: &str) -> Option<usize> {
-        let links = self.rows.iter().find(|r| r.key == key)?.links().len();
-        (links > 1).then(|| links - 1)
+    pub(crate) fn more_links(&self, key: &str) -> Option<String> {
+        self.rows.iter().find(|r| r.key == key)?.marker()
     }
 
     /// The row whose links are listed (tests).
@@ -998,10 +1014,9 @@ impl PropertiesDialog {
                         .into_any_element()
                 }
             }));
-        if total < 2 {
+        let Some(more) = row.marker() else {
             return cell.into_any_element();
-        }
-        let more = format!("+{}", total - 1);
+        };
         let (view, key) = (cx.entity().downgrade(), key.to_string());
         let links = row.links();
         div()
@@ -1016,7 +1031,7 @@ impl PropertiesDialog {
                     .id(more_id(&key))
                     .test_support()
                     .role(Role::Button)
-                    .aria_label(SharedString::from(format!("{more} more links")))
+                    .aria_label(SharedString::from(format!("Links ({more})")))
                     .flex_none()
                     .text_color(link)
                     .cursor_pointer()
