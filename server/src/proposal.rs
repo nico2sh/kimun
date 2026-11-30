@@ -79,51 +79,50 @@ fn inside(path: &str, folder: &str) -> bool {
 }
 
 impl Proposal {
-    /// The note that this action needs to exist already, when it has one to
-    /// name. A rename is left out on purpose: renaming a note away and then
-    /// creating a new note at its old path is a valid order.
-    fn needs_existing(&self) -> Option<&str> {
+    /// Where the action sorts in a stretch: creates first, revises last. A
+    /// revise comes last because a failed revise stops the group. A rename is
+    /// a barrier and never sorts, so its rank is not used.
+    fn rank(&self) -> u8 {
         match self {
-            Proposal::AppendNote { path, .. }
-            | Proposal::SetProperty { path, .. }
-            | Proposal::RemoveProperty { path, .. }
-            | Proposal::ReviseNote { path, .. }
-            | Proposal::AddToList { path, .. } => Some(path),
-            Proposal::CreateNote { .. } | Proposal::RenameNote { .. } | Proposal::StampSources => {
-                None
-            }
+            Proposal::CreateNote { .. } => 0,
+            Proposal::AppendNote { .. }
+            | Proposal::AddToList { .. }
+            | Proposal::SetProperty { .. }
+            | Proposal::RemoveProperty { .. }
+            | Proposal::StampSources => 1,
+            Proposal::ReviseNote { .. } => 2,
+            Proposal::RenameNote { .. } => 1,
         }
     }
 }
 
-/// Moves each create in front of the first earlier action that needs the same
-/// note to exist. The model can queue an append and then a create, for example
-/// when its first create call is rejected for a missing body. Run in that order,
-/// the append fails and the group stops. Everything else keeps its order.
-fn creates_first(proposals: Vec<Proposal>) -> Vec<Proposal> {
-    let mut ordered: Vec<Proposal> = Vec::with_capacity(proposals.len());
+/// Sorts the actions by kind (create, then append, add, set, remove and stamp,
+/// then revise), keeping the model's order inside one rank. A rename keeps its
+/// place and nothing moves across it, because a rename changes which path the
+/// later actions mean: each stretch between two renames is sorted on its own.
+fn by_kind(proposals: Vec<Proposal>) -> Vec<Proposal> {
+    let mut sorted: Vec<Proposal> = Vec::with_capacity(proposals.len());
+    let mut stretch: Vec<Proposal> = Vec::new();
     for p in proposals {
-        if let Proposal::CreateNote { path, .. } = &p {
-            let key = path_key(path);
-            let first_needing = ordered
-                .iter()
-                .position(|q| q.needs_existing().is_some_and(|n| path_key(n) == key));
-            if let Some(at) = first_needing {
-                ordered.insert(at, p);
-                continue;
-            }
+        if matches!(p, Proposal::RenameNote { .. }) {
+            stretch.sort_by_key(Proposal::rank);
+            sorted.append(&mut stretch);
+            sorted.push(p);
+        } else {
+            stretch.push(p);
         }
-        ordered.push(p);
     }
-    ordered
+    stretch.sort_by_key(Proposal::rank);
+    sorted.append(&mut stretch);
+    sorted
 }
 
-/// Puts each create before the actions that need its note, drops the proposals
-/// that touch the sources folder, then keeps at most [`MAX_PROPOSALS`], in
-/// order. Returns the kept list and how many were dropped.
+/// Sorts the actions by kind ([`by_kind`]), drops the proposals that touch the
+/// sources folder, then keeps at most [`MAX_PROPOSALS`], in order, so the cap
+/// cuts the revises first. Returns the kept list and how many were dropped.
 pub fn filter(proposals: Vec<Proposal>, sources_folder: Option<&str>) -> (Vec<Proposal>, usize) {
     let total = proposals.len();
-    let kept: Vec<Proposal> = creates_first(proposals)
+    let kept: Vec<Proposal> = by_kind(proposals)
         .into_iter()
         .filter(|p| match sources_folder {
             Some(folder) => !p.paths().into_iter().any(|path| inside(path, folder)),
@@ -211,9 +210,9 @@ mod tests {
     }
 
     #[test]
-    fn a_create_stays_after_actions_on_other_notes() {
+    fn a_create_moves_before_actions_on_other_notes() {
         let (kept, _) = filter(vec![append("b.md"), create("a.md"), append("a.md")], None);
-        assert_eq!(kept, vec![append("b.md"), create("a.md"), append("a.md")]);
+        assert_eq!(kept, vec![create("a.md"), append("b.md"), append("a.md")]);
     }
 
     #[test]
@@ -234,6 +233,13 @@ mod tests {
         let (kept, dropped) = filter(list, None);
         assert_eq!(kept.len(), MAX_PROPOSALS);
         assert_eq!(kept[0], create("x.md"), "the create survives the cap");
+        assert_eq!(dropped, 1);
+        // A revise sorts last, so the cap cuts it and keeps the safe actions.
+        let mut list = vec![revise("x.md")];
+        list.extend((0..MAX_PROPOSALS).map(|_| append("x.md")));
+        let (kept, dropped) = filter(list, None);
+        assert_eq!(kept.len(), MAX_PROPOSALS);
+        assert!(!kept.contains(&revise("x.md")), "the revise is cut");
         assert_eq!(dropped, 1);
     }
 
@@ -346,5 +352,91 @@ mod tests {
         let (kept, dropped) = filter(vec![Proposal::StampSources], Some("sources/"));
         assert_eq!(kept, vec![Proposal::StampSources]);
         assert_eq!(dropped, 0);
+    }
+
+    #[test]
+    fn a_revise_moves_behind_an_append_an_add_and_a_set() {
+        let (kept, _) = filter(
+            vec![
+                revise("a.md"),
+                append("b.md"),
+                revise("c.md"),
+                add_to_list("d.md"),
+                set("e.md"),
+            ],
+            None,
+        );
+        assert_eq!(
+            kept,
+            vec![
+                append("b.md"),
+                add_to_list("d.md"),
+                set("e.md"),
+                revise("a.md"),
+                revise("c.md"),
+            ]
+        );
+    }
+
+    #[test]
+    fn actions_of_the_same_rank_keep_their_order() {
+        let (kept, _) = filter(
+            vec![
+                set("c.md"),
+                append("a.md"),
+                add_to_list("b.md"),
+                set("a.md"),
+            ],
+            None,
+        );
+        assert_eq!(
+            kept,
+            vec![
+                set("c.md"),
+                append("a.md"),
+                add_to_list("b.md"),
+                set("a.md")
+            ]
+        );
+    }
+
+    #[test]
+    fn nothing_moves_across_a_rename() {
+        let rename = Proposal::RenameNote {
+            from: "a.md".into(),
+            to: "b.md".into(),
+        };
+        let (kept, _) = filter(
+            vec![
+                revise("x.md"),
+                create("y.md"),
+                rename.clone(),
+                revise("p.md"),
+                create("q.md"),
+            ],
+            None,
+        );
+        assert_eq!(
+            kept,
+            vec![
+                create("y.md"),
+                revise("x.md"),
+                rename,
+                create("q.md"),
+                revise("p.md"),
+            ]
+        );
+    }
+
+    #[test]
+    fn stamp_sources_sorts_with_the_middle_rank() {
+        let (kept, _) = filter(
+            vec![revise("a.md"), Proposal::StampSources, create("b.md")],
+            None,
+        );
+        assert_eq!(
+            kept,
+            vec![create("b.md"), Proposal::StampSources, revise("a.md")]
+        );
     }
 }
