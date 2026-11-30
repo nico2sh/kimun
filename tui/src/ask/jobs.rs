@@ -957,20 +957,38 @@ mod tests {
         );
     }
 
+    /// Overwrite the wiki declaration with text that does not parse.
+    fn break_declaration(vault: &NoteVault) {
+        let file = vault
+            .workspace_path()
+            .clone()
+            .into_path_buf()
+            .join(".kimun/wiki.toml");
+        std::fs::write(file, "not [valid").unwrap();
+    }
+
     #[tokio::test]
     async fn a_failed_check_fails_the_turn_and_never_calls_the_server() {
         let vault = wiki_vault().await;
-        // A declaration that does not parse makes the check fail.
-        vault
-            .save_note(&VaultPath::new("/wiki.toml"), "not [valid")
-            .await
-            .ok();
+        break_declaration(&vault);
         let stub = Arc::new(LintStub::default());
-        let result = lint_run(&stub, &vault, "Lint wiki", LintMode::Command).await;
-        if let Err(e) = result {
-            assert!(e.starts_with("The wiki check failed:"), "{e}");
-            assert!(stub.calls.lock().unwrap().is_empty());
-        }
+        let e = lint_run(&stub, &vault, "Lint wiki", LintMode::Command)
+            .await
+            .unwrap_err();
+        assert!(e.starts_with("The wiki check failed:"), "{e}");
+        assert!(stub.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_typed_lint_with_a_broken_declaration_fails_the_turn() {
+        let vault = wiki_vault().await;
+        break_declaration(&vault);
+        let stub = Arc::new(LintStub::default());
+        let e = lint_run(&stub, &vault, "lint", LintMode::Typed)
+            .await
+            .unwrap_err();
+        assert!(e.starts_with("The wiki check failed:"), "{e}");
+        assert!(stub.calls.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

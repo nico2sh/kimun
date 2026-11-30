@@ -831,6 +831,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ask_with_context_puts_the_lint_report_in_the_request() {
+        use dto::{LintFinding, RuleCount};
+        let report = LintReport {
+            notes_checked: 4,
+            counts: vec![RuleCount {
+                rule: "orphan".into(),
+                count: 1,
+            }],
+            findings: vec![LintFinding {
+                rule: "orphan".into(),
+                severity: "info".into(),
+                path: "/wiki/lonely".into(),
+                message: "no page links here".into(),
+            }],
+            left_out: 0,
+        };
+        let (url, seen) = fake_server(r#"{"status":"ok"}"#);
+        let client = RagClient::new(url, None, "v");
+        // The fake server's reply is not a job, so the call ends in an error.
+        // Only the request body matters here.
+        let _ = client
+            .ask_with_context("q", &[], None, None, true, Some(&report))
+            .await;
+        let _ = client
+            .ask_with_context("q", &[], None, None, true, None)
+            .await;
+        let log = seen.lock().unwrap();
+        let bodies: Vec<serde_json::Value> = log
+            .iter()
+            .filter_map(|l| l.strip_prefix("POST /api/answer "))
+            .map(|b| serde_json::from_str(b).unwrap())
+            .collect();
+        assert_eq!(bodies.len(), 2, "{log:?}");
+        assert_eq!(bodies[0]["lint"]["notes_checked"], 4);
+        assert_eq!(bodies[0]["lint"]["findings"][0]["rule"], "orphan");
+        assert!(bodies[1].get("lint").is_none(), "{}", bodies[1]);
+    }
+
+    #[tokio::test]
     async fn search_filtered_sends_fields() {
         let (url, seen) = fake_server(r#"{"status":"ok","search_filters":true}"#);
         let client = RagClient::new(url, None, "v");
