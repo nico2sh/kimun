@@ -25,6 +25,15 @@ pub enum VaultAction {
     },
     /// Remove one frontmatter property.
     RemoveProperty { path: VaultPath, key: String },
+    /// Replace one exact span of text in a page. Fails when the span is
+    /// missing or appears more than once.
+    ReviseNote {
+        path: VaultPath,
+        old: String,
+        new: String,
+    },
+    /// Stamp every source that has no content hash yet.
+    StampSources,
 }
 
 impl NoteVault {
@@ -82,6 +91,28 @@ impl NoteVault {
                         message: format!("{path} has no property '{key}'"),
                     });
                 }
+            }
+            VaultAction::ReviseNote { path, old, new } => {
+                vault.ensure_not_protected(path).await?;
+                // Same guard as a create: a model writes the new text. The
+                // check compares before and after, so a page that is already
+                // broken can still be fixed by a revise.
+                let preview = vault.preview_replace(path, old, new, false, false).await?;
+                let before = vault.get_note_text(path).await?;
+                if NoteProperties::new(&before, FrontmatterFormat::Yaml).parses()
+                    && !NoteProperties::new(&preview.content, FrontmatterFormat::Yaml).parses()
+                {
+                    return Err(VaultError::InvalidProperty {
+                        key: "frontmatter".to_string(),
+                        message: "The frontmatter of the page does not parse as YAML. \
+                                  Put quotes around a value that has a colon."
+                            .to_string(),
+                    });
+                }
+                vault.replace_in_note(path, old, new, false, false).await?;
+            }
+            VaultAction::StampSources => {
+                vault.wiki_stamp().await?;
             }
         }
         Ok(())

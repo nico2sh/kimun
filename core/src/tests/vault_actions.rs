@@ -289,3 +289,152 @@ async fn create_accepts_quoted_frontmatter_and_a_note_without_frontmatter() {
     assert!(vault.exists(&VaultPath::new("quoted.md")).await);
     assert!(vault.exists(&VaultPath::new("plain.md")).await);
 }
+
+fn revise(path: &VaultPath, old: &str, new: &str) -> VaultAction {
+    VaultAction::ReviseNote {
+        path: path.clone(),
+        old: old.into(),
+        new: new.into(),
+    }
+}
+
+#[tokio::test]
+async fn revise_replaces_one_exact_span_and_makes_a_backup_even_when_backups_are_off() {
+    let (dir, vault) = vault_with(false, false).await;
+    let p = VaultPath::new("page.md");
+    vault.create_note(&p, "one two three\n").await.unwrap();
+    assert_eq!(backup_files(&dir), 0);
+
+    vault.apply_action(&revise(&p, "two", "2")).await.unwrap();
+
+    assert_eq!(vault.get_note_text(&p).await.unwrap(), "one 2 three\n");
+    assert!(backup_files(&dir) >= 1);
+}
+
+#[tokio::test]
+async fn revise_with_a_missing_span_fails_and_writes_nothing() {
+    let (_d, vault) = vault_with(false, false).await;
+    let p = VaultPath::new("page.md");
+    vault.create_note(&p, "one two\n").await.unwrap();
+    let err = vault
+        .apply_action(&revise(&p, "zzz", "x"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, VaultError::ReplaceTextNotFound { .. }),
+        "{err:?}"
+    );
+    assert_eq!(vault.get_note_text(&p).await.unwrap(), "one two\n");
+}
+
+#[tokio::test]
+async fn revise_with_a_span_that_appears_twice_fails_and_writes_nothing() {
+    let (_d, vault) = vault_with(false, false).await;
+    let p = VaultPath::new("page.md");
+    vault.create_note(&p, "ab ab\n").await.unwrap();
+    let err = vault
+        .apply_action(&revise(&p, "ab", "x"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, VaultError::ReplaceTextNotUnique { .. }),
+        "{err:?}"
+    );
+    assert_eq!(vault.get_note_text(&p).await.unwrap(), "ab ab\n");
+}
+
+#[tokio::test]
+async fn revise_of_a_page_in_the_sources_folder_is_refused() {
+    let (_d, vault) = vault_with(false, true).await;
+    let p = VaultPath::new("/sources/a.md");
+    vault.create_note(&p, "one two\n").await.unwrap();
+    let err = vault
+        .apply_action(&revise(&p, "two", "2"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, VaultError::SourceProtected { .. }), "{err:?}");
+    assert_eq!(vault.get_note_text(&p).await.unwrap(), "one two\n");
+}
+
+#[tokio::test]
+async fn revise_that_would_break_the_frontmatter_is_refused() {
+    let (_d, vault) = vault_with(false, false).await;
+    let p = VaultPath::new("page.md");
+    let text = "---\nsummary: ok\n---\nBody\n";
+    vault.create_note(&p, text).await.unwrap();
+    let err = vault
+        .apply_action(&revise(&p, "summary: ok", "summary: A: b"))
+        .await
+        .unwrap_err();
+    match err {
+        VaultError::InvalidProperty { key, message } => {
+            assert_eq!(key, "frontmatter");
+            assert!(message.contains("of the page"), "{message}");
+            assert!(message.contains("quotes"), "{message}");
+        }
+        other => panic!("expected InvalidProperty, got {other:?}"),
+    }
+    assert_eq!(vault.get_note_text(&p).await.unwrap(), text);
+}
+
+#[tokio::test]
+async fn revise_of_a_note_whose_frontmatter_already_does_not_parse_is_not_blocked_by_the_parse_check(
+) {
+    let (_d, vault) = vault_with(false, false).await;
+    let p = VaultPath::new("page.md");
+    vault
+        .create_note(&p, "---\nsummary: A: b\n---\nBody\n")
+        .await
+        .unwrap();
+    vault
+        .apply_action(&revise(&p, "summary: A: b", "summary: \"A: b\""))
+        .await
+        .unwrap();
+    assert!(vault
+        .get_note_text(&p)
+        .await
+        .unwrap()
+        .contains("summary: \"A: b\""));
+}
+
+#[tokio::test]
+async fn stamp_sources_stamps_an_unstamped_source_and_skips_a_stamped_one() {
+    let (_d, vault) = vault_with(false, true).await;
+    let fresh = VaultPath::new("/sources/fresh.md");
+    let done = VaultPath::new("/sources/done.md");
+    vault.create_note(&fresh, "fresh body\n").await.unwrap();
+    vault
+        .create_note(&done, "---\ncontent_hash: abc\n---\nold\n")
+        .await
+        .unwrap();
+
+    vault
+        .apply_action(&VaultAction::StampSources)
+        .await
+        .unwrap();
+
+    let hash = |p: VaultPath| {
+        let vault = vault.clone();
+        async move { vault.get_property(&p, "content_hash").await.unwrap() }
+    };
+    assert_eq!(
+        hash(fresh).await,
+        Some(Some(PropertyValue::Text(crate::wiki::body_hash(
+            "fresh body\n"
+        ))))
+    );
+    assert_eq!(
+        hash(done).await,
+        Some(Some(PropertyValue::Text("abc".to_string())))
+    );
+}
+
+#[tokio::test]
+async fn stamp_sources_without_a_wiki_fails() {
+    let (_d, vault) = vault_with(false, false).await;
+    let err = vault
+        .apply_action(&VaultAction::StampSources)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, VaultError::WikiNotDeclared), "{err:?}");
+}
