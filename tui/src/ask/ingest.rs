@@ -96,7 +96,7 @@ pub fn retrieval_question(source: &IngestSource) -> String {
 
 /// Whether `path` is a note inside the sources folder of the wiki.
 pub fn in_sources(declaration: &WikiDeclaration, path: &VaultPath) -> bool {
-    VaultPath::new(&declaration.sources).is_ancestor_of(path)
+    declaration.sources_path().is_ancestor_of(path)
 }
 
 /// What the start of an ingest decided. `wiki` says whether the vault is a
@@ -276,6 +276,26 @@ mod tests {
         assert!(in_sources(&d, &VaultPath::note_path_from("/sources/x/a")));
         assert!(!in_sources(&d, &VaultPath::note_path_from("wiki/a")));
         assert!(!in_sources(&d, &VaultPath::note_path_from("sourcesx/a")));
+    }
+
+    /// A hand-written declaration can name the folder as `./sources/` or
+    /// `sources/`. It resolves the way core resolves it.
+    #[test]
+    fn in_sources_resolves_a_relative_declared_folder() {
+        for written in ["./sources/", "sources/", "./raw/../sources"] {
+            let d = WikiDeclaration {
+                sources: written.to_string(),
+                ..WikiDeclaration::defaults()
+            };
+            assert!(
+                in_sources(&d, &VaultPath::note_path_from("sources/a")),
+                "{written}"
+            );
+            assert!(
+                !in_sources(&d, &VaultPath::note_path_from("wiki/a")),
+                "{written}"
+            );
+        }
     }
 
     use crate::ask::actions::ItemAction;

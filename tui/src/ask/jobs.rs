@@ -277,11 +277,24 @@ async fn run_item(
             clip(vault, url, policy, &dest).await
         }
         ItemAction::Client(ClientStep::CopyToSources { from }) => {
+            // `save_source` stores the note's own path as `source_url`. A
+            // second `ingest` of the same note finds that source and writes
+            // nothing, like a second clip of the same page.
+            let url = from.to_string();
+            if let Some(path) = vault
+                .note_by_source_url(&url)
+                .await
+                .map_err(|e| e.to_string())?
+            {
+                return Ok(ItemDone {
+                    saved: Some(path),
+                    already: true,
+                });
+            }
             let text = vault.get_note_text(from).await.map_err(|e| e.to_string())?;
-            // `save_source` stores this as `source_url`: the note's own path.
             let saved = vault
                 .save_source(&SaveSourceRequest {
-                    url: from.to_string(),
+                    url,
                     title: Some(heading_or(&text, from.get_clean_name())),
                     content_type: "text/markdown".into(),
                     markdown: text,
@@ -1001,6 +1014,32 @@ mod tests {
         assert!(text.contains("body text"), "{text}");
         // The original stays.
         assert!(vault.exists(&from).await);
+    }
+
+    /// A second `ingest` of the same note (the way to continue) finds the
+    /// source the first copy saved and writes nothing.
+    #[tokio::test]
+    async fn copying_the_same_note_twice_keeps_one_source() {
+        let (_dir, vault) = wiki_dir_vault().await;
+        let from = np("notes/idea");
+        vault
+            .create_note(&from, "# My Idea\n\nbody text")
+            .await
+            .unwrap();
+        let first = run_one(&vault, ClientStep::CopyToSources { from: from.clone() })
+            .await
+            .unwrap();
+        assert!(!first.already);
+        let second = run_one(&vault, ClientStep::CopyToSources { from: from.clone() })
+            .await
+            .unwrap();
+        assert!(second.already, "the second copy finds the first");
+        assert_eq!(second.saved, first.saved);
+        let sources = vault
+            .get_notes(&VaultPath::new("sources"), false)
+            .await
+            .unwrap();
+        assert_eq!(sources.len(), 1, "{sources:?}");
     }
 
     #[tokio::test]
