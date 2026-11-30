@@ -327,7 +327,7 @@ Ask still searches the whole vault. This includes your journal. A note that is n
 
 The app collects these facts once for each thread. If you change a note or fix a finding during a thread, the thread does not see it. Start a new thread to see the change. If the check takes more than two seconds, the thread has no findings. It still has the roles and the schema.
 
-Ask can [propose changes](@/using-kimun/server.md#proposed-changes) to your notes in every vault. In a wiki, the model never creates or edits a file in the sources folder, so your sources stay as they were. The only write into that folder is the save step of an [ingest](#ingest-a-source), which you confirm.
+Ask can [propose changes](@/using-kimun/server.md#proposed-changes) to your notes in every vault. In a wiki, the model never creates a file in the sources folder and never edits the text of a source, so your sources stay as they were. Two confirmed actions write into that folder. The save on the first card of an [ingest](#ingest-a-source) adds a source. The lint fix for `unstamped` adds the stamp properties to the sources that have none, and does not change their text.
 
 A vault that is not a wiki does not change. Ask needs the [server](@/using-kimun/server.md), so a wiki without a server has no Ask.
 
@@ -359,41 +359,42 @@ Five kinds of problems get a fix card:
 
 The card works like the one in Ask. Tick the changes that you want, then press `Confirm`. See [proposed changes](@/using-kimun/server.md#proposed-changes). The model is told never to set `updated` to hide a stale page, and you confirm every change on the card.
 
-Three kinds of problems are only explained: `stale_page`, `source_modified`, and `missing_source`. Each one needs your judgment about the content. After a lint answer, the answer ends with a line such as `Pages to review: /wiki/old.md [7], /wiki/other.md [8]`. Click a number, or select it in the Sources view and press `o`, to open the note.
+Three kinds of problems are only explained: `stale_page`, `source_modified`, and `missing_source`. Each one needs your judgment about the content. A lint answer ends with a line such as `Pages to review: /wiki/old.md [7], /wiki/other.md [8]`. Click a number, or select it in the Sources view and press `o`, to open the note.
 
 When you ask again with `r` on a lint answer, Kimün runs a fresh check. The desktop app has no lint yet. Its palette shows a disabled `lint wiki` row.
 
 ### Ingest a source
 
-Ingest takes a web page or a note and asks the model to fold it into your wiki. It needs the [server](@/using-kimun/server.md) and a language model (LLM) on the server. You confirm every change.
+Ingest takes a web page or a note and asks the model to add it to your wiki. It needs the [server](@/using-kimun/server.md) and a language model (LLM) on the server. You confirm every change.
 
 To start an ingest, use one of these:
 
-- Type `ingest` and a URL or a note path in the question box, then send it. Any letter case works.
+- Type `ingest` and a URL or a note path in the question box, then send it. Any letter case works. You can also paste a URL into the question box. Only the first line of a paste is used.
 - Press the leader chord `a i`, the leaf `ingest` of the `ask` group. It fills the question box with `ingest ` and does not send. Type the URL or the note path, then send it.
 
 The word `ingest` alone is a normal question. So is `ingest` followed by more than one word.
 
-The first card saves the source. In a wiki, a URL gives the card `Save <url> as a source`. A note outside the sources folder gives the card `Copy <note> into the sources folder as a source`. A note that is already in the sources folder gives no card, and the second step starts at once. When you press `Confirm`, or click the chip, Kimün saves the page. If you dismiss the card, nothing follows.
+The first card saves the source. In a wiki, a URL gives the card `Save <url> as a source`. A note outside the sources folder gives the card `Copy <note> into the sources folder as a source`. A note that is already in the sources folder gives no card, and the follow-up turn starts at once. When you press `Confirm`, or click the chip, Kimün saves the page. If you dismiss the card, nothing follows.
 
 A URL always gets its card. Kimün refuses the page only after you confirm. If the page is not https, the line shows `failed: Only https addresses can be clipped:` and the address. If the host is on a private or local network, the line shows `failed:` and the message that the host is not allowed. Any other failed save also shows `failed:` with the reason. When a save fails, nothing follows.
 
-A URL that you saved before is not saved again. The line of the card then says `done (already saved)`.
+A URL or a note that you saved before is not saved again. The line of the card then says `done (already saved)`.
 
-When the first card ran, the second step starts by itself. Its title is `Ingest <name>: wiki changes`, with ` (already saved)` added when the page was saved before. Kimün sends the model the text of the source, up to 30,000 characters. If Kimün cut the text, the answer says so. The model proposes one group of up to 15 changes as cards. In a wiki, the group can hold these changes:
+When the first card ran, the follow-up turn starts by itself. Its title is `Ingest <name>: wiki changes`, with ` (already saved)` added when the page was saved before. Kimün sends the model the text of the source, up to 30,000 characters. If Kimün cut the text, the answer says so. The model proposes one group of up to 15 changes as cards. In a wiki, the group can hold these changes:
 
-- Updates to existing pages. A revise card shows `Revise <page>: "<old>" becomes "<new>"`. Each text is cut to 60 characters.
-- New pages.
-- The source added to the `sources` property of each page that it touches.
+- Updates to existing pages. A revise card shows `Revise <page>: "<old>" becomes "<new>"`. Each text is a short preview of about 60 characters. The preview shows the part of the text that changes.
+- New pages. A new page lists the source in its `sources` property.
 - A new date in `updated` on each page that it touches.
 - New pages added to the index.
 - A line added to the log.
 
-A revise fails with a plain message when the old text is missing, when it appears twice, or when the change would break the properties block of the page. The group stops at the first failure. If the source needs more than 15 changes, type `ingest` with the same source again. The model then looks for the pages that already cite the source.
+A revise fails with a plain message when the old text is missing, when it appears twice, or when the change would break the properties block of the page. The group stops at the first failure. An existing page does not get the source in its `sources` property, because that change would replace the whole list. The answer names the existing pages that need the source, so that you can add it yourself.
 
-Ask never changes a source. The save on the first card is the only write into the sources folder, and you confirm it.
+If the source needs more than 15 changes, type `ingest` with the same source again. Kimün shows the first card again. Confirm it. Kimün does not save the source again, the line of the card reads `done (already saved)`, and the follow-up turn starts. The model then looks for the pages that already cite the source.
 
-A vault without a wiki works too. A URL gives the card `Save <url> as a note in <inbox>`, where `<inbox>` is your inbox folder. A note gives no card. The second step is titled `Ingest <name>: summary note`. The model proposes one new summary note, linked to the saved note and placed in a folder near related notes. It can also append links to related notes. It does not revise your notes.
+Ask never changes the text of a source. Two writes into the sources folder are possible, and you confirm each one: the save on the first card of an ingest, and the lint fix for `unstamped`, which adds the stamp properties to the sources that have none.
+
+A vault without a wiki works too. A URL gives the card `Save <url> as a note in <inbox>`, where `<inbox>` is your inbox folder. A note gives no card. The follow-up turn is titled `Ingest <name>: summary note`. The model proposes one new summary note, linked to the saved note and placed in a folder near related notes. It can also append links to related notes. It does not revise your notes.
 
 The desktop app has no ingest yet.
 
