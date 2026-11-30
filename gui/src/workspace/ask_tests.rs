@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 use kimun_core::nfs::VaultPath;
+use kimun_notes::ask::actions::{GroupState, ItemState};
 use kimun_notes::ask::{TurnStatus, citations, save};
 use kimun_notes::keys::leader::LeaderAction;
 use kimun_notes::logic::layout::{Panel, Side};
@@ -25,15 +26,16 @@ use kimun_notes::logic::message::{AppMessage, AskData, FileOp};
 use kimun_notes::logic::nav::DrawerView;
 use kimun_notes::rag::RagStatus;
 use kimun_notes::server_client::{
-    AnswerResult, ChunkResult, ContextSize, QueryTransport, RagClient, RagError,
+    AnswerResult, ChunkResult, ContextSize, IngestSource, LintReport, ProposedAction,
+    QueryTransport, RagClient, RagError, VaultContext,
 };
 use tokio::runtime::Runtime;
 
 use super::ask::{
     ASK_ID, AskView, BACK_ID, COMPOSER_DISABLED, COMPOSER_ID, COMPOSER_LABEL_ID, COMPOSER_TITLE,
     COPIED, COPY_ID, LineKind, NEW_ID, REGENERATE_ID, RunStyle, SAVE_ID, SEND_ID, SOURCES_PART_ID,
-    SOURCES_TOGGLE_ID, THINKING, TURNS_ID, ZOOM_ID, answer_lines, turn_answer_id, turn_element_id,
-    turn_status_id,
+    SOURCES_TOGGLE_ID, THINKING, TURNS_ID, ZOOM_ID, answer_lines, card_confirm_id, card_dismiss_id,
+    card_hidden_id, card_id, card_row_id, turn_answer_id, turn_element_id, turn_status_id,
 };
 use super::ask_sources::READER_ID;
 use super::files::row_id;
@@ -77,6 +79,11 @@ type Asked = Vec<(String, Vec<(String, String)>)>;
 struct Stub {
     replies: Mutex<VecDeque<Result<String, String>>>,
     asked: Mutex<Asked>,
+    /// The proposals (and the dropped count) of the next answers that may
+    /// propose, one entry for each.
+    proposals: Mutex<VecDeque<(Vec<ProposedAction>, usize)>>,
+    /// The `allow_actions` flag of each question.
+    flags: Mutex<Vec<bool>>,
 }
 
 impl Stub {
@@ -89,7 +96,22 @@ impl Stub {
                     .collect(),
             ),
             asked: Mutex::default(),
+            ..Self::default()
         })
+    }
+
+    /// A stub whose answers each propose `proposals` and report `dropped`.
+    fn proposing(proposals: Vec<ProposedAction>, dropped: usize) -> Arc<Self> {
+        let stub = Self::default();
+        stub.proposals
+            .lock()
+            .unwrap()
+            .push_back((proposals, dropped));
+        Arc::new(stub)
+    }
+
+    fn flags(&self) -> Vec<bool> {
+        self.flags.lock().unwrap().clone()
     }
 
     fn asked(&self) -> Asked {
@@ -141,6 +163,27 @@ impl QueryTransport for Stub {
             }),
             Err(e) => Err(RagError::Protocol(e)),
         }
+    }
+
+    async fn ask_with_context(
+        &self,
+        query: &str,
+        history: &[(String, String)],
+        context_size: Option<ContextSize>,
+        _context: Option<&VaultContext>,
+        allow_actions: bool,
+        _lint: Option<&LintReport>,
+        _ingest: Option<&IngestSource>,
+    ) -> Result<AnswerResult, RagError> {
+        self.flags.lock().unwrap().push(allow_actions);
+        let mut result = self.ask(query, history, context_size).await?;
+        if allow_actions
+            && let Some((proposals, dropped)) = self.proposals.lock().unwrap().pop_front()
+        {
+            result.proposals = proposals;
+            result.proposals_dropped = dropped;
+        }
+        Ok(result)
     }
 }
 
@@ -1290,4 +1333,275 @@ fn the_doors_say_why_while_the_server_cannot_answer(cx: &mut TestAppContext) {
     assert_eq!(started.flash(cx).as_deref(), Some(NO_LLM));
     assert!(!shown(&started, cx));
     assert!(open_note(&started, cx).is_some_and(|n| n.is_like(&path("a.md"))));
+}
+
+// ---- The Action group card -------------------------------------------------------
+
+fn create(p: &str, text: &str) -> ProposedAction {
+    ProposedAction::CreateNote {
+        path: p.to_string(),
+        text: text.to_string(),
+    }
+}
+
+/// The state of the group of the turn `id`.
+fn group_state(s: &Started, id: u64, cx: &TestAppContext) -> Option<GroupState> {
+    let view = view(s, cx);
+    cx.read(|cx| {
+        view.read(cx)
+            .thread()
+            .turns()
+            .iter()
+            .find(|t| t.id == id)
+            .and_then(|t| t.actions.as_ref().map(|g| g.state))
+    })
+}
+
+fn item_states(s: &Started, id: u64, cx: &TestAppContext) -> Vec<ItemState> {
+    let view = view(s, cx);
+    cx.read(|cx| {
+        view.read(cx)
+            .thread()
+            .turns()
+            .iter()
+            .find(|t| t.id == id)
+            .and_then(|t| t.actions.as_ref())
+            .map(|g| g.items.iter().map(|i| i.state.clone()).collect())
+            .unwrap_or_default()
+    })
+}
+
+fn ticks(s: &Started, id: u64, cx: &TestAppContext) -> Vec<bool> {
+    let view = view(s, cx);
+    cx.read(|cx| {
+        view.read(cx)
+            .thread()
+            .turns()
+            .iter()
+            .find(|t| t.id == id)
+            .and_then(|t| t.actions.as_ref())
+            .map(|g| g.items.iter().map(|i| i.ticked).collect())
+            .unwrap_or_default()
+    })
+}
+
+/// A started vault whose one question is answered with `stub`, the turn list
+/// holding the keyboard. Returns the turn's id.
+fn with_card(cx: &mut TestAppContext, rt: &Runtime, stub: Arc<Stub>) -> (TestVault, Started, u64) {
+    let (v, s) = ready(cx, rt, stub);
+    ask(&s, rt, "what next", cx);
+    press(&s, "escape", cx);
+    assert!(focused(&s, TURNS_ID, cx));
+    let id = turn_ids(&s, cx)[0];
+    (v, s, id)
+}
+
+fn finished(s: &Started, id: u64, cx: &TestAppContext) -> bool {
+    group_state(s, id, cx) == Some(GroupState::Finished)
+}
+
+#[gpui_kit::test]
+fn an_answer_with_a_group_draws_a_card_with_rows_and_both_buttons(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::proposing(vec![create("c1.md", "one"), create("c2.md", "two")], 0);
+    let (_v, s, id) = with_card(cx, &rt, stub);
+    assert!(drawn_el(&s, card_id(id), cx));
+    for index in 0..2 {
+        let row = label(&s, card_row_id(id, index), cx).expect("row is drawn");
+        assert!(row.contains(&format!("c{}", index + 1)), "{row}");
+    }
+    assert!(drawn_el(&s, card_confirm_id(id), cx));
+    assert!(drawn_el(&s, card_dismiss_id(id), cx));
+    assert!(!drawn_el(&s, card_hidden_id(id), cx));
+}
+
+#[gpui_kit::test]
+fn a_card_with_no_item_shows_the_hidden_count_and_only_dismiss(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::proposing(vec![], 2);
+    let (_v, s, id) = with_card(cx, &rt, stub);
+    let note = label(&s, card_hidden_id(id), cx).expect("hidden count is drawn");
+    assert!(note.contains("2 proposed items are hidden"), "{note}");
+    assert!(!drawn_el(&s, card_confirm_id(id), cx));
+    assert!(drawn_el(&s, card_dismiss_id(id), cx));
+    // `c` has nothing to confirm.
+    press(&s, "c", cx);
+    assert_eq!(group_state(&s, id, cx), Some(GroupState::Open));
+}
+
+#[gpui_kit::test]
+fn a_digit_toggles_its_row_and_c_confirms_only_ticked_rows(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::proposing(vec![create("c1.md", "one"), create("c2.md", "two")], 0);
+    let (v, s, id) = with_card(cx, &rt, stub);
+    assert_eq!(ticks(&s, id, cx), [true, true]);
+    press(&s, "2", cx);
+    assert_eq!(ticks(&s, id, cx), [true, false]);
+    press(&s, "2", cx);
+    assert_eq!(ticks(&s, id, cx), [true, true]);
+    press(&s, "2", cx);
+    press(&s, "9", cx); // no such row
+    assert_eq!(ticks(&s, id, cx), [true, false]);
+    press(&s, "c", cx);
+    drive(&rt, cx, |cx| finished(&s, id, cx));
+    assert_eq!(
+        item_states(&s, id, cx),
+        [ItemState::Done, ItemState::NotRun]
+    );
+    assert_eq!(disk(&rt, &v, &path("c1.md")).trim(), "one");
+}
+
+#[gpui_kit::test]
+fn clicking_a_row_toggles_it_and_clicking_confirm_runs_the_group(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::proposing(vec![create("c1.md", "one"), create("c2.md", "two")], 0);
+    let (_v, s, id) = with_card(cx, &rt, stub);
+    click(&s, card_row_id(id, 0), cx);
+    assert_eq!(ticks(&s, id, cx), [false, true]);
+    click(&s, card_confirm_id(id), cx);
+    drive(&rt, cx, |cx| finished(&s, id, cx));
+    assert_eq!(
+        item_states(&s, id, cx),
+        [ItemState::NotRun, ItemState::Done]
+    );
+}
+
+#[gpui_kit::test]
+fn a_second_confirm_sends_no_second_job(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::proposing(
+        vec![ProposedAction::AppendNote {
+            path: "a.md".to_string(),
+            text: "\nmore".to_string(),
+        }],
+        0,
+    );
+    let (v, s, id) = with_card(cx, &rt, stub);
+    press(&s, "c", cx);
+    assert_eq!(group_state(&s, id, cx), Some(GroupState::Running));
+    // The running card has no button left, and `c` is not taken.
+    press(&s, "c", cx);
+    assert!(!drawn_el(&s, card_confirm_id(id), cx));
+    drive(&rt, cx, |cx| finished(&s, id, cx));
+    assert_eq!(disk(&rt, &v, &path("a.md")).matches("more").count(), 1);
+}
+
+#[gpui_kit::test]
+fn x_and_dismiss_close_the_card(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::proposing(vec![create("c1.md", "one")], 0);
+    let (_v, s, id) = with_card(cx, &rt, stub.clone());
+    press(&s, "x", cx);
+    assert_eq!(group_state(&s, id, cx), Some(GroupState::Dismissed));
+    assert!(!drawn_el(&s, card_id(id), cx));
+    stub.proposals
+        .lock()
+        .unwrap()
+        .push_back((vec![create("c2.md", "two")], 0));
+    type_in_turn(&s, &rt, "again", cx);
+    let second = turn_ids(&s, cx)[1];
+    assert!(drawn_el(&s, card_id(second), cx));
+    click(&s, card_dismiss_id(second), cx);
+    assert_eq!(group_state(&s, second, cx), Some(GroupState::Dismissed));
+    assert!(!drawn_el(&s, card_id(second), cx));
+}
+
+/// A second question, asked from the turn list.
+fn type_in_turn(s: &Started, rt: &Runtime, question: &str, cx: &mut TestAppContext) {
+    press(s, "i", cx);
+    type_in(s, question, cx);
+    press(s, "enter", cx);
+    drive(rt, cx, |cx| !pending(s, cx));
+    press(s, "escape", cx);
+}
+
+#[gpui_kit::test]
+fn card_keys_do_nothing_without_an_open_card(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::with(vec![]);
+    let (_v, s, id) = with_card(cx, &rt, stub);
+    let before = turns(&s, cx);
+    for key in ["1", "c", "x"] {
+        press(&s, key, cx);
+    }
+    assert_eq!(group_state(&s, id, cx), None);
+    assert_eq!(turns(&s, cx), before);
+    assert!(!drawn_el(&s, card_id(id), cx));
+}
+
+#[gpui_kit::test]
+fn a_finished_run_shows_done_failed_and_not_run(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::proposing(
+        vec![
+            create("c1.md", "one"),
+            ProposedAction::RenameNote {
+                from: "nothing-here.md".to_string(),
+                to: "elsewhere.md".to_string(),
+            },
+            create("c3.md", "three"),
+        ],
+        0,
+    );
+    let (_v, s, id) = with_card(cx, &rt, stub);
+    press(&s, "c", cx);
+    drive(&rt, cx, |cx| finished(&s, id, cx));
+    let row = |index, cx: &mut TestAppContext| label(&s, card_row_id(id, index), cx).unwrap();
+    assert!(row(0, cx).ends_with("done"), "{}", row(0, cx));
+    assert!(row(1, cx).contains("failed: "), "{}", row(1, cx));
+    assert!(row(2, cx).ends_with("not run"), "{}", row(2, cx));
+    assert!(!drawn_el(&s, card_confirm_id(id), cx));
+    assert!(!drawn_el(&s, card_dismiss_id(id), cx));
+}
+
+#[gpui_kit::test]
+fn a_finished_run_reloads_the_open_note(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::proposing(
+        vec![ProposedAction::AppendNote {
+            path: "a.md".to_string(),
+            text: "\nmore".to_string(),
+        }],
+        0,
+    );
+    let (_v, s, id) = with_card(cx, &rt, stub);
+    assert_eq!(s.text(cx), "alpha");
+    press(&s, "c", cx);
+    drive(&rt, cx, |cx| finished(&s, id, cx));
+    drive(&rt, cx, |cx| s.text(cx).contains("more"));
+}
+
+#[gpui_kit::test]
+fn regenerate_is_blocked_while_a_group_runs(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::proposing(vec![create("c1.md", "one")], 0);
+    let (_v, s, id) = with_card(cx, &rt, stub.clone());
+    press(&s, "c", cx);
+    assert_eq!(group_state(&s, id, cx), Some(GroupState::Running));
+    let view = view(&s, cx);
+    assert!(!cx.read(|cx| view.read(cx).actions(cx).regenerate));
+    press(&s, "r", cx);
+    assert_eq!(turns(&s, cx)[0].1, ANSWER, "the turn is not rewound");
+    drive(&rt, cx, |cx| finished(&s, id, cx));
+    assert_eq!(stub.asked().len(), 1);
+    assert!(cx.read(|cx| view.read(cx).actions(cx).regenerate));
+}
+
+#[gpui_kit::test]
+fn the_ask_job_allows_actions(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::with(vec![]);
+    let (_v, _s, _id) = with_card(cx, &rt, stub.clone());
+    assert_eq!(stub.flags(), [true]);
 }

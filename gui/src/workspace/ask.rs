@@ -44,6 +44,14 @@
 //! composer the keyboard back (never leaving the slot, so never a zoom).
 //! The sources list's own keys are [`super::ask_sources`]'.
 //!
+//! **The Action group card.** An answer that proposes note actions shows a
+//! card under it: a checkbox row for each item (text from the shared label),
+//! the hidden-count line, and `Confirm` and `Dismiss`. On the selected turn
+//! `1` to `9` tick a row, `c` confirms, `x` dismisses; a click does the same.
+//! The run is the shared `ask::session`'s: after it each row shows its state
+//! word, open notes reload and the file tree updates. Regenerate waits while
+//! the group runs.
+//!
 //! **Asking.** Send pushes a pending turn and spawns the logic's ask job on
 //! tokio; its `AppMessage::Ask(AnswerReady)` completes or fails the turn
 //! (a stale id is dropped by `Thread`). Regenerate rewinds the selected
@@ -66,6 +74,7 @@ use std::sync::Arc;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{
     Enter, Escape, Input, InputEvent, InputState, MoveDown, MovePageDown, MovePageUp, MoveUp,
 };
@@ -81,6 +90,8 @@ use gpui_kit::{
 };
 use kimun_core::NoteVault;
 use kimun_core::nfs::VaultPath;
+use kimun_notes::ask::actions::{ActionGroup, GroupState, hidden_note};
+use kimun_notes::ask::session::{self, TurnRequest};
 use kimun_notes::ask::{AskSource, Thread, Turn, TurnStatus, jobs, markdown, save};
 use kimun_notes::logic::input::{Key, KeyInput, Mods};
 use kimun_notes::logic::layout_tree::{Focus, Leaf};
@@ -120,6 +131,31 @@ pub(crate) const SOURCES_PART_ID: &str = "ask-sources-part";
 /// The element id of the turn `id`.
 pub(crate) fn turn_element_id(id: u64) -> SharedString {
     format!("ask-turn:{id}").into()
+}
+
+/// The element id of the turn `id`'s Action group card.
+pub(crate) fn card_id(id: u64) -> SharedString {
+    format!("ask-card:{id}").into()
+}
+
+/// The element id of item `index` of the turn `id`'s card.
+pub(crate) fn card_row_id(id: u64, index: usize) -> SharedString {
+    format!("ask-card-row:{id}:{index}").into()
+}
+
+/// The element id of the turn `id`'s hidden-count line.
+pub(crate) fn card_hidden_id(id: u64) -> SharedString {
+    format!("ask-card-hidden:{id}").into()
+}
+
+/// The element id of the turn `id`'s `Confirm` button.
+pub(crate) fn card_confirm_id(id: u64) -> SharedString {
+    format!("ask-card-confirm:{id}").into()
+}
+
+/// The element id of the turn `id`'s `Dismiss` button.
+pub(crate) fn card_dismiss_id(id: u64) -> SharedString {
+    format!("ask-card-dismiss:{id}").into()
 }
 
 /// The element id of the turn `id`'s status line (pending or failed),
@@ -460,12 +496,13 @@ impl AskView {
         let selected = self.thread.selected();
         let has_turn = selected.is_some();
         let pending = selected.is_some_and(is_pending);
+        let running = selected.is_some_and(group_runs);
         let server = self.client.is_some();
         Actions {
             send: server && !self.composer_text(cx).trim().is_empty(),
             copy: has_turn,
             save: has_turn,
-            regenerate: has_turn && server && !pending,
+            regenerate: has_turn && server && !pending && !running,
             new: has_turn && self.unavailable.is_none(),
         }
     }
@@ -543,53 +580,53 @@ impl AskView {
         let history = self.thread.history();
         let turn_id = self.thread.ask(question.clone());
         self.follow_selected();
-        self.spawn_ask(client, question, history, turn_id);
+        self.spawn_ask(&client, question, history, turn_id);
         cx.emit(AskEvent::Input(None));
         cx.notify();
     }
 
     /// Rewind the selected turn and ask its question again (the TUI's
-    /// `regenerate_selected`): the server is checked before the rewind, so
-    /// without one the turn stays as it is; a pending turn is not asked
-    /// twice.
+    /// `regenerate_selected`, the shared `session::regenerate`): refused,
+    /// and the turn left as it is, without a server, while the turn is
+    /// pending, and while its action group runs.
     pub(crate) fn regenerate(&mut self, cx: &mut Context<Self>) {
-        let Some(client) = self.client.clone() else {
-            return;
-        };
         let Some(id) = self.thread.selected().map(|t| t.id) else {
             return;
         };
-        let Some(question) = self.thread.regenerate(id) else {
+        if !session::regenerate(
+            &mut self.thread,
+            self.client.as_ref(),
+            Some(&self.vault),
+            id,
+            &self.tx,
+        ) {
             return;
-        };
+        }
         self.answers.remove(&id);
-        let history = self.thread.history();
         self.follow_selected();
-        self.spawn_ask(client, question, history, id);
         cx.emit(AskEvent::Input(None));
         cx.notify();
     }
 
     fn spawn_ask(
         &self,
-        client: Arc<RagClient>,
+        client: &Arc<RagClient>,
         question: String,
         history: Vec<(String, String)>,
         turn_id: u64,
     ) {
-        tokio::spawn(jobs::ask(jobs::AskJob {
+        session::spawn_ask(
+            &self.thread,
             client,
-            vault: Some(self.vault.clone()),
-            slot: self.thread.context_slot(),
-            question,
-            history,
-            turn_id,
-            // The GUI has no action card yet, so the server must not propose.
-            allow_actions: false,
-            lint: jobs::LintMode::Off,
-            ingest: None,
-            tx: self.tx.clone(),
-        }));
+            Some(&self.vault),
+            &self.tx,
+            TurnRequest {
+                question,
+                history,
+                turn_id,
+                lint: jobs::LintMode::Off,
+            },
+        );
     }
 
     /// Start over: no turns, the sources shut, the composer wanted.
@@ -608,12 +645,13 @@ impl AskView {
         &mut self,
         turn_id: u64,
         result: Result<(String, Vec<AskSource>), String>,
+        actions: Option<ActionGroup>,
         cx: &mut Context<Self>,
     ) {
         let selected = self.thread.selected().map(|t| t.id) == Some(turn_id);
         let landed = match result {
             Ok((answer, sources)) => {
-                let done = self.thread.complete(turn_id, answer, sources, None);
+                let done = self.thread.complete(turn_id, answer, sources, actions);
                 // Accepted only: a stale id does no work.
                 if done && let Some(turn) = self.turn(turn_id) {
                     let drawn = DrawnAnswer::of(turn);
@@ -629,6 +667,52 @@ impl AskView {
             }
             cx.notify();
         }
+    }
+
+    /// The run of the turn `turn_id`'s group ended: the shared glue records
+    /// the results, sends the notices of the changed notes, and starts an
+    /// ingest follow-up. A follow-up turn comes into view.
+    pub(crate) fn actions_done(
+        &mut self,
+        turn_id: u64,
+        results: Vec<(usize, Result<kimun_notes::ask::actions::ItemDone, String>)>,
+        cx: &mut Context<Self>,
+    ) {
+        if session::actions_done(
+            &mut self.thread,
+            self.client.as_ref(),
+            Some(&self.vault),
+            turn_id,
+            results,
+            &self.tx,
+        ) {
+            self.follow_selected();
+        }
+        cx.notify();
+    }
+
+    /// The group of the selected turn, while it is open.
+    fn open_group(&self) -> Option<(u64, &ActionGroup)> {
+        let turn = self.thread.selected()?;
+        let group = turn.actions.as_ref()?;
+        (group.state == GroupState::Open).then_some((turn.id, group))
+    }
+
+    /// Tick or untick item `index` of the group of turn `id`.
+    fn toggle_card_item(&mut self, id: u64, index: usize, cx: &mut Context<Self>) {
+        session::toggle_item(&mut self.thread, id, index);
+        cx.notify();
+    }
+
+    /// Run the ticked items of the group of turn `id`.
+    fn confirm_card(&mut self, id: u64, cx: &mut Context<Self>) {
+        session::confirm_group(&mut self.thread, Some(&self.vault), id, &self.tx);
+        cx.notify();
+    }
+
+    fn dismiss_card(&mut self, id: u64, cx: &mut Context<Self>) {
+        session::dismiss_group(&mut self.thread, id);
+        cx.notify();
     }
 
     /// Move the selection one turn older (`up`) or newer, keeping it in
@@ -747,6 +831,23 @@ impl AskView {
             Key::Char('y') => cx.emit(AskEvent::Copy),
             Key::Char('e') => cx.emit(AskEvent::Save),
             Key::Char('r') => self.regenerate(cx),
+            // The card keys only exist while the selected turn has an open
+            // group; otherwise they stay unhandled.
+            Key::Char(c @ '1'..='9') if self.open_group().is_some() => {
+                if let Some((id, _)) = self.open_group() {
+                    self.toggle_card_item(id, c as usize - '1' as usize, cx);
+                }
+            }
+            Key::Char('c') if self.open_group().is_some() => {
+                if let Some((id, _)) = self.open_group() {
+                    self.confirm_card(id, cx);
+                }
+            }
+            Key::Char('x') if self.open_group().is_some() => {
+                if let Some((id, _)) = self.open_group() {
+                    self.dismiss_card(id, cx);
+                }
+            }
             Key::Esc => cx.emit(AskEvent::Dismiss),
             _ => return false,
         }
@@ -786,6 +887,10 @@ impl AskView {
             }
             TurnStatus::Done => self.render_answer(turn, cx),
         };
+        let card = (matches!(turn.status, TurnStatus::Done))
+            .then(|| turn.actions.as_ref())
+            .flatten()
+            .and_then(|group| self.render_card(id, group, selected, cx));
         let toggle = (selected && has_sources(turn)).then(|| self.render_sources_toggle(turn, cx));
         div()
             .id(turn_element_id(id))
@@ -815,8 +920,149 @@ impl AskView {
                     .child(turn.question.clone()),
             )
             .child(body)
+            .children(card)
             .children(toggle)
             .into_any_element()
+    }
+
+    /// The Action group card under an answer: a heading, a checkbox row for
+    /// each item (with its key while the group is open, its state word after
+    /// a run), the hidden-count line, and the buttons (or `Running`). A
+    /// dismissed group draws nothing. A group with no item shows only
+    /// `Dismiss`: there is nothing to confirm.
+    fn render_card(
+        &self,
+        id: u64,
+        group: &ActionGroup,
+        selected: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if group.state == GroupState::Dismissed {
+            return None;
+        }
+        let theme = theme::current(cx);
+        let t = &*theme;
+        let open = group.state == GroupState::Open;
+        let rows = group.items.iter().enumerate().map(|(index, item)| {
+            let key: SharedString = if open && selected && index < 9 {
+                format!("{}", index + 1).into()
+            } else {
+                SharedString::default()
+            };
+            let note = item.state.note();
+            let text: SharedString = if note.is_empty() {
+                item.label.clone().into()
+            } else {
+                format!("{}  {note}", item.label).into()
+            };
+            let body: AnyElement = if open {
+                let this = cx.entity().downgrade();
+                Checkbox::new(card_row_id(id, index))
+                    .small()
+                    .checked(item.ticked)
+                    .tab_stop(false)
+                    .label(text)
+                    .on_click(move |_, _, cx| {
+                        this.update(cx, |view, cx| view.toggle_card_item(id, index, cx))
+                            .ok();
+                    })
+                    .into_any_element()
+            } else {
+                let failed = matches!(item.state, kimun_notes::ask::actions::ItemState::Failed(_));
+                div()
+                    .id(card_row_id(id, index))
+                    .test_support()
+                    .role(Role::ListItem)
+                    .aria_label(text.clone())
+                    .text_color(if failed {
+                        theme::error(t)
+                    } else {
+                        theme::muted(t)
+                    })
+                    .child(text)
+                    .into_any_element()
+            };
+            div()
+                .flex()
+                .flex_row()
+                .gap_2()
+                .child(
+                    div()
+                        .w_3()
+                        .flex_none()
+                        .text_color(theme::muted(t))
+                        .child(key),
+                )
+                .child(div().flex_1().min_w_0().child(body))
+        });
+        let hidden = (group.dropped > 0).then(|| {
+            let note: SharedString = hidden_note(group.dropped).into();
+            div()
+                .id(card_hidden_id(id))
+                .test_support()
+                .role(Role::Status)
+                .aria_label(note.clone())
+                .text_sm()
+                .text_color(theme::muted(t))
+                .child(note)
+        });
+        let footer: Option<AnyElement> = match group.state {
+            GroupState::Open => Some(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .when(!group.items.is_empty(), |row| {
+                        row.child(
+                            Button::new(card_confirm_id(id))
+                                .small()
+                                .primary()
+                                .label("Confirm")
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.confirm_card(id, cx)
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new(card_dismiss_id(id))
+                            .small()
+                            .label("Dismiss")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.dismiss_card(id, cx)
+                            })),
+                    )
+                    .into_any_element(),
+            ),
+            GroupState::Running => Some(
+                div()
+                    .text_color(theme::muted(t))
+                    .child("Running")
+                    .into_any_element(),
+            ),
+            GroupState::Finished | GroupState::Dismissed => None,
+        };
+        Some(
+            div()
+                .id(card_id(id))
+                .test_support()
+                .role(Role::Group)
+                .aria_label("Proposed changes")
+                .flex()
+                .flex_col()
+                .flex_none()
+                .gap_1()
+                .mt_1()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::muted(t))
+                        .child("Proposed changes"),
+                )
+                .children(rows)
+                .children(hidden)
+                .children(footer)
+                .into_any_element(),
+        )
     }
 
     /// The selected turn's `Sources (n)` toggle: expands the part under the
@@ -1132,6 +1378,13 @@ impl AskView {
 /// Whether `turn` waits for its answer.
 fn is_pending(turn: &Turn) -> bool {
     matches!(turn.status, TurnStatus::Thinking)
+}
+
+/// Whether the group of `turn` is running.
+fn group_runs(turn: &Turn) -> bool {
+    turn.actions
+        .as_ref()
+        .is_some_and(|g| g.state == GroupState::Running)
 }
 
 /// Whether `turn` is answered with sources to list.
@@ -1596,12 +1849,17 @@ impl Workspace {
     pub(super) fn ask_data(&mut self, data: AskData, cx: &mut Context<Self>) {
         match data {
             AskData::AnswerReady {
-                turn_id, result, ..
+                turn_id,
+                result,
+                actions,
+                ..
             } => {
                 let Some(view) = self.ask.clone() else {
                     return;
                 };
-                view.update(cx, |view, cx| view.answer_ready(turn_id, result, cx));
+                view.update(cx, |view, cx| {
+                    view.answer_ready(turn_id, result, actions, cx)
+                });
                 let selected = view.read(cx).selected_id();
                 if self.ask_flow.answer_ready(turn_id, selected) {
                     self.with_window(cx, move |workspace, window, cx| {
@@ -1612,8 +1870,15 @@ impl Workspace {
             // The GUI's reader reads its note itself (the preview's task);
             // nothing sends this here.
             AskData::ReaderNote { .. } => {}
-            // The GUI has no action card yet.
-            AskData::ActionsDone { .. } | AskData::IngestStart { .. } => {}
+            // The run of a confirmed card: the shared glue settles it and
+            // sends the reload and file notices itself.
+            AskData::ActionsDone { turn_id, results } => {
+                if let Some(view) = self.ask.clone() {
+                    view.update(cx, |view, cx| view.actions_done(turn_id, results, cx));
+                }
+            }
+            // The GUI has no ingest start yet.
+            AskData::IngestStart { .. } => {}
         }
     }
 

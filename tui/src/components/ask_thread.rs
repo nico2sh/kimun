@@ -1158,12 +1158,15 @@ fn render_card(
             "  ".to_string()
         };
         let mark = if item.ticked { "[x]" } else { "[ ]" };
-        let (state, style) = match &item.state {
-            ItemState::Pending => (String::new(), dim),
-            ItemState::Done => ("  done".to_string(), dim),
-            ItemState::DoneAlready => ("  done (already saved)".to_string(), dim),
-            ItemState::Failed(m) => (format!("  failed: {m}"), err),
-            ItemState::NotRun => ("  not run".to_string(), dim),
+        let note = item.state.note();
+        let state = if note.is_empty() {
+            note
+        } else {
+            format!("  {note}")
+        };
+        let style = match &item.state {
+            ItemState::Failed(_) => err,
+            _ => dim,
         };
         let text = format!("{key}{mark} {}{state}", item.label);
         let slot = |_: &()| {
@@ -1182,14 +1185,7 @@ fn render_card(
         }
     }
     if group.dropped > 0 {
-        let note = if group.dropped == 1 {
-            "1 proposed item is hidden (over the limit of 15, or not valid)".to_string()
-        } else {
-            format!(
-                "{} proposed items are hidden (over the limit of 15, or not valid)",
-                group.dropped
-            )
-        };
+        let note = crate::ask::actions::hidden_note(group.dropped);
         for r in wrap_text(&note, width) {
             out.push((
                 RowSlot::Turn(turn_id),

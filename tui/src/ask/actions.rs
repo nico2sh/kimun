@@ -21,6 +21,28 @@ pub enum ItemState {
     NotRun,
 }
 
+impl ItemState {
+    /// The state word a card row shows after its text: empty while pending.
+    pub fn note(&self) -> String {
+        match self {
+            ItemState::Pending => String::new(),
+            ItemState::Done => "done".to_string(),
+            ItemState::DoneAlready => "done (already saved)".to_string(),
+            ItemState::Failed(m) => format!("failed: {m}"),
+            ItemState::NotRun => "not run".to_string(),
+        }
+    }
+}
+
+/// The card line for `dropped` proposals that it does not show.
+pub fn hidden_note(dropped: usize) -> String {
+    if dropped == 1 {
+        "1 proposed item is hidden (over the limit of 15, or not valid)".to_string()
+    } else {
+        format!("{dropped} proposed items are hidden (over the limit of 15, or not valid)")
+    }
+}
+
 /// A step that only the frontend can run: it fetches a page or copies a note
 /// through the clip module and core, and no vault action stands for it.
 #[derive(Debug, Clone, PartialEq)]
