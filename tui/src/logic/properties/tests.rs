@@ -375,3 +375,37 @@ async fn load_and_load_keys_send_their_messages() {
     let missing = load(&vault, note("missing"), &tx).await;
     assert!(missing.is_err());
 }
+
+#[test]
+fn row_links_of_a_text_with_a_link() {
+    let entry = (
+        "related".to_string(),
+        Some(PropertyValue::Text("see [[a]] now".into())),
+    );
+    assert_eq!(row_links(&entry), ["a"]);
+}
+
+#[test]
+fn row_links_of_a_list() {
+    let entry = (
+        "related".to_string(),
+        Some(PropertyValue::List(vec!["[[a]]".into(), "[[b]]".into()])),
+    );
+    assert_eq!(row_links(&entry), ["a", "b"]);
+}
+
+#[test]
+fn row_links_of_a_bare_key_is_empty() {
+    assert!(row_links(&("due".to_string(), None)).is_empty());
+}
+
+#[test]
+fn row_links_of_a_date_is_empty() {
+    let entry = (
+        "due".to_string(),
+        Some(PropertyValue::Date(
+            chrono::NaiveDate::from_ymd_opt(2026, 11, 30).unwrap(),
+        )),
+    );
+    assert!(row_links(&entry).is_empty());
+}
