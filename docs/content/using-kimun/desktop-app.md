@@ -202,11 +202,11 @@ Ask can change your notes, lint your wiki, and ingest a source. These actions ne
 
 ### Proposed changes
 
-When Ask proposes changes, a card titled `Proposed changes` shows under the answer. Each change has a row with a checkbox and the same text as in the terminal app. The card also has the buttons `Confirm` and `Dismiss`. Below the rows, a line tells you how many proposals are hidden. Nothing runs before you press `Confirm`. For the list of changes and how they run, see [proposed changes](@/using-kimun/server.md#proposed-changes).
+When Ask proposes changes, a card titled `Proposed changes` shows under the answer. Each change has a row with a checkbox and the same text as in the terminal app. The card also has the buttons `Confirm` and `Dismiss`. Ask can show up to 15 changes. A line below the rows tells you how many changes are hidden. It shows only when Ask proposed more than 15 changes or a change that cannot be used. Nothing runs before you press `Confirm`. For the list of changes and how they run, see [proposed changes](@/using-kimun/server.md#proposed-changes).
 
-After a run, each row shows `done`, `failed` with the reason, or `not run`.
+After a run, each row shows `done`, `done (already saved)`, `failed` with the reason, or `not run`.
 
-To use the keyboard, select the answer first. Then these keys work:
+After you ask, the keyboard stays in the question box. Press `Esc` to move it to the answers, and select the answer you want. Then these keys work:
 
 - `1` to `9` tick or untick the change with that number.
 - `c` runs the ticked changes.
@@ -219,7 +219,8 @@ You can also click a row to tick or untick it, and click a button to press it. R
 The Ask header has two buttons. Both are disabled while Ask answers or runs changes.
 
 - `Lint wiki` checks your wiki and explains the problems. It shows only in a vault with a wiki.
-- `Ingest` adds a web page or a note to your wiki. It shows in every vault.
+- `Ingest` adds a web page or a note to your vault. In a vault with a wiki, it adds the source to the wiki. In any other vault, it makes a summary note. It shows in every vault.
+
 
 The leader chords `a l` and `a i` do the same as the buttons, and so do the palette rows. In a vault without a wiki, `a l` shows the message `This vault has no wiki. Lint needs a wiki.` While Ask is busy, `a i` shows `Ask is busy. Try again when the answer is done.` and opens nothing.
 
