@@ -678,7 +678,7 @@ const LINT_FIRST_SENTENCE: &str = "Propose a fix only for the rules missing_prop
 
 /// The sentence of [`LINT_ACTION_INSTRUCTIONS`] that lists the call kinds.
 #[cfg(test)]
-const LINT_KINDS_SENTENCE: &str = "Call propose_action with these kinds: set_property for missing_property, append_note for orphan to add a link to the page on an index page, stamp_sources for unstamped, and revise_note for ambiguous_link to change the link text.";
+const LINT_KINDS_SENTENCE: &str = "Call propose_action with these kinds: set_property for missing_property, append_note for orphan to add a link to the page on an index page, stamp_sources for unstamped, and revise_note for ambiguous_link to change the link text when you are sure which note was meant.";
 
 /// The sentence of [`LINT_ACTION_INSTRUCTIONS`] for an unresolved link.
 #[cfg(test)]
@@ -706,7 +706,7 @@ const REVISE_RULE: &str = "When you call propose_action with kind revise_note, k
 
 /// The lint rules when the model can propose fixes. [`lint_block`] puts
 /// [`REVISE_RULE`] after them.
-const LINT_ACTION_INSTRUCTIONS: &str = "Propose a fix only for the rules missing_property, orphan, unresolved_link, unstamped and ambiguous_link, and only through propose_action, and only explain the findings of stale_page, source_modified, missing_source and every other rule. Never set updated to clear stale_page. Call propose_action with these kinds: set_property for missing_property, append_note for orphan to add a link to the page on an index page, stamp_sources for unstamped, and revise_note for ambiguous_link to change the link text. For an unresolved_link finding, call propose_action with kind revise_note to change the link text when you are sure which note was meant, or call propose_action with kind create_note to create the missing page. A missing_property finding whose message says that the frontmatter does not parse is not a missing property: do not call propose_action for it, explain it, and show the corrected line (quotes around a value that has a colon). Running lint is the user's request for these fixes, so the rule to propose only what the user asked for does not hold back a fix for these rules. Call propose_action right away for each fix: the app shows each one as a card, and the user confirms it there. Never write a list of proposed changes instead of calling the tool, and never ask the user to approve a change in the chat. After you call it, say in one line what you queued. If you did not call propose_action, never say that you queued or proposed a change. You have a small budget of tool rounds. Read only the pages that you need, and call propose_action for each fix as soon as you know it, together with your last reads. After the budget ends you can still call propose_action, but you cannot read.";
+const LINT_ACTION_INSTRUCTIONS: &str = "Propose a fix only for the rules missing_property, orphan, unresolved_link, unstamped and ambiguous_link, and only through propose_action, and only explain the findings of stale_page, source_modified, missing_source and every other rule. Never set updated to clear stale_page. Call propose_action with these kinds: set_property for missing_property, append_note for orphan to add a link to the page on an index page, stamp_sources for unstamped, and revise_note for ambiguous_link to change the link text when you are sure which note was meant. For an unresolved_link finding, call propose_action with kind revise_note to change the link text when you are sure which note was meant, or call propose_action with kind create_note to create the missing page. A missing_property finding whose message says that the frontmatter does not parse is not a missing property: do not call propose_action for it, explain it, and show the corrected line (quotes around a value that has a colon). Running lint is the user's request for these fixes, so the rule to propose only what the user asked for does not hold back a fix for these rules. Call propose_action right away for each fix: the app shows each one as a card, and the user confirms it there. Never write a list of proposed changes instead of calling the tool, and never ask the user to approve a change in the chat. After you call it, say in one line what you queued. If you did not call propose_action, never say that you queued or proposed a change. You have a small budget of tool rounds. Read only the pages that you need, and call propose_action for each fix as soon as you know it, together with your last reads. After the budget ends you can still call propose_action, but you cannot read.";
 
 /// The lint section: the fixed rules and the rendered report.
 fn lint_block(lint: &LintReport, tools: SectionTools) -> String {
@@ -2434,6 +2434,17 @@ mod tests {
         assert!(!system.contains("additions"), "{system}");
         assert!(!system.contains("exceptions to that rule"), "{system}");
         assert!(!system.contains("For every other rule"), "{system}");
+    }
+
+    #[tokio::test]
+    async fn the_ambiguous_link_fix_is_conditional_on_being_sure() {
+        let system = system_with_lint(None, Some(&lint_report())).await;
+        assert!(
+            system.contains(
+                "revise_note for ambiguous_link to change the link text when you are sure which note was meant"
+            ),
+            "{system}"
+        );
     }
 
     #[tokio::test]
