@@ -329,6 +329,34 @@ Ask can [propose changes](@/using-kimun/server.md#proposed-changes) to your note
 
 A vault that is not a wiki does not change. Ask needs the [server](@/using-kimun/server.md), so a wiki without a server has no Ask.
 
+### Lint your wiki
+
+Lint asks the model to explain the problems of your wiki and to fix some of them. It needs a wiki, the [server](@/using-kimun/server.md), and a language model (LLM) on the server. An older server cannot lint. Its answer says so.
+
+To start a lint run, use one of these:
+
+- Press the leader chord `a l`, the leaf `lint wiki` of the `ask` group.
+- Choose `lint wiki` in the command palette.
+- Type the word `lint` alone in the question box. Any letter case works, and spaces around the word are fine.
+
+The typed word starts a lint run only in a vault that has a wiki. In any other vault, the word is a normal question. The leaf in a vault without a wiki fails the turn with the message `This vault has no wiki. Lint needs a wiki.`
+
+Each lint run runs `wiki check` again, in the background. It stops after 30 seconds and shows the message `The wiki check took longer than 30 seconds, so Kimün stopped it. Try again.` Kimün then sends a report of the findings with the question.
+
+The report holds the count of every kind of problem. It holds up to 10 findings of each kind and at most 50 findings in all. The answer tells you how many findings were left out. Lint has no "continue". To see more, fix some problems and run lint again. The fixed problems drop out of the report.
+
+The answer explains the findings in groups. The model reads the pages that the findings name. It mentions a contradiction or a stale claim only if it sees one in those pages. It does not scan the whole vault for contradictions, and the answer says so. If the report is empty, the answer says that the wiki is clean.
+
+Only three kinds of problems get a fix card:
+
+- A page that lacks a required property (`missing_property`). The fix sets the property.
+- A page that no other page links to (`orphan`). The fix adds a link to an index page.
+- A link to a page that does not exist (`unresolved_link`). The fix creates the page.
+
+The card works like the one in Ask. Tick the changes that you want, then press `Confirm`. See [proposed changes](@/using-kimun/server.md#proposed-changes). For all other kinds of problems, the answer only explains. The model never sets `updated` to hide a stale page.
+
+When you ask again with `r` on a lint answer, Kimün runs a fresh check. The desktop app has no lint yet. Its palette shows a disabled `lint wiki` row.
+
 ## Work with an AI agent
 
 The [MCP server](@/using-kimun/ai-mcp-server.md) has one tool for each wiki command: `wiki_init`, `wiki_check`, `wiki_catalogue`, `wiki_stamp`, and `wiki_clip`. The tool `vault_info` tells the agent whether the vault is a wiki and where the folders are. The tools give the same text as the commands.

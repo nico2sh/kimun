@@ -29,6 +29,8 @@ Ask can also answer questions about time, such as "what did I write last week?".
 
 When the vault is a [wiki](@/using-kimun/wiki.md#ask-and-the-wiki), Kimün sends the facts of the wiki with each question in the optional field `vault_context`. An older server ignores the field, and a newer server without the field answers as before.
 
+In a wiki, you can also ask Ask to [lint your wiki](@/using-kimun/wiki.md#lint-your-wiki).
+
 ### Proposed changes
 
 Ask can propose changes to your notes. It can create a note, add text to a note, rename or move a note, set a property, or remove a property. The proposals show in one card under the answer. The card has the title `Proposed changes`. It has one line for each change. A line shows its number (1 to 9), then `[x]` when the change is ticked or `[ ]` when it is not, then the change in plain words. For a new note or added text, the line shows the first line of the text. When the text is longer than that, the line also shows the number of characters. For a property, it shows the key and the value. Below the lines are two chips, `Confirm` and `Dismiss`.
@@ -47,7 +49,7 @@ If Ask proposed more than 15 changes, or a change that Kimün cannot use, the ca
 
 When you confirm, Kimün runs the ticked changes in order. It stops at the first change that fails. After the run, each line shows `done`, `failed:` with the reason, or `not run`. When you dismiss the card, it goes away and nothing changes. While the changes run, `r` does not ask again.
 
-Before Ask changes a note, it makes a backup of the note. Backups are the way back, because the card has no undo button. A note that is open in the editor loads the change at once. If you typed in the note and the text is not saved yet, the editor keeps your text and tells you that the note changed on disk.
+Before Ask changes a note, it makes a backup of the note. Backups are the way back, because the card has no undo button. A note that is open in the editor loads the change at once. If you typed in the note and did not save yet, the editor keeps your text. It tells you that the note changed on disk. When the editor saves your text, your text replaces the change.
 
 Ask cannot see the result of a change in the same answer. To go on, ask a new question after the run.
 

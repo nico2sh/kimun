@@ -506,6 +506,10 @@ _Avoid_: exported answer (it is not an export format, it is a note), answer note
 A change to the **Vault** that a **Turn**'s answer asks for, shown in the **Thread** as a card the user confirms or dismisses. The **Kimün server**'s model only proposes it, because the server never reads or writes the vault. The app runs it after confirmation. It uses the same core operation as the matching **agent connector** tool. It counts as an **automated edit**, so it produces a **backup**. Ask runs it with backup and source protection forced on, whatever the vault setting says, so it never writes a new file into the sources folder of a wiki. Nothing runs before the user confirms. It travels in an **Action group**.
 _Avoid_: tool call (the model fetching data inside the answer loop, which never changes the vault), command, suggestion (it has no action behind it).
 
+**Lint run**:
+One fresh `wiki check` that the client sends with a question, so that the model can explain the findings and propose fixes for three kinds of problems. The report holds the count of every rule, at most 10 findings for each rule and 50 in all. It travels in the request field `lint` and takes the place of the cached check summary of the **Vault context**. Each run starts fresh and has no "continue".
+_Avoid_: lint tool (the model gets no tool, the report travels in the request), vault context (that is the small summary that goes with every question).
+
 **Action group**:
 The ordered list of **Proposed actions** that one **Turn**'s answer carries, shown as one card under the answer. It holds at most 15 items, and each item has a tick. Confirm runs the ticked items in order and stops at the first failure. The server drops the items over the limit and the items that touch the sources folder, and reports the count (`proposals_dropped`). The app adds each item that it cannot read, such as a kind from a newer server, to that count. The app asks for a group with the request field `allow_actions`, and the model fills it with the server tool `propose_action`.
 _Avoid_: batch (it suggests all-or-nothing, but a group stops at the first failure and keeps what ran), plan.
