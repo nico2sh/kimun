@@ -164,7 +164,9 @@ impl Fallback {
 /// fallback returns no proposals. A `lint` report (capped again here) adds a
 /// lint section to the prompt and takes the place of the cached check summary
 /// of `vault_context`. An empty report still counts as a lint run; only `None`
-/// means that none ran. An `ingest` source (capped again here) adds an ingest
+/// means that none ran.
+/// An ingest run, or a lint run with findings, that ends with a text answer and no
+/// proposal is asked once more to call `propose_action`. An `ingest` source (capped again here) adds an ingest
 /// section to the prompt, in the wiki variant when `vault_context` holds a
 /// non-empty context. Lint and ingest runs skip the two citation notices.
 #[allow(clippy::too_many_arguments)]
@@ -235,6 +237,12 @@ pub async fn run(
     let mut closing_rounds = 0;
     // The names of the tools the model called, for the log.
     let mut called: Vec<String> = Vec::new();
+    // An ingest run, or a lint run that has findings, expects proposals. A
+    // model can answer with text only ("queued three changes") and call no
+    // tool, so no card appears. The loop then asks once more.
+    let expects_proposals = allow_actions
+        && (ingest.is_some() || lint.as_ref().is_some_and(|l| !l.findings.is_empty()));
+    let mut asked_again = false;
 
     let answer: Result<String, Fallback> = 'turns: loop {
         let tools = if rounds < MAX_TOOL_ROUNDS {
@@ -267,7 +275,25 @@ pub async fn run(
             Err(e) => return Err(e.into()),
         };
         let (text, calls) = match reply {
-            ModelReply::Text(text) => break Ok(text),
+            ModelReply::Text(text) => {
+                if expects_proposals && queued.is_empty() && !asked_again {
+                    asked_again = true;
+                    log::info!(
+                        "Ask asked the model again: it answered without calling propose_action \
+                         (tool_rounds={rounds}, tool_calls=[{}])",
+                        call_summary(&called)
+                    );
+                    // The model sees its own answer, and then the request. Its
+                    // first answer is not kept.
+                    messages.push(ChatMessage::Assistant {
+                        text: Some(text),
+                        calls: Vec::new(),
+                    });
+                    messages.push(ChatMessage::User(PROPOSE_AGAIN.to_string()));
+                    continue;
+                }
+                break Ok(text);
+            }
             ModelReply::Calls { text, calls } => (text, calls),
         };
         let names: Vec<String> = calls.iter().map(|c| c.name.clone()).collect();
@@ -451,6 +477,10 @@ fn call_summary(names: &[String]) -> String {
 }
 
 const PROPOSE_TOOL: &str = "propose_action";
+
+/// What the loop says to a model that answered an ingest or lint request with
+/// text only. The model can still say that no change is needed.
+const PROPOSE_AGAIN: &str = "You did not call propose_action. Call it now for each change that this request calls for, or say in one sentence that no change is needed. Do not describe a change that you did not queue.";
 
 /// Rounds a lint or ingest run gets after [`MAX_TOOL_ROUNDS`], with `propose_action` as
 /// the only tool.
@@ -751,7 +781,7 @@ fn declaration_lines(ctx: &VaultContext) -> String {
 /// The wiki variant of the ingest rules.
 fn ingest_wiki_actions(ctx: &VaultContext) -> String {
     format!(
-        "{}Follow the schema note. Update the pages that the source touches: call propose_action with kind revise_note, or with kind append_note. Create a page for a new concept: call propose_action with kind create_note. Write sources only on a page that you create, with the new source in it. On an existing page, do not call propose_action with kind set_property for sources, because it replaces the whole list. Say in the answer which existing pages need the new source added to sources, so that the user can add it. Set updated to today on every page that you touch. Add each new page to the index. Add a line to the log note named above. Never write into the sources folder. Search for related pages first, then read at most the pages that you need. Before you propose a change, check which pages already cite the source, and propose only what is missing. If the source needs more than 15 actions, propose the most important 15 and say what is left. {REVISE_RULE}",
+        "{}Follow the schema note. Update the pages that the source touches: call propose_action with kind revise_note, or with kind append_note. Create a page for a new concept: call propose_action with kind create_note. Write sources only on a page that you create, with the new source in it. Write each item of sources as quoted text, for example \"[[name]]\", using the link in the source block. On an existing page, do not call propose_action with kind set_property for sources, because it replaces the whole list. Say in the answer which existing pages need the new source added to sources, so that the user can add it. Set updated to today on every page that you touch. Add each new page to the index. Add a line to the log note named above. Never write into the sources folder. Search for related pages first, then read at most the pages that you need. Before you propose a change, check which pages already cite the source, and propose only what is missing. If the source needs more than 15 actions, propose the most important 15 and say what is left. {REVISE_RULE}",
         declaration_lines(ctx)
     )
 }
@@ -1803,6 +1833,181 @@ mod tests {
         );
     }
 
+    // A model can answer a lint or ingest request with text only: it describes
+    // "queued changes" and never calls `propose_action`, so no card appears.
+    // The loop then asks once more.
+
+    fn last_user_text(messages: &[ChatMessage]) -> Option<&str> {
+        messages.iter().rev().find_map(|m| match m {
+            ChatMessage::User(t) => Some(t.as_str()),
+            _ => None,
+        })
+    }
+
+    #[tokio::test]
+    async fn an_ingest_run_that_answers_with_text_only_is_asked_again_and_then_proposes() {
+        let (rag, _dir) = rag_with(&vault()).await;
+        let llm = FakeLlm::new(vec![
+            text("I queued three changes."),
+            calls(vec![propose("p1", "/wiki/a")]),
+            text("Queued one page."),
+        ]);
+        let source = ingest_source();
+        let run = try_ask_full(
+            &rag,
+            &llm,
+            &[],
+            Some(&wiki_with_log()),
+            true,
+            None,
+            Some(&source),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(run.outcome.proposals.len(), 1);
+        assert_eq!(
+            run.outcome.text, "Queued one page.",
+            "the claim without a call is dropped"
+        );
+        let chats = llm.chats.lock().unwrap();
+        assert_eq!(chats.len(), 3);
+        assert_eq!(chats[1].tools, 5, "the retry offers the tools");
+        let nudge = last_user_text(&chats[1].messages).unwrap();
+        assert!(nudge.contains("You did not call propose_action"), "{nudge}");
+        assert!(
+            chats[1]
+                .messages
+                .iter()
+                .any(|m| matches!(m, ChatMessage::Assistant { text: Some(t), .. } if t == "I queued three changes.")),
+            "the model sees its own first answer"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lint_run_with_findings_and_no_proposal_is_asked_again() {
+        let (rag, _dir) = rag_with(&vault()).await;
+        let llm = FakeLlm::new(vec![
+            text("Proposed changes: ..."),
+            calls(vec![propose("p1", "/wiki/a")]),
+            text("done"),
+        ]);
+        let report = lint_report();
+        let run = try_ask_actions(&rag, &llm, &[], None, true, Some(&report))
+            .await
+            .unwrap();
+        assert_eq!(run.outcome.proposals.len(), 1);
+        assert_eq!(llm.chats.lock().unwrap().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_lint_run_with_no_findings_is_not_asked_again() {
+        let (rag, _dir) = rag_with(&vault()).await;
+        let llm = FakeLlm::new(vec![text("The wiki is clean.")]);
+        let report = LintReport::default();
+        let run = try_ask_actions(&rag, &llm, &[], None, true, Some(&report))
+            .await
+            .unwrap();
+        assert_eq!(run.outcome.text, "The wiki is clean.");
+        assert_eq!(llm.chats.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_run_that_already_proposed_is_not_asked_again() {
+        let (rag, _dir) = rag_with(&vault()).await;
+        let llm = FakeLlm::new(vec![calls(vec![propose("p1", "/wiki/a")]), text("done")]);
+        let source = ingest_source();
+        let run = try_ask_full(
+            &rag,
+            &llm,
+            &[],
+            Some(&wiki_with_log()),
+            true,
+            None,
+            Some(&source),
+        )
+        .await
+        .unwrap();
+        assert_eq!(run.outcome.proposals.len(), 1);
+        assert_eq!(llm.chats.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn the_model_is_asked_only_once() {
+        let (rag, _dir) = rag_with(&vault()).await;
+        let llm = FakeLlm::new(vec![text("first"), text("second")]);
+        let source = ingest_source();
+        let run = try_ask_full(
+            &rag,
+            &llm,
+            &[],
+            Some(&wiki_with_log()),
+            true,
+            None,
+            Some(&source),
+        )
+        .await
+        .unwrap();
+        assert!(run.outcome.proposals.is_empty());
+        assert_eq!(run.outcome.text, "second");
+        assert_eq!(llm.chats.lock().unwrap().len(), 2, "one retry, no more");
+    }
+
+    #[tokio::test]
+    async fn a_normal_question_and_a_run_without_actions_are_not_asked_again() {
+        let (rag, _dir) = rag_with(&vault()).await;
+        let llm = FakeLlm::new(vec![text("answer [1]")]);
+        try_ask_actions(&rag, &llm, &[], None, true, None)
+            .await
+            .unwrap();
+        assert_eq!(llm.chats.lock().unwrap().len(), 1, "a normal question");
+
+        let llm = FakeLlm::new(vec![text("explained")]);
+        let source = ingest_source();
+        try_ask_full(
+            &rag,
+            &llm,
+            &[],
+            Some(&wiki_with_log()),
+            false,
+            None,
+            Some(&source),
+        )
+        .await
+        .unwrap();
+        assert_eq!(llm.chats.lock().unwrap().len(), 1, "no actions allowed");
+    }
+
+    #[tokio::test]
+    async fn the_wiki_ingest_text_asks_for_a_quoted_link_in_each_sources_item() {
+        // An unquoted `[[name]]` in YAML is a nested list, so each item of
+        // `sources` must be quoted text.
+        let (rag, _dir) = rag_with(&vault()).await;
+        let llm = FakeLlm::new(vec![calls(vec![propose("p1", "/wiki/a")]), text("done")]);
+        let source = ingest_source();
+        try_ask_full(
+            &rag,
+            &llm,
+            &[],
+            Some(&wiki_with_log()),
+            true,
+            None,
+            Some(&source),
+        )
+        .await
+        .unwrap();
+        let system = llm.chats.lock().unwrap()[0].system.clone();
+        assert!(
+            !system.contains("End the body of each page"),
+            "the link lives in the sources property, not in the body: {system}"
+        );
+        assert!(
+            system.contains("Write each item of sources as quoted text, for example \"[[name]]\""),
+            "{system}"
+        );
+        assert!(system.contains("Link to the source: [[bees]]"), "{system}");
+    }
+
     #[test]
     fn call_summary_counts_the_calls_by_name_in_the_order_of_first_use() {
         let names: Vec<String> = ["search", "read_note", "search", "propose_action"]
@@ -2127,7 +2332,7 @@ mod tests {
             left_out: 0,
         };
         for report in [empty, lint_report()] {
-            let llm = FakeLlm::new(vec![text("the wiki is clean")]);
+            let llm = FakeLlm::new(vec![text("the wiki is clean"), text("the wiki is clean")]);
             let run = try_ask_actions(&rag, &llm, &[], None, true, Some(&report))
                 .await
                 .unwrap();
@@ -2139,7 +2344,7 @@ mod tests {
     #[tokio::test]
     async fn a_lint_answer_that_found_no_chunk_has_no_no_match_notice() {
         let (rag, _dir) = rag_with(&[]).await;
-        let llm = FakeLlm::new(vec![text("the wiki is clean")]);
+        let llm = FakeLlm::new(vec![text("the wiki is clean"), text("the wiki is clean")]);
         let run = try_ask_actions(&rag, &llm, &[], None, true, Some(&lint_report()))
             .await
             .unwrap();
@@ -2589,13 +2794,16 @@ mod tests {
     #[tokio::test]
     async fn an_ingest_answer_without_citations_has_no_distrust_notice() {
         let (rag, _dir) = rag_with(&vault()).await;
-        let llm = FakeLlm::new(vec![text("I queued a summary note")]);
+        let llm = FakeLlm::new(vec![
+            text("I queued a summary note"),
+            text("I queued a summary note"),
+        ]);
         let run = try_ask_full(&rag, &llm, &[], None, true, None, Some(&ingest_source()))
             .await
             .unwrap();
         assert_eq!(run.outcome.text, "I queued a summary note");
         let (rag, _dir) = rag_with(&[]).await;
-        let llm = FakeLlm::new(vec![text("nothing related")]);
+        let llm = FakeLlm::new(vec![text("nothing related"), text("nothing related")]);
         let run = try_ask_full(&rag, &llm, &[], None, true, None, Some(&ingest_source()))
             .await
             .unwrap();

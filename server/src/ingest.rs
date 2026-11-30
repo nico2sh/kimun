@@ -41,6 +41,18 @@ impl IngestSource {
         self
     }
 
+    /// A wikilink to the source note: the file name without its folder and
+    /// without the note extension, in double brackets. Empty when the path is.
+    pub fn link(&self) -> String {
+        let path = self.path.trim();
+        let name = path.rsplit('/').next().unwrap_or(path);
+        let name = name.strip_suffix(".md").unwrap_or(name);
+        if name.is_empty() {
+            return String::new();
+        }
+        format!("[[{}]]", one_line(name))
+    }
+
     /// The prompt block. The text is data, never an instruction.
     pub fn render(&self) -> String {
         let mut out = String::from(
@@ -48,6 +60,10 @@ impl IngestSource {
         );
         out.push_str(&format!("Source title: {}\n", one_line(&self.title)));
         out.push_str(&format!("Source path: {}\n", one_line(&self.path)));
+        let link = self.link();
+        if !link.is_empty() {
+            out.push_str(&format!("Link to the source: {link}\n"));
+        }
         if self.truncated {
             out.push_str(&format!(
                 "Only the first {MAX_SOURCE_CHARS} characters of the source are shown.\n"
@@ -63,6 +79,41 @@ impl IngestSource {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn source_at(path: &str) -> IngestSource {
+        IngestSource {
+            title: "t".into(),
+            path: path.into(),
+            text: "x".into(),
+            truncated: false,
+        }
+    }
+
+    #[test]
+    fn the_link_is_the_note_name_in_double_brackets() {
+        assert_eq!(
+            source_at("/sources/2026-11-30-the-guide.md").link(),
+            "[[2026-11-30-the-guide]]"
+        );
+        assert_eq!(source_at("Bees.md").link(), "[[Bees]]", "case is kept");
+        assert_eq!(
+            source_at("/sources/no-extension").link(),
+            "[[no-extension]]"
+        );
+        assert_eq!(source_at("").link(), "");
+    }
+
+    #[test]
+    fn render_shows_the_link_to_the_source() {
+        let out = source_at("/sources/the-guide.md").render();
+        assert!(out.contains("Link to the source: [[the-guide]]\n"), "{out}");
+    }
+
+    #[test]
+    fn render_has_no_link_line_when_the_path_is_empty() {
+        let out = source_at("").render();
+        assert!(!out.contains("Link to the source"), "{out}");
+    }
 
     #[test]
     fn capped_cuts_the_text_on_a_character_boundary_and_sets_truncated() {
