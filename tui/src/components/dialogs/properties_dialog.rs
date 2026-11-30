@@ -359,10 +359,24 @@ impl PropertiesDialog {
         self.selected = (self.selected + 1).min(self.entries.len().saturating_sub(1));
     }
 
+    /// The bound `FollowLink` combos, plus Ctrl+Enter: the editor hardcodes
+    /// it (so it is never in the bindings), and the dialog follows it too.
+    fn is_follow_key(&self, key: &KeyEvent) -> bool {
+        (key.code == KeyCode::Enter
+            && key
+                .modifiers
+                .contains(ratatui::crossterm::event::KeyModifiers::CONTROL))
+            || key_event_to_combo(key).is_some_and(|c| self.follow_keys.contains(&c))
+    }
+
     pub fn handle_key(&mut self, key: KeyEvent, tx: &AppTx) -> EventState {
         match &self.mode {
             Mode::Form(_) => return self.handle_form_key(key, tx),
             Mode::ConfirmDelete(_) => {
+                // The follow key does nothing here (and must not cancel).
+                if self.is_follow_key(&key) {
+                    return EventState::Consumed;
+                }
                 match key.code {
                     KeyCode::Char('y') | KeyCode::Char('Y') => self.confirm_delete(tx),
                     KeyCode::Enter if self.confirm.focused() == Some(0) => self.confirm_delete(tx),
@@ -382,7 +396,7 @@ impl PropertiesDialog {
             Mode::List => {}
         }
         self.error = None;
-        if key_event_to_combo(&key).is_some_and(|c| self.follow_keys.contains(&c)) {
+        if self.is_follow_key(&key) {
             self.follow_selected(tx);
             return EventState::Consumed;
         }
@@ -1453,6 +1467,30 @@ mod tests {
         assert!(matches!(d.mode, Mode::List));
     }
 
+    fn ctrl_enter() -> KeyEvent {
+        KeyEvent::new(
+            KeyCode::Enter,
+            ratatui::crossterm::event::KeyModifiers::CONTROL,
+        )
+    }
+
+    #[tokio::test]
+    async fn ctrl_enter_follows_a_one_link_row_and_does_nothing_on_a_row_without_one() {
+        // Ctrl+Enter is hardcoded in the editor, so it is not a bound combo.
+        let (mut d, tx, mut rx) = link_dialog(&KeyBindings::empty()).await;
+        d.selected = 1;
+        d.handle_key(ctrl_enter(), &tx);
+        let msgs = drain(&mut rx);
+        assert_eq!(follows(&msgs), vec!["guide".to_string()]);
+        assert!(closes(&msgs));
+        d.selected = 0;
+        d.handle_key(ctrl_enter(), &tx);
+        assert!(drain(&mut rx).is_empty());
+        assert!(matches!(d.mode, Mode::List), "must not open the edit form");
+        d.handle_key(k(KeyCode::Enter), &tx);
+        assert!(matches!(d.mode, Mode::Form(_)), "plain Enter still edits");
+    }
+
     #[tokio::test]
     async fn a_row_of_type_date_is_not_followable() {
         let (mut d, tx, mut rx) =
@@ -1517,7 +1555,12 @@ mod tests {
         d.handle_key(k(KeyCode::Char('d')), &tx);
         assert!(matches!(d.mode, Mode::ConfirmDelete(_)));
         d.handle_key(ctrl('u'), &tx);
+        d.handle_key(ctrl_enter(), &tx);
         assert!(follows(&drain(&mut rx)).is_empty());
+        assert!(
+            matches!(d.mode, Mode::ConfirmDelete(_)),
+            "the key must not cancel the confirmation"
+        );
         assert!(!d.busy, "the key must not confirm the delete");
     }
 
