@@ -702,7 +702,7 @@ const LINT_EXPLAIN_ONLY: &str =
     "You can only explain the findings. You cannot change notes, so do not offer or promise a fix.";
 
 /// How to propose a revise so that it applies: `old` must match the page text.
-const REVISE_RULE: &str = "When you call propose_action with kind revise_note, keep old short and copy it exactly from one line of body text as the page shows it, never from a heading or a frontmatter line. To add text, call propose_action with kind append_note instead. Propose the revise_note calls after the create_note, append_note and add_to_list calls of the same group, because a failed revise stops the group.";
+const REVISE_RULE: &str = "When you call propose_action with kind revise_note, keep old short and copy it exactly from one line of body text as the page shows it, never from a heading or a frontmatter line. The page text that you read shows a link without its brackets, so write each link in new as [[name]]. To add text, call propose_action with kind append_note instead. Propose the revise_note calls after the create_note, append_note and add_to_list calls of the same group, because a failed revise stops the group.";
 
 /// The lint rules when the model can propose fixes. [`lint_block`] puts
 /// [`REVISE_RULE`] after them.
@@ -2636,7 +2636,7 @@ mod tests {
 
     /// The revise rule, pinned word for word. It is in the wiki ingest text
     /// and in the lint text.
-    const REVISE_RULE_TEXT: &str = "When you call propose_action with kind revise_note, keep old short and copy it exactly from one line of body text as the page shows it, never from a heading or a frontmatter line. To add text, call propose_action with kind append_note instead. Propose the revise_note calls after the create_note, append_note and add_to_list calls of the same group, because a failed revise stops the group.";
+    const REVISE_RULE_TEXT: &str = "When you call propose_action with kind revise_note, keep old short and copy it exactly from one line of body text as the page shows it, never from a heading or a frontmatter line. The page text that you read shows a link without its brackets, so write each link in new as [[name]]. To add text, call propose_action with kind append_note instead. Propose the revise_note calls after the create_note, append_note and add_to_list calls of the same group, because a failed revise stops the group.";
 
     #[tokio::test]
     async fn the_wiki_ingest_adds_the_source_to_existing_pages_with_add_to_list() {

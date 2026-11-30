@@ -88,7 +88,7 @@ fn propose_action_spec() -> ToolSpec {
                 "value": {"type": "string", "description": "Property value (set_property)."},
                 "item": {"type": "string", "description": "One item to add to a list property (add_to_list), for example [[name]]. Send it without quote marks."},
                 "old": {"type": "string", "description": "The exact text to replace. It must appear once in the page, copied as it is in the page (revise_note)."},
-                "new": {"type": "string", "description": "The replacement text. An empty string deletes the old text (revise_note)."}
+                "new": {"type": "string", "description": "The replacement text. An empty string deletes the old text. Write each link as [[name]] (revise_note)."}
             },
             "required": ["kind"]
         }),
