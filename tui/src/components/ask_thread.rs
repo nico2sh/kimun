@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use crate::server_client::RagClient;
 use kimun_core::NoteVault;
+#[cfg(test)]
 use kimun_core::nfs::VaultPath;
 use ratatui::Frame;
 use ratatui::crossterm::event::{
@@ -732,6 +733,7 @@ impl ThreadPanel {
 
     /// After the first card ran: when it finished well, start the follow-up
     /// with the note it saved. A failed or dismissed card starts nothing.
+    #[cfg(test)]
     pub(crate) fn continue_ingest(&mut self, turn_id: u64, tx: &AppTx) {
         if session::continue_ingest(
             &mut self.thread,
@@ -744,24 +746,25 @@ impl ThreadPanel {
         }
     }
 
-    /// Spawn the job of an ingest follow-up turn. A new turn and a regenerate
-    /// both come here, so both read the note again.
-    fn spawn_ingest(
-        &self,
-        tx: &AppTx,
+    /// Record the results of the action run of turn `turn_id`, send the
+    /// notices of the changed notes, and start the ingest follow-up when the
+    /// first card finished well.
+    pub(crate) fn actions_done(
+        &mut self,
         turn_id: u64,
-        history: Vec<(String, String)>,
-        path: VaultPath,
+        results: Vec<(usize, Result<crate::ask::actions::ItemDone, String>)>,
+        tx: &AppTx,
     ) {
-        session::spawn_ingest(
-            &self.thread,
+        if session::actions_done(
+            &mut self.thread,
             self.client.as_ref(),
             self.vault.as_ref(),
-            tx,
             turn_id,
-            history,
-            path,
-        );
+            results,
+            tx,
+        ) {
+            self.follow_bottom();
+        }
     }
 
     /// Rewind the selected turn back to `Thinking` and re-ask its question.
@@ -777,24 +780,16 @@ impl ThreadPanel {
     /// first, before any rewind, so a clientless regenerate leaves the turn
     /// `Done` rather than orphaning it as `Thinking`. Leader `a r`.
     pub(crate) fn regenerate_selected(&mut self, tx: &AppTx) {
-        let Some(client) = self.client.clone() else {
-            return;
-        };
         let Some(id) = self.thread.selected().map(|t| t.id) else {
             return;
         };
-        let ingest_path = self.thread.selected().and_then(|t| t.ingest_path.clone());
-        if ingest_path.is_some() && self.vault.is_none() {
-            return;
-        }
-        let Some((question, lint)) = self.thread.regenerate_run(id) else {
-            return;
-        };
-        let history = self.thread.history();
-        match ingest_path {
-            Some(path) => self.spawn_ingest(tx, id, history, path),
-            None => self.spawn_ask(tx, &client, question, history, id, lint),
-        }
+        session::regenerate(
+            &mut self.thread,
+            self.client.as_ref(),
+            self.vault.as_ref(),
+            id,
+            tx,
+        );
     }
 
     /// Spawn the ask job ([`crate::ask::jobs::ask`]) for `turn_id`: it calls

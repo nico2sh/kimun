@@ -9,7 +9,6 @@ use std::sync::Arc;
 use kimun_core::NoteVault;
 
 use crate::app_screen::panel_set::PanelSet;
-use crate::ask::session::action_notices;
 use crate::logic::ask_flow::{AskFlow, Transition};
 use crate::logic::message::{AppTx, AskData};
 use crate::logic::nav::DrawerView;
@@ -106,24 +105,9 @@ impl AskCoordinator {
                 }
             }
             AskData::ActionsDone { turn_id, results } => {
-                let turn_id = *turn_id;
-                // Read the notices before the panel records the results: they
-                // need the group while it is still `Running`.
-                let notices = panels
-                    .ask()
-                    .thread()
-                    .turns()
-                    .iter()
-                    .find(|t| t.id == turn_id)
-                    .and_then(|t| t.actions.as_ref())
-                    .map(|g| action_notices(g, results))
-                    .unwrap_or_default();
-                panels.ask_mut().handle_data(data);
-                for notice in notices {
-                    tx.send(notice).ok();
-                }
-                // A first ingest card that finished well starts the follow-up.
-                panels.ask_mut().continue_ingest(turn_id, tx);
+                // The notices, the results and the ingest follow-up go in one
+                // order, which `session::actions_done` owns.
+                panels.ask_mut().actions_done(*turn_id, results.clone(), tx);
             }
             AskData::IngestStart { .. } => {
                 if let AskData::IngestStart { turn_id, start } = data {
@@ -185,8 +169,8 @@ impl AskCoordinator {
 mod tests {
     use kimun_core::nfs::VaultPath;
 
-    use super::*;
     use crate::ask::actions::{ActionGroup, ItemDone};
+    use crate::ask::session::action_notices;
     use crate::logic::message::{AppMessage, FileOp};
     use crate::server_client::ProposedAction;
 

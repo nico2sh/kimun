@@ -240,6 +240,78 @@ pub fn spawn_ingest(
     tokio::spawn(crate::ask::jobs::ask_ingest(job, path));
 }
 
+/// Settle a finished action run for turn `turn_id`, in the one order that is
+/// safe: read the notices while the group is still `Running`, record the
+/// results, send the notices on `tx` (a reload of each changed note, and the
+/// file messages), then start the follow-up of a first ingest card that
+/// finished well. Sending the notices here means a frontend cannot get the
+/// order wrong: after the results are recorded the notices would be empty and
+/// a stale editor buffer could overwrite the confirmed change. Returns `true`
+/// when a follow-up turn was added. A turn that is gone does nothing.
+pub fn actions_done(
+    thread: &mut Thread,
+    client: Option<&Arc<RagClient>>,
+    vault: Option<&Arc<NoteVault>>,
+    turn_id: u64,
+    results: Vec<(usize, Result<ItemDone, String>)>,
+    tx: &AppTx,
+) -> bool {
+    let notices = thread
+        .group_mut(turn_id)
+        .map(|g| action_notices(g, &results))
+        .unwrap_or_default();
+    thread.finish_actions(turn_id, results);
+    for notice in notices {
+        tx.send(notice).ok();
+    }
+    continue_ingest(thread, client, vault, turn_id, tx)
+}
+
+/// Run the selected turn `id` again: an ingest follow-up reads its note again,
+/// any other turn asks its question again. Both re-retrieve, so the answer
+/// brings fresh sources. Returns `false`, and leaves the turn alone, without a
+/// client, for an ingest turn without a vault, and when the turn cannot run
+/// again (it is in flight, its group runs, or it only starts an ingest).
+pub fn regenerate(
+    thread: &mut Thread,
+    client: Option<&Arc<RagClient>>,
+    vault: Option<&Arc<NoteVault>>,
+    id: u64,
+    tx: &AppTx,
+) -> bool {
+    let Some(client) = client else {
+        return false;
+    };
+    let ingest_path = thread
+        .turns()
+        .iter()
+        .find(|t| t.id == id)
+        .and_then(|t| t.ingest_path.clone());
+    if ingest_path.is_some() && vault.is_none() {
+        return false;
+    }
+    let Some((question, lint)) = thread.regenerate_run(id) else {
+        return false;
+    };
+    let history = thread.history();
+    match ingest_path {
+        Some(path) => spawn_ingest(thread, Some(client), vault, tx, id, history, path),
+        None => spawn_ask(
+            thread,
+            client,
+            vault,
+            tx,
+            TurnRequest {
+                question,
+                history,
+                turn_id: id,
+                lint,
+            },
+        ),
+    }
+    true
+}
+
 /// The messages that tell the editor and the file list about the confirmed
 /// actions that succeeded, the same messages the sibling flows send: a
 /// property write and an append reload the note from disk, a create and an
@@ -412,6 +484,11 @@ mod tests {
         };
         assert_eq!(turn_id, id);
         assert_eq!(results.len(), 2);
+        assert_eq!(
+            thread.group_mut(id).unwrap().state,
+            crate::ask::actions::GroupState::Running
+        );
+        assert!(thread.group_mut(id).unwrap().begin().is_none());
         confirm_group(&mut thread, Some(&vault), id, &tx);
         tokio::task::yield_now().await;
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -437,6 +514,26 @@ mod tests {
             thread.group_mut(id).unwrap().state,
             crate::ask::actions::GroupState::Dismissed
         );
+    }
+
+    #[tokio::test]
+    async fn dismissing_a_clip_card_forgets_the_follow_up() {
+        let (_stub, client, vault, tx, mut rx) = setup(true).await;
+        let mut thread = Thread::default();
+        let arg = IngestArg::Url("https://a.example/x".into());
+        start(&mut thread, &client, &vault, &tx, &mut rx, arg).await;
+        let id = thread.turns()[0].id;
+        assert!(thread.turns()[0].pending_ingest.is_some());
+        dismiss_group(&mut thread, id);
+        assert!(thread.turns()[0].pending_ingest.is_none());
+        assert!(!continue_ingest(
+            &mut thread,
+            Some(&client),
+            Some(&vault),
+            id,
+            &tx
+        ));
+        assert_eq!(thread.turns().len(), 1);
     }
 
     #[test]
@@ -634,5 +731,168 @@ mod tests {
             [format!("reload {}", np("a"))]
         );
         assert!(action_notices(&group, &[(0, Err("boom".into()))]).is_empty());
+    }
+
+    fn revise_group_thread() -> (Thread, u64) {
+        let mut thread = Thread::default();
+        let id = thread.ask("q".into());
+        let group = ActionGroup::from_proposals(
+            vec![ProposedAction::ReviseNote {
+                path: "a".into(),
+                old: "x".into(),
+                new: "y".into(),
+            }],
+            0,
+        )
+        .unwrap();
+        assert!(thread.complete(id, "ok".into(), vec![], Some(group)));
+        thread.group_mut(id).unwrap().begin().unwrap();
+        (thread, id)
+    }
+
+    #[tokio::test]
+    async fn actions_done_sends_the_reload_notice_and_finishes_the_group() {
+        let (_stub, client, vault, tx, mut rx) = setup(false).await;
+        let (mut thread, id) = revise_group_thread();
+        let results = vec![(0, Ok(ItemDone::default()))];
+        let started = actions_done(&mut thread, Some(&client), Some(&vault), id, results, &tx);
+        assert!(!started);
+        assert_eq!(
+            thread.group_mut(id).unwrap().state,
+            crate::ask::actions::GroupState::Finished
+        );
+        let Some(AppMessage::NoteReloadFromDisk(p)) = rx.try_recv().ok() else {
+            panic!("expected a reload notice");
+        };
+        assert_eq!(p, VaultPath::note_path_from("a"));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn actions_done_of_the_clip_card_starts_the_follow_up() {
+        let (stub, client, vault, tx, mut rx) = setup(true).await;
+        let saved = VaultPath::note_path_from("sources/page");
+        vault.create_note(&saved, "Bees sting.").await.unwrap();
+        let mut thread = Thread::default();
+        let arg = IngestArg::Url("https://a.example/x".into());
+        start(&mut thread, &client, &vault, &tx, &mut rx, arg).await;
+        let id = thread.turns()[0].id;
+        thread.group_mut(id).unwrap().begin().unwrap();
+        let done = ItemDone {
+            saved: Some(saved.clone()),
+            already: false,
+        };
+        let started = actions_done(
+            &mut thread,
+            Some(&client),
+            Some(&vault),
+            id,
+            vec![(0, Ok(done))],
+            &tx,
+        );
+        assert!(started);
+        assert_eq!(thread.turns().len(), 2);
+        // The file notice comes before the follow-up answer.
+        let Some(AppMessage::FileOp(FileOp::Created(p))) = rx.recv().await else {
+            panic!("expected the created notice");
+        };
+        assert_eq!(p, saved);
+        let Some(AppMessage::Ask(AskData::AnswerReady { .. })) = rx.recv().await else {
+            panic!("expected AnswerReady");
+        };
+        assert_eq!(stub.calls.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn actions_done_of_a_removed_turn_does_nothing() {
+        let (_stub, client, vault, tx, mut rx) = setup(false).await;
+        let (mut thread, _id) = revise_group_thread();
+        let results = vec![(0, Ok(ItemDone::default()))];
+        assert!(!actions_done(
+            &mut thread,
+            Some(&client),
+            Some(&vault),
+            9999,
+            results,
+            &tx
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn regenerate_of_a_normal_turn_asks_the_question_again() {
+        let (stub, client, vault, tx, mut rx) = setup(false).await;
+        let mut thread = Thread::default();
+        let id = thread.ask("why?".into());
+        assert!(thread.complete(id, "a".into(), vec![], None));
+        assert!(regenerate(
+            &mut thread,
+            Some(&client),
+            Some(&vault),
+            id,
+            &tx
+        ));
+        assert!(matches!(thread.turns()[0].status, TurnStatus::Thinking));
+        let Some(AppMessage::Ask(AskData::AnswerReady { .. })) = rx.recv().await else {
+            panic!("expected AnswerReady");
+        };
+        let calls = stub.calls.lock().unwrap();
+        assert_eq!(calls[0].0, "why?");
+        assert!(calls[0].1.is_none());
+    }
+
+    #[tokio::test]
+    async fn regenerate_of_an_ingest_follow_up_reads_the_note_again() {
+        let (stub, client, vault, tx, mut rx) = setup(true).await;
+        let saved = VaultPath::note_path_from("sources/page");
+        vault.create_note(&saved, "Bees sting.").await.unwrap();
+        let mut thread = Thread::default();
+        assert!(submit_ingest(
+            &mut thread,
+            Some(&client),
+            Some(&vault),
+            saved,
+            true,
+            false,
+            &tx
+        ));
+        let Some(AppMessage::Ask(AskData::AnswerReady { turn_id, .. })) = rx.recv().await else {
+            panic!("expected AnswerReady");
+        };
+        assert!(thread.complete(turn_id, "a".into(), vec![], None));
+        assert!(regenerate(
+            &mut thread,
+            Some(&client),
+            Some(&vault),
+            turn_id,
+            &tx
+        ));
+        let Some(AppMessage::Ask(AskData::AnswerReady { .. })) = rx.recv().await else {
+            panic!("expected AnswerReady");
+        };
+        let calls = stub.calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[1].1.as_ref().unwrap().text, "Bees sting.");
+    }
+
+    #[tokio::test]
+    async fn regenerate_of_an_ingest_without_a_vault_is_refused() {
+        let (_stub, client, vault, tx, _rx) = setup(true).await;
+        let mut thread = Thread::default();
+        let path = VaultPath::note_path_from("sources/page");
+        assert!(submit_ingest(
+            &mut thread,
+            Some(&client),
+            Some(&vault),
+            path,
+            true,
+            false,
+            &tx
+        ));
+        let id = thread.turns()[0].id;
+        assert!(thread.complete(id, "a".into(), vec![], None));
+        assert!(!regenerate(&mut thread, Some(&client), None, id, &tx));
+        assert!(matches!(thread.turns()[0].status, TurnStatus::Done));
+        assert!(!regenerate(&mut thread, None, Some(&vault), id, &tx));
     }
 }
