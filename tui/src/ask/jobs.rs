@@ -8,7 +8,7 @@ use std::sync::Arc;
 use kimun_core::{NoteVault, VaultAction};
 
 use crate::logic::message::{AppMessage, AppTx, AskData};
-use crate::server_client::{LintReport, RagClient};
+use crate::server_client::{IngestSource, LintReport, RagClient};
 
 use super::actions::ActionGroup;
 use super::lint::{self, LINT_LIMIT, LINT_QUESTION, LintError};
@@ -32,6 +32,7 @@ pub async fn answer(
     context: Option<&BuiltContext>,
     allow_actions: bool,
     lint: Option<&LintReport>,
+    ingest: Option<&IngestSource>,
 ) -> Result<(String, Vec<AskSource>, Option<ActionGroup>), String> {
     client
         .ask_with_context(
@@ -41,6 +42,7 @@ pub async fn answer(
             context.map(|c| &c.context),
             allow_actions,
             lint,
+            ingest,
         )
         .await
         .map(|a| {
@@ -87,6 +89,8 @@ pub struct AskJob {
     pub turn_id: u64,
     pub allow_actions: bool,
     pub lint: LintMode,
+    /// The note to ingest, for an ingest turn.
+    pub ingest: Option<IngestSource>,
     pub tx: AppTx,
 }
 
@@ -110,6 +114,7 @@ pub async fn ask(job: AskJob) {
         turn_id,
         allow_actions,
         lint,
+        ingest,
         tx,
     } = job;
     // A lint run sends the fixed question with the report. The turn keeps the
@@ -141,6 +146,7 @@ pub async fn ask(job: AskJob) {
         context.as_deref(),
         allow_actions,
         report.as_ref(),
+        ingest.as_ref(),
     )
     .await
     {
@@ -311,6 +317,7 @@ mod tests {
             _context: Option<&VaultContext>,
             allow_actions: bool,
             _lint: Option<&LintReport>,
+            _ingest: Option<&IngestSource>,
         ) -> Result<AnswerResult, RagError> {
             self.flags.lock().unwrap().push(allow_actions);
             Ok(AnswerResult {
@@ -340,6 +347,7 @@ mod tests {
                 turn_id: 1,
                 allow_actions: flag,
                 lint: LintMode::Off,
+                ingest: None,
                 tx,
             })
             .await;
@@ -367,6 +375,7 @@ mod tests {
             turn_id: 42,
             allow_actions: true,
             lint: LintMode::Off,
+            ingest: None,
             tx,
         })
         .await;
@@ -405,6 +414,7 @@ mod tests {
             turn_id: 3,
             allow_actions: true,
             lint: LintMode::Off,
+            ingest: None,
             tx,
         })
         .await;
@@ -449,6 +459,7 @@ mod tests {
             context: Option<&VaultContext>,
             _allow_actions: bool,
             _lint: Option<&LintReport>,
+            _ingest: Option<&IngestSource>,
         ) -> Result<AnswerResult, RagError> {
             self.contexts.lock().unwrap().push(context.cloned());
             Ok(AnswerResult {
@@ -487,6 +498,7 @@ mod tests {
             turn_id: 1,
             allow_actions: true,
             lint: LintMode::Off,
+            ingest: None,
             tx,
         })
         .await;
@@ -618,6 +630,7 @@ mod tests {
             Some(&context),
             true,
             None,
+            None,
         )
         .await
         .expect("ok");
@@ -629,7 +642,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_plain_vault_marks_nothing() {
-        let (_, sources, _) = answer(&client(mixed_reply()), "why?", &[], None, true, None)
+        let (_, sources, _) = answer(&client(mixed_reply()), "why?", &[], None, true, None, None)
             .await
             .expect("ok");
         assert_eq!(roles(&sources), vec![None, None, None, None]);
@@ -649,6 +662,7 @@ mod tests {
             turn_id: 1,
             allow_actions: true,
             lint: LintMode::Off,
+            ingest: None,
             tx,
         })
         .await;
@@ -803,6 +817,7 @@ mod tests {
             turn_id: 9,
             allow_actions: true,
             lint: LintMode::Off,
+            ingest: None,
             tx,
         })
         .await;
@@ -847,6 +862,7 @@ mod tests {
             _context: Option<&VaultContext>,
             _allow_actions: bool,
             lint: Option<&LintReport>,
+            _ingest: Option<&IngestSource>,
         ) -> Result<AnswerResult, RagError> {
             self.calls
                 .lock()
@@ -879,6 +895,7 @@ mod tests {
             turn_id: 1,
             allow_actions: true,
             lint,
+            ingest: None,
             tx,
         })
         .await;

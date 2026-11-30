@@ -29,8 +29,8 @@ use dto::{
 };
 
 pub use dto::{
-    AnswerEvent, AnswerResult, ChunkResult, LintReport, ProposedAction, SearchFilter, VaultContext,
-    WireSection,
+    AnswerEvent, AnswerResult, ChunkResult, IngestSource, LintReport, ProposedAction, SearchFilter,
+    VaultContext, WireSection,
 };
 pub use observer::{DirtyOp, DirtySet, RagObserver};
 pub use reconcile::{ReconcilePlan, diff as reconcile_diff};
@@ -111,6 +111,7 @@ pub trait QueryTransport: Send + Sync {
     /// [`QueryTransport::ask`] with the vault context of the question. The
     /// default drops the context and runs `ask`, so a stub need not implement
     /// it. `allow_actions` says whether the server may propose note actions.
+    #[allow(clippy::too_many_arguments)]
     async fn ask_with_context(
         &self,
         query: &str,
@@ -119,6 +120,7 @@ pub trait QueryTransport: Send + Sync {
         _context: Option<&VaultContext>,
         _allow_actions: bool,
         _lint: Option<&LintReport>,
+        _ingest: Option<&IngestSource>,
     ) -> Result<AnswerResult, RagError> {
         self.ask(query, history, context_size).await
     }
@@ -381,6 +383,7 @@ impl RagClient {
             vault_context: None,
             allow_actions: false,
             lint: None,
+            ingest: None,
         };
         let resp = self
             .auth(self.http.post(self.url("/api/embeddings")).json(&body))
@@ -401,7 +404,7 @@ impl RagClient {
         history: &[(String, String)],
         context_size: Option<ContextSize>,
     ) -> Result<AnswerResult, RagError> {
-        self.ask_with_context(query, history, context_size, None, false, None)
+        self.ask_with_context(query, history, context_size, None, false, None, None)
             .await
     }
 
@@ -409,6 +412,7 @@ impl RagClient {
     /// carries the context when there is one. A stub client hands the context
     /// to the stub. `allow_actions` is the frontend's choice: it sends the
     /// field only when true, so a frontend with no action card passes false.
+    #[allow(clippy::too_many_arguments)]
     pub async fn ask_with_context(
         &self,
         query: &str,
@@ -417,10 +421,19 @@ impl RagClient {
         context: Option<&VaultContext>,
         allow_actions: bool,
         lint: Option<&LintReport>,
+        ingest: Option<&IngestSource>,
     ) -> Result<AnswerResult, RagError> {
         if let Some(stub) = &self.stub {
             return stub
-                .ask_with_context(query, history, context_size, context, allow_actions, lint)
+                .ask_with_context(
+                    query,
+                    history,
+                    context_size,
+                    context,
+                    allow_actions,
+                    lint,
+                    ingest,
+                )
                 .await;
         }
         let body = answer_request(
@@ -432,6 +445,7 @@ impl RagClient {
             context,
             allow_actions,
             lint,
+            ingest,
         );
         let resp = self
             .auth(self.http.post(self.url("/api/answer")).json(&body))
@@ -472,6 +486,7 @@ impl RagClient {
             chrono::Local::now().date_naive(),
             None,
             false,
+            None,
             None,
         );
         let resp = self
@@ -625,6 +640,7 @@ fn answer_request(
     vault_context: Option<&VaultContext>,
     allow_actions: bool,
     lint: Option<&LintReport>,
+    ingest: Option<&IngestSource>,
 ) -> QueryRequest {
     QueryRequest {
         vault_id: vault_id.to_string(),
@@ -642,6 +658,7 @@ fn answer_request(
         vault_context: vault_context.cloned(),
         allow_actions,
         lint: lint.cloned(),
+        ingest: ingest.cloned(),
     }
 }
 
@@ -660,6 +677,7 @@ mod tests {
             today,
             None,
             false,
+            None,
             None,
         );
         assert_eq!(body.today.as_deref(), Some("2026-11-25"));
@@ -681,6 +699,7 @@ mod tests {
             None,
             false,
             None,
+            None,
         );
         // The request as it was before the vault context, key for key.
         let today_request = r#"{"vault_id":"v","query":"q","context_size":"small","history":[{"question":"q1","answer":"a1"}],"today":"2026-11-25"}"#;
@@ -690,13 +709,13 @@ mod tests {
     #[test]
     fn answer_request_sends_allow_actions_only_when_asked() {
         let today = chrono::NaiveDate::from_ymd_opt(2026, 11, 25).unwrap();
-        let off = answer_request("v", "q", &[], None, today, None, false, None);
+        let off = answer_request("v", "q", &[], None, today, None, false, None, None);
         assert!(
             !serde_json::to_string(&off)
                 .unwrap()
                 .contains("allow_actions")
         );
-        let on = answer_request("v", "q", &[], None, today, None, true, None);
+        let on = answer_request("v", "q", &[], None, today, None, true, None, None);
         assert!(
             serde_json::to_string(&on)
                 .unwrap()
@@ -718,7 +737,17 @@ mod tests {
             schema: Some("Pages are short.".into()),
             check: None,
         };
-        let body = answer_request("v", "q", &[], None, today, Some(&context), false, None);
+        let body = answer_request(
+            "v",
+            "q",
+            &[],
+            None,
+            today,
+            Some(&context),
+            false,
+            None,
+            None,
+        );
         let json = serde_json::to_value(&body).unwrap();
         assert_eq!(
             json["vault_context"],
@@ -852,10 +881,10 @@ mod tests {
         // The fake server's reply is not a job, so the call ends in an error.
         // Only the request body matters here.
         let _ = client
-            .ask_with_context("q", &[], None, None, true, Some(&report))
+            .ask_with_context("q", &[], None, None, true, Some(&report), None)
             .await;
         let _ = client
-            .ask_with_context("q", &[], None, None, true, None)
+            .ask_with_context("q", &[], None, None, true, None, None)
             .await;
         let log = seen.lock().unwrap();
         let bodies: Vec<serde_json::Value> = log
@@ -867,6 +896,35 @@ mod tests {
         assert_eq!(bodies[0]["lint"]["notes_checked"], 4);
         assert_eq!(bodies[0]["lint"]["findings"][0]["rule"], "orphan");
         assert!(bodies[1].get("lint").is_none(), "{}", bodies[1]);
+    }
+
+    #[tokio::test]
+    async fn ask_with_context_puts_the_ingest_source_in_the_request() {
+        use dto::IngestSource;
+        let source = IngestSource {
+            title: "Bees".into(),
+            path: "/sources/bees.md".into(),
+            text: "Bees pollinate.".into(),
+            truncated: false,
+        };
+        let (url, seen) = fake_server(r#"{"status":"ok"}"#);
+        let client = RagClient::new(url, None, "v");
+        let _ = client
+            .ask_with_context("q", &[], None, None, true, None, Some(&source))
+            .await;
+        let _ = client
+            .ask_with_context("q", &[], None, None, true, None, None)
+            .await;
+        let log = seen.lock().unwrap();
+        let bodies: Vec<serde_json::Value> = log
+            .iter()
+            .filter_map(|l| l.strip_prefix("POST /api/answer "))
+            .map(|b| serde_json::from_str(b).unwrap())
+            .collect();
+        assert_eq!(bodies.len(), 2, "{log:?}");
+        assert_eq!(bodies[0]["ingest"]["title"], "Bees");
+        assert_eq!(bodies[0]["ingest"]["text"], "Bees pollinate.");
+        assert!(bodies[1].get("ingest").is_none(), "{}", bodies[1]);
     }
 
     #[tokio::test]

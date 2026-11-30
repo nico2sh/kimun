@@ -88,6 +88,18 @@ fn convert(p: ProposedAction) -> Option<VaultAction> {
             path: path(&p)?,
             key,
         },
+        ProposedAction::ReviseNote { path: p, old, new } => {
+            // An empty `old` matches everywhere, so it is no edit to confirm.
+            if old.is_empty() {
+                return None;
+            }
+            VaultAction::ReviseNote {
+                path: path(&p)?,
+                old,
+                new,
+            }
+        }
+        ProposedAction::StampSources => VaultAction::StampSources,
     })
 }
 
@@ -115,6 +127,19 @@ fn preview(text: &str) -> String {
         "characters"
     };
     format!("\"{shown}\" ({count} {unit})")
+}
+
+/// Widest `old` or `new` text of a revise label, in terminal cells.
+const REVISE_CELLS: usize = 60;
+
+/// The text of a revise on one line: every line break becomes a space, and the
+/// result is cut to [`REVISE_CELLS`] on a character boundary, with `…` last.
+fn flat_cut(text: &str) -> String {
+    let flat: String = text
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
+        .collect();
+    truncate_cells(&flat, REVISE_CELLS).into_owned()
 }
 
 /// A property value on one short line, cut like a preview but with no quotes.
@@ -148,9 +173,13 @@ fn label(action: &VaultAction) -> String {
         VaultAction::RemoveProperty { path, key } => {
             format!("Remove {key} from {}", path.to_bare_string())
         }
-        // Placeholder labels until the ingest plan's TUI task replaces them.
-        VaultAction::ReviseNote { path, .. } => format!("Revise {}", path.to_bare_string()),
-        VaultAction::StampSources => "Stamp sources".to_string(),
+        VaultAction::ReviseNote { path, old, new } => format!(
+            "Revise {}: \"{}\" becomes \"{}\"",
+            path.to_bare_string(),
+            flat_cut(old),
+            flat_cut(new)
+        ),
+        VaultAction::StampSources => "Stamp the sources that have no hash".to_string(),
     }
 }
 
@@ -480,6 +509,72 @@ mod tests {
         assert_eq!(g.items[2].state, ItemState::NotRun);
         assert_eq!(g.items[3].state, ItemState::NotRun);
         assert_eq!(g.state, GroupState::Finished);
+    }
+
+    fn revise(path: &str, old: &str, new: &str) -> ProposedAction {
+        ProposedAction::ReviseNote {
+            path: path.into(),
+            old: old.into(),
+            new: new.into(),
+        }
+    }
+
+    #[test]
+    fn convert_revise_note_uses_a_note_path_and_drops_an_empty_old() {
+        let VaultAction::ReviseNote { path, old, new } = only(revise("wiki/bees", "a", "b")) else {
+            panic!()
+        };
+        assert_eq!(path, note("wiki/bees"));
+        assert_eq!((old.as_str(), new.as_str()), ("a", "b"));
+        assert!(
+            ActionGroup::from_proposals(vec![revise("bad?name", "a", "b")], 0)
+                .is_some_and(|g| g.items.is_empty() && g.dropped == 1)
+        );
+        let g = ActionGroup::from_proposals(vec![revise("wiki/bees", "", "b")], 0).unwrap();
+        assert!(g.items.is_empty());
+        assert_eq!(g.dropped, 1);
+        assert_eq!(
+            only(ProposedAction::StampSources),
+            VaultAction::StampSources
+        );
+    }
+
+    #[test]
+    fn label_of_a_revise_shows_both_texts_cut_on_one_line() {
+        let l = label_of(revise("wiki/bees", "Bees sting.", "Bees pollinate."));
+        assert_eq!(
+            l,
+            format!(
+                "Revise {}: \"Bees sting.\" becomes \"Bees pollinate.\"",
+                bare("wiki/bees")
+            )
+        );
+        let long = "word ".repeat(40);
+        let l = label_of(revise("wiki/bees", &long, "x"));
+        let old_shown = l
+            .split("\" becomes \"")
+            .next()
+            .unwrap()
+            .rsplit(": \"")
+            .next()
+            .unwrap();
+        assert!(old_shown.ends_with('…'), "{l}");
+        assert_eq!(old_shown.chars().count(), 60, "{l}");
+    }
+
+    #[test]
+    fn label_of_a_revise_with_a_newline_stays_on_one_line() {
+        let l = label_of(revise("wiki/bees", "one\ntwo", "three\nfour"));
+        assert!(!l.contains('\n'), "{l}");
+        assert!(l.ends_with("\"one two\" becomes \"three four\""), "{l}");
+    }
+
+    #[test]
+    fn label_of_stamp_sources() {
+        assert_eq!(
+            label_of(ProposedAction::StampSources),
+            "Stamp the sources that have no hash"
+        );
     }
 
     #[test]

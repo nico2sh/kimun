@@ -88,6 +88,26 @@ pub struct QueryRequest {
     /// request without it is byte-identical to one from an older client.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub lint: Option<LintReport>,
+    /// The note the user ingests. Sent only for an ingest turn, so a request
+    /// without it is byte-identical to one from an older client.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ingest: Option<IngestSource>,
+}
+
+/// The note that the user ingests (field `ingest` of `POST /api/answer`). The
+/// field names must match `server/src/ingest.rs`; the shared fixture
+/// `server/src/ingest_fixture.json` pins both sides.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct IngestSource {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub text: String,
+    /// True when the text is not the whole note.
+    #[serde(default)]
+    pub truncated: bool,
 }
 
 /// One finding of `wiki check`, as the server reads it (field `lint` of
@@ -357,6 +377,12 @@ pub enum ProposedAction {
         path: String,
         key: String,
     },
+    ReviseNote {
+        path: String,
+        old: String,
+        new: String,
+    },
+    StampSources,
 }
 
 /// One event of a streamed answer (`POST /api/answer/stream`). A stream is any
@@ -387,6 +413,7 @@ mod tests {
             vault_context: None,
             allow_actions: false,
             lint: None,
+            ingest: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(
@@ -410,6 +437,7 @@ mod tests {
             vault_context: None,
             allow_actions: false,
             lint: None,
+            ingest: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(json.contains(r#""history":[{"question":"q1","answer":"a1"}]"#));
@@ -428,6 +456,7 @@ mod tests {
             vault_context: None,
             allow_actions: false,
             lint: None,
+            ingest: None,
         };
         assert!(!serde_json::to_string(&req).unwrap().contains("today"));
     }
@@ -521,6 +550,62 @@ mod tests {
         assert_eq!(serde_json::to_value(&report).unwrap(), fixture);
     }
 
+    /// The ingest source in the wire form. The server test
+    /// `the_ingest_fixture_parses_on_both_sides` (server/src/ingest.rs) reads
+    /// the same file, so a field renamed on one side only fails a test.
+    const INGEST_FIXTURE: &str = include_str!("../../../server/src/ingest_fixture.json");
+
+    #[test]
+    fn the_ingest_fixture_parses_on_both_sides() {
+        let source: IngestSource = serde_json::from_str(INGEST_FIXTURE).unwrap();
+        assert_eq!(source.title, "Bees and wasps");
+        assert_eq!(source.path, "/sources/bees.md");
+        assert!(source.text.starts_with("Bees pollinate."));
+        assert!(source.truncated);
+        let fixture: serde_json::Value = serde_json::from_str(INGEST_FIXTURE).unwrap();
+        assert_eq!(serde_json::to_value(&source).unwrap(), fixture);
+    }
+
+    #[test]
+    fn query_request_omits_ingest_when_none() {
+        let json = serde_json::to_string(&bare_request()).unwrap();
+        assert!(!json.contains("ingest"), "{json}");
+    }
+
+    #[test]
+    fn query_request_carries_ingest_when_set() {
+        let mut req = bare_request();
+        req.ingest = Some(IngestSource {
+            title: "T".into(),
+            path: "/sources/t.md".into(),
+            text: "body".into(),
+            truncated: true,
+        });
+        let json: serde_json::Value = serde_json::to_value(&req).unwrap();
+        assert_eq!(json["ingest"]["title"], "T");
+        assert_eq!(json["ingest"]["text"], "body");
+        assert_eq!(json["ingest"]["truncated"], true);
+    }
+
+    #[test]
+    fn the_shared_proposal_fixture_parses_the_two_new_kinds() {
+        let r: AnswerResult = serde_json::from_str(&format!(
+            r#"{{"answer":"a","sources":[],"proposals":{PROPOSAL_FIXTURE}}}"#
+        ))
+        .unwrap();
+        assert_eq!(
+            &r.proposals[5..],
+            &[
+                ProposedAction::ReviseNote {
+                    path: "notes/idea.md".into(),
+                    old: "First line".into(),
+                    new: "Second line".into(),
+                },
+                ProposedAction::StampSources,
+            ]
+        );
+    }
+
     fn bare_request() -> QueryRequest {
         QueryRequest {
             vault_id: "v".into(),
@@ -532,6 +617,7 @@ mod tests {
             vault_context: None,
             allow_actions: false,
             lint: None,
+            ingest: None,
         }
     }
 
@@ -560,13 +646,11 @@ mod tests {
             r#"{{"answer":"a","sources":[],"proposals":{PROPOSAL_FIXTURE}}}"#
         ))
         .unwrap();
-        // The fixture also holds `revise_note` and `stamp_sources`, which the
-        // mirror enum does not know yet, so they count as dropped. Task 4 of
-        // the ingest plan adds the variants and replaces this with 0.
-        assert_eq!(r.proposals_dropped, 2, "the two new kinds are dropped");
+        assert_eq!(r.proposals_dropped, 0, "every kind of the fixture parses");
+        assert_eq!(r.proposals.len(), 7);
         assert_eq!(
-            r.proposals,
-            vec![
+            r.proposals[..5],
+            [
                 ProposedAction::CreateNote {
                     path: "notes/idea.md".into(),
                     text: "First line".into(),
@@ -604,6 +688,7 @@ mod tests {
             vault_context: None,
             allow_actions: false,
             lint: None,
+            ingest: None,
         };
         assert!(
             !serde_json::to_string(&req)

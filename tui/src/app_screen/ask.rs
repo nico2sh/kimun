@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use kimun_core::nfs::VaultPath;
 use kimun_core::{NoteVault, VaultAction};
 
 use crate::app_screen::panel_set::PanelSet;
@@ -211,8 +212,13 @@ fn action_notices(group: &ActionGroup, results: &[(usize, Result<(), String>)]) 
             | VaultAction::ReviseNote { path, .. } => {
                 notices.push(AppMessage::NoteReloadFromDisk(path.clone()));
             }
-            // Task 4/5 of the ingest plan give stamping its own notice.
-            VaultAction::StampSources => {}
+            // A stamp rewrites the frontmatter of notes this screen does not
+            // know by path, and the declaration is not at hand here, so the
+            // notice names the vault root: `Created` of the root refreshes
+            // the file list listing it.
+            VaultAction::StampSources => {
+                notices.push(AppMessage::FileOp(FileOp::Created(VaultPath::root())));
+            }
         }
     }
     notices
@@ -300,6 +306,25 @@ mod tests {
                 format!("reload {r}"),
             ]
         );
+    }
+
+    #[test]
+    fn action_notices_for_a_revise_and_a_stamp() {
+        let group = running(vec![
+            ProposedAction::ReviseNote {
+                path: "wiki/bees".into(),
+                old: "a".into(),
+                new: "b".into(),
+            },
+            ProposedAction::StampSources,
+        ]);
+        let bees = np("wiki/bees");
+        assert_eq!(
+            words(action_notices(&group, &[(0, Ok(())), (1, Ok(()))])),
+            vec![format!("reload {bees}"), "created /".to_string()]
+        );
+        // A failed stamp refreshes nothing.
+        assert!(words(action_notices(&group, &[(1, Err("boom".into()))])).is_empty());
     }
 
     #[test]

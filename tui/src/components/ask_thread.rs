@@ -725,6 +725,7 @@ impl ThreadPanel {
             turn_id,
             allow_actions: true,
             lint,
+            ingest: None,
             tx: tx.clone(),
         }));
     }

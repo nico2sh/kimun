@@ -587,6 +587,7 @@ impl AskView {
             // The GUI has no action card yet, so the server must not propose.
             allow_actions: false,
             lint: jobs::LintMode::Off,
+            ingest: None,
             tx: self.tx.clone(),
         }));
     }
