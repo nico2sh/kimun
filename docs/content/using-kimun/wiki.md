@@ -383,12 +383,13 @@ A URL or a note that you saved before is not saved again. The line of the card t
 When the first card ran, the follow-up turn starts by itself. Its title is `Ingest <name>: wiki changes`, with ` (already saved)` added when the page was saved before. Kimün sends the model the text of the source, up to 30,000 characters. If Kimün cut the text, the answer says so. The model proposes one group of up to 15 changes as cards. In a wiki, the group can hold these changes:
 
 - Updates to existing pages. A revise card shows `Revise <page>: "<old>" becomes "<new>"`. Each text is a short preview of about 60 characters. The preview shows the part of the text that changes.
+- Sources added to existing pages. An existing page that the source touches gets the source in its `sources` list. The card reads `Add "[[name]]" to sources on <page>`, where `name` is the name of the source.
 - New pages. A new page lists the source in its `sources` property.
 - A new date in `updated` on each page that it touches.
 - New pages added to the index.
 - A line added to the log.
 
-A revise fails with a plain message when the old text is missing, when it appears twice, or when the change would break the properties block of the page. The group stops at the first failure. An existing page does not get the source in its `sources` property, because that change would replace the whole list. The answer names the existing pages that need the source, so that you can add it yourself.
+A revise fails with a plain message when the old text is missing, when it appears twice, or when the change would break the properties block of the page. The group stops at the first failure. Ask never replaces a whole `sources` list. It adds one source at a time. A source that is already in the list is not added twice.
 
 If the source needs more than 15 changes, type `ingest` with the same source again. Kimün shows the first card again. Confirm it. Kimün does not save the source again, the line of the card reads `done (already saved)`, and the follow-up turn starts. The model then looks for the pages that already cite the source.
 
