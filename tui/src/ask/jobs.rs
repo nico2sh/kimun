@@ -5,12 +5,15 @@
 
 use std::sync::Arc;
 
-use kimun_core::{NoteVault, VaultAction};
+use kimun_core::{NoteVault, SaveSourceRequest};
+
+use crate::clip::{ClipDestination, ClipResult, FetchPolicy, clip_for_app};
 
 use crate::logic::message::{AppMessage, AppTx, AskData};
 use crate::server_client::{IngestSource, LintReport, RagClient};
 
-use super::actions::ActionGroup;
+use super::actions::{ActionGroup, ClientStep, ItemAction, ItemDone};
+use super::ingest::heading_or;
 use super::lint::{self, LINT_LIMIT, LINT_QUESTION, LintError};
 use super::role::note_role;
 use super::vault_context::BuiltContext;
@@ -181,19 +184,30 @@ async fn lint_report(
     }
 }
 
-/// Run the ticked actions of turn `turn_id` through core, in order, and stop at
-/// the first failure. Delivers one `AskData::ActionsDone` with a result for each
-/// item that ran; the items after a failure are absent. Every write goes through
-/// `NoteVault::apply_action`, which forces a backup and source protection.
+/// Run the ticked items of turn `turn_id` in order and stop at the first
+/// failure. Delivers one `AskData::ActionsDone` with a result for each item that
+/// ran; the items after a failure are absent. A vault action goes through
+/// `NoteVault::apply_action`, which forces a backup and source protection. A
+/// client step goes through the clip module or core's `save_source`.
 pub async fn run_actions(
     vault: Arc<NoteVault>,
     turn_id: u64,
-    items: Vec<(usize, VaultAction)>,
+    items: Vec<(usize, ItemAction)>,
     tx: AppTx,
+) {
+    run_actions_with(vault, turn_id, items, tx, &FetchPolicy::strict()).await;
+}
+
+async fn run_actions_with(
+    vault: Arc<NoteVault>,
+    turn_id: u64,
+    items: Vec<(usize, ItemAction)>,
+    tx: AppTx,
+    policy: &FetchPolicy,
 ) {
     let mut results = Vec::with_capacity(items.len());
     for (index, action) in items {
-        let result = vault.apply_action(&action).await.map_err(|e| e.to_string());
+        let result = run_item(&vault, &action, policy).await;
         let failed = result.is_err();
         results.push((index, result));
         if failed {
@@ -203,12 +217,71 @@ pub async fn run_actions(
     let _ = tx.send(AppMessage::Ask(AskData::ActionsDone { turn_id, results }));
 }
 
+async fn run_item(
+    vault: &NoteVault,
+    action: &ItemAction,
+    policy: &FetchPolicy,
+) -> Result<ItemDone, String> {
+    match action {
+        ItemAction::Vault(a) => vault
+            .apply_action(a)
+            .await
+            .map(|_| ItemDone::default())
+            .map_err(|e| e.to_string()),
+        ItemAction::Client(ClientStep::ClipSource { url }) => {
+            clip(vault, url, policy, &ClipDestination::Source).await
+        }
+        ItemAction::Client(ClientStep::ClipNote { url, folder }) => {
+            let dest = ClipDestination::Note {
+                folder: folder.clone(),
+            };
+            clip(vault, url, policy, &dest).await
+        }
+        ItemAction::Client(ClientStep::CopyToSources { from }) => {
+            let text = vault.get_note_text(from).await.map_err(|e| e.to_string())?;
+            // `save_source` stores this as `source_url`: the note's own path.
+            let saved = vault
+                .save_source(&SaveSourceRequest {
+                    url: from.to_string(),
+                    title: Some(heading_or(&text, from.get_clean_name())),
+                    content_type: "text/markdown".into(),
+                    markdown: text,
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(ItemDone {
+                saved: Some(saved),
+                already: false,
+            })
+        }
+    }
+}
+
+async fn clip(
+    vault: &NoteVault,
+    url: &str,
+    policy: &FetchPolicy,
+    destination: &ClipDestination,
+) -> Result<ItemDone, String> {
+    match clip_for_app(vault, url, policy, destination).await {
+        Ok(ClipResult::Saved(o)) => Ok(ItemDone {
+            saved: Some(o.path),
+            already: false,
+        }),
+        Ok(ClipResult::AlreadyClipped(path)) => Ok(ItemDone {
+            saved: Some(path),
+            already: true,
+        }),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 /// Start [`run_actions`] on the tokio runtime. The screen calls it with the items
 /// from `ActionGroup::begin`.
 pub fn spawn_run_actions(
     vault: Arc<NoteVault>,
     turn_id: u64,
-    items: Vec<(usize, VaultAction)>,
+    items: Vec<(usize, ItemAction)>,
     tx: AppTx,
 ) {
     tokio::spawn(run_actions(vault, turn_id, items, tx));
@@ -228,7 +301,7 @@ mod tests {
     };
     use crate::test_support::temp_vault;
     use kimun_core::nfs::VaultPath;
-    use kimun_core::{NoteVault, WikiInitOptions};
+    use kimun_core::{NoteVault, VaultAction, WikiInitOptions};
 
     fn chunk(name: &str, ordinal: usize) -> ChunkResult {
         ChunkResult {
@@ -689,7 +762,7 @@ mod tests {
 
     async fn done(
         rx: &mut tokio::sync::mpsc::UnboundedReceiver<AppMessage>,
-    ) -> (u64, Vec<(usize, Result<(), String>)>) {
+    ) -> (u64, Vec<(usize, Result<ItemDone, String>)>) {
         let Some(AppMessage::Ask(AskData::ActionsDone { turn_id, results })) = rx.recv().await
         else {
             panic!("expected ActionsDone");
@@ -704,31 +777,31 @@ mod tests {
         let items = vec![
             (
                 0,
-                VaultAction::CreateNote {
+                ItemAction::Vault(VaultAction::CreateNote {
                     path: np("a"),
                     text: "one".into(),
-                },
+                }),
             ),
             (
                 2,
-                VaultAction::AppendNote {
+                ItemAction::Vault(VaultAction::AppendNote {
                     path: np("a"),
                     text: "two".into(),
-                },
+                }),
             ),
             (
                 3,
-                VaultAction::RenameNote {
+                ItemAction::Vault(VaultAction::RenameNote {
                     from: np("a"),
                     to: np("taken"),
-                },
+                }),
             ),
             (
                 5,
-                VaultAction::CreateNote {
+                ItemAction::Vault(VaultAction::CreateNote {
                     path: np("never"),
                     text: "no".into(),
-                },
+                }),
             ),
         ];
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -751,10 +824,10 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let items = vec![(
             0,
-            VaultAction::AppendNote {
+            ItemAction::Vault(VaultAction::AppendNote {
                 path: np("n"),
                 text: "two".into(),
-            },
+            }),
         )];
         run_actions(vault, 1, items, tx).await;
         let (_, results) = done(&mut rx).await;
@@ -771,6 +844,137 @@ mod tests {
             }
         }
         assert!(count >= 1, "an append leaves a backup");
+    }
+
+    use crate::clip::test_server::{ok_page, serve};
+
+    fn page() -> String {
+        let para = "This is a long paragraph about the topic, with enough words to look like \
+                    real content, and a few commas, here and there. ";
+        format!(
+            "<html><head><title>My Post</title></head><body><article><h1>Big Heading</h1>\
+             <p>{p}</p><p>{p}</p></article></body></html>",
+            p = para.repeat(3)
+        )
+    }
+
+    async fn wiki_dir_vault() -> (tempfile::TempDir, Arc<NoteVault>) {
+        let (dir, vault) = dir_vault().await;
+        vault.wiki_init(WikiInitOptions::default()).await.unwrap();
+        (dir, vault)
+    }
+
+    async fn run_one(vault: &Arc<NoteVault>, step: ClientStep) -> Result<ItemDone, String> {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let items = vec![(0, ItemAction::Client(step))];
+        run_actions_with(vault.clone(), 1, items, tx, &FetchPolicy::for_tests()).await;
+        let (_, mut results) = done(&mut rx).await;
+        results.remove(0).1
+    }
+
+    #[tokio::test]
+    async fn run_actions_saves_a_clip_as_a_source_and_returns_the_path() {
+        let (_dir, vault) = wiki_dir_vault().await;
+        let server = serve(false, |_| vec![ok_page(&page())]);
+        let url = format!("{}/post", server.base);
+        let d = run_one(&vault, ClientStep::ClipSource { url: url.clone() })
+            .await
+            .unwrap();
+        assert!(!d.already);
+        let path = d.saved.unwrap();
+        assert!(path.to_bare_string().starts_with("/sources/"), "{path:?}");
+        let text = vault.get_note_text(&path).await.unwrap();
+        assert!(text.contains(&format!("source_url: {url}")), "{text}");
+    }
+
+    #[tokio::test]
+    async fn an_already_clipped_url_returns_the_existing_path_and_the_flag() {
+        let (_dir, vault) = wiki_dir_vault().await;
+        let server = serve(false, |_| vec![ok_page(&page())]);
+        let url = format!("{}/post", server.base);
+        let first = run_one(&vault, ClientStep::ClipSource { url: url.clone() })
+            .await
+            .unwrap();
+        let second = run_one(&vault, ClientStep::ClipSource { url })
+            .await
+            .unwrap();
+        assert!(second.already);
+        assert_eq!(second.saved, first.saved);
+        assert_eq!(server.accepted(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_clip_returns_the_plain_reason_and_stops_the_group() {
+        let (_dir, vault) = wiki_dir_vault().await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let items = vec![
+            (
+                0,
+                ItemAction::Client(ClientStep::ClipSource {
+                    url: "not a url".into(),
+                }),
+            ),
+            (
+                1,
+                ItemAction::Vault(VaultAction::CreateNote {
+                    path: np("never"),
+                    text: "no".into(),
+                }),
+            ),
+        ];
+        run_actions_with(vault.clone(), 1, items, tx, &FetchPolicy::for_tests()).await;
+        let (_, results) = done(&mut rx).await;
+        assert_eq!(results.len(), 1);
+        let reason = results[0].1.clone().unwrap_err();
+        assert!(
+            !reason.is_empty() && !reason.contains("ClipFailure"),
+            "{reason}"
+        );
+        assert!(!vault.exists(&np("never")).await);
+        // The strict policy refuses a local address, with a plain reason.
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let items = vec![(
+            0,
+            ItemAction::Client(ClientStep::ClipSource {
+                url: "https://127.0.0.1/x".into(),
+            }),
+        )];
+        run_actions(vault, 2, items, tx).await;
+        assert!(done(&mut rx).await.1[0].1.is_err());
+    }
+
+    #[tokio::test]
+    async fn copy_to_sources_saves_a_stamped_source_from_a_note() {
+        let (_dir, vault) = wiki_dir_vault().await;
+        let from = np("notes/idea");
+        vault
+            .create_note(&from, "# My Idea\n\nbody text")
+            .await
+            .unwrap();
+        let d = run_one(&vault, ClientStep::CopyToSources { from: from.clone() })
+            .await
+            .unwrap();
+        let path = d.saved.unwrap();
+        assert!(path.to_bare_string().starts_with("/sources/"), "{path:?}");
+        let text = vault.get_note_text(&path).await.unwrap();
+        assert!(text.contains(&format!("source_url: {from}")), "{text}");
+        assert!(text.contains("content_hash"), "{text}");
+        assert!(text.contains("body text"), "{text}");
+        // The original stays.
+        assert!(vault.exists(&from).await);
+    }
+
+    #[tokio::test]
+    async fn a_clip_note_goes_to_the_given_folder() {
+        let (_dir, vault) = wiki_dir_vault().await;
+        let server = serve(false, |_| vec![ok_page(&page())]);
+        let url = format!("{}/post", server.base);
+        let step = ClientStep::ClipNote {
+            url,
+            folder: VaultPath::new("/projects"),
+        };
+        let path = run_one(&vault, step).await.unwrap().saved.unwrap();
+        assert!(path.to_bare_string().starts_with("/projects/"), "{path:?}");
     }
 
     /// Answers with one create proposal and two dropped by the server.

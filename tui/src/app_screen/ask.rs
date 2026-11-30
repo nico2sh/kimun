@@ -10,7 +10,7 @@ use kimun_core::nfs::VaultPath;
 use kimun_core::{NoteVault, VaultAction};
 
 use crate::app_screen::panel_set::PanelSet;
-use crate::ask::actions::{ActionGroup, GroupState};
+use crate::ask::actions::{ActionGroup, GroupState, ItemAction, ItemDone};
 use crate::logic::ask_flow::{AskFlow, Transition};
 use crate::logic::message::{AppMessage, AppTx, AskData, FileOp};
 use crate::logic::nav::DrawerView;
@@ -181,19 +181,32 @@ impl AskCoordinator {
 /// existing note `Created` only refreshes a listing), a rename reports
 /// `FileOp::Renamed`. Mirrors `ActionGroup::finish`: nothing unless the group
 /// is `Running`, and nothing from the first failure on.
-fn action_notices(group: &ActionGroup, results: &[(usize, Result<(), String>)]) -> Vec<AppMessage> {
+fn action_notices(
+    group: &ActionGroup,
+    results: &[(usize, Result<ItemDone, String>)],
+) -> Vec<AppMessage> {
     if group.state != GroupState::Running {
         return Vec::new();
     }
     let mut notices = Vec::new();
     for (index, result) in results {
-        if result.is_err() {
+        let Ok(done) = result else {
             break;
-        }
+        };
         let Some(item) = group.items.get(*index) else {
             continue;
         };
-        match &item.action {
+        let action = match &item.action {
+            ItemAction::Vault(a) => a,
+            // A client step saved a note: the file list shows it.
+            ItemAction::Client(_) => {
+                if let Some(path) = &done.saved {
+                    notices.push(AppMessage::FileOp(FileOp::Created(path.clone())));
+                }
+                continue;
+            }
+        };
+        match action {
             VaultAction::CreateNote { path, .. } => {
                 notices.push(AppMessage::FileOp(FileOp::Created(path.clone())));
             }
@@ -269,7 +282,7 @@ mod tests {
         let group = running(vec![append("a")]);
         let a = np("a");
         assert_eq!(
-            words(action_notices(&group, &[(0, Ok(()))])),
+            words(action_notices(&group, &[(0, Ok(ItemDone::default()))])),
             vec![format!("reload {a}"), format!("created {a}")]
         );
     }
@@ -295,7 +308,7 @@ mod tests {
                 key: "k".into(),
             },
         ]);
-        let results: Vec<_> = (0..4).map(|i| (i, Ok(()))).collect();
+        let results: Vec<_> = (0..4).map(|i| (i, Ok(ItemDone::default()))).collect();
         let (c, old, new, s, r) = (np("c"), np("old"), np("new"), np("s"), np("r"));
         assert_eq!(
             words(action_notices(&group, &results)),
@@ -320,7 +333,10 @@ mod tests {
         ]);
         let bees = np("wiki/bees");
         assert_eq!(
-            words(action_notices(&group, &[(0, Ok(())), (1, Ok(()))])),
+            words(action_notices(
+                &group,
+                &[(0, Ok(ItemDone::default())), (1, Ok(ItemDone::default()))]
+            )),
             vec![format!("reload {bees}"), "created /".to_string()]
         );
         // A failed stamp refreshes nothing.
@@ -330,13 +346,17 @@ mod tests {
     #[test]
     fn a_failed_item_and_the_items_after_it_send_nothing() {
         let group = running(vec![append("a"), append("b"), append("c")]);
-        let results = vec![(0, Err("boom".to_string())), (1, Ok(())), (2, Ok(()))];
+        let results = vec![
+            (0, Err("boom".to_string())),
+            (1, Ok(ItemDone::default())),
+            (2, Ok(ItemDone::default())),
+        ];
         assert!(action_notices(&group, &results).is_empty());
     }
 
     #[test]
     fn a_group_that_is_not_running_sends_nothing() {
         let group = ActionGroup::from_proposals(vec![append("a")], 0).unwrap();
-        assert!(action_notices(&group, &[(0, Ok(()))]).is_empty());
+        assert!(action_notices(&group, &[(0, Ok(ItemDone::default()))]).is_empty());
     }
 }

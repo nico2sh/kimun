@@ -275,7 +275,7 @@ pub enum AskData {
     /// ran, in order, ending at the first failure.
     ActionsDone {
         turn_id: u64,
-        results: Vec<(usize, Result<(), String>)>,
+        results: Vec<(usize, Result<crate::ask::actions::ItemDone, String>)>,
     },
     /// The note text the source reader asked for. `None` = load failed.
     ReaderNote {
@@ -549,7 +549,10 @@ mod tests {
         });
         let _ = AppMessage::Ask(AskData::ActionsDone {
             turn_id: 3,
-            results: vec![(0, Ok(())), (1, Err("boom".to_string()))],
+            results: vec![
+                (0, Ok(crate::ask::actions::ItemDone::default())),
+                (1, Err("boom".to_string())),
+            ],
         });
         let _ = AppMessage::Ask(AskData::AnswerReady {
             turn_id: 2,

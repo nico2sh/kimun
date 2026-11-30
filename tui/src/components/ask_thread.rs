@@ -1070,6 +1070,7 @@ fn render_card(
         let (state, style) = match &item.state {
             ItemState::Pending => (String::new(), dim),
             ItemState::Done => ("  done".to_string(), dim),
+            ItemState::DoneAlready => ("  done (already saved)".to_string(), dim),
             ItemState::Failed(m) => (format!("  failed: {m}"), err),
             ItemState::NotRun => ("  not run".to_string(), dim),
         };
@@ -1374,7 +1375,7 @@ mod tests {
         let (mut p, id) = panel_with_running_group();
         p.handle_data(AskData::ActionsDone {
             turn_id: id,
-            results: vec![(0, Ok(()))],
+            results: vec![(0, Ok(crate::ask::actions::ItemDone::default()))],
         });
         let group = p.thread().turns()[0].actions.as_ref().unwrap();
         assert_eq!(group.state, GroupState::Finished);
@@ -1387,7 +1388,7 @@ mod tests {
         let (mut p, id) = panel_with_running_group();
         p.handle_data(AskData::ActionsDone {
             turn_id: id + 100,
-            results: vec![(0, Ok(()))],
+            results: vec![(0, Ok(crate::ask::actions::ItemDone::default()))],
         });
         let group = p.thread().turns()[0].actions.as_ref().unwrap();
         assert_eq!(group.state, GroupState::Running);
@@ -2172,7 +2173,10 @@ mod tests {
                 .complete(id, "answer".into(), vec![], Some(group));
             p.handle_data(AskData::ActionsDone {
                 turn_id: id,
-                results: vec![(0, Ok(())), (1, Err("boom".into()))],
+                results: vec![
+                    (0, Ok(crate::ask::actions::ItemDone::default())),
+                    (1, Err("boom".into())),
+                ],
             });
             assert!(has(&mut p, "done"));
             assert!(has(&mut p, "failed: boom"));

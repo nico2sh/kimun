@@ -1,5 +1,6 @@
 pub mod actions;
 pub mod citations;
+pub mod ingest;
 pub mod jobs;
 pub mod lint;
 pub mod locate;
@@ -250,7 +251,11 @@ impl Thread {
 
     /// Record the outcome of the action group of turn `id`. Returns `false`
     /// for a turn that no longer exists or has no group.
-    pub fn finish_actions(&mut self, id: u64, results: Vec<(usize, Result<(), String>)>) -> bool {
+    pub fn finish_actions(
+        &mut self,
+        id: u64,
+        results: Vec<(usize, Result<actions::ItemDone, String>)>,
+    ) -> bool {
         let Some(group) = self
             .turns
             .iter_mut()
@@ -429,7 +434,9 @@ mod tests {
             turn.actions.as_ref().unwrap().state,
             actions::GroupState::Running
         );
-        t.group_mut(id).unwrap().finish(vec![(0, Ok(()))]);
+        t.group_mut(id)
+            .unwrap()
+            .finish(vec![(0, Ok(actions::ItemDone::default()))]);
         assert!(t.regenerate(id).is_some(), "a finished group allows it");
     }
 

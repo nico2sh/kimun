@@ -14,18 +14,61 @@ use crate::server_client::ProposedAction;
 pub enum ItemState {
     Pending,
     Done,
+    /// Done, and the page was saved before. Nothing was fetched.
+    DoneAlready,
     Failed(String),
     /// Skipped: an earlier action failed, or the item was not ticked.
     NotRun,
 }
 
+/// A step that only the frontend can run: it fetches a page or copies a note
+/// through the clip module and core, and no vault action stands for it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClientStep {
+    /// Save the page at `url` as a wiki source.
+    ClipSource { url: String },
+    /// Save the page at `url` as a plain note in `folder`.
+    ClipNote { url: String, folder: VaultPath },
+    /// Copy the note `from` into the sources folder.
+    CopyToSources { from: VaultPath },
+}
+
+/// What one card item runs: a core action or a client step.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ItemAction {
+    Vault(VaultAction),
+    Client(ClientStep),
+}
+
+impl ItemAction {
+    /// The core action, for a test that reads one.
+    #[cfg(test)]
+    fn into_vault(self) -> VaultAction {
+        match self {
+            ItemAction::Vault(a) => a,
+            ItemAction::Client(c) => panic!("{c:?}"),
+        }
+    }
+}
+
+/// What an item that ran leaves behind.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ItemDone {
+    /// The note a client step saved.
+    pub saved: Option<VaultPath>,
+    /// The page was already saved: nothing was fetched.
+    pub already: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActionItem {
-    pub action: VaultAction,
+    pub action: ItemAction,
     /// Plain words for the card, such as `Create notes/idea: "First line"`.
     pub label: String,
     pub ticked: bool,
     pub state: ItemState,
+    /// The note a client step saved, once the item is done.
+    pub saved: Option<VaultPath>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -196,9 +239,10 @@ impl ActionGroup {
             .filter_map(convert)
             .map(|action| ActionItem {
                 label: label(&action),
-                action,
+                action: ItemAction::Vault(action),
                 ticked: true,
                 state: ItemState::Pending,
+                saved: None,
             })
             .collect();
         let dropped = server_dropped + (total - items.len());
@@ -210,6 +254,21 @@ impl ActionGroup {
             dropped,
             state: GroupState::Open,
         })
+    }
+
+    /// A group of one client step, ticked, for the ingest flow.
+    pub fn client(step: ClientStep, label: String) -> ActionGroup {
+        ActionGroup {
+            items: vec![ActionItem {
+                action: ItemAction::Client(step),
+                label,
+                ticked: true,
+                state: ItemState::Pending,
+                saved: None,
+            }],
+            dropped: 0,
+            state: GroupState::Open,
+        }
     }
 
     /// Flips one item. Ignored for an index out of range or a group that is
@@ -232,7 +291,7 @@ impl ActionGroup {
     /// The ticked items with their index, and the group becomes `Running`.
     /// Returns `None` unless the group is `Open`, so a double press runs once,
     /// and `None` for a group with no item, which has nothing to confirm.
-    pub fn begin(&mut self) -> Option<Vec<(usize, VaultAction)>> {
+    pub fn begin(&mut self) -> Option<Vec<(usize, ItemAction)>> {
         if self.state != GroupState::Open || self.items.is_empty() {
             return None;
         }
@@ -251,7 +310,7 @@ impl ActionGroup {
     /// ticked item `NotRun`. An unticked item is `NotRun` too.
     /// Ignored unless the group is `Running`, so a repeat cannot overwrite the
     /// real results.
-    pub fn finish(&mut self, results: Vec<(usize, Result<(), String>)>) {
+    pub fn finish(&mut self, results: Vec<(usize, Result<ItemDone, String>)>) {
         if self.state != GroupState::Running {
             return;
         }
@@ -267,7 +326,14 @@ impl ActionGroup {
                 continue;
             }
             match result {
-                Ok(()) => item.state = ItemState::Done,
+                Ok(done) => {
+                    item.state = if done.already {
+                        ItemState::DoneAlready
+                    } else {
+                        ItemState::Done
+                    };
+                    item.saved = done.saved;
+                }
                 Err(e) => {
                     item.state = ItemState::Failed(e);
                     failed = true;
@@ -310,6 +376,7 @@ mod tests {
             .items
             .remove(0)
             .action
+            .into_vault()
     }
 
     fn note(s: &str) -> VaultPath {
@@ -503,7 +570,11 @@ mod tests {
         g.toggle(3);
         let run = g.begin().unwrap();
         assert_eq!(run.len(), 3);
-        g.finish(vec![(0, Ok(())), (1, Err("boom".into())), (2, Ok(()))]);
+        g.finish(vec![
+            (0, Ok(ItemDone::default())),
+            (1, Err("boom".into())),
+            (2, Ok(ItemDone::default())),
+        ]);
         assert_eq!(g.items[0].state, ItemState::Done);
         assert_eq!(g.items[1].state, ItemState::Failed("boom".into()));
         assert_eq!(g.items[2].state, ItemState::NotRun);
@@ -580,12 +651,42 @@ mod tests {
     #[test]
     fn finish_is_ignored_unless_the_group_is_running() {
         let mut g = group(1);
-        g.finish(vec![(0, Ok(()))]);
+        g.finish(vec![(0, Ok(ItemDone::default()))]);
         assert_eq!(g.state, GroupState::Open);
         assert_eq!(g.items[0].state, ItemState::Pending);
         g.begin();
         g.finish(vec![(0, Err("boom".into()))]);
-        g.finish(vec![(0, Ok(()))]);
+        g.finish(vec![(0, Ok(ItemDone::default()))]);
         assert_eq!(g.items[0].state, ItemState::Failed("boom".into()));
+    }
+
+    #[test]
+    fn a_client_group_has_one_ticked_item() {
+        let step = ClientStep::ClipSource {
+            url: "https://a.example/x".into(),
+        };
+        let mut g = ActionGroup::client(step.clone(), "Save it".into());
+        assert_eq!(g.items.len(), 1);
+        assert_eq!(g.dropped, 0);
+        assert_eq!(g.state, GroupState::Open);
+        assert!(g.items[0].ticked);
+        assert_eq!(g.items[0].state, ItemState::Pending);
+        assert_eq!(g.items[0].label, "Save it");
+        let run = g.begin().unwrap();
+        assert_eq!(run, vec![(0, ItemAction::Client(step))]);
+    }
+
+    #[test]
+    fn finish_keeps_the_saved_path() {
+        let mut g =
+            ActionGroup::client(ClientStep::CopyToSources { from: note("a") }, "Copy".into());
+        g.begin();
+        let done = ItemDone {
+            saved: Some(note("sources/a")),
+            already: true,
+        };
+        g.finish(vec![(0, Ok(done))]);
+        assert_eq!(g.items[0].state, ItemState::DoneAlready);
+        assert_eq!(g.items[0].saved, Some(note("sources/a")));
     }
 }
