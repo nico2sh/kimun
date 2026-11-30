@@ -1288,9 +1288,11 @@ impl EditorScreen {
                         return;
                     }
                 }
+                let key_bindings = self.settings.read().unwrap().key_bindings.clone();
                 self.present_overlay(Box::new(ActiveDialog::properties(
                     path,
                     self.vault.clone(),
+                    &key_bindings,
                     tx,
                 )));
             }

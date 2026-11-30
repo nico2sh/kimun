@@ -18,6 +18,9 @@ use crate::components::event_state::EventState;
 use crate::components::key_picker::{KeyPicker, PickerOutcome};
 use crate::components::panel::{ModalSpec, modal_chrome};
 use crate::components::single_line_input::{InputOutcome, SingleLineInput};
+use crate::keys::key_combo::KeyCombo;
+use crate::keys::{KeyBindings, key_event_to_combo};
+use crate::logic::actions::ActionShortcuts;
 #[cfg(test)]
 use crate::logic::message::OverlayData;
 use crate::logic::message::{AppMessage, AppTx};
@@ -52,12 +55,22 @@ pub struct PropertiesDialog {
     /// (old, new) of a rename sent with the in-flight write: if the set
     /// after it fails, the rename already landed and the list must reload.
     pending_rename: Option<(String, String)>,
+    /// The combos bound to `FollowLink`, taken from the user's key bindings
+    /// when the dialog opens (so a rebinding is followed; empty when the user
+    /// unbound it, and then only the double-click follows).
+    follow_keys: Vec<KeyCombo>,
+    /// The bound key as the footer shows it.
+    follow_label: Option<String>,
+    /// Rects of the pick-list rows from the last render.
+    pick_rects: Vec<(Rect, usize)>,
     pub(crate) error: Option<String>,
 }
 
 enum Mode {
     List,
     ConfirmDelete(String),
+    /// Several links in the selected row: the targets, and the highlighted one.
+    Pick(Vec<String>, usize),
     Form(Box<FormUi>),
 }
 
@@ -80,8 +93,14 @@ const TYPE_COL: usize = 9;
 // ---------------------------------------------------------------------------
 
 impl PropertiesDialog {
-    pub fn new(path: VaultPath, vault: Arc<NoteVault>, tx: &AppTx) -> Self {
+    pub fn new(
+        path: VaultPath,
+        vault: Arc<NoteVault>,
+        key_bindings: &KeyBindings,
+        tx: &AppTx,
+    ) -> Self {
         let mut d = Self::new_unloaded(path, vault);
+        d.set_follow_keys(key_bindings);
         d.reload(tx);
         super::spawn_property_keys(d.vault.clone(), tx);
         d
@@ -104,10 +123,61 @@ impl PropertiesDialog {
             known_keys: Vec::new(),
             row_rects: Vec::new(),
             pending_rename: None,
+            follow_keys: Vec::new(),
+            follow_label: None,
+            pick_rects: Vec::new(),
             error: None,
         };
         d.sync_buttons();
         d
+    }
+
+    pub(crate) fn set_follow_keys(&mut self, key_bindings: &KeyBindings) {
+        self.follow_keys = key_bindings.combos_for(&ActionShortcuts::FollowLink);
+        self.follow_label = key_bindings.first_combo_for(&ActionShortcuts::FollowLink);
+    }
+
+    /// The link targets of the selected row (empty while loading or on a
+    /// read-only dialog).
+    fn selected_links(&self) -> Vec<String> {
+        if self.loading || self.read_only() {
+            return Vec::new();
+        }
+        self.entries
+            .get(self.selected)
+            .map(props::row_links)
+            .unwrap_or_default()
+    }
+
+    /// Follow the selected row: one link goes at once, several open the pick
+    /// list, none does nothing. Returns whether anything happened.
+    fn follow_selected(&mut self, tx: &AppTx) -> bool {
+        if self.busy {
+            return false;
+        }
+        let mut links = self.selected_links();
+        match links.len() {
+            0 => false,
+            1 => {
+                self.send_follow(links.remove(0), tx);
+                true
+            }
+            _ => {
+                self.mode = Mode::Pick(links, 0);
+                true
+            }
+        }
+    }
+
+    fn send_follow(&self, target: String, tx: &AppTx) {
+        // The dialog closes first; the follow then runs on the editor the
+        // dialog was opened over, exactly as a followed link in the note.
+        tx.send(AppMessage::CloseOverlay).ok();
+        tx.send(AppMessage::FollowLink {
+            target,
+            kind: kimun_core::note::scan::LinkSpanKind::WikiLink,
+        })
+        .ok();
     }
 
     fn reload(&mut self, tx: &AppTx) {
@@ -308,9 +378,14 @@ impl PropertiesDialog {
                 }
                 return EventState::Consumed;
             }
+            Mode::Pick(..) => return self.handle_pick_key(key, tx),
             Mode::List => {}
         }
         self.error = None;
+        if key_event_to_combo(&key).is_some_and(|c| self.follow_keys.contains(&c)) {
+            self.follow_selected(tx);
+            return EventState::Consumed;
+        }
         let can_write = self.can_write();
         match key.code {
             KeyCode::Esc if !self.busy => {
@@ -350,9 +425,41 @@ impl PropertiesDialog {
         EventState::Consumed
     }
 
+    fn handle_pick_key(&mut self, key: KeyEvent, tx: &AppTx) -> EventState {
+        let Mode::Pick(targets, sel) = &mut self.mode else {
+            return EventState::Consumed;
+        };
+        match key.code {
+            KeyCode::Esc => self.mode = Mode::List,
+            KeyCode::Up | KeyCode::Char('k') => *sel = sel.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => {
+                *sel = (*sel + 1).min(targets.len().saturating_sub(1));
+            }
+            KeyCode::Enter => {
+                let target = targets[*sel].clone();
+                self.send_follow(target, tx);
+            }
+            _ => {}
+        }
+        EventState::Consumed
+    }
+
     pub fn handle_mouse(&mut self, ev: &MouseEvent, tx: &AppTx) -> EventState {
         if let Mode::Form(_) = self.mode {
             return self.handle_form_mouse(ev, tx);
+        }
+        if let Mode::Pick(targets, _) = &self.mode {
+            if let MouseEventKind::Down(MouseButton::Left) = ev.kind {
+                let pos = Position {
+                    x: ev.column,
+                    y: ev.row,
+                };
+                if let Some(&(_, i)) = self.pick_rects.iter().find(|(r, _)| r.contains(pos)) {
+                    let target = targets[i].clone();
+                    self.send_follow(target, tx);
+                }
+            }
+            return EventState::Consumed;
         }
         match ev.kind {
             MouseEventKind::ScrollDown => self.select_next(),
@@ -380,6 +487,11 @@ impl PropertiesDialog {
                     let again = self.selected == i;
                     self.selected = i;
                     self.focus = ListFocus::Rows;
+                    // On a row with a link the second click follows it, as the
+                    // editor does; every other row still edits.
+                    if again && self.follow_selected(tx) {
+                        return EventState::Consumed;
+                    }
                     if again && self.can_write() {
                         self.open_edit();
                     }
@@ -443,11 +555,16 @@ impl PropertiesDialog {
             },
         );
         self.row_rects.clear();
+        self.pick_rects.clear();
         if inner.height < 4 {
             return;
         }
         if let Mode::Form(_) = self.mode {
             self.render_form(f, inner, theme);
+            return;
+        }
+        if let Mode::Pick(..) = self.mode {
+            self.render_pick(f, inner, theme);
             return;
         }
         let bg = theme.bg_panel.to_ratatui();
@@ -510,6 +627,27 @@ impl PropertiesDialog {
                 let r = row_at(1 + n as u16);
                 f.render_widget(Paragraph::new(text).style(style), r);
                 self.row_rects.push((r, i));
+                if !props::row_links(&self.entries[i]).is_empty() {
+                    // The value cell is the click target; an unselected row
+                    // also shows it in the action colour (no underline).
+                    let vx = r.x + (2 + KEY_COL + 1 + TYPE_COL + 1) as u16;
+                    let vw = (r.x + r.width).saturating_sub(vx).min(value.width() as u16);
+                    let cell = Rect {
+                        x: vx,
+                        width: vw,
+                        ..r
+                    };
+                    if i != self.selected {
+                        f.render_widget(
+                            Paragraph::new(fit(&value, value_w)).style(theme.action().bg(bg)),
+                            Rect {
+                                width: value_w.min(cell.width as usize) as u16,
+                                ..cell
+                            },
+                        );
+                    }
+                    crate::components::clickable::register(cell);
+                }
             }
         }
 
@@ -537,9 +675,55 @@ impl PropertiesDialog {
         } else {
             self.buttons.render(f, brow, theme);
         }
+        // The footer is 58 columns: on a row with a link the follow key takes
+        // the place of "a add · d delete" (the buttons above show those).
+        let hint = match self
+            .follow_label
+            .as_ref()
+            .filter(|_| !self.selected_links().is_empty())
+        {
+            Some(label) => format!("  ↑↓ select · Enter edit · {label} follow · Esc close"),
+            None => "  ↑↓ select · Enter edit · a add · d delete · Esc close".to_string(),
+        };
+        f.render_widget(Paragraph::new(hint).style(gray), row_at(footer_row));
+    }
+
+    fn render_pick(&mut self, f: &mut Frame, inner: Rect, theme: &Theme) {
+        let Mode::Pick(targets, sel) = &self.mode else {
+            return;
+        };
+        let bg = theme.bg_panel.to_ratatui();
+        let gray = Style::default().fg(theme.gray.to_ratatui()).bg(bg);
+        let row_at = |i: u16| Rect {
+            x: inner.x,
+            y: inner.y + i,
+            width: inner.width,
+            height: 1,
+        };
         f.render_widget(
-            Paragraph::new("  ↑↓ select · Enter edit · a add · d delete · Esc close").style(gray),
-            row_at(footer_row),
+            Paragraph::new("  Follow which link?").style(gray),
+            row_at(0),
+        );
+        let max = (inner.height as usize).saturating_sub(3);
+        let first = (*sel + 1).saturating_sub(max);
+        for (n, i) in (first..targets.len()).take(max).enumerate() {
+            let r = row_at(1 + n as u16);
+            let marker = if i == *sel { "▶ " } else { "  " };
+            let style = if i == *sel {
+                Style::default()
+                    .fg(theme.selection_fg.to_ratatui())
+                    .bg(theme.selection_bg.to_ratatui())
+            } else {
+                theme.action().bg(bg)
+            };
+            let text = fit(&format!("{marker}{}", targets[i]), r.width as usize);
+            f.render_widget(Paragraph::new(text).style(style), r);
+            crate::components::clickable::register(r);
+            self.pick_rects.push((r, i));
+        }
+        f.render_widget(
+            Paragraph::new("  ↑↓ select · Enter follow · Esc back").style(gray),
+            row_at(inner.height - 1),
         );
     }
 }
@@ -1158,6 +1342,211 @@ mod tests {
         assert_eq!(d.selected, 2, "stops at the end");
         d.handle_key(k(KeyCode::Char('k')), &tx);
         assert_eq!(d.selected, 1);
+    }
+
+    // ---- following a [[link]] in a value ----
+
+    fn bound(strike: crate::keys::key_strike::KeyStrike) -> KeyBindings {
+        let mut kb = KeyBindings::empty();
+        kb.batch_add()
+            .with_ctrl()
+            .add(strike, ActionShortcuts::FollowLink);
+        kb
+    }
+
+    fn ctrl(c: char) -> KeyEvent {
+        KeyEvent::new(
+            KeyCode::Char(c),
+            ratatui::crossterm::event::KeyModifiers::CONTROL,
+        )
+    }
+
+    fn link_rows() -> Vec<PropertyEntry> {
+        vec![
+            ("title".into(), Some(PropertyValue::Text("plain".into()))),
+            (
+                "sources".into(),
+                Some(PropertyValue::Text("[[guide]]".into())),
+            ),
+            (
+                "related".into(),
+                Some(PropertyValue::List(vec![
+                    "[[a]]".into(),
+                    "[[b|bee]]".into(),
+                ])),
+            ),
+            (
+                "due".into(),
+                Some(PropertyValue::Date("2026-01-01".parse().unwrap())),
+            ),
+        ]
+    }
+
+    async fn link_dialog(
+        kb: &KeyBindings,
+    ) -> (
+        PropertiesDialog,
+        AppTx,
+        tokio::sync::mpsc::UnboundedReceiver<AppMessage>,
+    ) {
+        let (mut d, tx, rx) = dialog_with(link_rows()).await;
+        d.set_follow_keys(kb);
+        (d, tx, rx)
+    }
+
+    fn drain(rx: &mut tokio::sync::mpsc::UnboundedReceiver<AppMessage>) -> Vec<AppMessage> {
+        let mut out = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            out.push(m);
+        }
+        out
+    }
+
+    fn follows(msgs: &[AppMessage]) -> Vec<String> {
+        msgs.iter()
+            .filter_map(|m| match m {
+                AppMessage::FollowLink { target, kind } => {
+                    assert!(matches!(
+                        kind,
+                        kimun_core::note::scan::LinkSpanKind::WikiLink
+                    ));
+                    Some(target.clone())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn closes(msgs: &[AppMessage]) -> bool {
+        msgs.iter().any(|m| matches!(m, AppMessage::CloseOverlay))
+    }
+
+    #[tokio::test]
+    async fn the_bound_follow_key_on_a_row_with_one_link_sends_follow_link_and_closes() {
+        let (mut d, tx, mut rx) =
+            link_dialog(&bound(crate::keys::key_strike::KeyStrike::KeyU)).await;
+        d.selected = 1;
+        d.handle_key(ctrl('u'), &tx);
+        let msgs = drain(&mut rx);
+        assert_eq!(follows(&msgs), vec!["guide".to_string()]);
+        assert!(closes(&msgs));
+    }
+
+    #[tokio::test]
+    async fn a_rebound_follow_key_is_used_and_the_old_key_is_not() {
+        let (mut d, tx, mut rx) =
+            link_dialog(&bound(crate::keys::key_strike::KeyStrike::KeyL)).await;
+        d.selected = 1;
+        d.handle_key(ctrl('u'), &tx);
+        assert!(drain(&mut rx).is_empty(), "the old key must do nothing");
+        d.handle_key(ctrl('l'), &tx);
+        assert_eq!(follows(&drain(&mut rx)), vec!["guide".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn a_row_with_no_link_ignores_the_follow_key() {
+        let (mut d, tx, mut rx) =
+            link_dialog(&bound(crate::keys::key_strike::KeyStrike::KeyU)).await;
+        d.selected = 0;
+        d.handle_key(ctrl('u'), &tx);
+        assert!(drain(&mut rx).is_empty());
+        assert!(matches!(d.mode, Mode::List));
+    }
+
+    #[tokio::test]
+    async fn a_row_of_type_date_is_not_followable() {
+        let (mut d, tx, mut rx) =
+            link_dialog(&bound(crate::keys::key_strike::KeyStrike::KeyU)).await;
+        d.selected = 3;
+        d.handle_key(ctrl('u'), &tx);
+        assert!(drain(&mut rx).is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_row_with_several_links_opens_a_pick_list() {
+        let (mut d, tx, mut rx) =
+            link_dialog(&bound(crate::keys::key_strike::KeyStrike::KeyU)).await;
+        d.selected = 2;
+        d.handle_key(ctrl('u'), &tx);
+        assert!(drain(&mut rx).is_empty(), "nothing is sent before a choice");
+        assert!(matches!(&d.mode, Mode::Pick(t, 0) if t == &["a", "b"]));
+        draw(&mut d);
+    }
+
+    #[tokio::test]
+    async fn the_pick_list_follows_the_chosen_link_and_esc_returns() {
+        let (mut d, tx, mut rx) =
+            link_dialog(&bound(crate::keys::key_strike::KeyStrike::KeyU)).await;
+        d.selected = 2;
+        d.handle_key(ctrl('u'), &tx);
+        d.handle_key(k(KeyCode::Esc), &tx);
+        assert!(matches!(d.mode, Mode::List));
+        assert!(drain(&mut rx).is_empty(), "Esc returns without closing");
+        d.handle_key(ctrl('u'), &tx);
+        d.handle_key(k(KeyCode::Down), &tx);
+        d.handle_key(k(KeyCode::Down), &tx);
+        d.handle_key(k(KeyCode::Enter), &tx);
+        let msgs = drain(&mut rx);
+        assert_eq!(follows(&msgs), vec!["b".to_string()]);
+        assert!(closes(&msgs));
+    }
+
+    #[tokio::test]
+    async fn a_double_click_on_a_row_with_a_link_follows_it() {
+        let (mut d, tx, mut rx) = link_dialog(&KeyBindings::empty()).await;
+        draw(&mut d);
+        let (x, y) = d.row_origin(1).unwrap();
+        d.handle_mouse(&mouse(x + 1, y), &tx);
+        assert!(drain(&mut rx).is_empty(), "the first click only selects");
+        d.handle_mouse(&mouse(x + 1, y), &tx);
+        assert_eq!(follows(&drain(&mut rx)), vec!["guide".to_string()]);
+        assert!(matches!(d.mode, Mode::List), "no edit form opens");
+    }
+
+    #[tokio::test]
+    async fn the_follow_key_does_nothing_in_the_form_and_in_the_delete_confirmation() {
+        let (mut d, tx, mut rx) =
+            link_dialog(&bound(crate::keys::key_strike::KeyStrike::KeyU)).await;
+        d.selected = 1;
+        d.handle_key(k(KeyCode::Char('e')), &tx);
+        assert!(matches!(d.mode, Mode::Form(_)));
+        d.handle_key(ctrl('u'), &tx);
+        assert!(matches!(d.mode, Mode::Form(_)));
+        assert!(follows(&drain(&mut rx)).is_empty());
+        d.mode = Mode::List;
+        d.handle_key(k(KeyCode::Char('d')), &tx);
+        assert!(matches!(d.mode, Mode::ConfirmDelete(_)));
+        d.handle_key(ctrl('u'), &tx);
+        assert!(follows(&drain(&mut rx)).is_empty());
+        assert!(!d.busy, "the key must not confirm the delete");
+    }
+
+    fn screen(d: &mut PropertiesDialog) -> String {
+        let theme = Theme::gruvbox_dark();
+        let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        t.draw(|f| d.render(f, f.area(), &theme)).unwrap();
+        let buf = t.backend().buffer().clone();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[tokio::test]
+    async fn the_footer_hint_shows_the_bound_key_only_for_a_row_with_a_link() {
+        let (mut d, _tx, _rx) = link_dialog(&bound(crate::keys::key_strike::KeyStrike::KeyL)).await;
+        d.selected = 1;
+        assert!(
+            screen(&mut d).contains("ctrl&L follow"),
+            "{}",
+            screen(&mut d)
+        );
+        d.selected = 0;
+        assert!(!screen(&mut d).contains("follow"));
     }
 
     #[tokio::test]
