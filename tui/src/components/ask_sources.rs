@@ -807,9 +807,14 @@ fn source_row(rank: usize, source: &AskSource, theme: &Theme) -> RichRow {
     let rank_style = Style::default()
         .fg(theme.accent.to_ratatui())
         .add_modifier(Modifier::BOLD);
-    let pct = format!("{}%", score_percent(source.score));
+    // A lint review row names a page the answer only explains: it has no
+    // heading, no text and no score. It shows the note's name and no
+    // similarity.
+    let review = source.heading.is_empty() && source.text.is_empty() && source.score == 0.0;
 
-    let mut row = if source.heading.is_empty() {
+    let mut row = if review {
+        RichRow::new(rank.to_string(), source.path.get_clean_name()).title_style(bold)
+    } else if source.heading.is_empty() {
         // A bare-date chunk (empty heading) shows just the date as its title,
         // in the date color, so there is no dangling separator.
         match &source.date {
@@ -825,8 +830,10 @@ fn source_row(rank: usize, source: &AskSource, theme: &Theme) -> RichRow {
     };
     row = row
         .glyph_style(rank_style)
-        .meta(pct)
         .filename(source.path.to_string());
+    if !review {
+        row = row.meta(format!("{}%", score_percent(source.score)));
+    }
     // The role word sits dim after the path. A row with no role is unchanged.
     match source.role {
         Some(role) => row.tag(role.label()),
@@ -1564,6 +1571,52 @@ mod tests {
                 "{source:?}"
             );
         }
+    }
+
+    /// A lint review row (a page the answer only names: no heading, no text,
+    /// no score) shows the note's name as its title and no similarity.
+    #[test]
+    fn a_review_row_shows_the_note_name_and_no_score() {
+        let theme = Theme::default();
+        let review = source("wiki/honey-bees.md", "", 0.0, "");
+        let buf = row_buffer(source_row(3, &review, &theme).into_list_item(&theme));
+        let title: String = (0..buf.area.width).map(|x| buf[(x, 0)].symbol()).collect();
+        assert!(title.contains("honey-bees"), "{title}");
+        assert!(!title.contains('%'), "{title}");
+        // A real source with an empty heading keeps its score.
+        let real = source("wiki/bees.md", "", 0.42, "body");
+        let buf = row_buffer(source_row(1, &real, &theme).into_list_item(&theme));
+        let title: String = (0..buf.area.width).map(|x| buf[(x, 0)].symbol()).collect();
+        assert!(title.contains("42%"), "{title}");
+    }
+
+    /// A review row opens like any source, with `o` and a double-click.
+    #[tokio::test]
+    async fn a_review_row_opens_with_o_and_a_double_click() {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut p = test_panel().await;
+        p.set_turn(1, vec![source("wiki/honey.md", "", 0.0, "")], &noop_tx());
+        p.settle().await;
+        let opened = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<AppMessage>| {
+            crate::test_support::drain(rx)
+                .into_iter()
+                .find_map(|e| match e {
+                    AppMessage::OpenPath { path, .. } => Some(path),
+                    _ => None,
+                })
+        };
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        p.handle_input(&InputEvent::Key(key(KeyCode::Char('o'))), &tx);
+        assert_eq!(opened(&mut rx), Some(VaultPath::new("wiki/honey.md")));
+        let theme = crate::settings::themes::Theme::default();
+        let mut t = Terminal::new(TestBackend::new(40, 20)).unwrap();
+        t.draw(|f| p.render(f, f.area(), &theme, true)).unwrap();
+        let (x, y) = crate::test_support::find_text(t.backend().buffer(), "honey")
+            .expect("the review row is drawn");
+        let press = crate::test_support::mouse_down_at(x, y);
+        p.handle_input(&press, &tx);
+        p.handle_input(&press, &tx);
+        assert_eq!(opened(&mut rx), Some(VaultPath::new("wiki/honey.md")));
     }
 
     #[test]

@@ -175,14 +175,55 @@ fn preview(text: &str) -> String {
 /// Widest `old` or `new` text of a revise label, in terminal cells.
 const REVISE_CELLS: usize = 60;
 
-/// The text of a revise on one line: every line break becomes a space, and the
-/// result is cut to [`REVISE_CELLS`] on a character boundary, with `…` last.
-fn flat_cut(text: &str) -> String {
-    let flat: String = text
-        .chars()
+/// Characters of shared text a revise preview keeps on each side of the
+/// change.
+const REVISE_CONTEXT: usize = 10;
+
+/// A revise text on one line: every line break becomes a space.
+fn flatten(text: &str) -> Vec<char> {
+    text.chars()
         .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
-        .collect();
-    truncate_cells(&flat, REVISE_CELLS).into_owned()
+        .collect()
+}
+
+/// The `old` and `new` previews of a revise. The text both share at the start
+/// and at the end is removed first, except [`REVISE_CONTEXT`] characters on
+/// each side of the change, and `…` marks a side that was cut. Each preview is
+/// then cut to [`REVISE_CELLS`] on a character boundary, with `…` last. So a
+/// change deep in a long text still shows in both previews. Equal texts show
+/// the plain cut of both.
+fn revise_previews(old: &str, new: &str) -> (String, String) {
+    let (old, new) = (flatten(old), flatten(new));
+    let cut = |chars: &[char]| {
+        let text: String = chars.iter().collect();
+        truncate_cells(&text, REVISE_CELLS).into_owned()
+    };
+    if old == new {
+        return (cut(&old), cut(&new));
+    }
+    let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    let room = old.len().min(new.len()) - prefix;
+    let suffix = old
+        .iter()
+        .rev()
+        .zip(new.iter().rev())
+        .take(room)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let start = prefix.saturating_sub(REVISE_CONTEXT);
+    let trail = suffix.saturating_sub(REVISE_CONTEXT);
+    let window = |chars: &[char]| {
+        let mut shown = Vec::with_capacity(chars.len() + 2);
+        if start > 0 {
+            shown.push('…');
+        }
+        shown.extend_from_slice(&chars[start..chars.len() - trail]);
+        if trail > 0 {
+            shown.push('…');
+        }
+        cut(&shown)
+    };
+    (window(&old), window(&new))
 }
 
 /// A property value on one short line, cut like a preview but with no quotes.
@@ -216,12 +257,13 @@ fn label(action: &VaultAction) -> String {
         VaultAction::RemoveProperty { path, key } => {
             format!("Remove {key} from {}", path.to_bare_string())
         }
-        VaultAction::ReviseNote { path, old, new } => format!(
-            "Revise {}: \"{}\" becomes \"{}\"",
-            path.to_bare_string(),
-            flat_cut(old),
-            flat_cut(new)
-        ),
+        VaultAction::ReviseNote { path, old, new } => {
+            let (old, new) = revise_previews(old, new);
+            format!(
+                "Revise {}: \"{old}\" becomes \"{new}\"",
+                path.to_bare_string()
+            )
+        }
         VaultAction::StampSources => "Stamp the sources that have no hash".to_string(),
     }
 }
@@ -638,6 +680,72 @@ mod tests {
         let l = label_of(revise("wiki/bees", "one\ntwo", "three\nfour"));
         assert!(!l.contains('\n'), "{l}");
         assert!(l.ends_with("\"one two\" becomes \"three four\""), "{l}");
+    }
+
+    /// The `old` and `new` previews of a revise label, as shown.
+    fn revise_shown(old: &str, new: &str) -> (String, String) {
+        let l = label_of(revise("wiki/bees", old, new));
+        let rest = l.split_once(": \"").unwrap().1;
+        let (o, n) = rest.split_once("\" becomes \"").unwrap();
+        (o.to_string(), n.strip_suffix('"').unwrap().to_string())
+    }
+
+    const LONG_PREFIX: &str = "Bees are flying insects closely related to wasps and ants, \
+         known for their role in pollination and for producing honey.";
+
+    #[test]
+    fn a_revise_after_cell_60_shows_the_changed_words_in_both_previews() {
+        let old = format!("{LONG_PREFIX} They sting.");
+        let new = format!("{LONG_PREFIX} They rarely sting.");
+        let (o, n) = revise_shown(&old, &new);
+        assert_ne!(o, n);
+        assert!(o.starts_with('…') && o.contains("They sting."), "{o}");
+        assert!(
+            n.starts_with('…') && n.contains("They rarely sting."),
+            "{n}"
+        );
+    }
+
+    #[test]
+    fn a_revise_at_the_start_shows_the_change_with_the_end_cut() {
+        let old = format!("Wasps: {LONG_PREFIX}");
+        let new = format!("Honeybees: {LONG_PREFIX}");
+        let (o, n) = revise_shown(&old, &new);
+        assert!(o.starts_with("Wasps: Bees") && o.ends_with('…'), "{o}");
+        assert!(n.starts_with("Honeybees: Bees") && n.ends_with('…'), "{n}");
+    }
+
+    #[test]
+    fn a_revise_that_deletes_shows_the_deleted_words() {
+        let (o, n) = revise_shown("an old claim", "");
+        assert_eq!((o.as_str(), n.as_str()), ("an old claim", ""));
+        let old = format!("{LONG_PREFIX} Delete this sentence.");
+        let (o, n) = revise_shown(&old, LONG_PREFIX);
+        assert!(o.contains("Delete this sentence."), "{o}");
+        assert!(!n.contains("Delete"), "{n}");
+    }
+
+    #[test]
+    fn a_revise_of_unicode_text_cuts_on_character_boundaries() {
+        let base = "蜜蜂は花粉を運ぶ昆虫であり、蜂蜜を作ることでも知られている。".repeat(2);
+        let old = format!("{base}古い文。");
+        let new = format!("{base}新しい文。");
+        let (o, n) = revise_shown(&old, &new);
+        assert!(o.contains("古い文。"), "{o}");
+        assert!(n.contains("新しい文。"), "{n}");
+        assert!(
+            unicode_width::UnicodeWidthStr::width(o.as_str()) <= 60,
+            "{o}"
+        );
+    }
+
+    #[test]
+    fn a_revise_with_identical_texts_shows_the_plain_cut_of_both() {
+        let text = format!("{LONG_PREFIX}\nmore");
+        let (o, n) = revise_shown(&text, &text);
+        assert_eq!(o, n);
+        assert!(o.starts_with("Bees are flying") && o.ends_with('…'), "{o}");
+        assert!(!o.contains('\n'));
     }
 
     #[test]
