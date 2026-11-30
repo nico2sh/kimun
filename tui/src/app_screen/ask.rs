@@ -6,12 +6,12 @@
 
 use std::sync::Arc;
 
-use kimun_core::{NoteVault, VaultAction};
+use kimun_core::NoteVault;
 
 use crate::app_screen::panel_set::PanelSet;
-use crate::ask::actions::{ActionGroup, GroupState, ItemAction, ItemDone};
+use crate::ask::session::action_notices;
 use crate::logic::ask_flow::{AskFlow, Transition};
-use crate::logic::message::{AppMessage, AppTx, AskData, FileOp};
+use crate::logic::message::{AppTx, AskData};
 use crate::logic::nav::DrawerView;
 use crate::rag::RagStatus;
 use crate::settings::SharedSettings;
@@ -181,72 +181,13 @@ impl AskCoordinator {
     }
 }
 
-/// The messages that tell the editor and the file list about the confirmed
-/// actions that succeeded, the same messages the sibling flows send: a
-/// property write and an append reload the note from disk, a create and an
-/// append report `FileOp::Created` (an append can create its note, and on an
-/// existing note `Created` only refreshes a listing), a rename reports
-/// `FileOp::Renamed`. Mirrors `ActionGroup::finish`: nothing unless the group
-/// is `Running`, and nothing from the first failure on.
-fn action_notices(
-    group: &ActionGroup,
-    results: &[(usize, Result<ItemDone, String>)],
-) -> Vec<AppMessage> {
-    if group.state != GroupState::Running {
-        return Vec::new();
-    }
-    let mut notices = Vec::new();
-    for (index, result) in results {
-        let Ok(done) = result else {
-            break;
-        };
-        let Some(item) = group.items.get(*index) else {
-            continue;
-        };
-        let action = match &item.action {
-            ItemAction::Vault(a) => a,
-            // A client step saved a note: the file list shows it.
-            ItemAction::Client(_) => {
-                if let Some(path) = &done.saved {
-                    notices.push(AppMessage::FileOp(FileOp::Created(path.clone())));
-                }
-                continue;
-            }
-        };
-        match action {
-            VaultAction::CreateNote { path, .. } => {
-                notices.push(AppMessage::FileOp(FileOp::Created(path.clone())));
-            }
-            VaultAction::AppendNote { path, .. } => {
-                notices.push(AppMessage::NoteReloadFromDisk(path.clone()));
-                notices.push(AppMessage::FileOp(FileOp::Created(path.clone())));
-            }
-            VaultAction::RenameNote { from, to } => {
-                notices.push(AppMessage::FileOp(FileOp::Renamed {
-                    from: from.clone(),
-                    to: to.clone(),
-                }));
-            }
-            VaultAction::SetProperty { path, .. }
-            | VaultAction::AddToList { path, .. }
-            | VaultAction::RemoveProperty { path, .. }
-            | VaultAction::ReviseNote { path, .. } => {
-                notices.push(AppMessage::NoteReloadFromDisk(path.clone()));
-            }
-            // A stamp rewrites only the frontmatter of sources: no file is
-            // added or moved, so the file list needs no notice. A `Created` of
-            // the vault root would make the Files drawer jump to the root.
-            VaultAction::StampSources => {}
-        }
-    }
-    notices
-}
-
 #[cfg(test)]
 mod tests {
     use kimun_core::nfs::VaultPath;
 
     use super::*;
+    use crate::ask::actions::{ActionGroup, ItemDone};
+    use crate::logic::message::{AppMessage, FileOp};
     use crate::server_client::ProposedAction;
 
     fn np(s: &str) -> VaultPath {

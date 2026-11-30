@@ -33,12 +33,10 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 #[cfg(test)]
 use crate::ask::AskSource;
 use crate::ask::actions::{ActionGroup, GroupState, ItemState};
-use crate::ask::ingest::{
-    IngestArg, IngestStart, card_answer, follow_up_title, parse_ingest, plan_start, start_title,
-};
+use crate::ask::ingest::{IngestArg, IngestStart, parse_ingest};
 use crate::ask::jobs::LintMode;
-use crate::ask::lint::{LINT_TITLE, is_lint_word};
-use crate::ask::{Thread, Turn, TurnStatus, citations, save};
+use crate::ask::lint::is_lint_word;
+use crate::ask::{Thread, Turn, TurnStatus, citations, save, session};
 use crate::components::Component;
 use crate::components::event_state::EventState;
 use crate::components::events::InputEvent;
@@ -454,11 +452,6 @@ impl ThreadPanel {
             .is_some_and(|g| !g.items.is_empty())
     }
 
-    /// The action group of turn `id`, when it exists.
-    fn group_mut(&mut self, id: u64) -> Option<&mut ActionGroup> {
-        self.thread.group_mut(id)
-    }
-
     fn toggle_item(&mut self, index: usize) {
         let Some(id) = self.thread.selected().map(|t| t.id) else {
             return;
@@ -467,9 +460,7 @@ impl ThreadPanel {
     }
 
     fn toggle_item_of(&mut self, id: u64, index: usize) {
-        if let Some(group) = self.group_mut(id) {
-            group.toggle(index);
-        }
+        session::toggle_item(&mut self.thread, id, index);
     }
 
     fn dismiss_selected(&mut self) {
@@ -479,10 +470,7 @@ impl ThreadPanel {
     }
 
     fn dismiss_group(&mut self, id: u64) {
-        if let Some(group) = self.group_mut(id) {
-            group.dismiss();
-        }
-        self.thread.clear_pending_ingest(id);
+        session::dismiss_group(&mut self.thread, id);
     }
 
     fn confirm_selected(&mut self, tx: &AppTx) {
@@ -494,13 +482,7 @@ impl ThreadPanel {
     /// Start the job for the ticked items of turn `id`. Without a vault the
     /// group stays open; `begin` itself refuses a second start.
     fn confirm_group(&mut self, id: u64, tx: &AppTx) {
-        let Some(vault) = self.vault.clone() else {
-            return;
-        };
-        let Some(items) = self.group_mut(id).and_then(|g| g.begin()) else {
-            return;
-        };
-        crate::ask::jobs::spawn_run_actions(vault, id, items, tx.clone());
+        session::confirm_group(&mut self.thread, self.vault.as_ref(), id, tx);
     }
 
     fn handle_mouse(&mut self, mouse: &MouseEvent, tx: &AppTx) -> EventState {
@@ -697,40 +679,30 @@ impl ThreadPanel {
     /// the job runs the wiki check. Does nothing without a client, so no
     /// orphaned `Thinking` turn.
     pub(crate) fn submit_lint(&mut self, tx: &AppTx) {
-        let Some(client) = self.client.clone() else {
-            return;
-        };
-        let history = self.thread.history();
-        let turn_id = self.thread.ask_lint();
-        self.follow_bottom();
-        self.spawn_ask(
+        if session::submit_lint(
+            &mut self.thread,
+            self.client.as_ref(),
+            self.vault.as_ref(),
             tx,
-            &client,
-            LINT_TITLE.to_string(),
-            history,
-            turn_id,
-            LintMode::Command,
-        );
+        ) {
+            self.follow_bottom();
+        }
     }
 
     /// Start `ingest <arg>`: a turn that asks the vault how the ingest begins.
     /// The answer comes back as `AskData::IngestStart`. With no client or no
     /// vault nothing happens, and the typed text stays in the composer.
     fn submit_ingest_start(&mut self, arg: IngestArg, tx: &AppTx) {
-        if self.client.is_none() {
-            return;
+        if session::submit_ingest_start(
+            &mut self.thread,
+            self.client.as_ref(),
+            self.vault.as_ref(),
+            arg,
+            tx,
+        ) {
+            self.composer.take_text();
+            self.follow_bottom();
         }
-        let Some(vault) = self.vault.clone() else {
-            return;
-        };
-        self.composer.take_text();
-        let turn_id = self.thread.ask_ingest_start(start_title(&arg));
-        self.follow_bottom();
-        let tx = tx.clone();
-        tokio::spawn(async move {
-            let start = plan_start(&vault, arg).await;
-            let _ = tx.send(AppMessage::Ask(AskData::IngestStart { turn_id, start }));
-        });
     }
 
     /// Settle the start turn `turn_id` with what the vault found: the first
@@ -745,22 +717,14 @@ impl ThreadPanel {
         // answer: a start for another turn (or one that is gone) must not
         // move the scroll.
         let start_is_selected = self.thread.selected().map(|t| t.id) == Some(turn_id);
-        match start {
-            Ok(IngestStart::Card { group, wiki }) => {
-                self.thread
-                    .ingest_card(turn_id, card_answer(wiki).to_string(), group, wiki);
-            }
-            Ok(IngestStart::Now { path, wiki }) => {
-                let title = follow_up_title(&path, wiki, false);
-                let history = self.thread.history();
-                if self.thread.ingest_now(turn_id, title, path.clone()) {
-                    self.spawn_ingest(tx, turn_id, history, path);
-                }
-            }
-            Err(e) => {
-                self.thread.fail(turn_id, e);
-            }
-        }
+        session::handle_ingest_start(
+            &mut self.thread,
+            self.client.as_ref(),
+            self.vault.as_ref(),
+            turn_id,
+            start,
+            tx,
+        );
         if start_is_selected {
             self.follow_bottom();
         }
@@ -769,24 +733,15 @@ impl ThreadPanel {
     /// After the first card ran: when it finished well, start the follow-up
     /// with the note it saved. A failed or dismissed card starts nothing.
     pub(crate) fn continue_ingest(&mut self, turn_id: u64, tx: &AppTx) {
-        let Some((pending, path, already)) = self.thread.take_pending_ingest(turn_id) else {
-            return;
-        };
-        self.submit_ingest(path, pending.wiki, already, tx);
-    }
-
-    /// Start the follow-up turn of an ingest: it reads `path` and asks the
-    /// server for the changes. With no client nothing happens.
-    pub(crate) fn submit_ingest(&mut self, path: VaultPath, wiki: bool, already: bool, tx: &AppTx) {
-        if self.client.is_none() {
-            return;
+        if session::continue_ingest(
+            &mut self.thread,
+            self.client.as_ref(),
+            self.vault.as_ref(),
+            turn_id,
+            tx,
+        ) {
+            self.follow_bottom();
         }
-        let history = self.thread.history();
-        let turn_id = self
-            .thread
-            .ask_ingest(follow_up_title(&path, wiki, already), path.clone());
-        self.follow_bottom();
-        self.spawn_ingest(tx, turn_id, history, path);
     }
 
     /// Spawn the job of an ingest follow-up turn. A new turn and a regenerate
@@ -798,11 +753,15 @@ impl ThreadPanel {
         history: Vec<(String, String)>,
         path: VaultPath,
     ) {
-        let Some(client) = self.client.clone() else {
-            return;
-        };
-        let job = self.ask_job(tx, &client, String::new(), history, turn_id, LintMode::Off);
-        tokio::spawn(crate::ask::jobs::ask_ingest(job, path));
+        session::spawn_ingest(
+            &self.thread,
+            self.client.as_ref(),
+            self.vault.as_ref(),
+            tx,
+            turn_id,
+            history,
+            path,
+        );
     }
 
     /// Rewind the selected turn back to `Thinking` and re-ask its question.
@@ -853,34 +812,18 @@ impl ThreadPanel {
         turn_id: u64,
         lint: LintMode,
     ) {
-        tokio::spawn(crate::ask::jobs::ask(
-            self.ask_job(tx, client, question, history, turn_id, lint),
-        ));
-    }
-
-    /// The job of a turn: the client, the vault and context slot of the
-    /// thread, and the request values.
-    fn ask_job(
-        &self,
-        tx: &AppTx,
-        client: &Arc<RagClient>,
-        question: String,
-        history: Vec<(String, String)>,
-        turn_id: u64,
-        lint: LintMode,
-    ) -> crate::ask::jobs::AskJob {
-        crate::ask::jobs::AskJob {
-            client: client.clone(),
-            vault: self.vault.clone(),
-            slot: self.thread.context_slot(),
-            question,
-            history,
-            turn_id,
-            allow_actions: true,
-            lint,
-            ingest: None,
-            tx: tx.clone(),
-        }
+        session::spawn_ask(
+            &self.thread,
+            client,
+            self.vault.as_ref(),
+            tx,
+            session::TurnRequest {
+                question,
+                history,
+                turn_id,
+                lint,
+            },
+        );
     }
 
     /// Copy the selected turn's answer (citation markers stripped) to the OS

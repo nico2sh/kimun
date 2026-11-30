@@ -1,0 +1,638 @@
+//! The glue between the Ask jobs and a turn, shared by both frontends: it
+//! ticks, dismisses and confirms an action group, starts a lint run, and runs
+//! an ingest from its first card to its follow-up. The functions take the
+//! thread state, the client, the vault and the app channel, and know no keys
+//! and no drawing. A frontend keeps its own input handling and scroll
+//! follow, and calls these.
+
+use std::sync::Arc;
+
+use kimun_core::nfs::VaultPath;
+use kimun_core::{NoteVault, VaultAction};
+
+use crate::ask::Thread;
+use crate::ask::actions::{ActionGroup, GroupState, ItemAction, ItemDone};
+use crate::ask::ingest::{
+    IngestArg, IngestStart, card_answer, follow_up_title, plan_start, start_title,
+};
+use crate::ask::jobs::{AskJob, LintMode};
+use crate::ask::lint::LINT_TITLE;
+use crate::logic::message::{AppMessage, AppTx, AskData, FileOp};
+use crate::server_client::RagClient;
+
+/// Tick or untick item `index` of the group of turn `id`.
+pub fn toggle_item(thread: &mut Thread, id: u64, index: usize) {
+    if let Some(group) = thread.group_mut(id) {
+        group.toggle(index);
+    }
+}
+
+/// Dismiss the group of turn `id`, and forget the ingest follow-up it held.
+pub fn dismiss_group(thread: &mut Thread, id: u64) {
+    if let Some(group) = thread.group_mut(id) {
+        group.dismiss();
+    }
+    thread.clear_pending_ingest(id);
+}
+
+/// Start the job for the ticked items of turn `id`. Without a vault the group
+/// stays open; `begin` itself refuses a second start.
+pub fn confirm_group(thread: &mut Thread, vault: Option<&Arc<NoteVault>>, id: u64, tx: &AppTx) {
+    let Some(vault) = vault else {
+        return;
+    };
+    let Some(items) = thread.group_mut(id).and_then(|g| g.begin()) else {
+        return;
+    };
+    crate::ask::jobs::spawn_run_actions(vault.clone(), id, items, tx.clone());
+}
+
+/// What one turn asks: the text, the history that goes with it, the turn it
+/// belongs to, and the lint mode.
+pub struct TurnRequest {
+    pub question: String,
+    pub history: Vec<(String, String)>,
+    pub turn_id: u64,
+    pub lint: LintMode,
+}
+
+/// The job of a turn: the client, the vault and context slot of the thread,
+/// and the request values. `allow_actions` is on: both apps show the cards.
+pub fn ask_job(
+    thread: &Thread,
+    client: &Arc<RagClient>,
+    vault: Option<&Arc<NoteVault>>,
+    tx: &AppTx,
+    request: TurnRequest,
+) -> AskJob {
+    AskJob {
+        client: client.clone(),
+        vault: vault.cloned(),
+        slot: thread.context_slot(),
+        question: request.question,
+        history: request.history,
+        turn_id: request.turn_id,
+        allow_actions: true,
+        lint: request.lint,
+        ingest: None,
+        tx: tx.clone(),
+    }
+}
+
+/// Spawn the ask job for a turn. It delivers `AskData::AnswerReady` on `tx`.
+/// A new turn and a regenerate both come here, so both take fresh sources.
+pub fn spawn_ask(
+    thread: &Thread,
+    client: &Arc<RagClient>,
+    vault: Option<&Arc<NoteVault>>,
+    tx: &AppTx,
+    request: TurnRequest,
+) {
+    tokio::spawn(crate::ask::jobs::ask(ask_job(
+        thread, client, vault, tx, request,
+    )));
+}
+
+/// Start the lint run: a turn that shows `Lint wiki`, and the job that runs
+/// the wiki check. Does nothing, and returns `false`, without a client, so no
+/// turn is left `Thinking` for ever.
+pub fn submit_lint(
+    thread: &mut Thread,
+    client: Option<&Arc<RagClient>>,
+    vault: Option<&Arc<NoteVault>>,
+    tx: &AppTx,
+) -> bool {
+    let Some(client) = client else {
+        return false;
+    };
+    let history = thread.history();
+    let turn_id = thread.ask_lint();
+    spawn_ask(
+        thread,
+        client,
+        vault,
+        tx,
+        TurnRequest {
+            question: LINT_TITLE.to_string(),
+            history,
+            turn_id,
+            lint: LintMode::Command,
+        },
+    );
+    true
+}
+
+/// Start `ingest <arg>`: a turn that asks the vault how the ingest begins.
+/// The answer comes back as `AskData::IngestStart`, and goes to
+/// [`handle_ingest_start`]. With no client or no vault nothing happens and
+/// this returns `false`.
+pub fn submit_ingest_start(
+    thread: &mut Thread,
+    client: Option<&Arc<RagClient>>,
+    vault: Option<&Arc<NoteVault>>,
+    arg: IngestArg,
+    tx: &AppTx,
+) -> bool {
+    if client.is_none() {
+        return false;
+    }
+    let Some(vault) = vault.cloned() else {
+        return false;
+    };
+    let turn_id = thread.ask_ingest_start(start_title(&arg));
+    let tx = tx.clone();
+    tokio::spawn(async move {
+        let start = plan_start(&vault, arg).await;
+        let _ = tx.send(AppMessage::Ask(AskData::IngestStart { turn_id, start }));
+    });
+    true
+}
+
+/// Settle the start turn `turn_id` with what the vault found: the first card,
+/// the follow-up at once, or the error as the turn's message.
+pub fn handle_ingest_start(
+    thread: &mut Thread,
+    client: Option<&Arc<RagClient>>,
+    vault: Option<&Arc<NoteVault>>,
+    turn_id: u64,
+    start: Result<IngestStart, String>,
+    tx: &AppTx,
+) {
+    match start {
+        Ok(IngestStart::Card { group, wiki }) => {
+            thread.ingest_card(turn_id, card_answer(wiki).to_string(), group, wiki);
+        }
+        Ok(IngestStart::Now { path, wiki }) => {
+            let title = follow_up_title(&path, wiki, false);
+            let history = thread.history();
+            if thread.ingest_now(turn_id, title, path.clone()) {
+                spawn_ingest(thread, client, vault, tx, turn_id, history, path);
+            }
+        }
+        Err(e) => {
+            thread.fail(turn_id, e);
+        }
+    }
+}
+
+/// After the first card ran: when it finished well, start the follow-up with
+/// the note it saved. A failed or dismissed card starts nothing. Returns
+/// `true` when a follow-up turn was added.
+pub fn continue_ingest(
+    thread: &mut Thread,
+    client: Option<&Arc<RagClient>>,
+    vault: Option<&Arc<NoteVault>>,
+    turn_id: u64,
+    tx: &AppTx,
+) -> bool {
+    let Some((pending, path, already)) = thread.take_pending_ingest(turn_id) else {
+        return false;
+    };
+    submit_ingest(thread, client, vault, path, pending.wiki, already, tx)
+}
+
+/// Start the follow-up turn of an ingest: it reads `path` and asks the server
+/// for the changes. With no client nothing happens and this returns `false`.
+pub fn submit_ingest(
+    thread: &mut Thread,
+    client: Option<&Arc<RagClient>>,
+    vault: Option<&Arc<NoteVault>>,
+    path: VaultPath,
+    wiki: bool,
+    already: bool,
+    tx: &AppTx,
+) -> bool {
+    if client.is_none() {
+        return false;
+    }
+    let history = thread.history();
+    let turn_id = thread.ask_ingest(follow_up_title(&path, wiki, already), path.clone());
+    spawn_ingest(thread, client, vault, tx, turn_id, history, path);
+    true
+}
+
+/// Spawn the job of an ingest follow-up turn. A new turn and a regenerate both
+/// come here, so both read the note again.
+pub fn spawn_ingest(
+    thread: &Thread,
+    client: Option<&Arc<RagClient>>,
+    vault: Option<&Arc<NoteVault>>,
+    tx: &AppTx,
+    turn_id: u64,
+    history: Vec<(String, String)>,
+    path: VaultPath,
+) {
+    let Some(client) = client else {
+        return;
+    };
+    let job = ask_job(
+        thread,
+        client,
+        vault,
+        tx,
+        TurnRequest {
+            question: String::new(),
+            history,
+            turn_id,
+            lint: LintMode::Off,
+        },
+    );
+    tokio::spawn(crate::ask::jobs::ask_ingest(job, path));
+}
+
+/// The messages that tell the editor and the file list about the confirmed
+/// actions that succeeded, the same messages the sibling flows send: a
+/// property write and an append reload the note from disk, a create and an
+/// append report `FileOp::Created` (an append can create its note, and on an
+/// existing note `Created` only refreshes a listing), a rename reports
+/// `FileOp::Renamed`. Mirrors `ActionGroup::finish`: nothing unless the group
+/// is `Running`, and nothing from the first failure on.
+pub fn action_notices(
+    group: &ActionGroup,
+    results: &[(usize, Result<ItemDone, String>)],
+) -> Vec<AppMessage> {
+    if group.state != GroupState::Running {
+        return Vec::new();
+    }
+    let mut notices = Vec::new();
+    for (index, result) in results {
+        let Ok(done) = result else {
+            break;
+        };
+        let Some(item) = group.items.get(*index) else {
+            continue;
+        };
+        let action = match &item.action {
+            ItemAction::Vault(a) => a,
+            // A client step saved a note: the file list shows it.
+            ItemAction::Client(_) => {
+                if let Some(path) = &done.saved {
+                    notices.push(AppMessage::FileOp(FileOp::Created(path.clone())));
+                }
+                continue;
+            }
+        };
+        match action {
+            VaultAction::CreateNote { path, .. } => {
+                notices.push(AppMessage::FileOp(FileOp::Created(path.clone())));
+            }
+            VaultAction::AppendNote { path, .. } => {
+                notices.push(AppMessage::NoteReloadFromDisk(path.clone()));
+                notices.push(AppMessage::FileOp(FileOp::Created(path.clone())));
+            }
+            VaultAction::RenameNote { from, to } => {
+                notices.push(AppMessage::FileOp(FileOp::Renamed {
+                    from: from.clone(),
+                    to: to.clone(),
+                }));
+            }
+            VaultAction::SetProperty { path, .. }
+            | VaultAction::AddToList { path, .. }
+            | VaultAction::RemoveProperty { path, .. }
+            | VaultAction::ReviseNote { path, .. } => {
+                notices.push(AppMessage::NoteReloadFromDisk(path.clone()));
+            }
+            // A stamp rewrites only the frontmatter of sources: no file is
+            // added or moved, so the file list needs no notice. A `Created` of
+            // the vault root would make the Files drawer jump to the root.
+            VaultAction::StampSources => {}
+        }
+    }
+    notices
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use async_trait::async_trait;
+    use kimun_core::nfs::VaultPath;
+    use kimun_core::{NoteVault, WikiInitOptions};
+
+    use super::*;
+    use crate::ask::actions::{ActionGroup, ClientStep, ItemAction, ItemDone, ItemState};
+    use crate::ask::ingest::IngestArg;
+    use crate::ask::jobs::LintMode;
+    use crate::ask::{Thread, TurnStatus};
+    use crate::logic::message::{AppMessage, AppTx, AskData, FileOp};
+    use crate::server_client::{
+        AnswerResult, ChunkResult, ContextSize, IngestSource, LintReport, ProposedAction,
+        QueryTransport, RagClient, RagError, VaultContext,
+    };
+
+    #[derive(Default)]
+    struct Stub {
+        calls: Mutex<Vec<(String, Option<IngestSource>)>>,
+    }
+
+    #[async_trait]
+    impl QueryTransport for Stub {
+        async fn search(
+            &self,
+            _q: &str,
+            _c: Option<ContextSize>,
+        ) -> Result<Vec<ChunkResult>, RagError> {
+            Ok(Vec::new())
+        }
+        async fn ask(
+            &self,
+            _q: &str,
+            _h: &[(String, String)],
+            _c: Option<ContextSize>,
+        ) -> Result<AnswerResult, RagError> {
+            panic!("the job must call ask_with_context");
+        }
+        async fn ask_with_context(
+            &self,
+            query: &str,
+            _history: &[(String, String)],
+            _c: Option<ContextSize>,
+            _ctx: Option<&VaultContext>,
+            _allow_actions: bool,
+            _lint: Option<&LintReport>,
+            ingest: Option<&IngestSource>,
+        ) -> Result<AnswerResult, RagError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((query.to_string(), ingest.cloned()));
+            Ok(AnswerResult {
+                answer: "Done.".into(),
+                sources: vec![],
+                trail: vec![],
+                proposals: vec![],
+                proposals_dropped: 0,
+            })
+        }
+    }
+
+    type Rx = tokio::sync::mpsc::UnboundedReceiver<AppMessage>;
+
+    async fn setup(wiki: bool) -> (Arc<Stub>, Arc<RagClient>, Arc<NoteVault>, AppTx, Rx) {
+        let vault = crate::test_support::temp_vault("ask_session").await;
+        if wiki {
+            vault.wiki_init(WikiInitOptions::default()).await.unwrap();
+        }
+        let stub = Arc::new(Stub::default());
+        let client = Arc::new(RagClient::with_transport(stub.clone()));
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        (stub, client, vault, tx, rx)
+    }
+
+    /// A thread with one finished turn that holds a group of two appends.
+    fn thread_with_group() -> (Thread, u64) {
+        let mut thread = Thread::default();
+        let id = thread.ask("q".into());
+        let group = ActionGroup::from_proposals(
+            vec![
+                ProposedAction::AppendNote {
+                    path: "a".into(),
+                    text: "t".into(),
+                },
+                ProposedAction::AppendNote {
+                    path: "b".into(),
+                    text: "t".into(),
+                },
+            ],
+            0,
+        )
+        .unwrap();
+        assert!(thread.complete(id, "ok".into(), vec![], Some(group)));
+        (thread, id)
+    }
+
+    #[tokio::test]
+    async fn confirm_sends_one_job_and_refuses_a_second() {
+        let (_stub, _client, vault, tx, mut rx) = setup(false).await;
+        let (mut thread, id) = thread_with_group();
+        confirm_group(&mut thread, Some(&vault), id, &tx);
+        let Some(AppMessage::Ask(AskData::ActionsDone { turn_id, results })) = rx.recv().await
+        else {
+            panic!("expected ActionsDone");
+        };
+        assert_eq!(turn_id, id);
+        assert_eq!(results.len(), 2);
+        confirm_group(&mut thread, Some(&vault), id, &tx);
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(rx.try_recv().is_err(), "no second job");
+    }
+
+    #[tokio::test]
+    async fn confirm_without_a_vault_leaves_the_group_open() {
+        let (_stub, _client, _vault, tx, _rx) = setup(false).await;
+        let (mut thread, id) = thread_with_group();
+        confirm_group(&mut thread, None, id, &tx);
+        assert_eq!(
+            thread.group_mut(id).unwrap().state,
+            crate::ask::actions::GroupState::Open
+        );
+    }
+
+    #[test]
+    fn dismiss_closes_the_group() {
+        let (mut thread, id) = thread_with_group();
+        dismiss_group(&mut thread, id);
+        assert_eq!(
+            thread.group_mut(id).unwrap().state,
+            crate::ask::actions::GroupState::Dismissed
+        );
+    }
+
+    #[test]
+    fn tick_toggles_an_item_by_turn_id() {
+        let (mut thread, id) = thread_with_group();
+        assert!(thread.group_mut(id).unwrap().items[1].ticked);
+        toggle_item(&mut thread, id, 1);
+        assert!(!thread.group_mut(id).unwrap().items[1].ticked);
+        toggle_item(&mut thread, id, 1);
+        assert!(thread.group_mut(id).unwrap().items[1].ticked);
+        toggle_item(&mut thread, 9999, 0);
+    }
+
+    #[tokio::test]
+    async fn lint_without_a_client_does_nothing() {
+        let (_stub, client, _vault, tx, _rx) = setup(false).await;
+        let mut thread = Thread::default();
+        assert!(!submit_lint(&mut thread, None, None, &tx));
+        assert!(thread.is_empty());
+        assert!(submit_lint(&mut thread, Some(&client), None, &tx));
+        let turn = thread.selected().unwrap();
+        assert_eq!(turn.question, "Lint wiki");
+        assert_eq!(turn.lint, LintMode::Command);
+    }
+
+    async fn start(
+        thread: &mut Thread,
+        client: &Arc<RagClient>,
+        vault: &Arc<NoteVault>,
+        tx: &AppTx,
+        rx: &mut Rx,
+        arg: IngestArg,
+    ) {
+        assert!(submit_ingest_start(
+            thread,
+            Some(client),
+            Some(vault),
+            arg,
+            tx
+        ));
+        let Some(AppMessage::Ask(AskData::IngestStart { turn_id, start })) = rx.recv().await else {
+            panic!("expected IngestStart");
+        };
+        handle_ingest_start(thread, Some(client), Some(vault), turn_id, start, tx);
+    }
+
+    #[tokio::test]
+    async fn an_ingest_start_with_a_url_in_a_wiki_vault_makes_the_clip_card_and_no_server_call() {
+        let (stub, client, vault, tx, mut rx) = setup(true).await;
+        let mut thread = Thread::default();
+        let arg = IngestArg::Url("https://a.example/x".into());
+        start(&mut thread, &client, &vault, &tx, &mut rx, arg).await;
+        let turn = &thread.turns()[0];
+        assert!(matches!(turn.status, TurnStatus::Done));
+        assert!(turn.pending_ingest.is_some_and(|i| i.wiki));
+        let item = &turn.actions.as_ref().unwrap().items[0];
+        let ItemAction::Client(step) = &item.action else {
+            panic!("a client step");
+        };
+        assert_eq!(
+            step,
+            &ClientStep::ClipSource {
+                url: "https://a.example/x".into()
+            }
+        );
+        assert!(stub.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_ingest_start_without_a_client_or_vault_starts_nothing() {
+        let (_stub, client, vault, tx, _rx) = setup(false).await;
+        let mut thread = Thread::default();
+        let arg = || IngestArg::Url("https://a.example/x".into());
+        assert!(!submit_ingest_start(
+            &mut thread,
+            None,
+            Some(&vault),
+            arg(),
+            &tx
+        ));
+        assert!(!submit_ingest_start(
+            &mut thread,
+            Some(&client),
+            None,
+            arg(),
+            &tx
+        ));
+        assert!(thread.is_empty());
+    }
+
+    #[tokio::test]
+    async fn continue_after_the_card_sends_the_follow_up_job() {
+        let (stub, client, vault, tx, mut rx) = setup(true).await;
+        let saved = VaultPath::note_path_from("sources/page");
+        vault.create_note(&saved, "Bees sting.").await.unwrap();
+        let mut thread = Thread::default();
+        let arg = IngestArg::Url("https://a.example/x".into());
+        start(&mut thread, &client, &vault, &tx, &mut rx, arg).await;
+        let id = thread.turns()[0].id;
+        thread.group_mut(id).unwrap().begin().unwrap();
+        let done = ItemDone {
+            saved: Some(saved),
+            already: false,
+        };
+        thread.finish_actions(id, vec![(0, Ok(done))]);
+        assert!(matches!(
+            thread.group_mut(id).unwrap().items[0].state,
+            ItemState::Done
+        ));
+        assert!(continue_ingest(
+            &mut thread,
+            Some(&client),
+            Some(&vault),
+            id,
+            &tx
+        ));
+        assert_eq!(thread.turns().len(), 2);
+        assert_eq!(
+            thread.selected().unwrap().question,
+            "Ingest page: wiki changes"
+        );
+        let Some(AppMessage::Ask(AskData::AnswerReady { .. })) = rx.recv().await else {
+            panic!("expected AnswerReady");
+        };
+        let calls = stub.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].1.as_ref().unwrap().text, "Bees sting.");
+        drop(calls);
+        // The follow-up is taken once.
+        assert!(!continue_ingest(
+            &mut thread,
+            Some(&client),
+            Some(&vault),
+            id,
+            &tx
+        ));
+    }
+
+    fn words(notices: Vec<AppMessage>) -> Vec<String> {
+        notices
+            .into_iter()
+            .map(|m| match m {
+                AppMessage::NoteReloadFromDisk(p) => format!("reload {p}"),
+                AppMessage::FileOp(FileOp::Created(p)) => format!("created {p}"),
+                AppMessage::FileOp(FileOp::Renamed { from, to }) => {
+                    format!("renamed {from} {to}")
+                }
+                other => format!("unexpected {other:?}"),
+            })
+            .collect()
+    }
+
+    fn running(p: ProposedAction) -> ActionGroup {
+        let mut group = ActionGroup::from_proposals(vec![p], 0).unwrap();
+        group.begin();
+        group
+    }
+
+    #[test]
+    fn notices_for_create_rename_revise_and_add() {
+        let np = VaultPath::note_path_from;
+        let ok = [(0, Ok(ItemDone::default()))];
+        let group = running(ProposedAction::CreateNote {
+            path: "a".into(),
+            text: "t".into(),
+        });
+        assert_eq!(
+            words(action_notices(&group, &ok)),
+            [format!("created {}", np("a"))]
+        );
+        let group = running(ProposedAction::RenameNote {
+            from: "a".into(),
+            to: "b".into(),
+        });
+        assert_eq!(
+            words(action_notices(&group, &ok)),
+            [format!("renamed {} {}", np("a"), np("b"))]
+        );
+        let group = running(ProposedAction::ReviseNote {
+            path: "a".into(),
+            old: "x".into(),
+            new: "y".into(),
+        });
+        assert_eq!(
+            words(action_notices(&group, &ok)),
+            [format!("reload {}", np("a"))]
+        );
+        let group = running(ProposedAction::AddToList {
+            path: "a".into(),
+            key: "sources".into(),
+            item: "[[s]]".into(),
+        });
+        assert_eq!(
+            words(action_notices(&group, &ok)),
+            [format!("reload {}", np("a"))]
+        );
+        assert!(action_notices(&group, &[(0, Err("boom".into()))]).is_empty());
+    }
+}

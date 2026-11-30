@@ -7,6 +7,7 @@ pub mod locate;
 pub mod markdown;
 pub mod role;
 pub mod save;
+pub mod session;
 pub mod vault_context;
 
 use std::sync::Arc;
