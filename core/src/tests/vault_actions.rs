@@ -398,6 +398,100 @@ async fn revise_of_a_note_whose_frontmatter_already_does_not_parse_is_not_blocke
 }
 
 #[tokio::test]
+async fn a_revise_matches_a_line_whose_link_the_model_saw_without_brackets() {
+    let (dir, vault) = vault_with(false, false).await;
+    let p = VaultPath::new("wiki/varroa.md");
+    let raw = "Placeholder page, created to resolve the link from [[hive-health]]. \
+               The content on counting and treating mites still needs to be written.";
+    let text = format!("---\ntitle: Varroa\n---\n# Varroa\n\n{raw}\n\nMore text.\n");
+    vault.create_note(&p, &text).await.unwrap();
+    let seen = raw.replace("[[hive-health]]", "hive-health");
+    let new = "Varroa mites are counted with a sugar roll. See [[hive-health]].";
+
+    vault.apply_action(&revise(&p, &seen, new)).await.unwrap();
+
+    assert_eq!(
+        vault.get_note_text(&p).await.unwrap(),
+        text.replace(raw, new)
+    );
+    assert!(backup_files(&dir) >= 1);
+}
+
+#[tokio::test]
+async fn a_rendered_match_in_two_places_fails_and_writes_nothing() {
+    let (_d, vault) = vault_with(false, false).await;
+    let p = VaultPath::new("page.md");
+    let text = "See [[a]] now\n\nSee [a](a.md) now\n";
+    vault.create_note(&p, text).await.unwrap();
+    let err = vault
+        .apply_action(&revise(&p, "See a now", "x"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, VaultError::ReplaceTextNotUnique { .. }),
+        "{err:?}"
+    );
+    assert_eq!(vault.get_note_text(&p).await.unwrap(), text);
+}
+
+#[tokio::test]
+async fn a_rendered_match_only_in_the_properties_block_or_across_lines_fails() {
+    let (_d, vault) = vault_with(false, false).await;
+    let p = VaultPath::new("page.md");
+    let text = "---\nsummary: \"see [[a]] now\"\n---\nfirst [[b]]\nsecond\n";
+    vault.create_note(&p, text).await.unwrap();
+    for old in ["see a now", "b\nsecond", "b second"] {
+        let err = vault.apply_action(&revise(&p, old, "x")).await.unwrap_err();
+        assert!(
+            matches!(err, VaultError::ReplaceTextNotFound { .. }),
+            "{old:?}: {err:?}"
+        );
+    }
+    assert_eq!(vault.get_note_text(&p).await.unwrap(), text);
+}
+
+#[tokio::test]
+async fn an_exact_match_does_not_use_the_rendered_match() {
+    let (_d, vault) = vault_with(false, false).await;
+    let p = VaultPath::new("page.md");
+    // The exact text sits in the second line; the first renders the same.
+    vault
+        .create_note(&p, "see [[a]] now\n\nsee a now\n")
+        .await
+        .unwrap();
+
+    vault
+        .apply_action(&revise(&p, "see a now", "changed"))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        vault.get_note_text(&p).await.unwrap(),
+        "see [[a]] now\n\nchanged\n"
+    );
+}
+
+#[tokio::test]
+async fn a_fallback_revise_still_refuses_a_change_that_breaks_the_properties_block() {
+    let (_d, vault) = vault_with(false, false).await;
+    let p = VaultPath::new("page.md");
+    // An unclosed fence is no properties block: the lines below it are
+    // body, and a revise there that closes the fence would make one that
+    // does not parse.
+    let text = "---\ntitle: see [[a]]: b\nmore\n";
+    vault.create_note(&p, text).await.unwrap();
+    let err = vault
+        .apply_action(&revise(&p, "see a: b", "see a: b\n---"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, VaultError::InvalidProperty { ref key, .. } if key == "frontmatter"),
+        "{err:?}"
+    );
+    assert_eq!(vault.get_note_text(&p).await.unwrap(), text);
+}
+
+#[tokio::test]
 async fn stamp_sources_stamps_an_unstamped_source_and_skips_a_stamped_one() {
     let (_d, vault) = vault_with(false, true).await;
     let fresh = VaultPath::new("/sources/fresh.md");

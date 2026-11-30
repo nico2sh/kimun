@@ -724,7 +724,7 @@ fn lf(text: &str) -> std::borrow::Cow<'_, str> {
 /// its line ending (`Html("<div>")`, `Html("\n")`, joined back here) and
 /// keeps it in inline HTML over lines (and in the odd text event); a code
 /// span over a CRLF it reads as two line endings (see [`crlf_code_span`]).
-fn events(body: &str) -> impl Iterator<Item = (Event<'_>, Range<usize>)> {
+pub(in crate::note) fn events(body: &str) -> impl Iterator<Item = (Event<'_>, Range<usize>)> {
     let mut parser = Parser::new_ext(body, Options::empty())
         .into_offset_iter()
         .peekable();
@@ -761,7 +761,10 @@ fn events(body: &str) -> impl Iterator<Item = (Event<'_>, Range<usize>)> {
 /// blockquote `>` markers) and none with its `\r`, a soft break between (so
 /// a heading ends at the first): how the walk shows a wikilink's display
 /// text, as written.
-fn source_text(body: &str, range: Range<usize>) -> Vec<(Event<'_>, Range<usize>)> {
+pub(in crate::note) fn source_text(
+    body: &str,
+    range: Range<usize>,
+) -> Vec<(Event<'_>, Range<usize>)> {
     let mut out = Vec::new();
     let mut at = range.start;
     for (i, line) in body[range].split('\n').enumerate() {

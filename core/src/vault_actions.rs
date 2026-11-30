@@ -5,7 +5,7 @@
 use crate::error::VaultError;
 use crate::nfs::VaultPath;
 use crate::note::properties::NoteProperties;
-use crate::note::{FrontmatterFormat, PropertyInput};
+use crate::note::{rendered_span, FrontmatterFormat, PropertyInput, RenderedMatch};
 use crate::NoteVault;
 
 /// One change to the vault that the user confirmed.
@@ -26,7 +26,10 @@ pub enum VaultAction {
     /// Remove one frontmatter property.
     RemoveProperty { path: VaultPath, key: String },
     /// Replace one exact span of text in a page. Fails when the span is
-    /// missing or appears more than once.
+    /// missing or appears more than once. A span that is not in the page is
+    /// also looked for as the indexed text shows it (link and emphasis
+    /// markup dropped), in one line of the body, and must render in exactly
+    /// one place there.
     ReviseNote {
         path: VaultPath,
         old: String,
@@ -108,11 +111,33 @@ impl NoteVault {
             }
             VaultAction::ReviseNote { path, old, new } => {
                 vault.ensure_not_protected(path).await?;
+                let before = vault.get_note_text(path).await?;
+                // The model reads the indexed text, which drops link and
+                // emphasis markup. Old text that is not in the page is
+                // looked for as that text renders, in one body line, and
+                // the raw text of the one place it renders in is replaced.
+                let old = if old.is_empty() || before.contains(old.as_str()) {
+                    old.clone()
+                } else {
+                    match rendered_span(&before, old) {
+                        Ok(span) => before[span].to_string(),
+                        Err(RenderedMatch::None) => {
+                            return Err(VaultError::ReplaceTextNotFound {
+                                path: path.flatten(),
+                            })
+                        }
+                        Err(RenderedMatch::Many) => {
+                            return Err(VaultError::ReplaceTextNotUnique {
+                                path: path.flatten(),
+                            })
+                        }
+                    }
+                };
+                let old = old.as_str();
                 // Same guard as a create: a model writes the new text. The
                 // check compares before and after, so a page that is already
                 // broken can still be fixed by a revise.
                 let preview = vault.preview_replace(path, old, new, false, false).await?;
-                let before = vault.get_note_text(path).await?;
                 if NoteProperties::new(&before, FrontmatterFormat::Yaml).parses()
                     && !NoteProperties::new(&preview.content, FrontmatterFormat::Yaml).parses()
                 {
