@@ -21,7 +21,7 @@ use super::modal::ModalKind;
 use super::note_menu::{MenuItem, menu_item_element_id};
 use super::properties::{
     ADD_ID, KEY_INPUT_ID, PropertiesDialog, REFUSED, STORE_ANYWAY_ID, VALUE_INPUT_ID, link_id,
-    row_id, suggestion_id,
+    more_id, pick_id, row_id, suggestion_id,
 };
 use super::route::NO_NOTE;
 use super::start_tests::select_all_key;
@@ -772,9 +772,13 @@ fn a_list_with_two_links_has_two_clickable_items(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
     let (_v, s) = linked(cx, &rt);
+    // The cell holds the first link and a `+1` marker for the other.
     assert!(shows(&s, link_id("refs", 0), cx));
-    assert!(shows(&s, link_id("refs", 1), cx));
-    assert!(!shows(&s, link_id("refs", 2), cx));
+    assert_eq!(with_dialog(&s, cx, |d, _| d.more_links("refs")), Some(1));
+    click(&s, more_id("refs"), cx);
+    assert!(shows(&s, pick_id(0), cx));
+    assert!(shows(&s, pick_id(1), cx));
+    assert!(!shows(&s, pick_id(2), cx));
 }
 
 #[gpui_kit::test]
@@ -797,7 +801,8 @@ fn clicking_a_link_closes_the_dialog_and_follows_it(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
     let (_v, s) = linked(cx, &rt);
-    click(&s, link_id("refs", 1), cx);
+    click(&s, more_id("refs"), cx);
+    click(&s, pick_id(1), cx);
     drive(&rt, cx, |cx| open_note_is(&s, "c.md", cx));
     s.settle_dialog(cx);
     assert!(dialog(&s, cx).is_none());
@@ -845,4 +850,76 @@ fn the_edit_form_is_not_changed(cx: &mut TestAppContext) {
     assert!(with_dialog(&s, cx, |d, _| d.in_form()));
     assert!(!shows(&s, link_id("related", 0), cx));
     assert!(shows(&s, VALUE_INPUT_ID, cx));
+}
+
+const SOURCES: &str = "---\nsources:\n  - \"[[a]]\"\n  - \"[[b]]\"\n  - \"[[c]]\"\n---\nbody\n";
+
+fn sourced(cx: &mut TestAppContext, rt: &Runtime) -> (TestVault, Started) {
+    let v = rt.block_on(test_vault(
+        &[("a.md", SOURCES), ("b.md", SOURCES), ("c.md", SOURCES)],
+        &[],
+    ));
+    let s = open_started(
+        cx,
+        vault_start(&v, FirstNote::Note(path("a.md"))),
+        v.settings.clone(),
+    );
+    drive(rt, cx, |cx| s.text(cx) == SOURCES && !s.indexing(cx));
+    open_loaded(rt, &s, cx);
+    (v, s)
+}
+
+#[gpui_kit::test]
+fn a_row_with_three_links_shows_a_marker_with_the_count(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = sourced(cx, &rt);
+    assert_eq!(with_dialog(&s, cx, |d, _| d.more_links("sources")), Some(2));
+    assert!(shows(&s, more_id("sources"), cx));
+    // Only the first link is drawn in the cell.
+    assert!(shows(&s, link_id("sources", 0), cx));
+    assert!(!shows(&s, link_id("sources", 1), cx));
+}
+
+#[gpui_kit::test]
+fn a_row_with_one_link_shows_no_marker(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = linked(cx, &rt);
+    assert_eq!(with_dialog(&s, cx, |d, _| d.more_links("related")), None);
+    assert!(!shows(&s, more_id("related"), cx));
+}
+
+#[gpui_kit::test]
+fn every_link_of_a_row_can_be_followed_through_the_ui(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = sourced(cx, &rt);
+    // The third, then the second, from the list the marker opens.
+    for (n, want) in [(2, "c.md"), (1, "b.md")] {
+        click(&s, more_id("sources"), cx);
+        assert_eq!(
+            with_dialog(&s, cx, |d, _| d.picking().map(String::from)).as_deref(),
+            Some("sources")
+        );
+        click(&s, pick_id(n), cx);
+        drive(&rt, cx, |cx| open_note_is(&s, want, cx));
+        s.settle_dialog(cx);
+        assert!(dialog(&s, cx).is_none());
+        open_loaded(&rt, &s, cx);
+    }
+    // The first, from the cell itself.
+    click(&s, link_id("sources", 0), cx);
+    drive(&rt, cx, |cx| open_note_is(&s, "a.md", cx));
+}
+
+#[gpui_kit::test]
+fn escape_leaves_the_list_of_links_before_the_dialog(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = sourced(cx, &rt);
+    click(&s, more_id("sources"), cx);
+    press(&s, "escape", cx);
+    assert!(with_dialog(&s, cx, |d, _| d.picking().is_none()));
+    assert_eq!(s.shown_modal(cx), Some(ModalKind::Properties));
 }

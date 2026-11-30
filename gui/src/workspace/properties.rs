@@ -90,6 +90,19 @@ pub(crate) fn link_id(key: &str, n: usize) -> SharedString {
     format!("property-link-{key}-{n}").into()
 }
 
+/// The `+N` marker of a row with several links: it opens their list.
+pub(crate) fn more_id(key: &str) -> SharedString {
+    format!("property-more-{key}").into()
+}
+
+/// The `n`th entry of the open list of a row's links.
+pub(crate) fn pick_id(n: usize) -> SharedString {
+    format!("property-pick-{n}").into()
+}
+
+/// The list's way back to the properties.
+pub(crate) const PICK_BACK_ID: &str = "property-pick-back";
+
 /// A key suggestion under the Key field.
 pub(crate) fn suggestion_id(key: &str) -> SharedString {
     format!("property-suggestion:{key}").into()
@@ -138,6 +151,19 @@ struct Row {
     /// The value cell cut into plain text and `[[wikilinks]]`; empty when
     /// the value has no link (the cell is then drawn as one text).
     parts: Vec<ValuePart>,
+}
+
+impl Row {
+    /// The links of the value: text as written and target, in order.
+    fn links(&self) -> Vec<(SharedString, String)> {
+        self.parts
+            .iter()
+            .filter_map(|part| match part {
+                ValuePart::Link { text, target } => Some((text.clone(), target.clone())),
+                ValuePart::Text(_) => None,
+            })
+            .collect()
+    }
 }
 
 /// A piece of a value cell.
@@ -233,6 +259,9 @@ pub(crate) struct PropertiesDialog {
     /// The list's title (`Properties: <note>`), made once.
     list_title: SharedString,
     form: Option<FormView>,
+    /// The list of all the links of one row (its key, its links), open
+    /// instead of the table: the cell holds room for one.
+    pick: Option<(String, Vec<(SharedString, String)>)>,
     focus: FocusHandle,
     scroll: UniformListScrollHandle,
 }
@@ -264,6 +293,7 @@ impl PropertiesDialog {
             pending_rename: None,
             list_error: None,
             form: None,
+            pick: None,
             focus: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
         };
@@ -296,6 +326,9 @@ impl PropertiesDialog {
 
     /// The dialog's title: the note, or what the form does.
     fn title(&self) -> SharedString {
+        if let Some((key, _)) = &self.pick {
+            return format!("Links of {key}").into();
+        }
         match &self.form {
             Some(form) if form.fields.orig_key.is_some() => "Edit property".into(),
             Some(_) => "Add property".into(),
@@ -727,6 +760,10 @@ impl PropertiesDialog {
         if self.busy {
             return false;
         }
+        if self.pick.take().is_some() {
+            cx.notify();
+            return false;
+        }
         match self.form.as_mut() {
             Some(form) if form.suggestions.highlighted().is_some() => {
                 form.suggestions.release();
@@ -749,6 +786,19 @@ impl PropertiesDialog {
             .iter()
             .map(|r| r.cells.clone().map(|c| c.to_string()))
             .collect()
+    }
+
+    /// The `+N` count a row with several links shows (tests).
+    #[cfg(test)]
+    pub(crate) fn more_links(&self, key: &str) -> Option<usize> {
+        let links = self.rows.iter().find(|r| r.key == key)?.links().len();
+        (links > 1).then(|| links - 1)
+    }
+
+    /// The row whose links are listed (tests).
+    #[cfg(test)]
+    pub(crate) fn picking(&self) -> Option<&str> {
+        self.pick.as_ref().map(|(key, _)| key.as_str())
     }
 
     #[cfg(test)]
@@ -870,7 +920,7 @@ impl PropertiesDialog {
                     .text_color(theme::muted(t))
                     .child(kind),
             )
-            .child(self.render_value(&row.key, value, &row.parts, t, cx))
+            .child(self.render_value(row, value, t, cx))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 window.focus(&this.focus, cx);
                 // A second click on the selected row edits it (the TUI's).
@@ -885,28 +935,44 @@ impl PropertiesDialog {
 
     /// The value cell: one text, or, with links, the text with each
     /// `[[wikilink]]` a clickable piece in the link colour. It clips like
-    /// the other cells.
+    /// the other cells, so a row with several links shows the first and a
+    /// `+N` marker that opens the list of them all.
     fn render_value(
         &self,
-        key: &str,
+        row: &Row,
         value: SharedString,
-        parts: &[ValuePart],
         t: &kimun_notes::settings::themes::Theme,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let key = row.key.as_str();
         let cell = div()
             .flex_1()
             .min_w_0()
             .truncate()
             .text_color(theme::foreground(t));
-        if parts.is_empty() {
+        if row.parts.is_empty() {
             return cell.child(value).into_any_element();
         }
         let link = theme::link(t);
+        let total = row
+            .parts
+            .iter()
+            .filter(|p| matches!(p, ValuePart::Link { .. }))
+            .count();
+        // With several links only the text up to the first one is drawn.
+        let first_end = if total > 1 {
+            row.parts
+                .iter()
+                .position(|p| matches!(p, ValuePart::Link { .. }))
+                .map_or(row.parts.len(), |ix| ix + 1)
+        } else {
+            row.parts.len()
+        };
         let mut n = 0;
-        cell.flex()
+        let cell = cell
+            .flex()
             .flex_row()
-            .children(parts.iter().map(|part| match part {
+            .children(row.parts[..first_end].iter().map(|part| match part {
                 ValuePart::Text(text) => div().child(text.clone()).into_any_element(),
                 ValuePart::Link { text, target } => {
                     let id = link_id(key, n);
@@ -919,8 +985,8 @@ impl PropertiesDialog {
                         .role(Role::Link)
                         .aria_label(text.clone())
                         .text_color(link)
+                        .underline()
                         .cursor_pointer()
-                        .hover(|style| style.underline())
                         .child(text.clone())
                         .on_click(move |_: &ClickEvent, window, cx| {
                             // The row under it is not selected by this click.
@@ -931,7 +997,99 @@ impl PropertiesDialog {
                         })
                         .into_any_element()
                 }
-            }))
+            }));
+        if total < 2 {
+            return cell.into_any_element();
+        }
+        let more = format!("+{}", total - 1);
+        let (view, key) = (cx.entity().downgrade(), key.to_string());
+        let links = row.links();
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_row()
+            .gap_1()
+            .child(cell)
+            .child(
+                div()
+                    .id(more_id(&key))
+                    .test_support()
+                    .role(Role::Button)
+                    .aria_label(SharedString::from(format!("{more} more links")))
+                    .flex_none()
+                    .text_color(link)
+                    .cursor_pointer()
+                    .child(more)
+                    .on_click(move |_: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        let (key, links) = (key.clone(), links.clone());
+                        view.update(cx, |dialog, cx| {
+                            if !dialog.busy {
+                                dialog.pick = Some((key, links));
+                                cx.notify();
+                            }
+                        })
+                        .ok();
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// Every link of one row, to pick one (the TUI's pick list).
+    fn render_pick(&self, links: &[(SharedString, String)], cx: &mut Context<Self>) -> AnyElement {
+        let theme = theme::current(cx);
+        let t = &*theme;
+        let link = theme::link(t);
+        let back = cx.entity().downgrade();
+        div()
+            .track_focus(&self.focus)
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(links.iter().enumerate().map(|(n, (text, target))| {
+                        let target = target.clone();
+                        let view = cx.entity().downgrade();
+                        div()
+                            .id(pick_id(n))
+                            .test_support()
+                            .role(Role::Link)
+                            .aria_label(text.clone())
+                            .px_2()
+                            .text_sm()
+                            .text_color(link)
+                            .underline()
+                            .cursor_pointer()
+                            .truncate()
+                            .child(text.clone())
+                            .on_click(move |_: &ClickEvent, window, cx| {
+                                let target = target.clone();
+                                view.update(cx, |dialog, cx| {
+                                    dialog.follow_link(target, window, cx)
+                                })
+                                .ok();
+                            })
+                            .into_any_element()
+                    })),
+            )
+            .child(
+                div().flex().flex_row().pt_2().child(
+                    Button::new(PICK_BACK_ID).label("Back").on_click(
+                        move |_: &ClickEvent, _, cx| {
+                            back.update(cx, |dialog, cx| {
+                                dialog.pick = None;
+                                cx.notify();
+                            })
+                            .ok();
+                        },
+                    ),
+                ),
+            )
             .into_any_element()
     }
 
@@ -1284,9 +1442,10 @@ impl PropertiesDialog {
 
 impl Render for PropertiesDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let body = match self.form.as_ref() {
-            Some(form) => self.render_form(form, window, cx),
-            None => self.render_list_mode(window, cx),
+        let body = match (self.form.as_ref(), self.pick.as_ref()) {
+            (Some(form), _) => self.render_form(form, window, cx),
+            (None, Some((_, links))) => self.render_pick(links, cx),
+            (None, None) => self.render_list_mode(window, cx),
         };
         div()
             .id("properties-dialog")
