@@ -2649,10 +2649,7 @@ mod tests {
         ] {
             assert!(system.contains(sentence), "{sentence} in {system}");
         }
-        assert!(
-            !system.contains("the quoted link as the item"),
-            "{system}"
-        );
+        assert!(!system.contains("the quoted link as the item"), "{system}");
         assert!(
             !system.contains("Add the source to sources on every touched page"),
             "{system}"
