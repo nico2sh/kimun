@@ -44,7 +44,7 @@ pub struct LintReport {
     pub left_out: usize,
 }
 
-fn cut_chars(text: &mut String, max: usize) {
+pub(crate) fn cut_chars(text: &mut String, max: usize) {
     if let Some((index, _)) = text.char_indices().nth(max) {
         text.truncate(index);
     }
@@ -52,7 +52,7 @@ fn cut_chars(text: &mut String, max: usize) {
 
 /// Put a field on one line. A line break would start a new line of prompt
 /// text above the server rules.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     text.chars()
         .map(|c| {
             if c.is_control() || c == '\u{2028}' || c == '\u{2029}' {

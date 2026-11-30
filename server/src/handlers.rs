@@ -112,6 +112,9 @@ pub struct AnswerRequest {
     /// again. Only `None` means that no lint ran.
     #[serde(default)]
     pub lint: Option<crate::lint::LintReport>,
+    /// The source note of an ingest. Optional. The server caps it again.
+    #[serde(default)]
+    pub ingest: Option<crate::ingest::IngestSource>,
 }
 
 #[derive(Debug, Serialize)]
@@ -432,6 +435,7 @@ pub async fn answer_handler(
                 request.vault_context.as_ref(),
                 request.allow_actions,
                 request.lint.as_ref(),
+                request.ingest.as_ref(),
                 &|_| {},
             )
             .await
@@ -507,6 +511,7 @@ pub async fn answer_stream_handler(
             request.vault_context.as_ref(),
             request.allow_actions,
             request.lint.as_ref(),
+            request.ingest.as_ref(),
             &on_step,
         );
         let result = tokio::select! {
@@ -1062,6 +1067,7 @@ mod tests {
                 vault_context: None,
                 allow_actions: false,
                 lint: None,
+                ingest: None,
             }),
         )
         .await

@@ -18,6 +18,7 @@ pub use proposal::Proposal;
 pub mod agent;
 pub mod dbembeddings;
 pub mod document;
+pub mod ingest;
 pub mod lint;
 pub mod llmclients;
 pub mod proposal;
@@ -443,7 +444,7 @@ impl KimunRag {
     ///
     /// `today` is the asker's local date for the prompt; `None` uses the
     /// server clock. `vault_context` holds the wiki facts of the vault. It is
-    /// capped again and only adds to the prompt. `allow_actions` offers the model `propose_action`. `lint` is the result of a lint run; the server caps it again. `on_step` is called with each trail step as it happens.
+    /// capped again and only adds to the prompt. `allow_actions` offers the model `propose_action`. `lint` is the result of a lint run; the server caps it again. `ingest` is the source of an ingest; the server caps it again. `on_step` is called with each trail step as it happens.
     #[allow(clippy::too_many_arguments)]
     pub async fn answer(
         &self,
@@ -455,6 +456,7 @@ impl KimunRag {
         vault_context: Option<&vault_context::VaultContext>,
         allow_actions: bool,
         lint: Option<&lint::LintReport>,
+        ingest: Option<&ingest::IngestSource>,
         on_step: &(dyn Fn(&agent::TrailStep) + Send + Sync),
     ) -> Result<Answer, RagError> {
         let llm = self.llm_client.clone().ok_or(RagError::SemanticOnly)?;
@@ -470,6 +472,7 @@ impl KimunRag {
             vault_context,
             allow_actions,
             lint,
+            ingest,
             on_step,
         )
         .await?;
@@ -1441,6 +1444,7 @@ mod tests {
                 None,
                 false,
                 None,
+                None,
                 &|_| {},
             )
             .await
@@ -1483,6 +1487,7 @@ mod tests {
                 None,
                 None,
                 false,
+                None,
                 None,
                 &|_| {},
             )
@@ -1637,7 +1642,18 @@ mod tests {
         // answer: same fallback, same cut → 3 chunks of context.
         let answerer = rag(section_heavy_store(), true).with_reranker(Arc::new(FailingReranker));
         let answer = answerer
-            .answer(&key("v"), "q", &[], 2, None, None, false, None, &|_| {})
+            .answer(
+                &key("v"),
+                "q",
+                &[],
+                2,
+                None,
+                None,
+                false,
+                None,
+                None,
+                &|_| {},
+            )
             .await
             .unwrap();
         assert_eq!(answer.sources.len(), 3);
@@ -1709,7 +1725,18 @@ mod tests {
         };
         let ragged = rag(store, true).with_reranker(Arc::new(LogitReranker));
         let answer = ragged
-            .answer(&key("v"), "q", &[], 2, None, None, false, None, &|_| {})
+            .answer(
+                &key("v"),
+                "q",
+                &[],
+                2,
+                None,
+                None,
+                false,
+                None,
+                None,
+                &|_| {},
+            )
             .await
             .unwrap();
         assert_eq!(answer.sources.len(), 2, "normalized scores keep the cut");
@@ -1758,7 +1785,18 @@ mod tests {
         };
         let ragged = rag(store, true).with_reranker(Arc::new(NanReranker));
         let answer = ragged
-            .answer(&key("v"), "q", &[], 3, None, None, false, None, &|_| {})
+            .answer(
+                &key("v"),
+                "q",
+                &[],
+                3,
+                None,
+                None,
+                false,
+                None,
+                None,
+                &|_| {},
+            )
             .await
             .unwrap();
         assert!(!answer.sources.is_empty(), "NaN must not empty the results");
@@ -1820,7 +1858,18 @@ mod tests {
         assert_eq!(fixed.search(&key("v"), "q", 0).await.unwrap().len(), 1);
         assert_eq!(
             fixed
-                .answer(&key("v"), "q", &[], 0, None, None, false, None, &|_| {})
+                .answer(
+                    &key("v"),
+                    "q",
+                    &[],
+                    0,
+                    None,
+                    None,
+                    false,
+                    None,
+                    None,
+                    &|_| {}
+                )
                 .await
                 .unwrap()
                 .sources
@@ -1840,7 +1889,18 @@ mod tests {
         };
         let adaptive = rag(store(), true).with_reranker(Arc::new(SpikyReranker));
         let answer = adaptive
-            .answer(&key("v"), "q", &[], 4, None, None, false, None, &|_| {})
+            .answer(
+                &key("v"),
+                "q",
+                &[],
+                4,
+                None,
+                None,
+                false,
+                None,
+                None,
+                &|_| {},
+            )
             .await
             .unwrap();
         assert_eq!(answer.sources.len(), 1, "cut on reranked scores");
@@ -1851,7 +1911,18 @@ mod tests {
             .with_reranker(Arc::new(SpikyReranker))
             .with_context_cut(ContextCut::Fixed);
         let answer = fixed
-            .answer(&key("v"), "q", &[], 4, None, None, false, None, &|_| {})
+            .answer(
+                &key("v"),
+                "q",
+                &[],
+                4,
+                None,
+                None,
+                false,
+                None,
+                None,
+                &|_| {},
+            )
             .await
             .unwrap();
         assert_eq!(answer.sources.len(), 4);
@@ -1915,7 +1986,18 @@ mod tests {
         let default_cut = rag(store(), true);
         assert_eq!(
             default_cut
-                .answer(&key("v"), "q", &[], 2, None, None, false, None, &|_| {})
+                .answer(
+                    &key("v"),
+                    "q",
+                    &[],
+                    2,
+                    None,
+                    None,
+                    false,
+                    None,
+                    None,
+                    &|_| {}
+                )
                 .await
                 .unwrap()
                 .sources
@@ -1927,7 +2009,18 @@ mod tests {
         let elbow = rag(store(), true).with_context_cut(ContextCut::LargestDrop);
         assert_eq!(
             elbow
-                .answer(&key("v"), "q", &[], 2, None, None, false, None, &|_| {})
+                .answer(
+                    &key("v"),
+                    "q",
+                    &[],
+                    2,
+                    None,
+                    None,
+                    false,
+                    None,
+                    None,
+                    &|_| {}
+                )
                 .await
                 .unwrap()
                 .sources
@@ -1949,6 +2042,7 @@ mod tests {
                 None,
                 None,
                 false,
+                None,
                 None,
                 &|_| {},
             )
@@ -2113,6 +2207,7 @@ mod tests {
             None,
             false,
             None,
+            None,
             &|_| {},
         )
         .await
@@ -2150,6 +2245,7 @@ mod tests {
             None,
             None,
             false,
+            None,
             None,
             &|_| {},
         )

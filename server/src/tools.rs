@@ -84,8 +84,8 @@ fn propose_action_spec() -> ToolSpec {
                 "to": {"type": "string", "description": "New path of the note (rename_note)."},
                 "key": {"type": "string", "description": "Property name (set_property, remove_property)."},
                 "value": {"type": "string", "description": "Property value (set_property)."},
-                "old": {"type": "string", "description": "The exact text to replace, once (revise_note)."},
-                "new": {"type": "string", "description": "The replacement text (revise_note)."}
+                "old": {"type": "string", "description": "The exact text to replace. It must appear once in the page, copied as it is in the page (revise_note)."},
+                "new": {"type": "string", "description": "The replacement text. An empty string deletes the old text (revise_note)."}
             },
             "required": ["kind"]
         }),
@@ -943,8 +943,7 @@ mod tests {
             &json!({"kind": "revise_note", "path": "a.md", "new": "y"}),
         )
         .unwrap_err();
-        assert!(err.contains("error:") || err.contains("`old`"), "{err}");
-        assert!(err.contains("old"), "{err}");
+        assert!(err.contains("argument `old` is required"), "{err}");
     }
 
     #[test]
