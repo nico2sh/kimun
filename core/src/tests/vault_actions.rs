@@ -418,6 +418,47 @@ async fn a_revise_matches_a_line_whose_link_the_model_saw_without_brackets() {
 }
 
 #[tokio::test]
+async fn a_revise_matches_a_list_item_the_model_saw_with_the_index_bullet() {
+    let (_d, vault) = vault_with(false, false).await;
+    let p = VaultPath::new("page.md");
+    let text = "# Page\n\n- first item\n- See [[hive-health]] for details\n- last item\n";
+    vault.create_note(&p, text).await.unwrap();
+
+    vault
+        .apply_action(&revise(
+            &p,
+            "* See hive-health for details",
+            "- See [[hive-health]] for all details",
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        vault.get_note_text(&p).await.unwrap(),
+        "# Page\n\n- first item\n- See [[hive-health]] for all details\n- last item\n"
+    );
+}
+
+#[tokio::test]
+async fn a_rendered_match_whose_raw_text_also_sits_elsewhere_fails_and_writes_nothing() {
+    let (_d, vault) = vault_with(false, false).await;
+    let p = VaultPath::new("page.md");
+    // The second match finds one body place, but its raw text is also in
+    // the properties block.
+    let text = "---\nsummary: \"see [[a]] now\"\n---\nsee [[a]] now\n";
+    vault.create_note(&p, text).await.unwrap();
+    let err = vault
+        .apply_action(&revise(&p, "see a now", "x"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, VaultError::ReplaceTextNotUnique { .. }),
+        "{err:?}"
+    );
+    assert_eq!(vault.get_note_text(&p).await.unwrap(), text);
+}
+
+#[tokio::test]
 async fn a_rendered_match_in_two_places_fails_and_writes_nothing() {
     let (_d, vault) = vault_with(false, false).await;
     let p = VaultPath::new("page.md");

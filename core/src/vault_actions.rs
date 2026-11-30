@@ -28,7 +28,8 @@ pub enum VaultAction {
     /// Replace one exact span of text in a page. Fails when the span is
     /// missing or appears more than once. A span that is not in the page is
     /// also looked for as the indexed text shows it (link and emphasis
-    /// markup dropped), in one line of the body, and must render in exactly
+    /// markup dropped, accents folded, list items written with `* `), in one
+    /// line of the body, and must render in exactly
     /// one place there.
     ReviseNote {
         path: VaultPath,
@@ -113,7 +114,8 @@ impl NoteVault {
                 vault.ensure_not_protected(path).await?;
                 let before = vault.get_note_text(path).await?;
                 // The model reads the indexed text, which drops link and
-                // emphasis markup. Old text that is not in the page is
+                // emphasis markup, folds accents and writes list items with
+                // `* `. Old text that is not in the page is
                 // looked for as that text renders, in one body line, and
                 // the raw text of the one place it renders in is replaced.
                 let old = if old.is_empty() || before.contains(old.as_str()) {

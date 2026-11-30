@@ -1,8 +1,9 @@
 //! The second match of an Ask revise: where in a note's body the text the
 //! model copied from the indexed text sits. The indexed text drops markup
-//! (`[[hive-health]]` reads `hive-health`, `**bold**` reads `bold`) and
-//! folds accents (`café` reads `cafe`), so a model that copies a line from
-//! it holds text that is not in the file.
+//! (`[[hive-health]]` reads `hive-health`, `**bold**` reads `bold`), folds
+//! accents (`café` reads `cafe`) and writes every list item as `* text`,
+//! 4 spaces of indent a level, whatever marker the file uses. A model that
+//! copies a line from it holds text that is not in the file.
 //!
 //! The body is rendered here the way the walk renders it (`walk.rs`), from
 //! the same parse and the same wikilinks and hashtags, with every rendered
@@ -12,7 +13,7 @@
 
 use std::ops::Range;
 
-use pulldown_cmark::{Event, Tag};
+use pulldown_cmark::{Event, Tag, TagEnd};
 
 use super::content_extractor::wikilink_parts;
 use super::diacritics::remove_diacritics;
@@ -35,7 +36,9 @@ pub(crate) enum RenderedMatch {
 /// rendered text it holds in full (`hive-health now` in `[[hive-health]]
 /// now` is the whole `[[hive-health]] now`). An old text cut inside a link
 /// name holds only the markup between its first and last character (`from
-/// hive` in `from [[hive-health]]` is `from [[hive`).
+/// hive` in `from [[hive-health]]` is `from [[hive`). The `* ` bullet of an
+/// item maps to the raw marker and the spaces after it, and its indent to
+/// the raw indent.
 pub(crate) fn rendered_span(text: &str, old: &str) -> Result<Range<usize>, RenderedMatch> {
     let old = remove_diacritics(old);
     if old.is_empty() || old.contains(['\n', '\r']) {
@@ -55,6 +58,59 @@ pub(crate) fn rendered_span(text: &str, old: &str) -> Result<Range<usize>, Rende
         [span] => Ok(rendered.absorb(span.clone())),
         _ => Err(RenderedMatch::Many),
     }
+}
+
+/// Whether `event`, the first of a list item, is inline text: the index
+/// then writes the item as one line, `{indent}* text`. A loose item (its
+/// text in a paragraph) or one that opens with a block gets its text on a
+/// line of its own, without the bullet.
+fn starts_inline(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::Text(_)
+            | Event::Code(_)
+            | Event::InlineHtml(_)
+            | Event::Start(
+                Tag::Emphasis
+                    | Tag::Strong
+                    | Tag::Strikethrough
+                    | Tag::Link { .. }
+                    | Tag::Image { .. }
+            )
+    )
+}
+
+/// The prefix the index writes before an item's text at nesting `level`,
+/// as pieces tied to the raw bytes: 4 spaces a level for the raw indent,
+/// `*` for the raw marker (`-`, `*`, `+`, `1.`, `1)`), one space for the
+/// spaces after it. `item` is the body range of the item, which starts at
+/// its marker.
+fn item_prefix(
+    body: &str,
+    item: Range<usize>,
+    level: usize,
+    pieces: &mut Vec<(Range<usize>, String)>,
+) {
+    let rest = &body[item.start..];
+    let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    let marker = match rest[digits..].chars().next() {
+        Some('-' | '*' | '+') if digits == 0 => 1,
+        Some('.' | ')') if digits > 0 => digits + 1,
+        _ => return,
+    };
+    let marker_end = item.start + marker;
+    let after = &body[marker_end..];
+    let spaces = after.len() - after.trim_start_matches([' ', '\t']).len();
+    if spaces == 0 {
+        return;
+    }
+    let line_start = body[..item.start].rfind('\n').map_or(0, |at| at + 1);
+    let indent = &body[line_start..item.start];
+    if level > 0 && !indent.is_empty() && indent.bytes().all(|b| b == b' ' || b == b'\t') {
+        pieces.push((line_start..item.start, " ".repeat(level * 4)));
+    }
+    pieces.push((item.start..marker_end, "*".to_string()));
+    pieces.push((marker_end..marker_end + spaces, " ".to_string()));
 }
 
 /// One line of the rendered body: its text, and for each piece of it the
@@ -142,7 +198,23 @@ impl Rendered {
                 pieces.push((range, shown.to_string()));
             }
         };
+        // How many lists the walk is inside, and the bullet of an item that
+        // just started, until its first event tells whether the index
+        // writes it.
+        let mut lists = 0usize;
+        let mut bullet: Option<Range<usize>> = None;
         for (event, range) in events(body) {
+            if let Some(item) = bullet.take() {
+                if starts_inline(&event) {
+                    item_prefix(body, item, lists.saturating_sub(1), &mut pieces);
+                }
+            }
+            match &event {
+                Event::Start(Tag::List(_)) => lists += 1,
+                Event::End(TagEnd::List(_)) => lists = lists.saturating_sub(1),
+                Event::Start(Tag::Item) => bullet = Some(range.clone()),
+                _ => {}
+            }
             match &event {
                 Event::Start(
                     Tag::Emphasis | Tag::Strong | Tag::Link { .. } | Tag::Image { .. },
@@ -406,5 +478,58 @@ mod tests {
             );
         }
         assert_eq!(checked, samples.len(), "every sample has indexed text");
+    }
+
+    #[test]
+    fn the_rendered_match_follows_the_indexer_on_list_items() {
+        // The indexed text writes every item as `{indent}* text`, 4 spaces
+        // per level, whatever marker the file uses. Each indexed line, as
+        // it stands and trimmed, maps to its whole raw line.
+        let notes = [
+            "- dash item with [[hive-health]] in it\n",
+            "* star item\n",
+            "+ plus item **b**\n",
+            "1. ordered item [b](b.md)\n",
+            "2) ordered item with a paren\n",
+            "- parent item\n  - nested child [[c|C]]\n    - deeper #tag\n",
+            "1. first\n   - nested under an ordered item\n",
+        ];
+        for note in notes {
+            let chunks = get_content_chunks(note);
+            let shown = &chunks.first().expect("indexed text").text;
+            let raw: Vec<&str> = note.lines().collect();
+            let shown: Vec<&str> = shown.lines().collect();
+            assert_eq!(shown.len(), raw.len(), "{note:?} gives {shown:?}");
+            for (shown, raw) in shown.iter().zip(&raw) {
+                for old in [*shown, shown.trim()] {
+                    let span = rendered_span(note, old)
+                        .unwrap_or_else(|e| panic!("{old:?} not found in {note:?}: {e:?}"));
+                    assert_eq!(note[span].trim(), raw.trim(), "{old:?} in {note:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_rendered_match_reads_the_bullet_as_the_raw_marker() {
+        let text = "- See [[hive-health]] for details\n";
+        assert_eq!(
+            found(text, "* See hive-health for details"),
+            "- See [[hive-health]] for details"
+        );
+        // An old text that starts after the bullet matches as before.
+        assert_eq!(
+            found(text, "See hive-health for"),
+            "See [[hive-health]] for"
+        );
+        // A nested item: the indent the index writes maps to the raw one.
+        let text = "- top\n  + inner [[a]]\n";
+        assert_eq!(found(text, "    * inner a"), "  + inner [[a]]");
+        assert_eq!(found(text, "* inner a"), "+ inner [[a]]");
+        // A star that is no bullet stays text.
+        assert_eq!(
+            rendered_span("plain line\n", "* plain line"),
+            Err(RenderedMatch::None)
+        );
     }
 }
