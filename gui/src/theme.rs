@@ -559,6 +559,12 @@ pub fn accent(theme: &Theme) -> Rgba {
     to_gpui(&theme.accent, Token::Foreground, theme)
 }
 
+/// A link drawn outside the editor (a wikilink in a property value): the
+/// colour the editor gives a link.
+pub fn link(theme: &Theme) -> Rgba {
+    fg_of(theme.link_color(), theme)
+}
+
 /// A folder's glyph and name: the TUI's directory colour.
 pub fn directory(theme: &Theme) -> Rgba {
     to_gpui(&theme.color_directory, Token::Foreground, theme)

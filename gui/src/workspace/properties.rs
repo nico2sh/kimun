@@ -45,7 +45,8 @@ use gpui_kit::{
 };
 use kimun_core::NoteVault;
 use kimun_core::nfs::VaultPath;
-use kimun_core::note::{PropertyEntry, PropertyKind};
+use kimun_core::note::scan::{LinkSpanKind, wikilink_char_spans};
+use kimun_core::note::{PropertyEntry, PropertyKind, PropertyValue};
 use kimun_notes::logic::input::{Key, KeyInput, Mods};
 use kimun_notes::logic::layout_tree::GroupId;
 use kimun_notes::logic::message::{AppTx, OverlayData};
@@ -59,6 +60,7 @@ use super::Workspace;
 use super::file_dialogs::confirm_delete;
 use super::key_suggestions::KeySuggestions;
 use super::modal::{self, ModalKind, Slot};
+use super::note::OpenAt;
 use super::route::{NO_NOTE, NO_WORKSPACE};
 use crate::input;
 use crate::theme;
@@ -81,6 +83,11 @@ pub(crate) const FORM_ERROR_ID: &str = "property-error";
 /// A row of the table, by its key (stable while rows come and go).
 pub(crate) fn row_id(key: &str) -> SharedString {
     format!("property-row:{key}").into()
+}
+
+/// A link in the row of `key`: the `n`th one of its value.
+pub(crate) fn link_id(key: &str, n: usize) -> SharedString {
+    format!("property-link-{key}-{n}").into()
 }
 
 /// A key suggestion under the Key field.
@@ -128,6 +135,65 @@ fn kind_of(label: &str) -> Option<PropertyKind> {
 struct Row {
     key: String,
     cells: [SharedString; 3],
+    /// The value cell cut into plain text and `[[wikilinks]]`; empty when
+    /// the value has no link (the cell is then drawn as one text).
+    parts: Vec<ValuePart>,
+}
+
+/// A piece of a value cell.
+enum ValuePart {
+    Text(SharedString),
+    /// A wikilink as written, and the target a click follows.
+    Link {
+        text: SharedString,
+        target: String,
+    },
+}
+
+/// The pieces of `value`'s cell, which reads as [`props::row_cells`] shows
+/// it: a list's items joined by `, `. Only a `[[wikilink]]` in a text or in
+/// an item of a list is a link (core's rule for the targets); empty when
+/// there is none.
+fn value_parts(value: Option<&PropertyValue>) -> Vec<ValuePart> {
+    let items: &[String] = match value {
+        Some(PropertyValue::Text(text)) => std::slice::from_ref(text),
+        Some(PropertyValue::List(items)) => items,
+        _ => return Vec::new(),
+    };
+    let mut parts = Vec::new();
+    let mut any = false;
+    for (ix, item) in items.iter().enumerate() {
+        if ix > 0 {
+            parts.push(ValuePart::Text(", ".into()));
+        }
+        // The spans count chars; the text is cut on bytes.
+        let at: Vec<usize> = item
+            .char_indices()
+            .map(|(b, _)| b)
+            .chain([item.len()])
+            .collect();
+        let mut from = 0;
+        for span in wikilink_char_spans(item) {
+            let target = span.target.trim();
+            if span.kind != LinkSpanKind::WikiLink || target.is_empty() {
+                continue;
+            }
+            let (start, end) = (at[span.start], at[span.end]);
+            if start > from {
+                parts.push(ValuePart::Text(item[from..start].to_string().into()));
+            }
+            parts.push(ValuePart::Link {
+                text: item[start..end].to_string().into(),
+                target: target.to_string(),
+            });
+            any = true;
+            from = end;
+        }
+        if from < item.len() {
+            parts.push(ValuePart::Text(item[from..].to_string().into()));
+        }
+    }
+    if any { parts } else { Vec::new() }
 }
 
 /// The add/edit form: the logic field model plus its widgets.
@@ -285,6 +351,7 @@ impl PropertiesDialog {
                         Row {
                             key: entry.0.clone(),
                             cells: [key.into(), kind.into(), value.into()],
+                            parts: value_parts(entry.1.as_ref()),
                         }
                     })
                     .collect();
@@ -394,6 +461,21 @@ impl PropertiesDialog {
             },
         );
         cx.notify();
+    }
+
+    /// A link in a value was clicked: the dialog closes and the link is
+    /// followed from the open note, as one in the editor is. Nothing while
+    /// a write runs.
+    fn follow_link(&mut self, target: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let from = self.path.clone();
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace.follow_property_link(&from, target, window, cx)
+            })
+            .ok();
     }
 
     /// The delete was confirmed: remove `key` through the workspace.
@@ -788,14 +870,7 @@ impl PropertiesDialog {
                     .text_color(theme::muted(t))
                     .child(kind),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(theme::foreground(t))
-                    .child(value),
-            )
+            .child(self.render_value(&row.key, value, &row.parts, t, cx))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 window.focus(&this.focus, cx);
                 // A second click on the selected row edits it (the TUI's).
@@ -803,6 +878,58 @@ impl PropertiesDialog {
                 this.select(ix, cx);
                 if again || event.click_count() >= 2 {
                     this.open_edit(window, cx);
+                }
+            }))
+            .into_any_element()
+    }
+
+    /// The value cell: one text, or, with links, the text with each
+    /// `[[wikilink]]` a clickable piece in the link colour. It clips like
+    /// the other cells.
+    fn render_value(
+        &self,
+        key: &str,
+        value: SharedString,
+        parts: &[ValuePart],
+        t: &kimun_notes::settings::themes::Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let cell = div()
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .text_color(theme::foreground(t));
+        if parts.is_empty() {
+            return cell.child(value).into_any_element();
+        }
+        let link = theme::link(t);
+        let mut n = 0;
+        cell.flex()
+            .flex_row()
+            .children(parts.iter().map(|part| match part {
+                ValuePart::Text(text) => div().child(text.clone()).into_any_element(),
+                ValuePart::Link { text, target } => {
+                    let id = link_id(key, n);
+                    n += 1;
+                    let target = target.clone();
+                    let view = cx.entity().downgrade();
+                    div()
+                        .id(id)
+                        .test_support()
+                        .role(Role::Link)
+                        .aria_label(text.clone())
+                        .text_color(link)
+                        .cursor_pointer()
+                        .hover(|style| style.underline())
+                        .child(text.clone())
+                        .on_click(move |_: &ClickEvent, window, cx| {
+                            // The row under it is not selected by this click.
+                            cx.stop_propagation();
+                            let target = target.clone();
+                            view.update(cx, |dialog, cx| dialog.follow_link(target, window, cx))
+                                .ok();
+                        })
+                        .into_any_element()
                 }
             }))
             .into_any_element()
@@ -1342,6 +1469,26 @@ impl Workspace {
             window,
             cx,
         );
+    }
+
+    /// A link of a property value was clicked in the dialog over `from`:
+    /// close the dialog, then follow it as a wikilink written in `from`
+    /// (the editor's follow, its messages and its choices). Nothing while a
+    /// write runs.
+    pub(crate) fn follow_property_link(
+        &mut self,
+        from: &VaultPath,
+        target: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.property_write.is_some() {
+            return;
+        }
+        if self.open_modal(window, cx) == Some(ModalKind::Properties) {
+            self.close_modal(window, cx);
+        }
+        self.follow_link_from(from, target, LinkSpanKind::WikiLink, OpenAt::Here, cx);
     }
 
     /// The dialog's Close: close it, unless a write runs.

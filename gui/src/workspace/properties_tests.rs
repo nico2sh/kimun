@@ -20,8 +20,8 @@ use super::file_dialogs::FileOpKind;
 use super::modal::ModalKind;
 use super::note_menu::{MenuItem, menu_item_element_id};
 use super::properties::{
-    ADD_ID, KEY_INPUT_ID, PropertiesDialog, REFUSED, STORE_ANYWAY_ID, VALUE_INPUT_ID, row_id,
-    suggestion_id,
+    ADD_ID, KEY_INPUT_ID, PropertiesDialog, REFUSED, STORE_ANYWAY_ID, VALUE_INPUT_ID, link_id,
+    row_id, suggestion_id,
 };
 use super::route::NO_NOTE;
 use super::start_tests::select_all_key;
@@ -729,4 +729,120 @@ fn yaml_frontmatter_takes_new_properties(cx: &mut TestAppContext) {
     );
     assert_eq!(started.text(cx), on_disk);
     assert!(!is_dirty(&started, cx));
+}
+
+// ── links in a value ──────────────────────────────────────────────────────
+
+const LINKED: &str = "---\ntitle: Plan\nrelated: \"see [[b]]\"\nrefs:\n  - \"[[b]]\"\n  - \"[[c|text]]\"\n  - plain\n---\nbody\n";
+
+fn linked(cx: &mut TestAppContext, rt: &Runtime) -> (TestVault, Started) {
+    let (v, s) = started_on(
+        cx,
+        rt,
+        &[("a.md", LINKED), ("b.md", "B"), ("c.md", "C")],
+        "a.md",
+    );
+    open_loaded(rt, &s, cx);
+    (v, s)
+}
+
+fn open_note_is(s: &Started, p: &str, cx: &TestAppContext) -> bool {
+    cx.read(|cx| {
+        s.workspace
+            .read(cx)
+            .active_state()
+            .notes
+            .as_ref()
+            .and_then(|n| n.note.clone())
+            .is_some_and(|n| n.is_like(&path(p)))
+    })
+}
+
+#[gpui_kit::test]
+fn a_value_with_a_link_draws_a_clickable_link(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = linked(cx, &rt);
+    assert!(shows(&s, link_id("related", 0), cx));
+    assert!(!shows(&s, link_id("related", 1), cx));
+}
+
+#[gpui_kit::test]
+fn a_list_with_two_links_has_two_clickable_items(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = linked(cx, &rt);
+    assert!(shows(&s, link_id("refs", 0), cx));
+    assert!(shows(&s, link_id("refs", 1), cx));
+    assert!(!shows(&s, link_id("refs", 2), cx));
+}
+
+#[gpui_kit::test]
+fn a_value_with_no_link_draws_as_before(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = linked(cx, &rt);
+    assert!(!shows(&s, link_id("title", 0), cx));
+    assert!(rows(&s, cx).contains(&["title".to_string(), "text".into(), "Plan".into()]));
+    // The cells keep the text as written, brackets and alias included.
+    assert!(rows(&s, cx).contains(&[
+        "refs".to_string(),
+        "list".into(),
+        "[[b]], [[c|text]], plain".into()
+    ]));
+}
+
+#[gpui_kit::test]
+fn clicking_a_link_closes_the_dialog_and_follows_it(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = linked(cx, &rt);
+    click(&s, link_id("refs", 1), cx);
+    drive(&rt, cx, |cx| open_note_is(&s, "c.md", cx));
+    s.settle_dialog(cx);
+    assert!(dialog(&s, cx).is_none());
+    assert!(!kit_dialog_open(&s, cx));
+}
+
+#[gpui_kit::test]
+fn a_missing_target_shows_the_editors_offer(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let yaml = "---\nrelated: \"[[nobody]]\"\n---\nbody\n";
+    let (_v, s) = started_on(cx, &rt, &[("a.md", yaml)], "a.md");
+    open_loaded(&rt, &s, cx);
+    click(&s, link_id("related", 0), cx);
+    drive(&rt, cx, |cx| {
+        s.shown_modal(cx) == Some(ModalKind::CreateNote)
+    });
+}
+
+#[gpui_kit::test]
+fn an_ambiguous_target_shows_the_editors_chooser(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let yaml = "---\nrelated: \"[[dup]]\"\n---\nbody\n";
+    let (_v, s) = started_on(
+        cx,
+        &rt,
+        &[("a.md", yaml), ("dup.md", "1"), ("sub/dup.md", "2")],
+        "a.md",
+    );
+    open_loaded(&rt, &s, cx);
+    click(&s, link_id("related", 0), cx);
+    drive(&rt, cx, |cx| {
+        s.shown_modal(cx) == Some(ModalKind::LinkChooser)
+    });
+}
+
+#[gpui_kit::test]
+fn the_edit_form_is_not_changed(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = linked(cx, &rt);
+    press(&s, "down", cx);
+    press(&s, "e", cx);
+    assert!(with_dialog(&s, cx, |d, _| d.in_form()));
+    assert!(!shows(&s, link_id("related", 0), cx));
+    assert!(shows(&s, VALUE_INPUT_ID, cx));
 }
