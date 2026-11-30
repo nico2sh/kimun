@@ -87,7 +87,7 @@ Properties are facts about a note, such as `status` or `due`. Kimün stores them
 
 A property value can hold a link to a note, such as `[[Project plan]]`. Select the row and press the key bound to Follow link. The default is `Ctrl+U`. `Ctrl+Enter` also works in terminals that send it. A second click on the selected row does the same. The window closes and the note opens. If the row has several links, a short list opens. Pick one with the arrow keys and `Enter`, or press `Esc` to cancel. A row with no link ignores the key. The key does nothing while you add, edit, or confirm a delete. The footer shows the key when the selected row has a link.
 
-A page that Ask creates has a `sources` property with a link to its source. Follow that link to open the source. A link in a property is not a note link. It does not create a backlink, and the orphan check ignores it.
+A page that Ask creates has a `sources` property with a link to its source. Follow that link to open the source. When you write a link in a property yourself, put it in quotes, such as `"[[Project plan]]"`. Without the quotes, the property shows as `[]` and has no link to follow. A link in a property is not a note link. It does not create a backlink, and the orphan check ignores it.
 
 ![The properties window in the terminal app](/img/tui-properties.png)
 

@@ -192,7 +192,7 @@ Properties are facts about a note, such as `status` or `due`. The footer shows h
 
 A property value can hold a link to a note, such as `[[Project plan]]`. A link shows as underlined text. Click it. The window closes and the note opens. If the note is missing or the name fits more than one note, you see the same message as in the editor. A row with several links, or a link after other text, shows a marker such as `+2` or `link`. Click the marker to see all the links of that row. Use `Back` or press `Esc` to return to the list.
 
-A page that Ask creates has a `sources` property with a link to its source. Click that link to open the source. A link in a property is not a note link. It does not create a backlink, and the orphan check ignores it.
+A page that Ask creates has a `sources` property with a link to its source. Click that link to open the source. When you write a link in a property yourself, put it in quotes, such as `"[[Project plan]]"`. Without the quotes, the property shows as `[]` and has no link to follow. A link in a property is not a note link. It does not create a backlink, and the orphan check ignores it.
 
 ![The properties window of a note](/img/gui-properties.png)
 
