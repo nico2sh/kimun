@@ -33,10 +33,10 @@ use tokio::runtime::Runtime;
 
 use super::ask::{
     ASK_ID, AskView, BACK_ID, COMPOSER_DISABLED, COMPOSER_ID, COMPOSER_LABEL_ID, COMPOSER_TITLE,
-    COPIED, COPY_ID, LINT_ID, LineKind, NEW_ID, REGENERATE_ID, RunStyle, SAVE_ID, SEND_ID,
-    SOURCES_PART_ID, SOURCES_TOGGLE_ID, THINKING, TURNS_ID, ZOOM_ID, answer_lines, card_confirm_id,
-    card_dismiss_id, card_hidden_id, card_id, card_row_id, turn_answer_id, turn_element_id,
-    turn_status_id,
+    COPIED, COPY_ID, INGEST_ID, LINT_ID, LineKind, NEW_ID, REGENERATE_ID, RunStyle, SAVE_ID,
+    SEND_ID, SOURCES_PART_ID, SOURCES_TOGGLE_ID, THINKING, TURNS_ID, ZOOM_ID, answer_lines,
+    card_confirm_id, card_dismiss_id, card_hidden_id, card_id, card_row_id, turn_answer_id,
+    turn_element_id, turn_status_id,
 };
 use super::ask_sources::READER_ID;
 use super::files::row_id;
@@ -77,7 +77,7 @@ type Asked = Vec<(String, Vec<(String, String)>)>;
 /// Answers each question with the next queued reply (else [`ANSWER`]),
 /// citing `a.md`; records what was asked.
 #[derive(Default)]
-struct Stub {
+pub(super) struct Stub {
     replies: Mutex<VecDeque<Result<String, String>>>,
     asked: Mutex<Asked>,
     /// The proposals (and the dropped count) of the next answers that may
@@ -90,7 +90,7 @@ struct Stub {
 }
 
 impl Stub {
-    fn with(replies: Vec<Result<&str, &str>>) -> Arc<Self> {
+    pub(super) fn with(replies: Vec<Result<&str, &str>>) -> Arc<Self> {
         Arc::new(Self {
             replies: Mutex::new(
                 replies
@@ -121,7 +121,7 @@ impl Stub {
         self.lints.lock().unwrap().clone()
     }
 
-    fn asked(&self) -> Asked {
+    pub(super) fn asked(&self) -> Asked {
         self.asked.lock().unwrap().clone()
     }
 }
@@ -204,7 +204,7 @@ fn ready(cx: &mut TestAppContext, rt: &Runtime, stub: Arc<Stub>) -> (TestVault, 
 }
 
 /// [`ready`], the vault declaring a wiki first when `wiki`.
-fn ready_with(
+pub(super) fn ready_with(
     cx: &mut TestAppContext,
     rt: &Runtime,
     stub: Arc<Stub>,
@@ -242,7 +242,7 @@ fn status(s: &Started, status: RagStatus, cx: &mut TestAppContext) {
     cx.run_until_parked();
 }
 
-fn view(s: &Started, cx: &TestAppContext) -> Entity<AskView> {
+pub(super) fn view(s: &Started, cx: &TestAppContext) -> Entity<AskView> {
     cx.read(|cx| {
         s.workspace
             .read(cx)
@@ -263,12 +263,12 @@ fn has_client(s: &Started, cx: &TestAppContext) -> bool {
     cx.read(|cx| view.read(cx).has_client())
 }
 
-fn shown(s: &Started, cx: &TestAppContext) -> bool {
+pub(super) fn shown(s: &Started, cx: &TestAppContext) -> bool {
     cx.read(|cx| s.workspace.read(cx).ask_shown())
 }
 
 /// The turns: question, and the answer, `…` while pending, or the error.
-fn turns(s: &Started, cx: &TestAppContext) -> Vec<(String, String)> {
+pub(super) fn turns(s: &Started, cx: &TestAppContext) -> Vec<(String, String)> {
     let view = view(s, cx);
     cx.read(|cx| {
         view.read(cx)
@@ -297,7 +297,7 @@ fn selected(s: &Started, cx: &TestAppContext) -> Option<String> {
     })
 }
 
-fn turn_ids(s: &Started, cx: &TestAppContext) -> Vec<u64> {
+pub(super) fn turn_ids(s: &Started, cx: &TestAppContext) -> Vec<u64> {
     let view = view(s, cx);
     cx.read(|cx| {
         view.read(cx)
@@ -309,23 +309,23 @@ fn turn_ids(s: &Started, cx: &TestAppContext) -> Vec<u64> {
     })
 }
 
-fn pending(s: &Started, cx: &TestAppContext) -> bool {
+pub(super) fn pending(s: &Started, cx: &TestAppContext) -> bool {
     turns(s, cx).iter().any(|(_, state)| state == "…")
 }
 
-fn press(s: &Started, key: &str, cx: &mut TestAppContext) {
+pub(super) fn press(s: &Started, key: &str, cx: &mut TestAppContext) {
     cx.update_window(s.handle, |_, window, cx| window.press(key, cx))
         .unwrap();
     cx.run_until_parked();
 }
 
-fn type_in(s: &Started, text: &str, cx: &mut TestAppContext) {
+pub(super) fn type_in(s: &Started, text: &str, cx: &mut TestAppContext) {
     cx.update_window(s.handle, |_, window, cx| window.input(text, cx))
         .unwrap();
     cx.run_until_parked();
 }
 
-fn click(s: &Started, id: impl Into<gpui_kit::SharedString>, cx: &mut TestAppContext) {
+pub(super) fn click(s: &Started, id: impl Into<gpui_kit::SharedString>, cx: &mut TestAppContext) {
     let id = id.into();
     cx.update_window(s.handle, |_, window, cx| {
         window.render_frame(cx);
@@ -387,7 +387,7 @@ fn ask(s: &Started, rt: &Runtime, question: &str, cx: &mut TestAppContext) {
     drive(rt, cx, |cx| !pending(s, cx));
 }
 
-fn leader(s: &Started, action: LeaderAction, cx: &mut TestAppContext) {
+pub(super) fn leader(s: &Started, action: LeaderAction, cx: &mut TestAppContext) {
     send(s, AppMessage::ExecuteLeaderAction(action), cx);
     cx.run_until_parked();
 }
@@ -398,7 +398,11 @@ fn slot_views(s: &Started, side: Side, cx: &TestAppContext) -> Vec<DrawerView> {
 }
 
 /// Whether the element `id` is drawn in a fresh frame.
-fn drawn_el(s: &Started, id: impl Into<gpui_kit::ElementId>, cx: &mut TestAppContext) -> bool {
+pub(super) fn drawn_el(
+    s: &Started,
+    id: impl Into<gpui_kit::ElementId>,
+    cx: &mut TestAppContext,
+) -> bool {
     let id = id.into();
     cx.update_window(s.handle, |_, window, cx| {
         window.render_frame(cx);
@@ -1367,7 +1371,7 @@ fn create(p: &str, text: &str) -> ProposedAction {
 }
 
 /// The state of the group of the turn `id`.
-fn group_state(s: &Started, id: u64, cx: &TestAppContext) -> Option<GroupState> {
+pub(super) fn group_state(s: &Started, id: u64, cx: &TestAppContext) -> Option<GroupState> {
     let view = view(s, cx);
     cx.read(|cx| {
         view.read(cx)
@@ -1639,12 +1643,12 @@ fn wiki_settled(s: &Started, cx: &TestAppContext) -> bool {
 }
 
 /// Drive until the wiki reads have landed.
-fn settle_wiki(s: &Started, rt: &Runtime, cx: &mut TestAppContext) {
+pub(super) fn settle_wiki(s: &Started, rt: &Runtime, cx: &mut TestAppContext) {
     drive(rt, cx, |cx| wiki_settled(s, cx));
 }
 
 /// Show the view and let the wiki read settle.
-fn open_view(s: &Started, rt: &Runtime, cx: &mut TestAppContext) {
+pub(super) fn open_view(s: &Started, rt: &Runtime, cx: &mut TestAppContext) {
     press(s, "f6", cx);
     drive(rt, cx, |cx| shown(s, cx));
     settle_wiki(s, rt, cx);
@@ -1789,4 +1793,77 @@ fn showing_the_view_again_finds_a_wiki_made_meanwhile(cx: &mut TestAppContext) {
     leader(&started, LeaderAction::AskFocus, cx);
     settle_wiki(&started, &rt, cx);
     assert!(drawn_el(&started, LINT_ID, cx));
+}
+
+// ---- Ingest --------------------------------------------------------------------
+
+/// The Ingest button shows in every vault, wiki or not.
+#[gpui_kit::test]
+fn the_ingest_button_shows_in_a_plain_vault_and_in_a_wiki_vault(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, plain) = ready_with(cx, &rt, Stub::with(Vec::new()), false);
+    open_view(&plain, &rt, cx);
+    assert!(drawn_el(&plain, INGEST_ID, cx));
+    let (_w, wiki) = ready_with(cx, &rt, Stub::with(Vec::new()), true);
+    open_view(&wiki, &rt, cx);
+    assert!(drawn_el(&wiki, INGEST_ID, cx));
+}
+
+/// While a turn waits for its answer the button is disabled, and a click
+/// opens nothing.
+#[gpui_kit::test]
+fn ingest_is_disabled_while_a_turn_runs(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, started) = ready_with(cx, &rt, Stub::with(Vec::new()), false);
+    open_view(&started, &rt, cx);
+    let disabled = |cx: &mut TestAppContext| {
+        cx.update_window(started.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.find(INGEST_ID).disabled()
+        })
+        .unwrap()
+    };
+    assert_ne!(disabled(cx), Some(true));
+    type_in(&started, "why?", cx);
+    press(&started, "enter", cx);
+    assert!(pending(&started, cx));
+    assert_eq!(disabled(cx), Some(true));
+    click(&started, INGEST_ID, cx);
+    assert_eq!(started.shown_modal(cx), None);
+    drive(&rt, cx, |cx| !pending(&started, cx));
+    assert_ne!(disabled(cx), Some(true));
+}
+
+/// Confirming the save card (here: a note copied into the sources of a
+/// wiki) starts the follow-up turn, as in the terminal app.
+#[gpui_kit::test]
+fn confirming_the_save_card_starts_the_follow_up_turn(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::with(Vec::new());
+    let (_v, s) = ready_with(cx, &rt, stub.clone(), true);
+    open_view(&s, &rt, cx);
+    click(&s, INGEST_ID, cx);
+    type_in(&s, "a.md", cx);
+    super::ingest_entry_tests::rows(&s, &rt, cx);
+    press(&s, "enter", cx);
+    drive(&rt, cx, |cx| {
+        !turn_ids(&s, cx).is_empty() && !pending(&s, cx)
+    });
+    let id = turn_ids(&s, cx)[0];
+    assert_eq!(group_state(&s, id, cx), Some(GroupState::Open));
+    assert!(stub.asked().is_empty(), "the card comes first");
+    click(&s, card_confirm_id(id), cx);
+    drive(&rt, cx, |cx| {
+        turn_ids(&s, cx).len() == 2 && !pending(&s, cx)
+    });
+    assert_eq!(group_state(&s, id, cx), Some(GroupState::Finished));
+    assert!(
+        turns(&s, cx)[1].0.ends_with("-a: wiki changes"),
+        "{:?}",
+        turns(&s, cx)
+    );
+    assert_eq!(stub.asked().len(), 1);
 }

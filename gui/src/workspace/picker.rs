@@ -73,6 +73,7 @@ use kimun_notes::settings::themes::Theme;
 
 use super::Workspace;
 use super::files::{ClickPolicy, ClickRows, entry_row, with_click_cursor};
+use super::ingest_entry::{INGEST_PLACEHOLDER, IngestChoice, ingest_choice};
 use super::input_autocomplete::{InputAutocomplete, QueryFieldOwner, popup_keys, show, watch};
 use super::modal::{self, ModalKind, Slot};
 use super::note::OpenAt;
@@ -176,6 +177,8 @@ pub(crate) enum PickerKind {
     Search,
     /// The workspace's saved searches (rows: [`SearchItem`](kimun_notes::logic::saved_search::SearchItem)).
     SavedSearches,
+    /// The note an Ask ingest reads, or a typed URL (`ingest_entry`).
+    Ingest,
 }
 
 /// A row the picker lists: its identity, how it is drawn, and what
@@ -254,6 +257,12 @@ impl PickerRow for FileListEntry {
             (PickerKind::Search, PickerOpen::Open(path)) => {
                 workspace.search_open(path, emphasis, window, cx)
             }
+            (PickerKind::Ingest, PickerOpen::Open(path)) => {
+                workspace.ingest_note(path, window, cx);
+                false
+            }
+            // The ingest list offers no `Create:` row.
+            (PickerKind::Ingest, PickerOpen::Create(_)) => false,
             (PickerKind::Links { at }, PickerOpen::Open(path)) if at != OpenAt::Here => {
                 workspace.close_modal(window, cx);
                 workspace.focus_panel(Panel::Editor, window, cx);
@@ -321,6 +330,7 @@ impl<R: PickerRow> NotePicker<R> {
             PickerKind::Links { .. } => "Filter the matches",
             PickerKind::Search => "Search notes: words, #tag, <note, prop:key=value",
             PickerKind::SavedSearches => "Filter by name or number",
+            PickerKind::Ingest => INGEST_PLACEHOLDER,
         };
         let input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -593,6 +603,19 @@ impl<R: PickerRow> NotePicker<R> {
         if self.busy {
             return;
         }
+        if self.kind == PickerKind::Ingest {
+            let typed = self.input.read(cx).value().to_string();
+            match ingest_choice(&typed) {
+                IngestChoice::Nothing => return,
+                IngestChoice::Url(arg) => {
+                    self.workspace
+                        .update(cx, |workspace, cx| workspace.ingest_start(arg, window, cx))
+                        .ok();
+                    return;
+                }
+                IngestChoice::Pick => {}
+            }
+        }
         let Some(row) = self.core.selected_row() else {
             return;
         };
@@ -616,9 +639,10 @@ impl<R: PickerRow> NotePicker<R> {
     fn click_policy(&self) -> ClickPolicy {
         match self.kind {
             PickerKind::Search => ClickPolicy::Select,
-            PickerKind::Finder | PickerKind::Links { .. } | PickerKind::SavedSearches => {
-                ClickPolicy::Open
-            }
+            PickerKind::Finder
+            | PickerKind::Links { .. }
+            | PickerKind::SavedSearches
+            | PickerKind::Ingest => ClickPolicy::Open,
         }
     }
 
@@ -790,6 +814,9 @@ impl<R: PickerRow> Render for NotePicker<R> {
                     self.render_note("No recent notes. Type to search.", cx)
                 }
                 PickerKind::SavedSearches => self.render_note("No saved search matches", cx),
+                PickerKind::Ingest if self.core.query().trim().is_empty() => {
+                    self.render_note("No notes yet. Paste a URL to ingest.", cx)
+                }
                 _ => self.render_note("No notes match", cx),
             }
         };
@@ -798,6 +825,7 @@ impl<R: PickerRow> Render for NotePicker<R> {
             PickerKind::Links { .. } => ("Filter the matching notes", "Notes"),
             PickerKind::Search => ("Search notes", "Notes"),
             PickerKind::SavedSearches => ("Filter the saved searches", "Saved searches"),
+            PickerKind::Ingest => (INGEST_PLACEHOLDER, "Notes"),
         };
         let rows = div()
             .id("note-picker-rows")
@@ -1204,6 +1232,7 @@ impl Workspace {
             PickerKind::Links { .. } => ModalKind::LinkChooser,
             PickerKind::Search => ModalKind::Search,
             PickerKind::SavedSearches => ModalKind::SavedSearches,
+            PickerKind::Ingest => ModalKind::IngestSource,
         };
         let busy = picker.downgrade();
         let on_cancel = move |_: &ClickEvent, _: &mut Window, cx: &mut gpui_kit::App| {

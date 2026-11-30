@@ -91,6 +91,7 @@ use gpui_kit::{
 use kimun_core::NoteVault;
 use kimun_core::nfs::VaultPath;
 use kimun_notes::ask::actions::{ActionGroup, GroupState, hidden_note};
+use kimun_notes::ask::ingest::{IngestArg, IngestStart};
 use kimun_notes::ask::lint::LintError;
 use kimun_notes::ask::session::{self, TurnRequest};
 use kimun_notes::ask::{AskSource, Thread, Turn, TurnStatus, jobs, markdown, save};
@@ -114,6 +115,9 @@ use crate::input;
 use crate::tasks;
 use crate::theme;
 
+/// Said when an ingest is asked for while a turn or a group runs.
+const BUSY: &str = "Ask is busy. Try again when the answer is done.";
+
 /// The wiki read ended without an answer (its task was dropped).
 const WIKI_READ_STOPPED: &str = "Kimün could not read the wiki declaration.";
 
@@ -128,6 +132,7 @@ pub(crate) const SAVE_ID: &str = "ask-save";
 pub(crate) const REGENERATE_ID: &str = "ask-regenerate";
 pub(crate) const NEW_ID: &str = "ask-new";
 pub(crate) const LINT_ID: &str = "ask-lint";
+pub(crate) const INGEST_ID: &str = "ask-ingest";
 /// The zoom / restore button: one id, its label follows the state.
 pub(crate) const ZOOM_ID: &str = "ask-zoom";
 /// The selected turn's `Sources (n)` toggle, and the part it expands.
@@ -320,6 +325,8 @@ pub(crate) enum AskEvent {
     /// regenerate), and a click on a citation names the source `[n]` of
     /// the selected turn: the Sources view follows.
     Input(Option<usize>),
+    /// The `Ingest` button: the chooser opens.
+    Ingest,
     /// A plain message for the user (the flash): a Lint run in a vault
     /// that has no wiki.
     Notice(String),
@@ -501,6 +508,49 @@ impl AskView {
         }
         self.follow_selected();
         cx.emit(AskEvent::Input(None));
+        cx.notify();
+    }
+
+    /// Start `ingest <arg>` (the chooser's pick, the shared
+    /// `session::submit_ingest_start`): the turn shows at once, and the vault
+    /// says how it begins (`AskData::IngestStart`). Busy or without a server
+    /// it says so instead.
+    pub(crate) fn ingest(&mut self, arg: IngestArg, cx: &mut Context<Self>) {
+        if self.busy() {
+            cx.emit(AskEvent::Notice(BUSY.to_string()));
+            return;
+        }
+        if !session::submit_ingest_start(
+            &mut self.thread,
+            self.client.as_ref(),
+            Some(&self.vault),
+            arg,
+            &self.tx,
+        ) {
+            return;
+        }
+        self.follow_selected();
+        cx.emit(AskEvent::Input(None));
+        cx.notify();
+    }
+
+    /// The vault answered the start turn `turn_id` (the shared
+    /// `session::handle_ingest_start`): a card, or the follow-up at once.
+    pub(crate) fn ingest_started(
+        &mut self,
+        turn_id: u64,
+        start: Result<IngestStart, String>,
+        cx: &mut Context<Self>,
+    ) {
+        session::handle_ingest_start(
+            &mut self.thread,
+            self.client.as_ref(),
+            Some(&self.vault),
+            turn_id,
+            start,
+            &self.tx,
+        );
+        self.follow_selected();
         cx.notify();
     }
 
@@ -1417,6 +1467,11 @@ impl AskView {
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.lint(cx))),
                 )
             })
+            .child(
+                button(INGEST_ID, "Ingest", !self.busy() && self.client.is_some())
+                    .when_some(reason, |b, why| b.tooltip(why))
+                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(AskEvent::Ingest))),
+            )
             .child(self.render_zoom_button(cx))
     }
 
@@ -1723,6 +1778,7 @@ impl Workspace {
             AskEvent::ToggleZoom => self.toggle_zoom(window, cx),
             AskEvent::Dismiss => self.focus_ask_composer(window, cx),
             AskEvent::Input(citation) => self.after_ask_input(*citation, window, cx),
+            AskEvent::Ingest => self.ask_step(AskStep::Ingest, window, cx),
             AskEvent::Notice(text) => self.flash(text.clone(), cx),
         }
     }
@@ -1751,7 +1807,7 @@ impl Workspace {
             // A vault with no wiki is answered with the plain message, not
             // blocked here: the declaration is read when the step runs.
             AskStep::Lint => self.ask_unavailable(),
-            AskStep::Ingest => Some("ingest is only in the terminal app"),
+            AskStep::Ingest => self.ask_unavailable(),
             AskStep::Focus | AskStep::Source if self.ask_shown() => None,
             AskStep::Focus | AskStep::Source | AskStep::New | AskStep::Regenerate => {
                 self.ask_unavailable()
@@ -1807,8 +1863,7 @@ impl Workspace {
                     view.update(cx, |view, cx| view.lint(cx));
                 }
             }
-            // Refused by `ask_block` above.
-            AskStep::Ingest => {}
+            AskStep::Ingest => self.open_ingest_entry(window, cx),
         }
     }
 
@@ -2009,8 +2064,13 @@ impl Workspace {
                     view.update(cx, |view, cx| view.actions_done(turn_id, results, cx));
                 }
             }
-            // The GUI has no ingest start yet.
-            AskData::IngestStart { .. } => {}
+            // The vault's answer to an ingest start: the card, or the
+            // follow-up at once.
+            AskData::IngestStart { turn_id, start } => {
+                if let Some(view) = self.ask.clone() {
+                    view.update(cx, |view, cx| view.ingest_started(turn_id, start, cx));
+                }
+            }
         }
     }
 

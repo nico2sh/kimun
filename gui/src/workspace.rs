@@ -3985,6 +3985,7 @@ mod follow;
 mod group;
 mod group_drop;
 mod group_header;
+mod ingest_entry;
 mod input_autocomplete;
 mod key_suggestions;
 mod keyboard_help;
@@ -4097,6 +4098,8 @@ mod folder_chooser_tests;
 mod follow_tests;
 #[cfg(test)]
 mod footer_tests;
+#[cfg(test)]
+mod ingest_entry_tests;
 #[cfg(test)]
 mod inline_image_tests;
 #[cfg(test)]

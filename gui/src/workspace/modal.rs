@@ -93,6 +93,9 @@ pub(crate) enum ModalKind {
     /// The clip web page dialog (`ClipWebPage`, leader `n c`, FILES' `New`
     /// menu, the palette).
     ClipWebPage,
+    /// The ingest chooser of the Ask view (`AskStep::Ingest`, leader `a i`,
+    /// the palette, Ask's `Ingest` button): a URL or a note to ingest.
+    IngestSource,
     /// The open note's properties (with its delete confirmation stacked on
     /// it while one asks).
     Properties,
@@ -236,7 +239,7 @@ impl Workspace {
     /// save), which it waits for.
     fn close_by_chord(&mut self, kind: ModalKind, window: &mut Window, cx: &mut Context<Self>) {
         let making_a_note = match kind {
-            ModalKind::Finder | ModalKind::Search => self.picker_busy(cx),
+            ModalKind::Finder | ModalKind::Search | ModalKind::IngestSource => self.picker_busy(cx),
             ModalKind::QuickNote => self.note_task.is_some(),
             _ => false,
         };

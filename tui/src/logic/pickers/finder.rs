@@ -125,6 +125,8 @@ pub struct FileFinderProvider {
     vault: Arc<NoteVault>,
     current_dir: VaultPath,
     notes_cache: Arc<tokio::sync::OnceCell<Vec<NoteRecord>>>,
+    /// Whether a query with no match offers a `Create:` row.
+    offer_create: bool,
 }
 
 impl FileFinderProvider {
@@ -134,6 +136,16 @@ impl FileFinderProvider {
             vault,
             current_dir,
             notes_cache: Arc::new(tokio::sync::OnceCell::new()),
+            offer_create: true,
+        }
+    }
+
+    /// A finder over the notes of `vault` that never offers `Create:`, for a
+    /// list that only picks an existing note.
+    pub fn notes_only(vault: Arc<NoteVault>) -> Self {
+        Self {
+            offer_create: false,
+            ..Self::new(vault, VaultPath::root())
         }
     }
 }
@@ -166,6 +178,8 @@ impl RowSource<FileListEntry> for FileFinderProvider {
     }
 
     fn leading_row(&self, query: &str) -> Option<FileListEntry> {
-        create_row(&self.current_dir, query)
+        self.offer_create
+            .then(|| create_row(&self.current_dir, query))
+            .flatten()
     }
 }
