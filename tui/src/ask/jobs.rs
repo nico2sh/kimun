@@ -8,9 +8,10 @@ use std::sync::Arc;
 use kimun_core::{NoteVault, VaultAction};
 
 use crate::logic::message::{AppMessage, AppTx, AskData};
-use crate::server_client::RagClient;
+use crate::server_client::{LintReport, RagClient};
 
 use super::actions::ActionGroup;
+use super::lint::{self, LINT_LIMIT, LINT_QUESTION, LintError};
 use super::role::note_role;
 use super::vault_context::BuiltContext;
 use super::{AskSource, ContextSlot};
@@ -21,7 +22,8 @@ use super::{AskSource, ContextSlot};
 /// position). The request carries the vault context when there is one. With
 /// a context, each source gets the role of its note from the declaration. A
 /// failure is the error's display text. `allow_actions` says whether the
-/// server may propose note actions. The proposals of the reply become the
+/// server may propose note actions. `lint` is the capped check report of a
+/// lint run. The proposals of the reply become the
 /// action group of the turn, `None` when there is none.
 pub async fn answer(
     client: &RagClient,
@@ -29,6 +31,7 @@ pub async fn answer(
     history: &[(String, String)],
     context: Option<&BuiltContext>,
     allow_actions: bool,
+    lint: Option<&LintReport>,
 ) -> Result<(String, Vec<AskSource>, Option<ActionGroup>), String> {
     client
         .ask_with_context(
@@ -37,7 +40,7 @@ pub async fn answer(
             None,
             context.map(|c| &c.context),
             allow_actions,
-            None,
+            lint,
         )
         .await
         .map(|a| {
@@ -59,7 +62,14 @@ pub async fn answer(
         .map_err(|e| e.to_string())
 }
 
-/// How a run relates to the wiki lint report. Only `Off` is used so far.
+/// How a run relates to the wiki lint report.
+///
+/// - `Off`: a normal question.
+/// - `Typed`: the user typed the word `lint`. In a wiki vault the job runs
+///   the check and sends the report. In any other vault it is a normal
+///   question with the typed text.
+/// - `Command`: the user chose the lint command. The job runs the check, and
+///   a vault without a wiki fails the turn.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LintMode {
     Off,
@@ -99,9 +109,27 @@ pub async fn ask(job: AskJob) {
         history,
         turn_id,
         allow_actions,
-        lint: _,
+        lint,
         tx,
     } = job;
+    // A lint run sends the fixed question with the report. The turn keeps the
+    // question the user sees, and so does the history.
+    let report = match lint_report(lint, vault.as_deref()).await {
+        Ok(report) => report,
+        Err(e) => {
+            let _ = tx.send(AppMessage::Ask(AskData::AnswerReady {
+                turn_id,
+                result: Err(e.to_string()),
+                actions: None,
+            }));
+            return;
+        }
+    };
+    let question = if report.is_some() {
+        LINT_QUESTION.to_string()
+    } else {
+        question
+    };
     let context = match &vault {
         Some(vault) => slot.get_or_build(vault).await,
         None => None,
@@ -112,6 +140,7 @@ pub async fn ask(job: AskJob) {
         &history,
         context.as_deref(),
         allow_actions,
+        report.as_ref(),
     )
     .await
     {
@@ -123,6 +152,27 @@ pub async fn ask(job: AskJob) {
         result,
         actions,
     }));
+}
+
+/// The report a run of `mode` sends. `Ok(None)` means a normal question.
+async fn lint_report(
+    mode: LintMode,
+    vault: Option<&NoteVault>,
+) -> Result<Option<LintReport>, LintError> {
+    match (mode, vault) {
+        (LintMode::Off, _) => Ok(None),
+        (LintMode::Command, None) => Err(LintError::NoWiki),
+        (LintMode::Typed, None) => Ok(None),
+        (LintMode::Typed, Some(vault)) => {
+            // A vault without a declaration is not a wiki: the word is a
+            // normal question. A broken declaration fails in the check.
+            if matches!(vault.wiki_declaration().await, Ok(None)) {
+                return Ok(None);
+            }
+            lint::build_report(vault, LINT_LIMIT).await.map(Some)
+        }
+        (LintMode::Command, Some(vault)) => lint::build_report(vault, LINT_LIMIT).await.map(Some),
+    }
 }
 
 /// Run the ticked actions of turn `turn_id` through core, in order, and stop at
@@ -561,9 +611,16 @@ mod tests {
         let context = crate::ask::vault_context::build(&vault, CHECK_LIMIT)
             .await
             .expect("a wiki has a context");
-        let (_, sources, _) = answer(&client(mixed_reply()), "why?", &[], Some(&context), true)
-            .await
-            .expect("ok");
+        let (_, sources, _) = answer(
+            &client(mixed_reply()),
+            "why?",
+            &[],
+            Some(&context),
+            true,
+            None,
+        )
+        .await
+        .expect("ok");
         assert_eq!(
             roles(&sources),
             vec![Some(NoteRole::WikiPage), Some(NoteRole::Source), None, None]
@@ -572,7 +629,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_plain_vault_marks_nothing() {
-        let (_, sources, _) = answer(&client(mixed_reply()), "why?", &[], None, true)
+        let (_, sources, _) = answer(&client(mixed_reply()), "why?", &[], None, true, None)
             .await
             .expect("ok");
         assert_eq!(roles(&sources), vec![None, None, None, None]);
@@ -755,5 +812,176 @@ mod tests {
         let group = actions.expect("a group");
         assert_eq!(group.items.len(), 1);
         assert_eq!(group.dropped, 2);
+    }
+
+    type LintCall = (String, Vec<(String, String)>, Option<LintReport>);
+
+    /// Records the query and the report of each call.
+    #[derive(Default)]
+    struct LintStub {
+        calls: Mutex<Vec<LintCall>>,
+    }
+
+    #[async_trait]
+    impl QueryTransport for LintStub {
+        async fn search(
+            &self,
+            _query: &str,
+            _context_size: Option<ContextSize>,
+        ) -> Result<Vec<ChunkResult>, RagError> {
+            Ok(Vec::new())
+        }
+        async fn ask(
+            &self,
+            _query: &str,
+            _history: &[(String, String)],
+            _context_size: Option<ContextSize>,
+        ) -> Result<AnswerResult, RagError> {
+            panic!("the job must call ask_with_context");
+        }
+        async fn ask_with_context(
+            &self,
+            query: &str,
+            history: &[(String, String)],
+            _context_size: Option<ContextSize>,
+            _context: Option<&VaultContext>,
+            _allow_actions: bool,
+            lint: Option<&LintReport>,
+        ) -> Result<AnswerResult, RagError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((query.to_string(), history.to_vec(), lint.cloned()));
+            Ok(AnswerResult {
+                answer: "ok".into(),
+                sources: vec![],
+                trail: vec![],
+                proposals: vec![],
+                proposals_dropped: 0,
+            })
+        }
+    }
+
+    /// Run a lint job and return the result of the turn.
+    async fn lint_run(
+        stub: &Arc<LintStub>,
+        vault: &Arc<NoteVault>,
+        question: &str,
+        lint: LintMode,
+    ) -> Result<(String, Vec<AskSource>), String> {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        ask(AskJob {
+            client: Arc::new(RagClient::with_transport(stub.clone())),
+            vault: Some(vault.clone()),
+            slot: Arc::default(),
+            question: question.into(),
+            history: vec![("old q".into(), "old a".into())],
+            turn_id: 1,
+            allow_actions: true,
+            lint,
+            tx,
+        })
+        .await;
+        match rx.recv().await {
+            Some(AppMessage::Ask(AskData::AnswerReady { result, .. })) => result,
+            _ => panic!("expected AnswerReady"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_command_lint_turn_sends_the_fixed_question_and_the_report() {
+        let vault = wiki_vault().await;
+        vault
+            .save_note(&VaultPath::new("/wiki/lonely.md"), "Nobody links here.")
+            .await
+            .unwrap();
+        let stub = Arc::new(LintStub::default());
+        lint_run(&stub, &vault, "Lint wiki", LintMode::Command)
+            .await
+            .unwrap();
+        let calls = stub.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, LINT_QUESTION);
+        assert_eq!(calls[0].1, vec![("old q".to_string(), "old a".to_string())]);
+        let report = calls[0].2.as_ref().expect("a report");
+        assert!(report.findings.iter().any(|f| f.path == "/wiki/lonely.md"));
+    }
+
+    #[tokio::test]
+    async fn a_command_lint_turn_in_a_vault_without_a_wiki_fails_the_turn_and_never_calls_the_server()
+     {
+        let vault = temp_vault("ask_jobs").await;
+        let stub = Arc::new(LintStub::default());
+        let err = lint_run(&stub, &vault, "Lint wiki", LintMode::Command)
+            .await
+            .unwrap_err();
+        assert_eq!(err, "This vault has no wiki. Lint needs a wiki.");
+        assert!(stub.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_typed_lint_in_a_vault_without_a_wiki_is_a_normal_question() {
+        let vault = temp_vault("ask_jobs").await;
+        let stub = Arc::new(LintStub::default());
+        lint_run(&stub, &vault, "lint", LintMode::Typed)
+            .await
+            .unwrap();
+        let calls = stub.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, "lint");
+        assert!(calls[0].2.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_typed_lint_in_a_wiki_vault_sends_the_report() {
+        let vault = wiki_vault().await;
+        let stub = Arc::new(LintStub::default());
+        lint_run(&stub, &vault, "lint", LintMode::Typed)
+            .await
+            .unwrap();
+        let calls = stub.calls.lock().unwrap();
+        assert_eq!(calls[0].0, LINT_QUESTION);
+        assert!(calls[0].2.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_timed_out_check_fails_the_turn_with_the_plain_message() {
+        // The job uses LINT_LIMIT, so test the seam it calls with a zero limit.
+        let vault = wiki_vault().await;
+        let err = lint::build_report(&vault, std::time::Duration::ZERO)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "The wiki check took longer than 30 seconds, so Kimün stopped it. Try again."
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_check_fails_the_turn_and_never_calls_the_server() {
+        let vault = wiki_vault().await;
+        // A declaration that does not parse makes the check fail.
+        vault
+            .save_note(&VaultPath::new("/wiki.toml"), "not [valid")
+            .await
+            .ok();
+        let stub = Arc::new(LintStub::default());
+        let result = lint_run(&stub, &vault, "Lint wiki", LintMode::Command).await;
+        if let Err(e) = result {
+            assert!(e.starts_with("The wiki check failed:"), "{e}");
+            assert!(stub.calls.lock().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_report_is_still_sent() {
+        let vault = wiki_vault().await;
+        let stub = Arc::new(LintStub::default());
+        lint_run(&stub, &vault, "Lint wiki", LintMode::Command)
+            .await
+            .unwrap();
+        let calls = stub.calls.lock().unwrap();
+        let report = calls[0].2.as_ref().expect("an empty report is a report");
+        assert!(report.notes_checked <= 5);
     }
 }

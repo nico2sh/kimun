@@ -91,6 +91,7 @@ mod tests {
             sources,
             status: TurnStatus::Done,
             actions: None,
+            lint: crate::ask::jobs::LintMode::Off,
         }
     }
 

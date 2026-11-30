@@ -147,6 +147,9 @@ pub struct Turn {
     pub status: TurnStatus,
     /// The note actions the model proposed, awaiting or past the user's choice.
     pub actions: Option<actions::ActionGroup>,
+    /// How the turn relates to the wiki lint report. A regenerate runs the
+    /// check again with this mode.
+    pub lint: jobs::LintMode,
 }
 
 impl Turn {
@@ -201,6 +204,17 @@ pub struct Thread {
 impl Thread {
     /// Append a new `Thinking` turn for `question`, select it, and return its id.
     pub fn ask(&mut self, question: String) -> u64 {
+        self.ask_with(question, jobs::LintMode::Off)
+    }
+
+    /// Append a `Thinking` turn for the lint run of the leader menu: the user
+    /// sees [`lint::LINT_TITLE`], and the turn runs in `Command` mode.
+    pub fn ask_lint(&mut self) -> u64 {
+        self.ask_with(lint::LINT_TITLE.to_string(), jobs::LintMode::Command)
+    }
+
+    /// Append a `Thinking` turn for `question` that runs in `lint` mode.
+    pub fn ask_with(&mut self, question: String, lint: jobs::LintMode) -> u64 {
         let id = self.bump();
         self.turns.push(Turn {
             id,
@@ -209,6 +223,7 @@ impl Thread {
             sources: vec![],
             status: TurnStatus::Thinking,
             actions: None,
+            lint,
         });
         self.selected = self.turns.len() - 1;
         id
@@ -270,6 +285,12 @@ impl Thread {
     /// while the turn's action group runs: the job still writes, its result
     /// would find no group, and the new answer could propose the same change.
     pub fn regenerate(&mut self, id: u64) -> Option<String> {
+        self.regenerate_run(id).map(|(question, _)| question)
+    }
+
+    /// [`Thread::regenerate`] that also returns the lint mode of the turn, so
+    /// the caller starts the job in the same mode.
+    pub fn regenerate_run(&mut self, id: u64) -> Option<(String, jobs::LintMode)> {
         let turn = self.turns.iter_mut().find(|t| t.id == id)?;
         let running = turn
             .actions
@@ -280,7 +301,7 @@ impl Thread {
         }
         turn.status = TurnStatus::Thinking;
         turn.actions = None;
-        Some(turn.question.clone())
+        Some((turn.question.clone(), turn.lint))
     }
 
     /// The last `HISTORY_WINDOW` `Done` turns before the newest in-flight
@@ -435,6 +456,7 @@ mod tests {
             sources,
             status: TurnStatus::Done,
             actions: None,
+            lint: jobs::LintMode::Off,
         }
     }
 
@@ -700,5 +722,53 @@ mod tests {
         let turn = t.selected().unwrap();
         assert!(matches!(turn.status, TurnStatus::Thinking));
         assert_eq!(turn.sources.len(), 1, "regenerate reuses the same sources");
+    }
+
+    #[test]
+    fn ask_lint_creates_a_turn_titled_lint_wiki_with_command_mode() {
+        let mut t = Thread::default();
+        let id = t.ask_lint();
+        let turn = t.selected().unwrap();
+        assert_eq!(turn.id, id);
+        assert_eq!(turn.question, "Lint wiki");
+        assert_eq!(turn.lint, jobs::LintMode::Command);
+        assert!(matches!(turn.status, TurnStatus::Thinking));
+        let plain = t.ask("q".into());
+        assert_eq!(t.selected().unwrap().id, plain);
+        assert_eq!(t.selected().unwrap().lint, jobs::LintMode::Off);
+    }
+
+    #[test]
+    fn regenerate_keeps_the_lint_mode() {
+        let mut t = Thread::default();
+        let id = t.ask_with("lint".into(), jobs::LintMode::Typed);
+        t.complete(id, "a".into(), vec![], None);
+        assert_eq!(
+            t.regenerate_run(id),
+            Some(("lint".to_string(), jobs::LintMode::Typed))
+        );
+        assert_eq!(t.selected().unwrap().lint, jobs::LintMode::Typed);
+    }
+
+    #[test]
+    fn history_for_the_next_question_holds_no_report() {
+        let mut t = Thread::default();
+        let a = t.ask_lint();
+        t.complete(a, "Found 2 orphans.".into(), vec![], None);
+        let b = t.ask_with("lint".into(), jobs::LintMode::Typed);
+        t.complete(b, "Clean.".into(), vec![], None);
+        t.ask("next".into());
+        let history = t.history();
+        assert_eq!(
+            history,
+            vec![
+                ("Lint wiki".to_string(), "Found 2 orphans.".to_string()),
+                ("lint".to_string(), "Clean.".to_string()),
+            ]
+        );
+        for (q, a) in &history {
+            assert_ne!(q, lint::LINT_QUESTION);
+            assert!(!a.contains("notes_checked"));
+        }
     }
 }

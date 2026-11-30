@@ -32,6 +32,8 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 #[cfg(test)]
 use crate::ask::AskSource;
 use crate::ask::actions::{ActionGroup, GroupState, ItemState};
+use crate::ask::jobs::LintMode;
+use crate::ask::lint::{LINT_TITLE, is_lint_word};
 use crate::ask::{Thread, Turn, TurnStatus, citations, save};
 use crate::components::Component;
 use crate::components::event_state::EventState;
@@ -628,7 +630,12 @@ impl ThreadPanel {
         // already excludes the in-flight turn either way, so this ordering
         // isn't load-bearing, but it matches the eventual spawn's intent.
         let history = self.thread.history();
-        let turn_id = self.thread.ask(question.clone());
+        let lint = if is_lint_word(&question) {
+            LintMode::Typed
+        } else {
+            LintMode::Off
+        };
+        let turn_id = self.thread.ask_with(question.clone(), lint);
         // The new turn is selected; bring it (and its incoming answer) into view.
         self.follow_bottom();
         Some((question, history, turn_id))
@@ -644,7 +651,29 @@ impl ThreadPanel {
         let Some(client) = self.client.clone() else {
             return;
         };
-        self.spawn_ask(tx, &client, question, history, turn_id);
+        let lint = self.thread.selected().map_or(LintMode::Off, |t| t.lint);
+        self.spawn_ask(tx, &client, question, history, turn_id, lint);
+    }
+
+    /// Start the lint turn of the leader menu: the turn shows `Lint wiki` and
+    /// the job runs the wiki check. Does nothing without a client, so no
+    /// orphaned `Thinking` turn.
+    #[allow(dead_code)] // The leader leaf calls it (next task).
+    pub(crate) fn submit_lint(&mut self, tx: &AppTx) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        let history = self.thread.history();
+        let turn_id = self.thread.ask_lint();
+        self.follow_bottom();
+        self.spawn_ask(
+            tx,
+            &client,
+            LINT_TITLE.to_string(),
+            history,
+            turn_id,
+            LintMode::Command,
+        );
     }
 
     /// Rewind the selected turn back to `Thinking` and re-ask its question.
@@ -666,11 +695,11 @@ impl ThreadPanel {
         let Some(id) = self.thread.selected().map(|t| t.id) else {
             return;
         };
-        let Some(question) = self.thread.regenerate(id) else {
+        let Some((question, lint)) = self.thread.regenerate_run(id) else {
             return;
         };
         let history = self.thread.history();
-        self.spawn_ask(tx, &client, question, history, id);
+        self.spawn_ask(tx, &client, question, history, id, lint);
     }
 
     /// Spawn the ask job ([`crate::ask::jobs::ask`]) for `turn_id`: it calls
@@ -686,6 +715,7 @@ impl ThreadPanel {
         question: String,
         history: Vec<(String, String)>,
         turn_id: u64,
+        lint: LintMode,
     ) {
         tokio::spawn(crate::ask::jobs::ask(crate::ask::jobs::AskJob {
             client: client.clone(),
@@ -695,7 +725,7 @@ impl ThreadPanel {
             history,
             turn_id,
             allow_actions: true,
-            lint: crate::ask::jobs::LintMode::Off,
+            lint,
             tx: tx.clone(),
         }));
     }
@@ -1417,6 +1447,41 @@ mod tests {
         assert!(history.is_empty());
         assert_eq!(p.thread().turns().len(), 1);
         assert_eq!(p.thread().selected().unwrap().id, turn_id);
+    }
+
+    #[tokio::test]
+    async fn typing_the_word_lint_starts_a_typed_lint_turn() {
+        let mut p = ThreadPanel::new();
+        p.set_client(Some(test_client()));
+        p.composer.set_value(" Lint ");
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        p.submit(&tx);
+        let turn = p.thread().selected().unwrap();
+        assert_eq!(turn.question, "Lint");
+        assert_eq!(turn.lint, LintMode::Typed);
+    }
+
+    #[tokio::test]
+    async fn typing_a_longer_sentence_with_lint_is_a_normal_question() {
+        let mut p = ThreadPanel::new();
+        p.set_client(Some(test_client()));
+        p.composer.set_value("lint the wiki");
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        p.submit(&tx);
+        assert_eq!(p.thread().selected().unwrap().lint, LintMode::Off);
+    }
+
+    #[tokio::test]
+    async fn submit_lint_starts_a_command_turn_and_does_nothing_without_a_client() {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut p = ThreadPanel::new();
+        p.submit_lint(&tx);
+        assert!(p.thread().is_empty());
+        p.set_client(Some(test_client()));
+        p.submit_lint(&tx);
+        let turn = p.thread().selected().unwrap();
+        assert_eq!(turn.question, "Lint wiki");
+        assert_eq!(turn.lint, LintMode::Command);
     }
 
     #[test]

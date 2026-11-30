@@ -16,11 +16,12 @@ pub const LINT_LIMIT: Duration = Duration::from_secs(30);
 /// The question the user sees for a lint turn started from the leader menu.
 pub const LINT_TITLE: &str = "Lint wiki";
 /// The question text the server gets for a lint turn.
-pub const LINT_QUESTION: &str = "Lint this wiki. Use the lint report that came with this request: say what it found, grouped by rule, and explain what each kind of finding means. Propose a fix only for a missing_property, orphan or unresolved_link finding. For every other rule, explain only. Say that Kimün has no whole-vault scan for contradictions. If you received no lint report, say that the server cannot lint.";
+pub const LINT_QUESTION: &str = "Lint this wiki using the lint report that came with this request. Say what it found, grouped by rule. If you received no lint report, say that the server cannot lint.";
 
 const MAX_PER_RULE: usize = 10;
 const MAX_TOTAL: usize = 50;
 const MAX_MESSAGE_CHARS: usize = 300;
+const MAX_PATH_CHARS: usize = 500;
 
 /// Whether the text is the word `lint` alone, in any case.
 pub fn is_lint_word(text: &str) -> bool {
@@ -71,7 +72,7 @@ pub fn summarize(report: &WikiReport) -> LintReport {
             findings.push(LintFinding {
                 rule,
                 severity: f.severity.as_str().to_string(),
-                path: f.path.to_string(),
+                path: f.path.to_string().chars().take(MAX_PATH_CHARS).collect(),
                 message: f.message.chars().take(MAX_MESSAGE_CHARS).collect(),
             });
         }
@@ -177,6 +178,28 @@ mod tests {
         };
         let out = summarize(&report);
         assert_eq!(out.findings[0].message.chars().count(), 300);
+    }
+
+    #[test]
+    fn summarize_cuts_a_long_path_on_a_character_boundary() {
+        let name = "é".repeat(600);
+        let report = WikiReport {
+            declared: true,
+            notes_checked: 1,
+            findings: vec![finding(WikiRule::Orphan, &name, "m")],
+        };
+        let out = summarize(&report);
+        assert_eq!(out.findings[0].path.chars().count(), 500);
+    }
+
+    #[test]
+    fn the_lint_question_is_pinned_and_offers_no_fixes() {
+        assert_eq!(
+            LINT_QUESTION,
+            "Lint this wiki using the lint report that came with this request. Say what it found, grouped by rule. If you received no lint report, say that the server cannot lint."
+        );
+        assert!(!LINT_QUESTION.contains("propose"));
+        assert!(!LINT_QUESTION.contains("fix"));
     }
 
     #[test]
