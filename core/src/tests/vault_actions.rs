@@ -601,11 +601,9 @@ async fn add_to_list_gives_a_note_without_a_block_a_new_one() {
         vault.get_property(&p, "sources").await.unwrap(),
         list(&["a"])
     );
-    assert!(vault
-        .get_note_text(&p)
-        .await
-        .unwrap()
-        .ends_with("just body\n"));
+    let text = vault.get_note_text(&p).await.unwrap();
+    assert!(text.starts_with("+++\n"), "{text}");
+    assert!(text.ends_with("just body\n"), "{text}");
 }
 
 #[tokio::test]
