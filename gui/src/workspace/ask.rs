@@ -116,7 +116,7 @@ use crate::tasks;
 use crate::theme;
 
 /// Said when an ingest is asked for while a turn or a group runs.
-const BUSY: &str = "Ask is busy. Try again when the answer is done.";
+pub(crate) const BUSY: &str = "Ask is busy. Try again when the answer is done.";
 
 /// The wiki read ended without an answer (its task was dropped).
 const WIKI_READ_STOPPED: &str = "Kimün could not read the wiki declaration.";
@@ -1863,7 +1863,16 @@ impl Workspace {
                     view.update(cx, |view, cx| view.lint(cx));
                 }
             }
-            AskStep::Ingest => self.open_ingest_entry(window, cx),
+            AskStep::Ingest => {
+                // Refused up front, so nothing typed in the chooser is
+                // thrown away; the confirm still checks (a turn can start
+                // while the chooser is open).
+                if self.ask.as_ref().is_some_and(|view| view.read(cx).busy()) {
+                    self.flash(BUSY, cx);
+                } else {
+                    self.open_ingest_entry(window, cx);
+                }
+            }
         }
     }
 

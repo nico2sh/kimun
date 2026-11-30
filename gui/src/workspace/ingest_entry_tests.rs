@@ -128,3 +128,24 @@ fn a_picked_note_starts_an_ingest_of_that_note(cx: &mut TestAppContext) {
     assert_eq!(turns(&s, cx)[0].0, "Ingest b: summary note");
     assert_eq!(stub.asked().len(), 1);
 }
+
+/// While a turn waits for its answer the leaf (and the palette row, which
+/// sends the same leaf) opens no chooser and says why, so nothing typed is
+/// thrown away.
+#[gpui_kit::test]
+fn the_ingest_leaf_while_a_turn_runs_opens_no_chooser_and_says_why(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = ready(cx, &rt, Stub::with(Vec::new()));
+    super::ask_tests::open_view(&s, &rt, cx);
+    type_in(&s, "why?", cx);
+    press(&s, "enter", cx);
+    assert!(pending(&s, cx));
+    leader(&s, LeaderAction::AskIngest, cx);
+    assert_eq!(s.shown_modal(cx), None);
+    assert_eq!(
+        s.flash(cx).as_deref(),
+        Some("Ask is busy. Try again when the answer is done.")
+    );
+    drive(&rt, cx, |cx| !pending(&s, cx));
+}
