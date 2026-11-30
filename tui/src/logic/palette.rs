@@ -109,6 +109,17 @@ mod tests {
     }
 
     #[test]
+    fn the_palette_lists_lint_wiki() {
+        let rows = palette_rows(&leader_tree(), "Ctrl+B");
+        let row = rows
+            .iter()
+            .find(|e| e.action == LeaderAction::AskLint)
+            .expect("a lint wiki row");
+        assert!(row.label.contains("lint wiki"));
+        assert!(row.keys.ends_with(" a l"));
+    }
+
+    #[test]
     fn a_blank_query_keeps_every_row_in_order() {
         let rows = palette_rows(&leader_tree(), "Ctrl+B");
         let all: Vec<usize> = (0..rows.len()).collect();

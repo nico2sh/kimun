@@ -658,7 +658,6 @@ impl ThreadPanel {
     /// Start the lint turn of the leader menu: the turn shows `Lint wiki` and
     /// the job runs the wiki check. Does nothing without a client, so no
     /// orphaned `Thinking` turn.
-    #[allow(dead_code)] // The leader leaf calls it (next task).
     pub(crate) fn submit_lint(&mut self, tx: &AppTx) {
         let Some(client) = self.client.clone() else {
             return;

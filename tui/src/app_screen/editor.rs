@@ -2201,6 +2201,10 @@ impl EditorScreen {
                 self.with_ask_panel(tx, |panel, tx| panel.regenerate_selected(tx));
                 self.ask.sync_sources(&mut self.panels, tx);
             }
+            AskStep::Lint => {
+                self.with_ask_panel(tx, |panel, tx| panel.submit_lint(tx));
+                self.ask.sync_sources(&mut self.panels, tx);
+            }
             AskStep::Source => {
                 self.ensure_ask_workspace(tx);
                 // The top source of the selected turn — sync the drawer to the
@@ -4224,6 +4228,33 @@ mod tests {
             2,
             "the conversation survives the round trip"
         );
+    }
+
+    /// The `+ask` lint leaf opens the Ask workspace and starts a `Lint wiki`
+    /// turn in command mode; with no client it only opens the workspace.
+    #[tokio::test]
+    async fn performing_the_lint_step_starts_a_lint_turn() {
+        let (mut screen, _, _, _dir) = test_screen().await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+        screen.perform_ask_step(AskStep::Lint, &tx);
+        assert!(screen.panels.is_showing_ask());
+        assert!(
+            screen.panels.ask().thread().is_empty(),
+            "no client, no turn"
+        );
+
+        screen.panels.ask_mut().set_client(Some(std::sync::Arc::new(
+            crate::server_client::RagClient::new(
+                "http://localhost:0".to_string(),
+                None,
+                "vault".to_string(),
+            ),
+        )));
+        screen.perform_ask_step(AskStep::Lint, &tx);
+        let turn = screen.panels.ask().thread().selected().expect("a turn");
+        assert_eq!(turn.question, "Lint wiki");
+        assert_eq!(turn.lint, crate::ask::jobs::LintMode::Command);
     }
 
     /// An `AskData::AnswerReady` delivered through the screen's real message
