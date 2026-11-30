@@ -272,8 +272,21 @@ impl ThreadPanel {
         match event {
             InputEvent::Key(key) => self.handle_key(key, tx),
             InputEvent::Mouse(mouse) => self.handle_mouse(mouse, tx),
-            InputEvent::Paste(_) => EventState::NotConsumed,
+            InputEvent::Paste(text) => self.handle_paste(text),
         }
+    }
+
+    /// A bracketed paste goes into the composer when it has focus. The
+    /// composer is one line: it takes the first non-empty line of the paste,
+    /// trimmed, and drops the rest.
+    fn handle_paste(&mut self, text: &str) -> EventState {
+        if self.focus != ThreadFocus::Composer {
+            return EventState::NotConsumed;
+        }
+        if let Some(line) = text.lines().map(str::trim).find(|l| !l.is_empty()) {
+            self.composer.insert_str(line);
+        }
+        EventState::Consumed
     }
 
     pub fn handle_data(&mut self, data: AskData) {
@@ -1664,6 +1677,36 @@ mod tests {
             "no client → the completed turn stays Done"
         );
         assert_eq!(p.thread().selected().unwrap().id, id);
+    }
+
+    fn paste(p: &mut ThreadPanel, text: &str) -> EventState {
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        p.handle_input(&InputEvent::Paste(text.into()), &tx)
+    }
+
+    #[test]
+    fn a_paste_into_the_focused_composer_inserts_the_text() {
+        let mut p = ThreadPanel::new();
+        p.composer.set_value("ingest ");
+        let state = paste(&mut p, "https://example.com/page");
+        assert_eq!(state, EventState::Consumed);
+        assert_eq!(p.composer_value(), "ingest https://example.com/page");
+    }
+
+    #[test]
+    fn a_multi_line_paste_inserts_only_the_first_non_empty_line_trimmed() {
+        let mut p = ThreadPanel::new();
+        paste(&mut p, "\n   \n  https://example.com/a  \nsecond line\n");
+        assert_eq!(p.composer_value(), "https://example.com/a");
+    }
+
+    #[test]
+    fn a_paste_with_the_turns_focused_inserts_nothing() {
+        let mut p = ThreadPanel::new();
+        p.focus = ThreadFocus::Turns;
+        let state = paste(&mut p, "https://example.com/page");
+        assert_eq!(state, EventState::NotConsumed);
+        assert_eq!(p.composer_value(), "");
     }
 
     #[test]

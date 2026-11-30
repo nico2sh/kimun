@@ -716,6 +716,7 @@ impl EditorScreen {
             overlay_sortable: self.overlays.active_sortable().is_some(),
             overlay_query: self.overlays.active_takes_query_syntax(),
             pointer_on_editor: false,
+            note_shown: self.panels.editor().is_some(),
         }
     }
 
@@ -4198,6 +4199,40 @@ mod tests {
             Some("New First Line".to_string()),
             "the saved note's row title updated in place"
         );
+    }
+
+    /// A bracketed paste with the Ask workspace showing and its composer
+    /// focused lands in the question box (a pasted URL for `ingest`).
+    #[tokio::test]
+    async fn a_paste_over_ask_reaches_the_focused_composer() {
+        let (mut screen, _vault, tx, _rx, _dir) = screen_on_note().await;
+        screen.open_drawer_view(DrawerView::Ask, &tx);
+        screen.focus_editor();
+        screen.panels.ask_mut().focus_composer();
+        let state = screen.handle_input(&InputEvent::Paste("https://example.com/a".into()), &tx);
+        assert_eq!(state, EventState::Consumed);
+        assert_eq!(
+            screen.panels.ask().composer_value(),
+            "https://example.com/a"
+        );
+    }
+
+    /// The note editor keeps the paste when it shows and has focus.
+    #[tokio::test]
+    async fn a_paste_into_the_focused_note_still_reaches_the_editor() {
+        let (mut screen, _vault, tx, _rx, _dir) = screen_on_note().await;
+        screen.focus_editor();
+        screen.handle_input(&InputEvent::Paste("pasted".into()), &tx);
+        assert!(
+            screen
+                .panels
+                .editor()
+                .unwrap()
+                .get_text()
+                .contains("pasted"),
+            "the note got the paste"
+        );
+        assert_eq!(screen.panels.ask().composer_value(), "");
     }
 
     /// Switching the drawer view Ask → Files → Ask preserves the conversation:
