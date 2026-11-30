@@ -37,7 +37,7 @@ Ask can propose changes to your notes. It can create a note, add text to a note,
 
 Nothing runs before you press `Confirm`. Read the lines first and untick the changes that you do not want.
 
-The keys act on the card of the selected answer. After you ask, the cursor stays in the question box, so press `Esc` first to leave it. When the selected answer has an open card, these keys work:
+In the terminal app, the keys act on the card of the selected answer. After you ask, the cursor stays in the question box, so press `Esc` first to leave it. When the selected answer has an open card, these keys work:
 
 - `1` to `9` tick or untick the change with that number.
 - `c` runs the ticked changes.
@@ -62,7 +62,7 @@ An added list item works like this:
 
 Ask cannot see the result of a change in the same answer. To go on, ask a new question after the run.
 
-The server must be new enough to send proposals. If the server is older, Ask shows no card. The desktop app does not show the card yet.
+The server must be new enough to send proposals. If the server is older, Ask shows no card. The desktop app shows the same card. See [Ask actions](@/using-kimun/desktop-app.md#ask-actions).
 
 ## Set up
 

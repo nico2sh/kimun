@@ -196,6 +196,41 @@ A page that Ask creates has a `sources` property with a link to its source. Clic
 
 ![The properties window of a note](/img/gui-properties.png)
 
+## Ask actions
+
+Ask can change your notes, lint your wiki, and ingest a source. These actions need a [Kimün server](@/using-kimun/server.md). The desktop app and the terminal app share the same rules and the same text. This section describes only what is different in the desktop app.
+
+### Proposed changes
+
+When Ask proposes changes, a card titled `Proposed changes` shows under the answer. Each change has a row with a checkbox and the same text as in the terminal app. The card also has the buttons `Confirm` and `Dismiss`. Below the rows, a line tells you how many proposals are hidden. Nothing runs before you press `Confirm`. For the list of changes and how they run, see [proposed changes](@/using-kimun/server.md#proposed-changes).
+
+After a run, each row shows `done`, `failed` with the reason, or `not run`.
+
+To use the keyboard, select the answer first. Then these keys work:
+
+- `1` to `9` tick or untick the change with that number.
+- `c` runs the ticked changes.
+- `x` dismisses the card.
+
+You can also click a row to tick or untick it, and click a button to press it. Rows 10 to 15 have no key, so click them.
+
+### Lint and ingest
+
+The Ask header has two buttons. Both are disabled while Ask answers or runs changes.
+
+- `Lint wiki` checks your wiki and explains the problems. It shows only in a vault with a wiki.
+- `Ingest` adds a web page or a note to your wiki. It shows in every vault.
+
+The leader chords `a l` and `a i` do the same as the buttons, and so do the palette rows. In a vault without a wiki, `a l` shows the message `This vault has no wiki. Lint needs a wiki.` While Ask is busy, `a i` shows `Ask is busy. Try again when the answer is done.` and opens nothing.
+
+`Ingest` opens a chooser with one input. Paste or type a URL, then press `Enter` to ingest it. Or type part of a note name, then press `Enter` on the highlighted note. Press `Esc` to close the chooser. The first card and the follow-up turn work as in the terminal app. See [lint your wiki](@/using-kimun/wiki.md#lint-your-wiki) and [ingest a source](@/using-kimun/wiki.md#ingest-a-source).
+
+After a lint, the pages to review show as numbered markers. Click a number to open the Sources view at that note.
+
+### Notes that are open
+
+When a run changes a note that is open, the editor loads the change. If you typed in the note and did not save, the editor keeps your text and shows a short message. This works the same in the terminal app.
+
 ## Shortcuts
 
 Press `F1` to see every shortcut. These are the most useful:
