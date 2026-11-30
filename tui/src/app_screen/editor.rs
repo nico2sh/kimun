@@ -4292,6 +4292,7 @@ mod tests {
                     turn_id: id,
                     result: Ok(("the answer".into(), vec![])),
                     actions: None,
+                    review: Vec::new(),
                 }),
                 &tx,
             )
@@ -4531,6 +4532,7 @@ mod tests {
                 turn_id,
                 result: Ok(("the answer".into(), vec![])),
                 actions: None,
+                review: Vec::new(),
             },
             &tx,
         );

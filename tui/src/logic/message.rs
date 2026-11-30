@@ -270,6 +270,9 @@ pub enum AskData {
         result: Result<(String, Vec<crate::ask::AskSource>), String>,
         /// The note actions the answer proposes, when it proposes any.
         actions: Option<crate::ask::actions::ActionGroup>,
+        /// The notes a lint answer explains without a fix card, to link from
+        /// the answer. Empty for any other turn.
+        review: Vec<VaultPath>,
     },
     /// The outcome of running a confirmed action group: one entry per item that
     /// ran, in order, ending at the first failure.
@@ -536,6 +539,7 @@ mod tests {
                 turn_id: _,
                 result: _,
                 actions: _,
+                review: _,
             }) => {}
             AppMessage::Ask(AskData::ActionsDone {
                 turn_id: _,
@@ -552,6 +556,7 @@ mod tests {
             turn_id: 1,
             result: Ok(("answer".to_string(), vec![])),
             actions: None,
+            review: Vec::new(),
         });
         let _ = AppMessage::Ask(AskData::ActionsDone {
             turn_id: 3,
@@ -564,6 +569,7 @@ mod tests {
             turn_id: 2,
             result: Err("failed".to_string()),
             actions: None,
+            review: Vec::new(),
         });
         let _ = AppMessage::Ask(AskData::ReaderNote {
             path: VaultPath::new("note.md"),

@@ -1421,6 +1421,7 @@ mod tests {
             turn_id: 1,
             result: Ok(("x".into(), vec![])),
             actions: None,
+            review: Vec::new(),
         });
         assert!(p.reader.is_loading());
     }

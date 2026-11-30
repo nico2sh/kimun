@@ -328,9 +328,50 @@ impl Thread {
         sources: Vec<AskSource>,
         actions: Option<actions::ActionGroup>,
     ) -> bool {
+        self.complete_with_review(id, answer, sources, actions, &[])
+    }
+
+    /// [`Thread::complete`] for an answer that may explain notes without a fix
+    /// card. For a lint turn with a non-empty `review` list, each note becomes a
+    /// source numbered after the last one (a note that is a source already
+    /// keeps its number), and a `Pages to review:` line with those numbers ends
+    /// the answer. Any other turn ignores `review`.
+    pub fn complete_with_review(
+        &mut self,
+        id: u64,
+        mut answer: String,
+        mut sources: Vec<AskSource>,
+        actions: Option<actions::ActionGroup>,
+        review: &[VaultPath],
+    ) -> bool {
         let Some(turn) = self.thinking_turn_mut(id) else {
             return false;
         };
+        if turn.lint != jobs::LintMode::Off && !review.is_empty() {
+            let mut next = sources.iter().map(|s| s.ordinal).max().unwrap_or(0) + 1;
+            let mut entries = Vec::with_capacity(review.len());
+            for path in review {
+                let ordinal = match sources.iter().find(|s| &s.path == path) {
+                    Some(s) => s.ordinal,
+                    None => {
+                        let ordinal = next;
+                        next += 1;
+                        sources.push(AskSource {
+                            path: path.clone(),
+                            heading: String::new(),
+                            date: None,
+                            score: 0.0,
+                            text: String::new(),
+                            ordinal,
+                            role: None,
+                        });
+                        ordinal
+                    }
+                };
+                entries.push(format!("{path} [{ordinal}]"));
+            }
+            answer.push_str(&format!("\n\nPages to review: {}", entries.join(", ")));
+        }
         turn.answer = answer;
         turn.sources = sources;
         turn.actions = actions;
@@ -821,6 +862,90 @@ mod tests {
         let turn = t.selected().unwrap();
         assert!(matches!(turn.status, TurnStatus::Thinking));
         assert_eq!(turn.sources.len(), 1, "regenerate reuses the same sources");
+    }
+
+    fn review_src(path: &str, ordinal: usize) -> AskSource {
+        AskSource {
+            path: kimun_core::nfs::VaultPath::new(path),
+            heading: "h".into(),
+            date: None,
+            score: 1.0,
+            text: "body".into(),
+            ordinal,
+            role: None,
+        }
+    }
+
+    fn paths(list: &[&str]) -> Vec<kimun_core::nfs::VaultPath> {
+        list.iter().map(kimun_core::nfs::VaultPath::new).collect()
+    }
+
+    #[test]
+    fn a_lint_answer_gets_a_pages_to_review_line_with_numbers_after_the_server_sources() {
+        for mode in [jobs::LintMode::Typed, jobs::LintMode::Command] {
+            let mut t = Thread::default();
+            let id = t.ask_with("lint".into(), mode);
+            let sources = vec![review_src("/wiki/x.md", 1), review_src("/wiki/y.md", 2)];
+            let review = paths(&["/wiki/a.md", "/wiki/b.md"]);
+            assert!(t.complete_with_review(
+                id,
+                "Two are stale [1].".into(),
+                sources,
+                None,
+                &review
+            ));
+            let turn = t.selected().unwrap();
+            assert_eq!(
+                turn.answer,
+                "Two are stale [1].\n\nPages to review: /wiki/a.md [3], /wiki/b.md [4]"
+            );
+            assert_eq!(turn.sources.len(), 4);
+            assert_eq!(turn.source_for_citation(3).unwrap().path, review[0]);
+            assert_eq!(turn.source_for_citation(4).unwrap().path, review[1]);
+            assert_eq!(turn.source_for_citation(3).unwrap().text, "");
+        }
+    }
+
+    #[test]
+    fn a_review_path_that_is_already_a_source_reuses_its_number() {
+        let mut t = Thread::default();
+        let id = t.ask_lint();
+        let sources = vec![review_src("/wiki/x.md", 1), review_src("/wiki/a.md", 2)];
+        let review = paths(&["/wiki/a.md", "/wiki/b.md"]);
+        t.complete_with_review(id, "Stale.".into(), sources, None, &review);
+        let turn = t.selected().unwrap();
+        assert_eq!(
+            turn.answer,
+            "Stale.\n\nPages to review: /wiki/a.md [2], /wiki/b.md [3]"
+        );
+        assert_eq!(turn.sources.len(), 3, "only b.md adds a row");
+    }
+
+    #[test]
+    fn a_lint_answer_with_no_explain_only_findings_gets_no_line() {
+        let mut t = Thread::default();
+        let id = t.ask_lint();
+        t.complete_with_review(id, "Clean.".into(), vec![], None, &[]);
+        let turn = t.selected().unwrap();
+        assert_eq!(turn.answer, "Clean.");
+        assert!(turn.sources.is_empty());
+    }
+
+    #[test]
+    fn a_normal_answer_is_unchanged() {
+        let mut t = Thread::default();
+        let id = t.ask("q".into());
+        // Even a stray review list changes nothing outside a lint turn.
+        t.complete_with_review(
+            id,
+            "Plain [1].".into(),
+            vec![review_src("/a.md", 1)],
+            None,
+            &paths(&["/wiki/a.md"]),
+        );
+        let turn = t.selected().unwrap();
+        assert_eq!(turn.answer, "Plain [1].");
+        assert_eq!(turn.sources.len(), 1);
     }
 
     #[test]

@@ -285,6 +285,7 @@ impl ThreadPanel {
             turn_id,
             result,
             actions,
+            review,
         } = data
         {
             // Bottom-follow only when the turn that just completed is the one
@@ -293,7 +294,9 @@ impl ThreadPanel {
             let completed_is_selected = self.thread.selected().map(|t| t.id) == Some(turn_id);
             match result {
                 Ok((answer, sources)) => {
-                    if self.thread.complete(turn_id, answer, sources, actions)
+                    if self
+                        .thread
+                        .complete_with_review(turn_id, answer, sources, actions, &review)
                         && completed_is_selected
                     {
                         // The answer landed: bring its (now full) content into
@@ -1496,6 +1499,7 @@ mod tests {
             turn_id: id,
             result: Ok(("a".into(), vec![])),
             actions: Some(group),
+            review: Vec::new(),
         });
         (p, id)
     }
@@ -1533,6 +1537,7 @@ mod tests {
             turn_id: 999,
             result: Ok(("x".into(), vec![])),
             actions: None,
+            review: Vec::new(),
         });
         assert!(matches!(
             p.thread().selected().unwrap().status,
@@ -1542,6 +1547,7 @@ mod tests {
             turn_id: id,
             result: Ok(("a".into(), vec![])),
             actions: None,
+            review: Vec::new(),
         });
         assert!(matches!(
             p.thread().selected().unwrap().status,
@@ -1774,6 +1780,34 @@ mod tests {
         assert_eq!(p.thread().selected().unwrap().id, first);
         // Stores the citation ordinal (`[1]`), resolved through the pairing seam.
         assert_eq!(p.take_citation_target(), Some(1));
+    }
+
+    #[test]
+    fn clicking_a_review_number_focuses_its_source_row() {
+        let mut p = ThreadPanel::new();
+        let id = p.thread_mut().ask_lint();
+        p.handle_data(AskData::AnswerReady {
+            turn_id: id,
+            result: Ok(("Stale.".into(), vec![])),
+            actions: None,
+            review: vec![kimun_core::nfs::VaultPath::new("/wiki/a.md")],
+        });
+        let turn = p.thread().selected().unwrap();
+        let answer = turn.answer.clone();
+        assert_eq!(answer, "Stale.\n\nPages to review: /wiki/a.md [1]");
+        assert_eq!(turn.sources.len(), 1);
+        // The marker is a real citation: scan finds it and it resolves.
+        let spans = crate::ask::citations::scan(&answer);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(
+            turn.source_for_citation(spans[0].index).unwrap().path,
+            kimun_core::nfs::VaultPath::new("/wiki/a.md")
+        );
+        let line_start = answer.rfind("Pages").unwrap();
+        let slice = &answer[line_start..];
+        let map = identity_map(slice);
+        let col = slice.find("[1]").unwrap() as u16 + 1;
+        assert_eq!(citation_at_column(slice, &map, col), Some(1));
     }
 
     /// A theme-dimmed rule parts turns (never before the first, never trailing
@@ -2025,6 +2059,7 @@ mod tests {
                 turn_id: id,
                 result: Ok((answer, vec![])),
                 actions: None,
+                review: Vec::new(),
             });
             // Terminal height 8 − actions(1) − composer(3) = 4 turn rows. Rows
             // total 12 (question 1 + 10 answer + trailing blank 1) → end pins
@@ -2058,6 +2093,7 @@ mod tests {
                 turn_id: old,
                 result: Ok(("regenerated".into(), vec![])),
                 actions: None,
+                review: Vec::new(),
             });
             assert_eq!(p.scroll, 4, "unselected completion must not move scroll");
             assert!(!p.follow_selection, "follow flags untouched");
@@ -2069,6 +2105,7 @@ mod tests {
                 turn_id: newer,
                 result: Ok(("visible".into(), vec![])),
                 actions: None,
+                review: Vec::new(),
             });
             assert!(
                 p.bottom_follow_pending,

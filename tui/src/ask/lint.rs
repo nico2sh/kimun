@@ -7,6 +7,7 @@
 use std::fmt;
 use std::time::Duration;
 
+use kimun_core::nfs::VaultPath;
 use kimun_core::{NoteVault, WikiReport};
 
 pub use crate::server_client::dto::{LintFinding, LintReport, RuleCount};
@@ -17,6 +18,12 @@ pub const LINT_LIMIT: Duration = Duration::from_secs(30);
 pub const LINT_TITLE: &str = "Lint wiki";
 /// The question text the server gets for a lint turn.
 pub const LINT_QUESTION: &str = "Lint this wiki using the lint report that came with this request. Say what it found, grouped by rule. If you received no lint report, say that the server cannot lint.";
+
+/// The rules whose findings have no fix card: the answer explains them and the
+/// turn links the notes. They are the `WikiRule::as_str()` names.
+pub const EXPLAIN_ONLY_RULES: [&str; 3] = ["stale_page", "source_modified", "missing_source"];
+/// How many notes one lint turn links for review.
+const MAX_REVIEW: usize = 10;
 
 const MAX_PER_RULE: usize = 10;
 const MAX_TOTAL: usize = 50;
@@ -85,9 +92,31 @@ pub fn summarize(report: &WikiReport) -> LintReport {
     }
 }
 
+/// The distinct paths of the findings of the explain-only rules, in report
+/// order, at most 10.
+pub fn review_paths(report: &WikiReport) -> Vec<VaultPath> {
+    let mut paths: Vec<VaultPath> = Vec::new();
+    for f in &report.findings {
+        if paths.len() == MAX_REVIEW {
+            break;
+        }
+        if EXPLAIN_ONLY_RULES.contains(&f.rule.as_str()) && !paths.contains(&f.path) {
+            paths.push(f.path.clone());
+        }
+    }
+    paths
+}
+
+/// One lint run: the capped report for the wire, and the notes to link.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LintRun {
+    pub report: LintReport,
+    pub review: Vec<VaultPath>,
+}
+
 /// Run `wiki check` fresh and cap its report. The check runs in its own task
 /// and stops when `limit` passes.
-pub async fn build_report(vault: &NoteVault, limit: Duration) -> Result<LintReport, LintError> {
+pub async fn build_report(vault: &NoteVault, limit: Duration) -> Result<LintRun, LintError> {
     match vault.wiki_declaration().await {
         Ok(Some(_)) => {}
         Ok(None) => return Err(LintError::NoWiki),
@@ -98,7 +127,10 @@ pub async fn build_report(vault: &NoteVault, limit: Duration) -> Result<LintRepo
     // Dropping a JoinHandle does not stop its task, so keep a way to abort it.
     let abort = task.abort_handle();
     match tokio::time::timeout(limit, task).await {
-        Ok(Ok(Ok(report))) => Ok(summarize(&report)),
+        Ok(Ok(Ok(report))) => Ok(LintRun {
+            review: review_paths(&report),
+            report: summarize(&report),
+        }),
         Ok(Ok(Err(e))) => Err(LintError::Failed(e.to_string())),
         Ok(Err(e)) => Err(LintError::Failed(e.to_string())),
         Err(_) => {
@@ -167,6 +199,61 @@ mod tests {
         assert_eq!(out.findings.len(), 50);
         assert_eq!(out.left_out, 10);
         assert_eq!(out.counts.iter().map(|c| c.count).sum::<usize>(), 60);
+    }
+
+    #[test]
+    fn the_explain_only_rules_are_the_core_rule_names() {
+        assert_eq!(
+            EXPLAIN_ONLY_RULES,
+            [
+                WikiRule::StalePage.as_str(),
+                WikiRule::SourceModified.as_str(),
+                WikiRule::MissingSource.as_str(),
+            ]
+        );
+    }
+
+    fn report_of(findings: Vec<WikiFinding>) -> WikiReport {
+        WikiReport {
+            declared: true,
+            notes_checked: 1,
+            findings,
+        }
+    }
+
+    #[test]
+    fn review_paths_keeps_only_the_explain_only_rules_in_report_order() {
+        let report = report_of(vec![
+            finding(WikiRule::Orphan, "o", "m"),
+            finding(WikiRule::MissingSource, "b", "m"),
+            finding(WikiRule::Unstamped, "u", "m"),
+            finding(WikiRule::StalePage, "a", "m"),
+            finding(WikiRule::SourceModified, "c", "m"),
+        ]);
+        assert_eq!(
+            review_paths(&report),
+            vec![
+                VaultPath::new("/wiki/b.md"),
+                VaultPath::new("/wiki/a.md"),
+                VaultPath::new("/wiki/c.md"),
+            ]
+        );
+    }
+
+    #[test]
+    fn review_paths_has_no_duplicates_and_at_most_ten() {
+        let mut findings = vec![
+            finding(WikiRule::StalePage, "a", "m"),
+            finding(WikiRule::MissingSource, "a", "m"),
+        ];
+        findings.extend((0..20).map(|i| finding(WikiRule::StalePage, &format!("n{i}"), "m")));
+        let out = review_paths(&report_of(findings));
+        assert_eq!(out.len(), 10);
+        assert_eq!(out[0], VaultPath::new("/wiki/a.md"));
+        assert_eq!(out[1], VaultPath::new("/wiki/n0.md"));
+        let mut distinct = out.clone();
+        distinct.dedup();
+        assert_eq!(distinct.len(), 10);
     }
 
     #[test]
@@ -261,7 +348,7 @@ mod tests {
             .save_note(&VaultPath::new("/wiki/lonely.md"), "Nobody links here.")
             .await
             .unwrap();
-        let report = build_report(&vault, LINT_LIMIT).await.unwrap();
+        let report = build_report(&vault, LINT_LIMIT).await.unwrap().report;
         let orphan = report
             .findings
             .iter()

@@ -122,13 +122,15 @@ pub async fn ask(job: AskJob) {
     } = job;
     // A lint run sends the fixed question with the report. The turn keeps the
     // question the user sees, and so does the history.
-    let report = match lint_report(lint, vault.as_deref()).await {
-        Ok(report) => report,
+    let (report, review) = match lint_report(lint, vault.as_deref()).await {
+        Ok(Some(run)) => (Some(run.report), run.review),
+        Ok(None) => (None, Vec::new()),
         Err(e) => {
             let _ = tx.send(AppMessage::Ask(AskData::AnswerReady {
                 turn_id,
                 result: Err(e.to_string()),
                 actions: None,
+                review: Vec::new(),
             }));
             return;
         }
@@ -160,6 +162,7 @@ pub async fn ask(job: AskJob) {
         turn_id,
         result,
         actions,
+        review,
     }));
 }
 
@@ -173,6 +176,7 @@ pub async fn ask_ingest(job: AskJob, path: kimun_core::nfs::VaultPath) {
             turn_id: job.turn_id,
             result: Err("There is no vault to read the source from.".to_string()),
             actions: None,
+            review: Vec::new(),
         }));
         return;
     };
@@ -192,6 +196,7 @@ pub async fn ask_ingest(job: AskJob, path: kimun_core::nfs::VaultPath) {
                 turn_id: job.turn_id,
                 result: Err(e),
                 actions: None,
+                review: Vec::new(),
             }));
         }
     }
@@ -201,7 +206,7 @@ pub async fn ask_ingest(job: AskJob, path: kimun_core::nfs::VaultPath) {
 async fn lint_report(
     mode: LintMode,
     vault: Option<&NoteVault>,
-) -> Result<Option<LintReport>, LintError> {
+) -> Result<Option<lint::LintRun>, LintError> {
     match (mode, vault) {
         (LintMode::Off, _) => Ok(None),
         (LintMode::Command, None) => Err(LintError::NoWiki),

@@ -545,6 +545,7 @@ fn a_stale_answer_is_dropped(cx: &mut TestAppContext) {
             turn_id,
             result: Ok(("stale".to_string(), Vec::new())),
             actions: None,
+            review: Vec::new(),
         })
     };
     send(&started, stale(id + 99), cx);

@@ -117,6 +117,26 @@ mod tests {
     }
 
     #[test]
+    fn the_saved_answer_links_the_review_pages() {
+        let mut thread = crate::ask::Thread::default();
+        let id = thread.ask_lint();
+        let review = vec![VaultPath::new("/wiki/old-page.md")];
+        thread.complete_with_review(
+            id,
+            "One page is stale.".into(),
+            vec![source("wiki/x.md", "h")],
+            None,
+            &review,
+        );
+        let body = note_content(thread.selected().unwrap());
+        assert!(
+            body.contains("Pages to review: /wiki/old-page.md [[old-page]]"),
+            "{body}"
+        );
+        assert!(!body.contains("[2]"), "{body}");
+    }
+
+    #[test]
     fn note_content_links_citations_and_lists_sources() {
         let turn = turn_with(
             "Why kimün?",
