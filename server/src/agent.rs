@@ -348,7 +348,10 @@ pub async fn run(
             }
         }
     };
-    let text = if sources.list.is_empty() {
+    let text = if lint.is_some() {
+        // A lint answer comes from the lint report, which has no [n] numbers.
+        text
+    } else if sources.list.is_empty() {
         format!("{NO_MATCH_NOTICE}\n\n{text}")
     } else if !cites_any(&text, sources.list.len()) {
         format!("{NO_CITATION_NOTICE}\n\n{text}")
@@ -547,7 +550,12 @@ Explain each group of findings in plain words. When a finding is not clear, say 
 Mention a contradiction or a stale claim only if you see one in a page you read.\n\
 When the report says that findings were left out, say how many.\n\
 You did not scan the whole vault for contradictions. Say so.\n\
-When the report has no findings, say that the wiki is clean.";
+When the report has no findings, say that the wiki is clean.\n\
+The lint report needs no [n] citation. A claim about the content of a page that you read still needs one.";
+
+/// The sentence of [`LINT_INSTRUCTIONS`] that frees the report from citations.
+#[cfg(test)]
+const LINT_CITATION_RULE: &str = "The lint report needs no [n] citation. A claim about the content of a page that you read still needs one.";
 
 /// What the model can do while it reads a lint section.
 #[derive(Clone, Copy, PartialEq)]
@@ -1656,7 +1664,7 @@ mod tests {
 
     #[tokio::test]
     async fn with_a_lint_report_the_cached_check_summary_is_left_out() {
-        let mut ctx = wiki_context("Pages are short.");
+        let ctx = wiki_context("Pages are short.");
         assert!(ctx.check.is_some());
         let system = system_with_lint(Some(&ctx), Some(&lint_report())).await;
         assert!(system.contains("lonely.md"), "{system}");
@@ -1674,7 +1682,66 @@ mod tests {
             system.contains("stale_page /wiki-folder/bees.md"),
             "{system}"
         );
-        ctx.check = None;
+    }
+
+    #[tokio::test]
+    async fn a_lint_answer_without_citations_has_no_distrust_notice() {
+        let (rag, _dir) = rag_with(&vault()).await;
+        let empty = LintReport {
+            notes_checked: 9,
+            counts: vec![],
+            findings: vec![],
+            left_out: 0,
+        };
+        for report in [empty, lint_report()] {
+            let llm = FakeLlm::new(vec![text("the wiki is clean")]);
+            let run = try_ask_actions(&rag, &llm, &[], None, true, Some(&report))
+                .await
+                .unwrap();
+            assert_eq!(run.outcome.sources.len(), 1);
+            assert_eq!(run.outcome.text, "the wiki is clean");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_lint_answer_that_found_no_chunk_has_no_no_match_notice() {
+        let (rag, _dir) = rag_with(&[]).await;
+        let llm = FakeLlm::new(vec![text("the wiki is clean")]);
+        let run = try_ask_actions(&rag, &llm, &[], None, true, Some(&lint_report()))
+            .await
+            .unwrap();
+        assert!(run.outcome.sources.is_empty());
+        assert_eq!(run.outcome.text, "the wiki is clean");
+    }
+
+    #[tokio::test]
+    async fn a_normal_answer_without_citations_still_has_the_notice() {
+        let (rag, _dir) = rag_with(&vault()).await;
+        let llm = FakeLlm::new(vec![text("the wiki is clean")]);
+        let run = try_ask_actions(&rag, &llm, &[], None, true, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            run.outcome.text,
+            format!("{NO_CITATION_NOTICE}\n\nthe wiki is clean")
+        );
+        let (rag, _dir) = rag_with(&[]).await;
+        let llm = FakeLlm::new(vec![text("the wiki is clean")]);
+        let run = try_ask_actions(&rag, &llm, &[], None, true, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            run.outcome.text,
+            format!("{NO_MATCH_NOTICE}\n\nthe wiki is clean")
+        );
+    }
+
+    #[tokio::test]
+    async fn the_no_citation_sentence_is_in_the_prompt_only_with_a_lint_report() {
+        let with = system_with_lint(None, Some(&lint_report())).await;
+        assert!(with.contains(LINT_CITATION_RULE), "{with}");
+        let without = system_with_lint(None, None).await;
+        assert!(!without.contains(LINT_CITATION_RULE), "{without}");
     }
 
     #[tokio::test]
