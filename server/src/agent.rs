@@ -269,6 +269,10 @@ pub async fn run(
     let expects_proposals = allow_actions
         && (ingest.is_some() || lint.as_ref().is_some_and(|l| !l.findings.is_empty()));
     let mut asked_again = false;
+    // The text-only answer that made the loop ask again. When the retry also
+    // proposes nothing, it is kept: for an explain-only lint finding it holds
+    // the explanation, and the retry only says that no change is needed.
+    let mut first_answer: Option<String> = None;
 
     let answer: Result<String, Fallback> = 'turns: loop {
         let tools = if rounds < MAX_TOOL_ROUNDS {
@@ -310,7 +314,8 @@ pub async fn run(
                         call_summary(&called)
                     );
                     // The model sees its own answer, and then the request. Its
-                    // first answer is not kept.
+                    // first answer is kept only if the retry proposes nothing.
+                    first_answer = Some(text.clone());
                     messages.push(ChatMessage::Assistant {
                         text: Some(text),
                         calls: Vec::new(),
@@ -318,7 +323,13 @@ pub async fn run(
                     messages.push(ChatMessage::User(PROPOSE_AGAIN.to_string()));
                     continue;
                 }
-                break Ok(text);
+                match first_answer.take() {
+                    // A retry that repeats the first answer replaces it.
+                    Some(first) if queued.is_empty() && !text.contains(first.trim()) => {
+                        break Ok(format!("{}\n\n{}", first.trim_end(), text.trim_start()));
+                    }
+                    _ => break Ok(text),
+                }
             }
             ModelReply::Calls { text, calls } => (text, calls),
         };
@@ -2176,8 +2187,43 @@ mod tests {
         .await
         .unwrap();
         assert!(run.outcome.proposals.is_empty());
-        assert_eq!(run.outcome.text, "second");
+        assert_eq!(
+            run.outcome.text, "first\n\nsecond",
+            "a retry without proposals keeps the first answer"
+        );
         assert_eq!(llm.chats.lock().unwrap().len(), 2, "one retry, no more");
+    }
+
+    #[tokio::test]
+    async fn an_explain_only_lint_answer_survives_the_retry() {
+        // A stale page needs a human judgment, so the model only explains it.
+        // The retry then says that no change is needed. The explanation must
+        // stay in the answer.
+        let (rag, _dir) = rag_with(&vault()).await;
+        let llm = FakeLlm::new(vec![
+            text("The page /wiki-folder/old.md is stale: its source changed."),
+            text("No change is needed."),
+        ]);
+        let mut report = lint_report();
+        report.findings[0].rule = "stale_page".into();
+        report.counts[0].rule = "stale_page".into();
+        let run = try_ask_with(
+            &rag,
+            &llm,
+            &[],
+            AskOptions {
+                allow_actions: true,
+                lint: Some(&report),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            run.outcome.text.contains("its source changed"),
+            "{}",
+            run.outcome.text
+        );
     }
 
     #[tokio::test]
