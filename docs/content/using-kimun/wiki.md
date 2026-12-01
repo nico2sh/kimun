@@ -361,7 +361,7 @@ Five kinds of problems get a fix card:
 
 The card works like the one in Ask. Tick the changes that you want, then press `Confirm`. See [proposed changes](@/using-kimun/server.md#proposed-changes). The model is told never to set `updated` to hide a stale page, and you confirm every change on the card.
 
-Three kinds of problems are only explained: `stale_page`, `source_modified`, and `missing_source`. Each one needs your judgment about the content. A lint answer ends with a line such as `Pages to review: /wiki/old.md [7], /wiki/other.md [8]`. Click a number, or select it in the Sources view and press `o`, to open the note.
+Three kinds of problems are only explained: `stale_page`, `source_modified`, and `missing_source`. Each one needs your judgment about the content. A lint answer ends with a line such as `Pages to review: /wiki/old.md [7], /wiki/other.md [8]`. In the terminal app, a click on a number selects that note in the Sources view. Press `o` there to open the note. In the desktop app, a click on a number opens the Sources view at that note.
 
 When you ask again with `r` on a lint answer, Kimün runs a fresh check. The desktop app has a `Lint wiki` button. See [Ask actions](@/using-kimun/desktop-app.md#ask-actions).
 
@@ -382,7 +382,7 @@ The first card saves the source. In a wiki, a URL gives the card `Save <url> as 
 
 A URL always gets its card. Kimün refuses the page only after you confirm. If the page is not https, the line shows `failed: Only https addresses can be clipped:` and the address. If the host is on a private or local network, the line shows `failed:` and the message that the host is not allowed. Any other failed save also shows `failed:` with the reason. When a save fails, nothing follows.
 
-A URL or a note that you saved before is not saved again. The line of the card then says `done (already saved)`.
+A URL or a note that you saved before is not saved again. The line of the card then says `done (already saved)`. An ingest of the same note again uses the copy that Kimün saved the first time. If you changed the note after that, the model does not see your changes. To send the new text, delete the earlier copy from the sources folder, then run the ingest again.
 
 When the first card ran, the follow-up turn starts by itself. Its title is `Ingest <name>: wiki changes`, with ` (already saved)` added when the page was saved before. Kimün sends the model the text of the source, up to 30,000 characters. If Kimün cut the text, the answer says so. The model proposes one group of up to 15 changes as cards. In a wiki, the group can hold these changes:
 
@@ -399,7 +399,7 @@ When Ask revises a list item, the new text can use a different bullet, for examp
 
 The card shows the changes in the order that Kimün runs them. New pages come first. The other changes come next. The revises come last. A rename keeps its place, and no change moves across it. The changes still run in the order of the card and stop at the first failure. Kimün puts the revises last in each part of the card between renames. A failed revise therefore usually leaves the new pages and the other changes done. If the group is over 15 changes, Kimün usually cuts the revises at the end.
 
-A revise fails with a plain message when the old text is missing, when it appears twice, or when the change would break the properties block of the page. The old text must match exactly one place in the page. Ask never replaces a whole `sources` list. It adds one source at a time. A source that is already in the list is not added twice.
+A revise fails with a plain message when the old text is missing, when it appears twice, or when the change would break the properties block of the page. The old text must match exactly one place in the page. On a note with Windows line endings (CRLF), a revise whose old text has more than one line fails with the message that the text is not found. Ask never replaces a whole `sources` list. It adds one source at a time. A source that is already in the list is not added twice.
 
 If the source needs more than 15 changes, type `ingest` with the same source again. Kimün shows the first card again. Confirm it. Kimün does not save the source again, the line of the card reads `done (already saved)`, and the follow-up turn starts. The model then looks for the pages that already cite the source.
 

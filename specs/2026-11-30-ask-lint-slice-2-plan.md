@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust workspace (`core`, `server`, `tui`, `gui`), serde JSON, ratatui, tokio.
 
-**Spec:** `specs/2026-11-29-ask-wiki-actions-design.md`, section "Amendment, 2026-11-30: lint decisions (slice 2)". Read decision 7 and the amendment together. The slice 1 plan is `specs/2026-11-29-ask-wiki-actions-slice-1-plan.md`. ADR 0067 is in `/home/nico/Development/kimun/adr/`.
+**Spec:** `specs/2026-11-29-ask-wiki-actions-design.md`, section "Amendment, 2026-11-30: lint decisions (slice 2)". Read decision 7 and the amendment together. The slice 1 plan is `specs/2026-11-29-ask-wiki-actions-slice-1-plan.md`. ADR 0067 is in `adr/` of the main checkout.
 
 ## Global Constraints
 
@@ -194,7 +194,7 @@
 
 **Files:**
 - Modify: `CONTEXT.md` (new term **Lint run**), `docs/content/using-kimun/wiki.md` and `docs/content/using-kimun/server.md` (how to lint, what it shows, which fixes it proposes)
-- Modify (outside this git tree, never staged): `/home/nico/Development/kimun/adr/0067-the-ask-model-proposes-and-the-app-executes-after-confirmation.md`
+- Modify (outside this git tree, never staged): `adr/0067-the-ask-model-proposes-and-the-app-executes-after-confirmation.md` in the main checkout
 
 - [ ] **Step 1: Update `CONTEXT.md`.** Add **Lint run**: one fresh `wiki check` that the client sends with a question. Use the format of the neighbor entries. Add `_Avoid_` for "lint tool" (the model gets no tool, the report travels in the request).
 - [ ] **Step 2: Update the docs for end users.** Say how to start it (the leaf `lint wiki` or the word `lint`), that it needs a wiki and the server, what the answer holds, that only three kinds of problems get a fix card (missing property, page with no links to it, link to a missing page), that other problems are only explained, that there is no whole-vault scan for contradictions, that a long report is cut and the answer says how many were left out, and that the user fixes some and runs lint again to see more. No internal names, no ADR numbers in `docs/`.

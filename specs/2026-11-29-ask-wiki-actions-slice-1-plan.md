@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust workspace (`core`, `server`, `tui`), serde JSON, ratatui, tokio.
 
-**Spec:** `specs/2026-11-29-ask-wiki-actions-design.md`. Also read ADR 0067 in `/home/nico/Development/kimun/adr/`.
+**Spec:** `specs/2026-11-29-ask-wiki-actions-design.md`. Also read ADR 0067 in `adr/` of the main checkout.
 
 ## Global Constraints
 
@@ -211,7 +211,7 @@
 
 **Files:**
 - Modify: `CONTEXT.md` (the **Proposed action** entry near l.505, and a new **Action group** entry), `docs/content/using-kimun/wiki.md` (section "Ask and the wiki", near l.316)
-- Modify (outside this worktree, not tracked): `/home/nico/Development/kimun/adr/0067-the-ask-model-proposes-and-the-app-executes-after-confirmation.md`
+- Modify (outside this worktree, not tracked): `adr/0067-the-ask-model-proposes-and-the-app-executes-after-confirmation.md` in the main checkout
 
 - [ ] **Step 1: Update `CONTEXT.md`.** Add **Action group**: the ordered list of proposed actions that one answer carries, shown as one card, at most 15 items. Add to **Proposed action** that Ask runs it with backup and source protection forced on.
 - [ ] **Step 2: Update `docs/content/using-kimun/wiki.md`.** In "Ask and the wiki", describe the card, the keys (`1` to `9`, `c`, `x`), that nothing runs before Confirm, that backups are the way back, and that Ask never edits a source. Write for end users only.

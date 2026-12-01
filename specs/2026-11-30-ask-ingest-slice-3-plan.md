@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust workspace (`core`, `server`, `tui`, `gui`), serde JSON, ratatui, tokio.
 
-**Spec:** `specs/2026-11-29-ask-wiki-actions-design.md`, section "Amendment, 2026-11-30: ingest decisions (slice 3)". Read it together with the lint amendment above it. Earlier plans: `specs/2026-11-29-ask-wiki-actions-slice-1-plan.md` and `specs/2026-11-30-ask-lint-slice-2-plan.md`. ADR 0067 is in `/home/nico/Development/kimun/adr/`.
+**Spec:** `specs/2026-11-29-ask-wiki-actions-design.md`, section "Amendment, 2026-11-30: ingest decisions (slice 3)". Read it together with the lint amendment above it. Earlier plans: `specs/2026-11-29-ask-wiki-actions-slice-1-plan.md` and `specs/2026-11-30-ask-lint-slice-2-plan.md`. ADR 0067 is in `adr/` of the main checkout.
 
 ## Global Constraints
 
@@ -253,7 +253,7 @@
 
 **Files:**
 - Modify: `CONTEXT.md` (terms **Ingest run** and **Client-only action**, and **Proposed action** if it now says something false), `docs/content/using-kimun/wiki.md` (a subsection "Ingest a source"), `docs/content/using-kimun/server.md` (one pointer sentence), `docs/content/using-kimun/keybindings.md` (the `a i` row)
-- Modify (outside this git tree, never staged): `/home/nico/Development/kimun/adr/0067-the-ask-model-proposes-and-the-app-executes-after-confirmation.md`
+- Modify (outside this git tree, never staged): `adr/0067-the-ask-model-proposes-and-the-app-executes-after-confirmation.md` in the main checkout
 
 - [ ] **Step 1: Update `CONTEXT.md`.** **Ingest run**: a source that the client saves after one confirmation, then a follow-up turn in which the model proposes the wiki changes as one group; the source text travels in the request. **Client-only action**: a step of the Ask card that the client builds and runs itself (save a page as a source, copy a note into the sources folder), never proposed by the model. `_Avoid_` for **Ingest run**: import (nothing is imported without a confirmation).
 - [ ] **Step 2: Update the docs for end users.** Say how to start (`ingest <URL or note>`, or the `ingest` leaf on `a i`), what the first card does, what the follow-up proposes, how a revise card looks and when it fails, the 15-action group and how to continue, the 30,000 character limit, the plain-vault form, that a page is not clipped twice, that the model is told never to change a source, and that the user confirms every change. Add lint: three more fixes, and the `Pages to review` line. No internal names and no ADR numbers in `docs/`. Mention that the desktop app has no ingest yet.
