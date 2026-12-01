@@ -432,8 +432,6 @@ impl Render for FacetView {
                         .gap(rows::column_gap())
                         .px_4()
                         .py(rows::column_pad())
-                        .overflow_y_scroll()
-                        .track_scroll(&self.scroll)
                         .children(body)
                         .children(show_more),
                     &self.scroll,

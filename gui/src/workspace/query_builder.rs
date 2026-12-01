@@ -1182,8 +1182,6 @@ impl Render for QueryBuilderDialog {
                     .flex_col()
                     .gap_2()
                     .max_h(rems(ROWS_MAX_REMS))
-                    .overflow_y_scroll()
-                    .track_scroll(&self.rows_scroll)
                     .children(rows),
                 &self.rows_scroll,
             ))

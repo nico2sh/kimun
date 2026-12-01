@@ -1,35 +1,43 @@
 //! The kit's scrollbar on kimün's scroll panes.
 //!
-//! A pane that scrolls (`overflow_y_scroll` with a `ScrollHandle`) gets the
-//! kit's overlay scrollbar by sitting in a [`scroll_frame`]: a positioned,
-//! non-scrolling box around it that lays the scrollbar over its right edge.
-//! The scrollbar must not be a child of the scrolled box itself, or it
-//! would scroll away with the content.
+//! A pane that scrolls goes through [`scroll_frame`]: it makes the pane
+//! scroll vertically, ties it to a `ScrollHandle`, and sets it in a
+//! positioned, non-scrolling box that lays the kit's overlay scrollbar for
+//! that same handle over its right edge. One handle for both, so the
+//! scrollbar always follows the pane. The scrollbar must not be a child of
+//! the scrolled box itself, or it would scroll away with the content.
 //!
 //! The kit owns the scrollbar's behaviour (shown while scrolling or under the
 //! pointer, as the platform does; dragged or clicked to scroll; still under
 //! reduced motion). Its colours come from the theme (`theme::apply_to_kit`).
 
-use gpui_kit::component::scroll::{ScrollableElement as _, ScrollbarHandle};
-use gpui_kit::{Div, IntoElement, ParentElement as _, Styled as _, div};
+use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::{
+    Div, IntoElement, ParentElement as _, ScrollHandle, StatefulInteractiveElement, Styled as _,
+    div,
+};
 
-/// `pane` in a box that lays the kit's vertical scrollbar for `handle` over
-/// its right edge. `handle` is the one `pane` tracks.
+/// `pane`, scrolling vertically through `scroll`, in a box that lays the
+/// kit's vertical scrollbar for `scroll` over its right edge. The caller
+/// keeps `scroll` to scroll the pane from code (a key, a reveal).
 ///
 /// The box is a flex column that may shrink (`min_h_0`), so `pane` keeps
 /// its own sizing inside it. The caller sizes the box as `pane` was sized in
 /// its parent: `.flex_1()` for a pane that fills its column, nothing for one
 /// held to a `max_h`.
 #[track_caller]
-pub(crate) fn scroll_frame<H: ScrollbarHandle + Clone>(pane: impl IntoElement, handle: &H) -> Div {
+pub(crate) fn scroll_frame<E>(pane: E, scroll: &ScrollHandle) -> Div
+where
+    E: StatefulInteractiveElement + IntoElement,
+{
     div()
         .relative()
         .flex()
         .flex_col()
         .min_h_0()
         .min_w_0()
-        .child(pane)
-        .vertical_scrollbar(handle)
+        .child(pane.overflow_y_scroll().track_scroll(scroll))
+        .vertical_scrollbar(scroll)
 }
 
 #[cfg(test)]
@@ -37,8 +45,8 @@ mod tests {
     use gpui_kit::component::scroll::ScrollbarMode;
     use gpui_kit::{
         Context, Entity, InteractiveElement as _, IntoElement, Modifiers, MouseButton,
-        ParentElement as _, Render, ScrollHandle, StatefulInteractiveElement as _, Styled as _,
-        TestAppContext, VisualTestContext, Window, div, point, px, size,
+        ParentElement as _, Render, ScrollHandle, Styled as _, TestAppContext, VisualTestContext,
+        Window, div, point, px, size,
     };
 
     use gpui_kit::test::TestWindowExt as _;
@@ -62,8 +70,6 @@ mod tests {
                 .flex_col()
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(&self.scroll)
                 .children((0..ROWS).map(|ix| div().h(px(ROW)).child(format!("row {ix}"))));
             div()
                 .size_full()

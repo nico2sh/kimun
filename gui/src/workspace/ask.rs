@@ -1682,8 +1682,6 @@ impl AskView {
                         .gap_1()
                         .px_3()
                         .py_3()
-                        .overflow_y_scroll()
-                        .track_scroll(&self.scroll)
                         .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                             if let Some(key) = input::key_down_input(event)
                                 && this.turns_key(key, window, cx)

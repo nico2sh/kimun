@@ -119,10 +119,10 @@ impl RowPick {
         }
     }
 
-    /// The item destroys what the row names, so the menu paints it in the
-    /// danger colour, as the note menu paints its Delete.
+    /// The item destroys what the row names ([`FileOpKind::destructive`]),
+    /// so the menu paints it in the danger colour.
     pub(crate) fn destructive(self) -> bool {
-        self == RowPick::File(FileOpKind::Delete)
+        matches!(self, RowPick::File(kind) if kind.destructive())
     }
 }
 

@@ -64,6 +64,17 @@ pub(crate) enum FileOpKind {
     Properties,
 }
 
+impl FileOpKind {
+    /// The operation destroys what it acts on, so every menu that offers it
+    /// paints it in the danger colour. A new kind must say whether it does.
+    pub(crate) const fn destructive(self) -> bool {
+        match self {
+            FileOpKind::Delete => true,
+            FileOpKind::Rename | FileOpKind::Move | FileOpKind::Properties => false,
+        }
+    }
+}
+
 /// An operation's progress as its dialog shows it: running (the confirm is
 /// disabled) and why the last one failed. Shared by the workspace, which
 /// runs the operation, and the open dialog.

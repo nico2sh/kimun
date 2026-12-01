@@ -2388,8 +2388,6 @@ impl PreferencesView {
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(&self.content_scroll)
                 .child(
                     div()
                         .flex()

@@ -178,13 +178,11 @@ fn frame(list: OpenList, t: &Theme) -> impl IntoElement {
             .id("facet-list-rows")
             .role(Role::ListBox)
             .aria_label(list.name)
-            .track_scroll(&list.scroll)
             .flex()
             .flex_col()
             .px_1()
             .pb_1()
             .max_h(px(ROWS_MAX_HEIGHT))
-            .overflow_y_scroll()
             .children(items),
         &list.scroll,
     ))

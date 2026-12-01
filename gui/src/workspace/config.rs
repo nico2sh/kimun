@@ -371,8 +371,6 @@ impl Render for ConfigView {
             .flex_col()
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.scroll)
             .gap_3()
             .px_3()
             .py_2()

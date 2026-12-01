@@ -2057,21 +2057,11 @@ fn a_drag_over_a_citation_line_selects_and_opens_nothing(cx: &mut TestAppContext
     assert!(!open, "a drag is not a click on the number");
 }
 
-/// Whether the open menu's item 0 is turned off (an item that is on
-/// reports no state).
-fn first_item_disabled(s: &Started, cx: &mut TestAppContext) -> bool {
-    cx.update_window(s.handle, |_, window, cx| {
-        window.render_frame(cx);
-        window.within("popup-menu").find(0usize).disabled() == Some(true)
-    })
-    .unwrap()
-}
-
 /// A right press on an answer opens a menu with Copy, which copies the
 /// text the mouse selected. With nothing selected, Copy is off.
 #[gpui_kit::test]
 fn the_answer_menu_copies_the_selection(cx: &mut TestAppContext) {
-    use super::row_menu_tests::in_workspace::{menu_labels, pick, right_click};
+    use super::row_menu_tests::in_workspace::{menu_item_disabled, menu_labels, pick, right_click};
     use gpui_kit::{ClipboardItem, point, px};
     let rt = runtime();
     let _guard = rt.enter();
@@ -2085,7 +2075,7 @@ fn the_answer_menu_copies_the_selection(cx: &mut TestAppContext) {
     right_click(&started, turn_answer_id(turn), cx);
     assert_eq!(menu_labels(&started, cx), vec![COPY_SELECTION.to_string()]);
     assert!(
-        first_item_disabled(&started, cx),
+        menu_item_disabled(&started, COPY_SELECTION, cx),
         "off with nothing selected"
     );
     press(&started, "escape", cx);
@@ -2100,7 +2090,10 @@ fn the_answer_menu_copies_the_selection(cx: &mut TestAppContext) {
         cx,
     );
     right_click(&started, turn_answer_id(turn), cx);
-    assert!(!first_item_disabled(&started, cx), "on with a selection");
+    assert!(
+        !menu_item_disabled(&started, COPY_SELECTION, cx),
+        "on with a selection"
+    );
     pick(&started, COPY_SELECTION, cx);
     let copied = cx.read_from_clipboard().and_then(|item| item.text());
     assert_eq!(

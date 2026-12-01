@@ -1589,8 +1589,6 @@ impl Render for OnboardingView {
                                 .flex_col()
                                 .flex_1()
                                 .min_h_0()
-                                .overflow_y_scroll()
-                                .track_scroll(&self.body_scroll)
                                 .child(body),
                             &self.body_scroll,
                         )

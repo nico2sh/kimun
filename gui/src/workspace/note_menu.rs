@@ -365,7 +365,7 @@ impl Render for NoteMenu {
             .map(|(ix, &item)| {
                 let selected = ix == self.selected;
                 let hover = theme::hover_background(t);
-                let text = if item == MenuItem::Note(FileOpKind::Delete) {
+                let text = if matches!(item, MenuItem::Note(kind) if kind.destructive()) {
                     theme::error(t)
                 } else {
                     theme::foreground(t)
