@@ -10,8 +10,8 @@ use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, ClickEvent, ClipboardItem, Context, IntoElement as _, ParentElement as _,
-    Styled as _, WeakEntity, Window, div,
+    AnyElement, ClickEvent, ClipboardItem, Context, InteractiveElement as _, IntoElement as _,
+    MouseButton, ParentElement as _, Styled as _, WeakEntity, Window, div,
 };
 use kimun_notes::ask::Turn;
 
@@ -27,13 +27,18 @@ const SAVE_LABEL: &str = "Save as note";
 const REGENERATE_LABEL: &str = "Regenerate";
 
 impl AskView {
+    /// Whether Regenerate can run on the turn `id`: a server, and the
+    /// thread's rule for that turn.
+    fn can_regenerate_turn(&self, id: u64) -> bool {
+        self.client.is_some() && self.thread.can_regenerate(id) == Ok(())
+    }
+
     /// The footer of a done turn: Copy, Save as note, Regenerate and, with
     /// sources, the `N sources` toggle. Each button selects its turn first.
     pub(super) fn render_footer(&self, turn: &Turn, cx: &mut Context<Self>) -> AnyElement {
         let id = turn.id;
-        let server = self.client.is_some();
         let again = self.thread.can_regenerate(id);
-        let can_regenerate = server && again == Ok(());
+        let can_regenerate = self.can_regenerate_turn(id);
         let tip = self.unavailable.or_else(|| again.err());
         let selected = self.selected_id() == Some(id);
         div()
@@ -41,6 +46,10 @@ impl AskView {
             .flex_row()
             .flex_wrap()
             .gap_1()
+            // A press on a footer button must not reach the turn row, which
+            // would select the turn before the button knows whether it was
+            // the selected one (the sources button toggles only then).
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 Button::new(footer_copy_id(id))
                     .ghost()
@@ -82,8 +91,14 @@ impl AskView {
                         .tooltip(SOURCES_TIP)
                         .aria_expanded(self.sources_open && selected)
                         .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+                            // Another turn's button opens its sources (the part
+                            // follows the selection); only the selected turn's
+                            // button shuts them.
+                            let was_selected = this.selected_id() == Some(id);
                             this.select_turn(id, cx);
-                            this.toggle_sources(window, cx);
+                            if was_selected || !this.sources_open {
+                                this.toggle_sources(window, cx);
+                            }
                         })),
                 )
             })
@@ -102,6 +117,9 @@ pub(super) fn answer_menu(
     move |menu, window, cx| {
         let selection = TextSelection::selected_text(window, cx).trim().to_string();
         let empty = selection.is_empty();
+        let can_regenerate = view
+            .read_with(cx, |this, _| this.can_regenerate_turn(id))
+            .unwrap_or(false);
         let on_turn = |event: fn(&mut AskView, &mut Context<AskView>)| {
             let view = view.clone();
             move |_: &ClickEvent, _: &mut Window, cx: &mut gpui_kit::App| {
@@ -122,7 +140,9 @@ pub(super) fn answer_menu(
         .item(PopupMenuItem::new(COPY_ANSWER).on_click(on_turn(|_, cx| cx.emit(AskEvent::Copy))))
         .item(PopupMenuItem::new(SAVE_LABEL).on_click(on_turn(|_, cx| cx.emit(AskEvent::Save))))
         .item(
-            PopupMenuItem::new(REGENERATE_LABEL).on_click(on_turn(|this, cx| this.regenerate(cx))),
+            PopupMenuItem::new(REGENERATE_LABEL)
+                .disabled(!can_regenerate)
+                .on_click(on_turn(|this, cx| this.regenerate(cx))),
         )
     }
 }

@@ -2207,3 +2207,23 @@ fn the_answer_menu_acts_on_its_own_turn(cx: &mut TestAppContext) {
     let copied = cx.read_from_clipboard().and_then(|item| item.text());
     assert_eq!(copied.as_deref(), Some("first."));
 }
+
+/// The `N sources` button of another answer opens that answer's sources;
+/// it does not shut the part the selected turn has open.
+#[gpui_kit::test]
+fn the_sources_button_of_another_answer_opens_its_sources(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, started) = ready(cx, &rt, Stub::with(Vec::new()));
+    ask(&started, &rt, "one?", cx);
+    ask(&started, &rt, "two?", cx);
+    let ids = turn_ids(&started, cx);
+    click(&started, sources_toggle_id(ids[0]), cx);
+    assert_eq!(selected(&started, cx).as_deref(), Some("one?"));
+    assert!(drawn_el(&started, SOURCES_PART_ID, cx));
+    click(&started, sources_toggle_id(ids[1]), cx);
+    assert_eq!(selected(&started, cx).as_deref(), Some("two?"));
+    assert!(drawn_el(&started, SOURCES_PART_ID, cx));
+    let thread = view(&started, cx);
+    assert!(cx.read(|cx| thread.read(cx).sources_open()));
+}
