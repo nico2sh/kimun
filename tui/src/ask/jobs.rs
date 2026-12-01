@@ -10,7 +10,7 @@ use kimun_core::{NoteVault, SaveSourceRequest};
 use crate::clip::{ClipDestination, ClipResult, FetchPolicy, clip_for_app};
 
 use crate::logic::message::{AppMessage, AppTx, AskData};
-use crate::server_client::{IngestSource, LintReport, RagClient};
+use crate::server_client::{AnswerOptions, IngestSource, LintReport, RagClient};
 
 use super::actions::{ActionGroup, ClientStep, ItemAction, ItemDone};
 use super::ingest::{heading_or, read_source, retrieval_question};
@@ -24,29 +24,26 @@ use super::{AskSource, ContextSlot};
 /// [`AskSource::from_chunk`] (so a `0` wire ordinal becomes the 1-based
 /// position). The request carries the vault context when there is one. With
 /// a context, each source gets the role of its note from the declaration. A
-/// failure is the error's display text. `allow_actions` says whether the
-/// server may propose note actions. `lint` is the capped check report of a
-/// lint run. The proposals of the reply become the
-/// action group of the turn, `None` when there is none.
+/// failure is the error's display text. The server may propose note actions:
+/// the GUI and the TUI both show the action cards, so every ask allows them.
+/// `lint` is the capped check report of a lint run. The proposals of the reply
+/// become the action group of the turn, `None` when there is none.
 pub async fn answer(
     client: &RagClient,
     question: &str,
     history: &[(String, String)],
     context: Option<&BuiltContext>,
-    allow_actions: bool,
     lint: Option<&LintReport>,
     ingest: Option<&IngestSource>,
 ) -> Result<(String, Vec<AskSource>, Option<ActionGroup>), String> {
+    let options = AnswerOptions {
+        context: context.map(|c| &c.context),
+        allow_actions: true,
+        lint,
+        ingest,
+    };
     client
-        .ask_with_context(
-            question,
-            history,
-            None,
-            context.map(|c| &c.context),
-            allow_actions,
-            lint,
-            ingest,
-        )
+        .ask_with_context(question, history, None, options)
         .await
         .map(|a| {
             // Normalize the wire ordinal ONCE here (position → 1-based
@@ -90,7 +87,6 @@ pub struct AskJob {
     pub question: String,
     pub history: Vec<(String, String)>,
     pub turn_id: u64,
-    pub allow_actions: bool,
     pub lint: LintMode,
     /// The note to ingest, for an ingest turn.
     pub ingest: Option<IngestSource>,
@@ -105,8 +101,7 @@ pub struct AskJob {
 ///
 /// The job reads the vault context from `slot`, the slot of the thread. The
 /// first job of a thread builds it from `vault`. Without a vault the question
-/// goes without a context. `allow_actions` is the frontend's choice: whether
-/// the server may propose note actions.
+/// goes without a context.
 pub async fn ask(job: AskJob) {
     let AskJob {
         client,
@@ -115,7 +110,6 @@ pub async fn ask(job: AskJob) {
         question,
         history,
         turn_id,
-        allow_actions,
         lint,
         ingest,
         tx,
@@ -149,7 +143,6 @@ pub async fn ask(job: AskJob) {
         &question,
         &history,
         context.as_deref(),
-        allow_actions,
         report.as_ref(),
         ingest.as_ref(),
     )
@@ -185,7 +178,6 @@ pub async fn ask_ingest(job: AskJob, path: kimun_core::nfs::VaultPath) {
             ask(AskJob {
                 question: retrieval_question(&source),
                 ingest: Some(source),
-                allow_actions: true,
                 lint: LintMode::Off,
                 ..job
             })
@@ -349,7 +341,8 @@ mod tests {
     use crate::ask::vault_context::CHECK_LIMIT;
     use crate::ask::{ContextSlot, NoteRole, Thread};
     use crate::server_client::{
-        AnswerResult, ChunkResult, ContextSize, LintReport, QueryTransport, RagError, VaultContext,
+        AnswerOptions, AnswerResult, ChunkResult, ContextSize, LintReport, QueryTransport,
+        RagError, VaultContext,
     };
     use crate::test_support::temp_vault;
     use kimun_core::nfs::VaultPath;
@@ -439,12 +432,9 @@ mod tests {
             _query: &str,
             _history: &[(String, String)],
             _context_size: Option<ContextSize>,
-            _context: Option<&VaultContext>,
-            allow_actions: bool,
-            _lint: Option<&LintReport>,
-            _ingest: Option<&IngestSource>,
+            options: AnswerOptions<'_>,
         ) -> Result<AnswerResult, RagError> {
-            self.flags.lock().unwrap().push(allow_actions);
+            self.flags.lock().unwrap().push(options.allow_actions);
             Ok(AnswerResult {
                 answer: "ok".into(),
                 sources: vec![],
@@ -456,29 +446,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_job_hands_the_allow_actions_flag_to_the_client() {
-        for flag in [true, false] {
-            let stub = Arc::new(FlagStub {
-                flags: Mutex::new(Vec::new()),
-            });
-            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            let client = Arc::new(RagClient::with_transport(stub.clone()));
-            ask(AskJob {
-                client,
-                vault: None,
-                slot: Arc::default(),
-                question: "q".into(),
-                history: vec![],
-                turn_id: 1,
-                allow_actions: flag,
-                lint: LintMode::Off,
-                ingest: None,
-                tx,
-            })
-            .await;
-            assert!(rx.recv().await.is_some());
-            assert_eq!(*stub.flags.lock().unwrap(), vec![flag]);
-        }
+    async fn the_job_always_allows_actions() {
+        let stub = Arc::new(FlagStub {
+            flags: Mutex::new(Vec::new()),
+        });
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let client = Arc::new(RagClient::with_transport(stub.clone()));
+        ask(AskJob {
+            client,
+            vault: None,
+            slot: Arc::default(),
+            question: "q".into(),
+            history: vec![],
+            turn_id: 1,
+            lint: LintMode::Off,
+            ingest: None,
+            tx,
+        })
+        .await;
+        assert!(rx.recv().await.is_some());
+        assert_eq!(*stub.flags.lock().unwrap(), vec![true]);
     }
 
     #[tokio::test]
@@ -498,7 +485,6 @@ mod tests {
             question: "why?".into(),
             history: history.clone(),
             turn_id: 42,
-            allow_actions: true,
             lint: LintMode::Off,
             ingest: None,
             tx,
@@ -537,7 +523,6 @@ mod tests {
             question: "why?".into(),
             history: Vec::new(),
             turn_id: 3,
-            allow_actions: true,
             lint: LintMode::Off,
             ingest: None,
             tx,
@@ -581,12 +566,9 @@ mod tests {
             _query: &str,
             _history: &[(String, String)],
             _context_size: Option<ContextSize>,
-            context: Option<&VaultContext>,
-            _allow_actions: bool,
-            _lint: Option<&LintReport>,
-            _ingest: Option<&IngestSource>,
+            options: AnswerOptions<'_>,
         ) -> Result<AnswerResult, RagError> {
-            self.contexts.lock().unwrap().push(context.cloned());
+            self.contexts.lock().unwrap().push(options.context.cloned());
             Ok(AnswerResult {
                 answer: "ok".into(),
                 sources: vec![],
@@ -621,7 +603,6 @@ mod tests {
             question: "why?".into(),
             history: Vec::new(),
             turn_id: 1,
-            allow_actions: true,
             lint: LintMode::Off,
             ingest: None,
             tx,
@@ -753,7 +734,6 @@ mod tests {
             "why?",
             &[],
             Some(&context),
-            true,
             None,
             None,
         )
@@ -767,7 +747,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_plain_vault_marks_nothing() {
-        let (_, sources, _) = answer(&client(mixed_reply()), "why?", &[], None, true, None, None)
+        let (_, sources, _) = answer(&client(mixed_reply()), "why?", &[], None, None, None)
             .await
             .expect("ok");
         assert_eq!(roles(&sources), vec![None, None, None, None]);
@@ -785,7 +765,6 @@ mod tests {
             question: "why?".into(),
             history: Vec::new(),
             turn_id: 1,
-            allow_actions: true,
             lint: LintMode::Off,
             ingest: None,
             tx,
@@ -1101,7 +1080,6 @@ mod tests {
             question: "q".into(),
             history: vec![],
             turn_id: 9,
-            allow_actions: true,
             lint: LintMode::Off,
             ingest: None,
             tx,
@@ -1145,15 +1123,13 @@ mod tests {
             query: &str,
             history: &[(String, String)],
             _context_size: Option<ContextSize>,
-            _context: Option<&VaultContext>,
-            _allow_actions: bool,
-            lint: Option<&LintReport>,
-            _ingest: Option<&IngestSource>,
+            options: AnswerOptions<'_>,
         ) -> Result<AnswerResult, RagError> {
-            self.calls
-                .lock()
-                .unwrap()
-                .push((query.to_string(), history.to_vec(), lint.cloned()));
+            self.calls.lock().unwrap().push((
+                query.to_string(),
+                history.to_vec(),
+                options.lint.cloned(),
+            ));
             Ok(AnswerResult {
                 answer: "ok".into(),
                 sources: vec![],
@@ -1179,7 +1155,6 @@ mod tests {
             question: question.into(),
             history: vec![("old q".into(), "old a".into())],
             turn_id: 1,
-            allow_actions: true,
             lint,
             ingest: None,
             tx,

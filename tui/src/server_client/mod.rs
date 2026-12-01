@@ -108,19 +108,14 @@ pub trait QueryTransport: Send + Sync {
         context_size: Option<ContextSize>,
     ) -> Result<AnswerResult, RagError>;
 
-    /// [`QueryTransport::ask`] with the vault context of the question. The
-    /// default drops the context and runs `ask`, so a stub need not implement
-    /// it. `allow_actions` says whether the server may propose note actions.
-    #[allow(clippy::too_many_arguments)]
+    /// [`QueryTransport::ask`] with the `options` of the question. The
+    /// default drops them and runs `ask`, so a stub need not implement it.
     async fn ask_with_context(
         &self,
         query: &str,
         history: &[(String, String)],
         context_size: Option<ContextSize>,
-        _context: Option<&VaultContext>,
-        _allow_actions: bool,
-        _lint: Option<&LintReport>,
-        _ingest: Option<&IngestSource>,
+        _options: AnswerOptions<'_>,
     ) -> Result<AnswerResult, RagError> {
         self.ask(query, history, context_size).await
     }
@@ -404,36 +399,22 @@ impl RagClient {
         history: &[(String, String)],
         context_size: Option<ContextSize>,
     ) -> Result<AnswerResult, RagError> {
-        self.ask_with_context(query, history, context_size, None, false, None, None)
+        self.ask_with_context(query, history, context_size, AnswerOptions::default())
             .await
     }
 
-    /// [`Self::ask`] with the vault context of the question. The request
-    /// carries the context when there is one. A stub client hands the context
-    /// to the stub. `allow_actions` is the frontend's choice: it sends the
-    /// field only when true, so a frontend with no action card passes false.
-    #[allow(clippy::too_many_arguments)]
+    /// [`Self::ask`] with the `options` of the question. A stub client hands
+    /// the options to the stub.
     pub async fn ask_with_context(
         &self,
         query: &str,
         history: &[(String, String)],
         context_size: Option<ContextSize>,
-        context: Option<&VaultContext>,
-        allow_actions: bool,
-        lint: Option<&LintReport>,
-        ingest: Option<&IngestSource>,
+        options: AnswerOptions<'_>,
     ) -> Result<AnswerResult, RagError> {
         if let Some(stub) = &self.stub {
             return stub
-                .ask_with_context(
-                    query,
-                    history,
-                    context_size,
-                    context,
-                    allow_actions,
-                    lint,
-                    ingest,
-                )
+                .ask_with_context(query, history, context_size, options)
                 .await;
         }
         let body = answer_request(
@@ -442,10 +423,7 @@ impl RagClient {
             history,
             context_size,
             chrono::Local::now().date_naive(),
-            context,
-            allow_actions,
-            lint,
-            ingest,
+            options,
         );
         let resp = self
             .auth(self.http.post(self.url("/api/answer")).json(&body))
@@ -484,10 +462,7 @@ impl RagClient {
             history,
             context_size,
             chrono::Local::now().date_naive(),
-            None,
-            false,
-            None,
-            None,
+            AnswerOptions::default(),
         );
         let resp = self
             .auth(self.http.post(self.url("/api/answer/stream")).json(&body))
@@ -627,20 +602,30 @@ fn label_status(status: u16, body: String) -> Result<(), RagError> {
     }
 }
 
+/// What an Ask request adds to the question. All parts are optional; the
+/// default is a plain question. It mirrors the server's `AskOptions`.
+#[derive(Clone, Copy, Default)]
+pub struct AnswerOptions<'a> {
+    /// The wiki facts of the vault. The request carries them when there are any.
+    pub context: Option<&'a VaultContext>,
+    /// The server may propose note actions. The request sends the field only
+    /// when true, so a frontend with no action card leaves it false.
+    pub allow_actions: bool,
+    /// The capped check report of a lint run.
+    pub lint: Option<&'a LintReport>,
+    /// The source of an ingest run.
+    pub ingest: Option<&'a IngestSource>,
+}
+
 /// The `/api/answer` request body: the question, its history, the client's
-/// local date so "yesterday" means the user's yesterday, and the vault context
-/// when there is one. `allow_actions` lets the server propose note actions.
-#[allow(clippy::too_many_arguments)]
+/// local date so "yesterday" means the user's yesterday, and the `options`.
 fn answer_request(
     vault_id: &str,
     query: &str,
     history: &[(String, String)],
     context_size: Option<ContextSize>,
     today: chrono::NaiveDate,
-    vault_context: Option<&VaultContext>,
-    allow_actions: bool,
-    lint: Option<&LintReport>,
-    ingest: Option<&IngestSource>,
+    options: AnswerOptions<'_>,
 ) -> QueryRequest {
     QueryRequest {
         vault_id: vault_id.to_string(),
@@ -655,10 +640,10 @@ fn answer_request(
             .collect(),
         today: Some(today.format("%Y-%m-%d").to_string()),
         filter: SearchFilter::default(),
-        vault_context: vault_context.cloned(),
-        allow_actions,
-        lint: lint.cloned(),
-        ingest: ingest.cloned(),
+        vault_context: options.context.cloned(),
+        allow_actions: options.allow_actions,
+        lint: options.lint.cloned(),
+        ingest: options.ingest.cloned(),
     }
 }
 
@@ -675,10 +660,7 @@ mod tests {
             &[("q1".into(), "a1".into())],
             None,
             today,
-            None,
-            false,
-            None,
-            None,
+            AnswerOptions::default(),
         );
         assert_eq!(body.today.as_deref(), Some("2026-11-25"));
         assert_eq!(body.history.len(), 1);
@@ -696,10 +678,7 @@ mod tests {
             &history,
             Some(ContextSize::Small),
             today,
-            None,
-            false,
-            None,
-            None,
+            AnswerOptions::default(),
         );
         // The request as it was before the vault context, key for key.
         let today_request = r#"{"vault_id":"v","query":"q","context_size":"small","history":[{"question":"q1","answer":"a1"}],"today":"2026-11-25"}"#;
@@ -709,13 +688,23 @@ mod tests {
     #[test]
     fn answer_request_sends_allow_actions_only_when_asked() {
         let today = chrono::NaiveDate::from_ymd_opt(2026, 11, 25).unwrap();
-        let off = answer_request("v", "q", &[], None, today, None, false, None, None);
+        let off = answer_request("v", "q", &[], None, today, AnswerOptions::default());
         assert!(
             !serde_json::to_string(&off)
                 .unwrap()
                 .contains("allow_actions")
         );
-        let on = answer_request("v", "q", &[], None, today, None, true, None, None);
+        let on = answer_request(
+            "v",
+            "q",
+            &[],
+            None,
+            today,
+            AnswerOptions {
+                allow_actions: true,
+                ..Default::default()
+            },
+        );
         assert!(
             serde_json::to_string(&on)
                 .unwrap()
@@ -743,10 +732,10 @@ mod tests {
             &[],
             None,
             today,
-            Some(&context),
-            false,
-            None,
-            None,
+            AnswerOptions {
+                context: Some(&context),
+                ..Default::default()
+            },
         );
         let json = serde_json::to_value(&body).unwrap();
         assert_eq!(
@@ -756,6 +745,66 @@ mod tests {
         assert_eq!(json["vault_context"]["declaration"]["wiki"], "/wiki");
         assert_eq!(json["vault_context"]["schema"], "Pages are short.");
         assert_eq!(json["today"], "2026-11-25");
+    }
+
+    #[test]
+    fn answer_request_with_every_option_keeps_the_wire_bytes() {
+        use dto::{Declaration, IngestSource, LintReport};
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 11, 25).unwrap();
+        let context = VaultContext {
+            declaration: Declaration {
+                sources: "/s".into(),
+                wiki: "/w".into(),
+                log: "/w/l".into(),
+                schema: "/w/x".into(),
+                required_properties: vec![],
+            },
+            schema: None,
+            check: None,
+        };
+        let report = LintReport {
+            notes_checked: 1,
+            counts: vec![],
+            findings: vec![],
+            left_out: 0,
+        };
+        let source = IngestSource {
+            title: "T".into(),
+            path: "/s/t".into(),
+            text: "x".into(),
+            truncated: false,
+        };
+        let body = answer_request(
+            "v",
+            "q",
+            &[],
+            None,
+            today,
+            AnswerOptions {
+                context: Some(&context),
+                allow_actions: true,
+                lint: Some(&report),
+                ingest: Some(&source),
+            },
+        );
+        // The request as the positional parameters built it, key for key.
+        let expected = QueryRequest {
+            vault_id: "v".into(),
+            query: "q".into(),
+            context_size: None,
+            history: vec![],
+            today: Some("2026-11-25".into()),
+            filter: SearchFilter::default(),
+            vault_context: Some(context.clone()),
+            allow_actions: true,
+            lint: Some(report.clone()),
+            ingest: Some(source.clone()),
+        };
+        let json = serde_json::to_string(&body).unwrap();
+        assert_eq!(json, serde_json::to_string(&expected).unwrap());
+        for key in ["vault_context", "allow_actions", "lint", "ingest"] {
+            assert!(json.contains(&format!("\"{key}\"")), "{key}: {json}");
+        }
     }
 
     #[test]
@@ -881,10 +930,27 @@ mod tests {
         // The fake server's reply is not a job, so the call ends in an error.
         // Only the request body matters here.
         let _ = client
-            .ask_with_context("q", &[], None, None, true, Some(&report), None)
+            .ask_with_context(
+                "q",
+                &[],
+                None,
+                AnswerOptions {
+                    allow_actions: true,
+                    lint: Some(&report),
+                    ..Default::default()
+                },
+            )
             .await;
         let _ = client
-            .ask_with_context("q", &[], None, None, true, None, None)
+            .ask_with_context(
+                "q",
+                &[],
+                None,
+                AnswerOptions {
+                    allow_actions: true,
+                    ..Default::default()
+                },
+            )
             .await;
         let log = seen.lock().unwrap();
         let bodies: Vec<serde_json::Value> = log
@@ -910,10 +976,27 @@ mod tests {
         let (url, seen) = fake_server(r#"{"status":"ok"}"#);
         let client = RagClient::new(url, None, "v");
         let _ = client
-            .ask_with_context("q", &[], None, None, true, None, Some(&source))
+            .ask_with_context(
+                "q",
+                &[],
+                None,
+                AnswerOptions {
+                    allow_actions: true,
+                    ingest: Some(&source),
+                    ..Default::default()
+                },
+            )
             .await;
         let _ = client
-            .ask_with_context("q", &[], None, None, true, None, None)
+            .ask_with_context(
+                "q",
+                &[],
+                None,
+                AnswerOptions {
+                    allow_actions: true,
+                    ..Default::default()
+                },
+            )
             .await;
         let log = seen.lock().unwrap();
         let bodies: Vec<serde_json::Value> = log

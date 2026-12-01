@@ -26,8 +26,8 @@ use kimun_notes::logic::message::{AppMessage, AskData, FileOp};
 use kimun_notes::logic::nav::DrawerView;
 use kimun_notes::rag::RagStatus;
 use kimun_notes::server_client::{
-    AnswerResult, ChunkResult, ContextSize, IngestSource, LintReport, ProposedAction,
-    QueryTransport, RagClient, RagError, VaultContext,
+    AnswerOptions, AnswerResult, ChunkResult, ContextSize, ProposedAction, QueryTransport,
+    RagClient, RagError,
 };
 use tokio::runtime::Runtime;
 
@@ -177,15 +177,12 @@ impl QueryTransport for Stub {
         query: &str,
         history: &[(String, String)],
         context_size: Option<ContextSize>,
-        _context: Option<&VaultContext>,
-        allow_actions: bool,
-        lint: Option<&LintReport>,
-        _ingest: Option<&IngestSource>,
+        options: AnswerOptions<'_>,
     ) -> Result<AnswerResult, RagError> {
-        self.flags.lock().unwrap().push(allow_actions);
-        self.lints.lock().unwrap().push(lint.is_some());
+        self.flags.lock().unwrap().push(options.allow_actions);
+        self.lints.lock().unwrap().push(options.lint.is_some());
         let mut result = self.ask(query, history, context_size).await?;
-        if allow_actions
+        if options.allow_actions
             && let Some((proposals, dropped)) = self.proposals.lock().unwrap().pop_front()
         {
             result.proposals = proposals;

@@ -2342,8 +2342,8 @@ mod ingest_tests {
     use crate::ask::actions::{ClientStep, ItemAction, ItemDone};
     use crate::logic::message::AppMessage;
     use crate::server_client::{
-        AnswerResult, ChunkResult, ContextSize, IngestSource, LintReport, QueryTransport, RagError,
-        VaultContext,
+        AnswerOptions, AnswerResult, ChunkResult, ContextSize, IngestSource, QueryTransport,
+        RagError,
     };
 
     type Call = (String, bool, Option<IngestSource>, Vec<(String, String)>);
@@ -2376,15 +2376,12 @@ mod ingest_tests {
             query: &str,
             history: &[(String, String)],
             _c: Option<ContextSize>,
-            _ctx: Option<&VaultContext>,
-            allow_actions: bool,
-            _lint: Option<&LintReport>,
-            ingest: Option<&IngestSource>,
+            options: AnswerOptions<'_>,
         ) -> Result<AnswerResult, RagError> {
             self.calls.lock().unwrap().push((
                 query.to_string(),
-                allow_actions,
-                ingest.cloned(),
+                options.allow_actions,
+                options.ingest.cloned(),
                 history.to_vec(),
             ));
             Ok(AnswerResult {

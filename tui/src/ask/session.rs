@@ -57,7 +57,7 @@ pub struct TurnRequest {
 }
 
 /// The job of a turn: the client, the vault and context slot of the thread,
-/// and the request values. `allow_actions` is on: both apps show the cards.
+/// and the request values. The job always allows actions: both apps show the cards.
 pub fn ask_job(
     thread: &Thread,
     client: &Arc<RagClient>,
@@ -72,7 +72,6 @@ pub fn ask_job(
         question: request.question,
         history: request.history,
         turn_id: request.turn_id,
-        allow_actions: true,
         lint: request.lint,
         ingest: None,
         tx: tx.clone(),
@@ -444,8 +443,8 @@ mod tests {
     use crate::ask::{Thread, TurnStatus};
     use crate::logic::message::{AppMessage, AppTx, AskData, FileOp};
     use crate::server_client::{
-        AnswerResult, ChunkResult, ContextSize, IngestSource, LintReport, ProposedAction,
-        QueryTransport, RagClient, RagError, VaultContext,
+        AnswerOptions, AnswerResult, ChunkResult, ContextSize, IngestSource, ProposedAction,
+        QueryTransport, RagClient, RagError,
     };
 
     #[derive(Default)]
@@ -475,15 +474,12 @@ mod tests {
             query: &str,
             _history: &[(String, String)],
             _c: Option<ContextSize>,
-            _ctx: Option<&VaultContext>,
-            _allow_actions: bool,
-            _lint: Option<&LintReport>,
-            ingest: Option<&IngestSource>,
+            options: AnswerOptions<'_>,
         ) -> Result<AnswerResult, RagError> {
             self.calls
                 .lock()
                 .unwrap()
-                .push((query.to_string(), ingest.cloned()));
+                .push((query.to_string(), options.ingest.cloned()));
             Ok(AnswerResult {
                 answer: "Done.".into(),
                 sources: vec![],
