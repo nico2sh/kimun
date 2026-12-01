@@ -9,7 +9,7 @@
 //! **The view.** The turns, oldest first, in one scrolling column: each
 //! turn's question, then its answer, or a status line while it is pending
 //! (`Thinking…`) or failed (the message and a Retry button). The selected
-//! turn has the selected fill. Each answered turn has a footer: Copy, Save as
+//! turn marks its question line with the selected fill. Each answered turn has a footer: Copy, Save as
 //! note, Regenerate and, with sources, an `N sources` toggle; each acts on
 //! its own turn (it selects it first). Under the turns sits the composer
 //! (one line, the TUI's) with Send. There is no actions row: New is the `+`
@@ -146,6 +146,11 @@ pub(crate) const SOURCES_PART_ID: &str = "ask-sources-part";
 /// The element id of the turn `id`.
 pub(crate) fn turn_element_id(id: u64) -> SharedString {
     format!("ask-turn:{id}").into()
+}
+
+/// The element id of the question line of the turn `id`.
+pub(crate) fn turn_question_id(id: u64) -> SharedString {
+    format!("ask-question-{id}").into()
 }
 
 /// The element id of the turn `id`'s footer `Copy` button.
@@ -1175,15 +1180,12 @@ impl AskView {
             .test_support()
             .role(Role::ListItem)
             .aria_label(SharedString::from(turn.question.clone()))
-            .aria_selected(selected)
             .flex()
             .flex_col()
             .flex_none()
             .gap_1()
             .px_3()
             .py_2()
-            .rounded_md()
-            .when(selected, |row| row.bg(theme::selected_background(t)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _: &MouseDownEvent, window, cx| {
@@ -1193,8 +1195,17 @@ impl AskView {
             )
             .child(
                 div()
+                    .id(turn_question_id(id))
+                    .test_support()
+                    .role(Role::Label)
+                    .aria_label(SharedString::from(turn.question.clone()))
+                    .aria_selected(selected)
+                    .px_1()
+                    .mx_neg_1()
+                    .rounded_md()
+                    .when(selected, |row| row.bg(theme::selected_background(t)))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::accent(t))
+                    .text_color(theme::foreground(t))
                     .child(turn.question.clone()),
             )
             .child(body)
@@ -1684,7 +1695,7 @@ impl AskView {
                         .flex_col()
                         .flex_1()
                         .min_h_0()
-                        .gap_1()
+                        .gap_4()
                         .px_3()
                         .py_3()
                         .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {

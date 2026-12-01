@@ -37,7 +37,7 @@ use super::ask::{
     NEW_ID, NO_SERVER, RunStyle, SEND_ID, SOURCES_PART_ID, THINKING, TURNS_ID, answer_line_id,
     answer_lines, card_confirm_id, card_dismiss_id, card_hidden_id, card_id, card_row_id,
     footer_copy_id, footer_regenerate_id, footer_save_id, retry_id, sources_toggle_id,
-    turn_answer_id, turn_element_id, turn_status_id,
+    turn_answer_id, turn_element_id, turn_question_id, turn_status_id,
 };
 use super::ask_sources::READER_ID;
 use super::files::row_id;
@@ -2403,4 +2403,30 @@ fn the_ask_view_has_no_actions_row(cx: &mut TestAppContext) {
     assert!(label(&s, EMPTY_INGEST_ID, cx).is_some());
     // New is the header's button, drawn by the slot.
     assert!(label(&s, NEW_ID, cx).is_some());
+}
+
+/// The selected turn marks its question line only: `selected` sits on the
+/// question element, never on the turn block. (The fill color is checked by
+/// hand: the test window exposes no styles.)
+#[gpui_kit::test]
+fn selected_turn_marks_its_question_only(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, started) = ready(cx, &rt, Stub::with(Vec::new()));
+    for q in ["one", "two"] {
+        ask(&started, &rt, q, cx);
+    }
+    let ids = turn_ids(&started, cx);
+    let state = |id: gpui_kit::ElementId, cx: &mut TestAppContext| {
+        cx.update_window(started.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find(id).and_then(|e| e.selected())
+        })
+        .unwrap()
+    };
+    assert_eq!(state(turn_question_id(ids[1]).into(), cx), Some(true));
+    assert_eq!(state(turn_question_id(ids[0]).into(), cx), Some(false));
+    for id in &ids {
+        assert_ne!(state(turn_element_id(*id).into(), cx), Some(true));
+    }
 }
