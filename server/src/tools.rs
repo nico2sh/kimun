@@ -58,6 +58,16 @@ pub struct ToolOutput {
     pub trail: String,
 }
 
+/// The start of the text of every failed call.
+const ERROR_PREFIX: &str = "error: ";
+
+impl ToolOutput {
+    /// Whether the call failed, so its text is an error and no result.
+    pub fn is_error(&self) -> bool {
+        self.text.starts_with(ERROR_PREFIX)
+    }
+}
+
 /// Longest tool result text, in characters. A longer result is cut and ends
 /// with `TRUNCATED_MARKER`.
 pub const TOOL_RESULT_CAP: usize = 12_000;
@@ -379,7 +389,7 @@ fn parse_proposal(args: &Value) -> Result<Proposal, String> {
 
 fn error_output(message: impl std::fmt::Display, trail: String) -> ToolOutput {
     ToolOutput {
-        text: format!("error: {message}"),
+        text: format!("{ERROR_PREFIX}{message}"),
         chunks: Vec::new(),
         trail,
     }

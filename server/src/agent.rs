@@ -180,8 +180,11 @@ impl Fallback {
 /// at most `MAX_CALLS_PER_ROUND` of its tool calls; each extra call gets an
 /// error result and does not run. An answer gets [`NO_MATCH_NOTICE`] when no chunk was gathered
 /// and [`NO_CITATION_NOTICE`] when it cites none of the gathered chunks. An
-/// answer of the tool loop after a `wiki_catalogue` call gets neither, because
-/// the catalogue comes from the notes but has no `[n]` numbers.
+/// answer of the tool loop after a `wiki_catalogue` call that returned its list
+/// gets neither, because the catalogue comes from the notes but has no `[n]`
+/// numbers. A failed catalogue call does not count. One such call excuses the
+/// whole answer, even the parts that do not come from the list. This is a
+/// known tradeoff.
 /// With `allow_actions` the model is also offered `propose_action`; its calls
 /// are queued, never run, and filtered once at the end. The single-pass
 /// fallback returns no proposals. A `lint` report (capped again here) adds a
@@ -268,8 +271,8 @@ pub async fn run(
     let mut closing_rounds = 0;
     // The names of the tools the model called, for the log.
     let mut called: Vec<String> = Vec::new();
-    // Whether a `wiki_catalogue` call ran. Its list comes from the notes but
-    // has no [n] numbers, so an answer from it cites nothing.
+    // Whether a `wiki_catalogue` call returned its list. The list comes from
+    // the notes but has no [n] numbers, so an answer from it cites nothing.
     let mut read_catalogue = false;
     // An ingest run, or a lint run that has findings, expects proposals. A
     // model can answer with text only ("queued three changes") and call no
@@ -385,8 +388,11 @@ pub async fn run(
                 }
                 Ok(parsed) => {
                     malformed_in_a_row = 0;
-                    read_catalogue |= matches!(parsed, ToolCall::WikiCatalogue { .. });
                     let out = runner.run(&parsed).await;
+                    // Only a call that returned the list counts: an error
+                    // holds no pages the answer can come from.
+                    read_catalogue |=
+                        matches!(parsed, ToolCall::WikiCatalogue { .. }) && !out.is_error();
                     trail.push(out.trail.clone());
                     result_text(out, &mut sources)
                 }
@@ -2570,6 +2576,45 @@ mod tests {
         )
         .await
         .unwrap();
+        assert_eq!(
+            run.outcome.text,
+            format!("{NO_CITATION_NOTICE}\n\n{answer}")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_catalogue_call_keeps_the_citation_notice() {
+        use crate::vault_context::{ContextCatalogue, ContextEntry};
+        let (rag, _dir) = rag_with(&vault()).await;
+        let mut ctx = wiki_context("Pages are short.");
+        ctx.catalogue = Some(ContextCatalogue {
+            entries: vec![ContextEntry {
+                path: "wiki/bees.md".into(),
+                title: "Bees".into(),
+                summary: Some("About bees".into()),
+                group: "wiki".into(),
+            }],
+            groups: vec![],
+            total: 1,
+        });
+        let answer = "Your wiki has one page, wiki/bees.md.";
+        // The group does not exist, so the call returns an error and no list.
+        let llm = FakeLlm::new(vec![
+            calls(vec![call("c1", "wiki_catalogue", json!({"group": "x"}))]),
+            text(answer),
+        ]);
+        let run = try_ask_with(
+            &rag,
+            &llm,
+            &[],
+            AskOptions {
+                vault_context: Some(&ctx),
+                ..AskOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!run.outcome.sources.is_empty());
         assert_eq!(
             run.outcome.text,
             format!("{NO_CITATION_NOTICE}\n\n{answer}")
