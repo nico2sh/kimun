@@ -8,6 +8,7 @@ use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::clean::{MAX_COUNTS, MAX_PATH_CHARS, MAX_RULE_CHARS, cut_chars, one_line};
 use crate::vault_context::RuleCount;
 
 /// The most findings for one rule.
@@ -16,10 +17,6 @@ pub const MAX_PER_RULE: usize = 10;
 pub const MAX_TOTAL: usize = 50;
 /// The most characters of one message.
 pub const MAX_MESSAGE_CHARS: usize = 300;
-/// The most characters of one path.
-pub const MAX_PATH_CHARS: usize = 500;
-const MAX_RULE_CHARS: usize = 40;
-const MAX_COUNTS: usize = 50;
 
 /// One finding of `wiki check`.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -42,28 +39,6 @@ pub struct LintReport {
     /// The findings that the report does not list.
     #[serde(default)]
     pub left_out: usize,
-}
-
-pub(crate) fn cut_chars(text: &mut String, max: usize) {
-    if let Some((index, _)) = text.char_indices().nth(max) {
-        text.truncate(index);
-    }
-}
-
-/// Put a field on one line. A line break would start a new line of prompt
-/// text above the server rules.
-pub(crate) fn one_line(text: &str) -> String {
-    text.chars()
-        .map(|c| {
-            if c.is_control() || c == '\u{2028}' || c == '\u{2029}' {
-                ' '
-            } else {
-                c
-            }
-        })
-        .collect::<String>()
-        .trim()
-        .to_string()
 }
 
 impl LintReport {

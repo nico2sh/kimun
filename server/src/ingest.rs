@@ -6,14 +6,12 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::lint::{cut_chars, one_line};
+use crate::clean::{MAX_PATH_CHARS, cut_chars, one_line};
 
 /// The most characters of the source text.
 pub const MAX_SOURCE_CHARS: usize = 30_000;
 /// The most characters of the title.
 pub const MAX_TITLE_CHARS: usize = 200;
-/// The most characters of the path.
-pub const MAX_PATH_CHARS: usize = 500;
 
 /// The note that the user ingests.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]

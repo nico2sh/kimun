@@ -16,6 +16,7 @@ pub use document::{KimunSection, split_chunks_for_rag};
 pub use proposal::Proposal;
 
 pub mod agent;
+mod clean;
 pub mod dbembeddings;
 pub mod document;
 pub mod ingest;
