@@ -457,7 +457,8 @@ impl ThreadPanel {
                 EventState::Consumed
             }
             // `d` opens or closes the list of every item that has one.
-            KeyCode::Char('d') if plain(key) && self.selected_group_open() => {
+            // It also works after a confirm, when a long list may be open.
+            KeyCode::Char('d') if plain(key) && self.selected_group_has_details() => {
                 self.toggle_details_selected();
                 EventState::Consumed
             }
@@ -478,12 +479,13 @@ impl ThreadPanel {
             .is_some_and(|g| !g.items.is_empty())
     }
 
-    /// Whether the selected turn's action group has an item with a list.
+    /// Whether the selected turn's action group is on screen and has an item
+    /// with a list.
     fn selected_group_has_details(&self) -> bool {
         self.thread
             .selected()
             .and_then(|t| t.actions.as_ref())
-            .is_some_and(|g| g.items.iter().any(|i| !i.details.is_empty()))
+            .is_some_and(|g| g.state != GroupState::Dismissed && g.has_details())
     }
 
     fn toggle_item(&mut self, index: usize) {
@@ -499,18 +501,8 @@ impl ThreadPanel {
         let Some(id) = self.thread.selected().map(|t| t.id) else {
             return;
         };
-        let Some(group) = self.thread.group_mut(id) else {
-            return;
-        };
-        let all_open = group
-            .items
-            .iter()
-            .filter(|i| !i.details.is_empty())
-            .all(|i| i.expanded);
-        for index in 0..group.items.len() {
-            if group.items[index].expanded == all_open {
-                group.toggle_details(index);
-            }
+        if let Some(group) = self.thread.group_mut(id) {
+            group.toggle_all_details();
         }
     }
 
@@ -1105,14 +1097,23 @@ impl Component for ThreadPanel {
                 ]);
                 hints
             }
-            ThreadFocus::Turns => vec![
-                ("j/k".into(), "Select".into()),
-                ("PgUp/PgDn".into(), "Scroll".into()),
-                ("i//".into(), "Compose".into()),
-                ("y".into(), "Copy".into()),
-                ("e".into(), "Save as note".into()),
-                ("r".into(), "Regenerate".into()),
-            ],
+            ThreadFocus::Turns => {
+                let mut hints = vec![
+                    ("j/k".into(), "Select".into()),
+                    ("PgUp/PgDn".into(), "Scroll".into()),
+                    ("i//".into(), "Compose".into()),
+                ];
+                // A list stays on screen after a confirm.
+                if self.selected_group_has_details() {
+                    hints.push(("d".into(), "Details".into()));
+                }
+                hints.extend([
+                    ("y".into(), "Copy".into()),
+                    ("e".into(), "Save as note".into()),
+                    ("r".into(), "Regenerate".into()),
+                ]);
+                hints
+            }
         }
     }
 
@@ -1255,8 +1256,9 @@ fn render_card(
             for detail in &item.details {
                 let room = width.saturating_sub(pad.len() as u16);
                 for r in wrap_text(detail, room) {
+                    // A list line is not a toggle: a click on it only selects the turn.
                     out.push((
-                        slot(&()),
+                        RowSlot::Turn(turn_id),
                         Line::from(Span::styled(format!("{pad}{}", &detail[r]), dim)),
                     ));
                 }
@@ -2312,6 +2314,42 @@ mod tests {
             press(&mut p, 'd', &tx);
             assert!(has(&mut p, "▸ [x] Create note0"));
             assert!(!has(&mut p, "/wiki/hive to /wiki/bees"));
+        }
+
+        #[test]
+        fn the_detail_key_works_after_a_confirm_and_only_for_a_list() {
+            use crate::ask::actions::GroupState;
+            let (mut p, id) = card_panel(2, 0);
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let has_d = |p: &ThreadPanel| p.hint_shortcuts().iter().any(|(k, _)| k == "d");
+            // A card with no list: `d` does nothing and has no hint.
+            assert_eq!(press(&mut p, 'd', &tx), EventState::NotConsumed);
+            p.thread_mut().group_mut(id).unwrap().items[0].details = vec!["a to b".into()];
+            p.thread_mut().group_mut(id).unwrap().state = GroupState::Running;
+            assert!(has_d(&p), "the hint stays after the confirm");
+            press(&mut p, 'd', &tx);
+            assert!(
+                has(&mut p, "a to b"),
+                "d opens the list of a confirmed card"
+            );
+            press(&mut p, 'd', &tx);
+            assert!(!has(&mut p, "a to b"));
+            p.thread_mut().group_mut(id).unwrap().state = GroupState::Dismissed;
+            assert!(!has_d(&p));
+            assert_eq!(press(&mut p, 'd', &tx), EventState::NotConsumed);
+        }
+
+        #[test]
+        fn a_click_on_a_list_line_does_not_tick_the_item() {
+            let (mut p, id) = card_panel(2, 0);
+            p.thread_mut().group_mut(id).unwrap().items[0].details =
+                vec!["/wiki/hive to /wiki/bees".into()];
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            press(&mut p, 'd', &tx);
+            click_text(&mut p, "/wiki/hive to /wiki/bees");
+            assert!(group_of(&p).items[0].ticked, "a list line is not a toggle");
+            click_text(&mut p, "Create note0");
+            assert!(!group_of(&p).items[0].ticked, "the row still ticks");
         }
 
         #[test]

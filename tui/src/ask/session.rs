@@ -393,12 +393,10 @@ pub fn actions_done(
         .group_mut(turn_id)
         .map(|g| action_notices(g, &results))
         .unwrap_or_default();
-    // A regroup that ran moved pages, wholly or in part: the thread's vault context holds old paths, so
-    // the next question builds it again.
-    if thread
-        .group_mut(turn_id)
-        .is_some_and(|g| g.regroup_ran(&results))
-    {
+    // An item that ran may have changed the vault: a rename, a new page, a property fix or a regroup.
+    // The thread's vault context (with its wiki catalogue) is then stale, so the next question builds
+    // it again. A group stops at its first failure, so any result means an item ran.
+    if !results.is_empty() {
         thread.context_slot().reset();
     }
     thread.finish_actions(turn_id, results);
@@ -1186,42 +1184,36 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_regroup_that_ran_resets_the_context_and_other_groups_keep_it() {
-        use crate::server_client::dto::RegroupFolderWire;
+    async fn a_group_that_ran_an_item_resets_the_context() {
         let vault = crate::test_support::temp_vault("ask_ctx_reset").await;
         vault.wiki_init(WikiInitOptions::default()).await.unwrap();
-        let regroup = || ProposedAction::Regroup {
-            folders: vec![RegroupFolderWire {
-                folder: "/wiki/bees".into(),
-                summary: "s".into(),
-                pages: vec!["/wiki/hive.md".into()],
-            }],
-            parent: None,
-        };
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let ok = |i| (i, Ok(ItemDone::default()));
         let err = |i| (i, Err("boom".to_string()));
+        // (name, items, results, dismissed first, the context resets)
         let cases = [
-            ("success", vec![regroup()], vec![ok(0)], true),
-            ("failure after running", vec![regroup()], vec![err(0)], true),
+            ("append ran", vec![append("a")], vec![ok(0)], false, true),
+            ("failure ran", vec![append("a")], vec![err(0)], false, true),
             (
-                "not reached",
-                vec![append("a"), regroup()],
-                vec![err(0), ok(1)],
+                "nothing ran",
+                vec![append("a"), append("b")],
+                vec![],
+                false,
                 false,
             ),
-            (
-                "not ticked",
-                vec![append("a"), regroup()],
-                vec![ok(0)],
-                false,
-            ),
-            ("no regroup", vec![append("a")], vec![ok(0)], false),
+            ("dismissed", vec![append("a")], vec![], true, false),
         ];
-        for (name, proposals, results, resets) in cases {
+        for (name, proposals, results, dismissed, resets) in cases {
             let mut thread = Thread::default();
             let id = thread.ask("q".into());
-            thread.complete(id, "a".into(), vec![], Some(running_all(proposals)));
+            let group = if dismissed {
+                let mut g = ActionGroup::from_proposals(proposals, 0).unwrap();
+                g.dismiss();
+                g
+            } else {
+                running_all(proposals)
+            };
+            thread.complete(id, "a".into(), vec![], Some(group));
             let slot = thread.context_slot();
             let before = slot.get_or_build(&vault).await.unwrap();
             actions_done(&mut thread, None, None, id, results, &tx);

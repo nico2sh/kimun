@@ -108,3 +108,16 @@ Today the skill reads the catalogue but never searches the notes outside the wik
 - `CONTEXT.md` has the terms Wiki catalogue, Catalogue group, Group page and Regroup.
 - The skill `kimun-wiki` gets the new answer method and the regroup section.
 - The wiki page of the user docs describes groups, group pages, the new findings and the regroup card.
+
+## Amendment, 2026-12-01: changes after the code review
+
+A review of the build found results that were wrong without a warning. These changes fix them. Each one replaces or extends the decision it names.
+
+1. The open items are settled. The overview shows 5 titles for a group with no group page. The vault context carries at most 1,000 catalogue entries, with each summary already cut.
+2. A flat wiki never gets an overview. A call without a group gives the overview only for pages in two or more groups. The top of the wiki counts as one group. Any other call gives the first pages up to the limit, and the total. This extends decision 12.
+3. A **Parent page** is a wiki page at the top of the wiki folder. It links at least one group page. Like a group page, it needs only `summary` and `updated`, and it never gets an orphan finding. A split leaves the old group page at the top as a parent page. This extends decisions 18 and 26.
+4. A regroup refuses a folder whose group page name another note already uses anywhere in the vault. Without this rule, every link by that name becomes ambiguous. This extends decision 25.
+5. The regroup card also lists the summary that each group page gets, and the move of the old group page in a split. Before, the card showed only the page moves. This extends decision 25.
+6. After a confirmed action runs in a thread, the next question builds the vault context again. Decision 34 builds it once for each thread. But a confirmed action can change the pages of the catalogue.
+7. The app does not always send the pages of every group. For such a group, the Ask tool says so and tells the model to search inside the folder. A group that was sent in part says how many of its pages it lists. This extends decision 35.
+8. The skill, the MCP tool and the command line take a group as its full folder path, such as `/wiki/bees`. The overview line shows that path.

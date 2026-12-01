@@ -500,23 +500,22 @@ impl ActionGroup {
         }
     }
 
-    /// Whether a regroup item ran in `results`: it has a result, at or before
-    /// the first failure. A failed regroup counts, because core keeps the
-    /// moves of a partial run. Results after the first failure did not run.
-    pub fn regroup_ran(&self, results: &[(usize, Result<ItemDone, String>)]) -> bool {
-        for (i, result) in results {
-            let regroup = matches!(
-                self.items.get(*i).map(|it| &it.action),
-                Some(ItemAction::Vault(VaultAction::Regroup(_)))
-            );
-            if regroup {
-                return true;
-            }
-            if result.is_err() {
-                return false;
-            }
+    /// Whether an item has a list to show.
+    pub fn has_details(&self) -> bool {
+        self.items.iter().any(|i| !i.details.is_empty())
+    }
+
+    /// Opens the list of every item that has one, or closes them all when
+    /// they are all open. Nothing happens for a group with no list.
+    pub fn toggle_all_details(&mut self) {
+        let all_open = self
+            .items
+            .iter()
+            .filter(|i| !i.details.is_empty())
+            .all(|i| i.expanded);
+        for item in self.items.iter_mut().filter(|i| !i.details.is_empty()) {
+            item.expanded = !all_open;
         }
-        false
     }
 
     /// Opens or closes the details of one item. Nothing happens for an item
@@ -654,7 +653,12 @@ mod tests {
         );
         assert_eq!(
             g.items[0].details,
-            ["/wiki/hive to /wiki/bees", "/wiki/queen to /wiki/bees"]
+            [
+                "/wiki/hive to /wiki/bees",
+                "/wiki/queen to /wiki/bees",
+                "New group page /wiki/bees/bees: \"Bee biology\""
+            ],
+            "the moves, then the summary of the new group page"
         );
         assert!(!g.items[0].is_failed());
     }
@@ -683,6 +687,32 @@ mod tests {
         assert_eq!(
             regroup_label(&p(3, 1, 2)),
             "Regroup: move 3 pages into 1 folder. 2 notes outside the wiki change."
+        );
+    }
+
+    #[test]
+    fn toggle_all_details_opens_every_list_then_closes_them() {
+        let mut g = group(3);
+        assert!(!g.has_details());
+        g.toggle_all_details();
+        assert!(
+            g.items.iter().all(|i| !i.expanded),
+            "no list, nothing opens"
+        );
+        g.items[0].details = vec!["a to b".into()];
+        g.items[2].details = vec!["c to d".into()];
+        assert!(g.has_details());
+        g.toggle_details(0);
+        g.toggle_all_details();
+        assert_eq!(
+            g.items.iter().map(|i| i.expanded).collect::<Vec<_>>(),
+            [true, false, true],
+            "one open, so all open"
+        );
+        g.toggle_all_details();
+        assert!(
+            g.items.iter().all(|i| !i.expanded),
+            "all open, so all close"
         );
     }
 

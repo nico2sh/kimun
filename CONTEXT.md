@@ -543,6 +543,10 @@ _Avoid_: category, type (that names the `type` property of a wiki page), sub-cat
 The wiki page that heads a **Catalogue group**. It has the same name as its subfolder and lives in it, as in `/wiki/bees-biology/bees-biology.md`. Its `summary` says what the group holds, and its text links each page of the group. The overview of the **Wiki catalogue** shows this summary for the group. The top of the wiki folder has no group page.
 _Avoid_: folder note, index page, hub.
 
+**Parent page**:
+A wiki page directly at the top of the wiki folder that links at least one **Group page**. Like a group page, it needs only `summary` and `updated`, and it never gets an orphan finding. A split leaves the old group page at the top of the wiki as a parent page.
+_Avoid_: index page, hub, root page.
+
 **Regroup**:
 The move of wiki pages into subfolders by topic. Its trigger is one **Catalogue group** with more pages than the catalogue shows. A flat wiki splits into subfolders. A subfolder that is too large splits into sibling subfolders, never into nested ones. The user confirms all the moves at once, and each move keeps the links to the page. Kimün never merges groups back.
 _Avoid_: reorganize, sort, split (as a term, because a regroup also covers the first move out of a flat wiki).

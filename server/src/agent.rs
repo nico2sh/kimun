@@ -742,7 +742,7 @@ macro_rules! lint_first_sentence {
 /// The sentence of [`LINT_ACTION_INSTRUCTIONS`] that lists the call kinds.
 macro_rules! lint_kinds_sentence {
     () => {
-        "Call propose_action with these kinds: set_property for missing_property, append_note for orphan to add a link to the page on its group page or a parent page, stamp_sources for unstamped, and revise_note for ambiguous_link to change the link text when you are sure which note was meant, regroup for catalogue_too_large to split the wiki into subfolders, set_property for long_summary to write a shorter summary, create_note for missing_group_page to create a missing group page, and set_property for missing_group_page to set the summary of a group page that has none."
+        "Call propose_action with these kinds: set_property for missing_property, append_note for orphan to add a link to the page on its group page, a parent page, or a related page, stamp_sources for unstamped, and revise_note for ambiguous_link to change the link text when you are sure which note was meant, regroup for catalogue_too_large to split the wiki into subfolders, set_property for long_summary to write a shorter summary, create_note for missing_group_page to create a missing group page, and set_property for missing_group_page to set the summary of a group page that has none."
     };
 }
 
@@ -3115,7 +3115,7 @@ mod tests {
             "set_property for long_summary",
             "create_note for missing_group_page to create a missing group page",
             "set_property for missing_group_page to set the summary of a group page that has none",
-            "on its group page or a parent page",
+            "on its group page, a parent page, or a related page",
         ] {
             assert!(LINT_KINDS_SENTENCE.contains(part), "{part}");
         }

@@ -1069,12 +1069,15 @@ impl AskView {
     }
 
     /// A key on the open group of turn `id`: a digit ticks its item, `c`
-    /// confirms, `x` dismisses. True when taken.
+    /// confirms, `x` dismisses, `d` opens or closes every list. True when taken.
     fn card_key(&mut self, key: Key, id: u64, cx: &mut Context<Self>) -> bool {
         match key {
             Key::Char(c @ '1'..='9') => self.toggle_card_item(id, c as usize - '1' as usize, cx),
             Key::Char('c') => self.confirm_card(id, cx),
             Key::Char('x') => self.dismiss_card(id, cx),
+            Key::Char('d') if self.thread.group_mut(id).is_some_and(|g| g.has_details()) => {
+                self.toggle_card_all_details(id, cx)
+            }
             _ => return false,
         }
         true
@@ -1090,6 +1093,14 @@ impl AskView {
     fn toggle_card_details(&mut self, id: u64, index: usize, cx: &mut Context<Self>) {
         if let Some(group) = self.thread.group_mut(id) {
             group.toggle_details(index);
+        }
+        cx.notify();
+    }
+
+    /// Open every list of the group of turn `id`, or close them all.
+    fn toggle_card_all_details(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(group) = self.thread.group_mut(id) {
+            group.toggle_all_details();
         }
         cx.notify();
     }

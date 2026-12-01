@@ -2963,6 +2963,21 @@ mod tests {
                 group: group.map(str::to_string),
             }))
         };
+        // A flat wiki is one group: over the limit it gives the first pages.
+        let flat = plain_text(&call(1, None).await.unwrap());
+        assert!(
+            flat.contains("Page a") && !flat.contains("Page b"),
+            "{flat}"
+        );
+        assert!(flat.trim_end().ends_with("1 of 3 pages shown"), "{flat}");
+        handler
+            .vault
+            .create_note(
+                &VaultPath::note_path_from("/wiki/bees/d"),
+                "---\nsummary: Page d\n---\n# Page d\n",
+            )
+            .await
+            .unwrap();
         let overview = plain_text(&call(1, None).await.unwrap());
         assert!(overview.starts_with("group /wiki  3 pages"), "{overview}");
         assert!(!overview.contains("Page a  "), "{overview}");

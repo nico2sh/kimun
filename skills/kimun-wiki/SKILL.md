@@ -61,7 +61,7 @@ Kimün refuses to overwrite, replace, append to, move, rename, or delete a note 
 ## Answer a question
 
 1. For a question about a time, call `search_notes` with a date range first. If the question also names a topic, read the catalogue too.
-2. Call `wiki_catalogue` (`kimun wiki catalogue`). It gives each page with its title, type, and summary. If it gives an overview of groups, pick a group and call it again with `group` (`--group FOLDER`). Give the full folder path from the overview line, such as `/wiki/bees`.
+2. Call `wiki_catalogue` (`kimun wiki catalogue`). It gives each page with its title, type, and summary. A wiki with groups and more pages than the limit gives an overview of groups. A flat wiki never does. It gives the first pages and ends with `N of M pages shown`. If it gives an overview of groups, pick a group and call it again with `group` (`--group FOLDER`). Give the full folder path from the overview line, such as `/wiki/bees`.
 3. Read the pages that fit with `show_note`. Follow their links with `get_outlinks`.
 4. Run one search over the whole vault for what the pages do not cover. If a server is present, use `semantic_search`. If not, use `search_notes`.
 5. Read the sources that the pages list only to settle a doubt.
@@ -100,7 +100,7 @@ Fix what you can. Report the rest to the user, with the page paths. Add an entry
 
 ## Regroup the wiki
 
-A wiki of up to 200 pages is one flat list. A larger wiki is split into groups. A group is a subfolder of the wiki folder. A group page is the note `/wiki/FOLDER/FOLDER`. It has a `summary` and `updated`, and it links to each page of its group.
+A wiki of up to 200 pages is one flat list. A larger wiki is split into groups. A group is a subfolder of the wiki folder. A group page is the note `/wiki/FOLDER/FOLDER`. It has a `summary` and `updated`, and it links to each page of its group. A parent page is a wiki page directly at the top of the wiki folder that links at least one group page. It needs only `summary` and `updated`, and it never gets an orphan finding.
 
 For a `catalogue_too_large` finding, regroup the wiki:
 
@@ -111,7 +111,8 @@ For a `catalogue_too_large` finding, regroup the wiki:
 Rules:
 
 - Folders never nest. A group is one folder below the wiki folder.
-- Never delete an old group page. If a split replaces it, move it to the top of the wiki.
+- Never delete an old group page. If a split replaces it, move it to the top of the wiki. It stays there as a parent page.
+- Never name a group page like a note that exists elsewhere in the vault. A regroup refuses such a folder, because the links to that note then become ambiguous.
 - Never merge groups back unless the user asks.
 - After the first regroup, put each new page in the folder of its topic. Link it from the group page.
 

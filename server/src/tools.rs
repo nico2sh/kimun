@@ -62,8 +62,6 @@ pub struct ToolOutput {
 /// with `TRUNCATED_MARKER`.
 pub const TOOL_RESULT_CAP: usize = 12_000;
 
-/// Above this many pages the catalogue tool gives an overview of the groups.
-const CATALOGUE_FLAT_MAX: usize = 200;
 /// Room kept in a catalogue result for the closing line, in characters.
 const CATALOGUE_CLOSING_ROOM: usize = 200;
 
@@ -493,12 +491,31 @@ fn catalogue_output(c: &ContextCatalogue, group: Option<&str>, offset: usize) ->
                 .filter(|e| path_key(&e.group) == wanted)
                 .map(entry_line)
                 .collect();
+            let folder = g.trim();
+            let known = c.groups.iter().find(|x| path_key(&x.folder) == wanted);
             if lines.is_empty() {
-                return error_output(format!("no group `{g}` in the wiki catalogue"), trail);
+                return match known {
+                    Some(_) => ToolOutput {
+                        text: format!(
+                            "The pages of {folder} were not sent. Search inside {folder} to find them."
+                        ),
+                        chunks: Vec::new(),
+                        trail,
+                    },
+                    None => error_output(format!("no group `{g}` in the wiki catalogue"), trail),
+                };
             }
-            page_lines(&lines, offset, None)
+            // The app stops sending entries at a cap, so a group can be cut.
+            let footer = known.filter(|x| x.pages > lines.len()).map(|x| {
+                format!(
+                    "{} of {} pages listed. Search inside {folder} for the rest.",
+                    lines.len(),
+                    x.pages
+                )
+            });
+            page_lines(&lines, offset, footer.as_deref())
         }
-        None if c.total > CATALOGUE_FLAT_MAX && !c.groups.is_empty() => {
+        None if !c.groups.is_empty() => {
             let lines: Vec<String> = c
                 .groups
                 .iter()
@@ -1139,6 +1156,99 @@ mod tests {
         assert_eq!(out.trail, "Read the wiki catalogue: Wiki/Bees/");
         let out = catalogue_output(&c, Some("wiki/ants"), 0);
         assert!(out.text.starts_with("error:"), "{}", out.text);
+    }
+
+    fn group_of(folder: &str, pages: usize) -> ContextGroup {
+        ContextGroup {
+            folder: folder.into(),
+            summary: None,
+            pages,
+            sample_titles: vec![],
+        }
+    }
+
+    #[test]
+    fn a_group_in_the_overview_without_entries_says_its_pages_were_not_sent() {
+        let c = ContextCatalogue {
+            entries: vec![cat_entry(1, "bees", None)],
+            groups: vec![group_of("wiki/bees", 1), group_of("wiki/wasps", 40)],
+            total: 41,
+        };
+        let out = catalogue_output(&c, Some("Wiki/Wasps/"), 0);
+        assert_eq!(
+            out.text,
+            "The pages of Wiki/Wasps/ were not sent. Search inside Wiki/Wasps/ to find them."
+        );
+        let out = catalogue_output(&c, Some("wiki/ants"), 0);
+        assert!(out.text.starts_with("error:"), "{}", out.text);
+    }
+
+    #[test]
+    fn a_group_cut_partway_says_more_pages_exist() {
+        let c = ContextCatalogue {
+            entries: (0..3).map(|i| cat_entry(i, "bees", None)).collect(),
+            groups: vec![group_of("wiki/bees", 10), group_of("wiki/wasps", 5)],
+            total: 15,
+        };
+        let out = catalogue_output(&c, Some("wiki/bees"), 0);
+        assert!(
+            out.text
+                .ends_with("\n3 of 10 pages listed. Search inside wiki/bees for the rest."),
+            "{}",
+            out.text
+        );
+        // A fully sent group keeps its plain end.
+        let c = ContextCatalogue {
+            groups: vec![group_of("wiki/bees", 3), group_of("wiki/wasps", 5)],
+            ..c
+        };
+        let out = catalogue_output(&c, Some("wiki/bees"), 0);
+        assert!(out.text.ends_with("Page 2"), "{}", out.text);
+    }
+
+    #[test]
+    fn a_group_cut_partway_and_paged_keeps_the_offset_hint() {
+        let summary = "s".repeat(200);
+        let c = ContextCatalogue {
+            entries: (0..100)
+                .map(|i| cat_entry(i, "bees", Some(&summary)))
+                .collect(),
+            groups: vec![group_of("wiki/bees", 300), group_of("wiki/wasps", 5)],
+            total: 305,
+        };
+        let out = catalogue_output(&c, Some("wiki/bees"), 0);
+        assert!(
+            out.text.contains("Call wiki_catalogue again with offset"),
+            "{}",
+            out.text
+        );
+        // The last page of the sent entries ends with both hints.
+        let last = catalogue_output(&c, Some("wiki/bees"), 99);
+        assert!(
+            last.text
+                .ends_with("100 of 300 pages listed. Search inside wiki/bees for the rest."),
+            "{}",
+            last.text
+        );
+    }
+
+    #[test]
+    fn the_overview_switch_depends_on_groups_only() {
+        let entries: Vec<_> = (0..200).map(|i| cat_entry(i, "bees", None)).collect();
+        let flat = ContextCatalogue {
+            entries: entries.clone(),
+            groups: vec![],
+            total: 200,
+        };
+        let out = catalogue_output(&flat, None, 0);
+        assert!(out.text.starts_with("wiki/bees/p0.md"), "{}", out.text);
+        let overview = ContextCatalogue {
+            entries,
+            groups: vec![group_of("wiki/bees", 100), group_of("wiki/wasps", 100)],
+            total: 200,
+        };
+        let out = catalogue_output(&overview, None, 0);
+        assert!(out.text.starts_with("group wiki/bees"), "{}", out.text);
     }
 
     #[test]

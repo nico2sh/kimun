@@ -259,7 +259,8 @@ impl NoteVault {
     /// group page. Without one, it is every page. Either way `total` counts
     /// the pages and `entries` keeps the first `limit`. Without a `group`
     /// and with more pages than `limit`, the result is an overview of the
-    /// groups instead.
+    /// groups instead, unless the pages form one group only: then it is
+    /// the first `limit` pages, as an overview of one group says nothing.
     pub async fn wiki_catalogue(
         &self,
         group: Option<&VaultPath>,
@@ -274,7 +275,11 @@ impl NoteVault {
         if let Some(group) = group {
             pages.retain(|p| group_folder_of(&wiki, p).is_like(group) && !group_page_of(&wiki, p));
         } else if pages.len() > limit {
-            return self.catalogue_overview(&wiki, pages).await;
+            let mut folders = pages.iter().map(|p| group_folder_of(&wiki, p).canonical());
+            let first = folders.next();
+            if folders.any(|f| Some(&f) != first.as_ref()) {
+                return self.catalogue_overview(&wiki, pages).await;
+            }
         }
         let total = pages.len();
         let mut entries = Vec::new();
@@ -363,9 +368,18 @@ impl NoteVault {
                 for path in self.wiki_pages(d).await? {
                     let page = self.load_note(&path).await?;
                     let is_group_page = group_page_of(&wiki, &path);
-                    self.check_links(&page, !is_group_page, &mut findings)
-                        .await?;
-                    self.check_page(d, &page, &mut findings).await?;
+                    let links = self.check_links(&page, &mut findings).await?;
+                    let kind = if is_group_page {
+                        PageKind::Group
+                    } else if is_parent_page(&wiki, &path, &links.targets) {
+                        PageKind::Parent
+                    } else {
+                        PageKind::Plain
+                    };
+                    if kind == PageKind::Plain && !links.linked_from_another {
+                        findings.push(orphan(&path));
+                    }
+                    self.check_page(d, &page, kind, &mut findings).await?;
                     notes_checked += 1;
                     let folder = group_folder_of(&wiki, &path);
                     let (size, has_group_page) = groups.entry(folder).or_default();
@@ -406,7 +420,13 @@ impl NoteVault {
                         continue;
                     }
                     let note = self.load_note(&path).await?;
-                    self.check_links(&note, true, &mut findings).await?;
+                    if !self
+                        .check_links(&note, &mut findings)
+                        .await?
+                        .linked_from_another
+                    {
+                        findings.push(orphan(&path));
+                    }
                     notes_checked += 1;
                 }
             }
@@ -419,26 +439,20 @@ impl NoteVault {
         })
     }
 
-    /// The generic rules: orphan, unresolved link and ambiguous link.
+    /// The unresolved and ambiguous link rules. It returns what the orphan
+    /// rule and the parent page rule need, so the caller decides on them.
     async fn check_links(
         &self,
         note: &NoteDetails,
-        orphan_check: bool,
         findings: &mut Vec<WikiFinding>,
-    ) -> Result<(), VaultError> {
+    ) -> Result<NoteLinks, VaultError> {
         let path = &note.path;
         let linked_from_another = self
             .get_backlinks(path)
             .await?
             .iter()
             .any(|(entry, _)| !entry.path.is_like(path));
-        if orphan_check && !linked_from_another {
-            findings.push(finding(
-                WikiRule::Orphan,
-                path,
-                "No other note links to this note.".to_string(),
-            ));
-        }
+        let mut targets = Vec::new();
         let (_, links) = note.get_markdown_and_links();
         let mut seen = HashSet::new();
         for link in links {
@@ -450,7 +464,7 @@ impl NoteVault {
             }
             let raw = &link.raw_link;
             match self.resolve_note_target(&target).await? {
-                LinkResolution::Note(..) => {}
+                LinkResolution::Note(entry, _) => targets.push(entry.path),
                 LinkResolution::Missing(_) => findings.push(finding(
                     WikiRule::UnresolvedLink,
                     path,
@@ -463,7 +477,10 @@ impl NoteVault {
                 )),
             }
         }
-        Ok(())
+        Ok(NoteLinks {
+            linked_from_another,
+            targets,
+        })
     }
 
     /// The page rules: missing property, missing source and stale page.
@@ -471,6 +488,7 @@ impl NoteVault {
         &self,
         d: &WikiDeclaration,
         page: &NoteDetails,
+        kind: PageKind,
         findings: &mut Vec<WikiFinding>,
     ) -> Result<(), VaultError> {
         let path = &page.path;
@@ -486,7 +504,7 @@ impl NoteVault {
             return Ok(());
         }
         let properties = page.get_properties();
-        let is_group_page = group_page_of(&d.wiki_path(), path);
+        let is_group_page = kind == PageKind::Group;
         if is_group_page && value_of(&properties, PROP_SUMMARY).is_none() {
             findings.push(finding(
                 WikiRule::MissingGroupPage,
@@ -507,9 +525,18 @@ impl NoteVault {
             }
         }
         for name in &d.required_properties {
-            // A group page needs a summary and `updated`. Its missing
-            // summary has its own rule above.
-            if is_group_page && name != PROP_UPDATED {
+            // A group page and a parent page have no sources: they need a
+            // summary and `updated` only. The missing summary of a group
+            // page has its own rule above.
+            let needed = match kind {
+                PageKind::Plain => true,
+                PageKind::Group => property_keys_match(name, PROP_UPDATED),
+                PageKind::Parent => {
+                    property_keys_match(name, PROP_UPDATED)
+                        || property_keys_match(name, PROP_SUMMARY)
+                }
+            };
+            if !needed {
                 continue;
             }
             if value_of(&properties, name).is_none() {
@@ -694,6 +721,40 @@ impl NoteVault {
     }
 }
 
+/// What the page rules of [`NoteVault::wiki_check`] see in a wiki page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PageKind {
+    /// An ordinary page.
+    Plain,
+    /// The group page of a subfolder, `<wiki>/<f>/<f>`.
+    Group,
+    /// A page at the top of the wiki folder that links a group page, such
+    /// as the old group page of a split.
+    Parent,
+}
+
+/// What [`NoteVault::check_links`] found in one note.
+struct NoteLinks {
+    /// Whether another note links to it.
+    linked_from_another: bool,
+    /// The notes its links lead to. Ambiguous and missing links are left out.
+    targets: Vec<VaultPath>,
+}
+
+/// Whether `page` is a parent page: it lies directly in `wiki`, and one of
+/// `targets`, the notes it links to, is a group page.
+fn is_parent_page(wiki: &VaultPath, page: &VaultPath, targets: &[VaultPath]) -> bool {
+    page.get_parent_path().0.is_like(wiki) && targets.iter().any(|t| group_page_of(wiki, t))
+}
+
+fn orphan(path: &VaultPath) -> WikiFinding {
+    finding(
+        WikiRule::Orphan,
+        path,
+        "No other note links to this note.".to_string(),
+    )
+}
+
 /// What [`NoteVault::stamp_note`] did with one note.
 enum Stamp {
     Written,
@@ -741,18 +802,19 @@ fn invalid(detail: String) -> VaultError {
 /// The text value of property `key`, cut to the catalogue summary length.
 fn text_property(properties: &[PropertyEntry], key: &str) -> Option<String> {
     match value_of(properties, key) {
-        Some(PropertyValue::Text(t)) => Some(cut_summary(t)),
+        Some(PropertyValue::Text(t)) => Some(cut_text(t, CATALOGUE_SUMMARY_CHARS)),
         _ => None,
     }
 }
 
-/// `text`, or its first characters and `...` when it is over the cap. The cut
-/// is on a character boundary.
-fn cut_summary(text: &str) -> String {
-    if text.chars().count() <= CATALOGUE_SUMMARY_CHARS {
+/// `text`, or its first characters and `...` when it has more than `max`
+/// characters, so the result has at most `max`. The cut is on a character
+/// boundary.
+pub(crate) fn cut_text(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
         return text.to_string();
     }
-    let kept: String = text.chars().take(CATALOGUE_SUMMARY_CHARS - 3).collect();
+    let kept: String = text.chars().take(max.saturating_sub(3)).collect();
     format!("{kept}...")
 }
 

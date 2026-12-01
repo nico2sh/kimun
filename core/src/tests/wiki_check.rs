@@ -711,3 +711,42 @@ async fn the_new_rules_do_not_count_as_problems() {
             WikiRule::LongSummary | WikiRule::MissingGroupPage | WikiRule::CatalogueTooLarge
         )));
 }
+
+#[tokio::test]
+async fn a_top_level_page_that_links_a_group_page_needs_no_sources_and_is_no_orphan() {
+    let (_d, vault) = vault_with(true).await;
+    add(
+        &vault,
+        "/wiki/bees/bees.md",
+        "---\nsummary: Bees\nupdated: 2026-01-01\n---\n# Bees\n",
+    )
+    .await;
+    let parent = "---\nsummary: All bees\nupdated: 2026-01-01\n---\n# Parent\n\n[[bees]]\n";
+    add(&vault, "/wiki/parent.md", parent).await;
+    // At the top, but it links no group page: an ordinary page.
+    let plain = "---\nsummary: Plain\nupdated: 2026-01-01\n---\n# Plain\n\n[[parent]]\n";
+    add(&vault, "/wiki/plain.md", plain).await;
+    // Links a group page, but not at the top: an ordinary page.
+    let deep = "---\nsummary: Deep\nupdated: 2026-01-01\n---\n# Deep\n\n[[bees]]\n";
+    add(&vault, "/wiki/bees/deep.md", deep).await;
+    let report = vault.wiki_check().await.unwrap();
+    let missing = paths(&of_rule(&report, WikiRule::MissingProperty));
+    assert_eq!(
+        missing,
+        vec![
+            VaultPath::new("/wiki/bees/deep.md"),
+            VaultPath::new("/wiki/plain.md")
+        ],
+        "{:?}",
+        report.findings
+    );
+    let orphans = paths(&of_rule(&report, WikiRule::Orphan));
+    assert!(
+        !orphans.contains(&VaultPath::new("/wiki/parent.md")),
+        "{orphans:?}"
+    );
+    assert!(
+        orphans.contains(&VaultPath::new("/wiki/plain.md")),
+        "{orphans:?}"
+    );
+}

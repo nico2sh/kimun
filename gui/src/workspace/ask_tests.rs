@@ -1840,6 +1840,30 @@ fn clicking_a_regroup_row_shows_its_list(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_d_key_opens_and_closes_every_list(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::proposing(vec![create("c1.md", "one"), create("c2.md", "two")], 0);
+    let (_v, s, id) = with_card(cx, &rt, stub);
+    // No list: `d` does nothing.
+    press(&s, "d", cx);
+    assert!(!drawn_el(&s, card_detail_id(id, 0, 0), cx));
+    let v = view(&s, cx);
+    cx.update(|cx| {
+        v.update(cx, |view, _| {
+            view.set_card_details(id, 0, vec!["/wiki/hive to /wiki/bees".into()]);
+            view.set_card_details(id, 1, vec!["/wiki/queen to /wiki/bees".into()]);
+        })
+    });
+    press(&s, "d", cx);
+    assert!(drawn_el(&s, card_detail_id(id, 0, 0), cx));
+    assert!(drawn_el(&s, card_detail_id(id, 1, 0), cx));
+    press(&s, "d", cx);
+    assert!(!drawn_el(&s, card_detail_id(id, 0, 0), cx));
+    assert!(!drawn_el(&s, card_detail_id(id, 1, 0), cx));
+}
+
+#[gpui_kit::test]
 fn a_second_confirm_sends_no_second_job(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();

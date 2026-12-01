@@ -238,6 +238,21 @@ async fn a_wiki_under_the_cap_gives_one_flat_list() {
 }
 
 #[tokio::test]
+async fn a_flat_wiki_over_the_cap_gives_the_first_pages_and_the_total() {
+    let (_d, vault) = vault_with(true).await;
+    for n in ["a", "b", "c"] {
+        add(&vault, &format!("/wiki/{n}.md"), "# P\n").await;
+    }
+    let c = pages(vault.wiki_catalogue(None, 2).await.unwrap());
+    let paths: Vec<_> = c.entries.iter().map(|e| e.path.clone()).collect();
+    assert_eq!(
+        paths,
+        vec![VaultPath::new("/wiki/a.md"), VaultPath::new("/wiki/b.md")]
+    );
+    assert_eq!(c.total, 3);
+}
+
+#[tokio::test]
 async fn a_wiki_over_the_cap_gives_an_overview() {
     let (_d, vault) = bee_vault().await;
     let CatalogueView::Overview { groups, total } = vault.wiki_catalogue(None, 3).await.unwrap()
@@ -316,6 +331,12 @@ async fn a_long_summary_is_cut_at_200_characters() {
     let s = summary_of(&"a".repeat(300)).await;
     assert_eq!(s.chars().count(), 200);
     assert!(s.ends_with("..."));
+}
+
+#[tokio::test]
+async fn a_summary_of_exactly_200_characters_is_kept_whole() {
+    let text = "a".repeat(200);
+    assert_eq!(summary_of(&text).await, text);
 }
 
 #[tokio::test]

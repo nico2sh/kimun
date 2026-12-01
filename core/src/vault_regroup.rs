@@ -12,7 +12,7 @@ use crate::nfs::{self, VaultPath};
 use crate::note::properties::NoteProperties;
 use crate::note::{FrontmatterFormat, LinkType, NoteDetails, PropertyValue};
 use crate::note_rename::NoteRename;
-use crate::vault_wiki::group_page_of;
+use crate::vault_wiki::{cut_text, group_page_of};
 use crate::{LinkResolution, NoteVault, ResultType, VaultBrowseOptionsBuilder};
 
 /// One folder of a regroup: a direct child of the wiki folder, the summary
@@ -57,8 +57,15 @@ pub struct RegroupPreview {
     /// The notes outside the wiki folder whose text a move changes.
     pub outside_notes: usize,
     /// One line per moving page, in plan order: `<page> to <folder>`.
+    /// Then one line per folder, in plan order, with the summary its group
+    /// page gets, and for a split one line for the old group page. Each
+    /// summary is cut to 40 characters.
     pub lines: Vec<String>,
 }
+
+/// The longest summary a line of [`RegroupPreview::lines`] shows, `...`
+/// included.
+const PREVIEW_SUMMARY_CHARS: usize = 40;
 
 /// One page move of a checked plan.
 struct Move {
@@ -70,6 +77,8 @@ struct Move {
 /// One folder of a checked plan.
 struct Group {
     group_page: VaultPath,
+    /// Whether the group page exists before the regroup.
+    exists: bool,
     title: String,
     summary: String,
     /// Where each page of the group ends up, the group page left out.
@@ -128,15 +137,42 @@ impl NoteVault {
                     .map(|p| p.canonical()),
             );
         }
+        let summary = |s: &str| cut_text(s, PREVIEW_SUMMARY_CHARS);
+        let mut lines: Vec<String> = checked
+            .moves
+            .iter()
+            .map(|m| format!("{} to {}", m.from.to_bare_string(), m.folder))
+            .collect();
+        for group in &checked.groups {
+            let page = group.group_page.to_bare_string();
+            lines.push(if group.exists {
+                format!(
+                    "Group page {page} gets the summary \"{}\"",
+                    summary(&group.summary)
+                )
+            } else {
+                format!("New group page {page}: \"{}\"", summary(&group.summary))
+            });
+        }
+        if let Some(parent) = &checked.parent {
+            let to = parent.to.to_bare_string();
+            lines.push(match &parent.from {
+                Some(from) => format!(
+                    "Move {} to {to}, summary \"{}\"",
+                    from.to_bare_string(),
+                    summary(&parent.summary)
+                ),
+                None => format!(
+                    "Parent page {to} gets the summary \"{}\"",
+                    summary(&parent.summary)
+                ),
+            });
+        }
         Ok(RegroupPreview {
             pages: checked.moves.len(),
             folders: plan.folders.len(),
             outside_notes: outside.len(),
-            lines: checked
-                .moves
-                .iter()
-                .map(|m| format!("{} to {}", m.from.to_bare_string(), m.folder))
-                .collect(),
+            lines,
         })
     }
 
@@ -230,7 +266,8 @@ impl NoteVault {
                 return Err(plan_error(&folder, "has no pages."));
             }
             let group_page = folder.append(&VaultPath::note_path_from(folder.get_name()));
-            if self.exists(&group_page).await {
+            let group_page_exists = self.exists(&group_page).await;
+            if group_page_exists {
                 self.check_property_edit(&group_page, &entry.summary)
                     .await?;
             }
@@ -303,8 +340,10 @@ impl NoteVault {
                     folder: folder.clone(),
                 });
             }
+            self.check_group_page_name(&folder, &group_page).await?;
             groups.push(Group {
                 group_page,
+                exists: group_page_exists,
                 title: folder.get_name(),
                 summary: entry.summary.trim().to_string(),
                 pages: group_pages,
@@ -313,7 +352,11 @@ impl NoteVault {
 
         let parent = match (&plan.parent, parent_page) {
             (Some(entry), Some(page)) => {
-                Some(self.check_parent(&wiki, &page, &entry.summary).await?)
+                let group_pages: Vec<&VaultPath> = groups.iter().map(|g| &g.group_page).collect();
+                Some(
+                    self.check_parent(&wiki, &page, &entry.summary, &group_pages)
+                        .await?,
+                )
             }
             _ => None,
         };
@@ -334,12 +377,40 @@ impl NoteVault {
         })
     }
 
-    /// Checks the old group page of a split.
+    /// Refuses a new group page whose name another note in the vault has,
+    /// because every link by that name would then match two notes. The group
+    /// page itself (a second run) is no conflict.
+    async fn check_group_page_name(
+        &self,
+        folder: &VaultPath,
+        group_page: &VaultPath,
+    ) -> Result<(), VaultError> {
+        let namesake = self
+            .index
+            .search_note_by_name(group_page.get_name())
+            .await?
+            .into_iter()
+            .map(|(entry, _)| entry.path)
+            .find(|path| !path.is_like(group_page));
+        if let Some(note) = namesake {
+            return Err(plan_error(
+                folder,
+                &format!(
+                    "needs the group page {group_page}, but the note {note} already has that name, so links by that name would match two notes. Pick another folder name, or rename {note} first."
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Checks the old group page of a split. `group_pages` are the group
+    /// pages of the plan's folders.
     async fn check_parent(
         &self,
         wiki: &VaultPath,
         page: &VaultPath,
         summary: &str,
+        group_pages: &[&VaultPath],
     ) -> Result<Parent, VaultError> {
         if !group_page_of(wiki, page) {
             return Err(plan_error(
@@ -366,13 +437,18 @@ impl NoteVault {
             self.ensure_not_protected(&to).await?;
             self.check_property_edit(page, summary).await?;
             Some(page.clone())
-        } else if self.exists(&to).await && !self.holds_notes(&page.get_parent_path().0).await? {
-            // An earlier run of the same plan moved it and emptied its folder.
+        } else if self.exists(&to).await
+            && !self.holds_notes(&page.get_parent_path().0).await?
+            && self.any_exists(group_pages).await
+        {
+            // An earlier run of the same plan moved it and emptied its
+            // folder. That run wrote the new group pages before the move.
             self.check_property_edit(&to, summary).await?;
             None
         } else if self.exists(&to).await {
             // The note at the top is another note: the folder still holds
-            // pages, so the group page never moved out of it.
+            // pages, or none of the new group pages exist, so the group page
+            // never moved out of it.
             return Err(plan_error(
                 page,
                 "does not exist, so it cannot be the old group page of the split. Name the group page that the folder holds.",
@@ -423,7 +499,7 @@ impl NoteVault {
             if linked.iter().any(|l| l.is_like(page)) {
                 continue;
             }
-            let link = self.group_link(page).await?;
+            let link = self.wikilink_target_for(page).await?;
             items.push_str(&format!("- [[{link}]]\n"));
         }
         if !items.is_empty() {
@@ -461,20 +537,14 @@ impl NoteVault {
         Ok(linked)
     }
 
-    /// The link target that names `page` on a group page: its name, or its
-    /// full path when another note has the same name.
-    async fn group_link(&self, page: &VaultPath) -> Result<String, VaultError> {
-        let shared = self
-            .index
-            .search_note_by_name(page.get_name())
-            .await?
-            .iter()
-            .any(|(entry, _)| !entry.path.is_like(page));
-        Ok(if shared {
-            page.to_bare_string()
-        } else {
-            page.get_clean_name()
-        })
+    /// Whether any of `paths` exists.
+    async fn any_exists(&self, paths: &[&VaultPath]) -> bool {
+        for path in paths {
+            if self.exists(path).await {
+                return true;
+            }
+        }
+        false
     }
 
     /// Whether `folder` exists and holds a note at any depth.

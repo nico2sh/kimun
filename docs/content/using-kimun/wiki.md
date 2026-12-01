@@ -236,7 +236,7 @@ kimun wiki catalogue
 
 If the wiki has up to 200 pages, the command lists each page with its path, title, type, and summary. The type comes from the `type` property and the summary from the `summary` property. To change the limit, add `--limit 50`. For data, add `--format json`.
 
-If the wiki has more pages than the limit, the command gives an overview. It shows one line for each group:
+If the wiki has more pages than the limit and its pages fall into two or more groups, the command gives an overview. The pages at the top of the wiki count as one group. The overview shows one line for each group:
 
 ```
 group /wiki/bees  42 pages  How to keep bees and read the hive
@@ -254,11 +254,15 @@ kimun wiki catalogue --group /wiki/bees
 
 If the group has more pages than the limit, the command cuts the list. The last line then says how many pages it shows. For example, `--group /wiki/bees --limit 20` ends with `20 of 42 pages shown`. If the group has no pages, the command prints `No pages in group /wiki/bees.`
 
+If the wiki has more pages than the limit but no groups, the command never gives an overview. A flat wiki has one group only. The command lists the first pages up to the limit and ends with `N of M pages shown`, with the full total.
+
 The MCP tool `wiki_catalogue` takes the same choice as the argument `group`.
 
 ## Groups and group pages
 
 A group page is a note with the name of its folder, such as `/wiki/bees/bees`. It has a `summary` and an `updated` date. It needs no `sources`. It links to each page of its group. The agent writes it. Group pages never show as orphans.
+
+A parent page is a wiki page directly at the top of the wiki folder that links at least one group page. Like a group page, it needs only `summary` and `updated`, and it never gets an orphan finding. A split leaves the old group page at the top of the wiki as a parent page.
 
 The group page gives the overview its text. A group page without a summary makes the line fall back to page titles, and `wiki check` reports `missing_group_page`.
 
@@ -268,10 +272,11 @@ If a group has more than 200 pages, `wiki check` reports `catalogue_too_large`. 
 
 The regroup follows these rules:
 
-- Kimün moves each page with `move_note`, so links to it keep working.
+- Kimün moves each page itself, so links to it keep working. An agent that works through MCP uses the tool `move_note` for the same job.
 - Each note that Kimün changes is backed up first.
 - Folders never nest. A group is one folder below the wiki folder.
-- If a split replaces an old group page, Kimün moves it to the top of the wiki. It never deletes it.
+- If a split replaces an old group page, Kimün moves it to the top of the wiki. It stays there as a parent page. It never deletes it.
+- If a note anywhere in the vault already has the name of a new group page, Kimün refuses that folder. A link to that name then becomes ambiguous.
 - Kimün never merges groups back.
 
 ## Run the check on a schedule
@@ -397,7 +402,7 @@ The answer explains the findings in groups. The model reads the pages that the f
 Eight kinds of problems get a fix card:
 
 - A page that lacks a required property (`missing_property`). The fix sets the property.
-- A page that no other page links to (`orphan`). The fix adds a link to an index page.
+- A page that no other page links to (`orphan`). The fix links the page from its group page, from a parent page, or from a related page.
 - A link to a page that does not exist (`unresolved_link`). The fix creates the page. If the model is sure which note you meant, the fix edits the link text instead.
 - A link that points to several notes (`ambiguous_link`). If the model is sure which note you meant, the fix edits the link text.
 - A source that has no stamp (`unstamped`). The fix stamps every unstamped source.
@@ -413,9 +418,9 @@ When you ask again with `r` on a lint answer, Kimün runs a fresh check. The des
 
 ### The regroup card
 
-A regroup item on the card reads like this: `Regroup: move 212 pages into 9 folders. 3 notes outside the wiki change.` The notes outside the wiki are notes that link to a moved page. Kimün fixes those links.
+A regroup item on the card reads like this: `Regroup: move 212 pages into 9 folders. 3 notes outside the wiki change.` The count covers the notes outside the wiki whose text changes. Those are notes with a link by a full path, or a link by a name that is not unique. Kimün fixes those links.
 
-The item has a list of the moves. In the terminal app, a mark shows at the item: `▸` when the list is closed and `▾` when it is open. Press `d` to open or close the lists. The key hints of the card show `d` when a list exists. In the desktop app, click the mark.
+The item has a list of the moves. The list also shows the summary that each new group page gets, in lines such as `New group page /wiki/bees/bees: "Bees and hives"`. For a split, it also shows the move of the old group page. In the terminal app, a mark shows at the item: `▸` for a closed list and `▾` for an open list. Press `d` to open or close the lists. If a list exists, the key hints show `d`, also after you confirm. A click on a line of the list does nothing. In the desktop app, click the mark, or press `d`.
 
 One confirmation runs every move. Links keep working. Kimün backs up each changed note. A split moves the old group page to the top of the wiki and never deletes it.
 

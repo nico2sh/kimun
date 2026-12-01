@@ -259,7 +259,8 @@ async fn the_preview_counts_the_notes_outside_the_wiki_that_change() {
         preview.lines,
         vec![
             "/wiki/hive to /wiki/bees".to_string(),
-            "/wiki/queen to /wiki/bees".to_string()
+            "/wiki/queen to /wiki/bees".to_string(),
+            "New group page /wiki/bees/bees: \"Bees and hives\"".to_string(),
         ]
     );
     // The preview writes nothing.
@@ -440,7 +441,13 @@ async fn a_second_run_skips_pages_already_in_place() {
     assert_eq!(text(&vault, "/wiki/bees/hive.md").await, hive);
     let preview = vault.regroup_preview(&bees_and_garden()).await.unwrap();
     assert_eq!(preview.pages, 0);
-    assert!(preview.lines.is_empty());
+    assert_eq!(
+        preview.lines,
+        vec![
+            "Group page /wiki/bees/bees gets the summary \"Bees and hives\"".to_string(),
+            "Group page /wiki/garden/garden gets the summary \"The garden\"".to_string(),
+        ]
+    );
 }
 
 #[tokio::test]
@@ -471,14 +478,14 @@ async fn an_existing_group_page_gets_the_new_summary() {
 }
 
 #[tokio::test]
-async fn a_page_with_a_shared_name_is_linked_by_its_full_path() {
+async fn a_page_with_a_shared_name_is_linked_by_its_shortest_unique_form() {
     let (_d, vault) = vault().await;
     flat_wiki(&vault).await;
     add(&vault, "/notes/hive.md", "# Another hive\n").await;
     let plan = plan(vec![folder("/wiki/bees", "Bees", &["/wiki/hive"])]);
     vault.regroup(&plan).await.unwrap();
     let body = text(&vault, "/wiki/bees/bees.md").await;
-    assert!(body.contains("- [[/wiki/bees/hive]]"), "{body}");
+    assert!(body.contains("- [[bees/hive]]\n"), "{body}");
 }
 
 #[tokio::test]
@@ -509,4 +516,137 @@ async fn wiki_check_accepts_the_new_group_pages() {
         .findings
         .iter()
         .any(|f| f.rule == crate::WikiRule::MissingGroupPage));
+}
+
+#[tokio::test]
+async fn a_group_page_named_like_a_page_left_at_the_top_is_refused() {
+    let (_d, vault) = vault().await;
+    flat_wiki(&vault).await;
+    add(
+        &vault,
+        "/wiki/bees.md",
+        "# Bees\n\n[[hive]] and [[queen]]\n",
+    )
+    .await;
+    let plan = plan(vec![folder(
+        "/wiki/bees",
+        "Bees and hives",
+        &["/wiki/hive", "/wiki/queen"],
+    )]);
+    let err = assert_refused(
+        &vault,
+        &plan,
+        &["/wiki/hive.md", "/wiki/queen.md", "/wiki/bees.md"],
+    )
+    .await;
+    assert!(err.to_string().contains("/wiki/bees.md"), "{err}");
+    assert!(!exists(&vault, "/wiki/bees/bees.md").await);
+}
+
+#[tokio::test]
+async fn a_group_page_named_like_a_note_elsewhere_is_refused() {
+    let (_d, vault) = vault().await;
+    flat_wiki(&vault).await;
+    add(&vault, "/notes/bees.md", "# My bees\n").await;
+    let err = assert_refused(
+        &vault,
+        &bees_and_garden(),
+        &["/wiki/hive.md", "/wiki/queen.md", "/wiki/compost.md"],
+    )
+    .await;
+    assert!(err.to_string().contains("/notes/bees.md"), "{err}");
+    assert!(!exists(&vault, "/wiki/bees/bees.md").await);
+}
+
+#[tokio::test]
+async fn a_page_that_takes_the_place_of_its_group_page_is_still_refused() {
+    let (_d, vault) = vault().await;
+    flat_wiki(&vault).await;
+    add(&vault, "/wiki/bees.md", "# Bees\n").await;
+    let plan = plan(vec![folder(
+        "/wiki/bees",
+        "Bees",
+        &["/wiki/hive", "/wiki/bees"],
+    )]);
+    let err = assert_refused(&vault, &plan, &["/wiki/hive.md", "/wiki/bees.md"]).await;
+    assert!(err.to_string().contains("take the place"), "{err}");
+}
+
+#[tokio::test]
+async fn a_page_already_in_its_folder_is_skipped() {
+    let (_d, vault) = vault().await;
+    add(&vault, "/wiki/bees/hive.md", "# Hive\n").await;
+    add(&vault, "/wiki/queen.md", "# Queen\n").await;
+    let plan = plan(vec![folder(
+        "/wiki/bees",
+        "Bees",
+        &["/wiki/bees/hive", "/wiki/queen"],
+    )]);
+    let preview = vault.regroup_preview(&plan).await.unwrap();
+    assert_eq!(preview.pages, 1);
+    vault.regroup(&plan).await.unwrap();
+    assert_eq!(text(&vault, "/wiki/bees/hive.md").await, "# Hive\n");
+    assert!(exists(&vault, "/wiki/bees/queen.md").await);
+    let group = text(&vault, "/wiki/bees/bees.md").await;
+    assert!(group.contains("- [[hive]]\n- [[queen]]\n"), "{group}");
+}
+
+#[tokio::test]
+async fn a_parent_named_for_a_folder_that_never_existed_is_refused() {
+    let (_d, vault) = vault().await;
+    let top = "---\nsummary: The hub\n---\n# Bees\n";
+    add(&vault, "/wiki/bees.md", top).await;
+    add(&vault, "/wiki/hive.md", "# Hive\n").await;
+    add(&vault, "/wiki/honey.md", "# Honey\n").await;
+    let plan = RegroupPlan {
+        folders: vec![
+            folder("/wiki/bees-biology", "Bee biology", &["/wiki/hive"]),
+            folder("/wiki/bees-keeping", "Beekeeping", &["/wiki/honey"]),
+        ],
+        parent: Some(RegroupParent {
+            group_page: VaultPath::new("/wiki/bees/bees"),
+            summary: "Bees, in two groups".to_string(),
+        }),
+    };
+    assert_refused(&vault, &plan, &["/wiki/hive.md", "/wiki/honey.md"]).await;
+    assert_eq!(text(&vault, "/wiki/bees.md").await, top);
+}
+
+#[tokio::test]
+async fn the_preview_shows_each_summary_and_the_parent_move() {
+    let (_d, vault) = vault().await;
+    bees_group(&vault).await;
+    let mut plan = split();
+    plan.folders[0].summary = "Bees from egg to queen, with the hive and its seasons".to_string();
+    let preview = vault.regroup_preview(&plan).await.unwrap();
+    assert_eq!(
+        preview.lines,
+        vec![
+            "/wiki/bees/hive to /wiki/bees-biology".to_string(),
+            "/wiki/bees/honey to /wiki/bees-keeping".to_string(),
+            "New group page /wiki/bees-biology/bees-biology: \"Bees from egg to queen, with the hive...\"".to_string(),
+            "New group page /wiki/bees-keeping/bees-keeping: \"Beekeeping\"".to_string(),
+            "Move /wiki/bees/bees to /wiki/bees, summary \"Bees, in two groups\"".to_string(),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn wiki_check_accepts_the_parent_page_of_a_split() {
+    let (_d, vault) = vault().await;
+    bees_group(&vault).await;
+    vault.regroup(&split()).await.unwrap();
+    let report = vault.wiki_check().await.unwrap();
+    let on_parent: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.path.is_like(&VaultPath::new("/wiki/bees.md")))
+        .filter(|f| {
+            matches!(
+                f.rule,
+                crate::WikiRule::MissingProperty | crate::WikiRule::Orphan
+            )
+        })
+        .collect();
+    assert!(on_parent.is_empty(), "{on_parent:?}");
 }

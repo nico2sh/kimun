@@ -95,7 +95,7 @@ kimun wiki catalogue --group /wiki/bees  # list the pages of one group
 kimun wiki stamp                          # give each source a hash and an ingest date
 ```
 
-A wiki of up to 200 pages gives one list. A larger wiki gives one line for each group, and `--group` lists one group. A wiki is a set of notes that an AI agent keeps up to date from your sources. See [Wiki](@/using-kimun/wiki.md).
+A wiki of up to 200 pages gives one list. If the pages of a larger wiki fall into two or more groups, you get one line for each group. `--group` lists one group. A larger wiki with only one group gives the first pages and the total, and ends with `N of M pages shown`. With `--format json`, the output has a `view` field. The value is `"pages"` for a list of pages, or `"overview"` for the groups. A wiki is a set of notes that an AI agent keeps up to date from your sources. See [Wiki](@/using-kimun/wiki.md).
 
 ## AI assistants
 
