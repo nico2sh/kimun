@@ -9,6 +9,7 @@
 use crate::dbembeddings::{DateFilter, QueryFilter};
 use crate::document::JOURNAL_DATE_FORMAT;
 use crate::proposal::Proposal;
+use crate::vault_context::{ContextCatalogue, ContextEntry};
 use crate::{CollectionKey, KimunRag, ScoredChunk};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
@@ -36,6 +37,12 @@ pub enum ToolCall {
     RelatedNotes {
         path: String,
     },
+    /// The wiki catalogue the app sent: an overview, one group or a page of
+    /// entries.
+    WikiCatalogue {
+        group: Option<String>,
+        offset: usize,
+    },
     /// A note action for the user to confirm. The server never runs it.
     Propose(Proposal),
 }
@@ -55,14 +62,44 @@ pub struct ToolOutput {
 /// with `TRUNCATED_MARKER`.
 pub const TOOL_RESULT_CAP: usize = 12_000;
 
+/// Above this many pages the catalogue tool gives an overview of the groups.
+const CATALOGUE_FLAT_MAX: usize = 200;
+/// Room kept in a catalogue result for the closing line, in characters.
+const CATALOGUE_CLOSING_ROOM: usize = 200;
+
+pub(crate) const CATALOGUE_TOOL: &str = "wiki_catalogue";
+
 pub(crate) const TRUNCATED_MARKER: &str = "[truncated]";
 
-pub fn tool_specs(allow_actions: bool) -> Vec<ToolSpec> {
+/// The tools offered to the model. `wiki_catalogue` is offered only when the
+/// request carries a catalogue.
+pub fn tool_specs(allow_actions: bool, has_catalogue: bool) -> Vec<ToolSpec> {
     let mut specs = read_tool_specs();
+    if has_catalogue {
+        specs.push(catalogue_spec());
+    }
     if allow_actions {
         specs.push(propose_action_spec());
     }
     specs
+}
+
+fn catalogue_spec() -> ToolSpec {
+    ToolSpec {
+        name: CATALOGUE_TOOL,
+        description: "List the wiki pages with their titles and summaries. A small wiki \
+                      comes as one list. A large wiki comes as an overview of its groups \
+                      (folders): call it again with group set to a folder to list that \
+                      folder's pages. A long list ends with the offset to use for the \
+                      next call.",
+        schema: json!({
+            "type": "object",
+            "properties": {
+                "group": {"type": "string", "description": "A group folder from the overview. Omit for the whole wiki or the overview."},
+                "offset": {"type": "integer", "description": "How many entries to skip, from the line ending the previous result."}
+            }
+        }),
+    }
 }
 
 fn propose_action_spec() -> ToolSpec {
@@ -75,6 +112,11 @@ fn propose_action_spec() -> ToolSpec {
                       remove_property takes path and key; revise_note takes path, old and new \
                       (old is replaced once by new); add_to_list takes path, key and item \
                       (it adds one item to a list property and does not replace the list); \
+                      regroup takes folders (each with folder, summary and pages) and an \
+                      optional parent (with group_page and summary): each new folder sits \
+                      directly inside the wiki folder, differs from the folder that splits, \
+                      and must not take the name of a page it receives, and parent is only \
+                      for the split of a subfolder, so leave parent out for a flat wiki; \
                       stamp_sources takes nothing.",
         schema: json!({
             "type": "object",
@@ -88,7 +130,29 @@ fn propose_action_spec() -> ToolSpec {
                 "value": {"type": "string", "description": "Property value (set_property)."},
                 "item": {"type": "string", "description": "One item to add to a list property (add_to_list), for example [[name]]. Send it without quote marks."},
                 "old": {"type": "string", "description": "The exact text to replace. It must appear once in the page, copied as it is in the page (revise_note)."},
-                "new": {"type": "string", "description": "The replacement text. An empty string deletes the old text. Write each link as [[name]] (revise_note)."}
+                "new": {"type": "string", "description": "The replacement text. An empty string deletes the old text. Write each link as [[name]] (revise_note)."},
+                "folders": {
+                    "type": "array",
+                    "description": "The new groups (regroup). Each folder gets a summary and the pages that move into it.",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "folder": {"type": "string", "description": "Path of the new folder. It sits directly inside the wiki folder, differs from the folder that splits, and must not take the name of a page it receives."},
+                            "summary": {"type": "string", "description": "One sentence on what the group holds."},
+                            "pages": {"type": "array", "items": {"type": "string"}, "description": "Paths of the pages that move into the folder."}
+                        },
+                        "required": ["folder", "summary", "pages"]
+                    }
+                },
+                "parent": {
+                    "type": "object",
+                    "description": "Only for the split of a subfolder (regroup). The old group page of the folder that splits moves to the top of the wiki folder and links the new group pages. Leave parent out for a flat wiki.",
+                    "properties": {
+                        "group_page": {"type": "string", "description": "Path of the old group page <wiki>/<folder>/<folder> of the folder that splits, for example wiki/bees/bees."},
+                        "summary": {"type": "string", "description": "The new summary of that group page after it moves to the top of the wiki folder: one sentence on what the new groups hold."}
+                    },
+                    "required": ["group_page", "summary"]
+                }
             },
             "required": ["kind"]
         }),
@@ -251,6 +315,19 @@ pub fn parse_call(name: &str, args: &Value) -> Result<ToolCall, String> {
         "related_notes" => Ok(ToolCall::RelatedNotes {
             path: required_str(args, "path")?,
         }),
+        CATALOGUE_TOOL => {
+            let offset = match args.get("offset") {
+                None | Some(Value::Null) => 0,
+                Some(v) => v
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or("argument `offset` must be a non-negative integer")?,
+            };
+            Ok(ToolCall::WikiCatalogue {
+                group: str_arg(args, "group")?.filter(|g| !g.trim().is_empty()),
+                offset,
+            })
+        }
         "propose_action" => parse_proposal(args).map(ToolCall::Propose),
         other => Err(format!("unknown tool `{other}`")),
     }
@@ -278,10 +355,10 @@ fn parse_proposal(args: &Value) -> Result<Proposal, String> {
     let proposal: Proposal = serde_json::from_value(args.clone()).map_err(|e| {
         // Serde does not name the field of a wrong type inside a tagged enum,
         // so a non-string argument is named here.
-        match args
-            .as_object()
-            .and_then(|m| m.iter().find(|(_, v)| !v.is_string()))
-        {
+        match args.as_object().and_then(|m| {
+            m.iter()
+                .find(|(k, v)| !v.is_string() && !matches!(k.as_str(), "folders" | "parent"))
+        }) {
             Some((name, _)) if e.to_string().starts_with("invalid type") => {
                 format!("argument `{name}` must be a string ({e})")
             }
@@ -350,15 +427,139 @@ fn trail_for_search(query: &str, filter: &QueryFilter) -> String {
     }
 }
 
+fn entry_line(e: &ContextEntry) -> String {
+    let mut line = format!("{}  {}", e.path, e.title);
+    if let Some(summary) = e.summary.as_deref().filter(|s| !s.is_empty()) {
+        line.push_str("  ");
+        line.push_str(summary);
+    }
+    line
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// Joins `lines` from `offset` while the text stays under the cap, and never
+/// cuts a line. When the lines run out, `footer` ends the text. Otherwise the
+/// text ends with the offset for the next call.
+fn page_lines(lines: &[String], offset: usize, footer: Option<&str>) -> String {
+    let n = lines.len();
+    if offset >= n {
+        return format!("No more entries. There are {n}.");
+    }
+    let budget = TOOL_RESULT_CAP - CATALOGUE_CLOSING_ROOM;
+    let mut text = String::new();
+    let mut used = 0;
+    let mut end = offset;
+    for line in &lines[offset..] {
+        let len = line.chars().count() + 1;
+        if used + len > budget && end > offset {
+            break;
+        }
+        text.push_str(line);
+        text.push('\n');
+        used += len;
+        end += 1;
+    }
+    if end == n {
+        if let Some(footer) = footer {
+            text.push_str(footer);
+        } else {
+            text.pop();
+        }
+    } else {
+        text.push_str(&format!(
+            "Shown {}-{end} of {n}. Call {CATALOGUE_TOOL} again with offset {end}.",
+            offset + 1
+        ));
+    }
+    text
+}
+
+/// The `wiki_catalogue` result: the flat list of a small wiki, the overview
+/// of a large one, or the pages of one group. It cites nothing.
+fn catalogue_output(c: &ContextCatalogue, group: Option<&str>, offset: usize) -> ToolOutput {
+    let trail = match group {
+        Some(g) => format!("Read the wiki catalogue: {g}"),
+        None => "Read the wiki catalogue".to_string(),
+    };
+    let text = match group {
+        Some(g) => {
+            let wanted = path_key(g.trim().trim_end_matches('/'));
+            let lines: Vec<String> = c
+                .entries
+                .iter()
+                .filter(|e| path_key(&e.group) == wanted)
+                .map(entry_line)
+                .collect();
+            if lines.is_empty() {
+                return error_output(format!("no group `{g}` in the wiki catalogue"), trail);
+            }
+            page_lines(&lines, offset, None)
+        }
+        None if c.total > CATALOGUE_FLAT_MAX && !c.groups.is_empty() => {
+            let lines: Vec<String> = c
+                .groups
+                .iter()
+                .map(|g| {
+                    let pages = plural(g.pages, "page", "pages");
+                    match g.summary.as_deref().filter(|s| !s.is_empty()) {
+                        Some(s) => format!("group {}  {pages}  {s}", g.folder),
+                        None if g.sample_titles.is_empty() => {
+                            format!("group {}  {pages}", g.folder)
+                        }
+                        None => format!(
+                            "group {}  {pages}  titles: {}",
+                            g.folder,
+                            g.sample_titles.join(", ")
+                        ),
+                    }
+                })
+                .collect();
+            let footer = format!(
+                "{} in {}. Call {CATALOGUE_TOOL} with group set to a folder to list its pages.",
+                plural(c.total, "page", "pages"),
+                plural(c.groups.len(), "group", "groups"),
+            );
+            page_lines(&lines, offset, Some(&footer))
+        }
+        None => {
+            let lines: Vec<String> = c.entries.iter().map(entry_line).collect();
+            if lines.is_empty() {
+                "The wiki has no pages.".to_string()
+            } else {
+                page_lines(&lines, offset, None)
+            }
+        }
+    };
+    ToolOutput {
+        text,
+        chunks: Vec::new(),
+        trail,
+    }
+}
+
 /// Runs tool calls against one collection.
 pub struct ToolRunner<'a> {
     rag: &'a KimunRag,
     collection: &'a CollectionKey,
+    catalogue: Option<&'a ContextCatalogue>,
 }
 
 impl<'a> ToolRunner<'a> {
     pub fn new(rag: &'a KimunRag, collection: &'a CollectionKey) -> Self {
-        Self { rag, collection }
+        Self {
+            rag,
+            collection,
+            catalogue: None,
+        }
+    }
+
+    /// Gives the `wiki_catalogue` tool the catalogue of the request.
+    pub fn with_catalogue(mut self, catalogue: Option<&'a ContextCatalogue>) -> Self {
+        self.catalogue = catalogue;
+        self
     }
 
     pub async fn run(&self, call: &ToolCall) -> ToolOutput {
@@ -367,6 +568,13 @@ impl<'a> ToolRunner<'a> {
             ToolCall::ListDateKeys => self.list_date_keys().await,
             ToolCall::ReadNote { path, section } => self.read_note(path, section.as_deref()).await,
             ToolCall::RelatedNotes { path } => self.related_notes(path).await,
+            ToolCall::WikiCatalogue { group, offset } => match self.catalogue {
+                Some(c) => catalogue_output(c, group.as_deref(), *offset),
+                None => error_output(
+                    "this vault has no wiki catalogue",
+                    "Read the wiki catalogue".to_string(),
+                ),
+            },
             // The agent loop collects proposals itself; it never runs one.
             ToolCall::Propose(_) => error_output(
                 "propose_action is not run as a read tool",
@@ -726,6 +934,7 @@ mod tests {
     use crate::dbembeddings::vecsqlite::VecSqlite;
     use crate::document::{KimunDoc, KimunSection, NoteDate};
     use crate::test_support::{FakeEmbedder, FakeVectorStore};
+    use crate::vault_context::ContextGroup;
     use serde_json::json;
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -827,16 +1036,145 @@ mod tests {
 
     #[test]
     fn tool_specs_without_the_flag_has_four_tools() {
-        let names: Vec<_> = tool_specs(false).iter().map(|s| s.name).collect();
+        let names: Vec<_> = tool_specs(false, false).iter().map(|s| s.name).collect();
         assert_eq!(
             names,
             ["search", "list_date_keys", "read_note", "related_notes"]
         );
     }
 
+    fn cat_entry(i: usize, group: &str, summary: Option<&str>) -> ContextEntry {
+        ContextEntry {
+            path: format!("wiki/{group}/p{i}.md"),
+            title: format!("Page {i}"),
+            summary: summary.map(String::from),
+            group: format!("wiki/{group}"),
+        }
+    }
+
+    fn small_catalogue() -> ContextCatalogue {
+        ContextCatalogue {
+            entries: vec![
+                cat_entry(1, "bees", Some("About drones")),
+                cat_entry(2, "bees", None),
+                cat_entry(3, "wasps", Some("Nests")),
+            ],
+            groups: vec![],
+            total: 3,
+        }
+    }
+
+    #[test]
+    fn the_catalogue_tool_is_offered_only_with_a_catalogue() {
+        let without: Vec<_> = tool_specs(true, false).iter().map(|s| s.name).collect();
+        assert!(!without.contains(&"wiki_catalogue"));
+        let with: Vec<_> = tool_specs(true, true).iter().map(|s| s.name).collect();
+        assert_eq!(with.len(), 6);
+        assert_eq!(with[4], "wiki_catalogue");
+        assert_eq!(with[5], "propose_action");
+        assert!(matches!(
+            parse_call(
+                "wiki_catalogue",
+                &json!({"group": "wiki/bees", "offset": 5})
+            )
+            .unwrap(),
+            ToolCall::WikiCatalogue {
+                group: Some(_),
+                offset: 5
+            }
+        ));
+        assert!(parse_call("wiki_catalogue", &json!({"offset": "x"})).is_err());
+    }
+
+    #[test]
+    fn the_catalogue_tool_lists_a_small_wiki_flat() {
+        let out = catalogue_output(&small_catalogue(), None, 0);
+        assert_eq!(
+            out.text,
+            "wiki/bees/p1.md  Page 1  About drones\nwiki/bees/p2.md  Page 2\nwiki/wasps/p3.md  Page 3  Nests"
+        );
+        assert!(out.chunks.is_empty());
+        assert_eq!(out.trail, "Read the wiki catalogue");
+    }
+
+    #[test]
+    fn the_catalogue_tool_gives_the_overview_over_the_cap() {
+        let c = ContextCatalogue {
+            entries: (0..250).map(|i| cat_entry(i, "bees", None)).collect(),
+            groups: vec![
+                ContextGroup {
+                    folder: "wiki/bees".into(),
+                    summary: Some("Bee facts".into()),
+                    pages: 249,
+                    sample_titles: vec![],
+                },
+                ContextGroup {
+                    folder: "wiki/wasps".into(),
+                    summary: None,
+                    pages: 1,
+                    sample_titles: vec!["Nests".into(), "Stings".into()],
+                },
+            ],
+            total: 250,
+        };
+        let out = catalogue_output(&c, None, 0);
+        assert_eq!(
+            out.text,
+            "group wiki/bees  249 pages  Bee facts\n\
+             group wiki/wasps  1 page  titles: Nests, Stings\n\
+             250 pages in 2 groups. Call wiki_catalogue with group set to a folder to list its pages."
+        );
+    }
+
+    #[test]
+    fn the_catalogue_tool_lists_one_group() {
+        let c = small_catalogue();
+        let out = catalogue_output(&c, Some("Wiki/Bees/"), 0);
+        assert!(
+            out.text.contains("p1.md") && out.text.contains("p2.md"),
+            "{}",
+            out.text
+        );
+        assert!(!out.text.contains("p3.md"));
+        assert_eq!(out.trail, "Read the wiki catalogue: Wiki/Bees/");
+        let out = catalogue_output(&c, Some("wiki/ants"), 0);
+        assert!(out.text.starts_with("error:"), "{}", out.text);
+    }
+
+    #[test]
+    fn a_catalogue_over_the_tool_cap_pages_with_offset() {
+        let summary = "s".repeat(200);
+        let c = ContextCatalogue {
+            entries: (0..200)
+                .map(|i| cat_entry(i, "g", Some(&summary)))
+                .collect(),
+            groups: vec![],
+            total: 200,
+        };
+        let out = catalogue_output(&c, None, 0);
+        assert!(
+            out.text.chars().count() <= TOOL_RESULT_CAP,
+            "{}",
+            out.text.len()
+        );
+        let (body, closing) = out.text.rsplit_once('\n').unwrap();
+        let n = body.lines().count();
+        assert!(n < 200);
+        assert_eq!(
+            closing,
+            format!("Shown 1-{n} of 200. Call wiki_catalogue again with offset {n}.")
+        );
+        let expected: Vec<String> = c.entries.iter().take(n).map(entry_line).collect();
+        assert_eq!(body.lines().collect::<Vec<_>>(), expected, "no line is cut");
+        // The next page starts where the first stopped.
+        let next = catalogue_output(&c, None, n);
+        assert!(next.text.starts_with(&entry_line(&c.entries[n])));
+        assert!(next.text.contains(&format!("Shown {}-", n + 1)));
+    }
+
     #[test]
     fn tool_specs_with_the_flag_adds_propose_action() {
-        let names: Vec<_> = tool_specs(true).iter().map(|s| s.name).collect();
+        let names: Vec<_> = tool_specs(true, false).iter().map(|s| s.name).collect();
         assert_eq!(names.len(), 5);
         assert_eq!(names[4], "propose_action");
     }
@@ -845,7 +1183,7 @@ mod tests {
     fn the_propose_action_text_field_tells_the_model_to_quote_yaml_values_with_a_colon() {
         // An unquoted value such as `summary: Mites: how to count them` breaks
         // the whole YAML block, so the page reads as having no property.
-        let specs = tool_specs(true);
+        let specs = tool_specs(true, false);
         let propose = specs.iter().find(|s| s.name == "propose_action").unwrap();
         let text = propose.schema["properties"]["text"]["description"]
             .as_str()
@@ -980,6 +1318,7 @@ mod tests {
             Proposal::ReviseNote { .. } => "revise_note",
             Proposal::StampSources => "stamp_sources",
             Proposal::AddToList { .. } => "add_to_list",
+            Proposal::Regroup { .. } => "regroup",
         };
         let s = String::new;
         let every = [
@@ -1012,6 +1351,10 @@ mod tests {
                 key: s(),
                 item: s(),
             },
+            Proposal::Regroup {
+                folders: vec![],
+                parent: None,
+            },
         ];
         let names: Vec<&str> = every.iter().map(kind_of).collect();
         for name in &names {
@@ -1022,6 +1365,33 @@ mod tests {
         for kind in Proposal::KINDS {
             assert!(e.contains(kind), "{kind} missing from {e}");
         }
+    }
+
+    #[test]
+    fn parse_call_reads_a_regroup_and_names_its_fields_in_the_spec() {
+        let ToolCall::Propose(got) = parse_call(
+            "propose_action",
+            &json!({"kind": "regroup",
+                    "folders": [{"folder": "wiki/bee-biology", "summary": "Bees", "pages": ["wiki/a.md"]}],
+                    "parent": {"group_page": "wiki/bees/bees", "summary": "All"}}),
+        )
+        .unwrap() else {
+            panic!("not a proposal");
+        };
+        let Proposal::Regroup { folders, parent } = got else {
+            panic!("not a regroup");
+        };
+        assert_eq!(folders[0].pages, ["wiki/a.md"]);
+        assert_eq!(parent.unwrap().group_page, "wiki/bees/bees");
+        // The parent is optional.
+        assert!(parse_call("propose_action", &json!({"kind": "regroup", "folders": []})).is_ok());
+        let specs = tool_specs(true, false);
+        let propose = specs.iter().find(|s| s.name == "propose_action").unwrap();
+        assert!(propose.description.contains("regroup takes folders"));
+        assert!(
+            propose.schema["properties"]["folders"]["items"]["properties"]["pages"].is_object()
+        );
+        assert!(propose.schema["properties"]["parent"]["properties"]["group_page"].is_object());
     }
 
     #[test]
@@ -1157,12 +1527,12 @@ mod tests {
 
     #[test]
     fn specs_name_the_four_tools() {
-        let names: Vec<_> = tool_specs(false).iter().map(|s| s.name).collect();
+        let names: Vec<_> = tool_specs(false, false).iter().map(|s| s.name).collect();
         assert_eq!(
             names,
             ["search", "list_date_keys", "read_note", "related_notes"]
         );
-        let specs = tool_specs(false);
+        let specs = tool_specs(false, false);
         for spec in &specs {
             assert_eq!(spec.schema["type"], "object", "{}", spec.name);
             assert!(spec.schema["properties"].is_object(), "{}", spec.name);

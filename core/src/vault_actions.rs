@@ -6,7 +6,7 @@ use crate::error::VaultError;
 use crate::nfs::VaultPath;
 use crate::note::properties::NoteProperties;
 use crate::note::{rendered_span, FrontmatterFormat, PropertyInput, RenderedMatch};
-use crate::NoteVault;
+use crate::{NoteVault, RegroupPlan};
 
 /// One change to the vault that the user confirmed.
 #[derive(Debug, Clone, PartialEq)]
@@ -47,6 +47,9 @@ pub enum VaultAction {
     },
     /// Stamp every source that has no content hash yet.
     StampSources,
+    /// Move wiki pages into subfolders and write a group page for each; see
+    /// [`NoteVault::regroup`].
+    Regroup(RegroupPlan),
 }
 
 /// Refuses `text` with [`VaultError::InvalidProperty`] when its YAML
@@ -171,6 +174,9 @@ impl NoteVault {
             }
             VaultAction::StampSources => {
                 vault.wiki_stamp().await?;
+            }
+            VaultAction::Regroup(plan) => {
+                vault.regroup(plan).await?;
             }
         }
         Ok(())

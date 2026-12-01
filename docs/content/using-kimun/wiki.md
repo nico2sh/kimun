@@ -57,6 +57,8 @@ kimun wiki init --sources raw --wiki notes/wiki
 
 The log note and the schema note go inside the wiki folder.
 
+The schema note has a Folders section. It says that the wiki is flat until the first regroup. After that, each page goes in the subfolder of its topic and gets a link on the group page of that subfolder.
+
 Edit `wiki/schema.md` to fit your needs. It tells the agent how to name pages, which properties to set, and how to ingest a source. The AI agent reads it before it writes.
 
 ## The declaration file
@@ -194,6 +196,9 @@ A vault without a wiki declaration gets the first three rules. A wiki gets all o
 | `source_modified` | A source whose text no longer matches its `content_hash`. | problem |
 | `stale_page` | A page with an `updated` date before the `ingested_at` date of a source that it cites. The same day is not stale. | problem |
 | `unstamped` | A source with no `content_hash`, so Kimün has nothing to compare. | info |
+| `catalogue_too_large` | A group with more than 200 pages. | info |
+| `long_summary` | A summary with more than 200 characters. | info |
+| `missing_group_page` | A subfolder of the wiki without a group page, or a group page without a `summary`. | info |
 
 Put quotes around a property value that has a colon and a space, such as `summary: "Mites: how to count them"`. Without the quotes, the whole properties block fails to parse. Kimün then reports one `missing_property` finding that says so.
 
@@ -229,7 +234,45 @@ This is the one write that protection allows on an existing source.
 kimun wiki catalogue
 ```
 
-The command lists each wiki page with its path, title, type, and summary. The type comes from the `type` property and the summary from the `summary` property. The list shows at most 200 pages. To change the limit, add `--limit 50`. When there are more pages, the last line says how many. For data, add `--format json`.
+If the wiki has up to 200 pages, the command lists each page with its path, title, type, and summary. The type comes from the `type` property and the summary from the `summary` property. To change the limit, add `--limit 50`. For data, add `--format json`.
+
+If the wiki has more pages than the limit, the command gives an overview. It shows one line for each group:
+
+```
+group /wiki/bees  42 pages  How to keep bees and read the hive
+group /wiki/honey  18 pages  titles: Harvest, Storage
+212 pages in 9 groups. List one group with the group argument.
+```
+
+A group is a subfolder of the wiki folder. A line shows the summary of the group page. If the group has no group page summary, the line lists page titles instead. A summary shows at most 200 characters.
+
+To list the pages of one group, add its folder path. Use the folder path from the overview line.
+
+```sh
+kimun wiki catalogue --group /wiki/bees
+```
+
+If the group has more pages than the limit, the command cuts the list. The last line then says how many pages it shows. For example, `--group /wiki/bees --limit 20` ends with `20 of 42 pages shown`. If the group has no pages, the command prints `No pages in group /wiki/bees.`
+
+The MCP tool `wiki_catalogue` takes the same choice as the argument `group`.
+
+## Groups and group pages
+
+A group page is a note with the name of its folder, such as `/wiki/bees/bees`. It has a `summary` and an `updated` date. It needs no `sources`. It links to each page of its group. The agent writes it. Group pages never show as orphans.
+
+The group page gives the overview its text. A group page without a summary makes the line fall back to page titles, and `wiki check` reports `missing_group_page`.
+
+## Regroup a large wiki
+
+If a group has more than 200 pages, `wiki check` reports `catalogue_too_large`. A regroup splits the group into subfolders by topic. Ask proposes it when you lint the wiki. The agent can also do it with the `kimun-wiki` skill.
+
+The regroup follows these rules:
+
+- Kimün moves each page with `move_note`, so links to it keep working.
+- Each note that Kimün changes is backed up first.
+- Folders never nest. A group is one folder below the wiki folder.
+- If a split replaces an old group page, Kimün moves it to the top of the wiki. It never deletes it.
+- Kimün never merges groups back.
 
 ## Run the check on a schedule
 
@@ -323,7 +366,7 @@ If Ask relies on a page that has a finding, such as a stale page, it is told to 
 
 In the Sources view of an answer, a note under the wiki folder shows the word `Wiki`. A note under the sources folder shows the word `Source`. The log note and the schema note show `Wiki`, because they are in the wiki folder. Other notes show no word.
 
-Ask still searches the whole vault. This includes your journal. A note that is not in the wiki can still answer the question.
+Ask has a `wiki_catalogue` tool. The model can call it to list the pages, or the groups of a large wiki. Ask still searches the whole vault first. This includes your journal. A note that is not in the wiki can still answer the question.
 
 The app collects these facts once for each thread. If you change a note or fix a finding during a thread, the thread does not see it. Start a new thread to see the change. If the check takes more than two seconds, the thread has no findings. It still has the roles and the schema.
 
@@ -351,19 +394,30 @@ The report holds the count of every kind of problem. It holds up to 10 findings 
 
 The answer explains the findings in groups. The model reads the pages that the findings name. If it sees a contradiction or a stale claim in those pages, it mentions it. It mentions no others. It does not scan the whole vault for contradictions, and the answer says so. If the report is empty, the answer says that the wiki is clean. A clean answer is not proof that the wiki has no contradictions. The check looks for rule problems, and the model reads only the pages that the findings name.
 
-Five kinds of problems get a fix card:
+Eight kinds of problems get a fix card:
 
 - A page that lacks a required property (`missing_property`). The fix sets the property.
 - A page that no other page links to (`orphan`). The fix adds a link to an index page.
 - A link to a page that does not exist (`unresolved_link`). The fix creates the page. If the model is sure which note you meant, the fix edits the link text instead.
 - A link that points to several notes (`ambiguous_link`). If the model is sure which note you meant, the fix edits the link text.
 - A source that has no stamp (`unstamped`). The fix stamps every unstamped source.
+- A group with more than 200 pages (`catalogue_too_large`). The fix is a regroup. See [The regroup card](#the-regroup-card).
+- A summary with more than 200 characters (`long_summary`). The fix sets a shorter summary.
+- A subfolder without a group page, or a group page without a summary (`missing_group_page`). The fix creates the group page or sets its summary.
 
 The card works like the one in Ask. Tick the changes that you want, then press `Confirm` (`Apply N changes` in the desktop app). See [proposed changes](@/using-kimun/server.md#proposed-changes). The model is told never to set `updated` to hide a stale page, and you confirm every change on the card.
 
 Three kinds of problems are only explained: `stale_page`, `source_modified`, and `missing_source`. Each one needs your judgment about the content. A lint answer ends with a line such as `Pages to review: /wiki/old.md [7], /wiki/other.md [8]`. In the terminal app, a click on a number selects that note in the Sources view. Press `o` there to open the note. In the desktop app, a click on a number opens the Sources view at that note.
 
 When you ask again with `r` on a lint answer, Kimün runs a fresh check. The desktop app has a `Lint wiki` item in the Ask `⋯` menu. In a vault with a wiki, an empty conversation also has a `Lint wiki` button. See [Ask actions](@/using-kimun/desktop-app.md#ask-actions).
+
+### The regroup card
+
+A regroup item on the card reads like this: `Regroup: move 212 pages into 9 folders. 3 notes outside the wiki change.` The notes outside the wiki are notes that link to a moved page. Kimün fixes those links.
+
+The item has a list of the moves. In the terminal app, a mark shows at the item: `▸` when the list is closed and `▾` when it is open. Press `d` to open or close the lists. The key hints of the card show `d` when a list exists. In the desktop app, click the mark.
+
+One confirmation runs every move. Links keep working. Kimün backs up each changed note. A split moves the old group page to the top of the wiki and never deletes it.
 
 ### Ingest a source
 
@@ -390,7 +444,7 @@ When the first card ran, the follow-up turn starts by itself. Its title is `Inge
 - Sources added to existing pages. An existing page that the source touches gets the source in its `sources` list. The card reads `Add "[[name]]" to sources on <page>`, where `name` is the name of the source.
 - New pages. A new page lists the source in its `sources` property.
 - A new date in `updated` on each page that it touches.
-- New pages added to the index.
+- A `summary` on each new page. Kimün lists the pages of the wiki by their summaries, so no index note exists.
 - A line added to the log.
 
 Kimün matches the old text the way Ask read it. A revise therefore works on a line that holds a link, bold or italic text, a tag, or a list bullet. Ask reads `[[hive-health]]` as `hive-health`. The new text replaces the whole matched text in the file, link included. If the new text leaves out the link, the link is gone.
@@ -413,4 +467,4 @@ The desktop app has an `Ingest…` item in the Ask `⋯` menu. An empty conversa
 
 The [MCP server](@/using-kimun/ai-mcp-server.md) has one tool for each wiki command: `wiki_init`, `wiki_check`, `wiki_catalogue`, `wiki_stamp`, and `wiki_clip`. The tool `vault_info` tells the agent whether the vault is a wiki and where the folders are. The tools give the same text as the commands.
 
-The `kimun-wiki` [skill](@/using-kimun/ai-skills.md) teaches the agent the method: how to ingest a source, how to answer a question from the wiki, and how to check it.
+The `kimun-wiki` [skill](@/using-kimun/ai-skills.md) teaches the agent the method: how to ingest a source, how to answer a question from the wiki, how to check it, and how to regroup a large wiki.

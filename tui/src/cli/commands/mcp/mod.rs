@@ -102,6 +102,9 @@ pub struct WikiInitParams {
 pub struct WikiCatalogueParams {
     /// Most pages to list (default 200)
     pub limit: Option<usize>,
+    /// List the pages of one group, a folder under the wiki folder, such as
+    /// `wiki/bees`. Take it from the overview.
+    pub group: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -494,16 +497,21 @@ impl KimunHandler {
     }
 
     #[tool(
-        description = "List the wiki pages with their title, type and summary, one per line. Needs a declared wiki: call wiki_init first. limit sets the most pages (default 200); when there are more, the last line says so.",
+        description = "List the wiki pages with their title, type and summary, one per line. Needs a declared wiki: call wiki_init first. limit sets the most pages (default 200). When the wiki has more pages than limit, the result is an overview instead: one line per group (a folder under the wiki folder) with its page count and its summary or first titles. Call again with group set to a folder from the overview to list that group's pages; when the group has more than limit pages, the last line says how many are shown.",
         annotations(read_only_hint = true)
     )]
     async fn wiki_catalogue(
         &self,
         Parameters(p): Parameters<WikiCatalogueParams>,
     ) -> Result<CallToolResult, McpError> {
-        match self.vault.wiki_catalogue(p.limit.unwrap_or(200)).await {
-            Ok(catalogue) => Ok(CallToolResult::success(vec![Content::text(
-                super::wiki::catalogue_text(&catalogue),
+        let group = p.group.as_deref().map(VaultPath::new);
+        match self
+            .vault
+            .wiki_catalogue(group.as_ref(), p.limit.unwrap_or(kimun_core::CATALOGUE_CAP))
+            .await
+        {
+            Ok(view) => Ok(CallToolResult::success(vec![Content::text(
+                super::wiki::group_catalogue_text(&view, group.as_ref()),
             )])),
             Err(e) => vault_err(e),
         }
@@ -2937,7 +2945,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn wiki_catalogue_respects_limit_and_prints_the_more_line() {
+    async fn wiki_catalogue_gives_the_overview_over_the_limit_and_cuts_a_group() {
         let (handler, _dir) = wiki_handler(true, false).await;
         for n in ["a", "b", "c"] {
             handler
@@ -2949,22 +2957,66 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let result = handler
-            .wiki_catalogue(Parameters(WikiCatalogueParams { limit: Some(1) }))
-            .await
-            .unwrap();
-        assert!(is_success(&result));
-        let text = plain_text(&result);
-        assert!(
-            text.contains("Page a") && !text.contains("Page b"),
-            "{text}"
-        );
-        assert!(text.trim_end().ends_with("2 more pages"), "{text}");
+        let call = |limit, group: Option<&str>| {
+            handler.wiki_catalogue(Parameters(WikiCatalogueParams {
+                limit: Some(limit),
+                group: group.map(str::to_string),
+            }))
+        };
+        let overview = plain_text(&call(1, None).await.unwrap());
+        assert!(overview.starts_with("group /wiki  3 pages"), "{overview}");
+        assert!(!overview.contains("Page a  "), "{overview}");
+        let cut = plain_text(&call(1, Some("wiki")).await.unwrap());
+        assert!(cut.contains("Page a") && !cut.contains("Page b"), "{cut}");
+        assert!(cut.trim_end().ends_with("1 of 3 pages shown"), "{cut}");
         let all = handler
             .wiki_catalogue(Parameters(WikiCatalogueParams::default()))
             .await
             .unwrap();
         assert!(plain_text(&all).contains("Page c"));
+    }
+
+    #[tokio::test]
+    async fn wiki_catalogue_lists_one_group() {
+        let (handler, _dir) = wiki_handler(true, false).await;
+        for path in ["/wiki/top", "/wiki/bees/a", "/wiki/bees/b"] {
+            handler
+                .vault
+                .create_note(
+                    &VaultPath::note_path_from(path),
+                    &format!("# Page {path}\n"),
+                )
+                .await
+                .unwrap();
+        }
+        for group in ["wiki/bees", "/wiki/bees"] {
+            let result = handler
+                .wiki_catalogue(Parameters(WikiCatalogueParams {
+                    limit: None,
+                    group: Some(group.to_string()),
+                }))
+                .await
+                .unwrap();
+            let text = plain_text(&result);
+            assert!(
+                text.contains("/wiki/bees/a") && text.contains("/wiki/bees/b"),
+                "{text}"
+            );
+            assert!(!text.contains("/wiki/top"), "{text}");
+        }
+    }
+
+    #[tokio::test]
+    async fn wiki_catalogue_of_an_empty_group_says_so() {
+        let (handler, _dir) = wiki_handler(true, false).await;
+        let result = handler
+            .wiki_catalogue(Parameters(WikiCatalogueParams {
+                limit: None,
+                group: Some("wiki/nope".to_string()),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(plain_text(&result), "No pages in group wiki/nope.\n");
     }
 
     #[tokio::test]

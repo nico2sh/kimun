@@ -204,6 +204,17 @@ pub(crate) fn card_row_id(id: u64, index: usize) -> SharedString {
     format!("ask-card-row:{id}:{index}").into()
 }
 
+/// The element id of the open/closed mark of item `index` of the turn `id`'s
+/// card: the click target that opens or closes the item's list.
+pub(crate) fn card_mark_id(id: u64, index: usize) -> SharedString {
+    format!("ask-card-mark:{id}:{index}").into()
+}
+
+/// The element id of detail line `line` of item `index` of the turn `id`'s card.
+pub(crate) fn card_detail_id(id: u64, index: usize, line: usize) -> SharedString {
+    format!("ask-card-detail:{id}:{index}:{line}").into()
+}
+
 /// The element id of the turn `id`'s hidden-count line.
 pub(crate) fn card_hidden_id(id: u64) -> SharedString {
     format!("ask-card-hidden:{id}").into()
@@ -1075,6 +1086,23 @@ impl AskView {
         cx.notify();
     }
 
+    /// Open or close the list of item `index` of the group of turn `id`.
+    fn toggle_card_details(&mut self, id: u64, index: usize, cx: &mut Context<Self>) {
+        if let Some(group) = self.thread.group_mut(id) {
+            group.toggle_details(index);
+        }
+        cx.notify();
+    }
+
+    /// Gives item `index` of the group of turn `id` a list (tests: a regroup
+    /// item gets its list from a preview of the vault).
+    #[cfg(test)]
+    pub(crate) fn set_card_details(&mut self, id: u64, index: usize, lines: Vec<String>) {
+        if let Some(group) = self.thread.group_mut(id) {
+            group.items[index].details = lines;
+        }
+    }
+
     /// Run the ticked items of the group of turn `id`.
     fn confirm_card(&mut self, id: u64, cx: &mut Context<Self>) {
         session::confirm_group(&mut self.thread, Some(&self.vault), id, &self.tx);
@@ -1336,6 +1364,9 @@ impl AskView {
         let theme = theme::current(cx);
         let t = &*theme;
         let open = group.is_open();
+        // When one row has a mark, a row without one keeps an empty slot of
+        // the same width, so every row text starts in one column.
+        let any_mark = group.items.iter().any(|item| !item.details.is_empty());
         let rows = group.items.iter().enumerate().map(|(index, item)| {
             // `selected` here also means the turn list has the keyboard.
             let key: Option<SharedString> = match group.key_hint(index) {
@@ -1370,6 +1401,48 @@ impl AskView {
                     .child(text)
                     .into_any_element()
             };
+            // An item with a list shows `▸` (closed) or `▾` (open); a click on
+            // the mark opens or closes the list, a click on the row ticks.
+            let mark = (!item.details.is_empty()).then(|| {
+                let this = cx.entity().downgrade();
+                let (glyph, hover) = (if item.expanded { "▾" } else { "▸" }, theme::foreground(t));
+                div()
+                    .id(card_mark_id(id, index))
+                    .test_support()
+                    .role(Role::Button)
+                    .aria_label(if item.expanded {
+                        "Close the list"
+                    } else {
+                        "Open the list"
+                    })
+                    .w_3()
+                    .flex_none()
+                    .cursor_pointer()
+                    .text_color(theme::muted(t))
+                    .hover(move |style| style.text_color(hover))
+                    .child(glyph)
+                    .on_click(move |_, _, cx| {
+                        this.update(cx, |view, cx| view.toggle_card_details(id, index, cx))
+                            .ok();
+                    })
+                    .into_any_element()
+            });
+            let mark =
+                mark.or_else(|| any_mark.then(|| div().w_3().flex_none().into_any_element()));
+            let lines = item.expanded.then(|| {
+                item.details.iter().enumerate().map(|(line, text)| {
+                    let text: SharedString = text.clone().into();
+                    div()
+                        .id(card_detail_id(id, index, line))
+                        .test_support()
+                        .role(Role::ListItem)
+                        .aria_label(text.clone())
+                        .pl_5()
+                        .text_sm()
+                        .text_color(theme::muted(t))
+                        .child(text)
+                })
+            });
             div()
                 .flex()
                 .flex_row()
@@ -1385,7 +1458,16 @@ impl AskView {
                         None => slot.into_any_element(),
                     }
                 })
-                .child(div().flex_1().min_w_0().child(body))
+                .children(mark)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(body)
+                        .children(lines.into_iter().flatten()),
+                )
         });
         let hidden = (group.dropped > 0).then(|| {
             let note: SharedString = hidden_note(group.dropped).into();

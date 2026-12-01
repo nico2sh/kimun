@@ -60,11 +60,14 @@ Kimün refuses to overwrite, replace, append to, move, rename, or delete a note 
 
 ## Answer a question
 
-1. Call `wiki_catalogue`. It gives each page with its title, type, and summary. Choose the pages that fit the question.
-2. Read those pages with `show_note`. When you need more, follow their links with `get_outlinks`.
-3. Answer from the wiki. Put the page path next to each claim.
-4. If the wiki is silent or unclear, read the sources that the pages list. Say which part of the answer comes from a source and not from a page.
-5. If you find a gap or a mistake, tell the user, and offer to fix the wiki.
+1. For a question about a time, call `search_notes` with a date range first. If the question also names a topic, read the catalogue too.
+2. Call `wiki_catalogue` (`kimun wiki catalogue`). It gives each page with its title, type, and summary. If it gives an overview of groups, pick a group and call it again with `group` (`--group FOLDER`). Give the full folder path from the overview line, such as `/wiki/bees`.
+3. Read the pages that fit with `show_note`. Follow their links with `get_outlinks`.
+4. Run one search over the whole vault for what the pages do not cover. If a server is present, use `semantic_search`. If not, use `search_notes`.
+5. Read the sources that the pages list only to settle a doubt.
+6. Cite each page as `[[page]]`. If the name is not unique, write the full path in the link.
+7. Say which part of the answer comes from a source or an ordinary note.
+8. If you find a gap or a mistake, tell the user, and offer to fix the wiki.
 
 For the general method to search and read notes, use the `kimun-ask` skill.
 
@@ -82,6 +85,9 @@ Call `wiki_check` (`kimun wiki check`). Each line gives the level, the rule, the
 | `source_modified` | A source changed after it was saved. Tell the user. Read the new text and update the pages that cite it. |
 | `stale_page` | A source is newer than the page. Read the source, update the page, and set `updated` to today. |
 | `unstamped` | This is information only. Call `wiki_stamp` for a source that you trust. |
+| `catalogue_too_large` | This is information only. A group has more than 200 pages. See "Regroup the wiki". |
+| `long_summary` | This is information only. Shorten the summary to 200 characters or fewer. |
+| `missing_group_page` | This is information only. Create the group page, or add a `summary` to it. See "Regroup the wiki". |
 
 The check cannot find these problems. When you check, look for these:
 
@@ -91,6 +97,23 @@ The check cannot find these problems. When you check, look for these:
 - A topic that the sources cover and the wiki covers too thinly.
 
 Fix what you can. Report the rest to the user, with the page paths. Add an entry to the log for each check that led to changes.
+
+## Regroup the wiki
+
+A wiki of up to 200 pages is one flat list. A larger wiki is split into groups. A group is a subfolder of the wiki folder. A group page is the note `/wiki/FOLDER/FOLDER`. It has a `summary` and `updated`, and it links to each page of its group.
+
+For a `catalogue_too_large` finding, regroup the wiki:
+
+1. Read the catalogue. For a group, call `wiki_catalogue` with the group and a `limit` larger than the page count of the group. Then the list holds every page of the group, and the regroup covers each one. Propose the folders and a summary for each one to the user. Wait for the user to agree.
+2. Call `move_note` for each page that changes folder. Links to a moved page keep working.
+3. Call `create_note` for each group page. Give it a `summary` and `updated`, and link each page of its group.
+
+Rules:
+
+- Folders never nest. A group is one folder below the wiki folder.
+- Never delete an old group page. If a split replaces it, move it to the top of the wiki.
+- Never merge groups back unless the user asks.
+- After the first regroup, put each new page in the folder of its topic. Link it from the group page.
 
 ## Report
 

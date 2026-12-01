@@ -227,7 +227,7 @@ pub async fn run(
     // adds no block.
     let lint = lint.map(|l| l.clone().capped());
     let ingest = ingest.map(|i| i.clone().capped());
-    let vault_context = vault_context.map(|c| {
+    let mut vault_context = vault_context.map(|c| {
         let mut c = c.clone().capped();
         if lint.is_some() {
             // The lint run is fresher than the cached check summary.
@@ -235,6 +235,9 @@ pub async fn run(
         }
         c
     });
+    // The catalogue is for the `wiki_catalogue` tool alone: it never goes in
+    // the prompt, and an otherwise empty context still carries it.
+    let catalogue = vault_context.as_mut().and_then(|c| c.catalogue.take());
     let vault_context = vault_context.as_ref().filter(|c| !c.is_empty());
     let system = system_prompt(
         today,
@@ -249,9 +252,9 @@ pub async fn run(
     let mut messages = history_messages(history);
     messages.push(ChatMessage::User(first_message(question, history, &first)));
 
-    let specs = tool_specs(allow_actions);
+    let specs = tool_specs(allow_actions, catalogue.is_some());
     let mut queued: Vec<Proposal> = Vec::new();
-    let runner = ToolRunner::new(rag, collection);
+    let runner = ToolRunner::new(rag, collection).with_catalogue(catalogue.as_ref());
     let mut rounds = 0;
     let mut malformed_in_a_row = 0;
     // A lint or ingest run reads many pages. After the read rounds it keeps offering
@@ -732,14 +735,14 @@ macro_rules! propose_rules {
 /// explain-only rules.
 macro_rules! lint_first_sentence {
     () => {
-        "Propose a fix only for the rules missing_property, orphan, unresolved_link, unstamped and ambiguous_link, and only through propose_action, and only explain the findings of stale_page, source_modified, missing_source and every other rule."
+        "Propose a fix only for the rules missing_property, orphan, unresolved_link, unstamped, ambiguous_link, catalogue_too_large, long_summary and missing_group_page, and only through propose_action, and only explain the findings of stale_page, source_modified, missing_source and every other rule."
     };
 }
 
 /// The sentence of [`LINT_ACTION_INSTRUCTIONS`] that lists the call kinds.
 macro_rules! lint_kinds_sentence {
     () => {
-        "Call propose_action with these kinds: set_property for missing_property, append_note for orphan to add a link to the page on an index page, stamp_sources for unstamped, and revise_note for ambiguous_link to change the link text when you are sure which note was meant."
+        "Call propose_action with these kinds: set_property for missing_property, append_note for orphan to add a link to the page on its group page or a parent page, stamp_sources for unstamped, and revise_note for ambiguous_link to change the link text when you are sure which note was meant, regroup for catalogue_too_large to split the wiki into subfolders, set_property for long_summary to write a shorter summary, create_note for missing_group_page to create a missing group page, and set_property for missing_group_page to set the summary of a group page that has none."
     };
 }
 
@@ -887,7 +890,7 @@ fn declaration_lines(ctx: &VaultContext) -> String {
 /// The wiki variant of the ingest rules.
 fn ingest_wiki_actions(ctx: &VaultContext) -> String {
     format!(
-        "{}Follow the schema note. Update the pages that the source touches: call propose_action with kind revise_note, or with kind append_note. Create a page for a new concept: call propose_action with kind create_note. On a page that you create, write sources in the text of the page, with the new source in it. Write each item of sources as quoted text, for example \"[[name]]\", using the link in the source block. On an existing page that the source touches, call propose_action with kind add_to_list, key sources, and the link as the item, for example [[name]], without quote marks. Never call propose_action with kind set_property for sources, because it replaces the whole list. Set updated to today on every page that you touch. Add each new page to the index. Add a line to the log note named above. Never write into the sources folder. Search for related pages first, then read at most the pages that you need. Before you propose a change, check which pages already cite the source, and propose only what is missing. If the source needs more than 15 actions, propose the most important 15 and say what is left. {REVISE_RULE}",
+        "{}Follow the schema note. Update the pages that the source touches: call propose_action with kind revise_note, or with kind append_note. Create a page for a new concept: call propose_action with kind create_note. On a page that you create, write sources in the text of the page, with the new source in it. Write each item of sources as quoted text, for example \"[[name]]\", using the link in the source block. On an existing page that the source touches, call propose_action with kind add_to_list, key sources, and the link as the item, for example [[name]], without quote marks. Never call propose_action with kind set_property for sources, because it replaces the whole list. Set updated to today on every page that you touch. On a page that you create, write a summary property that names what the page covers. The wiki has no index note, because Kimün lists the pages by their summaries, so never create one. Follow the schema note on where a page goes. When a new page goes into a subfolder, link it from the group page of that subfolder. Add a line to the log note named above. Never write into the sources folder. Search for related pages first, then read at most the pages that you need. Before you propose a change, check which pages already cite the source, and propose only what is missing. If the source needs more than 15 actions, propose the most important 15 and say what is left. {REVISE_RULE}",
         declaration_lines(ctx)
     )
 }
@@ -2503,6 +2506,7 @@ mod tests {
                     path: "/wiki-folder/bees.md".into(),
                 }],
             }),
+            catalogue: None,
         }
     }
 
@@ -3072,16 +3076,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_wiki_variant_names_the_schema_the_index_and_the_log() {
+    async fn the_wiki_variant_names_the_schema_the_summary_and_the_log() {
         let ctx = wiki_with_log();
         let system = system_with_ingest(Some(&ctx), true, &ingest_source()).await;
         assert!(system.contains("Follow the schema note"), "{system}");
         assert!(system.contains("/wiki-folder/schema.md"), "{system}");
         assert!(system.contains("/wiki-folder/log.md"), "{system}");
         assert!(
-            system.contains("Add each new page to the index"),
+            system.contains("write a summary property that names what the page covers"),
             "{system}"
         );
+        assert!(!system.contains("to the index"), "{system}");
+        assert!(
+            system.contains("Follow the schema note on where a page goes"),
+            "{system}"
+        );
+        assert!(system.contains("link it from the group page"), "{system}");
         assert!(system.contains("kind revise_note"), "{system}");
         assert!(
             system.contains("check which pages already cite the source"),
@@ -3096,6 +3106,22 @@ mod tests {
         assert!(system.contains("/sources"), "{system}");
         assert!(system.contains("more than 15 actions"), "{system}");
         assert!(system.contains("sources, updated"), "{system}");
+    }
+
+    #[test]
+    fn the_lint_kinds_cover_the_group_rules() {
+        for part in [
+            "regroup for catalogue_too_large",
+            "set_property for long_summary",
+            "create_note for missing_group_page to create a missing group page",
+            "set_property for missing_group_page to set the summary of a group page that has none",
+            "on its group page or a parent page",
+        ] {
+            assert!(LINT_KINDS_SENTENCE.contains(part), "{part}");
+        }
+        for rule in ["catalogue_too_large", "long_summary", "missing_group_page"] {
+            assert!(LINT_FIRST_SENTENCE.contains(rule), "{rule}");
+        }
     }
 
     /// Compare `actual` with the fixture `prompt_snapshots/<name>.txt`. Set

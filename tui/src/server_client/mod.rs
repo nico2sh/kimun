@@ -725,6 +725,7 @@ mod tests {
             },
             schema: Some("Pages are short.".into()),
             check: None,
+            catalogue: None,
         };
         let body = answer_request(
             "v",
@@ -761,6 +762,7 @@ mod tests {
             },
             schema: None,
             check: None,
+            catalogue: None,
         };
         let report = LintReport {
             notes_checked: 1,

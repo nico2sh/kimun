@@ -239,6 +239,9 @@ fn rule_and_severity_names_match_their_json() {
         WikiRule::SourceModified,
         WikiRule::StalePage,
         WikiRule::Unstamped,
+        WikiRule::CatalogueTooLarge,
+        WikiRule::LongSummary,
+        WikiRule::MissingGroupPage,
     ];
     for rule in rules {
         assert_eq!(serde_json::to_value(rule).unwrap(), rule.as_str());

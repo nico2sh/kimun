@@ -7,15 +7,17 @@ use clap::Subcommand;
 use color_eyre::eyre::Result;
 use kimun_core::nfs::VaultPath;
 use kimun_core::{
-    Catalogue, NoteVault, Severity, StampReport, WikiInitOptions, WikiInitReport, WikiReport,
+    CATALOGUE_CAP, CATALOGUE_SUMMARY_CHARS, CatalogueGroup, CatalogueView, NoteVault, Severity,
+    StampReport, WikiInitOptions, WikiInitReport, WikiReport,
 };
 
 use crate::cli::output::OutputFormat;
 use crate::cli::{CheckFailed, UserError};
 use crate::clip::{ClipFailure, ClipOutcome, FetchPolicy, clip_url, thin_page_warning};
 
-/// The widest a summary gets in the text listing, in characters.
-const SUMMARY_WIDTH: usize = 100;
+/// The widest a summary gets in the text listing, in characters. Core cuts
+/// summaries at the same width, so this only flattens them onto one line.
+const SUMMARY_WIDTH: usize = CATALOGUE_SUMMARY_CHARS;
 
 #[derive(Subcommand)]
 pub enum WikiSubcommand {
@@ -33,11 +35,15 @@ pub enum WikiSubcommand {
         #[arg(long, value_enum, default_value = "text")]
         format: OutputFormat,
     },
-    /// List the wiki pages with their title, type and summary
+    /// List the wiki pages with their title, type and summary. A wiki with
+    /// more pages than the limit gives an overview of its groups instead
     Catalogue {
         /// Most pages to list
-        #[arg(long, default_value_t = 200)]
+        #[arg(long, default_value_t = CATALOGUE_CAP)]
         limit: usize,
+        /// List the pages of one group, a folder under the wiki folder
+        #[arg(long, value_name = "FOLDER")]
+        group: Option<String>,
         #[arg(long, value_enum, default_value = "text")]
         format: OutputFormat,
     },
@@ -75,16 +81,17 @@ pub async fn run(subcommand: WikiSubcommand, vault: &NoteVault) -> Result<()> {
             }
             Ok(())
         }
-        WikiSubcommand::Catalogue { limit, format } => {
-            let catalogue = vault.wiki_catalogue(limit).await?;
+        WikiSubcommand::Catalogue {
+            limit,
+            group,
+            format,
+        } => {
+            let group = group.as_deref().map(VaultPath::new);
+            let view = vault.wiki_catalogue(group.as_ref(), limit).await?;
             match format {
-                OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&catalogue)?),
-                OutputFormat::Text => print!("{}", catalogue_text(&catalogue)),
-                OutputFormat::Paths => {
-                    for e in &catalogue.entries {
-                        println!("{}", e.path.to_bare_string());
-                    }
-                }
+                OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&view)?),
+                OutputFormat::Text => print!("{}", group_catalogue_text(&view, group.as_ref())),
+                OutputFormat::Paths => print!("{}", catalogue_paths(&view)),
             }
             Ok(())
         }
@@ -201,29 +208,91 @@ fn one_line(summary: &str) -> String {
     format!("{}...", cut.trim_end())
 }
 
-pub(crate) fn catalogue_text(catalogue: &Catalogue) -> String {
-    let mut out = String::new();
-    for e in &catalogue.entries {
-        let summary = e.summary.as_deref().map(one_line).unwrap_or_default();
-        let page_type = e.page_type.as_deref().map(one_line).unwrap_or_default();
-        // An empty type keeps its column so summaries line up. The line
-        // itself never ends in spaces.
-        let line = format!(
-            "{}  {}  {}  {}",
-            e.path.to_bare_string(),
-            one_line(&e.title),
-            page_type,
-            summary
-        );
-        out.push_str(line.trim_end());
-        out.push('\n');
+/// [`catalogue_text`] of a call for `group`. A group call that finds no
+/// page says so, because a wrong or missing folder lists nothing.
+pub(crate) fn group_catalogue_text(view: &CatalogueView, group: Option<&VaultPath>) -> String {
+    match (view, group) {
+        (CatalogueView::Pages(c), Some(group)) if c.total == 0 => {
+            format!("No pages in group {group}.\n")
+        }
+        _ => catalogue_text(view),
     }
-    let more = catalogue.total.saturating_sub(catalogue.entries.len());
-    if more > 0 {
-        let noun = if more == 1 { "page" } else { "pages" };
-        out.push_str(&format!("{more} more {noun}\n"));
+}
+
+/// One page per line, or one group per line for the overview.
+pub(crate) fn catalogue_text(view: &CatalogueView) -> String {
+    match view {
+        CatalogueView::Pages(catalogue) => {
+            let mut out = String::new();
+            for e in &catalogue.entries {
+                let summary = e.summary.as_deref().map(one_line).unwrap_or_default();
+                let page_type = e.page_type.as_deref().map(one_line).unwrap_or_default();
+                // An empty type keeps its column so summaries line up. The line
+                // itself never ends in spaces.
+                let line = format!(
+                    "{}  {}  {}  {}",
+                    e.path.to_bare_string(),
+                    one_line(&e.title),
+                    page_type,
+                    summary
+                );
+                out.push_str(line.trim_end());
+                out.push('\n');
+            }
+            let shown = catalogue.entries.len();
+            if catalogue.total > shown {
+                out.push_str(&format!("{shown} of {} pages shown\n", catalogue.total));
+            }
+            out
+        }
+        CatalogueView::Overview { groups, total } => {
+            let mut out = String::new();
+            for g in groups {
+                out.push_str(&group_line(g));
+                out.push('\n');
+            }
+            out.push_str(&format!(
+                "{} in {}. List one group with the group argument.\n",
+                count(*total, "page", "pages"),
+                count(groups.len(), "group", "groups"),
+            ));
+            out
+        }
     }
-    out
+}
+
+/// `group <folder>  <n> pages  <summary or sample titles>`
+fn group_line(g: &CatalogueGroup) -> String {
+    let detail = match &g.summary {
+        Some(summary) => one_line(summary),
+        None if g.sample_titles.is_empty() => String::new(),
+        None => {
+            let titles: Vec<String> = g.sample_titles.iter().map(|t| one_line(t)).collect();
+            format!("titles: {}", titles.join(", "))
+        }
+    };
+    let line = format!(
+        "group {}  {}  {}",
+        g.folder.to_bare_string(),
+        count(g.pages, "page", "pages"),
+        detail
+    );
+    line.trim_end().to_string()
+}
+
+/// The page paths, or the group folders for the overview.
+fn catalogue_paths(view: &CatalogueView) -> String {
+    match view {
+        CatalogueView::Pages(c) => c
+            .entries
+            .iter()
+            .map(|e| format!("{}\n", e.path.to_bare_string()))
+            .collect(),
+        CatalogueView::Overview { groups, .. } => groups
+            .iter()
+            .map(|g| format!("{}\n", g.folder.to_bare_string()))
+            .collect(),
+    }
 }
 
 pub(crate) fn stamp_text(report: &StampReport) -> String {
@@ -244,7 +313,7 @@ pub(crate) fn stamp_text(report: &StampReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kimun_core::{CatalogueEntry, WikiFinding, WikiRule};
+    use kimun_core::{Catalogue, CatalogueEntry, WikiFinding, WikiRule};
 
     fn finding(severity: Severity) -> WikiFinding {
         WikiFinding {
@@ -340,12 +409,69 @@ mod tests {
     }
 
     #[test]
-    fn catalogue_more_line_uses_the_singular_for_one() {
-        let c = Catalogue {
-            entries: vec![],
+    fn a_cut_list_says_how_many_pages_it_shows() {
+        let c = pages(vec![entry(None, None), entry(None, None)], 340);
+        let text = catalogue_text(&c);
+        assert_eq!(text.lines().last(), Some("2 of 340 pages shown"));
+        // A whole list has no such line.
+        let whole = pages(vec![entry(None, None)], 1);
+        assert!(!catalogue_text(&whole).contains("shown"));
+    }
+
+    fn group(folder: &str, summary: Option<&str>, pages: usize, titles: &[&str]) -> CatalogueGroup {
+        CatalogueGroup {
+            folder: VaultPath::new(folder),
+            group_page: None,
+            summary: summary.map(str::to_string),
+            pages,
+            sample_titles: titles.iter().map(|t| t.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn the_overview_shows_the_summary_or_the_titles_of_each_group() {
+        let view = CatalogueView::Overview {
+            groups: vec![
+                group("/wiki", None, 2, &["A", "B"]),
+                group("/wiki/bees", Some("All about bees"), 2, &[]),
+            ],
+            total: 5,
+        };
+        assert_eq!(
+            catalogue_text(&view),
+            "group /wiki  2 pages  titles: A, B\n\
+             group /wiki/bees  2 pages  All about bees\n\
+             5 pages in 2 groups. List one group with the group argument.\n"
+        );
+        assert_eq!(catalogue_paths(&view), "/wiki\n/wiki/bees\n");
+    }
+
+    #[test]
+    fn the_overview_uses_the_singular_and_has_no_trailing_spaces() {
+        let view = CatalogueView::Overview {
+            groups: vec![group("/wiki", None, 1, &[])],
             total: 1,
         };
-        assert_eq!(catalogue_text(&c), "1 more page\n");
+        assert_eq!(
+            catalogue_text(&view),
+            "group /wiki  1 page\n1 page in 1 group. List one group with the group argument.\n"
+        );
+    }
+
+    fn pages(entries: Vec<CatalogueEntry>, total: usize) -> CatalogueView {
+        CatalogueView::Pages(Catalogue { entries, total })
+    }
+
+    #[test]
+    fn an_empty_group_call_says_that_the_group_has_no_pages() {
+        let empty = pages(vec![], 0);
+        let group = VaultPath::new("/wiki/nope");
+        assert_eq!(
+            group_catalogue_text(&empty, Some(&group)),
+            "No pages in group /wiki/nope.\n"
+        );
+        // A wiki call with no pages still prints nothing.
+        assert_eq!(group_catalogue_text(&empty, None), "");
     }
 
     #[test]
@@ -354,12 +480,14 @@ mod tests {
             entries: vec![
                 CatalogueEntry {
                     path: VaultPath::new("/wiki/a.md"),
+                    group: VaultPath::new("/wiki"),
                     title: "A".into(),
                     summary: Some("first".into()),
                     page_type: Some("concept".into()),
                 },
                 CatalogueEntry {
                     path: VaultPath::new("/wiki/b.md"),
+                    group: VaultPath::new("/wiki"),
                     title: "B".into(),
                     summary: Some("second".into()),
                     page_type: None,
@@ -368,7 +496,7 @@ mod tests {
             total: 2,
         };
         assert_eq!(
-            catalogue_text(&c),
+            catalogue_text(&CatalogueView::Pages(c)),
             "/wiki/a  A  concept  first\n/wiki/b  B    second\n"
         );
     }
@@ -392,18 +520,23 @@ mod tests {
         let c = Catalogue {
             entries: vec![CatalogueEntry {
                 path: VaultPath::new("/wiki/a.md"),
+                group: VaultPath::new("/wiki"),
                 title: "A".into(),
                 summary: Some("first\nsecond".into()),
                 page_type: None,
             }],
             total: 1,
         };
-        assert_eq!(catalogue_text(&c), "/wiki/a  A    first second\n");
+        assert_eq!(
+            catalogue_text(&CatalogueView::Pages(c)),
+            "/wiki/a  A    first second\n"
+        );
     }
 
     fn entry(summary: Option<&str>, page_type: Option<&str>) -> CatalogueEntry {
         CatalogueEntry {
             path: VaultPath::new("/wiki/a.md"),
+            group: VaultPath::new("/wiki"),
             title: "A".into(),
             summary: summary.map(str::to_string),
             page_type: page_type.map(str::to_string),
@@ -422,7 +555,7 @@ mod tests {
                 entries: vec![entry(summary, page_type)],
                 total: 1,
             };
-            let text = catalogue_text(&c);
+            let text = catalogue_text(&CatalogueView::Pages(c));
             for line in text.lines() {
                 assert_eq!(line, line.trim_end(), "{summary:?} {page_type:?}");
             }
@@ -431,13 +564,16 @@ mod tests {
             entries: vec![entry(None, Some("concept"))],
             total: 1,
         };
-        assert_eq!(catalogue_text(&c), "/wiki/a  A  concept\n");
+        assert_eq!(
+            catalogue_text(&CatalogueView::Pages(c)),
+            "/wiki/a  A  concept\n"
+        );
     }
 
     #[test]
     fn one_line_truncates_at_a_multi_byte_character_without_panicking() {
         // Three bytes per character.
-        let three = "\u{20ac}".repeat(200);
+        let three = "\u{20ac}".repeat(300);
         let out = one_line(&three);
         assert_eq!(out.chars().count(), SUMMARY_WIDTH);
         assert!(out.ends_with("..."));

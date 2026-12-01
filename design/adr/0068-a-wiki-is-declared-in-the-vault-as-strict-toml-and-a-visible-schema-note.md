@@ -51,3 +51,15 @@ Most of the value depends on Kimün knowing which folder holds sources and which
 - The binary gains one HTML-to-markdown dependency in `kimun-notes`.
 - The skill `kimun-wiki` and the docs page describe tools that exist, so they come after the tools.
 - A vault that is not a wiki sees no change in any frontend.
+
+## Amendment, 2026-12-01: catalogue groups and the regroup
+
+The catalogue stays generated, as decision 10 says. The `summary` of each page is its index entry, so no index note is needed. A fixed cap hides pages from a large wiki, so the catalogue now has groups. The full design is in `design/specs/2026-12-01-wiki-query-design.md`.
+
+1. **Caps.** The catalogue shows at most 200 entries. It cuts each summary at 200 characters, and a cut list says how many entries it shows.
+2. **Groups by folder.** A group is the pages of one subfolder of the wiki folder. The pages at the top of the wiki folder form one more group. The `type` property does not define groups, because it is optional and written in free text.
+3. **Flat or overview.** A wiki under the cap gives one flat list. A larger wiki gives an overview of the groups, and a second call gives the entries of one group. No setting controls this.
+4. **Group pages.** Each subfolder has a group page with the name of the folder. Its `summary` says what the group holds, and its text links each page of the group. The overview shows that summary. A group page needs `summary` and `updated` only, because it has no sources.
+5. **New info findings.** `catalogue_too_large` marks a group over the cap, and the top of a flat wiki counts as one group. Other findings mark a summary over 200 characters, a subfolder with no group page, and a group page with no `summary`.
+6. **The regroup.** The finding leads to a move of pages into subfolders by topic, with a group page for each new folder. A large subfolder splits into sibling subfolders, never into nested ones. Its old group page moves to the top of the wiki as a parent page and is never deleted. Kimün never merges groups back.
+7. **Where a page goes.** The default schema note keeps pages at the top of a flat wiki. After a regroup, it puts each page in the subfolder of its topic.

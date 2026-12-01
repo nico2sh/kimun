@@ -113,6 +113,19 @@ impl<'a> NoteRename<'a> {
         Ok(())
     }
 
+    /// The notes other than `from` whose text a rename of `from` to `to`
+    /// would change: the scout and prepare stages without a backup, a lock
+    /// or a write. The renamed note's own self-links are not counted.
+    pub(crate) async fn changed_notes(
+        self,
+        from: &VaultPath,
+        to: &VaultPath,
+    ) -> Result<Vec<VaultPath>, VaultError> {
+        let scouted = self.scout(from, to).await?;
+        let (_, updates) = scouted.rewrites().await?;
+        Ok(updates.into_iter().map(|(path, _)| path).collect())
+    }
+
     /// Every note but `from` and `to` named like either, canonical: what
     /// the pure link rewriter needs to know about the vault.
     async fn namesakes(
@@ -191,13 +204,10 @@ impl<'a> Scouted<'a> {
         &self.victims
     }
 
-    /// Stage 3: read every victim and rewrite its links to `from` in memory,
-    /// keeping only the ones whose content actually changed; then take a
-    /// fail-closed backup of each changed victim plus the source (its
-    /// self-links are rewritten at the new path during commit). I/O is
-    /// concurrency-bounded. No filesystem mutation happens here — a failure
-    /// aborts the rename cleanly.
-    async fn prepare(self) -> Result<Prepared<'a>, VaultError> {
+    /// Reads every victim and rewrites its links to `from` in memory. Returns
+    /// the namesakes the rewriter used and the victims whose text changed,
+    /// with their new text. I/O is concurrency-bounded. Writes nothing.
+    async fn rewrites(&self) -> Result<(Vec<VaultPath>, Vec<(VaultPath, String)>), VaultError> {
         let Self {
             base,
             from,
@@ -208,11 +218,11 @@ impl<'a> Scouted<'a> {
         // The index facts the pure rewriter needs: every other note named
         // like `from` or `to`, so it can tell a link that led to `from` alone
         // from an ambiguous one, and write `to` by a suffix naming it alone.
-        let namesakes = base.namesakes(&from, &to).await?;
+        let namesakes = base.namesakes(from, to).await?;
         let workspace = base.workspace_path;
-        let updates: Vec<(VaultPath, String)> = run_bounded(victims.into_iter().map(|path| {
-            let from = &from;
-            let to = &to;
+        // Owned paths: a closure over `&VaultPath` makes the future fail the
+        // `Send` check of callers that spawn a rename.
+        let updates: Vec<(VaultPath, String)> = run_bounded(victims.iter().cloned().map(|path| {
             let namesakes = &namesakes;
             async move {
                 let text = nfs::load_note(workspace, &path).await?;
@@ -225,6 +235,18 @@ impl<'a> Scouted<'a> {
         .into_iter()
         .flatten()
         .collect();
+        Ok((namesakes, updates))
+    }
+
+    /// Stage 3: read every victim and rewrite its links to `from` in memory,
+    /// keeping only the ones whose content actually changed; then take a
+    /// fail-closed backup of each changed victim plus the source (its
+    /// self-links are rewritten at the new path during commit). I/O is
+    /// concurrency-bounded. No filesystem mutation happens here — a failure
+    /// aborts the rename cleanly.
+    async fn prepare(self) -> Result<Prepared<'a>, VaultError> {
+        let (namesakes, updates) = self.rewrites().await?;
+        let Self { base, from, to, .. } = self;
 
         // Back up the pre-rewrite content of every note this rename will
         // modify — the changed victims, plus the source itself. Done before
@@ -411,6 +433,26 @@ mod tests {
                 VaultPath::new("/renamed.md")
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn changed_notes_lists_the_rewritten_victims_and_writes_nothing() {
+        let f = Fixture::new().await;
+        let target = f.note("/wiki/hive.md", "# Hive\nSee [[hive]].").await;
+        f.note("/notes/day.md", "See [[/wiki/hive]].").await;
+        f.note("/notes/other.md", "See [[hive]].").await;
+
+        let changed = f
+            .rename(true)
+            .changed_notes(&target, &VaultPath::new("/wiki/bees/hive.md"))
+            .await
+            .unwrap();
+
+        // A move that keeps a unique name rewrites no name link.
+        assert_eq!(changed, vec![VaultPath::new("/notes/day.md")]);
+        assert!(f.ws.join("wiki").join("hive.md").exists());
+        assert_eq!(f.text("/notes/day.md").await, "See [[/wiki/hive]].");
+        assert!(!backups_dir(&f.ws).exists());
     }
 
     fn backups_dir(ws: &SystemPath) -> std::path::PathBuf {

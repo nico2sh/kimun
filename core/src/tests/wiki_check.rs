@@ -534,3 +534,180 @@ async fn empty_updated_counts_as_missing() {
     assert_eq!(missing.len(), 1, "{:?}", report.findings);
     assert!(missing[0].message.contains("updated"));
 }
+
+fn summary_page(summary: &str) -> String {
+    format!("---\nsummary: {summary}\nsources: []\nupdated: 2026-01-01\n---\nBody.\n")
+}
+
+#[tokio::test]
+async fn a_flat_wiki_over_the_cap_has_one_catalogue_too_large_finding() {
+    let (_d, vault) = vault_with(true).await;
+    for i in 0..201 {
+        add(
+            &vault,
+            &format!("/wiki/p{i}.md"),
+            &page("[]", "2026-01-01", "x"),
+        )
+        .await;
+    }
+    let report = vault.wiki_check().await.unwrap();
+    let found = of_rule(&report, WikiRule::CatalogueTooLarge);
+    assert_eq!(paths(&found), vec![VaultPath::new("/wiki")]);
+    assert_eq!(found[0].severity, Severity::Info);
+    assert!(found[0].message.contains("201") && found[0].message.contains("200"));
+}
+
+#[tokio::test]
+async fn a_large_group_has_a_catalogue_too_large_finding_on_its_folder() {
+    let (_d, vault) = vault_with(true).await;
+    add(&vault, "/wiki/bees/bees.md", &summary_page("Bees.")).await;
+    for i in 0..201 {
+        add(
+            &vault,
+            &format!("/wiki/bees/p{i}.md"),
+            &page("[]", "2026-01-01", "x"),
+        )
+        .await;
+    }
+    let report = vault.wiki_check().await.unwrap();
+    let found = of_rule(&report, WikiRule::CatalogueTooLarge);
+    assert_eq!(paths(&found), vec![VaultPath::new("/wiki/bees")]);
+}
+
+#[tokio::test]
+async fn a_group_at_the_cap_is_not_too_large() {
+    let (_d, vault) = vault_with(true).await;
+    add(&vault, "/wiki/bees/bees.md", &summary_page("Bees.")).await;
+    for i in 0..200 {
+        add(
+            &vault,
+            &format!("/wiki/bees/p{i}.md"),
+            &page("[]", "2026-01-01", "x"),
+        )
+        .await;
+    }
+    let report = vault.wiki_check().await.unwrap();
+    assert!(of_rule(&report, WikiRule::CatalogueTooLarge).is_empty());
+}
+
+#[tokio::test]
+async fn a_summary_over_200_characters_is_long_summary() {
+    let (_d, vault) = vault_with(true).await;
+    add(&vault, "/wiki/long.md", &summary_page(&"é".repeat(201))).await;
+    add(&vault, "/wiki/exact.md", &summary_page(&"é".repeat(200))).await;
+    let report = vault.wiki_check().await.unwrap();
+    let found = of_rule(&report, WikiRule::LongSummary);
+    assert_eq!(paths(&found), vec![VaultPath::new("/wiki/long.md")]);
+    assert_eq!(found[0].severity, Severity::Info);
+}
+
+#[tokio::test]
+async fn a_subfolder_without_a_group_page_is_missing_group_page() {
+    let (_d, vault) = vault_with(true).await;
+    add(&vault, "/wiki/bees/hive.md", &page("[]", "2026-01-01", "x")).await;
+    let report = vault.wiki_check().await.unwrap();
+    let found = of_rule(&report, WikiRule::MissingGroupPage);
+    assert_eq!(paths(&found), vec![VaultPath::new("/wiki/bees")]);
+    assert_eq!(found[0].severity, Severity::Info);
+}
+
+#[tokio::test]
+async fn a_group_page_without_summary_is_missing_group_page() {
+    let (_d, vault) = vault_with(true).await;
+    add(
+        &vault,
+        "/wiki/bees/bees.md",
+        "---\nupdated: 2026-01-01\n---\nBody.\n",
+    )
+    .await;
+    let report = vault.wiki_check().await.unwrap();
+    let found = of_rule(&report, WikiRule::MissingGroupPage);
+    assert_eq!(paths(&found), vec![VaultPath::new("/wiki/bees/bees.md")]);
+    assert!(of_rule(&report, WikiRule::MissingProperty).is_empty());
+}
+
+#[tokio::test]
+async fn a_group_page_without_updated_is_missing_property() {
+    let (_d, vault) = vault_with(true).await;
+    add(
+        &vault,
+        "/wiki/bees/bees.md",
+        "---\nsummary: Bees.\n---\nBody.\n",
+    )
+    .await;
+    let report = vault.wiki_check().await.unwrap();
+    assert_eq!(of_rule(&report, WikiRule::MissingProperty).len(), 1);
+}
+
+#[tokio::test]
+async fn a_group_page_needs_no_sources() {
+    let (_d, vault) = vault_with(true).await;
+    add(
+        &vault,
+        "/wiki/bees/bees.md",
+        "---\nsummary: Bees.\nupdated: 2026-01-01\n---\nBody.\n",
+    )
+    .await;
+    let report = vault.wiki_check().await.unwrap();
+    assert!(of_rule(&report, WikiRule::MissingProperty).is_empty());
+}
+
+#[tokio::test]
+async fn a_group_page_is_never_an_orphan() {
+    let (_d, vault) = vault_with(true).await;
+    add(
+        &vault,
+        "/wiki/bees/bees.md",
+        "---\nsummary: Bees.\nupdated: 2026-01-01\n---\nSee [[hive]].\n",
+    )
+    .await;
+    add(&vault, "/wiki/bees/hive.md", &page("[]", "2026-01-01", "x")).await;
+    let report = vault.wiki_check().await.unwrap();
+    let orphans = of_rule(&report, WikiRule::Orphan);
+    assert!(!paths(&orphans).contains(&VaultPath::new("/wiki/bees/bees.md")));
+}
+
+#[tokio::test]
+async fn the_new_rules_do_not_count_as_problems() {
+    let (_d, vault) = vault_with(true).await;
+    add(
+        &vault,
+        "/wiki/bees/bees.md",
+        &summary_page(&"x".repeat(201)),
+    )
+    .await;
+    add(
+        &vault,
+        "/wiki/wasps/hive.md",
+        &page("[]", "2026-01-01", "x"),
+    )
+    .await;
+    let report = vault.wiki_check().await.unwrap();
+    assert!(!of_rule(&report, WikiRule::LongSummary).is_empty());
+    assert!(!of_rule(&report, WikiRule::MissingGroupPage).is_empty());
+    let new_only = report
+        .findings
+        .iter()
+        .filter(|f| {
+            matches!(
+                f.rule,
+                WikiRule::LongSummary | WikiRule::MissingGroupPage | WikiRule::CatalogueTooLarge
+            )
+        })
+        .count();
+    assert!(new_only >= 2);
+    let non_info = report
+        .findings
+        .iter()
+        .filter(|f| f.severity != Severity::Info)
+        .count();
+    assert_eq!(report.problems(), non_info);
+    assert!(report
+        .findings
+        .iter()
+        .filter(|f| f.severity == Severity::Problem)
+        .all(|f| !matches!(
+            f.rule,
+            WikiRule::LongSummary | WikiRule::MissingGroupPage | WikiRule::CatalogueTooLarge
+        )));
+}

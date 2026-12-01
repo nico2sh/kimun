@@ -49,12 +49,34 @@ pub enum Proposal {
         key: String,
         item: String,
     },
+    /// Splits the wiki into groups: each folder gets its pages and a summary,
+    /// and the optional parent gets a group page.
+    Regroup {
+        folders: Vec<RegroupFolderWire>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent: Option<RegroupParentWire>,
+    },
+}
+
+/// One folder of a regroup: its summary and the pages that move into it.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct RegroupFolderWire {
+    pub folder: String,
+    pub summary: String,
+    pub pages: Vec<String>,
+}
+
+/// The group page of the folder that holds the new folders.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct RegroupParentWire {
+    pub group_page: String,
+    pub summary: String,
 }
 
 impl Proposal {
     /// The `kind` names, in the order the tool schema offers them. A test
     /// checks that serde knows each one.
-    pub const KINDS: [&'static str; 8] = [
+    pub const KINDS: [&'static str; 9] = [
         "create_note",
         "append_note",
         "rename_note",
@@ -63,6 +85,7 @@ impl Proposal {
         "revise_note",
         "stamp_sources",
         "add_to_list",
+        "regroup",
     ];
 
     /// Every note path the action touches.
@@ -76,6 +99,17 @@ impl Proposal {
             | Proposal::AddToList { path, .. } => vec![path],
             Proposal::StampSources => vec![],
             Proposal::RenameNote { from, to } => vec![from, to],
+            Proposal::Regroup { folders, parent } => {
+                let mut all: Vec<&str> = Vec::new();
+                for f in folders {
+                    all.push(&f.folder);
+                    all.extend(f.pages.iter().map(String::as_str));
+                }
+                if let Some(p) = parent {
+                    all.push(&p.group_page);
+                }
+                all
+            }
         }
     }
 }
@@ -94,7 +128,7 @@ fn inside(path: &str, folder: &str) -> bool {
 
 impl Proposal {
     /// Where the action sorts in a stretch: creates first, revises last. A
-    /// revise comes last because a failed revise stops the group. A rename is
+    /// revise comes last because a failed revise stops the group. A rename or a regroup is
     /// a barrier and never sorts, so its rank is not used.
     fn rank(&self) -> u8 {
         match self {
@@ -105,20 +139,26 @@ impl Proposal {
             | Proposal::RemoveProperty { .. }
             | Proposal::StampSources => 1,
             Proposal::ReviseNote { .. } => 2,
-            Proposal::RenameNote { .. } => 1,
+            Proposal::RenameNote { .. } | Proposal::Regroup { .. } => 1,
         }
+    }
+
+    /// A barrier keeps its place and nothing sorts across it: it changes
+    /// which path the later actions mean.
+    fn is_barrier(&self) -> bool {
+        matches!(self, Proposal::RenameNote { .. } | Proposal::Regroup { .. })
     }
 }
 
 /// Sorts the actions by kind (create, then append, add, set, remove and stamp,
-/// then revise), keeping the model's order inside one rank. A rename keeps its
-/// place and nothing moves across it, because a rename changes which path the
-/// later actions mean: each stretch between two renames is sorted on its own.
+/// then revise), keeping the model's order inside one rank. A rename or a regroup
+/// keeps its place and nothing moves across it, because it changes which path the
+/// later actions mean: each stretch between two barriers is sorted on its own.
 fn by_kind(proposals: Vec<Proposal>) -> Vec<Proposal> {
     let mut sorted: Vec<Proposal> = Vec::with_capacity(proposals.len());
     let mut stretch: Vec<Proposal> = Vec::new();
     for p in proposals {
-        if matches!(p, Proposal::RenameNote { .. }) {
+        if p.is_barrier() {
             stretch.sort_by_key(Proposal::rank);
             sorted.append(&mut stretch);
             sorted.push(p);
@@ -167,7 +207,7 @@ mod tests {
     #[test]
     fn the_shared_fixture_holds_every_kind_in_the_wire_form() {
         let parsed: Vec<Proposal> = serde_json::from_str(FIXTURE).unwrap();
-        let mut kinds = [false; 8];
+        let mut kinds = [false; 9];
         for p in &parsed {
             let n = match p {
                 Proposal::CreateNote { .. } => 0,
@@ -178,10 +218,11 @@ mod tests {
                 Proposal::ReviseNote { .. } => 5,
                 Proposal::StampSources => 6,
                 Proposal::AddToList { .. } => 7,
+                Proposal::Regroup { .. } => 8,
             };
             kinds[n] = true;
         }
-        assert_eq!(kinds, [true; 8], "the fixture holds every kind");
+        assert_eq!(kinds, [true; 9], "the fixture holds every kind");
         // What the server sends is exactly the fixture, field names included.
         let fixture: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
         assert_eq!(serde_json::to_value(&parsed).unwrap(), fixture);
@@ -451,6 +492,63 @@ mod tests {
         assert_eq!(
             kept,
             vec![create("b.md"), Proposal::StampSources, revise("a.md")]
+        );
+    }
+
+    fn regroup(folder: &str, pages: &[&str], group_page: Option<&str>) -> Proposal {
+        Proposal::Regroup {
+            folders: vec![RegroupFolderWire {
+                folder: folder.into(),
+                summary: "s".into(),
+                pages: pages.iter().map(|p| p.to_string()).collect(),
+            }],
+            parent: group_page.map(|g| RegroupParentWire {
+                group_page: g.into(),
+                summary: "s".into(),
+            }),
+        }
+    }
+
+    #[test]
+    fn a_regroup_counts_as_one_item() {
+        let mut list: Vec<Proposal> = (0..14).map(|i| create(&format!("n{i}.md"))).collect();
+        list.push(regroup(
+            "wiki/a",
+            &["wiki/x.md", "wiki/y.md"],
+            Some("wiki/a.md"),
+        ));
+        let (kept, dropped) = filter(list, None);
+        assert_eq!((kept.len(), dropped), (15, 0));
+    }
+
+    #[test]
+    fn a_regroup_into_the_sources_folder_is_dropped() {
+        for p in [
+            regroup("sources/a", &["wiki/x.md"], None),
+            regroup("wiki/a", &["sources/x.md"], None),
+            regroup("wiki/a", &["wiki/x.md"], Some("sources/a.md")),
+        ] {
+            let (kept, dropped) = filter(vec![p.clone()], Some("sources"));
+            assert!(kept.is_empty(), "{p:?}");
+            assert_eq!(dropped, 1);
+        }
+        let (kept, _) = filter(
+            vec![regroup("wiki/a", &["wiki/x.md"], None)],
+            Some("sources"),
+        );
+        assert_eq!(kept.len(), 1);
+    }
+
+    #[test]
+    fn a_regroup_is_a_barrier_like_a_rename() {
+        let r = regroup("wiki/a", &["wiki/x.md"], None);
+        let (kept, _) = filter(
+            vec![revise("a.md"), r.clone(), create("b.md"), append("c.md")],
+            None,
+        );
+        assert_eq!(
+            kept,
+            vec![revise("a.md"), r, create("b.md"), append("c.md")]
         );
     }
 }

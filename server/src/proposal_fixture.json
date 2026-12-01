@@ -6,5 +6,6 @@
   {"kind": "remove_property", "path": "notes/idea.md", "key": "status"},
   {"kind": "revise_note", "path": "notes/idea.md", "old": "First line", "new": "Second line"},
   {"kind": "stamp_sources"},
-  {"kind": "add_to_list", "path": "notes/idea.md", "key": "sources", "item": "[[source]]"}
+  {"kind": "add_to_list", "path": "notes/idea.md", "key": "sources", "item": "[[source]]"},
+  {"kind": "regroup", "folders": [{"folder": "wiki/bee-biology", "summary": "Bee biology", "pages": ["wiki/drones.md", "wiki/queens.md"]}], "parent": {"group_page": "/wiki/bees/bees", "summary": "All about bees"}}
 ]

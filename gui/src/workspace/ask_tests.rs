@@ -36,9 +36,9 @@ use super::ask::{
     COMPOSER_TITLE, COPIED, COPY_ANSWER, COPY_SELECTION, EMPTY_ID, EMPTY_INGEST_ID, EMPTY_INTRO,
     EMPTY_LINT_ID, LineKind, ListMarker, NEW_ID, NO_SERVER, RunStyle, SEND_ID, SOURCES_PART_ID,
     THINKING, TURNS_ID, answer_item_id, answer_label, answer_line_id, answer_lines, apply_label,
-    card_confirm_id, card_dismiss_id, card_hidden_id, card_id, card_key_id, card_row_id,
-    footer_copy_id, footer_regenerate_id, footer_save_id, retry_id, sources_toggle_id,
-    turn_answer_id, turn_element_id, turn_question_id, turn_status_id,
+    card_confirm_id, card_detail_id, card_dismiss_id, card_hidden_id, card_id, card_key_id,
+    card_mark_id, card_row_id, footer_copy_id, footer_regenerate_id, footer_save_id, retry_id,
+    sources_toggle_id, turn_answer_id, turn_element_id, turn_question_id, turn_status_id,
 };
 use super::ask_sources::READER_ID;
 use super::files::row_id;
@@ -1808,6 +1808,35 @@ fn clicking_a_row_toggles_it_and_clicking_confirm_runs_the_group(cx: &mut TestAp
         item_states(&s, id, cx),
         [ItemState::NotRun, ItemState::Done]
     );
+}
+
+#[gpui_kit::test]
+fn clicking_a_regroup_row_shows_its_list(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::proposing(vec![create("c1.md", "one"), create("c2.md", "two")], 0);
+    let (_v, s, id) = with_card(cx, &rt, stub);
+    // Only an item with a list has a mark.
+    assert!(!drawn_el(&s, card_mark_id(id, 0), cx));
+    let v = view(&s, cx);
+    cx.update(|cx| {
+        v.update(cx, |view, _| {
+            view.set_card_details(id, 0, vec!["/wiki/hive to /wiki/bees".into()])
+        })
+    });
+    assert!(drawn_el(&s, card_mark_id(id, 0), cx));
+    assert!(!drawn_el(&s, card_mark_id(id, 1), cx));
+    assert!(!drawn_el(&s, card_detail_id(id, 0, 0), cx));
+    click(&s, card_mark_id(id, 0), cx);
+    assert_eq!(
+        label(&s, card_detail_id(id, 0, 0), cx).as_deref(),
+        Some("/wiki/hive to /wiki/bees")
+    );
+    assert_eq!(ticks(&s, id, cx), [true, true], "the mark does not tick");
+    click(&s, card_mark_id(id, 0), cx);
+    assert!(!drawn_el(&s, card_detail_id(id, 0, 0), cx));
+    click(&s, card_row_id(id, 0), cx);
+    assert_eq!(ticks(&s, id, cx), [false, true], "the row still ticks");
 }
 
 #[gpui_kit::test]

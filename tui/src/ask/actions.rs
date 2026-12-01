@@ -3,11 +3,12 @@
 //! the server proposals, the user ticks items, and [`ActionGroup::begin`] hands
 //! the ticked ones to a job that applies them through core.
 
-use kimun_core::VaultAction;
 use kimun_core::nfs::VaultPath;
+use kimun_core::{NoteVault, RegroupFolder, RegroupParent, RegroupPlan, VaultAction};
 
 use crate::logic::sort::truncate_cells;
 use crate::server_client::ProposedAction;
+use crate::server_client::dto::{RegroupFolderWire, RegroupParentWire};
 
 /// Where one action stands.
 #[derive(Debug, Clone, PartialEq)]
@@ -102,6 +103,11 @@ pub struct ActionItem {
     pub state: ItemState,
     /// The note a client step saved, once the item is done.
     pub saved: Option<VaultPath>,
+    /// Extra lines the card can open under the row, such as one line for each
+    /// page a regroup moves. Empty for most items.
+    pub details: Vec<String>,
+    /// Whether the card shows the details now.
+    pub expanded: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,7 +199,86 @@ fn convert(p: ProposedAction) -> Option<VaultAction> {
             }
         }
         ProposedAction::StampSources => VaultAction::StampSources,
+        ProposedAction::Regroup { folders, parent } => {
+            VaultAction::Regroup(regroup_plan(folders, parent)?)
+        }
     })
+}
+
+/// A folder path from the model's raw string: valid, not the root, and with no
+/// `..` in it. A note extension is not added.
+fn folder_path(s: &str) -> Option<VaultPath> {
+    if s.trim().is_empty() || !VaultPath::is_valid(s) {
+        return None;
+    }
+    let p = VaultPath::new(s);
+    (!p.is_root_or_empty() && p.flatten() == p).then_some(p)
+}
+
+/// The plan of a regroup proposal. `None` when it has no folder or any path
+/// does not parse.
+fn regroup_plan(
+    folders: Vec<RegroupFolderWire>,
+    parent: Option<RegroupParentWire>,
+) -> Option<RegroupPlan> {
+    if folders.is_empty() {
+        return None;
+    }
+    let folders = folders
+        .into_iter()
+        .map(|f| {
+            Some(RegroupFolder {
+                folder: folder_path(&f.folder)?,
+                summary: f.summary,
+                pages: f.pages.iter().map(|p| path(p)).collect::<Option<_>>()?,
+            })
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let parent = match parent {
+        Some(p) => Some(RegroupParent {
+            group_page: path(&p.group_page)?,
+            summary: p.summary,
+        }),
+        None => None,
+    };
+    Some(RegroupPlan { folders, parent })
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// The label of a regroup once core has counted what it does.
+fn regroup_label(preview: &kimun_core::RegroupPreview) -> String {
+    let n = preview.outside_notes;
+    format!(
+        "Regroup: move {} into {}. {} outside the wiki {}.",
+        plural(preview.pages, "page", "pages"),
+        plural(preview.folders, "folder", "folders"),
+        plural(n, "note", "notes"),
+        if n == 1 { "changes" } else { "change" },
+    )
+}
+
+/// Fills the label and the details of each regroup item from the preview of
+/// core. A preview that fails marks its item failed with the error text and
+/// unticks it.
+pub async fn prepare_regroups(group: &mut ActionGroup, vault: &NoteVault) {
+    for item in &mut group.items {
+        let ItemAction::Vault(VaultAction::Regroup(plan)) = &item.action else {
+            continue;
+        };
+        match vault.regroup_preview(plan).await {
+            Ok(preview) => {
+                item.label = regroup_label(&preview);
+                item.details = preview.lines;
+            }
+            Err(e) => {
+                item.state = ItemState::Failed(e.to_string());
+                item.ticked = false;
+            }
+        }
+    }
 }
 
 /// Widest text preview a label shows, in terminal cells.
@@ -322,6 +407,14 @@ fn label(action: &VaultAction) -> String {
             )
         }
         VaultAction::StampSources => "Stamp the sources that have no hash".to_string(),
+        VaultAction::Regroup(plan) => {
+            let pages: usize = plan.folders.iter().map(|f| f.pages.len()).sum();
+            format!(
+                "Regroup: move {} into {}.",
+                plural(pages, "page", "pages"),
+                plural(plan.folders.len(), "folder", "folders")
+            )
+        }
     }
 }
 
@@ -364,6 +457,8 @@ impl ActionGroup {
                 ticked: true,
                 state: ItemState::Pending,
                 saved: None,
+                details: Vec::new(),
+                expanded: false,
             })
             .collect();
         let dropped = server_dropped + (total - items.len());
@@ -386,6 +481,8 @@ impl ActionGroup {
                 ticked: true,
                 state: ItemState::Pending,
                 saved: None,
+                details: Vec::new(),
+                expanded: false,
             }],
             dropped: 0,
             state: GroupState::Open,
@@ -400,6 +497,35 @@ impl ActionGroup {
         }
         if let Some(item) = self.items.get_mut(index) {
             item.ticked = !item.ticked;
+        }
+    }
+
+    /// Whether a regroup item ran in `results`: it has a result, at or before
+    /// the first failure. A failed regroup counts, because core keeps the
+    /// moves of a partial run. Results after the first failure did not run.
+    pub fn regroup_ran(&self, results: &[(usize, Result<ItemDone, String>)]) -> bool {
+        for (i, result) in results {
+            let regroup = matches!(
+                self.items.get(*i).map(|it| &it.action),
+                Some(ItemAction::Vault(VaultAction::Regroup(_)))
+            );
+            if regroup {
+                return true;
+            }
+            if result.is_err() {
+                return false;
+            }
+        }
+        false
+    }
+
+    /// Opens or closes the details of one item. Nothing happens for an item
+    /// with no details or an index out of range.
+    pub fn toggle_details(&mut self, index: usize) {
+        if let Some(item) = self.items.get_mut(index)
+            && !item.details.is_empty()
+        {
+            item.expanded = !item.expanded;
         }
     }
 
@@ -484,6 +610,117 @@ mod tests {
     fn group(n: usize) -> ActionGroup {
         let p = (0..n).map(|i| create(&format!("n{i}"))).collect();
         ActionGroup::from_proposals(p, 0).unwrap()
+    }
+
+    fn regroup(pages: &[&str]) -> ProposedAction {
+        ProposedAction::Regroup {
+            folders: vec![RegroupFolderWire {
+                folder: "/wiki/bees".into(),
+                summary: "Bee biology".into(),
+                pages: pages.iter().map(|p| p.to_string()).collect(),
+            }],
+            parent: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_regroup_item_reads_move_pages_into_folders() {
+        let vault = crate::test_support::temp_vault("ask_actions").await;
+        vault
+            .wiki_init(kimun_core::WikiInitOptions::default())
+            .await
+            .unwrap();
+        for (name, text) in [
+            ("/wiki/hive", "# Hive\n"),
+            ("/wiki/queen", "# Queen\n"),
+            ("/notes/diary", "see [[/wiki/hive]]\n"),
+        ] {
+            vault
+                .create_note(&VaultPath::note_path_from(name), text)
+                .await
+                .unwrap();
+        }
+        let mut g =
+            ActionGroup::from_proposals(vec![regroup(&["/wiki/hive.md", "/wiki/queen.md"])], 0)
+                .unwrap();
+        assert_eq!(
+            g.items[0].label, "Regroup: move 2 pages into 1 folder.",
+            "before a preview"
+        );
+        prepare_regroups(&mut g, &vault).await;
+        assert_eq!(
+            g.items[0].label,
+            "Regroup: move 2 pages into 1 folder. 1 note outside the wiki changes."
+        );
+        assert_eq!(
+            g.items[0].details,
+            ["/wiki/hive to /wiki/bees", "/wiki/queen to /wiki/bees"]
+        );
+        assert!(!g.items[0].is_failed());
+    }
+
+    #[tokio::test]
+    async fn a_failed_preview_marks_the_item_failed() {
+        let vault = crate::test_support::temp_vault("ask_actions").await;
+        let mut g = ActionGroup::from_proposals(vec![regroup(&["wiki/none.md"])], 0).unwrap();
+        prepare_regroups(&mut g, &vault).await;
+        assert!(g.items[0].is_failed());
+        assert!(!g.items[0].ticked, "a failed preview is not ticked");
+    }
+
+    #[test]
+    fn the_regroup_label_follows_singular_and_plural() {
+        let p = |pages, folders, outside_notes| kimun_core::RegroupPreview {
+            pages,
+            folders,
+            outside_notes,
+            lines: vec![],
+        };
+        assert_eq!(
+            regroup_label(&p(1, 2, 0)),
+            "Regroup: move 1 page into 2 folders. 0 notes outside the wiki change."
+        );
+        assert_eq!(
+            regroup_label(&p(3, 1, 2)),
+            "Regroup: move 3 pages into 1 folder. 2 notes outside the wiki change."
+        );
+    }
+
+    #[test]
+    fn toggle_details_opens_and_closes_one_item() {
+        let mut g = group(2);
+        g.items[0].details = vec!["a to b".into()];
+        g.toggle_details(0);
+        assert!(g.items[0].expanded);
+        g.toggle_details(0);
+        assert!(!g.items[0].expanded);
+        g.toggle_details(1);
+        assert!(!g.items[1].expanded, "no details, nothing to open");
+        g.toggle_details(9);
+    }
+
+    #[test]
+    fn a_regroup_with_a_bad_path_is_dropped_and_counted() {
+        let bad_page = regroup(&["wiki/bad?.md"]);
+        let empty = ProposedAction::Regroup {
+            folders: vec![],
+            parent: None,
+        };
+        let bad_parent = ProposedAction::Regroup {
+            folders: vec![RegroupFolderWire {
+                folder: "wiki/bees".into(),
+                summary: "s".into(),
+                pages: vec!["wiki/a.md".into()],
+            }],
+            parent: Some(RegroupParentWire {
+                group_page: "wiki/bad?.md".into(),
+                summary: "s".into(),
+            }),
+        };
+        let g =
+            ActionGroup::from_proposals(vec![bad_page, empty, bad_parent, create("n")], 0).unwrap();
+        assert_eq!(g.items.len(), 1);
+        assert_eq!(g.dropped, 3);
     }
 
     #[test]

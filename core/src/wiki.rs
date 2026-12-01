@@ -135,11 +135,22 @@ pub struct SkippedSource {
     pub reason: String,
 }
 
+/// The most pages a catalogue lists before it turns into an overview.
+pub const CATALOGUE_CAP: usize = 200;
+/// The most characters of a summary in the catalogue. A longer summary is cut
+/// and ends with `...`.
+pub const CATALOGUE_SUMMARY_CHARS: usize = 200;
+/// How many page titles an overview shows for a group with no summary.
+pub const OVERVIEW_SAMPLE_TITLES: usize = 5;
+
 /// One page in the wiki catalogue.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct CatalogueEntry {
     /// The page's path.
     pub path: VaultPath,
+    /// The folder of the page's group. The wiki folder stands for the top
+    /// group.
+    pub group: VaultPath,
     /// The page's title.
     pub title: String,
     /// The `summary` property, when it is text.
@@ -155,6 +166,39 @@ pub struct Catalogue {
     pub entries: Vec<CatalogueEntry>,
     /// How many pages the wiki has, before the cap.
     pub total: usize,
+}
+
+/// One group of the wiki overview: a folder directly under the wiki folder,
+/// or the wiki folder itself for the pages at the top.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct CatalogueGroup {
+    /// The group's folder. The wiki folder stands for the top group.
+    pub folder: VaultPath,
+    /// The group page, `<folder>/<name>`, when the group has one.
+    pub group_page: Option<VaultPath>,
+    /// The group page's `summary`, when it is text.
+    pub summary: Option<String>,
+    /// How many pages the group has, at any depth. The group page is not
+    /// counted.
+    pub pages: usize,
+    /// The titles of the first pages. Empty when `summary` is set.
+    pub sample_titles: Vec<String>,
+}
+
+/// What `wiki_catalogue` gives: a list of pages, or an overview of the groups
+/// when the whole wiki is too big to list.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(tag = "view", rename_all = "snake_case")]
+pub enum CatalogueView {
+    /// The pages, up to the limit.
+    Pages(Catalogue),
+    /// The groups, sorted by folder with the top group first.
+    Overview {
+        /// One entry per group that has a page.
+        groups: Vec<CatalogueGroup>,
+        /// How many pages the wiki has. It counts the group pages too.
+        total: usize,
+    },
 }
 
 /// Options for `wiki init`. A folder left as `None` takes its default.
@@ -205,6 +249,12 @@ pub enum WikiRule {
     StalePage,
     /// A source has no `content_hash`, so it has no baseline.
     Unstamped,
+    /// A catalogue group holds more pages than the overview can list.
+    CatalogueTooLarge,
+    /// A page summary is longer than the catalogue shows.
+    LongSummary,
+    /// A wiki folder has no group page, or a group page has no summary.
+    MissingGroupPage,
 }
 
 impl WikiRule {
@@ -220,13 +270,19 @@ impl WikiRule {
             WikiRule::SourceModified => "source_modified",
             WikiRule::StalePage => "stale_page",
             WikiRule::Unstamped => "unstamped",
+            WikiRule::CatalogueTooLarge => "catalogue_too_large",
+            WikiRule::LongSummary => "long_summary",
+            WikiRule::MissingGroupPage => "missing_group_page",
         }
     }
 
     /// How serious a finding of this rule is.
     pub(crate) fn severity(self) -> Severity {
         match self {
-            WikiRule::Unstamped => Severity::Info,
+            WikiRule::Unstamped
+            | WikiRule::CatalogueTooLarge
+            | WikiRule::LongSummary
+            | WikiRule::MissingGroupPage => Severity::Info,
             _ => Severity::Problem,
         }
     }
@@ -400,6 +456,12 @@ Every wiki page starts with a frontmatter block. It has these properties:
 Use kebab-case for page names. Use lower case. Use hyphens between words.
 Example: `spaced-repetition`.
 
+## Folders
+
+While the wiki has no subfolders, put each page at the top of `{wiki}`.
+When the wiki has subfolders, put each page in the subfolder of its topic, and link it from the group page of that subfolder.
+A group page has the name of its subfolder, such as `{wiki}/bees/bees`.
+
 ## Linking
 
 - Link each concept page from a parent page, so that no page is an orphan.
@@ -419,11 +481,12 @@ Follow these steps for each new source:
 
 ## Answer a question
 
-1. Read the wiki pages that are about the question.
-2. Answer from the wiki. Follow links when you need more.
-3. Check the sources when the wiki is unclear or seems wrong.
-4. Say which pages you used.
-5. When you find a gap, fix it in the wiki.
+1. Read the catalogue (`wiki catalogue`) and pick the pages that fit the question.
+2. Read those pages. Follow links when you need more.
+3. Search the rest of the vault when the wiki does not cover the question.
+4. Check the sources when the wiki is unclear or seems wrong.
+5. Say which pages you used.
+6. When you find a gap, fix it in the wiki.
 
 ## Lint
 

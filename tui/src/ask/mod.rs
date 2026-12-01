@@ -206,7 +206,7 @@ impl Turn {
 /// arrive at the same time build it once.
 #[derive(Default)]
 pub struct ContextSlot {
-    built: tokio::sync::OnceCell<Option<Arc<vault_context::BuiltContext>>>,
+    built: std::sync::Mutex<Arc<tokio::sync::OnceCell<Option<Arc<vault_context::BuiltContext>>>>>,
 }
 
 impl ContextSlot {
@@ -216,14 +216,20 @@ impl ContextSlot {
         &self,
         vault: &NoteVault,
     ) -> Option<Arc<vault_context::BuiltContext>> {
-        self.built
-            .get_or_init(|| async {
-                vault_context::build(vault, vault_context::CHECK_LIMIT)
-                    .await
-                    .map(Arc::new)
-            })
-            .await
-            .clone()
+        let cell = self.built.lock().expect("context slot poisoned").clone();
+        cell.get_or_init(|| async {
+            vault_context::build(vault, vault_context::CHECK_LIMIT)
+                .await
+                .map(Arc::new)
+        })
+        .await
+        .clone()
+    }
+
+    /// Forgets the stored context, so the next question builds it again. A
+    /// regroup moves pages, so the catalogue the thread sent is out of date.
+    pub fn reset(&self) {
+        *self.built.lock().expect("context slot poisoned") = Arc::default();
     }
 }
 

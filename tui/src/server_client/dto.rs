@@ -147,6 +147,37 @@ pub struct VaultContext {
     /// The result of `wiki check`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub check: Option<CheckSummary>,
+    /// The wiki pages as the app lists them. The server's `wiki_catalogue`
+    /// tool reads them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub catalogue: Option<ContextCatalogue>,
+}
+
+/// The wiki pages of one question. The field names match the server type.
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct ContextCatalogue {
+    pub entries: Vec<ContextEntry>,
+    pub groups: Vec<ContextGroup>,
+    /// How many pages the wiki has, as core counted them.
+    pub total: usize,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct ContextEntry {
+    pub path: String,
+    pub title: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    pub group: String,
+}
+
+#[derive(Serialize, Clone, Debug, PartialEq)]
+pub struct ContextGroup {
+    pub folder: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    pub pages: usize,
+    pub sample_titles: Vec<String>,
 }
 
 /// The five values of the wiki declaration.
@@ -388,6 +419,26 @@ pub enum ProposedAction {
         key: String,
         item: String,
     },
+    Regroup {
+        folders: Vec<RegroupFolderWire>,
+        #[serde(default)]
+        parent: Option<RegroupParentWire>,
+    },
+}
+
+/// One folder of a regroup proposal: its summary and the pages that move in.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct RegroupFolderWire {
+    pub folder: String,
+    pub summary: String,
+    pub pages: Vec<String>,
+}
+
+/// The old group page of a split.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+pub struct RegroupParentWire {
+    pub group_page: String,
+    pub summary: String,
 }
 
 /// One event of a streamed answer (`POST /api/answer/stream`). A stream is any
@@ -652,7 +703,7 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(r.proposals_dropped, 0, "every kind of the fixture parses");
-        assert_eq!(r.proposals.len(), 8);
+        assert_eq!(r.proposals.len(), 9);
         assert_eq!(
             r.proposals[..5],
             [
@@ -685,6 +736,20 @@ mod tests {
                 path: "notes/idea.md".into(),
                 key: "sources".into(),
                 item: "[[source]]".into(),
+            }
+        );
+        assert_eq!(
+            r.proposals[8],
+            ProposedAction::Regroup {
+                folders: vec![RegroupFolderWire {
+                    folder: "wiki/bee-biology".into(),
+                    summary: "Bee biology".into(),
+                    pages: vec!["wiki/drones.md".into(), "wiki/queens.md".into()],
+                }],
+                parent: Some(RegroupParentWire {
+                    group_page: "/wiki/bees/bees".into(),
+                    summary: "All about bees".into(),
+                }),
             }
         );
     }

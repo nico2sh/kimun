@@ -2,7 +2,7 @@
 //! `.kimun/wiki.toml`. It also holds the four wiki operations: init, stamp,
 //! catalogue and check. The public types and pure helpers are in `wiki.rs`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 use crate::error::{FSError, VaultError};
 use crate::nfs::wiki_declaration::{self, PROP_SOURCES, PROP_SUMMARY, PROP_TYPE, PROP_UPDATED};
@@ -14,12 +14,13 @@ use crate::note::{
 };
 use crate::wiki::{
     body_hash, clip_title, is_stale, log_template, schema_template, source_slug, with_heading,
-    SOURCE_URL,
+    CATALOGUE_CAP, CATALOGUE_SUMMARY_CHARS, OVERVIEW_SAMPLE_TITLES, SOURCE_URL,
 };
 use crate::{
-    Catalogue, CatalogueEntry, LinkResolution, NoteVault, ResultType, SaveSourceRequest,
-    SkippedSource, StampReport, VaultBrowseOptionsBuilder, WikiDeclaration, WikiFinding,
-    WikiInitEntry, WikiInitOptions, WikiInitReport, WikiReport, WikiRule,
+    Catalogue, CatalogueEntry, CatalogueGroup, CatalogueView, LinkResolution, NoteVault,
+    ResultType, SaveSourceRequest, SkippedSource, StampReport, VaultBrowseOptionsBuilder,
+    WikiDeclaration, WikiFinding, WikiInitEntry, WikiInitOptions, WikiInitReport, WikiReport,
+    WikiRule,
 };
 
 const CONTENT_HASH: &str = "content_hash";
@@ -252,32 +253,96 @@ impl NoteVault {
         Ok(report)
     }
 
-    /// The wiki pages, sorted by path, with the title, `summary` and `type` of
-    /// each. The log and schema notes are left out. `total` counts every page
-    /// and `entries` keeps the first `limit`.
-    pub async fn wiki_catalogue(&self, limit: usize) -> Result<Catalogue, VaultError> {
+    /// The wiki catalogue. The log and schema notes are left out.
+    ///
+    /// With a `group` folder, the result is that group's pages without the
+    /// group page. Without one, it is every page. Either way `total` counts
+    /// the pages and `entries` keeps the first `limit`. Without a `group`
+    /// and with more pages than `limit`, the result is an overview of the
+    /// groups instead.
+    pub async fn wiki_catalogue(
+        &self,
+        group: Option<&VaultPath>,
+        limit: usize,
+    ) -> Result<CatalogueView, VaultError> {
         let declaration = self
             .wiki_declaration()
             .await?
             .ok_or(VaultError::WikiNotDeclared)?;
-        let pages = self.wiki_pages(&declaration).await?;
+        let wiki = declaration.wiki_path();
+        let mut pages = self.wiki_pages(&declaration).await?;
+        if let Some(group) = group {
+            pages.retain(|p| group_folder_of(&wiki, p).is_like(group) && !group_page_of(&wiki, p));
+        } else if pages.len() > limit {
+            return self.catalogue_overview(&wiki, pages).await;
+        }
         let total = pages.len();
         let mut entries = Vec::new();
         for path in pages.into_iter().take(limit) {
-            let text = self.get_note_text(&path).await?;
-            let properties = NoteDetails::properties_of(text.clone());
-            let text_of = |key: &str| match value_of(&properties, key) {
-                Some(PropertyValue::Text(t)) => Some(t.clone()),
-                _ => None,
-            };
+            let group = group_folder_of(&wiki, &path);
+            let (title, properties) = self.title_and_properties(&path).await?;
             entries.push(CatalogueEntry {
-                title: NoteDetails::get_title_from_text(&text),
-                summary: text_of(PROP_SUMMARY),
-                page_type: text_of(PROP_TYPE),
+                title,
+                summary: text_property(&properties, PROP_SUMMARY),
+                page_type: text_property(&properties, PROP_TYPE),
+                group,
                 path,
             });
         }
-        Ok(Catalogue { entries, total })
+        Ok(CatalogueView::Pages(Catalogue { entries, total }))
+    }
+
+    /// The overview of `pages`, which are sorted by path.
+    async fn catalogue_overview(
+        &self,
+        wiki: &VaultPath,
+        pages: Vec<VaultPath>,
+    ) -> Result<CatalogueView, VaultError> {
+        let total = pages.len();
+        let mut folders: BTreeMap<VaultPath, Vec<VaultPath>> = BTreeMap::new();
+        let mut group_pages: BTreeMap<VaultPath, VaultPath> = BTreeMap::new();
+        for page in pages {
+            let folder = group_folder_of(wiki, &page);
+            if group_page_of(wiki, &page) {
+                folders.entry(folder.clone()).or_default();
+                group_pages.insert(folder, page);
+            } else {
+                folders.entry(folder).or_default().push(page);
+            }
+        }
+        let mut groups = Vec::new();
+        for (folder, members) in folders {
+            let group_page = group_pages.remove(&folder);
+            let mut summary = None;
+            if let Some(page) = &group_page {
+                let (_, properties) = self.title_and_properties(page).await?;
+                summary = text_property(&properties, PROP_SUMMARY);
+            }
+            let mut sample_titles = Vec::new();
+            if summary.is_none() {
+                for page in members.iter().take(OVERVIEW_SAMPLE_TITLES) {
+                    sample_titles.push(self.title_and_properties(page).await?.0);
+                }
+            }
+            groups.push(CatalogueGroup {
+                folder,
+                group_page,
+                summary,
+                pages: members.len(),
+                sample_titles,
+            });
+        }
+        Ok(CatalogueView::Overview { groups, total })
+    }
+
+    /// The title of a note and its frontmatter properties.
+    async fn title_and_properties(
+        &self,
+        path: &VaultPath,
+    ) -> Result<(String, Vec<PropertyEntry>), VaultError> {
+        let text = self.get_note_text(path).await?;
+        let properties = NoteDetails::properties_of(text.clone());
+        Ok((NoteDetails::get_title_from_text(&text), properties))
     }
 
     /// Checks the vault against the wiki rules. It makes no change.
@@ -293,11 +358,40 @@ impl NoteVault {
         let mut notes_checked = 0;
         match &declaration {
             Some(d) => {
+                let wiki = d.wiki_path();
+                let mut groups: BTreeMap<VaultPath, (usize, bool)> = BTreeMap::new();
                 for path in self.wiki_pages(d).await? {
                     let page = self.load_note(&path).await?;
-                    self.check_links(&page, &mut findings).await?;
+                    let is_group_page = group_page_of(&wiki, &path);
+                    self.check_links(&page, !is_group_page, &mut findings)
+                        .await?;
                     self.check_page(d, &page, &mut findings).await?;
                     notes_checked += 1;
+                    let folder = group_folder_of(&wiki, &path);
+                    let (size, has_group_page) = groups.entry(folder).or_default();
+                    if is_group_page {
+                        *has_group_page = true;
+                    } else {
+                        *size += 1;
+                    }
+                }
+                for (folder, (size, has_group_page)) in groups {
+                    if size > CATALOGUE_CAP {
+                        findings.push(finding(
+                            WikiRule::CatalogueTooLarge,
+                            &folder,
+                            format!(
+                                "The group has {size} pages, and the catalogue lists at most {CATALOGUE_CAP}. Split it into folders."
+                            ),
+                        ));
+                    }
+                    if folder != wiki && !has_group_page {
+                        findings.push(finding(
+                            WikiRule::MissingGroupPage,
+                            &folder,
+                            "The folder has no group page. Add a note with the folder's name and a summary.".to_string(),
+                        ));
+                    }
                 }
                 for path in self.notes_under(&d.sources_path()).await? {
                     self.check_source(&path, &mut findings).await?;
@@ -312,7 +406,7 @@ impl NoteVault {
                         continue;
                     }
                     let note = self.load_note(&path).await?;
-                    self.check_links(&note, &mut findings).await?;
+                    self.check_links(&note, true, &mut findings).await?;
                     notes_checked += 1;
                 }
             }
@@ -329,6 +423,7 @@ impl NoteVault {
     async fn check_links(
         &self,
         note: &NoteDetails,
+        orphan_check: bool,
         findings: &mut Vec<WikiFinding>,
     ) -> Result<(), VaultError> {
         let path = &note.path;
@@ -337,7 +432,7 @@ impl NoteVault {
             .await?
             .iter()
             .any(|(entry, _)| !entry.path.is_like(path));
-        if !linked_from_another {
+        if orphan_check && !linked_from_another {
             findings.push(finding(
                 WikiRule::Orphan,
                 path,
@@ -391,7 +486,32 @@ impl NoteVault {
             return Ok(());
         }
         let properties = page.get_properties();
+        let is_group_page = group_page_of(&d.wiki_path(), path);
+        if is_group_page && value_of(&properties, PROP_SUMMARY).is_none() {
+            findings.push(finding(
+                WikiRule::MissingGroupPage,
+                path,
+                "The group page has no \"summary\" property.".to_string(),
+            ));
+        }
+        if let Some(PropertyValue::Text(summary)) = value_of(&properties, PROP_SUMMARY) {
+            let length = summary.chars().count();
+            if length > CATALOGUE_SUMMARY_CHARS {
+                findings.push(finding(
+                    WikiRule::LongSummary,
+                    path,
+                    format!(
+                        "The summary has {length} characters, and the catalogue shows {CATALOGUE_SUMMARY_CHARS}."
+                    ),
+                ));
+            }
+        }
         for name in &d.required_properties {
+            // A group page needs a summary and `updated`. Its missing
+            // summary has its own rule above.
+            if is_group_page && name != PROP_UPDATED {
+                continue;
+            }
             if value_of(&properties, name).is_none() {
                 findings.push(finding(
                     WikiRule::MissingProperty,
@@ -616,4 +736,42 @@ fn invalid(detail: String) -> VaultError {
     VaultError::InvalidWikiDeclaration {
         message: format!("Invalid .kimun/wiki.toml: {detail}"),
     }
+}
+
+/// The text value of property `key`, cut to the catalogue summary length.
+fn text_property(properties: &[PropertyEntry], key: &str) -> Option<String> {
+    match value_of(properties, key) {
+        Some(PropertyValue::Text(t)) => Some(cut_summary(t)),
+        _ => None,
+    }
+}
+
+/// `text`, or its first characters and `...` when it is over the cap. The cut
+/// is on a character boundary.
+fn cut_summary(text: &str) -> String {
+    if text.chars().count() <= CATALOGUE_SUMMARY_CHARS {
+        return text.to_string();
+    }
+    let kept: String = text.chars().take(CATALOGUE_SUMMARY_CHARS - 3).collect();
+    format!("{kept}...")
+}
+
+/// The direct child folder of `wiki` that holds `page`, or `wiki` for a page
+/// at the top.
+pub(crate) fn group_folder_of(wiki: &VaultPath, page: &VaultPath) -> VaultPath {
+    let depth = wiki.get_slices().len();
+    let slices = page.get_slices();
+    if slices.len() > depth + 1 {
+        wiki.append(&VaultPath::new(&slices[depth]))
+    } else {
+        wiki.clone()
+    }
+}
+
+/// Whether `page` is the group page of a direct child folder `f` of `wiki`,
+/// that is `<wiki>/<f>/<f>`.
+pub(crate) fn group_page_of(wiki: &VaultPath, page: &VaultPath) -> bool {
+    let folder = group_folder_of(wiki, page);
+    !folder.is_like(wiki)
+        && page.is_like(&folder.append(&VaultPath::note_path_from(folder.get_name())))
 }
