@@ -33,10 +33,10 @@ use tokio::runtime::Runtime;
 
 use super::ask::{
     ASK_ID, AskView, BACK_ID, COMPOSER_DISABLED, COMPOSER_ID, COMPOSER_LABEL_ID, COMPOSER_TITLE,
-    COPIED, COPY_ID, COPY_SELECTION, INGEST_ID, LINT_ID, LineKind, NEW_ID, REGENERATE_ID, RunStyle,
-    SAVE_ID, SEND_ID, SOURCES_PART_ID, SOURCES_TOGGLE_ID, THINKING, TURNS_ID, ZOOM_ID,
-    answer_line_id, answer_lines, card_confirm_id, card_dismiss_id, card_hidden_id, card_id,
-    card_row_id, turn_answer_id, turn_element_id, turn_status_id,
+    COPIED, COPY_ANSWER, COPY_SELECTION, INGEST_ID, LINT_ID, LineKind, NEW_ID, RunStyle, SEND_ID,
+    SOURCES_PART_ID, THINKING, TURNS_ID, ZOOM_ID, answer_line_id, answer_lines, card_confirm_id,
+    card_dismiss_id, card_hidden_id, card_id, card_row_id, footer_copy_id, footer_regenerate_id,
+    footer_save_id, sources_toggle_id, turn_answer_id, turn_element_id, turn_status_id,
 };
 use super::ask_sources::READER_ID;
 use super::files::row_id;
@@ -304,6 +304,11 @@ pub(super) fn turn_ids(s: &Started, cx: &TestAppContext) -> Vec<u64> {
             .map(|t| t.id)
             .collect()
     })
+}
+
+/// The newest turn's id.
+fn last_turn(s: &Started, cx: &TestAppContext) -> u64 {
+    *turn_ids(s, cx).last().unwrap()
 }
 
 pub(super) fn pending(s: &Started, cx: &TestAppContext) -> bool {
@@ -685,7 +690,7 @@ fn regenerate_rewinds_and_asks_again(cx: &mut TestAppContext) {
         label(&started, turn_answer_id(first), cx).as_deref(),
         Some("one")
     );
-    click(&started, REGENERATE_ID, cx);
+    click(&started, footer_regenerate_id(first), cx);
     assert_eq!(turns(&started, cx)[0].1, "…");
     assert!(!drawn(&started, first, cx), "the rewound answer is dropped");
     drive(&rt, cx, |cx| !pending(&started, cx));
@@ -769,7 +774,7 @@ fn ask_loses_capability_keeps_thread_readable_with_asking_disabled(cx: &mut Test
     assert!(!drawn_el(&started, rail_cell_id(DrawerView::Ask), cx));
     assert!(drawn_el(&started, slot_id(DrawerView::Ask), cx));
     // Still readable: the sources expand under the turn.
-    click(&started, SOURCES_TOGGLE_ID, cx);
+    click(&started, sources_toggle_id(last_turn(&started, cx)), cx);
     assert!(drawn_el(&started, SOURCES_PART_ID, cx));
     assert_eq!(
         label(&started, COMPOSER_LABEL_ID, cx).as_deref(),
@@ -795,10 +800,11 @@ fn ask_loses_capability_keeps_thread_readable_with_asking_disabled(cx: &mut Test
     );
     cx.update_window(started.handle, |_, window, cx| {
         window.render_frame(cx);
-        for id in [SEND_ID, REGENERATE_ID, NEW_ID] {
+        for id in [SEND_ID, NEW_ID] {
             assert_eq!(window.find(id).disabled(), Some(true), "{id}");
         }
-        assert_ne!(window.find(COPY_ID).disabled(), Some(true));
+        assert_eq!(window.find(footer_regenerate_id(id)).disabled(), Some(true));
+        assert_ne!(window.find(footer_copy_id(id)).disabled(), Some(true));
     })
     .unwrap();
     // The leader's steps that need the server say why, in the TUI's words.
@@ -1105,14 +1111,14 @@ fn a_narrow_slot_drills_into_the_sources_and_back(cx: &mut TestAppContext) {
     ask(&started, &rt, "why?", cx);
     let id = turn_ids(&started, cx)[0];
     assert!(drawn_el(&started, turn_element_id(id), cx));
-    click(&started, SOURCES_TOGGLE_ID, cx);
+    click(&started, sources_toggle_id(last_turn(&started, cx)), cx);
     assert!(drawn_el(&started, SOURCES_PART_ID, cx));
     assert!(!drawn_el(&started, turn_element_id(id), cx), "drilled in");
     click(&started, BACK_ID, cx);
     assert!(!drawn_el(&started, SOURCES_PART_ID, cx));
     assert!(drawn_el(&started, turn_element_id(id), cx), "back");
     // Esc's door (the composer) goes up too.
-    click(&started, SOURCES_TOGGLE_ID, cx);
+    click(&started, sources_toggle_id(last_turn(&started, cx)), cx);
     assert!(drawn_el(&started, SOURCES_PART_ID, cx));
     press(&started, "escape", cx);
     press(&started, "escape", cx);
@@ -1133,7 +1139,7 @@ fn the_zoom_button_stays_reachable_while_drilled(cx: &mut TestAppContext) {
     );
     ask(&started, &rt, "why?", cx);
     let id = turn_ids(&started, cx)[0];
-    click(&started, SOURCES_TOGGLE_ID, cx);
+    click(&started, sources_toggle_id(last_turn(&started, cx)), cx);
     assert!(!drawn_el(&started, turn_element_id(id), cx), "drilled in");
     assert!(drawn_el(&started, ZOOM_ID, cx));
     click(&started, ZOOM_ID, cx);
@@ -1153,7 +1159,7 @@ fn focusing_ask_does_not_leave_the_drilled_sources(cx: &mut TestAppContext) {
         gpui_kit::size(gpui_kit::px(900.), gpui_kit::px(1000.)),
     );
     ask(&started, &rt, "why?", cx);
-    click(&started, SOURCES_TOGGLE_ID, cx);
+    click(&started, sources_toggle_id(last_turn(&started, cx)), cx);
     assert!(drawn_el(&started, SOURCES_PART_ID, cx));
     leader(&started, LeaderAction::AskFocus, cx);
     assert!(drawn_el(&started, SOURCES_PART_ID, cx), "still drilled in");
@@ -1189,7 +1195,7 @@ fn copy_puts_the_answer_on_the_clipboard(cx: &mut TestAppContext) {
     let thread = view(&started, cx);
     let expected = cx.read(|cx| thread.read(cx).copy_text()).unwrap();
     assert_eq!(expected, citations::strip(ANSWER));
-    click(&started, COPY_ID, cx);
+    click(&started, footer_copy_id(last_turn(&started, cx)), cx);
     let copied = cx.read_from_clipboard().and_then(|item| item.text());
     assert_eq!(copied.as_deref(), Some(expected.as_str()));
     assert_eq!(started.flash(cx).as_deref(), Some(COPIED));
@@ -1213,7 +1219,7 @@ fn save_as_note_creates_the_note_under_ask(cx: &mut TestAppContext) {
     let thread = view(&started, cx);
     let (suggested, content) = cx.read(|cx| thread.read(cx).save_payload()).unwrap();
     assert_eq!(suggested, save::suggested_path("why?"));
-    click(&started, SAVE_ID, cx);
+    click(&started, footer_save_id(last_turn(&started, cx)), cx);
     drive(&rt, cx, |cx| {
         started.shown_modal(cx) == Some(ModalKind::CreateNote)
     });
@@ -2073,7 +2079,10 @@ fn the_answer_menu_copies_the_selection(cx: &mut TestAppContext) {
 
     // Nothing selected: the item is there, but off.
     right_click(&started, turn_answer_id(turn), cx);
-    assert_eq!(menu_labels(&started, cx), vec![COPY_SELECTION.to_string()]);
+    assert_eq!(
+        menu_labels(&started, cx),
+        [COPY_SELECTION, COPY_ANSWER, "Save as note", "Regenerate"]
+    );
     assert!(
         menu_item_disabled(&started, COPY_SELECTION, cx),
         "off with nothing selected"
@@ -2137,4 +2146,64 @@ fn the_answer_menu_copies_what_the_copy_chord_copies(cx: &mut TestAppContext) {
     pick(&started, COPY_SELECTION, cx);
     let menu = cx.read_from_clipboard().and_then(|item| item.text());
     assert_eq!(menu, chord, "the menu copies what the chord copies");
+}
+
+/// Every answered turn has its own footer, not only the selected one, and
+/// the `N sources` button counts that turn's sources.
+#[gpui_kit::test]
+fn every_answered_turn_has_a_footer(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, started) = ready(cx, &rt, Stub::with(Vec::new()));
+    ask(&started, &rt, "one?", cx);
+    ask(&started, &rt, "two?", cx);
+    let ids = turn_ids(&started, cx);
+    for id in &ids {
+        assert!(label(&started, footer_copy_id(*id), cx).is_some(), "{id}");
+        assert!(label(&started, footer_save_id(*id), cx).is_some(), "{id}");
+        assert!(
+            label(&started, footer_regenerate_id(*id), cx).is_some(),
+            "{id}"
+        );
+    }
+    assert_eq!(
+        label(&started, sources_toggle_id(ids[0]), cx).as_deref(),
+        Some("1 source")
+    );
+}
+
+/// A footer button acts on its own turn, selecting it: Copy on the first
+/// turn copies the first answer while the second is selected.
+#[gpui_kit::test]
+fn footer_copy_copies_its_own_turn(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::with(vec![Ok("first [1]."), Ok("second [1].")]);
+    let (_v, started) = ready(cx, &rt, stub);
+    ask(&started, &rt, "one?", cx);
+    ask(&started, &rt, "two?", cx);
+    assert_eq!(selected(&started, cx).as_deref(), Some("two?"));
+    let first = turn_ids(&started, cx)[0];
+    click(&started, footer_copy_id(first), cx);
+    assert_eq!(selected(&started, cx).as_deref(), Some("one?"));
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied.as_deref(), Some("first."));
+}
+
+/// The answer menu of an unselected turn selects it and acts on it.
+#[gpui_kit::test]
+fn the_answer_menu_acts_on_its_own_turn(cx: &mut TestAppContext) {
+    use super::row_menu_tests::in_workspace::{pick, right_click};
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::with(vec![Ok("first [1]."), Ok("second [1].")]);
+    let (_v, started) = ready(cx, &rt, stub);
+    ask(&started, &rt, "one?", cx);
+    ask(&started, &rt, "two?", cx);
+    let first = turn_ids(&started, cx)[0];
+    right_click(&started, turn_answer_id(first), cx);
+    pick(&started, COPY_ANSWER, cx);
+    assert_eq!(selected(&started, cx).as_deref(), Some("one?"));
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied.as_deref(), Some("first."));
 }

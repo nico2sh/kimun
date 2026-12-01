@@ -9,8 +9,9 @@
 //! **The view.** The turns, oldest first, in one scrolling column: each
 //! turn's question, then its answer, or a status line while it is pending
 //! (`… thinking`) or failed (`✗ {message}` and the retry hint). The selected
-//! turn (the one Copy, Save as note and Regenerate act on) has the selected
-//! fill and, once answered with sources, a `Sources (n)` toggle. Under the
+//! turn has the selected fill. Each answered turn has a footer: Copy, Save as
+//! note, Regenerate and, with sources, an `N sources` toggle; each acts on
+//! its own turn (it selects it first). Under the
 //! turns: the turn actions, then the composer (one line, the TUI's) with
 //! Send. The actions are enabled by the TUI's rule (`sync_actions`): Send
 //! needs a server and a question, the turn actions a turn; Regenerate and
@@ -72,14 +73,13 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::base::TextSelection;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{
     Enter, Escape, Input, InputEvent, InputState, MoveDown, MovePageDown, MovePageUp, MoveUp,
 };
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -109,6 +109,7 @@ use kimun_notes::rag::RagStatus;
 use kimun_notes::server_client::RagClient;
 
 use super::Workspace;
+use super::ask_footer::answer_menu;
 use super::ask_line::SelectableLine;
 use super::ask_sources::SourcesView;
 use super::note::Closing;
@@ -131,21 +132,46 @@ pub(crate) const TURNS_ID: &str = "ask-turns";
 pub(crate) const COMPOSER_ID: &str = "ask-composer";
 pub(crate) const COMPOSER_LABEL_ID: &str = "ask-composer-label";
 pub(crate) const SEND_ID: &str = "ask-send";
-pub(crate) const COPY_ID: &str = "ask-copy";
-pub(crate) const SAVE_ID: &str = "ask-save";
-pub(crate) const REGENERATE_ID: &str = "ask-regenerate";
 pub(crate) const NEW_ID: &str = "ask-new";
 pub(crate) const LINT_ID: &str = "ask-lint";
 pub(crate) const INGEST_ID: &str = "ask-ingest";
 /// The zoom / restore button: one id, its label follows the state.
 pub(crate) const ZOOM_ID: &str = "ask-zoom";
-/// The selected turn's `Sources (n)` toggle, and the part it expands.
-pub(crate) const SOURCES_TOGGLE_ID: &str = "ask-sources-toggle";
+/// The part the sources toggle expands.
 pub(crate) const SOURCES_PART_ID: &str = "ask-sources-part";
 
 /// The element id of the turn `id`.
 pub(crate) fn turn_element_id(id: u64) -> SharedString {
     format!("ask-turn:{id}").into()
+}
+
+/// The element id of the turn `id`'s footer `Copy` button.
+pub(crate) fn footer_copy_id(id: u64) -> SharedString {
+    format!("ask-copy-{id}").into()
+}
+
+/// The element id of the turn `id`'s footer `Save as note` button.
+pub(crate) fn footer_save_id(id: u64) -> SharedString {
+    format!("ask-save-{id}").into()
+}
+
+/// The element id of the turn `id`'s footer `Regenerate` button.
+pub(crate) fn footer_regenerate_id(id: u64) -> SharedString {
+    format!("ask-regenerate-{id}").into()
+}
+
+/// The element id of the turn `id`'s `N sources` button.
+pub(crate) fn sources_toggle_id(id: u64) -> SharedString {
+    format!("ask-sources-toggle-{id}").into()
+}
+
+/// The `N sources` button's label.
+pub(crate) fn sources_label(n: usize) -> SharedString {
+    if n == 1 {
+        "1 source".into()
+    } else {
+        format!("{n} sources").into()
+    }
 }
 
 /// The element id of the turn `id`'s Action group card.
@@ -202,24 +228,9 @@ fn answer_line_order(id: u64, line: usize) -> u64 {
     (id << 24) | (line as u64 & 0xff_ffff)
 }
 
-/// The label of the answer menu's one item.
-pub(crate) const COPY_SELECTION: &str = "Copy";
-
-/// The menu a right press on an answer opens: Copy, for the text the mouse
-/// selected (the copy chord's text), off while nothing is selected. The
-/// text is read as the menu opens: a press on the item would clear the
-/// selection before the item runs.
-fn selection_menu(menu: PopupMenu, window: &mut Window, cx: &mut Context<PopupMenu>) -> PopupMenu {
-    let selected = TextSelection::selected_text(window, cx).trim().to_string();
-    let empty = selected.is_empty();
-    menu.item(
-        PopupMenuItem::new(COPY_SELECTION)
-            .disabled(empty)
-            .on_click(move |_, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(selected.clone()));
-            }),
-    )
-}
+/// The answer menu's items: the mouse selection, or the whole answer.
+pub(crate) const COPY_SELECTION: &str = "Copy selection";
+pub(crate) const COPY_ANSWER: &str = "Copy answer";
 
 /// The composer's title, and the one it has while no server can answer
 /// (the TUI's words).
@@ -241,8 +252,6 @@ const SOURCES_PANE_REMS: f32 = 26.0;
 pub(crate) const WIDE_REMS: f32 = 48.0;
 /// The drill-in header's back button.
 pub(crate) const BACK_ID: &str = "ask-sources-back";
-/// The key that expands the sources (the toggle's hint).
-const SOURCES_KEY: &str = "s";
 /// How much of a page a PageUp/PageDown keeps in view, in rems (two lines).
 const PAGE_OVERLAP_REMS: f32 = 2.75;
 
@@ -391,16 +400,16 @@ pub(crate) enum Want {
 
 /// The Ask view. See the module docs.
 pub(crate) struct AskView {
-    thread: Thread,
+    pub(super) thread: Thread,
     /// The live client while the server can answer questions; `None`
     /// disables the composer, never the thread.
-    client: Option<Arc<RagClient>>,
+    pub(super) client: Option<Arc<RagClient>>,
     /// The vault the questions are about. The ask job builds the vault
     /// context of the thread from it.
     vault: Arc<NoteVault>,
     /// Why the server cannot answer now (the TUI's words), `None` when it
     /// can: the disabled Send and Regenerate say it.
-    unavailable: Option<&'static str>,
+    pub(super) unavailable: Option<&'static str>,
     pub(crate) composer: Entity<InputState>,
     /// Whether the composer held non-blank text at its last change: the one
     /// thing of its text the Thread draws (Send's state).
@@ -414,7 +423,7 @@ pub(crate) struct AskView {
     /// The selected turn's sources and reader (the workspace makes it over
     /// the vault), drawn in place under the selected turn while open.
     sources: Option<Entity<SourcesView>>,
-    sources_open: bool,
+    pub(super) sources_open: bool,
     /// Whether this view's slot is zoomed (the workspace says, each time
     /// it draws the slot): the zoom button's label.
     zoomed: bool,
@@ -656,7 +665,7 @@ impl AskView {
 
     /// The toggle, `s` on the turn list: expand the part and give its list
     /// the keyboard, or shut it (the turn list keeps or gets the keyboard).
-    fn toggle_sources(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn toggle_sources(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.sources_open {
             self.sources_open = false;
             self.focus_turns(window, cx);
@@ -955,7 +964,7 @@ impl AskView {
     }
 
     /// Select the turn `id` (a click on it); the Sources view follows.
-    fn select_turn(&mut self, id: u64, cx: &mut Context<Self>) {
+    pub(super) fn select_turn(&mut self, id: u64, cx: &mut Context<Self>) {
         if let Some(ix) = self.thread.turns().iter().position(|t| t.id == id) {
             self.thread.select_index(ix);
             cx.emit(AskEvent::Input(None));
@@ -1116,7 +1125,7 @@ impl AskView {
             .then(|| turn.actions.as_ref())
             .flatten()
             .and_then(|group| self.render_card(id, group, selected, cx));
-        let toggle = (selected && has_sources(turn)).then(|| self.render_sources_toggle(turn, cx));
+        let footer = matches!(turn.status, TurnStatus::Done).then(|| self.render_footer(turn, cx));
         div()
             .id(turn_element_id(id))
             .test_support()
@@ -1146,7 +1155,7 @@ impl AskView {
             )
             .child(body)
             .children(card)
-            .children(toggle)
+            .children(footer)
             .into_any_element()
     }
 
@@ -1282,36 +1291,6 @@ impl AskView {
                 .children(footer)
                 .into_any_element(),
         )
-    }
-
-    /// The selected turn's `Sources (n)` toggle: expands the part under the
-    /// turn (its list then has the keyboard), or shuts it.
-    fn render_sources_toggle(&self, turn: &Turn, cx: &mut Context<Self>) -> AnyElement {
-        let theme = theme::current(cx);
-        let t = &*theme;
-        let label: SharedString = format!("Sources ({})", turn.sources.len()).into();
-        let hover = theme::foreground(t);
-        div()
-            .id(SOURCES_TOGGLE_ID)
-            .test_support()
-            .role(Role::Button)
-            .aria_label(label.clone())
-            .aria_expanded(self.sources_open)
-            .flex()
-            .flex_none()
-            .gap_1()
-            .text_xs()
-            .whitespace_nowrap()
-            .text_color(theme::secondary(t))
-            .hover(move |style| style.text_color(hover))
-            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
-                if event.standard_click() {
-                    this.toggle_sources(window, cx);
-                }
-            }))
-            .child(label)
-            .child(div().text_color(theme::muted(t)).child(SOURCES_KEY))
-            .into_any_element()
     }
 
     /// The drill-in header: back to the Thread, and the zoom toggle.
@@ -1471,7 +1450,7 @@ impl AskView {
                         .into_any_element()
                 },
             ))
-            .context_menu(selection_menu)
+            .context_menu(answer_menu(cx.weak_entity(), id))
             .into_any_element()
     }
 
@@ -1508,19 +1487,6 @@ impl AskView {
             .flex_row()
             .flex_wrap()
             .gap_2()
-            .child(
-                button(COPY_ID, "Copy", actions.copy)
-                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(AskEvent::Copy))),
-            )
-            .child(
-                button(SAVE_ID, "Save as note", actions.save)
-                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(AskEvent::Save))),
-            )
-            .child(
-                button(REGENERATE_ID, "Regenerate", actions.regenerate)
-                    .when_some(actions.regenerate_tip, |b, why| b.tooltip(why))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.regenerate(cx))),
-            )
             .child(
                 button(NEW_ID, "New", actions.new)
                     .when_some(actions.new_tip, |b, why| b.tooltip(why))
@@ -1618,7 +1584,7 @@ impl AskView {
 }
 
 /// Whether `turn` is answered with sources to list.
-fn has_sources(turn: &Turn) -> bool {
+pub(super) fn has_sources(turn: &Turn) -> bool {
     matches!(turn.status, TurnStatus::Done) && !turn.sources.is_empty()
 }
 
