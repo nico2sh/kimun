@@ -461,7 +461,7 @@ impl Thread {
         self.regenerate_run(id).map(|(question, _)| question)
     }
 
-    /// [`Thread::regenerate`] that also returns the lint mode of the turn, so
+    /// `Thread::regenerate` (test-only) that also returns the lint mode of the turn, so
     /// the caller starts the job in the same mode.
     pub fn regenerate_run(&mut self, id: u64) -> Option<(String, jobs::LintMode)> {
         let turn = self.turns.iter_mut().find(|t| t.id == id)?;
