@@ -363,7 +363,7 @@ The card works like the one in Ask. Tick the changes that you want, then press `
 
 Three kinds of problems are only explained: `stale_page`, `source_modified`, and `missing_source`. Each one needs your judgment about the content. A lint answer ends with a line such as `Pages to review: /wiki/old.md [7], /wiki/other.md [8]`. In the terminal app, a click on a number selects that note in the Sources view. Press `o` there to open the note. In the desktop app, a click on a number opens the Sources view at that note.
 
-When you ask again with `r` on a lint answer, Kimün runs a fresh check. The desktop app has a `Lint wiki` button. See [Ask actions](@/using-kimun/desktop-app.md#ask-actions).
+When you ask again with `r` on a lint answer, Kimün runs a fresh check. The desktop app has a `Lint wiki` item in the Ask `⋯` menu. In a vault with a wiki, an empty conversation also has a `Lint wiki` button. See [Ask actions](@/using-kimun/desktop-app.md#ask-actions).
 
 ### Ingest a source
 
@@ -407,7 +407,7 @@ Ask never changes the text of a source. Two writes into the sources folder are p
 
 A vault without a wiki works too. A URL gives the card `Save <url> as a note in <inbox>`, where `<inbox>` is your inbox folder. A note gives no card. The follow-up turn is titled `Ingest <name>: summary note`. The model proposes one new summary note, linked to the saved note and placed in a folder near related notes. It can also append links to related notes. It does not revise your notes.
 
-The desktop app has an `Ingest` button. See [Ask actions](@/using-kimun/desktop-app.md#ask-actions).
+The desktop app has an `Ingest…` item in the Ask `⋯` menu. An empty conversation also has an `Ingest a page or note` button. See [Ask actions](@/using-kimun/desktop-app.md#ask-actions).
 
 ## Work with an AI agent
 
