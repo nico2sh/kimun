@@ -8,13 +8,19 @@
 //!
 //! **The view.** The turns, oldest first, in one scrolling column: each
 //! turn's question, then its answer, or a status line while it is pending
-//! (`… thinking`) or failed (`✗ {message}` and the retry hint). The selected
-//! turn (the one Copy, Save as note and Regenerate act on) has the selected
-//! fill and, once answered with sources, a `Sources (n)` toggle. Under the
-//! turns: the turn actions, then the composer (one line, the TUI's) with
-//! Send. The actions are enabled by the TUI's rule (`sync_actions`): Send
-//! needs a server and a question, the turn actions a turn; Regenerate and
-//! New also need the server (the leader gates them so).
+//! (`Thinking…`) or failed (the message and a Retry button). The selected
+//! turn carries the selected state, and only its question line shows the
+//! selected fill. Each answered turn has a footer: Copy, Save as note,
+//! Regenerate and, with sources, an `N sources` toggle; each acts on
+//! its own turn (it selects it first). Under the turns sits the composer
+//! (one line, the TUI's) with Send. There is no actions row: New is the `+`
+//! button in the slot header, left of the `⋯` (drawn by the workspace,
+//! `view_menu::view_header_button`), and the slot menu starts with New
+//! conversation, Ingest… and, in a wiki vault, Lint wiki, then the shared
+//! Zoom, Move view… and Close slot (`view_menu`). The commands are enabled
+//! by the TUI's rule (`sync_actions`): Send needs a server and a question,
+//! the turn actions a turn; Regenerate and New also need the server (the
+//! leader gates them so).
 //!
 //! **Sources, beside or instead.** The toggle (or `s` on the turn list,
 //! leader `a o`, a citation) opens the selected turn's sources: the
@@ -46,11 +52,19 @@
 //!
 //! **The Action group card.** An answer that proposes note actions shows a
 //! card under it: a checkbox row for each item (text from the shared label),
-//! the hidden-count line, and `Confirm` and `Dismiss`. On the selected turn
-//! `1` to `9` tick a row, `c` confirms, `x` dismisses; a click does the same.
+//! the hidden-count line, and the buttons: `Apply N changes` (`Applying…`
+//! while it runs) and `Dismiss`. While the turn list has the keyboard, the
+//! selected turn's open group shows a digit beside each of its first nine
+//! rows and `1` to `9` tick a row, `c` applies, `x` dismisses; a click does
+//! the same (rows 10 to 15 have no digit, so they take a click).
 //! The run is the shared `ask::session`'s: after it each row shows its state
 //! word, open notes reload and the file tree updates. Regenerate waits while
 //! the group runs.
+//!
+//! **The empty thread** shows an intro text and two starter buttons. **New
+//! conversation** keeps the cleared thread for **Undo** (a toast) until a
+//! turn starts. A right click on an answer opens its context menu. Answers
+//! draw list items with bullets or numbers.
 //!
 //! **Asking.** Send pushes a pending turn and spawns the logic's ask job on
 //! tokio; its `AppMessage::Ask(AnswerReady)` completes or fails the turn
@@ -72,14 +86,13 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::base::TextSelection;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{
     Enter, Escape, Input, InputEvent, InputState, MoveDown, MovePageDown, MovePageUp, MoveUp,
 };
-use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
+use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -108,16 +121,20 @@ use kimun_notes::logic::view_registry;
 use kimun_notes::rag::RagStatus;
 use kimun_notes::server_client::RagClient;
 
-use super::Workspace;
 use super::ask_line::SelectableLine;
 use super::ask_sources::SourcesView;
 use super::note::Closing;
 use super::route::NO_WORKSPACE;
 use super::tree_view::{SlotAware, SlotContext};
+use super::{ToastAction, Workspace};
 use crate::input;
 use crate::scroll_pane::scroll_frame;
 use crate::tasks;
 use crate::theme;
+
+mod footer;
+
+use footer::answer_menu;
 
 /// Said when an ingest is asked for while a turn or a group runs.
 pub(crate) const BUSY: &str = session::BUSY;
@@ -129,23 +146,52 @@ const WIKI_READ_STOPPED: &str = "Kimün could not read the wiki declaration.";
 pub(crate) const ASK_ID: &str = "ask";
 pub(crate) const TURNS_ID: &str = "ask-turns";
 pub(crate) const COMPOSER_ID: &str = "ask-composer";
-pub(crate) const COMPOSER_LABEL_ID: &str = "ask-composer-label";
 pub(crate) const SEND_ID: &str = "ask-send";
-pub(crate) const COPY_ID: &str = "ask-copy";
-pub(crate) const SAVE_ID: &str = "ask-save";
-pub(crate) const REGENERATE_ID: &str = "ask-regenerate";
 pub(crate) const NEW_ID: &str = "ask-new";
-pub(crate) const LINT_ID: &str = "ask-lint";
-pub(crate) const INGEST_ID: &str = "ask-ingest";
-/// The zoom / restore button: one id, its label follows the state.
-pub(crate) const ZOOM_ID: &str = "ask-zoom";
-/// The selected turn's `Sources (n)` toggle, and the part it expands.
-pub(crate) const SOURCES_TOGGLE_ID: &str = "ask-sources-toggle";
+/// The empty thread's block, and its two starter buttons.
+pub(crate) const EMPTY_ID: &str = "ask-empty";
+pub(crate) const EMPTY_INGEST_ID: &str = "ask-empty-ingest";
+pub(crate) const EMPTY_LINT_ID: &str = "ask-empty-lint";
+/// The part the sources toggle expands.
 pub(crate) const SOURCES_PART_ID: &str = "ask-sources-part";
 
 /// The element id of the turn `id`.
 pub(crate) fn turn_element_id(id: u64) -> SharedString {
     format!("ask-turn:{id}").into()
+}
+
+/// The element id of the question line of the turn `id`.
+pub(crate) fn turn_question_id(id: u64) -> SharedString {
+    format!("ask-question-{id}").into()
+}
+
+/// The element id of the turn `id`'s footer `Copy` button.
+pub(crate) fn footer_copy_id(id: u64) -> SharedString {
+    format!("ask-copy-{id}").into()
+}
+
+/// The element id of the turn `id`'s footer `Save as note` button.
+pub(crate) fn footer_save_id(id: u64) -> SharedString {
+    format!("ask-save-{id}").into()
+}
+
+/// The element id of the turn `id`'s footer `Regenerate` button.
+pub(crate) fn footer_regenerate_id(id: u64) -> SharedString {
+    format!("ask-regenerate-{id}").into()
+}
+
+/// The element id of the turn `id`'s `N sources` button.
+pub(crate) fn sources_toggle_id(id: u64) -> SharedString {
+    format!("ask-sources-toggle-{id}").into()
+}
+
+/// The `N sources` button's label.
+pub(crate) fn sources_label(n: usize) -> SharedString {
+    if n == 1 {
+        "1 source".into()
+    } else {
+        format!("{n} sources").into()
+    }
 }
 
 /// The element id of the turn `id`'s Action group card.
@@ -158,12 +204,39 @@ pub(crate) fn card_row_id(id: u64, index: usize) -> SharedString {
     format!("ask-card-row:{id}:{index}").into()
 }
 
+/// The element id of the open/closed mark of item `index` of the turn `id`'s
+/// card: the click target that opens or closes the item's list.
+pub(crate) fn card_mark_id(id: u64, index: usize) -> SharedString {
+    format!("ask-card-mark:{id}:{index}").into()
+}
+
+/// The element id of detail line `line` of item `index` of the turn `id`'s card.
+pub(crate) fn card_detail_id(id: u64, index: usize, line: usize) -> SharedString {
+    format!("ask-card-detail:{id}:{index}:{line}").into()
+}
+
 /// The element id of the turn `id`'s hidden-count line.
 pub(crate) fn card_hidden_id(id: u64) -> SharedString {
     format!("ask-card-hidden:{id}").into()
 }
 
-/// The element id of the turn `id`'s `Confirm` button.
+/// The element id of the key hint of item `index` of the turn `id`'s card.
+pub(crate) fn card_key_id(id: u64, index: usize) -> SharedString {
+    format!("ask-card-key:{id}:{index}").into()
+}
+
+/// The text of the card's apply button while the group runs.
+pub(crate) const APPLYING: &str = "Applying…";
+
+/// The apply button's label: how many ticked changes it applies.
+pub(crate) fn apply_label(ticked: usize) -> SharedString {
+    match ticked {
+        1 => "Apply 1 change".into(),
+        n => format!("Apply {n} changes").into(),
+    }
+}
+
+/// The element id of the turn `id`'s apply button.
 pub(crate) fn card_confirm_id(id: u64) -> SharedString {
     format!("ask-card-confirm:{id}").into()
 }
@@ -171,6 +244,11 @@ pub(crate) fn card_confirm_id(id: u64) -> SharedString {
 /// The element id of the turn `id`'s `Dismiss` button.
 pub(crate) fn card_dismiss_id(id: u64) -> SharedString {
     format!("ask-card-dismiss:{id}").into()
+}
+
+/// The element id of the failed turn `id`'s Retry button.
+pub(crate) fn retry_id(id: u64) -> SharedString {
+    format!("ask-retry-{id}").into()
 }
 
 /// The element id of the turn `id`'s status line (pending or failed),
@@ -195,6 +273,12 @@ pub(crate) fn answer_selection_id(id: u64, line: usize) -> ElementId {
     ElementId::NamedInteger(format!("ask-answer-text:{id}").into(), line as u64)
 }
 
+/// The element id of the text cell of list item `line` of the turn `id`'s
+/// answer (right of its marker).
+pub(crate) fn answer_item_id(id: u64, line: usize) -> ElementId {
+    ElementId::NamedInteger(format!("ask-answer-item:{id}").into(), line as u64)
+}
+
 /// Where line `line` of the turn `id`'s answer comes among the selectable
 /// lines of the window: turns in the order they were asked (ids grow), each
 /// answer's lines top to bottom.
@@ -202,33 +286,34 @@ fn answer_line_order(id: u64, line: usize) -> u64 {
     (id << 24) | (line as u64 & 0xff_ffff)
 }
 
-/// The label of the answer menu's one item.
-pub(crate) const COPY_SELECTION: &str = "Copy";
+/// The answer menu's items: the mouse selection, or the whole answer.
+pub(crate) const COPY_SELECTION: &str = "Copy selection";
+pub(crate) const COPY_ANSWER: &str = "Copy answer";
 
-/// The menu a right press on an answer opens: Copy, for the text the mouse
-/// selected (the copy chord's text), off while nothing is selected. The
-/// text is read as the menu opens: a press on the item would clear the
-/// selection before the item runs.
-fn selection_menu(menu: PopupMenu, window: &mut Window, cx: &mut Context<PopupMenu>) -> PopupMenu {
-    let selected = TextSelection::selected_text(window, cx).trim().to_string();
-    let empty = selected.is_empty();
-    menu.item(
-        PopupMenuItem::new(COPY_SELECTION)
-            .disabled(empty)
-            .on_click(move |_, _, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(selected.clone()));
-            }),
-    )
-}
-
-/// The composer's title, and the one it has while no server can answer
-/// (the TUI's words).
+/// The composer's accessible name.
 pub(crate) const COMPOSER_TITLE: &str = "Ask a question";
-pub(crate) const COMPOSER_DISABLED: &str = "server unavailable";
-/// A pending turn's status line (the TUI's).
-pub(crate) const THINKING: &str = "… thinking";
-/// The hint under a failed turn (the TUI's, without its indent).
-pub(crate) const RETRY_HINT: &str = "[r] retry";
+/// The composer's placeholder while a server can answer.
+pub(crate) const COMPOSER_PLACEHOLDER: &str = "Ask a question, or type ingest and a URL";
+/// What the empty thread and the composer's placeholder say with no server.
+pub(crate) const NO_SERVER: &str =
+    "Ask needs a server with a model. Set one up in Preferences, Server.";
+/// What the empty thread says.
+pub(crate) const EMPTY_INTRO: &str =
+    "Ask a question about your notes. Answers cite the notes they come from.";
+/// The toast New conversation shows.
+pub(crate) const CLEARED: &str = "Conversation cleared";
+/// The undo toast's button.
+pub(crate) const UNDO: &str = "Undo";
+/// The empty thread's starter buttons.
+const EMPTY_INGEST_LABEL: &str = "Ingest a page or note";
+const EMPTY_LINT_LABEL: &str = "Lint wiki";
+/// A pending turn's status line.
+pub(crate) const THINKING: &str = "Thinking…";
+/// A failed turn's button, and its tooltip.
+const RETRY_LABEL: &str = "Retry";
+const RETRY_TIP: &str = "Retry (r)";
+/// The drill-in header's button.
+const BACK_LABEL: &str = "Back to answers";
 /// The flash after a copy (the TUI's).
 pub(crate) const COPIED: &str = "answer copied";
 
@@ -241,8 +326,10 @@ const SOURCES_PANE_REMS: f32 = 26.0;
 pub(crate) const WIDE_REMS: f32 = 48.0;
 /// The drill-in header's back button.
 pub(crate) const BACK_ID: &str = "ask-sources-back";
-/// The key that expands the sources (the toggle's hint).
-const SOURCES_KEY: &str = "s";
+/// The width of a list item's marker cell, in rems.
+const LIST_MARKER_REMS: f32 = 1.5;
+/// How far each nesting level indents a list item's row, in rems.
+const LIST_STEP_REMS: f32 = 1.25;
 /// How much of a page a PageUp/PageDown keeps in view, in rems (two lines).
 const PAGE_OVERLAP_REMS: f32 = 2.75;
 
@@ -255,9 +342,12 @@ pub(crate) use kimun_notes::ask::markdown::BlockKind as LineKind;
 /// rules'; they combine).
 pub(crate) use kimun_notes::ask::markdown::SpanStyle as RunStyle;
 
+/// The marker of a list item, as written (the shared answer rules').
+pub(crate) use kimun_notes::ask::markdown::ListMarker;
+
 /// One line of an answer as the Thread draws it, from the shared
 /// [`markdown::AnswerLine::shown`] with the text made shareable: the text shown (emphasis
-/// sigils removed), its role, its styled runs (byte ranges into `text`, in
+/// sigils removed, a list item's prefix cut), its role, its styled runs (byte ranges into `text`, in
 /// order, not overlapping; plain text has none), and each `[n]` citation's
 /// range in `text` with its `n`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -266,28 +356,52 @@ pub(crate) struct DrawnLine {
     pub(crate) kind: LineKind,
     pub(crate) runs: Vec<(Range<usize>, RunStyle)>,
     pub(crate) citations: Vec<(Range<usize>, usize)>,
+    /// The list marker cut from `text` and the item's depth (from 0), for a
+    /// list item; the Thread draws it in its own cell, so a wrapped line
+    /// hangs under the item text.
+    pub(crate) list: Option<(ListMarker, usize)>,
+    /// The cut prefix as written (indent, marker, space), `""` for a line
+    /// that is no list item: the accessible name puts it back.
+    pub(crate) prefix: SharedString,
 }
 
 /// `answer` split into the lines the Thread draws, by the shared answer
 /// rules (`ask::markdown::parse_answer`: the editor's markdown model, one
-/// buffer-aware pass, so fences, setext headings and lazy quotes resolve
-/// as in the editor): this only lays their spans end to end. Code, heading
-/// and quote lines are verbatim in their role; on ordinary lines the
-/// hidden emphasis sigils are left out, inline code is verbatim (backticks
-/// included, never a citation), and every `[n]` citation is marked.
+/// buffer-aware pass, so fences, setext headings, lazy quotes and list
+/// items resolve as in the editor): this only lays their spans end to end
+/// and cuts a list item's prefix ([`markdown::ShownLine::without_list_marker`]).
+/// Code, heading and quote lines are verbatim in their role; on ordinary
+/// lines the hidden emphasis sigils are left out, inline code is verbatim
+/// (backticks included, never a citation), and every `[n]` citation is
+/// marked.
 pub(crate) fn answer_lines(answer: &str) -> Vec<DrawnLine> {
     markdown::parse_answer(answer)
         .iter()
         .map(|line| {
             let shown = line.shown(answer);
+            let prefix = shown.list_prefix().to_string().into();
+            let cut = shown.without_list_marker();
             DrawnLine {
-                text: shown.text.into(),
-                kind: shown.kind,
-                runs: shown.runs,
-                citations: shown.citations,
+                text: cut.text.into(),
+                kind: cut.kind,
+                runs: cut.runs,
+                citations: cut.citations,
+                list: cut.list.map(|item| (item.marker, item.depth)),
+                prefix,
             }
         })
         .collect()
+}
+
+/// The answer's accessible name: the lines joined, each list item's prefix
+/// put back as written (the drawn text has none).
+pub(crate) fn answer_label(lines: &[DrawnLine]) -> SharedString {
+    lines
+        .iter()
+        .map(|line| format!("{}{}", line.prefix, line.text))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .into()
 }
 
 /// One line's links: each citation's range in the shown text and its `n`.
@@ -295,8 +409,8 @@ type Links = Rc<[(Range<usize>, usize)]>;
 
 /// A done turn's answer as the Thread draws it, made once when the answer
 /// landed (never in a frame): its lines, each line's citations that name
-/// one of the turn's sources (the links), and the whole shown text (the
-/// answer's accessible name).
+/// one of the turn's sources (the links), and the whole shown text, list
+/// markers included (the answer's accessible name).
 struct DrawnAnswer {
     lines: Vec<DrawnLine>,
     links: Vec<Links>,
@@ -316,12 +430,7 @@ impl DrawnAnswer {
                     .collect()
             })
             .collect();
-        let label = lines
-            .iter()
-            .map(|line| line.text.as_ref())
-            .collect::<Vec<_>>()
-            .join("\n")
-            .into();
+        let label = answer_label(&lines);
         Self {
             lines,
             links,
@@ -332,17 +441,11 @@ impl DrawnAnswer {
 
 // ---- The view ------------------------------------------------------------------
 
-/// Which actions can run now (the TUI's `sync_actions`, plus the server
-/// for Regenerate and New).
+/// Which view-wide actions can run now (the TUI's `sync_actions`, plus the
+/// server for New). Regenerate is per turn: [`AskView::regenerate_check`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Actions {
     pub(crate) send: bool,
-    pub(crate) copy: bool,
-    pub(crate) save: bool,
-    pub(crate) regenerate: bool,
-    /// Why Regenerate is off: the server is out, Ask is busy, or the turn
-    /// only starts an ingest.
-    pub(crate) regenerate_tip: Option<&'static str>,
     pub(crate) new: bool,
     /// Why New is off: the server is out, or Ask is busy (a run that is
     /// still going needs its turn to send the reload of the notes it
@@ -362,22 +465,22 @@ pub(crate) enum AskEvent {
     Copy,
     /// Save the selected turn as a note (the create dialog).
     Save,
-    /// Start over.
-    New,
-    /// The zoom button: zoom the Thread's slot, or leave zoom.
-    ToggleZoom,
     /// Escape on the turn list: the composer gets the keyboard back
     /// (the workspace's one door for it, `focus_ask_composer`).
     Dismiss,
+    /// The empty thread's Ingest button (the workspace's Ingest step).
+    Ingest,
+    /// The empty thread's Lint wiki button (the workspace's Lint step).
+    Lint,
     /// The selection may have moved (a key, a click, a question sent, a
     /// regenerate), and a click on a citation names the source `[n]` of
     /// the selected turn: the Sources view follows.
     Input(Option<usize>),
-    /// The `Ingest` button: the chooser opens.
-    Ingest,
     /// A plain message for the user (the flash): a Lint run in a vault
     /// that has no wiki.
     Notice(String),
+    /// A turn started, so the kept thread is gone: the Undo toast goes too.
+    UndoExpired,
 }
 
 /// Where the keyboard goes when the view gets it (the TUI's
@@ -405,6 +508,9 @@ pub(crate) struct AskView {
     /// Whether the composer held non-blank text at its last change: the one
     /// thing of its text the Thread draws (Send's state).
     composer_has_text: bool,
+    /// Whether the composer's placeholder is the no-server text (set in
+    /// `render`, which has the window the input state needs).
+    placeholder_no_server: bool,
     turns_focus: FocusHandle,
     /// What takes the keyboard when the view gets it: the composer (while
     /// a server can answer), the turn list, or the sources part (while it
@@ -415,16 +521,15 @@ pub(crate) struct AskView {
     /// the vault), drawn in place under the selected turn while open.
     sources: Option<Entity<SourcesView>>,
     sources_open: bool,
-    /// Whether this view's slot is zoomed (the workspace says, each time
-    /// it draws the slot): the zoom button's label.
-    zoomed: bool,
     /// Whether the slot is wide enough for the sources beside the Thread
-    /// (the workspace says, as for `zoomed`).
+    /// (the workspace says, each time it draws the slot).
     wide: bool,
     /// Each done turn's answer as drawn, by turn id: made once when the
     /// answer landed, dropped when the turn is asked again or the thread
     /// cleared.
     answers: HashMap<u64, DrawnAnswer>,
+    /// The thread New conversation cleared, kept for Undo until a turn starts.
+    cleared: Option<(Thread, HashMap<u64, DrawnAnswer>)>,
     tx: AppTx,
     /// Whether the vault declares a wiki, as the last read found it: read
     /// when the view opens, and again on each Lint request.
@@ -445,7 +550,7 @@ impl AskView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let composer = cx.new(|cx| InputState::new(window, cx));
+        let composer = cx.new(|cx| InputState::new(window, cx).placeholder(COMPOSER_PLACEHOLDER));
         // Send's enabled state follows whether the text is blank, so only
         // that flipping redraws the Thread: a keystroke in a long
         // conversation must not rebuild every turn and answer line.
@@ -465,14 +570,15 @@ impl AskView {
             unavailable: rag_caps::ask_unavailable_message(RagStatus::Disabled),
             composer,
             composer_has_text: false,
+            placeholder_no_server: false,
             turns_focus: cx.focus_handle(),
             want: Want::Composer,
             scroll: ScrollHandle::new(),
             sources: None,
             sources_open: false,
-            zoomed: false,
             wide: false,
             answers: HashMap::new(),
+            cleared: None,
             tx,
             wiki: false,
             _wiki_reads: Vec::new(),
@@ -555,6 +661,7 @@ impl AskView {
         {
             return;
         }
+        self.drop_cleared(cx);
         self.selection_moved(cx);
     }
 
@@ -576,6 +683,7 @@ impl AskView {
         ) {
             return;
         }
+        self.drop_cleared(cx);
         self.selection_moved(cx);
     }
 
@@ -656,7 +764,7 @@ impl AskView {
 
     /// The toggle, `s` on the turn list: expand the part and give its list
     /// the keyboard, or shut it (the turn list keeps or gets the keyboard).
-    fn toggle_sources(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn toggle_sources(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.sources_open {
             self.sources_open = false;
             self.focus_turns(window, cx);
@@ -697,6 +805,11 @@ impl AskView {
         cx.notify();
     }
 
+    /// Whether the vault declares a wiki (Lint wiki is offered).
+    pub(crate) fn wiki(&self) -> bool {
+        self.wiki
+    }
+
     /// The composer's text.
     pub(crate) fn composer_text(&self, cx: &App) -> String {
         self.composer.read(cx).value().to_string()
@@ -708,17 +821,23 @@ impl AskView {
         let has_turn = selected.is_some();
         let server = self.client.is_some();
         let busy = self.busy();
-        let again = selected.map(|turn| self.thread.can_regenerate(turn.id));
         Actions {
             send: server && !self.composer_text(cx).trim().is_empty(),
-            copy: has_turn,
-            save: has_turn,
-            regenerate: has_turn && server && again == Some(Ok(())),
-            regenerate_tip: self.unavailable.or_else(|| again.and_then(Result::err)),
             new: has_turn && self.unavailable.is_none() && !busy,
             new_tip: self.unavailable.or(busy.then_some(BUSY)),
             run: server && !busy,
             run_tip: if busy { Some(BUSY) } else { self.unavailable },
+        }
+    }
+
+    /// Whether Regenerate (and a failed turn's Retry) can run on the turn
+    /// `id`, and if not, why (the disabled control's tooltip): a server,
+    /// and the thread's rule for that turn. The one home of that rule for
+    /// the footer, the answer menu and Retry.
+    pub(crate) fn regenerate_check(&self, id: u64) -> Result<(), &'static str> {
+        match (self.client.is_some(), self.thread.can_regenerate(id)) {
+            (true, Ok(())) => Ok(()),
+            (_, again) => Err(self.unavailable.or(again.err()).unwrap_or(NO_SERVER)),
         }
     }
 
@@ -805,6 +924,7 @@ impl AskView {
                 self.composer_has_text = false;
                 self.composer
                     .update(cx, |composer, cx| composer.set_value("", window, cx));
+                self.drop_cleared(cx);
                 self.selection_moved(cx);
             }
             return;
@@ -821,6 +941,7 @@ impl AskView {
             &self.tx,
             question,
         );
+        self.drop_cleared(cx);
         self.selection_moved(cx);
     }
 
@@ -849,13 +970,46 @@ impl AskView {
         self.selection_moved(cx);
     }
 
-    /// Start over: no turns, the sources shut, the composer wanted.
-    pub(crate) fn clear(&mut self, cx: &mut Context<Self>) {
-        self.thread.clear();
-        self.answers.clear();
+    /// Start over: no turns, the sources shut, the composer wanted. A thread
+    /// with turns is kept for [`Self::restore`]; the result tells whether
+    /// there was one (an empty thread keeps nothing, and an older kept
+    /// thread stays).
+    pub(crate) fn clear(&mut self, cx: &mut Context<Self>) -> bool {
+        let had_turns = !self.thread.turns().is_empty();
+        if had_turns {
+            // New must stay refused while Ask is busy: `take` gives a fresh
+            // thread that restarts turn ids (unlike `Thread::clear`), so an
+            // in-flight answer could land on the wrong turn.
+            let thread = std::mem::take(&mut self.thread);
+            let answers = std::mem::take(&mut self.answers);
+            self.cleared = Some((thread, answers));
+        }
         self.sources_open = false;
         self.want = Want::Composer;
         cx.notify();
+        had_turns
+    }
+
+    /// A turn starts: the kept thread can no longer come back, and the
+    /// workspace takes the Undo toast down (only when one was kept).
+    fn drop_cleared(&mut self, cx: &mut Context<Self>) {
+        if self.cleared.take().is_some() {
+            cx.emit(AskEvent::UndoExpired);
+        }
+    }
+
+    /// Bring the cleared thread back (Undo): the sources shut, the last turn
+    /// selected. The result tells whether one came back.
+    pub(crate) fn restore(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((thread, answers)) = self.cleared.take() else {
+            return false;
+        };
+        self.thread = thread;
+        self.answers = answers;
+        self.sources_open = false;
+        self.thread.select_last();
+        self.selection_moved(cx);
+        true
     }
 
     /// An answer landed for `turn_id` (the TUI's `handle_data`): the turn
@@ -915,7 +1069,8 @@ impl AskView {
     }
 
     /// A key on the open group of turn `id`: a digit ticks its item, `c`
-    /// confirms, `x` dismisses. True when taken.
+    /// confirms, `x` dismisses. True when taken. `d` is in `details_key`,
+    /// because it also works after a confirm.
     fn card_key(&mut self, key: Key, id: u64, cx: &mut Context<Self>) -> bool {
         match key {
             Key::Char(c @ '1'..='9') => self.toggle_card_item(id, c as usize - '1' as usize, cx),
@@ -926,10 +1081,53 @@ impl AskView {
         true
     }
 
+    /// `d` on the selected turn opens or closes every list of its group,
+    /// while the card is on screen, open or confirmed. True when taken.
+    fn details_key(&mut self, key: Key, cx: &mut Context<Self>) -> bool {
+        if key != Key::Char('d') {
+            return false;
+        }
+        let Some(id) = self
+            .thread
+            .selected()
+            .filter(|t| t.actions.as_ref().is_some_and(|g| g.can_toggle_details()))
+            .map(|t| t.id)
+        else {
+            return false;
+        };
+        self.toggle_card_all_details(id, cx);
+        true
+    }
+
     /// Tick or untick item `index` of the group of turn `id`.
     fn toggle_card_item(&mut self, id: u64, index: usize, cx: &mut Context<Self>) {
         session::toggle_item(&mut self.thread, id, index);
         cx.notify();
+    }
+
+    /// Open or close the list of item `index` of the group of turn `id`.
+    fn toggle_card_details(&mut self, id: u64, index: usize, cx: &mut Context<Self>) {
+        if let Some(group) = self.thread.group_mut(id) {
+            group.toggle_details(index);
+        }
+        cx.notify();
+    }
+
+    /// Open every list of the group of turn `id`, or close them all.
+    fn toggle_card_all_details(&mut self, id: u64, cx: &mut Context<Self>) {
+        if let Some(group) = self.thread.group_mut(id) {
+            group.toggle_all_details();
+        }
+        cx.notify();
+    }
+
+    /// Gives item `index` of the group of turn `id` a list (tests: a regroup
+    /// item gets its list from a preview of the vault).
+    #[cfg(test)]
+    pub(crate) fn set_card_details(&mut self, id: u64, index: usize, lines: Vec<String>) {
+        if let Some(group) = self.thread.group_mut(id) {
+            group.items[index].details = lines;
+        }
     }
 
     /// Run the ticked items of the group of turn `id`.
@@ -955,7 +1153,7 @@ impl AskView {
     }
 
     /// Select the turn `id` (a click on it); the Sources view follows.
-    fn select_turn(&mut self, id: u64, cx: &mut Context<Self>) {
+    pub(super) fn select_turn(&mut self, id: u64, cx: &mut Context<Self>) {
         if let Some(ix) = self.thread.turns().iter().position(|t| t.id == id) {
             self.thread.select_index(ix);
             cx.emit(AskEvent::Input(None));
@@ -1061,6 +1259,9 @@ impl AskView {
         {
             return true;
         }
+        if self.details_key(key.key, cx) {
+            return true;
+        }
         match key.key {
             Key::Up | Key::Char('k') => self.select_step(true, cx),
             Key::Down | Key::Char('j') => self.select_step(false, cx),
@@ -1079,7 +1280,13 @@ impl AskView {
         true
     }
 
-    fn render_turn(&self, turn: &Turn, selected: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn render_turn(
+        &self,
+        turn: &Turn,
+        selected: bool,
+        keys_live: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = theme::current(cx);
         let t = &*theme;
         let id = turn.id;
@@ -1093,7 +1300,8 @@ impl AskView {
                 .child(THINKING)
                 .into_any_element(),
             TurnStatus::Error(message) => {
-                let failed: SharedString = format!("✗ {message}").into();
+                let failed: SharedString = message.clone().into();
+                let again = self.regenerate_check(id);
                 div()
                     .flex()
                     .flex_col()
@@ -1107,7 +1315,20 @@ impl AskView {
                             .text_color(theme::error(t))
                             .child(failed),
                     )
-                    .child(div().text_color(theme::muted(t)).child(RETRY_HINT))
+                    .child(
+                        div().child(
+                            Button::new(retry_id(id))
+                                .ghost()
+                                .small()
+                                .label(RETRY_LABEL)
+                                .disabled(again.is_err())
+                                .tooltip(again.err().unwrap_or(RETRY_TIP))
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.select_turn(id, cx);
+                                    this.regenerate(cx);
+                                })),
+                        ),
+                    )
                     .into_any_element()
             }
             TurnStatus::Done => self.render_answer(turn, cx),
@@ -1115,8 +1336,8 @@ impl AskView {
         let card = (matches!(turn.status, TurnStatus::Done))
             .then(|| turn.actions.as_ref())
             .flatten()
-            .and_then(|group| self.render_card(id, group, selected, cx));
-        let toggle = (selected && has_sources(turn)).then(|| self.render_sources_toggle(turn, cx));
+            .and_then(|group| self.render_card(id, group, selected && keys_live, cx));
+        let footer = matches!(turn.status, TurnStatus::Done).then(|| self.render_footer(turn, cx));
         div()
             .id(turn_element_id(id))
             .test_support()
@@ -1129,8 +1350,6 @@ impl AskView {
             .gap_1()
             .px_3()
             .py_2()
-            .rounded_md()
-            .when(selected, |row| row.bg(theme::selected_background(t)))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _: &MouseDownEvent, window, cx| {
@@ -1140,21 +1359,28 @@ impl AskView {
             )
             .child(
                 div()
+                    .id(turn_question_id(id))
+                    .test_support()
+                    .px_1()
+                    .mx_neg_1()
+                    .rounded_md()
+                    .when(selected, |row| row.bg(theme::selected_background(t)))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::accent(t))
+                    .text_color(theme::foreground(t))
                     .child(turn.question.clone()),
             )
             .child(body)
             .children(card)
-            .children(toggle)
+            .children(footer)
             .into_any_element()
     }
 
     /// The Action group card under an answer: a heading, a checkbox row for
-    /// each item (with its key while the group is open, its state word after
-    /// a run), the hidden-count line, and the buttons (or `Running`). A
-    /// dismissed group draws nothing. A group with no item shows only
-    /// `Dismiss`: there is nothing to confirm.
+    /// each item (with its digit hint while the group is open and the turn
+    /// list has the keyboard, its state word after a run), the hidden-count
+    /// line, and the buttons (`Apply N changes`, which reads `Applying…`
+    /// while the group runs). A dismissed group draws nothing. A group with
+    /// no item shows only `Dismiss`: there is nothing to confirm.
     fn render_card(
         &self,
         id: u64,
@@ -1168,10 +1394,14 @@ impl AskView {
         let theme = theme::current(cx);
         let t = &*theme;
         let open = group.is_open();
+        // When one row has a mark, a row without one keeps an empty slot of
+        // the same width, so every row text starts in one column.
+        let any_mark = group.items.iter().any(|item| !item.details.is_empty());
         let rows = group.items.iter().enumerate().map(|(index, item)| {
-            let key: SharedString = match group.key_hint(index) {
-                Some(n) if selected => format!("{n}").into(),
-                _ => SharedString::default(),
+            // `selected` here also means the turn list has the keyboard.
+            let key: Option<SharedString> = match group.key_hint(index) {
+                Some(n) if selected => Some(format!("{n}").into()),
+                _ => None,
             };
             let text: SharedString = item.row_text().into();
             let body: AnyElement = if open {
@@ -1201,18 +1431,73 @@ impl AskView {
                     .child(text)
                     .into_any_element()
             };
+            // An item with a list shows `▸` (closed) or `▾` (open); a click on
+            // the mark opens or closes the list, a click on the row ticks.
+            let mark = (!item.details.is_empty()).then(|| {
+                let this = cx.entity().downgrade();
+                let (glyph, hover) = (if item.expanded { "▾" } else { "▸" }, theme::foreground(t));
+                div()
+                    .id(card_mark_id(id, index))
+                    .test_support()
+                    .role(Role::Button)
+                    .aria_label(if item.expanded {
+                        "Close the list"
+                    } else {
+                        "Open the list"
+                    })
+                    .w_3()
+                    .flex_none()
+                    .cursor_pointer()
+                    .text_color(theme::muted(t))
+                    .hover(move |style| style.text_color(hover))
+                    .child(glyph)
+                    .on_click(move |_, _, cx| {
+                        this.update(cx, |view, cx| view.toggle_card_details(id, index, cx))
+                            .ok();
+                    })
+                    .into_any_element()
+            });
+            let mark =
+                mark.or_else(|| any_mark.then(|| div().w_3().flex_none().into_any_element()));
+            let lines = item.expanded.then(|| {
+                item.details.iter().enumerate().map(|(line, text)| {
+                    let text: SharedString = text.clone().into();
+                    div()
+                        .id(card_detail_id(id, index, line))
+                        .test_support()
+                        .role(Role::ListItem)
+                        .aria_label(text.clone())
+                        .pl_5()
+                        .text_sm()
+                        .text_color(theme::muted(t))
+                        .child(text)
+                })
+            });
             div()
                 .flex()
                 .flex_row()
                 .gap_2()
+                .child({
+                    let slot = div().w_3().flex_none().text_color(theme::muted(t));
+                    match key {
+                        Some(key) => slot
+                            .id(card_key_id(id, index))
+                            .test_support()
+                            .child(key)
+                            .into_any_element(),
+                        None => slot.into_any_element(),
+                    }
+                })
+                .children(mark)
                 .child(
                     div()
-                        .w_3()
-                        .flex_none()
-                        .text_color(theme::muted(t))
-                        .child(key),
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(body)
+                        .children(lines.into_iter().flatten()),
                 )
-                .child(div().flex_1().min_w_0().child(body))
         });
         let hidden = (group.dropped > 0).then(|| {
             let note: SharedString = hidden_note(group.dropped).into();
@@ -1225,8 +1510,10 @@ impl AskView {
                 .text_color(theme::muted(t))
                 .child(note)
         });
+        let ticked = group.items.iter().filter(|item| item.ticked).count();
+        let running = group.state == GroupState::Running;
         let footer: Option<AnyElement> = match group.state {
-            GroupState::Open => Some(
+            GroupState::Open | GroupState::Running => Some(
                 div()
                     .flex()
                     .flex_row()
@@ -1236,7 +1523,12 @@ impl AskView {
                             Button::new(card_confirm_id(id))
                                 .small()
                                 .primary()
-                                .label("Confirm")
+                                .disabled(running || ticked == 0)
+                                .label(if running {
+                                    SharedString::from(APPLYING)
+                                } else {
+                                    apply_label(ticked)
+                                })
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     this.confirm_card(id, cx)
                                 })),
@@ -1245,17 +1537,12 @@ impl AskView {
                     .child(
                         Button::new(card_dismiss_id(id))
                             .small()
+                            .disabled(running)
                             .label("Dismiss")
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.dismiss_card(id, cx)
                             })),
                     )
-                    .into_any_element(),
-            ),
-            GroupState::Running => Some(
-                div()
-                    .text_color(theme::muted(t))
-                    .child("Running")
                     .into_any_element(),
             ),
             GroupState::Finished | GroupState::Dismissed => None,
@@ -1284,37 +1571,7 @@ impl AskView {
         )
     }
 
-    /// The selected turn's `Sources (n)` toggle: expands the part under the
-    /// turn (its list then has the keyboard), or shuts it.
-    fn render_sources_toggle(&self, turn: &Turn, cx: &mut Context<Self>) -> AnyElement {
-        let theme = theme::current(cx);
-        let t = &*theme;
-        let label: SharedString = format!("Sources ({})", turn.sources.len()).into();
-        let hover = theme::foreground(t);
-        div()
-            .id(SOURCES_TOGGLE_ID)
-            .test_support()
-            .role(Role::Button)
-            .aria_label(label.clone())
-            .aria_expanded(self.sources_open)
-            .flex()
-            .flex_none()
-            .gap_1()
-            .text_xs()
-            .whitespace_nowrap()
-            .text_color(theme::secondary(t))
-            .hover(move |style| style.text_color(hover))
-            .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
-                if event.standard_click() {
-                    this.toggle_sources(window, cx);
-                }
-            }))
-            .child(label)
-            .child(div().text_color(theme::muted(t)).child(SOURCES_KEY))
-            .into_any_element()
-    }
-
-    /// The drill-in header: back to the Thread, and the zoom toggle.
+    /// The drill-in header: back to the Thread.
     fn render_back_header(&self, cx: &mut Context<Self>) -> AnyElement {
         div()
             .flex()
@@ -1326,13 +1583,12 @@ impl AskView {
             .child(
                 Button::new(BACK_ID)
                     .small()
-                    .label("← Thread")
+                    .label(BACK_LABEL)
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.sources_open = false;
                         this.focus_turns(window, cx);
                     })),
             )
-            .child(self.render_zoom_button(cx))
             .into_any_element()
     }
 
@@ -1458,6 +1714,35 @@ impl AskView {
                                 .into_any_element()
                         },
                     );
+                    let body = match &line.list {
+                        Some((marker, depth)) => {
+                            let label = match marker {
+                                ListMarker::Bullet(_) => SharedString::from("•"),
+                                ListMarker::Number(n) => SharedString::from(n.clone()),
+                            };
+                            div()
+                                .flex()
+                                .flex_row()
+                                .pl(rems(LIST_STEP_REMS * *depth as f32))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .w(rems(LIST_MARKER_REMS))
+                                        .text_color(theme::muted(t))
+                                        .child(label),
+                                )
+                                .child(
+                                    div()
+                                        .id(answer_item_id(id, ix))
+                                        .test_support()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(text),
+                                )
+                                .into_any_element()
+                        }
+                        None => text.into_any_element(),
+                    };
                     div()
                         .id(answer_line_id(id, ix))
                         .test_support()
@@ -1467,11 +1752,11 @@ impl AskView {
                             LineKind::Quote => row.pl_4().text_color(theme::muted(t)),
                             LineKind::Normal => row,
                         })
-                        .child(text)
+                        .child(body)
                         .into_any_element()
                 },
             ))
-            .context_menu(selection_menu)
+            .context_menu(answer_menu(cx.weak_entity(), id))
             .into_any_element()
     }
 
@@ -1498,137 +1783,64 @@ impl AskView {
         window.focus(&handle, cx);
     }
 
-    fn render_actions(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let actions = self.actions(cx);
-        let button = |id: &'static str, label: &'static str, enabled: bool| {
-            Button::new(id).small().label(label).disabled(!enabled)
-        };
-        div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .gap_2()
-            .child(
-                button(COPY_ID, "Copy", actions.copy)
-                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(AskEvent::Copy))),
-            )
-            .child(
-                button(SAVE_ID, "Save as note", actions.save)
-                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(AskEvent::Save))),
-            )
-            .child(
-                button(REGENERATE_ID, "Regenerate", actions.regenerate)
-                    .when_some(actions.regenerate_tip, |b, why| b.tooltip(why))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.regenerate(cx))),
-            )
-            .child(
-                button(NEW_ID, "New", actions.new)
-                    .when_some(actions.new_tip, |b, why| b.tooltip(why))
-                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(AskEvent::New))),
-            )
-            .when(self.wiki, |row| {
-                row.child(
-                    button(LINT_ID, "Lint wiki", actions.run)
-                        .when_some(actions.run_tip, |b, why| b.tooltip(why))
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.lint(cx))),
-                )
-            })
-            .child(
-                button(INGEST_ID, "Ingest", actions.run)
-                    .when_some(actions.run_tip, |b, why| b.tooltip(why))
-                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(AskEvent::Ingest))),
-            )
-            .child(self.render_zoom_button(cx))
-    }
-
-    /// The slot's zoom toggle. Drawn in the Thread's actions row and, with
-    /// the Thread gone, in the drill-in header (never both): zooming is how
-    /// a narrow slot gets the sources beside the Thread.
-    fn render_zoom_button(&self, cx: &mut Context<Self>) -> Button {
-        Button::new(ZOOM_ID)
-            .small()
-            .label(if self.zoomed { "Zoom out" } else { "Zoom" })
-            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(AskEvent::ToggleZoom)))
-    }
-
     fn render_composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme::current(cx);
         let t = &*theme;
         let enabled = self.client.is_some();
-        let title = if enabled {
-            COMPOSER_TITLE
-        } else {
-            COMPOSER_DISABLED
-        };
         let send = self.actions(cx).send;
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(
-                div()
-                    .id(COMPOSER_LABEL_ID)
-                    .test_support()
-                    .role(Role::Label)
-                    .aria_label(title)
-                    .text_sm()
-                    .text_color(theme::muted(t))
-                    .child(title),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _: &MouseDownEvent, _, _| {
-                                    this.want = Want::Composer;
-                                }),
-                            )
-                            .child(
-                                Input::new(&self.composer)
-                                    .id(COMPOSER_ID)
-                                    .aria_label(title)
-                                    .disabled(!enabled)
-                                    .bg(theme::background(t))
-                                    .border_color(theme::divider(t))
-                                    .text_color(theme::foreground(t)),
-                            ),
-                    )
-                    .child(
-                        Button::new(SEND_ID)
-                            .primary()
-                            .label("Send")
-                            .disabled(!send)
-                            .when_some(self.unavailable.filter(|_| !enabled), |b, why| {
-                                b.tooltip(why)
-                            })
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.send(window, cx)
-                            })),
-                    ),
-            )
+        div().flex().flex_col().gap_1().child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseDownEvent, _, _| {
+                                this.want = Want::Composer;
+                            }),
+                        )
+                        .child(
+                            Input::new(&self.composer)
+                                .id(COMPOSER_ID)
+                                .aria_label(COMPOSER_TITLE)
+                                .disabled(!enabled)
+                                .bg(theme::background(t))
+                                .border_color(theme::divider(t))
+                                .text_color(theme::foreground(t)),
+                        ),
+                )
+                .child(
+                    Button::new(SEND_ID)
+                        .primary()
+                        .label("Send")
+                        .disabled(!send)
+                        .when_some(self.unavailable.filter(|_| !enabled), |b, why| {
+                            b.tooltip(why)
+                        })
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, window, cx| this.send(window, cx)),
+                        ),
+                ),
+        )
     }
 }
 
 /// Whether `turn` is answered with sources to list.
-fn has_sources(turn: &Turn) -> bool {
+pub(super) fn has_sources(turn: &Turn) -> bool {
     matches!(turn.status, TurnStatus::Done) && !turn.sources.is_empty()
 }
 
 impl SlotAware for AskView {
-    /// Zoomed (the button's label) and wide enough for the sources beside
-    /// the Thread ([`WIDE_REMS`]); redraws only on a change.
+    /// Wide enough for the sources beside the Thread ([`WIDE_REMS`]);
+    /// redraws only on a change.
     fn set_slot(&mut self, slot: SlotContext, cx: &mut Context<Self>) {
         let wide = slot.width >= f64::from(WIDE_REMS) * slot.rem;
-        if self.zoomed != slot.zoomed || self.wide != wide {
-            self.zoomed = slot.zoomed;
+        if self.wide != wide {
             self.wide = wide;
             cx.notify();
         }
@@ -1650,16 +1862,72 @@ impl Focusable for AskView {
 }
 
 impl AskView {
-    /// The Thread column: the turn list, then the actions and the composer.
-    /// Not drawn while the sources are drilled into, so not built then.
-    fn render_thread(&self, cx: &mut Context<Self>) -> AnyElement {
+    /// The empty thread: what Ask does and the starter buttons, or, with no
+    /// server, how to get one (and no buttons).
+    fn render_empty(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = theme::current(cx);
+        let t = &*theme;
+        let has_server = self.client.is_some();
+        let text = if has_server { EMPTY_INTRO } else { NO_SERVER };
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .id(EMPTY_ID)
+                    .test_support()
+                    .role(Role::Label)
+                    .aria_label(text)
+                    .text_color(theme::muted(t))
+                    .child(text),
+            )
+            .when(has_server, |col| {
+                col.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap_1()
+                        .child(
+                            Button::new(EMPTY_INGEST_ID)
+                                .ghost()
+                                .small()
+                                .label(EMPTY_INGEST_LABEL)
+                                .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                                    cx.emit(AskEvent::Ingest);
+                                })),
+                        )
+                        .when(self.wiki, |row| {
+                            row.child(
+                                Button::new(EMPTY_LINT_ID)
+                                    .ghost()
+                                    .small()
+                                    .label(EMPTY_LINT_LABEL)
+                                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                                        cx.emit(AskEvent::Lint);
+                                    })),
+                            )
+                        }),
+                )
+            })
+            .into_any_element()
+    }
+
+    /// The Thread column: the turn list, then the composer. Not drawn while
+    /// the sources are drilled into, so not built then.
+    fn render_thread(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let keys_live = self.turns_focus.is_focused(window);
         let theme = theme::current(cx);
         let t = &*theme;
         let selected = self.thread.selected().map(|turn| turn.id);
         let mut turns: Vec<AnyElement> = Vec::with_capacity(self.thread.turns().len() + 1);
+        if self.thread.turns().is_empty() {
+            turns.push(self.render_empty(cx));
+        }
         for turn in self.thread.turns() {
             let is_selected = Some(turn.id) == selected;
-            turns.push(self.render_turn(turn, is_selected, cx));
+            turns.push(self.render_turn(turn, is_selected, keys_live, cx));
         }
         div()
             .flex()
@@ -1679,7 +1947,7 @@ impl AskView {
                         .flex_col()
                         .flex_1()
                         .min_h_0()
-                        .gap_1()
+                        .gap_4()
                         .px_3()
                         .py_3()
                         .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
@@ -1710,7 +1978,6 @@ impl AskView {
                     .gap_3()
                     .px_4()
                     .py_3()
-                    .child(self.render_actions(cx))
                     .child(self.render_composer(cx)),
             )
             .into_any_element()
@@ -1720,12 +1987,22 @@ impl AskView {
 impl Render for AskView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.rehome_focus_when_drilled(window, cx);
+        let no_server = self.client.is_none();
+        if std::mem::replace(&mut self.placeholder_no_server, no_server) != no_server {
+            let text = if no_server {
+                NO_SERVER
+            } else {
+                COMPOSER_PLACEHOLDER
+            };
+            self.composer
+                .update(cx, |input, cx| input.set_placeholder(text, window, cx));
+        }
         let drilled = self.drilled();
         let wide_pane = self.sources_drawn() && self.wide;
         // Drawn only when drilled in or beside the Thread, never else.
         let part = self.render_sources_part(cx);
         let (drilled_part, pane_part) = if drilled { (part, None) } else { (None, part) };
-        let thread = (!drilled).then(|| self.render_thread(cx));
+        let thread = (!drilled).then(|| self.render_thread(window, cx));
         let root = if wide_pane {
             div().flex_row()
         } else {
@@ -1830,12 +2107,12 @@ impl Workspace {
         match event {
             AskEvent::Copy => self.copy_answer(cx),
             AskEvent::Save => self.save_answer(cx),
-            AskEvent::New => self.ask_step(AskStep::New, window, cx),
-            AskEvent::ToggleZoom => self.toggle_zoom(window, cx),
             AskEvent::Dismiss => self.focus_ask_composer(window, cx),
-            AskEvent::Input(citation) => self.after_ask_input(*citation, window, cx),
             AskEvent::Ingest => self.ask_step(AskStep::Ingest, window, cx),
+            AskEvent::Lint => self.ask_step(AskStep::Lint, window, cx),
+            AskEvent::Input(citation) => self.after_ask_input(*citation, window, cx),
             AskEvent::Notice(text) => self.flash(text.clone(), cx),
+            AskEvent::UndoExpired => self.remove_flash(CLEARED.into(), cx),
         }
     }
 
@@ -1956,7 +2233,11 @@ impl Workspace {
         match then {
             AskThen::Composer => view.update(cx, |view, cx| view.want_composer(cx)),
             AskThen::New => {
-                view.update(cx, |view, cx| view.clear(cx));
+                if view.update(cx, |view, cx| view.clear(cx)) {
+                    let action =
+                        ToastAction::new(UNDO, |w, window, cx| w.undo_ask_clear(window, cx));
+                    self.flash_with_action(CLEARED, action, cx);
+                }
                 if let Some(sources) = self.ask_sources.clone() {
                     sources.update(cx, |sources, cx| sources.reset(window, cx));
                 }
@@ -1978,6 +2259,19 @@ impl Workspace {
         self.apply_focus(window, cx);
         self.save_layout(cx);
         cx.notify();
+    }
+
+    /// Undo of New conversation (the toast's button): the cleared thread
+    /// comes back, if no turn started since, and the toast goes.
+    pub(crate) fn undo_ask_clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.remove_flash(CLEARED.into(), cx);
+        let Some(view) = self.ask.clone() else {
+            return;
+        };
+        if view.update(cx, |view, cx| view.restore(cx)) {
+            self.sync_sources(window, cx);
+            cx.notify();
+        }
     }
 
     /// Escape on the turn list or the sources list: the composer gets the

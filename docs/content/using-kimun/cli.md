@@ -90,11 +90,12 @@ kimun wiki init                           # set up the folders, the schema note 
 kimun wiki clip https://example.com/page  # save a web page as a source
 kimun wiki check                          # check the wiki rules (exit code 1 on a problem)
 kimun wiki check --format json            # the same, as data
-kimun wiki catalogue                      # list the wiki pages
+kimun wiki catalogue                      # list the wiki pages, or the groups of a large wiki
+kimun wiki catalogue --group /wiki/bees  # list the pages of one group
 kimun wiki stamp                          # give each source a hash and an ingest date
 ```
 
-A wiki is a set of notes that an AI agent keeps up to date from your sources. See [Wiki](@/using-kimun/wiki.md).
+A wiki of up to 200 pages gives one list. If the pages of a larger wiki fall into two or more groups, you get one line for each group. `--group` lists one group. A larger wiki with only one group gives the first pages and the total, and ends with `N of M pages shown`. With `--format json`, the output has a `view` field. The value is `"pages"` for a list of pages, or `"overview"` for the groups. A wiki is a set of notes that an AI agent keeps up to date from your sources. See [Wiki](@/using-kimun/wiki.md).
 
 ## AI assistants
 

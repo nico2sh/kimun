@@ -31,7 +31,7 @@ use kimun_notes::settings::gui::GuiSettings;
 use tokio::runtime::Runtime;
 
 use super::ask::{
-    COMPOSER_ID, NEW_ID, REGENERATE_ID, SOURCES_PART_ID, SOURCES_TOGGLE_ID, answer_line_id,
+    COMPOSER_ID, NEW_ID, SOURCES_PART_ID, answer_line_id, footer_regenerate_id, sources_toggle_id,
     turn_element_id,
 };
 use super::ask_sources::{
@@ -452,8 +452,9 @@ fn ask(s: &Started, rt: &Runtime, question: &str, cx: &mut TestAppContext) {
     type_in(s, question, cx);
     press(s, "enter", cx);
     drive(rt, cx, |cx| !pending(s, cx));
-    if !sources_open(s, cx) && drawn(s, SOURCES_TOGGLE_ID, cx) {
-        click(s, SOURCES_TOGGLE_ID, cx);
+    let toggle = sources_toggle_id(*turn_ids(s, cx).last().unwrap());
+    if !sources_open(s, cx) && drawn(s, toggle.clone(), cx) {
+        click(s, toggle, cx);
         press(s, "f6", cx);
     }
 }
@@ -590,7 +591,7 @@ fn an_answer_refreshes_only_the_selected_turns_rows(cx: &mut TestAppContext) {
     press(&started, "up", cx);
     assert_eq!(listed_turn(&started, cx), Some(ids[0]));
     // Regenerate the first, then select the second before it lands.
-    click(&started, REGENERATE_ID, cx);
+    click(&started, footer_regenerate_id(ids[0]), cx);
     assert!(pending(&started, cx));
     cx.update_window(started.handle, |_, window, cx| {
         let view = started.workspace.read(cx).ask.clone().unwrap();
@@ -681,16 +682,16 @@ fn sources_list_expands_in_place_under_the_selected_turn(cx: &mut TestAppContext
     let ids = turn_ids(&started, cx);
     assert!(!drawn(&started, SOURCES_PART_ID, cx), "shut at first");
     assert_eq!(
-        label_of(&started, SOURCES_TOGGLE_ID, cx).as_deref(),
-        Some("Sources (1)")
+        label_of_id(&started, sources_toggle_id(ids[1]), cx).as_deref(),
+        Some("1 source")
     );
     // Up: the first turn selected, its toggle names its two sources.
     press(&started, "up", cx);
     assert_eq!(
-        label_of(&started, SOURCES_TOGGLE_ID, cx).as_deref(),
-        Some("Sources (2)")
+        label_of_id(&started, sources_toggle_id(ids[0]), cx).as_deref(),
+        Some("2 sources")
     );
-    click(&started, SOURCES_TOGGLE_ID, cx);
+    click(&started, sources_toggle_id(ids[0]), cx);
     assert!(drawn(&started, SOURCES_PART_ID, cx));
     assert!(focused(&started, LIST_ROWS_ID, cx));
     assert!(drawn(&started, source_row_id(2), cx));
@@ -793,7 +794,8 @@ fn keys_on_the_sources_list_never_reach_the_thread(cx: &mut TestAppContext) {
     // Regenerate (the button) with the list focused: the part goes while
     // the turn is pending, and the keyboard never rests on its undrawn
     // list: the turn list has it.
-    click(&started, REGENERATE_ID, cx);
+    let first = turn_ids(&started, cx)[0];
+    click(&started, footer_regenerate_id(first), cx);
     assert!(pending(&started, cx));
     assert!(!drawn(&started, SOURCES_PART_ID, cx));
     assert!(focused(&started, super::ask::TURNS_ID, cx));

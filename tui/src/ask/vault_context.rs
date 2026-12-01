@@ -8,12 +8,13 @@
 
 use std::time::Duration;
 
-use kimun_core::{NoteVault, Severity, WikiDeclaration, WikiReport, WikiRule};
+use kimun_core::{CatalogueView, NoteVault, Severity, WikiDeclaration, WikiReport, WikiRule};
 
 use super::wiki_check::{check_within, is_explain_only, rule_counts};
 
 // The wire types live with the other request types of the server client.
 pub use crate::server_client::dto::{CheckSummary, Declaration, Finding, RuleCount, VaultContext};
+use crate::server_client::dto::{ContextCatalogue, ContextEntry, ContextGroup};
 
 /// How long the wiki check may run before the summary is left out.
 pub const CHECK_LIMIT: Duration = Duration::from_secs(2);
@@ -23,6 +24,8 @@ pub const MAX_SCHEMA_CHARS: usize = 8000;
 const CUT_MARK: &str = "\n[The schema text was cut here.]";
 /// The most findings in the summary.
 pub const MAX_FINDINGS: usize = 20;
+/// The most catalogue entries sent. It equals the cap of the server.
+pub const MAX_CATALOGUE_ENTRIES: usize = 1000;
 
 /// The context and the declaration it came from.
 #[derive(Clone, Debug)]
@@ -88,6 +91,74 @@ fn summarize(report: &WikiReport) -> CheckSummary {
     }
 }
 
+fn entry(e: kimun_core::CatalogueEntry) -> ContextEntry {
+    ContextEntry {
+        path: e.path.to_string(),
+        title: e.title,
+        summary: e.summary,
+        group: e.group.to_string(),
+    }
+}
+
+/// The wiki catalogue for the server. A wiki of up to
+/// [`kimun_core::CATALOGUE_CAP`] pages sends every page. A larger wiki in
+/// one group (the top of the wiki counts as one) sends its first
+/// `MAX_CATALOGUE_ENTRIES` pages. A larger wiki in two or more groups sends
+/// its groups, and the pages of each group until `MAX_CATALOGUE_ENTRIES`
+/// entries are in all. The `wiki_catalogue` tool shows the overview only
+/// when the groups are sent. `total` is always the number of pages. An error
+/// leaves the catalogue out.
+async fn catalogue(vault: &NoteVault) -> Option<ContextCatalogue> {
+    let mut view = vault
+        .wiki_catalogue(None, kimun_core::CATALOGUE_CAP)
+        .await
+        .ok()?;
+    // One group over the cap: core cut it to the cap, but the context
+    // carries up to `MAX_CATALOGUE_ENTRIES` entries.
+    if let CatalogueView::Pages(c) = &view
+        && c.total > c.entries.len()
+        && let Ok(more) = vault.wiki_catalogue(None, MAX_CATALOGUE_ENTRIES).await
+    {
+        view = more;
+    }
+    match view {
+        CatalogueView::Pages(c) => Some(ContextCatalogue {
+            entries: c.entries.into_iter().map(entry).collect(),
+            groups: Vec::new(),
+            total: c.total,
+        }),
+        CatalogueView::Overview { groups, total } => {
+            let mut entries: Vec<ContextEntry> = Vec::new();
+            for group in &groups {
+                let room = MAX_CATALOGUE_ENTRIES - entries.len();
+                if room == 0 {
+                    break;
+                }
+                let Ok(CatalogueView::Pages(c)) =
+                    vault.wiki_catalogue(Some(&group.folder), room).await
+                else {
+                    continue;
+                };
+                entries.extend(c.entries.into_iter().take(room).map(entry));
+            }
+            let groups = groups
+                .into_iter()
+                .map(|g| ContextGroup {
+                    folder: g.folder.to_string(),
+                    summary: g.summary,
+                    pages: g.pages,
+                    sample_titles: g.sample_titles,
+                })
+                .collect();
+            Some(ContextCatalogue {
+                entries,
+                groups,
+                total,
+            })
+        }
+    }
+}
+
 /// Build the context of a vault. It gives `None` when the vault is no wiki
 /// or the declaration cannot be read. A missing schema note leaves the schema
 /// out. A check that takes longer than `check_limit` leaves the summary out.
@@ -102,6 +173,7 @@ pub async fn build(vault: &NoteVault, check_limit: Duration) -> Option<BuiltCont
         .await
         .ok()
         .map(|report| summarize(&report));
+    let catalogue = catalogue(vault).await;
     let context = VaultContext {
         declaration: Declaration {
             sources: declaration.sources_path().to_string(),
@@ -112,6 +184,7 @@ pub async fn build(vault: &NoteVault, check_limit: Duration) -> Option<BuiltCont
         },
         schema,
         check,
+        catalogue,
     };
     Some(BuiltContext {
         context,
@@ -352,6 +425,99 @@ mod tests {
         assert_eq!(ctx.declaration.wiki, "/wiki");
     }
 
+    #[tokio::test]
+    async fn the_context_carries_the_catalogue_of_a_wiki() {
+        let vault = wiki_vault().await;
+        vault
+            .create_note(
+                &VaultPath::note_path_from("/wiki/bees"),
+                "---\nsummary: All about bees\n---\n# Bees\n",
+            )
+            .await
+            .unwrap();
+        let ctx = build(&vault, CHECK_LIMIT).await.unwrap().context;
+        let catalogue = ctx.catalogue.as_ref().expect("a wiki sends its catalogue");
+        assert!(catalogue.total >= 1);
+        let bees = catalogue
+            .entries
+            .iter()
+            .find(|e| e.path == "/wiki/bees.md")
+            .expect("the page is listed");
+        assert_eq!(bees.summary.as_deref(), Some("All about bees"));
+        assert_eq!(bees.group, "/wiki");
+        assert!(catalogue.groups.is_empty());
+        let json = serde_json::to_value(&ctx).unwrap();
+        assert!(json["catalogue"]["entries"].is_array());
+    }
+
+    #[tokio::test]
+    async fn a_flat_wiki_over_the_cap_sends_up_to_the_entry_limit() {
+        let vault = wiki_vault().await;
+        let pages = kimun_core::CATALOGUE_CAP + 50;
+        for n in 0..pages {
+            vault
+                .create_note(
+                    &VaultPath::note_path_from(format!("/wiki/p{n}")),
+                    "# Page\n",
+                )
+                .await
+                .unwrap();
+        }
+        let ctx = build(&vault, CHECK_LIMIT).await.unwrap().context;
+        let catalogue = ctx.catalogue.expect("a wiki sends its catalogue");
+        // One group: no overview, so the pages go up to the entry limit.
+        assert!(catalogue.groups.is_empty());
+        assert!(catalogue.total >= pages, "{}", catalogue.total);
+        assert_eq!(catalogue.entries.len(), catalogue.total);
+    }
+
+    #[tokio::test]
+    async fn a_wiki_over_the_cap_sends_the_groups_and_the_pages_of_each() {
+        let vault = wiki_vault().await;
+        let per_group = kimun_core::CATALOGUE_CAP / 2 + 1;
+        for group in ["bees", "wasps"] {
+            for n in 0..per_group {
+                vault
+                    .create_note(
+                        &VaultPath::note_path_from(format!("/wiki/{group}/p{n}")),
+                        "# Page\n",
+                    )
+                    .await
+                    .unwrap();
+            }
+        }
+        let ctx = build(&vault, CHECK_LIMIT).await.unwrap().context;
+        let catalogue = ctx.catalogue.expect("a wiki sends its catalogue");
+        assert!(catalogue.total > kimun_core::CATALOGUE_CAP);
+        let folders: Vec<&str> = catalogue.groups.iter().map(|g| g.folder.as_str()).collect();
+        assert!(folders.contains(&"/wiki/bees"), "{folders:?}");
+        assert!(folders.contains(&"/wiki/wasps"), "{folders:?}");
+        for group in ["/wiki/bees", "/wiki/wasps"] {
+            let count = catalogue
+                .entries
+                .iter()
+                .filter(|e| e.group == group)
+                .count();
+            assert_eq!(count, per_group, "{group}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_plain_vault_sends_no_catalogue() {
+        let vault = temp_vault("vault_context").await;
+        assert!(build(&vault, CHECK_LIMIT).await.is_none());
+        // With no catalogue the field is not in the JSON at all.
+        let vault = wiki_vault().await;
+        let mut ctx = build(&vault, CHECK_LIMIT).await.unwrap().context;
+        ctx.catalogue = None;
+        assert!(
+            serde_json::to_value(&ctx)
+                .unwrap()
+                .get("catalogue")
+                .is_none()
+        );
+    }
+
     #[test]
     fn the_json_has_the_field_names_of_the_server() {
         let ctx = VaultContext {
@@ -363,6 +529,7 @@ mod tests {
                 required_properties: vec!["summary".into()],
             },
             schema: Some("Notes.".into()),
+            catalogue: None,
             check: Some(CheckSummary {
                 counts: vec![RuleCount {
                     rule: "stale_page".into(),

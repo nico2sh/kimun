@@ -182,7 +182,7 @@ async fn wiki_check_json_marks_an_unstamped_source_as_info() {
 }
 
 #[tokio::test]
-async fn wiki_catalogue_prints_the_more_line_when_capped() {
+async fn wiki_catalogue_overviews_the_wiki_and_cuts_a_group() {
     let f = Fixture::new().await;
     f.kimun(&["wiki", "init"]);
     for n in ["a", "b", "c"] {
@@ -191,17 +191,45 @@ async fn wiki_catalogue_prints_the_more_line_when_capped() {
             &format!("---\nsummary: Page {n}\n---\n# Page {n}\n"),
         );
     }
+    // A flat wiki is one group: over the limit it gives the first pages.
     let out = f.kimun(&["wiki", "catalogue", "--limit", "1"]);
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     let text = stdout(&out);
     assert!(text.contains("Page a"), "stdout: {text}");
+    assert!(
+        text.trim_end().ends_with("1 of 3 pages shown"),
+        "stdout: {text}"
+    );
+
+    f.write("wiki/bees/d.md", "---\nsummary: Page d\n---\n# Page d\n");
+    let out = f.kimun(&["wiki", "catalogue", "--limit", "1"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.starts_with("group /wiki  3 pages"), "stdout: {text}");
+    assert!(text.contains("List one group"), "stdout: {text}");
+
+    let paths = f.kimun(&["wiki", "catalogue", "--limit", "1", "--format", "paths"]);
+    assert_eq!(
+        stdout(&paths).trim_end(),
+        "/wiki\n/wiki/bees",
+        "stdout: {}",
+        stdout(&paths)
+    );
+
+    let out = f.kimun(&["wiki", "catalogue", "--limit", "1", "--group", "wiki"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("Page a"), "stdout: {text}");
     assert!(!text.contains("Page b"), "stdout: {text}");
-    assert!(text.trim_end().ends_with("2 more pages"), "stdout: {text}");
+    assert!(
+        text.trim_end().ends_with("1 of 3 pages shown"),
+        "stdout: {text}"
+    );
 
     let json = f.kimun(&["wiki", "catalogue", "--format", "json"]);
     let v: serde_json::Value = serde_json::from_str(&stdout(&json)).unwrap();
-    assert_eq!(v["total"], 3);
-    assert_eq!(v["entries"].as_array().unwrap().len(), 3);
+    assert_eq!(v["total"], 4);
+    assert_eq!(v["entries"].as_array().unwrap().len(), 4);
 }
 
 #[tokio::test]

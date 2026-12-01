@@ -70,6 +70,7 @@ mod vault_links;
 mod vault_note_edits;
 mod vault_pinned_notes;
 mod vault_properties;
+mod vault_regroup;
 mod vault_results;
 mod vault_saved_searches;
 mod vault_search;
@@ -96,15 +97,17 @@ pub use vault_config::{
     VaultConfig, DEFAULT_ASSETS_PATH, DEFAULT_INBOX_PATH, DEFAULT_JOURNAL_PATH,
 };
 pub use vault_dates::{NoteDate, JOURNAL_DATE_SOURCE};
+pub use vault_regroup::{RegroupFolder, RegroupParent, RegroupPlan, RegroupPreview};
 pub use vault_results::{
     AttachmentContent, AttachmentDetails, DirectoryDetails, LinkResolution, ReplacePreview,
     ResultType, SearchResult,
 };
 pub use vault_search::{DateFilter, DateSource};
 pub use wiki::{
-    source_slug, Catalogue, CatalogueEntry, SaveClipRequest, SaveSourceRequest, Severity,
-    SkippedSource, StampReport, WikiFinding, WikiInitEntry, WikiInitOptions, WikiInitReport,
-    WikiReport, WikiRule,
+    group_page_path, regroup_target, source_slug, split_parent_target, Catalogue, CatalogueEntry,
+    CatalogueGroup, CatalogueView, SaveClipRequest, SaveSourceRequest, Severity, SkippedSource,
+    StampReport, WikiFinding, WikiInitEntry, WikiInitOptions, WikiInitReport, WikiReport, WikiRule,
+    CATALOGUE_CAP, CATALOGUE_SUMMARY_CHARS, OVERVIEW_SAMPLE_TITLES,
 };
 
 use std::{

@@ -12,7 +12,7 @@ use crate::clip::{ClipDestination, ClipResult, FetchPolicy, clip_for_app};
 use crate::logic::message::{AppMessage, AppTx, AskData};
 use crate::server_client::{AnswerOptions, IngestSource, LintReport, RagClient};
 
-use super::actions::{ActionGroup, ClientStep, ItemAction, ItemDone};
+use super::actions::{ActionGroup, ClientStep, ItemAction, ItemDone, prepare_regroups};
 use super::ingest::{heading_or, read_source, retrieval_question};
 use super::lint::{self, LINT_LIMIT, LINT_QUESTION, LintError};
 use super::role::note_role;
@@ -138,7 +138,7 @@ pub async fn ask(job: AskJob) {
         Some(vault) => slot.get_or_build(vault).await,
         None => None,
     };
-    let (result, actions) = match answer(
+    let (result, mut actions) = match answer(
         &client,
         &question,
         &history,
@@ -151,6 +151,11 @@ pub async fn ask(job: AskJob) {
         Ok((text, sources, actions)) => (Ok((text, sources)), actions),
         Err(e) => (Err(e), None),
     };
+    // A regroup card shows what core would do, so the preview runs before the
+    // card shows.
+    if let (Some(group), Some(vault)) = (actions.as_mut(), vault.as_deref()) {
+        prepare_regroups(group, vault).await;
+    }
     let _ = tx.send(AppMessage::Ask(AskData::AnswerReady {
         turn_id,
         result,

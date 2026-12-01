@@ -179,7 +179,12 @@ impl Fallback {
 /// only. Any other error on the first request fails the request. A turn runs
 /// at most `MAX_CALLS_PER_ROUND` of its tool calls; each extra call gets an
 /// error result and does not run. An answer gets [`NO_MATCH_NOTICE`] when no chunk was gathered
-/// and [`NO_CITATION_NOTICE`] when it cites none of the gathered chunks.
+/// and [`NO_CITATION_NOTICE`] when it cites none of the gathered chunks. An
+/// answer of the tool loop after a `wiki_catalogue` call that returned its list
+/// gets neither, because the catalogue comes from the notes but has no `[n]`
+/// numbers. A failed catalogue call does not count. One such call excuses the
+/// whole answer, even the parts that do not come from the list. This is a
+/// known tradeoff.
 /// With `allow_actions` the model is also offered `propose_action`; its calls
 /// are queued, never run, and filtered once at the end. The single-pass
 /// fallback returns no proposals. A `lint` report (capped again here) adds a
@@ -227,7 +232,7 @@ pub async fn run(
     // adds no block.
     let lint = lint.map(|l| l.clone().capped());
     let ingest = ingest.map(|i| i.clone().capped());
-    let vault_context = vault_context.map(|c| {
+    let mut vault_context = vault_context.map(|c| {
         let mut c = c.clone().capped();
         if lint.is_some() {
             // The lint run is fresher than the cached check summary.
@@ -235,6 +240,9 @@ pub async fn run(
         }
         c
     });
+    // The catalogue is for the `wiki_catalogue` tool alone: it never goes in
+    // the prompt, and an otherwise empty context still carries it.
+    let catalogue = vault_context.as_mut().and_then(|c| c.catalogue.take());
     let vault_context = vault_context.as_ref().filter(|c| !c.is_empty());
     let system = system_prompt(
         today,
@@ -249,9 +257,9 @@ pub async fn run(
     let mut messages = history_messages(history);
     messages.push(ChatMessage::User(first_message(question, history, &first)));
 
-    let specs = tool_specs(allow_actions);
+    let specs = tool_specs(allow_actions, catalogue.is_some());
     let mut queued: Vec<Proposal> = Vec::new();
-    let runner = ToolRunner::new(rag, collection);
+    let runner = ToolRunner::new(rag, collection).with_catalogue(catalogue.as_ref());
     let mut rounds = 0;
     let mut malformed_in_a_row = 0;
     // A lint or ingest run reads many pages. After the read rounds it keeps offering
@@ -263,6 +271,9 @@ pub async fn run(
     let mut closing_rounds = 0;
     // The names of the tools the model called, for the log.
     let mut called: Vec<String> = Vec::new();
+    // Whether a `wiki_catalogue` call returned its list. The list comes from
+    // the notes but has no [n] numbers, so an answer from it cites nothing.
+    let mut read_catalogue = false;
     // An ingest run, or a lint run that has findings, expects proposals. A
     // model can answer with text only ("queued three changes") and call no
     // tool, so no card appears. The loop then asks once more.
@@ -378,6 +389,10 @@ pub async fn run(
                 Ok(parsed) => {
                     malformed_in_a_row = 0;
                     let out = runner.run(&parsed).await;
+                    // Only a call that returned the list counts: an error
+                    // holds no pages the answer can come from.
+                    read_catalogue |=
+                        matches!(parsed, ToolCall::WikiCatalogue { .. }) && !out.is_error();
                     trail.push(out.trail.clone());
                     result_text(out, &mut sources)
                 }
@@ -417,6 +432,8 @@ pub async fn run(
         }
     };
 
+    // The single-pass fallback never sees the catalogue.
+    let answered_from_catalogue = read_catalogue && answer.is_ok();
     let text = match answer {
         Ok(text) => text,
         Err(fallback) => {
@@ -463,6 +480,11 @@ pub async fn run(
     let text = if lint.is_some() || ingest.is_some() {
         // A lint or ingest answer comes from the report or the source, which
         // have no [n] numbers.
+        text
+    } else if answered_from_catalogue {
+        // The catalogue tool tells the model to name pages without [n], so
+        // an answer from the list can cite nothing and still come from the
+        // notes.
         text
     } else if sources.list.is_empty() {
         format!("{NO_MATCH_NOTICE}\n\n{text}")
@@ -732,14 +754,14 @@ macro_rules! propose_rules {
 /// explain-only rules.
 macro_rules! lint_first_sentence {
     () => {
-        "Propose a fix only for the rules missing_property, orphan, unresolved_link, unstamped and ambiguous_link, and only through propose_action, and only explain the findings of stale_page, source_modified, missing_source and every other rule."
+        "Propose a fix only for the rules missing_property, orphan, unresolved_link, unstamped, ambiguous_link, catalogue_too_large, long_summary and missing_group_page, and only through propose_action, and only explain the findings of stale_page, source_modified, missing_source and every other rule."
     };
 }
 
 /// The sentence of [`LINT_ACTION_INSTRUCTIONS`] that lists the call kinds.
 macro_rules! lint_kinds_sentence {
     () => {
-        "Call propose_action with these kinds: set_property for missing_property, append_note for orphan to add a link to the page on an index page, stamp_sources for unstamped, and revise_note for ambiguous_link to change the link text when you are sure which note was meant."
+        "Call propose_action with these kinds: set_property for missing_property, append_note for orphan to add a link to the page on its group page, a parent page, or a related page, stamp_sources for unstamped, and revise_note for ambiguous_link to change the link text when you are sure which note was meant, regroup for catalogue_too_large to split the wiki into subfolders, set_property for long_summary to write a shorter summary, create_note for missing_group_page to create a missing group page, and set_property for missing_group_page to set the summary of a group page that has none."
     };
 }
 
@@ -887,7 +909,7 @@ fn declaration_lines(ctx: &VaultContext) -> String {
 /// The wiki variant of the ingest rules.
 fn ingest_wiki_actions(ctx: &VaultContext) -> String {
     format!(
-        "{}Follow the schema note. Update the pages that the source touches: call propose_action with kind revise_note, or with kind append_note. Create a page for a new concept: call propose_action with kind create_note. On a page that you create, write sources in the text of the page, with the new source in it. Write each item of sources as quoted text, for example \"[[name]]\", using the link in the source block. On an existing page that the source touches, call propose_action with kind add_to_list, key sources, and the link as the item, for example [[name]], without quote marks. Never call propose_action with kind set_property for sources, because it replaces the whole list. Set updated to today on every page that you touch. Add each new page to the index. Add a line to the log note named above. Never write into the sources folder. Search for related pages first, then read at most the pages that you need. Before you propose a change, check which pages already cite the source, and propose only what is missing. If the source needs more than 15 actions, propose the most important 15 and say what is left. {REVISE_RULE}",
+        "{}Follow the schema note. Update the pages that the source touches: call propose_action with kind revise_note, or with kind append_note. Create a page for a new concept: call propose_action with kind create_note. On a page that you create, write sources in the text of the page, with the new source in it. Write each item of sources as quoted text, for example \"[[name]]\", using the link in the source block. On an existing page that the source touches, call propose_action with kind add_to_list, key sources, and the link as the item, for example [[name]], without quote marks. Never call propose_action with kind set_property for sources, because it replaces the whole list. Set updated to today on every page that you touch. On a page that you create, write a summary property that names what the page covers. The wiki has no index note, because Kimün lists the pages by their summaries, so never create one. Follow the schema note on where a page goes. When a new page goes into a subfolder, link it from the group page of that subfolder. Add a line to the log note named above. Never write into the sources folder. Search for related pages first, then read at most the pages that you need. Before you propose a change, check which pages already cite the source, and propose only what is missing. If the source needs more than 15 actions, propose the most important 15 and say what is left. {REVISE_RULE}",
         declaration_lines(ctx)
     )
 }
@@ -2503,7 +2525,100 @@ mod tests {
                     path: "/wiki-folder/bees.md".into(),
                 }],
             }),
+            catalogue: None,
         }
+    }
+
+    #[tokio::test]
+    async fn an_answer_from_the_catalogue_gets_no_citation_notice() {
+        use crate::vault_context::{ContextCatalogue, ContextEntry};
+        let (rag, _dir) = rag_with(&vault()).await;
+        let mut ctx = wiki_context("Pages are short.");
+        ctx.catalogue = Some(ContextCatalogue {
+            entries: vec![ContextEntry {
+                path: "wiki/bees.md".into(),
+                title: "Bees".into(),
+                summary: Some("About bees".into()),
+                group: "wiki".into(),
+            }],
+            groups: vec![],
+            total: 1,
+        });
+        let answer = "Your wiki has one page, wiki/bees.md.";
+        let llm = FakeLlm::new(vec![
+            calls(vec![call("c1", "wiki_catalogue", json!({}))]),
+            text(answer),
+        ]);
+        let run = try_ask_with(
+            &rag,
+            &llm,
+            &[],
+            AskOptions {
+                vault_context: Some(&ctx),
+                ..AskOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!run.outcome.sources.is_empty());
+        assert_eq!(run.outcome.text, answer);
+
+        // Without the catalogue call, the same answer gets the notice.
+        let llm = FakeLlm::new(vec![text(answer)]);
+        let run = try_ask_with(
+            &rag,
+            &llm,
+            &[],
+            AskOptions {
+                vault_context: Some(&ctx),
+                ..AskOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            run.outcome.text,
+            format!("{NO_CITATION_NOTICE}\n\n{answer}")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_catalogue_call_keeps_the_citation_notice() {
+        use crate::vault_context::{ContextCatalogue, ContextEntry};
+        let (rag, _dir) = rag_with(&vault()).await;
+        let mut ctx = wiki_context("Pages are short.");
+        ctx.catalogue = Some(ContextCatalogue {
+            entries: vec![ContextEntry {
+                path: "wiki/bees.md".into(),
+                title: "Bees".into(),
+                summary: Some("About bees".into()),
+                group: "wiki".into(),
+            }],
+            groups: vec![],
+            total: 1,
+        });
+        let answer = "Your wiki has one page, wiki/bees.md.";
+        // The group does not exist, so the call returns an error and no list.
+        let llm = FakeLlm::new(vec![
+            calls(vec![call("c1", "wiki_catalogue", json!({"group": "x"}))]),
+            text(answer),
+        ]);
+        let run = try_ask_with(
+            &rag,
+            &llm,
+            &[],
+            AskOptions {
+                vault_context: Some(&ctx),
+                ..AskOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!run.outcome.sources.is_empty());
+        assert_eq!(
+            run.outcome.text,
+            format!("{NO_CITATION_NOTICE}\n\n{answer}")
+        );
     }
 
     #[tokio::test]
@@ -3072,16 +3187,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_wiki_variant_names_the_schema_the_index_and_the_log() {
+    async fn the_wiki_variant_names_the_schema_the_summary_and_the_log() {
         let ctx = wiki_with_log();
         let system = system_with_ingest(Some(&ctx), true, &ingest_source()).await;
         assert!(system.contains("Follow the schema note"), "{system}");
         assert!(system.contains("/wiki-folder/schema.md"), "{system}");
         assert!(system.contains("/wiki-folder/log.md"), "{system}");
         assert!(
-            system.contains("Add each new page to the index"),
+            system.contains("write a summary property that names what the page covers"),
             "{system}"
         );
+        assert!(!system.contains("to the index"), "{system}");
+        assert!(
+            system.contains("Follow the schema note on where a page goes"),
+            "{system}"
+        );
+        assert!(system.contains("link it from the group page"), "{system}");
         assert!(system.contains("kind revise_note"), "{system}");
         assert!(
             system.contains("check which pages already cite the source"),
@@ -3096,6 +3217,22 @@ mod tests {
         assert!(system.contains("/sources"), "{system}");
         assert!(system.contains("more than 15 actions"), "{system}");
         assert!(system.contains("sources, updated"), "{system}");
+    }
+
+    #[test]
+    fn the_lint_kinds_cover_the_group_rules() {
+        for part in [
+            "regroup for catalogue_too_large",
+            "set_property for long_summary",
+            "create_note for missing_group_page to create a missing group page",
+            "set_property for missing_group_page to set the summary of a group page that has none",
+            "on its group page, a parent page, or a related page",
+        ] {
+            assert!(LINT_KINDS_SENTENCE.contains(part), "{part}");
+        }
+        for rule in ["catalogue_too_large", "long_summary", "missing_group_page"] {
+            assert!(LINT_FIRST_SENTENCE.contains(rule), "{rule}");
+        }
     }
 
     /// Compare `actual` with the fixture `prompt_snapshots/<name>.txt`. Set

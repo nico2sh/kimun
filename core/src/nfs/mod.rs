@@ -867,6 +867,21 @@ pub(crate) async fn is_directory(
         .unwrap_or(false))
 }
 
+/// Removes the directory at `path` only when it is empty on disk, hidden
+/// entries included. Returns `false`, and removes nothing, when it holds
+/// anything.
+pub(crate) async fn delete_empty_directory(
+    workspace_path: &SystemPath,
+    path: &VaultPath,
+) -> Result<bool, FSError> {
+    let full_path = resolve_path_on_disk(workspace_path, path).await;
+    match tokio::fs::remove_dir(full_path).await {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(false),
+        Err(e) => Err(e.into()),
+    }
+}
+
 pub(crate) async fn delete_directory(
     workspace_path: &SystemPath,
     path: &VaultPath,

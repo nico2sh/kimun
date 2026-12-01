@@ -295,6 +295,7 @@ fn move_chooser_opens(cx: &mut TestAppContext, shell: &Shell) -> bool {
         window.click(move_button_id(DrawerView::Files), cx);
         window.render_frame(cx);
         window.press("down", cx);
+        window.press("down", cx);
         window.press("enter", cx);
         window.render_frame(cx);
     })

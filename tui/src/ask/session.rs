@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use kimun_core::nfs::VaultPath;
-use kimun_core::{NoteVault, VaultAction};
+use kimun_core::{NoteVault, VaultAction, group_page_path, regroup_target, split_parent_target};
 
 use crate::ask::Thread;
 use crate::ask::actions::{ActionGroup, GroupState, ItemAction, ItemDone};
@@ -393,6 +393,12 @@ pub fn actions_done(
         .group_mut(turn_id)
         .map(|g| action_notices(g, &results))
         .unwrap_or_default();
+    // An item that ran may have changed the vault: a rename, a new page, a property fix or a regroup.
+    // The thread's vault context (with its wiki catalogue) is then stale, so the next question builds
+    // it again. A group stops at its first failure, so any result means an item ran.
+    if !results.is_empty() {
+        thread.context_slot().reset();
+    }
     thread.finish_actions(turn_id, results);
     for notice in notices {
         tx.send(notice).ok();
@@ -501,6 +507,37 @@ pub fn action_notices(
             // added or moved, so the file list needs no notice. A `Created` of
             // the vault root would make the Files drawer jump to the root.
             VaultAction::StampSources => {}
+            // Each page that moved goes into its folder under the same name,
+            // and a split moves its old group page up one folder: a move is a
+            // rename, as for `RenameNote`, so an open note follows its file.
+            // The regroup writes each group page in place or creates it: a
+            // reload shows the new text of an open one, and a `Created`
+            // refreshes the listing of its folder (a folder the moves emptied
+            // is gone).
+            VaultAction::Regroup(plan) => {
+                for folder in &plan.folders {
+                    for from in &folder.pages {
+                        let to = regroup_target(&folder.folder, from);
+                        if !from.is_like(&to) {
+                            notices.push(AppMessage::FileOp(FileOp::Renamed {
+                                from: from.clone(),
+                                to,
+                            }));
+                        }
+                    }
+                    let group_page = group_page_path(&folder.folder);
+                    notices.push(AppMessage::NoteReloadFromDisk(group_page.clone()));
+                    notices.push(AppMessage::FileOp(FileOp::Created(group_page)));
+                }
+                if let Some(parent) = &plan.parent {
+                    let to = split_parent_target(&parent.group_page);
+                    notices.push(AppMessage::FileOp(FileOp::Renamed {
+                        from: parent.group_page.clone(),
+                        to: to.clone(),
+                    }));
+                    notices.push(AppMessage::NoteReloadFromDisk(to));
+                }
+            }
         }
     }
     notices
@@ -1113,6 +1150,73 @@ mod tests {
         );
         // A failed stamp refreshes nothing.
         assert!(words(action_notices(&group, &[(1, Err("boom".into()))])).is_empty());
+    }
+
+    #[test]
+    fn a_regroup_renames_the_pages_that_moved_and_reloads_the_group_pages() {
+        use crate::server_client::dto::{RegroupFolderWire, RegroupParentWire};
+        let group = running_all(vec![ProposedAction::Regroup {
+            folders: vec![RegroupFolderWire {
+                folder: "/wiki/bees".into(),
+                summary: "s".into(),
+                // The second page is already in place.
+                pages: vec!["/wiki/hive.md".into(), "/wiki/bees/queen.md".into()],
+            }],
+            parent: Some(RegroupParentWire {
+                group_page: "/wiki/old/old.md".into(),
+                summary: "s".into(),
+            }),
+        }]);
+        let got = words(action_notices(&group, &[(0, Ok(ItemDone::default()))]));
+        assert_eq!(
+            got,
+            vec![
+                format!("renamed {} {}", np("/wiki/hive"), np("/wiki/bees/hive")),
+                format!("reload {}", np("/wiki/bees/bees")),
+                format!("created {}", np("/wiki/bees/bees")),
+                format!("renamed {} {}", np("/wiki/old/old"), np("/wiki/old")),
+                format!("reload {}", np("/wiki/old")),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_group_that_ran_an_item_resets_the_context() {
+        let vault = crate::test_support::temp_vault("ask_ctx_reset").await;
+        vault.wiki_init(WikiInitOptions::default()).await.unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let ok = |i| (i, Ok(ItemDone::default()));
+        let err = |i| (i, Err("boom".to_string()));
+        // (name, items, results, dismissed first, the context resets)
+        let cases = [
+            ("append ran", vec![append("a")], vec![ok(0)], false, true),
+            ("failure ran", vec![append("a")], vec![err(0)], false, true),
+            (
+                "nothing ran",
+                vec![append("a"), append("b")],
+                vec![],
+                false,
+                false,
+            ),
+            ("dismissed", vec![append("a")], vec![], true, false),
+        ];
+        for (name, proposals, results, dismissed, resets) in cases {
+            let mut thread = Thread::default();
+            let id = thread.ask("q".into());
+            let group = if dismissed {
+                let mut g = ActionGroup::from_proposals(proposals, 0).unwrap();
+                g.dismiss();
+                g
+            } else {
+                running_all(proposals)
+            };
+            thread.complete(id, "a".into(), vec![], Some(group));
+            let slot = thread.context_slot();
+            let before = slot.get_or_build(&vault).await.unwrap();
+            actions_done(&mut thread, None, None, id, results, &tx);
+            let after = slot.get_or_build(&vault).await.unwrap();
+            assert_eq!(!Arc::ptr_eq(&before, &after), resets, "{name}");
+        }
     }
 
     #[test]

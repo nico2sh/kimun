@@ -125,3 +125,13 @@ The desktop app now has the card, the Lint run, the Ingest run, and the review l
 ## Amendment, 2026-12-01: pasted text as a source is dropped
 
 Neither app will get a "paste text as a source" step. To ingest pasted text, the user pastes it into a new note and runs `ingest <that note>`. In a wiki, the first card copies that note into the sources folder as a stamped source, and a second ingest of the same note saves nothing. A note made directly inside the sources folder also works, but the next lint reports it as `unstamped` until the stamp fix runs. One saved step does not justify a new ingest kind and a paste path in both apps.
+
+## Amendment, 2026-12-01: the regroup action and the catalogue tool
+
+A large wiki needs its pages moved into subfolders (ADR 0068, amendment of 2026-12-01). A split of 200 pages takes 14 groups of 15 renames, and the wiki stays half sorted between them. The full design is in `design/specs/2026-12-01-wiki-query-design.md`.
+
+1. **The action.** The wire tag is `regroup`. Its one item holds the full map of pages to folders, with a summary for each new folder. Core refuses a map with a new folder that has no summary. The item counts as one item against the 15-item cap.
+2. **The card.** The card shows the number of pages and folders, with a list that the user can open. It also shows how many notes outside the wiki change, because a move rewrites full-path links and links with a name that is not unique.
+3. **One confirmation.** Confirm runs every move through the rename of core, with its link rewrites and backups. It creates a group page for each new folder. In a split, the old group page moves to the top of the wiki with a new summary, and the empty folder is removed. The refusal inside the sources folder still applies.
+4. **The catalogue tool.** The app sends the catalogue with the vault context, once for each thread. The server offers it only through a `wiki_catalogue` tool and never puts it in the prompt. The first search of Ask does not change.
+5. **The ingest prompt.** It no longer asks the model to add a page to an index. It asks for a `summary` that names what the page covers.

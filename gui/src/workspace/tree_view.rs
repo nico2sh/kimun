@@ -82,6 +82,7 @@ use super::drop_zones::{DragFrom, DropTarget, ViewDrag};
 use super::group_header::{GROUP_ID, group_element};
 use super::motion::{CellKey, FocusTarget, MotionKey, Siblings};
 use super::motion_box::{Clip, MotionBox as _};
+use super::view_menu::{SlotMenuEntry, SlotMenuItem};
 use super::{Workspace, route, slot_content_id, slot_gone_id, slot_id};
 use crate::shell_layout::{EDITOR_MIN_REMS, RAIL_REMS, SLOT_MIN_REMS};
 use crate::theme;
@@ -1926,6 +1927,13 @@ impl Workspace {
         let focused = self.layout.focused() == Focus::Leaf(Leaf::Slot(slot));
         let title: SharedString = view_registry::spec(view).title.into();
         let theme = theme::current(cx);
+        let view_button = self.view_header_button(view, cx);
+        let room = SLOT_MENU_ROOM_REMS
+            + if view_button.is_some() {
+                SLOT_BUTTON_ROOM_REMS
+            } else {
+                0.
+            };
         let header = div()
             .id(if focused {
                 "slot-header-focused"
@@ -1941,8 +1949,8 @@ impl Workspace {
             .whitespace_nowrap()
             .text_ellipsis()
             .px_3()
-            // Room for the `⋯` laid over the strip's right end.
-            .pr(px(28.))
+            // Room for the buttons laid over the strip's right end.
+            .pr(rems(room))
             .py_1()
             .text_sm()
             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
@@ -1979,51 +1987,49 @@ impl Workspace {
                 cx,
             )
             .map(|zone| zone.inset_0().test_support().into_any_element());
-        div().relative().w_full().flex_none().child(strip).children(header_zone).child(
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .right_1()
-                .flex()
-                .items_center()
-                .child(
-                    Button::new(move_button_id(view))
-                        .ghost()
-                        .xsmall()
-                        .label("⋯")
-                        .tooltip("View actions")
-                        .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, {
-                            let this = cx.entity().downgrade();
-                            move |menu, _, cx| {
-                                // Worked out when the menu opens, not every
-                                // frame: each side reading is a layout pass.
-                                let only = this
-                                    .upgrade()
-                                    .is_none_or(|ws| ws.read(cx).layout.last_on_side(slot));
-                                let run = |action: fn(&mut Workspace, SlotId, &mut Window, &mut Context<Workspace>)| {
-                                    let this = this.clone();
-                                    move |_: &ClickEvent, window: &mut Window, cx: &mut gpui_kit::App| {
-                                        this.update(cx, |ws, cx| action(ws, slot, window, cx)).ok();
+        div()
+            .relative()
+            .w_full()
+            .flex_none()
+            .child(strip)
+            .children(header_zone)
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .right_1()
+                    .flex()
+                    .items_center()
+                    .children(view_button)
+                    .child(
+                        Button::new(move_button_id(view))
+                            .ghost()
+                            .xsmall()
+                            .label("⋯")
+                            .tooltip("View actions")
+                            .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, {
+                                let this = cx.entity().downgrade();
+                                move |mut menu, _, cx| {
+                                    // Worked out when the menu opens, not every
+                                    // frame: each side reading is a layout pass.
+                                    let Some(ws) = this.upgrade() else {
+                                        return menu;
+                                    };
+                                    let entries = ws.read(cx).slot_menu_entries(slot, view, cx);
+                                    for entry in entries {
+                                        menu = match entry {
+                                            SlotMenuEntry::Separator => menu.separator(),
+                                            SlotMenuEntry::Item(item) => {
+                                                menu.item(slot_menu_item(item, slot, &this))
+                                            }
+                                        };
                                     }
-                                };
-                                menu.item(PopupMenuItem::new(MOVE_VIEW_ITEM).on_click(run(
-                                    |ws, slot, window, cx| {
-                                        ws.focus_slot(slot, window, cx);
-                                        ws.open_move_chooser(slot, window, cx);
-                                    },
-                                )))
-                                .item(
-                                    PopupMenuItem::new(CLOSE_SLOT_ITEM)
-                                        .disabled(only)
-                                        .on_click(run(|ws, slot, window, cx| {
-                                            ws.close_slot(slot, window, cx);
-                                        })),
-                                )
-                            }
-                        }),
-                ),
-        )
+                                    menu
+                                }
+                            }),
+                    ),
+            )
     }
 
     /// What `view`'s slot shows, for the views built so far.
@@ -2039,4 +2045,47 @@ impl Workspace {
             DrawerView::Config => Some(self.config.clone().into_any_element()),
         }
     }
+}
+
+/// The room, in rems, a slot header keeps clear at its right end for the
+/// `⋯` button laid over it: the button (1.25, an xsmall button), its inset
+/// from the edge (0.25, `right_1`) and a gap before the title (0.25).
+const SLOT_MENU_ROOM_REMS: f32 = 1.75;
+/// The further room for a view's own header button left of the `⋯`
+/// ([`Workspace::view_header_button`], Ask's New): one more xsmall icon
+/// button (1.25) and a gap (0.25).
+const SLOT_BUTTON_ROOM_REMS: f32 = 1.5;
+
+/// The element id of the slot menu row labelled `label`.
+pub(crate) fn slot_menu_row_id(label: &str) -> SharedString {
+    format!("slot-menu-{label}").into()
+}
+
+/// `item` as a popup row ([`super::chrome::hinted_menu_item`]): the label
+/// at the left, its chord at the right, and while it is off, why.
+fn slot_menu_item(
+    item: SlotMenuItem,
+    slot: SlotId,
+    this: &gpui_kit::WeakEntity<Workspace>,
+) -> PopupMenuItem {
+    let SlotMenuItem {
+        label,
+        enabled,
+        chord,
+        tip,
+        run,
+    } = item;
+    let this = this.clone();
+    super::chrome::hinted_menu_item(
+        slot_menu_row_id(&label),
+        label,
+        tip.filter(|_| !enabled),
+        move |_| chord.clone(),
+    )
+    .disabled(!enabled)
+    .on_click(
+        move |_: &ClickEvent, window: &mut Window, cx: &mut gpui_kit::App| {
+            this.update(cx, |ws, cx| run(ws, slot, window, cx)).ok();
+        },
+    )
 }

@@ -57,6 +57,8 @@ kimun wiki init --sources raw --wiki notes/wiki
 
 The log note and the schema note go inside the wiki folder.
 
+The schema note has a Folders section. It says that the wiki is flat until the first regroup. After that, each page goes in the subfolder of its topic and gets a link on the group page of that subfolder.
+
 Edit `wiki/schema.md` to fit your needs. It tells the agent how to name pages, which properties to set, and how to ingest a source. The AI agent reads it before it writes.
 
 ## The declaration file
@@ -194,6 +196,9 @@ A vault without a wiki declaration gets the first three rules. A wiki gets all o
 | `source_modified` | A source whose text no longer matches its `content_hash`. | problem |
 | `stale_page` | A page with an `updated` date before the `ingested_at` date of a source that it cites. The same day is not stale. | problem |
 | `unstamped` | A source with no `content_hash`, so Kimün has nothing to compare. | info |
+| `catalogue_too_large` | A group with more than 200 pages. | info |
+| `long_summary` | A summary with more than 200 characters. | info |
+| `missing_group_page` | A subfolder of the wiki without a group page, or a group page without a `summary`. | info |
 
 Put quotes around a property value that has a colon and a space, such as `summary: "Mites: how to count them"`. Without the quotes, the whole properties block fails to parse. Kimün then reports one `missing_property` finding that says so.
 
@@ -229,7 +234,50 @@ This is the one write that protection allows on an existing source.
 kimun wiki catalogue
 ```
 
-The command lists each wiki page with its path, title, type, and summary. The type comes from the `type` property and the summary from the `summary` property. The list shows at most 200 pages. To change the limit, add `--limit 50`. When there are more pages, the last line says how many. For data, add `--format json`.
+If the wiki has up to 200 pages, the command lists each page with its path, title, type, and summary. The type comes from the `type` property and the summary from the `summary` property. To change the limit, add `--limit 50`. For data, add `--format json`.
+
+If the wiki has more pages than the limit and its pages fall into two or more groups, the command gives an overview. The pages at the top of the wiki count as one group. The overview shows one line for each group:
+
+```
+group /wiki/bees  42 pages  How to keep bees and read the hive
+group /wiki/honey  18 pages  titles: Harvest, Storage
+212 pages in 9 groups. List one group with the group argument.
+```
+
+A group is a subfolder of the wiki folder. A line shows the summary of the group page. If the group has no group page summary, the line lists page titles instead. A summary shows at most 200 characters.
+
+To list the pages of one group, add its folder path. Use the folder path from the overview line.
+
+```sh
+kimun wiki catalogue --group /wiki/bees
+```
+
+If the group has more pages than the limit, the command cuts the list. The last line then says how many pages it shows. For example, `--group /wiki/bees --limit 20` ends with `20 of 42 pages shown`. If the group has no pages, the command prints `No pages in group /wiki/bees.`
+
+If the wiki has more pages than the limit but no groups, the command never gives an overview. A flat wiki has one group only. The command lists the first pages up to the limit and ends with `N of M pages shown`, with the full total.
+
+The MCP tool `wiki_catalogue` takes the same choice as the argument `group`.
+
+## Groups and group pages
+
+A group page is a note with the name of its folder, such as `/wiki/bees/bees`. It has a `summary` and an `updated` date. It needs no `sources`. It links to each page of its group. The agent writes it. Group pages never show as orphans.
+
+A parent page is a wiki page directly at the top of the wiki folder that links at least one group page. Like a group page, it needs only `summary` and `updated`, and it never gets an orphan finding. A split leaves the old group page at the top of the wiki as a parent page.
+
+The group page gives the overview its text. A group page without a summary makes the line fall back to page titles, and `wiki check` reports `missing_group_page`.
+
+## Regroup a large wiki
+
+If a group has more than 200 pages, `wiki check` reports `catalogue_too_large`. A regroup splits the group into subfolders by topic. Ask proposes it when you lint the wiki. The agent can also do it with the `kimun-wiki` skill.
+
+The regroup follows these rules:
+
+- Kimün moves each page itself, so links to it keep working. An agent that works through MCP uses the tool `move_note` for the same job.
+- Each note that Kimün changes is backed up first.
+- Folders never nest. A group is one folder below the wiki folder.
+- If a split replaces an old group page, Kimün moves it to the top of the wiki. It stays there as a parent page. It never deletes it.
+- If a note anywhere in the vault already has the name of a new group page, Kimün refuses that folder. A link to that name then becomes ambiguous.
+- Kimün never merges groups back.
 
 ## Run the check on a schedule
 
@@ -323,11 +371,11 @@ If Ask relies on a page that has a finding, such as a stale page, it is told to 
 
 In the Sources view of an answer, a note under the wiki folder shows the word `Wiki`. A note under the sources folder shows the word `Source`. The log note and the schema note show `Wiki`, because they are in the wiki folder. Other notes show no word.
 
-Ask still searches the whole vault. This includes your journal. A note that is not in the wiki can still answer the question.
+Ask has a `wiki_catalogue` tool. The model can call it to list the pages, or the groups of a large wiki. Ask still searches the whole vault first. This includes your journal. A note that is not in the wiki can still answer the question.
 
 The app collects these facts once for each thread. If you change a note or fix a finding during a thread, the thread does not see it. Start a new thread to see the change. If the check takes more than two seconds, the thread has no findings. It still has the roles and the schema.
 
-Ask can [propose changes](@/using-kimun/server.md#proposed-changes) to your notes in every vault. In a wiki, the model never creates a file in the sources folder and never edits the text of a source, so your sources stay as they were. Two confirmed actions write into that folder. The save on the first card of an [ingest](#ingest-a-source) adds a source. The lint fix for `unstamped` adds the stamp properties to the sources that have none, and does not change their text.
+Ask can [propose changes](@/using-kimun/server.md#proposed-changes) to your notes in every vault. In a wiki, the model never creates a file in the sources folder. It never edits the text of a source, so your sources stay as they were. Two actions that you confirm write into that folder. The save on the first card of an [ingest](#ingest-a-source) adds a source. The lint fix for `unstamped` adds the stamp properties to the sources that have none, and does not change their text.
 
 A vault that is not a wiki does not change. Ask needs the [server](@/using-kimun/server.md), so a wiki without a server has no Ask.
 
@@ -343,27 +391,38 @@ To start a lint run, use one of these:
 
 While an answer is still coming or a card runs, the terminal app refuses the typed word and the `a l` chord. It shows `Ask is busy. Try again when the answer is done.` and keeps the typed text. The desktop app does the same.
 
-The typed word starts a lint run only in a vault that has a wiki. In any other vault, the word is a normal question. When you start lint from the leaf or from the palette in a vault without a wiki, the turn fails with the message `This vault has no wiki. Lint needs a wiki.`
+The typed word starts a lint run only in a vault that has a wiki. In any other vault, the word is a normal question. In a vault without a wiki, lint from the leaf or from the palette fails. The turn shows the message `This vault has no wiki. Lint needs a wiki.`
 
 Each lint run checks the wiki again with `wiki check`, in the background. It stops after 30 seconds and shows the message `The wiki check took longer than 30 seconds, so Kimün stopped it. Try again.` Kimün then sends a report of the findings with the question.
 
 The report holds the count of every kind of problem. It holds up to 10 findings of each kind and at most 50 findings in all. The answer tells you how many findings were left out. Lint has no "continue". To see more, fix some problems and run lint again. The fixed problems drop out of the report.
 
-The answer explains the findings in groups. The model reads the pages that the findings name. It mentions a contradiction or a stale claim only if it sees one in those pages. It does not scan the whole vault for contradictions, and the answer says so. If the report is empty, the answer says that the wiki is clean. A clean answer is not proof that the wiki has no contradictions. The check looks for rule problems, and the model reads only the pages that the findings name.
+The answer explains the findings in groups. The model reads the pages that the findings name. If it sees a contradiction or a stale claim in those pages, it mentions it. It mentions no others. It does not scan the whole vault for contradictions, and the answer says so. If the report is empty, the answer says that the wiki is clean. A clean answer is not proof that the wiki has no contradictions. The check looks for rule problems, and the model reads only the pages that the findings name.
 
-Five kinds of problems get a fix card:
+Eight kinds of problems get a fix card:
 
 - A page that lacks a required property (`missing_property`). The fix sets the property.
-- A page that no other page links to (`orphan`). The fix adds a link to an index page.
-- A link to a page that does not exist (`unresolved_link`). The fix creates the page, or it edits the link text when the model is sure which note you meant.
-- A link that points to several notes (`ambiguous_link`). The fix edits the link text when the model is sure which note you meant.
+- A page that no other page links to (`orphan`). The fix links the page from its group page, from a parent page, or from a related page.
+- A link to a page that does not exist (`unresolved_link`). The fix creates the page. If the model is sure which note you meant, the fix edits the link text instead.
+- A link that points to several notes (`ambiguous_link`). If the model is sure which note you meant, the fix edits the link text.
 - A source that has no stamp (`unstamped`). The fix stamps every unstamped source.
+- A group with more than 200 pages (`catalogue_too_large`). The fix is a regroup. See [The regroup card](#the-regroup-card).
+- A summary with more than 200 characters (`long_summary`). The fix sets a shorter summary.
+- A subfolder without a group page, or a group page without a summary (`missing_group_page`). The fix creates the group page or sets its summary.
 
-The card works like the one in Ask. Tick the changes that you want, then press `Confirm`. See [proposed changes](@/using-kimun/server.md#proposed-changes). The model is told never to set `updated` to hide a stale page, and you confirm every change on the card.
+The card works like the one in Ask. Tick the changes that you want, then press `Confirm` (`Apply N changes` in the desktop app). See [proposed changes](@/using-kimun/server.md#proposed-changes). The model is told never to set `updated` to hide a stale page, and you confirm every change on the card.
 
 Three kinds of problems are only explained: `stale_page`, `source_modified`, and `missing_source`. Each one needs your judgment about the content. A lint answer ends with a line such as `Pages to review: /wiki/old.md [7], /wiki/other.md [8]`. In the terminal app, a click on a number selects that note in the Sources view. Press `o` there to open the note. In the desktop app, a click on a number opens the Sources view at that note.
 
-When you ask again with `r` on a lint answer, Kimün runs a fresh check. The desktop app has a `Lint wiki` button. See [Ask actions](@/using-kimun/desktop-app.md#ask-actions).
+When you ask again with `r` on a lint answer, Kimün runs a fresh check. The desktop app has a `Lint wiki` item in the Ask `⋯` menu. In a vault with a wiki, an empty conversation also has a `Lint wiki` button. See [Ask actions](@/using-kimun/desktop-app.md#ask-actions).
+
+### The regroup card
+
+A regroup item on the card reads like this: `Regroup: move 212 pages into 9 folders. 3 notes outside the wiki change.` The count covers the notes outside the wiki whose text changes. Those are notes with a link by a full path, or a link by a name that is not unique. Kimün fixes those links.
+
+The item has a list of the moves. The list also shows the summary that each new group page gets, in lines such as `New group page /wiki/bees/bees: "Bees and hives"`. For a split, it also shows the move of the old group page. In the terminal app, a mark shows at the item: `▸` for a closed list and `▾` for an open list. Press `d` to open or close the lists. If a list exists, the key hints show `d`, also after you confirm. A click on a line of the list does nothing. In the desktop app, click the mark, or press `d`.
+
+One confirmation runs every move. Links keep working. Kimün backs up each changed note. A split moves the old group page to the top of the wiki and never deletes it.
 
 ### Ingest a source
 
@@ -378,39 +437,39 @@ While an answer is still coming or a card runs, the terminal app refuses a typed
 
 The word `ingest` alone is a normal question. So is `ingest` followed by more than one word without quotes, such as `ingest the news from today`.
 
-The first card saves the source. In a wiki, a URL gives the card `Save <url> as a source`. A note outside the sources folder gives the card `Copy <note> into the sources folder as a source`. A note that is already in the sources folder gives no card, and the follow-up turn starts at once. When you press `Confirm`, or click the chip, Kimün saves the page. If you dismiss the card, nothing follows.
+The first card saves the source. In a wiki, a URL gives the card `Save <url> as a source`. A note outside the sources folder gives the card `Copy <note> into the sources folder as a source`. A note that is already in the sources folder gives no card, and the follow-up turn starts at once. When you press `Confirm` (`Apply N changes` in the desktop app), or click the chip, Kimün saves the page. If you dismiss the card, nothing follows.
 
 A URL always gets its card. Kimün refuses the page only after you confirm. If the page is not https, the line shows `failed: Only https addresses can be clipped:` and the address. If the host is on a private or local network, the line shows `failed:` and the message that the host is not allowed. Any other failed save also shows `failed:` with the reason. When a save fails, nothing follows.
 
 A URL or a note that you saved before is not saved again. The line of the card then says `done (already saved)`. An ingest of the same note again uses the copy that Kimün saved the first time. If you changed the note after that, the model does not see your changes. To send the new text, delete the earlier copy from the sources folder, then run the ingest again.
 
-When the first card ran, the follow-up turn starts by itself. Its title is `Ingest <name>: wiki changes`, with ` (already saved)` added when the page was saved before. Kimün sends the model the text of the source, up to 30,000 characters. If Kimün cut the text, the answer says so. The model proposes one group of up to 15 changes as cards. In a wiki, the group can hold these changes:
+When the first card ran, the follow-up turn starts by itself. Its title is `Ingest <name>: wiki changes`. If the page was saved before, the title ends with ` (already saved)`. Kimün sends the model the text of the source, up to 30,000 characters. If Kimün cut the text, the answer says so. The model proposes one group of up to 15 changes as cards. In a wiki, the group can hold these changes:
 
 - Updates to existing pages. A revise card shows `Revise <page>: "<old>" becomes "<new>"`. Each text is a short preview of about 60 characters. The preview shows the part of the text that changes.
 - Sources added to existing pages. An existing page that the source touches gets the source in its `sources` list. The card reads `Add "[[name]]" to sources on <page>`, where `name` is the name of the source.
 - New pages. A new page lists the source in its `sources` property.
 - A new date in `updated` on each page that it touches.
-- New pages added to the index.
+- A `summary` on each new page. Kimün lists the pages of the wiki by their summaries, so no index note exists.
 - A line added to the log.
 
 Kimün matches the old text the way Ask read it. A revise therefore works on a line that holds a link, bold or italic text, a tag, or a list bullet. Ask reads `[[hive-health]]` as `hive-health`. The new text replaces the whole matched text in the file, link included. If the new text leaves out the link, the link is gone.
 
-When Ask revises a list item, the new text can use a different bullet, for example `*` in place of `-`. An item of a numbered list can lose its number. Read the revise line before you confirm, and fix the bullet by hand if needed.
+When Ask revises a list item, the new text can use a different bullet, for example `*` in place of `-`. An item of a numbered list can lose its number. Read the revise line before you confirm. If the bullet changed, fix it by hand.
 
 The card shows the changes in the order that Kimün runs them. New pages come first. The other changes come next. The revises come last. A rename keeps its place, and no change moves across it. The changes still run in the order of the card and stop at the first failure. Kimün puts the revises last in each part of the card between renames. A failed revise therefore usually leaves the new pages and the other changes done. If the group is over 15 changes, Kimün usually cuts the revises at the end.
 
-A revise fails with a plain message when the old text is missing, when it appears twice, or when the change would break the properties block of the page. The old text must match exactly one place in the page. On a note with Windows line endings (CRLF), a revise whose old text has more than one line fails with the message that the text is not found. Ask never replaces a whole `sources` list. It adds one source at a time. A source that is already in the list is not added twice.
+A revise fails with a plain message in three cases. The old text is missing, the old text appears twice, or the change breaks the properties block of the page. The old text must match exactly one place in the page. Some notes have Windows line endings (CRLF). On such a note, a revise whose old text has more than one line fails. The message says that the text is not found. Ask never replaces a whole `sources` list. It adds one source at a time. A source that is already in the list is not added twice.
 
-If the source needs more than 15 changes, type `ingest` with the same source again. Kimün shows the first card again. Confirm it. Kimün does not save the source again, the line of the card reads `done (already saved)`, and the follow-up turn starts. The model then looks for the pages that already cite the source.
+If the source needs more than 15 changes, type `ingest` with the same source again. Kimün shows the first card again. Confirm it (`Apply 1 change` in the desktop app). Kimün does not save the source again, the line of the card reads `done (already saved)`, and the follow-up turn starts. The model then looks for the pages that already cite the source.
 
-Ask never changes the text of a source. Two writes into the sources folder are possible, and you confirm each one: the save on the first card of an ingest, and the lint fix for `unstamped`, which adds the stamp properties to the sources that have none.
+Ask never changes the text of a source. Two writes into the sources folder are possible, and you confirm each one. The first is the save on the first card of an ingest. The second is the lint fix for `unstamped`, which adds the stamp properties to the sources that have none.
 
 A vault without a wiki works too. A URL gives the card `Save <url> as a note in <inbox>`, where `<inbox>` is your inbox folder. A note gives no card. The follow-up turn is titled `Ingest <name>: summary note`. The model proposes one new summary note, linked to the saved note and placed in a folder near related notes. It can also append links to related notes. It does not revise your notes.
 
-The desktop app has an `Ingest` button. See [Ask actions](@/using-kimun/desktop-app.md#ask-actions).
+The desktop app has an `Ingest…` item in the Ask `⋯` menu. An empty conversation also has an `Ingest a page or note` button. See [Ask actions](@/using-kimun/desktop-app.md#ask-actions).
 
 ## Work with an AI agent
 
 The [MCP server](@/using-kimun/ai-mcp-server.md) has one tool for each wiki command: `wiki_init`, `wiki_check`, `wiki_catalogue`, `wiki_stamp`, and `wiki_clip`. The tool `vault_info` tells the agent whether the vault is a wiki and where the folders are. The tools give the same text as the commands.
 
-The `kimun-wiki` [skill](@/using-kimun/ai-skills.md) teaches the agent the method: how to ingest a source, how to answer a question from the wiki, and how to check it.
+The `kimun-wiki` [skill](@/using-kimun/ai-skills.md) teaches the agent the method: how to ingest a source, how to answer a question from the wiki, how to check it, and how to regroup a large wiki.

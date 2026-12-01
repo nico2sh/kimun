@@ -273,6 +273,12 @@ type: concept
 Use kebab-case for page names. Use lower case. Use hyphens between words.
 Example: `spaced-repetition`.
 
+## Folders
+
+While the wiki has no subfolders, put each page at the top of `/wiki`.
+When the wiki has subfolders, put each page in the subfolder of its topic, and link it from the group page of that subfolder.
+A group page has the name of its subfolder, such as `/wiki/bees/bees`.
+
 ## Linking
 
 - Link each concept page from a parent page, so that no page is an orphan.
@@ -292,11 +298,12 @@ Follow these steps for each new source:
 
 ## Answer a question
 
-1. Read the wiki pages that are about the question.
-2. Answer from the wiki. Follow links when you need more.
-3. Check the sources when the wiki is unclear or seems wrong.
-4. Say which pages you used.
-5. When you find a gap, fix it in the wiki.
+1. Read the catalogue (`wiki catalogue`) and pick the pages that fit the question.
+2. Read those pages. Follow links when you need more.
+3. Search the rest of the vault when the wiki does not cover the question.
+4. Check the sources when the wiki is unclear or seems wrong.
+5. Say which pages you used.
+6. When you find a gap, fix it in the wiki.
 
 ## Lint
 
@@ -371,4 +378,23 @@ async fn init_with_a_plain_file_where_a_folder_is_wanted_is_an_error() {
     // wiki_init writes the declaration first, so the file stays. A second
     // run reports the same error until the file in the way is moved.
     assert!(dir.path().join(".kimun").join("wiki.toml").exists());
+}
+
+#[test]
+fn the_schema_says_where_a_page_goes() {
+    let text = crate::wiki::schema_template(&WikiDeclaration::defaults());
+    for sentence in [
+        "While the wiki has no subfolders, put each page at the top of `/wiki`.",
+        "When the wiki has subfolders, put each page in the subfolder of its topic, and link it from the group page of that subfolder.",
+        "A group page has the name of its subfolder, such as `/wiki/bees/bees`.",
+        "1. Read the catalogue (`wiki catalogue`) and pick the pages that fit the question.",
+    ] {
+        assert!(text.contains(sentence), "{sentence}\n{text}");
+    }
+    let start = text.find("## Answer a question").unwrap();
+    let section = text[start..].lines().nth(2).unwrap();
+    assert_eq!(
+        section,
+        "1. Read the catalogue (`wiki catalogue`) and pick the pages that fit the question."
+    );
 }
