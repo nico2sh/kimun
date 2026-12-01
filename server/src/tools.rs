@@ -531,7 +531,7 @@ fn catalogue_output(c: &ContextCatalogue, group: Option<&str>, offset: usize) ->
             let footer = known
                 .filter(|x| x.pages > lines.len())
                 .map(|x| cut_footer(lines.len(), x.pages, &format!("inside {folder}")));
-            page_lines(&lines, offset, footer.as_deref(), None)
+            page_lines(&lines, offset, footer.as_deref(), footer.as_deref())
         }
         None if !c.groups.is_empty() => {
             let lines: Vec<String> = c
@@ -1365,6 +1365,26 @@ mod tests {
         let next = catalogue_output(&c, None, n);
         assert!(next.text.starts_with(&entry_line(&c.entries[n])));
         assert!(next.text.contains(&format!("Shown {}-", n + 1)));
+    }
+
+    #[test]
+    fn a_group_cut_by_the_app_says_so_on_its_first_page() {
+        let summary = "s".repeat(200);
+        let c = ContextCatalogue {
+            entries: (0..200)
+                .map(|i| cat_entry(i, "g", Some(&summary)))
+                .collect(),
+            groups: vec![group_of("wiki/g", 300)],
+            total: 300,
+        };
+        let out = catalogue_output(&c, Some("wiki/g"), 0);
+        let closing = out.text.lines().last().unwrap();
+        assert!(closing.starts_with("Shown 1-"), "{closing}");
+        assert!(
+            closing.ends_with("200 of 300 pages listed. Search inside wiki/g for the rest."),
+            "{closing}"
+        );
+        assert!(out.text.chars().count() <= TOOL_RESULT_CAP);
     }
 
     #[test]
