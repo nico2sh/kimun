@@ -481,13 +481,16 @@ impl ActionGroup {
         }
     }
 
-    /// Flips one item. Ignored for an index out of range or a group that is
-    /// not open.
+    /// Flips one item. Ignored for an index out of range, a group that is
+    /// not open, or an item that failed before the confirm (a regroup that
+    /// core refused at preview), so its reason stays.
     pub fn toggle(&mut self, index: usize) {
         if self.state != GroupState::Open {
             return;
         }
-        if let Some(item) = self.items.get_mut(index) {
+        if let Some(item) = self.items.get_mut(index)
+            && !matches!(item.state, ItemState::Failed(_))
+        {
             item.ticked = !item.ticked;
         }
     }
@@ -557,7 +560,8 @@ impl ActionGroup {
     }
 
     /// Records the results, in order. The first failure marks every later
-    /// ticked item `NotRun`. An unticked item is `NotRun` too.
+    /// ticked item `NotRun`. An unticked item is `NotRun` too, unless it
+    /// failed before the confirm: it keeps that failure and its reason.
     /// Ignored unless the group is `Running`, so a repeat cannot overwrite the
     /// real results.
     pub fn finish(&mut self, results: Vec<(usize, Result<ItemDone, String>)>) {
@@ -565,7 +569,9 @@ impl ActionGroup {
             return;
         }
         for item in &mut self.items {
-            item.state = ItemState::NotRun;
+            if item.ticked || !matches!(item.state, ItemState::Failed(_)) {
+                item.state = ItemState::NotRun;
+            }
         }
         let mut failed = false;
         for (index, result) in results {
@@ -989,6 +995,26 @@ mod tests {
         assert!(!g.items[1].ticked);
         g.toggle(9);
         assert!(g.items[0].ticked);
+    }
+
+    #[test]
+    fn toggle_ignores_an_item_that_failed_at_preview() {
+        let mut g = group(2);
+        g.items[1].state = ItemState::Failed("refused".into());
+        g.items[1].ticked = false;
+        g.toggle(1);
+        assert!(!g.items[1].ticked, "a failed item cannot be ticked again");
+    }
+
+    #[test]
+    fn finish_keeps_the_reason_of_an_item_that_failed_at_preview() {
+        let mut g = group(2);
+        g.items[1].state = ItemState::Failed("refused".into());
+        g.items[1].ticked = false;
+        g.begin().unwrap();
+        g.finish(vec![(0, Ok(ItemDone::default()))]);
+        assert_eq!(g.items[0].state, ItemState::Done);
+        assert_eq!(g.items[1].state, ItemState::Failed("refused".into()));
     }
 
     #[test]
