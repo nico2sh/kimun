@@ -723,10 +723,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_quoted_note_name_of_several_words_starts_an_ingest() {
+        let (_stub, client, vault, tx, _rx) = setup(true).await;
+        let mut thread = Thread::default();
+        let typed = start_typed(
+            &mut thread,
+            Some(&client),
+            Some(&vault),
+            "ingest \"Bee health\"",
+            &tx,
+        );
+        assert_eq!(typed, Typed::Ingest(true));
+        assert_eq!(thread.turns().len(), 1);
+    }
+
+    #[tokio::test]
     async fn other_text_is_left_as_a_question() {
         let (_stub, client, vault, tx, _rx) = setup(true).await;
         let mut thread = Thread::default();
-        for text in ["lint the wiki", "what is ingest", "ingest a b", "", "why?"] {
+        for text in [
+            "lint the wiki",
+            "what is ingest",
+            "ingest a b",
+            "ingest \"a b",
+            "",
+            "why?",
+        ] {
             assert_eq!(
                 start_typed(&mut thread, Some(&client), Some(&vault), text, &tx),
                 Typed::Question,

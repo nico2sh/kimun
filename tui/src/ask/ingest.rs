@@ -24,13 +24,25 @@ pub enum IngestArg {
 }
 
 /// Reads `ingest <url>` or `ingest <note path>`. The first word is `ingest`
-/// in any case, and exactly one argument follows. Anything else is `None`, so
-/// a long question that starts with the word stays a normal question.
+/// in any case, and exactly one argument follows. A note name of several
+/// words is written in double quotes: `ingest "Bee health"`. Anything else is
+/// `None`, so a long question that starts with the word stays a normal
+/// question.
 pub fn parse_ingest(text: &str) -> Option<IngestArg> {
-    let mut words = text.split_whitespace();
-    if !words.next()?.eq_ignore_ascii_case("ingest") {
+    let text = text.trim_start();
+    let (first, rest) = text.split_at(text.find(char::is_whitespace).unwrap_or(text.len()));
+    if !first.eq_ignore_ascii_case("ingest") {
         return None;
     }
+    let rest = rest.trim();
+    if let Some(quoted) = rest.strip_prefix('"') {
+        let name = quoted.strip_suffix('"')?.trim();
+        if name.is_empty() || name.contains('"') {
+            return None;
+        }
+        return Some(IngestArg::Note(VaultPath::note_path_from(name)));
+    }
+    let mut words = rest.split_whitespace();
     let arg = words.next()?;
     if words.next().is_some() {
         return None;
@@ -206,6 +218,23 @@ mod tests {
             parse_ingest("Ingest notes/idea"),
             Some(IngestArg::Note(VaultPath::note_path_from("notes/idea")))
         );
+        assert_eq!(
+            parse_ingest("ingest \"Bee health\""),
+            Some(IngestArg::Note(VaultPath::note_path_from("Bee health")))
+        );
+        assert_eq!(
+            parse_ingest("ingest  \" notes/Bee health \" "),
+            Some(IngestArg::Note(VaultPath::note_path_from(
+                "notes/Bee health"
+            )))
+        );
+        assert_eq!(
+            parse_ingest("ingest \"Bee health"),
+            None,
+            "no closing quote"
+        );
+        assert_eq!(parse_ingest("ingest \"a\" b"), None, "text after the quote");
+        assert_eq!(parse_ingest("ingest \"  \""), None, "a blank name");
         assert_eq!(parse_ingest("ingest"), None);
         assert_eq!(parse_ingest("ingest a b"), None);
         assert_eq!(parse_ingest("ingest the news from today please"), None);
