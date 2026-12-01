@@ -72,10 +72,6 @@
 //! disabled. The thread lives in memory for the vault session, one at a
 //! time, shown or not.
 
-/// The toast New conversation shows, and its button.
-pub(crate) const CLEARED: &str = "Conversation cleared";
-pub(crate) const UNDO: &str = "Undo";
-
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
@@ -277,6 +273,9 @@ pub(crate) const NO_SERVER: &str =
 pub(crate) const EMPTY_INTRO: &str =
     "Ask a question about your notes. Answers cite the notes they come from.";
 /// The empty thread's starter buttons.
+/// The toast New conversation shows, and its button.
+pub(crate) const CLEARED: &str = "Conversation cleared";
+pub(crate) const UNDO: &str = "Undo";
 const EMPTY_INGEST_LABEL: &str = "Ingest a page or note";
 const EMPTY_LINT_LABEL: &str = "Lint wiki";
 /// A pending turn's status line.
@@ -431,6 +430,8 @@ pub(crate) enum AskEvent {
     /// A plain message for the user (the flash): a Lint run in a vault
     /// that has no wiki.
     Notice(String),
+    /// A turn started, so the kept thread is gone: the Undo toast goes too.
+    UndoExpired,
 }
 
 /// Where the keyboard goes when the view gets it (the TUI's
@@ -615,7 +616,7 @@ impl AskView {
         {
             return;
         }
-        self.cleared = None;
+        self.drop_cleared(cx);
         self.selection_moved(cx);
     }
 
@@ -637,7 +638,7 @@ impl AskView {
         ) {
             return;
         }
-        self.cleared = None;
+        self.drop_cleared(cx);
         self.selection_moved(cx);
     }
 
@@ -872,7 +873,7 @@ impl AskView {
                 self.composer_has_text = false;
                 self.composer
                     .update(cx, |composer, cx| composer.set_value("", window, cx));
-                self.cleared = None;
+                self.drop_cleared(cx);
                 self.selection_moved(cx);
             }
             return;
@@ -889,7 +890,7 @@ impl AskView {
             &self.tx,
             question,
         );
-        self.cleared = None;
+        self.drop_cleared(cx);
         self.selection_moved(cx);
     }
 
@@ -933,6 +934,14 @@ impl AskView {
         self.want = Want::Composer;
         cx.notify();
         had_turns
+    }
+
+    /// A turn starts: the kept thread can no longer come back, and the
+    /// workspace takes the Undo toast down (only when one was kept).
+    fn drop_cleared(&mut self, cx: &mut Context<Self>) {
+        if self.cleared.take().is_some() {
+            cx.emit(AskEvent::UndoExpired);
+        }
     }
 
     /// Bring the cleared thread back (Undo): the sources shut, the last turn
@@ -1922,6 +1931,7 @@ impl Workspace {
             AskEvent::Lint => self.ask_step(AskStep::Lint, window, cx),
             AskEvent::Input(citation) => self.after_ask_input(*citation, window, cx),
             AskEvent::Notice(text) => self.flash(text.clone(), cx),
+            AskEvent::UndoExpired => self.remove_flash(CLEARED.into(), cx),
         }
     }
 
