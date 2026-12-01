@@ -2101,3 +2101,40 @@ fn the_answer_menu_copies_the_selection(cx: &mut TestAppContext) {
         Some("First line of the answer.\nSecond line.")
     );
 }
+
+/// The answer menu's Copy copies what the copy chord copies. A selection
+/// of an indented code line holds the indentation, and both trim it (the
+/// kit's chord trims what it copies).
+#[gpui_kit::test]
+fn the_answer_menu_copies_what_the_copy_chord_copies(cx: &mut TestAppContext) {
+    use super::row_menu_tests::in_workspace::{pick, right_click};
+    use gpui_kit::{point, px};
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::with(vec![Ok("```\n    let x = 1;\n```")]);
+    let (_v, started) = ready(cx, &rt, stub);
+    ask(&started, &rt, "why?", cx);
+    let turn = turn_ids(&started, cx)[0];
+    let code = bounds(&started, answer_line_id(turn, 1), cx);
+    drag(
+        &started,
+        code.origin + point(px(1.), px(4.)),
+        point(code.right() - px(1.), code.top() + px(4.)),
+        cx,
+    );
+    let selected = selected_text(&started, cx);
+    assert!(
+        selected.starts_with("    let x"),
+        "the selection keeps the indentation: {selected:?}"
+    );
+
+    press(&started, "ctrl-c", cx);
+    let chord = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(chord.as_deref(), Some(selected.trim()));
+
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("before".into()));
+    right_click(&started, turn_answer_id(turn), cx);
+    pick(&started, COPY_SELECTION, cx);
+    let menu = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(menu, chord, "the menu copies what the chord copies");
+}
