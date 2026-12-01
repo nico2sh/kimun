@@ -379,18 +379,15 @@ impl NoteVault {
         findings: &mut Vec<WikiFinding>,
     ) -> Result<(), VaultError> {
         let path = &page.path;
-        if !NoteProperties::new(&page.raw_text, FrontmatterFormat::Yaml).parses() {
+        if let Some(message) = NoteProperties::yaml_parse_problem(
+            &page.raw_text,
+            "The frontmatter does not parse, so no property can be read.",
+        ) {
             // No property can be read from a block that does not parse.
             // One clear finding beats a "has no property" finding for each
             // required name, which would send the author looking for a
             // property that is there.
-            findings.push(finding(
-                WikiRule::MissingProperty,
-                path,
-                "The frontmatter does not parse, so no property can be read. \
-                 Put quotes around a value that has a colon."
-                    .to_string(),
-            ));
+            findings.push(finding(WikiRule::MissingProperty, path, message));
             return Ok(());
         }
         let properties = page.get_properties();

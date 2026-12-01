@@ -49,6 +49,18 @@ pub enum VaultAction {
     StampSources,
 }
 
+/// Refuses `text` with [`VaultError::InvalidProperty`] when its YAML
+/// frontmatter does not parse. `lead` names what is broken.
+fn require_parsing_frontmatter(text: &str, lead: &str) -> Result<(), VaultError> {
+    match NoteProperties::yaml_parse_problem(text, lead) {
+        Some(message) => Err(VaultError::InvalidProperty {
+            key: "frontmatter".to_string(),
+            message,
+        }),
+        None => Ok(()),
+    }
+}
+
 impl NoteVault {
     /// A handle on the same vault with backups and source protection forced
     /// on. Cloning shares the index pool, the write locks and the id cache, so
@@ -69,14 +81,10 @@ impl NoteVault {
                 // A model writes the text. An unquoted value with a colon
                 // breaks the whole YAML block, and the page would then read
                 // as having no property at all. Refuse it before any write.
-                if !NoteProperties::new(text, FrontmatterFormat::Yaml).parses() {
-                    return Err(VaultError::InvalidProperty {
-                        key: "frontmatter".to_string(),
-                        message: "The frontmatter of the new note does not parse as YAML. \
-                                  Put quotes around a value that has a colon."
-                            .to_string(),
-                    });
-                }
+                require_parsing_frontmatter(
+                    text,
+                    "The frontmatter of the new note does not parse as YAML.",
+                )?;
                 vault.create_note(path, text).await?;
             }
             VaultAction::AppendNote { path, text } => {
@@ -140,15 +148,11 @@ impl NoteVault {
                 // check compares before and after, so a page that is already
                 // broken can still be fixed by a revise.
                 let preview = vault.preview_replace(path, old, new, false, false).await?;
-                if NoteProperties::new(&before, FrontmatterFormat::Yaml).parses()
-                    && !NoteProperties::new(&preview.content, FrontmatterFormat::Yaml).parses()
-                {
-                    return Err(VaultError::InvalidProperty {
-                        key: "frontmatter".to_string(),
-                        message: "The frontmatter of the page does not parse as YAML. \
-                                  Put quotes around a value that has a colon."
-                            .to_string(),
-                    });
+                if NoteProperties::new(&before, FrontmatterFormat::Yaml).parses() {
+                    require_parsing_frontmatter(
+                        &preview.content,
+                        "The frontmatter of the page does not parse as YAML.",
+                    )?;
                 }
                 vault.replace_in_note(path, old, new, false, false).await?;
             }

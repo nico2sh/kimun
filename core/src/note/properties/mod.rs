@@ -263,6 +263,17 @@ impl<'t> NoteProperties<'t> {
         PropertySet::from_entries(self.formatter.parse(&block).unwrap_or_default())
     }
 
+    /// The refusal text for a YAML block that does not parse: `lead` (the
+    /// sentence naming what is broken) and the advice to quote a value with
+    /// a colon. `None` when `text` parses, or has no block.
+    pub(crate) fn yaml_parse_problem<'a>(text: &'a str, lead: &str) -> Option<String>
+    where
+        'a: 't,
+    {
+        (!Self::new(text, FrontmatterFormat::Yaml).parses())
+            .then(|| format!("{lead} Put quotes around a value that has a colon."))
+    }
+
     /// Whether the block parses. A note with no block parses.
     pub(crate) fn parses(&self) -> bool {
         self.span.is_none()
@@ -511,6 +522,23 @@ fn nested_key_error(key: &str) -> FrontmatterError {
 mod tests {
     use super::*;
     use chrono::{NaiveDate, TimeZone};
+
+    #[test]
+    fn yaml_parse_problem_names_the_lead_and_the_quote_advice() {
+        let broken = "---\nkey: a: b\n---\nbody";
+        assert_eq!(
+            NoteProperties::yaml_parse_problem(broken, "The frontmatter of the page is bad."),
+            Some(
+                "The frontmatter of the page is bad. Put quotes around a value that has a colon."
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            NoteProperties::yaml_parse_problem("---\nk: v\n---\n", "x"),
+            None
+        );
+        assert_eq!(NoteProperties::yaml_parse_problem("no block", "x"), None);
+    }
 
     #[test]
     fn is_list_property_key_matches_core_list_keys() {

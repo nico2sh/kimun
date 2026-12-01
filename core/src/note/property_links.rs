@@ -1,8 +1,33 @@
 //! The `[[wikilinks]]` inside a property value: what a properties dialog
 //! offers as links to follow.
 
-use super::content_extractor::wikilink_char_spans;
+use std::ops::Range;
+
+use super::content_extractor::{wikilink_matches, wikilink_parts};
 use super::PropertyValue;
+
+/// Each `[[wikilink]]` in `text`, in order: its byte range (the whole
+/// `[[…]]`, so `&text[range]` is the raw link) and its target.
+///
+/// The target follows the rules of [`wikilink_targets`]: the alias after
+/// `|` is dropped, a `#heading` is kept, the target is trimmed, and an
+/// empty link is skipped. A repeated target appears once per occurrence.
+///
+/// ```
+/// use kimun_core::note::wikilink_target_spans;
+/// let spans = wikilink_target_spans("é [[a|text]]");
+/// assert_eq!(spans, [(3..13, "a".to_string())]);
+/// ```
+pub fn wikilink_target_spans(text: &str) -> Vec<(Range<usize>, String)> {
+    wikilink_matches(text)
+        .filter_map(|range| {
+            // The match is `[[inner]]`.
+            let inner = &text[range.start + 2..range.end - 2];
+            let target = wikilink_parts(inner).0.trim();
+            (!target.is_empty()).then(|| (range, target.to_string()))
+        })
+        .collect()
+}
 
 /// The targets of the `[[wikilinks]]` in `text`, in order, each once.
 ///
@@ -16,10 +41,9 @@ use super::PropertyValue;
 /// ```
 pub fn wikilink_targets(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for span in wikilink_char_spans(text) {
-        let target = span.target.trim();
-        if !target.is_empty() && !out.iter().any(|t| t == target) {
-            out.push(target.to_string());
+    for (_, target) in wikilink_target_spans(text) {
+        if !out.contains(&target) {
+            out.push(target);
         }
     }
     out
@@ -41,7 +65,7 @@ pub fn property_link_targets(value: &PropertyValue) -> Vec<String> {
     };
     let mut out: Vec<String> = Vec::new();
     for text in texts {
-        for target in wikilink_targets(text) {
+        for (_, target) in wikilink_target_spans(text) {
             if !out.contains(&target) {
                 out.push(target);
             }
@@ -59,6 +83,29 @@ mod tests {
     #[test]
     fn a_text_with_two_links_gives_two_targets_in_order() {
         assert_eq!(wikilink_targets("see [[b]] then [[a]]"), ["b", "a"]);
+    }
+
+    #[test]
+    fn spans_slice_back_to_the_raw_link_in_ascii_and_multibyte_text() {
+        for text in ["see [[b]] then [[a|x]]", "é👋 [[b#H]] ñ [[ a ]]"] {
+            let spans = wikilink_target_spans(text);
+            assert_eq!(spans.len(), 2, "{text}");
+            for (range, _) in &spans {
+                let raw = &text[range.clone()];
+                assert!(raw.starts_with("[[") && raw.ends_with("]]"), "{raw}");
+            }
+        }
+        let spans = wikilink_target_spans("é👋 [[b#H]] ñ [[ a|t ]]");
+        assert_eq!(spans[0].1, "b#H");
+        assert_eq!(spans[1].1, "a");
+        assert_eq!(&"é👋 [[b#H]] ñ [[ a|t ]]"[spans[1].0.clone()], "[[ a|t ]]");
+    }
+
+    #[test]
+    fn spans_skip_an_empty_link_and_keep_repeats() {
+        let spans = wikilink_target_spans("[[]] [[a]] [[ ]] [[a]]");
+        let targets: Vec<&str> = spans.iter().map(|(_, t)| t.as_str()).collect();
+        assert_eq!(targets, ["a", "a"]);
     }
 
     #[test]
