@@ -89,7 +89,10 @@ fn catalogue_spec() -> ToolSpec {
                       comes as one list. A large wiki comes as an overview of its groups \
                       (folders): call it again with group set to a folder to list that \
                       folder's pages. A long list ends with the offset to use for the \
-                      next call.",
+                      next call. The list comes from the user's notes but has no [n] \
+                      numbers, so it needs no [n] citation and no \"Not from your notes:\" \
+                      label. To cite what a page says, read it with read_note and cite its \
+                      [n]. Otherwise name the pages by path, without [n].",
         schema: json!({
             "type": "object",
             "properties": {
@@ -1119,6 +1122,14 @@ mod tests {
             }
         ));
         assert!(parse_call("wiki_catalogue", &json!({"offset": "x"})).is_err());
+    }
+
+    #[test]
+    fn the_catalogue_tool_says_its_list_cites_nothing() {
+        let spec = catalogue_spec();
+        assert!(spec.description.contains("needs no [n] citation"));
+        assert!(spec.description.contains("read_note"));
+        assert!(spec.description.contains("without [n]"));
     }
 
     #[test]
