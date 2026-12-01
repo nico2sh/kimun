@@ -83,14 +83,18 @@ fn starts_inline(event: &Event) -> bool {
 /// The prefix the index writes before an item's text at nesting `level`,
 /// as pieces tied to the raw bytes: 4 spaces a level for the raw indent,
 /// `*` for the raw marker (`-`, `*`, `+`, `1.`, `1)`), one space for the
-/// spaces after it. `item` is the body range of the item, which starts at
-/// its marker.
+/// spaces after it. `item` is the body range of the item. It starts at its
+/// marker, or, for a tab-indented nested item, at the line break or the tab
+/// before it, which are skipped.
 fn item_prefix(
     body: &str,
     item: Range<usize>,
     level: usize,
     pieces: &mut Vec<(Range<usize>, String)>,
 ) {
+    let from = &body[item.start..];
+    let skipped = from.len() - from.trim_start_matches([' ', '\t', '\r', '\n']).len();
+    let item = item.start + skipped..item.end;
     let rest = &body[item.start..];
     let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
     let marker = match rest[digits..].chars().next() {
@@ -493,6 +497,8 @@ mod tests {
             "2) ordered item with a paren\n",
             "- parent item\n  - nested child [[c|C]]\n    - deeper #tag\n",
             "1. first\n   - nested under an ordered item\n",
+            "- parent\n\t- child\n",
+            "- parent\n\t- child [[c]]\n\t\t- deeper\n",
         ];
         for note in notes {
             let chunks = get_content_chunks(note);
