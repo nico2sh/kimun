@@ -82,21 +82,9 @@ impl Display for CollectionKey {
     }
 }
 
-/// The answer to a question, with the chunks the LLM saw as context. Each
-/// source carries the 1-based **ordinal** the model saw it numbered with (the
-/// `[n]` citation marker) — assigned once, by the answer loop's merged list
-/// ([`agent::run`]), so the citation↔source pairing is an explicit contract
-/// rather than a shared vec-order convention.
-pub struct Answer {
-    pub text: String,
-    pub sources: Vec<(usize, ScoredChunk)>,
-    /// What the assistant did, step by step (the **Trail**).
-    pub trail: Vec<agent::TrailStep>,
-    /// Actions the model proposed; the frontend asks the user and applies them.
-    pub proposals: Vec<Proposal>,
-    /// Proposals the server dropped (over the cap or in the sources folder).
-    pub proposals_dropped: usize,
-}
+/// The answer to a question: [`agent::AgentOutcome`], which documents the
+/// fields.
+pub type Answer = agent::AgentOutcome;
 
 /// Preview of where the **context cut** slices an answer's LLM context on a
 /// query's ranked pool — the web UI's test-query box renders it so the cut
@@ -444,8 +432,9 @@ impl KimunRag {
     /// question the model reads stays the raw `question`.
     ///
     /// `today` is the asker's local date for the prompt; `None` uses the
-    /// server clock. `vault_context` holds the wiki facts of the vault. It is
-    /// capped again and only adds to the prompt. `allow_actions` offers the model `propose_action`. `lint` is the result of a lint run; the server caps it again. `ingest` is the source of an ingest; the server caps it again. `on_step` is called with each trail step as it happens.
+    /// server clock. `options` holds the vault context, the actions flag, and the
+    /// lint and ingest inputs ([`agent::AskOptions`]); the server caps them
+    /// again. `on_step` is called with each trail step as it happens.
     #[allow(clippy::too_many_arguments)]
     pub async fn answer(
         &self,
@@ -454,15 +443,12 @@ impl KimunRag {
         history: &[(String, String)],
         top_k: usize,
         today: Option<chrono::NaiveDate>,
-        vault_context: Option<&vault_context::VaultContext>,
-        allow_actions: bool,
-        lint: Option<&lint::LintReport>,
-        ingest: Option<&ingest::IngestSource>,
+        options: agent::AskOptions<'_>,
         on_step: &(dyn Fn(&agent::TrailStep) + Send + Sync),
     ) -> Result<Answer, RagError> {
         let llm = self.llm_client.clone().ok_or(RagError::SemanticOnly)?;
         let today = today.unwrap_or_else(|| chrono::Local::now().date_naive());
-        let outcome = agent::run(
+        agent::run(
             self,
             llm.as_ref(),
             collection,
@@ -470,20 +456,10 @@ impl KimunRag {
             history,
             today,
             top_k,
-            vault_context,
-            allow_actions,
-            lint,
-            ingest,
+            options,
             on_step,
         )
-        .await?;
-        Ok(Answer {
-            text: outcome.text,
-            sources: outcome.sources,
-            trail: outcome.trail,
-            proposals: outcome.proposals,
-            proposals_dropped: outcome.proposals_dropped,
-        })
+        .await
     }
 
     /// Ranks the retrieved pool: the full pool through the reranker when one
@@ -1442,10 +1418,7 @@ mod tests {
                 &[],
                 2,
                 None,
-                None,
-                false,
-                None,
-                None,
+                agent::AskOptions::default(),
                 &|_| {},
             )
             .await
@@ -1486,10 +1459,7 @@ mod tests {
                 &[],
                 2,
                 None,
-                None,
-                false,
-                None,
-                None,
+                agent::AskOptions::default(),
                 &|_| {},
             )
             .await
@@ -1649,10 +1619,7 @@ mod tests {
                 &[],
                 2,
                 None,
-                None,
-                false,
-                None,
-                None,
+                agent::AskOptions::default(),
                 &|_| {},
             )
             .await
@@ -1732,10 +1699,7 @@ mod tests {
                 &[],
                 2,
                 None,
-                None,
-                false,
-                None,
-                None,
+                agent::AskOptions::default(),
                 &|_| {},
             )
             .await
@@ -1792,10 +1756,7 @@ mod tests {
                 &[],
                 3,
                 None,
-                None,
-                false,
-                None,
-                None,
+                agent::AskOptions::default(),
                 &|_| {},
             )
             .await
@@ -1865,10 +1826,7 @@ mod tests {
                     &[],
                     0,
                     None,
-                    None,
-                    false,
-                    None,
-                    None,
+                    agent::AskOptions::default(),
                     &|_| {}
                 )
                 .await
@@ -1896,10 +1854,7 @@ mod tests {
                 &[],
                 4,
                 None,
-                None,
-                false,
-                None,
-                None,
+                agent::AskOptions::default(),
                 &|_| {},
             )
             .await
@@ -1918,10 +1873,7 @@ mod tests {
                 &[],
                 4,
                 None,
-                None,
-                false,
-                None,
-                None,
+                agent::AskOptions::default(),
                 &|_| {},
             )
             .await
@@ -1993,10 +1945,7 @@ mod tests {
                     &[],
                     2,
                     None,
-                    None,
-                    false,
-                    None,
-                    None,
+                    agent::AskOptions::default(),
                     &|_| {}
                 )
                 .await
@@ -2016,10 +1965,7 @@ mod tests {
                     &[],
                     2,
                     None,
-                    None,
-                    false,
-                    None,
-                    None,
+                    agent::AskOptions::default(),
                     &|_| {}
                 )
                 .await
@@ -2041,10 +1987,7 @@ mod tests {
                 &[],
                 5,
                 None,
-                None,
-                false,
-                None,
-                None,
+                agent::AskOptions::default(),
                 &|_| {},
             )
             .await
@@ -2205,10 +2148,7 @@ mod tests {
             &history,
             2,
             None,
-            None,
-            false,
-            None,
-            None,
+            agent::AskOptions::default(),
             &|_| {},
         )
         .await
@@ -2244,10 +2184,7 @@ mod tests {
             &[],
             2,
             None,
-            None,
-            false,
-            None,
-            None,
+            agent::AskOptions::default(),
             &|_| {},
         )
         .await

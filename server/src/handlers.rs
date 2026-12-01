@@ -117,6 +117,18 @@ pub struct AnswerRequest {
     pub ingest: Option<crate::ingest::IngestSource>,
 }
 
+impl AnswerRequest {
+    /// The parts of the request that shape the prompt and the tools.
+    fn ask_options(&self) -> crate::agent::AskOptions<'_> {
+        crate::agent::AskOptions {
+            vault_context: self.vault_context.as_ref(),
+            allow_actions: self.allow_actions,
+            lint: self.lint.as_ref(),
+            ingest: self.ingest.as_ref(),
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct IndexResponse {
     pub job_id: String,
@@ -402,8 +414,8 @@ pub async fn answer_handler(
     let top_k = resolve_top_k(request.context_size, state.config.reranker.top_k);
     let history: Vec<(String, String)> = request
         .history
-        .into_iter()
-        .map(|t| (t.question, t.answer))
+        .iter()
+        .map(|t| (t.question.clone(), t.answer.clone()))
         .collect();
 
     // Mark job as queued
@@ -432,10 +444,7 @@ pub async fn answer_handler(
                 &history,
                 top_k,
                 Some(today),
-                request.vault_context.as_ref(),
-                request.allow_actions,
-                request.lint.as_ref(),
-                request.ingest.as_ref(),
+                request.ask_options(),
                 &|_| {},
             )
             .await
@@ -490,8 +499,8 @@ pub async fn answer_stream_handler(
     let top_k = resolve_top_k(request.context_size, state.config.reranker.top_k);
     let history: Vec<(String, String)> = request
         .history
-        .into_iter()
-        .map(|t| (t.question, t.answer))
+        .iter()
+        .map(|t| (t.question.clone(), t.answer.clone()))
         .collect();
     let today = resolve_today(request.today, chrono::Local::now().date_naive());
 
@@ -508,10 +517,7 @@ pub async fn answer_stream_handler(
             &history,
             top_k,
             Some(today),
-            request.vault_context.as_ref(),
-            request.allow_actions,
-            request.lint.as_ref(),
-            request.ingest.as_ref(),
+            request.ask_options(),
             &on_step,
         );
         let result = tokio::select! {

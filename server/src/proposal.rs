@@ -37,6 +37,7 @@ pub enum Proposal {
     ReviseNote {
         path: String,
         old: String,
+        #[serde(default)]
         new: String,
     },
     /// Stamps every source in the sources folder that has no content hash
@@ -51,6 +52,19 @@ pub enum Proposal {
 }
 
 impl Proposal {
+    /// The `kind` names, in the order the tool schema offers them. A test
+    /// checks that serde knows each one.
+    pub const KINDS: [&'static str; 8] = [
+        "create_note",
+        "append_note",
+        "rename_note",
+        "set_property",
+        "remove_property",
+        "revise_note",
+        "stamp_sources",
+        "add_to_list",
+    ];
+
     /// Every note path the action touches.
     fn paths(&self) -> Vec<&str> {
         match self {

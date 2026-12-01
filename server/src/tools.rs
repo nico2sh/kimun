@@ -79,7 +79,7 @@ fn propose_action_spec() -> ToolSpec {
         schema: json!({
             "type": "object",
             "properties": {
-                "kind": {"type": "string", "enum": ["create_note", "append_note", "rename_note", "set_property", "remove_property", "revise_note", "stamp_sources", "add_to_list"]},
+                "kind": {"type": "string", "enum": Proposal::KINDS},
                 "path": {"type": "string", "description": "Path of the note to change or create."},
                 "text": {"type": "string", "description": "The note body (create_note) or the text to add at the end (append_note). If the body starts with YAML frontmatter between --- lines, put quotes around every value that has a colon, for example summary: \"A note: with a colon\"."},
                 "from": {"type": "string", "description": "Current path of the note (rename_note)."},
@@ -256,44 +256,37 @@ pub fn parse_call(name: &str, args: &Value) -> Result<ToolCall, String> {
     }
 }
 
+/// Reads the `propose_action` arguments as a [`Proposal`]. Serde does the
+/// work, so its error text goes back to the model: it names the missing field,
+/// the unknown kind, or the argument of the wrong type. A `null` counts as absent,
+/// and a blank required string is refused, as it always was.
 fn parse_proposal(args: &Value) -> Result<Proposal, String> {
-    let kind = required_str(args, "kind")?;
-    Ok(match kind.as_str() {
-        "create_note" => Proposal::CreateNote {
-            path: required_str(args, "path")?,
-            text: required_str(args, "text")?,
-        },
-        "append_note" => Proposal::AppendNote {
-            path: required_str(args, "path")?,
-            text: required_str(args, "text")?,
-        },
-        "rename_note" => Proposal::RenameNote {
-            from: required_str(args, "from")?,
-            to: required_str(args, "to")?,
-        },
-        "set_property" => Proposal::SetProperty {
-            path: required_str(args, "path")?,
-            key: required_str(args, "key")?,
-            value: required_str(args, "value")?,
-        },
-        "remove_property" => Proposal::RemoveProperty {
-            path: required_str(args, "path")?,
-            key: required_str(args, "key")?,
-        },
-        "revise_note" => Proposal::ReviseNote {
-            path: required_str(args, "path")?,
-            old: required_str(args, "old")?,
-            // An empty `new` deletes the text, so it is not required.
-            new: str_arg(args, "new")?.unwrap_or_default(),
-        },
-        "stamp_sources" => Proposal::StampSources,
-        "add_to_list" => Proposal::AddToList {
-            path: required_str(args, "path")?,
-            key: required_str(args, "key")?,
-            item: required_str(args, "item")?,
-        },
-        other => return Err(format!("unknown action kind `{other}`")),
-    })
+    let mut args = args.clone();
+    if let Value::Object(map) = &mut args {
+        map.retain(|_, v| !v.is_null());
+    }
+    let proposal: Proposal = serde_json::from_value(args.clone()).map_err(|e| {
+        // Serde does not name the field of a wrong type inside a tagged enum,
+        // so a non-string argument is named here.
+        match args
+            .as_object()
+            .and_then(|m| m.iter().find(|(_, v)| !v.is_string()))
+        {
+            Some((name, _)) if e.to_string().starts_with("invalid type") => {
+                format!("argument `{name}` must be a string ({e})")
+            }
+            _ => e.to_string(),
+        }
+    })?;
+    // `new` of a revise may be empty: an empty `new` deletes the text.
+    if let Ok(Value::Object(fields)) = serde_json::to_value(&proposal) {
+        for (name, value) in fields {
+            if name != "new" && value.as_str().is_some_and(|s| s.trim().is_empty()) {
+                return Err(format!("argument `{name}` is required"));
+            }
+        }
+    }
+    Ok(proposal)
 }
 
 fn error_output(message: impl std::fmt::Display, trail: String) -> ToolOutput {
@@ -916,21 +909,79 @@ mod tests {
             &json!({"kind": "rename_note", "from": "a.md"}),
         )
         .unwrap_err();
-        assert!(err.contains("argument `to` is required"), "{err}");
+        assert!(err.contains("missing field `to`"), "{err}");
         let err = parse_call(
             "propose_action",
             &json!({"kind": "set_property", "path": "a.md", "key": "k"}),
         )
         .unwrap_err();
-        assert!(err.contains("argument `value` is required"), "{err}");
+        assert!(err.contains("missing field `value`"), "{err}");
         let err = parse_call(
             "propose_action",
             &json!({"kind": "add_to_list", "path": "a.md", "key": "sources"}),
         )
         .unwrap_err();
-        assert!(err.contains("argument `item` is required"), "{err}");
+        assert!(err.contains("missing field `item`"), "{err}");
         let err = parse_call("propose_action", &json!({})).unwrap_err();
-        assert!(err.contains("argument `kind` is required"), "{err}");
+        assert!(err.contains("missing field `kind`"), "{err}");
+    }
+
+    #[test]
+    fn a_malformed_propose_action_gets_the_serde_error_that_names_the_problem() {
+        let err = |args: Value| parse_call("propose_action", &args).unwrap_err();
+        // Missing field: names the field.
+        let e = err(json!({"kind": "rename_note", "from": "a.md"}));
+        assert!(e.contains("missing field `to`"), "{e}");
+        // Missing kind.
+        let e = err(json!({"path": "a.md"}));
+        assert!(e.contains("kind"), "{e}");
+        // Unknown kind: names the kind and the valid ones.
+        let e = err(json!({"kind": "delete_note", "path": "a.md"}));
+        assert!(e.contains("unknown variant `delete_note`"), "{e}");
+        assert!(e.contains("create_note"), "{e}");
+        // Wrong type and null: still name the field.
+        let e = err(json!({"kind": "create_note", "path": 5, "text": "x"}));
+        assert!(e.contains("path"), "{e}");
+        let e = err(json!({"kind": "create_note", "path": "a.md", "text": null}));
+        assert!(e.contains("text"), "{e}");
+        // A blank required value is still refused, as before.
+        let e = err(json!({"kind": "create_note", "path": " ", "text": "x"}));
+        assert!(e.contains("`path`"), "{e}");
+    }
+
+    #[test]
+    fn every_kind_of_the_schema_is_a_proposal_variant() {
+        for kind in Proposal::KINDS {
+            let e = parse_call("propose_action", &json!({ "kind": kind }));
+            // A bare kind is a full proposal (stamp_sources) or lacks a field,
+            // never an unknown variant.
+            if let Err(e) = e {
+                assert!(!e.contains("unknown variant"), "{kind}: {e}");
+            }
+        }
+        let e = parse_call("propose_action", &json!({"kind": "nope"})).unwrap_err();
+        for kind in Proposal::KINDS {
+            assert!(e.contains(kind), "{kind} missing from {e}");
+        }
+    }
+
+    #[test]
+    fn a_revise_note_with_a_null_new_deletes_the_text() {
+        let ToolCall::Propose(got) = parse_call(
+            "propose_action",
+            &json!({"kind": "revise_note", "path": "a.md", "old": "x", "new": null}),
+        )
+        .unwrap() else {
+            panic!("not a proposal");
+        };
+        assert_eq!(
+            got,
+            Proposal::ReviseNote {
+                path: "a.md".into(),
+                old: "x".into(),
+                new: String::new(),
+            }
+        );
     }
 
     #[test]
@@ -965,7 +1016,7 @@ mod tests {
             &json!({"kind": "revise_note", "path": "a.md", "new": "y"}),
         )
         .unwrap_err();
-        assert!(err.contains("argument `old` is required"), "{err}");
+        assert!(err.contains("missing field `old`"), "{err}");
     }
 
     #[test]
