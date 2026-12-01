@@ -42,7 +42,9 @@
 //! the vault is opened again as at startup (M8b). A refused draft is shown
 //! in the assistant, back on the step that can fix it.
 
+use crate::scroll_pane::scroll_frame;
 use crate::tasks::blocking;
+use gpui_kit::ScrollHandle;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -273,6 +275,8 @@ pub(crate) struct OnboardingView {
     /// The draft being applied: every control waits for it.
     finishing: Option<Task<()>>,
     theme_scroll: UniformListScrollHandle,
+    /// The step body's scroll position, for the scrollbar.
+    body_scroll: ScrollHandle,
     _load: Option<Task<()>>,
     /// How far along the ü's spring is (0 to 1), `None` through the rest
     /// of the period (and always, with reduced motion).
@@ -368,6 +372,7 @@ impl OnboardingView {
             confirm: None,
             finishing: None,
             theme_scroll: UniformListScrollHandle::new(),
+            body_scroll: ScrollHandle::new(),
             _load: Some(load),
             spring: None,
             _bounce: bounce,
@@ -1577,14 +1582,19 @@ impl Render for OnboardingView {
                     .bg(theme::panel_background(&t))
                     .child(self.render_header(step, cx))
                     .child(
-                        div()
-                            .id("onboarding-body")
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .child(body),
+                        scroll_frame(
+                            div()
+                                .id("onboarding-body")
+                                .flex()
+                                .flex_col()
+                                .flex_1()
+                                .min_h_0()
+                                .overflow_y_scroll()
+                                .track_scroll(&self.body_scroll)
+                                .child(body),
+                            &self.body_scroll,
+                        )
+                        .flex_1(),
                     )
                     .when_some(message, |card, message| {
                         card.child(

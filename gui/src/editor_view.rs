@@ -69,11 +69,13 @@ use kimun_notes::logic::editor::claim::FollowTarget;
 use kimun_notes::logic::editor::request::EditorRequest;
 use kimun_notes::logic::message::{AppTx, redraw_callback};
 
+pub(crate) use self::scrollbar::EditorScrollbar;
 use crate::editor_element::{EditorElement, ShapedRows};
 use crate::editor_font::FaceInputs;
 use crate::fonts::EditorFonts;
 use crate::input::ScrollAccumulator;
 use crate::theme;
+use gpui_kit::component::scroll::ScrollableElement as _;
 
 mod faces;
 mod images;
@@ -85,6 +87,7 @@ mod pointer;
 mod popup;
 mod read_only;
 mod remote;
+mod scrollbar;
 
 pub(crate) use self::images::{EntryMenu, ImageDraw};
 #[cfg(test)]
@@ -240,6 +243,9 @@ pub struct EditorView {
     fonts: Option<(FaceInputs, EditorFonts)>,
     /// Rows painted in recent frames, reused while their content is unchanged.
     pub(crate) row_cache: ShapedRows,
+    /// The kit scrollbar's view of the viewport (an editable pane only: a
+    /// text-sized one never scrolls).
+    pub(crate) scrollbar: EditorScrollbar,
     /// Wikilink and hashtag autocomplete, once a vault supplies suggestions.
     autocomplete: Option<AutocompleteEngine>,
     /// The content revision the autocomplete last reconciled with. A buffer
@@ -433,6 +439,7 @@ impl EditorView {
             painted: None,
             fonts: None,
             row_cache: ShapedRows::default(),
+            scrollbar: EditorScrollbar::default(),
             autocomplete: None,
             ac_revision,
             images: None,
@@ -507,6 +514,8 @@ impl Render for EditorView {
             pane.w_full()
         } else {
             pane.size_full()
+                .relative()
+                .vertical_scrollbar(&self.scrollbar)
         }
     }
 }

@@ -61,6 +61,7 @@ use super::key_suggestions::KeySuggestions;
 use super::modal::{self, ModalKind, Slot};
 use super::sort::{FIELDS, ORDERS, field_label, field_of_label, order_label, order_of_label};
 use crate::input;
+use crate::scroll_pane::scroll_frame;
 use crate::tasks;
 use crate::theme;
 
@@ -1173,7 +1174,7 @@ impl Render for QueryBuilderDialog {
             )
             // Many conditions scroll here, so the sort, the preview and the
             // Apply / Cancel footer stay in the window.
-            .child(
+            .child(scroll_frame(
                 div()
                     .id(BUILDER_ROWS_ID)
                     .test_support()
@@ -1184,7 +1185,8 @@ impl Render for QueryBuilderDialog {
                     .overflow_y_scroll()
                     .track_scroll(&self.rows_scroll)
                     .children(rows),
-            )
+                &self.rows_scroll,
+            ))
             .children(suggestions)
             .child(
                 div().flex().child(

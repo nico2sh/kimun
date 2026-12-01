@@ -72,12 +72,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::base::TestSupportExt as _;
+use gpui_kit::base::TextSelection;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{
     Enter, Escape, Input, InputEvent, InputState, MoveDown, MovePageDown, MovePageUp, MoveUp,
 };
+use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
@@ -107,11 +109,13 @@ use kimun_notes::rag::RagStatus;
 use kimun_notes::server_client::RagClient;
 
 use super::Workspace;
+use super::ask_line::SelectableLine;
 use super::ask_sources::SourcesView;
 use super::note::Closing;
 use super::route::NO_WORKSPACE;
 use super::tree_view::{SlotAware, SlotContext};
 use crate::input;
+use crate::scroll_pane::scroll_frame;
 use crate::tasks;
 use crate::theme;
 
@@ -183,6 +187,38 @@ pub(crate) fn turn_answer_id(id: u64) -> SharedString {
 /// The element id of line `line` (0-based) of the turn `id`'s answer.
 pub(crate) fn answer_line_id(id: u64, line: usize) -> ElementId {
     ElementId::NamedInteger(format!("ask-answer-line:{id}").into(), line as u64)
+}
+
+/// The element id of the selectable wrapper of line `line` of the turn
+/// `id`'s answer ([`SelectableLine`]).
+pub(crate) fn answer_selection_id(id: u64, line: usize) -> ElementId {
+    ElementId::NamedInteger(format!("ask-answer-text:{id}").into(), line as u64)
+}
+
+/// Where line `line` of the turn `id`'s answer comes among the selectable
+/// lines of the window: turns in the order they were asked (ids grow), each
+/// answer's lines top to bottom.
+fn answer_line_order(id: u64, line: usize) -> u64 {
+    (id << 24) | (line as u64 & 0xff_ffff)
+}
+
+/// The label of the answer menu's one item.
+pub(crate) const COPY_SELECTION: &str = "Copy";
+
+/// The menu a right press on an answer opens: Copy, for the text the mouse
+/// selected (the copy chord's text), off while nothing is selected. The
+/// text is read as the menu opens: a press on the item would clear the
+/// selection before the item runs.
+fn selection_menu(menu: PopupMenu, window: &mut Window, cx: &mut Context<PopupMenu>) -> PopupMenu {
+    let selected = TextSelection::selected_text(window, cx).trim().to_string();
+    let empty = selected.is_empty();
+    menu.item(
+        PopupMenuItem::new(COPY_SELECTION)
+            .disabled(empty)
+            .on_click(move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(selected.clone()));
+            }),
+    )
 }
 
 /// The composer's title, and the one it has while no server can answer
@@ -1342,7 +1378,9 @@ impl AskView {
     /// it landed (render only reads it). A line with citations naming one
     /// of the turn's sources is interactive text: a click on one is
     /// hit-tested on the shaped line ([`Self::click_citation`]) and shows
-    /// the pointing hand.
+    /// the pointing hand. Every line is a [`SelectableLine`]: a drag
+    /// selects text as shown, across lines and turns, and the copy chord
+    /// copies it.
     fn render_answer(&self, turn: &Turn, cx: &mut Context<Self>) -> AnyElement {
         let theme = theme::current(cx);
         let t = &*theme;
@@ -1364,6 +1402,7 @@ impl AskView {
             ..Default::default()
         };
         let code_tint = theme::hover_background(t);
+        let selection: gpui_kit::Hsla = theme::selection_background(t).into();
         let this = cx.entity().downgrade();
         answer
             .aria_label(drawn.label.clone())
@@ -1396,21 +1435,29 @@ impl AskView {
                         }
                         (range.clone(), h)
                     });
-                    let text = StyledText::new(line.text.clone()).with_highlights(highlights);
-                    let text = if links.is_empty() {
-                        text.into_any_element()
-                    } else {
-                        let this = this.clone();
-                        let links = links.clone();
-                        let ranges = links.iter().map(|(range, _)| range.clone()).collect();
-                        InteractiveText::new(answer_line_id(id, ix), text)
-                            .on_click(ranges, move |at, _, cx| {
-                                let n = links[at].1;
-                                this.update(cx, |view, cx| view.click_citation(id, n, cx))
-                                    .ok();
-                            })
-                            .into_any_element()
-                    };
+                    let styled = StyledText::new(line.text.clone()).with_highlights(highlights);
+                    let this = this.clone();
+                    let links = links.clone();
+                    let text = SelectableLine::new(
+                        answer_selection_id(id, ix),
+                        line.text.clone(),
+                        styled,
+                        answer_line_order(id, ix),
+                        selection,
+                        move |styled| {
+                            if links.is_empty() {
+                                return styled.into_any_element();
+                            }
+                            let ranges = links.iter().map(|(range, _)| range.clone()).collect();
+                            InteractiveText::new(answer_line_id(id, ix), styled)
+                                .on_click(ranges, move |at, _, cx| {
+                                    let n = links[at].1;
+                                    this.update(cx, |view, cx| view.click_citation(id, n, cx))
+                                        .ok();
+                                })
+                                .into_any_element()
+                        },
+                    );
                     div()
                         .id(answer_line_id(id, ix))
                         .test_support()
@@ -1424,6 +1471,7 @@ impl AskView {
                         .into_any_element()
                 },
             ))
+            .context_menu(selection_menu)
             .into_any_element()
     }
 
@@ -1620,29 +1668,33 @@ impl AskView {
             .min_w_0()
             .min_h_0()
             .child(
-                div()
-                    .id(TURNS_ID)
-                    .test_support()
-                    .track_focus(&self.turns_focus)
-                    .role(Role::List)
-                    .aria_label(TURNS_LABEL)
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .gap_1()
-                    .px_3()
-                    .py_3()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                        if let Some(key) = input::key_down_input(event)
-                            && this.turns_key(key, window, cx)
-                        {
-                            cx.stop_propagation();
-                        }
-                    }))
-                    .children(turns),
+                scroll_frame(
+                    div()
+                        .id(TURNS_ID)
+                        .test_support()
+                        .track_focus(&self.turns_focus)
+                        .role(Role::List)
+                        .aria_label(TURNS_LABEL)
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .gap_1()
+                        .px_3()
+                        .py_3()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.scroll)
+                        .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                            if let Some(key) = input::key_down_input(event)
+                                && this.turns_key(key, window, cx)
+                            {
+                                cx.stop_propagation();
+                            }
+                        }))
+                        .children(turns),
+                    &self.scroll,
+                )
+                .flex_1(),
             )
             .child(
                 div()

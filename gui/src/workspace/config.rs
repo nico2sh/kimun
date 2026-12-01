@@ -41,8 +41,10 @@ use kimun_notes::settings::themes::Theme;
 use super::files::ellipsis;
 use crate::input;
 use crate::keymap;
+use crate::scroll_pane::scroll_frame;
 use crate::tasks::blocking;
 use crate::theme;
+use gpui_kit::ScrollHandle;
 
 /// Element ids, for tests.
 pub(crate) const CONFIG_ID: &str = "config";
@@ -112,6 +114,8 @@ pub(crate) struct ConfigView {
     theme_focus: FocusHandle,
     preferences_focus: FocusHandle,
     keys_focus: FocusHandle,
+    /// The view's scroll position, for the scrollbar.
+    scroll: ScrollHandle,
 }
 
 impl EventEmitter<ConfigEvent> for ConfigView {}
@@ -132,6 +136,7 @@ impl ConfigView {
             theme_focus: cx.focus_handle(),
             preferences_focus: cx.focus_handle(),
             keys_focus: cx.focus_handle(),
+            scroll: ScrollHandle::new(),
         }
     }
 
@@ -357,7 +362,7 @@ impl Render for ConfigView {
                     .child(NO_SETTINGS_TEXT),
             ),
         };
-        div()
+        let pane = div()
             .id(CONFIG_ID)
             .test_support()
             .track_focus(&self.focus)
@@ -367,10 +372,12 @@ impl Render for ConfigView {
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .track_scroll(&self.scroll)
             .gap_3()
             .px_3()
             .py_2()
             .child(summary)
-            .child(self.render_launchers(cx))
+            .child(self.render_launchers(cx));
+        scroll_frame(pane, &self.scroll).flex_1()
     }
 }

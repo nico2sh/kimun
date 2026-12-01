@@ -261,6 +261,44 @@ fn wheel_scrolls_the_view_not_the_cursor(cx: &mut TestAppContext) {
     .unwrap();
 }
 
+/// The kit scrollbar over the editor: a press low on its track brings the
+/// end of the note into view and leaves the cursor where it was, as the
+/// wheel does. A wheel scroll moves its thumb.
+#[gpui_kit::test]
+fn the_scrollbar_scrolls_the_view_not_the_cursor(cx: &mut TestAppContext) {
+    use gpui_kit::component::scroll::{ScrollbarHandle as _, ScrollbarMode};
+
+    let long = (0..200)
+        .map(|i| format!("line {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let (handle, view) = open(cx, &long);
+    cx.update(|cx| {
+        // Shown at all times, whatever the platform's convention.
+        gpui_kit::component::Theme::set_scrollbar_mode(ScrollbarMode::Always, cx);
+    });
+    let top = |view: &Entity<EditorView>, cx: &gpui_kit::App| {
+        view.read(cx).editor.session().display.scroll_extent().top
+    };
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let bar = view.read(cx).scrollbar.clone();
+        assert_eq!(bar.offset().y, px(0.));
+        window.scroll("editor", ScrollDelta::Lines(point(0., -3.)), cx);
+        window.render_frame(cx);
+        assert!(bar.offset().y < px(0.), "the thumb follows the wheel");
+
+        let pane = bar.viewport_bounds().size;
+        let low = point(pane.width - px(6.), pane.height - px(4.));
+        window.click_at("editor", low, cx);
+        window.render_frame(cx);
+        let extent = view.read(cx).editor.session().display.scroll_extent();
+        assert_eq!(top(&view, cx), extent.lines - extent.rows, "the end shows");
+        assert_eq!(view.read(cx).editor.cursor(), (0, 0));
+    })
+    .unwrap();
+}
+
 #[gpui_kit::test]
 fn multi_codepoint_text_arrives_through_the_input_handler(cx: &mut TestAppContext) {
     let (handle, view) = open(cx, "");

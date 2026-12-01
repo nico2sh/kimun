@@ -823,3 +823,21 @@ pub(super) mod in_workspace {
         }
     }
 }
+
+/// Delete is the one destructive item, painted in the danger colour; every
+/// other item of every row kind keeps the plain text colour.
+#[test]
+fn only_delete_is_destructive() {
+    for kind in [RowKind::Note, RowKind::Folder, RowKind::Attachment] {
+        for entry in entries(kind, false, false) {
+            if let RowMenuEntry::Item(pick) = entry {
+                assert_eq!(
+                    pick.destructive(),
+                    pick == RowPick::File(FileOpKind::Delete),
+                    "{kind:?}: {}",
+                    pick.label()
+                );
+            }
+        }
+    }
+}

@@ -626,6 +626,22 @@ impl Editor {
         moved
     }
 
+    /// Scroll the viewport so visual line `top` sits on its first row, never
+    /// past the last line, without moving the cursor: a scrollbar drag. As a
+    /// wheel scroll does, it counts as the user's attention moving and, when
+    /// the view moved, queues [`EditorRequest::ViewportScrolled`]. Returns
+    /// whether the view moved.
+    pub fn scroll_viewport_to(&mut self, top: usize) -> bool {
+        self.interrupt_typing();
+        let display = &mut self.session.display;
+        let from = display.scroll_extent().top;
+        let moved = display.scroll_by(top as isize - from as isize);
+        if moved && !self.requests.contains(&EditorRequest::ViewportScrolled) {
+            self.requests.push(EditorRequest::ViewportScrolled);
+        }
+        moved
+    }
+
     /// Settle the editor after a pointer event has been handled. A left press
     /// ends vim's Visual mode (a drag selects through `select_dragged`; scroll,
     /// release and right-click leave the mode alone), and the painted selection
@@ -2254,6 +2270,39 @@ mod tests {
             vec![EditorRequest::ViewportScrolled]
         );
         assert_eq!(ed.cursor(), cursor, "the wheel never moves the cursor");
+    }
+
+    #[test]
+    fn scroll_viewport_to_places_the_top_and_stops_at_the_last_line() {
+        let mut ed = Editor::new(false);
+        let text: String = (0..100)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        ed.set_text(text);
+        lay_out(&mut ed, 40, 10);
+        let cursor = ed.cursor();
+        let extent = ed.session().display.scroll_extent();
+        assert_eq!((extent.top, extent.rows, extent.lines), (0, 10, 100));
+
+        assert!(ed.scroll_viewport_to(42));
+        assert_eq!(ed.session().display.scroll_extent().top, 42);
+        assert_eq!(
+            ed.take_host_requests(),
+            vec![EditorRequest::ViewportScrolled]
+        );
+        assert_eq!(ed.cursor(), cursor, "a scrollbar never moves the cursor");
+        // The next frame keeps the view where the scrollbar put it.
+        lay_out(&mut ed, 40, 10);
+        assert_eq!(ed.session().display.scroll_extent().top, 42);
+
+        // Past the end it stops with the last line on the bottom row.
+        ed.scroll_viewport_to(500);
+        assert_eq!(ed.session().display.scroll_extent().top, 90);
+        // Where it already is: nothing moves, nothing is queued.
+        ed.take_host_requests();
+        assert!(!ed.scroll_viewport_to(90));
+        assert!(ed.take_host_requests().is_empty());
     }
 
     #[test]

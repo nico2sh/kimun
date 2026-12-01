@@ -138,6 +138,18 @@ impl FrontmatterBox {
     }
 }
 
+/// Where the viewport sits over the laid-out note, in visual lines: what a
+/// scrollbar shows ([`EditorDisplay::scroll_extent`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScrollExtent {
+    /// The visual line on the viewport's first row.
+    pub top: usize,
+    /// The rows the viewport shows.
+    pub rows: usize,
+    /// The visual lines of the whole note.
+    pub lines: usize,
+}
+
 #[derive(Clone)]
 pub struct EditorDisplay {
     pub layout: Layout,
@@ -1438,6 +1450,16 @@ impl EditorDisplay {
         // cursor moves up. A followed cursor stays visible: it lies below the
         // old top and before the last row.
         self.viewport.clamp(&self.layout);
+    }
+
+    /// Where the viewport sits over the laid-out note, as of the last
+    /// [`Self::update_sized`]: what a scrollbar shows.
+    pub fn scroll_extent(&self) -> ScrollExtent {
+        ScrollExtent {
+            top: self.viewport.top(),
+            rows: self.viewport.height(),
+            lines: self.layout.visual_line_count(),
+        }
     }
 
     /// Mouse-wheel scroll: move the viewport by `delta` visual rows without

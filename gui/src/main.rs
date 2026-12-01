@@ -49,6 +49,7 @@ mod remote_image;
 mod remote_placeholder;
 mod row_cache;
 mod row_paint;
+mod scroll_pane;
 mod shell_layout;
 mod shell_tree;
 mod startup;

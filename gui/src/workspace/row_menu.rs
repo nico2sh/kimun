@@ -118,6 +118,12 @@ impl RowPick {
             },
         }
     }
+
+    /// The item destroys what the row names, so the menu paints it in the
+    /// danger colour, as the note menu paints its Delete.
+    pub(crate) fn destructive(self) -> bool {
+        self == RowPick::File(FileOpKind::Delete)
+    }
 }
 
 /// One line of the row menu.
@@ -246,10 +252,13 @@ fn fill_row_menu(
             RowMenuEntry::Separator => menu.separator(),
             RowMenuEntry::Item(pick) => {
                 let (on_pick, path) = (on_pick.clone(), path.clone());
-                menu.item(
-                    PopupMenuItem::new(pick.label())
-                        .on_click(move |_, window, cx| on_pick(pick, path.clone(), window, cx)),
-                )
+                let item = PopupMenuItem::new(pick.label())
+                    .on_click(move |_, window, cx| on_pick(pick, path.clone(), window, cx));
+                menu.item(if pick.destructive() {
+                    item.danger()
+                } else {
+                    item
+                })
             }
         };
     }

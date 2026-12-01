@@ -9,8 +9,8 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui_kit::{
-    App, Element, ElementId, Entity, GlobalElementId, InspectorElementId, IntoElement, LayoutId,
-    Pixels, Style, Window, px, size,
+    App, Element, ElementId, Entity, GlobalElementId, InspectorElementId, LayoutId, Pixels, Style,
+    Window, px, size,
 };
 
 use crate::editor_view::{EditStamp, EditorView, measure_width};
@@ -394,13 +394,6 @@ pub(crate) struct Spacer {
     pub pieces: Vec<Entity<EditorView>>,
     pub heights: Rc<RefCell<Heights>>,
     pub fit: Fit,
-}
-
-impl IntoElement for Spacer {
-    type Element = Self;
-    fn into_element(self) -> Self {
-        self
-    }
 }
 
 impl Element for Spacer {

@@ -25,6 +25,7 @@ use super::facet::rows;
 use super::facet::{LIST_EMPTY_ID, LIST_REST_ID, ListKind, MORE_LIST_ID, MORE_QUERY_ID};
 use super::popup_layer;
 use super::query_field::query_field;
+use crate::scroll_pane::scroll_frame;
 use crate::theme;
 
 /// The list's width: room for a long label and its count.
@@ -172,7 +173,7 @@ fn frame(list: OpenList, t: &Theme) -> impl IntoElement {
         t,
     )
     .child(query_field(&list.input, MORE_QUERY_ID, "Filter", t))
-    .child(
+    .child(scroll_frame(
         div()
             .id("facet-list-rows")
             .role(Role::ListBox)
@@ -185,7 +186,8 @@ fn frame(list: OpenList, t: &Theme) -> impl IntoElement {
             .max_h(px(ROWS_MAX_HEIGHT))
             .overflow_y_scroll()
             .children(items),
-    )
+        &list.scroll,
+    ))
     .children(empty)
     // Under the scrolling rows, so it shows without a scroll.
     .children(rest)
