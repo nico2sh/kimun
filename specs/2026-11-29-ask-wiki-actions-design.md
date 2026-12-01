@@ -17,7 +17,7 @@ ADR 0067 already decides the core model: the model proposes and the app executes
 
 1. **Confirmation.** Ask never writes on its own. Each proposal shows as a card in the Thread with Confirm and Dismiss. There is no auto-apply mode in this version.
 2. **Gate.** Wiki-specific actions (clip, stamp, revise page, and the lint and ingest flows) exist only in a vault that declares a wiki in `.kimun/wiki.toml`. Plain note actions work in every vault.
-3. **Ingest sources.** A source can be a URL, text pasted in the chat, or a note already in the vault. The client fetches a URL with the existing clip code and its strict policy, which refuses private addresses. The server never touches the web or the vault.
+3. **Ingest sources.** A source can be a URL or a note already in the vault. (Text pasted as a source is a later item, see the GUI amendment.) The client fetches a URL with the existing clip code and its strict policy, which refuses private addresses. The server never touches the web or the vault.
 4. **Group confirmation.** One answer carries one group of up to 15 proposed actions. The Thread shows the group as one card. The user can untick single items. Confirm runs the ticked items in order and stops at the first failure. The card then reports which items ran. If the model reaches the cap, the card says so, and the user can ask Ask to continue.
 5. **Source protection.** Every action that Ask runs turns on `protect_sources`, so raw sources are write-once from Ask. Only the clip action writes a new file into the sources folder. Nothing edits an existing source.
 6. **Revise page.** A new action replaces one exact text span in a page. The card shows a before and after diff. If the span no longer matches, the action fails. A backup is made before it runs. Overwrite and delete stay out of Ask.
@@ -28,7 +28,7 @@ ADR 0067 already decides the core model: the model proposes and the app executes
 11. **Undo.** There is no undo button. Every confirmed action makes a backup, and the docs say backups are the way back.
 12. **Frontends.** One shared proposal model. The TUI ships first and the GUI follows, each after you test it by hand. This reverses ADR 0067 decision 8, which said the GUI card ships first. The amendment records the reason: the TUI has users and the GUI has none yet.
 
-13. **Entry points.** Both frontends offer lint and ingest as a palette entry and a leader leaf, and typing the request in the chat also works. The GUI Ask view adds two buttons, "Lint wiki" and "Ingest". Both buttons appear only in a vault that declares a wiki (decision 2). "Lint wiki" starts a lint turn with one click and runs the same client action as the palette entry. "Ingest" opens a small chooser with a URL field, a paste box, and a vault note picker. It then starts the same flow as a typed request, so a URL goes through the clip card first (decision 8). The buttons belong to the GUI step of slices 2 and 3, because they need lint and ingest to exist. The TUI gets no buttons, and it keeps the palette entry and the leader leaf.
+13. **Entry points.** Both frontends offer lint and ingest as a palette entry and a leader leaf, and typing the request in the chat also works. The GUI Ask view adds two buttons, "Lint wiki" and "Ingest". Both buttons appear only in a vault that declares a wiki (decision 2). "Lint wiki" starts a lint turn with one click and runs the same client action as the palette entry. "Ingest" opens a small chooser with one input for a URL or a note name, and a filtered note list (see the GUI amendment, which also changes when the buttons show). It then starts the same flow as a typed request, so a URL goes through the clip card first (decision 8). The buttons belong to the GUI step of slices 2 and 3, because they need lint and ingest to exist. The TUI gets no buttons, and it keeps the palette entry and the leader leaf.
 
 ## Wire design (from ADR 0067, plus this design)
 
@@ -97,3 +97,47 @@ Rulings that follow from these decisions:
 - The ingest prompt follows the lint lessons. Running ingest is the user's request for the changes. The model calls `propose_action` right away. It quotes a YAML value that has a colon. It never writes a list of proposals instead of calling the tool, and it never says that it queued something when it did not call the tool.
 - When `ingest` is present, the server skips the two citation notices, as it does for lint, because the source text has no `[n]` numbers.
 - Plan: `specs/2026-11-30-ask-ingest-slice-3-plan.md`.
+
+## Amendment, 2026-11-30: the add_to_list action
+
+`set_property` replaces a whole value, so ingest could not add a new source to the `sources` list of an existing page. The prompt told the model to name those pages instead. This amendment adds one action for that.
+
+1. **Shape.** The action is `add_to_list`, with `path`, `key` and one `item`. To add two items, the model sends two actions.
+2. **What it does.** A missing key becomes a list with the one item. A list gets the item at the end. A single text value becomes a list of the old value and the item. A key with no value (`key:`) becomes a list with the one item. A number, a boolean or a date fails with a clear message.
+3. **An item that is already there.** The match ignores case, after trimming spaces at both ends. The note is not written, and the action counts as done, so the card line shows `done`. A second ingest of the same source is then safe.
+4. **The item is stored as written.** Core builds the list value itself and does not infer a type, so `[[name]]` is written in quotes and stays a followable property link. An empty item, or an item with a line break, is refused.
+5. **Safety.** The same rules as `set_property`: a backup, the refusal inside the sources folder, and the refusal when the properties block of the note does not parse. The read and the write happen under the same note lock.
+6. **Prompt.** The wiki ingest text no longer tells the model to name the existing pages. On an existing page it calls `propose_action` with kind `add_to_list`, key `sources`, and the link as the item, for example `[[name]]` without quote marks. Core adds the YAML quotes when it writes the list. It still writes `sources` with `create_note` text on a new page, and it still never calls `set_property` for `sources`. The card line reads `Add "[[name]]" to sources on page.md`, in the style of the sibling line `Set key = value on page.md`.
+7. **Scope.** Core, the server, the TUI card, and the shared wire fixture. The desktop app needs nothing, because it shows no cards until its own slice.
+
+Plan: `specs/2026-11-30-ask-add-to-list-plan.md`.
+
+## Amendment, 2026-11-30: revise matches the text that the model sees, and one sort by kind
+
+A hand test failed. The model reads a page through the server, and the server holds the indexed text of the page, not the raw file. The indexed text shows a link without its markup: `[[hive-health]]` reads as `hive-health`, `[[a|Alias]]` as `Alias`, `[b](b.md)` as `b`, `**bold**` as `bold`. The model copies that text as the old text of a revise, and the exact match on the raw file fails. The revise was also first in its group, so the safe add and append after it never ran.
+
+1. **A second match.** When the old text of a revise is not in the page, core tries a second match before it fails. The second match ignores the markup that the indexed text drops: link brackets, the target of a link with an alias, the address of a Markdown link, emphasis markers, the `<` and `>` of an autolink, the `!` of an embed, and the `#` of a tag. The indexed text writes each list item with `* ` and 4 spaces of indent for each level, whatever marker the file uses, so the second match also reads that prefix as the raw marker of the item. It also folds accents, as the indexed text does. It looks only in the body of the page, below the properties block, and only inside one line.
+2. **Only one place.** The second match must find exactly one place in the body. Zero places fail with the message that the text is not found. Two or more fail with the message that the text appears more than once. When the exact text is in the page more than once, the second match does not run, and the revise fails as today.
+3. **What is replaced.** The new text replaces the raw text of the matched place, markup included. The new text is written as the model wrote it. If the model drops a link from the new text, the link is gone. The card shows the old text as the model wrote it, because the card is built before the run.
+4. **The same rules as before.** The second match goes through the same replace code: a backup, the refusal inside the sources folder, and the refusal when the change breaks a properties block that parsed before. It applies only to the revise action of Ask. The `replace_in_note` tool of the MCP server keeps its exact match, because an MCP client reads the raw file.
+5. **The rule stays tied to the indexer.** A test renders sample lines through the same code that builds the indexed text and checks that the second match finds each rendered line in its raw line. A change to the indexer that the second match does not follow then fails a test.
+6. **One sort by kind.** The server sorts the actions of a group by kind in one pass: creates first, then appends, adds, sets, removes and stamps, then revises last, because a failed revise stops the group. The sort is stable, so actions of the same rank keep the model's order. It never moves an action across a rename, because a rename changes which path the later actions mean: the group is sorted in stretches between renames. This replaces the creates-first step. The card shows the sorted order. The 15-item cap cuts after the sort. The prompt sentence about the order also names `add_to_list`.
+
+Plan: `specs/2026-11-30-ask-revise-match-plan.md`.
+
+## Amendment, 2026-11-30: the GUI slice
+
+The desktop app gets the Ask actions that the terminal app has: the card, lint, ingest, and the review links. The desktop app has no users yet, so its keys and layout can differ from the terminal app where that gives a better desktop design. The terminal app keys do not change.
+
+1. **When the buttons show.** The `Ingest` button shows in every vault, because an Ingest run works in a plain vault too. The `Lint wiki` button shows only in a vault that declares a wiki. This replaces the sentence in decision 13 that both buttons show only in a wiki vault.
+2. **One plan.** The tasks land in this order: shared code, the card, lint, ingest, docs. The owner tests the whole slice by hand at the end.
+3. **Shared code.** The code that ties the jobs to a turn moves from the terminal app component into the shared `ask` module, as plain functions that both apps call. It confirms and dismisses a group, ticks an item, submits a Lint run, starts an Ingest run, and continues it after the first card. The function that turns a finished run into reload and file messages moves with it. The terminal app behavior and its tests stay the same.
+4. **The card.** Each Action group shows as a card under its answer. It has a checkbox row for each Proposed action, with the same text as the terminal app line, and a `Confirm` and a `Dismiss` button. After a run, each row shows the same state words as the terminal app: done, failed with the reason, or not run. On the selected answer, `1` to `9` tick or untick a row, `c` confirms, and `x` dismisses, as in the terminal app. A click on a row or a button does the same. The desktop app sends `allow_actions=true`.
+5. **The buttons.** `Lint wiki` and `Ingest` sit in the header row of the Ask view, next to `New`, `Copy` and `Save`. Both are disabled while a turn runs or while an Action group runs.
+6. **Lint.** The leader leaf `a l` and the palette row start a Lint run, the same as the button. In a vault without a wiki, they show the same plain message as the terminal app. The view reads the wiki declaration when it opens and when the vault changes. A click on `Lint wiki` reads it again.
+7. **Ingest.** The button, the leader leaf `a i` and the palette row open one modal with one input. A URL in the input ingests that URL. Typed text filters a list of notes under the input, and Enter on a highlighted note ingests that note. Both go through the same start code as a typed `ingest <URL or note>`, so the first card and the follow-up turn are the same as in the terminal app. `Esc` closes the modal. The terminal app leaf keeps filling the question box.
+8. **Review links.** The review pages of a Lint run are numbered citations, built by the shared code. A click on one opens the Sources view at that note, like any other citation.
+9. **The paste box is out.** Neither app can save pasted text as a source today. A later item adds "paste text as a source" to both apps, with a title and a file name.
+10. **A changed note.** The desktop editor already loads a note that a run changed, and it keeps unsaved typing with a short message, as the terminal app does. The docs say so for both apps.
+
+Plan: `specs/2026-11-30-ask-gui-slice-plan.md`.
