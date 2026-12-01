@@ -434,8 +434,8 @@ type Links = Rc<[(Range<usize>, usize)]>;
 
 /// A done turn's answer as the Thread draws it, made once when the answer
 /// landed (never in a frame): its lines, each line's citations that name
-/// one of the turn's sources (the links), and the whole shown text (the
-/// answer's accessible name).
+/// one of the turn's sources (the links), and the whole shown text, list
+/// markers included (the answer's accessible name).
 struct DrawnAnswer {
     lines: Vec<DrawnLine>,
     links: Vec<Links>,

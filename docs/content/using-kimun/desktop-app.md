@@ -19,7 +19,7 @@ To start it, open Kimün from your application menu. To open one note, run `kimu
 - The rail is a strip at the edge. It lists the views: FILES, FIND, TAGS, LINKS, and OUTLINE. If you connect a [Kimün server](@/using-kimun/server.md), it also lists SEM (search by meaning) and ASK. Click a view to open it.
 - Views sit in slots next to the editor. Drag a view by its slot header to move it. Drag it to an edge of the window to give it a new slot. Drag a divider to resize a slot.
 - The footer shows the note path, the cursor position, the backlink count, and whether the note is saved.
-- Press `Alt+M` (`Cmd+Option+M` on macOS) to zoom the view that has focus. Press it again to go back. In a tab with several panes, zoom shows the current pane only. The focus keys still move to the other panes, and the zoom then shows the pane they reach.
+- Press `Alt+M` (`Cmd+Option+M` on macOS) to zoom the view that has focus. Press it again to go back. In a tab with several panes, zoom shows the current pane only. The focus keys still move to the other panes, and the zoom then shows the pane they reach. The `⋯` menu of every view also has `Zoom`.
 - To hide or show the rail, press `Alt+A` (`Cmd+Option+A` on macOS). To move it to another edge, use `Rail position` in Preferences.
 
 On macOS, use `Cmd` in place of `Ctrl`.
@@ -200,13 +200,39 @@ A page that Ask creates has a `sources` property with a link to its source. Clic
 
 Ask can change your notes, lint your wiki, and ingest a source. These actions need a [Kimün server](@/using-kimun/server.md). The desktop app and the terminal app share the same rules and the same text. This section describes only what is different in the desktop app.
 
+### Answers
+
+Each answer has a row of buttons under it: `Copy`, `Save as note`, `Regenerate`, and a button with the number of sources, such as `22 sources`. The buttons act on the answer above them. `Copy` copies the answer. `Save as note` saves it as a note. `Regenerate` asks the question again and replaces the answer. The sources button opens or closes the Sources view of that answer.
+
+To use the same items from the pointer, right-click an answer. The menu has `Copy selection`, `Copy answer`, `Save as note`, and `Regenerate`. If no text is selected, `Copy selection` is off.
+
+If an answer fails, a `Retry` button shows under the message. A list in an answer shows bullets, and a long item wraps under its own text.
+
+### Start a new conversation
+
+Click the `+` button in the Ask header to start a new conversation. The message `Conversation cleared` shows with an `Undo` button. Click `Undo` to bring the conversation back. `Undo` stays for about 10 seconds. It goes away sooner if you send a new question. The `+` button is off while Ask answers or runs changes.
+
+### The Ask menu
+
+The `⋯` menu in the Ask header has these items:
+
+- `New conversation` starts a new conversation, as the `+` button does.
+- `Ingest…` adds a web page or a note to your vault.
+- `Lint wiki` checks your wiki and explains the problems. It shows only in a vault with a wiki.
+- `Zoom` zooms the view. While the view is zoomed, the item says `Leave zoom`.
+- `Move view…` and `Close slot` work as in every view.
+
+The items `Ingest…` and `Lint wiki` are off while Ask answers or runs changes.
+
+If the conversation is empty, Ask tells you what it does. It shows the buttons `Ingest a page or note` and, in a vault with a wiki, `Lint wiki`. If Ask has no server, it says `Ask needs a server with a model. Set one up in Preferences, Server.`
+
 ### Proposed changes
 
-When Ask proposes changes, a card titled `Proposed changes` shows under the answer. Each change has a row with a checkbox and the same text as in the terminal app. The card also has the buttons `Confirm` and `Dismiss`. Ask can show up to 15 changes. A line below the rows tells you how many changes are hidden. It shows only when Ask proposed more than 15 changes or a change that cannot be used. Nothing runs before you press `Confirm`. For the list of changes and how they run, see [proposed changes](@/using-kimun/server.md#proposed-changes).
+When Ask proposes changes, a card titled `Proposed changes` shows under the answer. Each change has a row with a checkbox and the same text as in the terminal app. The card also has the buttons `Apply N changes` and `Dismiss`. N is the number of ticked rows. Ask can show up to 15 changes. A line below the rows tells you how many changes are hidden. It shows only when Ask proposed more than 15 changes or a change that cannot be used. Nothing runs before you press `Apply N changes`. For the list of changes and how they run, see [proposed changes](@/using-kimun/server.md#proposed-changes).
 
-After a run, each row shows `done`, `done (already saved)`, `failed` with the reason, or `not run`.
+While the changes run, both buttons are off and the first one says `Applying…`. After a run, each row shows `done`, `done (already saved)`, `failed` with the reason, or `not run`.
 
-After you ask, the keyboard stays in the question box. Press `Esc` to move it to the answers, and select the answer you want. Then these keys work:
+After you ask, the keyboard stays in the question box. Press `Esc` to move it to the answers, and select the answer you want. The digits then show beside the rows, and these keys work:
 
 - `1` to `9` tick or untick the change with that number.
 - `c` runs the ticked changes.
@@ -216,13 +242,12 @@ You can also click a row to tick or untick it, and click a button to press it. R
 
 ### Lint and ingest
 
-The Ask header has two buttons. Both are disabled while Ask answers or runs changes.
+`Lint wiki` and `Ingest…` are in the Ask menu. The empty conversation also shows them as buttons.
 
 - `Lint wiki` checks your wiki and explains the problems. It shows only in a vault with a wiki.
 - `Ingest` adds a web page or a note to your vault. In a vault with a wiki, it adds the source to the wiki. In any other vault, it makes a summary note. It shows in every vault.
 
-
-The leader chords `a l` and `a i` do the same as the buttons, and so do the palette rows. In a vault without a wiki, `a l` shows the message `This vault has no wiki. Lint needs a wiki.` While Ask is busy, `a l` and `a i` show `Ask is busy. Try again when the answer is done.` and start nothing.
+The leader chords `a l` and `a i` do the same as the menu items, and so do the palette rows. In a vault without a wiki, `a l` shows the message `This vault has no wiki. Lint needs a wiki.` While Ask is busy, `a l` and `a i` show `Ask is busy. Try again when the answer is done.` and start nothing.
 
 `Ingest` opens a chooser with one input. Paste or type a URL, then press `Enter` to ingest it. Or type part of a note name, then press `Enter` on the highlighted note. Press `Esc` to close the chooser. The first card and the follow-up turn work as in the terminal app. See [lint your wiki](@/using-kimun/wiki.md#lint-your-wiki) and [ingest a source](@/using-kimun/wiki.md#ingest-a-source).
 

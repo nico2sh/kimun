@@ -569,8 +569,7 @@ fn the_answer_label_keeps_list_markers() {
     assert_eq!(label.as_ref(), "1. one\n  - two");
 }
 
-/// A nested item's text starts one step right of its parent's, and a long
-/// item wraps under its text, right of the marker.
+/// A nested item's text starts one step right of its parent's.
 #[gpui_kit::test]
 fn a_nested_list_item_indents_its_text(cx: &mut TestAppContext) {
     let rt = runtime();
