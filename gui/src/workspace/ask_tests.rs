@@ -32,12 +32,12 @@ use kimun_notes::server_client::{
 use tokio::runtime::Runtime;
 
 use super::ask::{
-    ASK_ID, AskView, BACK_ID, COMPOSER_ID, COMPOSER_PLACEHOLDER, COMPOSER_TITLE, COPIED,
+    APPLYING, ASK_ID, AskView, BACK_ID, COMPOSER_ID, COMPOSER_PLACEHOLDER, COMPOSER_TITLE, COPIED,
     COPY_ANSWER, COPY_SELECTION, EMPTY_ID, EMPTY_INGEST_ID, EMPTY_INTRO, EMPTY_LINT_ID, LineKind,
     NEW_ID, NO_SERVER, RunStyle, SEND_ID, SOURCES_PART_ID, THINKING, TURNS_ID, answer_line_id,
-    answer_lines, card_confirm_id, card_dismiss_id, card_hidden_id, card_id, card_row_id,
-    footer_copy_id, footer_regenerate_id, footer_save_id, retry_id, sources_toggle_id,
-    turn_answer_id, turn_element_id, turn_question_id, turn_status_id,
+    answer_lines, apply_label, card_confirm_id, card_dismiss_id, card_hidden_id, card_id,
+    card_key_id, card_row_id, footer_copy_id, footer_regenerate_id, footer_save_id, retry_id,
+    sources_toggle_id, turn_answer_id, turn_element_id, turn_question_id, turn_status_id,
 };
 use super::ask_sources::READER_ID;
 use super::files::row_id;
@@ -1683,9 +1683,12 @@ fn a_second_confirm_sends_no_second_job(cx: &mut TestAppContext) {
     let (v, s, id) = with_card(cx, &rt, stub);
     press(&s, "c", cx);
     assert_eq!(group_state(&s, id, cx), Some(GroupState::Running));
-    // The running card has no button left, and `c` is not taken.
+    // The running card's apply button is off, and `c` is not taken.
     press(&s, "c", cx);
-    assert!(!drawn_el(&s, card_confirm_id(id), cx));
+    assert_eq!(
+        label(&s, card_confirm_id(id), cx).as_deref(),
+        Some(APPLYING)
+    );
     drive(&rt, cx, |cx| finished(&s, id, cx));
     assert_eq!(disk(&rt, &v, &path("a.md")).matches("more").count(), 1);
 }
@@ -2429,4 +2432,67 @@ fn selected_turn_marks_its_question_only(cx: &mut TestAppContext) {
     for id in &ids {
         assert!(drawn_el(&started, turn_question_id(*id), cx));
     }
+}
+
+#[test]
+fn apply_label_counts_the_ticked_changes() {
+    assert_eq!(apply_label(1), "Apply 1 change");
+    assert_eq!(apply_label(3), "Apply 3 changes");
+}
+
+#[gpui_kit::test]
+fn the_apply_button_follows_the_ticks(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::proposing(vec![create("c1.md", "one"), create("c2.md", "two")], 0);
+    let (_v, s, id) = with_card(cx, &rt, stub);
+    assert_eq!(
+        label(&s, card_confirm_id(id), cx).as_deref(),
+        Some("Apply 2 changes")
+    );
+    click(&s, card_row_id(id, 0), cx);
+    assert_eq!(
+        label(&s, card_confirm_id(id), cx).as_deref(),
+        Some("Apply 1 change")
+    );
+    click(&s, card_row_id(id, 1), cx);
+    assert!(drawn_el(&s, card_confirm_id(id), cx));
+    // Nothing ticked: the button stays but is off, so a click does nothing.
+    click(&s, card_confirm_id(id), cx);
+    assert_eq!(group_state(&s, id, cx), Some(GroupState::Open));
+}
+
+#[gpui_kit::test]
+fn a_running_card_draws_both_buttons_off_and_says_applying(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::proposing(
+        vec![ProposedAction::AppendNote {
+            path: "a.md".to_string(),
+            text: "\nmore".to_string(),
+        }],
+        0,
+    );
+    let (_v, s, id) = with_card(cx, &rt, stub);
+    press(&s, "c", cx);
+    assert_eq!(group_state(&s, id, cx), Some(GroupState::Running));
+    assert_eq!(
+        label(&s, card_confirm_id(id), cx).as_deref(),
+        Some(APPLYING)
+    );
+    assert!(drawn_el(&s, card_dismiss_id(id), cx));
+}
+
+#[gpui_kit::test]
+fn digit_hints_show_only_with_the_keyboard_on_the_turns(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::proposing(vec![create("c1.md", "one"), create("c2.md", "two")], 0);
+    let (_v, s, id) = with_card(cx, &rt, stub);
+    assert!(drawn_el(&s, card_key_id(id, 0), cx));
+    press(&s, "i", cx);
+    assert!(!focused(&s, TURNS_ID, cx));
+    assert!(!drawn_el(&s, card_key_id(id, 0), cx));
+    press(&s, "escape", cx);
+    assert!(drawn_el(&s, card_key_id(id, 1), cx));
 }

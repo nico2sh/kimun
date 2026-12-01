@@ -198,7 +198,23 @@ pub(crate) fn card_hidden_id(id: u64) -> SharedString {
     format!("ask-card-hidden:{id}").into()
 }
 
-/// The element id of the turn `id`'s `Confirm` button.
+/// The element id of the key hint of item `index` of the turn `id`'s card.
+pub(crate) fn card_key_id(id: u64, index: usize) -> SharedString {
+    format!("ask-card-key:{id}:{index}").into()
+}
+
+/// The text of the card's apply button while the group runs.
+pub(crate) const APPLYING: &str = "Applying…";
+
+/// The apply button's label: how many ticked changes it applies.
+pub(crate) fn apply_label(ticked: usize) -> SharedString {
+    match ticked {
+        1 => "Apply 1 change".into(),
+        n => format!("Apply {n} changes").into(),
+    }
+}
+
+/// The element id of the turn `id`'s apply button.
 pub(crate) fn card_confirm_id(id: u64) -> SharedString {
     format!("ask-card-confirm:{id}").into()
 }
@@ -1121,7 +1137,13 @@ impl AskView {
         true
     }
 
-    fn render_turn(&self, turn: &Turn, selected: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn render_turn(
+        &self,
+        turn: &Turn,
+        selected: bool,
+        keys_live: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let theme = theme::current(cx);
         let t = &*theme;
         let id = turn.id;
@@ -1174,7 +1196,7 @@ impl AskView {
         let card = (matches!(turn.status, TurnStatus::Done))
             .then(|| turn.actions.as_ref())
             .flatten()
-            .and_then(|group| self.render_card(id, group, selected, cx));
+            .and_then(|group| self.render_card(id, group, selected && keys_live, cx));
         let footer = matches!(turn.status, TurnStatus::Done).then(|| self.render_footer(turn, cx));
         div()
             .id(turn_element_id(id))
@@ -1232,9 +1254,10 @@ impl AskView {
         let t = &*theme;
         let open = group.is_open();
         let rows = group.items.iter().enumerate().map(|(index, item)| {
-            let key: SharedString = match group.key_hint(index) {
-                Some(n) if selected => format!("{n}").into(),
-                _ => SharedString::default(),
+            // `selected` here also means the turn list has the keyboard.
+            let key: Option<SharedString> = match group.key_hint(index) {
+                Some(n) if selected => Some(format!("{n}").into()),
+                _ => None,
             };
             let text: SharedString = item.row_text().into();
             let body: AnyElement = if open {
@@ -1268,13 +1291,17 @@ impl AskView {
                 .flex()
                 .flex_row()
                 .gap_2()
-                .child(
-                    div()
-                        .w_3()
-                        .flex_none()
-                        .text_color(theme::muted(t))
-                        .child(key),
-                )
+                .child({
+                    let slot = div().w_3().flex_none().text_color(theme::muted(t));
+                    match key {
+                        Some(key) => slot
+                            .id(card_key_id(id, index))
+                            .test_support()
+                            .child(key)
+                            .into_any_element(),
+                        None => slot.into_any_element(),
+                    }
+                })
                 .child(div().flex_1().min_w_0().child(body))
         });
         let hidden = (group.dropped > 0).then(|| {
@@ -1288,8 +1315,10 @@ impl AskView {
                 .text_color(theme::muted(t))
                 .child(note)
         });
+        let ticked = group.items.iter().filter(|item| item.ticked).count();
+        let running = group.state == GroupState::Running;
         let footer: Option<AnyElement> = match group.state {
-            GroupState::Open => Some(
+            GroupState::Open | GroupState::Running => Some(
                 div()
                     .flex()
                     .flex_row()
@@ -1299,7 +1328,12 @@ impl AskView {
                             Button::new(card_confirm_id(id))
                                 .small()
                                 .primary()
-                                .label("Confirm")
+                                .disabled(running || ticked == 0)
+                                .label(if running {
+                                    SharedString::from(APPLYING)
+                                } else {
+                                    apply_label(ticked)
+                                })
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     this.confirm_card(id, cx)
                                 })),
@@ -1308,17 +1342,12 @@ impl AskView {
                     .child(
                         Button::new(card_dismiss_id(id))
                             .small()
+                            .disabled(running)
                             .label("Dismiss")
                             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                 this.dismiss_card(id, cx)
                             })),
                     )
-                    .into_any_element(),
-            ),
-            GroupState::Running => Some(
-                div()
-                    .text_color(theme::muted(t))
-                    .child("Running")
                     .into_any_element(),
             ),
             GroupState::Finished | GroupState::Dismissed => None,
@@ -1664,7 +1693,8 @@ impl AskView {
 
     /// The Thread column: the turn list, then the composer. Not drawn while
     /// the sources are drilled into, so not built then.
-    fn render_thread(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_thread(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        let keys_live = self.turns_focus.is_focused(window);
         let theme = theme::current(cx);
         let t = &*theme;
         let selected = self.thread.selected().map(|turn| turn.id);
@@ -1674,7 +1704,7 @@ impl AskView {
         }
         for turn in self.thread.turns() {
             let is_selected = Some(turn.id) == selected;
-            turns.push(self.render_turn(turn, is_selected, cx));
+            turns.push(self.render_turn(turn, is_selected, keys_live, cx));
         }
         div()
             .flex()
@@ -1749,7 +1779,7 @@ impl Render for AskView {
         // Drawn only when drilled in or beside the Thread, never else.
         let part = self.render_sources_part(cx);
         let (drilled_part, pane_part) = if drilled { (part, None) } else { (None, part) };
-        let thread = (!drilled).then(|| self.render_thread(cx));
+        let thread = (!drilled).then(|| self.render_thread(window, cx));
         let root = if wide_pane {
             div().flex_row()
         } else {
