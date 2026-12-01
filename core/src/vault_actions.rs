@@ -91,6 +91,19 @@ impl NoteVault {
                 // Stricter than append's own guard: a missing path in the
                 // sources folder would become a new source.
                 vault.ensure_not_protected(path).await?;
+                // Appended to a missing or empty note, the text becomes the
+                // whole note, so it gets the same check as a create.
+                let current = if vault.exists(path).await {
+                    vault.get_note_text(path).await?
+                } else {
+                    String::new()
+                };
+                if current.trim().is_empty() {
+                    require_parsing_frontmatter(
+                        text,
+                        "The frontmatter of the new note does not parse as YAML.",
+                    )?;
+                }
                 vault.append_to_note(path, text, None).await?;
             }
             VaultAction::RenameNote { from, to } => {

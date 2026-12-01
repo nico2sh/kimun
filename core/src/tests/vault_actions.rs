@@ -270,6 +270,55 @@ async fn create_refuses_frontmatter_that_does_not_parse_and_writes_nothing() {
 }
 
 #[tokio::test]
+async fn append_to_a_missing_or_empty_note_refuses_frontmatter_that_does_not_parse() {
+    // An append that creates the note writes its text as the whole note, so
+    // it gets the same check as a create.
+    let (dir, vault) = vault_with(false, false).await;
+    let bad = "---\nsummary: Mites: how to count them.\n---\nBody\n";
+    let missing = VaultPath::new("missing.md");
+    let err = vault
+        .apply_action(&VaultAction::AppendNote {
+            path: missing.clone(),
+            text: bad.into(),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, VaultError::InvalidProperty { key, .. } if key == "frontmatter"),
+        "{err:?}"
+    );
+    assert!(!vault.exists(&missing).await, "no file was written");
+
+    std::fs::write(dir.path().join("empty.md"), "").unwrap();
+    let err = vault
+        .apply_action(&VaultAction::AppendNote {
+            path: VaultPath::new("empty.md"),
+            text: bad.into(),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, VaultError::InvalidProperty { key, .. } if key == "frontmatter"),
+        "{err:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("empty.md")).unwrap(),
+        ""
+    );
+
+    // A note with text keeps its own frontmatter, so the appended text is
+    // only body text.
+    std::fs::write(dir.path().join("full.md"), "Some text\n").unwrap();
+    vault
+        .apply_action(&VaultAction::AppendNote {
+            path: VaultPath::new("full.md"),
+            text: bad.into(),
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
 async fn create_accepts_quoted_frontmatter_and_a_note_without_frontmatter() {
     let (_dir, vault) = vault_with(false, false).await;
     vault
