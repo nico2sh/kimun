@@ -32,11 +32,12 @@ use kimun_notes::server_client::{
 use tokio::runtime::Runtime;
 
 use super::ask::{
-    ASK_ID, AskView, BACK_ID, COMPOSER_DISABLED, COMPOSER_ID, COMPOSER_LABEL_ID, COMPOSER_TITLE,
-    COPIED, COPY_ANSWER, COPY_SELECTION, INGEST_ID, LINT_ID, LineKind, NEW_ID, RunStyle, SEND_ID,
-    SOURCES_PART_ID, THINKING, TURNS_ID, ZOOM_ID, answer_line_id, answer_lines, card_confirm_id,
-    card_dismiss_id, card_hidden_id, card_id, card_row_id, footer_copy_id, footer_regenerate_id,
-    footer_save_id, sources_toggle_id, turn_answer_id, turn_element_id, turn_status_id,
+    ASK_ID, AskView, BACK_ID, COMPOSER_ID, COMPOSER_PLACEHOLDER, COMPOSER_TITLE, COPIED,
+    COPY_ANSWER, COPY_SELECTION, EMPTY_ID, EMPTY_INGEST_ID, EMPTY_INTRO, EMPTY_LINT_ID, LineKind,
+    NEW_ID, NO_SERVER, RunStyle, SEND_ID, SOURCES_PART_ID, THINKING, TURNS_ID, answer_line_id,
+    answer_lines, card_confirm_id, card_dismiss_id, card_hidden_id, card_id, card_row_id,
+    footer_copy_id, footer_regenerate_id, footer_save_id, retry_id, sources_toggle_id,
+    turn_answer_id, turn_element_id, turn_status_id,
 };
 use super::ask_sources::READER_ID;
 use super::files::row_id;
@@ -409,6 +410,22 @@ fn label(
     .unwrap()
 }
 
+/// The placeholder of the element `id` in a fresh frame, if drawn.
+fn placeholder(
+    s: &Started,
+    id: impl Into<gpui_kit::SharedString>,
+    cx: &mut TestAppContext,
+) -> Option<String> {
+    let id = id.into();
+    cx.update_window(s.handle, |_, window, cx| {
+        window.render_frame(cx);
+        window
+            .try_find(id)
+            .and_then(|e| e.placeholder().map(str::to_string))
+    })
+    .unwrap()
+}
+
 fn focused(s: &Started, id: &'static str, cx: &mut TestAppContext) -> bool {
     cx.update_window(s.handle, |_, window, cx| {
         window.render_frame(cx);
@@ -581,8 +598,12 @@ fn a_question_is_asked_and_its_answer_drawn(cx: &mut TestAppContext) {
         "the composer has the keyboard"
     );
     assert_eq!(
-        label(&started, COMPOSER_LABEL_ID, cx).as_deref(),
+        label(&started, COMPOSER_ID, cx).as_deref(),
         Some(COMPOSER_TITLE)
+    );
+    assert_eq!(
+        placeholder(&started, COMPOSER_ID, cx).as_deref(),
+        Some(COMPOSER_PLACEHOLDER)
     );
 
     type_in(&started, "why?", cx);
@@ -712,8 +733,9 @@ fn a_failure_shows_and_regenerate_retries(cx: &mut TestAppContext) {
     );
     assert_eq!(
         label(&started, turn_status_id(id), cx).as_deref(),
-        Some("✗ the model is asleep")
+        Some("the model is asleep")
     );
+    assert!(label(&started, retry_id(id), cx).is_some());
     // Escape: the turn list; r regenerates.
     press(&started, "escape", cx);
     assert!(focused(&started, TURNS_ID, cx));
@@ -725,6 +747,75 @@ fn a_failure_shows_and_regenerate_retries(cx: &mut TestAppContext) {
     );
     assert_eq!(stub.asked().len(), 2);
     assert_eq!(stub.asked()[1].0, "why?");
+}
+
+/// A failed turn has a Retry button that asks the same question again.
+#[gpui_kit::test]
+fn a_failed_turn_has_a_retry_button(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::with(vec![Err("the model is asleep")]);
+    let (_v, started) = ready(cx, &rt, stub.clone());
+    ask(&started, &rt, "why?", cx);
+    let id = turn_ids(&started, cx)[0];
+    assert_eq!(
+        label(&started, turn_status_id(id), cx).as_deref(),
+        Some("the model is asleep")
+    );
+    click(&started, retry_id(id), cx);
+    drive(&rt, cx, |cx| !pending(&started, cx));
+    assert_eq!(
+        turns(&started, cx),
+        [("why?".to_string(), ANSWER.to_string())]
+    );
+    assert_eq!(stub.asked().len(), 2);
+}
+
+/// An empty thread says what Ask does and offers Ingest; Lint only in a wiki.
+#[gpui_kit::test]
+fn an_empty_thread_explains_ask_and_offers_ingest(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = ready(cx, &rt, Stub::with(Vec::new()));
+    open_view(&s, &rt, cx);
+    assert_eq!(label(&s, EMPTY_ID, cx).as_deref(), Some(EMPTY_INTRO));
+    assert!(label(&s, EMPTY_INGEST_ID, cx).is_some());
+    assert!(label(&s, EMPTY_LINT_ID, cx).is_none());
+}
+
+#[gpui_kit::test]
+fn an_empty_thread_in_a_wiki_offers_lint(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = ready_with(cx, &rt, Stub::with(Vec::new()), true);
+    open_view(&s, &rt, cx);
+    assert!(label(&s, EMPTY_INGEST_ID, cx).is_some());
+    assert!(label(&s, EMPTY_LINT_ID, cx).is_some());
+}
+
+/// The empty Lint button starts a Lint turn.
+#[gpui_kit::test]
+fn the_empty_lint_button_starts_a_lint_turn(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::with(Vec::new());
+    let (_v, s) = ready_with(cx, &rt, stub.clone(), true);
+    open_view(&s, &rt, cx);
+    click(&s, EMPTY_LINT_ID, cx);
+    drive(&rt, cx, |cx| !turns(&s, cx).is_empty() && !pending(&s, cx));
+    assert_eq!(stub.lints(), [true]);
+}
+
+#[gpui_kit::test]
+fn an_empty_thread_without_a_server_says_how_to_get_one(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = ready(cx, &rt, Stub::with(Vec::new()));
+    open_view(&s, &rt, cx);
+    status(&s, SEARCH_ONLY, cx);
+    assert_eq!(label(&s, EMPTY_ID, cx).as_deref(), Some(NO_SERVER));
+    assert!(label(&s, EMPTY_INGEST_ID, cx).is_none());
+    assert_eq!(placeholder(&s, COMPOSER_ID, cx).as_deref(), Some(NO_SERVER));
 }
 
 /// Regenerate on an older turn rewinds it and asks its question again, with
@@ -832,8 +923,8 @@ fn ask_loses_capability_keeps_thread_readable_with_asking_disabled(cx: &mut Test
     click(&started, sources_toggle_id(last_turn(&started, cx)), cx);
     assert!(drawn_el(&started, SOURCES_PART_ID, cx));
     assert_eq!(
-        label(&started, COMPOSER_LABEL_ID, cx).as_deref(),
-        Some(COMPOSER_DISABLED)
+        placeholder(&started, COMPOSER_ID, cx).as_deref(),
+        Some(NO_SERVER)
     );
     assert_eq!(
         label(&started, turn_answer_id(id), cx).as_deref(),
@@ -885,8 +976,8 @@ fn ask_loses_capability_keeps_thread_readable_with_asking_disabled(cx: &mut Test
     status(&started, ONLINE, cx);
     assert!(has_client(&started, cx));
     assert_eq!(
-        label(&started, COMPOSER_LABEL_ID, cx).as_deref(),
-        Some(COMPOSER_TITLE)
+        placeholder(&started, COMPOSER_ID, cx).as_deref(),
+        Some(COMPOSER_PLACEHOLDER)
     );
     click(&started, SEND_ID, cx);
     drive(&rt, cx, |cx| {
@@ -2281,9 +2372,13 @@ fn the_ask_view_has_no_actions_row(cx: &mut TestAppContext) {
     let _guard = rt.enter();
     let (_v, s) = ready_with(cx, &rt, Stub::with(Vec::new()), true);
     open_view(&s, &rt, cx);
-    assert!(label(&s, LINT_ID, cx).is_none());
-    assert!(label(&s, INGEST_ID, cx).is_none());
-    assert!(label(&s, ZOOM_ID, cx).is_none());
+    // Only the empty thread's own buttons carry Ingest and Lint; the old
+    // actions row ids are gone.
+    assert!(label(&s, "ask-lint", cx).is_none());
+    assert!(label(&s, "ask-ingest", cx).is_none());
+    assert!(label(&s, "ask-zoom", cx).is_none());
+    assert!(label(&s, EMPTY_LINT_ID, cx).is_some());
+    assert!(label(&s, EMPTY_INGEST_ID, cx).is_some());
     // New is the header's button, drawn by the slot.
     assert!(label(&s, NEW_ID, cx).is_some());
 }

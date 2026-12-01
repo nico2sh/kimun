@@ -8,7 +8,7 @@
 //!
 //! **The view.** The turns, oldest first, in one scrolling column: each
 //! turn's question, then its answer, or a status line while it is pending
-//! (`… thinking`) or failed (`✗ {message}` and the retry hint). The selected
+//! (`Thinking…`) or failed (the message and a Retry button). The selected
 //! turn has the selected fill. Each answered turn has a footer: Copy, Save as
 //! note, Regenerate and, with sources, an `N sources` toggle; each acts on
 //! its own turn (it selects it first). Under the turns sits the composer
@@ -134,18 +134,12 @@ const WIKI_READ_STOPPED: &str = "Kimün could not read the wiki declaration.";
 pub(crate) const ASK_ID: &str = "ask";
 pub(crate) const TURNS_ID: &str = "ask-turns";
 pub(crate) const COMPOSER_ID: &str = "ask-composer";
-pub(crate) const COMPOSER_LABEL_ID: &str = "ask-composer-label";
 pub(crate) const SEND_ID: &str = "ask-send";
 pub(crate) const NEW_ID: &str = "ask-new";
-// The three below name buttons the view no longer draws; only the test that
-// checks they are gone still reads them (Task 4 takes the ids for the empty
-// state's buttons).
-#[cfg(test)]
-pub(crate) const LINT_ID: &str = "ask-lint";
-#[cfg(test)]
-pub(crate) const INGEST_ID: &str = "ask-ingest";
-#[cfg(test)]
-pub(crate) const ZOOM_ID: &str = "ask-zoom";
+/// The empty thread's block, and its two starter buttons.
+pub(crate) const EMPTY_ID: &str = "ask-empty";
+pub(crate) const EMPTY_INGEST_ID: &str = "ask-empty-ingest";
+pub(crate) const EMPTY_LINT_ID: &str = "ask-empty-lint";
 /// The part the sources toggle expands.
 pub(crate) const SOURCES_PART_ID: &str = "ask-sources-part";
 
@@ -208,6 +202,11 @@ pub(crate) fn card_dismiss_id(id: u64) -> SharedString {
     format!("ask-card-dismiss:{id}").into()
 }
 
+/// The element id of the failed turn `id`'s Retry button.
+pub(crate) fn retry_id(id: u64) -> SharedString {
+    format!("ask-retry-{id}").into()
+}
+
 /// The element id of the turn `id`'s status line (pending or failed),
 /// named by its text.
 pub(crate) fn turn_status_id(id: u64) -> SharedString {
@@ -241,14 +240,26 @@ fn answer_line_order(id: u64, line: usize) -> u64 {
 pub(crate) const COPY_SELECTION: &str = "Copy selection";
 pub(crate) const COPY_ANSWER: &str = "Copy answer";
 
-/// The composer's title, and the one it has while no server can answer
-/// (the TUI's words).
+/// The composer's accessible name.
 pub(crate) const COMPOSER_TITLE: &str = "Ask a question";
-pub(crate) const COMPOSER_DISABLED: &str = "server unavailable";
-/// A pending turn's status line (the TUI's).
-pub(crate) const THINKING: &str = "… thinking";
-/// The hint under a failed turn (the TUI's, without its indent).
-pub(crate) const RETRY_HINT: &str = "[r] retry";
+/// The composer's placeholder while a server can answer.
+pub(crate) const COMPOSER_PLACEHOLDER: &str = "Ask a question, or type ingest and a URL";
+/// What the empty thread and the composer's placeholder say with no server.
+pub(crate) const NO_SERVER: &str =
+    "Ask needs a server with a model. Set one up in Preferences, Server.";
+/// What the empty thread says.
+pub(crate) const EMPTY_INTRO: &str =
+    "Ask a question about your notes. Answers cite the notes they come from.";
+/// The empty thread's starter buttons.
+const EMPTY_INGEST_LABEL: &str = "Ingest a page or note";
+const EMPTY_LINT_LABEL: &str = "Lint wiki";
+/// A pending turn's status line.
+pub(crate) const THINKING: &str = "Thinking…";
+/// A failed turn's button, and its tooltip.
+const RETRY_LABEL: &str = "Retry";
+const RETRY_TIP: &str = "Retry (r)";
+/// The drill-in header's button.
+const BACK_LABEL: &str = "Back to answers";
 /// The flash after a copy (the TUI's).
 pub(crate) const COPIED: &str = "answer copied";
 
@@ -383,6 +394,10 @@ pub(crate) enum AskEvent {
     /// Escape on the turn list: the composer gets the keyboard back
     /// (the workspace's one door for it, `focus_ask_composer`).
     Dismiss,
+    /// The empty thread's Ingest button (the workspace's Ingest step).
+    Ingest,
+    /// The empty thread's Lint wiki button (the workspace's Lint step).
+    Lint,
     /// The selection may have moved (a key, a click, a question sent, a
     /// regenerate), and a click on a citation names the source `[n]` of
     /// the selected turn: the Sources view follows.
@@ -417,6 +432,9 @@ pub(crate) struct AskView {
     /// Whether the composer held non-blank text at its last change: the one
     /// thing of its text the Thread draws (Send's state).
     composer_has_text: bool,
+    /// Whether the composer's placeholder is the no-server text (set in
+    /// `render`, which has the window the input state needs).
+    placeholder_no_server: bool,
     turns_focus: FocusHandle,
     /// What takes the keyboard when the view gets it: the composer (while
     /// a server can answer), the turn list, or the sources part (while it
@@ -457,7 +475,7 @@ impl AskView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let composer = cx.new(|cx| InputState::new(window, cx));
+        let composer = cx.new(|cx| InputState::new(window, cx).placeholder(COMPOSER_PLACEHOLDER));
         // Send's enabled state follows whether the text is blank, so only
         // that flipping redraws the Thread: a keystroke in a long
         // conversation must not rebuild every turn and answer line.
@@ -477,6 +495,7 @@ impl AskView {
             unavailable: rag_caps::ask_unavailable_message(RagStatus::Disabled),
             composer,
             composer_has_text: false,
+            placeholder_no_server: false,
             turns_focus: cx.focus_handle(),
             want: Want::Composer,
             scroll: ScrollHandle::new(),
@@ -1110,7 +1129,7 @@ impl AskView {
                 .child(THINKING)
                 .into_any_element(),
             TurnStatus::Error(message) => {
-                let failed: SharedString = format!("✗ {message}").into();
+                let failed: SharedString = message.clone().into();
                 div()
                     .flex()
                     .flex_col()
@@ -1124,7 +1143,19 @@ impl AskView {
                             .text_color(theme::error(t))
                             .child(failed),
                     )
-                    .child(div().text_color(theme::muted(t)).child(RETRY_HINT))
+                    .child(
+                        div().child(
+                            Button::new(retry_id(id))
+                                .ghost()
+                                .small()
+                                .label(RETRY_LABEL)
+                                .tooltip(RETRY_TIP)
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.select_turn(id, cx);
+                                    this.regenerate(cx);
+                                })),
+                        ),
+                    )
                     .into_any_element()
             }
             TurnStatus::Done => self.render_answer(turn, cx),
@@ -1313,7 +1344,7 @@ impl AskView {
             .child(
                 Button::new(BACK_ID)
                     .small()
-                    .label("← Thread")
+                    .label(BACK_LABEL)
                     .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
                         this.sources_open = false;
                         this.focus_turns(window, cx);
@@ -1488,65 +1519,46 @@ impl AskView {
         let theme = theme::current(cx);
         let t = &*theme;
         let enabled = self.client.is_some();
-        let title = if enabled {
-            COMPOSER_TITLE
-        } else {
-            COMPOSER_DISABLED
-        };
         let send = self.actions(cx).send;
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(
-                div()
-                    .id(COMPOSER_LABEL_ID)
-                    .test_support()
-                    .role(Role::Label)
-                    .aria_label(title)
-                    .text_sm()
-                    .text_color(theme::muted(t))
-                    .child(title),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _: &MouseDownEvent, _, _| {
-                                    this.want = Want::Composer;
-                                }),
-                            )
-                            .child(
-                                Input::new(&self.composer)
-                                    .id(COMPOSER_ID)
-                                    .aria_label(title)
-                                    .disabled(!enabled)
-                                    .bg(theme::background(t))
-                                    .border_color(theme::divider(t))
-                                    .text_color(theme::foreground(t)),
-                            ),
-                    )
-                    .child(
-                        Button::new(SEND_ID)
-                            .primary()
-                            .label("Send")
-                            .disabled(!send)
-                            .when_some(self.unavailable.filter(|_| !enabled), |b, why| {
-                                b.tooltip(why)
-                            })
-                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                                this.send(window, cx)
-                            })),
-                    ),
-            )
+        div().flex().flex_col().gap_1().child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseDownEvent, _, _| {
+                                this.want = Want::Composer;
+                            }),
+                        )
+                        .child(
+                            Input::new(&self.composer)
+                                .id(COMPOSER_ID)
+                                .aria_label(COMPOSER_TITLE)
+                                .disabled(!enabled)
+                                .bg(theme::background(t))
+                                .border_color(theme::divider(t))
+                                .text_color(theme::foreground(t)),
+                        ),
+                )
+                .child(
+                    Button::new(SEND_ID)
+                        .primary()
+                        .label("Send")
+                        .disabled(!send)
+                        .when_some(self.unavailable.filter(|_| !enabled), |b, why| {
+                            b.tooltip(why)
+                        })
+                        .on_click(
+                            cx.listener(|this, _: &ClickEvent, window, cx| this.send(window, cx)),
+                        ),
+                ),
+        )
     }
 }
 
@@ -1585,11 +1597,66 @@ impl Focusable for AskView {
 impl AskView {
     /// The Thread column: the turn list, then the actions and the composer.
     /// Not drawn while the sources are drilled into, so not built then.
+    /// The empty thread: what Ask does and the starter buttons, or, with no
+    /// server, how to get one (and no buttons).
+    fn render_empty(&self, cx: &mut Context<Self>) -> AnyElement {
+        let theme = theme::current(cx);
+        let t = &*theme;
+        let has_server = self.client.is_some();
+        let text = if has_server { EMPTY_INTRO } else { NO_SERVER };
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .id(EMPTY_ID)
+                    .test_support()
+                    .role(Role::Label)
+                    .aria_label(text)
+                    .text_color(theme::muted(t))
+                    .child(text),
+            )
+            .when(has_server, |col| {
+                col.child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .flex_wrap()
+                        .gap_1()
+                        .child(
+                            Button::new(EMPTY_INGEST_ID)
+                                .ghost()
+                                .small()
+                                .label(EMPTY_INGEST_LABEL)
+                                .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                                    cx.emit(AskEvent::Ingest);
+                                })),
+                        )
+                        .when(self.wiki, |row| {
+                            row.child(
+                                Button::new(EMPTY_LINT_ID)
+                                    .ghost()
+                                    .small()
+                                    .label(EMPTY_LINT_LABEL)
+                                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                                        cx.emit(AskEvent::Lint);
+                                    })),
+                            )
+                        }),
+                )
+            })
+            .into_any_element()
+    }
+
     fn render_thread(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = theme::current(cx);
         let t = &*theme;
         let selected = self.thread.selected().map(|turn| turn.id);
         let mut turns: Vec<AnyElement> = Vec::with_capacity(self.thread.turns().len() + 1);
+        if self.thread.turns().is_empty() {
+            turns.push(self.render_empty(cx));
+        }
         for turn in self.thread.turns() {
             let is_selected = Some(turn.id) == selected;
             turns.push(self.render_turn(turn, is_selected, cx));
@@ -1652,6 +1719,16 @@ impl AskView {
 impl Render for AskView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.rehome_focus_when_drilled(window, cx);
+        let no_server = self.client.is_none();
+        if std::mem::replace(&mut self.placeholder_no_server, no_server) != no_server {
+            let text = if no_server {
+                NO_SERVER
+            } else {
+                COMPOSER_PLACEHOLDER
+            };
+            self.composer
+                .update(cx, |input, cx| input.set_placeholder(text, window, cx));
+        }
         let drilled = self.drilled();
         let wide_pane = self.sources_drawn() && self.wide;
         // Drawn only when drilled in or beside the Thread, never else.
@@ -1763,6 +1840,8 @@ impl Workspace {
             AskEvent::Copy => self.copy_answer(cx),
             AskEvent::Save => self.save_answer(cx),
             AskEvent::Dismiss => self.focus_ask_composer(window, cx),
+            AskEvent::Ingest => self.ask_step(AskStep::Ingest, window, cx),
+            AskEvent::Lint => self.ask_step(AskStep::Lint, window, cx),
             AskEvent::Input(citation) => self.after_ask_input(*citation, window, cx),
             AskEvent::Notice(text) => self.flash(text.clone(), cx),
         }
