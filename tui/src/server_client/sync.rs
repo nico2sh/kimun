@@ -463,7 +463,7 @@ mod tests {
 
     /// A vault root as a `SystemPath`. Built from `kimun_core` rather than the
     /// crate's own test helper: this module must not name anything outside
-    /// itself, so it stays extractable as a crate (adr/0042).
+    /// itself, so it stays extractable as a crate (design/adr/0042).
     fn sys(path: impl AsRef<std::path::Path>) -> kimun_core::SystemPath {
         kimun_core::SystemPath::try_absolute(path).expect("test path must be absolute")
     }

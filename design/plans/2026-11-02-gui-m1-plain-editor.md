@@ -1,0 +1,23 @@
+# M1 — plain editor widget (GPUI)
+
+Spec: design/adr/0049 (§5 Edit surface = custom GPUI Element painting EditorFrame cells, monospace; vim kept for M2, nvim dropped), CONTEXT.md § GUI. Prior: design/plans/2026-11-02-gui-m0d-readiness.md (Editor API gaps closed). Scope: plain (non-vim) editing only, no markdown reveal polish (M3), no find (M4), no file save (M5; FS mutation must live in core anyway).
+
+## Global constraints
+- NEVER run git write commands. Work stays in the working tree.
+- READ FIRST (subagents do not inherit skills): .agents/skills/gpui-kit/SKILL.md and references/coding-guides.md; for visible surface also .agents/skills/gpui-kit-design-guides/SKILL.md + references/design-guides.md. Never invent a GPUI API — grep the real source in ~/.cargo/registry/src/*/gpui-pre-0.3.11/ and gpui-kit-0.9.0/ (and references/gpui/element*.md in the skill). ADR-0049 and CLAUDE.md win over skill defaults: the custom cell-grid Edit surface and literal Ctrl shortcuts stay; theme colours come from gui/src/theme.rs (kimün Theme), not gpui-kit tokens, inside the Edit surface.
+- gui/src must pass .github/scripts/check-host-fs.py: no rename/copy/remove/create_dir/canonicalize/truncating write; reading files is fine.
+- Never hardcode ".md" or "/" path handling; use core.
+- All editing state/logic is the logic Editor (kimun_notes::logic::editor::Editor); the GUI only translates input, paints EditorFrame, and owns host glue. Do not modify tui/ unless a missing public API makes it unavoidable — if so, add it to the logic Editor with a test and say so in the report.
+- Tokio runtime is already entered in main (gui/src/main.rs); background parse/layout jobs need the redraw `Notifier` (logic::message::Notifier) wired to GPUI (cx.notify via a channel/async task — check AsyncApp APIs).
+- Verify: cargo fmt --check; cargo clippy -p kimun-gui --all-targets -- -D warnings; cargo nextest run -p kimun-gui; python3 .github/scripts/check-host-fs.py; bash .github/scripts/check-logic-layer.sh. Report to the report path given; return only status + test line + concerns.
+
+## Task 1 — pure input & metrics mapping (gui/src/input.rs, gui/src/grid.rs)
+- GPUI keystroke/modifiers -> `logic::input::KeyInput` (text-carrying: `Key::Char('$')`, named keys, Mods; literal Ctrl on every OS, no Cmd remapping). GPUI mouse (position, button, click count, modifiers, scroll delta) -> `PointerInput` in CELL coordinates relative to the widget origin. Keep the translation functions pure over small local structs where GPUI types are hard to construct, but convert from real GPUI types at the edge; unit-test every non-trivial mapping (shifted symbols, non-ASCII text, Ctrl+letter, arrows, Enter/Tab/Backspace/Delete/Home/End/PageUp/Down, Esc, modifiers-only ignored).
+- Grid metrics: given a monospace font id/size derive cell width/height (px) via GPUI text system (check the real API), plus px<->cell conversions and how many cols/rows fit a pane (floor, min 1). Unit test the arithmetic.
+
+## Task 2 — EditorView + EditorElement, window wiring (gui/src/editor_view.rs, editor_element.rs, main.rs)
+- `EditorView` (Entity, Render, Focusable): owns `Editor::new(false)`, FocusHandle, scroll/size state. `EditorElement` (custom `Element`): request_layout fills the pane; prepaint computes cols/rows from cell metrics and calls `editor.prepare_frame(cols, rows)`; paint draws, per frame row, each `Run` as monospace text with colour from its `Role`/mods via a new `gui/src/theme.rs` role->colour mapping (reuse Theme fields; ask what the TUI painter does in tui/src/ for Role->Style and mirror its semantics), selection background (theme::selection_background), a block/line cursor at `frame.cursor`, focus-aware. Handle: key down -> KeyInput -> `editor.handle_key`, mouse down/drag/up/scroll -> PointerInput -> editor pointer API + `settle_pointer`, text input/IME basics via GPUI's input handler if feasible else document the gap. Drain `take_requests()` and ignore with a TODO-free comment for requests M1 does not serve.
+- Window: main.rs opens the EditorView; optional first CLI arg = a file read with std::fs::read_to_string into the buffer via the Editor's open/set-text API (no saving). Menu/shortcuts out of scope.
+- Redraw notifier wired so large-buffer background parse completes without a keystroke.
+- Tests: `#[gpui_kit::test]` UI integration tests where feasible (typing inserts text; backspace; arrow moves cursor; click moves cursor) — per skill references/gpui/test.md; if the headless platform cannot run in this environment, say exactly why and cover via pure logic tests.
+- Manual test gate (user, after review): `cargo run -p kimun-gui [file]`, type, select with mouse, scroll a long file, resize, light + dark theme.

@@ -1,4 +1,4 @@
-//! The answer loop of an agentic ask (adr/0065).
+//! The answer loop of an agentic ask (design/adr/0065).
 //!
 //! The first search always runs on its own, on the conversation-conditioned
 //! query. The model then reads the question with those results and may call

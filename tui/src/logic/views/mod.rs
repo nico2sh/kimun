@@ -7,7 +7,7 @@
 //! [`RowSource`](crate::logic::list::RowSource)s, so a UI drives them with a
 //! [`ListCore`](crate::logic::list::ListCore) — the TUI's drawer views through
 //! their `QueryListPanel` body. Drawing (the TUI's `SearchRow`) stays in the
-//! UI layer. See adr/0049.
+//! UI layer. See design/adr/0049.
 
 mod links;
 mod outline;

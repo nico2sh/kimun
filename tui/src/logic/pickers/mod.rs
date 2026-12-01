@@ -5,7 +5,7 @@
 //! [`RowSource`](crate::logic::list::RowSource)s, so a UI drives them with a
 //! [`ListCore`](crate::logic::list::ListCore) — the TUI's note browser through
 //! its `SearchList`. The Ctrl+K search browser's query-syntax source is
-//! [`resolving_search_source`]. See adr/0049.
+//! [`resolving_search_source`]. See design/adr/0049.
 
 mod finder;
 mod link_results;

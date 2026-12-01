@@ -27,6 +27,7 @@ memory/
 *.sqlite
 *.kimuncache
 tui/kimun_config.toml
+tui/kimun_config.toml.corrupt
 /test_config.toml
 docs/public/
 .worktrees/
@@ -40,11 +41,6 @@ example/*/.kimun/*
 example/history/
 # Saved Ask answers ("Save as note" writes under ask/) are local output.
 example/*/ask/
-openspec/
-adr/
-handoff/
-plan/
-plans/
 
 # Python bytecode from the .github/scripts tests
 **/__pycache__/

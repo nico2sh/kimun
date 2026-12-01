@@ -152,7 +152,7 @@ fn bad_chords_say_why() {
 // ---------------------------------------------------------- the defaults
 
 /// The whole default table, per platform, in binding order. This is the
-/// table in plans/m5b1/task-1-report.md.
+/// table in the M5b1 build report (not in the repository).
 #[test]
 fn default_tables() {
     let lw = |c: &str, a: ActionShortcuts| (c.to_string(), a);
