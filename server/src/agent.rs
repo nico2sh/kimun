@@ -370,6 +370,13 @@ pub async fn run(
                     trail.push(out.trail.clone());
                     result_text(out, &mut sources)
                 }
+                Err(message) if call.name == PROPOSE_TOOL => {
+                    // A proposal of the wrong shape is not a broken call: the
+                    // model reads the error and can try again. Counting it
+                    // would fall back to the single-pass answer, which drops
+                    // every queued proposal.
+                    format!("error: {message}")
+                }
                 Err(message) => {
                     malformed_in_a_row += 1;
                     if malformed_in_a_row >= MALFORMED_LIMIT {
@@ -1753,6 +1760,66 @@ mod tests {
             "propose_action",
             json!({"kind": "create_note", "path": path, "text": "body"}),
         )
+    }
+
+    #[tokio::test]
+    async fn bad_proposals_do_not_end_the_loop_and_valid_ones_survive() {
+        // A proposal of the wrong shape goes back to the model as an error. It
+        // is not a malformed call: two in a row must not fall back to the
+        // single-pass answer, which drops every queued proposal.
+        let (rag, _dir) = rag_with(&vault()).await;
+        let bad = |id: &str| {
+            call(
+                id,
+                "propose_action",
+                json!({"kind": "set_property", "path": "/wiki/a", "key": "k", "value": [1]}),
+            )
+        };
+        let llm = FakeLlm::new(vec![
+            calls(vec![propose("p1", "/wiki/a")]),
+            calls(vec![bad("b1")]),
+            calls(vec![bad("b2")]),
+            calls(vec![propose("p2", "/wiki/b")]),
+            text("done"),
+        ]);
+        let run = try_ask_with(
+            &rag,
+            &llm,
+            &[],
+            AskOptions {
+                allow_actions: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(llm.asks.lock().unwrap().is_empty(), "no fallback");
+        assert_eq!(run.outcome.proposals.len(), 2);
+        let chats = llm.chats.lock().unwrap();
+        let results = tool_results(&chats[3].messages);
+        assert!(results[1].1.starts_with("error:"), "{}", results[1].1);
+    }
+
+    #[test]
+    fn a_number_or_a_boolean_property_value_is_read_as_text() {
+        let parsed = parse_model_call(&call(
+            "p",
+            "propose_action",
+            json!({"kind": "set_property", "path": "/a", "key": "count", "value": 5}),
+        ));
+        assert!(
+            matches!(parsed, Ok(ToolCall::Propose(Proposal::SetProperty { ref value, .. })) if value == "5"),
+            "{parsed:?}"
+        );
+        let parsed = parse_model_call(&call(
+            "p",
+            "propose_action",
+            json!({"kind": "add_to_list", "path": "/a", "key": "tags", "item": true}),
+        ));
+        assert!(
+            matches!(parsed, Ok(ToolCall::Propose(Proposal::AddToList { ref item, .. })) if item == "true"),
+            "{parsed:?}"
+        );
     }
 
     #[tokio::test]

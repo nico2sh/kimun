@@ -259,11 +259,21 @@ pub fn parse_call(name: &str, args: &Value) -> Result<ToolCall, String> {
 /// Reads the `propose_action` arguments as a [`Proposal`]. Serde does the
 /// work, so its error text goes back to the model: it names the missing field,
 /// the unknown kind, or the argument of the wrong type. A `null` counts as absent,
-/// and a blank required string is refused, as it always was.
+/// a number or a boolean `value` or `item` is read as text, and a blank
+/// required string is refused, as it always was.
 fn parse_proposal(args: &Value) -> Result<Proposal, String> {
     let mut args = args.clone();
     if let Value::Object(map) = &mut args {
         map.retain(|_, v| !v.is_null());
+        // A model often sends a number or a boolean as a property value.
+        // Properties are written as text, so read it as text.
+        for key in ["value", "item"] {
+            if let Some(v) = map.get_mut(key)
+                && (v.is_number() || v.is_boolean())
+            {
+                *v = Value::String(v.to_string());
+            }
+        }
     }
     let proposal: Proposal = serde_json::from_value(args.clone()).map_err(|e| {
         // Serde does not name the field of a wrong type inside a tagged enum,
