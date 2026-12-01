@@ -29,6 +29,41 @@ Ask can also answer questions about time, such as "what did I write last week?".
 
 When the vault is a [wiki](@/using-kimun/wiki.md#ask-and-the-wiki), Kimün sends the facts of the wiki with each question in the optional field `vault_context`. An older server ignores the field, and a newer server without the field answers as before.
 
+In a wiki, you can also ask Ask to [lint your wiki](@/using-kimun/wiki.md#lint-your-wiki). In any vault, you can [ingest a source](@/using-kimun/wiki.md#ingest-a-source) with the question `ingest <URL or note>`.
+
+### Proposed changes
+
+Ask can propose changes to your notes. It can create a note, add text to a note, rename or move a note, set a property, remove a property, or add one item to a list property. The proposals show in one card under the answer. The card has the title `Proposed changes`. It has one line for each change. A line shows its number (1 to 9), then `[x]` when the change is ticked or `[ ]` when it is not, then the change in plain words. For a new note or added text, the line shows the first line of the text. When the text is longer than that, the line also shows the number of characters. For a property, it shows the key and the value. For a list item, the line reads `Add "<item>" to <key> on <path>`. Below the lines are two chips, `Confirm` and `Dismiss`.
+
+Nothing runs before you press `Confirm`. Read the lines first and untick the changes that you do not want.
+
+In the terminal app, the keys act on the card of the selected answer. After you ask, the cursor stays in the question box, so press `Esc` first to leave it. When the selected answer has an open card, these keys work:
+
+- `1` to `9` tick or untick the change with that number.
+- `c` runs the ticked changes.
+- `x` dismisses the card.
+
+You can also click a line to tick or untick it, and click a chip to press it. A card holds at most 15 changes. To tick or untick line 10 to 15, click it.
+
+If Ask proposed more than 15 changes, or a change that Kimün cannot use, the card shows a line such as `3 proposed items are hidden (over the limit of 15, or not valid)`. If no change is left to show, the card has only the `Dismiss` chip.
+
+When you confirm, Kimün runs the ticked changes in the order that the card shows. The card lists new notes first, then the other changes, then the revises. A rename keeps its place. Kimün stops at the first change that fails. A failed revise therefore usually leaves the new notes and the other changes done. After the run, each line shows `done`, `failed:` with the reason, or `not run`. When you dismiss the card, it goes away and nothing changes. While the changes run, `r` does not ask again. While an answer is still coming or the changes run, `a n` does not start a new conversation. It shows `Ask is busy. Try again when the answer is done.` The `New` button of the desktop app is off then.
+
+Before Ask changes a note, it makes a backup of the note. Backups are the way back, because the card has no undo button. A note that is open in the editor loads the change at once. If you typed in the note and did not save yet, the editor keeps your text. It tells you that the note changed on disk. When the editor saves your text, your text replaces the change.
+
+An added list item works like this:
+
+- When the key is missing or has no value, the item becomes a list of one.
+- When the property is a list, Kimün adds the item at the end.
+- When the property is one text value, it becomes a list of the old value and the item.
+- When the value is a number, a yes or no, or a date, the line shows `failed:` with the reason.
+- When the list already holds the item, Kimün does not add it again, and the line shows `done`. Letter case and spaces around the item do not count.
+- When the list holds a link such as `[[name]]` without quotes, Kimün refuses the change. The message says to put quotes around the link.
+
+Ask cannot see the result of a change in the same answer. To go on, ask a new question after the run.
+
+The server must be new enough to send proposals. If the server is older, Ask shows no card. The desktop app shows the same card. See [Ask actions](@/using-kimun/desktop-app.md#ask-actions).
+
 ## Set up
 
 Install the server with the script. The option `--service` starts the server at login. If the server stops, the option restarts it:

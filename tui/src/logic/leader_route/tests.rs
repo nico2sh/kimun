@@ -72,6 +72,8 @@ fn with_note(action: LeaderAction, note: &VaultPath) -> LeaderRoute {
         A::AskSave => R::Ask(AskStep::Save),
         A::AskRegenerate => R::Ask(AskStep::Regenerate),
         A::AskSource => R::Ask(AskStep::Source),
+        A::AskLint => R::Ask(AskStep::Lint),
+        A::AskIngest => R::Ask(AskStep::Ingest),
         A::TextBold => R::Text(TextAction::Bold),
         A::TextItalic => R::Text(TextAction::Italic),
         A::TextStrikethrough => R::Text(TextAction::Strikethrough),
@@ -136,6 +138,20 @@ fn every_action_routes_without_a_note() {
             assert_eq!(route(action, &facts), expected, "{case}: {action:?}");
         }
     }
+}
+
+#[test]
+fn the_lint_leaf_routes_to_the_lint_step() {
+    let note = VaultPath::note_path_from("a");
+    let routed = route(LeaderAction::AskLint, &RouteFacts::new(note, false));
+    assert_eq!(routed, LeaderRoute::Ask(AskStep::Lint));
+}
+
+#[test]
+fn the_ingest_leaf_routes_to_the_ingest_step() {
+    let note = VaultPath::note_path_from("a");
+    let routed = route(LeaderAction::AskIngest, &RouteFacts::new(note, false));
+    assert_eq!(routed, LeaderRoute::Ask(AskStep::Ingest));
 }
 
 #[test]

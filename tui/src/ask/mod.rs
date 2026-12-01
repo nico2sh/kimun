@@ -1,10 +1,15 @@
+pub mod actions;
 pub mod citations;
+pub mod ingest;
 pub mod jobs;
+pub mod lint;
 pub mod locate;
 pub mod markdown;
 pub mod role;
 pub mod save;
+pub mod session;
 pub mod vault_context;
+pub mod wiki_check;
 
 use std::sync::Arc;
 
@@ -56,6 +61,25 @@ pub struct AskSource {
 }
 
 impl AskSource {
+    /// A review row of a lint answer: it names a page the answer only
+    /// explains, so it has no heading, no text and no score.
+    pub fn review(path: VaultPath, ordinal: usize) -> Self {
+        Self {
+            path,
+            heading: String::new(),
+            date: None,
+            score: 0.0,
+            text: String::new(),
+            ordinal,
+            role: None,
+        }
+    }
+
+    /// Whether this is a review row built by [`AskSource::review`].
+    pub fn is_review(&self) -> bool {
+        self.heading.is_empty() && self.text.is_empty() && self.score == 0.0
+    }
+
     /// Build from a wire chunk at 0-based `position` in its list. The ordinal is
     /// normalized ONCE, here: a server that sends it wins; a `0` (older server
     /// that omits the field) falls back to `position + 1`, which reproduces the
@@ -143,6 +167,26 @@ pub struct Turn {
     pub answer: String,
     pub sources: Vec<AskSource>,
     pub status: TurnStatus,
+    /// The note actions the model proposed, awaiting or past the user's choice.
+    pub actions: Option<actions::ActionGroup>,
+    /// How the turn relates to the wiki lint report. A regenerate runs the
+    /// check again with this mode.
+    pub lint: jobs::LintMode,
+    /// Set on the turn that starts an ingest: it has a first card, or it
+    /// failed. It makes no server call, so it cannot be regenerated.
+    pub ingest_start: bool,
+    /// The first card of an ingest is open or running. The follow-up starts
+    /// when it finishes well.
+    pub pending_ingest: Option<PendingIngest>,
+    /// The note an ingest follow-up reads. A regenerate reads it again.
+    pub ingest_path: Option<VaultPath>,
+}
+
+/// What a turn with a first card remembers for the follow-up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingIngest {
+    /// The vault is a wiki: the follow-up proposes wiki changes.
+    pub wiki: bool,
 }
 
 impl Turn {
@@ -196,7 +240,20 @@ pub struct Thread {
 
 impl Thread {
     /// Append a new `Thinking` turn for `question`, select it, and return its id.
+    /// Only tests start a plain turn this way.
+    #[cfg(test)]
     pub fn ask(&mut self, question: String) -> u64 {
+        self.ask_with(question, jobs::LintMode::Off)
+    }
+
+    /// Append a `Thinking` turn for the lint run of the leader menu: the user
+    /// sees [`lint::LINT_TITLE`], and the turn runs in `Command` mode.
+    pub fn ask_lint(&mut self) -> u64 {
+        self.ask_with(lint::LINT_TITLE.to_string(), jobs::LintMode::Command)
+    }
+
+    /// Append a `Thinking` turn for `question` that runs in `lint` mode.
+    pub fn ask_with(&mut self, question: String, lint: jobs::LintMode) -> u64 {
         let id = self.bump();
         self.turns.push(Turn {
             id,
@@ -204,21 +261,170 @@ impl Thread {
             answer: String::new(),
             sources: vec![],
             status: TurnStatus::Thinking,
+            actions: None,
+            lint,
+            ingest_start: false,
+            pending_ingest: None,
+            ingest_path: None,
         });
         self.selected = self.turns.len() - 1;
         id
     }
 
-    /// Resolve a `Thinking` turn into `Done`. Returns `false` (no-op) for an
-    /// unknown id or a turn that isn't currently `Thinking` (stale completion).
-    pub fn complete(&mut self, id: u64, answer: String, sources: Vec<AskSource>) -> bool {
+    /// Append a `Thinking` turn titled `title` for the start of an ingest. The
+    /// vault is asked what the first card is, and the answer settles the turn
+    /// ([`Thread::ingest_card`], [`Thread::ingest_now`] or `fail`). No server call.
+    pub fn ask_ingest_start(&mut self, title: String) -> u64 {
+        let id = self.ask_with(title, jobs::LintMode::Off);
+        if let Some(turn) = self.turns.last_mut() {
+            turn.ingest_start = true;
+        }
+        id
+    }
+
+    /// Settle the start turn `id` with its first card: a finished turn with a
+    /// short answer, `group` and the follow-up to come.
+    pub fn ingest_card(
+        &mut self,
+        id: u64,
+        answer: String,
+        group: actions::ActionGroup,
+        wiki: bool,
+    ) -> bool {
+        if !self.complete(id, answer, vec![], Some(group)) {
+            return false;
+        }
+        if let Some(turn) = self.turns.iter_mut().find(|t| t.id == id) {
+            turn.pending_ingest = Some(PendingIngest { wiki });
+        }
+        true
+    }
+
+    /// Turn the start turn `id` into the follow-up at once, for a note that
+    /// needs no first card: it takes the follow-up title and reads `path`.
+    pub fn ingest_now(&mut self, id: u64, title: String, path: VaultPath) -> bool {
         let Some(turn) = self.thinking_turn_mut(id) else {
             return false;
         };
+        turn.question = title;
+        turn.ingest_start = false;
+        turn.ingest_path = Some(path);
+        true
+    }
+
+    /// Append the `Thinking` follow-up turn of an ingest that reads `path`.
+    pub fn ask_ingest(&mut self, title: String, path: VaultPath) -> u64 {
+        let id = self.ask_with(title, jobs::LintMode::Off);
+        if let Some(turn) = self.turns.last_mut() {
+            turn.ingest_path = Some(path);
+        }
+        id
+    }
+
+    /// Take the follow-up of turn `id` when its first card has finished: the
+    /// saved note and whether it was saved before. A card that finished badly
+    /// forgets the follow-up. While the card has not run yet, or still runs,
+    /// the follow-up stays and this returns `None`.
+    pub fn take_pending_ingest(&mut self, id: u64) -> Option<(PendingIngest, VaultPath, bool)> {
+        let turn = self.turns.iter_mut().find(|t| t.id == id)?;
+        turn.pending_ingest.as_ref()?;
+        let item = turn.actions.as_ref()?.items.first()?;
+        let done = match item.state {
+            actions::ItemState::Done => Some((item.saved.clone(), false)),
+            actions::ItemState::DoneAlready => Some((item.saved.clone(), true)),
+            // Not run yet, or the group still runs.
+            actions::ItemState::Pending => return None,
+            actions::ItemState::Failed(_) | actions::ItemState::NotRun => None,
+        };
+        let pending = turn.pending_ingest.take()?;
+        let (saved, already) = done?;
+        Some((pending, saved?, already))
+    }
+
+    /// Drop the follow-up of turn `id`, for a card that was dismissed.
+    pub fn clear_pending_ingest(&mut self, id: u64) {
+        if let Some(turn) = self.turns.iter_mut().find(|t| t.id == id) {
+            turn.pending_ingest = None;
+        }
+    }
+
+    /// Resolve a `Thinking` turn into `Done`. Returns `false` (no-op) for an
+    /// unknown id or a turn that isn't currently `Thinking` (stale completion).
+    pub fn complete(
+        &mut self,
+        id: u64,
+        answer: String,
+        sources: Vec<AskSource>,
+        actions: Option<actions::ActionGroup>,
+    ) -> bool {
+        self.complete_with_review(id, answer, sources, actions, &[])
+    }
+
+    /// [`Thread::complete`] for an answer that may explain notes without a fix
+    /// card. For a lint turn with a non-empty `review` list, each note becomes a
+    /// source numbered after the last one (a note that is a source already
+    /// keeps its number), and a `Pages to review:` line with those numbers ends
+    /// the answer. Any other turn ignores `review`.
+    pub fn complete_with_review(
+        &mut self,
+        id: u64,
+        mut answer: String,
+        mut sources: Vec<AskSource>,
+        actions: Option<actions::ActionGroup>,
+        review: &[VaultPath],
+    ) -> bool {
+        let Some(turn) = self.thinking_turn_mut(id) else {
+            return false;
+        };
+        if turn.lint != jobs::LintMode::Off && !review.is_empty() {
+            let mut next = sources.iter().map(|s| s.ordinal).max().unwrap_or(0) + 1;
+            let mut entries = Vec::with_capacity(review.len());
+            for path in review {
+                let ordinal = match sources.iter().find(|s| &s.path == path) {
+                    Some(s) => s.ordinal,
+                    None => {
+                        let ordinal = next;
+                        next += 1;
+                        sources.push(AskSource::review(path.clone(), ordinal));
+                        ordinal
+                    }
+                };
+                entries.push(format!("{path} [{ordinal}]"));
+            }
+            answer.push_str(&format!("\n\nPages to review: {}", entries.join(", ")));
+        }
         turn.answer = answer;
         turn.sources = sources;
+        turn.actions = actions;
         turn.status = TurnStatus::Done;
         true
+    }
+
+    /// Record the outcome of the action group of turn `id`. Returns `false`
+    /// for a turn that no longer exists or has no group.
+    pub fn finish_actions(
+        &mut self,
+        id: u64,
+        results: Vec<(usize, Result<actions::ItemDone, String>)>,
+    ) -> bool {
+        let Some(group) = self
+            .turns
+            .iter_mut()
+            .find(|t| t.id == id)
+            .and_then(|t| t.actions.as_mut())
+        else {
+            return false;
+        };
+        group.finish(results);
+        true
+    }
+
+    /// The action group of turn `id`, when it has one.
+    pub fn group_mut(&mut self, id: u64) -> Option<&mut actions::ActionGroup> {
+        self.turns
+            .iter_mut()
+            .find(|t| t.id == id)
+            .and_then(|t| t.actions.as_mut())
     }
 
     /// Resolve a `Thinking` turn into `Error`. Same stale-completion rules as `complete`.
@@ -230,15 +436,59 @@ impl Thread {
         true
     }
 
+    /// Whether a turn waits for its answer or an action group runs.
+    pub fn busy(&self) -> bool {
+        self.turns.iter().any(|t| {
+            matches!(t.status, TurnStatus::Thinking)
+                || t.actions.as_ref().is_some_and(|g| g.is_running())
+        })
+    }
+
+    /// The id and action group of the selected turn, while the group is open.
+    pub fn selected_open_group(&self) -> Option<(u64, &actions::ActionGroup)> {
+        let turn = self.selected()?;
+        let group = turn.actions.as_ref()?;
+        group.is_open().then_some((turn.id, group))
+    }
+
     /// Rewind a `Done`/`Error` turn back to `Thinking`, keeping its sources, and
-    /// return its question so the caller can re-issue the request.
+    /// return its question so the caller can re-issue the request. Refused
+    /// while the turn's action group runs: the job still writes, its result
+    /// would find no group, and the new answer could propose the same change.
+    /// Only tests call this; production uses [`Thread::regenerate_run`].
+    #[cfg(test)]
     pub fn regenerate(&mut self, id: u64) -> Option<String> {
-        let turn = self.turns.iter_mut().find(|t| t.id == id)?;
-        if matches!(turn.status, TurnStatus::Thinking) {
-            return None;
+        self.regenerate_run(id).map(|(question, _)| question)
+    }
+
+    /// Whether turn `id` can run again, or the plain message that says why
+    /// not: it waits for its answer or its action group runs
+    /// ([`session::BUSY`]), or it only starts an ingest
+    /// ([`session::NO_REGENERATE_START`]). Both frontends ask this before a
+    /// regenerate, and [`Thread::regenerate_run`] applies it. An unknown turn
+    /// is refused as busy: a frontend asks only for its selected turn.
+    pub fn can_regenerate(&self, id: u64) -> Result<(), &'static str> {
+        let Some(turn) = self.turns.iter().find(|t| t.id == id) else {
+            return Err(session::BUSY);
+        };
+        let running = turn.actions.as_ref().is_some_and(|g| g.is_running());
+        if matches!(turn.status, TurnStatus::Thinking) || running {
+            return Err(session::BUSY);
         }
+        if turn.ingest_start {
+            return Err(session::NO_REGENERATE_START);
+        }
+        Ok(())
+    }
+
+    /// `Thread::regenerate` (test-only) that also returns the lint mode of the turn, so
+    /// the caller starts the job in the same mode.
+    pub fn regenerate_run(&mut self, id: u64) -> Option<(String, jobs::LintMode)> {
+        self.can_regenerate(id).ok()?;
+        let turn = self.turns.iter_mut().find(|t| t.id == id)?;
         turn.status = TurnStatus::Thinking;
-        Some(turn.question.clone())
+        turn.actions = None;
+        Some((turn.question.clone(), turn.lint))
     }
 
     /// The last `HISTORY_WINDOW` `Done` turns before the newest in-flight
@@ -336,6 +586,61 @@ impl Thread {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn regenerate_clears_the_group() {
+        let mut t = Thread::default();
+        let id = t.ask("q".into());
+        let group = actions::ActionGroup::from_proposals(vec![], 1);
+        assert!(group.is_some());
+        assert!(t.complete(id, "a".into(), vec![], group));
+        assert!(t.selected().unwrap().actions.is_some());
+        assert!(t.regenerate(id).is_some());
+        assert!(t.selected().unwrap().actions.is_none());
+    }
+
+    #[test]
+    fn can_regenerate_names_why_a_turn_cannot_run_again() {
+        let mut t = Thread::default();
+        let id = t.ask("q".into());
+        assert_eq!(t.can_regenerate(id), Err(session::BUSY), "still thinking");
+        assert!(t.complete(id, "a".into(), vec![], None));
+        assert_eq!(t.can_regenerate(id), Ok(()));
+        let start = t.ask_ingest_start("Ingest x".into());
+        let group = actions::ActionGroup::client(
+            actions::ClientStep::ClipSource {
+                url: "https://a.example/x".into(),
+            },
+            "Save".into(),
+        );
+        t.ingest_card(start, "Confirm".into(), group, true);
+        assert_eq!(t.can_regenerate(start), Err(session::NO_REGENERATE_START));
+        assert!(t.regenerate(start).is_none());
+    }
+
+    #[test]
+    fn regenerate_is_refused_while_the_group_runs() {
+        let mut t = Thread::default();
+        let id = t.ask("q".into());
+        let create = crate::server_client::ProposedAction::CreateNote {
+            path: "n".into(),
+            text: "t".into(),
+        };
+        let group = actions::ActionGroup::from_proposals(vec![create], 0);
+        assert!(t.complete(id, "a".into(), vec![], group));
+        assert!(t.group_mut(id).unwrap().begin().is_some());
+        assert!(t.regenerate(id).is_none(), "the job is still writing");
+        let turn = t.selected().unwrap();
+        assert!(matches!(turn.status, TurnStatus::Done));
+        assert_eq!(
+            turn.actions.as_ref().unwrap().state,
+            actions::GroupState::Running
+        );
+        t.group_mut(id)
+            .unwrap()
+            .finish(vec![(0, Ok(actions::ItemDone::default()))]);
+        assert!(t.regenerate(id).is_some(), "a finished group allows it");
+    }
+
     use super::*;
     use crate::server_client::dto::ChunkResult;
 
@@ -358,6 +663,11 @@ mod tests {
             answer: String::new(),
             sources,
             status: TurnStatus::Done,
+            actions: None,
+            lint: jobs::LintMode::Off,
+            ingest_start: false,
+            pending_ingest: None,
+            ingest_path: None,
         }
     }
 
@@ -502,7 +812,7 @@ mod tests {
 
     fn done(thread: &mut Thread, q: &str, a: &str) {
         let id = thread.ask(q.to_string());
-        assert!(thread.complete(id, a.to_string(), vec![]));
+        assert!(thread.complete(id, a.to_string(), vec![], None));
     }
 
     #[test]
@@ -532,7 +842,7 @@ mod tests {
         let mut t = Thread::default();
         let id = t.ask("q".into());
         t.clear();
-        assert!(!t.complete(id, "late".into(), vec![]));
+        assert!(!t.complete(id, "late".into(), vec![], None));
         assert!(t.is_empty());
     }
 
@@ -618,10 +928,178 @@ mod tests {
             ordinal: 1,
             role: None,
         };
-        t.complete(id, "a".into(), vec![src]);
+        t.complete(id, "a".into(), vec![src], None);
         assert_eq!(t.regenerate(id).as_deref(), Some("q"));
         let turn = t.selected().unwrap();
         assert!(matches!(turn.status, TurnStatus::Thinking));
         assert_eq!(turn.sources.len(), 1, "regenerate reuses the same sources");
+    }
+
+    #[test]
+    fn busy_and_selected_open_group_for_each_state() {
+        let mut t = Thread::default();
+        assert!(!t.busy());
+        assert!(t.selected_open_group().is_none());
+        let id = t.ask("q".into());
+        assert!(t.busy(), "a pending turn");
+        let create = crate::server_client::ProposedAction::CreateNote {
+            path: "n".into(),
+            text: "t".into(),
+        };
+        let group = actions::ActionGroup::from_proposals(vec![create], 0);
+        assert!(t.complete(id, "a".into(), vec![], group));
+        assert!(!t.busy(), "answered, group open");
+        let (open_id, group) = t.selected_open_group().unwrap();
+        assert_eq!(open_id, id);
+        assert!(group.is_open());
+        assert!(t.group_mut(id).unwrap().begin().is_some());
+        assert!(t.busy(), "group running");
+        assert!(t.selected_open_group().is_none());
+        t.group_mut(id)
+            .unwrap()
+            .finish(vec![(0, Ok(actions::ItemDone::default()))]);
+        assert!(!t.busy());
+        assert!(t.selected_open_group().is_none());
+    }
+
+    #[test]
+    fn a_review_source_round_trips() {
+        let path = kimun_core::nfs::VaultPath::new("/wiki/a.md");
+        let s = AskSource::review(path.clone(), 3);
+        assert!(s.is_review());
+        assert_eq!((s.path, s.ordinal), (path, 3));
+        assert!(!review_src("/wiki/a.md", 1).is_review());
+    }
+
+    fn review_src(path: &str, ordinal: usize) -> AskSource {
+        AskSource {
+            path: kimun_core::nfs::VaultPath::new(path),
+            heading: "h".into(),
+            date: None,
+            score: 1.0,
+            text: "body".into(),
+            ordinal,
+            role: None,
+        }
+    }
+
+    fn paths(list: &[&str]) -> Vec<kimun_core::nfs::VaultPath> {
+        list.iter().map(kimun_core::nfs::VaultPath::new).collect()
+    }
+
+    #[test]
+    fn a_lint_answer_gets_a_pages_to_review_line_with_numbers_after_the_server_sources() {
+        for mode in [jobs::LintMode::Typed, jobs::LintMode::Command] {
+            let mut t = Thread::default();
+            let id = t.ask_with("lint".into(), mode);
+            let sources = vec![review_src("/wiki/x.md", 1), review_src("/wiki/y.md", 2)];
+            let review = paths(&["/wiki/a.md", "/wiki/b.md"]);
+            assert!(t.complete_with_review(
+                id,
+                "Two are stale [1].".into(),
+                sources,
+                None,
+                &review
+            ));
+            let turn = t.selected().unwrap();
+            assert_eq!(
+                turn.answer,
+                "Two are stale [1].\n\nPages to review: /wiki/a.md [3], /wiki/b.md [4]"
+            );
+            assert_eq!(turn.sources.len(), 4);
+            assert_eq!(turn.source_for_citation(3).unwrap().path, review[0]);
+            assert_eq!(turn.source_for_citation(4).unwrap().path, review[1]);
+            assert_eq!(turn.source_for_citation(3).unwrap().text, "");
+        }
+    }
+
+    #[test]
+    fn a_review_path_that_is_already_a_source_reuses_its_number() {
+        let mut t = Thread::default();
+        let id = t.ask_lint();
+        let sources = vec![review_src("/wiki/x.md", 1), review_src("/wiki/a.md", 2)];
+        let review = paths(&["/wiki/a.md", "/wiki/b.md"]);
+        t.complete_with_review(id, "Stale.".into(), sources, None, &review);
+        let turn = t.selected().unwrap();
+        assert_eq!(
+            turn.answer,
+            "Stale.\n\nPages to review: /wiki/a.md [2], /wiki/b.md [3]"
+        );
+        assert_eq!(turn.sources.len(), 3, "only b.md adds a row");
+    }
+
+    #[test]
+    fn a_lint_answer_with_no_explain_only_findings_gets_no_line() {
+        let mut t = Thread::default();
+        let id = t.ask_lint();
+        t.complete_with_review(id, "Clean.".into(), vec![], None, &[]);
+        let turn = t.selected().unwrap();
+        assert_eq!(turn.answer, "Clean.");
+        assert!(turn.sources.is_empty());
+    }
+
+    #[test]
+    fn a_normal_answer_is_unchanged() {
+        let mut t = Thread::default();
+        let id = t.ask("q".into());
+        // Even a stray review list changes nothing outside a lint turn.
+        t.complete_with_review(
+            id,
+            "Plain [1].".into(),
+            vec![review_src("/a.md", 1)],
+            None,
+            &paths(&["/wiki/a.md"]),
+        );
+        let turn = t.selected().unwrap();
+        assert_eq!(turn.answer, "Plain [1].");
+        assert_eq!(turn.sources.len(), 1);
+    }
+
+    #[test]
+    fn ask_lint_creates_a_turn_titled_lint_wiki_with_command_mode() {
+        let mut t = Thread::default();
+        let id = t.ask_lint();
+        let turn = t.selected().unwrap();
+        assert_eq!(turn.id, id);
+        assert_eq!(turn.question, "Lint wiki");
+        assert_eq!(turn.lint, jobs::LintMode::Command);
+        assert!(matches!(turn.status, TurnStatus::Thinking));
+        let plain = t.ask("q".into());
+        assert_eq!(t.selected().unwrap().id, plain);
+        assert_eq!(t.selected().unwrap().lint, jobs::LintMode::Off);
+    }
+
+    #[test]
+    fn regenerate_keeps_the_lint_mode() {
+        let mut t = Thread::default();
+        let id = t.ask_with("lint".into(), jobs::LintMode::Typed);
+        t.complete(id, "a".into(), vec![], None);
+        assert_eq!(
+            t.regenerate_run(id),
+            Some(("lint".to_string(), jobs::LintMode::Typed))
+        );
+        assert_eq!(t.selected().unwrap().lint, jobs::LintMode::Typed);
+    }
+
+    #[test]
+    fn history_for_the_next_question_holds_no_report() {
+        let mut t = Thread::default();
+        let a = t.ask_lint();
+        t.complete(a, "Found 2 orphans.".into(), vec![], None);
+        let b = t.ask_with("lint".into(), jobs::LintMode::Typed);
+        t.complete(b, "Clean.".into(), vec![], None);
+        t.ask("next".into());
+        let history = t.history();
+        assert_eq!(
+            history,
+            vec![
+                ("Lint wiki".to_string(), "Found 2 orphans.".to_string()),
+                ("lint".to_string(), "Clean.".to_string()),
+            ]
+        );
+        for (q, a) in &history {
+            assert_ne!(q, lint::LINT_QUESTION);
+            assert!(!a.contains("notes_checked"));
+        }
     }
 }

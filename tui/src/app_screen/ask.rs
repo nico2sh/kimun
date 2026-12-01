@@ -104,6 +104,16 @@ impl AskCoordinator {
                     panels.ask_sources_mut().refresh(turn_id, sources, tx);
                 }
             }
+            AskData::ActionsDone { turn_id, results } => {
+                // The notices, the results and the ingest follow-up go in one
+                // order, which `session::actions_done` owns.
+                panels.ask_mut().actions_done(*turn_id, results.clone(), tx);
+            }
+            AskData::IngestStart { .. } => {
+                if let AskData::IngestStart { turn_id, start } = data {
+                    panels.ask_mut().handle_ingest_start(turn_id, start, tx);
+                }
+            }
             AskData::ReaderNote { .. } => {
                 panels.ask_sources_mut().handle_data(data);
             }

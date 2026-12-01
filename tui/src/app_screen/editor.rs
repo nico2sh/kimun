@@ -716,6 +716,7 @@ impl EditorScreen {
             overlay_sortable: self.overlays.active_sortable().is_some(),
             overlay_query: self.overlays.active_takes_query_syntax(),
             pointer_on_editor: false,
+            note_shown: self.panels.editor().is_some(),
         }
     }
 
@@ -1287,9 +1288,11 @@ impl EditorScreen {
                         return;
                     }
                 }
+                let key_bindings = self.settings.read().unwrap().key_bindings.clone();
                 self.present_overlay(Box::new(ActiveDialog::properties(
                     path,
                     self.vault.clone(),
+                    &key_bindings,
                     tx,
                 )));
             }
@@ -2185,6 +2188,15 @@ impl EditorScreen {
         match step {
             AskStep::Focus => self.open_ask_workspace(tx),
             AskStep::New => {
+                // A run that is still going needs its turn to send the
+                // reload of the notes it changes.
+                if self.panels.ask().thread().busy() {
+                    tx.send(AppMessage::FlashMessage(
+                        crate::ask::session::BUSY.to_string(),
+                    ))
+                    .ok();
+                    return;
+                }
                 self.with_ask_panel(tx, |panel, _tx| {
                     panel.thread_mut().clear();
                     panel.focus_composer();
@@ -2200,6 +2212,20 @@ impl EditorScreen {
             AskStep::Regenerate => {
                 self.with_ask_panel(tx, |panel, tx| panel.regenerate_selected(tx));
                 self.ask.sync_sources(&mut self.panels, tx);
+            }
+            AskStep::Lint => {
+                self.with_ask_panel(tx, |panel, tx| panel.submit_lint(tx));
+                self.ask.sync_sources(&mut self.panels, tx);
+            }
+            AskStep::Ingest => {
+                // The word, ready for its argument, in the question box with
+                // the keys, as `a a` leaves it. Nothing is sent.
+                if let Some(msg) = rag_caps::ask_unavailable_message(self.rag_status) {
+                    tx.send(AppMessage::FlashMessage(msg.into())).ok();
+                    return;
+                }
+                self.open_ask_workspace(tx);
+                self.panels.ask_mut().ingest_draft();
             }
             AskStep::Source => {
                 self.ensure_ask_workspace(tx);
@@ -4192,6 +4218,40 @@ mod tests {
         );
     }
 
+    /// A bracketed paste with the Ask workspace showing and its composer
+    /// focused lands in the question box (a pasted URL for `ingest`).
+    #[tokio::test]
+    async fn a_paste_over_ask_reaches_the_focused_composer() {
+        let (mut screen, _vault, tx, _rx, _dir) = screen_on_note().await;
+        screen.open_drawer_view(DrawerView::Ask, &tx);
+        screen.focus_editor();
+        screen.panels.ask_mut().focus_composer();
+        let state = screen.handle_input(&InputEvent::Paste("https://example.com/a".into()), &tx);
+        assert_eq!(state, EventState::Consumed);
+        assert_eq!(
+            screen.panels.ask().composer_value(),
+            "https://example.com/a"
+        );
+    }
+
+    /// The note editor keeps the paste when it shows and has focus.
+    #[tokio::test]
+    async fn a_paste_into_the_focused_note_still_reaches_the_editor() {
+        let (mut screen, _vault, tx, _rx, _dir) = screen_on_note().await;
+        screen.focus_editor();
+        screen.handle_input(&InputEvent::Paste("pasted".into()), &tx);
+        assert!(
+            screen
+                .panels
+                .editor()
+                .unwrap()
+                .get_text()
+                .contains("pasted"),
+            "the note got the paste"
+        );
+        assert_eq!(screen.panels.ask().composer_value(), "");
+    }
+
     /// Switching the drawer view Ask → Files → Ask preserves the conversation:
     /// the resident thread panel is never dropped, so its turns are intact on
     /// the way back in (rules 1 & 2, CONTEXT.md: Thread lifetime).
@@ -4226,6 +4286,108 @@ mod tests {
         );
     }
 
+    /// The `+ask` lint leaf opens the Ask workspace and starts a `Lint wiki`
+    /// turn in command mode; with no client it only opens the workspace.
+    #[tokio::test]
+    async fn performing_the_lint_step_starts_a_lint_turn() {
+        let (mut screen, _, _, _dir) = test_screen().await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+
+        screen.perform_ask_step(AskStep::Lint, &tx);
+        assert!(screen.panels.is_showing_ask());
+        assert!(
+            screen.panels.ask().thread().is_empty(),
+            "no client, no turn"
+        );
+
+        screen.panels.ask_mut().set_client(Some(std::sync::Arc::new(
+            crate::server_client::RagClient::new(
+                "http://localhost:0".to_string(),
+                None,
+                "vault".to_string(),
+            ),
+        )));
+        screen.perform_ask_step(AskStep::Lint, &tx);
+        let turn = screen.panels.ask().thread().selected().expect("a turn");
+        assert_eq!(turn.question, "Lint wiki");
+        assert_eq!(turn.lint, crate::ask::jobs::LintMode::Command);
+    }
+
+    /// The `+ask` ingest leaf opens the Ask workspace and puts the word in
+    /// the question box, with a trailing space. It sends nothing.
+    #[tokio::test]
+    async fn performing_the_ingest_step_fills_the_question_box() {
+        let (mut screen, _, _, _dir) = test_screen().await;
+        screen.rag_status = crate::rag::RagStatus::Online {
+            llm_available: true,
+        };
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        screen.perform_ask_step(AskStep::Ingest, &tx);
+        assert!(screen.panels.is_showing_ask());
+        assert_eq!(screen.panels.ask().composer_value(), "ingest ");
+        assert!(screen.panels.ask().thread().is_empty());
+    }
+
+    /// With Ask open and the Sources view holding the keys, the ingest leaf
+    /// moves the keys to the question box, as `a a` does. A draft in the box
+    /// is kept, with the word in front of it.
+    #[tokio::test]
+    async fn the_ingest_step_focuses_the_question_box_and_keeps_a_draft() {
+        let (mut screen, _, _, _dir) = test_screen().await;
+        screen.rag_status = crate::rag::RagStatus::Online {
+            llm_available: true,
+        };
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        screen.open_drawer_view(DrawerView::Ask, &tx);
+        screen
+            .panels
+            .ask_mut()
+            .prefill_composer("https://a.example/x");
+        screen.panels.focus(PanelKind::Drawer);
+        screen.perform_ask_step(AskStep::Ingest, &tx);
+        assert_eq!(screen.panels.focused(), PanelKind::Editor);
+        assert!(screen.panels.ask().composer_focused());
+        assert_eq!(
+            screen.panels.ask().composer_value(),
+            "ingest https://a.example/x"
+        );
+        // A second press does not add the word twice.
+        screen.perform_ask_step(AskStep::Ingest, &tx);
+        assert_eq!(
+            screen.panels.ask().composer_value(),
+            "ingest https://a.example/x"
+        );
+    }
+
+    /// Without a server that can answer, the ingest leaf says so, as `a a`
+    /// does, and fills nothing.
+    #[tokio::test]
+    async fn the_ingest_step_without_a_server_flashes_why() {
+        let (mut screen, _, _, _dir) = test_screen().await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        screen.perform_ask_step(AskStep::Ingest, &tx);
+        let want = rag_caps::ask_unavailable_message(screen.rag_status).unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AppMessage::FlashMessage(m)) if m == want
+        ));
+        assert_eq!(screen.panels.ask().composer_value(), "");
+    }
+
+    /// New while a confirmed card runs is refused with the busy message:
+    /// clearing the thread would lose the notices of the run.
+    #[tokio::test]
+    async fn new_while_a_card_runs_is_refused() {
+        let (mut screen, _tx, _id, _saved) = screen_with_a_running_ingest_card().await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        screen.perform_ask_step(AskStep::New, &tx);
+        assert_eq!(screen.panels.ask().thread().turns().len(), 1);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AppMessage::FlashMessage(m)) if m == crate::ask::session::BUSY
+        ));
+    }
+
     /// An `AskData::AnswerReady` delivered through the screen's real message
     /// pump (`handle_app_message`, the same entry point the app loop uses —
     /// not the coordinator's `handle_data` called directly) must still land on
@@ -4244,6 +4406,8 @@ mod tests {
                 AppMessage::Ask(crate::logic::message::AskData::AnswerReady {
                     turn_id: id,
                     result: Ok(("the answer".into(), vec![])),
+                    actions: None,
+                    review: Vec::new(),
                 }),
                 &tx,
             )
@@ -4253,6 +4417,97 @@ mod tests {
         let turn = panel.thread().selected().expect("a turn is selected");
         assert!(matches!(turn.status, crate::ask::TurnStatus::Done));
         assert_eq!(turn.answer, "the answer");
+    }
+
+    /// A screen in the Ask workspace whose first turn holds an ingest card
+    /// that runs: the card saves `sources/page`. The client never answers.
+    async fn screen_with_a_running_ingest_card() -> (EditorScreen, AppTx, u64, VaultPath) {
+        use crate::ask::actions::{ActionGroup, ClientStep};
+        let (mut screen, _vault, tx, _rx, _dir) = screen_on_note().await;
+        std::mem::forget(_dir);
+        screen.open_drawer_view(DrawerView::Ask, &tx);
+        let panel = screen.panels.ask_mut();
+        panel.set_client(Some(Arc::new(crate::server_client::RagClient::new(
+            "http://localhost:0".to_string(),
+            None,
+            "vault".to_string(),
+        ))));
+        let thread = panel.thread_mut();
+        let id = thread.ask_ingest_start("Ingest https://a.example/x".into());
+        let group = ActionGroup::client(
+            ClientStep::ClipSource {
+                url: "https://a.example/x".into(),
+            },
+            "Save it".into(),
+        );
+        thread.ingest_card(id, "Confirm".into(), group, true);
+        thread.group_mut(id).unwrap().begin().unwrap();
+        (screen, tx, id, VaultPath::note_path_from("sources/page"))
+    }
+
+    async fn actions_done(
+        screen: &mut EditorScreen,
+        tx: &AppTx,
+        id: u64,
+        result: Result<crate::ask::actions::ItemDone, String>,
+    ) {
+        screen
+            .handle_app_message(
+                AppMessage::Ask(crate::logic::message::AskData::ActionsDone {
+                    turn_id: id,
+                    results: vec![(0, result)],
+                }),
+                tx,
+            )
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_finished_ingest_card_starts_the_follow_up_through_the_screen() {
+        let (mut screen, tx, id, saved) = screen_with_a_running_ingest_card().await;
+        let done = crate::ask::actions::ItemDone {
+            saved: Some(saved),
+            already: false,
+        };
+        actions_done(&mut screen, &tx, id, Ok(done.clone())).await;
+        let turns = screen.panels.ask().thread().turns();
+        assert_eq!(turns.len(), 2, "the follow-up starts");
+        assert_eq!(turns[1].question, "Ingest page: wiki changes");
+        // A second report for the same turn starts nothing more.
+        actions_done(&mut screen, &tx, id, Ok(done)).await;
+        assert_eq!(screen.panels.ask().thread().turns().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_failed_ingest_card_starts_nothing_through_the_screen() {
+        let (mut screen, tx, id, _saved) = screen_with_a_running_ingest_card().await;
+        actions_done(&mut screen, &tx, id, Err("page not found".into())).await;
+        assert_eq!(screen.panels.ask().thread().turns().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_dismissed_ingest_card_starts_nothing_through_the_screen() {
+        use crate::ask::actions::ItemDone;
+        let (mut screen, tx, id, saved) = screen_with_a_running_ingest_card().await;
+        // Dismissed before it ran: the group is open again, then dismissed.
+        {
+            let thread = screen.panels.ask_mut().thread_mut();
+            let group = thread.group_mut(id).unwrap();
+            group.state = crate::ask::actions::GroupState::Open;
+            group.dismiss();
+            thread.clear_pending_ingest(id);
+        }
+        actions_done(
+            &mut screen,
+            &tx,
+            id,
+            Ok(ItemDone {
+                saved: Some(saved),
+                already: false,
+            }),
+        )
+        .await;
+        assert_eq!(screen.panels.ask().thread().turns().len(), 1);
     }
 
     /// Opening a note from the browser while the Ask workspace is shown must
@@ -4482,6 +4737,8 @@ mod tests {
             crate::logic::message::AskData::AnswerReady {
                 turn_id,
                 result: Ok(("the answer".into(), vec![])),
+                actions: None,
+                review: Vec::new(),
             },
             &tx,
         );

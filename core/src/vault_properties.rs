@@ -81,15 +81,102 @@ impl NoteVault {
                 message: "number must be finite".to_string(),
             });
         }
+        self.update_property(path, &key, new_block_format, |_| Ok(Some(value)))
+            .await?;
+        Ok(())
+    }
+
+    /// The shared tail of a property edit: under the note lock, reads the
+    /// text (LF), asks `decide` for the value to set (`None` writes nothing),
+    /// sets it keeping the block's format, and saves only when the text
+    /// changed. Returns whether the note changed. `decide` may refuse.
+    async fn update_property(
+        &self,
+        path: &VaultPath,
+        key: &str,
+        new_block_format: FrontmatterFormat,
+        decide: impl FnOnce(&str) -> Result<Option<PropertyValue>, VaultError>,
+    ) -> Result<bool, VaultError> {
         let _guard = self.lock_note(path).await;
         let text = nfs::to_lf(&self.get_note_text(path).await?);
+        let Some(value) = decide(&text)? else {
+            return Ok(false);
+        };
         let updated = properties::NoteProperties::new(&text, new_block_format)
-            .set(&key, &value)
-            .map_err(|e| Self::frontmatter_error(path, &key, e))?;
-        if updated != text {
-            self.save_note_unlocked(path, updated).await?;
+            .set(key, &value)
+            .map_err(|e| Self::frontmatter_error(path, key, e))?;
+        if updated == text {
+            return Ok(false);
         }
-        Ok(())
+        self.save_note_unlocked(path, updated).await?;
+        Ok(true)
+    }
+
+    /// Adds one item to the list property `key`, stored as written (trimmed,
+    /// never type-inferred, so `[[name]]` stays a quoted, followable link).
+    /// A missing key or one with no value becomes a one-item list; a text
+    /// value becomes a list of the old value and the item; a number, boolean
+    /// or date is refused with [`VaultError::InvalidProperty`], as are an
+    /// empty item and an item with a line break. An item already in the list
+    /// (ignoring case, after trimming) writes nothing. Returns whether the
+    /// note changed. Same locking and refusal rules as [`Self::set_property`];
+    /// the read and the write share one note lock.
+    pub async fn add_to_list_property(
+        &self,
+        path: &VaultPath,
+        key: &str,
+        item: &str,
+        new_block_format: FrontmatterFormat,
+    ) -> Result<bool, VaultError> {
+        let key = Self::property_key(key)?;
+        let item = item.trim();
+        if item.is_empty() || item.contains(['\n', '\r']) {
+            return Err(VaultError::InvalidProperty {
+                key,
+                message: "item must be non-empty and on one line".to_string(),
+            });
+        }
+        self.update_property(path, &key, new_block_format, |text| {
+            // The readers drop a nested-list item such as an unquoted
+            // `- [[name]]`, and the rewrite would delete it. Refuse instead.
+            if properties::NoteProperties::new(text, new_block_format).has_non_scalar_items(&key) {
+                return Err(VaultError::InvalidProperty {
+                    key: key.clone(),
+                    message: "the list has an item that is not quoted text, and adding to it \
+                              would delete that item. Put quotes around the link, for example \
+                              \"[[name]]\"."
+                        .to_string(),
+                });
+            }
+            let current = NoteDetails::properties_of(text)
+                .into_iter()
+                .find_map(|(k, v)| properties::keys_match(&k, &key).then_some(v));
+            let has = |old: &str| old.trim().to_lowercase() == item.to_lowercase();
+            let items = match current {
+                None | Some(None) => vec![item.to_string()],
+                Some(Some(PropertyValue::List(mut items))) => {
+                    if items.iter().any(|i| has(i)) {
+                        return Ok(None);
+                    }
+                    items.push(item.to_string());
+                    items
+                }
+                Some(Some(PropertyValue::Text(old))) => {
+                    if has(&old) {
+                        return Ok(None);
+                    }
+                    vec![old, item.to_string()]
+                }
+                Some(Some(other)) => {
+                    return Err(VaultError::InvalidProperty {
+                        key: key.clone(),
+                        message: format!("is a {}, not a list", other.kind().as_str()),
+                    });
+                }
+            };
+            Ok(Some(PropertyValue::List(items)))
+        })
+        .await
     }
 
     /// Sets a property from user-typed input, as the CLI and MCP server take

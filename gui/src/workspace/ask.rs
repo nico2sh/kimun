@@ -44,6 +44,14 @@
 //! composer the keyboard back (never leaving the slot, so never a zoom).
 //! The sources list's own keys are [`super::ask_sources`]'.
 //!
+//! **The Action group card.** An answer that proposes note actions shows a
+//! card under it: a checkbox row for each item (text from the shared label),
+//! the hidden-count line, and `Confirm` and `Dismiss`. On the selected turn
+//! `1` to `9` tick a row, `c` confirms, `x` dismisses; a click does the same.
+//! The run is the shared `ask::session`'s: after it each row shows its state
+//! word, open notes reload and the file tree updates. Regenerate waits while
+//! the group runs.
+//!
 //! **Asking.** Send pushes a pending turn and spawns the logic's ask job on
 //! tokio; its `AppMessage::Ask(AnswerReady)` completes or fails the turn
 //! (a stale id is dropped by `Thread`). Regenerate rewinds the selected
@@ -66,6 +74,7 @@ use std::sync::Arc;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{
     Enter, Escape, Input, InputEvent, InputState, MoveDown, MovePageDown, MovePageUp, MoveUp,
 };
@@ -77,11 +86,16 @@ use gpui_kit::{
     InteractiveElement as _, InteractiveText, IntoElement, KeyDownEvent, MouseButton,
     MouseDownEvent, ParentElement as _, Render, Role, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, StrikethroughStyle, Styled as _, StyledText, Subscription,
-    Window, div, point, px, rems,
+    Task, Window, div, point, px, rems,
 };
 use kimun_core::NoteVault;
 use kimun_core::nfs::VaultPath;
-use kimun_notes::ask::{AskSource, Thread, Turn, TurnStatus, jobs, markdown, save};
+use kimun_notes::ask::actions::{ActionGroup, GroupState, hidden_note};
+use kimun_notes::ask::ingest::{IngestArg, IngestStart};
+use kimun_notes::ask::lint::LintError;
+use kimun_notes::ask::session::{self, Typed};
+use kimun_notes::ask::{AskSource, Thread, Turn, TurnStatus, markdown, save};
+use kimun_notes::logic::clip_flow::read_declaration;
 use kimun_notes::logic::input::{Key, KeyInput, Mods};
 use kimun_notes::logic::layout_tree::{Focus, Leaf};
 use kimun_notes::logic::leader_route::AskStep;
@@ -101,6 +115,12 @@ use crate::input;
 use crate::tasks;
 use crate::theme;
 
+/// Said when an ingest is asked for while a turn or a group runs.
+pub(crate) const BUSY: &str = session::BUSY;
+
+/// The wiki read ended without an answer (its task was dropped).
+const WIKI_READ_STOPPED: &str = "Kimün could not read the wiki declaration.";
+
 /// Element ids, for tests.
 pub(crate) const ASK_ID: &str = "ask";
 pub(crate) const TURNS_ID: &str = "ask-turns";
@@ -111,6 +131,8 @@ pub(crate) const COPY_ID: &str = "ask-copy";
 pub(crate) const SAVE_ID: &str = "ask-save";
 pub(crate) const REGENERATE_ID: &str = "ask-regenerate";
 pub(crate) const NEW_ID: &str = "ask-new";
+pub(crate) const LINT_ID: &str = "ask-lint";
+pub(crate) const INGEST_ID: &str = "ask-ingest";
 /// The zoom / restore button: one id, its label follows the state.
 pub(crate) const ZOOM_ID: &str = "ask-zoom";
 /// The selected turn's `Sources (n)` toggle, and the part it expands.
@@ -120,6 +142,31 @@ pub(crate) const SOURCES_PART_ID: &str = "ask-sources-part";
 /// The element id of the turn `id`.
 pub(crate) fn turn_element_id(id: u64) -> SharedString {
     format!("ask-turn:{id}").into()
+}
+
+/// The element id of the turn `id`'s Action group card.
+pub(crate) fn card_id(id: u64) -> SharedString {
+    format!("ask-card:{id}").into()
+}
+
+/// The element id of item `index` of the turn `id`'s card.
+pub(crate) fn card_row_id(id: u64, index: usize) -> SharedString {
+    format!("ask-card-row:{id}:{index}").into()
+}
+
+/// The element id of the turn `id`'s hidden-count line.
+pub(crate) fn card_hidden_id(id: u64) -> SharedString {
+    format!("ask-card-hidden:{id}").into()
+}
+
+/// The element id of the turn `id`'s `Confirm` button.
+pub(crate) fn card_confirm_id(id: u64) -> SharedString {
+    format!("ask-card-confirm:{id}").into()
+}
+
+/// The element id of the turn `id`'s `Dismiss` button.
+pub(crate) fn card_dismiss_id(id: u64) -> SharedString {
+    format!("ask-card-dismiss:{id}").into()
 }
 
 /// The element id of the turn `id`'s status line (pending or failed),
@@ -257,11 +304,23 @@ pub(crate) struct Actions {
     pub(crate) copy: bool,
     pub(crate) save: bool,
     pub(crate) regenerate: bool,
+    /// Why Regenerate is off: the server is out, Ask is busy, or the turn
+    /// only starts an ingest.
+    pub(crate) regenerate_tip: Option<&'static str>,
     pub(crate) new: bool,
+    /// Why New is off: the server is out, or Ask is busy (a run that is
+    /// still going needs its turn to send the reload of the notes it
+    /// changes).
+    pub(crate) new_tip: Option<&'static str>,
+    /// Lint and Ingest: a server, and no turn or group running.
+    pub(crate) run: bool,
+    /// What the Lint and Ingest tooltip says: Ask is busy, else why the
+    /// server is out.
+    pub(crate) run_tip: Option<&'static str>,
 }
 
 /// What the Thread asks of the workspace.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum AskEvent {
     /// Copy the selected turn's answer.
     Copy,
@@ -278,6 +337,11 @@ pub(crate) enum AskEvent {
     /// regenerate), and a click on a citation names the source `[n]` of
     /// the selected turn: the Sources view follows.
     Input(Option<usize>),
+    /// The `Ingest` button: the chooser opens.
+    Ingest,
+    /// A plain message for the user (the flash): a Lint run in a vault
+    /// that has no wiki.
+    Notice(String),
 }
 
 /// Where the keyboard goes when the view gets it (the TUI's
@@ -326,6 +390,13 @@ pub(crate) struct AskView {
     /// cleared.
     answers: HashMap<u64, DrawnAnswer>,
     tx: AppTx,
+    /// Whether the vault declares a wiki, as the last read found it: read
+    /// when the view opens, and again on each Lint request.
+    wiki: bool,
+    /// The reads under way (each lands on its own: a refresh never drops
+    /// a lint request's read). Emptied when the last one lands.
+    _wiki_reads: Vec<Task<()>>,
+    wiki_pending: usize,
     _composer_events: Subscription,
 }
 
@@ -351,7 +422,7 @@ impl AskView {
                 cx.notify();
             }
         });
-        Self {
+        let mut view = Self {
             thread: Thread::default(),
             client: None,
             vault,
@@ -367,8 +438,148 @@ impl AskView {
             wide: false,
             answers: HashMap::new(),
             tx,
+            wiki: false,
+            _wiki_reads: Vec::new(),
+            wiki_pending: 0,
             _composer_events: composer_events,
+        };
+        view.read_wiki(false, cx);
+        view
+    }
+
+    /// Read the wiki declaration off the UI thread and cache whether the
+    /// vault has one. With `then_lint`, a vault with a wiki then starts a
+    /// Lint run, and any other vault gets the plain message (a broken
+    /// declaration, the vault's own words).
+    fn read_wiki(&mut self, then_lint: bool, cx: &mut Context<Self>) {
+        let vault = self.vault.clone();
+        let read = tokio::spawn(async move { read_declaration(&vault).await });
+        self.wiki_pending += 1;
+        self._wiki_reads.push(cx.spawn(async move |this, cx| {
+            let read = read
+                .await
+                .unwrap_or_else(|_| Err(WIKI_READ_STOPPED.to_string()));
+            this.update(cx, |view, cx| {
+                view.wiki_pending -= 1;
+                if view.wiki_pending == 0 {
+                    view._wiki_reads.clear();
+                }
+                view.wiki_read(read, then_lint, cx)
+            })
+            .ok();
+        }));
+    }
+
+    /// Read the declaration again, off the UI thread: the vault's wiki may
+    /// have changed (applied in Preferences, or by other means).
+    pub(crate) fn refresh_wiki(&mut self, cx: &mut Context<Self>) {
+        self.read_wiki(false, cx);
+    }
+
+    /// Whether every wiki read has landed (tests).
+    #[cfg(test)]
+    pub(crate) fn wiki_settled(&self) -> bool {
+        self.wiki_pending == 0
+    }
+
+    fn wiki_read(&mut self, read: Result<bool, String>, then_lint: bool, cx: &mut Context<Self>) {
+        let declared = matches!(read, Ok(true));
+        if std::mem::replace(&mut self.wiki, declared) != declared {
+            cx.notify();
         }
+        if !then_lint {
+            return;
+        }
+        match read {
+            Ok(true) => self.submit_lint(cx),
+            Ok(false) => cx.emit(AskEvent::Notice(LintError::NoWiki.to_string())),
+            Err(message) => cx.emit(AskEvent::Notice(message)),
+        }
+    }
+
+    /// Lint the wiki (the button, leader `a l`): the declaration is read
+    /// again first, so a wiki declared since the view opened is found.
+    pub(crate) fn lint(&mut self, cx: &mut Context<Self>) {
+        if self.busy() {
+            cx.emit(AskEvent::Notice(BUSY.to_string()));
+            return;
+        }
+        self.read_wiki(true, cx);
+    }
+
+    /// Start the Lint turn (the shared `session::submit_lint`).
+    fn submit_lint(&mut self, cx: &mut Context<Self>) {
+        if self.busy()
+            || session::submit_lint(
+                &mut self.thread,
+                self.client.as_ref(),
+                Some(&self.vault),
+                &self.tx,
+            ) != session::LintStart::Started
+        {
+            return;
+        }
+        self.selection_moved(cx);
+    }
+
+    /// Start `ingest <arg>` (the chooser's pick, the shared
+    /// `session::submit_ingest_start`): the turn shows at once, and the vault
+    /// says how it begins (`AskData::IngestStart`). Busy or without a server
+    /// it says so instead.
+    pub(crate) fn ingest(&mut self, arg: IngestArg, cx: &mut Context<Self>) {
+        if self.busy() {
+            cx.emit(AskEvent::Notice(BUSY.to_string()));
+            return;
+        }
+        if !session::submit_ingest_start(
+            &mut self.thread,
+            self.client.as_ref(),
+            Some(&self.vault),
+            arg,
+            &self.tx,
+        ) {
+            return;
+        }
+        self.selection_moved(cx);
+    }
+
+    /// The vault answered the start turn `turn_id` (the shared
+    /// `session::handle_ingest_start`): a card, or the follow-up at once.
+    pub(crate) fn ingest_started(
+        &mut self,
+        turn_id: u64,
+        start: Result<IngestStart, String>,
+        cx: &mut Context<Self>,
+    ) {
+        session::handle_ingest_start(
+            &mut self.thread,
+            self.client.as_ref(),
+            Some(&self.vault),
+            turn_id,
+            start,
+            &self.tx,
+        );
+        // A first card settles the turn with its text: draw it, as a landed
+        // answer is drawn.
+        if let Some(turn) = self.turn(turn_id)
+            && matches!(turn.status, TurnStatus::Done)
+        {
+            let drawn = DrawnAnswer::of(turn);
+            self.answers.insert(turn_id, drawn);
+        }
+        self.follow_selected();
+        cx.notify();
+    }
+
+    /// Whether a turn waits for its answer or an action group runs.
+    fn busy(&self) -> bool {
+        self.thread.busy()
+    }
+
+    /// A Lint turn without a job (tests: the answer is sent by hand).
+    #[cfg(test)]
+    pub(crate) fn begin_lint_turn(&mut self) -> u64 {
+        self.thread.ask_lint()
     }
 
     /// Fold `sources` (the workspace's, over the vault) in: drawn beside
@@ -459,14 +670,19 @@ impl AskView {
     pub(crate) fn actions(&self, cx: &App) -> Actions {
         let selected = self.thread.selected();
         let has_turn = selected.is_some();
-        let pending = selected.is_some_and(is_pending);
         let server = self.client.is_some();
+        let busy = self.busy();
+        let again = selected.map(|turn| self.thread.can_regenerate(turn.id));
         Actions {
             send: server && !self.composer_text(cx).trim().is_empty(),
             copy: has_turn,
             save: has_turn,
-            regenerate: has_turn && server && !pending,
-            new: has_turn && self.unavailable.is_none(),
+            regenerate: has_turn && server && again == Some(Ok(())),
+            regenerate_tip: self.unavailable.or_else(|| again.and_then(Result::err)),
+            new: has_turn && self.unavailable.is_none() && !busy,
+            new_tip: self.unavailable.or(busy.then_some(BUSY)),
+            run: server && !busy,
+            run_tip: if busy { Some(BUSY) } else { self.unavailable },
         }
     }
 
@@ -535,57 +751,66 @@ impl AskView {
         if question.is_empty() {
             return;
         }
+        // The typed `lint` and `ingest <x>` start their runs (the shared
+        // check of both apps). Busy, they say so and keep the typed text.
+        let typed = session::start_typed(
+            &mut self.thread,
+            Some(&client),
+            Some(&self.vault),
+            &question,
+            &self.tx,
+        );
+        if matches!(typed, Typed::Busy) {
+            cx.emit(AskEvent::Notice(BUSY.to_string()));
+            return;
+        }
+        if !matches!(typed, Typed::Question) {
+            if matches!(typed, Typed::Lint(true) | Typed::Ingest(true)) {
+                self.composer_has_text = false;
+                self.composer
+                    .update(cx, |composer, cx| composer.set_value("", window, cx));
+                self.selection_moved(cx);
+            }
+            return;
+        }
         // `set_value` emits no `Change`, so the flag that gates Send's
         // redraw is reset here; the notify below redraws now.
         self.composer_has_text = false;
         self.composer
             .update(cx, |composer, cx| composer.set_value("", window, cx));
-        let history = self.thread.history();
-        let turn_id = self.thread.ask(question.clone());
-        self.follow_selected();
-        self.spawn_ask(client, question, history, turn_id);
-        cx.emit(AskEvent::Input(None));
-        cx.notify();
+        session::submit_question(
+            &mut self.thread,
+            &client,
+            Some(&self.vault),
+            &self.tx,
+            question,
+        );
+        self.selection_moved(cx);
     }
 
     /// Rewind the selected turn and ask its question again (the TUI's
-    /// `regenerate_selected`): the server is checked before the rewind, so
-    /// without one the turn stays as it is; a pending turn is not asked
-    /// twice.
+    /// `regenerate_selected`, the shared `session::regenerate`): refused,
+    /// and the turn left as it is, without a server, while the turn is
+    /// pending, and while its action group runs.
     pub(crate) fn regenerate(&mut self, cx: &mut Context<Self>) {
-        let Some(client) = self.client.clone() else {
-            return;
-        };
         let Some(id) = self.thread.selected().map(|t| t.id) else {
             return;
         };
-        let Some(question) = self.thread.regenerate(id) else {
+        if let Err(why) = self.thread.can_regenerate(id) {
+            cx.emit(AskEvent::Notice(why.to_string()));
             return;
-        };
+        }
+        if !session::regenerate(
+            &mut self.thread,
+            self.client.as_ref(),
+            Some(&self.vault),
+            id,
+            &self.tx,
+        ) {
+            return;
+        }
         self.answers.remove(&id);
-        let history = self.thread.history();
-        self.follow_selected();
-        self.spawn_ask(client, question, history, id);
-        cx.emit(AskEvent::Input(None));
-        cx.notify();
-    }
-
-    fn spawn_ask(
-        &self,
-        client: Arc<RagClient>,
-        question: String,
-        history: Vec<(String, String)>,
-        turn_id: u64,
-    ) {
-        tokio::spawn(jobs::ask(
-            client,
-            Some(self.vault.clone()),
-            self.thread.context_slot(),
-            question,
-            history,
-            turn_id,
-            self.tx.clone(),
-        ));
+        self.selection_moved(cx);
     }
 
     /// Start over: no turns, the sources shut, the composer wanted.
@@ -604,12 +829,16 @@ impl AskView {
         &mut self,
         turn_id: u64,
         result: Result<(String, Vec<AskSource>), String>,
+        actions: Option<ActionGroup>,
+        review: Vec<VaultPath>,
         cx: &mut Context<Self>,
     ) {
         let selected = self.thread.selected().map(|t| t.id) == Some(turn_id);
         let landed = match result {
             Ok((answer, sources)) => {
-                let done = self.thread.complete(turn_id, answer, sources);
+                let done = self
+                    .thread
+                    .complete_with_review(turn_id, answer, sources, actions, &review);
                 // Accepted only: a stale id does no work.
                 if done && let Some(turn) = self.turn(turn_id) {
                     let drawn = DrawnAnswer::of(turn);
@@ -627,6 +856,57 @@ impl AskView {
         }
     }
 
+    /// The run of the turn `turn_id`'s group ended: the shared glue records
+    /// the results, sends the notices of the changed notes, and starts an
+    /// ingest follow-up. A follow-up turn comes into view.
+    pub(crate) fn actions_done(
+        &mut self,
+        turn_id: u64,
+        results: Vec<(usize, Result<kimun_notes::ask::actions::ItemDone, String>)>,
+        cx: &mut Context<Self>,
+    ) {
+        if session::actions_done(
+            &mut self.thread,
+            self.client.as_ref(),
+            Some(&self.vault),
+            turn_id,
+            results,
+            &self.tx,
+        ) {
+            self.follow_selected();
+        }
+        cx.notify();
+    }
+
+    /// A key on the open group of turn `id`: a digit ticks its item, `c`
+    /// confirms, `x` dismisses. True when taken.
+    fn card_key(&mut self, key: Key, id: u64, cx: &mut Context<Self>) -> bool {
+        match key {
+            Key::Char(c @ '1'..='9') => self.toggle_card_item(id, c as usize - '1' as usize, cx),
+            Key::Char('c') => self.confirm_card(id, cx),
+            Key::Char('x') => self.dismiss_card(id, cx),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Tick or untick item `index` of the group of turn `id`.
+    fn toggle_card_item(&mut self, id: u64, index: usize, cx: &mut Context<Self>) {
+        session::toggle_item(&mut self.thread, id, index);
+        cx.notify();
+    }
+
+    /// Run the ticked items of the group of turn `id`.
+    fn confirm_card(&mut self, id: u64, cx: &mut Context<Self>) {
+        session::confirm_group(&mut self.thread, Some(&self.vault), id, &self.tx);
+        cx.notify();
+    }
+
+    fn dismiss_card(&mut self, id: u64, cx: &mut Context<Self>) {
+        session::dismiss_group(&mut self.thread, id);
+        cx.notify();
+    }
+
     /// Move the selection one turn older (`up`) or newer, keeping it in
     /// view; the Sources view follows.
     fn select_step(&mut self, up: bool, cx: &mut Context<Self>) {
@@ -635,9 +915,7 @@ impl AskView {
         } else {
             self.thread.select_next();
         }
-        self.follow_selected();
-        cx.emit(AskEvent::Input(None));
-        cx.notify();
+        self.selection_moved(cx);
     }
 
     /// Select the turn `id` (a click on it); the Sources view follows.
@@ -666,6 +944,15 @@ impl AskView {
             self.reveal_sources(cx);
         }
         cx.emit(AskEvent::Input(known.then_some(n)));
+        cx.notify();
+    }
+
+    /// The turn list changed under the selection (a run started, a
+    /// question sent, a step): bring the selection into view, tell the
+    /// Sources view to follow, and redraw.
+    fn selection_moved(&self, cx: &mut Context<Self>) {
+        self.follow_selected();
+        cx.emit(AskEvent::Input(None));
         cx.notify();
     }
 
@@ -731,6 +1018,13 @@ impl AskView {
         if key.mods != Mods::NONE && !(matches!(key.key, Key::Char(_)) && key.mods == Mods::SHIFT) {
             return false;
         }
+        // The card keys only exist while the selected turn has an open
+        // group; otherwise they stay unhandled.
+        if let Some((id, _)) = self.thread.selected_open_group()
+            && self.card_key(key.key, id, cx)
+        {
+            return true;
+        }
         match key.key {
             Key::Up | Key::Char('k') => self.select_step(true, cx),
             Key::Down | Key::Char('j') => self.select_step(false, cx),
@@ -782,6 +1076,10 @@ impl AskView {
             }
             TurnStatus::Done => self.render_answer(turn, cx),
         };
+        let card = (matches!(turn.status, TurnStatus::Done))
+            .then(|| turn.actions.as_ref())
+            .flatten()
+            .and_then(|group| self.render_card(id, group, selected, cx));
         let toggle = (selected && has_sources(turn)).then(|| self.render_sources_toggle(turn, cx));
         div()
             .id(turn_element_id(id))
@@ -811,8 +1109,143 @@ impl AskView {
                     .child(turn.question.clone()),
             )
             .child(body)
+            .children(card)
             .children(toggle)
             .into_any_element()
+    }
+
+    /// The Action group card under an answer: a heading, a checkbox row for
+    /// each item (with its key while the group is open, its state word after
+    /// a run), the hidden-count line, and the buttons (or `Running`). A
+    /// dismissed group draws nothing. A group with no item shows only
+    /// `Dismiss`: there is nothing to confirm.
+    fn render_card(
+        &self,
+        id: u64,
+        group: &ActionGroup,
+        selected: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if group.state == GroupState::Dismissed {
+            return None;
+        }
+        let theme = theme::current(cx);
+        let t = &*theme;
+        let open = group.is_open();
+        let rows = group.items.iter().enumerate().map(|(index, item)| {
+            let key: SharedString = match group.key_hint(index) {
+                Some(n) if selected => format!("{n}").into(),
+                _ => SharedString::default(),
+            };
+            let text: SharedString = item.row_text().into();
+            let body: AnyElement = if open {
+                let this = cx.entity().downgrade();
+                Checkbox::new(card_row_id(id, index))
+                    .small()
+                    .checked(item.ticked)
+                    .tab_stop(false)
+                    .label(text)
+                    .on_click(move |_, _, cx| {
+                        this.update(cx, |view, cx| view.toggle_card_item(id, index, cx))
+                            .ok();
+                    })
+                    .into_any_element()
+            } else {
+                let failed = item.is_failed();
+                div()
+                    .id(card_row_id(id, index))
+                    .test_support()
+                    .role(Role::ListItem)
+                    .aria_label(text.clone())
+                    .text_color(if failed {
+                        theme::error(t)
+                    } else {
+                        theme::muted(t)
+                    })
+                    .child(text)
+                    .into_any_element()
+            };
+            div()
+                .flex()
+                .flex_row()
+                .gap_2()
+                .child(
+                    div()
+                        .w_3()
+                        .flex_none()
+                        .text_color(theme::muted(t))
+                        .child(key),
+                )
+                .child(div().flex_1().min_w_0().child(body))
+        });
+        let hidden = (group.dropped > 0).then(|| {
+            let note: SharedString = hidden_note(group.dropped).into();
+            div()
+                .id(card_hidden_id(id))
+                .test_support()
+                .role(Role::Status)
+                .aria_label(note.clone())
+                .text_sm()
+                .text_color(theme::muted(t))
+                .child(note)
+        });
+        let footer: Option<AnyElement> = match group.state {
+            GroupState::Open => Some(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .when(!group.only_dismiss(), |row| {
+                        row.child(
+                            Button::new(card_confirm_id(id))
+                                .small()
+                                .primary()
+                                .label("Confirm")
+                                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                    this.confirm_card(id, cx)
+                                })),
+                        )
+                    })
+                    .child(
+                        Button::new(card_dismiss_id(id))
+                            .small()
+                            .label("Dismiss")
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.dismiss_card(id, cx)
+                            })),
+                    )
+                    .into_any_element(),
+            ),
+            GroupState::Running => Some(
+                div()
+                    .text_color(theme::muted(t))
+                    .child("Running")
+                    .into_any_element(),
+            ),
+            GroupState::Finished | GroupState::Dismissed => None,
+        };
+        Some(
+            div()
+                .id(card_id(id))
+                .test_support()
+                .role(Role::Group)
+                .aria_label("Proposed changes")
+                .flex()
+                .flex_col()
+                .flex_none()
+                .gap_1()
+                .mt_1()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::muted(t))
+                        .child("Proposed changes"),
+                )
+                .children(rows)
+                .children(hidden)
+                .children(footer)
+                .into_any_element(),
+        )
     }
 
     /// The selected turn's `Sources (n)` toggle: expands the part under the
@@ -1019,7 +1452,6 @@ impl AskView {
 
     fn render_actions(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let actions = self.actions(cx);
-        let reason = self.unavailable;
         let button = |id: &'static str, label: &'static str, enabled: bool| {
             Button::new(id).small().label(label).disabled(!enabled)
         };
@@ -1038,13 +1470,25 @@ impl AskView {
             )
             .child(
                 button(REGENERATE_ID, "Regenerate", actions.regenerate)
-                    .when_some(reason, |b, why| b.tooltip(why))
+                    .when_some(actions.regenerate_tip, |b, why| b.tooltip(why))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.regenerate(cx))),
             )
             .child(
                 button(NEW_ID, "New", actions.new)
-                    .when_some(reason, |b, why| b.tooltip(why))
+                    .when_some(actions.new_tip, |b, why| b.tooltip(why))
                     .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(AskEvent::New))),
+            )
+            .when(self.wiki, |row| {
+                row.child(
+                    button(LINT_ID, "Lint wiki", actions.run)
+                        .when_some(actions.run_tip, |b, why| b.tooltip(why))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.lint(cx))),
+                )
+            })
+            .child(
+                button(INGEST_ID, "Ingest", actions.run)
+                    .when_some(actions.run_tip, |b, why| b.tooltip(why))
+                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(AskEvent::Ingest))),
             )
             .child(self.render_zoom_button(cx))
     }
@@ -1123,11 +1567,6 @@ impl AskView {
                     ),
             )
     }
-}
-
-/// Whether `turn` waits for its answer.
-fn is_pending(turn: &Turn) -> bool {
-    matches!(turn.status, TurnStatus::Thinking)
 }
 
 /// Whether `turn` is answered with sources to list.
@@ -1345,6 +1784,8 @@ impl Workspace {
             AskEvent::ToggleZoom => self.toggle_zoom(window, cx),
             AskEvent::Dismiss => self.focus_ask_composer(window, cx),
             AskEvent::Input(citation) => self.after_ask_input(*citation, window, cx),
+            AskEvent::Ingest => self.ask_step(AskStep::Ingest, window, cx),
+            AskEvent::Notice(text) => self.flash(text.clone(), cx),
         }
     }
 
@@ -1369,6 +1810,10 @@ impl Workspace {
         }
         match step {
             AskStep::Copy | AskStep::Save => None,
+            // A vault with no wiki is answered with the plain message, not
+            // blocked here: the declaration is read when the step runs.
+            AskStep::Lint => self.ask_unavailable(),
+            AskStep::Ingest => self.ask_unavailable(),
             AskStep::Focus | AskStep::Source if self.ask_shown() => None,
             AskStep::Focus | AskStep::Source | AskStep::New | AskStep::Regenerate => {
                 self.ask_unavailable()
@@ -1413,11 +1858,35 @@ impl Workspace {
         }
         match step {
             AskStep::Focus => self.enter_ask(AskThen::Composer, window, cx),
-            AskStep::New => self.enter_ask(AskThen::New, window, cx),
+            AskStep::New => {
+                // Refused while busy: the run's turn sends the reload of the
+                // notes it changes.
+                if self.ask.as_ref().is_some_and(|view| view.read(cx).busy()) {
+                    self.flash(BUSY, cx);
+                } else {
+                    self.enter_ask(AskThen::New, window, cx);
+                }
+            }
             AskStep::Regenerate => self.enter_ask(AskThen::Regenerate, window, cx),
             AskStep::Copy => self.copy_answer(cx),
             AskStep::Save => self.save_answer(cx),
             AskStep::Source => self.enter_ask(AskThen::Source, window, cx),
+            AskStep::Lint => {
+                self.enter_ask(AskThen::Composer, window, cx);
+                if let Some(view) = self.ask.clone() {
+                    view.update(cx, |view, cx| view.lint(cx));
+                }
+            }
+            AskStep::Ingest => {
+                // Refused up front, so nothing typed in the chooser is
+                // thrown away; the confirm still checks (a turn can start
+                // while the chooser is open).
+                if self.ask.as_ref().is_some_and(|view| view.read(cx).busy()) {
+                    self.flash(BUSY, cx);
+                } else {
+                    self.open_ingest_entry(window, cx);
+                }
+            }
         }
     }
 
@@ -1431,6 +1900,9 @@ impl Workspace {
         if self.closing != Closing::Open {
             return;
         }
+        // The vault's wiki may have changed since the last read: the
+        // Lint button follows.
+        view.update(cx, |view, cx| view.refresh_wiki(cx));
         match then {
             AskThen::Composer => view.update(cx, |view, cx| view.want_composer(cx)),
             AskThen::New => {
@@ -1586,11 +2058,18 @@ impl Workspace {
     /// lists its new sources (`AskFlow::answer_ready`).
     pub(super) fn ask_data(&mut self, data: AskData, cx: &mut Context<Self>) {
         match data {
-            AskData::AnswerReady { turn_id, result } => {
+            AskData::AnswerReady {
+                turn_id,
+                result,
+                actions,
+                review,
+            } => {
                 let Some(view) = self.ask.clone() else {
                     return;
                 };
-                view.update(cx, |view, cx| view.answer_ready(turn_id, result, cx));
+                view.update(cx, |view, cx| {
+                    view.answer_ready(turn_id, result, actions, review, cx)
+                });
                 let selected = view.read(cx).selected_id();
                 if self.ask_flow.answer_ready(turn_id, selected) {
                     self.with_window(cx, move |workspace, window, cx| {
@@ -1601,6 +2080,20 @@ impl Workspace {
             // The GUI's reader reads its note itself (the preview's task);
             // nothing sends this here.
             AskData::ReaderNote { .. } => {}
+            // The run of a confirmed card: the shared glue settles it and
+            // sends the reload and file notices itself.
+            AskData::ActionsDone { turn_id, results } => {
+                if let Some(view) = self.ask.clone() {
+                    view.update(cx, |view, cx| view.actions_done(turn_id, results, cx));
+                }
+            }
+            // The vault's answer to an ingest start: the card, or the
+            // follow-up at once.
+            AskData::IngestStart { turn_id, start } => {
+                if let Some(view) = self.ask.clone() {
+                    view.update(cx, |view, cx| view.ingest_started(turn_id, start, cx));
+                }
+            }
         }
     }
 

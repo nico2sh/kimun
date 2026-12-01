@@ -189,11 +189,13 @@ A vault without a wiki declaration gets the first three rules. A wiki gets all o
 | `orphan` | A note that no other note links to. | problem |
 | `unresolved_link` | A link that points to no note. This is also a page that is missing. | problem |
 | `ambiguous_link` | A link that matches more than one note. | problem |
-| `missing_property` | A wiki page that lacks a required property. | problem |
+| `missing_property` | A wiki page that lacks a required property. A page whose properties do not parse gets one finding that says so. | problem |
 | `missing_source` | An item in the `sources` property of a page that names no note. | problem |
 | `source_modified` | A source whose text no longer matches its `content_hash`. | problem |
 | `stale_page` | A page with an `updated` date before the `ingested_at` date of a source that it cites. The same day is not stale. | problem |
 | `unstamped` | A source with no `content_hash`, so Kimün has nothing to compare. | info |
+
+Put quotes around a property value that has a colon and a space, such as `summary: "Mites: how to count them"`. Without the quotes, the whole properties block fails to parse. Kimün then reports one `missing_property` finding that says so.
 
 Give sources and wiki pages different names. If `/sources/bees` and `/wiki/bees` both exist, the link `[[bees]]` is ambiguous. Then the stale check cannot use that source.
 
@@ -325,7 +327,87 @@ Ask still searches the whole vault. This includes your journal. A note that is n
 
 The app collects these facts once for each thread. If you change a note or fix a finding during a thread, the thread does not see it. Start a new thread to see the change. If the check takes more than two seconds, the thread has no findings. It still has the roles and the schema.
 
+Ask can [propose changes](@/using-kimun/server.md#proposed-changes) to your notes in every vault. In a wiki, the model never creates a file in the sources folder and never edits the text of a source, so your sources stay as they were. Two confirmed actions write into that folder. The save on the first card of an [ingest](#ingest-a-source) adds a source. The lint fix for `unstamped` adds the stamp properties to the sources that have none, and does not change their text.
+
 A vault that is not a wiki does not change. Ask needs the [server](@/using-kimun/server.md), so a wiki without a server has no Ask.
+
+### Lint your wiki
+
+Lint asks the model to explain the problems of your wiki and to fix some of them. It needs a wiki, the [server](@/using-kimun/server.md), and a language model (LLM) on the server. An older server cannot lint, so its answer can say that, or it can answer from the short summary that it gets with every question.
+
+To start a lint run, use one of these:
+
+- Press the leader chord `a l`, the leaf `lint wiki` of the `ask` group.
+- Choose `lint wiki` in the command palette.
+- Type the word `lint` alone in the question box. Any letter case works, and spaces around the word are fine.
+
+While an answer is still coming or a card runs, the terminal app refuses the typed word and the `a l` chord. It shows `Ask is busy. Try again when the answer is done.` and keeps the typed text. The desktop app does the same.
+
+The typed word starts a lint run only in a vault that has a wiki. In any other vault, the word is a normal question. When you start lint from the leaf or from the palette in a vault without a wiki, the turn fails with the message `This vault has no wiki. Lint needs a wiki.`
+
+Each lint run checks the wiki again with `wiki check`, in the background. It stops after 30 seconds and shows the message `The wiki check took longer than 30 seconds, so Kimün stopped it. Try again.` Kimün then sends a report of the findings with the question.
+
+The report holds the count of every kind of problem. It holds up to 10 findings of each kind and at most 50 findings in all. The answer tells you how many findings were left out. Lint has no "continue". To see more, fix some problems and run lint again. The fixed problems drop out of the report.
+
+The answer explains the findings in groups. The model reads the pages that the findings name. It mentions a contradiction or a stale claim only if it sees one in those pages. It does not scan the whole vault for contradictions, and the answer says so. If the report is empty, the answer says that the wiki is clean. A clean answer is not proof that the wiki has no contradictions. The check looks for rule problems, and the model reads only the pages that the findings name.
+
+Five kinds of problems get a fix card:
+
+- A page that lacks a required property (`missing_property`). The fix sets the property.
+- A page that no other page links to (`orphan`). The fix adds a link to an index page.
+- A link to a page that does not exist (`unresolved_link`). The fix creates the page, or it edits the link text when the model is sure which note you meant.
+- A link that points to several notes (`ambiguous_link`). The fix edits the link text when the model is sure which note you meant.
+- A source that has no stamp (`unstamped`). The fix stamps every unstamped source.
+
+The card works like the one in Ask. Tick the changes that you want, then press `Confirm`. See [proposed changes](@/using-kimun/server.md#proposed-changes). The model is told never to set `updated` to hide a stale page, and you confirm every change on the card.
+
+Three kinds of problems are only explained: `stale_page`, `source_modified`, and `missing_source`. Each one needs your judgment about the content. A lint answer ends with a line such as `Pages to review: /wiki/old.md [7], /wiki/other.md [8]`. In the terminal app, a click on a number selects that note in the Sources view. Press `o` there to open the note. In the desktop app, a click on a number opens the Sources view at that note.
+
+When you ask again with `r` on a lint answer, Kimün runs a fresh check. The desktop app has a `Lint wiki` button. See [Ask actions](@/using-kimun/desktop-app.md#ask-actions).
+
+### Ingest a source
+
+Ingest takes a web page or a note and asks the model to add it to your wiki. It needs the [server](@/using-kimun/server.md) and a language model (LLM) on the server. You confirm every change.
+
+To start an ingest, use one of these:
+
+- Type `ingest` and a URL or a note path in the question box, then send it. Any letter case works. If the note name has spaces, put it in double quotes, for example `ingest "Bee health"`. You can also paste a URL into the question box. Only the first line of a paste is used.
+- Press the leader chord `a i`, the leaf `ingest` of the `ask` group. In the terminal app, it fills the question box with `ingest `, moves the cursor there, and does not send. If the box already has text, the word goes in front of that text. Type the URL or the note path, then send it. In the desktop app, it opens a chooser where you pick a note or type a URL. See [Ask actions](@/using-kimun/desktop-app.md#ask-actions).
+
+While an answer is still coming or a card runs, the terminal app refuses a typed `ingest` and its argument. It shows `Ask is busy. Try again when the answer is done.` and keeps the typed text.
+
+The word `ingest` alone is a normal question. So is `ingest` followed by more than one word without quotes, such as `ingest the news from today`.
+
+The first card saves the source. In a wiki, a URL gives the card `Save <url> as a source`. A note outside the sources folder gives the card `Copy <note> into the sources folder as a source`. A note that is already in the sources folder gives no card, and the follow-up turn starts at once. When you press `Confirm`, or click the chip, Kimün saves the page. If you dismiss the card, nothing follows.
+
+A URL always gets its card. Kimün refuses the page only after you confirm. If the page is not https, the line shows `failed: Only https addresses can be clipped:` and the address. If the host is on a private or local network, the line shows `failed:` and the message that the host is not allowed. Any other failed save also shows `failed:` with the reason. When a save fails, nothing follows.
+
+A URL or a note that you saved before is not saved again. The line of the card then says `done (already saved)`. An ingest of the same note again uses the copy that Kimün saved the first time. If you changed the note after that, the model does not see your changes. To send the new text, delete the earlier copy from the sources folder, then run the ingest again.
+
+When the first card ran, the follow-up turn starts by itself. Its title is `Ingest <name>: wiki changes`, with ` (already saved)` added when the page was saved before. Kimün sends the model the text of the source, up to 30,000 characters. If Kimün cut the text, the answer says so. The model proposes one group of up to 15 changes as cards. In a wiki, the group can hold these changes:
+
+- Updates to existing pages. A revise card shows `Revise <page>: "<old>" becomes "<new>"`. Each text is a short preview of about 60 characters. The preview shows the part of the text that changes.
+- Sources added to existing pages. An existing page that the source touches gets the source in its `sources` list. The card reads `Add "[[name]]" to sources on <page>`, where `name` is the name of the source.
+- New pages. A new page lists the source in its `sources` property.
+- A new date in `updated` on each page that it touches.
+- New pages added to the index.
+- A line added to the log.
+
+Kimün matches the old text the way Ask read it. A revise therefore works on a line that holds a link, bold or italic text, a tag, or a list bullet. Ask reads `[[hive-health]]` as `hive-health`. The new text replaces the whole matched text in the file, link included. If the new text leaves out the link, the link is gone.
+
+When Ask revises a list item, the new text can use a different bullet, for example `*` in place of `-`. An item of a numbered list can lose its number. Read the revise line before you confirm, and fix the bullet by hand if needed.
+
+The card shows the changes in the order that Kimün runs them. New pages come first. The other changes come next. The revises come last. A rename keeps its place, and no change moves across it. The changes still run in the order of the card and stop at the first failure. Kimün puts the revises last in each part of the card between renames. A failed revise therefore usually leaves the new pages and the other changes done. If the group is over 15 changes, Kimün usually cuts the revises at the end.
+
+A revise fails with a plain message when the old text is missing, when it appears twice, or when the change would break the properties block of the page. The old text must match exactly one place in the page. On a note with Windows line endings (CRLF), a revise whose old text has more than one line fails with the message that the text is not found. Ask never replaces a whole `sources` list. It adds one source at a time. A source that is already in the list is not added twice.
+
+If the source needs more than 15 changes, type `ingest` with the same source again. Kimün shows the first card again. Confirm it. Kimün does not save the source again, the line of the card reads `done (already saved)`, and the follow-up turn starts. The model then looks for the pages that already cite the source.
+
+Ask never changes the text of a source. Two writes into the sources folder are possible, and you confirm each one: the save on the first card of an ingest, and the lint fix for `unstamped`, which adds the stamp properties to the sources that have none.
+
+A vault without a wiki works too. A URL gives the card `Save <url> as a note in <inbox>`, where `<inbox>` is your inbox folder. A note gives no card. The follow-up turn is titled `Ingest <name>: summary note`. The model proposes one new summary note, linked to the saved note and placed in a folder near related notes. It can also append links to related notes. It does not revise your notes.
+
+The desktop app has an `Ingest` button. See [Ask actions](@/using-kimun/desktop-app.md#ask-actions).
 
 ## Work with an AI agent
 

@@ -1,0 +1,831 @@
+// Gated with the inner attribute: TempDir fixtures call `std::fs` directly.
+#![cfg(test)]
+
+use crate::error::VaultError;
+use crate::nfs::wiki_declaration::write_wiki_declaration;
+use crate::nfs::VaultPath;
+use crate::note::{property_link_targets, FrontmatterFormat, PropertyValue};
+use crate::{NoteVault, VaultAction, VaultConfig, WikiDeclaration};
+use tempfile::TempDir;
+
+/// A vault with the given flags and, when `declared`, `/sources` + `/wiki`.
+async fn vault_with(backup: bool, declared: bool) -> (TempDir, NoteVault) {
+    let dir = TempDir::new().unwrap();
+    let ws = crate::system::sys(dir.path());
+    if declared {
+        let d =
+            WikiDeclaration::with_folders(&VaultPath::new("/sources"), &VaultPath::new("/wiki"));
+        write_wiki_declaration(&ws, &d).await.unwrap();
+    }
+    let vault = NoteVault::new(
+        VaultConfig::new(ws)
+            .with_backup(backup)
+            .with_protected_sources(false),
+    )
+    .await
+    .unwrap();
+    vault.validate_and_init().await.unwrap();
+    (dir, vault)
+}
+
+fn backup_files(dir: &TempDir) -> usize {
+    let mut count = 0;
+    let mut stack = vec![dir.path().join(".kimun").join("backups")];
+    while let Some(d) = stack.pop() {
+        let Ok(read) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in read.flatten() {
+            if e.path().is_dir() {
+                stack.push(e.path());
+            } else {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
+#[tokio::test]
+async fn append_makes_a_backup_even_when_the_vault_has_backups_off() {
+    let (dir, vault) = vault_with(false, false).await;
+    let p = VaultPath::new("n.md");
+    vault.create_note(&p, "one\n").await.unwrap();
+    assert_eq!(backup_files(&dir), 0);
+
+    vault
+        .apply_action(&VaultAction::AppendNote {
+            path: p.clone(),
+            text: "two".into(),
+        })
+        .await
+        .unwrap();
+
+    assert!(backup_files(&dir) >= 1);
+    assert!(vault.get_note_text(&p).await.unwrap().contains("two"));
+}
+
+#[tokio::test]
+async fn rename_of_a_source_is_refused() {
+    let (_d, vault) = vault_with(false, true).await;
+    let from = VaultPath::new("/sources/a.md");
+    vault.create_note(&from, "x").await.unwrap();
+
+    let res = vault
+        .apply_action(&VaultAction::RenameNote {
+            from: from.clone(),
+            to: VaultPath::new("/b.md"),
+        })
+        .await;
+
+    assert!(
+        matches!(res, Err(VaultError::SourceProtected { .. })),
+        "{res:?}"
+    );
+    assert!(vault.exists(&from).await);
+}
+
+#[tokio::test]
+async fn create_in_the_sources_folder_is_refused() {
+    let (_d, vault) = vault_with(false, true).await;
+    let p = VaultPath::new("/sources/new.md");
+
+    let res = vault
+        .apply_action(&VaultAction::CreateNote {
+            path: p.clone(),
+            text: "x".into(),
+        })
+        .await;
+
+    assert!(
+        matches!(res, Err(VaultError::SourceProtected { .. })),
+        "{res:?}"
+    );
+    assert!(!vault.exists(&p).await);
+}
+
+#[tokio::test]
+async fn create_on_an_existing_note_fails_with_note_exists() {
+    let (_d, vault) = vault_with(false, false).await;
+    let p = VaultPath::new("n.md");
+    vault.create_note(&p, "x").await.unwrap();
+
+    let res = vault
+        .apply_action(&VaultAction::CreateNote {
+            path: p,
+            text: "y".into(),
+        })
+        .await;
+
+    assert!(matches!(res, Err(VaultError::NoteExists { .. })), "{res:?}");
+}
+
+#[tokio::test]
+async fn set_property_then_remove_property_round_trips() {
+    let (_d, vault) = vault_with(false, false).await;
+    let p = VaultPath::new("n.md");
+    vault.create_note(&p, "body\n").await.unwrap();
+
+    vault
+        .apply_action(&VaultAction::SetProperty {
+            path: p.clone(),
+            key: "status".into(),
+            value: "draft".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        vault.get_property(&p, "status").await.unwrap(),
+        Some(Some(PropertyValue::Text("draft".into())))
+    );
+
+    vault
+        .apply_action(&VaultAction::RemoveProperty {
+            path: p.clone(),
+            key: "status".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(vault.get_property(&p, "status").await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn remove_of_a_missing_property_is_an_error() {
+    let (_d, vault) = vault_with(false, false).await;
+    let p = VaultPath::new("n.md");
+    vault.create_note(&p, "body\n").await.unwrap();
+
+    let err = vault
+        .apply_action(&VaultAction::RemoveProperty {
+            path: p,
+            key: "nokey".into(),
+        })
+        .await
+        .unwrap_err();
+
+    assert!(err.to_string().contains("nokey"), "{err}");
+}
+
+#[tokio::test]
+async fn append_to_a_missing_note_in_the_sources_folder_is_refused() {
+    let (_d, vault) = vault_with(false, true).await;
+    let p = VaultPath::new("/sources/new.md");
+
+    let res = vault
+        .apply_action(&VaultAction::AppendNote {
+            path: p.clone(),
+            text: "x".into(),
+        })
+        .await;
+
+    assert!(
+        matches!(res, Err(VaultError::SourceProtected { .. })),
+        "{res:?}"
+    );
+    assert!(!vault.exists(&p).await);
+}
+
+#[tokio::test]
+async fn rename_into_the_sources_folder_is_refused() {
+    let (_d, vault) = vault_with(false, true).await;
+    let from = VaultPath::new("/n.md");
+    let to = VaultPath::new("/sources/n.md");
+    vault.create_note(&from, "keep").await.unwrap();
+
+    let res = vault
+        .apply_action(&VaultAction::RenameNote {
+            from: from.clone(),
+            to: to.clone(),
+        })
+        .await;
+
+    assert!(
+        matches!(res, Err(VaultError::SourceProtected { .. })),
+        "{res:?}"
+    );
+    assert!(vault.exists(&from).await);
+    assert!(!vault.exists(&to).await);
+    assert_eq!(vault.get_note_text(&from).await.unwrap(), "keep");
+}
+
+/// Runs `action` on the note `/sources/s.md`, which exists before the action,
+/// and checks that core refuses it and leaves the note as it was.
+async fn assert_source_note_unchanged_after(action: impl Fn(VaultPath) -> VaultAction) {
+    let (_d, vault) = vault_with(false, true).await;
+    let p = VaultPath::new("/sources/s.md");
+    let text = "+++\nstatus = \"raw\"\n+++\nbody\n";
+    // Written before the guard applies: the fixture vault does not protect
+    // sources, only `apply_action` forces it.
+    vault.create_note(&p, text).await.unwrap();
+
+    let res = vault.apply_action(&action(p.clone())).await;
+
+    assert!(
+        matches!(res, Err(VaultError::SourceProtected { .. })),
+        "{res:?}"
+    );
+    assert_eq!(vault.get_note_text(&p).await.unwrap(), text);
+}
+
+#[tokio::test]
+async fn set_property_on_a_source_is_refused() {
+    assert_source_note_unchanged_after(|path| VaultAction::SetProperty {
+        path,
+        key: "status".into(),
+        value: "done".into(),
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn remove_property_on_a_source_is_refused() {
+    assert_source_note_unchanged_after(|path| VaultAction::RemoveProperty {
+        path,
+        key: "status".into(),
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn create_refuses_frontmatter_that_does_not_parse_and_writes_nothing() {
+    let (dir, vault) = vault_with(false, false).await;
+    let p = VaultPath::new("page.md");
+    let err = vault
+        .apply_action(&VaultAction::CreateNote {
+            path: p.clone(),
+            text: "---\nsummary: Mites: how to count them.\n---\nBody\n".into(),
+        })
+        .await
+        .unwrap_err();
+    match err {
+        VaultError::InvalidProperty { key, message } => {
+            assert_eq!(key, "frontmatter");
+            assert!(message.contains("does not parse"), "{message}");
+            assert!(message.contains("quotes"), "{message}");
+        }
+        other => panic!("expected InvalidProperty, got {other:?}"),
+    }
+    assert!(!vault.exists(&p).await, "no file was written");
+    assert!(!dir.path().join("page.md").exists());
+}
+
+#[tokio::test]
+async fn append_to_a_missing_or_empty_note_refuses_frontmatter_that_does_not_parse() {
+    // An append that creates the note writes its text as the whole note, so
+    // it gets the same check as a create.
+    let (dir, vault) = vault_with(false, false).await;
+    let bad = "---\nsummary: Mites: how to count them.\n---\nBody\n";
+    let missing = VaultPath::new("missing.md");
+    let err = vault
+        .apply_action(&VaultAction::AppendNote {
+            path: missing.clone(),
+            text: bad.into(),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, VaultError::InvalidProperty { key, .. } if key == "frontmatter"),
+        "{err:?}"
+    );
+    assert!(!vault.exists(&missing).await, "no file was written");
+
+    std::fs::write(dir.path().join("empty.md"), "").unwrap();
+    let err = vault
+        .apply_action(&VaultAction::AppendNote {
+            path: VaultPath::new("empty.md"),
+            text: bad.into(),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&err, VaultError::InvalidProperty { key, .. } if key == "frontmatter"),
+        "{err:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("empty.md")).unwrap(),
+        ""
+    );
+
+    // A note with text keeps its own frontmatter, so the appended text is
+    // only body text.
+    std::fs::write(dir.path().join("full.md"), "Some text\n").unwrap();
+    vault
+        .apply_action(&VaultAction::AppendNote {
+            path: VaultPath::new("full.md"),
+            text: bad.into(),
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn create_accepts_quoted_frontmatter_and_a_note_without_frontmatter() {
+    let (_dir, vault) = vault_with(false, false).await;
+    vault
+        .apply_action(&VaultAction::CreateNote {
+            path: VaultPath::new("quoted.md"),
+            text: "---\nsummary: \"Mites: how to count them.\"\nsources: []\n---\nBody\n".into(),
+        })
+        .await
+        .unwrap();
+    vault
+        .apply_action(&VaultAction::CreateNote {
+            path: VaultPath::new("plain.md"),
+            text: "Just text: with a colon\n".into(),
+        })
+        .await
+        .unwrap();
+    assert!(vault.exists(&VaultPath::new("quoted.md")).await);
+    assert!(vault.exists(&VaultPath::new("plain.md")).await);
+}
+
+fn revise(path: &VaultPath, old: &str, new: &str) -> VaultAction {
+    VaultAction::ReviseNote {
+        path: path.clone(),
+        old: old.into(),
+        new: new.into(),
+    }
+}
+
+#[tokio::test]
+async fn revise_replaces_one_exact_span_and_makes_a_backup_even_when_backups_are_off() {
+    let (dir, vault) = vault_with(false, false).await;
+    let p = VaultPath::new("page.md");
+    vault.create_note(&p, "one two three\n").await.unwrap();
+    assert_eq!(backup_files(&dir), 0);
+
+    vault.apply_action(&revise(&p, "two", "2")).await.unwrap();
+
+    assert_eq!(vault.get_note_text(&p).await.unwrap(), "one 2 three\n");
+    assert!(backup_files(&dir) >= 1);
+}
+
+#[tokio::test]
+async fn revise_with_a_missing_span_fails_and_writes_nothing() {
+    let (_d, vault) = vault_with(false, false).await;
+    let p = VaultPath::new("page.md");
+    vault.create_note(&p, "one two\n").await.unwrap();
+    let err = vault
+        .apply_action(&revise(&p, "zzz", "x"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, VaultError::ReplaceTextNotFound { .. }),
+        "{err:?}"
+    );
+    assert_eq!(vault.get_note_text(&p).await.unwrap(), "one two\n");
+}
+
+#[tokio::test]
+async fn revise_with_a_span_that_appears_twice_fails_and_writes_nothing() {
+    let (_d, vault) = vault_with(false, false).await;
+    let p = VaultPath::new("page.md");
+    vault.create_note(&p, "ab ab\n").await.unwrap();
+    let err = vault
+        .apply_action(&revise(&p, "ab", "x"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, VaultError::ReplaceTextNotUnique { .. }),
+        "{err:?}"
+    );
+    assert_eq!(vault.get_note_text(&p).await.unwrap(), "ab ab\n");
+}
+
+#[tokio::test]
+async fn revise_of_a_page_in_the_sources_folder_is_refused() {
+    let (_d, vault) = vault_with(false, true).await;
+    let p = VaultPath::new("/sources/a.md");
+    vault.create_note(&p, "one two\n").await.unwrap();
+    let err = vault
+        .apply_action(&revise(&p, "two", "2"))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, VaultError::SourceProtected { .. }), "{err:?}");
+    assert_eq!(vault.get_note_text(&p).await.unwrap(), "one two\n");
+}
+
+#[tokio::test]
+async fn revise_that_would_break_the_frontmatter_is_refused() {
+    let (_d, vault) = vault_with(false, false).await;
+    let p = VaultPath::new("page.md");
+    let text = "---\nsummary: ok\n---\nBody\n";
+    vault.create_note(&p, text).await.unwrap();
+    let err = vault
+        .apply_action(&revise(&p, "summary: ok", "summary: A: b"))
+        .await
+        .unwrap_err();
+    match err {
+        VaultError::InvalidProperty { key, message } => {
+            assert_eq!(key, "frontmatter");
+            assert!(message.contains("of the page"), "{message}");
+            assert!(message.contains("quotes"), "{message}");
+        }
+        other => panic!("expected InvalidProperty, got {other:?}"),
+    }
+    assert_eq!(vault.get_note_text(&p).await.unwrap(), text);
+}
+
+#[tokio::test]
+async fn revise_of_a_note_whose_frontmatter_already_does_not_parse_is_not_blocked_by_the_parse_check(
+) {
+    let (_d, vault) = vault_with(false, false).await;
+    let p = VaultPath::new("page.md");
+    vault
+        .create_note(&p, "---\nsummary: A: b\n---\nBody\n")
+        .await
+        .unwrap();
+    vault
+        .apply_action(&revise(&p, "summary: A: b", "summary: \"A: b\""))
+        .await
+        .unwrap();
+    assert!(vault
+        .get_note_text(&p)
+        .await
+        .unwrap()
+        .contains("summary: \"A: b\""));
+}
+
+#[tokio::test]
+async fn a_revise_matches_a_line_whose_link_the_model_saw_without_brackets() {
+    let (dir, vault) = vault_with(false, false).await;
+    let p = VaultPath::new("wiki/varroa.md");
+    let raw = "Placeholder page, created to resolve the link from [[hive-health]]. \
+               The content on counting and treating mites still needs to be written.";
+    let text = format!("---\ntitle: Varroa\n---\n# Varroa\n\n{raw}\n\nMore text.\n");
+    vault.create_note(&p, &text).await.unwrap();
+    let seen = raw.replace("[[hive-health]]", "hive-health");
+    let new = "Varroa mites are counted with a sugar roll. See [[hive-health]].";
+
+    vault.apply_action(&revise(&p, &seen, new)).await.unwrap();
+
+    assert_eq!(
+        vault.get_note_text(&p).await.unwrap(),
+        text.replace(raw, new)
+    );
+    assert!(backup_files(&dir) >= 1);
+}
+
+#[tokio::test]
+async fn a_revise_matches_a_list_item_the_model_saw_with_the_index_bullet() {
+    let (_d, vault) = vault_with(false, false).await;
+    let p = VaultPath::new("page.md");
+    let text = "# Page\n\n- first item\n- See [[hive-health]] for details\n- last item\n";
+    vault.create_note(&p, text).await.unwrap();
+
+    vault
+        .apply_action(&revise(
+            &p,
+            "* See hive-health for details",
+            "- See [[hive-health]] for all details",
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        vault.get_note_text(&p).await.unwrap(),
+        "# Page\n\n- first item\n- See [[hive-health]] for all details\n- last item\n"
+    );
+}
+
+#[tokio::test]
+async fn a_rendered_match_whose_raw_text_also_sits_elsewhere_fails_and_writes_nothing() {
+    let (_d, vault) = vault_with(false, false).await;
+    let p = VaultPath::new("page.md");
+    // The second match finds one body place, but its raw text is also in
+    // the properties block.
+    let text = "---\nsummary: \"see [[a]] now\"\n---\nsee [[a]] now\n";
+    vault.create_note(&p, text).await.unwrap();
+    let err = vault
+        .apply_action(&revise(&p, "see a now", "x"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, VaultError::ReplaceTextNotUnique { .. }),
+        "{err:?}"
+    );
+    assert_eq!(vault.get_note_text(&p).await.unwrap(), text);
+}
+
+#[tokio::test]
+async fn a_rendered_match_in_two_places_fails_and_writes_nothing() {
+    let (_d, vault) = vault_with(false, false).await;
+    let p = VaultPath::new("page.md");
+    let text = "See [[a]] now\n\nSee [a](a.md) now\n";
+    vault.create_note(&p, text).await.unwrap();
+    let err = vault
+        .apply_action(&revise(&p, "See a now", "x"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, VaultError::ReplaceTextNotUnique { .. }),
+        "{err:?}"
+    );
+    assert_eq!(vault.get_note_text(&p).await.unwrap(), text);
+}
+
+#[tokio::test]
+async fn a_rendered_match_only_in_the_properties_block_or_across_lines_fails() {
+    let (_d, vault) = vault_with(false, false).await;
+    let p = VaultPath::new("page.md");
+    let text = "---\nsummary: \"see [[a]] now\"\n---\nfirst [[b]]\nsecond\n";
+    vault.create_note(&p, text).await.unwrap();
+    for old in ["see a now", "b\nsecond", "b second"] {
+        let err = vault.apply_action(&revise(&p, old, "x")).await.unwrap_err();
+        assert!(
+            matches!(err, VaultError::ReplaceTextNotFound { .. }),
+            "{old:?}: {err:?}"
+        );
+    }
+    assert_eq!(vault.get_note_text(&p).await.unwrap(), text);
+}
+
+#[tokio::test]
+async fn an_exact_match_does_not_use_the_rendered_match() {
+    let (_d, vault) = vault_with(false, false).await;
+    let p = VaultPath::new("page.md");
+    // The exact text sits in the second line; the first renders the same.
+    vault
+        .create_note(&p, "see [[a]] now\n\nsee a now\n")
+        .await
+        .unwrap();
+
+    vault
+        .apply_action(&revise(&p, "see a now", "changed"))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        vault.get_note_text(&p).await.unwrap(),
+        "see [[a]] now\n\nchanged\n"
+    );
+}
+
+#[tokio::test]
+async fn a_fallback_revise_still_refuses_a_change_that_breaks_the_properties_block() {
+    let (_d, vault) = vault_with(false, false).await;
+    let p = VaultPath::new("page.md");
+    // An unclosed fence is no properties block: the lines below it are
+    // body, and a revise there that closes the fence would make one that
+    // does not parse.
+    let text = "---\ntitle: see [[a]]: b\nmore\n";
+    vault.create_note(&p, text).await.unwrap();
+    let err = vault
+        .apply_action(&revise(&p, "see a: b", "see a: b\n---"))
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, VaultError::InvalidProperty { ref key, .. } if key == "frontmatter"),
+        "{err:?}"
+    );
+    assert_eq!(vault.get_note_text(&p).await.unwrap(), text);
+}
+
+#[tokio::test]
+async fn stamp_sources_stamps_an_unstamped_source_and_skips_a_stamped_one() {
+    let (_d, vault) = vault_with(false, true).await;
+    let fresh = VaultPath::new("/sources/fresh.md");
+    let done = VaultPath::new("/sources/done.md");
+    vault.create_note(&fresh, "fresh body\n").await.unwrap();
+    vault
+        .create_note(&done, "---\ncontent_hash: abc\n---\nold\n")
+        .await
+        .unwrap();
+
+    vault
+        .apply_action(&VaultAction::StampSources)
+        .await
+        .unwrap();
+
+    let hash = |p: VaultPath| {
+        let vault = vault.clone();
+        async move { vault.get_property(&p, "content_hash").await.unwrap() }
+    };
+    assert_eq!(
+        hash(fresh).await,
+        Some(Some(PropertyValue::Text(crate::wiki::body_hash(
+            "fresh body\n"
+        ))))
+    );
+    assert_eq!(
+        hash(done).await,
+        Some(Some(PropertyValue::Text("abc".to_string())))
+    );
+}
+
+#[tokio::test]
+async fn stamp_sources_without_a_wiki_fails() {
+    let (_d, vault) = vault_with(false, false).await;
+    let err = vault
+        .apply_action(&VaultAction::StampSources)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, VaultError::WikiNotDeclared), "{err:?}");
+}
+
+// ---- add_to_list ----
+
+fn add(path: &VaultPath, key: &str, item: &str) -> VaultAction {
+    VaultAction::AddToList {
+        path: path.clone(),
+        key: key.into(),
+        item: item.into(),
+    }
+}
+
+fn list(items: &[&str]) -> Option<Option<PropertyValue>> {
+    Some(Some(PropertyValue::List(
+        items.iter().map(|s| s.to_string()).collect(),
+    )))
+}
+
+/// A note with the given text in a fresh vault with backups off.
+async fn note_with(text: &str) -> (TempDir, NoteVault, VaultPath) {
+    let (d, vault) = vault_with(false, true).await;
+    let p = VaultPath::new("/wiki/page.md");
+    vault.create_note(&p, text).await.unwrap();
+    (d, vault, p)
+}
+
+#[tokio::test]
+async fn add_to_list_creates_a_one_item_list_for_a_missing_key() {
+    let (_d, vault, p) = note_with("---\ntitle: T\n---\nbody\n").await;
+    vault.apply_action(&add(&p, "sources", "a")).await.unwrap();
+    assert_eq!(
+        vault.get_property(&p, "sources").await.unwrap(),
+        list(&["a"])
+    );
+}
+
+#[tokio::test]
+async fn add_to_list_fills_a_key_with_no_value() {
+    let (_d, vault, p) = note_with("---\nsources:\n---\nbody\n").await;
+    vault.apply_action(&add(&p, "sources", "a")).await.unwrap();
+    assert_eq!(
+        vault.get_property(&p, "sources").await.unwrap(),
+        list(&["a"])
+    );
+}
+
+#[tokio::test]
+async fn add_to_list_appends_to_a_list() {
+    let (_d, vault, p) = note_with("---\nsources:\n  - a\n  - b\n---\nbody\n").await;
+    vault.apply_action(&add(&p, "Sources", "c")).await.unwrap();
+    assert_eq!(
+        vault.get_property(&p, "sources").await.unwrap(),
+        list(&["a", "b", "c"])
+    );
+}
+
+#[tokio::test]
+async fn add_to_list_turns_a_text_value_into_a_list() {
+    let (_d, vault, p) = note_with("---\nsources: old\n---\nbody\n").await;
+    vault
+        .apply_action(&add(&p, "sources", "new"))
+        .await
+        .unwrap();
+    assert_eq!(
+        vault.get_property(&p, "sources").await.unwrap(),
+        list(&["old", "new"])
+    );
+}
+
+#[tokio::test]
+async fn add_to_list_refuses_a_number_a_bool_and_a_date() {
+    for value in ["3", "true", "2024-01-02"] {
+        let text = format!("---\nk: {value}\n---\nbody\n");
+        let (_d, vault, p) = note_with(&text).await;
+        let res = vault.apply_action(&add(&p, "k", "x")).await;
+        assert!(
+            matches!(res, Err(VaultError::InvalidProperty { .. })),
+            "{value}: {res:?}"
+        );
+        assert_eq!(vault.get_note_text(&p).await.unwrap(), text);
+    }
+}
+
+#[tokio::test]
+async fn add_to_list_skips_an_item_already_there_ignoring_case_and_spaces() {
+    let text = "---\nsources:\n  - Alpha\n---\nbody\n";
+    let (d, vault, p) = note_with(text).await;
+    let before = backup_files(&d);
+    let changed = vault
+        .automated()
+        .add_to_list_property(&p, "sources", "  alpha ", FrontmatterFormat::Toml)
+        .await
+        .unwrap();
+    assert!(!changed);
+    vault
+        .apply_action(&add(&p, "sources", "ALPHA"))
+        .await
+        .unwrap();
+    assert_eq!(vault.get_note_text(&p).await.unwrap(), text);
+    assert_eq!(backup_files(&d), before);
+}
+
+#[tokio::test]
+async fn add_to_list_writes_a_wikilink_item_in_quotes() {
+    let (_d, vault, p) = note_with("---\nsources:\n  - a\n---\nbody\n").await;
+    vault
+        .apply_action(&add(&p, "sources", "[[name]]"))
+        .await
+        .unwrap();
+    let got = vault.get_property(&p, "sources").await.unwrap();
+    assert_eq!(got, list(&["a", "[[name]]"]));
+    let value = got.unwrap().unwrap();
+    assert_eq!(property_link_targets(&value), ["name"]);
+    assert!(vault
+        .get_note_text(&p)
+        .await
+        .unwrap()
+        .contains("\"[[name]]\""));
+}
+
+#[tokio::test]
+async fn add_to_list_refuses_an_empty_item_and_a_line_break() {
+    let text = "---\nsources: []\n---\nbody\n";
+    let (_d, vault, p) = note_with(text).await;
+    for item in ["", "   ", "a\nb"] {
+        let res = vault.apply_action(&add(&p, "sources", item)).await;
+        assert!(
+            matches!(res, Err(VaultError::InvalidProperty { .. })),
+            "{item:?}: {res:?}"
+        );
+    }
+    assert_eq!(vault.get_note_text(&p).await.unwrap(), text);
+}
+
+#[tokio::test]
+async fn add_to_list_refuses_a_page_in_the_sources_folder() {
+    assert_source_note_unchanged_after(|path| add(&path, "sources", "a")).await;
+}
+
+#[tokio::test]
+async fn add_to_list_refuses_a_block_that_does_not_parse() {
+    let text = "---\nsources: [unclosed\n  bad: : :\n---\nbody\n";
+    let (_d, vault, p) = note_with(text).await;
+    let res = vault.apply_action(&add(&p, "sources", "a")).await;
+    assert!(
+        matches!(
+            res,
+            Err(VaultError::FSError(
+                crate::error::FSError::InvalidFrontmatter { .. }
+            ))
+        ),
+        "{res:?}"
+    );
+    assert_eq!(vault.get_note_text(&p).await.unwrap(), text);
+}
+
+#[tokio::test]
+async fn add_to_list_gives_a_note_without_a_block_a_new_one() {
+    let (_d, vault, p) = note_with("just body\n").await;
+    vault.apply_action(&add(&p, "sources", "a")).await.unwrap();
+    assert_eq!(
+        vault.get_property(&p, "sources").await.unwrap(),
+        list(&["a"])
+    );
+    let text = vault.get_note_text(&p).await.unwrap();
+    assert!(text.starts_with("+++\n"), "{text}");
+    assert!(text.ends_with("just body\n"), "{text}");
+}
+
+#[tokio::test]
+async fn add_to_list_refuses_a_list_with_an_unquoted_link_item_and_keeps_the_file() {
+    let text = "---\nsources:\n  - [[a]]\n---\nbody\n";
+    let (_d, vault, p) = note_with(text).await;
+    let res = vault.apply_action(&add(&p, "sources", "[[b]]")).await;
+    match res {
+        Err(VaultError::InvalidProperty { message, .. }) => {
+            assert!(message.contains("\"[[name]]\""), "{message}")
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(vault.get_note_text(&p).await.unwrap(), text);
+}
+
+#[tokio::test]
+async fn add_to_list_appends_inside_a_toml_block_and_keeps_it_toml() {
+    let (_d, vault, p) = note_with("+++\nsources = [\"a\"]\n+++\nbody\n").await;
+    vault.apply_action(&add(&p, "sources", "b")).await.unwrap();
+    assert_eq!(
+        vault.get_property(&p, "sources").await.unwrap(),
+        list(&["a", "b"])
+    );
+    let text = vault.get_note_text(&p).await.unwrap();
+    assert!(text.starts_with("+++\n"), "{text}");
+    assert!(!text.contains("---"), "{text}");
+}
+
+#[tokio::test]
+async fn add_to_list_skips_a_text_value_equal_to_the_item() {
+    let text = "---\nsources: Alpha\n---\nbody\n";
+    let (d, vault, p) = note_with(text).await;
+    let before = backup_files(&d);
+    vault
+        .apply_action(&add(&p, "sources", "  aLPHA "))
+        .await
+        .unwrap();
+    assert_eq!(vault.get_note_text(&p).await.unwrap(), text);
+    assert_eq!(backup_files(&d), before);
+}

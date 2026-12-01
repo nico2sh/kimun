@@ -277,8 +277,13 @@ impl ActiveDialog {
         ActiveDialog::PinnedNotes(PinnedNotesDialog::new(vault, tx))
     }
 
-    pub fn properties(path: kimun_core::nfs::VaultPath, vault: Arc<NoteVault>, tx: &AppTx) -> Self {
-        ActiveDialog::Properties(PropertiesDialog::new(path, vault, tx))
+    pub fn properties(
+        path: kimun_core::nfs::VaultPath,
+        vault: Arc<NoteVault>,
+        key_bindings: &crate::keys::KeyBindings,
+        tx: &AppTx,
+    ) -> Self {
+        ActiveDialog::Properties(PropertiesDialog::new(path, vault, key_bindings, tx))
     }
 
     pub fn file_ops_menu(path: kimun_core::nfs::VaultPath) -> Self {
@@ -1055,7 +1060,7 @@ mod tests {
             ActiveDialog::move_to(path(), vault.clone(), &tx),
             ActiveDialog::create_note(path(), vault.clone(), None),
             ActiveDialog::quick_note(vault.clone()),
-            ActiveDialog::properties(path(), vault.clone(), &tx),
+            ActiveDialog::properties(path(), vault.clone(), &KeyBindings::empty(), &tx),
             ActiveDialog::save_search("q".into(), None, SaveSource::QueryPanel, vault.clone(), &tx),
             sidebar_sort(),
         ];

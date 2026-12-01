@@ -8,6 +8,7 @@
 
 use crate::dbembeddings::{DateFilter, QueryFilter};
 use crate::document::JOURNAL_DATE_FORMAT;
+use crate::proposal::Proposal;
 use crate::{CollectionKey, KimunRag, ScoredChunk};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap};
@@ -35,6 +36,8 @@ pub enum ToolCall {
     RelatedNotes {
         path: String,
     },
+    /// A note action for the user to confirm. The server never runs it.
+    Propose(Proposal),
 }
 
 /// What a tool hands back to the loop.
@@ -54,7 +57,45 @@ pub const TOOL_RESULT_CAP: usize = 12_000;
 
 pub(crate) const TRUNCATED_MARKER: &str = "[truncated]";
 
-pub fn tool_specs() -> Vec<ToolSpec> {
+pub fn tool_specs(allow_actions: bool) -> Vec<ToolSpec> {
+    let mut specs = read_tool_specs();
+    if allow_actions {
+        specs.push(propose_action_spec());
+    }
+    specs
+}
+
+fn propose_action_spec() -> ToolSpec {
+    ToolSpec {
+        name: "propose_action",
+        description: "Propose one change to the notes. Nothing changes until the user \
+                      confirms. Call it once per change. Give only the fields the kind \
+                      needs: create_note and append_note take path and text; rename_note \
+                      takes from and to; set_property takes path, key and value; \
+                      remove_property takes path and key; revise_note takes path, old and new \
+                      (old is replaced once by new); add_to_list takes path, key and item \
+                      (it adds one item to a list property and does not replace the list); \
+                      stamp_sources takes nothing.",
+        schema: json!({
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string", "enum": Proposal::KINDS},
+                "path": {"type": "string", "description": "Path of the note to change or create."},
+                "text": {"type": "string", "description": "The note body (create_note) or the text to add at the end (append_note). If the body starts with YAML frontmatter between --- lines, put quotes around every value that has a colon, for example summary: \"A note: with a colon\"."},
+                "from": {"type": "string", "description": "Current path of the note (rename_note)."},
+                "to": {"type": "string", "description": "New path of the note (rename_note)."},
+                "key": {"type": "string", "description": "Property name (set_property, remove_property, add_to_list)."},
+                "value": {"type": "string", "description": "Property value (set_property)."},
+                "item": {"type": "string", "description": "One item to add to a list property (add_to_list), for example [[name]]. Send it without quote marks."},
+                "old": {"type": "string", "description": "The exact text to replace. It must appear once in the page, copied as it is in the page (revise_note)."},
+                "new": {"type": "string", "description": "The replacement text. An empty string deletes the old text. Write each link as [[name]] (revise_note)."}
+            },
+            "required": ["kind"]
+        }),
+    }
+}
+
+fn read_tool_specs() -> Vec<ToolSpec> {
     vec![
         ToolSpec {
             name: "search",
@@ -210,8 +251,52 @@ pub fn parse_call(name: &str, args: &Value) -> Result<ToolCall, String> {
         "related_notes" => Ok(ToolCall::RelatedNotes {
             path: required_str(args, "path")?,
         }),
+        "propose_action" => parse_proposal(args).map(ToolCall::Propose),
         other => Err(format!("unknown tool `{other}`")),
     }
+}
+
+/// Reads the `propose_action` arguments as a [`Proposal`]. Serde does the
+/// work, so its error text goes back to the model: it names the missing field,
+/// the unknown kind, or the argument of the wrong type. A `null` counts as absent,
+/// a number or a boolean `value` or `item` is read as text, and a blank
+/// required string is refused, as it always was.
+fn parse_proposal(args: &Value) -> Result<Proposal, String> {
+    let mut args = args.clone();
+    if let Value::Object(map) = &mut args {
+        map.retain(|_, v| !v.is_null());
+        // A model often sends a number or a boolean as a property value.
+        // Properties are written as text, so read it as text.
+        for key in ["value", "item"] {
+            if let Some(v) = map.get_mut(key)
+                && (v.is_number() || v.is_boolean())
+            {
+                *v = Value::String(v.to_string());
+            }
+        }
+    }
+    let proposal: Proposal = serde_json::from_value(args.clone()).map_err(|e| {
+        // Serde does not name the field of a wrong type inside a tagged enum,
+        // so a non-string argument is named here.
+        match args
+            .as_object()
+            .and_then(|m| m.iter().find(|(_, v)| !v.is_string()))
+        {
+            Some((name, _)) if e.to_string().starts_with("invalid type") => {
+                format!("argument `{name}` must be a string ({e})")
+            }
+            _ => e.to_string(),
+        }
+    })?;
+    // `new` of a revise may be empty: an empty `new` deletes the text.
+    if let Ok(Value::Object(fields)) = serde_json::to_value(&proposal) {
+        for (name, value) in fields {
+            if name != "new" && value.as_str().is_some_and(|s| s.trim().is_empty()) {
+                return Err(format!("argument `{name}` is required"));
+            }
+        }
+    }
+    Ok(proposal)
 }
 
 fn error_output(message: impl std::fmt::Display, trail: String) -> ToolOutput {
@@ -282,6 +367,11 @@ impl<'a> ToolRunner<'a> {
             ToolCall::ListDateKeys => self.list_date_keys().await,
             ToolCall::ReadNote { path, section } => self.read_note(path, section.as_deref()).await,
             ToolCall::RelatedNotes { path } => self.related_notes(path).await,
+            // The agent loop collects proposals itself; it never runs one.
+            ToolCall::Propose(_) => error_output(
+                "propose_action is not run as a read tool",
+                "Proposed an action".to_string(),
+            ),
         }
     }
 
@@ -524,7 +614,7 @@ fn section_matches(title: &str, wanted: &str) -> bool {
 
 /// A path or link target in comparison form: lowercase, no leading `/`, no
 /// `.md`.
-fn path_key(path: &str) -> String {
+pub(crate) fn path_key(path: &str) -> String {
     let lower = path.trim().to_lowercase();
     let trimmed = lower.trim_start_matches('/');
     trimmed.strip_suffix(".md").unwrap_or(trimmed).to_string()
@@ -736,6 +826,288 @@ mod tests {
     }
 
     #[test]
+    fn tool_specs_without_the_flag_has_four_tools() {
+        let names: Vec<_> = tool_specs(false).iter().map(|s| s.name).collect();
+        assert_eq!(
+            names,
+            ["search", "list_date_keys", "read_note", "related_notes"]
+        );
+    }
+
+    #[test]
+    fn tool_specs_with_the_flag_adds_propose_action() {
+        let names: Vec<_> = tool_specs(true).iter().map(|s| s.name).collect();
+        assert_eq!(names.len(), 5);
+        assert_eq!(names[4], "propose_action");
+    }
+
+    #[test]
+    fn the_propose_action_text_field_tells_the_model_to_quote_yaml_values_with_a_colon() {
+        // An unquoted value such as `summary: Mites: how to count them` breaks
+        // the whole YAML block, so the page reads as having no property.
+        let specs = tool_specs(true);
+        let propose = specs.iter().find(|s| s.name == "propose_action").unwrap();
+        let text = propose.schema["properties"]["text"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(
+            text.contains("put quotes around every value that has a colon"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn parse_call_reads_a_propose_action() {
+        let cases = [
+            (
+                json!({"kind": "create_note", "path": "a.md", "text": "hi"}),
+                Proposal::CreateNote {
+                    path: "a.md".into(),
+                    text: "hi".into(),
+                },
+            ),
+            (
+                json!({"kind": "append_note", "path": "a.md", "text": "hi"}),
+                Proposal::AppendNote {
+                    path: "a.md".into(),
+                    text: "hi".into(),
+                },
+            ),
+            (
+                json!({"kind": "rename_note", "from": "a.md", "to": "b.md"}),
+                Proposal::RenameNote {
+                    from: "a.md".into(),
+                    to: "b.md".into(),
+                },
+            ),
+            (
+                json!({"kind": "set_property", "path": "a.md", "key": "k", "value": "v"}),
+                Proposal::SetProperty {
+                    path: "a.md".into(),
+                    key: "k".into(),
+                    value: "v".into(),
+                },
+            ),
+            (
+                json!({"kind": "remove_property", "path": "a.md", "key": "k"}),
+                Proposal::RemoveProperty {
+                    path: "a.md".into(),
+                    key: "k".into(),
+                },
+            ),
+            (
+                json!({"kind": "add_to_list", "path": "a.md", "key": "sources", "item": "[[s]]"}),
+                Proposal::AddToList {
+                    path: "a.md".into(),
+                    key: "sources".into(),
+                    item: "[[s]]".into(),
+                },
+            ),
+        ];
+        for (args, want) in cases {
+            let ToolCall::Propose(got) = parse_call("propose_action", &args).unwrap() else {
+                panic!("not a proposal: {args}");
+            };
+            assert_eq!(got, want);
+        }
+    }
+
+    #[test]
+    fn parse_call_rejects_a_propose_action_with_a_missing_field() {
+        let err = parse_call(
+            "propose_action",
+            &json!({"kind": "rename_note", "from": "a.md"}),
+        )
+        .unwrap_err();
+        assert!(err.contains("missing field `to`"), "{err}");
+        let err = parse_call(
+            "propose_action",
+            &json!({"kind": "set_property", "path": "a.md", "key": "k"}),
+        )
+        .unwrap_err();
+        assert!(err.contains("missing field `value`"), "{err}");
+        let err = parse_call(
+            "propose_action",
+            &json!({"kind": "add_to_list", "path": "a.md", "key": "sources"}),
+        )
+        .unwrap_err();
+        assert!(err.contains("missing field `item`"), "{err}");
+        let err = parse_call("propose_action", &json!({})).unwrap_err();
+        assert!(err.contains("missing field `kind`"), "{err}");
+    }
+
+    #[test]
+    fn a_malformed_propose_action_gets_the_serde_error_that_names_the_problem() {
+        let err = |args: Value| parse_call("propose_action", &args).unwrap_err();
+        // Missing field: names the field.
+        let e = err(json!({"kind": "rename_note", "from": "a.md"}));
+        assert!(e.contains("missing field `to`"), "{e}");
+        // Missing kind.
+        let e = err(json!({"path": "a.md"}));
+        assert!(e.contains("kind"), "{e}");
+        // Unknown kind: names the kind and the valid ones.
+        let e = err(json!({"kind": "delete_note", "path": "a.md"}));
+        assert!(e.contains("unknown variant `delete_note`"), "{e}");
+        assert!(e.contains("create_note"), "{e}");
+        // Wrong type and null: still name the field.
+        let e = err(json!({"kind": "create_note", "path": 5, "text": "x"}));
+        assert!(e.contains("path"), "{e}");
+        let e = err(json!({"kind": "create_note", "path": "a.md", "text": null}));
+        assert!(e.contains("text"), "{e}");
+        // A blank required value is still refused, as before.
+        let e = err(json!({"kind": "create_note", "path": " ", "text": "x"}));
+        assert!(e.contains("`path`"), "{e}");
+    }
+
+    #[test]
+    fn every_kind_of_the_schema_is_a_proposal_variant() {
+        for kind in Proposal::KINDS {
+            let e = parse_call("propose_action", &json!({ "kind": kind }));
+            // A bare kind is a full proposal (stamp_sources) or lacks a field,
+            // never an unknown variant.
+            if let Err(e) = e {
+                assert!(!e.contains("unknown variant"), "{kind}: {e}");
+            }
+        }
+        // No wildcard arm: a new variant must name its kind here, and the
+        // kind must be listed in `KINDS`.
+        let kind_of = |p: &Proposal| match p {
+            Proposal::CreateNote { .. } => "create_note",
+            Proposal::AppendNote { .. } => "append_note",
+            Proposal::RenameNote { .. } => "rename_note",
+            Proposal::SetProperty { .. } => "set_property",
+            Proposal::RemoveProperty { .. } => "remove_property",
+            Proposal::ReviseNote { .. } => "revise_note",
+            Proposal::StampSources => "stamp_sources",
+            Proposal::AddToList { .. } => "add_to_list",
+        };
+        let s = String::new;
+        let every = [
+            Proposal::CreateNote {
+                path: s(),
+                text: s(),
+            },
+            Proposal::AppendNote {
+                path: s(),
+                text: s(),
+            },
+            Proposal::RenameNote { from: s(), to: s() },
+            Proposal::SetProperty {
+                path: s(),
+                key: s(),
+                value: s(),
+            },
+            Proposal::RemoveProperty {
+                path: s(),
+                key: s(),
+            },
+            Proposal::ReviseNote {
+                path: s(),
+                old: s(),
+                new: s(),
+            },
+            Proposal::StampSources,
+            Proposal::AddToList {
+                path: s(),
+                key: s(),
+                item: s(),
+            },
+        ];
+        let names: Vec<&str> = every.iter().map(kind_of).collect();
+        for name in &names {
+            assert!(Proposal::KINDS.contains(name), "{name} not in KINDS");
+        }
+        assert_eq!(names.len(), Proposal::KINDS.len());
+        let e = parse_call("propose_action", &json!({"kind": "nope"})).unwrap_err();
+        for kind in Proposal::KINDS {
+            assert!(e.contains(kind), "{kind} missing from {e}");
+        }
+    }
+
+    #[test]
+    fn a_revise_note_with_a_null_new_deletes_the_text() {
+        let ToolCall::Propose(got) = parse_call(
+            "propose_action",
+            &json!({"kind": "revise_note", "path": "a.md", "old": "x", "new": null}),
+        )
+        .unwrap() else {
+            panic!("not a proposal");
+        };
+        assert_eq!(
+            got,
+            Proposal::ReviseNote {
+                path: "a.md".into(),
+                old: "x".into(),
+                new: String::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn parse_call_reads_a_revise_note_and_a_stamp_sources() {
+        let ToolCall::Propose(got) = parse_call(
+            "propose_action",
+            &json!({"kind": "revise_note", "path": "a.md", "old": "x", "new": "y"}),
+        )
+        .unwrap() else {
+            panic!("not a proposal");
+        };
+        assert_eq!(
+            got,
+            Proposal::ReviseNote {
+                path: "a.md".into(),
+                old: "x".into(),
+                new: "y".into(),
+            }
+        );
+        let ToolCall::Propose(got) =
+            parse_call("propose_action", &json!({"kind": "stamp_sources"})).unwrap()
+        else {
+            panic!("not a proposal");
+        };
+        assert_eq!(got, Proposal::StampSources);
+    }
+
+    #[test]
+    fn a_revise_note_without_old_is_an_error_that_names_old() {
+        let err = parse_call(
+            "propose_action",
+            &json!({"kind": "revise_note", "path": "a.md", "new": "y"}),
+        )
+        .unwrap_err();
+        assert!(err.contains("missing field `old`"), "{err}");
+    }
+
+    #[test]
+    fn a_revise_note_with_an_empty_new_is_accepted() {
+        let ToolCall::Propose(got) = parse_call(
+            "propose_action",
+            &json!({"kind": "revise_note", "path": "a.md", "old": "x", "new": ""}),
+        )
+        .unwrap() else {
+            panic!("not a proposal");
+        };
+        assert_eq!(
+            got,
+            Proposal::ReviseNote {
+                path: "a.md".into(),
+                old: "x".into(),
+                new: String::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn parse_call_rejects_an_unknown_kind() {
+        let err = parse_call(
+            "propose_action",
+            &json!({"kind": "delete_note", "path": "a.md"}),
+        )
+        .unwrap_err();
+        assert!(err.contains("delete_note"), "{err}");
+    }
+
+    #[test]
     fn parse_call_rejects_bad_input() {
         assert!(parse_call("delete_everything", &json!({})).is_err());
         assert!(parse_call("search", &json!({})).is_err());
@@ -785,12 +1157,12 @@ mod tests {
 
     #[test]
     fn specs_name_the_four_tools() {
-        let names: Vec<_> = tool_specs().iter().map(|s| s.name).collect();
+        let names: Vec<_> = tool_specs(false).iter().map(|s| s.name).collect();
         assert_eq!(
             names,
             ["search", "list_date_keys", "read_note", "related_notes"]
         );
-        let specs = tool_specs();
+        let specs = tool_specs(false);
         for spec in &specs {
             assert_eq!(spec.schema["type"], "object", "{}", spec.name);
             assert!(spec.schema["properties"].is_object(), "{}", spec.name);

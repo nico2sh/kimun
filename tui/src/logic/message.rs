@@ -268,6 +268,23 @@ pub enum AskData {
     AnswerReady {
         turn_id: u64,
         result: Result<(String, Vec<crate::ask::AskSource>), String>,
+        /// The note actions the answer proposes, when it proposes any.
+        actions: Option<crate::ask::actions::ActionGroup>,
+        /// The notes a lint answer explains without a fix card, to link from
+        /// the answer. Empty for any other turn.
+        review: Vec<VaultPath>,
+    },
+    /// The outcome of running a confirmed action group: one entry per item that
+    /// ran, in order, ending at the first failure.
+    ActionsDone {
+        turn_id: u64,
+        results: Vec<(usize, Result<crate::ask::actions::ItemDone, String>)>,
+    },
+    /// What the start of an ingest found out about the vault: the first card,
+    /// or the note to read at once. `Err` is a plain message for the turn.
+    IngestStart {
+        turn_id: u64,
+        start: Result<crate::ask::ingest::IngestStart, String>,
     },
     /// The note text the source reader asked for. `None` = load failed.
     ReaderNote {
@@ -521,6 +538,12 @@ mod tests {
             AppMessage::Ask(AskData::AnswerReady {
                 turn_id: _,
                 result: _,
+                actions: _,
+                review: _,
+            }) => {}
+            AppMessage::Ask(AskData::ActionsDone {
+                turn_id: _,
+                results: _,
             }) => {}
             AppMessage::Ask(AskData::ReaderNote { path: _, text: _ }) => {}
             _ => {}
@@ -532,10 +555,21 @@ mod tests {
         let _ = AppMessage::Ask(AskData::AnswerReady {
             turn_id: 1,
             result: Ok(("answer".to_string(), vec![])),
+            actions: None,
+            review: Vec::new(),
+        });
+        let _ = AppMessage::Ask(AskData::ActionsDone {
+            turn_id: 3,
+            results: vec![
+                (0, Ok(crate::ask::actions::ItemDone::default())),
+                (1, Err("boom".to_string())),
+            ],
         });
         let _ = AppMessage::Ask(AskData::AnswerReady {
             turn_id: 2,
             result: Err("failed".to_string()),
+            actions: None,
+            review: Vec::new(),
         });
         let _ = AppMessage::Ask(AskData::ReaderNote {
             path: VaultPath::new("note.md"),

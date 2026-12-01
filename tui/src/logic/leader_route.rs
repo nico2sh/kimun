@@ -89,6 +89,8 @@ pub enum AskStep {
     Save,
     Regenerate,
     Source,
+    Lint,
+    Ingest,
 }
 
 /// An asynchronous leaf, run by [`jobs`].
@@ -262,6 +264,8 @@ pub fn route(action: LeaderAction, facts: &RouteFacts) -> LeaderRoute {
         A::AskSave => R::Ask(AskStep::Save),
         A::AskRegenerate => R::Ask(AskStep::Regenerate),
         A::AskSource => R::Ask(AskStep::Source),
+        A::AskLint => R::Ask(AskStep::Lint),
+        A::AskIngest => R::Ask(AskStep::Ingest),
 
         A::Palette => R::Overlay(OverlayOpen::CommandPalette),
         A::Help => R::Overlay(OverlayOpen::Cheatsheet),

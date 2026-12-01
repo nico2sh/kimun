@@ -10,6 +10,8 @@ use std::time::Duration;
 
 use kimun_core::{NoteVault, Severity, WikiDeclaration, WikiReport, WikiRule};
 
+use super::wiki_check::{check_within, is_explain_only, rule_counts};
+
 // The wire types live with the other request types of the server client.
 pub use crate::server_client::dto::{CheckSummary, Declaration, Finding, RuleCount, VaultContext};
 
@@ -58,22 +60,16 @@ fn cut_schema(text: String, max: usize) -> String {
 /// How early a finding goes in the summary. Findings that tell the model a
 /// page may be wrong come first, then the other problems, then notes.
 fn trust_rank(rule: WikiRule, severity: Severity) -> u8 {
-    match rule {
-        WikiRule::StalePage | WikiRule::SourceModified | WikiRule::MissingSource => 0,
-        _ if severity == Severity::Problem => 1,
-        _ => 2,
+    if is_explain_only(rule) {
+        0
+    } else if severity == Severity::Problem {
+        1
+    } else {
+        2
     }
 }
 
 fn summarize(report: &WikiReport) -> CheckSummary {
-    let mut counts: Vec<RuleCount> = Vec::new();
-    for finding in &report.findings {
-        let rule = finding.rule.as_str().to_string();
-        match counts.iter_mut().find(|c| c.rule == rule) {
-            Some(count) => count.count += 1,
-            None => counts.push(RuleCount { rule, count: 1 }),
-        }
-    }
     let mut findings: Vec<&kimun_core::WikiFinding> = report.findings.iter().collect();
     // The sort is stable, so the order of the report stays inside a group.
     findings.sort_by_key(|f| trust_rank(f.rule, f.severity));
@@ -86,7 +82,10 @@ fn summarize(report: &WikiReport) -> CheckSummary {
             path: f.path.to_string(),
         })
         .collect();
-    CheckSummary { counts, findings }
+    CheckSummary {
+        counts: rule_counts(report),
+        findings,
+    }
 }
 
 /// Build the context of a vault. It gives `None` when the vault is no wiki
@@ -99,18 +98,10 @@ pub async fn build(vault: &NoteVault, check_limit: Duration) -> Option<BuiltCont
         .await
         .ok()
         .map(|text| cut_schema(text, MAX_SCHEMA_CHARS));
-    let checker = vault.clone();
-    let task = tokio::spawn(async move { checker.wiki_check().await });
-    // Dropping a JoinHandle does not stop its task, so keep a way to abort it.
-    let abort = task.abort_handle();
-    let check = match tokio::time::timeout(check_limit, task).await {
-        Ok(Ok(Ok(report))) => Some(summarize(&report)),
-        Ok(_) => None,
-        Err(_) => {
-            abort.abort();
-            None
-        }
-    };
+    let check = check_within(vault, check_limit)
+        .await
+        .ok()
+        .map(|report| summarize(&report));
     let context = VaultContext {
         declaration: Declaration {
             sources: declaration.sources_path().to_string(),

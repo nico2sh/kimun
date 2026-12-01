@@ -2691,6 +2691,11 @@ impl Workspace {
     pub(super) fn index_rebuilt(&mut self, cx: &mut Context<Self>) {
         self.refresh_note_counts();
         self.invalidate_views(cx);
+        // An apply of the wiki declaration lands here: ASK's Lint button
+        // follows the declaration.
+        if let Some(ask) = self.ask.clone() {
+            ask.update(cx, |ask, cx| ask.refresh_wiki(cx));
+        }
         if let Some(files) = self.files.clone() {
             files.update(cx, |pane, cx| {
                 let dir = pane.current_dir().clone();

@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 use kimun_core::nfs::VaultPath;
+use kimun_notes::ask::actions::{GroupState, ItemState};
 use kimun_notes::ask::{TurnStatus, citations, save};
 use kimun_notes::keys::leader::LeaderAction;
 use kimun_notes::logic::layout::{Panel, Side};
@@ -25,15 +26,17 @@ use kimun_notes::logic::message::{AppMessage, AskData, FileOp};
 use kimun_notes::logic::nav::DrawerView;
 use kimun_notes::rag::RagStatus;
 use kimun_notes::server_client::{
-    AnswerResult, ChunkResult, ContextSize, QueryTransport, RagClient, RagError,
+    AnswerOptions, AnswerResult, ChunkResult, ContextSize, ProposedAction, QueryTransport,
+    RagClient, RagError,
 };
 use tokio::runtime::Runtime;
 
 use super::ask::{
     ASK_ID, AskView, BACK_ID, COMPOSER_DISABLED, COMPOSER_ID, COMPOSER_LABEL_ID, COMPOSER_TITLE,
-    COPIED, COPY_ID, LineKind, NEW_ID, REGENERATE_ID, RunStyle, SAVE_ID, SEND_ID, SOURCES_PART_ID,
-    SOURCES_TOGGLE_ID, THINKING, TURNS_ID, ZOOM_ID, answer_lines, turn_answer_id, turn_element_id,
-    turn_status_id,
+    COPIED, COPY_ID, INGEST_ID, LINT_ID, LineKind, NEW_ID, REGENERATE_ID, RunStyle, SAVE_ID,
+    SEND_ID, SOURCES_PART_ID, SOURCES_TOGGLE_ID, THINKING, TURNS_ID, ZOOM_ID, answer_lines,
+    card_confirm_id, card_dismiss_id, card_hidden_id, card_id, card_row_id, turn_answer_id,
+    turn_element_id, turn_status_id,
 };
 use super::ask_sources::READER_ID;
 use super::files::row_id;
@@ -74,13 +77,20 @@ type Asked = Vec<(String, Vec<(String, String)>)>;
 /// Answers each question with the next queued reply (else [`ANSWER`]),
 /// citing `a.md`; records what was asked.
 #[derive(Default)]
-struct Stub {
+pub(super) struct Stub {
     replies: Mutex<VecDeque<Result<String, String>>>,
     asked: Mutex<Asked>,
+    /// The proposals (and the dropped count) of the next answers that may
+    /// propose, one entry for each.
+    proposals: Mutex<VecDeque<(Vec<ProposedAction>, usize)>>,
+    /// The `allow_actions` flag of each question.
+    flags: Mutex<Vec<bool>>,
+    /// Whether each question came with a lint report.
+    lints: Mutex<Vec<bool>>,
 }
 
 impl Stub {
-    fn with(replies: Vec<Result<&str, &str>>) -> Arc<Self> {
+    pub(super) fn with(replies: Vec<Result<&str, &str>>) -> Arc<Self> {
         Arc::new(Self {
             replies: Mutex::new(
                 replies
@@ -89,10 +99,29 @@ impl Stub {
                     .collect(),
             ),
             asked: Mutex::default(),
+            ..Self::default()
         })
     }
 
-    fn asked(&self) -> Asked {
+    /// A stub whose answers each propose `proposals` and report `dropped`.
+    fn proposing(proposals: Vec<ProposedAction>, dropped: usize) -> Arc<Self> {
+        let stub = Self::default();
+        stub.proposals
+            .lock()
+            .unwrap()
+            .push_back((proposals, dropped));
+        Arc::new(stub)
+    }
+
+    fn flags(&self) -> Vec<bool> {
+        self.flags.lock().unwrap().clone()
+    }
+
+    fn lints(&self) -> Vec<bool> {
+        self.lints.lock().unwrap().clone()
+    }
+
+    pub(super) fn asked(&self) -> Asked {
         self.asked.lock().unwrap().clone()
     }
 }
@@ -136,9 +165,30 @@ impl QueryTransport for Stub {
                     ordinal: 1,
                 }],
                 trail: vec![],
+                proposals: vec![],
+                proposals_dropped: 0,
             }),
             Err(e) => Err(RagError::Protocol(e)),
         }
+    }
+
+    async fn ask_with_context(
+        &self,
+        query: &str,
+        history: &[(String, String)],
+        context_size: Option<ContextSize>,
+        options: AnswerOptions<'_>,
+    ) -> Result<AnswerResult, RagError> {
+        self.flags.lock().unwrap().push(options.allow_actions);
+        self.lints.lock().unwrap().push(options.lint.is_some());
+        let mut result = self.ask(query, history, context_size).await?;
+        if options.allow_actions
+            && let Some((proposals, dropped)) = self.proposals.lock().unwrap().pop_front()
+        {
+            result.proposals = proposals;
+            result.proposals_dropped = dropped;
+        }
+        Ok(result)
     }
 }
 
@@ -147,7 +197,21 @@ impl QueryTransport for Stub {
 /// A vault holding [`NOTES`], started on `a.md`, indexed; the Thread asks
 /// `stub` once the server can answer, which it now can.
 fn ready(cx: &mut TestAppContext, rt: &Runtime, stub: Arc<Stub>) -> (TestVault, Started) {
+    ready_with(cx, rt, stub, false)
+}
+
+/// [`ready`], the vault declaring a wiki first when `wiki`.
+pub(super) fn ready_with(
+    cx: &mut TestAppContext,
+    rt: &Runtime,
+    stub: Arc<Stub>,
+    wiki: bool,
+) -> (TestVault, Started) {
     let v = rt.block_on(test_vault(NOTES, &[]));
+    if wiki {
+        rt.block_on(v.vault.wiki_init(kimun_core::WikiInitOptions::default()))
+            .unwrap();
+    }
     let started = open_started(
         cx,
         vault_start(&v, FirstNote::Note(path("a.md"))),
@@ -175,7 +239,7 @@ fn status(s: &Started, status: RagStatus, cx: &mut TestAppContext) {
     cx.run_until_parked();
 }
 
-fn view(s: &Started, cx: &TestAppContext) -> Entity<AskView> {
+pub(super) fn view(s: &Started, cx: &TestAppContext) -> Entity<AskView> {
     cx.read(|cx| {
         s.workspace
             .read(cx)
@@ -186,7 +250,7 @@ fn view(s: &Started, cx: &TestAppContext) -> Entity<AskView> {
 }
 
 /// Whether the turn `id`'s answer is drawn (made when it landed).
-fn drawn(s: &Started, id: u64, cx: &TestAppContext) -> bool {
+pub(super) fn drawn(s: &Started, id: u64, cx: &TestAppContext) -> bool {
     let view = view(s, cx);
     cx.read(|cx| view.read(cx).has_drawn_answer(id))
 }
@@ -196,12 +260,12 @@ fn has_client(s: &Started, cx: &TestAppContext) -> bool {
     cx.read(|cx| view.read(cx).has_client())
 }
 
-fn shown(s: &Started, cx: &TestAppContext) -> bool {
+pub(super) fn shown(s: &Started, cx: &TestAppContext) -> bool {
     cx.read(|cx| s.workspace.read(cx).ask_shown())
 }
 
 /// The turns: question, and the answer, `…` while pending, or the error.
-fn turns(s: &Started, cx: &TestAppContext) -> Vec<(String, String)> {
+pub(super) fn turns(s: &Started, cx: &TestAppContext) -> Vec<(String, String)> {
     let view = view(s, cx);
     cx.read(|cx| {
         view.read(cx)
@@ -230,7 +294,7 @@ fn selected(s: &Started, cx: &TestAppContext) -> Option<String> {
     })
 }
 
-fn turn_ids(s: &Started, cx: &TestAppContext) -> Vec<u64> {
+pub(super) fn turn_ids(s: &Started, cx: &TestAppContext) -> Vec<u64> {
     let view = view(s, cx);
     cx.read(|cx| {
         view.read(cx)
@@ -242,23 +306,23 @@ fn turn_ids(s: &Started, cx: &TestAppContext) -> Vec<u64> {
     })
 }
 
-fn pending(s: &Started, cx: &TestAppContext) -> bool {
+pub(super) fn pending(s: &Started, cx: &TestAppContext) -> bool {
     turns(s, cx).iter().any(|(_, state)| state == "…")
 }
 
-fn press(s: &Started, key: &str, cx: &mut TestAppContext) {
+pub(super) fn press(s: &Started, key: &str, cx: &mut TestAppContext) {
     cx.update_window(s.handle, |_, window, cx| window.press(key, cx))
         .unwrap();
     cx.run_until_parked();
 }
 
-fn type_in(s: &Started, text: &str, cx: &mut TestAppContext) {
+pub(super) fn type_in(s: &Started, text: &str, cx: &mut TestAppContext) {
     cx.update_window(s.handle, |_, window, cx| window.input(text, cx))
         .unwrap();
     cx.run_until_parked();
 }
 
-fn click(s: &Started, id: impl Into<gpui_kit::SharedString>, cx: &mut TestAppContext) {
+pub(super) fn click(s: &Started, id: impl Into<gpui_kit::SharedString>, cx: &mut TestAppContext) {
     let id = id.into();
     cx.update_window(s.handle, |_, window, cx| {
         window.render_frame(cx);
@@ -320,7 +384,7 @@ fn ask(s: &Started, rt: &Runtime, question: &str, cx: &mut TestAppContext) {
     drive(rt, cx, |cx| !pending(s, cx));
 }
 
-fn leader(s: &Started, action: LeaderAction, cx: &mut TestAppContext) {
+pub(super) fn leader(s: &Started, action: LeaderAction, cx: &mut TestAppContext) {
     send(s, AppMessage::ExecuteLeaderAction(action), cx);
     cx.run_until_parked();
 }
@@ -331,7 +395,11 @@ fn slot_views(s: &Started, side: Side, cx: &TestAppContext) -> Vec<DrawerView> {
 }
 
 /// Whether the element `id` is drawn in a fresh frame.
-fn drawn_el(s: &Started, id: impl Into<gpui_kit::ElementId>, cx: &mut TestAppContext) -> bool {
+pub(super) fn drawn_el(
+    s: &Started,
+    id: impl Into<gpui_kit::ElementId>,
+    cx: &mut TestAppContext,
+) -> bool {
     let id = id.into();
     cx.update_window(s.handle, |_, window, cx| {
         window.render_frame(cx);
@@ -542,6 +610,8 @@ fn a_stale_answer_is_dropped(cx: &mut TestAppContext) {
         AppMessage::Ask(AskData::AnswerReady {
             turn_id,
             result: Ok(("stale".to_string(), Vec::new())),
+            actions: None,
+            review: Vec::new(),
         })
     };
     send(&started, stale(id + 99), cx);
@@ -1286,4 +1356,608 @@ fn the_doors_say_why_while_the_server_cannot_answer(cx: &mut TestAppContext) {
     assert_eq!(started.flash(cx).as_deref(), Some(NO_LLM));
     assert!(!shown(&started, cx));
     assert!(open_note(&started, cx).is_some_and(|n| n.is_like(&path("a.md"))));
+}
+
+// ---- The Action group card -------------------------------------------------------
+
+fn create(p: &str, text: &str) -> ProposedAction {
+    ProposedAction::CreateNote {
+        path: p.to_string(),
+        text: text.to_string(),
+    }
+}
+
+/// The state of the group of the turn `id`.
+pub(super) fn group_state(s: &Started, id: u64, cx: &TestAppContext) -> Option<GroupState> {
+    let view = view(s, cx);
+    cx.read(|cx| {
+        view.read(cx)
+            .thread()
+            .turns()
+            .iter()
+            .find(|t| t.id == id)
+            .and_then(|t| t.actions.as_ref().map(|g| g.state))
+    })
+}
+
+fn item_states(s: &Started, id: u64, cx: &TestAppContext) -> Vec<ItemState> {
+    let view = view(s, cx);
+    cx.read(|cx| {
+        view.read(cx)
+            .thread()
+            .turns()
+            .iter()
+            .find(|t| t.id == id)
+            .and_then(|t| t.actions.as_ref())
+            .map(|g| g.items.iter().map(|i| i.state.clone()).collect())
+            .unwrap_or_default()
+    })
+}
+
+fn ticks(s: &Started, id: u64, cx: &TestAppContext) -> Vec<bool> {
+    let view = view(s, cx);
+    cx.read(|cx| {
+        view.read(cx)
+            .thread()
+            .turns()
+            .iter()
+            .find(|t| t.id == id)
+            .and_then(|t| t.actions.as_ref())
+            .map(|g| g.items.iter().map(|i| i.ticked).collect())
+            .unwrap_or_default()
+    })
+}
+
+/// A started vault whose one question is answered with `stub`, the turn list
+/// holding the keyboard. Returns the turn's id.
+fn with_card(cx: &mut TestAppContext, rt: &Runtime, stub: Arc<Stub>) -> (TestVault, Started, u64) {
+    let (v, s) = ready(cx, rt, stub);
+    ask(&s, rt, "what next", cx);
+    press(&s, "escape", cx);
+    assert!(focused(&s, TURNS_ID, cx));
+    let id = turn_ids(&s, cx)[0];
+    (v, s, id)
+}
+
+fn finished(s: &Started, id: u64, cx: &TestAppContext) -> bool {
+    group_state(s, id, cx) == Some(GroupState::Finished)
+}
+
+#[gpui_kit::test]
+fn an_answer_with_a_group_draws_a_card_with_rows_and_both_buttons(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::proposing(vec![create("c1.md", "one"), create("c2.md", "two")], 0);
+    let (_v, s, id) = with_card(cx, &rt, stub);
+    assert!(drawn_el(&s, card_id(id), cx));
+    for index in 0..2 {
+        let row = label(&s, card_row_id(id, index), cx).expect("row is drawn");
+        assert!(row.contains(&format!("c{}", index + 1)), "{row}");
+    }
+    assert!(drawn_el(&s, card_confirm_id(id), cx));
+    assert!(drawn_el(&s, card_dismiss_id(id), cx));
+    assert!(!drawn_el(&s, card_hidden_id(id), cx));
+}
+
+#[gpui_kit::test]
+fn a_card_with_no_item_shows_the_hidden_count_and_only_dismiss(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::proposing(vec![], 2);
+    let (_v, s, id) = with_card(cx, &rt, stub);
+    let note = label(&s, card_hidden_id(id), cx).expect("hidden count is drawn");
+    assert!(note.contains("2 proposed items are hidden"), "{note}");
+    assert!(!drawn_el(&s, card_confirm_id(id), cx));
+    assert!(drawn_el(&s, card_dismiss_id(id), cx));
+    // `c` has nothing to confirm.
+    press(&s, "c", cx);
+    assert_eq!(group_state(&s, id, cx), Some(GroupState::Open));
+}
+
+#[gpui_kit::test]
+fn a_digit_toggles_its_row_and_c_confirms_only_ticked_rows(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::proposing(vec![create("c1.md", "one"), create("c2.md", "two")], 0);
+    let (v, s, id) = with_card(cx, &rt, stub);
+    assert_eq!(ticks(&s, id, cx), [true, true]);
+    press(&s, "2", cx);
+    assert_eq!(ticks(&s, id, cx), [true, false]);
+    press(&s, "2", cx);
+    assert_eq!(ticks(&s, id, cx), [true, true]);
+    press(&s, "2", cx);
+    press(&s, "9", cx); // no such row
+    assert_eq!(ticks(&s, id, cx), [true, false]);
+    press(&s, "c", cx);
+    drive(&rt, cx, |cx| finished(&s, id, cx));
+    assert_eq!(
+        item_states(&s, id, cx),
+        [ItemState::Done, ItemState::NotRun]
+    );
+    assert_eq!(disk(&rt, &v, &path("c1.md")).trim(), "one");
+}
+
+#[gpui_kit::test]
+fn clicking_a_row_toggles_it_and_clicking_confirm_runs_the_group(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::proposing(vec![create("c1.md", "one"), create("c2.md", "two")], 0);
+    let (_v, s, id) = with_card(cx, &rt, stub);
+    click(&s, card_row_id(id, 0), cx);
+    assert_eq!(ticks(&s, id, cx), [false, true]);
+    click(&s, card_confirm_id(id), cx);
+    drive(&rt, cx, |cx| finished(&s, id, cx));
+    assert_eq!(
+        item_states(&s, id, cx),
+        [ItemState::NotRun, ItemState::Done]
+    );
+}
+
+#[gpui_kit::test]
+fn a_second_confirm_sends_no_second_job(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::proposing(
+        vec![ProposedAction::AppendNote {
+            path: "a.md".to_string(),
+            text: "\nmore".to_string(),
+        }],
+        0,
+    );
+    let (v, s, id) = with_card(cx, &rt, stub);
+    press(&s, "c", cx);
+    assert_eq!(group_state(&s, id, cx), Some(GroupState::Running));
+    // The running card has no button left, and `c` is not taken.
+    press(&s, "c", cx);
+    assert!(!drawn_el(&s, card_confirm_id(id), cx));
+    drive(&rt, cx, |cx| finished(&s, id, cx));
+    assert_eq!(disk(&rt, &v, &path("a.md")).matches("more").count(), 1);
+}
+
+#[gpui_kit::test]
+fn x_and_dismiss_close_the_card(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::proposing(vec![create("c1.md", "one")], 0);
+    let (_v, s, id) = with_card(cx, &rt, stub.clone());
+    press(&s, "x", cx);
+    assert_eq!(group_state(&s, id, cx), Some(GroupState::Dismissed));
+    assert!(!drawn_el(&s, card_id(id), cx));
+    stub.proposals
+        .lock()
+        .unwrap()
+        .push_back((vec![create("c2.md", "two")], 0));
+    type_in_turn(&s, &rt, "again", cx);
+    let second = turn_ids(&s, cx)[1];
+    assert!(drawn_el(&s, card_id(second), cx));
+    click(&s, card_dismiss_id(second), cx);
+    assert_eq!(group_state(&s, second, cx), Some(GroupState::Dismissed));
+    assert!(!drawn_el(&s, card_id(second), cx));
+}
+
+/// A second question, asked from the turn list.
+fn type_in_turn(s: &Started, rt: &Runtime, question: &str, cx: &mut TestAppContext) {
+    press(s, "i", cx);
+    type_in(s, question, cx);
+    press(s, "enter", cx);
+    drive(rt, cx, |cx| !pending(s, cx));
+    press(s, "escape", cx);
+}
+
+#[gpui_kit::test]
+fn card_keys_do_nothing_without_an_open_card(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::with(vec![]);
+    let (_v, s, id) = with_card(cx, &rt, stub);
+    let before = turns(&s, cx);
+    for key in ["1", "c", "x"] {
+        press(&s, key, cx);
+    }
+    assert_eq!(group_state(&s, id, cx), None);
+    assert_eq!(turns(&s, cx), before);
+    assert!(!drawn_el(&s, card_id(id), cx));
+}
+
+#[gpui_kit::test]
+fn a_finished_run_shows_done_failed_and_not_run(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::proposing(
+        vec![
+            create("c1.md", "one"),
+            ProposedAction::RenameNote {
+                from: "nothing-here.md".to_string(),
+                to: "elsewhere.md".to_string(),
+            },
+            create("c3.md", "three"),
+        ],
+        0,
+    );
+    let (_v, s, id) = with_card(cx, &rt, stub);
+    press(&s, "c", cx);
+    drive(&rt, cx, |cx| finished(&s, id, cx));
+    let row = |index, cx: &mut TestAppContext| label(&s, card_row_id(id, index), cx).unwrap();
+    assert!(row(0, cx).ends_with("done"), "{}", row(0, cx));
+    assert!(row(1, cx).contains("failed: "), "{}", row(1, cx));
+    assert!(row(2, cx).ends_with("not run"), "{}", row(2, cx));
+    assert!(!drawn_el(&s, card_confirm_id(id), cx));
+    assert!(!drawn_el(&s, card_dismiss_id(id), cx));
+}
+
+#[gpui_kit::test]
+fn a_finished_run_reloads_the_open_note(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::proposing(
+        vec![ProposedAction::AppendNote {
+            path: "a.md".to_string(),
+            text: "\nmore".to_string(),
+        }],
+        0,
+    );
+    let (_v, s, id) = with_card(cx, &rt, stub);
+    assert_eq!(s.text(cx), "alpha");
+    press(&s, "c", cx);
+    drive(&rt, cx, |cx| finished(&s, id, cx));
+    drive(&rt, cx, |cx| s.text(cx).contains("more"));
+}
+
+#[gpui_kit::test]
+fn regenerate_is_blocked_while_a_group_runs(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::proposing(vec![create("c1.md", "one")], 0);
+    let (_v, s, id) = with_card(cx, &rt, stub.clone());
+    press(&s, "c", cx);
+    assert_eq!(group_state(&s, id, cx), Some(GroupState::Running));
+    let view = view(&s, cx);
+    assert!(!cx.read(|cx| view.read(cx).actions(cx).regenerate));
+    press(&s, "r", cx);
+    assert_eq!(turns(&s, cx)[0].1, ANSWER, "the turn is not rewound");
+    drive(&rt, cx, |cx| finished(&s, id, cx));
+    assert_eq!(stub.asked().len(), 1);
+    assert!(cx.read(|cx| view.read(cx).actions(cx).regenerate));
+}
+
+/// New while a group runs would drop the turn that sends the reload of the
+/// changed notes: the button is off with the busy tooltip, and the leaf
+/// flashes the busy message.
+#[gpui_kit::test]
+fn new_is_refused_while_a_group_runs(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::proposing(vec![create("c1.md", "one")], 0);
+    let (_v, s, id) = with_card(cx, &rt, stub);
+    press(&s, "c", cx);
+    assert_eq!(group_state(&s, id, cx), Some(GroupState::Running));
+    let view = view(&s, cx);
+    let actions = cx.read(|cx| view.read(cx).actions(cx));
+    assert!(!actions.new);
+    assert_eq!(actions.new_tip, Some(super::ask::BUSY));
+    leader(&s, LeaderAction::AskNew, cx);
+    assert_eq!(turn_ids(&s, cx), vec![id], "the thread is kept");
+    assert_eq!(s.flash(cx).as_deref(), Some(super::ask::BUSY));
+    drive(&rt, cx, |cx| finished(&s, id, cx));
+    assert!(cx.read(|cx| view.read(cx).actions(cx).new));
+}
+
+#[gpui_kit::test]
+fn the_ask_job_allows_actions(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::with(vec![]);
+    let (_v, _s, _id) = with_card(cx, &rt, stub.clone());
+    assert_eq!(stub.flags(), [true]);
+}
+
+// ---- Lint wiki -----------------------------------------------------------------
+
+/// The plain message of a vault with no wiki (the terminal app's words).
+const NO_WIKI: &str = "This vault has no wiki. Lint needs a wiki.";
+
+/// Whether every wiki read of the view has landed.
+fn wiki_settled(s: &Started, cx: &TestAppContext) -> bool {
+    view(s, cx).read_with(cx, |view, _| view.wiki_settled())
+}
+
+/// Drive until the wiki reads have landed.
+pub(super) fn settle_wiki(s: &Started, rt: &Runtime, cx: &mut TestAppContext) {
+    drive(rt, cx, |cx| wiki_settled(s, cx));
+}
+
+/// Show the view and let the wiki read settle.
+pub(super) fn open_view(s: &Started, rt: &Runtime, cx: &mut TestAppContext) {
+    press(s, "f6", cx);
+    drive(rt, cx, |cx| shown(s, cx));
+    settle_wiki(s, rt, cx);
+}
+
+/// The Lint wiki button shows only in a vault that declares a wiki.
+#[gpui_kit::test]
+fn lint_wiki_shows_only_in_a_wiki_vault(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, plain) = ready_with(cx, &rt, Stub::with(Vec::new()), false);
+    open_view(&plain, &rt, cx);
+    assert!(!drawn_el(&plain, LINT_ID, cx));
+    let (_w, wiki) = ready_with(cx, &rt, Stub::with(Vec::new()), true);
+    open_view(&wiki, &rt, cx);
+    assert!(drawn_el(&wiki, LINT_ID, cx));
+}
+
+/// A click starts a Lint turn: it shows `Lint wiki` and the server gets a
+/// lint report.
+#[gpui_kit::test]
+fn clicking_lint_wiki_starts_a_lint_turn(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::with(Vec::new());
+    let (_v, started) = ready_with(cx, &rt, stub.clone(), true);
+    open_view(&started, &rt, cx);
+    click(&started, LINT_ID, cx);
+    drive(&rt, cx, |cx| {
+        !turns(&started, cx).is_empty() && !pending(&started, cx)
+    });
+    assert_eq!(turns(&started, cx)[0].0, "Lint wiki");
+    assert_eq!(stub.lints(), [true]);
+}
+
+/// Typing the word `lint` in a wiki vault starts a typed Lint turn (the
+/// terminal app's rule), not a normal question.
+#[gpui_kit::test]
+fn typing_lint_in_a_wiki_vault_starts_a_lint_turn(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::with(Vec::new());
+    let (_v, started) = ready_with(cx, &rt, stub.clone(), true);
+    open_view(&started, &rt, cx);
+    type_in(&started, "lint", cx);
+    press(&started, "enter", cx);
+    drive(&rt, cx, |cx| {
+        !turns(&started, cx).is_empty() && !pending(&started, cx)
+    });
+    assert_eq!(turns(&started, cx)[0].0, "lint");
+    assert_eq!(stub.lints(), [true]);
+}
+
+/// A sentence with the word `lint` in it stays a normal question.
+#[gpui_kit::test]
+fn a_sentence_with_lint_in_it_stays_a_normal_question(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::with(Vec::new());
+    let (_v, started) = ready_with(cx, &rt, stub.clone(), true);
+    open_view(&started, &rt, cx);
+    type_in(&started, "lint the wiki", cx);
+    press(&started, "enter", cx);
+    drive(&rt, cx, |cx| {
+        !turns(&started, cx).is_empty() && !pending(&started, cx)
+    });
+    assert_eq!(turns(&started, cx)[0].0, "lint the wiki");
+    assert_eq!(stub.lints(), [false]);
+}
+
+/// The lint leaf while a turn runs says the same as the ingest leaf.
+#[gpui_kit::test]
+fn the_lint_leaf_while_a_turn_runs_says_busy(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, started) = ready_with(cx, &rt, Stub::with(Vec::new()), true);
+    open_view(&started, &rt, cx);
+    type_in(&started, "why?", cx);
+    press(&started, "enter", cx);
+    assert!(pending(&started, cx));
+    leader(&started, LeaderAction::AskLint, cx);
+    assert_eq!(started.flash(cx).as_deref(), Some(super::ask::BUSY));
+    drive(&rt, cx, |cx| !pending(&started, cx));
+}
+
+/// The leader leaf `a l` runs the same code as the button.
+#[gpui_kit::test]
+fn the_lint_leaf_starts_a_lint_turn(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::with(Vec::new());
+    let (_v, started) = ready_with(cx, &rt, stub.clone(), true);
+    leader(&started, LeaderAction::AskLint, cx);
+    drive(&rt, cx, |cx| {
+        shown(&started, cx) && !turns(&started, cx).is_empty() && !pending(&started, cx)
+    });
+    settle_wiki(&started, &rt, cx);
+    assert_eq!(turns(&started, cx)[0].0, "Lint wiki");
+    assert_eq!(stub.lints(), [true]);
+}
+
+/// In a vault without a wiki the leaf starts nothing and says why.
+#[gpui_kit::test]
+fn the_lint_leaf_in_a_plain_vault_shows_the_plain_message(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::with(Vec::new());
+    let (_v, started) = ready_with(cx, &rt, stub.clone(), false);
+    leader(&started, LeaderAction::AskLint, cx);
+    drive(&rt, cx, |cx| started.flash(cx).is_some());
+    assert_eq!(started.flash(cx).as_deref(), Some(NO_WIKI));
+    assert!(turns(&started, cx).is_empty());
+    assert!(stub.asked().is_empty());
+}
+
+/// A wiki declared after the view opened is found when lint is asked for
+/// (the leaf reads the declaration again).
+#[gpui_kit::test]
+fn a_wiki_declared_after_opening_is_found_when_lint_is_asked(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::with(Vec::new());
+    let (v, started) = ready_with(cx, &rt, stub.clone(), false);
+    open_view(&started, &rt, cx);
+    assert!(!drawn_el(&started, LINT_ID, cx));
+    rt.block_on(v.vault.wiki_init(kimun_core::WikiInitOptions::default()))
+        .unwrap();
+    leader(&started, LeaderAction::AskLint, cx);
+    drive(&rt, cx, |cx| {
+        !turns(&started, cx).is_empty() && !pending(&started, cx)
+    });
+    assert_eq!(turns(&started, cx)[0].0, "Lint wiki");
+    assert_eq!(stub.lints(), [true]);
+    assert!(started.flash(cx).as_deref() != Some(NO_WIKI));
+    // The request found the wiki, so the button shows now.
+    settle_wiki(&started, &rt, cx);
+    assert!(drawn_el(&started, LINT_ID, cx));
+}
+
+/// While a turn waits for its answer the button is disabled.
+#[gpui_kit::test]
+fn lint_wiki_is_disabled_while_a_turn_runs(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, started) = ready_with(cx, &rt, Stub::with(Vec::new()), true);
+    open_view(&started, &rt, cx);
+    let disabled = |cx: &mut TestAppContext| {
+        cx.update_window(started.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.find(LINT_ID).disabled()
+        })
+        .unwrap()
+    };
+    assert_ne!(disabled(cx), Some(true));
+    type_in(&started, "why?", cx);
+    press(&started, "enter", cx);
+    // Before the runtime runs, the answer has not landed.
+    assert!(pending(&started, cx));
+    assert_eq!(disabled(cx), Some(true));
+    drive(&rt, cx, |cx| !pending(&started, cx));
+    assert_ne!(disabled(cx), Some(true));
+}
+
+/// A wiki applied in Preferences (the window's views load again) shows the
+/// button without the user asking for lint.
+#[gpui_kit::test]
+fn a_wiki_applied_in_preferences_shows_the_button(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (v, started) = ready_with(cx, &rt, Stub::with(Vec::new()), false);
+    open_view(&started, &rt, cx);
+    assert!(!drawn_el(&started, LINT_ID, cx));
+    rt.block_on(v.vault.wiki_init(kimun_core::WikiInitOptions::default()))
+        .unwrap();
+    // The handler of `PreferencesEvent::Reindexed`.
+    started.workspace.update(cx, |w, cx| w.index_rebuilt(cx));
+    settle_wiki(&started, &rt, cx);
+    assert!(drawn_el(&started, LINT_ID, cx));
+}
+
+/// Showing the view again reads the declaration again, so a wiki made by
+/// other means appears too.
+#[gpui_kit::test]
+fn showing_the_view_again_finds_a_wiki_made_meanwhile(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (v, started) = ready_with(cx, &rt, Stub::with(Vec::new()), false);
+    open_view(&started, &rt, cx);
+    assert!(!drawn_el(&started, LINT_ID, cx));
+    rt.block_on(v.vault.wiki_init(kimun_core::WikiInitOptions::default()))
+        .unwrap();
+    leader(&started, LeaderAction::AskFocus, cx);
+    settle_wiki(&started, &rt, cx);
+    assert!(drawn_el(&started, LINT_ID, cx));
+}
+
+// ---- Ingest --------------------------------------------------------------------
+
+/// The Ingest button shows in every vault, wiki or not.
+#[gpui_kit::test]
+fn the_ingest_button_shows_in_a_plain_vault_and_in_a_wiki_vault(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, plain) = ready_with(cx, &rt, Stub::with(Vec::new()), false);
+    open_view(&plain, &rt, cx);
+    assert!(drawn_el(&plain, INGEST_ID, cx));
+    let (_w, wiki) = ready_with(cx, &rt, Stub::with(Vec::new()), true);
+    open_view(&wiki, &rt, cx);
+    assert!(drawn_el(&wiki, INGEST_ID, cx));
+}
+
+/// While a turn waits for its answer the button is disabled, and a click
+/// opens nothing.
+#[gpui_kit::test]
+fn ingest_is_disabled_while_a_turn_runs(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, started) = ready_with(cx, &rt, Stub::with(Vec::new()), false);
+    open_view(&started, &rt, cx);
+    let disabled = |cx: &mut TestAppContext| {
+        cx.update_window(started.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.find(INGEST_ID).disabled()
+        })
+        .unwrap()
+    };
+    assert_ne!(disabled(cx), Some(true));
+    type_in(&started, "why?", cx);
+    press(&started, "enter", cx);
+    assert!(pending(&started, cx));
+    assert_eq!(disabled(cx), Some(true));
+    click(&started, INGEST_ID, cx);
+    assert_eq!(started.shown_modal(cx), None);
+    drive(&rt, cx, |cx| !pending(&started, cx));
+    assert_ne!(disabled(cx), Some(true));
+}
+
+/// Confirming the save card (here: a note copied into the sources of a
+/// wiki) starts the follow-up turn, as in the terminal app.
+#[gpui_kit::test]
+fn confirming_the_save_card_starts_the_follow_up_turn(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::with(Vec::new());
+    let (_v, s) = ready_with(cx, &rt, stub.clone(), true);
+    open_view(&s, &rt, cx);
+    click(&s, INGEST_ID, cx);
+    type_in(&s, "a.md", cx);
+    super::ingest_entry_tests::rows(&s, &rt, cx);
+    press(&s, "enter", cx);
+    drive(&rt, cx, |cx| {
+        !turn_ids(&s, cx).is_empty() && !pending(&s, cx)
+    });
+    let id = turn_ids(&s, cx)[0];
+    assert_eq!(group_state(&s, id, cx), Some(GroupState::Open));
+    assert!(stub.asked().is_empty(), "the card comes first");
+    click(&s, card_confirm_id(id), cx);
+    drive(&rt, cx, |cx| {
+        turn_ids(&s, cx).len() == 2 && !pending(&s, cx)
+    });
+    assert_eq!(group_state(&s, id, cx), Some(GroupState::Finished));
+    assert!(
+        turns(&s, cx)[1].0.ends_with("-a: wiki changes"),
+        "{:?}",
+        turns(&s, cx)
+    );
+    assert_eq!(stub.asked().len(), 1);
+}
+
+/// While Ask is busy the Lint and Ingest buttons say so in their tooltip,
+/// not the server's message; idle, the server's message is the reason.
+#[gpui_kit::test]
+fn lint_and_ingest_say_ask_is_busy_while_a_turn_runs(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, started) = ready_with(cx, &rt, Stub::with(Vec::new()), true);
+    open_view(&started, &rt, cx);
+    let state = |cx: &mut TestAppContext| {
+        let view = view(&started, cx);
+        cx.read(|cx| view.read(cx).actions(cx))
+    };
+    let idle = state(cx);
+    assert!(idle.run);
+    assert_eq!(idle.run_tip, None);
+    type_in(&started, "why?", cx);
+    press(&started, "enter", cx);
+    assert!(pending(&started, cx));
+    let busy = state(cx);
+    assert!(!busy.run);
+    assert_eq!(busy.run_tip, Some(super::ask::BUSY));
+    drive(&rt, cx, |cx| !pending(&started, cx));
+    assert!(state(cx).run);
 }

@@ -1,0 +1,12 @@
+{
+  "notes_checked": 12,
+  "counts": [
+    {"rule": "orphan", "count": 4},
+    {"rule": "missing_property", "count": 1}
+  ],
+  "findings": [
+    {"rule": "orphan", "severity": "problem", "path": "/wiki/bees.md", "message": "no page links to this page"},
+    {"rule": "missing_property", "severity": "problem", "path": "/wiki/wasps.md", "message": "the property summary is missing"}
+  ],
+  "left_out": 3
+}

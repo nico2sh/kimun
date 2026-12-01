@@ -7,6 +7,8 @@ pub(crate) mod facets;
 pub(crate) mod image_embed;
 pub(crate) mod link_target;
 pub(crate) mod properties;
+mod property_links;
+mod rendered_match;
 pub(crate) mod tasks;
 mod walk;
 
@@ -31,19 +33,20 @@ pub use image_embed::{
     normalize_image_url, resolve_image_embed, AllowedHosts, FoundEmbed, ImageEmbed,
     RemoteImageEmbed,
 };
+pub use property_links::{property_link_targets, wikilink_target_spans, wikilink_targets};
 pub use tasks::toggle_task;
 
 pub(crate) use link_target::unique_wikilink;
 pub use link_target::{markdown_attachment, NoteTarget};
+pub(crate) use rendered_match::{rendered_span, RenderedMatch};
 
 use std::fmt::Display;
 
 // Crate-internal whole-note operations (markdown pipeline, link rewriting).
 // The note module is the only door to the extractor: nothing outside `note/`
 // names `content_extractor` directly.
-pub(crate) use content_extractor::{
-    process_image_links, replace_note_links, text_below_frontmatter,
-};
+pub use content_extractor::text_below_frontmatter;
+pub(crate) use content_extractor::{process_image_links, replace_note_links};
 
 use crate::nfs::VaultPath;
 

@@ -39,6 +39,7 @@ use super::ask_sources::{
 };
 use super::drawer_list::chevron_id;
 use super::files::row_id;
+use super::result_row::score_id;
 use super::search::{PREVIEW_DEBOUNCE, READER_FAILED};
 use super::start_tests::{Started, drive, open_started, runtime, send, vault_start};
 use super::{rail_cell_id, slot_id};
@@ -139,6 +140,8 @@ impl QueryTransport for Stub {
             answer,
             sources,
             trail: vec![],
+            proposals: vec![],
+            proposals_dropped: 0,
         })
     }
 }
@@ -1809,4 +1812,87 @@ fn another_section_during_a_reread_lands_at_its_own_place(cx: &mut TestAppContex
     assert!(first_hit > 150, "far down: {first_hit}");
     let top = cx.read(|cx| reader.read(cx).top_row());
     assert_eq!(top, first_hit, "the section at the top, not the old place");
+}
+
+// ---- Review links ----------------------------------------------------------------
+
+/// The pages a lint run asks the user to review are numbered citations: a
+/// click on one opens the Sources view at that note.
+#[gpui_kit::test]
+fn a_review_number_opens_the_sources_view_at_that_note(cx: &mut TestAppContext) {
+    use kimun_notes::logic::message::AskData;
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, started) = ready(cx, &rt, Stub::with(Vec::new()));
+    press(&started, "f6", cx);
+    drive(&rt, cx, |cx| {
+        cx.read(|cx| started.workspace.read(cx).ask_shown())
+    });
+    let view = cx.read(|cx| started.workspace.read(cx).ask.clone().unwrap());
+    let turn = view.update(cx, |view, _| view.begin_lint_turn());
+    send(
+        &started,
+        AppMessage::Ask(AskData::AnswerReady {
+            turn_id: turn,
+            result: Ok(("Stale.".to_string(), Vec::new())),
+            actions: None,
+            review: vec![path("b.md")],
+        }),
+        cx,
+    );
+    cx.run_until_parked();
+    let (answer, source) = cx.read(|cx| {
+        let view = view.read(cx);
+        let t = &view.thread().turns()[0];
+        (
+            t.answer.clone(),
+            t.source_for_citation(1).map(|s| s.path.clone()),
+        )
+    });
+    assert!(answer.ends_with("Pages to review: b.md [1]"), "{answer}");
+    assert_eq!(source, Some(path("b.md")));
+    assert!(!sources_open(&started, cx));
+    // The number ends the last line: walk the click along it.
+    let mut x = 3.;
+    while !sources_open(&started, cx) && x < 600. {
+        cx.update_window(started.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click_at(answer_line_id(turn, 2), point(px(x), px(6.)), cx)
+        })
+        .unwrap();
+        cx.run_until_parked();
+        x += 4.;
+    }
+    assert!(sources_open(&started, cx), "the click reached the number");
+    settle(&rt, cx, |cx| {
+        reader_note(&started, cx) == Some(path("b.md"))
+    });
+}
+
+/// A lint review row names a page and has no similarity: it shows no score,
+/// as the terminal app's Sources view. A searched row keeps its score.
+#[gpui_kit::test]
+fn a_review_row_shows_no_score(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, started) = ready(cx, &rt, Stub::with(Vec::new()));
+    ask(&started, &rt, "why?", cx);
+    let rows = vec![
+        AskSource::review(path("b.md"), 1),
+        source("a.md", "Details", "alpha details here", 2),
+    ];
+    with_sources(&started, cx, |view, window, cx| {
+        view.refresh(7, rows.clone(), window, cx)
+    });
+    let score_drawn = |rank: usize, cx: &mut TestAppContext| {
+        let id = score_id(&source_row_id(rank));
+        cx.update_window(started.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find(id).is_some_and(|e| e.visible())
+        })
+        .unwrap()
+    };
+    assert!(drawn(&started, source_row_id(1), cx), "the rows are drawn");
+    assert!(!score_drawn(1, cx), "the review row has no score");
+    assert!(score_drawn(2, cx), "a searched row keeps its score");
 }

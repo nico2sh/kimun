@@ -9,7 +9,7 @@ use kimun_core::NoteVault;
 use kimun_core::nfs::VaultPath;
 use kimun_core::note::{
     FrontmatterFormat, PropertyEntry, PropertyInput, PropertyKind, PropertyValue,
-    is_list_property_key, property_keys_match,
+    is_list_property_key, property_keys_match, property_link_targets,
 };
 
 use crate::logic::message::{AppMessage, AppTx, OverlayData};
@@ -62,6 +62,15 @@ pub fn row_cells(entry: &PropertyEntry) -> (String, String, String) {
         Some(v) => (key.clone(), v.kind().as_str().to_string(), v.to_string()),
         None => (key.clone(), "—".to_string(), String::new()),
     }
+}
+
+/// The link targets in an entry's value, in order; empty for a bare key.
+pub fn row_links(entry: &PropertyEntry) -> Vec<String> {
+    entry
+        .1
+        .as_ref()
+        .map(property_link_targets)
+        .unwrap_or_default()
 }
 
 // ---------------------------------------------------------------------------

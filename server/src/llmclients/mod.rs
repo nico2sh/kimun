@@ -1995,7 +1995,7 @@ mod tests {
 
     #[test]
     fn gemini_chat_body_omits_parameters_of_a_tool_without_arguments() {
-        let specs = crate::tools::tool_specs();
+        let specs = crate::tools::tool_specs(false);
         let body = gemini_chat_body("S", &[ChatMessage::User("q".into())], &specs).unwrap();
         let decls = body["tools"][0]["functionDeclarations"].as_array().unwrap();
         let list = decls

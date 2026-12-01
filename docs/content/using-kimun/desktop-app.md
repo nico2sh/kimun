@@ -190,7 +190,47 @@ When you open an image file, the image shows in the attachment view, below the h
 
 Properties are facts about a note, such as `status` or `due`. The footer shows how many a note has. Click it to open the list. Use `Add`, `Edit`, and `Delete`, or press `A`, `E`, and `D`.
 
+A property value can hold a link to a note, such as `[[Project plan]]`. A link shows as underlined text. Click it. The window closes and the note opens. If the note is missing or the name fits more than one note, you see the same message as in the editor. A row with several links, or a link after other text, shows a marker such as `+2` or `link`. Click the marker to see all the links of that row. Use `Back` or press `Esc` to return to the list.
+
+A page that Ask creates has a `sources` property with a link to its source. Click that link to open the source. When you write a link in a property yourself, put it in quotes, such as `"[[Project plan]]"`. Without the quotes, the property shows as `[]` and has no link to follow. A link in a property is not a note link. It does not create a backlink, and the orphan check ignores it.
+
 ![The properties window of a note](/img/gui-properties.png)
+
+## Ask actions
+
+Ask can change your notes, lint your wiki, and ingest a source. These actions need a [Kimün server](@/using-kimun/server.md). The desktop app and the terminal app share the same rules and the same text. This section describes only what is different in the desktop app.
+
+### Proposed changes
+
+When Ask proposes changes, a card titled `Proposed changes` shows under the answer. Each change has a row with a checkbox and the same text as in the terminal app. The card also has the buttons `Confirm` and `Dismiss`. Ask can show up to 15 changes. A line below the rows tells you how many changes are hidden. It shows only when Ask proposed more than 15 changes or a change that cannot be used. Nothing runs before you press `Confirm`. For the list of changes and how they run, see [proposed changes](@/using-kimun/server.md#proposed-changes).
+
+After a run, each row shows `done`, `done (already saved)`, `failed` with the reason, or `not run`.
+
+After you ask, the keyboard stays in the question box. Press `Esc` to move it to the answers, and select the answer you want. Then these keys work:
+
+- `1` to `9` tick or untick the change with that number.
+- `c` runs the ticked changes.
+- `x` dismisses the card.
+
+You can also click a row to tick or untick it, and click a button to press it. Rows 10 to 15 have no key, so click them.
+
+### Lint and ingest
+
+The Ask header has two buttons. Both are disabled while Ask answers or runs changes.
+
+- `Lint wiki` checks your wiki and explains the problems. It shows only in a vault with a wiki.
+- `Ingest` adds a web page or a note to your vault. In a vault with a wiki, it adds the source to the wiki. In any other vault, it makes a summary note. It shows in every vault.
+
+
+The leader chords `a l` and `a i` do the same as the buttons, and so do the palette rows. In a vault without a wiki, `a l` shows the message `This vault has no wiki. Lint needs a wiki.` While Ask is busy, `a l` and `a i` show `Ask is busy. Try again when the answer is done.` and start nothing.
+
+`Ingest` opens a chooser with one input. Paste or type a URL, then press `Enter` to ingest it. Or type part of a note name, then press `Enter` on the highlighted note. Press `Esc` to close the chooser. The first card and the follow-up turn work as in the terminal app. See [lint your wiki](@/using-kimun/wiki.md#lint-your-wiki) and [ingest a source](@/using-kimun/wiki.md#ingest-a-source).
+
+After a lint, the pages to review show as numbered markers. Click a number to open the Sources view at that note.
+
+### Notes that are open
+
+When a run changes a note that is open, the editor loads the change. If you typed in the note and did not save, the editor keeps your text and shows a short message. This works the same in the terminal app.
 
 ## Shortcuts
 

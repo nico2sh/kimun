@@ -796,7 +796,7 @@ fn frontmatter_end_byte(text: &str) -> usize {
 /// The text below the frontmatter block, or all of `text` when it has no
 /// closed block. A leading byte-order mark is never part of the result.
 /// Tolerates both LF and CRLF.
-pub(crate) fn text_below_frontmatter(text: &str) -> &str {
+pub fn text_below_frontmatter(text: &str) -> &str {
     match frontmatter_end_byte(text) {
         0 => split_bom(text).1,
         end => &text[end..],

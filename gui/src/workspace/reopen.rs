@@ -464,7 +464,7 @@ impl Workspace {
         self.search_flush = None;
         self.properties_opening = None;
         self.property_write = None;
-        self.note_reload = None;
+        self.note_reload.clear();
         self.ask_client_task = None;
         self.ask_saving = None;
         // The views over the vault, with their subscriptions.

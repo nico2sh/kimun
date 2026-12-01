@@ -186,6 +186,11 @@ impl SingleLineInput {
             .replace_range_bytes(range, new_text, new_cursor_byte);
     }
 
+    /// Insert `text` at the cursor and move the cursor past it.
+    pub fn insert_str(&mut self, text: &str) {
+        self.field.insert_str(text);
+    }
+
     /// Replace the value; cursor jumps to end.
     pub fn set_value(&mut self, value: impl Into<String>) {
         self.field.set_value(value);

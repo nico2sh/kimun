@@ -79,6 +79,60 @@ pub struct QueryRequest {
     /// older client.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub vault_context: Option<VaultContext>,
+    /// Asks the server to let the model propose note actions. Sent only when
+    /// true, so a request without it is byte-identical to one from an older
+    /// client.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub allow_actions: bool,
+    /// The capped result of a lint run. Sent only for a lint turn, so a
+    /// request without it is byte-identical to one from an older client.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lint: Option<LintReport>,
+    /// The note the user ingests. Sent only for an ingest turn, so a request
+    /// without it is byte-identical to one from an older client.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ingest: Option<IngestSource>,
+}
+
+/// The note that the user ingests (field `ingest` of `POST /api/answer`). The
+/// field names must match `server/src/ingest.rs`; the shared fixture
+/// `server/src/ingest_fixture.json` pins both sides.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct IngestSource {
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub text: String,
+    /// True when the text is not the whole note.
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+/// One finding of `wiki check`, as the server reads it (field `lint` of
+/// `POST /api/answer`). The field names must match `server/src/lint.rs`; the
+/// shared fixture `server/src/lint_fixture.json` pins both sides.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct LintFinding {
+    pub rule: String,
+    pub severity: String,
+    pub path: String,
+    pub message: String,
+}
+
+/// The capped result of one `wiki check` run.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+pub struct LintReport {
+    #[serde(default)]
+    pub notes_checked: usize,
+    #[serde(default)]
+    pub counts: Vec<RuleCount>,
+    #[serde(default)]
+    pub findings: Vec<LintFinding>,
+    /// The findings that the report does not list.
+    #[serde(default)]
+    pub left_out: usize,
 }
 
 /// The wiki facts that go with one Ask question (field `vault_context` of
@@ -112,7 +166,7 @@ pub struct CheckSummary {
     pub findings: Vec<Finding>,
 }
 
-#[derive(Serialize, Clone, Debug, PartialEq)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct RuleCount {
     pub rule: String,
     pub count: usize,
@@ -244,13 +298,96 @@ pub struct JobStatus {
 }
 
 /// The `result` payload of a completed answer job.
+///
+/// The proposals are read one by one: an element this client cannot parse (a
+/// kind from a newer server, or a broken one) is counted in
+/// `proposals_dropped` instead of failing the whole answer.
 #[derive(Debug, Deserialize)]
+#[serde(from = "AnswerResultWire")]
 pub struct AnswerResult {
     pub answer: String,
     pub sources: Vec<ChunkResult>,
     /// What the assistant did, step by step. Absent from older servers.
-    #[serde(default)]
     pub trail: Vec<String>,
+    /// Note actions the model proposes. Absent from older servers.
+    pub proposals: Vec<ProposedAction>,
+    /// How many proposals were dropped: by the server, plus each one this
+    /// client could not parse. Absent from older servers.
+    pub proposals_dropped: usize,
+}
+
+/// [`AnswerResult`] as the server sends it, with the proposals still raw.
+#[derive(Deserialize)]
+struct AnswerResultWire {
+    answer: String,
+    sources: Vec<ChunkResult>,
+    #[serde(default)]
+    trail: Vec<String>,
+    #[serde(default)]
+    proposals: serde_json::Value,
+    #[serde(default)]
+    proposals_dropped: usize,
+}
+
+impl From<AnswerResultWire> for AnswerResult {
+    fn from(w: AnswerResultWire) -> Self {
+        let raw = match w.proposals {
+            serde_json::Value::Null => Vec::new(),
+            serde_json::Value::Array(items) => items,
+            other => vec![other],
+        };
+        let total = raw.len();
+        let proposals: Vec<ProposedAction> = raw
+            .into_iter()
+            .filter_map(|v| serde_json::from_value(v).ok())
+            .collect();
+        AnswerResult {
+            answer: w.answer,
+            sources: w.sources,
+            trail: w.trail,
+            proposals_dropped: w.proposals_dropped + (total - proposals.len()),
+            proposals,
+        }
+    }
+}
+
+/// One note action the server proposes. Mirrors the server `Proposal`: the
+/// same `kind` tag and field names.
+#[derive(Debug, Clone, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ProposedAction {
+    CreateNote {
+        path: String,
+        text: String,
+    },
+    AppendNote {
+        path: String,
+        text: String,
+    },
+    RenameNote {
+        from: String,
+        to: String,
+    },
+    SetProperty {
+        path: String,
+        key: String,
+        value: String,
+    },
+    RemoveProperty {
+        path: String,
+        key: String,
+    },
+    ReviseNote {
+        path: String,
+        old: String,
+        new: String,
+    },
+    StampSources,
+    AddToList {
+        path: String,
+        key: String,
+        item: String,
+    },
 }
 
 /// One event of a streamed answer (`POST /api/answer/stream`). A stream is any
@@ -279,6 +416,9 @@ mod tests {
             today: None,
             filter: SearchFilter::default(),
             vault_context: None,
+            allow_actions: false,
+            lint: None,
+            ingest: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(
@@ -300,6 +440,9 @@ mod tests {
             today: Some("2026-11-25".into()),
             filter: SearchFilter::default(),
             vault_context: None,
+            allow_actions: false,
+            lint: None,
+            ingest: None,
         };
         let json = serde_json::to_string(&req).unwrap();
         assert!(json.contains(r#""history":[{"question":"q1","answer":"a1"}]"#));
@@ -316,6 +459,9 @@ mod tests {
             today: None,
             filter: SearchFilter::default(),
             vault_context: None,
+            allow_actions: false,
+            lint: None,
+            ingest: None,
         };
         assert!(!serde_json::to_string(&req).unwrap().contains("today"));
     }
@@ -327,6 +473,247 @@ mod tests {
         assert_eq!(with.trail, vec!["Searched".to_string()]);
         let without: AnswerResult = serde_json::from_str(r#"{"answer":"a","sources":[]}"#).unwrap();
         assert!(without.trail.is_empty());
+    }
+
+    #[test]
+    fn answer_result_parses_without_a_proposals_field() {
+        let r: AnswerResult = serde_json::from_str(r#"{"answer":"a","sources":[]}"#).unwrap();
+        assert!(r.proposals.is_empty());
+        assert_eq!(r.proposals_dropped, 0);
+        let r: AnswerResult = serde_json::from_str(
+            r#"{"answer":"a","sources":[],"proposals":[{"kind":"rename_note","from":"a","to":"b"}],"proposals_dropped":2}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            r.proposals,
+            vec![ProposedAction::RenameNote {
+                from: "a".into(),
+                to: "b".into()
+            }]
+        );
+        assert_eq!(r.proposals_dropped, 2);
+    }
+
+    #[test]
+    fn answer_result_keeps_the_answer_when_a_proposal_is_unknown_or_malformed() {
+        // A newer server can send a kind this client does not know, and a
+        // broken element must not cost the answer either: each one that
+        // does not parse is counted as dropped.
+        let r: AnswerResult = serde_json::from_str(
+            r#"{"answer":"a","sources":[],"proposals":[
+                {"kind":"revise_page","path":"x","text":"y"},
+                {"kind":"create_note","path":"p"},
+                {"kind":"create_note","path":"n","text":"t"}
+            ],"proposals_dropped":1}"#,
+        )
+        .unwrap();
+        assert_eq!(r.answer, "a");
+        assert_eq!(
+            r.proposals,
+            vec![ProposedAction::CreateNote {
+                path: "n".into(),
+                text: "t".into()
+            }]
+        );
+        assert_eq!(r.proposals_dropped, 3);
+    }
+
+    #[test]
+    fn answer_result_keeps_the_answer_when_proposals_is_not_a_list() {
+        let r: AnswerResult =
+            serde_json::from_str(r#"{"answer":"a","sources":[],"proposals":{"kind":"x"}}"#)
+                .unwrap();
+        assert_eq!(r.answer, "a");
+        assert!(r.proposals.is_empty());
+        assert_eq!(r.proposals_dropped, 1);
+        let r: AnswerResult =
+            serde_json::from_str(r#"{"answer":"a","sources":[],"proposals":null}"#).unwrap();
+        assert!(r.proposals.is_empty());
+        assert_eq!(r.proposals_dropped, 0);
+    }
+
+    /// The server's wire form of every proposal kind. The server test
+    /// `the_shared_fixture_holds_every_kind_in_the_wire_form`
+    /// (server/src/proposal.rs) checks that the server writes exactly this, so
+    /// a field renamed on one side only fails one of the two tests.
+    const PROPOSAL_FIXTURE: &str = include_str!("../../../server/src/proposal_fixture.json");
+
+    /// The lint report in the wire form. The server test
+    /// `the_shared_fixture_parses_and_keeps_every_field` (server/src/lint.rs)
+    /// reads the same file, so a field renamed on one side only fails a test.
+    const LINT_FIXTURE: &str = include_str!("../../../server/src/lint_fixture.json");
+
+    #[test]
+    fn the_lint_fixture_parses_on_both_sides() {
+        let report: LintReport = serde_json::from_str(LINT_FIXTURE).unwrap();
+        assert_eq!(report.notes_checked, 12);
+        assert_eq!(report.counts.len(), 2);
+        assert_eq!(report.findings.len(), 2);
+        assert_eq!(report.findings[0].message, "no page links to this page");
+        assert_eq!(report.left_out, 3);
+        let fixture: serde_json::Value = serde_json::from_str(LINT_FIXTURE).unwrap();
+        assert_eq!(serde_json::to_value(&report).unwrap(), fixture);
+    }
+
+    /// The ingest source in the wire form. The server test
+    /// `the_shared_fixture_parses_and_keeps_every_field` (server/src/ingest.rs) reads
+    /// the same file, so a field renamed on one side only fails a test.
+    const INGEST_FIXTURE: &str = include_str!("../../../server/src/ingest_fixture.json");
+
+    #[test]
+    fn the_ingest_fixture_parses_on_both_sides() {
+        let source: IngestSource = serde_json::from_str(INGEST_FIXTURE).unwrap();
+        assert_eq!(source.title, "Bees and wasps");
+        assert_eq!(source.path, "/sources/bees.md");
+        assert!(source.text.starts_with("Bees pollinate."));
+        assert!(source.truncated);
+        let fixture: serde_json::Value = serde_json::from_str(INGEST_FIXTURE).unwrap();
+        assert_eq!(serde_json::to_value(&source).unwrap(), fixture);
+    }
+
+    #[test]
+    fn query_request_omits_ingest_when_none() {
+        let json = serde_json::to_string(&bare_request()).unwrap();
+        assert!(!json.contains("ingest"), "{json}");
+    }
+
+    #[test]
+    fn query_request_carries_ingest_when_set() {
+        let mut req = bare_request();
+        req.ingest = Some(IngestSource {
+            title: "T".into(),
+            path: "/sources/t.md".into(),
+            text: "body".into(),
+            truncated: true,
+        });
+        let json: serde_json::Value = serde_json::to_value(&req).unwrap();
+        assert_eq!(json["ingest"]["title"], "T");
+        assert_eq!(json["ingest"]["text"], "body");
+        assert_eq!(json["ingest"]["truncated"], true);
+    }
+
+    #[test]
+    fn the_shared_proposal_fixture_parses_the_revise_and_stamp_kinds() {
+        let r: AnswerResult = serde_json::from_str(&format!(
+            r#"{{"answer":"a","sources":[],"proposals":{PROPOSAL_FIXTURE}}}"#
+        ))
+        .unwrap();
+        assert_eq!(
+            &r.proposals[5..7],
+            &[
+                ProposedAction::ReviseNote {
+                    path: "notes/idea.md".into(),
+                    old: "First line".into(),
+                    new: "Second line".into(),
+                },
+                ProposedAction::StampSources,
+            ]
+        );
+    }
+
+    fn bare_request() -> QueryRequest {
+        QueryRequest {
+            vault_id: "v".into(),
+            query: "q".into(),
+            context_size: None,
+            history: vec![],
+            today: None,
+            filter: SearchFilter::default(),
+            vault_context: None,
+            allow_actions: false,
+            lint: None,
+            ingest: None,
+        }
+    }
+
+    #[test]
+    fn query_request_omits_lint_when_none() {
+        let json = serde_json::to_string(&bare_request()).unwrap();
+        assert!(!json.contains("lint"), "{json}");
+    }
+
+    #[test]
+    fn query_request_carries_lint_when_set() {
+        let mut req = bare_request();
+        req.lint = Some(LintReport {
+            notes_checked: 3,
+            left_out: 1,
+            ..Default::default()
+        });
+        let json: serde_json::Value = serde_json::to_value(&req).unwrap();
+        assert_eq!(json["lint"]["notes_checked"], 3);
+        assert_eq!(json["lint"]["left_out"], 1);
+    }
+
+    #[test]
+    fn the_shared_fixture_parses_every_kind() {
+        let r: AnswerResult = serde_json::from_str(&format!(
+            r#"{{"answer":"a","sources":[],"proposals":{PROPOSAL_FIXTURE}}}"#
+        ))
+        .unwrap();
+        assert_eq!(r.proposals_dropped, 0, "every kind of the fixture parses");
+        assert_eq!(r.proposals.len(), 8);
+        assert_eq!(
+            r.proposals[..5],
+            [
+                ProposedAction::CreateNote {
+                    path: "notes/idea.md".into(),
+                    text: "First line".into(),
+                },
+                ProposedAction::AppendNote {
+                    path: "notes/log.md".into(),
+                    text: "More text".into(),
+                },
+                ProposedAction::RenameNote {
+                    from: "notes/old.md".into(),
+                    to: "notes/new.md".into(),
+                },
+                ProposedAction::SetProperty {
+                    path: "notes/idea.md".into(),
+                    key: "status".into(),
+                    value: "draft".into(),
+                },
+                ProposedAction::RemoveProperty {
+                    path: "notes/idea.md".into(),
+                    key: "status".into(),
+                },
+            ]
+        );
+        assert_eq!(
+            r.proposals[7],
+            ProposedAction::AddToList {
+                path: "notes/idea.md".into(),
+                key: "sources".into(),
+                item: "[[source]]".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn query_request_omits_allow_actions_when_false() {
+        let mut req = QueryRequest {
+            vault_id: "v".into(),
+            query: "q".into(),
+            context_size: None,
+            history: vec![],
+            today: None,
+            filter: SearchFilter::default(),
+            vault_context: None,
+            allow_actions: false,
+            lint: None,
+            ingest: None,
+        };
+        assert!(
+            !serde_json::to_string(&req)
+                .unwrap()
+                .contains("allow_actions")
+        );
+        req.allow_actions = true;
+        assert!(
+            serde_json::to_string(&req)
+                .unwrap()
+                .contains(r#""allow_actions":true"#)
+        );
     }
 
     #[test]

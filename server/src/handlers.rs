@@ -105,6 +105,28 @@ pub struct AnswerRequest {
     /// The wiki facts of the vault. Optional. The server caps it again.
     #[serde(default)]
     pub vault_context: Option<crate::vault_context::VaultContext>,
+    /// True when the client can confirm and apply proposed note actions.
+    #[serde(default)]
+    pub allow_actions: bool,
+    /// The result of a lint run of the wiki. Optional. The server caps it
+    /// again. Only `None` means that no lint ran.
+    #[serde(default)]
+    pub lint: Option<crate::lint::LintReport>,
+    /// The source note of an ingest. Optional. The server caps it again.
+    #[serde(default)]
+    pub ingest: Option<crate::ingest::IngestSource>,
+}
+
+impl AnswerRequest {
+    /// The parts of the request that shape the prompt and the tools.
+    fn ask_options(&self) -> crate::agent::AskOptions<'_> {
+        crate::agent::AskOptions {
+            vault_context: self.vault_context.as_ref(),
+            allow_actions: self.allow_actions,
+            lint: self.lint.as_ref(),
+            ingest: self.ingest.as_ref(),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -366,6 +388,8 @@ fn answer_result_json(answer: crate::Answer) -> String {
         "answer": answer.text,
         "sources": sources,
         "trail": trail,
+        "proposals": answer.proposals,
+        "proposals_dropped": answer.proposals_dropped,
     })
     .to_string()
 }
@@ -390,8 +414,8 @@ pub async fn answer_handler(
     let top_k = resolve_top_k(request.context_size, state.config.reranker.top_k);
     let history: Vec<(String, String)> = request
         .history
-        .into_iter()
-        .map(|t| (t.question, t.answer))
+        .iter()
+        .map(|t| (t.question.clone(), t.answer.clone()))
         .collect();
 
     // Mark job as queued
@@ -420,7 +444,7 @@ pub async fn answer_handler(
                 &history,
                 top_k,
                 Some(today),
-                request.vault_context.as_ref(),
+                request.ask_options(),
                 &|_| {},
             )
             .await
@@ -475,8 +499,8 @@ pub async fn answer_stream_handler(
     let top_k = resolve_top_k(request.context_size, state.config.reranker.top_k);
     let history: Vec<(String, String)> = request
         .history
-        .into_iter()
-        .map(|t| (t.question, t.answer))
+        .iter()
+        .map(|t| (t.question.clone(), t.answer.clone()))
         .collect();
     let today = resolve_today(request.today, chrono::Local::now().date_naive());
 
@@ -493,7 +517,7 @@ pub async fn answer_stream_handler(
             &history,
             top_k,
             Some(today),
-            request.vault_context.as_ref(),
+            request.ask_options(),
             &on_step,
         );
         let result = tokio::select! {
@@ -901,11 +925,60 @@ mod tests {
             trail: vec![crate::agent::TrailStep {
                 text: "Searched".into(),
             }],
+            proposals: vec![],
+            proposals_dropped: 0,
         };
         let json: serde_json::Value = serde_json::from_str(&answer_result_json(answer)).unwrap();
         assert_eq!(json["answer"], "hi");
         assert_eq!(json["sources"], serde_json::json!([]));
         assert_eq!(json["trail"], serde_json::json!(["Searched"]));
+    }
+
+    #[test]
+    fn answer_result_json_carries_proposals() {
+        let answer = crate::Answer {
+            text: "hi".into(),
+            sources: vec![],
+            trail: vec![],
+            proposals: vec![crate::Proposal::CreateNote {
+                path: "/wiki/a".into(),
+                text: "body".into(),
+            }],
+            proposals_dropped: 2,
+        };
+        let json: serde_json::Value = serde_json::from_str(&answer_result_json(answer)).unwrap();
+        assert_eq!(json["proposals"][0]["kind"], "create_note");
+        assert_eq!(json["proposals"][0]["path"], "/wiki/a");
+        assert_eq!(json["proposals_dropped"], 2);
+        let none = crate::Answer {
+            text: "hi".into(),
+            sources: vec![],
+            trail: vec![],
+            proposals: vec![],
+            proposals_dropped: 0,
+        };
+        let json: serde_json::Value = serde_json::from_str(&answer_result_json(none)).unwrap();
+        assert_eq!(json["proposals"], serde_json::json!([]));
+        assert_eq!(json["proposals_dropped"], 0);
+    }
+
+    #[test]
+    fn answer_request_defaults_lint_to_none() {
+        let r: AnswerRequest = serde_json::from_str(r#"{"vault_id":"v1","query":"q"}"#).unwrap();
+        assert!(r.lint.is_none());
+        let r: AnswerRequest =
+            serde_json::from_str(r#"{"vault_id":"v1","query":"q","lint":{"notes_checked":3}}"#)
+                .unwrap();
+        assert_eq!(r.lint.unwrap().notes_checked, 3);
+    }
+
+    #[test]
+    fn answer_request_defaults_allow_actions_to_false() {
+        let r: AnswerRequest = serde_json::from_str(r#"{"vault_id":"v1","query":"q"}"#).unwrap();
+        assert!(!r.allow_actions);
+        let r: AnswerRequest =
+            serde_json::from_str(r#"{"vault_id":"v1","query":"q","allow_actions":true}"#).unwrap();
+        assert!(r.allow_actions);
     }
 
     #[test]
@@ -998,6 +1071,9 @@ mod tests {
                 history: vec![],
                 today: None,
                 vault_context: None,
+                allow_actions: false,
+                lint: None,
+                ingest: None,
             }),
         )
         .await

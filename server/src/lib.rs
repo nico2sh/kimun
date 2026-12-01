@@ -13,11 +13,16 @@ use crate::document::{FlattenedChunk, KimunDoc};
 // Re-export commonly used types and functions
 use crate::reranker::{Reranker, sigmoid, validate_scored};
 pub use document::{KimunSection, split_chunks_for_rag};
+pub use proposal::Proposal;
 
 pub mod agent;
+mod clean;
 pub mod dbembeddings;
 pub mod document;
+pub mod ingest;
+pub mod lint;
 pub mod llmclients;
+pub mod proposal;
 pub mod reranker;
 pub mod tools;
 pub mod vault_context;
@@ -77,17 +82,9 @@ impl Display for CollectionKey {
     }
 }
 
-/// The answer to a question, with the chunks the LLM saw as context. Each
-/// source carries the 1-based **ordinal** the model saw it numbered with (the
-/// `[n]` citation marker) — assigned once, by the answer loop's merged list
-/// ([`agent::run`]), so the citation↔source pairing is an explicit contract
-/// rather than a shared vec-order convention.
-pub struct Answer {
-    pub text: String,
-    pub sources: Vec<(usize, ScoredChunk)>,
-    /// What the assistant did, step by step (the **Trail**).
-    pub trail: Vec<agent::TrailStep>,
-}
+/// The answer to a question: [`agent::AgentOutcome`], which documents the
+/// fields.
+pub type Answer = agent::AgentOutcome;
 
 /// Preview of where the **context cut** slices an answer's LLM context on a
 /// query's ranked pool — the web UI's test-query box renders it so the cut
@@ -435,8 +432,9 @@ impl KimunRag {
     /// question the model reads stays the raw `question`.
     ///
     /// `today` is the asker's local date for the prompt; `None` uses the
-    /// server clock. `vault_context` holds the wiki facts of the vault. It is
-    /// capped again and only adds to the prompt. `on_step` is called with each trail step as it happens.
+    /// server clock. `options` holds the vault context, the actions flag, and the
+    /// lint and ingest inputs ([`agent::AskOptions`]); the server caps them
+    /// again. `on_step` is called with each trail step as it happens.
     #[allow(clippy::too_many_arguments)]
     pub async fn answer(
         &self,
@@ -445,12 +443,12 @@ impl KimunRag {
         history: &[(String, String)],
         top_k: usize,
         today: Option<chrono::NaiveDate>,
-        vault_context: Option<&vault_context::VaultContext>,
+        options: agent::AskOptions<'_>,
         on_step: &(dyn Fn(&agent::TrailStep) + Send + Sync),
     ) -> Result<Answer, RagError> {
         let llm = self.llm_client.clone().ok_or(RagError::SemanticOnly)?;
         let today = today.unwrap_or_else(|| chrono::Local::now().date_naive());
-        let outcome = agent::run(
+        agent::run(
             self,
             llm.as_ref(),
             collection,
@@ -458,15 +456,10 @@ impl KimunRag {
             history,
             today,
             top_k,
-            vault_context,
+            options,
             on_step,
         )
-        .await?;
-        Ok(Answer {
-            text: outcome.text,
-            sources: outcome.sources,
-            trail: outcome.trail,
-        })
+        .await
     }
 
     /// Ranks the retrieved pool: the full pool through the reranker when one
@@ -1419,7 +1412,15 @@ mod tests {
         // drop, even though the request asked for top_k = 2.
         let rag = rag(section_heavy_store(), true);
         let answer = rag
-            .answer(&key("vault-1"), "q", &[], 2, None, None, &|_| {})
+            .answer(
+                &key("vault-1"),
+                "q",
+                &[],
+                2,
+                None,
+                agent::AskOptions::default(),
+                &|_| {},
+            )
             .await
             .unwrap();
         // The fake answer cites nothing, so it carries the notice.
@@ -1452,7 +1453,15 @@ mod tests {
             ..Default::default()
         };
         let answer = rag(store, true)
-            .answer(&key("vault-1"), "q", &[], 2, None, None, &|_| {})
+            .answer(
+                &key("vault-1"),
+                "q",
+                &[],
+                2,
+                None,
+                agent::AskOptions::default(),
+                &|_| {},
+            )
             .await
             .unwrap();
         assert_eq!(answer.sources.len(), 1);
@@ -1604,7 +1613,15 @@ mod tests {
         // answer: same fallback, same cut → 3 chunks of context.
         let answerer = rag(section_heavy_store(), true).with_reranker(Arc::new(FailingReranker));
         let answer = answerer
-            .answer(&key("v"), "q", &[], 2, None, None, &|_| {})
+            .answer(
+                &key("v"),
+                "q",
+                &[],
+                2,
+                None,
+                agent::AskOptions::default(),
+                &|_| {},
+            )
             .await
             .unwrap();
         assert_eq!(answer.sources.len(), 3);
@@ -1676,7 +1693,15 @@ mod tests {
         };
         let ragged = rag(store, true).with_reranker(Arc::new(LogitReranker));
         let answer = ragged
-            .answer(&key("v"), "q", &[], 2, None, None, &|_| {})
+            .answer(
+                &key("v"),
+                "q",
+                &[],
+                2,
+                None,
+                agent::AskOptions::default(),
+                &|_| {},
+            )
             .await
             .unwrap();
         assert_eq!(answer.sources.len(), 2, "normalized scores keep the cut");
@@ -1725,7 +1750,15 @@ mod tests {
         };
         let ragged = rag(store, true).with_reranker(Arc::new(NanReranker));
         let answer = ragged
-            .answer(&key("v"), "q", &[], 3, None, None, &|_| {})
+            .answer(
+                &key("v"),
+                "q",
+                &[],
+                3,
+                None,
+                agent::AskOptions::default(),
+                &|_| {},
+            )
             .await
             .unwrap();
         assert!(!answer.sources.is_empty(), "NaN must not empty the results");
@@ -1787,7 +1820,15 @@ mod tests {
         assert_eq!(fixed.search(&key("v"), "q", 0).await.unwrap().len(), 1);
         assert_eq!(
             fixed
-                .answer(&key("v"), "q", &[], 0, None, None, &|_| {})
+                .answer(
+                    &key("v"),
+                    "q",
+                    &[],
+                    0,
+                    None,
+                    agent::AskOptions::default(),
+                    &|_| {}
+                )
                 .await
                 .unwrap()
                 .sources
@@ -1807,7 +1848,15 @@ mod tests {
         };
         let adaptive = rag(store(), true).with_reranker(Arc::new(SpikyReranker));
         let answer = adaptive
-            .answer(&key("v"), "q", &[], 4, None, None, &|_| {})
+            .answer(
+                &key("v"),
+                "q",
+                &[],
+                4,
+                None,
+                agent::AskOptions::default(),
+                &|_| {},
+            )
             .await
             .unwrap();
         assert_eq!(answer.sources.len(), 1, "cut on reranked scores");
@@ -1818,7 +1867,15 @@ mod tests {
             .with_reranker(Arc::new(SpikyReranker))
             .with_context_cut(ContextCut::Fixed);
         let answer = fixed
-            .answer(&key("v"), "q", &[], 4, None, None, &|_| {})
+            .answer(
+                &key("v"),
+                "q",
+                &[],
+                4,
+                None,
+                agent::AskOptions::default(),
+                &|_| {},
+            )
             .await
             .unwrap();
         assert_eq!(answer.sources.len(), 4);
@@ -1882,7 +1939,15 @@ mod tests {
         let default_cut = rag(store(), true);
         assert_eq!(
             default_cut
-                .answer(&key("v"), "q", &[], 2, None, None, &|_| {})
+                .answer(
+                    &key("v"),
+                    "q",
+                    &[],
+                    2,
+                    None,
+                    agent::AskOptions::default(),
+                    &|_| {}
+                )
                 .await
                 .unwrap()
                 .sources
@@ -1894,7 +1959,15 @@ mod tests {
         let elbow = rag(store(), true).with_context_cut(ContextCut::LargestDrop);
         assert_eq!(
             elbow
-                .answer(&key("v"), "q", &[], 2, None, None, &|_| {})
+                .answer(
+                    &key("v"),
+                    "q",
+                    &[],
+                    2,
+                    None,
+                    agent::AskOptions::default(),
+                    &|_| {}
+                )
                 .await
                 .unwrap()
                 .sources
@@ -1908,7 +1981,15 @@ mod tests {
         let rag = rag(section_heavy_store(), false);
         assert!(!rag.can_answer());
         match rag
-            .answer(&key("vault-1"), "q", &[], 5, None, None, &|_| {})
+            .answer(
+                &key("vault-1"),
+                "q",
+                &[],
+                5,
+                None,
+                agent::AskOptions::default(),
+                &|_| {},
+            )
             .await
         {
             Err(RagError::SemanticOnly) => {}
@@ -2061,9 +2142,17 @@ mod tests {
             "What is the retention policy?".to_string(),
             "Snapshots are kept 30 days.".to_string(),
         )];
-        rag.answer(&key("vault-1"), "yes", &history, 2, None, None, &|_| {})
-            .await
-            .unwrap();
+        rag.answer(
+            &key("vault-1"),
+            "yes",
+            &history,
+            2,
+            None,
+            agent::AskOptions::default(),
+            &|_| {},
+        )
+        .await
+        .unwrap();
 
         let embedded_query = embedded.lock().unwrap()[0].clone();
         assert!(
@@ -2095,7 +2184,7 @@ mod tests {
             &[],
             2,
             None,
-            None,
+            agent::AskOptions::default(),
             &|_| {},
         )
         .await

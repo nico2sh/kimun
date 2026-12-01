@@ -39,13 +39,14 @@ use gpui_kit::component::{Disableable as _, IndexPath};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClickEvent, Context, Entity, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, Role, ScrollStrategy,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle,
-    WeakEntity, Window, div, rems, uniform_list,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, Rgba, Role,
+    ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    UniformListScrollHandle, WeakEntity, Window, div, rems, uniform_list,
 };
 use kimun_core::NoteVault;
 use kimun_core::nfs::VaultPath;
-use kimun_core::note::{PropertyEntry, PropertyKind};
+use kimun_core::note::scan::LinkSpanKind;
+use kimun_core::note::{PropertyEntry, PropertyKind, PropertyValue, wikilink_target_spans};
 use kimun_notes::logic::input::{Key, KeyInput, Mods};
 use kimun_notes::logic::layout_tree::GroupId;
 use kimun_notes::logic::message::{AppTx, OverlayData};
@@ -59,6 +60,7 @@ use super::Workspace;
 use super::file_dialogs::confirm_delete;
 use super::key_suggestions::KeySuggestions;
 use super::modal::{self, ModalKind, Slot};
+use super::note::OpenAt;
 use super::route::{NO_NOTE, NO_WORKSPACE};
 use crate::input;
 use crate::theme;
@@ -82,6 +84,24 @@ pub(crate) const FORM_ERROR_ID: &str = "property-error";
 pub(crate) fn row_id(key: &str) -> SharedString {
     format!("property-row:{key}").into()
 }
+
+/// A link in the row of `key`: the `n`th one of its value.
+pub(crate) fn link_id(key: &str, n: usize) -> SharedString {
+    format!("property-link-{key}-{n}").into()
+}
+
+/// The `+N` marker of a row with several links: it opens their list.
+pub(crate) fn more_id(key: &str) -> SharedString {
+    format!("property-more-{key}").into()
+}
+
+/// The `n`th entry of the open list of a row's links.
+pub(crate) fn pick_id(n: usize) -> SharedString {
+    format!("property-pick-{n}").into()
+}
+
+/// The list's way back to the properties.
+pub(crate) const PICK_BACK_ID: &str = "property-pick-back";
 
 /// A key suggestion under the Key field.
 pub(crate) fn suggestion_id(key: &str) -> SharedString {
@@ -124,10 +144,131 @@ fn kind_of(label: &str) -> Option<PropertyKind> {
         .flatten()
 }
 
+/// One link of a property value: the text as written (`[[a|text]]`) and the
+/// target a click follows.
+#[derive(Clone)]
+struct PropertyLink {
+    label: SharedString,
+    target: String,
+}
+
 /// One table row: its key and its three cells, built once per load.
 struct Row {
     key: String,
     cells: [SharedString; 3],
+    /// The value cell cut into plain text and `[[wikilinks]]`; empty when
+    /// the value has no link (the cell is then drawn as one text).
+    parts: Vec<ValuePart>,
+    /// The links of the value, each target once, in order: the links in
+    /// `parts`.
+    links: Vec<PropertyLink>,
+}
+
+impl Row {
+    fn new(key: String, cells: [SharedString; 3], value: Option<&PropertyValue>) -> Self {
+        let parts = value_parts(value);
+        let links = parts
+            .iter()
+            .filter_map(|part| match part {
+                ValuePart::Link(link) => Some(link.clone()),
+                ValuePart::Text(_) => None,
+            })
+            .collect();
+        Self {
+            key,
+            cells,
+            parts,
+            links,
+        }
+    }
+
+    /// The marker beside the cell, when the cell cannot be trusted to show
+    /// every link: `+N` for the links after the first, `link` for a single
+    /// link that has text before it (it could be clipped away).
+    fn marker(&self) -> Option<String> {
+        match self.links.len() {
+            0 => None,
+            1 if matches!(self.parts.first(), Some(ValuePart::Text(_))) => Some("link".into()),
+            1 => None,
+            n => Some(format!("+{}", n - 1)),
+        }
+    }
+}
+
+/// A link as an element: the label in the link colour, underlined, a
+/// click follows its target. `stop` keeps the click from reaching the row
+/// under it (the cell's links; the list has no row).
+fn link_piece(
+    id: SharedString,
+    link: &PropertyLink,
+    color: Rgba,
+    stop: bool,
+    cx: &mut Context<PropertiesDialog>,
+) -> impl Styled + IntoElement {
+    let target = link.target.clone();
+    let view = cx.entity().downgrade();
+    div()
+        .id(id)
+        .test_support()
+        .role(Role::Link)
+        .aria_label(link.label.clone())
+        .text_color(color)
+        .underline()
+        .cursor_pointer()
+        .child(link.label.clone())
+        .on_click(move |_: &ClickEvent, window, cx| {
+            if stop {
+                cx.stop_propagation();
+            }
+            let target = target.clone();
+            view.update(cx, |dialog, cx| dialog.follow_link(target, window, cx))
+                .ok();
+        })
+}
+
+/// A piece of a value cell.
+enum ValuePart {
+    Text(SharedString),
+    /// A wikilink as written, and the target a click follows.
+    Link(PropertyLink),
+}
+
+/// The pieces of `value`'s cell, which reads as [`props::row_cells`] shows
+/// it: a list's items joined by `, `. Only a `[[wikilink]]` in a text or in
+/// an item of a list is a link (core's rule for the targets); empty when
+/// there is none. A target is a link once, as core counts it: a repeat of
+/// it stays in the cell as plain text.
+fn value_parts(value: Option<&PropertyValue>) -> Vec<ValuePart> {
+    let items: &[String] = match value {
+        Some(PropertyValue::Text(text)) => std::slice::from_ref(text),
+        Some(PropertyValue::List(items)) => items,
+        _ => return Vec::new(),
+    };
+    let mut parts = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for (ix, item) in items.iter().enumerate() {
+        if ix > 0 {
+            parts.push(ValuePart::Text(", ".into()));
+        }
+        let mut from = 0;
+        for (range, target) in wikilink_target_spans(item) {
+            if range.start > from {
+                parts.push(ValuePart::Text(item[from..range.start].to_string().into()));
+            }
+            let label: SharedString = item[range.clone()].to_string().into();
+            from = range.end;
+            if seen.contains(&target) {
+                parts.push(ValuePart::Text(label));
+                continue;
+            }
+            seen.push(target.clone());
+            parts.push(ValuePart::Link(PropertyLink { label, target }));
+        }
+        if from < item.len() {
+            parts.push(ValuePart::Text(item[from..].to_string().into()));
+        }
+    }
+    if seen.is_empty() { Vec::new() } else { parts }
 }
 
 /// The add/edit form: the logic field model plus its widgets.
@@ -167,6 +308,9 @@ pub(crate) struct PropertiesDialog {
     /// The list's title (`Properties: <note>`), made once.
     list_title: SharedString,
     form: Option<FormView>,
+    /// The list of all the links of one row (its key, its links), open
+    /// instead of the table: the cell holds room for one.
+    pick: Option<(String, Vec<PropertyLink>)>,
     focus: FocusHandle,
     scroll: UniformListScrollHandle,
 }
@@ -198,6 +342,7 @@ impl PropertiesDialog {
             pending_rename: None,
             list_error: None,
             form: None,
+            pick: None,
             focus: cx.focus_handle(),
             scroll: UniformListScrollHandle::new(),
         };
@@ -225,11 +370,14 @@ impl PropertiesDialog {
 
     /// Whether a write may start: loaded, writable, nothing in flight.
     fn can_write(&self) -> bool {
-        !self.busy && !self.read_only() && !self.loading
+        !self.busy && !self.read_only() && !self.loading && self.pick.is_none()
     }
 
     /// The dialog's title: the note, or what the form does.
     fn title(&self) -> SharedString {
+        if let Some((key, _)) = &self.pick {
+            return format!("Links of {key}").into();
+        }
         match &self.form {
             Some(form) if form.fields.orig_key.is_some() => "Edit property".into(),
             Some(_) => "Add property".into(),
@@ -282,10 +430,11 @@ impl PropertiesDialog {
                     .iter()
                     .map(|entry| {
                         let (key, kind, value) = props::row_cells(entry);
-                        Row {
-                            key: entry.0.clone(),
-                            cells: [key.into(), kind.into(), value.into()],
-                        }
+                        Row::new(
+                            entry.0.clone(),
+                            [key.into(), kind.into(), value.into()],
+                            entry.1.as_ref(),
+                        )
                     })
                     .collect();
                 self.load_error = None;
@@ -394,6 +543,21 @@ impl PropertiesDialog {
             },
         );
         cx.notify();
+    }
+
+    /// A link in a value was clicked: the dialog closes and the link is
+    /// followed from the open note, as one in the editor is. Nothing while
+    /// a write runs.
+    fn follow_link(&mut self, target: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let from = self.path.clone();
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace.follow_property_link(&from, target, window, cx)
+            })
+            .ok();
     }
 
     /// The delete was confirmed: remove `key` through the workspace.
@@ -629,6 +793,10 @@ impl PropertiesDialog {
     /// Enter: edit the selected row, take the highlighted suggestion, or
     /// save the form.
     pub(crate) fn confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The list of a row's links acts on no row: Enter does nothing.
+        if self.pick.is_some() {
+            return;
+        }
         match self.form.as_ref() {
             None => self.open_edit(window, cx),
             Some(form) => match form.suggestions.highlighted() {
@@ -643,6 +811,10 @@ impl PropertiesDialog {
     /// True when the dialog should close.
     pub(crate) fn escape(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.busy {
+            return false;
+        }
+        if self.pick.take().is_some() {
+            cx.notify();
             return false;
         }
         match self.form.as_mut() {
@@ -667,6 +839,29 @@ impl PropertiesDialog {
             .iter()
             .map(|r| r.cells.clone().map(|c| c.to_string()))
             .collect()
+    }
+
+    /// The `+N` count a row with several links shows (tests).
+    #[cfg(test)]
+    pub(crate) fn more_links(&self, key: &str) -> Option<String> {
+        self.rows.iter().find(|r| r.key == key)?.marker()
+    }
+
+    /// The targets of a row's links (tests).
+    #[cfg(test)]
+    pub(crate) fn link_targets(&self, key: &str) -> Vec<String> {
+        let row = self.rows.iter().find(|r| r.key == key).expect("a row");
+        let targets: Vec<String> = row.links.iter().map(|l| l.target.clone()).collect();
+        // The terminal app counts the same targets.
+        let entry = self.entries.iter().find(|e| e.0 == key).expect("an entry");
+        assert_eq!(targets, props::row_links(entry));
+        targets
+    }
+
+    /// The row whose links are listed (tests).
+    #[cfg(test)]
+    pub(crate) fn picking(&self) -> Option<&str> {
+        self.pick.as_ref().map(|(key, _)| key.as_str())
     }
 
     #[cfg(test)]
@@ -788,14 +983,7 @@ impl PropertiesDialog {
                     .text_color(theme::muted(t))
                     .child(kind),
             )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_color(theme::foreground(t))
-                    .child(value),
-            )
+            .child(self.render_value(row, value, t, cx))
             .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
                 window.focus(&this.focus, cx);
                 // A second click on the selected row edits it (the TUI's).
@@ -805,6 +993,124 @@ impl PropertiesDialog {
                     this.open_edit(window, cx);
                 }
             }))
+            .into_any_element()
+    }
+
+    /// The value cell: one text, or, with links, the text with each
+    /// `[[wikilink]]` a clickable piece in the link colour. It clips like
+    /// the other cells, so a row with several links shows the first and a
+    /// `+N` marker that opens the list of them all.
+    fn render_value(
+        &self,
+        row: &Row,
+        value: SharedString,
+        t: &kimun_notes::settings::themes::Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let key = row.key.as_str();
+        let cell = div()
+            .flex_1()
+            .min_w_0()
+            .truncate()
+            .text_color(theme::foreground(t));
+        if row.parts.is_empty() {
+            return cell.child(value).into_any_element();
+        }
+        let link = theme::link(t);
+        // With several links only the text up to the first one is drawn.
+        let first_end = if row.links.len() > 1 {
+            row.parts
+                .iter()
+                .position(|p| matches!(p, ValuePart::Link(_)))
+                .map_or(row.parts.len(), |ix| ix + 1)
+        } else {
+            row.parts.len()
+        };
+        let mut n = 0;
+        let cell = cell
+            .flex()
+            .flex_row()
+            .children(row.parts[..first_end].iter().map(|part| match part {
+                ValuePart::Text(text) => div().child(text.clone()).into_any_element(),
+                ValuePart::Link(l) => {
+                    n += 1;
+                    link_piece(link_id(key, n - 1), l, link, true, cx).into_any_element()
+                }
+            }));
+        let Some(more) = row.marker() else {
+            return cell.into_any_element();
+        };
+        let (view, key) = (cx.entity().downgrade(), key.to_string());
+        let links = row.links.clone();
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_row()
+            .gap_1()
+            .child(cell)
+            .child(
+                div()
+                    .id(more_id(&key))
+                    .test_support()
+                    .role(Role::Button)
+                    .aria_label(SharedString::from(format!("Links ({more})")))
+                    .flex_none()
+                    .text_color(link)
+                    .cursor_pointer()
+                    .child(more)
+                    .on_click(move |_: &ClickEvent, _, cx| {
+                        cx.stop_propagation();
+                        let (key, links) = (key.clone(), links.clone());
+                        view.update(cx, |dialog, cx| {
+                            if !dialog.busy {
+                                dialog.pick = Some((key, links));
+                                cx.notify();
+                            }
+                        })
+                        .ok();
+                    }),
+            )
+            .into_any_element()
+    }
+
+    /// Every link of one row, to pick one (the TUI's pick list).
+    fn render_pick(&self, links: &[PropertyLink], cx: &mut Context<Self>) -> AnyElement {
+        let theme = theme::current(cx);
+        let t = &*theme;
+        let link = theme::link(t);
+        let back = cx.entity().downgrade();
+        div()
+            .track_focus(&self.focus)
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(links.iter().enumerate().map(|(n, l)| {
+                        link_piece(pick_id(n), l, link, false, cx)
+                            .px_2()
+                            .text_sm()
+                            .truncate()
+                            .into_any_element()
+                    })),
+            )
+            .child(
+                div().flex().flex_row().pt_2().child(
+                    Button::new(PICK_BACK_ID).label("Back").on_click(
+                        move |_: &ClickEvent, _, cx| {
+                            back.update(cx, |dialog, cx| {
+                                dialog.pick = None;
+                                cx.notify();
+                            })
+                            .ok();
+                        },
+                    ),
+                ),
+            )
             .into_any_element()
     }
 
@@ -1157,9 +1463,10 @@ impl PropertiesDialog {
 
 impl Render for PropertiesDialog {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let body = match self.form.as_ref() {
-            Some(form) => self.render_form(form, window, cx),
-            None => self.render_list_mode(window, cx),
+        let body = match (self.form.as_ref(), self.pick.as_ref()) {
+            (Some(form), _) => self.render_form(form, window, cx),
+            (None, Some((_, links))) => self.render_pick(links, cx),
+            (None, None) => self.render_list_mode(window, cx),
         };
         div()
             .id("properties-dialog")
@@ -1189,7 +1496,7 @@ impl Workspace {
         self.file_task.is_some()
             || self.groups_closing.is_some()
             || self.property_write.is_some()
-            || self.note_reload.is_some()
+            || !self.note_reload.is_empty()
             || self.properties_opening.is_some()
             || self
                 .groups
@@ -1344,6 +1651,26 @@ impl Workspace {
         );
     }
 
+    /// A link of a property value was clicked in the dialog over `from`:
+    /// close the dialog, then follow it as a wikilink written in `from`
+    /// (the editor's follow, its messages and its choices). Nothing while a
+    /// write runs.
+    pub(crate) fn follow_property_link(
+        &mut self,
+        from: &VaultPath,
+        target: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.property_write.is_some() {
+            return;
+        }
+        if self.open_modal(window, cx) == Some(ModalKind::Properties) {
+            self.close_modal(window, cx);
+        }
+        self.follow_link_from(from, target, LinkSpanKind::WikiLink, OpenAt::Here, cx);
+    }
+
     /// The dialog's Close: close it, unless a write runs.
     pub(crate) fn dismiss_properties(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.property_write.is_some() {
@@ -1445,11 +1772,12 @@ impl Workspace {
             ReloadStep::Read(read) => {
                 // Keys typed now would be lost when the reload lands.
                 self.block_input_in(group, true, cx);
-                self.note_reload = Some(cx.spawn(async move |this, cx| {
+                let task = cx.spawn(async move |this, cx| {
                     let read = tokio::spawn(read.run()).await;
                     this.update(cx, |workspace, cx| workspace.reloaded(group, read, cx))
                         .ok();
-                }));
+                });
+                self.note_reload.insert(group, task);
             }
         }
     }
@@ -1461,7 +1789,7 @@ impl Workspace {
         read: Result<NoteRead, JoinError>,
         cx: &mut Context<Self>,
     ) {
-        self.note_reload = None;
+        self.note_reload.remove(&group);
         let Some(state) = self.groups.get_mut(&group) else {
             self.file_op_ended(cx);
             return;

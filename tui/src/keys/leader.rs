@@ -75,6 +75,8 @@ pub enum LeaderAction {
     AskSave,
     AskRegenerate,
     AskSource,
+    AskLint,
+    AskIngest,
     // +text (t) — markdown formatting. Deliberately leader-only: `Ctrl+I` is
     // Tab's byte outside the kitty keyboard protocol, so no Ctrl chord can be
     // the route that works on every terminal. See `settings::default_keybindings`.
@@ -166,6 +168,8 @@ impl LeaderAction {
             LeaderAction::AskSave => "ask.save",
             LeaderAction::AskRegenerate => "ask.regenerate",
             LeaderAction::AskSource => "ask.source",
+            LeaderAction::AskLint => "ask.lint",
+            LeaderAction::AskIngest => "ask.ingest",
             LeaderAction::TextBold => "text.bold",
             LeaderAction::TextItalic => "text.italic",
             LeaderAction::TextStrikethrough => "text.strike",
@@ -179,7 +183,7 @@ impl LeaderAction {
     }
 
     /// Every action, for id lookup and docs.
-    pub const ALL: [LeaderAction; 70] = [
+    pub const ALL: [LeaderAction; 72] = [
         LeaderAction::OpenDrawer(DrawerView::Files),
         LeaderAction::OpenDrawer(DrawerView::Find),
         LeaderAction::OpenDrawer(DrawerView::Tags),
@@ -242,6 +246,8 @@ impl LeaderAction {
         LeaderAction::AskSave,
         LeaderAction::AskRegenerate,
         LeaderAction::AskSource,
+        LeaderAction::AskLint,
+        LeaderAction::AskIngest,
         LeaderAction::TextBold,
         LeaderAction::TextItalic,
         LeaderAction::TextStrikethrough,
@@ -323,6 +329,8 @@ impl LeaderAction {
             LeaderAction::AskSave => "save as note",
             LeaderAction::AskRegenerate => "regenerate",
             LeaderAction::AskSource => "open top source",
+            LeaderAction::AskLint => "lint wiki",
+            LeaderAction::AskIngest => "ingest",
             LeaderAction::TextBold => "bold",
             LeaderAction::TextItalic => "italic",
             LeaderAction::TextStrikethrough => "strikethrough",
@@ -585,6 +593,8 @@ pub fn leader_tree() -> LeaderNode {
                         ('s', leaf("save as note", A::AskSave)),
                         ('r', leaf("regenerate", A::AskRegenerate)),
                         ('o', leaf("open top source", A::AskSource)),
+                        ('l', leaf("lint wiki", A::AskLint)),
+                        ('i', leaf("ingest", A::AskIngest)),
                     ],
                 },
             ),
@@ -1023,6 +1033,44 @@ mod tests {
         e.start();
         e.feed('n');
         assert_eq!(e.feed('n'), LeaderOutcome::Fired(LeaderAction::NoteNew));
+    }
+
+    #[test]
+    fn the_ask_group_has_a_lint_wiki_leaf() {
+        let tree = leader_tree();
+        let group = tree.child('a').expect("+ask group");
+        assert!(matches!(
+            group.child('l'),
+            Some(LeaderNode::Leaf {
+                label: "lint wiki",
+                action: LeaderAction::AskLint
+            })
+        ));
+        assert_eq!(LeaderAction::AskLint.id(), "ask.lint");
+        assert_eq!(LeaderAction::AskLint.default_label(), "lint wiki");
+        assert_eq!(
+            LeaderAction::from_id("ask.lint"),
+            Some(LeaderAction::AskLint)
+        );
+    }
+
+    #[test]
+    fn the_ask_group_has_an_ingest_leaf() {
+        let tree = leader_tree();
+        let group = tree.child('a').expect("+ask group");
+        assert!(matches!(
+            group.child('i'),
+            Some(LeaderNode::Leaf {
+                label: "ingest",
+                action: LeaderAction::AskIngest
+            })
+        ));
+        assert_eq!(LeaderAction::AskIngest.id(), "ask.ingest");
+        assert_eq!(LeaderAction::AskIngest.default_label(), "ingest");
+        assert_eq!(
+            LeaderAction::from_id("ask.ingest"),
+            Some(LeaderAction::AskIngest)
+        );
     }
 
     #[test]

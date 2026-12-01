@@ -72,6 +72,10 @@ pub struct InputCtx {
     /// a click on the rail, the drawer or the footer must reach them even
     /// while the find bar is open. Meaningless for non-mouse events.
     pub pointer_on_editor: bool,
+    /// The editor area shows the note, not the Ask workspace or an
+    /// attachment. A bracketed paste goes to the note only then. Otherwise
+    /// it reaches the panel in the editor area (the Ask question box).
+    pub note_shown: bool,
 }
 
 impl InputCtx {
@@ -374,8 +378,9 @@ fn classify_unclaimed(
     }
 
     // Bracketed paste (terminal-level). The executor tries an image paste
-    // first and falls back to the text payload.
-    if ctx.editor_active() && matches!(event, InputEvent::Paste(_)) {
+    // first and falls back to the text payload. Only the note takes it: over
+    // the Ask workspace the paste falls through to the focused panel.
+    if ctx.editor_active() && ctx.note_shown && matches!(event, InputEvent::Paste(_)) {
         return Classification {
             flash: None,
             cancel_leader,
@@ -721,6 +726,7 @@ mod tests {
             overlay_sortable: false,
             overlay_query: false,
             pointer_on_editor: true,
+            note_shown: true,
         }
     }
 
@@ -1039,6 +1045,21 @@ mod tests {
     fn bracketed_paste_in_editor_is_editor_paste() {
         let c = classify_it(&InputEvent::Paste("hi".into()), &ctx());
         assert_eq!(c.intent, EditorIntent::EditorPaste);
+    }
+
+    /// The editor area shows the Ask workspace (or an attachment): a paste
+    /// goes to that panel, so a URL can reach the Ask question box.
+    #[test]
+    fn bracketed_paste_over_ask_goes_to_the_panel() {
+        let mut cx = ctx();
+        cx.note_shown = false;
+        let c = classify_it(&InputEvent::Paste("hi".into()), &cx);
+        assert_eq!(
+            c.intent,
+            EditorIntent::Panel {
+                fallback: PanelFallback::None
+            }
+        );
     }
 
     #[test]
