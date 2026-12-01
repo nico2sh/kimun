@@ -45,16 +45,8 @@ pub fn parse_ingest(text: &str) -> Option<IngestArg> {
 
 /// The title of a note text: its first heading, or `fallback`.
 pub(crate) fn heading_or(text: &str, fallback: String) -> String {
-    let mut lines = text.lines().peekable();
-    if lines.peek().is_some_and(|l| l.trim() == "---") {
-        lines.next();
-        for l in lines.by_ref() {
-            if l.trim() == "---" {
-                break;
-            }
-        }
-    }
-    lines
+    kimun_core::note::text_below_frontmatter(text)
+        .lines()
         .map(str::trim)
         .find(|l| l.starts_with('#'))
         .map(|l| l.trim_start_matches('#').trim().to_string())
@@ -258,6 +250,16 @@ mod tests {
         assert_eq!(read_source(&v, &q).await.unwrap().title, "plain-name");
         let missing = VaultPath::note_path_from("nope");
         assert!(read_source(&v, &missing).await.is_err());
+    }
+
+    #[test]
+    fn heading_or_skips_toml_frontmatter_and_a_byte_order_mark() {
+        let toml = "+++\n# not a title\ntags = \"x\"\n+++\n## Real title\nbody";
+        assert_eq!(heading_or(toml, "fb".into()), "Real title");
+        let bom = "\u{feff}# Marked\nbody";
+        assert_eq!(heading_or(bom, "fb".into()), "Marked");
+        let bom_yaml = "\u{feff}---\n# no\n---\n# Yes\n";
+        assert_eq!(heading_or(bom_yaml, "fb".into()), "Yes");
     }
 
     #[test]

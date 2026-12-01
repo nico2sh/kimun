@@ -9,6 +9,7 @@ pub mod role;
 pub mod save;
 pub mod session;
 pub mod vault_context;
+pub mod wiki_check;
 
 use std::sync::Arc;
 

@@ -4,11 +4,14 @@
 //! fixed question. The server never reads the vault. This module has no GUI or
 //! terminal code. Core reads every file.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::time::Duration;
 
 use kimun_core::nfs::VaultPath;
-use kimun_core::{NoteVault, WikiReport};
+use kimun_core::{NoteVault, WikiReport, WikiRule};
+
+use super::wiki_check::{CheckError, check_within, is_explain_only, rule_counts};
 
 pub use crate::server_client::dto::{LintFinding, LintReport, RuleCount};
 
@@ -19,9 +22,6 @@ pub const LINT_TITLE: &str = "Lint wiki";
 /// The question text the server gets for a lint turn.
 pub const LINT_QUESTION: &str = "Lint this wiki using the lint report that came with this request. Say what it found, grouped by rule. If you received no lint report, say that the server cannot lint.";
 
-/// The rules whose findings have no fix card: the answer explains them and the
-/// turn links the notes. They are the `WikiRule::as_str()` names.
-pub const EXPLAIN_ONLY_RULES: [&str; 3] = ["stale_page", "source_modified", "missing_source"];
 /// How many notes one lint turn links for review.
 const MAX_REVIEW: usize = 10;
 
@@ -58,26 +58,13 @@ impl fmt::Display for LintError {
 
 /// Cap a check report for the wire.
 pub fn summarize(report: &WikiReport) -> LintReport {
-    let mut counts: Vec<RuleCount> = Vec::new();
     let mut findings: Vec<LintFinding> = Vec::new();
+    let mut seen: HashMap<WikiRule, usize> = HashMap::new();
     for f in &report.findings {
-        let rule = f.rule.as_str().to_string();
-        let seen = match counts.iter_mut().find(|c| c.rule == rule) {
-            Some(c) => {
-                c.count += 1;
-                c.count
-            }
-            None => {
-                counts.push(RuleCount {
-                    rule: rule.clone(),
-                    count: 1,
-                });
-                1
-            }
-        };
-        if findings.len() < MAX_TOTAL && seen <= MAX_PER_RULE {
+        let seen = seen.entry(f.rule).and_modify(|n| *n += 1).or_insert(1);
+        if findings.len() < MAX_TOTAL && *seen <= MAX_PER_RULE {
             findings.push(LintFinding {
-                rule,
+                rule: f.rule.as_str().to_string(),
                 severity: f.severity.as_str().to_string(),
                 path: f.path.to_string().chars().take(MAX_PATH_CHARS).collect(),
                 message: f.message.chars().take(MAX_MESSAGE_CHARS).collect(),
@@ -87,7 +74,7 @@ pub fn summarize(report: &WikiReport) -> LintReport {
     LintReport {
         notes_checked: report.notes_checked,
         left_out: report.findings.len() - findings.len(),
-        counts,
+        counts: rule_counts(report),
         findings,
     }
 }
@@ -100,7 +87,7 @@ pub fn review_paths(report: &WikiReport) -> Vec<VaultPath> {
         if paths.len() == MAX_REVIEW {
             break;
         }
-        if EXPLAIN_ONLY_RULES.contains(&f.rule.as_str()) && !paths.contains(&f.path) {
+        if is_explain_only(f.rule) && !paths.contains(&f.path) {
             paths.push(f.path.clone());
         }
     }
@@ -122,21 +109,13 @@ pub async fn build_report(vault: &NoteVault, limit: Duration) -> Result<LintRun,
         Ok(None) => return Err(LintError::NoWiki),
         Err(e) => return Err(LintError::Failed(e.to_string())),
     }
-    let checker = vault.clone();
-    let task = tokio::spawn(async move { checker.wiki_check().await });
-    // Dropping a JoinHandle does not stop its task, so keep a way to abort it.
-    let abort = task.abort_handle();
-    match tokio::time::timeout(limit, task).await {
-        Ok(Ok(Ok(report))) => Ok(LintRun {
+    match check_within(vault, limit).await {
+        Ok(report) => Ok(LintRun {
             review: review_paths(&report),
             report: summarize(&report),
         }),
-        Ok(Ok(Err(e))) => Err(LintError::Failed(e.to_string())),
-        Ok(Err(e)) => Err(LintError::Failed(e.to_string())),
-        Err(_) => {
-            abort.abort();
-            Err(LintError::TimedOut)
-        }
+        Err(CheckError::Failed(reason)) => Err(LintError::Failed(reason)),
+        Err(CheckError::TimedOut) => Err(LintError::TimedOut),
     }
 }
 
@@ -199,18 +178,6 @@ mod tests {
         assert_eq!(out.findings.len(), 50);
         assert_eq!(out.left_out, 10);
         assert_eq!(out.counts.iter().map(|c| c.count).sum::<usize>(), 60);
-    }
-
-    #[test]
-    fn the_explain_only_rules_are_the_core_rule_names() {
-        assert_eq!(
-            EXPLAIN_ONLY_RULES,
-            [
-                WikiRule::StalePage.as_str(),
-                WikiRule::SourceModified.as_str(),
-                WikiRule::MissingSource.as_str(),
-            ]
-        );
     }
 
     fn report_of(findings: Vec<WikiFinding>) -> WikiReport {
