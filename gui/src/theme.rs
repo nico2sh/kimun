@@ -560,9 +560,9 @@ pub fn accent(theme: &Theme) -> Rgba {
 }
 
 /// A link drawn outside the editor (a wikilink in a property value): the
-/// colour the editor gives a link.
+/// colour the editor gives a `[[wikilink]]`.
 pub fn link(theme: &Theme) -> Rgba {
-    fg_of(theme.link_color(), theme)
+    role_style(Role::Element(ElementKind::WikiLink), theme).fg
 }
 
 /// A folder's glyph and name: the TUI's directory colour.
@@ -1435,5 +1435,15 @@ mod tests {
                 p.drawn_in
             );
         });
+    }
+
+    /// A link drawn outside the editor has the colour the editor gives a
+    /// `[[wikilink]]`, in every built-in theme.
+    #[test]
+    fn a_property_link_has_the_editors_wikilink_colour() {
+        for t in Theme::builtins() {
+            let editor = run_style(&Run::new("x", Role::Element(ElementKind::WikiLink), 0), &t);
+            assert_eq!(link(&t), editor.fg, "{}", t.name);
+        }
     }
 }

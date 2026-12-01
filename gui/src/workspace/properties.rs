@@ -39,14 +39,14 @@ use gpui_kit::component::{Disableable as _, IndexPath};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClickEvent, Context, Entity, FocusHandle, Focusable,
-    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, Role, ScrollStrategy,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, UniformListScrollHandle,
-    WeakEntity, Window, div, rems, uniform_list,
+    InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Render, Rgba, Role,
+    ScrollStrategy, SharedString, StatefulInteractiveElement, Styled, Subscription,
+    UniformListScrollHandle, WeakEntity, Window, div, rems, uniform_list,
 };
 use kimun_core::NoteVault;
 use kimun_core::nfs::VaultPath;
-use kimun_core::note::scan::{LinkSpanKind, wikilink_char_spans};
-use kimun_core::note::{PropertyEntry, PropertyKind, PropertyValue};
+use kimun_core::note::scan::LinkSpanKind;
+use kimun_core::note::{PropertyEntry, PropertyKind, PropertyValue, wikilink_target_spans};
 use kimun_notes::logic::input::{Key, KeyInput, Mods};
 use kimun_notes::logic::layout_tree::GroupId;
 use kimun_notes::logic::message::{AppTx, OverlayData};
@@ -144,6 +144,14 @@ fn kind_of(label: &str) -> Option<PropertyKind> {
         .flatten()
 }
 
+/// One link of a property value: the text as written (`[[a|text]]`) and the
+/// target a click follows.
+#[derive(Clone)]
+struct PropertyLink {
+    label: SharedString,
+    target: String,
+}
+
 /// One table row: its key and its three cells, built once per load.
 struct Row {
     key: String,
@@ -151,48 +159,85 @@ struct Row {
     /// The value cell cut into plain text and `[[wikilinks]]`; empty when
     /// the value has no link (the cell is then drawn as one text).
     parts: Vec<ValuePart>,
+    /// The links of the value, each target once, in order: the links in
+    /// `parts`.
+    links: Vec<PropertyLink>,
 }
 
 impl Row {
+    fn new(key: String, cells: [SharedString; 3], value: Option<&PropertyValue>) -> Self {
+        let parts = value_parts(value);
+        let links = parts
+            .iter()
+            .filter_map(|part| match part {
+                ValuePart::Link(link) => Some(link.clone()),
+                ValuePart::Text(_) => None,
+            })
+            .collect();
+        Self {
+            key,
+            cells,
+            parts,
+            links,
+        }
+    }
+
     /// The marker beside the cell, when the cell cannot be trusted to show
     /// every link: `+N` for the links after the first, `link` for a single
     /// link that has text before it (it could be clipped away).
     fn marker(&self) -> Option<String> {
-        let total = self.links().len();
-        match total {
+        match self.links.len() {
             0 => None,
             1 if matches!(self.parts.first(), Some(ValuePart::Text(_))) => Some("link".into()),
             1 => None,
             n => Some(format!("+{}", n - 1)),
         }
     }
+}
 
-    /// The links of the value: text as written and target, in order.
-    fn links(&self) -> Vec<(SharedString, String)> {
-        self.parts
-            .iter()
-            .filter_map(|part| match part {
-                ValuePart::Link { text, target } => Some((text.clone(), target.clone())),
-                ValuePart::Text(_) => None,
-            })
-            .collect()
-    }
+/// A link as an element: the label in the link colour, underlined, a
+/// click follows its target. `stop` keeps the click from reaching the row
+/// under it (the cell's links; the list has no row).
+fn link_piece(
+    id: SharedString,
+    link: &PropertyLink,
+    color: Rgba,
+    stop: bool,
+    cx: &mut Context<PropertiesDialog>,
+) -> impl Styled + IntoElement {
+    let target = link.target.clone();
+    let view = cx.entity().downgrade();
+    div()
+        .id(id)
+        .test_support()
+        .role(Role::Link)
+        .aria_label(link.label.clone())
+        .text_color(color)
+        .underline()
+        .cursor_pointer()
+        .child(link.label.clone())
+        .on_click(move |_: &ClickEvent, window, cx| {
+            if stop {
+                cx.stop_propagation();
+            }
+            let target = target.clone();
+            view.update(cx, |dialog, cx| dialog.follow_link(target, window, cx))
+                .ok();
+        })
 }
 
 /// A piece of a value cell.
 enum ValuePart {
     Text(SharedString),
     /// A wikilink as written, and the target a click follows.
-    Link {
-        text: SharedString,
-        target: String,
-    },
+    Link(PropertyLink),
 }
 
 /// The pieces of `value`'s cell, which reads as [`props::row_cells`] shows
 /// it: a list's items joined by `, `. Only a `[[wikilink]]` in a text or in
 /// an item of a list is a link (core's rule for the targets); empty when
-/// there is none.
+/// there is none. A target is a link once, as core counts it: a repeat of
+/// it stays in the cell as plain text.
 fn value_parts(value: Option<&PropertyValue>) -> Vec<ValuePart> {
     let items: &[String] = match value {
         Some(PropertyValue::Text(text)) => std::slice::from_ref(text),
@@ -200,39 +245,30 @@ fn value_parts(value: Option<&PropertyValue>) -> Vec<ValuePart> {
         _ => return Vec::new(),
     };
     let mut parts = Vec::new();
-    let mut any = false;
+    let mut seen: Vec<String> = Vec::new();
     for (ix, item) in items.iter().enumerate() {
         if ix > 0 {
             parts.push(ValuePart::Text(", ".into()));
         }
-        // The spans count chars; the text is cut on bytes.
-        let at: Vec<usize> = item
-            .char_indices()
-            .map(|(b, _)| b)
-            .chain([item.len()])
-            .collect();
         let mut from = 0;
-        for span in wikilink_char_spans(item) {
-            let target = span.target.trim();
-            if span.kind != LinkSpanKind::WikiLink || target.is_empty() {
+        for (range, target) in wikilink_target_spans(item) {
+            if range.start > from {
+                parts.push(ValuePart::Text(item[from..range.start].to_string().into()));
+            }
+            let label: SharedString = item[range.clone()].to_string().into();
+            from = range.end;
+            if seen.contains(&target) {
+                parts.push(ValuePart::Text(label));
                 continue;
             }
-            let (start, end) = (at[span.start], at[span.end]);
-            if start > from {
-                parts.push(ValuePart::Text(item[from..start].to_string().into()));
-            }
-            parts.push(ValuePart::Link {
-                text: item[start..end].to_string().into(),
-                target: target.to_string(),
-            });
-            any = true;
-            from = end;
+            seen.push(target.clone());
+            parts.push(ValuePart::Link(PropertyLink { label, target }));
         }
         if from < item.len() {
             parts.push(ValuePart::Text(item[from..].to_string().into()));
         }
     }
-    if any { parts } else { Vec::new() }
+    if seen.is_empty() { Vec::new() } else { parts }
 }
 
 /// The add/edit form: the logic field model plus its widgets.
@@ -274,7 +310,7 @@ pub(crate) struct PropertiesDialog {
     form: Option<FormView>,
     /// The list of all the links of one row (its key, its links), open
     /// instead of the table: the cell holds room for one.
-    pick: Option<(String, Vec<(SharedString, String)>)>,
+    pick: Option<(String, Vec<PropertyLink>)>,
     focus: FocusHandle,
     scroll: UniformListScrollHandle,
 }
@@ -394,11 +430,11 @@ impl PropertiesDialog {
                     .iter()
                     .map(|entry| {
                         let (key, kind, value) = props::row_cells(entry);
-                        Row {
-                            key: entry.0.clone(),
-                            cells: [key.into(), kind.into(), value.into()],
-                            parts: value_parts(entry.1.as_ref()),
-                        }
+                        Row::new(
+                            entry.0.clone(),
+                            [key.into(), kind.into(), value.into()],
+                            entry.1.as_ref(),
+                        )
                     })
                     .collect();
                 self.load_error = None;
@@ -811,6 +847,17 @@ impl PropertiesDialog {
         self.rows.iter().find(|r| r.key == key)?.marker()
     }
 
+    /// The targets of a row's links (tests).
+    #[cfg(test)]
+    pub(crate) fn link_targets(&self, key: &str) -> Vec<String> {
+        let row = self.rows.iter().find(|r| r.key == key).expect("a row");
+        let targets: Vec<String> = row.links.iter().map(|l| l.target.clone()).collect();
+        // The terminal app counts the same targets.
+        let entry = self.entries.iter().find(|e| e.0 == key).expect("an entry");
+        assert_eq!(targets, props::row_links(entry));
+        targets
+    }
+
     /// The row whose links are listed (tests).
     #[cfg(test)]
     pub(crate) fn picking(&self) -> Option<&str> {
@@ -970,16 +1017,11 @@ impl PropertiesDialog {
             return cell.child(value).into_any_element();
         }
         let link = theme::link(t);
-        let total = row
-            .parts
-            .iter()
-            .filter(|p| matches!(p, ValuePart::Link { .. }))
-            .count();
         // With several links only the text up to the first one is drawn.
-        let first_end = if total > 1 {
+        let first_end = if row.links.len() > 1 {
             row.parts
                 .iter()
-                .position(|p| matches!(p, ValuePart::Link { .. }))
+                .position(|p| matches!(p, ValuePart::Link(_)))
                 .map_or(row.parts.len(), |ix| ix + 1)
         } else {
             row.parts.len()
@@ -990,35 +1032,16 @@ impl PropertiesDialog {
             .flex_row()
             .children(row.parts[..first_end].iter().map(|part| match part {
                 ValuePart::Text(text) => div().child(text.clone()).into_any_element(),
-                ValuePart::Link { text, target } => {
-                    let id = link_id(key, n);
+                ValuePart::Link(l) => {
                     n += 1;
-                    let target = target.clone();
-                    let view = cx.entity().downgrade();
-                    div()
-                        .id(id)
-                        .test_support()
-                        .role(Role::Link)
-                        .aria_label(text.clone())
-                        .text_color(link)
-                        .underline()
-                        .cursor_pointer()
-                        .child(text.clone())
-                        .on_click(move |_: &ClickEvent, window, cx| {
-                            // The row under it is not selected by this click.
-                            cx.stop_propagation();
-                            let target = target.clone();
-                            view.update(cx, |dialog, cx| dialog.follow_link(target, window, cx))
-                                .ok();
-                        })
-                        .into_any_element()
+                    link_piece(link_id(key, n - 1), l, link, true, cx).into_any_element()
                 }
             }));
         let Some(more) = row.marker() else {
             return cell.into_any_element();
         };
         let (view, key) = (cx.entity().downgrade(), key.to_string());
-        let links = row.links();
+        let links = row.links.clone();
         div()
             .flex_1()
             .min_w_0()
@@ -1052,7 +1075,7 @@ impl PropertiesDialog {
     }
 
     /// Every link of one row, to pick one (the TUI's pick list).
-    fn render_pick(&self, links: &[(SharedString, String)], cx: &mut Context<Self>) -> AnyElement {
+    fn render_pick(&self, links: &[PropertyLink], cx: &mut Context<Self>) -> AnyElement {
         let theme = theme::current(cx);
         let t = &*theme;
         let link = theme::link(t);
@@ -1067,28 +1090,11 @@ impl PropertiesDialog {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .children(links.iter().enumerate().map(|(n, (text, target))| {
-                        let target = target.clone();
-                        let view = cx.entity().downgrade();
-                        div()
-                            .id(pick_id(n))
-                            .test_support()
-                            .role(Role::Link)
-                            .aria_label(text.clone())
+                    .children(links.iter().enumerate().map(|(n, l)| {
+                        link_piece(pick_id(n), l, link, false, cx)
                             .px_2()
                             .text_sm()
-                            .text_color(link)
-                            .underline()
-                            .cursor_pointer()
                             .truncate()
-                            .child(text.clone())
-                            .on_click(move |_: &ClickEvent, window, cx| {
-                                let target = target.clone();
-                                view.update(cx, |dialog, cx| {
-                                    dialog.follow_link(target, window, cx)
-                                })
-                                .ok();
-                            })
                             .into_any_element()
                     })),
             )

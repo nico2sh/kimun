@@ -966,3 +966,42 @@ fn a_single_link_after_text_has_a_marker_that_lists_it(cx: &mut TestAppContext) 
     click(&s, pick_id(0), cx);
     drive(&rt, cx, |cx| open_note_is(&s, "b.md", cx));
 }
+
+const REPEATED: &str =
+    "---\nsame: \"[[b]], [[b]]\"\nmixed:\n  - \"[[b]]\"\n  - \"[[b]] [[c]]\"\n---\nbody\n";
+
+/// A value that repeats a link has it once (as core and the terminal app
+/// count it): no marker for `[[b]], [[b]]`, and the marker counts targets.
+#[gpui_kit::test]
+fn a_repeated_link_counts_once(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = started_on(
+        cx,
+        &rt,
+        &[("a.md", REPEATED), ("b.md", "B"), ("c.md", "C")],
+        "a.md",
+    );
+    open_loaded(&rt, &s, cx);
+    assert_eq!(
+        with_dialog(&s, cx, |d, _| d.link_targets("same")),
+        ["b".to_string()]
+    );
+    assert_eq!(with_dialog(&s, cx, |d, _| d.more_links("same")), None);
+    // The cell keeps the text as written; only the first `[[b]]` is a link.
+    assert!(
+        rows(&s, cx)
+            .iter()
+            .any(|r| r[0] == "same" && r[2] == "[[b]], [[b]]")
+    );
+    assert!(shows(&s, link_id("same", 0), cx));
+    assert!(!shows(&s, link_id("same", 1), cx));
+    assert_eq!(
+        with_dialog(&s, cx, |d, _| d.link_targets("mixed")),
+        ["b".to_string(), "c".to_string()]
+    );
+    assert_eq!(
+        with_dialog(&s, cx, |d, _| d.more_links("mixed")).as_deref(),
+        Some("+1")
+    );
+}
