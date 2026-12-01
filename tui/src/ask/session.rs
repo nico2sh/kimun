@@ -28,11 +28,11 @@ pub fn toggle_item(thread: &mut Thread, id: u64, index: usize) {
 }
 
 /// Dismiss the group of turn `id`, and forget the ingest follow-up it held.
+/// A group that is not open (it runs or it ran) keeps its follow-up.
 pub fn dismiss_group(thread: &mut Thread, id: u64) {
-    if let Some(group) = thread.group_mut(id) {
-        group.dismiss();
+    if thread.group_mut(id).is_some_and(|g| g.dismiss()) {
+        thread.clear_pending_ingest(id);
     }
-    thread.clear_pending_ingest(id);
 }
 
 /// Start the job for the ticked items of turn `id`. Without a vault the group
@@ -660,6 +660,48 @@ mod tests {
             &tx
         ));
         assert_eq!(thread.turns().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn dismiss_while_the_clip_card_runs_keeps_the_follow_up() {
+        let (_stub, client, vault, tx, mut rx) = setup(true).await;
+        let saved = VaultPath::note_path_from("sources/page");
+        vault.create_note(&saved, "Bees sting.").await.unwrap();
+        let mut thread = Thread::default();
+        let arg = IngestArg::Url("https://a.example/x".into());
+        start(&mut thread, &client, &vault, &tx, &mut rx, arg).await;
+        let id = thread.turns()[0].id;
+        thread.group_mut(id).unwrap().begin().unwrap();
+        dismiss_group(&mut thread, id);
+        assert!(thread.turns()[0].pending_ingest.is_some());
+        let done = ItemDone {
+            saved: Some(saved),
+            already: false,
+        };
+        thread.finish_actions(id, vec![(0, Ok(done))]);
+        assert!(continue_ingest(
+            &mut thread,
+            Some(&client),
+            Some(&vault),
+            id,
+            &tx
+        ));
+    }
+
+    #[tokio::test]
+    async fn confirm_with_nothing_ticked_runs_nothing_and_keeps_the_follow_up() {
+        let (_stub, client, vault, tx, mut rx) = setup(true).await;
+        let mut thread = Thread::default();
+        let arg = IngestArg::Url("https://a.example/x".into());
+        start(&mut thread, &client, &vault, &tx, &mut rx, arg).await;
+        let id = thread.turns()[0].id;
+        toggle_item(&mut thread, id, 0);
+        confirm_group(&mut thread, Some(&vault), id, &tx);
+        assert_eq!(
+            thread.group_mut(id).unwrap().state,
+            crate::ask::actions::GroupState::Open
+        );
+        assert!(thread.turns()[0].pending_ingest.is_some());
     }
 
     #[test]

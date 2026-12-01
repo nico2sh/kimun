@@ -403,17 +403,22 @@ impl ActionGroup {
         }
     }
 
-    pub fn dismiss(&mut self) {
+    /// Dismisses an open group. Returns `true` when the group was open, so a
+    /// press on a running or finished card changes nothing.
+    pub fn dismiss(&mut self) -> bool {
         if self.state == GroupState::Open {
             self.state = GroupState::Dismissed;
+            return true;
         }
+        false
     }
 
     /// The ticked items with their index, and the group becomes `Running`.
     /// Returns `None` unless the group is `Open`, so a double press runs once,
-    /// and `None` for a group with no item, which has nothing to confirm.
+    /// and `None` when no item is ticked, which has nothing to confirm: the
+    /// card then stays open.
     pub fn begin(&mut self) -> Option<Vec<(usize, ItemAction)>> {
-        if self.state != GroupState::Open || self.items.is_empty() {
+        if self.state != GroupState::Open || !self.items.iter().any(|i| i.ticked) {
             return None;
         }
         self.state = GroupState::Running;
@@ -735,6 +740,26 @@ mod tests {
         let mut g = ActionGroup::from_proposals(vec![], 3).unwrap();
         assert!(g.begin().is_none());
         assert_eq!(g.state, GroupState::Open);
+    }
+
+    #[test]
+    fn begin_returns_none_when_nothing_is_ticked() {
+        let mut g = group(2);
+        g.toggle(0);
+        g.toggle(1);
+        assert!(g.begin().is_none());
+        assert_eq!(g.state, GroupState::Open, "the card stays open");
+    }
+
+    #[test]
+    fn dismiss_says_whether_it_closed_the_group() {
+        let mut g = group(1);
+        g.begin().unwrap();
+        assert!(!g.dismiss(), "a running group is not dismissed");
+        assert_eq!(g.state, GroupState::Running);
+        let mut g = group(1);
+        assert!(g.dismiss());
+        assert!(!g.dismiss());
     }
 
     #[test]
