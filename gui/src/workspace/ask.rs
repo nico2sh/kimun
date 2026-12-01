@@ -251,6 +251,12 @@ pub(crate) fn answer_selection_id(id: u64, line: usize) -> ElementId {
     ElementId::NamedInteger(format!("ask-answer-text:{id}").into(), line as u64)
 }
 
+/// The element id of the text cell of list item `line` of the turn `id`'s
+/// answer (right of its marker).
+pub(crate) fn answer_item_id(id: u64, line: usize) -> ElementId {
+    ElementId::NamedInteger(format!("ask-answer-item:{id}").into(), line as u64)
+}
+
 /// Where line `line` of the turn `id`'s answer comes among the selectable
 /// lines of the window: turns in the order they were asked (ids grow), each
 /// answer's lines top to bottom.
@@ -300,7 +306,7 @@ pub(crate) const WIDE_REMS: f32 = 48.0;
 pub(crate) const BACK_ID: &str = "ask-sources-back";
 /// The width of a list item's marker cell, in rems.
 const LIST_MARKER_REMS: f32 = 1.5;
-/// How far each nesting level indents a list item's marker, in rems.
+/// How far each nesting level indents a list item's row, in rems.
 const LIST_STEP_REMS: f32 = 1.25;
 /// How much of a page a PageUp/PageDown keeps in view, in rems (two lines).
 const PAGE_OVERLAP_REMS: f32 = 2.75;
@@ -403,6 +409,26 @@ pub(crate) fn answer_lines(answer: &str) -> Vec<DrawnLine> {
         .collect()
 }
 
+/// The answer's accessible name: the lines joined, list markers put back
+/// (the drawn text has none), two spaces of indent per depth.
+pub(crate) fn answer_label(lines: &[DrawnLine]) -> SharedString {
+    lines
+        .iter()
+        .map(|line| match &line.list {
+            Some((marker, depth)) => {
+                let marker = match marker {
+                    ListMarker::Bullet => "-",
+                    ListMarker::Number(n) => n.as_ref(),
+                };
+                format!("{}{marker} {}", "  ".repeat(*depth), line.text)
+            }
+            None => line.text.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        .into()
+}
+
 /// One line's links: each citation's range in the shown text and its `n`.
 type Links = Rc<[(Range<usize>, usize)]>;
 
@@ -429,12 +455,7 @@ impl DrawnAnswer {
                     .collect()
             })
             .collect();
-        let label = lines
-            .iter()
-            .map(|line| line.text.as_ref())
-            .collect::<Vec<_>>()
-            .join("\n")
-            .into();
+        let label = answer_label(&lines);
         Self {
             lines,
             links,
@@ -1629,15 +1650,22 @@ impl AskView {
                             div()
                                 .flex()
                                 .flex_row()
+                                .pl(rems(LIST_STEP_REMS * *depth as f32))
                                 .child(
                                     div()
                                         .flex_none()
                                         .w(rems(LIST_MARKER_REMS))
-                                        .pl(rems(LIST_STEP_REMS * *depth as f32))
                                         .text_color(theme::muted(t))
                                         .child(label),
                                 )
-                                .child(div().flex_1().min_w_0().child(text))
+                                .child(
+                                    div()
+                                        .id(answer_item_id(id, ix))
+                                        .test_support()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(text),
+                                )
                                 .into_any_element()
                         }
                         None => text.into_any_element(),

@@ -35,10 +35,10 @@ use super::ask::{
     APPLYING, ASK_ID, AskThen, AskView, BACK_ID, CLEARED, COMPOSER_ID, COMPOSER_PLACEHOLDER,
     COMPOSER_TITLE, COPIED, COPY_ANSWER, COPY_SELECTION, EMPTY_ID, EMPTY_INGEST_ID, EMPTY_INTRO,
     EMPTY_LINT_ID, LineKind, ListMarker, NEW_ID, NO_SERVER, RunStyle, SEND_ID, SOURCES_PART_ID,
-    THINKING, TURNS_ID, answer_line_id, answer_lines, apply_label, card_confirm_id,
-    card_dismiss_id, card_hidden_id, card_id, card_key_id, card_row_id, footer_copy_id,
-    footer_regenerate_id, footer_save_id, retry_id, sources_toggle_id, turn_answer_id,
-    turn_element_id, turn_question_id, turn_status_id,
+    THINKING, TURNS_ID, answer_item_id, answer_label, answer_line_id, answer_lines, apply_label,
+    card_confirm_id, card_dismiss_id, card_hidden_id, card_id, card_key_id, card_row_id,
+    footer_copy_id, footer_regenerate_id, footer_save_id, retry_id, sources_toggle_id,
+    turn_answer_id, turn_element_id, turn_question_id, turn_status_id,
 };
 use super::ask_sources::READER_ID;
 use super::files::row_id;
@@ -540,6 +540,49 @@ fn a_nested_numbered_item_keeps_its_number_and_depth() {
 fn emphasis_at_line_start_is_not_a_bullet() {
     let lines = answer_lines("*really* good");
     assert_eq!(lines[0].list, None);
+}
+
+/// Runs and citations move back with the cut prefix.
+#[test]
+fn a_list_item_shifts_its_runs_and_citations() {
+    let lines = answer_lines("- **bold** [2]");
+    assert_eq!(lines[0].text.as_ref(), "bold [2]");
+    assert_eq!(lines[0].runs[0].0, 0..4);
+    assert!(lines[0].runs[0].1.bold);
+    assert_eq!(lines[0].citations, [(5..8, 2)]);
+}
+
+/// Code and quote lines are never list items.
+#[test]
+fn code_and_quote_lines_starting_with_a_dash_are_not_items() {
+    let lines = answer_lines("```\n- code\n```\n> - quoted");
+    assert_eq!(lines[1].kind, LineKind::Code);
+    assert_eq!(lines[1].list, None);
+    let quote = lines.iter().find(|l| l.kind == LineKind::Quote).unwrap();
+    assert_eq!(quote.list, None);
+}
+
+/// Numbered and nested items keep their markers in the accessible label.
+#[test]
+fn the_answer_label_keeps_list_markers() {
+    let label = answer_label(&answer_lines("1. one\n  - two"));
+    assert_eq!(label.as_ref(), "1. one\n  - two");
+}
+
+/// A nested item's text starts one step right of its parent's, and a long
+/// item wraps under its text, right of the marker.
+#[gpui_kit::test]
+fn a_nested_list_item_indents_its_text(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, started) = ready(cx, &rt, Stub::with(vec![Ok("- one\n  - two")]));
+    ask(&started, &rt, "why?", cx);
+    let turn = turn_ids(&started, cx)[0];
+    let row = bounds(&started, answer_line_id(turn, 0), cx);
+    let first = bounds(&started, answer_item_id(turn, 0), cx);
+    let second = bounds(&started, answer_item_id(turn, 1), cx);
+    assert!(first.left() > row.left(), "text right of the marker");
+    assert!(second.left() > first.left(), "{second:?} vs {first:?}");
 }
 
 /// Bold, italic and struck runs lose their sigils; inline code stays as it
