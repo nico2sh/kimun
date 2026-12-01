@@ -1620,6 +1620,28 @@ fn regenerate_is_blocked_while_a_group_runs(cx: &mut TestAppContext) {
     assert!(cx.read(|cx| view.read(cx).actions(cx).regenerate));
 }
 
+/// New while a group runs would drop the turn that sends the reload of the
+/// changed notes: the button is off with the busy tooltip, and the leaf
+/// flashes the busy message.
+#[gpui_kit::test]
+fn new_is_refused_while_a_group_runs(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::proposing(vec![create("c1.md", "one")], 0);
+    let (_v, s, id) = with_card(cx, &rt, stub);
+    press(&s, "c", cx);
+    assert_eq!(group_state(&s, id, cx), Some(GroupState::Running));
+    let view = view(&s, cx);
+    let actions = cx.read(|cx| view.read(cx).actions(cx));
+    assert!(!actions.new);
+    assert_eq!(actions.new_tip, Some(super::ask::BUSY));
+    leader(&s, LeaderAction::AskNew, cx);
+    assert_eq!(turn_ids(&s, cx), vec![id], "the thread is kept");
+    assert_eq!(s.flash(cx).as_deref(), Some(super::ask::BUSY));
+    drive(&rt, cx, |cx| finished(&s, id, cx));
+    assert!(cx.read(|cx| view.read(cx).actions(cx).new));
+}
+
 #[gpui_kit::test]
 fn the_ask_job_allows_actions(cx: &mut TestAppContext) {
     let rt = runtime();

@@ -372,7 +372,7 @@ Ingest takes a web page or a note and asks the model to add it to your wiki. It 
 To start an ingest, use one of these:
 
 - Type `ingest` and a URL or a note path in the question box, then send it. Any letter case works. If the note name has spaces, put it in double quotes, for example `ingest "Bee health"`. You can also paste a URL into the question box. Only the first line of a paste is used.
-- Press the leader chord `a i`, the leaf `ingest` of the `ask` group. In the terminal app, it fills the question box with `ingest ` and does not send. Type the URL or the note path, then send it. In the desktop app, it opens a chooser where you pick a note or type a URL. See [Ask actions](@/using-kimun/desktop-app.md#ask-actions).
+- Press the leader chord `a i`, the leaf `ingest` of the `ask` group. In the terminal app, it fills the question box with `ingest `, moves the cursor there, and does not send. If the box already has text, the word goes in front of that text. Type the URL or the note path, then send it. In the desktop app, it opens a chooser where you pick a note or type a URL. See [Ask actions](@/using-kimun/desktop-app.md#ask-actions).
 
 While an answer is still coming or a card runs, the terminal app refuses a typed `ingest` and its argument. It shows `Ask is busy. Try again when the answer is done.` and keeps the typed text.
 

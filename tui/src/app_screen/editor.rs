@@ -2188,6 +2188,15 @@ impl EditorScreen {
         match step {
             AskStep::Focus => self.open_ask_workspace(tx),
             AskStep::New => {
+                // A run that is still going needs its turn to send the
+                // reload of the notes it changes.
+                if self.panels.ask().thread().busy() {
+                    tx.send(AppMessage::FlashMessage(
+                        crate::ask::session::BUSY.to_string(),
+                    ))
+                    .ok();
+                    return;
+                }
                 self.with_ask_panel(tx, |panel, _tx| {
                     panel.thread_mut().clear();
                     panel.focus_composer();
@@ -2209,8 +2218,14 @@ impl EditorScreen {
                 self.ask.sync_sources(&mut self.panels, tx);
             }
             AskStep::Ingest => {
-                // The word, ready for its argument. Nothing is sent.
-                self.with_ask_panel(tx, |panel, _tx| panel.prefill_composer("ingest "));
+                // The word, ready for its argument, in the question box with
+                // the keys, as `a a` leaves it. Nothing is sent.
+                if let Some(msg) = rag_caps::ask_unavailable_message(self.rag_status) {
+                    tx.send(AppMessage::FlashMessage(msg.into())).ok();
+                    return;
+                }
+                self.open_ask_workspace(tx);
+                self.panels.ask_mut().ingest_draft();
             }
             AskStep::Source => {
                 self.ensure_ask_workspace(tx);
@@ -4303,11 +4318,74 @@ mod tests {
     #[tokio::test]
     async fn performing_the_ingest_step_fills_the_question_box() {
         let (mut screen, _, _, _dir) = test_screen().await;
+        screen.rag_status = crate::rag::RagStatus::Online {
+            llm_available: true,
+        };
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         screen.perform_ask_step(AskStep::Ingest, &tx);
         assert!(screen.panels.is_showing_ask());
         assert_eq!(screen.panels.ask().composer_value(), "ingest ");
         assert!(screen.panels.ask().thread().is_empty());
+    }
+
+    /// With Ask open and the Sources view holding the keys, the ingest leaf
+    /// moves the keys to the question box, as `a a` does. A draft in the box
+    /// is kept, with the word in front of it.
+    #[tokio::test]
+    async fn the_ingest_step_focuses_the_question_box_and_keeps_a_draft() {
+        let (mut screen, _, _, _dir) = test_screen().await;
+        screen.rag_status = crate::rag::RagStatus::Online {
+            llm_available: true,
+        };
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        screen.open_drawer_view(DrawerView::Ask, &tx);
+        screen
+            .panels
+            .ask_mut()
+            .prefill_composer("https://a.example/x");
+        screen.panels.focus(PanelKind::Drawer);
+        screen.perform_ask_step(AskStep::Ingest, &tx);
+        assert_eq!(screen.panels.focused(), PanelKind::Editor);
+        assert!(screen.panels.ask().composer_focused());
+        assert_eq!(
+            screen.panels.ask().composer_value(),
+            "ingest https://a.example/x"
+        );
+        // A second press does not add the word twice.
+        screen.perform_ask_step(AskStep::Ingest, &tx);
+        assert_eq!(
+            screen.panels.ask().composer_value(),
+            "ingest https://a.example/x"
+        );
+    }
+
+    /// Without a server that can answer, the ingest leaf says so, as `a a`
+    /// does, and fills nothing.
+    #[tokio::test]
+    async fn the_ingest_step_without_a_server_flashes_why() {
+        let (mut screen, _, _, _dir) = test_screen().await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        screen.perform_ask_step(AskStep::Ingest, &tx);
+        let want = rag_caps::ask_unavailable_message(screen.rag_status).unwrap();
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AppMessage::FlashMessage(m)) if m == want
+        ));
+        assert_eq!(screen.panels.ask().composer_value(), "");
+    }
+
+    /// New while a confirmed card runs is refused with the busy message:
+    /// clearing the thread would lose the notices of the run.
+    #[tokio::test]
+    async fn new_while_a_card_runs_is_refused() {
+        let (mut screen, _tx, _id, _saved) = screen_with_a_running_ingest_card().await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        screen.perform_ask_step(AskStep::New, &tx);
+        assert_eq!(screen.panels.ask().thread().turns().len(), 1);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AppMessage::FlashMessage(m)) if m == crate::ask::session::BUSY
+        ));
     }
 
     /// An `AskData::AnswerReady` delivered through the screen's real message

@@ -308,6 +308,10 @@ pub(crate) struct Actions {
     /// only starts an ingest.
     pub(crate) regenerate_tip: Option<&'static str>,
     pub(crate) new: bool,
+    /// Why New is off: the server is out, or Ask is busy (a run that is
+    /// still going needs its turn to send the reload of the notes it
+    /// changes).
+    pub(crate) new_tip: Option<&'static str>,
     /// Lint and Ingest: a server, and no turn or group running.
     pub(crate) run: bool,
     /// What the Lint and Ingest tooltip says: Ask is busy, else why the
@@ -666,8 +670,6 @@ impl AskView {
     pub(crate) fn actions(&self, cx: &App) -> Actions {
         let selected = self.thread.selected();
         let has_turn = selected.is_some();
-        let pending = selected.is_some_and(is_pending);
-        let running = selected.is_some_and(group_runs);
         let server = self.client.is_some();
         let busy = self.busy();
         let again = selected.map(|turn| self.thread.can_regenerate(turn.id));
@@ -677,7 +679,8 @@ impl AskView {
             save: has_turn,
             regenerate: has_turn && server && again == Some(Ok(())),
             regenerate_tip: self.unavailable.or_else(|| again.and_then(Result::err)),
-            new: has_turn && self.unavailable.is_none(),
+            new: has_turn && self.unavailable.is_none() && !busy,
+            new_tip: self.unavailable.or(busy.then_some(BUSY)),
             run: server && !busy,
             run_tip: if busy { Some(BUSY) } else { self.unavailable },
         }
@@ -1449,7 +1452,6 @@ impl AskView {
 
     fn render_actions(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let actions = self.actions(cx);
-        let reason = self.unavailable;
         let button = |id: &'static str, label: &'static str, enabled: bool| {
             Button::new(id).small().label(label).disabled(!enabled)
         };
@@ -1473,7 +1475,7 @@ impl AskView {
             )
             .child(
                 button(NEW_ID, "New", actions.new)
-                    .when_some(reason, |b, why| b.tooltip(why))
+                    .when_some(actions.new_tip, |b, why| b.tooltip(why))
                     .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(AskEvent::New))),
             )
             .when(self.wiki, |row| {
@@ -1565,16 +1567,6 @@ impl AskView {
                     ),
             )
     }
-}
-
-/// Whether `turn` waits for its answer.
-fn is_pending(turn: &Turn) -> bool {
-    matches!(turn.status, TurnStatus::Thinking)
-}
-
-/// Whether the group of `turn` is running.
-fn group_runs(turn: &Turn) -> bool {
-    turn.actions.as_ref().is_some_and(|g| g.is_running())
 }
 
 /// Whether `turn` is answered with sources to list.
@@ -1866,7 +1858,15 @@ impl Workspace {
         }
         match step {
             AskStep::Focus => self.enter_ask(AskThen::Composer, window, cx),
-            AskStep::New => self.enter_ask(AskThen::New, window, cx),
+            AskStep::New => {
+                // Refused while busy: the run's turn sends the reload of the
+                // notes it changes.
+                if self.ask.as_ref().is_some_and(|view| view.read(cx).busy()) {
+                    self.flash(BUSY, cx);
+                } else {
+                    self.enter_ask(AskThen::New, window, cx);
+                }
+            }
             AskStep::Regenerate => self.enter_ask(AskThen::Regenerate, window, cx),
             AskStep::Copy => self.copy_answer(cx),
             AskStep::Save => self.save_answer(cx),

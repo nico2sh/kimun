@@ -235,11 +235,36 @@ impl ThreadPanel {
         self.focus = ThreadFocus::Composer;
     }
 
-    /// Put `text` in the composer, focus it, and send nothing. The leader's
-    /// `+ask` `ingest` leaf fills it with the command word.
+    /// Put `text` in the composer, focus it, and send nothing (tests: a
+    /// typed draft).
+    #[cfg(test)]
     pub(crate) fn prefill_composer(&mut self, text: &str) {
         self.composer.set_value(text);
         self.focus = ThreadFocus::Composer;
+    }
+
+    /// Put the word `ingest` in front of the draft and give the composer the
+    /// keys (the leaf `a i`). An empty draft becomes `ingest `. A draft that
+    /// already starts with the word stays as it is, and any other draft is
+    /// kept after the word, so nothing typed is lost.
+    pub(crate) fn ingest_draft(&mut self) {
+        let draft = self.composer.value().trim_start().to_string();
+        let first = draft.split_whitespace().next().unwrap_or("");
+        let text = if draft.is_empty() {
+            "ingest ".to_string()
+        } else if first.eq_ignore_ascii_case("ingest") {
+            draft
+        } else {
+            format!("ingest {draft}")
+        };
+        self.composer.set_value(&text);
+        self.focus = ThreadFocus::Composer;
+    }
+
+    /// Whether the composer has the keys of the panel.
+    #[cfg(test)]
+    pub(crate) fn composer_focused(&self) -> bool {
+        self.focus == ThreadFocus::Composer
     }
 
     /// The text in the composer.
