@@ -2638,7 +2638,7 @@ async fn prop_sort_places_date_text_among_dates() {
     );
 }
 
-// ---- Link forms (adr/0051): `links.form`, canonical path destinations, the
+// ---- Link forms (design/adr/0051): `links.form`, canonical path destinations, the
 // one predicate shared by backlinks and the link filters.
 
 /// The SQL predicate and `NoteTarget::matches` answer the same case table.

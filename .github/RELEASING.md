@@ -2,7 +2,7 @@
 
 How a release goes, how to rehearse one without publishing, and how to back one out. The pieces: `release-plz` (versions, changelog,
 tags), `.github/workflows/build.yml` (assets), `release-notes/` (the hand-written notes), `install.sh` and the in-app updater (what
-users run). What is and is not verified is in `plans/m11/task-m11f*-report.md`; the follow-ups are in `plans/m11/follow-ups.md`.
+users run). The follow-ups are in `design/plans/m11/follow-ups.md`.
 
 ## A normal release
 
@@ -92,7 +92,7 @@ A hyphenated version is a GitHub pre-release: it never wears "Latest", Homebrew 
    real release and creates the pre-release.
 3. Install it for real, over the network: `KIMUN_VERSION=0.25.0-beta.1 sh -c "$(curl -fsSL https://kimun.2co.dev/install.sh)" -- --gui`
    and again with `--tui`. A bare run installs both apps and only warns when the desktop build is bad, so it does not test either path
-   alone. On Windows set `$env:KIMUN_VERSION = "0.25.0-beta.1"` and run the installer with `-Gui` and with `-Tui`. Walk the checklist (`plans/m11/release-checklist.md`) on each platform you have.
+   alone. On Windows set `$env:KIMUN_VERSION = "0.25.0-beta.1"` and run the installer with `-Gui` and with `-Tui`. Walk the checklist (`design/plans/m11/release-checklist.md`) on each platform you have.
 4. Clean up if you like: `gh release delete kimun-notes-v0.25.0-beta.1 --cleanup-tag`.
 
 ## Testing self-update for real

@@ -211,6 +211,13 @@ jobs:
         if: matrix.lint
         run: python3 .github/scripts/check-host-fs.py
 
+      # ADRs, specs and plans live in design/, never in the user docs site
+      # (CLAUDE.md, "Design records"). Its tests run with the release-notes
+      # script tests below.
+      - name: Design records stay out of docs
+        if: matrix.lint
+        run: python3 .github/scripts/check-design-records.py
+
       # The kimun-ask skill and the MCP server instructions carry the text in
       # tui/src/cli/commands/mcp/guidance.md. Its tests run in the next step.
       - name: Agent guidance copies match

@@ -1,5 +1,5 @@
 //! Preferences > **Remote images**: the allowed hosts and the image cache
-//! (adr/0063). Like Workspaces, it acts at once, outside the draft.
+//! (design/adr/0063). Like Workspaces, it acts at once, outside the draft.
 //!
 //! - The list shows the allowed hosts of the shared settings, in alphabetical
 //!   order, in a bordered box that scrolls. One row is selected (a click, or

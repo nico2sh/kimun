@@ -412,7 +412,7 @@ impl KimunRag {
         Ok((rows, preview))
     }
 
-    /// Question-answering: a bounded tool loop ([`agent::run`], adr/0065).
+    /// Question-answering: a bounded tool loop ([`agent::run`], design/adr/0065).
     /// The first search always runs on its own and retrieves the best CHUNKS
     /// as context (the LLM wants sections, not one-per-note). The context cut
     /// sizes it on the ranked pool — reranked scores when a reranker is
@@ -958,7 +958,7 @@ fn largest_drop_cut_len(sorted: &[ScoredChunk], (window_min, window_max): (usize
 /// ([`agent::run`]), which runs before the model is asked anything, so a
 /// simple question costs no extra LLM round trip on any backend. Any further
 /// searches are ones the model asks for itself, with its own query text
-/// (adr/0065).
+/// (design/adr/0065).
 fn build_retrieval_query(question: &str, history: &[(String, String)]) -> String {
     let Some((prev_q, prev_a)) = history.last() else {
         return question.to_string();

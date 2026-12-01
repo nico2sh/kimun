@@ -1,0 +1,19 @@
+Baseline bench numbers — pre-change pulldown-cmark implementation.
+Captured at step 1.3 of the treesitter-editor-rendering migration.
+
+Hardware: dev machine (record CPU model if relevant for reproducibility).
+Cargo profile: bench (--release optimisations).
+Criterion: warm-up 1s, measurement 3s, 100 samples per bench.
+
+| Bench                   | Median   | Notes                                      |
+|-------------------------|----------|--------------------------------------------|
+| full_parse_5000_lines   | 7.74 ms  | Pulldown-cmark full pass over 5000 lines.  |
+| wrap_5000_lines         | 3.29 ms  | WordWrapLayout::compute, width 80.         |
+
+Raw output (criterion summary):
+
+full_parse_5000_lines   time:   [7.7092 ms 7.7430 ms 7.7848 ms]
+wrap_5000_lines         time:   [3.2797 ms 3.2897 ms 3.3015 ms]
+
+The full bench harness (incremental, view-update, autocomplete-trigger
+variants) is rebuilt against the new EditorTree API in migration step 9.

@@ -4,7 +4,7 @@
 //! what activating a row means ([`Activation`]). A UI draws the model's
 //! [`ListCore`] and performs the activations; the TUI's `SidebarComponent`
 //! wraps a `FilesModel` over its `SearchList`, a GUI can use one over a bare
-//! `ListCore` (the default). See CONTEXT.md (FILES) and adr/0049.
+//! `ListCore` (the default). See CONTEXT.md (FILES) and design/adr/0049.
 
 use std::cmp::Ordering;
 use std::sync::Arc;

@@ -6,7 +6,7 @@
 //! their loader ([`BacklinkEntry`], [`BacklinkSource`], [`load_query`]), and
 //! the query-syntax reference card ([`SYNTAX`]). The order directive helpers are in
 //! [`crate::logic::sort`]. See CONTEXT.md (Query panel, Query variable,
-//! Saved search) and adr/0049.
+//! Saved search) and design/adr/0049.
 
 mod breadcrumb;
 mod builder;

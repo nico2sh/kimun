@@ -606,7 +606,7 @@ fn section_matches(title: &str, wanted: &str) -> bool {
 }
 
 // ── Link matching ───────────────────────────────────────────────────────────
-// A small local copy of the rules of adr/0051: a link written as a name
+// A small local copy of the rules of design/adr/0051: a link written as a name
 // matches every note whose path ends with it, component by component. A link
 // written as a path (`/`, `./`, `../`) matches exactly one path. Both ignore
 // case, the `.md` extension, and any `#fragment`, `^block` or `|alias`.

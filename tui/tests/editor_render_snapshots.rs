@@ -2,7 +2,7 @@
 //!
 //! This is the contract the editing-engine swap must preserve: any
 //! diff here is a regression until argued otherwise, and the handful of intended
-//! differences are enumerated in `plans/2026-07-30-editor-engine.md`.
+//! differences are enumerated in `design/plans/2026-07-30-editor-engine.md`.
 //!
 //! The corpus came from the abandoned tree-sitter change, which snapshotted
 //! `MarkdownSpanner::render_with`'s spans. This harness renders through

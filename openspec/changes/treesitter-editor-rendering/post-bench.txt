@@ -1,0 +1,54 @@
+Bench results after the EditorTree + diff modules landed.
+
+Hardware: dev machine.
+Cargo profile: bench (--release).
+Criterion: warm-up 0.5s, measurement 2s, 20 samples.
+Buffer shape: 500 × 9-line paragraphs separated by blank lines (≈5 000 lines total).
+
+| Bench                                                  | Median   |
+|--------------------------------------------------------|----------|
+| full_parse_5000_lines (pulldown baseline)              | 7.74 ms  |
+| wrap_5000_lines                                        | 3.32 ms  |
+| treesitter_full_parse_5000_lines                       | 348.83 ms|
+| treesitter_incremental_paragraph_insert_5000_lines     | 359.59 ms|
+| lines_diff_to_input_edit_alone                         | 2.37 ms  |
+| apply_edit_alone                                       | 358.07 ms|
+| autocomplete_trigger_at_cursor (with prebuilt tree)    | 1.93 µs  |
+
+## Finding
+
+`tree-sitter-md`'s `MarkdownParser` re-runs the inline grammar across every
+inline subtree on each parse — for ≈500 paragraphs that is ≈500 separate
+inline-parser invocations totalling ≈350 ms. Incremental reparse via
+`MarkdownTree::edit` + `MarkdownParser::parse(_, Some(old))` does not skip
+unchanged inline subtrees in the upstream implementation; the cost is
+buffer-proportional rather than damage-proportional.
+
+`apply_edit_alone` confirms: 358 ms per single-character insert on the
+5 000-line buffer, independent of the diff cost (2.4 ms) and independent of
+the verification flag.
+
+Pulldown's full parse on the same buffer is 7.74 ms — 45× faster.
+
+## Implication for this change
+
+Driving an `EditorTree` per keystroke from `MarkdownEditorView::update`
+makes typing on a 5 000-line buffer ≈50× slower than today. Wiring the
+autocomplete trigger to query the tree (lazy rebuild per text revision)
+moves the cost off the typing path but still pays 348 ms each time a popup
+opens or refreshes inside a large buffer — well over the snappy-UX budget
+and worse than today's `ExclusionZones::from_text` cached path (7–15 ms).
+
+The autocomplete trigger detection itself — once a tree exists — is 1.93 µs,
+well under the 50 µs spec target. The tree query is fast; the parse that
+must precede it is the bottleneck.
+
+## Outcome
+
+Wiring reverted in this change. `EditorTree` + `lines_diff_to_input_edit`
+ship as standalone modules + tests for a follow-up perf redesign. The
+redesign needs to either (a) skip the eager inline pass and parse inline
+content on demand per visible row, (b) cache inline trees keyed by their
+parent block byte range so unchanged paragraphs reuse them, or (c) use a
+different grammar / hand-roll a smaller subset. Captured as a separate
+openspec change.
