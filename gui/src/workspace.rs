@@ -685,8 +685,9 @@ pub(crate) struct Workspace {
     /// The property write running, for its note: it holds the note until
     /// its result comes in on the app channel.
     property_write: Option<(VaultPath, Task<()>)>,
-    /// The open note being reloaded from disk after a property write.
-    note_reload: Option<Task<()>>,
+    /// The open notes being reloaded from disk after a write, one task for
+    /// each group: one run can change notes open in several panes.
+    note_reload: HashMap<GroupId, Task<()>>,
     /// The view ASK (the Thread), when the window has a vault ([`ask`]),
     /// and its events. It lives as long as the vault session, shown or not.
     pub(crate) ask: Option<Entity<ask::AskView>>,
@@ -943,7 +944,7 @@ impl Workspace {
             search_flush: None,
             properties_opening: None,
             property_write: None,
-            note_reload: None,
+            note_reload: HashMap::new(),
             ask: None,
             _ask_events: None,
             ask_sources: None,

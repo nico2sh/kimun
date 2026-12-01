@@ -1496,7 +1496,7 @@ impl Workspace {
         self.file_task.is_some()
             || self.groups_closing.is_some()
             || self.property_write.is_some()
-            || self.note_reload.is_some()
+            || !self.note_reload.is_empty()
             || self.properties_opening.is_some()
             || self
                 .groups
@@ -1772,11 +1772,12 @@ impl Workspace {
             ReloadStep::Read(read) => {
                 // Keys typed now would be lost when the reload lands.
                 self.block_input_in(group, true, cx);
-                self.note_reload = Some(cx.spawn(async move |this, cx| {
+                let task = cx.spawn(async move |this, cx| {
                     let read = tokio::spawn(read.run()).await;
                     this.update(cx, |workspace, cx| workspace.reloaded(group, read, cx))
                         .ok();
-                }));
+                });
+                self.note_reload.insert(group, task);
             }
         }
     }
@@ -1788,7 +1789,7 @@ impl Workspace {
         read: Result<NoteRead, JoinError>,
         cx: &mut Context<Self>,
     ) {
-        self.note_reload = None;
+        self.note_reload.remove(&group);
         let Some(state) = self.groups.get_mut(&group) else {
             self.file_op_ended(cx);
             return;

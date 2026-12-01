@@ -2100,6 +2100,37 @@ pub(super) mod in_a_group {
         })
     }
 
+    /// A run that changes two notes open in two panes reloads both: one
+    /// reload must not cancel the other and leave its pane blocked and stale.
+    #[gpui_kit::test]
+    fn two_reloads_at_once_in_two_panes_both_land(cx: &mut TestAppContext) {
+        let rt = super::super::start_tests::runtime();
+        let _guard = rt.enter();
+        let (v, s) = started(cx, &rt, &[("a.md", "alpha"), ("b.md", "beta")], "a.md");
+        let [left, right] = split(&s, &rt, cx);
+        rt.block_on(async {
+            v.vault.save_note(&path("a.md"), "alpha two").await.unwrap();
+            v.vault.save_note(&path("b.md"), "beta two").await.unwrap();
+        });
+        s.workspace.update(cx, |w, cx| {
+            w.reload_from_disk(path("a.md"), cx);
+            w.reload_from_disk(path("b.md"), cx);
+        });
+        drive(&rt, cx, |cx| {
+            text_in(&s, left, cx) == "alpha two" && text_in(&s, right, cx) == "beta two"
+        });
+        drive(&rt, cx, |cx| {
+            !cx.read(|cx| s.workspace.read(cx).note_held())
+        });
+        for group in [left, right] {
+            let blocked = cx.read(|cx| {
+                let editor = s.workspace.read(cx).state(group).unwrap().editor.clone();
+                editor.read(cx).input_blocked
+            });
+            assert!(!blocked, "the pane takes keys again");
+        }
+    }
+
     pub(in crate::workspace) fn assert_states_in_step(s: &Started, cx: &TestAppContext) {
         cx.read(|cx| {
             let w = s.workspace.read(cx);
