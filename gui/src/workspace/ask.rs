@@ -1149,7 +1149,12 @@ impl AskView {
                                 .ghost()
                                 .small()
                                 .label(RETRY_LABEL)
-                                .tooltip(RETRY_TIP)
+                                .disabled(!self.can_regenerate_turn(id))
+                                .tooltip(
+                                    self.unavailable
+                                        .or_else(|| self.thread.can_regenerate(id).err())
+                                        .unwrap_or(RETRY_TIP),
+                                )
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     this.select_turn(id, cx);
                                     this.regenerate(cx);
@@ -1595,8 +1600,6 @@ impl Focusable for AskView {
 }
 
 impl AskView {
-    /// The Thread column: the turn list, then the actions and the composer.
-    /// Not drawn while the sources are drilled into, so not built then.
     /// The empty thread: what Ask does and the starter buttons, or, with no
     /// server, how to get one (and no buttons).
     fn render_empty(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1649,6 +1652,8 @@ impl AskView {
             .into_any_element()
     }
 
+    /// The Thread column: the turn list, then the composer. Not drawn while
+    /// the sources are drilled into, so not built then.
     fn render_thread(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = theme::current(cx);
         let t = &*theme;

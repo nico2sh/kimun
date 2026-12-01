@@ -29,7 +29,7 @@ const REGENERATE_LABEL: &str = "Regenerate";
 impl AskView {
     /// Whether Regenerate can run on the turn `id`: a server, and the
     /// thread's rule for that turn.
-    fn can_regenerate_turn(&self, id: u64) -> bool {
+    pub(super) fn can_regenerate_turn(&self, id: u64) -> bool {
         self.client.is_some() && self.thread.can_regenerate(id) == Ok(())
     }
 

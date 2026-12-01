@@ -583,7 +583,7 @@ fn an_answer_is_drawn_from_the_editors_markdown_model() {
 // ---- Asking --------------------------------------------------------------------
 
 /// F6 shows the Thread with the composer focused; Enter asks; the pending
-/// turn says "… thinking"; the answer lands and is drawn; the next question
+/// turn says `Thinking…`; the answer lands and is drawn; the next question
 /// carries the first exchange as history.
 #[gpui_kit::test]
 fn a_question_is_asked_and_its_answer_drawn(cx: &mut TestAppContext) {
@@ -769,6 +769,28 @@ fn a_failed_turn_has_a_retry_button(cx: &mut TestAppContext) {
         [("why?".to_string(), ANSWER.to_string())]
     );
     assert_eq!(stub.asked().len(), 2);
+}
+
+/// Retry follows the Regenerate rule: it is off without a server.
+#[gpui_kit::test]
+fn retry_is_disabled_without_a_server(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::with(vec![Err("the model is asleep")]);
+    let (_v, started) = ready(cx, &rt, stub);
+    ask(&started, &rt, "why?", cx);
+    let id = turn_ids(&started, cx)[0];
+    cx.update_window(started.handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_ne!(window.find(retry_id(id)).disabled(), Some(true));
+    })
+    .unwrap();
+    status(&started, SEARCH_ONLY, cx);
+    cx.update_window(started.handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find(retry_id(id)).disabled(), Some(true));
+    })
+    .unwrap();
 }
 
 /// An empty thread says what Ask does and offers Ingest; Lint only in a wiki.
