@@ -17,14 +17,15 @@ use super::drop_zones::{DragFrom, DropOutcome, DropTarget, Zone, window_strip_id
 use super::modal::ModalKind;
 use super::start_tests::{Started, drive, open_started, runtime, vault_start};
 use super::tests::{Shell, gui, open_shell, saved, temp_config};
-use super::tree_view::move_button_id;
+use super::tree_view::{CLOSE_SLOT_ITEM, move_button_id};
+use super::view_menu::SlotMenuEntry;
 use super::{LayoutStore, rail_cell_id, slot_id};
 use crate::shell_tree;
 use crate::startup::FirstNote;
 use crate::test_vault::test_vault;
 
 /// FILES over FIND on the left (one view each), OUTLINE right of the editor.
-fn stacked_left_and_outline_right() -> GuiSettings {
+pub(super) fn stacked_left_and_outline_right() -> GuiSettings {
     gui("[gui.layout]\nsplit = \"horizontal\"\nchildren = [\n\
          { weight = 0.2, split = \"vertical\", children = [\n\
            { weight = 0.5, views = [\"files\"], shown = \"files\" },\n\
@@ -55,7 +56,7 @@ fn slots_of(shell: &Shell, side: Side, cx: &gpui_kit::App) -> Vec<SlotId> {
     shell.workspace.read(cx).side_slots(side)
 }
 
-fn slot_of(shell: &Shell, view: DrawerView, cx: &gpui_kit::App) -> SlotId {
+pub(super) fn slot_of(shell: &Shell, view: DrawerView, cx: &gpui_kit::App) -> SlotId {
     layout(shell, cx).view_slot(&view).expect("view is placed")
 }
 
@@ -665,7 +666,7 @@ fn a_click_without_movement_still_activates_the_rail_cell(cx: &mut TestAppContex
 }
 
 /// The `⋯` button is not part of the drag source: a click opens the slot
-/// menu, whose first item opens the move chooser.
+/// menu, whose second item (after Zoom) opens the move chooser.
 #[gpui_kit::test]
 fn the_move_button_still_clicks(cx: &mut TestAppContext) {
     let shell = open_shell(
@@ -682,6 +683,7 @@ fn the_move_button_still_clicks(cx: &mut TestAppContext) {
         window.click(button, cx);
         window.render_frame(cx);
         window.press("down", cx);
+        window.press("down", cx);
         window.press("enter", cx);
     })
     .unwrap();
@@ -694,18 +696,43 @@ fn the_move_button_still_clicks(cx: &mut TestAppContext) {
     });
 }
 
-/// Pick the second item of `view`'s slot menu, "Close slot".
-fn close_from_menu(shell: &Shell, view: DrawerView, cx: &mut TestAppContext) {
-    cx.update_window(shell.handle, |_, window, cx| {
-        window.render_frame(cx);
-        window.click(move_button_id(view), cx);
-        window.render_frame(cx);
-        window.press("down", cx);
-        window.press("down", cx);
-        window.press("enter", cx);
-    })
-    .unwrap();
+/// Pick "Close slot" in `view`'s slot menu: one `down` per item up to and
+/// including it. Returns whether the item was enabled; a disabled item is
+/// not reachable by `down`, so the menu is dismissed instead.
+fn close_from_menu(shell: &Shell, view: DrawerView, cx: &mut TestAppContext) -> bool {
+    let enabled = cx
+        .update_window(shell.handle, |_, window, cx| {
+            window.render_frame(cx);
+            let slot = slot_of(shell, view, cx);
+            let items: Vec<_> = shell
+                .workspace
+                .read(cx)
+                .slot_menu_entries(slot, view, cx)
+                .into_iter()
+                .filter_map(|entry| match entry {
+                    SlotMenuEntry::Item(item) => Some(item),
+                    SlotMenuEntry::Separator => None,
+                })
+                .collect();
+            let position = items
+                .iter()
+                .position(|item| item.label == CLOSE_SLOT_ITEM)
+                .expect("the menu has Close slot");
+            window.click(move_button_id(view), cx);
+            window.render_frame(cx);
+            if items[position].enabled {
+                for _ in 0..=position {
+                    window.press("down", cx);
+                }
+                window.press("enter", cx);
+            } else {
+                window.press("escape", cx);
+            }
+            items[position].enabled
+        })
+        .unwrap();
     cx.run_until_parked();
+    enabled
 }
 
 /// The slot menu's "Close slot" closes that slot: its views join the slot
@@ -748,7 +775,7 @@ fn the_last_slot_on_a_side_offers_no_close(cx: &mut TestAppContext) {
         LayoutStore::Off,
     );
     let before = layout_now(&shell, cx);
-    close_from_menu(&shell, DrawerView::Outline, cx);
+    assert!(!close_from_menu(&shell, DrawerView::Outline, cx));
     assert_eq!(layout_now(&shell, cx), before);
 }
 
@@ -757,7 +784,7 @@ fn the_last_slot_on_a_side_offers_no_close(cx: &mut TestAppContext) {
 fn the_only_slot_offers_no_close(cx: &mut TestAppContext) {
     let shell = open_shell(cx, 1000., &files_alone(), "", false, LayoutStore::Off);
     let before = layout_now(&shell, cx);
-    close_from_menu(&shell, DrawerView::Files, cx);
+    assert!(!close_from_menu(&shell, DrawerView::Files, cx));
     // Only the focus moved: the click on `⋯` focused the slot.
     assert_eq!(layout_now(&shell, cx), before);
 }

@@ -838,10 +838,12 @@ fn move_button(view: DrawerView) -> gpui_kit::SharedString {
     super::tree_view::move_button_id(view)
 }
 
-/// Open `view`'s slot menu (`⋯`) and pick its first item, "Move view…".
+/// Open `view`'s slot menu (`⋯`) and pick its second item (after Zoom),
+/// "Move view…".
 fn open_move_menu(view: DrawerView, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
     window.click(move_button(view), cx);
     window.render_frame(cx);
+    window.press("down", cx);
     window.press("down", cx);
     window.press("enter", cx);
 }

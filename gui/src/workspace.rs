@@ -4037,6 +4037,7 @@ pub(crate) mod titlebar;
 mod tree_view;
 mod update;
 mod view_chooser;
+mod view_menu;
 #[cfg(feature = "fake-update")]
 pub(crate) use update::fake_backend_from_env as fake_update_backend_from_env;
 
@@ -4192,6 +4193,8 @@ mod theme_picker_tests;
 mod titlebar_tests;
 #[cfg(test)]
 mod update_tests;
+#[cfg(test)]
+mod view_menu_tests;
 #[cfg(test)]
 mod views_tests;
 #[cfg(test)]

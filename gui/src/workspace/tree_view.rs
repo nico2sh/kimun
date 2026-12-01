@@ -82,6 +82,7 @@ use super::drop_zones::{DragFrom, DropTarget, ViewDrag};
 use super::group_header::{GROUP_ID, group_element};
 use super::motion::{CellKey, FocusTarget, MotionKey, Siblings};
 use super::motion_box::{Clip, MotionBox as _};
+use super::view_menu::{SlotMenuEntry, SlotMenuItem};
 use super::{Workspace, route, slot_content_id, slot_gone_id, slot_id};
 use crate::shell_layout::{EDITOR_MIN_REMS, RAIL_REMS, SLOT_MIN_REMS};
 use crate::theme;
@@ -1979,51 +1980,49 @@ impl Workspace {
                 cx,
             )
             .map(|zone| zone.inset_0().test_support().into_any_element());
-        div().relative().w_full().flex_none().child(strip).children(header_zone).child(
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .right_1()
-                .flex()
-                .items_center()
-                .child(
-                    Button::new(move_button_id(view))
-                        .ghost()
-                        .xsmall()
-                        .label("⋯")
-                        .tooltip("View actions")
-                        .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, {
-                            let this = cx.entity().downgrade();
-                            move |menu, _, cx| {
-                                // Worked out when the menu opens, not every
-                                // frame: each side reading is a layout pass.
-                                let only = this
-                                    .upgrade()
-                                    .is_none_or(|ws| ws.read(cx).layout.last_on_side(slot));
-                                let run = |action: fn(&mut Workspace, SlotId, &mut Window, &mut Context<Workspace>)| {
-                                    let this = this.clone();
-                                    move |_: &ClickEvent, window: &mut Window, cx: &mut gpui_kit::App| {
-                                        this.update(cx, |ws, cx| action(ws, slot, window, cx)).ok();
+        div()
+            .relative()
+            .w_full()
+            .flex_none()
+            .child(strip)
+            .children(header_zone)
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .right_1()
+                    .flex()
+                    .items_center()
+                    .child(
+                        Button::new(move_button_id(view))
+                            .ghost()
+                            .xsmall()
+                            .label("⋯")
+                            .tooltip("View actions")
+                            .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, {
+                                let this = cx.entity().downgrade();
+                                move |mut menu, _, cx| {
+                                    // Worked out when the menu opens, not every
+                                    // frame: each side reading is a layout pass.
+                                    let Some(ws) = this.upgrade() else {
+                                        return menu;
+                                    };
+                                    let entries = ws.read(cx).slot_menu_entries(slot, view, cx);
+                                    let muted = theme::muted(&theme::current(cx));
+                                    for entry in entries {
+                                        menu = match entry {
+                                            SlotMenuEntry::Separator => menu.separator(),
+                                            SlotMenuEntry::Item(item) => {
+                                                menu.item(slot_menu_item(item, slot, &this, muted))
+                                            }
+                                        };
                                     }
-                                };
-                                menu.item(PopupMenuItem::new(MOVE_VIEW_ITEM).on_click(run(
-                                    |ws, slot, window, cx| {
-                                        ws.focus_slot(slot, window, cx);
-                                        ws.open_move_chooser(slot, window, cx);
-                                    },
-                                )))
-                                .item(
-                                    PopupMenuItem::new(CLOSE_SLOT_ITEM)
-                                        .disabled(only)
-                                        .on_click(run(|ws, slot, window, cx| {
-                                            ws.close_slot(slot, window, cx);
-                                        })),
-                                )
-                            }
-                        }),
-                ),
-        )
+                                    menu
+                                }
+                            }),
+                    ),
+            )
     }
 
     /// What `view`'s slot shows, for the views built so far.
@@ -2039,4 +2038,43 @@ impl Workspace {
             DrawerView::Config => Some(self.config.clone().into_any_element()),
         }
     }
+}
+
+/// `item` as a popup row: the label at the left, its chord at the right.
+fn slot_menu_item(
+    item: SlotMenuItem,
+    slot: SlotId,
+    this: &gpui_kit::WeakEntity<Workspace>,
+    muted: Rgba,
+) -> PopupMenuItem {
+    let SlotMenuItem {
+        label,
+        enabled,
+        chord,
+        run,
+    } = item;
+    let this = this.clone();
+    PopupMenuItem::element({
+        let label = label.clone();
+        move |_, _| {
+            div()
+                .flex()
+                .w_full()
+                .justify_between()
+                .gap_4()
+                .child(label.clone())
+                .children(
+                    chord
+                        .clone()
+                        .map(|chord| div().text_color(muted).child(chord)),
+                )
+        }
+    })
+    .accessibility_label(label)
+    .disabled(!enabled)
+    .on_click(
+        move |_: &ClickEvent, window: &mut Window, cx: &mut gpui_kit::App| {
+            this.update(cx, |ws, cx| run(ws, slot, window, cx)).ok();
+        },
+    )
 }
