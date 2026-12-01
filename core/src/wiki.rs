@@ -135,6 +135,24 @@ pub struct SkippedSource {
     pub reason: String,
 }
 
+/// The group page of a wiki group folder: the note in `folder` with the
+/// folder's name, `<folder>/<name>`.
+pub fn group_page_path(folder: &VaultPath) -> VaultPath {
+    folder.append(&VaultPath::note_path_from(folder.get_name()))
+}
+
+/// Where a regroup moves `page` into `folder`: the same name, inside `folder`.
+pub fn regroup_target(folder: &VaultPath, page: &VaultPath) -> VaultPath {
+    folder.append(&VaultPath::new(page.get_name()))
+}
+
+/// Where a split moves its old group page: the same name, one folder up, at
+/// the top of the wiki.
+pub fn split_parent_target(group_page: &VaultPath) -> VaultPath {
+    let (folder, _) = group_page.get_parent_path();
+    regroup_target(&folder.get_parent_path().0, group_page)
+}
+
 /// The most pages a catalogue lists before it turns into an overview.
 pub const CATALOGUE_CAP: usize = 200;
 /// The most characters of a summary in the catalogue. A longer summary is cut

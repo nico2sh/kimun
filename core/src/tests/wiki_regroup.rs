@@ -650,3 +650,20 @@ async fn wiki_check_accepts_the_parent_page_of_a_split() {
         .collect();
     assert!(on_parent.is_empty(), "{on_parent:?}");
 }
+
+#[test]
+fn regroup_paths_follow_the_group_naming_rule() {
+    let folder = VaultPath::new("/wiki/bees");
+    assert_eq!(
+        crate::group_page_path(&folder),
+        VaultPath::note_path_from("/wiki/bees/bees")
+    );
+    assert_eq!(
+        crate::regroup_target(&folder, &VaultPath::note_path_from("/wiki/hive")),
+        VaultPath::note_path_from("/wiki/bees/hive")
+    );
+    assert_eq!(
+        crate::split_parent_target(&VaultPath::note_path_from("/wiki/insects/insects")),
+        VaultPath::note_path_from("/wiki/insects")
+    );
+}

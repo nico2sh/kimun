@@ -441,7 +441,12 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 /// Joins `lines` from `offset` while the text stays under the cap, and never
 /// cuts a line. When the lines run out, `footer` ends the text. Otherwise the
 /// text ends with the offset for the next call.
-fn page_lines(lines: &[String], offset: usize, footer: Option<&str>) -> String {
+fn page_lines(
+    lines: &[String],
+    offset: usize,
+    footer: Option<&str>,
+    middle_note: Option<&str>,
+) -> String {
     let n = lines.len();
     if offset >= n {
         return format!("No more entries. There are {n}.");
@@ -471,8 +476,18 @@ fn page_lines(lines: &[String], offset: usize, footer: Option<&str>) -> String {
             "Shown {}-{end} of {n}. Call {CATALOGUE_TOOL} again with offset {end}.",
             offset + 1
         ));
+        if let Some(note) = middle_note {
+            text.push(' ');
+            text.push_str(note);
+        }
     }
     text
+}
+
+/// The closing line of a list that holds `sent` of `total` pages. `place`
+/// says where to search, as in `inside wiki/bees`.
+fn cut_footer(sent: usize, total: usize, place: &str) -> String {
+    format!("{sent} of {total} pages listed. Search {place} for the rest.")
 }
 
 /// The `wiki_catalogue` result: the flat list of a small wiki, the overview
@@ -495,10 +510,14 @@ fn catalogue_output(c: &ContextCatalogue, group: Option<&str>, offset: usize) ->
             let known = c.groups.iter().find(|x| path_key(&x.folder) == wanted);
             if lines.is_empty() {
                 return match known {
-                    Some(_) => ToolOutput {
-                        text: format!(
-                            "The pages of {folder} were not sent. Search inside {folder} to find them."
-                        ),
+                    Some(x) => ToolOutput {
+                        text: if x.pages == 0 {
+                            format!("{folder} holds no pages besides its group page.")
+                        } else {
+                            format!(
+                                "The pages of {folder} were not sent. Search inside {folder} to find them."
+                            )
+                        },
                         chunks: Vec::new(),
                         trail,
                     },
@@ -506,14 +525,10 @@ fn catalogue_output(c: &ContextCatalogue, group: Option<&str>, offset: usize) ->
                 };
             }
             // The app stops sending entries at a cap, so a group can be cut.
-            let footer = known.filter(|x| x.pages > lines.len()).map(|x| {
-                format!(
-                    "{} of {} pages listed. Search inside {folder} for the rest.",
-                    lines.len(),
-                    x.pages
-                )
-            });
-            page_lines(&lines, offset, footer.as_deref())
+            let footer = known
+                .filter(|x| x.pages > lines.len())
+                .map(|x| cut_footer(lines.len(), x.pages, &format!("inside {folder}")));
+            page_lines(&lines, offset, footer.as_deref(), None)
         }
         None if !c.groups.is_empty() => {
             let lines: Vec<String> = c
@@ -539,14 +554,17 @@ fn catalogue_output(c: &ContextCatalogue, group: Option<&str>, offset: usize) ->
                 plural(c.total, "page", "pages"),
                 plural(c.groups.len(), "group", "groups"),
             );
-            page_lines(&lines, offset, Some(&footer))
+            page_lines(&lines, offset, Some(&footer), None)
         }
         None => {
             let lines: Vec<String> = c.entries.iter().map(entry_line).collect();
             if lines.is_empty() {
                 "The wiki has no pages.".to_string()
             } else {
-                page_lines(&lines, offset, None)
+                // The app can send fewer entries than the wiki has pages.
+                let cut = (c.total > lines.len())
+                    .then(|| cut_footer(lines.len(), c.total, "the wiki folder"));
+                page_lines(&lines, offset, cut.as_deref(), cut.as_deref())
             }
         }
     };
@@ -1229,6 +1247,62 @@ mod tests {
                 .ends_with("100 of 300 pages listed. Search inside wiki/bees for the rest."),
             "{}",
             last.text
+        );
+    }
+
+    #[test]
+    fn a_cut_flat_list_says_how_many_pages_it_lists() {
+        let summary = "s".repeat(200);
+        let c = ContextCatalogue {
+            entries: (0..200)
+                .map(|i| cat_entry(i, "g", Some(&summary)))
+                .collect(),
+            groups: vec![],
+            total: 340,
+        };
+        let rest = "200 of 340 pages listed. Search the wiki folder for the rest.";
+        let mut offset = 0;
+        let mut pages = 0;
+        loop {
+            let out = catalogue_output(&c, None, offset);
+            pages += 1;
+            let closing = out.text.lines().last().unwrap().to_string();
+            if closing.starts_with("Shown") {
+                assert!(
+                    closing.contains("Call wiki_catalogue again with offset"),
+                    "{closing}"
+                );
+                assert!(out.text.contains(rest), "{}", out.text);
+                let next = closing.split("offset ").nth(1).unwrap();
+                let next = next.split('.').next().unwrap();
+                offset = next.parse().unwrap();
+            } else {
+                assert!(out.text.ends_with(rest), "{}", out.text);
+                break;
+            }
+        }
+        assert!(pages >= 3, "a middle page was checked");
+        // A fully sent flat list keeps its plain end.
+        let c = ContextCatalogue { total: 200, ..c };
+        let last = catalogue_output(&c, None, 199);
+        assert!(
+            last.text.ends_with(".md  s") || !last.text.contains("listed"),
+            "{}",
+            last.text
+        );
+    }
+
+    #[test]
+    fn a_group_with_only_its_group_page_says_it_holds_no_pages() {
+        let c = ContextCatalogue {
+            entries: vec![cat_entry(1, "bees", None)],
+            groups: vec![group_of("wiki/bees", 1), group_of("wiki/ants", 0)],
+            total: 1,
+        };
+        let out = catalogue_output(&c, Some("wiki/ants/"), 0);
+        assert_eq!(
+            out.text,
+            "wiki/ants/ holds no pages besides its group page."
         );
     }
 

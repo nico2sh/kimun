@@ -12,7 +12,8 @@ use crate::nfs::{self, VaultPath};
 use crate::note::properties::NoteProperties;
 use crate::note::{FrontmatterFormat, LinkType, NoteDetails, PropertyValue};
 use crate::note_rename::NoteRename;
-use crate::vault_wiki::{cut_text, group_page_of};
+use crate::vault_wiki::{cut_text, is_group_page};
+use crate::wiki::{group_page_path, regroup_target, split_parent_target};
 use crate::{LinkResolution, NoteVault, ResultType, VaultBrowseOptionsBuilder};
 
 /// One folder of a regroup: a direct child of the wiki folder, the summary
@@ -265,7 +266,7 @@ impl NoteVault {
             if entry.pages.is_empty() {
                 return Err(plan_error(&folder, "has no pages."));
             }
-            let group_page = folder.append(&VaultPath::note_path_from(folder.get_name()));
+            let group_page = group_page_path(&folder);
             let group_page_exists = self.exists(&group_page).await;
             if group_page_exists {
                 self.check_property_edit(&group_page, &entry.summary)
@@ -289,7 +290,7 @@ impl NoteVault {
                 if listed_as_parent || !pages_seen.insert(page.canonical()) {
                     return Err(plan_error(&page, "is listed twice in the regroup."));
                 }
-                let target = folder.append(&VaultPath::new(page.get_name()));
+                let target = regroup_target(&folder, &page);
                 if !target.is_like(&group_page) {
                     group_pages.push(target.clone());
                 }
@@ -412,7 +413,7 @@ impl NoteVault {
         summary: &str,
         group_pages: &[&VaultPath],
     ) -> Result<Parent, VaultError> {
-        if !group_page_of(wiki, page) {
+        if !is_group_page(wiki, page) {
             return Err(plan_error(
                 page,
                 "is not a group page. A group page has the name of its folder and lives in it, directly inside the wiki folder.",
@@ -422,7 +423,7 @@ impl NoteVault {
             summary,
             &format!("The group page {}", page.to_bare_string()),
         )?;
-        let to = wiki.append(&VaultPath::new(page.get_name()));
+        let to = split_parent_target(page);
         let from = if self.exists(page).await {
             if self.exists(&to).await {
                 return Err(plan_error(

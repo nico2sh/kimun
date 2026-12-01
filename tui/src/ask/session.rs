@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use kimun_core::nfs::VaultPath;
-use kimun_core::{NoteVault, VaultAction};
+use kimun_core::{NoteVault, VaultAction, group_page_path, regroup_target, split_parent_target};
 
 use crate::ask::Thread;
 use crate::ask::actions::{ActionGroup, GroupState, ItemAction, ItemDone};
@@ -517,7 +517,7 @@ pub fn action_notices(
             VaultAction::Regroup(plan) => {
                 for folder in &plan.folders {
                     for from in &folder.pages {
-                        let to = folder.folder.append(&VaultPath::new(from.get_name()));
+                        let to = regroup_target(&folder.folder, from);
                         if !from.is_like(&to) {
                             notices.push(AppMessage::FileOp(FileOp::Renamed {
                                 from: from.clone(),
@@ -525,15 +525,12 @@ pub fn action_notices(
                             }));
                         }
                     }
-                    let (_, name) = folder.folder.get_parent_path();
-                    let group_page = folder.folder.append(&VaultPath::note_path_from(name));
+                    let group_page = group_page_path(&folder.folder);
                     notices.push(AppMessage::NoteReloadFromDisk(group_page.clone()));
                     notices.push(AppMessage::FileOp(FileOp::Created(group_page)));
                 }
                 if let Some(parent) = &plan.parent {
-                    let (folder, name) = parent.group_page.get_parent_path();
-                    let (up, _) = folder.get_parent_path();
-                    let to = up.append(&VaultPath::new(name));
+                    let to = split_parent_target(&parent.group_page);
                     notices.push(AppMessage::FileOp(FileOp::Renamed {
                         from: parent.group_page.clone(),
                         to: to.clone(),

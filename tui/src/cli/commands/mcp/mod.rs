@@ -497,7 +497,7 @@ impl KimunHandler {
     }
 
     #[tool(
-        description = "List the wiki pages with their title, type and summary, one per line. Needs a declared wiki: call wiki_init first. limit sets the most pages (default 200). When the wiki has more pages than limit, the result is an overview instead: one line per group (a folder under the wiki folder) with its page count and its summary or first titles. Call again with group set to a folder from the overview to list that group's pages; when the group has more than limit pages, the last line says how many are shown.",
+        description = "List the wiki pages with their title, type and summary, one per line. Needs a declared wiki: call wiki_init first. limit sets the most pages (default 200). When the wiki has more pages than limit and the pages fall into two or more groups (a group is a folder under the wiki folder; the pages at the top of the wiki count as one group), the result is an overview instead: one line per group with its page count and its summary or first titles. Call again with group set to a folder from the overview to list that group's pages. When the pages form one group only, the result is the first limit pages. Whenever pages are left out of a list, the last line says how many are shown, as \"N of M pages shown\".",
         annotations(read_only_hint = true)
     )]
     async fn wiki_catalogue(

@@ -485,7 +485,7 @@ impl ThreadPanel {
         self.thread
             .selected()
             .and_then(|t| t.actions.as_ref())
-            .is_some_and(|g| g.state != GroupState::Dismissed && g.has_details())
+            .is_some_and(|g| g.can_toggle_details())
     }
 
     fn toggle_item(&mut self, index: usize) {

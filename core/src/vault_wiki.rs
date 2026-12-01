@@ -273,7 +273,7 @@ impl NoteVault {
         let wiki = declaration.wiki_path();
         let mut pages = self.wiki_pages(&declaration).await?;
         if let Some(group) = group {
-            pages.retain(|p| group_folder_of(&wiki, p).is_like(group) && !group_page_of(&wiki, p));
+            pages.retain(|p| group_folder_of(&wiki, p).is_like(group) && !is_group_page(&wiki, p));
         } else if pages.len() > limit {
             let mut folders = pages.iter().map(|p| group_folder_of(&wiki, p).canonical());
             let first = folders.next();
@@ -308,7 +308,7 @@ impl NoteVault {
         let mut group_pages: BTreeMap<VaultPath, VaultPath> = BTreeMap::new();
         for page in pages {
             let folder = group_folder_of(wiki, &page);
-            if group_page_of(wiki, &page) {
+            if is_group_page(wiki, &page) {
                 folders.entry(folder.clone()).or_default();
                 group_pages.insert(folder, page);
             } else {
@@ -367,9 +367,9 @@ impl NoteVault {
                 let mut groups: BTreeMap<VaultPath, (usize, bool)> = BTreeMap::new();
                 for path in self.wiki_pages(d).await? {
                     let page = self.load_note(&path).await?;
-                    let is_group_page = group_page_of(&wiki, &path);
+                    let group_page = is_group_page(&wiki, &path);
                     let links = self.check_links(&page, &mut findings).await?;
-                    let kind = if is_group_page {
+                    let kind = if group_page {
                         PageKind::Group
                     } else if is_parent_page(&wiki, &path, &links.targets) {
                         PageKind::Parent
@@ -383,7 +383,7 @@ impl NoteVault {
                     notes_checked += 1;
                     let folder = group_folder_of(&wiki, &path);
                     let (size, has_group_page) = groups.entry(folder).or_default();
-                    if is_group_page {
+                    if group_page {
                         *has_group_page = true;
                     } else {
                         *size += 1;
@@ -744,7 +744,7 @@ struct NoteLinks {
 /// Whether `page` is a parent page: it lies directly in `wiki`, and one of
 /// `targets`, the notes it links to, is a group page.
 fn is_parent_page(wiki: &VaultPath, page: &VaultPath, targets: &[VaultPath]) -> bool {
-    page.get_parent_path().0.is_like(wiki) && targets.iter().any(|t| group_page_of(wiki, t))
+    page.get_parent_path().0.is_like(wiki) && targets.iter().any(|t| is_group_page(wiki, t))
 }
 
 fn orphan(path: &VaultPath) -> WikiFinding {
@@ -832,8 +832,7 @@ pub(crate) fn group_folder_of(wiki: &VaultPath, page: &VaultPath) -> VaultPath {
 
 /// Whether `page` is the group page of a direct child folder `f` of `wiki`,
 /// that is `<wiki>/<f>/<f>`.
-pub(crate) fn group_page_of(wiki: &VaultPath, page: &VaultPath) -> bool {
+pub(crate) fn is_group_page(wiki: &VaultPath, page: &VaultPath) -> bool {
     let folder = group_folder_of(wiki, page);
-    !folder.is_like(wiki)
-        && page.is_like(&folder.append(&VaultPath::note_path_from(folder.get_name())))
+    !folder.is_like(wiki) && page.is_like(&crate::wiki::group_page_path(&folder))
 }

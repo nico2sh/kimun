@@ -14,6 +14,7 @@ use kimun_core::{
 use crate::cli::output::OutputFormat;
 use crate::cli::{CheckFailed, UserError};
 use crate::clip::{ClipFailure, ClipOutcome, FetchPolicy, clip_url, thin_page_warning};
+use crate::util::text::plural;
 
 /// The widest a summary gets in the text listing, in characters. Core cuts
 /// summaries at the same width, so this only flattens them onto one line.
@@ -120,7 +121,7 @@ pub async fn run(subcommand: WikiSubcommand, vault: &NoteVault) -> Result<()> {
 
 /// What `wiki clip` prints after a page is saved.
 pub(crate) fn clip_text(outcome: &ClipOutcome) -> String {
-    let words = count(outcome.words, "word", "words");
+    let words = plural(outcome.words, "word", "words");
     let mut out = format!(
         "Saved {} ({words})\nTitle: {}\n",
         outcome.path.to_bare_string(),
@@ -151,7 +152,7 @@ pub(crate) fn check_text(report: &WikiReport) -> String {
     if report.findings.is_empty() {
         return format!(
             "The wiki is clean. {} checked.\n",
-            count(report.notes_checked, "note", "notes")
+            plural(report.notes_checked, "note", "notes")
         );
     }
     let mut out = String::new();
@@ -171,8 +172,8 @@ pub(crate) fn check_text(report: &WikiReport) -> String {
     }
     out.push_str(&format!(
         "{}, {infos} info, {} checked.\n",
-        count(problems, "problem", "problems"),
-        count(report.notes_checked, "note", "notes")
+        plural(problems, "problem", "problems"),
+        plural(report.notes_checked, "note", "notes")
     ));
     out
 }
@@ -190,11 +191,6 @@ pub(crate) fn check_paths(report: &WikiReport) -> String {
         }
     }
     out
-}
-
-/// `n` with the singular or plural noun, such as `1 note` or `2 notes`.
-fn count(n: usize, one: &str, many: &str) -> String {
-    format!("{n} {}", if n == 1 { one } else { many })
 }
 
 /// A summary on one line: whitespace runs, newlines included, become single
@@ -253,8 +249,8 @@ pub(crate) fn catalogue_text(view: &CatalogueView) -> String {
             }
             out.push_str(&format!(
                 "{} in {}. List one group with the group argument.\n",
-                count(*total, "page", "pages"),
-                count(groups.len(), "group", "groups"),
+                plural(*total, "page", "pages"),
+                plural(groups.len(), "group", "groups"),
             ));
             out
         }
@@ -274,7 +270,7 @@ fn group_line(g: &CatalogueGroup) -> String {
     let line = format!(
         "group {}  {}  {}",
         g.folder.to_bare_string(),
-        count(g.pages, "page", "pages"),
+        plural(g.pages, "page", "pages"),
         detail
     );
     line.trim_end().to_string()

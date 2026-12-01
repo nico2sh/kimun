@@ -101,16 +101,27 @@ fn entry(e: kimun_core::CatalogueEntry) -> ContextEntry {
 }
 
 /// The wiki catalogue for the server. A wiki of up to
-/// [`kimun_core::CATALOGUE_CAP`] pages sends every page. A larger wiki sends
+/// [`kimun_core::CATALOGUE_CAP`] pages sends every page. A larger wiki in
+/// one group (the top of the wiki counts as one) sends its first
+/// `MAX_CATALOGUE_ENTRIES` pages. A larger wiki in two or more groups sends
 /// its groups, and the pages of each group until `MAX_CATALOGUE_ENTRIES`
 /// entries are in all. The `wiki_catalogue` tool shows the overview only
-/// when the groups are sent. An error leaves the catalogue out.
+/// when the groups are sent. `total` is always the number of pages. An error
+/// leaves the catalogue out.
 async fn catalogue(vault: &NoteVault) -> Option<ContextCatalogue> {
-    match vault
+    let mut view = vault
         .wiki_catalogue(None, kimun_core::CATALOGUE_CAP)
         .await
-        .ok()?
+        .ok()?;
+    // One group over the cap: core cut it to the cap, but the context
+    // carries up to `MAX_CATALOGUE_ENTRIES` entries.
+    if let CatalogueView::Pages(c) = &view
+        && c.total > c.entries.len()
+        && let Ok(more) = vault.wiki_catalogue(None, MAX_CATALOGUE_ENTRIES).await
     {
+        view = more;
+    }
+    match view {
         CatalogueView::Pages(c) => Some(ContextCatalogue {
             entries: c.entries.into_iter().map(entry).collect(),
             groups: Vec::new(),
@@ -437,6 +448,27 @@ mod tests {
         assert!(catalogue.groups.is_empty());
         let json = serde_json::to_value(&ctx).unwrap();
         assert!(json["catalogue"]["entries"].is_array());
+    }
+
+    #[tokio::test]
+    async fn a_flat_wiki_over_the_cap_sends_up_to_the_entry_limit() {
+        let vault = wiki_vault().await;
+        let pages = kimun_core::CATALOGUE_CAP + 50;
+        for n in 0..pages {
+            vault
+                .create_note(
+                    &VaultPath::note_path_from(format!("/wiki/p{n}")),
+                    "# Page\n",
+                )
+                .await
+                .unwrap();
+        }
+        let ctx = build(&vault, CHECK_LIMIT).await.unwrap().context;
+        let catalogue = ctx.catalogue.expect("a wiki sends its catalogue");
+        // One group: no overview, so the pages go up to the entry limit.
+        assert!(catalogue.groups.is_empty());
+        assert!(catalogue.total >= pages, "{}", catalogue.total);
+        assert_eq!(catalogue.entries.len(), catalogue.total);
     }
 
     #[tokio::test]

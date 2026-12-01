@@ -9,6 +9,7 @@ use kimun_core::{NoteVault, RegroupFolder, RegroupParent, RegroupPlan, VaultActi
 use crate::logic::sort::truncate_cells;
 use crate::server_client::ProposedAction;
 use crate::server_client::dto::{RegroupFolderWire, RegroupParentWire};
+use crate::util::text::plural;
 
 /// Where one action stands.
 #[derive(Debug, Clone, PartialEq)]
@@ -143,14 +144,9 @@ pub struct ActionGroup {
 /// `note_path_from`, which would silently repair it). A missing note extension
 /// is added.
 fn path(s: &str) -> Option<VaultPath> {
-    if s.trim().is_empty() || !VaultPath::is_valid(s) {
-        return None;
-    }
-    // A path that climbs out of its folder is not a note the model may name.
-    let raw = VaultPath::new(s);
-    if raw.is_root_or_empty() || raw.flatten() != raw {
-        return None;
-    }
+    // The same checks as a folder: a path that climbs out of its folder is
+    // not a note the model may name.
+    folder_path(s)?;
     let p = VaultPath::note_path_from(s);
     p.ensure_note().is_ok().then_some(p)
 }
@@ -242,10 +238,6 @@ fn regroup_plan(
         None => None,
     };
     Some(RegroupPlan { folders, parent })
-}
-
-fn plural(n: usize, one: &str, many: &str) -> String {
-    format!("{n} {}", if n == 1 { one } else { many })
 }
 
 /// The label of a regroup once core has counted what it does.
@@ -503,6 +495,13 @@ impl ActionGroup {
     /// Whether an item has a list to show.
     pub fn has_details(&self) -> bool {
         self.items.iter().any(|i| !i.details.is_empty())
+    }
+
+    /// Whether `d` can open or close the lists: the card is on screen (not
+    /// dismissed) and an item has a list. It also holds after a confirm, when
+    /// a long list may be open.
+    pub fn can_toggle_details(&self) -> bool {
+        self.state != GroupState::Dismissed && self.has_details()
     }
 
     /// Opens the list of every item that has one, or closes them all when
