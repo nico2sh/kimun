@@ -359,7 +359,7 @@ Five kinds of problems get a fix card:
 - A link that points to several notes (`ambiguous_link`). The fix edits the link text when the model is sure which note you meant.
 - A source that has no stamp (`unstamped`). The fix stamps every unstamped source.
 
-The card works like the one in Ask. Tick the changes that you want, then press `Confirm`. See [proposed changes](@/using-kimun/server.md#proposed-changes). The model is told never to set `updated` to hide a stale page, and you confirm every change on the card.
+The card works like the one in Ask. Tick the changes that you want, then press `Confirm` (`Apply N changes` in the desktop app). See [proposed changes](@/using-kimun/server.md#proposed-changes). The model is told never to set `updated` to hide a stale page, and you confirm every change on the card.
 
 Three kinds of problems are only explained: `stale_page`, `source_modified`, and `missing_source`. Each one needs your judgment about the content. A lint answer ends with a line such as `Pages to review: /wiki/old.md [7], /wiki/other.md [8]`. In the terminal app, a click on a number selects that note in the Sources view. Press `o` there to open the note. In the desktop app, a click on a number opens the Sources view at that note.
 
@@ -378,7 +378,7 @@ While an answer is still coming or a card runs, the terminal app refuses a typed
 
 The word `ingest` alone is a normal question. So is `ingest` followed by more than one word without quotes, such as `ingest the news from today`.
 
-The first card saves the source. In a wiki, a URL gives the card `Save <url> as a source`. A note outside the sources folder gives the card `Copy <note> into the sources folder as a source`. A note that is already in the sources folder gives no card, and the follow-up turn starts at once. When you press `Confirm`, or click the chip, Kimün saves the page. If you dismiss the card, nothing follows.
+The first card saves the source. In a wiki, a URL gives the card `Save <url> as a source`. A note outside the sources folder gives the card `Copy <note> into the sources folder as a source`. A note that is already in the sources folder gives no card, and the follow-up turn starts at once. When you press `Confirm` (`Apply N changes` in the desktop app), or click the chip, Kimün saves the page. If you dismiss the card, nothing follows.
 
 A URL always gets its card. Kimün refuses the page only after you confirm. If the page is not https, the line shows `failed: Only https addresses can be clipped:` and the address. If the host is on a private or local network, the line shows `failed:` and the message that the host is not allowed. Any other failed save also shows `failed:` with the reason. When a save fails, nothing follows.
 

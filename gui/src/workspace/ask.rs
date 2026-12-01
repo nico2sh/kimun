@@ -52,11 +52,18 @@
 //!
 //! **The Action group card.** An answer that proposes note actions shows a
 //! card under it: a checkbox row for each item (text from the shared label),
-//! the hidden-count line, and `Confirm` and `Dismiss`. On the selected turn
-//! `1` to `9` tick a row, `c` confirms, `x` dismisses; a click does the same.
+//! the hidden-count line, and the buttons: `Apply N changes` (`Applying…`
+//! while it runs) and `Dismiss`. While the turn list has the keyboard, the
+//! selected turn's open group shows a digit beside each row and `1` to `9`
+//! tick a row, `c` applies, `x` dismisses; a click does the same.
 //! The run is the shared `ask::session`'s: after it each row shows its state
 //! word, open notes reload and the file tree updates. Regenerate waits while
 //! the group runs.
+//!
+//! **The empty thread** shows an intro text and two starter buttons. **New
+//! conversation** keeps the cleared thread for **Undo** (a toast) until a
+//! turn starts. A right click on an answer opens its context menu. Answers
+//! draw list items with bullets or numbers.
 //!
 //! **Asking.** Send pushes a pending turn and spawns the logic's ask job on
 //! tokio; its `AppMessage::Ask(AnswerReady)` completes or fails the turn
@@ -552,11 +559,8 @@ pub(crate) struct AskView {
     /// the vault), drawn in place under the selected turn while open.
     sources: Option<Entity<SourcesView>>,
     pub(super) sources_open: bool,
-    /// Whether this view's slot is zoomed (the workspace says, each time
-    /// it draws the slot).
-    zoomed: bool,
     /// Whether the slot is wide enough for the sources beside the Thread
-    /// (the workspace says, as for `zoomed`).
+    /// (the workspace says, each time it draws the slot).
     wide: bool,
     /// Each done turn's answer as drawn, by turn id: made once when the
     /// answer landed, dropped when the turn is asked again or the thread
@@ -610,7 +614,6 @@ impl AskView {
             scroll: ScrollHandle::new(),
             sources: None,
             sources_open: false,
-            zoomed: false,
             wide: false,
             answers: HashMap::new(),
             cleared: None,
@@ -1003,6 +1006,9 @@ impl AskView {
     /// with turns is kept for [`Self::restore`]; the result tells whether
     /// there was one (an empty thread keeps nothing, and an older kept
     /// thread stays).
+    // New must stay refused while Ask is busy: `take` gives a fresh thread
+    // that restarts turn ids (unlike `Thread::clear`), so an in-flight answer
+    // could land on the wrong turn.
     pub(crate) fn clear(&mut self, cx: &mut Context<Self>) -> bool {
         let had_turns = !self.thread.turns().is_empty();
         if had_turns {
@@ -1358,8 +1364,10 @@ impl AskView {
     }
 
     /// The Action group card under an answer: a heading, a checkbox row for
-    /// each item (with its key while the group is open, its state word after
-    /// a run), the hidden-count line, and the buttons (or `Running`). A
+    /// each item (with its digit hint while the group is open and the turn list
+    /// has the keyboard, its state word after a run), the hidden-count line,
+    /// and the buttons (`Apply N changes`, which reads `Applying…` while the
+    /// group runs). A
     /// dismissed group draws nothing. A group with no item shows only
     /// `Dismiss`: there is nothing to confirm.
     fn render_card(
@@ -1763,12 +1771,11 @@ pub(super) fn has_sources(turn: &Turn) -> bool {
 }
 
 impl SlotAware for AskView {
-    /// Zoomed (the button's label) and wide enough for the sources beside
-    /// the Thread ([`WIDE_REMS`]); redraws only on a change.
+    /// Wide enough for the sources beside the Thread ([`WIDE_REMS`]);
+    /// redraws only on a change.
     fn set_slot(&mut self, slot: SlotContext, cx: &mut Context<Self>) {
         let wide = slot.width >= f64::from(WIDE_REMS) * slot.rem;
-        if self.zoomed != slot.zoomed || self.wide != wide {
-            self.zoomed = slot.zoomed;
+        if self.wide != wide {
             self.wide = wide;
             cx.notify();
         }
