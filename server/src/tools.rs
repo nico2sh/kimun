@@ -89,7 +89,10 @@ fn catalogue_spec() -> ToolSpec {
                       comes as one list. A large wiki comes as an overview of its groups \
                       (folders): call it again with group set to a folder to list that \
                       folder's pages. A long list ends with the offset to use for the \
-                      next call.",
+                      next call. The list comes from the user's notes but has no [n] \
+                      numbers, so it needs no [n] citation and no \"Not from your notes:\" \
+                      label. To cite what a page says, read it with read_note and cite its \
+                      [n]. Otherwise name the pages by path, without [n].",
         schema: json!({
             "type": "object",
             "properties": {
@@ -528,7 +531,7 @@ fn catalogue_output(c: &ContextCatalogue, group: Option<&str>, offset: usize) ->
             let footer = known
                 .filter(|x| x.pages > lines.len())
                 .map(|x| cut_footer(lines.len(), x.pages, &format!("inside {folder}")));
-            page_lines(&lines, offset, footer.as_deref(), None)
+            page_lines(&lines, offset, footer.as_deref(), footer.as_deref())
         }
         None if !c.groups.is_empty() => {
             let lines: Vec<String> = c
@@ -1122,6 +1125,14 @@ mod tests {
     }
 
     #[test]
+    fn the_catalogue_tool_says_its_list_cites_nothing() {
+        let spec = catalogue_spec();
+        assert!(spec.description.contains("needs no [n] citation"));
+        assert!(spec.description.contains("read_note"));
+        assert!(spec.description.contains("without [n]"));
+    }
+
+    #[test]
     fn the_catalogue_tool_lists_a_small_wiki_flat() {
         let out = catalogue_output(&small_catalogue(), None, 0);
         assert_eq!(
@@ -1354,6 +1365,26 @@ mod tests {
         let next = catalogue_output(&c, None, n);
         assert!(next.text.starts_with(&entry_line(&c.entries[n])));
         assert!(next.text.contains(&format!("Shown {}-", n + 1)));
+    }
+
+    #[test]
+    fn a_group_cut_by_the_app_says_so_on_its_first_page() {
+        let summary = "s".repeat(200);
+        let c = ContextCatalogue {
+            entries: (0..200)
+                .map(|i| cat_entry(i, "g", Some(&summary)))
+                .collect(),
+            groups: vec![group_of("wiki/g", 300)],
+            total: 300,
+        };
+        let out = catalogue_output(&c, Some("wiki/g"), 0);
+        let closing = out.text.lines().last().unwrap();
+        assert!(closing.starts_with("Shown 1-"), "{closing}");
+        assert!(
+            closing.ends_with("200 of 300 pages listed. Search inside wiki/g for the rest."),
+            "{closing}"
+        );
+        assert!(out.text.chars().count() <= TOOL_RESULT_CAP);
     }
 
     #[test]

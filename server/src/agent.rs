@@ -179,7 +179,9 @@ impl Fallback {
 /// only. Any other error on the first request fails the request. A turn runs
 /// at most `MAX_CALLS_PER_ROUND` of its tool calls; each extra call gets an
 /// error result and does not run. An answer gets [`NO_MATCH_NOTICE`] when no chunk was gathered
-/// and [`NO_CITATION_NOTICE`] when it cites none of the gathered chunks.
+/// and [`NO_CITATION_NOTICE`] when it cites none of the gathered chunks. An
+/// answer of the tool loop after a `wiki_catalogue` call gets neither, because
+/// the catalogue comes from the notes but has no `[n]` numbers.
 /// With `allow_actions` the model is also offered `propose_action`; its calls
 /// are queued, never run, and filtered once at the end. The single-pass
 /// fallback returns no proposals. A `lint` report (capped again here) adds a
@@ -266,6 +268,9 @@ pub async fn run(
     let mut closing_rounds = 0;
     // The names of the tools the model called, for the log.
     let mut called: Vec<String> = Vec::new();
+    // Whether a `wiki_catalogue` call ran. Its list comes from the notes but
+    // has no [n] numbers, so an answer from it cites nothing.
+    let mut read_catalogue = false;
     // An ingest run, or a lint run that has findings, expects proposals. A
     // model can answer with text only ("queued three changes") and call no
     // tool, so no card appears. The loop then asks once more.
@@ -380,6 +385,7 @@ pub async fn run(
                 }
                 Ok(parsed) => {
                     malformed_in_a_row = 0;
+                    read_catalogue |= matches!(parsed, ToolCall::WikiCatalogue { .. });
                     let out = runner.run(&parsed).await;
                     trail.push(out.trail.clone());
                     result_text(out, &mut sources)
@@ -420,6 +426,8 @@ pub async fn run(
         }
     };
 
+    // The single-pass fallback never sees the catalogue.
+    let answered_from_catalogue = read_catalogue && answer.is_ok();
     let text = match answer {
         Ok(text) => text,
         Err(fallback) => {
@@ -466,6 +474,11 @@ pub async fn run(
     let text = if lint.is_some() || ingest.is_some() {
         // A lint or ingest answer comes from the report or the source, which
         // have no [n] numbers.
+        text
+    } else if answered_from_catalogue {
+        // The catalogue tool tells the model to name pages without [n], so
+        // an answer from the list can cite nothing and still come from the
+        // notes.
         text
     } else if sources.list.is_empty() {
         format!("{NO_MATCH_NOTICE}\n\n{text}")
@@ -2508,6 +2521,59 @@ mod tests {
             }),
             catalogue: None,
         }
+    }
+
+    #[tokio::test]
+    async fn an_answer_from_the_catalogue_gets_no_citation_notice() {
+        use crate::vault_context::{ContextCatalogue, ContextEntry};
+        let (rag, _dir) = rag_with(&vault()).await;
+        let mut ctx = wiki_context("Pages are short.");
+        ctx.catalogue = Some(ContextCatalogue {
+            entries: vec![ContextEntry {
+                path: "wiki/bees.md".into(),
+                title: "Bees".into(),
+                summary: Some("About bees".into()),
+                group: "wiki".into(),
+            }],
+            groups: vec![],
+            total: 1,
+        });
+        let answer = "Your wiki has one page, wiki/bees.md.";
+        let llm = FakeLlm::new(vec![
+            calls(vec![call("c1", "wiki_catalogue", json!({}))]),
+            text(answer),
+        ]);
+        let run = try_ask_with(
+            &rag,
+            &llm,
+            &[],
+            AskOptions {
+                vault_context: Some(&ctx),
+                ..AskOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!run.outcome.sources.is_empty());
+        assert_eq!(run.outcome.text, answer);
+
+        // Without the catalogue call, the same answer gets the notice.
+        let llm = FakeLlm::new(vec![text(answer)]);
+        let run = try_ask_with(
+            &rag,
+            &llm,
+            &[],
+            AskOptions {
+                vault_context: Some(&ctx),
+                ..AskOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            run.outcome.text,
+            format!("{NO_CITATION_NOTICE}\n\n{answer}")
+        );
     }
 
     #[tokio::test]
