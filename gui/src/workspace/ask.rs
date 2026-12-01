@@ -272,10 +272,11 @@ pub(crate) const NO_SERVER: &str =
 /// What the empty thread says.
 pub(crate) const EMPTY_INTRO: &str =
     "Ask a question about your notes. Answers cite the notes they come from.";
-/// The empty thread's starter buttons.
-/// The toast New conversation shows, and its button.
+/// The toast New conversation shows.
 pub(crate) const CLEARED: &str = "Conversation cleared";
+/// The undo toast's button.
 pub(crate) const UNDO: &str = "Undo";
+/// The empty thread's starter buttons.
 const EMPTY_INGEST_LABEL: &str = "Ingest a page or note";
 const EMPTY_LINT_LABEL: &str = "Lint wiki";
 /// A pending turn's status line.
@@ -297,6 +298,10 @@ const SOURCES_PANE_REMS: f32 = 26.0;
 pub(crate) const WIDE_REMS: f32 = 48.0;
 /// The drill-in header's back button.
 pub(crate) const BACK_ID: &str = "ask-sources-back";
+/// The width of a list item's marker cell, in rems.
+const LIST_MARKER_REMS: f32 = 1.5;
+/// How far each nesting level indents a list item's marker, in rems.
+const LIST_STEP_REMS: f32 = 1.25;
 /// How much of a page a PageUp/PageDown keeps in view, in rems (two lines).
 const PAGE_OVERLAP_REMS: f32 = 2.75;
 
@@ -320,6 +325,46 @@ pub(crate) struct DrawnLine {
     pub(crate) kind: LineKind,
     pub(crate) runs: Vec<(Range<usize>, RunStyle)>,
     pub(crate) citations: Vec<(Range<usize>, usize)>,
+    /// The list marker cut from `text` and the item's depth (from 0), for a
+    /// list item; the Thread draws it in its own cell, so a wrapped line
+    /// hangs under the item text.
+    pub(crate) list: Option<(ListMarker, usize)>,
+}
+
+/// The marker of a list item, as drawn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ListMarker {
+    Bullet,
+    /// A number with its punctuation, such as `3.`.
+    Number(SharedString),
+}
+
+/// The list marker a shown line starts with: the marker, the depth (leading
+/// spaces divided by two) and the byte length of the prefix to cut. The
+/// prefix is spaces, then `-`, `*` or `+`, or digits and `.` or `)`, then
+/// one space.
+fn list_marker(text: &str) -> Option<(ListMarker, usize, usize)> {
+    let rest = text.trim_start_matches(' ');
+    let spaces = text.len() - rest.len();
+    let first = rest.chars().next()?;
+    let (marker, len) = if matches!(first, '-' | '*' | '+') {
+        (ListMarker::Bullet, 1)
+    } else {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        let stop = *rest.as_bytes().get(digits)?;
+        if digits == 0 || !matches!(stop, b'.' | b')') {
+            return None;
+        }
+        (
+            ListMarker::Number(rest[..=digits].to_string().into()),
+            digits + 1,
+        )
+    };
+    if rest[len..].starts_with(' ') {
+        Some((marker, spaces / 2, spaces + len + 1))
+    } else {
+        None
+    }
 }
 
 /// `answer` split into the lines the Thread draws, by the shared answer
@@ -334,12 +379,26 @@ pub(crate) fn answer_lines(answer: &str) -> Vec<DrawnLine> {
         .iter()
         .map(|line| {
             let shown = line.shown(answer);
-            DrawnLine {
+            let mut drawn = DrawnLine {
                 text: shown.text.into(),
                 kind: shown.kind,
                 runs: shown.runs,
                 citations: shown.citations,
+                list: None,
+            };
+            // A run that starts inside the prefix means the marker was
+            // emphasis (`*really* good`), not a list.
+            if drawn.kind == LineKind::Normal
+                && let Some((marker, depth, cut)) = list_marker(&drawn.text)
+                && drawn.runs.iter().all(|(range, _)| range.start >= cut)
+            {
+                let back = |range: &Range<usize>| range.start - cut..range.end - cut;
+                drawn.runs = drawn.runs.iter().map(|(r, s)| (back(r), *s)).collect();
+                drawn.citations = drawn.citations.iter().map(|(r, n)| (back(r), *n)).collect();
+                drawn.text = drawn.text[cut..].to_string().into();
+                drawn.list = Some((marker, depth));
             }
+            drawn
         })
         .collect()
 }
@@ -1561,6 +1620,28 @@ impl AskView {
                                 .into_any_element()
                         },
                     );
+                    let body = match &line.list {
+                        Some((marker, depth)) => {
+                            let label = match marker {
+                                ListMarker::Bullet => SharedString::from("•"),
+                                ListMarker::Number(n) => n.clone(),
+                            };
+                            div()
+                                .flex()
+                                .flex_row()
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .w(rems(LIST_MARKER_REMS))
+                                        .pl(rems(LIST_STEP_REMS * *depth as f32))
+                                        .text_color(theme::muted(t))
+                                        .child(label),
+                                )
+                                .child(div().flex_1().min_w_0().child(text))
+                                .into_any_element()
+                        }
+                        None => text.into_any_element(),
+                    };
                     div()
                         .id(answer_line_id(id, ix))
                         .test_support()
@@ -1570,7 +1651,7 @@ impl AskView {
                             LineKind::Quote => row.pl_4().text_color(theme::muted(t)),
                             LineKind::Normal => row,
                         })
-                        .child(text)
+                        .child(body)
                         .into_any_element()
                 },
             ))

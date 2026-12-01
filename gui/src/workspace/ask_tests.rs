@@ -34,11 +34,11 @@ use tokio::runtime::Runtime;
 use super::ask::{
     APPLYING, ASK_ID, AskThen, AskView, BACK_ID, CLEARED, COMPOSER_ID, COMPOSER_PLACEHOLDER,
     COMPOSER_TITLE, COPIED, COPY_ANSWER, COPY_SELECTION, EMPTY_ID, EMPTY_INGEST_ID, EMPTY_INTRO,
-    EMPTY_LINT_ID, LineKind, NEW_ID, NO_SERVER, RunStyle, SEND_ID, SOURCES_PART_ID, THINKING,
-    TURNS_ID, answer_line_id, answer_lines, apply_label, card_confirm_id, card_dismiss_id,
-    card_hidden_id, card_id, card_key_id, card_row_id, footer_copy_id, footer_regenerate_id,
-    footer_save_id, retry_id, sources_toggle_id, turn_answer_id, turn_element_id, turn_question_id,
-    turn_status_id,
+    EMPTY_LINT_ID, LineKind, ListMarker, NEW_ID, NO_SERVER, RunStyle, SEND_ID, SOURCES_PART_ID,
+    THINKING, TURNS_ID, answer_line_id, answer_lines, apply_label, card_confirm_id,
+    card_dismiss_id, card_hidden_id, card_id, card_key_id, card_row_id, footer_copy_id,
+    footer_regenerate_id, footer_save_id, retry_id, sources_toggle_id, turn_answer_id,
+    turn_element_id, turn_question_id, turn_status_id,
 };
 use super::ask_sources::READER_ID;
 use super::files::row_id;
@@ -518,6 +518,29 @@ fn ask_slot(s: &Started, cx: &TestAppContext) -> Leaf {
 }
 
 // ---- The answer's lines (no window) ----------------------------------------------
+
+/// A dash item becomes a bullet; the citation range moves back by the cut.
+#[test]
+fn a_dash_item_becomes_a_bullet_with_its_ranges_moved() {
+    let lines = answer_lines("- In March [4].");
+    assert_eq!(lines[0].text.as_ref(), "In March [4].");
+    assert_eq!(lines[0].list, Some((ListMarker::Bullet, 0)));
+    assert_eq!(lines[0].citations, [(9..12, 4)]);
+}
+
+/// A numbered item keeps its number text, and nesting sets the depth.
+#[test]
+fn a_nested_numbered_item_keeps_its_number_and_depth() {
+    let lines = answer_lines("1. one\n   2. two");
+    assert_eq!(lines[1].list, Some((ListMarker::Number("2.".into()), 1)));
+}
+
+/// Emphasis at the start of a line is not a list marker.
+#[test]
+fn emphasis_at_line_start_is_not_a_bullet() {
+    let lines = answer_lines("*really* good");
+    assert_eq!(lines[0].list, None);
+}
 
 /// Bold, italic and struck runs lose their sigils; inline code stays as it
 /// is (never a citation); `[n]` is a citation; code, heading and quote
