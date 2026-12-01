@@ -2012,7 +2012,7 @@ fn dragging_over_an_answer_selects_its_lines_and_the_copy_chord_copies_them(
         selected_text(&started, cx),
         "First line of the answer.\nSecond line."
     );
-    press(&started, "ctrl-c", cx);
+    press(&started, super::start_tests::copy_key(), cx);
     let copied = cx.read_from_clipboard().and_then(|item| item.text());
     assert_eq!(
         copied.as_deref(),
@@ -2128,7 +2128,7 @@ fn the_answer_menu_copies_what_the_copy_chord_copies(cx: &mut TestAppContext) {
         "the selection keeps the indentation: {selected:?}"
     );
 
-    press(&started, "ctrl-c", cx);
+    press(&started, super::start_tests::copy_key(), cx);
     let chord = cx.read_from_clipboard().and_then(|item| item.text());
     assert_eq!(chord.as_deref(), Some(selected.trim()));
 
