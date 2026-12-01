@@ -1942,8 +1942,8 @@ impl Workspace {
             .whitespace_nowrap()
             .text_ellipsis()
             .px_3()
-            // Room for the `⋯` laid over the strip's right end.
-            .pr(px(28.))
+            // Room for the buttons laid over the strip's right end.
+            .pr(px(if view == DrawerView::Ask { 52. } else { 28. }))
             .py_1()
             .text_sm()
             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
@@ -1994,6 +1994,7 @@ impl Workspace {
                     .right_1()
                     .flex()
                     .items_center()
+                    .children(self.view_header_button(view, cx))
                     .child(
                         Button::new(move_button_id(view))
                             .ghost()

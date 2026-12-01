@@ -87,3 +87,47 @@ fn the_zoom_item_zooms_its_slot_and_then_reads_leave_zoom(cx: &mut TestAppContex
     pick_first(cx);
     assert_eq!(zoomed(cx), None);
 }
+
+#[gpui_kit::test]
+fn ask_slot_menu_adds_its_items_above_the_shared_ones(cx: &mut TestAppContext) {
+    let rt = super::start_tests::runtime();
+    let _guard = rt.enter();
+    for (wiki, expected) in [
+        (
+            false,
+            vec![
+                "New conversation",
+                "Ingest…",
+                "—",
+                "Zoom",
+                "Move view…",
+                "Close slot",
+            ],
+        ),
+        (
+            true,
+            vec![
+                "New conversation",
+                "Ingest…",
+                "Lint wiki",
+                "—",
+                "Zoom",
+                "Move view…",
+                "Close slot",
+            ],
+        ),
+    ] {
+        let (_v, started) =
+            super::ask_tests::ready_with(cx, &rt, super::ask_tests::Stub::with(Vec::new()), wiki);
+        super::ask_tests::open_view(&started, &rt, cx);
+        let got = cx
+            .update_window(started.handle, |_, window, cx| {
+                window.render_frame(cx);
+                let ws = started.workspace.read(cx);
+                let slot = ws.layout.view_slot(&DrawerView::Ask).unwrap();
+                labels(&ws.slot_menu_entries(slot, DrawerView::Ask, cx))
+            })
+            .unwrap();
+        assert_eq!(got, expected, "wiki: {wiki}");
+    }
+}

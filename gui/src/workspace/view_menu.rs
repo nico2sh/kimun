@@ -4,12 +4,21 @@
 
 use std::rc::Rc;
 
-use gpui_kit::{App, Context, SharedString, Window};
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Disableable as _;
+use gpui_kit::component::Sizable as _;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::{
+    AnyElement, App, ClickEvent, Context, InteractiveElement as _, IntoElement as _, SharedString,
+    Window,
+};
 use kimun_notes::logic::actions::ActionShortcuts;
 use kimun_notes::logic::layout_tree::{Leaf, SlotId};
+use kimun_notes::logic::leader_route::AskStep;
 use kimun_notes::logic::nav::DrawerView;
 
 use super::Workspace;
+use super::ask::NEW_ID;
 use super::tree_view::{CLOSE_SLOT_ITEM, MOVE_VIEW_ITEM};
 use crate::keymap;
 
@@ -18,6 +27,18 @@ pub(crate) const ZOOM_ITEM: &str = "Zoom";
 
 /// What [`ZOOM_ITEM`] reads while its slot is zoomed.
 pub(crate) const LEAVE_ZOOM_ITEM: &str = "Leave zoom";
+
+/// Ask's menu item that starts a new conversation.
+pub(crate) const NEW_ITEM: &str = "New conversation";
+
+/// Ask's menu item that opens the ingest chooser.
+pub(crate) const INGEST_ITEM: &str = "Ingest…";
+
+/// Ask's menu item that starts a lint turn (wiki vaults only).
+pub(crate) const LINT_ITEM: &str = "Lint wiki";
+
+/// The tooltip of the header's New button.
+const NEW_TIP: &str = "New conversation";
 
 /// What an item does when picked.
 pub(crate) type SlotMenuRun =
@@ -84,8 +105,58 @@ impl Workspace {
         entries
     }
 
-    /// The items `view` adds to the top of its slot menu. None yet.
-    pub(crate) fn view_menu_items(&self, _view: DrawerView, _cx: &App) -> Vec<SlotMenuItem> {
-        Vec::new()
+    /// The items `view` adds to the top of its slot menu. Only Ask has
+    /// any: New, Ingest and, in a wiki vault, Lint.
+    pub(crate) fn view_menu_items(&self, view: DrawerView, cx: &App) -> Vec<SlotMenuItem> {
+        let (DrawerView::Ask, Some(ask)) = (view, self.ask.as_ref()) else {
+            return Vec::new();
+        };
+        let ask = ask.read(cx);
+        let actions = ask.actions(cx);
+        let step = |label: &'static str, enabled: bool, step: AskStep| SlotMenuItem {
+            label: label.into(),
+            enabled,
+            chord: None,
+            run: Rc::new(move |ws, slot, window, cx| {
+                ws.focus_slot(slot, window, cx);
+                ws.ask_step(step, window, cx);
+            }),
+        };
+        let mut items = vec![
+            step(NEW_ITEM, actions.new, AskStep::New),
+            step(INGEST_ITEM, actions.run, AskStep::Ingest),
+        ];
+        if ask.wiki() {
+            items.push(step(LINT_ITEM, actions.run, AskStep::Lint));
+        }
+        items
+    }
+
+    /// A button `view` draws in its slot header, left of the `⋯`: the New
+    /// button for Ask, nothing for the other views.
+    pub(super) fn view_header_button(
+        &self,
+        view: DrawerView,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        if view != DrawerView::Ask {
+            return None;
+        }
+        let actions = self.ask.as_ref()?.read(cx).actions(cx);
+        let tip = if actions.new { None } else { actions.new_tip };
+        Some(
+            Button::new(NEW_ID)
+                .ghost()
+                .xsmall()
+                .icon(IconName::Plus)
+                .accessibility_label(NEW_TIP)
+                .tooltip(tip.unwrap_or(NEW_TIP))
+                .disabled(!actions.new)
+                .on_mouse_down(gpui_kit::MouseButton::Left, super::chrome::stop_press)
+                .on_click(cx.listener(|ws, _: &ClickEvent, window, cx| {
+                    ws.ask_step(AskStep::New, window, cx);
+                }))
+                .into_any_element(),
+        )
     }
 }

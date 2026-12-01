@@ -11,11 +11,15 @@
 //! (`… thinking`) or failed (`✗ {message}` and the retry hint). The selected
 //! turn has the selected fill. Each answered turn has a footer: Copy, Save as
 //! note, Regenerate and, with sources, an `N sources` toggle; each acts on
-//! its own turn (it selects it first). Under the
-//! turns: the turn actions, then the composer (one line, the TUI's) with
-//! Send. The actions are enabled by the TUI's rule (`sync_actions`): Send
-//! needs a server and a question, the turn actions a turn; Regenerate and
-//! New also need the server (the leader gates them so).
+//! its own turn (it selects it first). Under the turns sits the composer
+//! (one line, the TUI's) with Send. There is no actions row: New is the `+`
+//! button in the slot header, left of the `⋯` (drawn by the workspace,
+//! `view_menu::view_header_button`), and the slot menu starts with New
+//! conversation, Ingest… and, in a wiki vault, Lint wiki, then the shared
+//! Zoom, Move view… and Close slot (`view_menu`). The commands are enabled
+//! by the TUI's rule (`sync_actions`): Send needs a server and a question,
+//! the turn actions a turn; Regenerate and New also need the server (the
+//! leader gates them so).
 //!
 //! **Sources, beside or instead.** The toggle (or `s` on the turn list,
 //! leader `a o`, a citation) opens the selected turn's sources: the
@@ -133,9 +137,14 @@ pub(crate) const COMPOSER_ID: &str = "ask-composer";
 pub(crate) const COMPOSER_LABEL_ID: &str = "ask-composer-label";
 pub(crate) const SEND_ID: &str = "ask-send";
 pub(crate) const NEW_ID: &str = "ask-new";
+// The three below name buttons the view no longer draws; only the test that
+// checks they are gone still reads them (Task 4 takes the ids for the empty
+// state's buttons).
+#[cfg(test)]
 pub(crate) const LINT_ID: &str = "ask-lint";
+#[cfg(test)]
 pub(crate) const INGEST_ID: &str = "ask-ingest";
-/// The zoom / restore button: one id, its label follows the state.
+#[cfg(test)]
 pub(crate) const ZOOM_ID: &str = "ask-zoom";
 /// The part the sources toggle expands.
 pub(crate) const SOURCES_PART_ID: &str = "ask-sources-part";
@@ -371,10 +380,6 @@ pub(crate) enum AskEvent {
     Copy,
     /// Save the selected turn as a note (the create dialog).
     Save,
-    /// Start over.
-    New,
-    /// The zoom button: zoom the Thread's slot, or leave zoom.
-    ToggleZoom,
     /// Escape on the turn list: the composer gets the keyboard back
     /// (the workspace's one door for it, `focus_ask_composer`).
     Dismiss,
@@ -382,8 +387,6 @@ pub(crate) enum AskEvent {
     /// regenerate), and a click on a citation names the source `[n]` of
     /// the selected turn: the Sources view follows.
     Input(Option<usize>),
-    /// The `Ingest` button: the chooser opens.
-    Ingest,
     /// A plain message for the user (the flash): a Lint run in a vault
     /// that has no wiki.
     Notice(String),
@@ -425,7 +428,7 @@ pub(crate) struct AskView {
     sources: Option<Entity<SourcesView>>,
     pub(super) sources_open: bool,
     /// Whether this view's slot is zoomed (the workspace says, each time
-    /// it draws the slot): the zoom button's label.
+    /// it draws the slot).
     zoomed: bool,
     /// Whether the slot is wide enough for the sources beside the Thread
     /// (the workspace says, as for `zoomed`).
@@ -704,6 +707,11 @@ impl AskView {
         self.client = client;
         self.unavailable = unavailable;
         cx.notify();
+    }
+
+    /// Whether the vault declares a wiki (Lint wiki is offered).
+    pub(crate) fn wiki(&self) -> bool {
+        self.wiki
     }
 
     /// The composer's text.
@@ -1293,7 +1301,7 @@ impl AskView {
         )
     }
 
-    /// The drill-in header: back to the Thread, and the zoom toggle.
+    /// The drill-in header: back to the Thread.
     fn render_back_header(&self, cx: &mut Context<Self>) -> AnyElement {
         div()
             .flex()
@@ -1311,7 +1319,6 @@ impl AskView {
                         this.focus_turns(window, cx);
                     })),
             )
-            .child(self.render_zoom_button(cx))
             .into_any_element()
     }
 
@@ -1477,46 +1484,6 @@ impl AskView {
         window.focus(&handle, cx);
     }
 
-    fn render_actions(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let actions = self.actions(cx);
-        let button = |id: &'static str, label: &'static str, enabled: bool| {
-            Button::new(id).small().label(label).disabled(!enabled)
-        };
-        div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .gap_2()
-            .child(
-                button(NEW_ID, "New", actions.new)
-                    .when_some(actions.new_tip, |b, why| b.tooltip(why))
-                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(AskEvent::New))),
-            )
-            .when(self.wiki, |row| {
-                row.child(
-                    button(LINT_ID, "Lint wiki", actions.run)
-                        .when_some(actions.run_tip, |b, why| b.tooltip(why))
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.lint(cx))),
-                )
-            })
-            .child(
-                button(INGEST_ID, "Ingest", actions.run)
-                    .when_some(actions.run_tip, |b, why| b.tooltip(why))
-                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(AskEvent::Ingest))),
-            )
-            .child(self.render_zoom_button(cx))
-    }
-
-    /// The slot's zoom toggle. Drawn in the Thread's actions row and, with
-    /// the Thread gone, in the drill-in header (never both): zooming is how
-    /// a narrow slot gets the sources beside the Thread.
-    fn render_zoom_button(&self, cx: &mut Context<Self>) -> Button {
-        Button::new(ZOOM_ID)
-            .small()
-            .label(if self.zoomed { "Zoom out" } else { "Zoom" })
-            .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(AskEvent::ToggleZoom)))
-    }
-
     fn render_composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme::current(cx);
         let t = &*theme;
@@ -1676,7 +1643,6 @@ impl AskView {
                     .gap_3()
                     .px_4()
                     .py_3()
-                    .child(self.render_actions(cx))
                     .child(self.render_composer(cx)),
             )
             .into_any_element()
@@ -1796,11 +1762,8 @@ impl Workspace {
         match event {
             AskEvent::Copy => self.copy_answer(cx),
             AskEvent::Save => self.save_answer(cx),
-            AskEvent::New => self.ask_step(AskStep::New, window, cx),
-            AskEvent::ToggleZoom => self.toggle_zoom(window, cx),
             AskEvent::Dismiss => self.focus_ask_composer(window, cx),
             AskEvent::Input(citation) => self.after_ask_input(*citation, window, cx),
-            AskEvent::Ingest => self.ask_step(AskStep::Ingest, window, cx),
             AskEvent::Notice(text) => self.flash(text.clone(), cx),
         }
     }

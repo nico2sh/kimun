@@ -44,6 +44,7 @@ use super::modal::ModalKind;
 use super::palette::PaletteRun;
 use super::start_tests::{Started, drive, open_started, runtime, send, vault_start};
 use super::tests::close;
+use super::view_menu::{INGEST_ITEM, LEAVE_ZOOM_ITEM, LINT_ITEM, SlotMenuEntry, ZOOM_ITEM};
 use super::{rail_cell_id, slot_id};
 use crate::startup::FirstNote;
 use crate::test_vault::{TestVault, test_vault};
@@ -332,6 +333,60 @@ pub(super) fn click(s: &Started, id: impl Into<gpui_kit::SharedString>, cx: &mut
     cx.update_window(s.handle, |_, window, cx| {
         window.render_frame(cx);
         window.click(id, cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+/// The Ask slot's menu items and whether each is enabled.
+fn menu_items(s: &Started, cx: &mut TestAppContext) -> Vec<(String, bool)> {
+    cx.update_window(s.handle, |_, window, cx| {
+        window.render_frame(cx);
+        let ws = s.workspace.read(cx);
+        let slot = ws
+            .layout
+            .view_slot(&DrawerView::Ask)
+            .expect("ASK is placed");
+        ws.slot_menu_entries(slot, DrawerView::Ask, cx)
+            .into_iter()
+            .filter_map(|entry| match entry {
+                SlotMenuEntry::Item(item) => Some((item.label.to_string(), item.enabled)),
+                SlotMenuEntry::Separator => None,
+            })
+            .collect()
+    })
+    .unwrap()
+}
+
+/// Whether the Ask slot's menu has an item `label`.
+fn has_item(s: &Started, label: &str, cx: &mut TestAppContext) -> bool {
+    menu_items(s, cx).iter().any(|(l, _)| l == label)
+}
+
+/// Whether the Ask slot's menu item `label` is present and disabled.
+fn item_disabled(s: &Started, label: &str, cx: &mut TestAppContext) -> bool {
+    menu_items(s, cx).iter().any(|(l, on)| l == label && !on)
+}
+
+/// Pick the Ask slot's menu item `label`, as the popup's click does.
+fn pick(s: &Started, label: &str, cx: &mut TestAppContext) {
+    cx.update_window(s.handle, |_, window, cx| {
+        window.render_frame(cx);
+        s.workspace.update(cx, |ws, cx| {
+            let slot = ws
+                .layout
+                .view_slot(&DrawerView::Ask)
+                .expect("ASK is placed");
+            let run = ws
+                .slot_menu_entries(slot, DrawerView::Ask, cx)
+                .into_iter()
+                .find_map(|entry| match entry {
+                    SlotMenuEntry::Item(item) if item.label == label => Some(item.run),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("no menu item {label}"));
+            run(ws, slot, window, cx);
+        });
     })
     .unwrap();
     cx.run_until_parked();
@@ -1028,18 +1083,20 @@ fn escape_in_the_turn_list_returns_to_the_composer_and_never_leaves_zoom(cx: &mu
     assert!(shown(&started, cx));
 }
 
-/// The Thread's own zoom button zooms its slot and, once zoomed, leaves.
+/// The slot menu's Zoom item zooms ASK's slot and, once zoomed, leaves.
 #[gpui_kit::test]
-fn the_zoom_button_zooms_the_thread_and_zooms_out(cx: &mut TestAppContext) {
+fn the_zoom_item_zooms_the_thread_and_zooms_out(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
     let (_v, started) = ready(cx, &rt, Stub::with(Vec::new()));
     ask(&started, &rt, "why?", cx);
     assert_eq!(zoomed(&started, cx), None);
-    click(&started, ZOOM_ID, cx);
+    assert!(has_item(&started, ZOOM_ITEM, cx));
+    pick(&started, ZOOM_ITEM, cx);
     assert_eq!(zoomed(&started, cx), Some(ask_slot(&started, cx)));
     assert!(!drawn_el(&started, "editor-panel", cx));
-    click(&started, ZOOM_ID, cx);
+    assert!(has_item(&started, LEAVE_ZOOM_ITEM, cx));
+    pick(&started, LEAVE_ZOOM_ITEM, cx);
     assert_eq!(zoomed(&started, cx), None);
     assert!(drawn_el(&started, "editor-panel", cx));
 }
@@ -1129,7 +1186,7 @@ fn a_narrow_slot_drills_into_the_sources_and_back(cx: &mut TestAppContext) {
 /// button is not: it is in the drill-in header, and zooming widens the slot
 /// so the sources sit beside the Thread again.
 #[gpui_kit::test]
-fn the_zoom_button_stays_reachable_while_drilled(cx: &mut TestAppContext) {
+fn the_zoom_item_stays_reachable_while_drilled(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
     let (_v, started) = ready(cx, &rt, Stub::with(Vec::new()));
@@ -1141,8 +1198,8 @@ fn the_zoom_button_stays_reachable_while_drilled(cx: &mut TestAppContext) {
     let id = turn_ids(&started, cx)[0];
     click(&started, sources_toggle_id(last_turn(&started, cx)), cx);
     assert!(!drawn_el(&started, turn_element_id(id), cx), "drilled in");
-    assert!(drawn_el(&started, ZOOM_ID, cx));
-    click(&started, ZOOM_ID, cx);
+    assert!(has_item(&started, ZOOM_ITEM, cx));
+    pick(&started, ZOOM_ITEM, cx);
     assert_eq!(zoomed(&started, cx), Some(ask_slot(&started, cx)));
     assert!(drawn_el(&started, SOURCES_PART_ID, cx));
 }
@@ -1679,17 +1736,17 @@ pub(super) fn open_view(s: &Started, rt: &Runtime, cx: &mut TestAppContext) {
     settle_wiki(s, rt, cx);
 }
 
-/// The Lint wiki button shows only in a vault that declares a wiki.
+/// The Lint wiki item shows only in a vault that declares a wiki.
 #[gpui_kit::test]
 fn lint_wiki_shows_only_in_a_wiki_vault(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
     let (_v, plain) = ready_with(cx, &rt, Stub::with(Vec::new()), false);
     open_view(&plain, &rt, cx);
-    assert!(!drawn_el(&plain, LINT_ID, cx));
+    assert!(!has_item(&plain, LINT_ITEM, cx));
     let (_w, wiki) = ready_with(cx, &rt, Stub::with(Vec::new()), true);
     open_view(&wiki, &rt, cx);
-    assert!(drawn_el(&wiki, LINT_ID, cx));
+    assert!(has_item(&wiki, LINT_ITEM, cx));
 }
 
 /// A click starts a Lint turn: it shows `Lint wiki` and the server gets a
@@ -1701,7 +1758,7 @@ fn clicking_lint_wiki_starts_a_lint_turn(cx: &mut TestAppContext) {
     let stub = Stub::with(Vec::new());
     let (_v, started) = ready_with(cx, &rt, stub.clone(), true);
     open_view(&started, &rt, cx);
-    click(&started, LINT_ID, cx);
+    pick(&started, LINT_ITEM, cx);
     drive(&rt, cx, |cx| {
         !turns(&started, cx).is_empty() && !pending(&started, cx)
     });
@@ -1798,7 +1855,7 @@ fn a_wiki_declared_after_opening_is_found_when_lint_is_asked(cx: &mut TestAppCon
     let stub = Stub::with(Vec::new());
     let (v, started) = ready_with(cx, &rt, stub.clone(), false);
     open_view(&started, &rt, cx);
-    assert!(!drawn_el(&started, LINT_ID, cx));
+    assert!(!has_item(&started, LINT_ITEM, cx));
     rt.block_on(v.vault.wiki_init(kimun_core::WikiInitOptions::default()))
         .unwrap();
     leader(&started, LeaderAction::AskLint, cx);
@@ -1810,7 +1867,7 @@ fn a_wiki_declared_after_opening_is_found_when_lint_is_asked(cx: &mut TestAppCon
     assert!(started.flash(cx).as_deref() != Some(NO_WIKI));
     // The request found the wiki, so the button shows now.
     settle_wiki(&started, &rt, cx);
-    assert!(drawn_el(&started, LINT_ID, cx));
+    assert!(has_item(&started, LINT_ITEM, cx));
 }
 
 /// While a turn waits for its answer the button is disabled.
@@ -1820,13 +1877,7 @@ fn lint_wiki_is_disabled_while_a_turn_runs(cx: &mut TestAppContext) {
     let _guard = rt.enter();
     let (_v, started) = ready_with(cx, &rt, Stub::with(Vec::new()), true);
     open_view(&started, &rt, cx);
-    let disabled = |cx: &mut TestAppContext| {
-        cx.update_window(started.handle, |_, window, cx| {
-            window.render_frame(cx);
-            window.find(LINT_ID).disabled()
-        })
-        .unwrap()
-    };
+    let disabled = |cx: &mut TestAppContext| item_disabled(&started, LINT_ITEM, cx).then_some(true);
     assert_ne!(disabled(cx), Some(true));
     type_in(&started, "why?", cx);
     press(&started, "enter", cx);
@@ -1845,13 +1896,13 @@ fn a_wiki_applied_in_preferences_shows_the_button(cx: &mut TestAppContext) {
     let _guard = rt.enter();
     let (v, started) = ready_with(cx, &rt, Stub::with(Vec::new()), false);
     open_view(&started, &rt, cx);
-    assert!(!drawn_el(&started, LINT_ID, cx));
+    assert!(!has_item(&started, LINT_ITEM, cx));
     rt.block_on(v.vault.wiki_init(kimun_core::WikiInitOptions::default()))
         .unwrap();
     // The handler of `PreferencesEvent::Reindexed`.
     started.workspace.update(cx, |w, cx| w.index_rebuilt(cx));
     settle_wiki(&started, &rt, cx);
-    assert!(drawn_el(&started, LINT_ID, cx));
+    assert!(has_item(&started, LINT_ITEM, cx));
 }
 
 /// Showing the view again reads the declaration again, so a wiki made by
@@ -1862,27 +1913,27 @@ fn showing_the_view_again_finds_a_wiki_made_meanwhile(cx: &mut TestAppContext) {
     let _guard = rt.enter();
     let (v, started) = ready_with(cx, &rt, Stub::with(Vec::new()), false);
     open_view(&started, &rt, cx);
-    assert!(!drawn_el(&started, LINT_ID, cx));
+    assert!(!has_item(&started, LINT_ITEM, cx));
     rt.block_on(v.vault.wiki_init(kimun_core::WikiInitOptions::default()))
         .unwrap();
     leader(&started, LeaderAction::AskFocus, cx);
     settle_wiki(&started, &rt, cx);
-    assert!(drawn_el(&started, LINT_ID, cx));
+    assert!(has_item(&started, LINT_ITEM, cx));
 }
 
 // ---- Ingest --------------------------------------------------------------------
 
-/// The Ingest button shows in every vault, wiki or not.
+/// The Ingest item shows in every vault, wiki or not.
 #[gpui_kit::test]
 fn the_ingest_button_shows_in_a_plain_vault_and_in_a_wiki_vault(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
     let (_v, plain) = ready_with(cx, &rt, Stub::with(Vec::new()), false);
     open_view(&plain, &rt, cx);
-    assert!(drawn_el(&plain, INGEST_ID, cx));
+    assert!(has_item(&plain, INGEST_ITEM, cx));
     let (_w, wiki) = ready_with(cx, &rt, Stub::with(Vec::new()), true);
     open_view(&wiki, &rt, cx);
-    assert!(drawn_el(&wiki, INGEST_ID, cx));
+    assert!(has_item(&wiki, INGEST_ITEM, cx));
 }
 
 /// While a turn waits for its answer the button is disabled, and a click
@@ -1893,19 +1944,14 @@ fn ingest_is_disabled_while_a_turn_runs(cx: &mut TestAppContext) {
     let _guard = rt.enter();
     let (_v, started) = ready_with(cx, &rt, Stub::with(Vec::new()), false);
     open_view(&started, &rt, cx);
-    let disabled = |cx: &mut TestAppContext| {
-        cx.update_window(started.handle, |_, window, cx| {
-            window.render_frame(cx);
-            window.find(INGEST_ID).disabled()
-        })
-        .unwrap()
-    };
+    let disabled =
+        |cx: &mut TestAppContext| item_disabled(&started, INGEST_ITEM, cx).then_some(true);
     assert_ne!(disabled(cx), Some(true));
     type_in(&started, "why?", cx);
     press(&started, "enter", cx);
     assert!(pending(&started, cx));
     assert_eq!(disabled(cx), Some(true));
-    click(&started, INGEST_ID, cx);
+    pick(&started, INGEST_ITEM, cx);
     assert_eq!(started.shown_modal(cx), None);
     drive(&rt, cx, |cx| !pending(&started, cx));
     assert_ne!(disabled(cx), Some(true));
@@ -1920,7 +1966,7 @@ fn confirming_the_save_card_starts_the_follow_up_turn(cx: &mut TestAppContext) {
     let stub = Stub::with(Vec::new());
     let (_v, s) = ready_with(cx, &rt, stub.clone(), true);
     open_view(&s, &rt, cx);
-    click(&s, INGEST_ID, cx);
+    pick(&s, INGEST_ITEM, cx);
     type_in(&s, "a.md", cx);
     super::ingest_entry_tests::rows(&s, &rt, cx);
     press(&s, "enter", cx);
@@ -2226,4 +2272,18 @@ fn the_sources_button_of_another_answer_opens_its_sources(cx: &mut TestAppContex
     assert!(drawn_el(&started, SOURCES_PART_ID, cx));
     let thread = view(&started, cx);
     assert!(cx.read(|cx| thread.read(cx).sources_open()));
+}
+
+/// The actions row is gone: its buttons live in the slot header and menu.
+#[gpui_kit::test]
+fn the_ask_view_has_no_actions_row(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = ready_with(cx, &rt, Stub::with(Vec::new()), true);
+    open_view(&s, &rt, cx);
+    assert!(label(&s, LINT_ID, cx).is_none());
+    assert!(label(&s, INGEST_ID, cx).is_none());
+    assert!(label(&s, ZOOM_ID, cx).is_none());
+    // New is the header's button, drawn by the slot.
+    assert!(label(&s, NEW_ID, cx).is_some());
 }
