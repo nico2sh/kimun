@@ -347,6 +347,24 @@ pub(super) mod in_workspace {
         cx.run_until_parked();
     }
 
+    /// Whether the open menu's item `label` is turned off. An item that is
+    /// on reports no state.
+    pub(in crate::workspace) fn menu_item_disabled(
+        s: &Started,
+        label: &str,
+        cx: &mut TestAppContext,
+    ) -> bool {
+        let labels = menu_labels(s, cx);
+        let ix = labels
+            .iter()
+            .position(|l| l == label)
+            .unwrap_or_else(|| panic!("no {label:?} in {labels:?}"));
+        cx.update_window(s.handle, |_, window, _| {
+            window.within("popup-menu").find(ix).disabled() == Some(true)
+        })
+        .unwrap()
+    }
+
     fn press(s: &Started, key: &str, cx: &mut TestAppContext) {
         cx.update_window(s.handle, |_, window, cx| window.press(key, cx))
             .unwrap();
@@ -821,5 +839,21 @@ pub(super) mod in_workspace {
             // The next round starts with no flash standing.
             s.workspace.update(cx, |w, _| w.flashes.clear());
         }
+    }
+}
+
+/// Delete is the one destructive item, painted in the danger colour; every
+/// other item of every row kind keeps the plain text colour.
+#[test]
+fn only_delete_is_destructive() {
+    for kind in [RowKind::Note, RowKind::Folder, RowKind::Attachment] {
+        let destructive: Vec<&str> = entries(kind, false, false)
+            .into_iter()
+            .filter_map(|entry| match entry {
+                RowMenuEntry::Item(pick) if pick.destructive() => Some(pick.label()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(destructive, vec!["Delete…"], "{kind:?}");
     }
 }

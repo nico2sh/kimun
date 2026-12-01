@@ -21,6 +21,7 @@ use super::{
     HINT_TEXT_NOTES, REMOVE_LAST_ID, SHOW_MORE_COUNT_ID, SHOW_MORE_ID, SUMMARY_ID, chunk_id,
     collection, crumb_id, open_id,
 };
+use crate::scroll_pane::scroll_frame;
 use crate::theme;
 use crate::workspace::facet_ui::{
     Strip, chip, crumb as crumb_button, label_inset, ring_radius, ring_room, text_button,
@@ -418,22 +419,24 @@ impl Render for FacetView {
             .children(collection_line)
             .children(hint)
             .child(
-                div()
-                    // Checks the drawn pieces against the height table.
-                    .on_children_prepainted(move |_, window, cx| check.run(window, cx))
-                    .id(COLUMN_ID)
-                    .test_support()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_h_0()
-                    .gap(rows::column_gap())
-                    .px_4()
-                    .py(rows::column_pad())
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .children(body)
-                    .children(show_more),
+                scroll_frame(
+                    div()
+                        // Checks the drawn pieces against the height table.
+                        .on_children_prepainted(move |_, window, cx| check.run(window, cx))
+                        .id(COLUMN_ID)
+                        .test_support()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .gap(rows::column_gap())
+                        .px_4()
+                        .py(rows::column_pad())
+                        .children(body)
+                        .children(show_more),
+                    &self.scroll,
+                )
+                .flex_1(),
             )
     }
 }

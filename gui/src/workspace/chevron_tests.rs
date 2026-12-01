@@ -366,26 +366,48 @@ fn hover(id: SharedString, cx: &mut VisualTestContext) {
     });
 }
 
-/// Whether the last frame painted a quad over `zone` (layout pixels,
-/// within 1 px) with a left border and no other: the zone's divider, drawn
-/// where the layout put it.
+/// Whether the last frame painted a left border on `zone` (layout pixels,
+/// within 1 px) and no other: the zone's divider, drawn where the layout
+/// put it. GPUI splits a bordered box into quads over the whole box, each
+/// clipped to one part. A rounded box keeps its border widths on those
+/// quads, so the divider shows as a left width and no other. A square box
+/// paints each border side as a plain quad in the border colour, clipped to
+/// that side's strip, so the divider shows as one thin clip down the left
+/// edge.
 fn painted_divider_at(zone: Bounds<Pixels>, cx: &mut VisualTestContext) -> bool {
     cx.update(|window, cx| {
         window.render_frame(cx);
         let scale = window.scale_factor();
-        window.painted_quads().iter().any(|quad| {
-            let b = quad.bounds;
-            let near = |a: f32, b: Pixels| (a / scale - f32::from(b)).abs() <= 1.;
+        let near = |a: f32, b: Pixels| (a / scale - f32::from(b)).abs() <= 1.;
+        let thin = |a: f32| a > 0. && a / scale <= 1.5;
+        let over_zone: Vec<_> = window
+            .painted_quads()
+            .into_iter()
+            .filter(|quad| {
+                let b = quad.bounds;
+                near(b.origin.x.0, zone.left())
+                    && near(b.origin.y.0, zone.top())
+                    && near(b.size.width.0, zone.size.width)
+                    && near(b.size.height.0, zone.size.height)
+            })
+            .collect();
+        let rounded = over_zone.iter().any(|quad| {
             let w = quad.border_widths;
-            near(b.origin.x.0, zone.left())
-                && near(b.origin.y.0, zone.top())
-                && near(b.size.width.0, zone.size.width)
-                && near(b.size.height.0, zone.size.height)
-                && w.left.0 > 0.
-                && w.top.0 == 0.
-                && w.right.0 == 0.
-                && w.bottom.0 == 0.
-        })
+            w.left.0 > 0. && w.top.0 == 0. && w.right.0 == 0. && w.bottom.0 == 0.
+        });
+        let strips: Vec<_> = over_zone
+            .iter()
+            .filter(|quad| quad.border_widths == Default::default())
+            .map(|quad| quad.content_mask.bounds)
+            .filter(|clip| thin(clip.size.width.0) || thin(clip.size.height.0))
+            .collect();
+        let left = |clip: &Bounds<gpui_kit::ScaledPixels>| {
+            near(clip.origin.x.0, zone.left())
+                && thin(clip.size.width.0)
+                && clip.size.height.0 / scale > 1.5
+        };
+        let square = strips.iter().any(left) && strips.iter().all(left);
+        rounded || square
     })
 }
 
@@ -607,13 +629,15 @@ fn zone_reads_on_every_row() {
     }
 }
 
-/// The quad the last frame painted at `at` (layout pixels, within 1 px)
-/// filled in `fill`.
-fn quad_at(at: Bounds<Pixels>, fill: Hsla, cx: &mut VisualTestContext) -> Option<gpui_kit::Quad> {
+/// Where in the last frame's drawing order the first quad painted at `at`
+/// (layout pixels, within 1 px) and filled in `fill` lies. The scene sorts
+/// its quads into drawing order, and overlapping quads can share a draw
+/// order value, so the position in the list is the order that counts.
+fn quad_at(at: Bounds<Pixels>, fill: Hsla, cx: &mut VisualTestContext) -> Option<usize> {
     cx.update(|window, cx| {
         window.render_frame(cx);
         let scale = window.scale_factor();
-        window.painted_quads().into_iter().find(|quad| {
+        window.painted_quads().into_iter().position(|quad| {
             let b = quad.bounds;
             let near = |a: f32, b: Pixels| (a / scale - f32::from(b)).abs() <= 1.;
             near(b.origin.x.0, at.left())
@@ -646,10 +670,8 @@ fn zone_masks_the_text_beneath(cx: &mut TestAppContext) {
         let painted = quad_at(zone, fill, cx).expect("the zone painted in the row's fill");
         let under = quad_at(row_bounds, fill, cx).expect("the row's fill painted");
         assert!(
-            painted.order > under.order,
-            "{id}: the zone {} over the row {}",
-            painted.order,
-            under.order
+            painted > under,
+            "{id}: the zone (quad {painted}) over the row (quad {under})"
         );
     }
 }

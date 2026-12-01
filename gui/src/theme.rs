@@ -240,6 +240,20 @@ pub fn caution(theme: &Theme) -> Rgba {
     to_gpui(&theme.yellow, Token::Foreground, theme)
 }
 
+/// How far a resting scrollbar thumb sits from the page toward [`muted`].
+const SCROLLBAR_THUMB_MIX: f32 = 0.6;
+
+/// A scrollbar's thumb at rest: [`muted`] part way back toward the page, so
+/// it shows on every theme without competing with the text.
+pub fn scrollbar_thumb(theme: &Theme) -> Rgba {
+    mix_rgba(background(theme), muted(theme), SCROLLBAR_THUMB_MIX)
+}
+
+/// A scrollbar's thumb under the pointer or held: the full [`muted`].
+pub fn scrollbar_thumb_hover(theme: &Theme) -> Rgba {
+    muted(theme)
+}
+
 /// The hairline that separates docked chrome (the find bar) from the text.
 pub fn divider(theme: &Theme) -> Rgba {
     to_gpui(theme.resting_border(), Token::Foreground, theme)
@@ -534,6 +548,11 @@ pub fn apply_to_kit(theme: &Theme, kit: &mut gpui_kit::component::Theme) {
     // `input` border on `input_background()` (derived from `input` and
     // `background`), the label `foreground`, a disabled label
     // `muted_foreground`, the focus `ring`.
+    // The kit scrollbar (the scroll panes and the editor): no track, the
+    // thumb a quiet gray that firms up under the pointer.
+    kit.scrollbar = gpui_kit::transparent_black();
+    kit.scrollbar_thumb = scrollbar_thumb(theme).into();
+    kit.scrollbar_thumb_hover = scrollbar_thumb_hover(theme).into();
     // The kit Spinner (Preferences' reindex progress panel, and every
     // Button's `loading`) is an Icon drawn in the text colour it is given,
     // else the kit `foreground`: mapped above.
@@ -926,6 +945,20 @@ mod tests {
         }
     }
 
+    /// The scrollbar thumb shows on every built-in theme, on the page and on
+    /// the panel surface, and firms up under the pointer.
+    #[test]
+    fn the_scrollbar_thumb_shows_on_every_builtin_theme() {
+        for t in Theme::builtins() {
+            let (rest, hover) = (scrollbar_thumb(&t), scrollbar_thumb_hover(&t));
+            for under in [background(&t), panel_background(&t)] {
+                let c = contrast(rest, under);
+                assert!(c >= 1.5, "{}: {c:.3}", t.name);
+                assert!(contrast(hover, under) > c, "{}", t.name);
+            }
+        }
+    }
+
     /// The dialog surface reads the kit's per-component tokens, not its
     /// colours: `Theme::update` must carry kimün's panel surface (the dialog's one tone) to both.
     #[gpui_kit::test]
@@ -987,6 +1020,14 @@ mod tests {
             assert_eq!(kit.title_bar, hsla(panel_background(&t)));
             assert_eq!(kit.title_bar_border, hsla(divider(&t)));
             assert_eq!(kit.danger_foreground, hsla(background(&t)));
+            // The scrollbar, through its tokens: no track, the thumb at rest
+            // and under the pointer.
+            assert_eq!(kit.scrollbar.a, 0.);
+            assert_eq!(kit.tokens.scrollbar_thumb.color, hsla(scrollbar_thumb(&t)));
+            assert_eq!(
+                kit.tokens.scrollbar_thumb_hover.color,
+                hsla(scrollbar_thumb_hover(&t))
+            );
             assert_eq!(kit.tokens.popover.color, want);
             assert_eq!(kit.border, hsla(divider(&t)));
             assert_eq!(kit.foreground, hsla(foreground(&t)));

@@ -59,6 +59,7 @@
 //! changes). Esc never saves. Leaving without saving puts the theme
 //! the window had back (the Appearance section previews live).
 
+use crate::scroll_pane::scroll_frame;
 use crate::tasks::blocking;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::TestSupportExt as _;
@@ -2378,36 +2379,38 @@ impl PreferencesView {
                 },
             ),
         };
-        div()
-            .id(CONTENT_ID)
-            .test_support()
-            .flex()
-            .flex_col()
-            .flex_1()
-            .min_w_0()
-            .min_h_0()
-            .overflow_y_scroll()
-            .track_scroll(&self.content_scroll)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap_5()
-                    .w_full()
-                    .max_w(rems(40.))
-                    .px_6()
-                    .py_5()
-                    .child(
-                        div()
-                            .text_lg()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(theme::bright(t))
-                            .child(title),
-                    )
-                    .children(conflict)
-                    .child(body),
-            )
-            .into_any_element()
+        scroll_frame(
+            div()
+                .id(CONTENT_ID)
+                .test_support()
+                .flex()
+                .flex_col()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_5()
+                        .w_full()
+                        .max_w(rems(40.))
+                        .px_6()
+                        .py_5()
+                        .child(
+                            div()
+                                .text_lg()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::bright(t))
+                                .child(title),
+                        )
+                        .children(conflict)
+                        .child(body),
+                ),
+            &self.content_scroll,
+        )
+        .flex_1()
+        .into_any_element()
     }
 
     /// The key hints, or the problem line, and the commands.

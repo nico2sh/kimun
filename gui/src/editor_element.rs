@@ -49,6 +49,7 @@ use gpui_kit::{
     StatefulInteractiveElement as _, StrikethroughStyle, Style, Styled as _, TextAlign, TextRun,
     UnderlineStyle, Window, WindowTextSystem, div, fill, point, px, relative, size,
 };
+use gpui_kit::{Edges, rems};
 use kimun_core::nfs::VaultPath;
 use kimun_notes::settings::themes::Theme;
 
@@ -57,6 +58,7 @@ use crate::editor_font;
 use crate::editor_view::{
     CaretShape, EditorView, ImageDraw, ImageLook, ImagePane, Painted, RemoteHit, RemoteMenu,
 };
+use crate::editor_view::{PANE_PAD_X_REMS, PANE_PAD_Y_REMS};
 use crate::find_bar;
 use crate::fonts::{EditorFonts, FaceStyle};
 use crate::grid::CellMetrics;
@@ -481,14 +483,6 @@ fn image_hover(
     }
 }
 
-impl IntoElement for EditorElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 /// A shaped line to paint at a window position, twice when bold is
 /// synthetic.
 struct PlacedLine {
@@ -615,6 +609,15 @@ impl Element for EditorElement {
         // The part of the window this element shows in: a facet chunk is
         // sized to its whole text and clipped by the facet's scroll area.
         let visible = window.content_mask().bounds;
+        // The pane's padding around this element: the scrollbar lies over
+        // the whole pane.
+        let rem = window.rem_size();
+        let pane_pad = Edges {
+            top: rems(PANE_PAD_Y_REMS).to_pixels(rem),
+            bottom: rems(PANE_PAD_Y_REMS).to_pixels(rem),
+            left: rems(PANE_PAD_X_REMS).to_pixels(rem),
+            right: rems(PANE_PAD_X_REMS).to_pixels(rem),
+        };
 
         let (mut prepaint, popup) = self.view.update(cx, |view, view_cx| {
             let fonts = view.editor_fonts(&inputs, &text_system, view_cx);
@@ -682,7 +685,17 @@ impl Element for EditorElement {
                     row_px: f32::from(line_height) * scale,
                 };
                 view.prepare_images(pane, view_cx);
+                // A scrollbar gesture since the last frame moves the view
+                // before it lays out, as a wheel notch does.
+                if let Some(top) = view.scrollbar.take_pending() {
+                    view.editor.scroll_viewport_to(top);
+                }
                 view.editor.prepare_frame(cols, rows);
+                view.scrollbar.record(
+                    bounds.extend(pane_pad),
+                    line_height,
+                    view.editor.session().display.scroll_extent(),
+                );
                 // The editor's spots are the pane's: all on screen.
                 draws = view.image_draws(pane, None, view_cx);
             }

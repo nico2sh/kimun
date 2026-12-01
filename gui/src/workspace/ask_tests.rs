@@ -33,10 +33,10 @@ use tokio::runtime::Runtime;
 
 use super::ask::{
     ASK_ID, AskView, BACK_ID, COMPOSER_DISABLED, COMPOSER_ID, COMPOSER_LABEL_ID, COMPOSER_TITLE,
-    COPIED, COPY_ID, INGEST_ID, LINT_ID, LineKind, NEW_ID, REGENERATE_ID, RunStyle, SAVE_ID,
-    SEND_ID, SOURCES_PART_ID, SOURCES_TOGGLE_ID, THINKING, TURNS_ID, ZOOM_ID, answer_lines,
-    card_confirm_id, card_dismiss_id, card_hidden_id, card_id, card_row_id, turn_answer_id,
-    turn_element_id, turn_status_id,
+    COPIED, COPY_ID, COPY_SELECTION, INGEST_ID, LINT_ID, LineKind, NEW_ID, REGENERATE_ID, RunStyle,
+    SAVE_ID, SEND_ID, SOURCES_PART_ID, SOURCES_TOGGLE_ID, THINKING, TURNS_ID, ZOOM_ID,
+    answer_line_id, answer_lines, card_confirm_id, card_dismiss_id, card_hidden_id, card_id,
+    card_row_id, turn_answer_id, turn_element_id, turn_status_id,
 };
 use super::ask_sources::READER_ID;
 use super::files::row_id;
@@ -1960,4 +1960,181 @@ fn lint_and_ingest_say_ask_is_busy_while_a_turn_runs(cx: &mut TestAppContext) {
     assert_eq!(busy.run_tip, Some(super::ask::BUSY));
     drive(&rt, cx, |cx| !pending(&started, cx));
     assert!(state(cx).run);
+}
+
+/// Press at `from` and drag to `to` (window coordinates), as the mouse does.
+fn drag(
+    s: &Started,
+    from: gpui_kit::Point<gpui_kit::Pixels>,
+    to: gpui_kit::Point<gpui_kit::Pixels>,
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::{Modifiers, MouseButton};
+    let mut visual = gpui_kit::VisualTestContext::from_window(s.handle, cx);
+    visual.simulate_mouse_down(from, MouseButton::Left, Modifiers::default());
+    visual.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::default());
+    visual.simulate_mouse_up(to, MouseButton::Left, Modifiers::default());
+    cx.run_until_parked();
+}
+
+/// The text the window's mouse selection holds.
+fn selected_text(s: &Started, cx: &mut TestAppContext) -> String {
+    cx.update_window(s.handle, |_, window, cx| {
+        window.render_frame(cx);
+        gpui_kit::base::TextSelection::selected_text(window, cx)
+    })
+    .unwrap()
+}
+
+/// A drag over an answer selects its text as shown, line by line, and the
+/// copy chord puts the selection on the clipboard. The answer's Copy
+/// button still copies the whole answer.
+#[gpui_kit::test]
+fn dragging_over_an_answer_selects_its_lines_and_the_copy_chord_copies_them(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::{point, px};
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::with(vec![Ok("First line of the answer.\n\nSecond line.")]);
+    let (_v, started) = ready(cx, &rt, stub);
+    ask(&started, &rt, "why?", cx);
+    let turn = turn_ids(&started, cx)[0];
+    let first = bounds(&started, answer_line_id(turn, 0), cx);
+    let last = bounds(&started, answer_line_id(turn, 2), cx);
+    drag(
+        &started,
+        first.origin + point(px(1.), px(4.)),
+        point(last.right() - px(1.), last.top() + px(4.)),
+        cx,
+    );
+    assert_eq!(
+        selected_text(&started, cx),
+        "First line of the answer.\nSecond line."
+    );
+    press(&started, super::start_tests::copy_key(), cx);
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(
+        copied.as_deref(),
+        Some("First line of the answer.\nSecond line.")
+    );
+
+    // Part of one line: from its start to a few characters in.
+    drag(
+        &started,
+        first.origin + point(px(1.), px(4.)),
+        first.origin + point(px(30.), px(4.)),
+        cx,
+    );
+    let part = selected_text(&started, cx);
+    assert!(
+        !part.is_empty() && "First line of the answer.".starts_with(&part) && part.len() < 25,
+        "{part:?}"
+    );
+}
+
+/// A drag over a line with a citation selects it and does not open the
+/// sources: only a click on the number does.
+#[gpui_kit::test]
+fn a_drag_over_a_citation_line_selects_and_opens_nothing(cx: &mut TestAppContext) {
+    use gpui_kit::{point, px};
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, started) = ready(cx, &rt, Stub::with(Vec::new()));
+    ask(&started, &rt, "why?", cx);
+    let turn = turn_ids(&started, cx)[0];
+    let line = bounds(&started, answer_line_id(turn, 0), cx);
+    drag(
+        &started,
+        line.origin + point(px(1.), px(4.)),
+        point(line.right() - px(1.), line.top() + px(4.)),
+        cx,
+    );
+    // The answer as shown: markdown signs gone, the number kept.
+    assert_eq!(selected_text(&started, cx), "Alpha says hi [1].");
+    let thread = view(&started, cx);
+    let open = cx.read(|cx| thread.read(cx).sources_open());
+    assert!(!open, "a drag is not a click on the number");
+}
+
+/// A right press on an answer opens a menu with Copy, which copies the
+/// text the mouse selected. With nothing selected, Copy is off.
+#[gpui_kit::test]
+fn the_answer_menu_copies_the_selection(cx: &mut TestAppContext) {
+    use super::row_menu_tests::in_workspace::{menu_item_disabled, menu_labels, pick, right_click};
+    use gpui_kit::{ClipboardItem, point, px};
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::with(vec![Ok("First line of the answer.\n\nSecond line.")]);
+    let (_v, started) = ready(cx, &rt, stub);
+    ask(&started, &rt, "why?", cx);
+    let turn = turn_ids(&started, cx)[0];
+    cx.write_to_clipboard(ClipboardItem::new_string("before".into()));
+
+    // Nothing selected: the item is there, but off.
+    right_click(&started, turn_answer_id(turn), cx);
+    assert_eq!(menu_labels(&started, cx), vec![COPY_SELECTION.to_string()]);
+    assert!(
+        menu_item_disabled(&started, COPY_SELECTION, cx),
+        "off with nothing selected"
+    );
+    press(&started, "escape", cx);
+
+    // A selection, then the menu: Copy puts it on the clipboard.
+    let first = bounds(&started, answer_line_id(turn, 0), cx);
+    let last = bounds(&started, answer_line_id(turn, 2), cx);
+    drag(
+        &started,
+        first.origin + point(px(1.), px(4.)),
+        point(last.right() - px(1.), last.top() + px(4.)),
+        cx,
+    );
+    right_click(&started, turn_answer_id(turn), cx);
+    assert!(
+        !menu_item_disabled(&started, COPY_SELECTION, cx),
+        "on with a selection"
+    );
+    pick(&started, COPY_SELECTION, cx);
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(
+        copied.as_deref(),
+        Some("First line of the answer.\nSecond line.")
+    );
+}
+
+/// The answer menu's Copy copies what the copy chord copies. A selection
+/// of an indented code line holds the indentation, and both trim it (the
+/// kit's chord trims what it copies).
+#[gpui_kit::test]
+fn the_answer_menu_copies_what_the_copy_chord_copies(cx: &mut TestAppContext) {
+    use super::row_menu_tests::in_workspace::{pick, right_click};
+    use gpui_kit::{point, px};
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::with(vec![Ok("```\n    let x = 1;\n```")]);
+    let (_v, started) = ready(cx, &rt, stub);
+    ask(&started, &rt, "why?", cx);
+    let turn = turn_ids(&started, cx)[0];
+    let code = bounds(&started, answer_line_id(turn, 1), cx);
+    drag(
+        &started,
+        code.origin + point(px(1.), px(4.)),
+        point(code.right() - px(1.), code.top() + px(4.)),
+        cx,
+    );
+    let selected = selected_text(&started, cx);
+    assert!(
+        selected.starts_with("    let x"),
+        "the selection keeps the indentation: {selected:?}"
+    );
+
+    press(&started, super::start_tests::copy_key(), cx);
+    let chord = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(chord.as_deref(), Some(selected.trim()));
+
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("before".into()));
+    right_click(&started, turn_answer_id(turn), cx);
+    pick(&started, COPY_SELECTION, cx);
+    let menu = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(menu, chord, "the menu copies what the chord copies");
 }

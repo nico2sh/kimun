@@ -39,6 +39,7 @@ use super::super::reopen;
 use super::workspaces::{Notice, button_row, notice_line};
 use super::{PreferencesView, note};
 use crate::remote_image::RemoteImages;
+use crate::scroll_pane::scroll_frame;
 use crate::tasks::blocking;
 use crate::theme;
 
@@ -362,15 +363,13 @@ impl PreferencesView {
                 .enumerate()
                 .map(|(ix, host)| self.render_remote_host(ix, host, ix == selected, cx))
                 .collect();
-            div()
+            let pane = div()
                 .id(REMOTE_HOSTS_ID)
                 .test_support()
                 .role(Role::ListBox)
                 .aria_label("Allowed hosts")
                 .track_focus(&self.remote.focus)
-                .track_scroll(&self.remote.scroll)
                 .max_h(rems(10.))
-                .overflow_y_scroll()
                 .flex()
                 .flex_col()
                 .gap_1()
@@ -378,8 +377,8 @@ impl PreferencesView {
                 .rounded_md()
                 .border_1()
                 .border_color(border)
-                .children(rows)
-                .into_any_element()
+                .children(rows);
+            scroll_frame(pane, &self.remote.scroll).into_any_element()
         };
         let size = size_text(self.remote.size);
         let has_cache = cx.default_global::<RemoteImages>().cache().is_some();
