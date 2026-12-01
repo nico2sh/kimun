@@ -1476,7 +1476,7 @@ impl Workspace {
     }
 
     /// Take the flash toast keyed `text` down (a no-op when it is gone).
-    fn remove_flash(&mut self, text: SharedString, cx: &mut Context<Self>) {
+    pub(super) fn remove_flash(&mut self, text: SharedString, cx: &mut Context<Self>) {
         self.toasts.retain(|key| key != &text);
         self.with_window(cx, move |_, window, cx| {
             if matches!(window.root::<gpui_kit::base::Root>(), Some(Some(_))) {

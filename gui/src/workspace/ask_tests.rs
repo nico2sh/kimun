@@ -32,12 +32,12 @@ use kimun_notes::server_client::{
 use tokio::runtime::Runtime;
 
 use super::ask::{
-    APPLYING, ASK_ID, AskView, BACK_ID, COMPOSER_ID, COMPOSER_PLACEHOLDER, COMPOSER_TITLE, COPIED,
-    COPY_ANSWER, COPY_SELECTION, EMPTY_ID, EMPTY_INGEST_ID, EMPTY_INTRO, EMPTY_LINT_ID, LineKind,
-    NEW_ID, NO_SERVER, RunStyle, SEND_ID, SOURCES_PART_ID, THINKING, TURNS_ID, answer_line_id,
-    answer_lines, apply_label, card_confirm_id, card_dismiss_id, card_hidden_id, card_id,
-    card_key_id, card_row_id, footer_copy_id, footer_regenerate_id, footer_save_id, retry_id,
-    sources_toggle_id, turn_answer_id, turn_element_id, turn_question_id, turn_status_id,
+    APPLYING, ASK_ID, AskView, BACK_ID, CLEARED, COMPOSER_ID, COMPOSER_PLACEHOLDER, COMPOSER_TITLE,
+    COPIED, COPY_ANSWER, COPY_SELECTION, EMPTY_ID, EMPTY_INGEST_ID, EMPTY_INTRO, EMPTY_LINT_ID,
+    LineKind, NEW_ID, NO_SERVER, RunStyle, SEND_ID, SOURCES_PART_ID, THINKING, TURNS_ID,
+    answer_line_id, answer_lines, apply_label, card_confirm_id, card_dismiss_id, card_hidden_id,
+    card_id, card_key_id, card_row_id, footer_copy_id, footer_regenerate_id, footer_save_id,
+    retry_id, sources_toggle_id, turn_answer_id, turn_element_id, turn_question_id, turn_status_id,
 };
 use super::ask_sources::READER_ID;
 use super::files::row_id;
@@ -1352,6 +1352,61 @@ fn new_clears_the_thread(cx: &mut TestAppContext) {
     ask(&started, &rt, "again", cx);
     leader(&started, LeaderAction::AskNew, cx);
     assert!(turns(&started, cx).is_empty());
+}
+
+/// Whether the toast keyed `key` was shown and is still up.
+fn toast_shown(s: &Started, key: &str, cx: &TestAppContext) -> bool {
+    cx.read(|cx| s.workspace.read(cx).toasts.iter().any(|k| k == key))
+}
+
+/// The toast's Undo button runs this on the workspace.
+fn undo_clear(s: &Started, cx: &mut TestAppContext) {
+    let workspace = s.workspace.clone();
+    cx.update_window(s.handle, |_, window, cx| {
+        workspace.update(cx, |w, cx| w.undo_ask_clear(window, cx))
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn undo_brings_the_cleared_conversation_back(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, started) = ready(cx, &rt, Stub::with(Vec::new()));
+    ask(&started, &rt, "why?", cx);
+    click(&started, NEW_ID, cx);
+    assert!(turn_ids(&started, cx).is_empty());
+    assert!(toast_shown(&started, CLEARED, cx));
+    undo_clear(&started, cx);
+    assert_eq!(selected(&started, cx).as_deref(), Some("why?"));
+    assert!(!toast_shown(&started, CLEARED, cx));
+}
+
+/// Undo after the user sent a new question does nothing: two threads are
+/// never mixed.
+#[gpui_kit::test]
+fn undo_after_a_new_question_does_nothing(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, started) = ready(cx, &rt, Stub::with(Vec::new()));
+    ask(&started, &rt, "why?", cx);
+    click(&started, NEW_ID, cx);
+    ask(&started, &rt, "other?", cx);
+    undo_clear(&started, cx);
+    let questions: Vec<String> = turns(&started, cx).into_iter().map(|(q, _)| q).collect();
+    assert_eq!(questions, ["other?"]);
+}
+
+#[gpui_kit::test]
+fn new_on_an_empty_thread_offers_no_undo(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, started) = ready(cx, &rt, Stub::with(Vec::new()));
+    press(&started, "f6", cx);
+    drive(&rt, cx, |cx| shown(&started, cx));
+    click(&started, NEW_ID, cx);
+    assert!(!toast_shown(&started, CLEARED, cx));
 }
 
 /// Copy puts the selected answer on the clipboard, citations stripped, and

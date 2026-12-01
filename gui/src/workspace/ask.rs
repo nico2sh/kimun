@@ -72,6 +72,10 @@
 //! disabled. The thread lives in memory for the vault session, one at a
 //! time, shown or not.
 
+/// The toast New conversation shows, and its button.
+pub(crate) const CLEARED: &str = "Conversation cleared";
+pub(crate) const UNDO: &str = "Undo";
+
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
@@ -113,13 +117,13 @@ use kimun_notes::logic::view_registry;
 use kimun_notes::rag::RagStatus;
 use kimun_notes::server_client::RagClient;
 
-use super::Workspace;
 use super::ask_footer::answer_menu;
 use super::ask_line::SelectableLine;
 use super::ask_sources::SourcesView;
 use super::note::Closing;
 use super::route::NO_WORKSPACE;
 use super::tree_view::{SlotAware, SlotContext};
+use super::{ToastAction, Workspace};
 use crate::input;
 use crate::scroll_pane::scroll_frame;
 use crate::tasks;
@@ -477,6 +481,8 @@ pub(crate) struct AskView {
     /// answer landed, dropped when the turn is asked again or the thread
     /// cleared.
     answers: HashMap<u64, DrawnAnswer>,
+    /// The thread New conversation cleared, kept for Undo until a turn starts.
+    cleared: Option<(Thread, HashMap<u64, DrawnAnswer>)>,
     tx: AppTx,
     /// Whether the vault declares a wiki, as the last read found it: read
     /// when the view opens, and again on each Lint request.
@@ -526,6 +532,7 @@ impl AskView {
             zoomed: false,
             wide: false,
             answers: HashMap::new(),
+            cleared: None,
             tx,
             wiki: false,
             _wiki_reads: Vec::new(),
@@ -608,6 +615,7 @@ impl AskView {
         {
             return;
         }
+        self.cleared = None;
         self.selection_moved(cx);
     }
 
@@ -629,6 +637,7 @@ impl AskView {
         ) {
             return;
         }
+        self.cleared = None;
         self.selection_moved(cx);
     }
 
@@ -863,6 +872,7 @@ impl AskView {
                 self.composer_has_text = false;
                 self.composer
                     .update(cx, |composer, cx| composer.set_value("", window, cx));
+                self.cleared = None;
                 self.selection_moved(cx);
             }
             return;
@@ -879,6 +889,7 @@ impl AskView {
             &self.tx,
             question,
         );
+        self.cleared = None;
         self.selection_moved(cx);
     }
 
@@ -907,13 +918,35 @@ impl AskView {
         self.selection_moved(cx);
     }
 
-    /// Start over: no turns, the sources shut, the composer wanted.
-    pub(crate) fn clear(&mut self, cx: &mut Context<Self>) {
-        self.thread.clear();
-        self.answers.clear();
+    /// Start over: no turns, the sources shut, the composer wanted. A thread
+    /// with turns is kept for [`Self::restore`]; the result tells whether
+    /// there was one (an empty thread keeps nothing, and an older kept
+    /// thread stays).
+    pub(crate) fn clear(&mut self, cx: &mut Context<Self>) -> bool {
+        let had_turns = !self.thread.turns().is_empty();
+        if had_turns {
+            let thread = std::mem::take(&mut self.thread);
+            let answers = std::mem::take(&mut self.answers);
+            self.cleared = Some((thread, answers));
+        }
         self.sources_open = false;
         self.want = Want::Composer;
         cx.notify();
+        had_turns
+    }
+
+    /// Bring the cleared thread back (Undo): the sources shut, the last turn
+    /// selected. The result tells whether one came back.
+    pub(crate) fn restore(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((thread, answers)) = self.cleared.take() else {
+            return false;
+        };
+        self.thread = thread;
+        self.answers = answers;
+        self.sources_open = false;
+        self.thread.select_last();
+        self.selection_moved(cx);
+        true
     }
 
     /// An answer landed for `turn_id` (the TUI's `handle_data`): the turn
@@ -2009,7 +2042,11 @@ impl Workspace {
         match then {
             AskThen::Composer => view.update(cx, |view, cx| view.want_composer(cx)),
             AskThen::New => {
-                view.update(cx, |view, cx| view.clear(cx));
+                if view.update(cx, |view, cx| view.clear(cx)) {
+                    let action =
+                        ToastAction::new(UNDO, |w, window, cx| w.undo_ask_clear(window, cx));
+                    self.flash_with_action(CLEARED, action, cx);
+                }
                 if let Some(sources) = self.ask_sources.clone() {
                     sources.update(cx, |sources, cx| sources.reset(window, cx));
                 }
@@ -2031,6 +2068,19 @@ impl Workspace {
         self.apply_focus(window, cx);
         self.save_layout(cx);
         cx.notify();
+    }
+
+    /// Undo of New conversation (the toast's button): the cleared thread
+    /// comes back, if no turn started since, and the toast goes.
+    pub(crate) fn undo_ask_clear(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.remove_flash(CLEARED.into(), cx);
+        let Some(view) = self.ask.clone() else {
+            return;
+        };
+        if view.update(cx, |view, cx| view.restore(cx)) {
+            self.sync_sources(window, cx);
+            cx.notify();
+        }
     }
 
     /// Escape on the turn list or the sources list: the composer gets the
