@@ -58,6 +58,16 @@ pub struct ToolOutput {
     pub trail: String,
 }
 
+/// The start of the text of every failed call.
+const ERROR_PREFIX: &str = "error: ";
+
+impl ToolOutput {
+    /// Whether the call failed, so its text is an error and no result.
+    pub fn is_error(&self) -> bool {
+        self.text.starts_with(ERROR_PREFIX)
+    }
+}
+
 /// Longest tool result text, in characters. A longer result is cut and ends
 /// with `TRUNCATED_MARKER`.
 pub const TOOL_RESULT_CAP: usize = 12_000;
@@ -147,7 +157,7 @@ fn propose_action_spec() -> ToolSpec {
                 },
                 "parent": {
                     "type": "object",
-                    "description": "Only for the split of a subfolder (regroup). The old group page of the folder that splits moves to the top of the wiki folder and links the new group pages. Leave parent out for a flat wiki.",
+                    "description": "Only for the split of a subfolder (regroup). The old group page of the folder that splits moves to the top of the wiki folder and links the new group pages. List every page of that folder in the new folders, or the regroup is refused. Leave parent out for a flat wiki.",
                     "properties": {
                         "group_page": {"type": "string", "description": "Path of the old group page <wiki>/<folder>/<folder> of the folder that splits, for example wiki/bees/bees."},
                         "summary": {"type": "string", "description": "The new summary of that group page after it moves to the top of the wiki folder: one sentence on what the new groups hold."}
@@ -379,7 +389,7 @@ fn parse_proposal(args: &Value) -> Result<Proposal, String> {
 
 fn error_output(message: impl std::fmt::Display, trail: String) -> ToolOutput {
     ToolOutput {
-        text: format!("error: {message}"),
+        text: format!("{ERROR_PREFIX}{message}"),
         chunks: Vec::new(),
         trail,
     }
@@ -1607,6 +1617,13 @@ mod tests {
             propose.schema["properties"]["folders"]["items"]["properties"]["pages"].is_object()
         );
         assert!(propose.schema["properties"]["parent"]["properties"]["group_page"].is_object());
+        // Core refuses a split that leaves a page of the folder behind.
+        let parent = propose.schema["properties"]["parent"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(parent.contains(
+            "List every page of that folder in the new folders, or the regroup is refused."
+        ));
     }
 
     #[test]
