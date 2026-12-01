@@ -54,8 +54,9 @@
 //! card under it: a checkbox row for each item (text from the shared label),
 //! the hidden-count line, and the buttons: `Apply N changes` (`Applying…`
 //! while it runs) and `Dismiss`. While the turn list has the keyboard, the
-//! selected turn's open group shows a digit beside each row and `1` to `9`
-//! tick a row, `c` applies, `x` dismisses; a click does the same.
+//! selected turn's open group shows a digit beside each of its first nine
+//! rows and `1` to `9` tick a row, `c` applies, `x` dismisses; a click does
+//! the same (rows 10 to 15 have no digit, so they take a click).
 //! The run is the shared `ask::session`'s: after it each row shows its state
 //! word, open notes reload and the file tree updates. Regenerate waits while
 //! the group runs.
@@ -1006,12 +1007,12 @@ impl AskView {
     /// with turns is kept for [`Self::restore`]; the result tells whether
     /// there was one (an empty thread keeps nothing, and an older kept
     /// thread stays).
-    // New must stay refused while Ask is busy: `take` gives a fresh thread
-    // that restarts turn ids (unlike `Thread::clear`), so an in-flight answer
-    // could land on the wrong turn.
     pub(crate) fn clear(&mut self, cx: &mut Context<Self>) -> bool {
         let had_turns = !self.thread.turns().is_empty();
         if had_turns {
+            // New must stay refused while Ask is busy: `take` gives a fresh
+            // thread that restarts turn ids (unlike `Thread::clear`), so an
+            // in-flight answer could land on the wrong turn.
             let thread = std::mem::take(&mut self.thread);
             let answers = std::mem::take(&mut self.answers);
             self.cleared = Some((thread, answers));
@@ -1364,12 +1365,11 @@ impl AskView {
     }
 
     /// The Action group card under an answer: a heading, a checkbox row for
-    /// each item (with its digit hint while the group is open and the turn list
-    /// has the keyboard, its state word after a run), the hidden-count line,
-    /// and the buttons (`Apply N changes`, which reads `Applying…` while the
-    /// group runs). A
-    /// dismissed group draws nothing. A group with no item shows only
-    /// `Dismiss`: there is nothing to confirm.
+    /// each item (with its digit hint while the group is open and the turn
+    /// list has the keyboard, its state word after a run), the hidden-count
+    /// line, and the buttons (`Apply N changes`, which reads `Applying…`
+    /// while the group runs). A dismissed group draws nothing. A group with
+    /// no item shows only `Dismiss`: there is nothing to confirm.
     fn render_card(
         &self,
         id: u64,
