@@ -877,9 +877,131 @@ mod tests {
     }
 
     fn running(p: ProposedAction) -> ActionGroup {
-        let mut group = ActionGroup::from_proposals(vec![p], 0).unwrap();
+        running_all(vec![p])
+    }
+
+    /// A `Running` group built from `proposals`, every item ticked.
+    fn running_all(proposals: Vec<ProposedAction>) -> ActionGroup {
+        let mut group = ActionGroup::from_proposals(proposals, 0).unwrap();
         group.begin();
         group
+    }
+
+    fn append(path: &str) -> ProposedAction {
+        ProposedAction::AppendNote {
+            path: path.into(),
+            text: "t".into(),
+        }
+    }
+
+    fn np(s: &str) -> VaultPath {
+        VaultPath::note_path_from(s)
+    }
+
+    #[test]
+    fn a_successful_append_reloads_its_note_and_reports_it_created() {
+        let group = running_all(vec![append("a")]);
+        let a = np("a");
+        assert_eq!(
+            words(action_notices(&group, &[(0, Ok(ItemDone::default()))])),
+            vec![format!("reload {a}"), format!("created {a}")]
+        );
+    }
+
+    #[test]
+    fn create_rename_and_property_writes_send_the_sibling_messages() {
+        let group = running_all(vec![
+            ProposedAction::CreateNote {
+                path: "c".into(),
+                text: "t".into(),
+            },
+            ProposedAction::RenameNote {
+                from: "old".into(),
+                to: "new".into(),
+            },
+            ProposedAction::SetProperty {
+                path: "s".into(),
+                key: "k".into(),
+                value: "v".into(),
+            },
+            ProposedAction::RemoveProperty {
+                path: "r".into(),
+                key: "k".into(),
+            },
+        ]);
+        let results: Vec<_> = (0..4).map(|i| (i, Ok(ItemDone::default()))).collect();
+        let (c, old, new, s, r) = (np("c"), np("old"), np("new"), np("s"), np("r"));
+        assert_eq!(
+            words(action_notices(&group, &results)),
+            vec![
+                format!("created {c}"),
+                format!("renamed {old} {new}"),
+                format!("reload {s}"),
+                format!("reload {r}"),
+            ]
+        );
+    }
+
+    #[test]
+    fn action_notices_for_a_revise_and_a_stamp() {
+        let group = running_all(vec![
+            ProposedAction::ReviseNote {
+                path: "wiki/bees".into(),
+                old: "a".into(),
+                new: "b".into(),
+            },
+            ProposedAction::StampSources,
+        ]);
+        let bees = np("wiki/bees");
+        assert_eq!(
+            words(action_notices(
+                &group,
+                &[(0, Ok(ItemDone::default())), (1, Ok(ItemDone::default()))]
+            )),
+            vec![format!("reload {bees}")],
+            "a stamp sends no notice: a Created of the root would jump the Files drawer"
+        );
+        // A failed stamp refreshes nothing.
+        assert!(words(action_notices(&group, &[(1, Err("boom".into()))])).is_empty());
+    }
+
+    #[test]
+    fn a_failed_item_and_the_items_after_it_send_nothing() {
+        let group = running_all(vec![append("a"), append("b"), append("c")]);
+        let results = vec![
+            (0, Err("boom".to_string())),
+            (1, Ok(ItemDone::default())),
+            (2, Ok(ItemDone::default())),
+        ];
+        assert!(action_notices(&group, &results).is_empty());
+    }
+
+    #[test]
+    fn a_client_step_that_saved_a_note_reports_it_created_and_none_saved_sends_nothing() {
+        let mut group = ActionGroup::client(
+            ClientStep::ClipSource {
+                url: "https://a.example/x".into(),
+            },
+            "Save it".into(),
+        );
+        group.begin();
+        let saved = np("sources/page");
+        let done = ItemDone {
+            saved: Some(saved.clone()),
+            already: false,
+        };
+        assert_eq!(
+            words(action_notices(&group, &[(0, Ok(done))])),
+            vec![format!("created {saved}")]
+        );
+        assert!(action_notices(&group, &[(0, Ok(ItemDone::default()))]).is_empty());
+        assert!(action_notices(&group, &[(0, Err("boom".into()))]).is_empty());
+    }
+
+    #[test]
+    fn a_group_that_is_not_running_sends_nothing() {
+        let group = ActionGroup::from_proposals(vec![append("a")], 0).unwrap();
+        assert!(action_notices(&group, &[(0, Ok(ItemDone::default()))]).is_empty());
     }
 
     #[test]

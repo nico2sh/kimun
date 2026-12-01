@@ -240,6 +240,8 @@ pub struct Thread {
 
 impl Thread {
     /// Append a new `Thinking` turn for `question`, select it, and return its id.
+    /// Only tests start a plain turn this way.
+    #[cfg(test)]
     pub fn ask(&mut self, question: String) -> u64 {
         self.ask_with(question, jobs::LintMode::Off)
     }
@@ -453,6 +455,8 @@ impl Thread {
     /// return its question so the caller can re-issue the request. Refused
     /// while the turn's action group runs: the job still writes, its result
     /// would find no group, and the new answer could propose the same change.
+    /// Only tests call this; production uses [`Thread::regenerate_run`].
+    #[cfg(test)]
     pub fn regenerate(&mut self, id: u64) -> Option<String> {
         self.regenerate_run(id).map(|(question, _)| question)
     }

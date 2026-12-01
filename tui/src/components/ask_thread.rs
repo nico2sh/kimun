@@ -289,12 +289,8 @@ impl ThreadPanel {
     }
 
     pub fn handle_data(&mut self, data: AskData) {
-        // Only tests reach this branch. Production code must use
-        // `session::actions_done`, because this branch sends no notices.
-        if let AskData::ActionsDone { turn_id, results } = data {
-            self.thread.finish_actions(turn_id, results);
-            return;
-        }
+        // `ActionsDone` is not handled here: it goes through
+        // `session::actions_done`, which sends the notices first.
         if let AskData::AnswerReady {
             turn_id,
             result,
@@ -1446,10 +1442,8 @@ mod tests {
     fn actions_done_updates_the_group_on_the_right_turn() {
         use crate::ask::actions::{GroupState, ItemState};
         let (mut p, id) = panel_with_running_group();
-        p.handle_data(AskData::ActionsDone {
-            turn_id: id,
-            results: vec![(0, Ok(crate::ask::actions::ItemDone::default()))],
-        });
+        p.thread_mut()
+            .finish_actions(id, vec![(0, Ok(crate::ask::actions::ItemDone::default()))]);
         let group = p.thread().turns()[0].actions.as_ref().unwrap();
         assert_eq!(group.state, GroupState::Finished);
         assert_eq!(group.items[0].state, ItemState::Done);
@@ -1459,10 +1453,10 @@ mod tests {
     fn actions_done_for_a_removed_turn_is_ignored() {
         use crate::ask::actions::GroupState;
         let (mut p, id) = panel_with_running_group();
-        p.handle_data(AskData::ActionsDone {
-            turn_id: id + 100,
-            results: vec![(0, Ok(crate::ask::actions::ItemDone::default()))],
-        });
+        p.thread_mut().finish_actions(
+            id + 100,
+            vec![(0, Ok(crate::ask::actions::ItemDone::default()))],
+        );
         let group = p.thread().turns()[0].actions.as_ref().unwrap();
         assert_eq!(group.state, GroupState::Running);
     }
@@ -2243,7 +2237,7 @@ mod tests {
             assert_eq!(turn_id, id);
             assert_eq!(results.len(), 1);
             assert_eq!(results[0].0, 1, "only item 1 ran");
-            p.handle_data(AskData::ActionsDone { turn_id, results });
+            p.thread_mut().finish_actions(turn_id, results);
             assert_eq!(group_of(&p).items[0].state, ItemState::NotRun);
             assert_eq!(group_of(&p).items[1].state, ItemState::Done);
         }
@@ -2325,13 +2319,13 @@ mod tests {
             group.begin();
             p.thread_mut()
                 .complete(id, "answer".into(), vec![], Some(group));
-            p.handle_data(AskData::ActionsDone {
-                turn_id: id,
-                results: vec![
+            p.thread_mut().finish_actions(
+                id,
+                vec![
                     (0, Ok(crate::ask::actions::ItemDone::default())),
                     (1, Err("boom".into())),
                 ],
-            });
+            );
             assert!(has(&mut p, "done"));
             assert!(has(&mut p, "failed: boom"));
             assert!(has(&mut p, "not run"));
@@ -2454,10 +2448,7 @@ mod ingest_tests {
     /// Run the card of turn `id` by hand: it saved `saved`.
     fn finish_card(p: &mut ThreadPanel, id: u64, result: Result<ItemDone, String>) {
         p.thread_mut().group_mut(id).unwrap().begin().unwrap();
-        p.handle_data(AskData::ActionsDone {
-            turn_id: id,
-            results: vec![(0, result)],
-        });
+        p.thread_mut().finish_actions(id, vec![(0, result)]);
     }
 
     #[tokio::test]
@@ -2676,16 +2667,16 @@ mod ingest_tests {
         p.continue_ingest(id, &tx);
         assert_eq!(p.thread().turns().len(), 1, "nothing starts while it runs");
         assert!(p.thread().turns()[0].pending_ingest.is_some());
-        p.handle_data(AskData::ActionsDone {
-            turn_id: id,
-            results: vec![(
+        p.thread_mut().finish_actions(
+            id,
+            vec![(
                 0,
                 Ok(ItemDone {
                     saved: Some(saved),
                     already: false,
                 }),
             )],
-        });
+        );
         p.continue_ingest(id, &tx);
         assert_eq!(p.thread().turns().len(), 2, "the follow-up starts");
     }
