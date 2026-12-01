@@ -959,6 +959,55 @@ mod tests {
                 assert!(!e.contains("unknown variant"), "{kind}: {e}");
             }
         }
+        // No wildcard arm: a new variant must name its kind here, and the
+        // kind must be listed in `KINDS`.
+        let kind_of = |p: &Proposal| match p {
+            Proposal::CreateNote { .. } => "create_note",
+            Proposal::AppendNote { .. } => "append_note",
+            Proposal::RenameNote { .. } => "rename_note",
+            Proposal::SetProperty { .. } => "set_property",
+            Proposal::RemoveProperty { .. } => "remove_property",
+            Proposal::ReviseNote { .. } => "revise_note",
+            Proposal::StampSources => "stamp_sources",
+            Proposal::AddToList { .. } => "add_to_list",
+        };
+        let s = String::new;
+        let every = [
+            Proposal::CreateNote {
+                path: s(),
+                text: s(),
+            },
+            Proposal::AppendNote {
+                path: s(),
+                text: s(),
+            },
+            Proposal::RenameNote { from: s(), to: s() },
+            Proposal::SetProperty {
+                path: s(),
+                key: s(),
+                value: s(),
+            },
+            Proposal::RemoveProperty {
+                path: s(),
+                key: s(),
+            },
+            Proposal::ReviseNote {
+                path: s(),
+                old: s(),
+                new: s(),
+            },
+            Proposal::StampSources,
+            Proposal::AddToList {
+                path: s(),
+                key: s(),
+                item: s(),
+            },
+        ];
+        let names: Vec<&str> = every.iter().map(kind_of).collect();
+        for name in &names {
+            assert!(Proposal::KINDS.contains(name), "{name} not in KINDS");
+        }
+        assert_eq!(names.len(), Proposal::KINDS.len());
         let e = parse_call("propose_action", &json!({"kind": "nope"})).unwrap_err();
         for kind in Proposal::KINDS {
             assert!(e.contains(kind), "{kind} missing from {e}");

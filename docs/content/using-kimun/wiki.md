@@ -341,6 +341,8 @@ To start a lint run, use one of these:
 - Choose `lint wiki` in the command palette.
 - Type the word `lint` alone in the question box. Any letter case works, and spaces around the word are fine.
 
+While an answer is still coming or a card runs, the terminal app refuses the typed word and the `a l` chord. It shows `Ask is busy. Try again when the answer is done.` and keeps the typed text. The desktop app does the same.
+
 The typed word starts a lint run only in a vault that has a wiki. In any other vault, the word is a normal question. When you start lint from the leaf or from the palette in a vault without a wiki, the turn fails with the message `This vault has no wiki. Lint needs a wiki.`
 
 Each lint run checks the wiki again with `wiki check`, in the background. It stops after 30 seconds and shows the message `The wiki check took longer than 30 seconds, so Kimün stopped it. Try again.` Kimün then sends a report of the findings with the question.
@@ -371,6 +373,8 @@ To start an ingest, use one of these:
 
 - Type `ingest` and a URL or a note path in the question box, then send it. Any letter case works. You can also paste a URL into the question box. Only the first line of a paste is used.
 - Press the leader chord `a i`, the leaf `ingest` of the `ask` group. In the terminal app, it fills the question box with `ingest ` and does not send. Type the URL or the note path, then send it. In the desktop app, it opens a chooser where you pick a note or type a URL. See [Ask actions](@/using-kimun/desktop-app.md#ask-actions).
+
+While an answer is still coming or a card runs, the terminal app refuses a typed `ingest` and its argument. It shows `Ask is busy. Try again when the answer is done.` and keeps the typed text.
 
 The word `ingest` alone is a normal question. So is `ingest` followed by more than one word.
 

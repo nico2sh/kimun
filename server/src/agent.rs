@@ -2993,9 +2993,12 @@ mod tests {
             .join(format!("{name}.txt"));
         if std::env::var_os("UPDATE_PROMPT_SNAPSHOTS").is_some() {
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(&path, actual).unwrap();
+            std::fs::write(&path, actual.replace("\r\n", "\n")).unwrap();
         }
-        let expected = std::fs::read_to_string(&path).unwrap();
+        // A Windows checkout may turn the fixture's line ends into CRLF.
+        let expected = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("\r\n", "\n");
         assert_eq!(actual, expected, "snapshot {name} changed");
     }
 

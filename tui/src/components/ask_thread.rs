@@ -685,15 +685,20 @@ impl ThreadPanel {
 
     /// Start the lint turn of the leader menu: the turn shows `Lint wiki` and
     /// the job runs the wiki check. Does nothing without a client, so no
-    /// orphaned `Thinking` turn.
+    /// orphaned `Thinking` turn. While Ask is busy it flashes the busy message.
     pub(crate) fn submit_lint(&mut self, tx: &AppTx) {
-        if session::submit_lint(
+        match session::submit_lint(
             &mut self.thread,
             self.client.as_ref(),
             self.vault.as_ref(),
             tx,
         ) {
-            self.follow_bottom();
+            session::LintStart::Started => self.follow_bottom(),
+            session::LintStart::Busy => {
+                tx.send(AppMessage::FlashMessage(session::BUSY.to_string()))
+                    .ok();
+            }
+            session::LintStart::NoClient => {}
         }
     }
 
@@ -1570,6 +1575,20 @@ mod tests {
         let turn = p.thread().selected().unwrap();
         assert_eq!(turn.question, "Lint wiki");
         assert_eq!(turn.lint, LintMode::Command);
+    }
+
+    #[tokio::test]
+    async fn the_lint_chord_while_busy_flashes_and_starts_nothing() {
+        let mut p = ThreadPanel::new();
+        p.set_client(Some(test_client()));
+        p.thread_mut().ask("pending".into());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        p.submit_lint(&tx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AppMessage::FlashMessage(m)) if m == session::BUSY
+        ));
+        assert_eq!(p.thread().turns().len(), 1);
     }
 
     #[test]

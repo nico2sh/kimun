@@ -222,7 +222,7 @@ The Ask header has two buttons. Both are disabled while Ask answers or runs chan
 - `Ingest` adds a web page or a note to your vault. In a vault with a wiki, it adds the source to the wiki. In any other vault, it makes a summary note. It shows in every vault.
 
 
-The leader chords `a l` and `a i` do the same as the buttons, and so do the palette rows. In a vault without a wiki, `a l` shows the message `This vault has no wiki. Lint needs a wiki.` While Ask is busy, `a i` shows `Ask is busy. Try again when the answer is done.` and opens nothing.
+The leader chords `a l` and `a i` do the same as the buttons, and so do the palette rows. In a vault without a wiki, `a l` shows the message `This vault has no wiki. Lint needs a wiki.` While Ask is busy, `a l` and `a i` show `Ask is busy. Try again when the answer is done.` and start nothing.
 
 `Ingest` opens a chooser with one input. Paste or type a URL, then press `Enter` to ingest it. Or type part of a note name, then press `Enter` on the highlighted note. Press `Esc` to close the chooser. The first card and the follow-up turn work as in the terminal app. See [lint your wiki](@/using-kimun/wiki.md#lint-your-wiki) and [ingest a source](@/using-kimun/wiki.md#ingest-a-source).
 

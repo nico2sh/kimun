@@ -128,17 +128,32 @@ pub fn submit_question(
     turn_id
 }
 
+/// What [`submit_lint`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LintStart {
+    /// The lint turn began.
+    Started,
+    /// Ask is busy: nothing started. The caller shows [`BUSY`].
+    Busy,
+    /// No client: nothing started and nothing is shown.
+    NoClient,
+}
+
 /// Start the lint run: a turn that shows `Lint wiki`, and the job that runs
-/// the wiki check. Does nothing, and returns `false`, without a client, so no
-/// turn is left `Thinking` for ever.
+/// the wiki check. While the thread is busy it starts nothing and returns
+/// [`LintStart::Busy`]. Without a client it does nothing, so no turn is left
+/// `Thinking` for ever.
 pub fn submit_lint(
     thread: &mut Thread,
     client: Option<&Arc<RagClient>>,
     vault: Option<&Arc<NoteVault>>,
     tx: &AppTx,
-) -> bool {
+) -> LintStart {
+    if thread.busy() {
+        return LintStart::Busy;
+    }
     let Some(client) = client else {
-        return false;
+        return LintStart::NoClient;
     };
     let history = thread.history();
     let turn_id = thread.ask_lint();
@@ -154,7 +169,7 @@ pub fn submit_lint(
             lint: LintMode::Command,
         },
     );
-    true
+    LintStart::Started
 }
 
 /// What a frontend says when a typed run is refused because Ask is busy.
@@ -651,9 +666,15 @@ mod tests {
     async fn lint_without_a_client_does_nothing() {
         let (_stub, client, _vault, tx, _rx) = setup(false).await;
         let mut thread = Thread::default();
-        assert!(!submit_lint(&mut thread, None, None, &tx));
+        assert_eq!(
+            submit_lint(&mut thread, None, None, &tx),
+            LintStart::NoClient
+        );
         assert!(thread.is_empty());
-        assert!(submit_lint(&mut thread, Some(&client), None, &tx));
+        assert_eq!(
+            submit_lint(&mut thread, Some(&client), None, &tx),
+            LintStart::Started
+        );
         let turn = thread.selected().unwrap();
         assert_eq!(turn.question, "Lint wiki");
         assert_eq!(turn.lint, LintMode::Command);

@@ -503,12 +503,12 @@ impl AskView {
     /// Start the Lint turn (the shared `session::submit_lint`).
     fn submit_lint(&mut self, cx: &mut Context<Self>) {
         if self.busy()
-            || !session::submit_lint(
+            || session::submit_lint(
                 &mut self.thread,
                 self.client.as_ref(),
                 Some(&self.vault),
                 &self.tx,
-            )
+            ) != session::LintStart::Started
         {
             return;
         }
