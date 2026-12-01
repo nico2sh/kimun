@@ -240,6 +240,7 @@ impl NoteVault {
 
         let mut folders_seen = HashSet::new();
         let mut pages_seen = HashSet::new();
+        let mut plan_pages: Vec<VaultPath> = Vec::new();
         let mut targets_seen = HashSet::new();
         let mut vacated: Vec<VaultPath> = Vec::new();
         let mut moves = Vec::new();
@@ -290,6 +291,7 @@ impl NoteVault {
                 if listed_as_parent || !pages_seen.insert(page.canonical()) {
                     return Err(plan_error(&page, "is listed twice in the regroup."));
                 }
+                plan_pages.push(page.clone());
                 let target = regroup_target(&folder, &page);
                 if !target.is_like(&group_page) {
                     group_pages.push(target.clone());
@@ -354,10 +356,11 @@ impl NoteVault {
         let parent = match (&plan.parent, parent_page) {
             (Some(entry), Some(page)) => {
                 let group_pages: Vec<&VaultPath> = groups.iter().map(|g| &g.group_page).collect();
-                Some(
-                    self.check_parent(&wiki, &page, &entry.summary, &group_pages)
-                        .await?,
-                )
+                let parent = self
+                    .check_parent(&wiki, &page, &entry.summary, &group_pages)
+                    .await?;
+                self.check_split_covers_folder(&page, &plan_pages).await?;
+                Some(parent)
             }
             _ => None,
         };
@@ -464,6 +467,53 @@ impl NoteVault {
             to,
             summary: summary.trim().to_string(),
         })
+    }
+
+    /// Refuses a split that does not empty the folder of `parent`, its old
+    /// group page. At least one page of the plan must come from that folder,
+    /// and every note in it but `parent` must be one of `plan_pages`. A page
+    /// left behind would keep the folder without a group page, and a second
+    /// run of the plan would then fail.
+    async fn check_split_covers_folder(
+        &self,
+        parent: &VaultPath,
+        plan_pages: &[VaultPath],
+    ) -> Result<(), VaultError> {
+        let folder = parent.get_parent_path().0;
+        if !plan_pages.iter().any(|p| folder.is_ancestor_of(p)) {
+            return Err(plan_error(
+                parent,
+                &format!(
+                    "is the old group page of the split, but no page of the regroup comes from its folder {folder}. Name the group page of the folder that the split empties."
+                ),
+            ));
+        }
+        if !nfs::is_directory(self.workspace_path(), &folder).await? {
+            return Ok(());
+        }
+        let options = VaultBrowseOptionsBuilder::new(&folder)
+            .recursive(true)
+            .build();
+        let mut missing: Vec<String> = self
+            .browse_vault(options)
+            .await?
+            .into_iter()
+            .filter(|e| matches!(e.rtype, ResultType::Note(_)))
+            .map(|e| e.path)
+            .filter(|p| !p.is_like(parent) && !plan_pages.iter().any(|q| q.is_like(p)))
+            .map(|p| p.to_bare_string())
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        missing.sort();
+        Err(plan_error(
+            &folder,
+            &format!(
+                "is the folder that the split empties, but the regroup leaves out {}. Put every page of the folder in a new folder.",
+                missing.join(", ")
+            ),
+        ))
     }
 
     /// Refuses an existing group page whose frontmatter would refuse the

@@ -667,3 +667,55 @@ fn regroup_paths_follow_the_group_naming_rule() {
         VaultPath::note_path_from("/wiki/insects")
     );
 }
+
+#[tokio::test]
+async fn a_split_that_leaves_a_page_in_the_folder_is_refused() {
+    let (_d, vault) = vault().await;
+    bees_group(&vault).await;
+    add(&vault, "/wiki/bees/swarm.md", "# Swarm\n").await;
+    let err = assert_refused(
+        &vault,
+        &split(),
+        &[
+            "/wiki/bees/bees.md",
+            "/wiki/bees/hive.md",
+            "/wiki/bees/honey.md",
+            "/wiki/bees/swarm.md",
+        ],
+    )
+    .await;
+    assert!(err.to_string().contains("/wiki/bees/swarm"), "{err}");
+    let err = vault.regroup_preview(&split()).await.unwrap_err();
+    assert!(err.to_string().contains("/wiki/bees/swarm"), "{err}");
+    assert!(!exists(&vault, "/wiki/bees.md").await);
+}
+
+#[tokio::test]
+async fn a_split_whose_pages_come_from_another_folder_is_refused() {
+    let (_d, vault) = vault().await;
+    add(
+        &vault,
+        "/wiki/bees/bees.md",
+        "---\nsummary: Bees\n---\n# Bees\n",
+    )
+    .await;
+    add(&vault, "/wiki/hive.md", "# Hive\n").await;
+    add(&vault, "/wiki/honey.md", "# Honey\n").await;
+    let plan = RegroupPlan {
+        folders: vec![
+            folder("/wiki/bees-biology", "Bee biology", &["/wiki/hive"]),
+            folder("/wiki/bees-keeping", "Beekeeping", &["/wiki/honey"]),
+        ],
+        parent: Some(RegroupParent {
+            group_page: VaultPath::new("/wiki/bees/bees"),
+            summary: "Bees, in two groups".to_string(),
+        }),
+    };
+    let err = assert_refused(
+        &vault,
+        &plan,
+        &["/wiki/hive.md", "/wiki/honey.md", "/wiki/bees/bees.md"],
+    )
+    .await;
+    assert!(err.to_string().contains("no page of the regroup"), "{err}");
+}
