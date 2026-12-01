@@ -2405,8 +2405,8 @@ fn the_ask_view_has_no_actions_row(cx: &mut TestAppContext) {
     assert!(label(&s, NEW_ID, cx).is_some());
 }
 
-/// The selected turn marks its question line only: `selected` sits on the
-/// question element, never on the turn block. (The fill color is checked by
+/// The selected turn carries `selected`; its question line exists for the
+/// fill. (The fill color is checked by
 /// hand: the test window exposes no styles.)
 #[gpui_kit::test]
 fn selected_turn_marks_its_question_only(cx: &mut TestAppContext) {
@@ -2424,9 +2424,9 @@ fn selected_turn_marks_its_question_only(cx: &mut TestAppContext) {
         })
         .unwrap()
     };
-    assert_eq!(state(turn_question_id(ids[1]).into(), cx), Some(true));
-    assert_eq!(state(turn_question_id(ids[0]).into(), cx), Some(false));
+    assert_eq!(state(turn_element_id(ids[1]).into(), cx), Some(true));
+    assert_eq!(state(turn_element_id(ids[0]).into(), cx), Some(false));
     for id in &ids {
-        assert_ne!(state(turn_element_id(*id).into(), cx), Some(true));
+        assert!(drawn_el(&started, turn_question_id(*id), cx));
     }
 }

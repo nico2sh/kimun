@@ -9,8 +9,9 @@
 //! **The view.** The turns, oldest first, in one scrolling column: each
 //! turn's question, then its answer, or a status line while it is pending
 //! (`Thinking…`) or failed (the message and a Retry button). The selected
-//! turn marks its question line with the selected fill. Each answered turn has a footer: Copy, Save as
-//! note, Regenerate and, with sources, an `N sources` toggle; each acts on
+//! turn carries the selected state, and only its question line shows the
+//! selected fill. Each answered turn has a footer: Copy, Save as note,
+//! Regenerate and, with sources, an `N sources` toggle; each acts on
 //! its own turn (it selects it first). Under the turns sits the composer
 //! (one line, the TUI's) with Send. There is no actions row: New is the `+`
 //! button in the slot header, left of the `⋯` (drawn by the workspace,
@@ -1180,6 +1181,7 @@ impl AskView {
             .test_support()
             .role(Role::ListItem)
             .aria_label(SharedString::from(turn.question.clone()))
+            .aria_selected(selected)
             .flex()
             .flex_col()
             .flex_none()
@@ -1197,9 +1199,6 @@ impl AskView {
                 div()
                     .id(turn_question_id(id))
                     .test_support()
-                    .role(Role::Label)
-                    .aria_label(SharedString::from(turn.question.clone()))
-                    .aria_selected(selected)
                     .px_1()
                     .mx_neg_1()
                     .rounded_md()
