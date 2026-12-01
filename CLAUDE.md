@@ -9,6 +9,17 @@ A note taking app split into two components:
 
 The `docs/` directory is the Kimün user-facing documentation site. Only end-user documentation belongs there. Plans, specs, and other internal working documents must be stored outside of `docs/`.
 
+## Design records
+
+Design records live in `design/` and are part of the repository, so every contributor can read them. Write each new record there, never under `docs/` and never in a tool's default folder such as `docs/superpowers/`:
+
+- `design/adr/NNNN-short-title.md`: architecture decision records. Take the next free number. Amend an accepted ADR with a dated `## Amendment, YYYY-MM-DD: <topic>` section, and do not rewrite its decision.
+- `design/specs/YYYY-MM-DD-<topic>-design.md`: design specs. Record later changes to a spec as dated amendment sections in the same file.
+- `design/plans/YYYY-MM-DD-<topic>-plan.md`: implementation plans. Keep only the plan document here. Agent reports, task briefs, diffs and other working output of a build go to the ignored scratch folder `.superpowers/`, not into `design/`.
+- `design/handoff/`: early design references and target images.
+
+Point to a record with its repo-relative path, such as `design/adr/0049-...md`. Never write an absolute local path such as `/home/...` into a record, because the repository is public. The `openspec/` folder stays at the repository root, because the OpenSpec tool expects it there.
+
 ## Rules
 
 - Core is the layer for content operations between the user and the filesystem: every filesystem operation on the vault (notes, attachments, directories, backups, the index) and every path manipulation of vault content must be implemented in core, never in a frontend

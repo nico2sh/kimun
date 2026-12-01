@@ -17,7 +17,7 @@ ADR 0067 already decides the core model: the model proposes and the app executes
 
 1. **Confirmation.** Ask never writes on its own. Each proposal shows as a card in the Thread with Confirm and Dismiss. There is no auto-apply mode in this version.
 2. **Gate.** Wiki-specific actions (clip, stamp, revise page, and the lint and ingest flows) exist only in a vault that declares a wiki in `.kimun/wiki.toml`. Plain note actions work in every vault.
-3. **Ingest sources.** A source can be a URL or a note already in the vault. (Text pasted as a source is a later item, see the GUI amendment.) The client fetches a URL with the existing clip code and its strict policy, which refuses private addresses. The server never touches the web or the vault.
+3. **Ingest sources.** A source can be a URL or a note already in the vault. (Text pasted as a source is dropped, see the amendment of 2026-12-01.) The client fetches a URL with the existing clip code and its strict policy, which refuses private addresses. The server never touches the web or the vault.
 4. **Group confirmation.** One answer carries one group of up to 15 proposed actions. The Thread shows the group as one card. The user can untick single items. Confirm runs the ticked items in order and stops at the first failure. The card then reports which items ran. If the model reaches the cap, the card says so, and the user can ask Ask to continue.
 5. **Source protection.** Every action that Ask runs turns on `protect_sources`, so raw sources are write-once from Ask. Only the clip action writes a new file into the sources folder. Nothing edits an existing source.
 6. **Revise page.** A new action replaces one exact text span in a page. The card shows a before and after diff. If the span no longer matches, the action fails. A backup is made before it runs. Overwrite and delete stay out of Ask.
@@ -137,7 +137,17 @@ The desktop app gets the Ask actions that the terminal app has: the card, lint, 
 6. **Lint.** The leader leaf `a l` and the palette row start a Lint run, the same as the button. In a vault without a wiki, they show the same plain message as the terminal app. The view reads the wiki declaration when it opens and when the vault changes. A click on `Lint wiki` reads it again.
 7. **Ingest.** The button, the leader leaf `a i` and the palette row open one modal with one input. A URL in the input ingests that URL. Typed text filters a list of notes under the input, and Enter on a highlighted note ingests that note. Both go through the same start code as a typed `ingest <URL or note>`, so the first card and the follow-up turn are the same as in the terminal app. `Esc` closes the modal. The terminal app leaf keeps filling the question box.
 8. **Review links.** The review pages of a Lint run are numbered citations, built by the shared code. A click on one opens the Sources view at that note, like any other citation.
-9. **The paste box is out.** Neither app can save pasted text as a source today. A later item adds "paste text as a source" to both apps, with a title and a file name.
+9. **The paste box is out.** Neither app can save pasted text as a source. The amendment of 2026-12-01 drops the later item.
 10. **A changed note.** The desktop editor already loads a note that a run changed, and it keeps unsaved typing with a short message, as the terminal app does. The docs say so for both apps.
 
 Plan: `specs/2026-11-30-ask-gui-slice-plan.md`.
+
+## Amendment, 2026-12-01: cleanup
+
+A review of the whole effort found logic written twice and small differences between the two apps. The cleanup plan moves that logic to shared places. One rule is new: both apps refuse a typed `lint` or `ingest <arg>`, and a Lint run started from the leader chord or the palette, while Ask is busy, with the message "Ask is busy. Try again when the answer is done.", and keep the typed text. A normal question stays allowed while busy. Before, the terminal app started a second run alongside the first. The desktop property-link list also removes duplicate targets, as the terminal app does.
+
+Plan: `specs/2026-12-01-ask-actions-cleanup-plan.md`.
+
+## Amendment, 2026-12-01: pasted text as a source is dropped
+
+The later item "paste text as a source" is dropped from both apps. A note already does the job: paste the text into a new note and run `ingest <that note>`. In a wiki, the first card copies the note into the sources folder as a stamped source, with the title from its first heading, and a second ingest of the same note saves nothing. In a vault without a wiki, Ask reads the note as it is. A note made directly inside the sources folder also works, but it has no content hash, so the next lint reports it as `unstamped` until the stamp fix runs. The cost of a paste feature (a new ingest kind, a paste path in the terminal app, a paste mode in the desktop chooser) is not worth one saved step.
