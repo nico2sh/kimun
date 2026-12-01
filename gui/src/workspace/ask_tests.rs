@@ -1477,6 +1477,64 @@ fn undo_after_a_new_question_does_nothing(cx: &mut TestAppContext) {
     assert_eq!(questions, ["other?"]);
 }
 
+/// Clears a wiki vault's thread of one question with New, runs `start` to
+/// begin another turn, and asserts that Undo then does nothing: the new turn
+/// stays and the cleared question does not come back.
+fn assert_undo_ignored_after(
+    start: impl FnOnce(&Started, &Runtime, &mut TestAppContext),
+    cx: &mut TestAppContext,
+) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, started) = ready_with(cx, &rt, Stub::with(Vec::new()), true);
+    open_view(&started, &rt, cx);
+    ask(&started, &rt, "why?", cx);
+    click(&started, NEW_ID, cx);
+    assert!(toast_shown(&started, CLEARED, cx));
+    start(&started, &rt, cx);
+    drive(&rt, cx, |cx| {
+        !turns(&started, cx).is_empty() && !pending(&started, cx)
+    });
+    assert!(!toast_shown(&started, CLEARED, cx));
+    let before = turns(&started, cx);
+    assert_eq!(before.len(), 1, "{before:?}");
+    assert_ne!(before[0].0, "why?");
+    undo_clear(&started, cx);
+    assert_eq!(turns(&started, cx), before);
+}
+
+/// Undo after an Ingest picked in the chooser started a turn does nothing.
+#[gpui_kit::test]
+fn undo_after_a_new_ingest_does_nothing(cx: &mut TestAppContext) {
+    assert_undo_ignored_after(
+        |s, rt, cx| {
+            pick(s, INGEST_ITEM, cx);
+            type_in(s, "a.md", cx);
+            super::ingest_entry_tests::rows(s, rt, cx);
+            press(s, "enter", cx);
+        },
+        cx,
+    );
+}
+
+/// Undo after the Lint wiki item started a turn does nothing.
+#[gpui_kit::test]
+fn undo_after_a_new_lint_does_nothing(cx: &mut TestAppContext) {
+    assert_undo_ignored_after(|s, _, cx| pick(s, LINT_ITEM, cx), cx);
+}
+
+/// Undo after a typed `lint` started a turn does nothing.
+#[gpui_kit::test]
+fn undo_after_a_typed_lint_does_nothing(cx: &mut TestAppContext) {
+    assert_undo_ignored_after(
+        |s, _, cx| {
+            type_in(s, "lint", cx);
+            press(s, "enter", cx);
+        },
+        cx,
+    );
+}
+
 #[gpui_kit::test]
 fn new_on_an_empty_thread_offers_no_undo(cx: &mut TestAppContext) {
     let rt = runtime();
