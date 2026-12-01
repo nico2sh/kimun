@@ -92,6 +92,42 @@ pub fn spawn_ask(
     )));
 }
 
+/// Add the turn of a plain question and take the history that goes with it.
+/// The history is read before the turn is added. Returns the history and the
+/// id of the new turn, which is selected.
+pub fn begin_question(thread: &mut Thread, question: &str) -> (Vec<(String, String)>, u64) {
+    let history = thread.history();
+    let turn_id = thread.ask_with(question.to_string(), LintMode::Off);
+    (history, turn_id)
+}
+
+/// Send a plain question: add its turn (see [`begin_question`]) and spawn the
+/// ask job. Returns the id of the new turn. Both apps use this path for
+/// [`Typed::Question`]: the question is `ask_with(.., LintMode::Off)`, which is
+/// also what `Thread::ask` does.
+pub fn submit_question(
+    thread: &mut Thread,
+    client: &Arc<RagClient>,
+    vault: Option<&Arc<NoteVault>>,
+    tx: &AppTx,
+    question: String,
+) -> u64 {
+    let (history, turn_id) = begin_question(thread, &question);
+    spawn_ask(
+        thread,
+        client,
+        vault,
+        tx,
+        TurnRequest {
+            question,
+            history,
+            turn_id,
+            lint: LintMode::Off,
+        },
+    );
+    turn_id
+}
+
 /// Start the lint run: a turn that shows `Lint wiki`, and the job that runs
 /// the wiki check. Does nothing, and returns `false`, without a client, so no
 /// turn is left `Thinking` for ever.
@@ -121,9 +157,15 @@ pub fn submit_lint(
     true
 }
 
+/// What a frontend says when a typed run is refused because Ask is busy.
+pub const BUSY: &str = "Ask is busy. Try again when the answer is done.";
+
 /// What typed text did: the shared check of both question boxes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Typed {
+    /// A typed `lint` or `ingest <arg>` while Ask is busy: nothing started.
+    /// The caller shows [`BUSY`] and keeps the typed text.
+    Busy,
     /// A plain question: nothing started, the caller sends it as usual.
     Question,
     /// A typed `lint` run: `true` when its turn started (without a client
@@ -142,7 +184,9 @@ pub fn is_typed_run(text: &str) -> bool {
 /// Check the typed text. The word `lint` alone starts a typed Lint run (a
 /// turn that shows the typed text, `LintMode::Typed`). `ingest <url or note>`
 /// starts an ingest. Anything else is left to the caller as a question. On a
-/// started run the caller clears its box and follows the new turn.
+/// started run the caller clears its box and follows the new turn. While the
+/// thread is busy (see [`Thread::busy`]) a typed run is refused with
+/// [`Typed::Busy`]; a plain question is still allowed.
 pub fn start_typed(
     thread: &mut Thread,
     client: Option<&Arc<RagClient>>,
@@ -150,6 +194,9 @@ pub fn start_typed(
     text: &str,
     tx: &AppTx,
 ) -> Typed {
+    if thread.busy() && is_typed_run(text) {
+        return Typed::Busy;
+    }
     if let Some(arg) = parse_ingest(text) {
         return Typed::Ingest(submit_ingest_start(thread, client, vault, arg, tx));
     }
@@ -666,6 +713,40 @@ mod tests {
             );
         }
         assert!(thread.is_empty());
+    }
+
+    #[tokio::test]
+    async fn submit_question_sends_one_job() {
+        let (_stub, client, vault, tx, mut rx) = setup(false).await;
+        let mut thread = Thread::default();
+        let id = submit_question(&mut thread, &client, Some(&vault), &tx, "why?".into());
+        assert_eq!(thread.selected().unwrap().id, id);
+        assert_eq!(thread.selected().unwrap().question, "why?");
+        assert_eq!(thread.selected().unwrap().lint, LintMode::Off);
+        assert!(matches!(
+            rx.recv().await,
+            Some(AppMessage::Ask(AskData::AnswerReady { turn_id, .. })) if turn_id == id
+        ));
+        assert!(rx.try_recv().is_err(), "one job, one answer");
+    }
+
+    #[tokio::test]
+    async fn a_typed_run_is_refused_while_busy_and_a_question_is_not() {
+        let (_stub, client, vault, tx, _rx) = setup(true).await;
+        let mut thread = Thread::default();
+        thread.ask("pending".into());
+        for text in ["lint", "ingest https://a.example/x", "ingest note"] {
+            assert_eq!(
+                start_typed(&mut thread, Some(&client), Some(&vault), text, &tx),
+                Typed::Busy,
+                "{text}"
+            );
+        }
+        assert_eq!(thread.turns().len(), 1, "no second run started");
+        assert_eq!(
+            start_typed(&mut thread, Some(&client), Some(&vault), "why?", &tx),
+            Typed::Question
+        );
     }
 
     async fn start(

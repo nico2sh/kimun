@@ -43,6 +43,17 @@ pub fn hidden_note(dropped: usize) -> String {
     }
 }
 
+/// The text a card row shows for an item: its label, and the state word after
+/// two spaces once there is one.
+fn row_text_of(label: &str, state: &ItemState) -> String {
+    let note = state.note();
+    if note.is_empty() {
+        label.to_string()
+    } else {
+        format!("{label}  {note}")
+    }
+}
+
 /// A step that only the frontend can run: it fetches a page or copies a note
 /// through the clip module and core, and no vault action stands for it.
 #[derive(Debug, Clone, PartialEq)]
@@ -99,6 +110,18 @@ pub enum GroupState {
     Running,
     Finished,
     Dismissed,
+}
+
+impl ActionItem {
+    /// The card row text: the label, then the state word once the item has one.
+    pub fn row_text(&self) -> String {
+        row_text_of(&self.label, &self.state)
+    }
+
+    /// Whether the row shows in the error style: the item failed.
+    pub fn is_failed(&self) -> bool {
+        matches!(self.state, ItemState::Failed(_))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -303,6 +326,28 @@ fn label(action: &VaultAction) -> String {
 }
 
 impl ActionGroup {
+    /// Whether the group waits for the user to confirm or dismiss it.
+    pub fn is_open(&self) -> bool {
+        self.state == GroupState::Open
+    }
+
+    /// Whether the group's job is running.
+    pub fn is_running(&self) -> bool {
+        self.state == GroupState::Running
+    }
+
+    /// The number key of row `index` (0-based): shown only while the group is
+    /// open and for the first nine rows.
+    pub fn key_hint(&self, index: usize) -> Option<usize> {
+        (self.is_open() && index < 9).then_some(index + 1)
+    }
+
+    /// Whether the card offers only `Dismiss`: it is open and no item is left to
+    /// confirm.
+    pub fn only_dismiss(&self) -> bool {
+        self.is_open() && self.items.is_empty()
+    }
+
     /// Builds the group from the server proposals. A proposal whose path does
     /// not parse is dropped and counted. `dropped` is `server_dropped` plus
     /// that count. Returns `None` only when no item is left and `dropped` is 0.
@@ -444,6 +489,32 @@ mod tests {
         assert_eq!(g.dropped, 3);
         assert!(g.items[0].label.starts_with("Create "));
         assert!(g.items[0].ticked);
+    }
+
+    #[test]
+    fn card_row_helpers_follow_the_group_and_item_state() {
+        let mut g = group(10);
+        assert!(g.is_open() && !g.is_running() && !g.only_dismiss());
+        assert_eq!(g.key_hint(0), Some(1));
+        assert_eq!(g.key_hint(8), Some(9));
+        assert_eq!(g.key_hint(9), None, "only rows 1-9 have a key");
+        let label = g.items[0].label.clone();
+        assert_eq!(g.items[0].row_text(), label, "pending: no state word");
+        assert!(!g.items[0].is_failed());
+        g.items[0].state = ItemState::Done;
+        assert_eq!(g.items[0].row_text(), format!("{label}  done"));
+        g.items[1].state = ItemState::Failed("boom".into());
+        assert!(g.items[1].is_failed());
+        assert!(g.items[1].row_text().ends_with("  failed: boom"));
+        g.state = GroupState::Running;
+        assert!(g.is_running() && !g.is_open());
+        assert_eq!(g.key_hint(0), None, "no key once it is not open");
+        g.state = GroupState::Finished;
+        assert!(!g.is_open() && !g.is_running() && !g.only_dismiss());
+        let mut empty = ActionGroup::from_proposals(vec![], 1).unwrap();
+        assert!(empty.only_dismiss());
+        empty.state = GroupState::Dismissed;
+        assert!(!empty.only_dismiss());
     }
 
     fn only(p: ProposedAction) -> VaultAction {

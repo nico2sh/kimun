@@ -60,6 +60,25 @@ pub struct AskSource {
 }
 
 impl AskSource {
+    /// A review row of a lint answer: it names a page the answer only
+    /// explains, so it has no heading, no text and no score.
+    pub fn review(path: VaultPath, ordinal: usize) -> Self {
+        Self {
+            path,
+            heading: String::new(),
+            date: None,
+            score: 0.0,
+            text: String::new(),
+            ordinal,
+            role: None,
+        }
+    }
+
+    /// Whether this is a review row built by [`AskSource::review`].
+    pub fn is_review(&self) -> bool {
+        self.heading.is_empty() && self.text.is_empty() && self.score == 0.0
+    }
+
     /// Build from a wire chunk at 0-based `position` in its list. The ordinal is
     /// normalized ONCE, here: a server that sends it wins; a `0` (older server
     /// that omits the field) falls back to `position + 1`, which reproduces the
@@ -363,15 +382,7 @@ impl Thread {
                     None => {
                         let ordinal = next;
                         next += 1;
-                        sources.push(AskSource {
-                            path: path.clone(),
-                            heading: String::new(),
-                            date: None,
-                            score: 0.0,
-                            text: String::new(),
-                            ordinal,
-                            role: None,
-                        });
+                        sources.push(AskSource::review(path.clone(), ordinal));
                         ordinal
                     }
                 };
@@ -422,6 +433,21 @@ impl Thread {
         true
     }
 
+    /// Whether a turn waits for its answer or an action group runs.
+    pub fn busy(&self) -> bool {
+        self.turns.iter().any(|t| {
+            matches!(t.status, TurnStatus::Thinking)
+                || t.actions.as_ref().is_some_and(|g| g.is_running())
+        })
+    }
+
+    /// The id and action group of the selected turn, while the group is open.
+    pub fn selected_open_group(&self) -> Option<(u64, &actions::ActionGroup)> {
+        let turn = self.selected()?;
+        let group = turn.actions.as_ref()?;
+        group.is_open().then_some((turn.id, group))
+    }
+
     /// Rewind a `Done`/`Error` turn back to `Thinking`, keeping its sources, and
     /// return its question so the caller can re-issue the request. Refused
     /// while the turn's action group runs: the job still writes, its result
@@ -434,10 +460,7 @@ impl Thread {
     /// the caller starts the job in the same mode.
     pub fn regenerate_run(&mut self, id: u64) -> Option<(String, jobs::LintMode)> {
         let turn = self.turns.iter_mut().find(|t| t.id == id)?;
-        let running = turn
-            .actions
-            .as_ref()
-            .is_some_and(|g| g.state == actions::GroupState::Running);
+        let running = turn.actions.as_ref().is_some_and(|g| g.is_running());
         if matches!(turn.status, TurnStatus::Thinking) || running || turn.ingest_start {
             return None;
         }
@@ -869,6 +892,42 @@ mod tests {
         let turn = t.selected().unwrap();
         assert!(matches!(turn.status, TurnStatus::Thinking));
         assert_eq!(turn.sources.len(), 1, "regenerate reuses the same sources");
+    }
+
+    #[test]
+    fn busy_and_selected_open_group_for_each_state() {
+        let mut t = Thread::default();
+        assert!(!t.busy());
+        assert!(t.selected_open_group().is_none());
+        let id = t.ask("q".into());
+        assert!(t.busy(), "a pending turn");
+        let create = crate::server_client::ProposedAction::CreateNote {
+            path: "n".into(),
+            text: "t".into(),
+        };
+        let group = actions::ActionGroup::from_proposals(vec![create], 0);
+        assert!(t.complete(id, "a".into(), vec![], group));
+        assert!(!t.busy(), "answered, group open");
+        let (open_id, group) = t.selected_open_group().unwrap();
+        assert_eq!(open_id, id);
+        assert!(group.is_open());
+        assert!(t.group_mut(id).unwrap().begin().is_some());
+        assert!(t.busy(), "group running");
+        assert!(t.selected_open_group().is_none());
+        t.group_mut(id)
+            .unwrap()
+            .finish(vec![(0, Ok(actions::ItemDone::default()))]);
+        assert!(!t.busy());
+        assert!(t.selected_open_group().is_none());
+    }
+
+    #[test]
+    fn a_review_source_round_trips() {
+        let path = kimun_core::nfs::VaultPath::new("/wiki/a.md");
+        let s = AskSource::review(path.clone(), 3);
+        assert!(s.is_review());
+        assert_eq!((s.path, s.ordinal), (path, 3));
+        assert!(!review_src("/wiki/a.md", 1).is_review());
     }
 
     fn review_src(path: &str, ordinal: usize) -> AskSource {

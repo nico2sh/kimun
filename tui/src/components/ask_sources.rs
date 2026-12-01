@@ -810,7 +810,7 @@ fn source_row(rank: usize, source: &AskSource, theme: &Theme) -> RichRow {
     // A lint review row names a page the answer only explains: it has no
     // heading, no text and no score. It shows the note's name and no
     // similarity.
-    let review = source.heading.is_empty() && source.text.is_empty() && source.score == 0.0;
+    let review = source.is_review();
 
     let mut row = if review {
         RichRow::new(rank.to_string(), source.path.get_clean_name()).title_style(bold)

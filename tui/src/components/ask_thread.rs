@@ -33,7 +33,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[cfg(test)]
 use crate::ask::AskSource;
-use crate::ask::actions::{ActionGroup, GroupState, ItemState};
+use crate::ask::actions::{ActionGroup, GroupState};
 use crate::ask::ingest::IngestStart;
 use crate::ask::jobs::LintMode;
 use crate::ask::session::Typed;
@@ -441,10 +441,7 @@ impl ThreadPanel {
 
     /// True when the selected turn holds an `Open` action group.
     fn selected_group_open(&self) -> bool {
-        self.thread
-            .selected()
-            .and_then(|t| t.actions.as_ref())
-            .is_some_and(|g| g.state == GroupState::Open)
+        self.thread.selected_open_group().is_some()
     }
 
     /// Whether the selected turn's action group has an item to confirm.
@@ -648,8 +645,7 @@ impl ThreadPanel {
         // Read history before `ask()` pushes the new turn — `Thread::history`
         // already excludes the in-flight turn either way, so this ordering
         // isn't load-bearing, but it matches the eventual spawn's intent.
-        let history = self.thread.history();
-        let turn_id = self.thread.ask_with(question.clone(), LintMode::Off);
+        let (history, turn_id) = session::begin_question(&mut self.thread, &question);
         // The new turn is selected; bring it (and its incoming answer) into view.
         self.follow_bottom();
         Some((question, history, turn_id))
@@ -672,6 +668,12 @@ impl ThreadPanel {
                     self.composer.take_text();
                     self.follow_bottom();
                 }
+                return;
+            }
+            Typed::Busy => {
+                // The typed text stays in the box.
+                tx.send(AppMessage::FlashMessage(session::BUSY.to_string()))
+                    .ok();
                 return;
             }
             Typed::Question => {}
@@ -1135,7 +1137,7 @@ fn render_card(
     if group.state == GroupState::Dismissed {
         return;
     }
-    let open = group.state == GroupState::Open;
+    let open = group.is_open();
     out.push((RowSlot::Turn(turn_id), Line::default()));
     out.push((
         RowSlot::Turn(turn_id),
@@ -1145,23 +1147,13 @@ fn render_card(
         )),
     ));
     for (index, item) in group.items.iter().enumerate() {
-        let key = if open && index < 9 {
-            format!("{} ", index + 1)
-        } else {
-            "  ".to_string()
+        let key = match group.key_hint(index) {
+            Some(n) => format!("{n} "),
+            None => "  ".to_string(),
         };
         let mark = if item.ticked { "[x]" } else { "[ ]" };
-        let note = item.state.note();
-        let state = if note.is_empty() {
-            note
-        } else {
-            format!("  {note}")
-        };
-        let style = match &item.state {
-            ItemState::Failed(_) => err,
-            _ => dim,
-        };
-        let text = format!("{key}{mark} {}{state}", item.label);
+        let style = if item.is_failed() { err } else { dim };
+        let text = format!("{key}{mark} {}", item.row_text());
         let slot = |_: &()| {
             if open {
                 RowSlot::CardItem { turn_id, index }
@@ -1189,7 +1181,7 @@ fn render_card(
     match group.state {
         // With no item (all were hidden) there is nothing to confirm: only
         // `Dismiss`, in the place of `Confirm`.
-        GroupState::Open if group.items.is_empty() => out.push((
+        GroupState::Open if group.only_dismiss() => out.push((
             RowSlot::CardChips {
                 turn_id,
                 confirm: 0..0,
@@ -1543,6 +1535,24 @@ mod tests {
         let turn = p.thread().selected().unwrap();
         assert_eq!(turn.question, "Lint");
         assert_eq!(turn.lint, LintMode::Typed);
+    }
+
+    #[tokio::test]
+    async fn a_typed_run_while_busy_flashes_and_keeps_the_text() {
+        let mut p = ThreadPanel::new();
+        p.set_client(Some(test_client()));
+        p.thread_mut().ask("pending".into());
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        for text in ["lint", "ingest https://a.example/x"] {
+            p.composer.set_value(text);
+            p.submit(&tx);
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(AppMessage::FlashMessage(m)) if m == session::BUSY
+            ));
+            assert_eq!(p.composer.value(), text, "the typed text stays");
+            assert_eq!(p.thread().turns().len(), 1);
+        }
     }
 
     #[tokio::test]

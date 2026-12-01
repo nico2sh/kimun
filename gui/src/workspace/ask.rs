@@ -93,8 +93,8 @@ use kimun_core::nfs::VaultPath;
 use kimun_notes::ask::actions::{ActionGroup, GroupState, hidden_note};
 use kimun_notes::ask::ingest::{IngestArg, IngestStart};
 use kimun_notes::ask::lint::LintError;
-use kimun_notes::ask::session::{self, TurnRequest, Typed};
-use kimun_notes::ask::{AskSource, Thread, Turn, TurnStatus, jobs, markdown, save};
+use kimun_notes::ask::session::{self, Typed};
+use kimun_notes::ask::{AskSource, Thread, Turn, TurnStatus, markdown, save};
 use kimun_notes::logic::clip_flow::read_declaration;
 use kimun_notes::logic::input::{Key, KeyInput, Mods};
 use kimun_notes::logic::layout_tree::{Focus, Leaf};
@@ -116,7 +116,7 @@ use crate::tasks;
 use crate::theme;
 
 /// Said when an ingest is asked for while a turn or a group runs.
-pub(crate) const BUSY: &str = "Ask is busy. Try again when the answer is done.";
+pub(crate) const BUSY: &str = session::BUSY;
 
 /// The wiki read ended without an answer (its task was dropped).
 const WIKI_READ_STOPPED: &str = "Kimün could not read the wiki declaration.";
@@ -557,10 +557,7 @@ impl AskView {
 
     /// Whether a turn waits for its answer or an action group runs.
     fn busy(&self) -> bool {
-        self.thread
-            .turns()
-            .iter()
-            .any(|t| is_pending(t) || group_runs(t))
+        self.thread.busy()
     }
 
     /// A Lint turn without a job (tests: the answer is sent by hand).
@@ -736,10 +733,6 @@ impl AskView {
         }
         // The typed `lint` and `ingest <x>` start their runs (the shared
         // check of both apps). Busy, they say so and keep the typed text.
-        if self.busy() && session::is_typed_run(&question) {
-            cx.emit(AskEvent::Notice(BUSY.to_string()));
-            return;
-        }
         let typed = session::start_typed(
             &mut self.thread,
             Some(&client),
@@ -747,6 +740,10 @@ impl AskView {
             &question,
             &self.tx,
         );
+        if matches!(typed, Typed::Busy) {
+            cx.emit(AskEvent::Notice(BUSY.to_string()));
+            return;
+        }
         if !matches!(typed, Typed::Question) {
             if matches!(typed, Typed::Lint(true) | Typed::Ingest(true)) {
                 self.composer_has_text = false;
@@ -763,10 +760,14 @@ impl AskView {
         self.composer_has_text = false;
         self.composer
             .update(cx, |composer, cx| composer.set_value("", window, cx));
-        let history = self.thread.history();
-        let turn_id = self.thread.ask(question.clone());
+        session::submit_question(
+            &mut self.thread,
+            &client,
+            Some(&self.vault),
+            &self.tx,
+            question,
+        );
         self.follow_selected();
-        self.spawn_ask(&client, question, history, turn_id);
         cx.emit(AskEvent::Input(None));
         cx.notify();
     }
@@ -792,27 +793,6 @@ impl AskView {
         self.follow_selected();
         cx.emit(AskEvent::Input(None));
         cx.notify();
-    }
-
-    fn spawn_ask(
-        &self,
-        client: &Arc<RagClient>,
-        question: String,
-        history: Vec<(String, String)>,
-        turn_id: u64,
-    ) {
-        session::spawn_ask(
-            &self.thread,
-            client,
-            Some(&self.vault),
-            &self.tx,
-            TurnRequest {
-                question,
-                history,
-                turn_id,
-                lint: jobs::LintMode::Off,
-            },
-        );
     }
 
     /// Start over: no turns, the sources shut, the composer wanted.
@@ -882,9 +862,7 @@ impl AskView {
 
     /// The group of the selected turn, while it is open.
     fn open_group(&self) -> Option<(u64, &ActionGroup)> {
-        let turn = self.thread.selected()?;
-        let group = turn.actions.as_ref()?;
-        (group.state == GroupState::Open).then_some((turn.id, group))
+        self.thread.selected_open_group()
     }
 
     /// Tick or untick item `index` of the group of turn `id`.
@@ -1131,19 +1109,13 @@ impl AskView {
         }
         let theme = theme::current(cx);
         let t = &*theme;
-        let open = group.state == GroupState::Open;
+        let open = group.is_open();
         let rows = group.items.iter().enumerate().map(|(index, item)| {
-            let key: SharedString = if open && selected && index < 9 {
-                format!("{}", index + 1).into()
-            } else {
-                SharedString::default()
+            let key: SharedString = match group.key_hint(index) {
+                Some(n) if selected => format!("{n}").into(),
+                _ => SharedString::default(),
             };
-            let note = item.state.note();
-            let text: SharedString = if note.is_empty() {
-                item.label.clone().into()
-            } else {
-                format!("{}  {note}", item.label).into()
-            };
+            let text: SharedString = item.row_text().into();
             let body: AnyElement = if open {
                 let this = cx.entity().downgrade();
                 Checkbox::new(card_row_id(id, index))
@@ -1157,7 +1129,7 @@ impl AskView {
                     })
                     .into_any_element()
             } else {
-                let failed = matches!(item.state, kimun_notes::ask::actions::ItemState::Failed(_));
+                let failed = item.is_failed();
                 div()
                     .id(card_row_id(id, index))
                     .test_support()
@@ -1201,7 +1173,7 @@ impl AskView {
                     .flex()
                     .flex_row()
                     .gap_2()
-                    .when(!group.items.is_empty(), |row| {
+                    .when(!group.only_dismiss(), |row| {
                         row.child(
                             Button::new(card_confirm_id(id))
                                 .small()
@@ -1583,9 +1555,7 @@ fn is_pending(turn: &Turn) -> bool {
 
 /// Whether the group of `turn` is running.
 fn group_runs(turn: &Turn) -> bool {
-    turn.actions
-        .as_ref()
-        .is_some_and(|g| g.state == GroupState::Running)
+    turn.actions.as_ref().is_some_and(|g| g.is_running())
 }
 
 /// Whether `turn` is answered with sources to list.
