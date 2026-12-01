@@ -3957,7 +3957,6 @@ fn conflict_flash(details: &str) -> String {
 }
 
 mod ask;
-mod ask_footer;
 mod ask_line;
 mod ask_sources;
 mod attachment;

@@ -11,8 +11,8 @@ use kimun_notes::logic::files::FileListEntry;
 use tokio::runtime::Runtime;
 
 use super::ask_tests::{
-    Stub, drawn, group_state, leader, pending, press, ready_with, shown, turn_ids, turns, type_in,
-    view,
+    Stub, drawn, group_state, leader, pending, press, ready_with, regenerate_button, shown,
+    turn_ids, turns, type_in,
 };
 use super::modal::ModalKind;
 use super::start_tests::{Started, drive, runtime};
@@ -115,12 +115,12 @@ fn a_url_in_the_chooser_starts_an_ingest_with_a_save_card(cx: &mut TestAppContex
     );
     assert!(drawn(&s, id, cx), "the card's text is drawn above it");
     // The start turn asked the vault, not the server: it cannot run again.
-    let view = view(&s, cx);
-    let actions = cx.read(|cx| view.read(cx).actions(cx));
-    assert!(!actions.regenerate);
     assert_eq!(
-        actions.regenerate_tip,
-        Some(kimun_notes::ask::session::NO_REGENERATE_START)
+        regenerate_button(&s, id, cx),
+        (
+            true,
+            Some(kimun_notes::ask::session::NO_REGENERATE_START.to_string())
+        )
     );
 }
 

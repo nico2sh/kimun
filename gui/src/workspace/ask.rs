@@ -121,7 +121,6 @@ use kimun_notes::logic::view_registry;
 use kimun_notes::rag::RagStatus;
 use kimun_notes::server_client::RagClient;
 
-use super::ask_footer::answer_menu;
 use super::ask_line::SelectableLine;
 use super::ask_sources::SourcesView;
 use super::note::Closing;
@@ -132,6 +131,10 @@ use crate::input;
 use crate::scroll_pane::scroll_frame;
 use crate::tasks;
 use crate::theme;
+
+mod footer;
+
+use footer::answer_menu;
 
 /// Said when an ingest is asked for while a turn or a group runs.
 pub(crate) const BUSY: &str = session::BUSY;
@@ -328,9 +331,12 @@ pub(crate) use kimun_notes::ask::markdown::BlockKind as LineKind;
 /// rules'; they combine).
 pub(crate) use kimun_notes::ask::markdown::SpanStyle as RunStyle;
 
+/// The marker of a list item, as written (the shared answer rules').
+pub(crate) use kimun_notes::ask::markdown::ListMarker;
+
 /// One line of an answer as the Thread draws it, from the shared
 /// [`markdown::AnswerLine::shown`] with the text made shareable: the text shown (emphasis
-/// sigils removed), its role, its styled runs (byte ranges into `text`, in
+/// sigils removed, a list item's prefix cut), its role, its styled runs (byte ranges into `text`, in
 /// order, not overlapping; plain text has none), and each `[n]` citation's
 /// range in `text` with its `n`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -343,95 +349,45 @@ pub(crate) struct DrawnLine {
     /// list item; the Thread draws it in its own cell, so a wrapped line
     /// hangs under the item text.
     pub(crate) list: Option<(ListMarker, usize)>,
-}
-
-/// The marker of a list item, as drawn.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum ListMarker {
-    Bullet,
-    /// A number with its punctuation, such as `3.`.
-    Number(SharedString),
-}
-
-/// The list marker a shown line starts with: the marker, the depth (leading
-/// spaces divided by two) and the byte length of the prefix to cut. The
-/// prefix is spaces, then `-`, `*` or `+`, or digits and `.` or `)`, then
-/// one space.
-fn list_marker(text: &str) -> Option<(ListMarker, usize, usize)> {
-    let rest = text.trim_start_matches(' ');
-    let spaces = text.len() - rest.len();
-    let first = rest.chars().next()?;
-    let (marker, len) = if matches!(first, '-' | '*' | '+') {
-        (ListMarker::Bullet, 1)
-    } else {
-        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-        let stop = *rest.as_bytes().get(digits)?;
-        if digits == 0 || !matches!(stop, b'.' | b')') {
-            return None;
-        }
-        (
-            ListMarker::Number(rest[..=digits].to_string().into()),
-            digits + 1,
-        )
-    };
-    if rest[len..].starts_with(' ') {
-        Some((marker, spaces / 2, spaces + len + 1))
-    } else {
-        None
-    }
+    /// The cut prefix as written (indent, marker, space), `""` for a line
+    /// that is no list item: the accessible name puts it back.
+    pub(crate) prefix: SharedString,
 }
 
 /// `answer` split into the lines the Thread draws, by the shared answer
 /// rules (`ask::markdown::parse_answer`: the editor's markdown model, one
-/// buffer-aware pass, so fences, setext headings and lazy quotes resolve
-/// as in the editor): this only lays their spans end to end. Code, heading
-/// and quote lines are verbatim in their role; on ordinary lines the
-/// hidden emphasis sigils are left out, inline code is verbatim (backticks
-/// included, never a citation), and every `[n]` citation is marked.
+/// buffer-aware pass, so fences, setext headings, lazy quotes and list
+/// items resolve as in the editor): this only lays their spans end to end
+/// and cuts a list item's prefix ([`markdown::ShownLine::without_list_marker`]).
+/// Code, heading and quote lines are verbatim in their role; on ordinary
+/// lines the hidden emphasis sigils are left out, inline code is verbatim
+/// (backticks included, never a citation), and every `[n]` citation is
+/// marked.
 pub(crate) fn answer_lines(answer: &str) -> Vec<DrawnLine> {
     markdown::parse_answer(answer)
         .iter()
         .map(|line| {
             let shown = line.shown(answer);
-            let mut drawn = DrawnLine {
-                text: shown.text.into(),
-                kind: shown.kind,
-                runs: shown.runs,
-                citations: shown.citations,
-                list: None,
-            };
-            // A run that starts inside the prefix means the marker was
-            // emphasis (`*really* good`), not a list.
-            if drawn.kind == LineKind::Normal
-                && let Some((marker, depth, cut)) = list_marker(&drawn.text)
-                && drawn.runs.iter().all(|(range, _)| range.start >= cut)
-            {
-                let back = |range: &Range<usize>| range.start - cut..range.end - cut;
-                drawn.runs = drawn.runs.iter().map(|(r, s)| (back(r), *s)).collect();
-                drawn.citations = drawn.citations.iter().map(|(r, n)| (back(r), *n)).collect();
-                drawn.text = drawn.text[cut..].to_string().into();
-                drawn.list = Some((marker, depth));
+            let prefix = shown.list_prefix().to_string().into();
+            let cut = shown.without_list_marker();
+            DrawnLine {
+                text: cut.text.into(),
+                kind: cut.kind,
+                runs: cut.runs,
+                citations: cut.citations,
+                list: cut.list.map(|item| (item.marker, item.depth)),
+                prefix,
             }
-            drawn
         })
         .collect()
 }
 
-/// The answer's accessible name: the lines joined, list markers put back
-/// (the drawn text has none), two spaces of indent per depth.
+/// The answer's accessible name: the lines joined, each list item's prefix
+/// put back as written (the drawn text has none).
 pub(crate) fn answer_label(lines: &[DrawnLine]) -> SharedString {
     lines
         .iter()
-        .map(|line| match &line.list {
-            Some((marker, depth)) => {
-                let marker = match marker {
-                    ListMarker::Bullet => "-",
-                    ListMarker::Number(n) => n.as_ref(),
-                };
-                format!("{}{marker} {}", "  ".repeat(*depth), line.text)
-            }
-            None => line.text.to_string(),
-        })
+        .map(|line| format!("{}{}", line.prefix, line.text))
         .collect::<Vec<_>>()
         .join("\n")
         .into()
@@ -474,17 +430,11 @@ impl DrawnAnswer {
 
 // ---- The view ------------------------------------------------------------------
 
-/// Which actions can run now (the TUI's `sync_actions`, plus the server
-/// for Regenerate and New).
+/// Which view-wide actions can run now (the TUI's `sync_actions`, plus the
+/// server for New). Regenerate is per turn: [`AskView::regenerate_check`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Actions {
     pub(crate) send: bool,
-    pub(crate) copy: bool,
-    pub(crate) save: bool,
-    pub(crate) regenerate: bool,
-    /// Why Regenerate is off: the server is out, Ask is busy, or the turn
-    /// only starts an ingest.
-    pub(crate) regenerate_tip: Option<&'static str>,
     pub(crate) new: bool,
     /// Why New is off: the server is out, or Ask is busy (a run that is
     /// still going needs its turn to send the reload of the notes it
@@ -533,16 +483,16 @@ pub(crate) enum Want {
 
 /// The Ask view. See the module docs.
 pub(crate) struct AskView {
-    pub(super) thread: Thread,
+    thread: Thread,
     /// The live client while the server can answer questions; `None`
     /// disables the composer, never the thread.
-    pub(super) client: Option<Arc<RagClient>>,
+    client: Option<Arc<RagClient>>,
     /// The vault the questions are about. The ask job builds the vault
     /// context of the thread from it.
     vault: Arc<NoteVault>,
     /// Why the server cannot answer now (the TUI's words), `None` when it
     /// can: the disabled Send and Regenerate say it.
-    pub(super) unavailable: Option<&'static str>,
+    unavailable: Option<&'static str>,
     pub(crate) composer: Entity<InputState>,
     /// Whether the composer held non-blank text at its last change: the one
     /// thing of its text the Thread draws (Send's state).
@@ -559,7 +509,7 @@ pub(crate) struct AskView {
     /// The selected turn's sources and reader (the workspace makes it over
     /// the vault), drawn in place under the selected turn while open.
     sources: Option<Entity<SourcesView>>,
-    pub(super) sources_open: bool,
+    sources_open: bool,
     /// Whether the slot is wide enough for the sources beside the Thread
     /// (the workspace says, each time it draws the slot).
     wide: bool,
@@ -860,17 +810,23 @@ impl AskView {
         let has_turn = selected.is_some();
         let server = self.client.is_some();
         let busy = self.busy();
-        let again = selected.map(|turn| self.thread.can_regenerate(turn.id));
         Actions {
             send: server && !self.composer_text(cx).trim().is_empty(),
-            copy: has_turn,
-            save: has_turn,
-            regenerate: has_turn && server && again == Some(Ok(())),
-            regenerate_tip: self.unavailable.or_else(|| again.and_then(Result::err)),
             new: has_turn && self.unavailable.is_none() && !busy,
             new_tip: self.unavailable.or(busy.then_some(BUSY)),
             run: server && !busy,
             run_tip: if busy { Some(BUSY) } else { self.unavailable },
+        }
+    }
+
+    /// Whether Regenerate (and a failed turn's Retry) can run on the turn
+    /// `id`, and if not, why (the disabled control's tooltip): a server,
+    /// and the thread's rule for that turn. The one home of that rule for
+    /// the footer, the answer menu and Retry.
+    pub(crate) fn regenerate_check(&self, id: u64) -> Result<(), &'static str> {
+        match (self.client.is_some(), self.thread.can_regenerate(id)) {
+            (true, Ok(())) => Ok(()),
+            (_, again) => Err(self.unavailable.or(again.err()).unwrap_or(NO_SERVER)),
         }
     }
 
@@ -1287,6 +1243,7 @@ impl AskView {
                 .into_any_element(),
             TurnStatus::Error(message) => {
                 let failed: SharedString = message.clone().into();
+                let again = self.regenerate_check(id);
                 div()
                     .flex()
                     .flex_col()
@@ -1306,12 +1263,8 @@ impl AskView {
                                 .ghost()
                                 .small()
                                 .label(RETRY_LABEL)
-                                .disabled(!self.can_regenerate_turn(id))
-                                .tooltip(
-                                    self.unavailable
-                                        .or_else(|| self.thread.can_regenerate(id).err())
-                                        .unwrap_or(RETRY_TIP),
-                                )
+                                .disabled(again.is_err())
+                                .tooltip(again.err().unwrap_or(RETRY_TIP))
                                 .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                                     this.select_turn(id, cx);
                                     this.regenerate(cx);
@@ -1652,8 +1605,8 @@ impl AskView {
                     let body = match &line.list {
                         Some((marker, depth)) => {
                             let label = match marker {
-                                ListMarker::Bullet => SharedString::from("•"),
-                                ListMarker::Number(n) => n.clone(),
+                                ListMarker::Bullet(_) => SharedString::from("•"),
+                                ListMarker::Number(n) => SharedString::from(n.clone()),
                             };
                             div()
                                 .flex()

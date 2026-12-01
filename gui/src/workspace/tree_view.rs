@@ -1927,6 +1927,13 @@ impl Workspace {
         let focused = self.layout.focused() == Focus::Leaf(Leaf::Slot(slot));
         let title: SharedString = view_registry::spec(view).title.into();
         let theme = theme::current(cx);
+        let view_button = self.view_header_button(view, cx);
+        let room = SLOT_MENU_ROOM_REMS
+            + if view_button.is_some() {
+                SLOT_BUTTON_ROOM_REMS
+            } else {
+                0.
+            };
         let header = div()
             .id(if focused {
                 "slot-header-focused"
@@ -1943,7 +1950,7 @@ impl Workspace {
             .text_ellipsis()
             .px_3()
             // Room for the buttons laid over the strip's right end.
-            .pr(px(if view == DrawerView::Ask { 52. } else { 28. }))
+            .pr(rems(room))
             .py_1()
             .text_sm()
             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
@@ -1994,7 +2001,7 @@ impl Workspace {
                     .right_1()
                     .flex()
                     .items_center()
-                    .children(self.view_header_button(view, cx))
+                    .children(view_button)
                     .child(
                         Button::new(move_button_id(view))
                             .ghost()
@@ -2010,12 +2017,11 @@ impl Workspace {
                                         return menu;
                                     };
                                     let entries = ws.read(cx).slot_menu_entries(slot, view, cx);
-                                    let muted = theme::muted(&theme::current(cx));
                                     for entry in entries {
                                         menu = match entry {
                                             SlotMenuEntry::Separator => menu.separator(),
                                             SlotMenuEntry::Item(item) => {
-                                                menu.item(slot_menu_item(item, slot, &this, muted))
+                                                menu.item(slot_menu_item(item, slot, &this))
                                             }
                                         };
                                     }
@@ -2041,37 +2047,41 @@ impl Workspace {
     }
 }
 
-/// `item` as a popup row: the label at the left, its chord at the right.
+/// The room, in rems, a slot header keeps clear at its right end for the
+/// `⋯` button laid over it: the button (1.25, an xsmall button), its inset
+/// from the edge (0.25, `right_1`) and a gap before the title (0.25).
+const SLOT_MENU_ROOM_REMS: f32 = 1.75;
+/// The further room for a view's own header button left of the `⋯`
+/// ([`Workspace::view_header_button`], Ask's New): one more xsmall icon
+/// button (1.25) and a gap (0.25).
+const SLOT_BUTTON_ROOM_REMS: f32 = 1.5;
+
+/// The element id of the slot menu row labelled `label`.
+pub(crate) fn slot_menu_row_id(label: &str) -> SharedString {
+    format!("slot-menu-{label}").into()
+}
+
+/// `item` as a popup row ([`super::chrome::hinted_menu_item`]): the label
+/// at the left, its chord at the right, and while it is off, why.
 fn slot_menu_item(
     item: SlotMenuItem,
     slot: SlotId,
     this: &gpui_kit::WeakEntity<Workspace>,
-    muted: Rgba,
 ) -> PopupMenuItem {
     let SlotMenuItem {
         label,
         enabled,
         chord,
+        tip,
         run,
     } = item;
     let this = this.clone();
-    PopupMenuItem::element({
-        let label = label.clone();
-        move |_, _| {
-            div()
-                .flex()
-                .w_full()
-                .justify_between()
-                .gap_4()
-                .child(label.clone())
-                .children(
-                    chord
-                        .clone()
-                        .map(|chord| div().text_color(muted).child(chord)),
-                )
-        }
-    })
-    .accessibility_label(label)
+    super::chrome::hinted_menu_item(
+        slot_menu_row_id(&label),
+        label,
+        tip.filter(|_| !enabled),
+        move |_| chord.clone(),
+    )
     .disabled(!enabled)
     .on_click(
         move |_: &ClickEvent, window: &mut Window, cx: &mut gpui_kit::App| {

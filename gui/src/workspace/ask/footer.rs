@@ -15,10 +15,11 @@ use gpui_kit::{
 };
 use kimun_notes::ask::Turn;
 
-use super::ask::{
+use super::{
     AskEvent, AskView, COPY_ANSWER, COPY_SELECTION, footer_copy_id, footer_regenerate_id,
     footer_save_id, has_sources, sources_label, sources_toggle_id,
 };
+use crate::workspace::chrome::stop_press;
 
 /// The sources button's tooltip: the key that does the same.
 const SOURCES_TIP: &str = "Sources (s)";
@@ -27,19 +28,11 @@ const SAVE_LABEL: &str = "Save as note";
 const REGENERATE_LABEL: &str = "Regenerate";
 
 impl AskView {
-    /// Whether Regenerate can run on the turn `id`: a server, and the
-    /// thread's rule for that turn.
-    pub(super) fn can_regenerate_turn(&self, id: u64) -> bool {
-        self.client.is_some() && self.thread.can_regenerate(id) == Ok(())
-    }
-
     /// The footer of a done turn: Copy, Save as note, Regenerate and, with
     /// sources, the `N sources` toggle. Each button selects its turn first.
     pub(super) fn render_footer(&self, turn: &Turn, cx: &mut Context<Self>) -> AnyElement {
         let id = turn.id;
-        let again = self.thread.can_regenerate(id);
-        let can_regenerate = self.can_regenerate_turn(id);
-        let tip = self.unavailable.or_else(|| again.err());
+        let again = self.regenerate_check(id);
         let selected = self.selected_id() == Some(id);
         div()
             .flex()
@@ -49,7 +42,7 @@ impl AskView {
             // A press on a footer button must not reach the turn row, which
             // would select the turn before the button knows whether it was
             // the selected one (the sources button toggles only then).
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Left, stop_press)
             .child(
                 Button::new(footer_copy_id(id))
                     .ghost()
@@ -75,8 +68,8 @@ impl AskView {
                     .ghost()
                     .small()
                     .label(REGENERATE_LABEL)
-                    .disabled(!can_regenerate)
-                    .when_some(tip, |b, why| b.tooltip(why))
+                    .disabled(again.is_err())
+                    .when_some(again.err(), |b, why| b.tooltip(why))
                     .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                         this.select_turn(id, cx);
                         this.regenerate(cx);
@@ -118,7 +111,7 @@ pub(super) fn answer_menu(
         let selection = TextSelection::selected_text(window, cx).trim().to_string();
         let empty = selection.is_empty();
         let can_regenerate = view
-            .read_with(cx, |this, _| this.can_regenerate_turn(id))
+            .read_with(cx, |this, _| this.regenerate_check(id).is_ok())
             .unwrap_or(false);
         let on_turn = |event: fn(&mut AskView, &mut Context<AskView>)| {
             let view = view.clone();

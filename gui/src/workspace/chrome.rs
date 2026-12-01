@@ -1,10 +1,13 @@
 //! Chrome the tab pill and the group header share: the close affordance,
-//! the unsaved dot, and the `Label (chord)` tooltip text.
+//! the unsaved dot, and the `Label (chord)` tooltip text; and the menu row
+//! with a hint that the slot menu and the Files New menu share.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::base::TestSupportExt;
 use gpui_kit::component::Icon;
+use gpui_kit::component::menu::PopupMenuItem;
 use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     App, ClickEvent, ElementId, InteractiveElement, IntoElement, ParentElement, Role, SharedString,
     StatefulInteractiveElement, Styled, Window, div, rems,
@@ -113,6 +116,56 @@ pub(crate) fn unsaved_dot(id: ElementId, cx: &App) -> impl Styled + IntoElement 
         .size(rems(0.375))
         .rounded_full()
         .bg(theme::unsaved(&theme::current(cx)))
+}
+
+/// The id of a hinted menu row's hint, inside its row
+/// ([`hinted_menu_item`]).
+pub(crate) const MENU_HINT_ID: &str = "menu-hint";
+
+/// A popup menu item with a hint: `label` at the left and, when `hint`
+/// gives one (a chord, read as the menu draws), the hint small and muted at
+/// the right, its own labelled text so a screen reader says it (the note
+/// menu's form). The item is named by `label` and its row has the id `id`.
+/// A `tip` (why the item is off) is the row's tooltip and description.
+pub(crate) fn hinted_menu_item(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    tip: Option<SharedString>,
+    hint: impl Fn(&App) -> Option<SharedString> + 'static,
+) -> PopupMenuItem {
+    let id = id.into();
+    let label = label.into();
+    PopupMenuItem::element({
+        let label = label.clone();
+        move |_, cx| {
+            let muted = theme::muted(&theme::current(cx));
+            let hint = hint(cx).map(|hint| {
+                div()
+                    .id(MENU_HINT_ID)
+                    .test_support()
+                    .role(Role::Label)
+                    .aria_label(hint.clone())
+                    .text_xs()
+                    .text_color(muted)
+                    .child(hint)
+            });
+            div()
+                .id(id.clone())
+                .test_support()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_4()
+                .w_full()
+                .child(label.clone())
+                .children(hint)
+                .when_some(tip.clone(), |row, tip| {
+                    row.aria_description(tip.clone())
+                        .tooltip(move |window, cx| Tooltip::new(tip.clone()).build(window, cx))
+                })
+        }
+    })
+    .accessibility_label(label)
 }
 
 #[cfg(test)]

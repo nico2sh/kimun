@@ -24,6 +24,13 @@
 //! - every `[n]` marker [`citations::scan`] finds (the one home of that
 //!   rule) is a citation, emphasised or not, and its span names `n`.
 //!
+//! **List items are the editor's.** An ordinary line that opens a list item
+//! (the editor's `list_sigil_end`: indent, then `-`, `*`, `+` or digits and
+//! `.`, then one space) carries a [`ListItem`]: its marker, its nesting
+//! depth and the byte length of that prefix. The text keeps the prefix (the
+//! TUI draws the line as written); a UI that draws the marker in its own
+//! cell cuts it with [`ShownLine::without_list_marker`].
+//!
 //! The answer is split on `\n` (a final newline ends in one empty line);
 //! byte ranges are into the answer for a line and into the line for a span.
 
@@ -77,13 +84,37 @@ pub struct AnswerSpan {
     pub citation: Option<usize>,
 }
 
-/// One line of an answer: where it is in the answer, what it is, and its
-/// spans, in order and covering the line exactly (none for an empty line).
+/// The marker a list item opens with, as written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ListMarker {
+    /// `-`, `*` or `+`.
+    Bullet(char),
+    /// A number with its `.`, such as `3.`.
+    Number(String),
+}
+
+/// The list item a line opens (its first line only).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListItem {
+    pub marker: ListMarker,
+    /// How many list items hold this one (0 for a top-level item), by the
+    /// CommonMark rule the parser nests by: an item is inside an open item
+    /// when its marker starts at or right of that item's content column.
+    pub depth: usize,
+    /// The byte length of the indent, the marker and its one space at the
+    /// start of the line (and of its shown text: nothing in it is hidden).
+    pub prefix_len: usize,
+}
+
+/// One line of an answer: where it is in the answer, what it is, its
+/// spans, in order and covering the line exactly (none for an empty line),
+/// and the list item it opens, if any (ordinary lines only).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnswerLine {
     pub range: Range<usize>,
     pub kind: BlockKind,
     pub spans: Vec<AnswerSpan>,
+    pub list: Option<ListItem>,
 }
 
 impl AnswerLine {
@@ -110,6 +141,35 @@ pub struct ShownLine {
     /// Each `[n]` citation's range in `text` with its `n`; adjacent markers
     /// of the same `n` are one.
     pub citations: Vec<(Range<usize>, usize)>,
+    /// The list item the line opens; its prefix is still in `text`.
+    pub list: Option<ListItem>,
+}
+
+impl ShownLine {
+    /// The list item's prefix (indent, marker, space) as written, or `""`.
+    pub fn list_prefix(&self) -> &str {
+        self.list
+            .as_ref()
+            .map_or("", |item| &self.text[..item.prefix_len])
+    }
+
+    /// The line with its list prefix cut: the text after it, and the runs
+    /// and citations moved back by its length. `list` stays, so a UI still
+    /// knows the marker and depth; `list.prefix_len` then names the cut.
+    /// A line that is no list item comes back as it is.
+    pub fn without_list_marker(&self) -> ShownLine {
+        let Some(cut) = self.list.as_ref().map(|item| item.prefix_len) else {
+            return self.clone();
+        };
+        let back = |range: &Range<usize>| range.start - cut..range.end - cut;
+        ShownLine {
+            text: self.text[cut..].to_string(),
+            kind: self.kind,
+            runs: self.runs.iter().map(|(r, s)| (back(r), *s)).collect(),
+            citations: self.citations.iter().map(|(r, n)| (back(r), *n)).collect(),
+            list: self.list.clone(),
+        }
+    }
 }
 
 impl AnswerLine {
@@ -146,6 +206,7 @@ impl AnswerLine {
             kind: self.kind,
             runs,
             citations,
+            list: self.list.clone(),
         }
     }
 }
@@ -163,12 +224,14 @@ pub fn parse_answer(answer: &str) -> Vec<AnswerLine> {
         .map(|r| answer[r.clone()].to_string())
         .collect();
     let parsed = ParsedBuffer::parse_lines(&logicals);
+    let mut nesting = Nesting::default();
     ranges
         .into_iter()
         .zip(parsed.lines.iter().zip(parsed.kinds.iter()))
         .map(|(range, (parsed_line, &construct))| {
             let text = &answer[range.clone()];
             let kind = block_kind(parsed_line, construct);
+            let list = nesting.line(text, kind, parsed_line);
             let spans = match kind {
                 _ if text.is_empty() => Vec::new(),
                 BlockKind::Normal => inline_spans(text, parsed_line),
@@ -179,9 +242,93 @@ pub fn parse_answer(answer: &str) -> Vec<AnswerLine> {
                     citation: None,
                 }],
             };
-            AnswerLine { range, kind, spans }
+            AnswerLine {
+                range,
+                kind,
+                spans,
+                list,
+            }
         })
         .collect()
+}
+
+/// CommonMark's tab stop, which the parser measures list indents by.
+const TAB_STOP: usize = 4;
+
+/// The column a line's leading spaces and tabs end at (tabs to the next
+/// [`TAB_STOP`]), and their byte length.
+fn indent(text: &str) -> (usize, usize) {
+    let mut col = 0;
+    let mut bytes = 0;
+    for b in text.bytes() {
+        match b {
+            b' ' => col += 1,
+            b'\t' => col += TAB_STOP - col % TAB_STOP,
+            _ => break,
+        }
+        bytes += 1;
+    }
+    (col, bytes)
+}
+
+/// The list items open above the line being read: each one's content
+/// column, outermost first. Only depth comes from here; whether a line is
+/// an item, and its prefix, are the parser's.
+#[derive(Default)]
+struct Nesting {
+    open: Vec<usize>,
+    /// Whether the line above was blank (a lazy continuation cannot follow
+    /// one).
+    after_blank: bool,
+}
+
+impl Nesting {
+    /// Reads one line: the item it opens, if any, with its depth.
+    fn line(&mut self, text: &str, kind: BlockKind, parsed: &ParsedLine) -> Option<ListItem> {
+        let blank = text.trim().is_empty();
+        let after_blank = std::mem::replace(&mut self.after_blank, blank);
+        if blank {
+            return None;
+        }
+        let (col, ws) = indent(text);
+        let item = parsed
+            .list_sigil_end()
+            // The sigil is ASCII, so its char offset is its byte length.
+            .filter(|&end| end > ws && text.is_char_boundary(end));
+        let Some(end) = item else {
+            // A line left of an open item's content ends it, unless it is a
+            // lazy continuation (an ordinary line right under the text).
+            if kind != BlockKind::Normal || after_blank {
+                self.close_from(col);
+            }
+            return None;
+        };
+        self.close_from(col);
+        let depth = self.open.len();
+        self.open.push(col + (end - ws));
+        // Only an ordinary line draws as an item: a heading or code line
+        // that opens one keeps its own role, and only nests what follows.
+        if kind != BlockKind::Normal {
+            return None;
+        }
+        let sigil = text[ws..end].trim_end();
+        let marker = match sigil.parse::<char>() {
+            Ok(bullet) => ListMarker::Bullet(bullet),
+            Err(_) => ListMarker::Number(sigil.to_string()),
+        };
+        Some(ListItem {
+            marker,
+            depth,
+            prefix_len: end,
+        })
+    }
+
+    /// Closes the open items whose content column is right of `col`.
+    fn close_from(&mut self, col: usize) {
+        while self.open.last().is_some_and(|&content| content > col) {
+            self.open.pop();
+        }
+    }
 }
 
 /// A row's block kind, from the editor model's coarse kind and elements.
@@ -562,5 +709,126 @@ mod tests {
         assert_eq!(text, "é ü [1] ✓");
         assert_eq!(styled, [("ü".to_string(), B), ("[1]".to_string(), CITE)]);
         assert_eq!(cited, [("[1]".to_string(), 1)]);
+    }
+
+    /// One line's `(marker, depth, prefix_len)`, `None` for a non-item.
+    type Item = Option<(ListMarker, usize, usize)>;
+
+    /// Each line's [`Item`].
+    fn items(answer: &str) -> Vec<Item> {
+        parse_answer(answer)
+            .into_iter()
+            .map(|l| l.list.map(|i| (i.marker, i.depth, i.prefix_len)))
+            .collect()
+    }
+
+    fn bullet(c: char, depth: usize, len: usize) -> Item {
+        Some((ListMarker::Bullet(c), depth, len))
+    }
+
+    fn number(n: &str, depth: usize, len: usize) -> Item {
+        Some((ListMarker::Number(n.to_string()), depth, len))
+    }
+
+    #[test]
+    fn list_items_are_the_editors() {
+        let cases: &[(&str, &[Item])] = &[
+            ("- a", &[bullet('-', 0, 2)]),
+            ("* a", &[bullet('*', 0, 2)]),
+            ("+ a", &[bullet('+', 0, 2)]),
+            ("12. a", &[number("12.", 0, 4)]),
+            // A flat numbered list, the shape most answers use.
+            (
+                "1. a\n2. b\n3. c",
+                &[number("1.", 0, 3), number("2.", 0, 3), number("3.", 0, 3)],
+            ),
+            ("- a\n- b", &[bullet('-', 0, 2), bullet('-', 0, 2)]),
+            // The editor's list rule takes `.` only.
+            ("1) a", &[None]),
+            ("*really* good", &[None]),
+            ("-nospace", &[None]),
+            ("plain", &[None]),
+            ("```\n- code\n```", &[None, None, None]),
+            ("> - quoted", &[None]),
+            ("# - heading", &[None]),
+        ];
+        for (answer, want) in cases {
+            assert_eq!(items(answer), *want, "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn list_depth_follows_the_content_column() {
+        let cases: &[(&str, &[Item])] = &[
+            ("- a\n  - b", &[bullet('-', 0, 2), bullet('-', 1, 4)]),
+            ("- a\n    - b", &[bullet('-', 0, 2), bullet('-', 1, 6)]),
+            // One space is left of `a`'s text: a sibling, not a child.
+            ("- a\n - b", &[bullet('-', 0, 2), bullet('-', 0, 3)]),
+            ("1. a\n   1. b", &[number("1.", 0, 3), number("1.", 1, 6)]),
+            // Only a list that starts at 1 can interrupt a paragraph: right
+            // under `a`, `2. b` is more of `a`'s text.
+            ("1. a\n   2. b", &[number("1.", 0, 3), None]),
+            (
+                "1. a\n\n   2. b",
+                &[number("1.", 0, 3), None, number("2.", 1, 6)],
+            ),
+            ("1. a\n  - b", &[number("1.", 0, 3), bullet('-', 0, 4)]),
+            (
+                "- a\n  - b\n    - c\n- d",
+                &[
+                    bullet('-', 0, 2),
+                    bullet('-', 1, 4),
+                    bullet('-', 2, 6),
+                    bullet('-', 0, 2),
+                ],
+            ),
+            // The editor's model does not mark a tab-indented child as an
+            // item (the parser starts it on the line above), so neither
+            // does an answer.
+            ("- a\n\t- b", &[bullet('-', 0, 2), None]),
+            // A paragraph after a blank line ends the list.
+            (
+                "- a\n\ntext\n\n  - b",
+                &[bullet('-', 0, 2), None, None, None, bullet('-', 0, 4)],
+            ),
+            // A lazy continuation keeps it open.
+            (
+                "- a\n  - b\nlazy\n  - c",
+                &[
+                    bullet('-', 0, 2),
+                    bullet('-', 1, 4),
+                    None,
+                    bullet('-', 1, 4),
+                ],
+            ),
+        ];
+        for (answer, want) in cases {
+            assert_eq!(items(answer), *want, "{answer:?}");
+        }
+    }
+
+    #[test]
+    fn a_list_item_keeps_its_prefix_in_the_shown_text() {
+        let answer = "  * **bold** [2]";
+        let shown = parse_answer(answer)[0].shown(answer);
+        assert_eq!(shown.text, "  * bold [2]");
+        assert_eq!(shown.list_prefix(), "  * ");
+    }
+
+    #[test]
+    fn without_list_marker_cuts_the_prefix_and_moves_the_ranges() {
+        let answer = "- **bold** [2]";
+        let shown = parse_answer(answer)[0].shown(answer);
+        let cut = shown.without_list_marker();
+        assert_eq!(cut.text, "bold [2]");
+        assert_eq!(cut.runs[0].0, 0..4);
+        assert!(cut.runs[0].1.bold);
+        assert_eq!(cut.citations, [(5..8, 2)]);
+        assert_eq!(cut.list, shown.list);
+
+        let plain = "*really* good";
+        let shown = parse_answer(plain)[0].shown(plain);
+        assert_eq!(shown.list_prefix(), "");
+        assert_eq!(shown.without_list_marker(), shown);
     }
 }

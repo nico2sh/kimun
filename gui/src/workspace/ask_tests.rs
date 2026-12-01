@@ -46,6 +46,7 @@ use super::modal::ModalKind;
 use super::palette::PaletteRun;
 use super::start_tests::{Started, drive, open_started, runtime, send, vault_start};
 use super::tests::close;
+use super::tree_view::{move_button_id, slot_menu_row_id};
 use super::view_menu::{INGEST_ITEM, LEAVE_ZOOM_ITEM, LINT_ITEM, SlotMenuEntry, ZOOM_ITEM};
 use super::{rail_cell_id, slot_id};
 use crate::startup::FirstNote;
@@ -524,15 +525,17 @@ fn ask_slot(s: &Started, cx: &TestAppContext) -> Leaf {
 fn a_dash_item_becomes_a_bullet_with_its_ranges_moved() {
     let lines = answer_lines("- In March [4].");
     assert_eq!(lines[0].text.as_ref(), "In March [4].");
-    assert_eq!(lines[0].list, Some((ListMarker::Bullet, 0)));
+    assert_eq!(lines[0].list, Some((ListMarker::Bullet('-'), 0)));
     assert_eq!(lines[0].citations, [(9..12, 4)]);
 }
 
 /// A numbered item keeps its number text, and nesting sets the depth.
 #[test]
 fn a_nested_numbered_item_keeps_its_number_and_depth() {
-    let lines = answer_lines("1. one\n   2. two");
-    assert_eq!(lines[1].list, Some((ListMarker::Number("2.".into()), 1)));
+    // A blank line first: right under `one`, `2. two` would be more of its
+    // text (only a list starting at 1 interrupts a paragraph).
+    let lines = answer_lines("1. one\n\n   2. two");
+    assert_eq!(lines[2].list, Some((ListMarker::Number("2.".into()), 1)));
 }
 
 /// Emphasis at the start of a line is not a list marker.
@@ -567,6 +570,8 @@ fn code_and_quote_lines_starting_with_a_dash_are_not_items() {
 fn the_answer_label_keeps_list_markers() {
     let label = answer_label(&answer_lines("1. one\n  - two"));
     assert_eq!(label.as_ref(), "1. one\n  - two");
+    let label = answer_label(&answer_lines("* star\n\t+ plus"));
+    assert_eq!(label.as_ref(), "* star\n\t+ plus", "markers as written");
 }
 
 /// A nested item's text starts one step right of its parent's.
@@ -1027,18 +1032,25 @@ fn ask_loses_capability_keeps_thread_readable_with_asking_disabled(cx: &mut Test
     })
     .unwrap();
     let actions = cx.read(|cx| view.read(cx).actions(cx));
-    assert!(!actions.send && !actions.regenerate && !actions.new);
-    assert!(
-        actions.copy && actions.save,
-        "reading the thread still works"
-    );
+    assert!(!actions.send && !actions.new);
     cx.update_window(started.handle, |_, window, cx| {
         window.render_frame(cx);
         for id in [SEND_ID, NEW_ID] {
             assert_eq!(window.find(id).disabled(), Some(true), "{id}");
         }
         assert_eq!(window.find(footer_regenerate_id(id)).disabled(), Some(true));
-        assert_ne!(window.find(footer_copy_id(id)).disabled(), Some(true));
+        assert_eq!(
+            window.find(footer_regenerate_id(id)).description(),
+            Some(NO_LLM),
+            "Regenerate says why it is off"
+        );
+        for id in [footer_copy_id(id), footer_save_id(id)] {
+            assert_ne!(
+                window.find(id.clone()).disabled(),
+                Some(true),
+                "reading the thread still works: {id}"
+            );
+        }
     })
     .unwrap();
     // The leader's steps that need the server say why, in the TUI's words.
@@ -1919,13 +1931,32 @@ fn regenerate_is_blocked_while_a_group_runs(cx: &mut TestAppContext) {
     let (_v, s, id) = with_card(cx, &rt, stub.clone());
     press(&s, "c", cx);
     assert_eq!(group_state(&s, id, cx), Some(GroupState::Running));
-    let view = view(&s, cx);
-    assert!(!cx.read(|cx| view.read(cx).actions(cx).regenerate));
+    let (off, why) = regenerate_button(&s, id, cx);
+    assert!(off);
+    assert_eq!(why.as_deref(), Some(kimun_notes::ask::session::BUSY));
     press(&s, "r", cx);
     assert_eq!(turns(&s, cx)[0].1, ANSWER, "the turn is not rewound");
     drive(&rt, cx, |cx| finished(&s, id, cx));
     assert_eq!(stub.asked().len(), 1);
-    assert!(cx.read(|cx| view.read(cx).actions(cx).regenerate));
+    assert_eq!(regenerate_button(&s, id, cx), (false, None));
+}
+
+/// The footer's Regenerate button of turn `id` as drawn: whether it is off,
+/// and its tooltip (the reason, while it is).
+pub(super) fn regenerate_button(
+    s: &Started,
+    id: u64,
+    cx: &mut TestAppContext,
+) -> (bool, Option<String>) {
+    cx.update_window(s.handle, |_, window, cx| {
+        window.render_frame(cx);
+        let button = window.find(footer_regenerate_id(id));
+        (
+            button.disabled() == Some(true),
+            button.description().map(str::to_string),
+        )
+    })
+    .unwrap()
 }
 
 /// New while a group runs would drop the turn that sends the reload of the
@@ -2242,21 +2273,41 @@ fn lint_and_ingest_say_ask_is_busy_while_a_turn_runs(cx: &mut TestAppContext) {
     let _guard = rt.enter();
     let (_v, started) = ready_with(cx, &rt, Stub::with(Vec::new()), true);
     open_view(&started, &rt, cx);
-    let state = |cx: &mut TestAppContext| {
-        let view = view(&started, cx);
-        cx.read(|cx| view.read(cx).actions(cx))
+    // The slot menu's Ingest… and Lint wiki rows as drawn: each one's
+    // tooltip (why it is off, none while it is on).
+    let tips = |cx: &mut TestAppContext| {
+        let tips = cx
+            .update_window(started.handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.click(move_button_id(DrawerView::Ask), cx);
+                window.render_frame(cx);
+                let tips = [INGEST_ITEM, LINT_ITEM].map(|item| {
+                    window
+                        .find(slot_menu_row_id(item))
+                        .description()
+                        .map(str::to_string)
+                });
+                window.press("escape", cx);
+                tips
+            })
+            .unwrap();
+        cx.run_until_parked();
+        tips
     };
-    let idle = state(cx);
-    assert!(idle.run);
-    assert_eq!(idle.run_tip, None);
+    let run = |cx: &mut TestAppContext| {
+        let view = view(&started, cx);
+        cx.read(|cx| view.read(cx).actions(cx).run)
+    };
+    assert!(run(cx));
+    assert_eq!(tips(cx), [None, None]);
     type_in(&started, "why?", cx);
     press(&started, "enter", cx);
     assert!(pending(&started, cx));
-    let busy = state(cx);
-    assert!(!busy.run);
-    assert_eq!(busy.run_tip, Some(super::ask::BUSY));
+    assert!(!run(cx));
+    let busy = Some(super::ask::BUSY.to_string());
+    assert_eq!(tips(cx), [busy.clone(), busy]);
     drive(&rt, cx, |cx| !pending(&started, cx));
-    assert!(state(cx).run);
+    assert!(run(cx));
 }
 
 /// Press at `from` and drag to `to` (window coordinates), as the mouse does.

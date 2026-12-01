@@ -532,6 +532,18 @@ Both apps edit it in Preferences, Wiki, and set up the defaults with the leader 
 A normal, visible note that holds the wiki conventions in prose for the AI. It says, for example, how to name pages and what a page starts with. The **Wiki declaration** names its path. The user edits it like any note, and an agent or the **Kimün server**'s model reads it as guidance.
 _Avoid_: CLAUDE.md (that is one agent's file name, the schema note serves every agent), instructions.
 
+**Wiki catalogue**:
+The list of the wiki pages, with the path, title, `summary` and `type` of each. Kimün builds it from the pages each time, so it cannot drift from them. It is the index of the wiki in the method of Karpathy: a model reads it first and picks the pages to read by what they cover, not by the exact words of the question. A page with a weak `summary` is hard to find through it. The log note and the schema note are not in it. A small wiki gives one list. A wiki too large for one list gives an overview of **Catalogue groups** first.
+
+**Catalogue group**:
+The wiki pages of one subfolder of the wiki folder, as one part of the **Wiki catalogue**. The pages at the top of the wiki folder form one more group. A model picks a group from the overview, then reads the entries of that group. A wiki starts flat and gets groups only through a **Regroup**.
+_Avoid_: category, type (that names the `type` property of a wiki page), sub-catalogue.
+
+**Regroup**:
+The move of wiki pages into subfolders by topic. Its trigger is one **Catalogue group** with more pages than the catalogue shows. A flat wiki splits into subfolders. A subfolder that is too large splits into sibling subfolders, never into nested ones. The user confirms all the moves at once, and each move keeps the links to the page. Kimün never merges groups back.
+_Avoid_: reorganize, sort, split (as a term, because a regroup also covers the first move out of a flat wiki).
+_Avoid_: index, index.md (no index note exists, and **Index file** names the search database).
+
 **Vault context**:
 The facts about a wiki that the app sends with a question to the **Kimün server**. They are the **Wiki declaration**, the text of the **Wiki schema note** (cut at 8,000 characters on a line boundary), and a summary of the findings of `wiki check`. It lets the model know which notes are wiki pages and sources, and which pages have known problems. It changes only what the model knows. The search still covers the whole **Vault**, so a journal entry or any other note stays in scope. The app builds it once for each **Thread**. A vault with no declaration sends none. It is not pushed with the notes, so it never causes re-embedding.
 _Avoid_: wiki index (no index note exists), prompt (the server decides where the context goes).

@@ -28,7 +28,8 @@ pub(crate) const ZOOM_ITEM: &str = "Zoom";
 /// What [`ZOOM_ITEM`] reads while its slot is zoomed.
 pub(crate) const LEAVE_ZOOM_ITEM: &str = "Leave zoom";
 
-/// Ask's menu item that starts a new conversation.
+/// Ask's menu item that starts a new conversation, and the header's New
+/// button's name and tooltip.
 pub(crate) const NEW_ITEM: &str = "New conversation";
 
 /// Ask's menu item that opens the ingest chooser.
@@ -36,9 +37,6 @@ pub(crate) const INGEST_ITEM: &str = "Ingest…";
 
 /// Ask's menu item that starts a lint turn (wiki vaults only).
 pub(crate) const LINT_ITEM: &str = "Lint wiki";
-
-/// The tooltip of the header's New button.
-const NEW_TIP: &str = "New conversation";
 
 /// What an item does when picked.
 pub(crate) type SlotMenuRun =
@@ -50,6 +48,8 @@ pub(crate) struct SlotMenuItem {
     pub(crate) enabled: bool,
     /// The chord that does the same, drawn at the right.
     pub(crate) chord: Option<SharedString>,
+    /// Why the item is off, shown while it is (its tooltip).
+    pub(crate) tip: Option<SharedString>,
     pub(crate) run: SlotMenuRun,
 }
 
@@ -82,6 +82,7 @@ impl Workspace {
             label: if zoomed { LEAVE_ZOOM_ITEM } else { ZOOM_ITEM }.into(),
             enabled: true,
             chord: keymap::chord_label(cx, &ActionShortcuts::ToggleZoom).map(Into::into),
+            tip: None,
             run: Rc::new(|ws, slot, window, cx| {
                 ws.focus_slot(slot, window, cx);
                 ws.toggle_zoom(window, cx);
@@ -91,6 +92,7 @@ impl Workspace {
             label: MOVE_VIEW_ITEM.into(),
             enabled: true,
             chord: None,
+            tip: None,
             run: Rc::new(|ws, slot, window, cx| {
                 ws.focus_slot(slot, window, cx);
                 ws.open_move_chooser(slot, window, cx);
@@ -100,6 +102,7 @@ impl Workspace {
             label: CLOSE_SLOT_ITEM.into(),
             enabled: !self.layout.last_on_side(slot),
             chord: None,
+            tip: None,
             run: Rc::new(|ws, slot, window, cx| ws.close_slot(slot, window, cx)),
         }));
         entries
@@ -113,21 +116,25 @@ impl Workspace {
         };
         let ask = ask.read(cx);
         let actions = ask.actions(cx);
-        let step = |label: &'static str, enabled: bool, step: AskStep| SlotMenuItem {
+        let step = |label: &'static str,
+                    enabled: bool,
+                    tip: Option<&'static str>,
+                    ask_step: AskStep| SlotMenuItem {
             label: label.into(),
             enabled,
             chord: None,
+            tip: tip.map(Into::into),
             run: Rc::new(move |ws, slot, window, cx| {
                 ws.focus_slot(slot, window, cx);
-                ws.ask_step(step, window, cx);
+                ws.ask_step(ask_step, window, cx);
             }),
         };
         let mut items = vec![
-            step(NEW_ITEM, actions.new, AskStep::New),
-            step(INGEST_ITEM, actions.run, AskStep::Ingest),
+            step(NEW_ITEM, actions.new, actions.new_tip, AskStep::New),
+            step(INGEST_ITEM, actions.run, actions.run_tip, AskStep::Ingest),
         ];
         if ask.wiki() {
-            items.push(step(LINT_ITEM, actions.run, AskStep::Lint));
+            items.push(step(LINT_ITEM, actions.run, actions.run_tip, AskStep::Lint));
         }
         items
     }
@@ -149,8 +156,8 @@ impl Workspace {
                 .ghost()
                 .xsmall()
                 .icon(IconName::Plus)
-                .accessibility_label(NEW_TIP)
-                .tooltip(tip.unwrap_or(NEW_TIP))
+                .accessibility_label(NEW_ITEM)
+                .tooltip(tip.unwrap_or(NEW_ITEM))
                 .disabled(!actions.new)
                 .on_mouse_down(gpui_kit::MouseButton::Left, super::chrome::stop_press)
                 .on_click(cx.listener(|ws, _: &ClickEvent, window, cx| {

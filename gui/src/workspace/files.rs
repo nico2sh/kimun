@@ -41,7 +41,7 @@ use gpui_kit::component::input::{
     Enter, Escape, InputEvent as FilterEvent, InputState, MoveDown, MoveLeft, MovePageDown,
     MovePageUp, MoveUp,
 };
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
+use gpui_kit::component::menu::DropdownMenu as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     AnyElement, App, AppContext, ClickEvent, Context, CursorStyle, Div, Entity, EventEmitter,
@@ -847,27 +847,12 @@ impl FilesPane {
                 let item =
                     |title: &'static str, id: &'static str, hint: RowHint, event: FilesEvent| {
                         let owner = owner.clone();
-                        PopupMenuItem::element(move |_, cx| {
-                            let theme = theme::current(cx);
-                            let hint = match &hint {
+                        super::chrome::hinted_menu_item(id, title, None, move |cx| {
+                            match &hint {
                                 RowHint::Chord(action) => keymap::chord_label(cx, action),
                                 RowHint::Sequence(keys) => clip_hint(keys.as_deref(), cx),
-                            };
-                            div()
-                                .id(id)
-                                .test_support()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap_4()
-                                .w_full()
-                                .child(title)
-                                .children(hint.map(|chord| {
-                                    div()
-                                        .text_xs()
-                                        .text_color(theme::muted(&theme))
-                                        .child(chord)
-                                }))
+                            }
+                            .map(Into::into)
                         })
                         .on_click(move |_, window, cx| {
                             // After the menu has given the keyboard back, so the
