@@ -305,6 +305,11 @@ pub(crate) struct Actions {
     pub(crate) save: bool,
     pub(crate) regenerate: bool,
     pub(crate) new: bool,
+    /// Lint and Ingest: a server, and no turn or group running.
+    pub(crate) run: bool,
+    /// What the Lint and Ingest tooltip says: Ask is busy, else why the
+    /// server is out.
+    pub(crate) run_tip: Option<&'static str>,
 }
 
 /// What the Thread asks of the workspace.
@@ -507,9 +512,7 @@ impl AskView {
         {
             return;
         }
-        self.follow_selected();
-        cx.emit(AskEvent::Input(None));
-        cx.notify();
+        self.selection_moved(cx);
     }
 
     /// Start `ingest <arg>` (the chooser's pick, the shared
@@ -530,9 +533,7 @@ impl AskView {
         ) {
             return;
         }
-        self.follow_selected();
-        cx.emit(AskEvent::Input(None));
-        cx.notify();
+        self.selection_moved(cx);
     }
 
     /// The vault answered the start turn `turn_id` (the shared
@@ -657,12 +658,15 @@ impl AskView {
         let pending = selected.is_some_and(is_pending);
         let running = selected.is_some_and(group_runs);
         let server = self.client.is_some();
+        let busy = self.busy();
         Actions {
             send: server && !self.composer_text(cx).trim().is_empty(),
             copy: has_turn,
             save: has_turn,
             regenerate: has_turn && server && !pending && !running,
             new: has_turn && self.unavailable.is_none(),
+            run: server && !busy,
+            run_tip: if busy { Some(BUSY) } else { self.unavailable },
         }
     }
 
@@ -749,9 +753,7 @@ impl AskView {
                 self.composer_has_text = false;
                 self.composer
                     .update(cx, |composer, cx| composer.set_value("", window, cx));
-                self.follow_selected();
-                cx.emit(AskEvent::Input(None));
-                cx.notify();
+                self.selection_moved(cx);
             }
             return;
         }
@@ -767,9 +769,7 @@ impl AskView {
             &self.tx,
             question,
         );
-        self.follow_selected();
-        cx.emit(AskEvent::Input(None));
-        cx.notify();
+        self.selection_moved(cx);
     }
 
     /// Rewind the selected turn and ask its question again (the TUI's
@@ -790,9 +790,7 @@ impl AskView {
             return;
         }
         self.answers.remove(&id);
-        self.follow_selected();
-        cx.emit(AskEvent::Input(None));
-        cx.notify();
+        self.selection_moved(cx);
     }
 
     /// Start over: no turns, the sources shut, the composer wanted.
@@ -860,9 +858,16 @@ impl AskView {
         cx.notify();
     }
 
-    /// The group of the selected turn, while it is open.
-    fn open_group(&self) -> Option<(u64, &ActionGroup)> {
-        self.thread.selected_open_group()
+    /// A key on the open group of turn `id`: a digit ticks its item, `c`
+    /// confirms, `x` dismisses. True when taken.
+    fn card_key(&mut self, key: Key, id: u64, cx: &mut Context<Self>) -> bool {
+        match key {
+            Key::Char(c @ '1'..='9') => self.toggle_card_item(id, c as usize - '1' as usize, cx),
+            Key::Char('c') => self.confirm_card(id, cx),
+            Key::Char('x') => self.dismiss_card(id, cx),
+            _ => return false,
+        }
+        true
     }
 
     /// Tick or untick item `index` of the group of turn `id`.
@@ -890,9 +895,7 @@ impl AskView {
         } else {
             self.thread.select_next();
         }
-        self.follow_selected();
-        cx.emit(AskEvent::Input(None));
-        cx.notify();
+        self.selection_moved(cx);
     }
 
     /// Select the turn `id` (a click on it); the Sources view follows.
@@ -921,6 +924,15 @@ impl AskView {
             self.reveal_sources(cx);
         }
         cx.emit(AskEvent::Input(known.then_some(n)));
+        cx.notify();
+    }
+
+    /// The turn list changed under the selection (a run started, a
+    /// question sent, a step): bring the selection into view, tell the
+    /// Sources view to follow, and redraw.
+    fn selection_moved(&self, cx: &mut Context<Self>) {
+        self.follow_selected();
+        cx.emit(AskEvent::Input(None));
         cx.notify();
     }
 
@@ -986,6 +998,13 @@ impl AskView {
         if key.mods != Mods::NONE && !(matches!(key.key, Key::Char(_)) && key.mods == Mods::SHIFT) {
             return false;
         }
+        // The card keys only exist while the selected turn has an open
+        // group; otherwise they stay unhandled.
+        if let Some((id, _)) = self.thread.selected_open_group()
+            && self.card_key(key.key, id, cx)
+        {
+            return true;
+        }
         match key.key {
             Key::Up | Key::Char('k') => self.select_step(true, cx),
             Key::Down | Key::Char('j') => self.select_step(false, cx),
@@ -998,23 +1017,6 @@ impl AskView {
             Key::Char('y') => cx.emit(AskEvent::Copy),
             Key::Char('e') => cx.emit(AskEvent::Save),
             Key::Char('r') => self.regenerate(cx),
-            // The card keys only exist while the selected turn has an open
-            // group; otherwise they stay unhandled.
-            Key::Char(c @ '1'..='9') if self.open_group().is_some() => {
-                if let Some((id, _)) = self.open_group() {
-                    self.toggle_card_item(id, c as usize - '1' as usize, cx);
-                }
-            }
-            Key::Char('c') if self.open_group().is_some() => {
-                if let Some((id, _)) = self.open_group() {
-                    self.confirm_card(id, cx);
-                }
-            }
-            Key::Char('x') if self.open_group().is_some() => {
-                if let Some((id, _)) = self.open_group() {
-                    self.dismiss_card(id, cx);
-                }
-            }
             Key::Esc => cx.emit(AskEvent::Dismiss),
             _ => return false,
         }
@@ -1459,14 +1461,14 @@ impl AskView {
             )
             .when(self.wiki, |row| {
                 row.child(
-                    button(LINT_ID, "Lint wiki", !self.busy() && self.client.is_some())
-                        .when_some(reason, |b, why| b.tooltip(why))
+                    button(LINT_ID, "Lint wiki", actions.run)
+                        .when_some(actions.run_tip, |b, why| b.tooltip(why))
                         .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.lint(cx))),
                 )
             })
             .child(
-                button(INGEST_ID, "Ingest", !self.busy() && self.client.is_some())
-                    .when_some(reason, |b, why| b.tooltip(why))
+                button(INGEST_ID, "Ingest", actions.run)
+                    .when_some(actions.run_tip, |b, why| b.tooltip(why))
                     .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(AskEvent::Ingest))),
             )
             .child(self.render_zoom_button(cx))

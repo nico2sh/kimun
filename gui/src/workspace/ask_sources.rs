@@ -211,11 +211,14 @@ impl DrawerRow for SourceRow {
                     .test_support(),
             )
         })
-        .child(score_beside_title(
-            score_id(&id),
-            score_label(source.score).into(),
-            t,
-        ));
+        // A lint review row names a page and has no similarity to show.
+        .when(!source.is_review(), |line| {
+            line.child(score_beside_title(
+                score_id(&id),
+                score_label(source.score).into(),
+                t,
+            ))
+        });
         let path_line = clear_of_zone_while_shown(
             ellipsis(source.path.to_string())
                 .id(filename_id(&id))

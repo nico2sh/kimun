@@ -1914,3 +1914,28 @@ fn confirming_the_save_card_starts_the_follow_up_turn(cx: &mut TestAppContext) {
     );
     assert_eq!(stub.asked().len(), 1);
 }
+
+/// While Ask is busy the Lint and Ingest buttons say so in their tooltip,
+/// not the server's message; idle, the server's message is the reason.
+#[gpui_kit::test]
+fn lint_and_ingest_say_ask_is_busy_while_a_turn_runs(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, started) = ready_with(cx, &rt, Stub::with(Vec::new()), true);
+    open_view(&started, &rt, cx);
+    let state = |cx: &mut TestAppContext| {
+        let view = view(&started, cx);
+        cx.read(|cx| view.read(cx).actions(cx))
+    };
+    let idle = state(cx);
+    assert!(idle.run);
+    assert_eq!(idle.run_tip, None);
+    type_in(&started, "why?", cx);
+    press(&started, "enter", cx);
+    assert!(pending(&started, cx));
+    let busy = state(cx);
+    assert!(!busy.run);
+    assert_eq!(busy.run_tip, Some(super::ask::BUSY));
+    drive(&rt, cx, |cx| !pending(&started, cx));
+    assert!(state(cx).run);
+}
