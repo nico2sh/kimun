@@ -55,7 +55,7 @@ Then you can write:
 
 To try Kimün with sample notes, clone this repository and run `kimun --config ./example/config.toml`.
 
-For other ways to install, such as Homebrew, Cargo, or a direct download, see the [Installation page](https://nico2sh.github.io/kimun/getting-started/installation/).
+You can also install with Homebrew, Cargo, or a direct download. See the [Installation page](https://nico2sh.github.io/kimun/getting-started/installation/).
 
 ---
 
@@ -76,7 +76,7 @@ The [documentation site](https://nico2sh.github.io/kimun/) has guides for both a
 - Themes: choose from 67 built-in themes, or make your own.
 - Command line: use `kimun` in scripts. For example, `kimun journal "Finished the deploy"` adds a line to today's journal.
 - Wiki: build a knowledge base that your AI assistant writes and keeps up to date, with the [Karpathy method](#a-wiki-that-your-ai-assistant-keeps) as a built-in feature.
-- AI (optional): let an AI assistant read and write your notes through an [MCP server or a skill](https://nico2sh.github.io/kimun/using-kimun/ai/). The optional [Kimün server](server/README.md) adds search by meaning and Ask, which answers questions from your notes.
+- AI (optional): an AI assistant can read and write your notes. It uses an [MCP server or a skill](https://nico2sh.github.io/kimun/using-kimun/ai/). The optional [Kimün server](server/README.md) adds search by meaning and Ask. Ask answers questions from your notes.
 
 <div align="center">
   <img src="assets/screenshot.png" alt="The Kimün terminal app with the rail, the file list, and the editor" width="100%" />
@@ -147,11 +147,19 @@ The Kimün server finds notes by meaning and answers questions from your notes. 
 curl -fsSL https://kimun.2co.dev/install-server.sh | sh -s -- --service
 ```
 
-Then open Preferences, go to Server, and enter `http://localhost:7573`. The first start downloads a model of a few hundred MB, so wait a minute. The [server README](server/README.md) has the Docker and Cargo installs, and the settings.
+Then open Preferences, go to Server, and enter `http://localhost:7573`. The first start downloads a model of a few hundred MB, so wait a minute. The [server README](server/README.md) has the Docker and Cargo installs, and the configuration.
 
 The script works on Linux and on macOS with Apple silicon. On Windows, run the server with Docker, or inside WSL2 with the same command. There is no Windows install script.
 
 To update the server, run the same command again. If you installed the server with `--service` on the same computer, the desktop app also offers an `Update now` button.
+
+---
+
+## A note on AI usage
+
+I used AI to build Kimün, mostly for the UI, both the TUI and the GUI. AI development is now common, and I think the specs are as important as the code, so they belong in the repository too. You can read the specs and documents I used in the `design/` directory. They show how the app was built and explain many of its design decisions.
+
+I did not build this app by blindly prompting an AI. The design is intentional, and the codebase started as a personal project years ago. I made the logo by hand in Inkscape, after some drafts on paper. Do not use AI for art!
 
 ---
 
