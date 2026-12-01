@@ -461,14 +461,31 @@ impl Thread {
         self.regenerate_run(id).map(|(question, _)| question)
     }
 
+    /// Whether turn `id` can run again, or the plain message that says why
+    /// not: it waits for its answer or its action group runs
+    /// ([`session::BUSY`]), or it only starts an ingest
+    /// ([`session::NO_REGENERATE_START`]). Both frontends ask this before a
+    /// regenerate, and [`Thread::regenerate_run`] applies it. An unknown turn
+    /// is refused as busy: a frontend asks only for its selected turn.
+    pub fn can_regenerate(&self, id: u64) -> Result<(), &'static str> {
+        let Some(turn) = self.turns.iter().find(|t| t.id == id) else {
+            return Err(session::BUSY);
+        };
+        let running = turn.actions.as_ref().is_some_and(|g| g.is_running());
+        if matches!(turn.status, TurnStatus::Thinking) || running {
+            return Err(session::BUSY);
+        }
+        if turn.ingest_start {
+            return Err(session::NO_REGENERATE_START);
+        }
+        Ok(())
+    }
+
     /// `Thread::regenerate` (test-only) that also returns the lint mode of the turn, so
     /// the caller starts the job in the same mode.
     pub fn regenerate_run(&mut self, id: u64) -> Option<(String, jobs::LintMode)> {
+        self.can_regenerate(id).ok()?;
         let turn = self.turns.iter_mut().find(|t| t.id == id)?;
-        let running = turn.actions.as_ref().is_some_and(|g| g.is_running());
-        if matches!(turn.status, TurnStatus::Thinking) || running || turn.ingest_start {
-            return None;
-        }
         turn.status = TurnStatus::Thinking;
         turn.actions = None;
         Some((turn.question.clone(), turn.lint))
@@ -579,6 +596,25 @@ mod tests {
         assert!(t.selected().unwrap().actions.is_some());
         assert!(t.regenerate(id).is_some());
         assert!(t.selected().unwrap().actions.is_none());
+    }
+
+    #[test]
+    fn can_regenerate_names_why_a_turn_cannot_run_again() {
+        let mut t = Thread::default();
+        let id = t.ask("q".into());
+        assert_eq!(t.can_regenerate(id), Err(session::BUSY), "still thinking");
+        assert!(t.complete(id, "a".into(), vec![], None));
+        assert_eq!(t.can_regenerate(id), Ok(()));
+        let start = t.ask_ingest_start("Ingest x".into());
+        let group = actions::ActionGroup::client(
+            actions::ClientStep::ClipSource {
+                url: "https://a.example/x".into(),
+            },
+            "Save".into(),
+        );
+        t.ingest_card(start, "Confirm".into(), group, true);
+        assert_eq!(t.can_regenerate(start), Err(session::NO_REGENERATE_START));
+        assert!(t.regenerate(start).is_none());
     }
 
     #[test]

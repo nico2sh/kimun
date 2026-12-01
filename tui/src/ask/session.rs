@@ -175,6 +175,11 @@ pub fn submit_lint(
 /// What a frontend says when a typed run is refused because Ask is busy.
 pub const BUSY: &str = "Ask is busy. Try again when the answer is done.";
 
+/// Why the turn that starts an ingest cannot run again: it asked the vault,
+/// not the server.
+pub const NO_REGENERATE_START: &str =
+    "This turn only starts an ingest, so it cannot run again. Type the ingest again.";
+
 /// The message of an ingest turn that cannot ask the server, because Ask has
 /// no client.
 pub const NO_CLIENT: &str = "Ask cannot reach the server, so the ingest stopped.";

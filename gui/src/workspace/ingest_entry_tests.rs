@@ -11,7 +11,8 @@ use kimun_notes::logic::files::FileListEntry;
 use tokio::runtime::Runtime;
 
 use super::ask_tests::{
-    Stub, group_state, leader, pending, press, ready_with, shown, turn_ids, turns, type_in,
+    Stub, drawn, group_state, leader, pending, press, ready_with, shown, turn_ids, turns, type_in,
+    view,
 };
 use super::modal::ModalKind;
 use super::start_tests::{Started, drive, runtime};
@@ -107,6 +108,20 @@ fn a_url_in_the_chooser_starts_an_ingest_with_a_save_card(cx: &mut TestAppContex
     let id = turn_ids(&s, cx)[0];
     assert_eq!(group_state(&s, id, cx), Some(GroupState::Open));
     assert!(stub.asked().is_empty());
+    assert!(
+        turns(&s, cx)[0].1.starts_with("Confirm the card"),
+        "{:?}",
+        turns(&s, cx)
+    );
+    assert!(drawn(&s, id, cx), "the card's text is drawn above it");
+    // The start turn asked the vault, not the server: it cannot run again.
+    let view = view(&s, cx);
+    let actions = cx.read(|cx| view.read(cx).actions(cx));
+    assert!(!actions.regenerate);
+    assert_eq!(
+        actions.regenerate_tip,
+        Some(kimun_notes::ask::session::NO_REGENERATE_START)
+    );
 }
 
 /// Typing `ingest <url>` in the question box does what the chooser does.

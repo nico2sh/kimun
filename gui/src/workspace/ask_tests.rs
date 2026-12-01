@@ -250,7 +250,7 @@ pub(super) fn view(s: &Started, cx: &TestAppContext) -> Entity<AskView> {
 }
 
 /// Whether the turn `id`'s answer is drawn (made when it landed).
-fn drawn(s: &Started, id: u64, cx: &TestAppContext) -> bool {
+pub(super) fn drawn(s: &Started, id: u64, cx: &TestAppContext) -> bool {
     let view = view(s, cx);
     cx.read(|cx| view.read(cx).has_drawn_answer(id))
 }

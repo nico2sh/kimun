@@ -304,6 +304,9 @@ pub(crate) struct Actions {
     pub(crate) copy: bool,
     pub(crate) save: bool,
     pub(crate) regenerate: bool,
+    /// Why Regenerate is off: the server is out, Ask is busy, or the turn
+    /// only starts an ingest.
+    pub(crate) regenerate_tip: Option<&'static str>,
     pub(crate) new: bool,
     /// Lint and Ingest: a server, and no turn or group running.
     pub(crate) run: bool,
@@ -552,6 +555,14 @@ impl AskView {
             start,
             &self.tx,
         );
+        // A first card settles the turn with its text: draw it, as a landed
+        // answer is drawn.
+        if let Some(turn) = self.turn(turn_id)
+            && matches!(turn.status, TurnStatus::Done)
+        {
+            let drawn = DrawnAnswer::of(turn);
+            self.answers.insert(turn_id, drawn);
+        }
         self.follow_selected();
         cx.notify();
     }
@@ -659,11 +670,13 @@ impl AskView {
         let running = selected.is_some_and(group_runs);
         let server = self.client.is_some();
         let busy = self.busy();
+        let again = selected.map(|turn| self.thread.can_regenerate(turn.id));
         Actions {
             send: server && !self.composer_text(cx).trim().is_empty(),
             copy: has_turn,
             save: has_turn,
-            regenerate: has_turn && server && !pending && !running,
+            regenerate: has_turn && server && again == Some(Ok(())),
+            regenerate_tip: self.unavailable.or_else(|| again.and_then(Result::err)),
             new: has_turn && self.unavailable.is_none(),
             run: server && !busy,
             run_tip: if busy { Some(BUSY) } else { self.unavailable },
@@ -780,6 +793,10 @@ impl AskView {
         let Some(id) = self.thread.selected().map(|t| t.id) else {
             return;
         };
+        if let Err(why) = self.thread.can_regenerate(id) {
+            cx.emit(AskEvent::Notice(why.to_string()));
+            return;
+        }
         if !session::regenerate(
             &mut self.thread,
             self.client.as_ref(),
@@ -1451,7 +1468,7 @@ impl AskView {
             )
             .child(
                 button(REGENERATE_ID, "Regenerate", actions.regenerate)
-                    .when_some(reason, |b, why| b.tooltip(why))
+                    .when_some(actions.regenerate_tip, |b, why| b.tooltip(why))
                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| this.regenerate(cx))),
             )
             .child(

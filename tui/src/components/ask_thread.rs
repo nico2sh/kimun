@@ -774,11 +774,17 @@ impl ThreadPanel {
     /// flight, or while its action group runs (`Thread::regenerate` rejects
     /// both cases). The client is checked
     /// first, before any rewind, so a clientless regenerate leaves the turn
-    /// `Done` rather than orphaning it as `Thinking`. Leader `a r`.
+    /// `Done` rather than orphaning it as `Thinking`. A turn that cannot run
+    /// again ([`crate::ask::Thread::can_regenerate`]) flashes why not.
+    /// Leader `a r`.
     pub(crate) fn regenerate_selected(&mut self, tx: &AppTx) {
         let Some(id) = self.thread.selected().map(|t| t.id) else {
             return;
         };
+        if let Err(why) = self.thread.can_regenerate(id) {
+            tx.send(AppMessage::FlashMessage(why.to_string())).ok();
+            return;
+        }
         session::regenerate(
             &mut self.thread,
             self.client.as_ref(),
@@ -2714,6 +2720,18 @@ mod ingest_tests {
         p.continue_ingest(id, &tx);
         p.continue_ingest(id, &tx);
         assert_eq!(p.thread().turns().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn regenerating_the_start_turn_flashes_why_not() {
+        let (mut p, _stub, _v, _tx, _rx, _saved, _id) = after_card("x").await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        p.regenerate_selected(&tx);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AppMessage::FlashMessage(m)) if m == session::NO_REGENERATE_START
+        ));
+        assert!(matches!(p.thread().turns()[0].status, TurnStatus::Done));
     }
 
     #[tokio::test]
