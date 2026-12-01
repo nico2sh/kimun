@@ -242,7 +242,7 @@ You can also click a row to tick or untick it, and click a button to press it. R
 
 ### Lint and ingest
 
-`Lint wiki` and `Ingest…` are in the Ask menu. The empty conversation also shows them as buttons.
+`Lint wiki` and `Ingest…` are in the Ask menu. If Ask has a server, an empty conversation also shows the buttons `Ingest a page or note` and, in a vault with a wiki, `Lint wiki`.
 
 - `Lint wiki` checks your wiki and explains the problems. It shows only in a vault with a wiki.
 - `Ingest…` adds a web page or a note to your vault. In a vault with a wiki, it adds the source to the wiki. In any other vault, it makes a summary note. It shows in every vault.
