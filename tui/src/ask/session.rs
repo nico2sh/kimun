@@ -175,6 +175,10 @@ pub fn submit_lint(
 /// What a frontend says when a typed run is refused because Ask is busy.
 pub const BUSY: &str = "Ask is busy. Try again when the answer is done.";
 
+/// The message of an ingest turn that cannot ask the server, because Ask has
+/// no client.
+pub const NO_CLIENT: &str = "Ask cannot reach the server, so the ingest stopped.";
+
 /// What typed text did: the shared check of both question boxes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Typed {
@@ -279,6 +283,9 @@ pub fn handle_ingest_start(
         Ok(IngestStart::Card { group, wiki }) => {
             thread.ingest_card(turn_id, card_answer(wiki).to_string(), group, wiki);
         }
+        Ok(IngestStart::Now { .. }) if client.is_none() => {
+            thread.fail(turn_id, NO_CLIENT.to_string());
+        }
         Ok(IngestStart::Now { path, wiki }) => {
             let title = follow_up_title(&path, wiki, false);
             let history = thread.history();
@@ -294,7 +301,8 @@ pub fn handle_ingest_start(
 
 /// After the first card ran: when it finished well, start the follow-up with
 /// the note it saved. A failed or dismissed card starts nothing. Returns
-/// `true` when a follow-up turn was added.
+/// `true` when a follow-up turn was added. Without a client the follow-up
+/// stays for a later call.
 pub fn continue_ingest(
     thread: &mut Thread,
     client: Option<&Arc<RagClient>>,
@@ -302,6 +310,9 @@ pub fn continue_ingest(
     turn_id: u64,
     tx: &AppTx,
 ) -> bool {
+    if client.is_none() {
+        return false;
+    }
     let Some((pending, path, already)) = thread.take_pending_ingest(turn_id) else {
         return false;
     };
@@ -897,6 +908,55 @@ mod tests {
         drop(calls);
         // The follow-up is taken once.
         assert!(!continue_ingest(
+            &mut thread,
+            Some(&client),
+            Some(&vault),
+            id,
+            &tx
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_ingest_that_starts_at_once_without_a_client_fails_its_turn() {
+        let (_stub, _client, vault, tx, _rx) = setup(true).await;
+        let mut thread = Thread::default();
+        let id = thread.ask_ingest_start("Ingest page".into());
+        let start = Ok(IngestStart::Now {
+            path: VaultPath::note_path_from("sources/page"),
+            wiki: true,
+        });
+        handle_ingest_start(&mut thread, None, Some(&vault), id, start, &tx);
+        assert!(
+            matches!(
+                &thread.turns()[0].status,
+                crate::ask::TurnStatus::Error(e) if e == NO_CLIENT
+            ),
+            "the turn fails with a plain message"
+        );
+        assert!(!thread.busy(), "the turn does not wait forever");
+    }
+
+    #[tokio::test]
+    async fn continue_without_a_client_keeps_the_follow_up() {
+        let (_stub, client, vault, tx, mut rx) = setup(true).await;
+        let saved = VaultPath::note_path_from("sources/page");
+        vault.create_note(&saved, "Bees sting.").await.unwrap();
+        let mut thread = Thread::default();
+        let arg = IngestArg::Url("https://a.example/x".into());
+        start(&mut thread, &client, &vault, &tx, &mut rx, arg).await;
+        let id = thread.turns()[0].id;
+        thread.group_mut(id).unwrap().begin().unwrap();
+        let done = ItemDone {
+            saved: Some(saved),
+            already: false,
+        };
+        thread.finish_actions(id, vec![(0, Ok(done))]);
+        assert!(!continue_ingest(&mut thread, None, Some(&vault), id, &tx));
+        assert!(
+            thread.turns()[0].pending_ingest.is_some(),
+            "the follow-up is not lost"
+        );
+        assert!(continue_ingest(
             &mut thread,
             Some(&client),
             Some(&vault),
