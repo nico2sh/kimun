@@ -317,8 +317,9 @@ async fn lint_report(
 /// Run the ticked items of turn `turn_id` in order and stop at the first
 /// failure. Delivers one `AskData::ActionsDone` with a result for each item that
 /// ran; the items after a failure are absent. A vault action goes through
-/// `NoteVault::apply_action` as `generated_by`, which forces a backup and
-/// source protection and stamps the wiki pages it changes. A client step goes
+/// `NoteVault::apply_action_deferring_index` as `generated_by`, which forces a
+/// backup and source protection and stamps the wiki pages it changes. The
+/// group refreshes the wiki index once at its end. A client step goes
 /// through the clip module or core's `save_source`.
 pub async fn run_actions(
     vault: Arc<NoteVault>,
@@ -347,32 +348,44 @@ async fn run_actions_with(
     policy: &FetchPolicy,
 ) {
     let mut results = Vec::with_capacity(items.len());
+    let mut touched = Vec::new();
     for (index, action) in items {
-        let result = run_item(&vault, &action, generated_by, policy).await;
+        let result = run_item(&vault, &action, generated_by, policy, &mut touched).await;
         let failed = result.is_err();
         results.push((index, result));
         if failed {
             break;
         }
     }
+    // One refresh for the whole group, also when a failure stopped it: the
+    // actions that ran stay applied.
+    if !touched.is_empty()
+        && let Err(e) = vault.automated().wiki_refresh_index(&touched).await
+    {
+        log::warn!("Could not refresh the wiki index after an Ask group: {e}");
+    }
     let _ = tx.send(AppMessage::Ask(AskData::ActionsDone { turn_id, results }));
 }
 
-/// Runs one item. A log entry reports the log note it changed in
-/// `ItemDone::saved`, because the action names no path and the notices need
-/// one.
+/// Runs one item. A vault action adds the paths it touched to `touched`, and
+/// the group refreshes the wiki index once from them. A log entry reports the
+/// log note it changed in `ItemDone::saved`, because the action names no path
+/// and the notices need one.
 async fn run_item(
     vault: &NoteVault,
     action: &ItemAction,
     generated_by: &str,
     policy: &FetchPolicy,
+    touched: &mut Vec<kimun_core::nfs::VaultPath>,
 ) -> Result<ItemDone, String> {
     match action {
         ItemAction::Vault(a) => {
-            vault
-                .apply_action(a, generated_by)
-                .await
-                .map_err(|e| e.to_string())?;
+            touched.extend(
+                vault
+                    .apply_action_deferring_index(a, generated_by)
+                    .await
+                    .map_err(|e| e.to_string())?,
+            );
             let saved = match a {
                 kimun_core::VaultAction::AddLogEntry { .. } => vault
                     .wiki_declaration()
@@ -1127,6 +1140,67 @@ mod tests {
             Err(crate::clip::ClipError::PrivateAddress("127.0.0.1".into()).to_string()),
             "the strict policy refuses the private address"
         );
+    }
+
+    fn wiki_page(name: &str) -> (usize, ItemAction) {
+        (
+            0,
+            ItemAction::Vault(VaultAction::CreateNote {
+                path: np(&format!("wiki/{name}")),
+                text: format!("---\ntype: Topic\ndescription: About {name}.\n---\n# {name}\n"),
+            }),
+        )
+    }
+
+    async fn run_group(
+        vault: &Arc<NoteVault>,
+        items: Vec<(usize, ItemAction)>,
+    ) -> Vec<(usize, Result<ItemDone, String>)> {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let items = items
+            .into_iter()
+            .enumerate()
+            .map(|(i, (_, a))| (i, a))
+            .collect();
+        run_actions_with(
+            vault.clone(),
+            1,
+            items,
+            "kimun/test",
+            tx,
+            &FetchPolicy::for_tests(),
+        )
+        .await;
+        done(&mut rx).await.1
+    }
+
+    #[tokio::test]
+    async fn a_group_refreshes_the_index_once() {
+        let (_dir, vault) = wiki_dir_vault().await;
+        run_group(&vault, vec![wiki_page("a"), wiki_page("b"), wiki_page("c")]).await;
+        let index = vault.get_note_text(&np("wiki/index")).await.unwrap();
+        for name in ["a", "b", "c"] {
+            assert!(index.contains(&format!("({name}")), "{name}: {index}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_group_still_refreshes_what_ran() {
+        let (_dir, vault) = wiki_dir_vault().await;
+        let failing = (
+            0,
+            ItemAction::Vault(VaultAction::RenameNote {
+                from: np("wiki/missing"),
+                to: np("wiki/elsewhere"),
+            }),
+        );
+        let results = run_group(&vault, vec![wiki_page("a"), wiki_page("b"), failing]).await;
+        assert_eq!(results.len(), 3, "{results:?}");
+        assert!(results[2].1.is_err(), "{results:?}");
+        let index = vault.get_note_text(&np("wiki/index")).await.unwrap();
+        for name in ["a", "b"] {
+            assert!(index.contains(&format!("({name}.md)")), "{name}: {index}");
+        }
     }
 
     #[tokio::test]

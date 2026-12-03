@@ -20,7 +20,7 @@ use super::ContentChunk;
 use crate::nfs::{VaultPath, PATH_SEPARATOR};
 
 use super::content_extractor::is_remote_url;
-use super::link_target::{is_percent_encoded, percent_encode, unique_wikilink};
+use super::link_target::{decoded_written, is_percent_encoded, percent_encode, unique_wikilink};
 use super::{NoteHeading, NoteLink, NoteTarget};
 
 /// What kind of link a [`WalkLink`] is.
@@ -1174,9 +1174,9 @@ fn splice(note: &str, mut edits: Vec<(Range<usize>, String)>) -> String {
 /// directory; canonical); another vault path resolves against that
 /// directory the same way, unchanged in form. A vault path's `#section` is
 /// cut for resolving (`split_link_fragment`, as the editor follows it) and
-/// written back after the resolved path. `None` for a destination that is
-/// neither a URL nor a valid vault path. The recorded link's `raw_link` is
-/// `dest` as written.
+/// written back after the resolved path. Both kinds of vault path have their
+/// `%XX` escapes decoded. `None` for a destination that is neither a URL nor
+/// a valid vault path. The recorded link's `raw_link` is `dest` as written.
 pub(in crate::note) fn resolve_md_link(
     dest: &str,
     label: &str,
@@ -1192,7 +1192,8 @@ pub(in crate::note) fn resolve_md_link(
         let rendered = format!("{}{fragment}", target.path());
         return (rendered, Some(NoteLink::note(target, label, dest)));
     }
-    let path = VaultPath::new(written).resolve_against_note(ref_path);
+    // Decoded like a note link's destination (OKF section 6).
+    let path = VaultPath::new(&*decoded_written(written)).resolve_against_note(ref_path);
     (
         format!("{path}{fragment}"),
         Some(NoteLink::attachment(&path, label, dest)),
@@ -2226,8 +2227,8 @@ mod tests {
         );
     }
 
-    // Pins: a link without an escape, a URL and an attachment read as
-    // before the decoding.
+    // Pins: a link without an escape and a URL read as before the
+    // decoding. An attachment destination is decoded like a note's.
     #[test]
     fn links_that_need_no_decoding_read_as_before() {
         use crate::note::{markdown_attachment, NoteTarget};
@@ -2241,10 +2242,26 @@ mod tests {
         assert_eq!(NoteTarget::from_markdown("my%20doc.pdf", &at), None);
         assert_eq!(
             markdown_attachment("my%20doc.pdf", &at),
-            Some(VaultPath::new("/wiki/my%20doc.pdf"))
+            Some(VaultPath::new("/wiki/my doc.pdf"))
         );
         let (rendered, _) = resolve_md_link("https://x.y/my%20page.md", "b", &at);
         assert_eq!(rendered, "https://x.y/my%20page.md");
+    }
+
+    // An attachment link renders with the decoded path, and its link
+    // carries that path. `raw_link` keeps the destination as written.
+    #[test]
+    fn rendered_attachment_link_is_decoded() {
+        let at = VaultPath::new("/wiki/index.md");
+        let (rendered, link) = resolve_md_link("my%20doc.pdf#page=2", "d", &at);
+        assert_eq!(rendered, "/wiki/my doc.pdf#page=2");
+        let link = link.unwrap();
+        assert_eq!(targets(std::slice::from_ref(&link)), ["/wiki/my doc.pdf"]);
+        assert_eq!(link.raw_link, "my%20doc.pdf#page=2");
+        let note = "see [d](my%20doc.pdf) and [e](50%zz.pdf)\n";
+        let (md, links) = walk(note).render_markdown(note, &at);
+        assert_eq!(md, "see [d](</wiki/my doc.pdf>) and [e](/wiki/50%zz.pdf)\n");
+        assert_eq!(targets(&links), ["/wiki/my doc.pdf", "/wiki/50%zz.pdf"]);
     }
 
     #[test]

@@ -284,8 +284,8 @@ impl NoteVault {
                 }),
             }
         }
-        // Stamping changes sources only, so this usually writes nothing.
-        self.write_index_files(&declaration, false).await?;
+        // Stamping changes sources only, so the refresh writes nothing.
+        self.wiki_refresh_index(&report.stamped).await?;
         Ok(report)
     }
 

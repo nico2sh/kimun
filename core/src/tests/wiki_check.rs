@@ -532,6 +532,8 @@ async fn unstamped_source_is_info() {
 async fn crlf_source_is_not_modified_after_stamp() {
     let (dir, vault) = vault_with(true).await;
     add(&vault, "/wiki/sources/s.md", "line one\nline two\n").await;
+    // The wiki folder exists, so it needs its root index. A stamp makes none.
+    vault.wiki_index().await.unwrap();
     vault.wiki_stamp().await.unwrap();
     let file = dir.path().join("wiki").join("sources").join("s.md");
     let stamped = std::fs::read_to_string(&file).unwrap();
@@ -665,6 +667,8 @@ fn problems_ignores_info_findings() {
 async fn source_with_broken_frontmatter_is_a_problem() {
     let (dir, vault) = vault_with(true).await;
     add(&vault, "/wiki/sources/s.md", "Text\n").await;
+    // The wiki folder exists, so it needs its root index. A stamp makes none.
+    vault.wiki_index().await.unwrap();
     vault.wiki_stamp().await.unwrap();
     let file = dir.path().join("wiki").join("sources").join("s.md");
     let stamped = std::fs::read_to_string(&file).unwrap();

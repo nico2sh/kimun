@@ -155,7 +155,7 @@ Wiki pages link to each other with Markdown links and paths relative to the page
 
 Other tools cannot follow a wikilink, so a wiki page does not use them. `wiki check` reports each one as `wikilink_in_wiki`. The page still works in Kimün.
 
-If a file name has a space, write it as `%20` in a Markdown link, such as `[my page](my%20page.md)`. Kimün decodes the link before it looks for the note. A wikilink is not decoded. Some file names hold a `%` and two hex digits, such as `a%41.md`. In a link to such a note, write the `%` as `%25`, as in `a%2541.md`.
+If a file name has a space, write it as `%20` in a Markdown link, such as `[my page](my%20page.md)`. Kimün decodes the link before it looks for the note. Links to attachments and images are decoded the same way, so `![photo](my%20pic.png)` shows `my pic.png`. A wikilink is not decoded, and neither is an embed such as `![[my%20pic.png]]`. Some file names hold a `%` and two hex digits, such as `a%41.md`. In a link to such a note or file, write the `%` as `%25`, as in `a%2541.md`.
 
 ### Move a page
 
@@ -191,7 +191,7 @@ title: "wiki"
 - Only the `index.md` file of the wiki folder has frontmatter, with `okf_version` and `title`.
 - A folder with no pages gets no `index.md` file. Kimün deletes one that it finds there.
 
-Kimün rewrites the index files after each change that it makes in the wiki. This includes Ask actions, a regroup, `wiki stamp`, `wiki init`, the settings screens, and every MCP tool that writes a note in the wiki folder. A run writes only the files whose text changes.
+Kimün rewrites the index files after each change that it makes in the wiki. This includes Ask actions, a regroup, `wiki init`, the settings screens, and every MCP tool that writes a note in the wiki folder. A run writes only the files whose text changes. After an Ask action or an MCP tool, Kimün rewrites only the index files of the folder of the changed note and of the folders above it. `wiki stamp` changes only sources, so it rewrites no index file.
 
 These changes do not rewrite the index files:
 

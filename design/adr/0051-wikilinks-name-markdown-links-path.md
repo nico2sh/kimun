@@ -139,3 +139,13 @@ The Open Knowledge Format (OKF) wiki writes Markdown links with percent-encoded 
 3. A note whose file name holds a literal `%XX` needs `%25` in a Markdown link. `[x](a%2541.md)` finds the note `a%41.md`.
 4. The rename rewriter keeps the encoded form of a destination.
 5. Attachment links and image links are not decoded yet. This is a follow-up.
+
+## Amendment, 2026-12-03: attachment and image destinations
+
+This closes point 5 of the amendment above.
+
+1. A Markdown link to an attachment is now percent-decoded with the note rule. `[d](my%20doc.pdf)` finds the file `my doc.pdf`.
+2. A Markdown image is decoded the same way. `![p](my%20pic.png)` shows the file `my pic.png`.
+3. A destination that does not decode to a valid path stays as written. A destination with no `%` reads as before.
+4. A wikilink embed is not decoded. `![[my%20pic.png]]` names a file with `%20` in its name.
+5. The link keeps its destination as written in `raw_link`. The index and the rendered Markdown use the decoded path.

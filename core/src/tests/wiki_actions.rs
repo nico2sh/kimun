@@ -560,3 +560,47 @@ async fn cite_source_refuses_sources_that_is_not_a_list() {
         assert_eq!(text(&vault, page).await, before);
     }
 }
+
+#[tokio::test]
+async fn deferring_apply_returns_the_touched_paths_and_writes_no_index() {
+    let (_d, vault) = vault().await;
+    let touched = vault
+        .apply_action_deferring_index(
+            &VaultAction::CreateNote {
+                path: VaultPath::new("/wiki/bees.md"),
+                text: "---\ntype: Topic\ndescription: All about bees.\n---\n# Bees\n".into(),
+            },
+            ACTOR,
+        )
+        .await
+        .unwrap();
+    assert_eq!(touched, vec![VaultPath::new("/wiki/bees.md")]);
+    // The page is stamped, but the index does not list it yet.
+    generated_of(&text(&vault, "/wiki/bees.md").await);
+    let index = vault.get_note_text(&VaultPath::new("/wiki/index.md")).await;
+    assert!(
+        index.map_or(true, |t| !t.contains("(bees.md)")),
+        "the deferring variant must not refresh the index"
+    );
+
+    vault.wiki_refresh_index(&touched).await.unwrap();
+    let index = text(&vault, "/wiki/index.md").await;
+    assert!(index.contains("(bees.md) - All about bees."), "{index}");
+
+    // An action that changes nothing touches nothing.
+    let add = VaultAction::AddToList {
+        path: VaultPath::new("/wiki/bees.md"),
+        key: "tags".into(),
+        item: "x".into(),
+    };
+    let first = vault
+        .apply_action_deferring_index(&add, ACTOR)
+        .await
+        .unwrap();
+    assert_eq!(first.len(), 1);
+    let again = vault
+        .apply_action_deferring_index(&add, ACTOR)
+        .await
+        .unwrap();
+    assert!(again.is_empty(), "{again:?}");
+}

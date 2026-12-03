@@ -4,6 +4,8 @@
 //! [`NoteTarget::matches`]; the index's SQL twin is `link_points_at_sql`
 //! (`index/mod.rs`), and a test runs one case table through both.
 
+use std::borrow::Cow;
+
 use crate::nfs::VaultPath;
 
 use super::content_extractor::{
@@ -115,16 +117,7 @@ impl NoteTarget {
     /// assert_eq!(NoteTarget::from_markdown("doc.pdf", &at), None);
     /// ```
     pub fn from_markdown(dest: &str, from_note: &VaultPath) -> Option<Self> {
-        // A percent-encoded destination (OKF section 6) names the decoded
-        // path. One that does not decode to a valid path stays as written.
-        let written = markdown_written(dest)?;
-        let decoded = percent_decode(written);
-        let written = if is_valid_written(&decoded) {
-            &decoded
-        } else {
-            written
-        };
-        let path = is_valid_written(written).then(|| VaultPath::new(written))?;
+        let path = markdown_decoded_path(dest)?;
         path.is_note()
             .then(|| Self::Path(resolve_in_folder_of(&path, from_note)))
     }
@@ -204,9 +197,9 @@ pub(crate) fn unique_wikilink(note: &VaultPath, min_parts: usize, others: &[Vaul
 /// The vault file a markdown link destination written in `from_note` points
 /// at when it is no note (an attachment, an image): resolved against
 /// `from_note`'s folder like [`NoteTarget::from_markdown`], canonical. A
-/// `#fragment` is cut, a `<…>` wrapper unwrapped. `None` for a URL, a
-/// destination that is not a valid vault path, or a note (that is a
-/// [`NoteTarget`]).
+/// `#fragment` is cut, a `<…>` wrapper unwrapped, and `%XX` escapes are
+/// decoded like a note link's. `None` for a URL, a destination that is not a
+/// valid vault path, or a note (that is a [`NoteTarget`]).
 ///
 /// ```
 /// use kimun_core::{nfs::VaultPath, note::markdown_attachment};
@@ -218,7 +211,7 @@ pub(crate) fn unique_wikilink(note: &VaultPath, min_parts: usize, others: &[Vaul
 /// assert_eq!(markdown_attachment("dup.md", &at), None);
 /// ```
 pub fn markdown_attachment(dest: &str, from_note: &VaultPath) -> Option<VaultPath> {
-    let path = markdown_path(dest)?;
+    let path = markdown_decoded_path(dest)?;
     (!path.is_note()).then(|| resolve_in_folder_of(&path, from_note))
 }
 
@@ -227,6 +220,25 @@ pub fn markdown_attachment(dest: &str, from_note: &VaultPath) -> Option<VaultPat
 pub(super) fn markdown_path(dest: &str) -> Option<VaultPath> {
     let written = markdown_written(dest)?;
     is_valid_written(written).then(|| VaultPath::new(written))
+}
+
+/// A markdown destination as a vault path, like [`markdown_path`], with its
+/// `%XX` escapes decoded ([`decoded_written`]).
+pub(super) fn markdown_decoded_path(dest: &str) -> Option<VaultPath> {
+    let written = decoded_written(markdown_written(dest)?);
+    is_valid_written(&written).then(|| VaultPath::new(&*written))
+}
+
+/// The path part of a markdown destination with its `%XX` escapes decoded:
+/// a percent-encoded destination (OKF section 6) names the decoded path.
+/// Text that does not decode to a valid path stays as written.
+pub(super) fn decoded_written(written: &str) -> Cow<'_, str> {
+    let decoded = percent_decode(written);
+    if decoded != written && is_valid_written(&decoded) {
+        Cow::Owned(decoded)
+    } else {
+        Cow::Borrowed(written)
+    }
 }
 
 /// The path part of a markdown destination, as written: `<…>` unwrapped,
@@ -428,6 +440,36 @@ pub(crate) mod tests {
                 "{written:?}"
             );
         }
+    }
+
+    #[test]
+    fn attachment_destination_is_percent_decoded() {
+        let at = VaultPath::new("/wiki/index.md");
+        assert_eq!(
+            super::markdown_attachment("my%20doc.pdf", &at),
+            Some(VaultPath::new("/wiki/my doc.pdf"))
+        );
+    }
+
+    #[test]
+    fn raw_space_attachment_still_resolves() {
+        let at = VaultPath::new("/wiki/index.md");
+        for written in ["<my doc.pdf>", "my doc.pdf"] {
+            assert_eq!(
+                super::markdown_attachment(written, &at),
+                Some(VaultPath::new("/wiki/my doc.pdf")),
+                "{written:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_attachment_escape_is_kept() {
+        let at = VaultPath::new("/wiki/index.md");
+        assert_eq!(
+            super::markdown_attachment("50%zz.pdf", &at),
+            Some(VaultPath::new("/wiki/50%zz.pdf"))
+        );
     }
 
     #[test]

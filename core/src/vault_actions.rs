@@ -110,7 +110,7 @@ impl NoteVault {
     /// Runs `action` as an automated edit; see [`Self::automated`]. After a
     /// successful run, a wiki page the action created or changed gets a
     /// `generated` map with `actor` and the current time, and the wiki's
-    /// index files are rewritten when the change touched the wiki. The
+    /// index files are refreshed when the change touched the wiki. The
     /// action has already been applied by then, so a failure of either step
     /// is logged and does not fail it: `wiki check` reports what is stale.
     pub async fn apply_action(&self, action: &VaultAction, actor: &str) -> Result<(), VaultError> {
@@ -124,18 +124,48 @@ impl NoteVault {
         actor: &str,
         now: DateTime<Utc>,
     ) -> Result<(), VaultError> {
-        if self.run_action(action, actor).await? {
-            self.after_action(action, actor, now).await;
-        }
+        let touched = self.apply_deferring_index_at(action, actor, now).await?;
+        self.refresh_after_action(&touched).await;
         Ok(())
     }
 
-    /// Stamps and refreshes after a successful `action`; see
+    /// Everything [`Self::apply_action`] does except the index refresh. It
+    /// returns the paths the action touched, which the caller gives to
+    /// [`Self::wiki_refresh_index`] once for a whole group of actions. An
+    /// action that changed nothing gives an empty list.
+    pub async fn apply_action_deferring_index(
+        &self,
+        action: &VaultAction,
+        actor: &str,
+    ) -> Result<Vec<VaultPath>, VaultError> {
+        self.apply_deferring_index_at(action, actor, Utc::now())
+            .await
+    }
+
+    async fn apply_deferring_index_at(
+        &self,
+        action: &VaultAction,
+        actor: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<VaultPath>, VaultError> {
+        if self.run_action(action, actor).await? {
+            Ok(self.stamp_after_action(action, actor, now).await)
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    /// Stamps after a successful `action` and gives the touched paths; see
     /// [`Self::apply_action`].
-    async fn after_action(&self, action: &VaultAction, actor: &str, now: DateTime<Utc>) {
+    async fn stamp_after_action(
+        &self,
+        action: &VaultAction,
+        actor: &str,
+        now: DateTime<Utc>,
+    ) -> Vec<VaultPath> {
         let (touched, stamp) = action.touched();
         if touched.is_empty() {
-            return;
+            return touched;
         }
         let vault = self.automated();
         if stamp {
@@ -154,7 +184,14 @@ impl NoteVault {
                 }
             }
         }
-        if let Err(e) = vault.wiki_refresh_index(&touched).await {
+        touched
+    }
+
+    async fn refresh_after_action(&self, touched: &[VaultPath]) {
+        if touched.is_empty() {
+            return;
+        }
+        if let Err(e) = self.automated().wiki_refresh_index(touched).await {
             log::warn!("Could not refresh the wiki index: {e}");
         }
     }

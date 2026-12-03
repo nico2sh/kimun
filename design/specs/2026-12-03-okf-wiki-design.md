@@ -139,3 +139,13 @@ questions: [what interval works best?]
 
 - ADR 0068 gets a dated amendment: decision 10 ("no `index.md` exists") is replaced by decisions 24 to 31 here. The default layout changes as in decision 2, and the required properties as in decision 11.
 - `design/specs/2026-12-01-wiki-query-design.md` gets a dated amendment for the renamed `description` field and the `long_description` rule.
+
+## Amendment, 2026-12-03: incremental index refresh
+
+This amendment adds detail to decision 28. It does not change it. The plan is `design/plans/2026-12-03-okf-followups-plan.md`.
+
+- A refresh after a change rewrites only the index files of the folders the change touched and of the folders above them, up to the wiki folder.
+- The refresh reads the note index. It does not walk the disk.
+- If a page that the refresh needs is gone from disk, the refresh runs the full rewrite instead. It does the same when the root index file is missing.
+- `wiki stamp` writes no index file.
+- Ask refreshes the index files once for each accepted group of actions.

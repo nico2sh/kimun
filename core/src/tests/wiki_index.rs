@@ -399,3 +399,242 @@ async fn a_routine_index_run_makes_no_backup() {
     vault.wiki_index().await.unwrap();
     assert!(!dir.path().join(".kimun").join("backups").exists());
 }
+
+/// Creates `path` and refreshes the index files with it, as an MCP write does.
+async fn add_and_refresh(vault: &NoteVault, path: &str, text: &str) {
+    add(vault, path, text).await;
+    vault
+        .wiki_refresh_index(&[VaultPath::new(path)])
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn refresh_rewrites_only_the_affected_folders() {
+    let (_d, vault) = declared_vault().await;
+    add(
+        &vault,
+        "/wiki/bees/bees.md",
+        "---\ntitle: Bees\n---\nbody\n",
+    )
+    .await;
+    add(&vault, "/wiki/other/thing.md", "# Thing\n").await;
+    vault.wiki_index().await.unwrap();
+    let hand = "# Pages\n* [By hand](thing.md)\n";
+    vault.save_note(&index("/wiki/other"), hand).await.unwrap();
+
+    add_and_refresh(&vault, "/wiki/bees/queen.md", "# Queen\n").await;
+
+    assert_eq!(
+        text_of(&vault, "/wiki/bees/index.md").await,
+        "# Pages\n* [queen](queen.md)\n"
+    );
+    assert_eq!(
+        text_of(&vault, "/wiki/index.md").await,
+        format!("{ROOT_FRONTMATTER}\n# Topics\n* [Bees](bees/)\n* [other](other/)\n")
+    );
+    assert_eq!(text_of(&vault, "/wiki/other/index.md").await, hand);
+}
+
+#[tokio::test]
+async fn refresh_after_the_last_page_leaves_a_folder() {
+    let (_d, vault) = declared_vault().await;
+    add(&vault, "/wiki/a/page.md", "# Page\n").await;
+    add(&vault, "/wiki/top.md", "# Top\n").await;
+    vault.wiki_index().await.unwrap();
+    assert!(vault.exists(&index("/wiki/a")).await);
+
+    let (from, to) = (
+        VaultPath::new("/wiki/a/page.md"),
+        VaultPath::new("/wiki/b/page.md"),
+    );
+    vault.rename_note(&from, &to).await.unwrap();
+    vault.wiki_refresh_index(&[from, to]).await.unwrap();
+
+    assert!(!vault.exists(&index("/wiki/a")).await);
+    assert_eq!(
+        text_of(&vault, "/wiki/b/index.md").await,
+        "# Pages\n* [page](page.md)\n"
+    );
+    assert_eq!(
+        text_of(&vault, "/wiki/index.md").await,
+        format!("{ROOT_FRONTMATTER}\n# Pages\n* [top](top.md)\n\n# Topics\n* [b](b/)\n")
+    );
+}
+
+#[tokio::test]
+async fn refresh_after_a_group_page_edit_updates_the_parent_topic() {
+    let (_d, vault) = declared_vault().await;
+    add(
+        &vault,
+        "/wiki/bees/bees.md",
+        "---\ntitle: Bees\ndescription: Old.\n---\nbody\n",
+    )
+    .await;
+    add(&vault, "/wiki/bees/queen.md", "# Queen\n").await;
+    vault.wiki_index().await.unwrap();
+
+    let group = VaultPath::new("/wiki/bees/bees.md");
+    vault
+        .save_note(&group, "---\ntitle: Bees\ndescription: New.\n---\nbody\n")
+        .await
+        .unwrap();
+    vault.wiki_refresh_index(&[group]).await.unwrap();
+
+    assert_eq!(
+        text_of(&vault, "/wiki/index.md").await,
+        format!("{ROOT_FRONTMATTER}\n# Topics\n* [Bees](bees/) - New.\n")
+    );
+}
+
+#[tokio::test]
+async fn refresh_does_not_walk_the_folder() {
+    let (dir, vault) = declared_vault().await;
+    add(&vault, "/wiki/other/thing.md", "# Thing\n").await;
+    add(&vault, "/wiki/bees/bees.md", "# Bees\n").await;
+    vault.wiki_index().await.unwrap();
+    // Another program writes a note behind Kimün's back, in a folder the
+    // refresh rewrites. An added file does not make the refresh fall back.
+    std::fs::write(
+        dir.path().join("wiki").join("bees").join("foreign.md"),
+        "# Foreign\n",
+    )
+    .unwrap();
+
+    add_and_refresh(&vault, "/wiki/bees/queen.md", "# Queen\n").await;
+    // A page in the root folder too, so the refresh rewrites the root.
+    add_and_refresh(&vault, "/wiki/top.md", "# Top\n").await;
+
+    assert_eq!(
+        text_of(&vault, "/wiki/bees/index.md").await,
+        "# Pages\n* [queen](queen.md)\n"
+    );
+    let report = vault.wiki_check().await.unwrap();
+    assert_eq!(stale_paths(&report), vec![index("/wiki/bees")]);
+}
+
+#[tokio::test]
+async fn refresh_falls_back_when_a_page_is_gone() {
+    let (dir, vault) = declared_vault().await;
+    add(&vault, "/wiki/top.md", "# Top\n").await;
+    add(&vault, "/wiki/bees/queen.md", "# Queen\n").await;
+    vault.wiki_index().await.unwrap();
+    // Another program deletes a root page behind Kimün's back.
+    std::fs::remove_file(dir.path().join("wiki").join("top.md")).unwrap();
+
+    add_and_refresh(&vault, "/wiki/bees/drone.md", "# Drone\n").await;
+
+    let report = vault.wiki_check().await.unwrap();
+    assert!(stale_paths(&report).is_empty(), "{report:?}");
+}
+
+#[tokio::test]
+async fn refresh_writes_every_index_when_the_root_index_is_missing() {
+    let (_d, vault) = declared_vault().await;
+    add(&vault, "/wiki/other/thing.md", "# Thing\n").await;
+    add(&vault, "/wiki/top.md", "# Top\n").await;
+
+    add_and_refresh(&vault, "/wiki/bees/queen.md", "# Queen\n").await;
+
+    assert_eq!(
+        text_of(&vault, "/wiki/other/index.md").await,
+        "# Pages\n* [thing](thing.md)\n"
+    );
+    let report = vault.wiki_check().await.unwrap();
+    assert!(stale_paths(&report).is_empty(), "{report:?}");
+}
+
+#[tokio::test]
+async fn refresh_and_full_rewrite_agree() {
+    let (_d, vault) = declared_vault().await;
+    vault.wiki_index().await.unwrap();
+    let path = VaultPath::new;
+    add_and_refresh(&vault, "/wiki/top.md", "# Top\n").await;
+    add_and_refresh(
+        &vault,
+        "/wiki/bees/bees.md",
+        "---\ntitle: Bees\ndescription: All about bees.\n---\nbody\n",
+    )
+    .await;
+    add_and_refresh(&vault, "/wiki/bees/queen.md", "---\ntitle: Queen\n---\n").await;
+    add_and_refresh(&vault, "/wiki/bees/hive/comb.md", "# Comb\n").await;
+    add_and_refresh(&vault, "/wiki/ants/deep/worker.md", "# Worker\n").await;
+    add_and_refresh(&vault, "/wiki/sources/paper.md", "# Paper\n").await;
+
+    // A move to a new folder, then a move that empties a folder.
+    for (from, to) in [
+        ("/wiki/bees/queen.md", "/wiki/wasps/queen.md"),
+        ("/wiki/ants/deep/worker.md", "/wiki/bees/hive/worker.md"),
+    ] {
+        vault.rename_note(&path(from), &path(to)).await.unwrap();
+        vault
+            .wiki_refresh_index(&[path(from), path(to)])
+            .await
+            .unwrap();
+    }
+
+    // A description edit on a page and on a group page.
+    for (page, text) in [
+        (
+            "/wiki/top.md",
+            "---\ntitle: Top\ndescription: The top.\n---\n",
+        ),
+        (
+            "/wiki/bees/bees.md",
+            "---\ntitle: Bees\ndescription: Bees, revised.\n---\n",
+        ),
+    ] {
+        vault.save_note(&path(page), text).await.unwrap();
+        vault.wiki_refresh_index(&[path(page)]).await.unwrap();
+    }
+
+    // A delete that empties a nested folder.
+    vault
+        .delete_note(&path("/wiki/bees/hive/comb.md"))
+        .await
+        .unwrap();
+    vault
+        .delete_note(&path("/wiki/bees/hive/worker.md"))
+        .await
+        .unwrap();
+    vault
+        .wiki_refresh_index(&[
+            path("/wiki/bees/hive/comb.md"),
+            path("/wiki/bees/hive/worker.md"),
+        ])
+        .await
+        .unwrap();
+
+    let check = vault.wiki_check().await.unwrap();
+    assert!(stale_paths(&check).is_empty(), "{check:?}");
+    let report = vault.wiki_index().await.unwrap();
+    assert!(report.written.is_empty(), "{report:?}");
+    assert!(report.removed.is_empty(), "{report:?}");
+    assert!(!vault.exists(&index("/wiki/ants")).await);
+    assert!(!vault.exists(&index("/wiki/bees/hive")).await);
+}
+
+#[tokio::test]
+async fn stamp_writes_no_index() {
+    let (dir, vault) = declared_vault().await;
+    add(&vault, "/wiki/top.md", "# Top\n").await;
+    add(&vault, "/wiki/bees/queen.md", "# Queen\n").await;
+    vault.wiki_index().await.unwrap();
+    let read = |folder: &str| {
+        let mut file = dir.path().to_path_buf();
+        for part in folder.split('/').filter(|p| !p.is_empty()) {
+            file.push(part);
+        }
+        std::fs::read_to_string(file.join("index.md")).unwrap()
+    };
+    let before = (read("/wiki"), read("/wiki/bees"));
+
+    add(&vault, "/wiki/sources/new.md", "# New source\n").await;
+    let stamp = vault.wiki_stamp().await.unwrap();
+
+    assert_eq!(stamp.stamped, vec![VaultPath::new("/wiki/sources/new.md")]);
+    assert_eq!((read("/wiki"), read("/wiki/bees")), before);
+    let report = vault.wiki_index().await.unwrap();
+    assert!(report.written.is_empty(), "{report:?}");
+    assert!(report.removed.is_empty(), "{report:?}");
+}
