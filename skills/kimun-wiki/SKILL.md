@@ -9,7 +9,7 @@ A wiki is a set of notes that you write and keep up to date. The user adds sourc
 
 The wiki uses the Open Knowledge Format (OKF) v0.3, an open format for a folder of Markdown pages. Other tools can read the wiki folder without Kimün. So every page must follow the format in "Write a page".
 
-Each step below names the MCP tool first and the command second. Use whichever your app has. The MCP tools rewrite the index files after each change. The command line does not, so see "Index files".
+Each step below names the MCP tool first and the command second. Use whichever your app has. The MCP tools rewrite the index notes after each change. The command line does not, so see "Index notes".
 
 ## Start
 
@@ -47,7 +47,7 @@ Reviews at growing intervals keep a memory longer.[^wozniak-supermemo] See also 
 
 - `type` is required on every page. It is free text that says what the page is about, such as `Concept`, `Person`, `Project` or `Topic`.
 - `title` is the name of the page. Without it, tools show the file name.
-- `description` is one sentence that says what the page covers. The index files and the catalogue show it. Keep it under 200 characters.
+- `description` is one sentence that says what the page covers. The index notes and the catalogue show it. Keep it under 200 characters.
 - `generated` says who changed the page last, and when. Write it each time you create or change a page. `by` is `<producer>/<version>`, such as `claude-code/opus-5.5`. `at` is the current time in ISO 8601 with an offset, such as `2026-12-03T10:00:00Z`. If you do not know the exact time with its offset, write the date alone, for example `at: 2026-12-03`.
 - `sources` is a list of entries. Each entry has a `resource`, the path of a source note relative to the page, and an `id`. Use the file name of the source without its extension as the `id`. If another entry of the page has that id, add `-2`, then `-3`. From a page in a subfolder, the path starts with `../`.
 - Cite a source in the text with a footnote whose label is the id, such as `[^wozniak-supermemo]`. At the end of the page, define the footnote with the name of the source.
@@ -63,7 +63,7 @@ Kimün has no tool that writes `sources` or `generated` for you. `set_property` 
 - For a new page, put them in the text of `create_note`.
 - For a page that exists, change the lines with `replace_in_note`. For example, replace the old `generated:` line with a new one.
 
-To add a `sources` entry to a page that exists, replace the `id:` line of the last entry. The new text is that same line, then a new `- resource:` line and a new `id:` line. Keep the indentation: two spaces before `- resource:`, and four spaces before `id:`. For the page in the example, replace this text:
+To add a `sources` entry to a page that exists, replace the `id:` line of the last entry. Copy that line exactly as it is written in the page, quotes included. Kimün writes its values in quotes each time it rewrites a `sources` list, so the line may read `id: "wozniak-supermemo"`. The text to replace must match the line character for character. The new text is that same line, then a new `- resource:` line and a new `id:` line. Keep the indentation: two spaces before `- resource:`, and four spaces before `id:`. For the page in the example, replace this text:
 
 ```
     id: wozniak-supermemo
@@ -100,11 +100,11 @@ With the command line, text that starts with `---` must come from standard input
 
 Give each wiki page a name that differs from every source name. Then a search by name finds one note only.
 
-## Index files
+## Index notes
 
-Kimün writes an `index.md` file in the wiki folder and in each subfolder that holds pages. Never create or edit one. Each Kimün MCP note tool rewrites the index files after it changes a note in the wiki folder.
+Kimün writes an `index.md` file in the wiki folder and in each subfolder that holds pages. Never create or edit one. Each Kimün MCP note tool rewrites the index notes after it changes a note in the wiki folder.
 
-These changes do not rewrite the index files: the `kimun note` commands, a save in the Kimün editor, the file actions of the Kimün apps such as new, rename, move and delete, and a change by hand or with another tool. If you work with the command line, run `kimun wiki index` once at the end of your work. After other such changes, call `wiki_index` (`kimun wiki index`).
+These changes do not rewrite the index notes: the `kimun note` commands, a save in the Kimün editor, the file actions of the Kimün apps such as new, rename, move and delete, and a change by hand or with another tool. If you work with the command line, run `kimun wiki index` once at the end of your work. After other such changes, call `wiki_index` (`kimun wiki index`).
 
 ## Write to the log
 
@@ -202,7 +202,7 @@ Rules:
 - Never delete an old group page. If a split replaces it, move it to the top of the wiki. It stays there as a parent page.
 - Never name a group page like a note that exists elsewhere in the vault. A regroup refuses such a folder, because the links to that note then become ambiguous.
 - Never merge groups back unless the user asks.
-- Move pages one at a time, so the links to each page keep working. A move of a whole folder keeps the `resource` paths correct. It does not rewrite the links to the pages in it, and it does not refresh the index files. After you move a folder that holds pages, call `wiki_index` (`kimun wiki index`).
+- Move pages one at a time, so the links to each page keep working. A move of a whole folder keeps the `resource` paths correct. It does not rewrite the links to the pages in it, and it does not refresh the index notes. After you move a folder that holds pages, call `wiki_index` (`kimun wiki index`).
 - After the first regroup, put each new page in the folder of its topic. Link it from the group page.
 
 ## Report

@@ -55,7 +55,6 @@ use super::modal;
 use crate::input;
 use crate::keymap;
 use crate::theme;
-use kimun_notes::logic::file_ops::path_at_or_below;
 
 /// The menu's element id, for tests.
 pub(crate) const NOTE_MENU_ID: &str = "note-menu";
@@ -620,7 +619,7 @@ impl Workspace {
             open.view
                 .read(cx)
                 .target()
-                .is_some_and(|note| path_at_or_below(note, path))
+                .is_some_and(|note| note.is_at_or_below(path))
         });
         if stale {
             self.forget_note_menu(cx);

@@ -8,7 +8,7 @@ use crate::error::VaultError;
 use crate::nfs::VaultPath;
 use crate::note::properties::NoteProperties;
 use crate::note::{rendered_span, FrontmatterFormat, PropertyInput, RenderedMatch};
-use crate::vault_wiki::is_wiki_page_of;
+use crate::wiki::is_wiki_page_of;
 use crate::{NoteVault, RegroupPlan};
 
 /// One change to the vault that the user confirmed.
@@ -110,7 +110,7 @@ impl NoteVault {
     /// Runs `action` as an automated edit; see [`Self::automated`]. After a
     /// successful run, a wiki page the action created or changed gets a
     /// `generated` map with `actor` and the current time, and the wiki's
-    /// index files are refreshed when the change touched the wiki. The
+    /// index notes are refreshed when the change touched the wiki. The
     /// action has already been applied by then, so a failure of either step
     /// is logged and does not fail it: `wiki check` reports what is stale.
     pub async fn apply_action(&self, action: &VaultAction, actor: &str) -> Result<(), VaultError> {

@@ -102,3 +102,13 @@ Before this amendment, a move of the sources folder left `.kimun/wiki.toml` nami
 8. **Automated renames keep their rules.** Source protection still refuses an automated move of the sources folder. An automated rename of the log or the schema note, or of a wiki folder that does not hold the sources folder, updates the declaration too. Only the apps show the notice. (Plan decision 15.)
 
 A vault with no declaration, or with one that does not parse, behaves as before.
+
+## Amendment, 2026-12-03: review fixes
+
+A review of the OKF work found three gaps. The plan is `design/plans/2026-12-03-okf-review-fixes-plan.md`.
+
+1. **A source attachment follows a rename.** A rename or a move of one attachment in the sources folder, such as a PDF or an image, rewrites the `resource` entries of the wiki pages that cite it. It uses the same scan, rewrite, lock, backup and index rules as a folder move.
+2. **A hand-written index note gets a backup.** Before an index run replaces or removes an existing `index.md`, core backs it up. A file with the exact shape that Kimün writes gets no backup. The vault's backup switch still applies. This narrows the rule that no backup is made of a generated file.
+3. **One function decides what a wiki page is.** The regroup and the implicit properties of the search index both call it. The search index no longer tags the declared log note or schema note as `kind = wiki`.
+
+The wiki's `index.md` notes are called index notes, because "Index file" names the search database.

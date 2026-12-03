@@ -8,7 +8,7 @@ use crate::nfs::wiki_declaration::write_wiki_declaration;
 use crate::nfs::VaultPath;
 use crate::note::properties::NoteProperties;
 use crate::note::FrontmatterFormat;
-use crate::wiki_okf::{read_generated, read_sources, OkfSource};
+use crate::wiki_okf::{read_generated, read_sources, SourceEntry};
 use crate::{NoteVault, VaultAction, VaultConfig, WikiDeclaration};
 use tempfile::TempDir;
 
@@ -37,7 +37,7 @@ async fn text(vault: &NoteVault, path: &str) -> String {
     vault.get_note_text(&VaultPath::new(path)).await.unwrap()
 }
 
-async fn sources_of(vault: &NoteVault, path: &str) -> Vec<OkfSource> {
+async fn sources_of(vault: &NoteVault, path: &str) -> Vec<SourceEntry> {
     let text = text(vault, path).await;
     let node = NoteProperties::new(&text, FrontmatterFormat::Yaml)
         .node("sources")
@@ -45,8 +45,8 @@ async fn sources_of(vault: &NoteVault, path: &str) -> Vec<OkfSource> {
     read_sources(&node).unwrap()
 }
 
-fn source(resource: &str, id: &str) -> OkfSource {
-    OkfSource {
+fn source(resource: &str, id: &str) -> SourceEntry {
+    SourceEntry {
         resource: Some(resource.to_string()),
         id: Some(id.to_string()),
     }

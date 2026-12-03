@@ -304,7 +304,6 @@ impl NoteIndex {
             ImplicitProps {
                 journal: VaultPath::new(crate::DEFAULT_JOURNAL_PATH),
                 wiki: None,
-                sources: None,
             },
         )
         .await

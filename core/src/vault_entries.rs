@@ -5,9 +5,8 @@
 
 use crate::error::VaultError;
 use crate::nfs::{self, pinned_notes, VaultPath};
-use crate::note::NoteDetails;
 use crate::note_rename::{rename_dest_err, NoteRename};
-use crate::vault_wiki::checked_declaration_move;
+use crate::vault_wiki_moves::checked_declaration_move;
 use crate::{EntryKind, NoteVault, RenameOutcome};
 
 impl NoteVault {
@@ -150,29 +149,13 @@ impl NoteVault {
         let declaration = self.declaration_for_rename().await;
         let moved = checked_declaration_move(declaration.as_ref(), &from, &to)?;
 
-        // A first pass finds the notes whose `sources` change. They are
-        // locked at their old and new paths for the rest of the move, read
-        // again under the locks, and backed up before the move, so a failed
-        // backup aborts cleanly (fail-closed).
+        // The notes whose `sources` change are locked at their old and new
+        // paths for the rest of the move, and backed up before it, so a
+        // failed backup aborts cleanly (fail-closed).
         let candidates = self
             .folder_source_candidates(declaration.as_ref(), &from, &to)
             .await;
-        let changing: Vec<(VaultPath, VaultPath)> = self
-            .folder_source_rewrites(&from, &to, &candidates)
-            .await
-            .into_iter()
-            .map(|(old, new, _)| (old, new))
-            .collect();
-        let _guards = self
-            .note_locks
-            .lock_notes(changing.iter().flat_map(|(old, new)| [old, new]))
-            .await;
-        let rewrites = self.folder_source_rewrites(&from, &to, &changing).await;
-        if self.backup {
-            for (old, _, _) in &rewrites {
-                nfs::backup_note(self.workspace_path(), old).await?;
-            }
-        }
+        let rewrites = self.lock_source_rewrites(&from, &to, &candidates).await?;
 
         nfs::rename_directory(self.workspace_path(), &from, &to)
             .await
@@ -188,25 +171,11 @@ impl NoteVault {
 
         // Written before the index moves, so a failed index update leaves
         // the files right. Each one is best-effort: the folder has moved.
-        let mut written = Vec::with_capacity(rewrites.len());
-        for (_, new, text) in rewrites {
-            match nfs::save_note(self.workspace_path(), &new, &text).await {
-                Ok(saved) => written.push((new, saved)),
-                Err(e) => log::warn!("wiki: could not rewrite the sources of {new}: {e}"),
-            }
-        }
+        let written = self.save_source_rewrites(rewrites).await;
 
         self.index.rename_directory(&from, &to).await?;
 
-        for (path, (entry, text)) in written {
-            if let Err(e) = self
-                .index
-                .save_note(&entry, &NoteDetails::new(&path, text))
-                .await
-            {
-                log::warn!("wiki: could not index the rewritten sources of {path}: {e}");
-            }
-        }
+        self.index_source_rewrites(written).await;
 
         Ok(outcome)
     }
@@ -237,8 +206,10 @@ impl NoteVault {
     /// Renames or moves the entry at `from` to `to`, dispatching on `from`'s
     /// [`EntryKind`]: a note (rewrites backlinks), a directory (reindexes the
     /// notes beneath it), or an attachment (plain file rename — references to it
-    /// are not rewritten). A move is just a cross-directory rename. The one door
-    /// the UI uses to rename or move any entry without classifying it itself.
+    /// are not rewritten, except the `sources` entries of wiki pages that cite
+    /// it, see [`Self::rename_attachment`]). A move is just a cross-directory
+    /// rename. The one door the UI uses to rename or move any entry without
+    /// classifying it itself.
     ///
     /// When the move takes a folder or note that `.kimun/wiki.toml`
     /// declares, the declaration follows it, and the [`RenameOutcome`] names

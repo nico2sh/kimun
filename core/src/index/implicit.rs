@@ -8,6 +8,8 @@ use crate::error::DBError;
 use crate::nfs::VaultPath;
 use crate::note::properties::PropertySet;
 use crate::note::PropertyValue;
+use crate::wiki::is_wiki_page_of;
+use crate::WikiDeclaration;
 
 /// The vault layout that gives a note its implicit properties: `date` for a
 /// journal entry, and `kind` (`journal`, `wiki` or `free`). The index stores
@@ -15,26 +17,21 @@ use crate::note::PropertyValue;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ImplicitProps {
     pub(crate) journal: VaultPath,
-    pub(crate) wiki: Option<VaultPath>,
-    /// The sources folder. A note under it is never a wiki page, even when
-    /// the folder sits inside the wiki folder.
-    pub(crate) sources: Option<VaultPath>,
+    /// The valid wiki declaration, if the vault has one. It decides which
+    /// notes are wiki pages.
+    pub(crate) wiki: Option<WikiDeclaration>,
 }
 
 impl ImplicitProps {
-    /// Whether the note is a wiki page. A wiki page carries its card in its
-    /// frontmatter, so the index ignores a card file for it. A note under
-    /// the sources folder and a generated `index` or `log` note are not
-    /// wiki pages.
+    /// Whether the note is a wiki page, by the one rule of
+    /// [`is_wiki_page_of`]. A wiki page carries its card in its frontmatter,
+    /// so the index ignores a card file for it. A note under the sources
+    /// folder, the declared log and schema notes, and a generated `index` or
+    /// `log` note are not wiki pages.
     pub(crate) fn is_wiki_page(&self, note_path: &VaultPath) -> bool {
         self.wiki
             .as_ref()
-            .is_some_and(|w| w.is_ancestor_of(note_path))
-            && !self
-                .sources
-                .as_ref()
-                .is_some_and(|s| s.is_ancestor_of(note_path))
-            && !crate::wiki_okf::is_reserved_note(note_path)
+            .is_some_and(|d| is_wiki_page_of(d, note_path))
     }
 
     /// The day of a journal entry: a `YYYY-MM-DD` note directly under the
@@ -43,7 +40,7 @@ impl ImplicitProps {
         crate::vault_journal::journal_date_in(&self.journal, note_path)
     }
 
-    /// `wiki` under the wiki folder, else `journal` for a journal entry, else
+    /// `wiki` for a wiki page, else `journal` for a journal entry, else
     /// `free`.
     fn kind(&self, note_path: &VaultPath) -> &'static str {
         if self.is_wiki_page(note_path) {
@@ -55,14 +52,20 @@ impl ImplicitProps {
         }
     }
 
-    /// The three folders as one string. `\x1f` cannot appear in a vault path.
+    /// The layout as one string. `\x1f` cannot appear in a vault path. A
+    /// vault without a wiki gives the text it gave before the log and schema
+    /// notes counted, so its index is not rebuilt for them.
     pub(super) fn fingerprint(&self) -> String {
-        let text = |p: &Option<VaultPath>| p.as_ref().map(|p| p.to_string()).unwrap_or_default();
+        let Some(d) = &self.wiki else {
+            return format!("{}\x1f\x1f", self.journal);
+        };
         format!(
-            "{}\x1f{}\x1f{}",
+            "{}\x1f{}\x1f{}\x1f{}\x1f{}",
             self.journal,
-            text(&self.wiki),
-            text(&self.sources)
+            d.wiki_path(),
+            d.sources_path(),
+            d.log_path(),
+            d.schema_path()
         )
     }
 

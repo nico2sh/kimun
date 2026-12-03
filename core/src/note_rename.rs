@@ -365,7 +365,9 @@ impl Prepared<'_> {
         let text = nfs::load_note(workspace_path, &to).await?;
         let (mut updated, mut changed) =
             note::replace_note_links(&text, &from, &from, &to, &namesakes);
-        if let Some(moved) = crate::wiki_okf::move_sources(&updated, &from, &to) {
+        // LF first, as for the victims: the frontmatter edit reads LF text.
+        // The save puts the note's own endings back.
+        if let Some(moved) = crate::wiki_okf::move_sources(&nfs::to_lf(&updated), &from, &to) {
             updated = moved;
             changed = true;
         }

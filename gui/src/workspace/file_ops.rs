@@ -16,7 +16,7 @@
 //!
 //! - **Followed.** A rename or move of the note, or of a folder holding it:
 //!   the session retargets to where the note went (the same place under the
-//!   new folder, `file_ops::relocated`) and reloads it clean from there (a
+//!   new folder, `VaultPath::relocated`) and reloads it clean from there (a
 //!   note rename may rewrite its self-links). The editor stays; the Footer,
 //!   the FILES marker and the counts follow. Every group holding the note
 //!   follows it, in any tab (ADR-0058).
@@ -37,7 +37,7 @@
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::{App, AppContext as _, ClickEvent, Context, ParentElement as _, Window};
 use kimun_core::nfs::VaultPath;
-use kimun_notes::logic::file_ops::{self, MoveReport, path_at_or_below, relocated};
+use kimun_notes::logic::file_ops::{self, MoveReport};
 use kimun_notes::logic::layout_tree::GroupId;
 use kimun_notes::logic::message::FileOp;
 use kimun_notes::logic::nav::DrawerView;
@@ -550,7 +550,7 @@ impl Workspace {
     }
 
     /// The notes at or below `from` were renamed or moved to `to`: every
-    /// group holding one follows it to where it went ([`relocated`]) once
+    /// group holding one follows it to where it went (`VaultPath::relocated`) once
     /// its read lands ([`Self::file_op_retargeted`]). Returns those reads;
     /// no group changes until then. A background save still aimed at the
     /// old path is aborted.
@@ -569,11 +569,7 @@ impl Workspace {
             let Some(host) = self.host_in_mut(group) else {
                 continue;
             };
-            let Some(new) = host
-                .note
-                .as_ref()
-                .and_then(|note| relocated(note, from, to))
-            else {
+            let Some(new) = host.note.as_ref().and_then(|note| note.relocated(from, to)) else {
                 continue;
             };
             let at = host.session.path().clone();
@@ -595,7 +591,7 @@ impl Workspace {
     pub(crate) fn note_deleted(&mut self, path: &VaultPath, cx: &mut Context<Self>) -> bool {
         self.forget_note_menu_under(path, cx);
         self.forget_link_menu_under(path, cx);
-        self.empty_groups_where(|note| path_at_or_below(note, path), cx)
+        self.empty_groups_where(|note| note.is_at_or_below(path), cx)
     }
 
     /// Empty every group whose note matches `gone` ([`Self::empty_group`]);

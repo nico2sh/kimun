@@ -710,6 +710,47 @@ impl VaultPath {
             && other.slices.starts_with(&self.slices)
     }
 
+    /// Whether this path is `folder` itself or lies below it. This is what a
+    /// rename, move or delete of `folder` touches. Like [`is_like`] and
+    /// [`is_ancestor_of`], it compares whole components, ignores whether each
+    /// path is absolute or relative, and ignores case. So `/wiki2/a.md` is not
+    /// at or below `/wiki`.
+    ///
+    /// ```
+    /// use kimun_core::nfs::VaultPath;
+    /// let folder = VaultPath::new("/wiki");
+    /// assert!(VaultPath::new("wiki").is_at_or_below(&folder));
+    /// assert!(VaultPath::new("/Wiki/a.md").is_at_or_below(&folder));
+    /// assert!(!VaultPath::new("/wiki2/a.md").is_at_or_below(&folder));
+    /// ```
+    ///
+    /// [`is_like`]: VaultPath::is_like
+    /// [`is_ancestor_of`]: VaultPath::is_ancestor_of
+    pub fn is_at_or_below(&self, folder: &VaultPath) -> bool {
+        self.is_like(folder) || folder.is_ancestor_of(self)
+    }
+
+    /// Where this path lands when `from` moves or is renamed to `to`. It is
+    /// `to` when this path is `from`. It is the same place below `to` when
+    /// `from` is a folder that holds this path. It is `None` when the move
+    /// does not affect this path. The match is by whole components and
+    /// ignores case and the absolute or relative spelling.
+    ///
+    /// ```
+    /// use kimun_core::nfs::VaultPath;
+    /// let (from, to) = (VaultPath::new("/a"), VaultPath::new("/b/c"));
+    /// assert_eq!(VaultPath::new("/a/n.md").relocated(&from, &to), Some(VaultPath::new("/b/c/n.md")));
+    /// assert_eq!(VaultPath::new("/ab/n.md").relocated(&from, &to), None);
+    /// ```
+    pub fn relocated(&self, from: &VaultPath, to: &VaultPath) -> Option<VaultPath> {
+        if self.is_like(from) {
+            return Some(to.clone());
+        }
+        // `from` is a proper prefix of `self`: what is left is plain components.
+        from.is_ancestor_of(self)
+            .then(|| to.append(&self.get_relative_to(from)))
+    }
+
     /// Whether `suffix`'s components are the tail of this path's, compared
     /// slice by slice after [`flatten`]ing both — never as a string suffix, so
     /// `work/dup.md` ends `/a/work/dup.md` but not `/notwork/dup.md`.
@@ -1563,6 +1604,59 @@ mod tests {
         let b = VaultPath::new("/projects/note.md");
         assert_eq!(a, b);
         assert_eq!(a.to_string(), "/projects/note.md");
+    }
+
+    // --- is_at_or_below / relocated ---
+
+    #[test]
+    fn is_at_or_below_covers_the_folder_below_it_and_not_a_longer_sibling() {
+        let wiki = VaultPath::new("/wiki");
+        assert!(VaultPath::new("/wiki").is_at_or_below(&wiki));
+        assert!(VaultPath::new("/wiki/a/b.md").is_at_or_below(&wiki));
+        assert!(!VaultPath::new("/wiki2").is_at_or_below(&wiki));
+        assert!(!VaultPath::new("/wiki2/a.md").is_at_or_below(&wiki));
+        assert!(!VaultPath::new("/other.md").is_at_or_below(&wiki));
+        assert!(!wiki.is_at_or_below(&VaultPath::new("/wiki/a")));
+    }
+
+    #[test]
+    fn is_at_or_below_ignores_case_and_absolute_spelling() {
+        assert!(VaultPath::new("WIKI/A.md").is_at_or_below(&VaultPath::new("/wiki")));
+        assert!(VaultPath::new("/wiki/a.md").is_at_or_below(&VaultPath::new("Wiki")));
+        assert!(VaultPath::new("/a.md").is_at_or_below(&VaultPath::root()));
+    }
+
+    #[test]
+    fn relocated_maps_a_moved_note() {
+        let (from, to) = (VaultPath::new("/a/n.md"), VaultPath::new("/b/m.md"));
+        assert_eq!(from.relocated(&from, &to), Some(to.clone()));
+        assert_eq!(
+            VaultPath::new("/A/N.md").relocated(&from, &to),
+            Some(to.clone())
+        );
+        assert_eq!(VaultPath::new("/a/other.md").relocated(&from, &to), None);
+    }
+
+    #[test]
+    fn relocated_maps_a_moved_folder_and_what_it_holds() {
+        let (from, to) = (VaultPath::new("/a"), VaultPath::new("/b/c"));
+        assert_eq!(from.relocated(&from, &to), Some(to.clone()));
+        assert_eq!(
+            VaultPath::new("/a/x/n.md").relocated(&from, &to),
+            Some(VaultPath::new("/b/c/x/n.md"))
+        );
+        assert_eq!(
+            VaultPath::new("A/n.md").relocated(&VaultPath::new("/a"), &to),
+            Some(VaultPath::new("/b/c/n.md"))
+        );
+    }
+
+    #[test]
+    fn relocated_gives_none_for_a_sibling_with_a_longer_name_or_a_parent() {
+        let (from, to) = (VaultPath::new("/wiki"), VaultPath::new("/w"));
+        assert_eq!(VaultPath::new("/wiki2/a.md").relocated(&from, &to), None);
+        assert_eq!(VaultPath::new("/wiki2").relocated(&from, &to), None);
+        assert_eq!(VaultPath::root().relocated(&from, &to), None);
     }
 
     // --- is_ancestor_of ---

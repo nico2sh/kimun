@@ -350,7 +350,7 @@ async fn wiki_index_writes_and_then_reports_up_to_date() {
     );
     let second = f.kimun(&["wiki", "index"]);
     assert_eq!(second.status.code(), Some(0));
-    assert_eq!(stdout(&second), "The index files are up to date.\n");
+    assert_eq!(stdout(&second), "The index notes are up to date.\n");
     let json = f.kimun(&["wiki", "index", "--format", "json"]);
     let v: serde_json::Value = serde_json::from_str(&stdout(&json)).unwrap();
     assert_eq!(v["written"].as_array().unwrap().len(), 0);

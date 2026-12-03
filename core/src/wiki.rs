@@ -1,11 +1,13 @@
 //! Wiki mode: public types and pure helpers. The vault operations live in
-//! `vault_wiki.rs`.
+//! `vault_wiki.rs`, `vault_wiki_index.rs`, `vault_regroup.rs` and
+//! `vault_wiki_moves.rs`.
 
 use crate::nfs;
 use crate::nfs::wiki_declaration::{PROP_DESCRIPTION, PROP_GENERATED, PROP_SOURCES, PROP_TYPE};
 use crate::nfs::VaultPath;
 use crate::note::text_below_frontmatter;
-use crate::WikiDeclaration;
+use crate::wiki_okf::is_reserved_note;
+use crate::{DeclarationChange, WikiDeclaration};
 
 /// The hash of a note's body: the text below the frontmatter block, with LF
 /// line endings, as 16 lower-case hex digits. The frontmatter is left out so
@@ -136,11 +138,11 @@ pub struct SkippedSource {
 /// What `wiki index` changed.
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize)]
 pub struct WikiIndexReport {
-    /// The index files it created or rewrote, sorted by path.
+    /// The index notes it created or rewrote, sorted by path.
     pub written: Vec<VaultPath>,
-    /// The index files it deleted from folders with no pages, sorted by path.
+    /// The index notes it deleted from folders with no pages, sorted by path.
     pub removed: Vec<VaultPath>,
-    /// How many index files already had the right text.
+    /// How many index notes already had the right text.
     pub unchanged: usize,
 }
 
@@ -162,6 +164,40 @@ pub fn split_parent_target(group_page: &VaultPath) -> VaultPath {
     regroup_target(&folder.get_parent_path().0, group_page)
 }
 
+/// The direct child folder of `wiki` that holds `page`, or `wiki` for a page
+/// at the top.
+pub(crate) fn group_folder_of(wiki: &VaultPath, page: &VaultPath) -> VaultPath {
+    let depth = wiki.get_slices().len();
+    let slices = page.get_slices();
+    if slices.len() > depth + 1 {
+        wiki.append(&VaultPath::new(&slices[depth]))
+    } else {
+        wiki.clone()
+    }
+}
+
+/// Whether `page` is the group page of a direct child folder `f` of `wiki`,
+/// that is `<wiki>/<f>/<f>`.
+pub(crate) fn is_group_page(wiki: &VaultPath, page: &VaultPath) -> bool {
+    let folder = group_folder_of(wiki, page);
+    !folder.is_like(wiki) && page.is_like(&group_page_path(&folder))
+}
+
+/// Whether `path` is a page of the wiki that `d` declares: a note under the
+/// wiki folder that is not the declared log or schema note, not under the
+/// sources folder, and not an `index` or `log` note. It reads the
+/// declaration, not the index, so it also holds for a wiki declared after
+/// the vault was opened.
+pub(crate) fn is_wiki_page_of(d: &WikiDeclaration, path: &VaultPath) -> bool {
+    let path = path.flatten().absolute();
+    path.is_note()
+        && d.wiki_path().is_ancestor_of(&path)
+        && !path.is_like(&d.log_path())
+        && !path.is_like(&d.schema_path())
+        && !d.sources_path().is_ancestor_of(&path)
+        && !is_reserved_note(&path)
+}
+
 /// The most pages a catalogue lists before it turns into an overview.
 pub const CATALOGUE_CAP: usize = 200;
 /// The most characters of a description in the catalogue. A longer one is cut
@@ -169,6 +205,17 @@ pub const CATALOGUE_CAP: usize = 200;
 pub const CATALOGUE_DESCRIPTION_CHARS: usize = 200;
 /// How many page titles an overview shows for a group with no description.
 pub const OVERVIEW_SAMPLE_TITLES: usize = 5;
+
+/// `text`, or its first characters and `...` when it has more than `max`
+/// characters, so the result has at most `max`. The cut is on a character
+/// boundary.
+pub(crate) fn cut_text(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let kept: String = text.chars().take(max.saturating_sub(3)).collect();
+    format!("{kept}...")
+}
 
 /// One page in the wiki catalogue.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -254,47 +301,6 @@ pub struct WikiInitReport {
     pub entries: Vec<WikiInitEntry>,
 }
 
-/// A path that `.kimun/wiki.toml` declares. The variants sort in the order
-/// the declaration lists them: sources, wiki, log, schema.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum WikiDeclarationKey {
-    /// The sources folder.
-    Sources,
-    /// The wiki folder.
-    Wiki,
-    /// The log note.
-    Log,
-    /// The schema note.
-    Schema,
-}
-
-impl WikiDeclarationKey {
-    /// The key as `.kimun/wiki.toml` spells it.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Sources => "sources",
-            Self::Wiki => "wiki",
-            Self::Log => "log",
-            Self::Schema => "schema",
-        }
-    }
-}
-
-impl std::fmt::Display for WikiDeclarationKey {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-/// One declared path that a rename changed in `.kimun/wiki.toml`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DeclarationChange {
-    /// The key that changed.
-    pub key: WikiDeclarationKey,
-    /// Its new path. Its text is what the file now holds.
-    pub path: VaultPath,
-}
-
 /// What [`NoteVault::rename_entry`](crate::NoteVault::rename_entry) changed
 /// beyond the move itself.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -351,7 +357,7 @@ pub enum WikiRule {
     SourcesOutsideWiki,
     /// The declared log note has another name than `log`.
     LogName,
-    /// An index file does not match the pages, is missing, or sits in a
+    /// An index note does not match the pages, is missing, or sits in a
     /// folder with no pages.
     StaleIndex,
 }
@@ -472,7 +478,7 @@ const PAGE_KEYS: [(&str, &str); 9] = [
     ),
     (
         PROP_DESCRIPTION,
-        "- `description` is one sentence that says what the page covers. The index files and the catalogue show it. Keep it under 200 characters.",
+        "- `description` is one sentence that says what the page covers. The index notes and the catalogue show it. Keep it under 200 characters.",
     ),
     ("tags", "- `tags` is a list of short labels."),
     (
@@ -661,13 +667,13 @@ The log is `{log}`. Add one entry to it for each piece of work.
 * Ingest of [Wozniak on SuperMemo]({log_source}). Created [spaced repetition]({log_page}). Reviews at growing intervals beat cramming.
 ```
 
-## Index files
+## Index notes
 
 Kimün writes an `index.md` file in `{wiki}` and in each of its subfolders that holds pages.
 Each one lists the pages of its folder with their descriptions, and its subfolders.
 To find pages without Kimün, start at the `index.md` file of `{wiki}`.
 Never create or edit an `index.md` file yourself.
-Kimün rewrites the index files after each change that its MCP tools or Ask make. Other changes leave the index files as they were. If you change pages with the command line or another tool, run `kimun wiki index` at the end of your work, or call the `wiki_index` tool.
+Kimün rewrites the index notes after each change that its MCP tools or Ask make. Other changes leave the index notes as they were. If you change pages with the command line or another tool, run `kimun wiki index` at the end of your work, or call the `wiki_index` tool.
 
 ## Ingest
 

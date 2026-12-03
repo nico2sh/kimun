@@ -100,7 +100,7 @@ You can use `=`, `!=`, `<`, `<=`, `>`, and `>=`.
 Every note also has two properties that you do not write:
 
 - `date` is the day of a journal entry, taken from its file name. `%date>=2026-03-01` finds the entries from March 2026 on. A `date` that you write in the note replaces it.
-- `kind` is `journal` for a journal entry, `wiki` for a note in your wiki folder, and `free` for any other note. `%kind=journal` finds the journal entries.
+- `kind` is `journal` for a journal entry, `wiki` for a wiki page in your wiki folder, and `free` for any other note. The log note and the schema note of the wiki are not wiki pages, so their `kind` is `free`. `%kind=journal` finds the journal entries.
 
 ## Links
 

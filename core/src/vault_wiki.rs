@@ -1,36 +1,44 @@
 //! Wiki mode on [`NoteVault`]. This file reads the declaration in
-//! `.kimun/wiki.toml`. It also holds the four wiki operations: init, stamp,
-//! catalogue and check. The public types and pure helpers are in `wiki.rs`.
+//! `.kimun/wiki.toml`. It holds the wiki operations: init and configure,
+//! save and stamp of sources, the catalogue, the check with its page rules,
+//! and the page edits that Ask and the MCP tools make (cite a source, add a
+//! log entry, set `generated`). It also lists the wiki pages and the notes
+//! and files under a folder for the other wiki modules.
+//!
+//! The other wiki code lives next to it. The public types and pure helpers
+//! are in `wiki.rs`, and the OKF page model is in `wiki_okf.rs`. The index
+//! notes are in `vault_wiki_index.rs`, the regroup is in `vault_regroup.rs`,
+//! and what a move changes in a wiki is in `vault_wiki_moves.rs`.
 
 use std::collections::{BTreeMap, HashSet};
 
 use crate::error::{FSError, VaultError};
 use crate::nfs::wiki_declaration::{
-    self, PROP_DESCRIPTION, PROP_GENERATED, PROP_SOURCES, PROP_TYPE,
+    self, PROP_DESCRIPTION, PROP_GENERATED, PROP_SOURCES, PROP_TYPE, WIKI_DECLARATION_LABEL,
 };
 use crate::nfs::{self, VaultPath};
 use crate::note::content_extractor::wikilink_targets;
-use crate::note::link_target::percent_decode;
 use crate::note::properties::{FrontmatterError, NoteProperties, YamlNode};
 use crate::note::property_keys_match;
 use crate::note::{FrontmatterFormat, LinkType, NoteDetails, PropertyEntry, PropertyValue};
 use crate::wiki::{
-    body_hash, clip_title, log_template, schema_template, source_slug, with_heading,
-    with_log_entry, CATALOGUE_CAP, CATALOGUE_DESCRIPTION_CHARS, OVERVIEW_SAMPLE_TITLES, SOURCE_URL,
+    body_hash, clip_title, cut_text, group_folder_of, is_group_page, is_wiki_page_of, log_template,
+    schema_template, source_slug, with_heading, with_log_entry, CATALOGUE_CAP,
+    CATALOGUE_DESCRIPTION_CHARS, OVERVIEW_SAMPLE_TITLES, SOURCE_URL,
 };
 use crate::wiki_okf::{
     generated_node, has_uri_scheme, is_reserved_note, is_stale, okf_link_path, page_title,
-    read_generated, read_sources, resolve_resource, source_id, GeneratedAt, INDEX_NOTE, LOG_NOTE,
+    read_generated, read_sources, resolve_resource, source_id, value_of, GeneratedAt, INDEX_NOTE,
+    LOG_NOTE,
 };
 use crate::{
-    Catalogue, CatalogueEntry, CatalogueGroup, CatalogueView, DeclarationChange, LinkResolution,
-    NoteVault, RenameOutcome, ResultType, SaveSourceRequest, SkippedSource, StampReport,
-    VaultBrowseOptionsBuilder, WikiDeclaration, WikiDeclarationKey, WikiFinding, WikiInitEntry,
-    WikiInitOptions, WikiInitReport, WikiReport, WikiRule,
+    Catalogue, CatalogueEntry, CatalogueGroup, CatalogueView, LinkResolution, NoteVault,
+    ResultType, SaveSourceRequest, SkippedSource, StampReport, VaultBrowseOptionsBuilder,
+    WikiDeclaration, WikiFinding, WikiInitEntry, WikiInitOptions, WikiInitReport, WikiReport,
+    WikiRule,
 };
 
 const CONTENT_HASH: &str = "content_hash";
-const DECLARATION_LABEL: &str = ".kimun/wiki.toml";
 const INGESTED_AT: &str = "ingested_at";
 const CONTENT_TYPE: &str = "content_type";
 
@@ -54,12 +62,12 @@ impl NoteVault {
     }
 
     /// Sets up a wiki. It never overwrites a note it did not generate, with
-    /// one exception: it rewrites the index files, the root `index.md` too,
+    /// one exception: it rewrites the index notes, the root `index.md` too,
     /// and backs up each existing one first. When a declaration exists, it
     /// keeps it, ignores `options`, and creates only the folders and notes the
     /// declaration names that are missing. Otherwise it checks the new
     /// declaration, writes it, and creates the two folders, the schema note
-    /// and the log note. Either way it then writes the index files, so a new
+    /// and the log note. Either way it then writes the index notes, so a new
     /// wiki starts with its root `index.md`.
     pub async fn wiki_init(&self, options: WikiInitOptions) -> Result<WikiInitReport, VaultError> {
         self.wiki_init_on(options, chrono::Local::now().date_naive())
@@ -76,7 +84,7 @@ impl NoteVault {
         let declaration = match self.wiki_declaration().await? {
             Some(d) => {
                 report.entries.push(WikiInitEntry {
-                    what: DECLARATION_LABEL.to_string(),
+                    what: WIKI_DECLARATION_LABEL.to_string(),
                     created: false,
                 });
                 d
@@ -90,7 +98,7 @@ impl NoteVault {
                 d.validate().map_err(invalid)?;
                 wiki_declaration::write_wiki_declaration(self.workspace_path(), &d).await?;
                 report.entries.push(WikiInitEntry {
-                    what: DECLARATION_LABEL.to_string(),
+                    what: WIKI_DECLARATION_LABEL.to_string(),
                     created: true,
                 });
                 d
@@ -107,7 +115,7 @@ impl NoteVault {
     /// and notes that are missing, and writes `.kimun/wiki.toml` last. It
     /// never reads the old file, so a broken file can be replaced. It never
     /// moves, renames or deletes a folder or a note, except that it rewrites
-    /// the index files as [`Self::wiki_init`] does, with a backup of each
+    /// the index notes as [`Self::wiki_init`] does, with a backup of each
     /// existing one. When a step fails, the old file is not changed.
     pub async fn wiki_configure(
         &self,
@@ -137,7 +145,7 @@ impl NoteVault {
     /// Creates the sources and wiki folders and the schema and log notes
     /// that are missing, and adds one report entry for each. It keeps what
     /// exists. `create_note` makes the parent folder of a note. Then it
-    /// writes the index files and adds one entry for the root index.
+    /// writes the index notes and adds one entry for the root index.
     async fn ensure_wiki_layout(
         &self,
         declaration: &WikiDeclaration,
@@ -178,7 +186,7 @@ impl NoteVault {
             });
         }
         // The root index makes the new wiki a conformant OKF bundle at once.
-        let index = self.write_index_files(declaration, true).await?;
+        let index = self.write_index_notes(declaration, true).await?;
         let root = declaration
             .wiki_path()
             .append(&VaultPath::note_path_from(INDEX_NOTE));
@@ -252,9 +260,10 @@ impl NoteVault {
     /// that already have a `content_hash` are left alone. A source whose
     /// frontmatter does not parse is left alone and listed in `skipped`.
     pub async fn wiki_stamp(&self) -> Result<StampReport, VaultError> {
-        // The local day, not the UTC day. An agent writes `updated` with the
-        // local date. A UTC date can be one day ahead in the evening west of
-        // UTC, and then every page that cites the source looks stale.
+        // The local day, not the UTC day. The stale page rule compares
+        // `ingested_at` with the local day of each page's `generated.at`. A
+        // UTC date can be one day ahead in the evening west of UTC, and then
+        // every page that cites the source looks stale.
         self.wiki_stamp_on(chrono::Local::now().date_naive()).await
     }
 
@@ -392,7 +401,7 @@ impl NoteVault {
     /// With a declaration, the declaration gets the sources folder and log
     /// name rules, the wiki pages get the orphan, link, wikilink, required
     /// property, `type`, `generated`, `sources` and stale page rules, the
-    /// sources get the `content_hash` rules, and the index files get the
+    /// sources get the `content_hash` rules, and the index notes get the
     /// stale index rule. Without one, every note outside the journal and
     /// inbox folders gets the orphan and link rules.
     /// Findings sort by rule, then by path.
@@ -452,7 +461,7 @@ impl NoteVault {
                     self.check_source(&path, &mut findings).await?;
                     notes_checked += 1;
                 }
-                self.check_index_files(d, &mut findings).await?;
+                self.check_index_notes(d, &mut findings).await?;
             }
             None => {
                 for path in self.notes_under(&VaultPath::root()).await? {
@@ -711,179 +720,6 @@ impl NoteVault {
         let mut pages = self.notes_under(&d.wiki_path()).await?;
         pages.retain(|p| is_wiki_page_of(d, p));
         Ok(pages)
-    }
-
-    /// The wiki pages whose text holds the file name of one of `sources`,
-    /// in any case, as written or after its `%XX` sequences are decoded the
-    /// way a `resource` is. These are the pages that may cite one of them.
-    /// It is a cheap filter before the frontmatter is parsed, so a page in
-    /// the list may still cite none. A page that cannot be read is left out,
-    /// and a page under `skip` is left out without being read.
-    pub(crate) async fn pages_naming_sources(
-        &self,
-        d: &WikiDeclaration,
-        sources: &[VaultPath],
-        skip: Option<&VaultPath>,
-    ) -> Result<Vec<VaultPath>, VaultError> {
-        let mut names: Vec<String> = sources
-            .iter()
-            .map(|source| source.get_name().to_lowercase())
-            .collect();
-        names.sort();
-        names.dedup();
-        if names.is_empty() {
-            return Ok(Vec::new());
-        }
-        let mut pages = Vec::new();
-        for page in self.wiki_pages(d).await? {
-            if skip.is_some_and(|folder| folder.is_ancestor_of(&page)) {
-                continue;
-            }
-            let Ok(text) = nfs::load_note(self.workspace_path(), &page).await else {
-                continue;
-            };
-            let plain = text.to_lowercase();
-            // Decoded line by line: one `%XX` that is not UTF-8 makes the
-            // decode give the raw text, and must not hide the other lines.
-            let decoded: String = text
-                .lines()
-                .map(|line| percent_decode(line).to_lowercase())
-                .collect::<Vec<_>>()
-                .join("\n");
-            let names_one =
-                |name: &String| plain.contains(name.as_str()) || decoded.contains(name.as_str());
-            if names.iter().any(names_one) {
-                pages.push(page);
-            }
-        }
-        Ok(pages)
-    }
-
-    /// The valid declaration a rename reads once, before it moves
-    /// anything. `None` when the vault has no declaration or its file does
-    /// not parse or breaks a rule: such a rename goes on as before.
-    pub(crate) async fn declaration_for_rename(&self) -> Option<WikiDeclaration> {
-        self.wiki_declaration().await.ok().flatten()
-    }
-
-    /// Writes `moved`, the declaration a rename made, after the move on
-    /// disk. A failed write is logged and gives an empty outcome: the
-    /// rename has happened, and `wiki check` shows the result.
-    pub(crate) async fn write_moved_declaration(
-        &self,
-        moved: Option<MovedDeclaration>,
-    ) -> RenameOutcome {
-        let Some((declaration, changes)) = moved else {
-            return RenameOutcome::default();
-        };
-        match wiki_declaration::write_wiki_declaration(self.workspace_path(), &declaration).await {
-            Ok(()) => RenameOutcome {
-                declaration_changes: changes,
-            },
-            Err(e) => {
-                log::warn!("wiki: could not update {DECLARATION_LABEL} after a move: {e}");
-                RenameOutcome::default()
-            }
-        }
-    }
-
-    /// The notes whose `sources` entries a move of the folder `from` to `to`
-    /// may change, each as its path before and after the move. These are
-    /// every note under `from`, and, when the folder can hold sources, the
-    /// wiki pages outside it that name one of the moved sources (notes and
-    /// attachments). Empty
-    /// when the vault has no valid declaration (`declaration` is `None`).
-    /// Never an error: a failed scan is logged and gives what it found, so
-    /// the move goes on.
-    pub(crate) async fn folder_source_candidates(
-        &self,
-        declaration: Option<&WikiDeclaration>,
-        from: &VaultPath,
-        to: &VaultPath,
-    ) -> Vec<(VaultPath, VaultPath)> {
-        let Some(d) = declaration else {
-            return Vec::new();
-        };
-        let (from, to) = (from.flatten().absolute(), to.flatten().absolute());
-        // Attachments too: a page may cite a PDF or an image.
-        let files = self.files_under(&from).await.unwrap_or_else(|e| {
-            log::warn!("wiki: could not list the files of a moved folder: {e}");
-            Vec::new()
-        });
-        let mut notes: Vec<(VaultPath, VaultPath)> = files
-            .iter()
-            .filter(|file| file.is_note())
-            .filter_map(|note| moved_by_folder(note, &from, &to).map(|n| (note.clone(), n)))
-            .collect();
-        let sources = d.sources_path().flatten().absolute();
-        let holds_sources = sources.is_like(&from)
-            || from.is_ancestor_of(&sources)
-            || sources.is_ancestor_of(&from);
-        if !holds_sources {
-            return notes;
-        }
-        let moved: Vec<VaultPath> = files
-            .into_iter()
-            .filter(|file| sources.is_ancestor_of(file))
-            .collect();
-        // The pages under `from` are in `notes` already, so the scan
-        // skips them without reading them.
-        match self.pages_naming_sources(d, &moved, Some(&from)).await {
-            Ok(pages) => notes.extend(pages.into_iter().map(|page| (page.clone(), page))),
-            Err(e) => log::warn!("wiki: could not scan the pages that cite moved sources: {e}"),
-        }
-        notes
-    }
-
-    /// The new text of each of `notes` (paths before and after a move of
-    /// the folder `from` to `to`) whose `sources` entries change, as the
-    /// path before, the path after and the text. A note that cannot be
-    /// read, has nothing to change, or whose frontmatter refuses the edit is
-    /// left out.
-    pub(crate) async fn folder_source_rewrites(
-        &self,
-        from: &VaultPath,
-        to: &VaultPath,
-        notes: &[(VaultPath, VaultPath)],
-    ) -> Vec<(VaultPath, VaultPath, String)> {
-        let (from, to) = (from.flatten().absolute(), to.flatten().absolute());
-        let moved = |target: &VaultPath| moved_by_folder(target, &from, &to);
-        let mut out = Vec::new();
-        for (old, new) in notes {
-            let Ok(text) = nfs::load_note(self.workspace_path(), old).await else {
-                continue;
-            };
-            if let Some(updated) =
-                crate::wiki_okf::retarget_sources(&nfs::to_lf(&text), old, new, moved)
-            {
-                out.push((old.clone(), new.clone(), updated));
-            }
-        }
-        out
-    }
-
-    /// The wiki pages a rename of the note `from` may have to rewrite, so
-    /// that their `sources` entries follow it. `None` when the rename moves
-    /// no source: the vault has no valid declaration (`declaration` is
-    /// `None`), or `from` lies outside the sources folder. Never an error: a
-    /// failed scan gives an empty list and the rename goes on.
-    pub(crate) async fn source_citing_pages(
-        &self,
-        declaration: Option<&WikiDeclaration>,
-        from: &VaultPath,
-    ) -> Option<Vec<VaultPath>> {
-        let declaration = declaration?;
-        let from = from.flatten().absolute();
-        if !from.is_note() || !declaration.sources_path().is_ancestor_of(&from) {
-            return None;
-        }
-        match self.pages_naming_sources(declaration, &[from], None).await {
-            Ok(pages) => Some(pages),
-            Err(e) => {
-                log::warn!("wiki: could not scan the pages that cite a renamed source: {e}");
-                Some(Vec::new())
-            }
-        }
     }
 
     /// Adds `source` to the `sources` list of `page`, as an entry with a
@@ -1187,36 +1023,9 @@ fn finding(rule: WikiRule, path: &VaultPath, message: String) -> WikiFinding {
     }
 }
 
-/// The value of property `key`, matched case-insensitively. A key with no
-/// value counts as absent.
-pub(crate) fn value_of<'a>(
-    properties: &'a [PropertyEntry],
-    key: &str,
-) -> Option<&'a PropertyValue> {
-    properties
-        .iter()
-        .find(|(k, _)| crate::note::property_keys_match(k, key))
-        .and_then(|(_, v)| v.as_ref())
-}
-
-/// Whether `path` is a page of the wiki that `d` declares: a note under the
-/// wiki folder that is not the declared log or schema note, not under the
-/// sources folder, and not an `index` or `log` note. It reads the
-/// declaration, not the index, so it also holds for a wiki declared after
-/// the vault was opened.
-pub(crate) fn is_wiki_page_of(d: &WikiDeclaration, path: &VaultPath) -> bool {
-    let path = path.flatten().absolute();
-    path.is_note()
-        && d.wiki_path().is_ancestor_of(&path)
-        && !path.is_like(&d.log_path())
-        && !path.is_like(&d.schema_path())
-        && !d.sources_path().is_ancestor_of(&path)
-        && !is_reserved_note(&path)
-}
-
 fn invalid(detail: String) -> VaultError {
     VaultError::InvalidWikiDeclaration {
-        message: format!("Invalid .kimun/wiki.toml: {detail}"),
+        message: format!("Invalid {WIKI_DECLARATION_LABEL}: {detail}"),
     }
 }
 
@@ -1226,36 +1035,6 @@ fn text_property(properties: &[PropertyEntry], key: &str) -> Option<String> {
         Some(PropertyValue::Text(t)) => Some(cut_text(t, CATALOGUE_DESCRIPTION_CHARS)),
         _ => None,
     }
-}
-
-/// `text`, or its first characters and `...` when it has more than `max`
-/// characters, so the result has at most `max`. The cut is on a character
-/// boundary.
-pub(crate) fn cut_text(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_string();
-    }
-    let kept: String = text.chars().take(max.saturating_sub(3)).collect();
-    format!("{kept}...")
-}
-
-/// The direct child folder of `wiki` that holds `page`, or `wiki` for a page
-/// at the top.
-pub(crate) fn group_folder_of(wiki: &VaultPath, page: &VaultPath) -> VaultPath {
-    let depth = wiki.get_slices().len();
-    let slices = page.get_slices();
-    if slices.len() > depth + 1 {
-        wiki.append(&VaultPath::new(&slices[depth]))
-    } else {
-        wiki.clone()
-    }
-}
-
-/// Whether `page` is the group page of a direct child folder `f` of `wiki`,
-/// that is `<wiki>/<f>/<f>`.
-pub(crate) fn is_group_page(wiki: &VaultPath, page: &VaultPath) -> bool {
-    let folder = group_folder_of(wiki, page);
-    !folder.is_like(wiki) && page.is_like(&crate::wiki::group_page_path(&folder))
 }
 
 /// The `type` rule: every page needs a non-empty `type`, whatever the
@@ -1352,7 +1131,7 @@ fn check_declaration(d: &WikiDeclaration, findings: &mut Vec<WikiFinding>) {
             WikiRule::SourcesOutsideWiki,
             &sources,
             format!(
-                "The sources folder is outside the wiki folder {wiki}, so a copy of the wiki folder does not hold its sources. Move the sources folder into {wiki} in Kimün, and Kimün updates {DECLARATION_LABEL}. If you move the files outside Kimün, change \"sources\" in {DECLARATION_LABEL} by hand."
+                "The sources folder is outside the wiki folder {wiki}, so a copy of the wiki folder does not hold its sources. Move the sources folder into {wiki} in Kimün, and Kimün updates {WIKI_DECLARATION_LABEL}. If you move the files outside Kimün, change \"sources\" in {WIKI_DECLARATION_LABEL} by hand."
             ),
         ));
     }
@@ -1361,86 +1140,8 @@ fn check_declaration(d: &WikiDeclaration, findings: &mut Vec<WikiFinding>) {
             WikiRule::LogName,
             &log,
             format!(
-                "OKF reserves the name log.md for the log. Rename the log note to log.md in Kimün, and Kimün updates {DECLARATION_LABEL}. If you rename the file outside Kimün, change \"log\" in {DECLARATION_LABEL} by hand."
+                "OKF reserves the name log.md for the log. Rename the log note to log.md in Kimün, and Kimün updates {WIKI_DECLARATION_LABEL}. If you rename the file outside Kimün, change \"log\" in {WIKI_DECLARATION_LABEL} by hand."
             ),
         ));
     }
-}
-
-/// Where `path` lands when the folder `from` moves to `to`: the same place
-/// below `to`. `None` when `path` is not `from` or below it.
-fn moved_by_folder(path: &VaultPath, from: &VaultPath, to: &VaultPath) -> Option<VaultPath> {
-    let path = path.flatten().absolute();
-    if path.is_like(from) {
-        return Some(to.clone());
-    }
-    from.is_ancestor_of(&path)
-        .then(|| to.append(&path.get_relative_to(from)).flatten().absolute())
-}
-
-/// A declaration after a move, and the keys the move changed with their
-/// new paths, in the order sources, wiki, log, schema.
-pub(crate) type MovedDeclaration = (WikiDeclaration, Vec<DeclarationChange>);
-
-/// `declaration` after a move of `from` to `to`, a folder or a note. A
-/// declared path that is `from` or lies below it moves with it, and its
-/// new text is the flat absolute form `wiki init` writes. The other paths
-/// keep their text. `None` when the move changes no declared path.
-pub(crate) fn declaration_after_move(
-    declaration: &WikiDeclaration,
-    from: &VaultPath,
-    to: &VaultPath,
-) -> Option<MovedDeclaration> {
-    let (from, to) = (from.flatten().absolute(), to.flatten().absolute());
-    let mut moved = declaration.clone();
-    let mut changes = Vec::new();
-    let fields = [
-        (
-            WikiDeclarationKey::Sources,
-            declaration.sources_path(),
-            &mut moved.sources,
-        ),
-        (
-            WikiDeclarationKey::Wiki,
-            declaration.wiki_path(),
-            &mut moved.wiki,
-        ),
-        (
-            WikiDeclarationKey::Log,
-            declaration.log_path(),
-            &mut moved.log,
-        ),
-        (
-            WikiDeclarationKey::Schema,
-            declaration.schema_path(),
-            &mut moved.schema,
-        ),
-    ];
-    for (key, path, text) in fields {
-        let new = moved_by_folder(&path, &from, &to).filter(|new| !new.is_like(&path));
-        if let Some(new) = new {
-            *text = new.to_string();
-            changes.push(DeclarationChange { key, path: new });
-        }
-    }
-    (!changes.is_empty()).then_some((moved, changes))
-}
-
-/// [`declaration_after_move`] on the declaration a rename read, checked
-/// with [`WikiDeclaration::validate`]. A move that would break the
-/// declaration is refused before anything changes on disk.
-pub(crate) fn checked_declaration_move(
-    declaration: Option<&WikiDeclaration>,
-    from: &VaultPath,
-    to: &VaultPath,
-) -> Result<Option<MovedDeclaration>, VaultError> {
-    let Some(moved) = declaration.and_then(|d| declaration_after_move(d, from, to)) else {
-        return Ok(None);
-    };
-    moved.0.validate().map_err(|detail| {
-        VaultError::InvalidInput(format!(
-            "This move would break {DECLARATION_LABEL}: {detail}. Nothing was moved."
-        ))
-    })?;
-    Ok(Some(moved))
 }

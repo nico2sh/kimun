@@ -14,9 +14,10 @@ use crate::nfs::{self, VaultPath};
 use crate::note::properties::{NoteProperties, YamlNode};
 use crate::note::{FrontmatterFormat, LinkType, NoteDetails, PropertyValue};
 use crate::note_rename::NoteRename;
-use crate::vault_wiki::{cut_text, is_group_page};
 use crate::vault_wiki_index::{entry as index_entry, one_line};
-use crate::wiki::{group_page_path, regroup_target, split_parent_target};
+use crate::wiki::{
+    cut_text, group_page_path, is_group_page, is_wiki_page_of, regroup_target, split_parent_target,
+};
 use crate::wiki_okf::{generated_node, is_reserved_note, okf_link_path, page_title};
 use crate::{LinkResolution, NoteVault, ResultType, VaultBrowseOptionsBuilder};
 
@@ -188,7 +189,7 @@ impl NoteVault {
     /// Runs `plan` as an automated edit: checks the whole plan, moves each
     /// page with [`Self::rename_note`] (so links to it keep working), creates
     /// or updates the group page of each folder, moves the old group page of
-    /// a split to the top of the wiki folder, rewrites the index files, and
+    /// a split to the top of the wiki folder, rewrites the index notes, and
     /// removes each folder that pages left when nothing is left in it. A
     /// page already in place is skipped. A failure after the first move
     /// keeps the moves that ran.
@@ -264,7 +265,6 @@ impl NoteVault {
             .ok_or(VaultError::WikiNotDeclared)?;
         let wiki = declaration.wiki_path();
         let sources = declaration.sources_path();
-        let (log, schema) = (declaration.log_path(), declaration.schema_path());
         if plan.folders.is_empty() {
             return Err(plan_error(&wiki, "The regroup names no folder."));
         }
@@ -282,7 +282,7 @@ impl NoteVault {
 
         for entry in &plan.folders {
             let folder = entry.folder.flatten();
-            if sources.is_like(&folder) || sources.is_ancestor_of(&folder) {
+            if folder.is_at_or_below(&sources) {
                 return Err(plan_error(
                     &folder,
                     &format!(
@@ -327,12 +327,7 @@ impl NoteVault {
             let mut group_pages = Vec::new();
             for page in &entry.pages {
                 let page = as_note(page);
-                let is_wiki_page = wiki.is_ancestor_of(&page)
-                    && !sources.is_ancestor_of(&page)
-                    && !page.is_like(&log)
-                    && !page.is_like(&schema)
-                    && !is_reserved_note(&page);
-                if !is_wiki_page {
+                if !is_wiki_page_of(&declaration, &page) {
                     return Err(plan_error(
                         &page,
                         &format!(

@@ -8,7 +8,6 @@ use crate::nfs::wiki_declaration::write_wiki_declaration;
 use crate::nfs::VaultPath;
 use crate::note::properties::NoteProperties;
 use crate::note::FrontmatterFormat;
-use crate::vault_wiki::declaration_after_move;
 use crate::wiki_okf::{read_sources, resolve_resource};
 use crate::{
     DeclarationChange, NoteVault, RenameOutcome, VaultConfig, WikiDeclaration, WikiDeclarationKey,
@@ -594,15 +593,138 @@ async fn a_folder_move_reindexes_the_citing_pages_and_keeps_crlf() {
     );
 }
 
+#[tokio::test]
+async fn renaming_a_source_attachment_rewrites_the_pages_that_cite_it() {
+    let (dir, vault) = wiki_vault().await;
+    let sources = dir.path().join("wiki").join("sources");
+    std::fs::create_dir_all(&sources).unwrap();
+    std::fs::write(sources.join("paper.pdf"), b"%PDF-1.4 stub").unwrap();
+    add(
+        &vault,
+        "/wiki/p.md",
+        &page("\n  - resource: sources/paper.pdf"),
+    )
+    .await;
+    // Names the file `paper.pdf` in its text but cites another source.
+    add(&vault, "/wiki/sources/b.md", "Text\n").await;
+    let other = page("\n  - resource: sources/b.md\n    title: not paper.pdf");
+    add(&vault, "/wiki/q.md", &other).await;
+    let file = dir.path().join("wiki").join("q.md");
+    let before = std::fs::metadata(&file).unwrap().modified().unwrap();
+
+    let outcome = vault
+        .rename_entry(
+            &VaultPath::new("/wiki/sources/paper.pdf"),
+            &VaultPath::new("/wiki/sources/2026/paper.pdf"),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(outcome, RenameOutcome::default());
+    assert_eq!(
+        cited(&vault, "/wiki/p.md").await,
+        vec![Some(VaultPath::new("/wiki/sources/2026/paper.pdf"))]
+    );
+    // The note index holds the rewritten text.
+    let after = text(&vault, "/wiki/p.md").await;
+    let rows = vault
+        .index
+        .search_note_by_path(&VaultPath::new("/wiki/p.md"))
+        .await
+        .unwrap();
+    assert_eq!(rows[0].1.hash, crate::nfs::hash_text(&after));
+    assert_eq!(text(&vault, "/wiki/q.md").await, other);
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().modified().unwrap(),
+        before
+    );
+}
+
+#[tokio::test]
+async fn renaming_a_source_attachment_onto_a_taken_name_changes_nothing() {
+    let (dir, vault) = wiki_vault().await;
+    let sources = dir.path().join("wiki").join("sources");
+    std::fs::create_dir_all(&sources).unwrap();
+    std::fs::write(sources.join("paper.pdf"), b"%PDF-1.4 stub").unwrap();
+    std::fs::write(sources.join("taken.pdf"), b"%PDF-1.4 other").unwrap();
+    let citing = page("\n  - resource: sources/paper.pdf");
+    add(&vault, "/wiki/p.md", &citing).await;
+
+    let result = vault
+        .rename_entry(
+            &VaultPath::new("/wiki/sources/paper.pdf"),
+            &VaultPath::new("/wiki/sources/taken.pdf"),
+        )
+        .await;
+
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(text(&vault, "/wiki/p.md").await, citing);
+    assert_eq!(
+        std::fs::read(sources.join("paper.pdf")).unwrap(),
+        b"%PDF-1.4 stub"
+    );
+    assert_eq!(
+        std::fs::read(sources.join("taken.pdf")).unwrap(),
+        b"%PDF-1.4 other"
+    );
+}
+
+#[tokio::test]
+async fn renaming_an_attachment_outside_the_sources_scans_nothing() {
+    let (dir, vault) = wiki_vault().await;
+    let assets = dir.path().join("assets");
+    std::fs::create_dir_all(&assets).unwrap();
+    std::fs::write(assets.join("paper.pdf"), b"%PDF-1.4 stub").unwrap();
+    // A page whose entry names the attachment, which is not a source.
+    let stray = page("\n  - resource: ../assets/paper.pdf");
+    add(&vault, "/wiki/q.md", &stray).await;
+
+    vault
+        .rename_entry(
+            &VaultPath::new("/assets/paper.pdf"),
+            &VaultPath::new("/assets/2026/paper.pdf"),
+        )
+        .await
+        .unwrap();
+
+    assert!(assets.join("2026").join("paper.pdf").exists());
+    assert_eq!(text(&vault, "/wiki/q.md").await, stray);
+}
+
+#[tokio::test]
+async fn a_crlf_note_keeps_its_sources_after_a_move() {
+    let (_d, vault) = wiki_vault().await;
+    add(&vault, "/wiki/sources/a.md", "Text\n").await;
+    let crlf = page("\n  - resource: sources/a.md").replace('\n', "\r\n");
+    add(&vault, "/wiki/p.md", &crlf).await;
+
+    vault
+        .rename_entry(
+            &VaultPath::new("/wiki/p.md"),
+            &VaultPath::new("/wiki/bees/p.md"),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        cited(&vault, "/wiki/bees/p.md").await,
+        vec![Some(VaultPath::new("/wiki/sources/a.md"))]
+    );
+    let raw = text(&vault, "/wiki/bees/p.md").await;
+    assert!(raw.contains("../sources/a.md"), "{raw:?}");
+    // Every line still ends with CRLF.
+    assert_eq!(
+        raw.matches('\n').count(),
+        raw.matches("\r\n").count(),
+        "{raw:?}"
+    );
+}
+
 // ---- The declaration follows a move ----
 
 /// A move of `from` to `to` mapped through the default declaration.
 fn mapped(from: &str, to: &str) -> Option<(WikiDeclaration, Vec<DeclarationChange>)> {
-    declaration_after_move(
-        &WikiDeclaration::defaults(),
-        &VaultPath::new(from),
-        &VaultPath::new(to),
-    )
+    WikiDeclaration::defaults().after_move(&VaultPath::new(from), &VaultPath::new(to))
 }
 
 fn change(key: WikiDeclarationKey, path: &str) -> DeclarationChange {
@@ -672,12 +794,12 @@ fn a_mapped_path_keeps_the_text_of_untouched_keys() {
     let mut declaration = WikiDeclaration::defaults();
     declaration.wiki = "wiki/".to_string();
     declaration.log = "./wiki/log.md".to_string();
-    let (d, _) = declaration_after_move(
-        &declaration,
-        &VaultPath::new("/wiki/sources"),
-        &VaultPath::new("/wiki/raw"),
-    )
-    .unwrap();
+    let (d, _) = declaration
+        .after_move(
+            &VaultPath::new("/wiki/sources"),
+            &VaultPath::new("/wiki/raw"),
+        )
+        .unwrap();
     assert_eq!(d.wiki, "wiki/");
     assert_eq!(d.log, "./wiki/log.md");
     assert_eq!(d.sources, "/wiki/raw");

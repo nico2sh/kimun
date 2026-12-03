@@ -597,7 +597,7 @@ The `generated: { by, at }` property of a wiki page: who changed it last and whe
 _Avoid_: updated, modified date (the file time is not used).
 
 **Source entry**:
-One item of the `sources` list of a wiki page: a map with a `resource`, the path of a source note relative to the page, and an `id`. The text cites it with a footnote `[^id]`. Ask adds one with the `cite_source` action. Its `id` is the file name of the source without its extension. A taken id gets `-2`, `-3`. A move of the page rewrites its `resource` paths.
+One item of the `sources` list of a wiki page: a map with a `resource`, the path of a source note or file relative to the page, and an `id`. A source file is any file in the sources folder that is not a note, such as a PDF or an image. The text cites it with a footnote `[^id]`. Ask adds one with the `cite_source` action. Its `id` is the file name of the source without its extension. A taken id gets `-2`, `-3`. A move of the page rewrites its `resource` paths. A rename or a move of a source note or file, or of a folder that holds sources, also rewrites the `resource` paths of the pages that cite it. A move of a declared folder or note also updates the wiki declaration.
 _Avoid_: source link (it is a path, not a note link), citation (that names the footnote in the text, or an Ask **Citation**).
 
 **Vault context**:

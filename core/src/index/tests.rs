@@ -3499,7 +3499,6 @@ async fn changing_the_journal_folder_rebuilds_implicit_props() {
     let props = |journal: &str| super::ImplicitProps {
         journal: VaultPath::new(journal),
         wiki: None,
-        sources: None,
     };
 
     let first = NoteIndex::open_with(&file, props("/journal"))
@@ -3520,8 +3519,7 @@ async fn changing_the_journal_folder_rebuilds_implicit_props() {
 
     let wiki = super::ImplicitProps {
         journal: VaultPath::new("/diary"),
-        wiki: Some(VaultPath::new("/wiki")),
-        sources: None,
+        wiki: Some(crate::WikiDeclaration::defaults()),
     };
     let with_wiki = NoteIndex::open_with(&file, wiki).await.unwrap();
     assert!(!with_wiki.ready(), "a new wiki folder must rebuild");
@@ -3615,8 +3613,7 @@ async fn open_wiki_layout() -> (tempfile::TempDir, NoteIndex) {
     let file = file::IndexFile::at(crate::system::sys(tmp.path().join("kimun.sqlite")));
     let layout = super::ImplicitProps {
         journal: VaultPath::new("/journal"),
-        wiki: Some(VaultPath::new("/wiki")),
-        sources: Some(VaultPath::new("/wiki/sources")),
+        wiki: Some(crate::WikiDeclaration::defaults()),
     };
     let db = NoteIndex::open_with(&file, layout).await.unwrap();
     (tmp, db)
@@ -3661,19 +3658,87 @@ async fn index_and_log_are_not_wiki_pages() {
     assert_eq!(kind_of(&db, "/wiki/index.md").await, "free");
 }
 
+/// The declared log and schema notes sit in the wiki folder but are not
+/// wiki pages: they get `kind = free`, as the regroup refuses to move them.
+#[tokio::test]
+async fn the_declared_log_and_schema_notes_are_not_wiki_pages() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let file = file::IndexFile::at(crate::system::sys(tmp.path().join("kimun.sqlite")));
+    let mut declaration = crate::WikiDeclaration::defaults();
+    declaration.log = "/wiki/journal.md".to_string();
+    let layout = super::ImplicitProps {
+        journal: VaultPath::new("/journal"),
+        wiki: Some(declaration),
+    };
+    let db = NoteIndex::open_with(&file, layout).await.unwrap();
+    db.apply(added(vec![
+        note("/wiki/journal.md", "# log\n"),
+        note("/wiki/schema.md", "# schema\n"),
+        note("/wiki/page.md", "# page\n"),
+    ]))
+    .await
+    .unwrap();
+    for p in ["/wiki/journal", "/wiki/schema"] {
+        assert!(!db.is_wiki_page(&VaultPath::note_path_from(p)), "{p}");
+    }
+    assert_eq!(kind_of(&db, "/wiki/journal.md").await, "free");
+    assert_eq!(kind_of(&db, "/wiki/schema.md").await, "free");
+    assert_eq!(kind_of(&db, "/wiki/page.md").await, "wiki");
+}
+
+/// A vault without a wiki keeps the fingerprint it had before the log and
+/// schema notes counted, so its index is not rebuilt.
+#[test]
+fn a_vault_without_a_wiki_keeps_its_fingerprint() {
+    let layout = super::ImplicitProps {
+        journal: VaultPath::new("/journal"),
+        wiki: None,
+    };
+    assert_eq!(layout.fingerprint(), "/journal\x1f\x1f");
+}
+
+/// A changed log note changes the fingerprint, so its old `kind` goes.
+#[tokio::test]
+async fn changing_the_log_note_rebuilds_implicit_props() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let file = file::IndexFile::at(crate::system::sys(tmp.path().join("kimun.sqlite")));
+    let layout = |log: &str| {
+        let mut declaration = crate::WikiDeclaration::defaults();
+        declaration.log = log.to_string();
+        super::ImplicitProps {
+            journal: VaultPath::new("/journal"),
+            wiki: Some(declaration),
+        }
+    };
+    let first = NoteIndex::open_with(&file, layout("/wiki/log.md"))
+        .await
+        .unwrap();
+    first.mark_synced();
+    first.close().await;
+    let changed = NoteIndex::open_with(&file, layout("/wiki/journal.md"))
+        .await
+        .unwrap();
+    assert!(!changed.ready(), "a new log note must rebuild");
+    changed.close().await;
+}
+
 #[tokio::test]
 async fn changing_the_sources_folder_rebuilds_implicit_props() {
     let tmp = tempfile::TempDir::new().unwrap();
     let file = file::IndexFile::at(crate::system::sys(tmp.path().join("kimun.sqlite")));
-    let layout = |sources: Option<&str>| super::ImplicitProps {
+    let layout = |sources: &str| super::ImplicitProps {
         journal: VaultPath::new("/journal"),
-        wiki: Some(VaultPath::new("/wiki")),
-        sources: sources.map(VaultPath::new),
+        wiki: Some(crate::WikiDeclaration::with_folders(
+            &VaultPath::new(sources),
+            &VaultPath::new("/wiki"),
+        )),
     };
-    let first = NoteIndex::open_with(&file, layout(None)).await.unwrap();
+    let first = NoteIndex::open_with(&file, layout("/sources"))
+        .await
+        .unwrap();
     first.mark_synced();
     first.close().await;
-    let changed = NoteIndex::open_with(&file, layout(Some("/wiki/sources")))
+    let changed = NoteIndex::open_with(&file, layout("/wiki/sources"))
         .await
         .unwrap();
     assert!(!changed.ready(), "a new sources folder must rebuild");

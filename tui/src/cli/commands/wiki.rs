@@ -306,7 +306,7 @@ fn catalogue_paths(view: &CatalogueView) -> String {
 
 pub(crate) fn index_text(report: &WikiIndexReport) -> String {
     if report.written.is_empty() && report.removed.is_empty() {
-        return "The index files are up to date.\n".to_string();
+        return "The index notes are up to date.\n".to_string();
     }
     let written = report
         .written

@@ -27,7 +27,7 @@ Kimün supports this method as a built-in feature. It gives you a frame for a kn
 
 - Layout: one command, one click in Preferences, or one key sequence builds the folders and the notes. You choose the folder names.
 - Skills: the `kimun-wiki` skill teaches an agent the routine. The agent learns to save a source, update pages, answer from the wiki, and check it.
-- Tools: an agent can save a web page as a source, stamp a source, list the pages, check the wiki, and rewrite the index files. The same steps work from the command line.
+- Tools: an agent can save a web page as a source, stamp a source, list the pages, check the wiki, and rewrite the index notes. The same steps work from the command line.
 - Protection: Kimün refuses edits to the sources folder, so the sources stay as you saved them.
 - Retrieval: the pages are normal notes. You find them with search, search by meaning, and Ask. Ask knows which notes are pages and which are sources. It warns you about a page with a known problem.
 
@@ -48,17 +48,17 @@ The command creates these items:
 - The folder `wiki/sources`, for raw sources. It sits inside the wiki folder, so a copy of the wiki folder takes the sources with it.
 - The note `wiki/schema.md`, with starter rules.
 - The note `wiki/log.md`, where the agent writes one entry for each piece of work.
-- The file `wiki/index.md`, the first [index file](#index-files).
+- The file `wiki/index.md`, the first [index note](#index-notes).
 
 The command prints one line for each item. The word `created` means that it made the item. The word `kept` means that the item was already there. The command never overwrites the schema note, the log, the sources, or your pages, so you can run it again at any time. It does rewrite the `index.md` files, and it backs up an old one before it changes it.
 
 To use other folder names, add the flags:
 
 ```sh
-kimun wiki init --sources raw --wiki notes/wiki
+kimun wiki init --sources notes/wiki/raw --wiki notes/wiki
 ```
 
-The log note and the schema note go inside the wiki folder.
+The log note and the schema note go inside the wiki folder. Keep the sources folder inside the wiki folder, as in this example. If you put it outside, `wiki check` reports `sources_outside_wiki`.
 
 If the wiki folder already has an `index.md` file, the command backs it up before it writes its own. The settings screens of both apps do the same.
 
@@ -129,7 +129,7 @@ The properties have these meanings:
 | --- | --- |
 | `type` | What the page is about, in free text, such as `Concept`, `Person`, `Project` or `Topic`. Every page needs it. |
 | `title` | The name of the page. Without it, Kimün and other tools use the file name. |
-| `description` | One sentence that says what the page covers. The index files and the catalogue show it. |
+| `description` | One sentence that says what the page covers. The index notes and the catalogue show it. |
 | `tags` | A list of short labels. |
 | `generated` | The author of the last change (`by`) and its time (`at`). |
 | `sources` | The source notes that the page draws on. |
@@ -161,9 +161,9 @@ If a file name has a space, write it as `%20` in a Markdown link, such as `[my p
 
 When Kimün moves a page, it rewrites the links to it and the relative links in it. It also rewrites the `resource` paths of the moved page, so its sources stay correct.
 
-A rename or a move of a source note rewrites the `resource` entries of the pages that cite it.
+A rename or a move of a source note rewrites the `resource` entries of the pages that cite it. This holds for a source file such as a PDF or an image too.
 
-A rename or a move of a folder rewrites the `resource` paths of the notes inside it. It also rewrites the pages outside the folder that cite sources inside it. A folder move does not rewrite the body links of the notes in it. It does not refresh the index files either. When the moved folder holds pages, `wiki check` then reports `stale_index`. Run `kimun wiki index` to fix it.
+A rename or a move of a folder rewrites the `resource` paths of the notes inside it. It also rewrites the pages outside the folder that cite sources inside it. A folder move does not rewrite the body links of the notes in it. It does not refresh the index notes either. When the moved folder holds pages, `wiki check` then reports `stale_index`. Run `kimun wiki index` to fix it.
 
 A rename or a move of the sources folder, the wiki folder, the log note, or the schema note also changes `.kimun/wiki.toml`. The file then names the new place. The terminal app and the desktop app show a notice, such as `Updated .kimun/wiki.toml to follow the move: sources is now /wiki/raw.` A move of the wiki folder changes each declared path inside it, and the notice names each one.
 
@@ -173,7 +173,7 @@ Kimün writes the declaration file again after such a move. Comments that you ty
 
 The `sources` list of a page can have an item that is not an entry with keys, such as a plain line of text. Kimün then leaves that page alone. `wiki check` reports `missing_source` on it. Fix the `resource` by hand.
 
-## Index files
+## Index notes
 
 Kimün writes an `index.md` file in the wiki folder and in each of its subfolders that holds pages. The sources folder gets none. Other tools and agents start at the `index.md` file of the wiki folder to find the pages. Kimün writes the files from its own index. No AI model is involved.
 
@@ -197,24 +197,27 @@ title: "wiki"
 - The `# Topics` section has one line for each subfolder. The line shows the description of the [group page](#groups-and-group-pages) of that subfolder.
 - Only the `index.md` file of the wiki folder has frontmatter, with `okf_version` and `title`.
 - A folder with no pages gets no `index.md` file. Kimün deletes one that it finds there.
+- Kimün writes the file names in the index links and the `resource` paths in lower case. Other tools on a disk that tells letter case apart need the exact name, so name your wiki files in lower case.
 
-Kimün rewrites the index files after each change that it makes in the wiki. This includes Ask actions, a regroup, `wiki init`, the settings screens, and every MCP tool that writes a note in the wiki folder. A run writes only the files whose text changes. After an Ask action or an MCP tool, Kimün rewrites only the index files of the folder of the changed note and of the folders above it. `wiki stamp` changes only sources, so it rewrites no index file.
+If you add your own text to an `index.md`, Kimün backs the file up before an index run replaces or removes it. The command line, the MCP tools and Ask actions make this backup. A line in Kimün's entry format counts as Kimün's own, so a change to such a line gets no backup. A key that you add to the frontmatter of the root `index.md` gets a backup. See [Backups](@/using-kimun/cli.md#backups).
 
-These changes do not rewrite the index files:
+Kimün rewrites the index notes after each change that it makes in the wiki. This includes Ask actions, a regroup, `wiki init`, the settings screens, and every MCP tool that writes a note in the wiki folder. A run writes only the files whose text changes. After an Ask action or an MCP tool, Kimün rewrites only the index notes of the folder of the changed note and of the folders above it. `wiki stamp` changes only sources, so it rewrites no index note.
+
+These changes do not rewrite the index notes:
 
 - A save in the editor.
 - The file actions of the terminal app and the desktop app, such as new, rename, move, and delete.
 - The `kimun note` commands of the command line.
 
-After such a change, run this command to rewrite the index files:
+After such a change, run this command to rewrite the index notes:
 
 ```sh
 kimun wiki index
 ```
 
-The command prints each file that it wrote or deleted. The MCP tool `wiki_index` does the same. If an index file does not match the pages, for example after a hand edit, `wiki check` reports `stale_index`.
+The command prints each file that it wrote or deleted. The MCP tool `wiki_index` does the same. If an index note does not match the pages, for example after a hand edit, `wiki check` reports `stale_index`.
 
-Do not name a page `index` or `log`. Those names belong to the index files and the log.
+Do not name a page `index` or `log`. Those names belong to the index notes and the log.
 
 ## The log
 
@@ -236,7 +239,7 @@ The log has no frontmatter. Each day has a heading `## YYYY-MM-DD`, and the newe
 
 A new entry goes first under today's heading. If the heading is missing, it goes above the other days.
 
-A link from the log or from an index file does not save a page from the `orphan` rule. Another page must link to it.
+A link from the log or from an index note does not save a page from the `orphan` rule. Another page must link to it.
 
 ## Sources are protected
 
@@ -416,7 +419,7 @@ A group page is a note with the name of its folder, such as `/wiki/bees/bees`. I
 
 A parent page is a wiki page directly at the top of the wiki folder that links at least one group page. Like a group page, it needs no `sources`, and it never gets an orphan finding. A split leaves the old group page at the top of the wiki as a parent page.
 
-The group page gives the overview and the index files their text. A group page without a description makes the overview line fall back to page titles, and `wiki check` reports `missing_group_page`.
+The group page gives the overview and the index notes their text. A group page without a description makes the overview line fall back to page titles, and `wiki check` reports `missing_group_page`.
 
 ## Regroup a large wiki
 
@@ -465,7 +468,7 @@ To set up a wiki, open Preferences and choose Wiki. The section comes after AI p
 
 The fields start with the defaults of `kimun wiki init`. Separate the required properties with commas. If you change the wiki folder, the log note and the schema note follow it, unless you edited them.
 
-If the vault is not a wiki, the button reads `Set up wiki`. Click it to create the declaration, the folders, the two notes, and the first index file. Below the button, one line for each folder and note says `Created` or `Kept`.
+If the vault is not a wiki, the button reads `Set up wiki`. Click it to create the declaration, the folders, the two notes, and the first index note. Below the button, one line for each folder and note says `Created` or `Kept`.
 
 If the vault is a wiki, the fields show the saved declaration and the button reads `Apply`. Click it to save your changes. Apply creates what is missing and never moves a note. The old folders and their notes stay where they are.
 
@@ -501,7 +504,7 @@ Each field has a hint under its name. Separate the required properties with comm
 
 Press `Tab` or `Down` to move to the next field. The last stop is the button. Press `Shift+Tab` or `Up` to go back. `Left` and `Right` move the cursor in a field.
 
-If the vault is not a wiki, two lines explain what a wiki is. The button reads `Set up wiki`. Press `Enter` on it, or click it, to create the declaration, the folders, the two notes, and the first index file. Below the button, one line for each folder and note says `Created` or `Kept`.
+If the vault is not a wiki, two lines explain what a wiki is. The button reads `Set up wiki`. Press `Enter` on it, or click it, to create the declaration, the folders, the two notes, and the first index note. Below the button, one line for each folder and note says `Created` or `Kept`.
 
 If the vault is a wiki, the fields show the saved declaration and the button reads `Apply`. Press `Enter` on it to save your changes. Apply creates what is missing and never moves a note.
 
@@ -602,7 +605,7 @@ When the first card ran, the follow-up turn starts by itself. Its title is `Inge
 - New pages, with `type`, `title`, `description` and `tags`. The model links them with Markdown links.
 - An entry in the log. The card reads `Add to the log: <text>`. Kimün puts the entry first under today's heading.
 
-The model never writes `generated` or `sources` itself. After a confirmed change to a wiki page, Kimün sets `generated` on that page, with `by: kimun/<model>`. After the group runs, Kimün rewrites the [index files](#index-files).
+The model never writes `generated` or `sources` itself. After a confirmed change to a wiki page, Kimün sets `generated` on that page, with `by: kimun/<model>`. After the group runs, Kimün rewrites the [index notes](#index-notes).
 
 Kimün matches the old text the way Ask read it. A revise therefore works on a line that holds a link, bold or italic text, a tag, or a list bullet. Ask reads `[hive health](hive-health.md)` as `hive health`. The new text replaces the whole matched text in the file, link included. If the new text leaves out the link, the link is gone.
 

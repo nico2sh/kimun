@@ -1,6 +1,6 @@
 //! Attachments on [`NoteVault`]: any non-note file in the vault. They are
 //! never indexed and never backed up, and renaming one does not rewrite the
-//! links to it.
+//! links to it, apart from the `sources` entries of the wiki pages that cite it.
 
 use std::time::SystemTime;
 
@@ -81,6 +81,13 @@ impl NoteVault {
     /// rename: unlike [`Self::rename_note`], it does **not** rewrite the
     /// embed/link references to the attachment in notes, since attachments are
     /// not part of the note-link graph. Fails if `to` already exists.
+    ///
+    /// One exception: when the vault is a wiki and `from` lies in its sources
+    /// folder, each wiki page that cites `from` in its `sources` list gets the
+    /// entry rewritten to name `to`, as a folder move does. These pages are
+    /// locked for the whole rename and backed up before it (when backups are
+    /// on). A page whose frontmatter refuses the edit is left alone. A
+    /// rewrite that fails after the rename is logged and never fails it.
     pub async fn rename_attachment(
         &self,
         from: &VaultPath,
@@ -89,9 +96,20 @@ impl NoteVault {
         let from = from.flatten();
         let to = to.flatten();
         self.ensure_not_protected(&from).await?;
+        let declaration = self.declaration_for_rename().await;
+        let candidates: Vec<(VaultPath, VaultPath)> = self
+            .source_citing_pages(declaration.as_ref(), &from)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .map(|page| (page.clone(), page))
+            .collect();
+        let rewrites = self.lock_source_rewrites(&from, &to, &candidates).await?;
         nfs::rename_attachment(self.workspace_path(), &from, &to)
             .await
             .map_err(rename_dest_err)?;
+        let written = self.save_source_rewrites(rewrites).await;
+        self.index_source_rewrites(written).await;
         Ok(())
     }
 

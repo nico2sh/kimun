@@ -402,7 +402,7 @@ impl KimunHandler {
         self
     }
 
-    /// Refreshes the wiki index files after a write. A failure is logged and
+    /// Refreshes the wiki index notes after a write. A failure is logged and
     /// never changes the result of the tool that wrote.
     async fn after_write(&self, paths: &[VaultPath]) {
         if let Err(e) = self.vault.wiki_refresh_index(paths).await {
@@ -3393,7 +3393,7 @@ mod tests {
         assert!(is_success(&result), "{}", plain_text(&result));
         assert!(dir.path().join("wiki/index.md").exists());
         let again = handler.wiki_index().await.unwrap();
-        assert_eq!(plain_text(&again), "The index files are up to date.\n");
+        assert_eq!(plain_text(&again), "The index notes are up to date.\n");
     }
 
     #[tokio::test]

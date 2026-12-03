@@ -400,7 +400,7 @@ async fn a_routine_index_run_makes_no_backup() {
     assert!(!dir.path().join(".kimun").join("backups").exists());
 }
 
-/// Creates `path` and refreshes the index files with it, as an MCP write does.
+/// Creates `path` and refreshes the index notes with it, as an MCP write does.
 async fn add_and_refresh(vault: &NoteVault, path: &str, text: &str) {
     add(vault, path, text).await;
     vault
@@ -637,4 +637,117 @@ async fn stamp_writes_no_index() {
     let report = vault.wiki_index().await.unwrap();
     assert!(report.written.is_empty(), "{report:?}");
     assert!(report.removed.is_empty(), "{report:?}");
+}
+
+// ---- Backups of index notes Kimün did not write ----
+
+/// [`declared_vault`] with backups on.
+async fn backed_up_vault() -> (TempDir, NoteVault) {
+    let dir = TempDir::new().unwrap();
+    let ws = crate::system::sys(dir.path());
+    write_wiki_declaration(&ws, &WikiDeclaration::defaults())
+        .await
+        .unwrap();
+    let vault = NoteVault::new(VaultConfig::new(ws).with_backup(true))
+        .await
+        .unwrap();
+    vault.validate_and_init().await.unwrap();
+    (dir, vault)
+}
+
+/// The backup of `parts` (the note's path, one part per folder) made today.
+fn backup_of(dir: &TempDir, parts: &[&str]) -> std::path::PathBuf {
+    let date = chrono::Utc::now().format("%Y-%m-%d").to_string();
+    parts.iter().fold(
+        dir.path().join(".kimun").join("backups").join(date),
+        |path, part| path.join(part),
+    )
+}
+
+#[tokio::test]
+async fn an_index_run_backs_up_an_index_note_kimun_did_not_write() {
+    let (dir, vault) = backed_up_vault().await;
+    add(&vault, "/wiki/page.md", "# Page\n").await;
+    add(&vault, "/wiki/a/b.md", "# B\n").await;
+    add(&vault, "/wiki/index.md", "# My own index\n").await;
+    // Kimün's shape, with one line added by hand.
+    let edited = "# Pages\n* [b](b.md)\nMy note about b.\n";
+    add(&vault, "/wiki/a/index.md", edited).await;
+
+    vault.wiki_index().await.unwrap();
+
+    assert_eq!(
+        std::fs::read_to_string(backup_of(&dir, &["wiki", "index.md"])).unwrap(),
+        "# My own index\n"
+    );
+    assert_eq!(
+        std::fs::read_to_string(backup_of(&dir, &["wiki", "a", "index.md"])).unwrap(),
+        edited
+    );
+    assert_eq!(
+        text_of(&vault, "/wiki/a/index.md").await,
+        "# Pages\n* [b](b.md)\n"
+    );
+}
+
+#[tokio::test]
+async fn an_index_run_does_not_back_up_its_own_index_note() {
+    let (dir, vault) = backed_up_vault().await;
+    add(&vault, "/wiki/page.md", "---\ndescription: A page.\n---\n").await;
+    add(&vault, "/wiki/a/b.md", "# B\n").await;
+    add(&vault, "/wiki/c/d.md", "# D\n").await;
+    vault.wiki_index().await.unwrap();
+    assert!(vault.exists(&index("/wiki/c")).await);
+
+    // The refresh overwrites the `/wiki/a` index note. The full run
+    // overwrites the root one and deletes the one of `/wiki/c`. A rename
+    // would back up the index notes that link to the moved page, so the
+    // page is deleted instead.
+    add_and_refresh(&vault, "/wiki/a/e.md", "# E\n").await;
+    vault
+        .delete_note(&VaultPath::new("/wiki/c/d.md"))
+        .await
+        .unwrap();
+    vault.wiki_index().await.unwrap();
+
+    assert!(!vault.exists(&index("/wiki/c")).await);
+    // The delete backs up the page, but no index note is backed up.
+    for parts in [
+        &["wiki", "index.md"][..],
+        &["wiki", "a", "index.md"],
+        &["wiki", "c", "index.md"],
+    ] {
+        assert!(!backup_of(&dir, parts).exists(), "{parts:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_index_run_backs_up_a_hand_written_index_note_it_deletes() {
+    let (dir, vault) = backed_up_vault().await;
+    add(&vault, "/wiki/page.md", "# Page\n").await;
+    add(&vault, "/wiki/old/index.md", "# My notes on old things\n").await;
+    add(&vault, "/wiki/a/b.md", "# B\n").await;
+    vault.wiki_index().await.unwrap();
+    assert!(!vault.exists(&index("/wiki/old")).await);
+    assert_eq!(
+        std::fs::read_to_string(backup_of(&dir, &["wiki", "old", "index.md"])).unwrap(),
+        "# My notes on old things\n"
+    );
+
+    // The refresh path: the last page leaves a folder whose index note
+    // has a line by hand.
+    let edited = "# Pages\n* [b](b.md) - Hand text.\n\nSee also the other folder.\n";
+    // Edited outside Kimün, as in a plain editor, so no backup is made here.
+    std::fs::write(dir.path().join("wiki").join("a").join("index.md"), edited).unwrap();
+    // Deleted, not renamed: a rename would back up the index note as a
+    // note that links to the page.
+    let page = VaultPath::new("/wiki/a/b.md");
+    vault.delete_note(&page).await.unwrap();
+    vault.wiki_refresh_index(&[page]).await.unwrap();
+
+    assert!(!vault.exists(&index("/wiki/a")).await);
+    assert_eq!(
+        std::fs::read_to_string(backup_of(&dir, &["wiki", "a", "index.md"])).unwrap(),
+        edited
+    );
 }

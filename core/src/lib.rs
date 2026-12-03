@@ -82,6 +82,7 @@ mod vault_saved_searches;
 mod vault_search;
 mod vault_wiki;
 mod vault_wiki_index;
+mod vault_wiki_moves;
 mod wiki;
 mod wiki_okf;
 pub use card::{
@@ -101,7 +102,10 @@ pub use nfs::retrieval_settings::{read_retrieval_settings, RetrievalSettings};
 pub use nfs::saved_searches::{saved_search_name_matches, SavedSearch};
 pub use nfs::synonyms::{read_synonyms, Synonyms};
 pub use nfs::vault_id::VaultId;
-pub use nfs::wiki_declaration::{normalize_path_text, WikiDeclaration};
+pub use nfs::wiki_declaration::{
+    normalize_path_text, DeclarationChange, WikiDeclaration, WikiDeclarationKey,
+    WIKI_DECLARATION_LABEL,
+};
 pub use nfs::EntryKind;
 pub use system::{image_extension, Host, ImageCache, SystemPath, IMAGE_CACHE_CAP};
 pub use vault_actions::VaultAction;
@@ -119,10 +123,10 @@ pub use vault_results::{
 pub use vault_search::{DateFilter, DateSource};
 pub use wiki::{
     group_page_path, regroup_target, source_slug, split_parent_target, Catalogue, CatalogueEntry,
-    CatalogueGroup, CatalogueView, DeclarationChange, RenameOutcome, SaveClipRequest,
-    SaveSourceRequest, Severity, SkippedSource, StampReport, WikiDeclarationKey, WikiFinding,
-    WikiIndexReport, WikiInitEntry, WikiInitOptions, WikiInitReport, WikiReport, WikiRule,
-    CATALOGUE_CAP, CATALOGUE_DESCRIPTION_CHARS, OVERVIEW_SAMPLE_TITLES,
+    CatalogueGroup, CatalogueView, RenameOutcome, SaveClipRequest, SaveSourceRequest, Severity,
+    SkippedSource, StampReport, WikiFinding, WikiIndexReport, WikiInitEntry, WikiInitOptions,
+    WikiInitReport, WikiReport, WikiRule, CATALOGUE_CAP, CATALOGUE_DESCRIPTION_CHARS,
+    OVERVIEW_SAMPLE_TITLES,
 };
 
 use std::{
@@ -241,16 +245,19 @@ impl NoteVault {
         let journal_path = VaultPath::new(DEFAULT_JOURNAL_PATH);
         // A declaration that cannot be read or is invalid gives no wiki folder
         // here; the wiki commands report that error themselves.
-        let (wiki, sources) = match nfs::wiki_declaration::read_wiki_declaration(&workspace_path)
-            .await
-        {
-            Ok(Some(d)) if d.validate().is_ok() => (Some(d.wiki_path()), Some(d.sources_path())),
-            _ => (None, None),
+        //
+        // The implicit `date` comes from the journal folder. The implicit
+        // `kind` comes from the journal folder and this declaration, which
+        // core reads once, when the vault opens. A declaration that follows
+        // a move, or one that `wiki_configure` or `wiki_init` writes, leaves
+        // `kind` stale in the note index until the vault opens again.
+        let wiki = match nfs::wiki_declaration::read_wiki_declaration(&workspace_path).await {
+            Ok(Some(d)) if d.validate().is_ok() => Some(d),
+            _ => None,
         };
         let implicit = index::ImplicitProps {
             journal: journal_path.clone(),
             wiki,
-            sources,
         };
         let index = NoteIndex::open_with(&index_file, implicit).await?;
         let note_vault = Self {

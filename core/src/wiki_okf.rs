@@ -11,7 +11,7 @@ use crate::nfs::wiki_declaration::{PROP_SOURCES, PROP_TITLE};
 use crate::nfs::VaultPath;
 use crate::note::link_target::{percent_decode, percent_encode};
 use crate::note::properties::{NoteProperties, YamlNode};
-use crate::note::{FrontmatterFormat, PropertyValue};
+use crate::note::{FrontmatterFormat, PropertyEntry, PropertyValue};
 
 /// The OKF version a root index declares.
 pub(crate) const OKF_VERSION: &str = "0.3";
@@ -84,27 +84,39 @@ pub(crate) fn read_generated(node: &YamlNode) -> Result<Generated, String> {
     })
 }
 
-/// One item of the `sources` list.
+/// The value of property `key`, matched case-insensitively. A key with no
+/// value counts as absent.
+pub(crate) fn value_of<'a>(
+    properties: &'a [PropertyEntry],
+    key: &str,
+) -> Option<&'a PropertyValue> {
+    properties
+        .iter()
+        .find(|(k, _)| crate::note::property_keys_match(k, key))
+        .and_then(|(_, v)| v.as_ref())
+}
+
+/// A source entry: one item of the `sources` list of a wiki page.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct OkfSource {
+pub(crate) struct SourceEntry {
     pub resource: Option<String>,
     pub id: Option<String>,
 }
 
 /// Reads the `sources` list. A node that is not a list gives `Err`. An item
 /// that is not a map keeps its place with no resource.
-pub(crate) fn read_sources(node: &YamlNode) -> Result<Vec<OkfSource>, String> {
+pub(crate) fn read_sources(node: &YamlNode) -> Result<Vec<SourceEntry>, String> {
     let YamlNode::List(items) = node else {
         return Err("The sources property must be a list.".to_string());
     };
     Ok(items
         .iter()
         .map(|item| match item {
-            YamlNode::Map(entries) => OkfSource {
+            YamlNode::Map(entries) => SourceEntry {
                 resource: field(entries, "resource").and_then(scalar_of),
                 id: field(entries, "id").and_then(scalar_of),
             },
-            _ => OkfSource {
+            _ => SourceEntry {
                 resource: None,
                 id: None,
             },
@@ -157,6 +169,11 @@ pub(crate) fn resolve_resource(page: &VaultPath, resource: &str) -> Option<Vault
 /// same note or file from the new folder. A resource that named the note
 /// itself names it at `to`. See [`retarget_sources`] for what stays and when
 /// the result is `None`.
+///
+/// A note rename calls it in every vault, with or without a wiki
+/// declaration. A folder move rewrites the `resource` paths of the notes it
+/// holds only when the vault has a valid declaration (see
+/// `NoteVault::folder_source_candidates`).
 pub(crate) fn move_sources(text: &str, from: &VaultPath, to: &VaultPath) -> Option<String> {
     let (from, to) = (from.flatten().absolute(), to.flatten().absolute());
     retarget_sources(text, &from, &to, |t| t.is_like(&from).then(|| to.clone()))

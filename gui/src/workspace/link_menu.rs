@@ -46,7 +46,6 @@ use super::note_menu::MENU_NOTE_CHANGED;
 use super::tab_strip::TAB_CLOSING;
 use crate::input;
 use crate::theme;
-use kimun_notes::logic::file_ops::path_at_or_below;
 
 /// The menu's element id, for tests.
 pub(crate) const LINK_MENU_ID: &str = "link-menu";
@@ -437,7 +436,7 @@ impl Workspace {
         if self
             .link_menu
             .as_ref()
-            .is_some_and(|open| path_at_or_below(&open.from, path))
+            .is_some_and(|open| open.from.is_at_or_below(path))
         {
             self.forget_link_menu(cx);
         }

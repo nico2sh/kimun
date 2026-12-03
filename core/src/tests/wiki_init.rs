@@ -323,7 +323,7 @@ questions: [what interval works best?]
 
 - `type` says what kind of thing the page is about. It is free text, such as `Concept`, `Person`, `Project` or `Topic`.
 - `title` is the name of the page. Without it, tools show the file name.
-- `description` is one sentence that says what the page covers. The index files and the catalogue show it. Keep it under 200 characters.
+- `description` is one sentence that says what the page covers. The index notes and the catalogue show it. Keep it under 200 characters.
 - `tags` is a list of short labels.
 - `generated` says who changed the page last, and when. See "The generated stamp".
 - `sources` lists the source notes that the page draws on. See "Sources and citations".
@@ -390,13 +390,13 @@ The log is `/wiki/log.md`. Add one entry to it for each piece of work.
 * Ingest of [Wozniak on SuperMemo](sources/wozniak-supermemo.md). Created [spaced repetition](spaced-repetition.md). Reviews at growing intervals beat cramming.
 ```
 
-## Index files
+## Index notes
 
 Kimün writes an `index.md` file in `/wiki` and in each of its subfolders that holds pages.
 Each one lists the pages of its folder with their descriptions, and its subfolders.
 To find pages without Kimün, start at the `index.md` file of `/wiki`.
 Never create or edit an `index.md` file yourself.
-Kimün rewrites the index files after each change that its MCP tools or Ask make. Other changes leave the index files as they were. If you change pages with the command line or another tool, run `kimun wiki index` at the end of your work, or call the `wiki_index` tool.
+Kimün rewrites the index notes after each change that its MCP tools or Ask make. Other changes leave the index notes as they were. If you change pages with the command line or another tool, run `kimun wiki index` at the end of your work, or call the `wiki_index` tool.
 
 ## Ingest
 
