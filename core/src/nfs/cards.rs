@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use log::warn;
 
@@ -104,12 +105,179 @@ pub(crate) async fn write_card_file(
     Ok(text)
 }
 
+/// Moves the card of `from` to the card path of `to`: `source_path` becomes
+/// `to`, `source_hash` stays. The new file replaces an orphan card there
+/// (decision 7). Returns the text written, or `None` when `from` has no card.
+pub(crate) async fn move_card(
+    workspace_path: &SystemPath,
+    from: &VaultPath,
+    to: &VaultPath,
+) -> Result<Option<String>, FSError> {
+    let Some((mut card, _)) = read_card_file(workspace_path, from).await? else {
+        return Ok(None);
+    };
+    card.source_path = to.canonical();
+    let text = write_card_file(workspace_path, &card).await?;
+    let old = card_file_path(from).to_pathbuf(workspace_path.as_path());
+    if old != card_file_path(to).to_pathbuf(workspace_path.as_path()) {
+        tokio::fs::remove_file(&old).await?;
+    }
+    Ok(Some(text))
+}
+
+/// A note was renamed or moved: its card follows it (decision 4). Best-effort
+/// (decision 8): a failure is logged and never fails the rename.
+pub(crate) async fn on_note_renamed(workspace_path: &SystemPath, from: &VaultPath, to: &VaultPath) {
+    if let Err(e) = move_card(workspace_path, from, to).await {
+        warn!("Could not move the card of {from} to {to}: {e}");
+    }
+}
+
+/// A directory was renamed or moved: every card below it follows its note
+/// (decision 5). Conflict copies stay where they are (decision 9).
+/// Best-effort (decision 8).
+pub(crate) async fn on_directory_renamed(
+    workspace_path: &SystemPath,
+    from: &VaultPath,
+    to: &VaultPath,
+) {
+    let cards_dir = cards_root().to_pathbuf(workspace_path.as_path());
+    let start = cards_root()
+        .append(&relative(from))
+        .to_pathbuf(workspace_path.as_path());
+    let mut notes = Vec::new();
+    let mut folders = Vec::new();
+    let mut pending = vec![start];
+    while let Some(dir) = pending.pop() {
+        let mut entries = match tokio::fs::read_dir(&dir).await {
+            Ok(entries) => entries,
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    warn!("Could not read card folder {}: {e}", dir.display());
+                }
+                continue;
+            }
+        };
+        folders.push(dir.clone());
+        loop {
+            let entry = match entries.next_entry().await {
+                Ok(Some(entry)) => entry,
+                Ok(None) => break,
+                Err(e) => {
+                    warn!("Could not read card folder {}: {e}", dir.display());
+                    break;
+                }
+            };
+            let path = entry.path();
+            match entry.file_type().await {
+                Ok(t) if t.is_dir() => pending.push(path),
+                Ok(t) if t.is_file() => {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if conflict_base(&name).is_none() {
+                        notes.extend(note_path_of(&cards_dir, &path));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    for note in notes {
+        let Some(target) = note.relocated(from, to) else {
+            continue;
+        };
+        if let Err(e) = move_card(workspace_path, &note, &target).await {
+            warn!("Could not move the card of {note} to {target}: {e}");
+        }
+    }
+    // Deepest first. A folder that still holds a file (a conflict copy)
+    // refuses to go, which is what we want.
+    folders.sort_by_key(|f| std::cmp::Reverse(f.components().count()));
+    for folder in folders {
+        let _ = tokio::fs::remove_dir(&folder).await;
+    }
+}
+
+/// A note was deleted: its card file goes with its conflict copies
+/// (decision 6). Best-effort (decision 8).
+pub(crate) async fn on_note_deleted(workspace_path: &SystemPath, path: &VaultPath) {
+    if let Err(e) = remove_orphan_card(workspace_path, path).await {
+        warn!("Could not remove the card of {path}: {e}");
+    }
+}
+
+/// A directory was deleted: the card folder below it goes (decision 6).
+/// Best-effort (decision 8).
+pub(crate) async fn on_directory_deleted(workspace_path: &SystemPath, dir: &VaultPath) {
+    let folder = cards_root()
+        .append(&relative(dir))
+        .to_pathbuf(workspace_path.as_path());
+    match tokio::fs::remove_dir_all(&folder).await {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => warn!("Could not remove the cards of {dir}: {e}"),
+    }
+}
+
+/// How long an orphan card that cannot be reattached stays, counted from
+/// when its file arrived on this machine (decision 13).
+pub(crate) const ORPHAN_GRACE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
+/// True when a card file that arrived at `arrived` is more than `grace` old
+/// at `now`. An unknown arrival, or one in the future, is never expired.
+pub(crate) fn orphan_expired(
+    arrived: Option<SystemTime>,
+    grace: Duration,
+    now: SystemTime,
+) -> bool {
+    arrived
+        .and_then(|arrived| now.duration_since(arrived).ok())
+        .is_some_and(|age| age > grace)
+}
+
+/// Removes the card file of `note` and every conflict copy of it. A file
+/// that is already gone is fine.
+pub(crate) async fn remove_orphan_card(
+    workspace_path: &SystemPath,
+    note: &VaultPath,
+) -> Result<(), FSError> {
+    let file = card_file_path(note).to_pathbuf(workspace_path.as_path());
+    let mut files = vec![file.clone()];
+    if let (Some(dir), Some(name)) = (file.parent(), file.file_name()) {
+        let name = name.to_string_lossy();
+        match tokio::fs::read_dir(dir).await {
+            Ok(mut entries) => {
+                while let Some(entry) = entries.next_entry().await? {
+                    let entry_name = entry.file_name().to_string_lossy().to_string();
+                    if conflict_base(&entry_name).as_deref() == Some(name.as_ref()) {
+                        files.push(entry.path());
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(FSError::ReadFileError(e)),
+        }
+    }
+    for file in files {
+        match tokio::fs::remove_file(&file).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
 /// A card found by [`scan_cards`].
 #[derive(Debug, Clone)]
 pub(crate) struct ScannedCard {
     pub(crate) card: Card,
     /// The hash of the card file's text, to see a change without the note.
     pub(crate) file_hash: u64,
+    /// The card's `source_hash`, to reattach an orphan to its moved note.
+    pub(crate) source_hash: String,
+    /// When the card's own file arrived on this disk: its creation time,
+    /// else its modified time (decision 13).
+    pub(crate) arrived: Option<SystemTime>,
 }
 
 /// Every card file under `.kimun/cards/<subtree>` (only the folder itself
@@ -178,11 +346,17 @@ pub(crate) async fn scan_cards(
             read_one(&base).await
         };
         if let Some((card, text)) = resolved {
+            let arrived = tokio::fs::metadata(&base)
+                .await
+                .ok()
+                .and_then(|m| m.created().or_else(|_| m.modified()).ok());
             cards.insert(
                 note,
                 ScannedCard {
                     card: card.card,
                     file_hash: hash_text(&text),
+                    source_hash: card.source_hash,
+                    arrived,
                 },
             );
         }
@@ -291,6 +465,21 @@ mod tests {
         );
         assert_eq!(conflict_base("a.md.json"), None);
         assert_eq!(conflict_base("a.md.sync-conflict-1.txt"), None);
+    }
+
+    #[test]
+    fn orphan_expired_counts_from_arrival() {
+        let now = SystemTime::now();
+        let day = Duration::from_secs(24 * 60 * 60);
+        let grace = 7 * day;
+        assert!(!orphan_expired(None, grace, now));
+        assert!(orphan_expired(Some(now - 8 * day), grace, now));
+        assert!(!orphan_expired(Some(now - 6 * day), grace, now));
+        assert!(!orphan_expired(
+            Some(now + Duration::from_secs(60 * 60)),
+            grace,
+            now
+        ));
     }
 
     #[test]

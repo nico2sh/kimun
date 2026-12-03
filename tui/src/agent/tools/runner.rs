@@ -193,11 +193,15 @@ pub fn weak_line(weak: bool, query_count: usize) -> Option<&'static str> {
 /// A note's card summary on one line: its card file's summary, or the
 /// `description` frontmatter property (a wiki page's card, which has no card
 /// file). `None` when it has neither. A read that fails counts as no card,
-/// so a caller falls back to the note's own text.
+/// so a caller falls back to the note's own text. A stale card (the note
+/// changed after the card was written) counts as no card, so the agent
+/// writes a new one.
 pub async fn card_summary(vault: &NoteVault, path: &VaultPath) -> Option<String> {
-    match vault.read_card(path).await {
-        Ok(Some(card)) => return Some(collapse_whitespace(&card.card.summary)),
-        Ok(None) => {}
+    match vault.card_status(path).await {
+        Ok(kimun_core::CardStatus::Current(card)) => {
+            return Some(collapse_whitespace(&card.card.summary));
+        }
+        Ok(_) => {}
         Err(e) => tracing::debug!("card of {path} unreadable: {e}"),
     }
     let Ok(Some(Some(summary))) = vault.get_property(path, "description").await else {
@@ -1024,6 +1028,62 @@ mod tests {
             out.text
         );
         assert!(!out.text.contains("no card"), "{}", out.text);
+    }
+
+    #[tokio::test]
+    async fn search_hit_of_an_edited_note_says_no_card() {
+        let (_d, vault) = vault().await;
+        note(&vault, "a.md", "# Alpha\nkafka flow control\n").await;
+        let mut runner = ToolRunner::new(&vault, false, true);
+        runner.run(&call(READ_TOOL, json!({"path": "a"}))).await;
+        let out = runner
+            .run(&call(
+                WRITE_CARD_TOOL,
+                json!({"path": "a", "card": short_card()}),
+            ))
+            .await;
+        assert!(!out.is_error(), "{}", out.text);
+        vault
+            .save_note(
+                &VaultPath::new("a.md"),
+                "# Alpha\nkafka flow control, edited\n",
+            )
+            .await
+            .unwrap();
+        let out = runner
+            .run(&call(SEARCH_TOOL, json!({"queries": ["kafka"]})))
+            .await;
+        assert!(out.text.contains("— no card"), "{}", out.text);
+        assert!(!out.text.contains("card: How the service"), "{}", out.text);
+    }
+
+    #[tokio::test]
+    async fn card_summary_falls_back_to_the_description_when_the_card_is_stale() {
+        let (d, vault) = vault().await;
+        note(&vault, "w.md", "---\ndescription: Page summary\n---\n# W\n").await;
+        let path = VaultPath::note_path_from("/w");
+        let mut card = short_card();
+        card["summary"] = json!("Stale card summary.");
+        let file = serde_json::json!({
+            "source_path": "/w.md",
+            "source_hash": "0000000000000000",
+            "prompt_version": kimun_core::CARD_PROMPT_VERSION,
+            "model": "m",
+            "generated_at": "2026-12-01T10:00:00Z",
+            "generated_by": "t",
+            "card": card,
+        });
+        let file_path = d.path().join(".kimun").join("cards").join("w.md.json");
+        std::fs::create_dir_all(file_path.parent().unwrap()).unwrap();
+        std::fs::write(&file_path, file.to_string()).unwrap();
+        assert!(matches!(
+            vault.card_status(&path).await.unwrap(),
+            kimun_core::CardStatus::Stale(_)
+        ));
+        assert_eq!(
+            card_summary(&vault, &path).await.as_deref(),
+            Some("Page summary")
+        );
     }
 
     #[tokio::test]

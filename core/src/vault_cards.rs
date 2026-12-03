@@ -4,7 +4,9 @@
 use chrono::Utc;
 use log::warn;
 
-use crate::card::{source_hash_of, Card, CardError, CardFile, CardStamp, CARD_PROMPT_VERSION};
+use crate::card::{
+    source_hash_of, Card, CardError, CardFile, CardStamp, CardStatus, CARD_PROMPT_VERSION,
+};
 use crate::error::VaultError;
 use crate::index::IndexedCard;
 use crate::nfs::{self, retrieval_settings::read_retrieval_settings, VaultPath};
@@ -96,5 +98,31 @@ impl NoteVault {
         Ok(nfs::cards::read_card_file(self.workspace_path(), path)
             .await?
             .map(|(card, _)| card))
+    }
+
+    /// Whether the note at `path` has a usable card. A card is stale when its
+    /// `source_hash` differs from the hash of the note's current text (case
+    /// does not matter). A stale card counts as no card for display: the
+    /// caller shows "no card" so the agent writes a new one. No card file,
+    /// or no note at `path`, gives [`CardStatus::None`].
+    pub async fn card_status(&self, path: &VaultPath) -> Result<CardStatus, VaultError> {
+        let Some((card, _)) = nfs::cards::read_card_file(self.workspace_path(), path).await? else {
+            return Ok(CardStatus::None);
+        };
+        let text = match nfs::load_note(self.workspace_path(), path).await {
+            Ok(text) => text,
+            Err(e) if e.is_not_found() => return Ok(CardStatus::None),
+            Err(e) => return Err(e.into()),
+        };
+        Ok(
+            if card
+                .source_hash
+                .eq_ignore_ascii_case(&source_hash_of(&text))
+            {
+                CardStatus::Current(card)
+            } else {
+                CardStatus::Stale(card)
+            },
+        )
     }
 }

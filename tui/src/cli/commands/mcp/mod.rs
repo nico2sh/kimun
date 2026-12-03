@@ -2120,6 +2120,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn search_notes_hides_a_stale_card() {
+        let (handler, _dir) = make_handler().await;
+        note_with(&handler, "a/one", "# One\n\nthe zebrafish swims upstream").await;
+        let hash = source_hash_of_note(&handler, "a/one").await;
+        let saved = handler
+            .write_card(Parameters(WriteCardParams {
+                path: "a/one".to_string(),
+                source_hash: hash,
+                card: sample_card_json(),
+            }))
+            .await
+            .unwrap();
+        assert!(is_success(&saved), "{}", plain_text(&saved));
+        handler
+            .vault
+            .save_note(
+                &VaultPath::note_path_from("a/one"),
+                "# One\n\nthe zebrafish swims upstream, edited",
+            )
+            .await
+            .unwrap();
+        let result = handler
+            .search_notes(Parameters(SearchNotesParams {
+                queries: Some(vec!["zebrafish".to_string()]),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        let text = plain_text(&result);
+        assert!(
+            !text.contains("card: How the service lost messages under load."),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
     async fn search_notes_with_queries_shows_a_wiki_page_description() {
         let (handler, _dir) = make_handler().await;
         // A wiki page has no card file: its card is the `description` property.

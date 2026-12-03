@@ -123,6 +123,7 @@ impl<'a> NoteRename<'a> {
         // Stage 4b: the note moved on disk — keep its pin pointing at it.
         // Best-effort: a pin-file failure never fails the rename.
         crate::nfs::pinned_notes::on_note_renamed(workspace_path, &from, &to).await;
+        crate::nfs::cards::on_note_renamed(workspace_path, &from, &to).await;
 
         let notes_with_text = prepared.commit().await?;
 

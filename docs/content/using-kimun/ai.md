@@ -119,7 +119,7 @@ Kimün keeps these settings in a file named `llm.toml`, in the same folder as `c
 
 Ask sends your question to the provider you chose. It also sends the text of the notes that it reads to answer. A hosted provider gets this text. A local server that works like OpenAI, such as Ollama, keeps everything on your computer.
 
-While Ask reads a note, it can write a card for it. A card is a short summary of the note, with keywords and questions. Cards help search find a note by meaning. Kimün saves each card as a file in the folder `.kimun/cards/` of your vault. These files sync with your vault. If you keep the vault in git, they show up in git.
+While Ask reads a note, it can write a card for it. A card is a short summary of the note, with keywords and questions. Cards help search find a note by meaning. Kimün saves each card as a file in the folder `.kimun/cards/` of your vault. These files sync with your vault. If you keep the vault in git, they show up in git. When you rename, move or delete a note in Kimün, its card moves or goes away with it. When a note changes after Ask wrote its card, Ask writes a new card the next time it reads the note. If you move or delete notes outside Kimün, the next time Kimün opens the vault, or when you run `kimun workspace reindex`, each card goes back to its note or is removed 7 days after it reached this computer. A computer that does not see a note, for example because of a partial sync, removes the card of that note, and the removal syncs to your other computers. Ask then writes the card again.
 
 To stop Ask from writing cards, create the file `.kimun/retrieval.toml` in your vault with this line:
 

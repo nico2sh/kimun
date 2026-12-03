@@ -28,6 +28,7 @@ impl NoteVault {
         // Best-effort: a pin-file failure never fails a delete that already
         // succeeded on disk and in the index.
         pinned_notes::on_note_deleted(self.workspace_path(), &path).await;
+        nfs::cards::on_note_deleted(self.workspace_path(), &path).await;
 
         Ok(())
     }
@@ -48,6 +49,7 @@ impl NoteVault {
         // Best-effort: a pin-file failure never fails a delete that already
         // succeeded on disk and in the index.
         pinned_notes::on_directory_deleted(self.workspace_path(), &path).await;
+        nfs::cards::on_directory_deleted(self.workspace_path(), &path).await;
 
         Ok(())
     }
@@ -165,6 +167,7 @@ impl NoteVault {
         // succeeded on disk. Fine before the index call too — that step
         // cannot roll back the filesystem move either.
         pinned_notes::on_directory_renamed(self.workspace_path(), &from, &to).await;
+        nfs::cards::on_directory_renamed(self.workspace_path(), &from, &to).await;
 
         // Best-effort too, and before the index call for the same reason.
         let outcome = self.write_moved_declaration(moved).await;

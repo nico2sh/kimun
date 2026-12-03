@@ -138,3 +138,26 @@ Two findings from the final review of the build change this design.
 
 1. Open question: the flat rule of decision 8 needs re-tuning on the evaluation set. With RRF scores, a result that one variant ranks first scores 1/61, and result 20 scores at least 1/80. Their ratio is 1.31, below the 1.5 threshold. So the flat rule can fire only when several variants agree on the top result. Tune the threshold, or compare raw BM25 scores instead, when the evaluation set runs.
 2. Decision 22 says a term matches a note when it appears in one section of the note or in its card. A card is its own row in the index, so one query that has a card term and a body term found no single row. The index now also writes the card's keywords and questions into the `keywords` column of every section row of the note. The card row stays, so a query that only card words match still finds the note. The summary is not copied, to keep the index small. An excluded term (`-word`) reads the note's own words only, never the card words.
+
+## Amendment, 2026-12-03: card lifecycle
+
+The item "Card garbage collection and moving a card on rename" in Deferred is now done. Both parts are built: a card moves with its note, and a full scan cleans up orphan cards. The plan is `design/plans/2026-12-03-card-lifecycle-plan.md`. These rules apply.
+
+1. A card is stale when its `source_hash` differs from the note's current source hash. Case does not matter in the comparison.
+2. A stale card shows as no card wherever a card summary shows. This covers the agent's search hits, the MCP search hits, and the FIND panel of the TUI and the GUI. The agent then writes a new card on its next read. The prompt, the tool descriptions and the MCP guidance do not change.
+3. The index keeps a stale card's words until a new card replaces it. So a rewritten note still matches its old card words until Ask reads it again.
+4. A note rename or move moves its card file to the card path of the new note. The file keeps its `source_hash` and gets the new `source_path`. When the rename also rewrote the note's own links, the moved card is stale by rule 1.
+5. A directory rename or move moves every card file below the folder in the same way.
+6. A note delete removes its card file. A directory delete removes the card folder below it. Card files get no backup, because Ask can write them again.
+7. A card that moves onto a path that already has a card file replaces it.
+8. Every hook is best-effort. A failure is logged and never fails the rename, move or delete.
+9. A note delete removes the conflict copies of its card file with the card. A note or directory rename or move leaves them where they are. A successful reattach of rule 12 removes the conflict copies left at the old path. The orphan cleanup of rule 13 removes them with their card. This stops a copy from becoming the card of a new note made at the old path.
+10. The index needs no change. Its rename already moves the card row with the note. The next scan indexes the moved file again.
+11. An orphan card is a card file whose note does not exist. Kimün looks for orphans only during a scan of the whole vault, from the root and recursive. A scan of one folder never removes a card, because it does not know every note.
+12. Before it removes anything, the scan tries to reattach each orphan. If exactly one note has no card and its source hash equals the orphan's `source_hash`, the card moves to that note, as in rule 4. This keeps the card of a note that a file manager, git or a sync tool moved. Two or more matching notes mean no reattach.
+13. An orphan that cannot be reattached is removed with its conflict copies. This happens only when the file arrived on this machine more than 7 days ago. A sync tool can deliver a card before its note, and the grace period keeps that card. The arrival time is the creation time of the file on this disk. It is not the modified time, because sync tools copy the original modified time. When the file system gives no creation time, the modified time stands in. On such a file system, a card that syncs more than 7 days after it was written, and arrives before its note, is lost once. Ask writes it again.
+14. Reattach and removal are best-effort. A failure is logged and never fails the scan.
+15. A scan whose walk met any read error leaves orphan cards alone. A note it could not read looks missing.
+16. Wiki pages are left out of reattach and orphan handling. The card of a wiki page is its frontmatter.
+17. Some copy tools keep the creation time of a file. Finder, Time Machine and robocopy do, and iCloud may. With them a card that arrives before its note can be removed before 7 days pass. Ask writes it again.
+18. A computer that does not see a note removes its card after the grace period. This happens with a partial sync, iCloud stubs, and symlinked or git-ignored folders. The removal syncs to every computer. Ask writes the card again on its next read.

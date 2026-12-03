@@ -107,6 +107,17 @@ pub struct CardFile {
     pub card: Card,
 }
 
+/// Whether a note has a usable card, as [`NoteVault::card_status`](crate::NoteVault::card_status) reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CardStatus {
+    /// No card file, or the note it describes does not exist.
+    None,
+    /// The card was written for the note's current text.
+    Current(CardFile),
+    /// The note changed after the card was written.
+    Stale(CardFile),
+}
+
 /// Why [`NoteVault::write_card`](crate::NoteVault::write_card) refused a card.
 #[derive(Debug, Error)]
 pub enum CardError {

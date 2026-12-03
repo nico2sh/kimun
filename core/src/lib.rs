@@ -86,7 +86,8 @@ mod vault_wiki_moves;
 mod wiki;
 mod wiki_okf;
 pub use card::{
-    Card, CardError, CardFile, CardStamp, Entity, EntityKind, NoteType, CARD_PROMPT_VERSION,
+    Card, CardError, CardFile, CardStamp, CardStatus, Entity, EntityKind, NoteType,
+    CARD_PROMPT_VERSION,
 };
 pub use index::file::IndexFile;
 pub use index::search_terms::{
