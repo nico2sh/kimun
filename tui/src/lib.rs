@@ -12,9 +12,10 @@ pub mod keys;
 pub mod logic;
 pub mod rag;
 // Self-contained modules with no dependency on the rest of kimün. `ropetext` and
-// `server_client` were workspace crates, and `clip` follows the same rule from the
-// start. Each is kept extractable: nothing inside them may name `crate::` outside
+// `server_client` were workspace crates, and `clip` and `agent` follow the same rule
+// from the start. Each is kept extractable: nothing inside them may name `crate::` outside
 // their own subtree (enforced in .github/workflows/check.yml).
+pub mod agent;
 pub mod clip;
 pub mod ropetext;
 pub mod server_client;

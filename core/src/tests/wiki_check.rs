@@ -4,19 +4,23 @@
 use crate::nfs::wiki_declaration::write_wiki_declaration;
 use crate::nfs::VaultPath;
 use crate::note::{PropertyDateTime, PropertyValue};
-use crate::wiki::is_stale;
+use crate::wiki_okf::{is_stale, GeneratedAt};
 use crate::{
     NoteVault, Severity, VaultConfig, WikiDeclaration, WikiFinding, WikiInitOptions, WikiReport,
     WikiRule,
 };
 use tempfile::TempDir;
 
+/// A vault with the default wiki layout (`/wiki`, sources in
+/// `/wiki/sources`), or with no declaration.
 async fn vault_with(declared: bool) -> (TempDir, NoteVault) {
+    vault_declaring(declared.then(WikiDeclaration::defaults)).await
+}
+
+async fn vault_declaring(declaration: Option<WikiDeclaration>) -> (TempDir, NoteVault) {
     let dir = TempDir::new().unwrap();
     let ws = crate::system::sys(dir.path());
-    if declared {
-        let declaration =
-            WikiDeclaration::with_folders(&VaultPath::new("/sources"), &VaultPath::new("/wiki"));
+    if let Some(declaration) = declaration {
         write_wiki_declaration(&ws, &declaration).await.unwrap();
     }
     let vault = NoteVault::new(VaultConfig::new(ws)).await.unwrap();
@@ -31,9 +35,27 @@ async fn add(vault: &NoteVault, path: &str, text: &str) {
         .unwrap();
 }
 
-/// A wiki page with every default required property set.
-fn page(sources: &str, updated: &str, body: &str) -> String {
-    format!("---\nsummary: A page.\nsources: {sources}\nupdated: {updated}\n---\n{body}\n")
+/// The `sources` text of a page that cites nothing.
+const NO_SOURCES: &str = " []";
+
+/// The `sources` text of a page that cites `resource`.
+fn cites(resource: &str) -> String {
+    format!("\n  - resource: {resource}")
+}
+
+/// A wiki page with every default required property set. `sources` follows
+/// `sources:` as written, such as [`NO_SOURCES`] or [`cites`].
+fn page(sources: &str, at: &str, body: &str) -> String {
+    format!(
+        "---\ntype: Concept\ndescription: A page.\ngenerated: {{ by: \"test/1\", at: \"{at}\" }}\nsources:{sources}\n---\n{body}\n"
+    )
+}
+
+/// A group page or parent page: no `sources`.
+fn group_page(description: &str) -> String {
+    format!(
+        "---\ntype: Topic\ndescription: {description}\ngenerated: {{ by: \"test/1\", at: \"2026-01-01\" }}\n---\nBody.\n"
+    )
 }
 
 fn of_rule(report: &WikiReport, rule: WikiRule) -> Vec<&WikiFinding> {
@@ -44,20 +66,52 @@ fn paths(findings: &[&WikiFinding]) -> Vec<VaultPath> {
     findings.iter().map(|f| f.path.clone()).collect()
 }
 
+fn on<'a>(report: &'a WikiReport, rule: WikiRule, path: &str) -> Vec<&'a WikiFinding> {
+    of_rule(report, rule)
+        .into_iter()
+        .filter(|f| f.path == VaultPath::new(path))
+        .collect()
+}
+
 #[tokio::test]
 async fn orphan_page_is_reported_and_linked_page_is_not() {
     let (_d, vault) = vault_with(true).await;
     add(
         &vault,
         "/wiki/a.md",
-        &page("[]", "2026-01-01", "See [[b]]."),
+        &page(NO_SOURCES, "2026-01-01", "See [b](b.md)."),
     )
     .await;
-    add(&vault, "/wiki/b.md", &page("[]", "2026-01-01", "Plain.")).await;
+    add(
+        &vault,
+        "/wiki/b.md",
+        &page(NO_SOURCES, "2026-01-01", "Plain."),
+    )
+    .await;
     let report = vault.wiki_check().await.unwrap();
     let orphans = of_rule(&report, WikiRule::Orphan);
     assert_eq!(paths(&orphans), vec![VaultPath::new("/wiki/a.md")]);
     assert_eq!(orphans[0].severity, Severity::Problem);
+}
+
+#[tokio::test]
+async fn page_linked_with_an_encoded_link_is_no_orphan() {
+    let (_d, vault) = vault_with(true).await;
+    add(
+        &vault,
+        "/wiki/a.md",
+        &page(NO_SOURCES, "2026-01-01", "See [b](my%20page.md)."),
+    )
+    .await;
+    add(
+        &vault,
+        "/wiki/my page.md",
+        &page(NO_SOURCES, "2026-01-01", "Plain."),
+    )
+    .await;
+    let report = vault.wiki_check().await.unwrap();
+    let orphans = of_rule(&report, WikiRule::Orphan);
+    assert_eq!(paths(&orphans), vec![VaultPath::new("/wiki/a.md")]);
 }
 
 #[tokio::test]
@@ -66,7 +120,7 @@ async fn self_link_does_not_save_an_orphan() {
     add(
         &vault,
         "/wiki/a.md",
-        &page("[]", "2026-01-01", "Me: [[a]]."),
+        &page(NO_SOURCES, "2026-01-01", "Me: [a](a.md)."),
     )
     .await;
     let report = vault.wiki_check().await.unwrap();
@@ -75,12 +129,16 @@ async fn self_link_does_not_save_an_orphan() {
 }
 
 #[tokio::test]
-async fn unresolved_wikilink_is_reported_with_the_missing_name() {
+async fn unresolved_link_is_reported_with_the_missing_name() {
     let (_d, vault) = vault_with(true).await;
     add(
         &vault,
         "/wiki/a.md",
-        &page("[]", "2026-01-01", "[[missing-page]] and [[missing-page]]."),
+        &page(
+            NO_SOURCES,
+            "2026-01-01",
+            "[x](missing-page.md) and [y](missing-page.md).",
+        ),
     )
     .await;
     let report = vault.wiki_check().await.unwrap();
@@ -93,12 +151,22 @@ async fn unresolved_wikilink_is_reported_with_the_missing_name() {
 #[tokio::test]
 async fn ambiguous_wikilink_is_reported() {
     let (_d, vault) = vault_with(true).await;
-    add(&vault, "/wiki/x/dup.md", &page("[]", "2026-01-01", "X.")).await;
-    add(&vault, "/wiki/y/dup.md", &page("[]", "2026-01-01", "Y.")).await;
+    add(
+        &vault,
+        "/wiki/x/dup.md",
+        &page(NO_SOURCES, "2026-01-01", "X."),
+    )
+    .await;
+    add(
+        &vault,
+        "/wiki/y/dup.md",
+        &page(NO_SOURCES, "2026-01-01", "Y."),
+    )
+    .await;
     add(
         &vault,
         "/wiki/a.md",
-        &page("[]", "2026-01-01", "See [[dup]]."),
+        &page(NO_SOURCES, "2026-01-01", "See [[dup]]."),
     )
     .await;
     let report = vault.wiki_check().await.unwrap();
@@ -113,47 +181,233 @@ async fn missing_required_property_is_reported_once_for_each_name() {
     add(
         &vault,
         "/wiki/a.md",
-        "---\nsummary: Only this.\n---\nBody\n",
+        "---\ntype: Concept\ndescription: Only this.\n---\nBody\n",
     )
     .await;
     let report = vault.wiki_check().await.unwrap();
     let missing = of_rule(&report, WikiRule::MissingProperty);
     assert_eq!(missing.len(), 2, "{:?}", report.findings);
     assert!(missing.iter().any(|f| f.message.contains("sources")));
-    assert!(missing.iter().any(|f| f.message.contains("updated")));
-    assert!(missing.iter().all(|f| !f.message.contains("summary")));
+    assert!(missing.iter().any(|f| f.message.contains("generated")));
 }
 
 #[tokio::test]
-async fn source_that_does_not_exist_is_reported() {
+async fn missing_type_is_reported_even_when_not_declared() {
+    let mut declaration = WikiDeclaration::defaults();
+    declaration.required_properties = vec!["description".to_string()];
+    let (_d, vault) = vault_declaring(Some(declaration)).await;
+    add(
+        &vault,
+        "/wiki/a.md",
+        "---\ndescription: A page.\n---\nBody\n",
+    )
+    .await;
+    let report = vault.wiki_check().await.unwrap();
+    let missing = of_rule(&report, WikiRule::MissingProperty);
+    assert_eq!(missing.len(), 1, "{:?}", report.findings);
+    assert_eq!(missing[0].message, "The page has no \"type\" property.");
+}
+
+#[tokio::test]
+async fn empty_type_is_an_invalid_property() {
+    let (_d, vault) = vault_with(true).await;
+    let text = page(NO_SOURCES, "2026-01-01", "Body").replace("type: Concept", "type: \"\"");
+    add(&vault, "/wiki/a.md", &text).await;
+    let blank = page(NO_SOURCES, "2026-01-01", "Body").replace("type: Concept", "type:");
+    add(&vault, "/wiki/b.md", &blank).await;
+    let report = vault.wiki_check().await.unwrap();
+    assert!(
+        of_rule(&report, WikiRule::MissingProperty).is_empty(),
+        "{:?}",
+        report.findings
+    );
+    let invalid = of_rule(&report, WikiRule::InvalidProperty);
+    assert_eq!(
+        paths(&invalid),
+        vec![VaultPath::new("/wiki/a.md"), VaultPath::new("/wiki/b.md")]
+    );
+    assert!(invalid.iter().all(|f| f.message.contains("type")));
+    assert_eq!(invalid[0].severity, Severity::Problem);
+}
+
+#[tokio::test]
+async fn generated_without_by_is_an_invalid_property() {
+    let (_d, vault) = vault_with(true).await;
+    let text = page(NO_SOURCES, "2026-01-01", "Body").replace("by: \"test/1\", ", "");
+    add(&vault, "/wiki/a.md", &text).await;
+    let report = vault.wiki_check().await.unwrap();
+    let invalid = of_rule(&report, WikiRule::InvalidProperty);
+    assert_eq!(invalid.len(), 1, "{:?}", report.findings);
+    assert!(invalid[0].message.contains("generated.by"));
+    assert!(of_rule(&report, WikiRule::MissingProperty).is_empty());
+}
+
+#[tokio::test]
+async fn generated_at_that_does_not_parse_is_an_invalid_property() {
+    let (_d, vault) = vault_with(true).await;
+    add(&vault, "/wiki/a.md", &page(NO_SOURCES, "soon", "Body")).await;
+    let report = vault.wiki_check().await.unwrap();
+    let invalid = of_rule(&report, WikiRule::InvalidProperty);
+    assert_eq!(invalid.len(), 1, "{:?}", report.findings);
+    assert_eq!(
+        invalid[0].message,
+        "generated.at \"soon\" is not a date or a time with an offset, such as 2026-12-03T10:00:00Z."
+    );
+}
+
+#[tokio::test]
+async fn generated_that_is_not_a_map_is_an_invalid_property() {
+    let (_d, vault) = vault_with(true).await;
+    let text = page(NO_SOURCES, "2026-01-01", "Body").replace(
+        "generated: { by: \"test/1\", at: \"2026-01-01\" }",
+        "generated: 2026-01-01",
+    );
+    add(&vault, "/wiki/a.md", &text).await;
+    let report = vault.wiki_check().await.unwrap();
+    let invalid = of_rule(&report, WikiRule::InvalidProperty);
+    assert_eq!(invalid.len(), 1, "{:?}", report.findings);
+    assert!(invalid[0].message.contains("map"));
+}
+
+#[tokio::test]
+async fn generated_as_a_map_counts_as_present() {
     let (_d, vault) = vault_with(true).await;
     add(
         &vault,
         "/wiki/a.md",
-        &page("[\"[[nope]]\"]", "2026-01-01", "Body"),
+        &page(NO_SOURCES, "2026-12-03T10:00:00Z", "Body"),
+    )
+    .await;
+    let report = vault.wiki_check().await.unwrap();
+    assert!(of_rule(&report, WikiRule::MissingProperty).is_empty());
+    assert!(of_rule(&report, WikiRule::InvalidProperty).is_empty());
+}
+
+#[tokio::test]
+async fn empty_generated_counts_as_missing() {
+    let (_d, vault) = vault_with(true).await;
+    add(
+        &vault,
+        "/wiki/a.md",
+        "---\ntype: Concept\ndescription: A page.\nsources: []\ngenerated:\n---\nBody\n",
+    )
+    .await;
+    let report = vault.wiki_check().await.unwrap();
+    let missing = of_rule(&report, WikiRule::MissingProperty);
+    assert_eq!(missing.len(), 1, "{:?}", report.findings);
+    assert!(missing[0].message.contains("generated"));
+    assert!(of_rule(&report, WikiRule::InvalidProperty).is_empty());
+}
+
+#[tokio::test]
+async fn source_resource_that_names_no_note_is_reported() {
+    let (_d, vault) = vault_with(true).await;
+    add(
+        &vault,
+        "/wiki/a.md",
+        &page(&cites("sources/nope.md"), "2026-01-01", "Body"),
     )
     .await;
     let report = vault.wiki_check().await.unwrap();
     let missing = of_rule(&report, WikiRule::MissingSource);
     assert_eq!(paths(&missing), vec![VaultPath::new("/wiki/a.md")]);
-    assert!(missing[0].message.contains("nope"));
-    // The frontmatter link is not also an unresolved body link.
+    assert!(missing[0].message.contains("\"sources/nope.md\""));
+    // The frontmatter path is not also an unresolved body link.
     assert!(of_rule(&report, WikiRule::UnresolvedLink).is_empty());
 }
 
 #[tokio::test]
-async fn source_item_that_is_not_a_note_link_is_reported() {
+async fn source_entry_without_resource_is_reported() {
     let (_d, vault) = vault_with(true).await;
     add(
         &vault,
         "/wiki/a.md",
-        &page("[\"https://example.com\"]", "2026-01-01", "Body"),
+        &page("\n  - id: wozniak", "2026-01-01", "Body"),
     )
     .await;
     let report = vault.wiki_check().await.unwrap();
     let missing = of_rule(&report, WikiRule::MissingSource);
     assert_eq!(paths(&missing), vec![VaultPath::new("/wiki/a.md")]);
-    assert!(missing[0].message.contains("https://example.com"));
+    assert!(missing[0].message.contains("resource"));
+}
+
+#[tokio::test]
+async fn wikilink_source_item_is_reported() {
+    let (_d, vault) = vault_with(true).await;
+    add(&vault, "/wiki/sources/s.md", "Text\n").await;
+    add(
+        &vault,
+        "/wiki/a.md",
+        &page("\n  - \"[[s]]\"", "2026-01-01", "Body"),
+    )
+    .await;
+    // Unquoted, YAML reads it as a list in a list.
+    add(&vault, "/wiki/b.md", &page(" [[s]]", "2026-01-01", "Body")).await;
+    let report = vault.wiki_check().await.unwrap();
+    let missing = of_rule(&report, WikiRule::MissingSource);
+    assert_eq!(
+        paths(&missing),
+        vec![VaultPath::new("/wiki/a.md"), VaultPath::new("/wiki/b.md")],
+        "{:?}",
+        report.findings
+    );
+    assert_eq!(missing[0].severity, Severity::Problem);
+}
+
+#[tokio::test]
+async fn sources_that_is_not_a_list_is_reported_once() {
+    let (_d, vault) = vault_with(true).await;
+    add(
+        &vault,
+        "/wiki/a.md",
+        &page(" sources/s.md", "2026-01-01", "Body"),
+    )
+    .await;
+    let report = vault.wiki_check().await.unwrap();
+    let missing = of_rule(&report, WikiRule::MissingSource);
+    assert_eq!(missing.len(), 1, "{:?}", report.findings);
+    assert!(missing[0].message.contains("list"));
+}
+
+#[tokio::test]
+async fn url_source_is_not_a_finding() {
+    let (_d, vault) = vault_with(true).await;
+    add(
+        &vault,
+        "/wiki/a.md",
+        &page(&cites("https://example.com/a"), "2026-01-01", "Body"),
+    )
+    .await;
+    let report = vault.wiki_check().await.unwrap();
+    assert!(
+        of_rule(&report, WikiRule::MissingSource).is_empty(),
+        "{:?}",
+        report.findings
+    );
+}
+
+#[tokio::test]
+async fn a_source_that_resolves_from_the_page_folder_is_not_reported() {
+    let (_d, vault) = vault_with(true).await;
+    add(&vault, "/wiki/sources/s.md", "Text\n").await;
+    add(
+        &vault,
+        "/wiki/a.md",
+        &page(&cites("sources/s.md"), "2026-01-01", "Body"),
+    )
+    .await;
+    add(
+        &vault,
+        "/wiki/bees/hive.md",
+        &page(&cites("../sources/s.md"), "2026-01-01", "Body"),
+    )
+    .await;
+    let report = vault.wiki_check().await.unwrap();
+    assert!(
+        of_rule(&report, WikiRule::MissingSource).is_empty(),
+        "{:?}",
+        report.findings
+    );
 }
 
 #[tokio::test]
@@ -161,21 +415,19 @@ async fn stale_page_is_reported_when_a_cited_source_is_newer() {
     let (_d, vault) = vault_with(true).await;
     add(
         &vault,
-        "/sources/s.md",
+        "/wiki/sources/s.md",
         "---\ningested_at: 2026-02-01\n---\nText\n",
     )
     .await;
-    add(
-        &vault,
-        "/wiki/a.md",
-        &page("[\"[[s]]\"]", "2026-01-15", "Body"),
-    )
-    .await;
+    // Two entries that name the same note give one check.
+    let sources = format!("{}{}", cites("sources/s.md"), cites("./sources/s.md"));
+    add(&vault, "/wiki/a.md", &page(&sources, "2026-01-15", "Body")).await;
     let report = vault.wiki_check().await.unwrap();
     assert!(of_rule(&report, WikiRule::MissingSource).is_empty());
     let stale = of_rule(&report, WikiRule::StalePage);
     assert_eq!(paths(&stale), vec![VaultPath::new("/wiki/a.md")]);
-    assert!(stale[0].message.contains("/sources/s.md"));
+    assert!(stale[0].message.contains("/wiki/sources/s.md"));
+    assert!(stale[0].message.contains("generated"));
 }
 
 #[tokio::test]
@@ -183,14 +435,14 @@ async fn same_day_is_not_stale() {
     let (_d, vault) = vault_with(true).await;
     add(
         &vault,
-        "/sources/s.md",
+        "/wiki/sources/s.md",
         "---\ningested_at: 2026-02-01T23:00:00\n---\nText\n",
     )
     .await;
     add(
         &vault,
         "/wiki/a.md",
-        &page("[\"[[s]]\"]", "2026-02-01", "Body"),
+        &page(&cites("sources/s.md"), "2026-02-01", "Body"),
     )
     .await;
     let report = vault.wiki_check().await.unwrap();
@@ -209,51 +461,68 @@ fn date_time(y: i32, m: u32, d: u32, h: u32) -> PropertyValue {
     PropertyValue::DateTime(PropertyDateTime::local(naive))
 }
 
+fn at(v: &PropertyValue) -> GeneratedAt {
+    match v {
+        PropertyValue::Date(d) => GeneratedAt::Date(*d),
+        PropertyValue::DateTime(dt) => GeneratedAt::Date(dt.naive_local().date()),
+        _ => unreachable!(),
+    }
+}
+
 #[test]
 fn is_stale_compares_dates() {
-    assert!(is_stale(&date(2026, 1, 1), &date(2026, 1, 2)));
-    assert!(!is_stale(&date(2026, 1, 2), &date(2026, 1, 2)));
-    assert!(!is_stale(&date(2026, 1, 3), &date(2026, 1, 2)));
+    let stale = |a: &PropertyValue, b: &PropertyValue| is_stale(&at(a), b, &chrono::Utc);
+    assert!(stale(&date(2026, 1, 1), &date(2026, 1, 2)));
+    assert!(!stale(&date(2026, 1, 2), &date(2026, 1, 2)));
+    assert!(!stale(&date(2026, 1, 3), &date(2026, 1, 2)));
 }
 
 #[test]
 fn is_stale_compares_the_date_part_of_date_times() {
-    assert!(!is_stale(
+    let stale = |a: &PropertyValue, b: &PropertyValue| is_stale(&at(a), b, &chrono::Utc);
+    assert!(!stale(
         &date_time(2026, 1, 2, 1),
         &date_time(2026, 1, 2, 23)
     ));
-    assert!(is_stale(&date_time(2026, 1, 1, 23), &date(2026, 1, 2)));
-    assert!(!is_stale(&date(2026, 1, 2), &date_time(2026, 1, 2, 23)));
+    assert!(stale(&date_time(2026, 1, 1, 23), &date(2026, 1, 2)));
+    assert!(!stale(&date(2026, 1, 2), &date_time(2026, 1, 2, 23)));
 }
 
 #[test]
 fn is_stale_is_false_for_other_value_types() {
-    let text = PropertyValue::Text("2026-01-01".to_string());
-    assert!(!is_stale(&text, &date(2027, 1, 1)));
-    assert!(!is_stale(&date(2020, 1, 1), &PropertyValue::Number(1.0)));
+    assert!(!is_stale(
+        &at(&date(2020, 1, 1)),
+        &PropertyValue::Number(1.0),
+        &chrono::Utc
+    ));
 }
 
 #[tokio::test]
 async fn edited_source_is_reported_as_modified() {
     let (dir, vault) = vault_with(true).await;
-    add(&vault, "/sources/s.md", "Original text\n").await;
+    add(&vault, "/wiki/sources/s.md", "Original text\n").await;
     vault.wiki_stamp().await.unwrap();
-    let file = dir.path().join("sources").join("s.md");
+    let file = dir.path().join("wiki").join("sources").join("s.md");
     let stamped = std::fs::read_to_string(&file).unwrap();
     std::fs::write(&file, stamped.replace("Original", "Edited")).unwrap();
     let report = vault.wiki_check().await.unwrap();
     let modified = of_rule(&report, WikiRule::SourceModified);
-    assert_eq!(paths(&modified), vec![VaultPath::new("/sources/s.md")]);
+    assert_eq!(paths(&modified), vec![VaultPath::new("/wiki/sources/s.md")]);
     assert_eq!(modified[0].severity, Severity::Problem);
 }
 
 #[tokio::test]
 async fn unstamped_source_is_info() {
     let (_d, vault) = vault_with(true).await;
-    add(&vault, "/sources/s.md", "Text\n").await;
+    add(&vault, "/wiki/sources/s.md", "Text\n").await;
+    // The wiki folder exists, so it needs its root index.
+    vault.wiki_index().await.unwrap();
     let report = vault.wiki_check().await.unwrap();
     let unstamped = of_rule(&report, WikiRule::Unstamped);
-    assert_eq!(paths(&unstamped), vec![VaultPath::new("/sources/s.md")]);
+    assert_eq!(
+        paths(&unstamped),
+        vec![VaultPath::new("/wiki/sources/s.md")]
+    );
     assert_eq!(unstamped[0].severity, Severity::Info);
     assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
     assert_eq!(report.problems(), 0);
@@ -262,9 +531,9 @@ async fn unstamped_source_is_info() {
 #[tokio::test]
 async fn crlf_source_is_not_modified_after_stamp() {
     let (dir, vault) = vault_with(true).await;
-    add(&vault, "/sources/s.md", "line one\nline two\n").await;
+    add(&vault, "/wiki/sources/s.md", "line one\nline two\n").await;
     vault.wiki_stamp().await.unwrap();
-    let file = dir.path().join("sources").join("s.md");
+    let file = dir.path().join("wiki").join("sources").join("s.md");
     let stamped = std::fs::read_to_string(&file).unwrap();
     std::fs::write(&file, stamped.replace('\n', "\r\n")).unwrap();
     let report = vault.wiki_check().await.unwrap();
@@ -274,11 +543,33 @@ async fn crlf_source_is_not_modified_after_stamp() {
 #[tokio::test]
 async fn links_inside_sources_are_not_checked_when_declared() {
     let (_d, vault) = vault_with(true).await;
-    add(&vault, "/sources/s.md", "See [[missing]].\n").await;
+    add(&vault, "/wiki/sources/s.md", "See [[missing]].\n").await;
     let report = vault.wiki_check().await.unwrap();
     assert!(of_rule(&report, WikiRule::UnresolvedLink).is_empty());
     assert!(of_rule(&report, WikiRule::Orphan).is_empty());
+    assert!(of_rule(&report, WikiRule::WikilinkInWiki).is_empty());
     assert_eq!(report.notes_checked, 1);
+}
+
+#[tokio::test]
+async fn a_source_inside_the_wiki_is_not_a_page() {
+    let (_d, vault) = vault_with(true).await;
+    add(&vault, "/wiki/sources/a.md", "No frontmatter.\n").await;
+    let report = vault.wiki_check().await.unwrap();
+    let page_rules = [
+        WikiRule::Orphan,
+        WikiRule::MissingProperty,
+        WikiRule::MissingGroupPage,
+        WikiRule::CatalogueTooLarge,
+    ];
+    assert!(
+        report
+            .findings
+            .iter()
+            .all(|f| !page_rules.contains(&f.rule)),
+        "{:?}",
+        report.findings
+    );
 }
 
 #[tokio::test]
@@ -287,6 +578,17 @@ async fn log_and_schema_are_not_orphans() {
     vault.wiki_init(WikiInitOptions::default()).await.unwrap();
     let report = vault.wiki_check().await.unwrap();
     assert!(report.findings.is_empty(), "{:?}", report.findings);
+    assert_eq!(report.notes_checked, 0);
+}
+
+#[tokio::test]
+async fn index_and_log_files_are_not_pages() {
+    let (_d, vault) = vault_with(true).await;
+    add(&vault, "/wiki/index.md", "# Pages\n").await;
+    add(&vault, "/wiki/bees/log.md", "# Log\n").await;
+    let report = vault.wiki_check().await.unwrap();
+    assert!(of_rule(&report, WikiRule::MissingProperty).is_empty());
+    assert!(of_rule(&report, WikiRule::Orphan).is_empty());
     assert_eq!(report.notes_checked, 0);
 }
 
@@ -360,65 +662,17 @@ fn problems_ignores_info_findings() {
 }
 
 #[tokio::test]
-async fn unquoted_flow_sources_list_is_reported() {
-    let (_d, vault) = vault_with(true).await;
-    add(&vault, "/sources/s.md", "Text\n").await;
-    add(&vault, "/wiki/a.md", &page("[[s]]", "2026-01-01", "Body")).await;
-    let report = vault.wiki_check().await.unwrap();
-    let missing = of_rule(&report, WikiRule::MissingSource);
-    assert_eq!(paths(&missing), vec![VaultPath::new("/wiki/a.md")]);
-    assert_eq!(missing[0].severity, Severity::Problem);
-    assert!(missing[0].message.contains("not quoted"));
-}
-
-#[tokio::test]
-async fn unquoted_block_sources_list_is_reported() {
-    let (_d, vault) = vault_with(true).await;
-    add(&vault, "/sources/s.md", "Text\n").await;
-    add(
-        &vault,
-        "/wiki/a.md",
-        "---\nsummary: A page.\nsources:\n  - [[s]]\nupdated: 2026-01-01\n---\nBody\n",
-    )
-    .await;
-    let report = vault.wiki_check().await.unwrap();
-    let missing = of_rule(&report, WikiRule::MissingSource);
-    assert_eq!(paths(&missing), vec![VaultPath::new("/wiki/a.md")]);
-    assert_eq!(missing[0].severity, Severity::Problem);
-}
-
-#[tokio::test]
-async fn quoted_sources_list_that_resolves_is_not_reported() {
-    let (_d, vault) = vault_with(true).await;
-    add(&vault, "/sources/s.md", "Text\n").await;
-    add(
-        &vault,
-        "/wiki/a.md",
-        "---\nsummary: A page.\nsources:\n  - \"[[s]]\"\nupdated: 2026-01-01\n---\nBody\n",
-    )
-    .await;
-    add(
-        &vault,
-        "/wiki/b.md",
-        &page("[\"[[s]]\"]", "2026-01-01", "[[a]]"),
-    )
-    .await;
-    let report = vault.wiki_check().await.unwrap();
-    assert!(of_rule(&report, WikiRule::MissingSource).is_empty());
-}
-
-#[tokio::test]
 async fn source_with_broken_frontmatter_is_a_problem() {
     let (dir, vault) = vault_with(true).await;
-    add(&vault, "/sources/s.md", "Text\n").await;
+    add(&vault, "/wiki/sources/s.md", "Text\n").await;
     vault.wiki_stamp().await.unwrap();
-    let file = dir.path().join("sources").join("s.md");
+    let file = dir.path().join("wiki").join("sources").join("s.md");
     let stamped = std::fs::read_to_string(&file).unwrap();
     std::fs::write(&file, stamped.replacen("---\n", "---\nkey: [unclosed\n", 1)).unwrap();
     let report = vault.wiki_check().await.unwrap();
     assert!(of_rule(&report, WikiRule::Unstamped).is_empty());
     let modified = of_rule(&report, WikiRule::SourceModified);
-    assert_eq!(paths(&modified), vec![VaultPath::new("/sources/s.md")]);
+    assert_eq!(paths(&modified), vec![VaultPath::new("/wiki/sources/s.md")]);
     assert_eq!(modified[0].severity, Severity::Problem);
     assert!(modified[0].message.contains("frontmatter does not parse"));
     assert_eq!(report.problems(), 1);
@@ -427,21 +681,19 @@ async fn source_with_broken_frontmatter_is_a_problem() {
 #[tokio::test]
 async fn a_page_whose_frontmatter_does_not_parse_gets_one_clear_finding() {
     // A colon followed by a space in an unquoted YAML value breaks the whole
-    // block. Core then reads no property, and three "has no property"
-    // findings would send the author looking for a property that is there.
+    // block. Core then reads no property, and a "has no property" finding
+    // for each name would send the author looking for a property that is
+    // there.
     let (_d, vault) = vault_with(true).await;
     add(
         &vault,
         "/wiki/p.md",
-        "---\nsummary: Mites: how to count them.\nsources: []\nupdated: 2026-11-30\n---\nBody\n",
+        "---\ntype: Concept\ndescription: Mites: how to count them.\nsources: []\ngenerated: { by: a/1, at: 2026-11-30 }\n---\nBody\n",
     )
     .await;
-    add(&vault, "/wiki/index.md", "See [[p]].\n").await;
+    add(&vault, "/wiki/index.md", "See [p](p.md).\n").await;
     let report = vault.wiki_check().await.unwrap();
-    let missing: Vec<&WikiFinding> = of_rule(&report, WikiRule::MissingProperty)
-        .into_iter()
-        .filter(|f| f.path == VaultPath::new("/wiki/p.md"))
-        .collect();
+    let missing = on(&report, WikiRule::MissingProperty, "/wiki/p.md");
     assert_eq!(missing.len(), 1, "{missing:?}");
     assert!(
         missing[0].message.contains("frontmatter does not parse"),
@@ -454,89 +706,21 @@ async fn a_page_whose_frontmatter_does_not_parse_gets_one_clear_finding() {
         missing[0].message
     );
     assert_eq!(missing[0].severity, Severity::Problem);
+    assert!(on(&report, WikiRule::InvalidProperty, "/wiki/p.md").is_empty());
 }
 
 #[tokio::test]
 async fn a_page_with_no_frontmatter_still_gets_one_finding_for_each_missing_property() {
     let (_d, vault) = vault_with(true).await;
     add(&vault, "/wiki/p.md", "Body only\n").await;
-    add(&vault, "/wiki/index.md", "See [[p]].\n").await;
+    add(&vault, "/wiki/index.md", "See [p](p.md).\n").await;
     let report = vault.wiki_check().await.unwrap();
-    let missing: Vec<&WikiFinding> = of_rule(&report, WikiRule::MissingProperty)
-        .into_iter()
-        .filter(|f| f.path == VaultPath::new("/wiki/p.md"))
-        .collect();
-    assert_eq!(missing.len(), 3, "{missing:?}");
+    let missing = on(&report, WikiRule::MissingProperty, "/wiki/p.md");
+    assert_eq!(missing.len(), 4, "{missing:?}");
     assert!(
         missing.iter().all(|f| f.message.contains("has no")),
         "{missing:?}"
     );
-}
-
-#[tokio::test]
-async fn source_item_with_an_alias_resolves() {
-    let (_d, vault) = vault_with(true).await;
-    add(&vault, "/sources/s.md", "Text\n").await;
-    add(
-        &vault,
-        "/wiki/a.md",
-        &page("[\"[[s|The source]]\"]", "2026-01-01", "Body"),
-    )
-    .await;
-    let report = vault.wiki_check().await.unwrap();
-    assert!(of_rule(&report, WikiRule::MissingSource).is_empty());
-}
-
-#[tokio::test]
-async fn bare_string_sources_is_one_item() {
-    let (_d, vault) = vault_with(true).await;
-    add(
-        &vault,
-        "/wiki/a.md",
-        &page("\"[[nope]]\"", "2026-01-01", "Body"),
-    )
-    .await;
-    let report = vault.wiki_check().await.unwrap();
-    let missing = of_rule(&report, WikiRule::MissingSource);
-    assert_eq!(paths(&missing), vec![VaultPath::new("/wiki/a.md")]);
-    assert!(missing[0].message.contains("nope"));
-}
-
-#[tokio::test]
-async fn ambiguous_source_is_reported_as_ambiguous_link() {
-    let (_d, vault) = vault_with(true).await;
-    add(&vault, "/sources/x/dup.md", "X\n").await;
-    add(&vault, "/sources/y/dup.md", "Y\n").await;
-    add(
-        &vault,
-        "/wiki/a.md",
-        &page("[\"[[dup]]\"]", "2026-01-01", "Body"),
-    )
-    .await;
-    let report = vault.wiki_check().await.unwrap();
-    assert!(of_rule(&report, WikiRule::MissingSource).is_empty());
-    let ambiguous = of_rule(&report, WikiRule::AmbiguousLink);
-    assert_eq!(paths(&ambiguous), vec![VaultPath::new("/wiki/a.md")]);
-    assert!(ambiguous[0].message.contains("dup"));
-}
-
-#[tokio::test]
-async fn empty_updated_counts_as_missing() {
-    let (_d, vault) = vault_with(true).await;
-    add(
-        &vault,
-        "/wiki/a.md",
-        "---\nsummary: A page.\nsources: []\nupdated:\n---\nBody\n",
-    )
-    .await;
-    let report = vault.wiki_check().await.unwrap();
-    let missing = of_rule(&report, WikiRule::MissingProperty);
-    assert_eq!(missing.len(), 1, "{:?}", report.findings);
-    assert!(missing[0].message.contains("updated"));
-}
-
-fn summary_page(summary: &str) -> String {
-    format!("---\nsummary: {summary}\nsources: []\nupdated: 2026-01-01\n---\nBody.\n")
 }
 
 #[tokio::test]
@@ -546,7 +730,7 @@ async fn a_flat_wiki_over_the_cap_has_one_catalogue_too_large_finding() {
         add(
             &vault,
             &format!("/wiki/p{i}.md"),
-            &page("[]", "2026-01-01", "x"),
+            &page(NO_SOURCES, "2026-01-01", "x"),
         )
         .await;
     }
@@ -560,12 +744,12 @@ async fn a_flat_wiki_over_the_cap_has_one_catalogue_too_large_finding() {
 #[tokio::test]
 async fn a_large_group_has_a_catalogue_too_large_finding_on_its_folder() {
     let (_d, vault) = vault_with(true).await;
-    add(&vault, "/wiki/bees/bees.md", &summary_page("Bees.")).await;
+    add(&vault, "/wiki/bees/bees.md", &group_page("Bees.")).await;
     for i in 0..201 {
         add(
             &vault,
             &format!("/wiki/bees/p{i}.md"),
-            &page("[]", "2026-01-01", "x"),
+            &page(NO_SOURCES, "2026-01-01", "x"),
         )
         .await;
     }
@@ -577,12 +761,12 @@ async fn a_large_group_has_a_catalogue_too_large_finding_on_its_folder() {
 #[tokio::test]
 async fn a_group_at_the_cap_is_not_too_large() {
     let (_d, vault) = vault_with(true).await;
-    add(&vault, "/wiki/bees/bees.md", &summary_page("Bees.")).await;
+    add(&vault, "/wiki/bees/bees.md", &group_page("Bees.")).await;
     for i in 0..200 {
         add(
             &vault,
             &format!("/wiki/bees/p{i}.md"),
-            &page("[]", "2026-01-01", "x"),
+            &page(NO_SOURCES, "2026-01-01", "x"),
         )
         .await;
     }
@@ -591,65 +775,87 @@ async fn a_group_at_the_cap_is_not_too_large() {
 }
 
 #[tokio::test]
-async fn a_summary_over_200_characters_is_long_summary() {
+async fn long_description_is_reported() {
     let (_d, vault) = vault_with(true).await;
-    add(&vault, "/wiki/long.md", &summary_page(&"é".repeat(201))).await;
-    add(&vault, "/wiki/exact.md", &summary_page(&"é".repeat(200))).await;
+    add(&vault, "/wiki/long.md", &group_page(&"é".repeat(201))).await;
+    add(&vault, "/wiki/exact.md", &group_page(&"é".repeat(200))).await;
     let report = vault.wiki_check().await.unwrap();
-    let found = of_rule(&report, WikiRule::LongSummary);
+    let found = of_rule(&report, WikiRule::LongDescription);
     assert_eq!(paths(&found), vec![VaultPath::new("/wiki/long.md")]);
     assert_eq!(found[0].severity, Severity::Info);
+    assert!(found[0].message.contains("description"));
 }
 
 #[tokio::test]
 async fn a_subfolder_without_a_group_page_is_missing_group_page() {
     let (_d, vault) = vault_with(true).await;
-    add(&vault, "/wiki/bees/hive.md", &page("[]", "2026-01-01", "x")).await;
+    add(
+        &vault,
+        "/wiki/bees/hive.md",
+        &page(NO_SOURCES, "2026-01-01", "x"),
+    )
+    .await;
     let report = vault.wiki_check().await.unwrap();
     let found = of_rule(&report, WikiRule::MissingGroupPage);
     assert_eq!(paths(&found), vec![VaultPath::new("/wiki/bees")]);
     assert_eq!(found[0].severity, Severity::Info);
+    assert!(found[0].message.contains("description"));
 }
 
 #[tokio::test]
-async fn a_group_page_without_summary_is_missing_group_page() {
+async fn a_group_page_without_description_is_missing_group_page() {
     let (_d, vault) = vault_with(true).await;
     add(
         &vault,
         "/wiki/bees/bees.md",
-        "---\nupdated: 2026-01-01\n---\nBody.\n",
+        "---\ntype: Topic\ngenerated: { by: a/1, at: 2026-01-01 }\n---\nBody.\n",
     )
     .await;
     let report = vault.wiki_check().await.unwrap();
     let found = of_rule(&report, WikiRule::MissingGroupPage);
     assert_eq!(paths(&found), vec![VaultPath::new("/wiki/bees/bees.md")]);
+    assert_eq!(
+        found[0].message,
+        "The group page has no \"description\" property."
+    );
     assert!(of_rule(&report, WikiRule::MissingProperty).is_empty());
 }
 
 #[tokio::test]
-async fn a_group_page_without_updated_is_missing_property() {
+async fn a_group_page_without_generated_is_missing_property() {
     let (_d, vault) = vault_with(true).await;
     add(
         &vault,
         "/wiki/bees/bees.md",
-        "---\nsummary: Bees.\n---\nBody.\n",
+        "---\ntype: Topic\ndescription: Bees.\n---\nBody.\n",
     )
     .await;
     let report = vault.wiki_check().await.unwrap();
-    assert_eq!(of_rule(&report, WikiRule::MissingProperty).len(), 1);
+    let missing = of_rule(&report, WikiRule::MissingProperty);
+    assert_eq!(missing.len(), 1, "{:?}", report.findings);
+    assert!(missing[0].message.contains("generated"));
 }
 
 #[tokio::test]
-async fn a_group_page_needs_no_sources() {
+async fn group_page_needs_type_description_and_generated() {
     let (_d, vault) = vault_with(true).await;
+    add(&vault, "/wiki/ants/ants.md", &group_page("Ants.")).await;
     add(
         &vault,
         "/wiki/bees/bees.md",
-        "---\nsummary: Bees.\nupdated: 2026-01-01\n---\nBody.\n",
+        &group_page("Bees.").replace("type: Topic\n", ""),
     )
     .await;
     let report = vault.wiki_check().await.unwrap();
-    assert!(of_rule(&report, WikiRule::MissingProperty).is_empty());
+    let missing = of_rule(&report, WikiRule::MissingProperty);
+    assert_eq!(
+        paths(&missing),
+        vec![VaultPath::new("/wiki/bees/bees.md")],
+        "{:?}",
+        report.findings
+    );
+    assert!(missing[0].message.contains("type"));
+    assert!(of_rule(&report, WikiRule::MissingGroupPage).is_empty());
 }
 
 #[tokio::test]
@@ -658,77 +864,66 @@ async fn a_group_page_is_never_an_orphan() {
     add(
         &vault,
         "/wiki/bees/bees.md",
-        "---\nsummary: Bees.\nupdated: 2026-01-01\n---\nSee [[hive]].\n",
+        &group_page("Bees.").replace("Body.", "See [hive](hive.md)."),
     )
     .await;
-    add(&vault, "/wiki/bees/hive.md", &page("[]", "2026-01-01", "x")).await;
+    add(
+        &vault,
+        "/wiki/bees/hive.md",
+        &page(NO_SOURCES, "2026-01-01", "x"),
+    )
+    .await;
     let report = vault.wiki_check().await.unwrap();
     let orphans = of_rule(&report, WikiRule::Orphan);
-    assert!(!paths(&orphans).contains(&VaultPath::new("/wiki/bees/bees.md")));
+    assert!(orphans.is_empty(), "{:?}", paths(&orphans));
 }
 
 #[tokio::test]
-async fn the_new_rules_do_not_count_as_problems() {
-    let (_d, vault) = vault_with(true).await;
-    add(
-        &vault,
-        "/wiki/bees/bees.md",
-        &summary_page(&"x".repeat(201)),
-    )
+async fn the_info_rules_do_not_count_as_problems() {
+    let (_d, vault) = vault_declaring(Some(WikiDeclaration::with_folders(
+        &VaultPath::new("/sources"),
+        &VaultPath::new("/wiki"),
+    )))
     .await;
+    add(&vault, "/wiki/bees/bees.md", &group_page(&"x".repeat(201))).await;
     add(
         &vault,
         "/wiki/wasps/hive.md",
-        &page("[]", "2026-01-01", "x"),
+        &page(NO_SOURCES, "2026-01-01", "[[bees]]"),
     )
     .await;
     let report = vault.wiki_check().await.unwrap();
-    assert!(!of_rule(&report, WikiRule::LongSummary).is_empty());
-    assert!(!of_rule(&report, WikiRule::MissingGroupPage).is_empty());
-    let new_only = report
-        .findings
-        .iter()
-        .filter(|f| {
-            matches!(
-                f.rule,
-                WikiRule::LongSummary | WikiRule::MissingGroupPage | WikiRule::CatalogueTooLarge
-            )
-        })
-        .count();
-    assert!(new_only >= 2);
+    let info_rules = [
+        WikiRule::LongDescription,
+        WikiRule::MissingGroupPage,
+        WikiRule::WikilinkInWiki,
+        WikiRule::SourcesOutsideWiki,
+    ];
+    for rule in info_rules {
+        let found = of_rule(&report, rule);
+        assert!(!found.is_empty(), "{rule:?}: {:?}", report.findings);
+        assert!(found.iter().all(|f| f.severity == Severity::Info));
+    }
     let non_info = report
         .findings
         .iter()
         .filter(|f| f.severity != Severity::Info)
         .count();
     assert_eq!(report.problems(), non_info);
-    assert!(report
-        .findings
-        .iter()
-        .filter(|f| f.severity == Severity::Problem)
-        .all(|f| !matches!(
-            f.rule,
-            WikiRule::LongSummary | WikiRule::MissingGroupPage | WikiRule::CatalogueTooLarge
-        )));
 }
 
 #[tokio::test]
 async fn a_top_level_page_that_links_a_group_page_needs_no_sources_and_is_no_orphan() {
     let (_d, vault) = vault_with(true).await;
-    add(
-        &vault,
-        "/wiki/bees/bees.md",
-        "---\nsummary: Bees\nupdated: 2026-01-01\n---\n# Bees\n",
-    )
-    .await;
-    let parent = "---\nsummary: All bees\nupdated: 2026-01-01\n---\n# Parent\n\n[[bees]]\n";
-    add(&vault, "/wiki/parent.md", parent).await;
+    add(&vault, "/wiki/bees/bees.md", &group_page("Bees")).await;
+    let parent = group_page("All bees").replace("Body.", "[Bees](bees/bees.md)");
+    add(&vault, "/wiki/parent.md", &parent).await;
     // At the top, but it links no group page: an ordinary page.
-    let plain = "---\nsummary: Plain\nupdated: 2026-01-01\n---\n# Plain\n\n[[parent]]\n";
-    add(&vault, "/wiki/plain.md", plain).await;
+    let plain = group_page("Plain").replace("Body.", "[Parent](parent.md)");
+    add(&vault, "/wiki/plain.md", &plain).await;
     // Links a group page, but not at the top: an ordinary page.
-    let deep = "---\nsummary: Deep\nupdated: 2026-01-01\n---\n# Deep\n\n[[bees]]\n";
-    add(&vault, "/wiki/bees/deep.md", deep).await;
+    let deep = group_page("Deep").replace("Body.", "[Bees](bees.md)");
+    add(&vault, "/wiki/bees/deep.md", &deep).await;
     let report = vault.wiki_check().await.unwrap();
     let missing = paths(&of_rule(&report, WikiRule::MissingProperty));
     assert_eq!(
@@ -748,5 +943,76 @@ async fn a_top_level_page_that_links_a_group_page_needs_no_sources_and_is_no_orp
     assert!(
         orphans.contains(&VaultPath::new("/wiki/plain.md")),
         "{orphans:?}"
+    );
+}
+
+#[tokio::test]
+async fn wikilink_in_a_wiki_page_is_info() {
+    let (_d, vault) = vault_with(true).await;
+    add(&vault, "/wiki/b.md", &page(NO_SOURCES, "2026-01-01", "B.")).await;
+    add(
+        &vault,
+        "/wiki/a.md",
+        &page(
+            NO_SOURCES,
+            "2026-01-01",
+            "See [[b]], [[b]] again, [[c|C]] and ![[pic.png]].",
+        ),
+    )
+    .await;
+    let report = vault.wiki_check().await.unwrap();
+    let found = of_rule(&report, WikiRule::WikilinkInWiki);
+    assert_eq!(found.len(), 2, "{:?}", report.findings);
+    assert!(found.iter().all(|f| f.path == VaultPath::new("/wiki/a.md")));
+    assert!(found.iter().all(|f| f.severity == Severity::Info));
+    assert!(found.iter().any(|f| f.message
+        == "The link \"[[b]]\" is a wikilink. Other OKF tools cannot follow it. Write it as a Markdown link with a relative path."));
+    assert!(found.iter().any(|f| f.message.contains("\"[[c]]\"")));
+}
+
+#[tokio::test]
+async fn markdown_link_in_a_wiki_page_is_not_reported() {
+    let (_d, vault) = vault_with(true).await;
+    add(&vault, "/wiki/b.md", &page(NO_SOURCES, "2026-01-01", "B.")).await;
+    add(
+        &vault,
+        "/wiki/a.md",
+        &page(
+            NO_SOURCES,
+            "2026-01-01",
+            "See [b](b.md) and ![pic](pic.png).",
+        ),
+    )
+    .await;
+    let report = vault.wiki_check().await.unwrap();
+    assert!(of_rule(&report, WikiRule::WikilinkInWiki).is_empty());
+}
+
+#[tokio::test]
+async fn sources_outside_the_wiki_is_info() {
+    let (_d, vault) = vault_declaring(Some(WikiDeclaration::with_folders(
+        &VaultPath::new("/sources"),
+        &VaultPath::new("/wiki"),
+    )))
+    .await;
+    let report = vault.wiki_check().await.unwrap();
+    let found = of_rule(&report, WikiRule::SourcesOutsideWiki);
+    assert_eq!(paths(&found), vec![VaultPath::new("/sources")]);
+    assert_eq!(found[0].severity, Severity::Info);
+    assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
+}
+
+#[tokio::test]
+async fn log_with_another_name_is_reported() {
+    let mut declaration = WikiDeclaration::defaults();
+    declaration.log = "/wiki/journal.md".to_string();
+    let (_d, vault) = vault_declaring(Some(declaration)).await;
+    let report = vault.wiki_check().await.unwrap();
+    let found = of_rule(&report, WikiRule::LogName);
+    assert_eq!(paths(&found), vec![VaultPath::new("/wiki/journal.md")]);
+    assert_eq!(found[0].severity, Severity::Problem);
+    assert_eq!(
+        found[0].message,
+        "OKF reserves the name log.md for the log. Rename the log note to log.md and change \"log\" in .kimun/wiki.toml."
     );
 }

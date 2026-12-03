@@ -12,13 +12,13 @@ use kimun_core::{NoteVault, VaultAction, group_page_path, regroup_target, split_
 
 use crate::ask::Thread;
 use crate::ask::actions::{ActionGroup, GroupState, ItemAction, ItemDone};
+use crate::ask::engine::AskEngine;
 use crate::ask::ingest::{
     IngestArg, IngestStart, card_answer, follow_up_title, parse_ingest, plan_start, start_title,
 };
 use crate::ask::jobs::{AskJob, LintMode};
 use crate::ask::lint::{LINT_TITLE, is_lint_word};
 use crate::logic::message::{AppMessage, AppTx, AskData, FileOp};
-use crate::server_client::RagClient;
 
 /// Tick or untick item `index` of the group of turn `id`.
 pub fn toggle_item(thread: &mut Thread, id: u64, index: usize) {
@@ -41,10 +41,14 @@ pub fn confirm_group(thread: &mut Thread, vault: Option<&Arc<NoteVault>>, id: u6
     let Some(vault) = vault else {
         return;
     };
-    let Some(items) = thread.group_mut(id).and_then(|g| g.begin()) else {
+    let Some(group) = thread.group_mut(id) else {
         return;
     };
-    crate::ask::jobs::spawn_run_actions(vault.clone(), id, items, tx.clone());
+    let Some(items) = group.begin() else {
+        return;
+    };
+    let generated_by = group.generated_by.clone();
+    crate::ask::jobs::spawn_run_actions(vault.clone(), id, items, generated_by, tx.clone());
 }
 
 /// What one turn asks: the text, the history that goes with it, the turn it
@@ -60,13 +64,13 @@ pub struct TurnRequest {
 /// and the request values. The job always allows actions: both apps show the cards.
 pub fn ask_job(
     thread: &Thread,
-    client: &Arc<RagClient>,
+    client: &AskEngine,
     vault: Option<&Arc<NoteVault>>,
     tx: &AppTx,
     request: TurnRequest,
 ) -> AskJob {
     AskJob {
-        client: client.clone(),
+        engine: client.clone(),
         vault: vault.cloned(),
         slot: thread.context_slot(),
         question: request.question,
@@ -82,7 +86,7 @@ pub fn ask_job(
 /// A new turn and a regenerate both come here, so both take fresh sources.
 pub fn spawn_ask(
     thread: &Thread,
-    client: &Arc<RagClient>,
+    client: &AskEngine,
     vault: Option<&Arc<NoteVault>>,
     tx: &AppTx,
     request: TurnRequest,
@@ -107,7 +111,7 @@ pub fn begin_question(thread: &mut Thread, question: &str) -> (Vec<(String, Stri
 /// also what `Thread::ask` does.
 pub fn submit_question(
     thread: &mut Thread,
-    client: &Arc<RagClient>,
+    client: &AskEngine,
     vault: Option<&Arc<NoteVault>>,
     tx: &AppTx,
     question: String,
@@ -145,7 +149,7 @@ pub enum LintStart {
 /// `Thinking` for ever.
 pub fn submit_lint(
     thread: &mut Thread,
-    client: Option<&Arc<RagClient>>,
+    client: Option<&AskEngine>,
     vault: Option<&Arc<NoteVault>>,
     tx: &AppTx,
 ) -> LintStart {
@@ -213,7 +217,7 @@ pub fn is_typed_run(text: &str) -> bool {
 /// [`Typed::Busy`]; a plain question is still allowed.
 pub fn start_typed(
     thread: &mut Thread,
-    client: Option<&Arc<RagClient>>,
+    client: Option<&AskEngine>,
     vault: Option<&Arc<NoteVault>>,
     text: &str,
     tx: &AppTx,
@@ -254,7 +258,7 @@ pub fn start_typed(
 /// this returns `false`.
 pub fn submit_ingest_start(
     thread: &mut Thread,
-    client: Option<&Arc<RagClient>>,
+    client: Option<&AskEngine>,
     vault: Option<&Arc<NoteVault>>,
     arg: IngestArg,
     tx: &AppTx,
@@ -278,7 +282,7 @@ pub fn submit_ingest_start(
 /// the follow-up at once, or the error as the turn's message.
 pub fn handle_ingest_start(
     thread: &mut Thread,
-    client: Option<&Arc<RagClient>>,
+    client: Option<&AskEngine>,
     vault: Option<&Arc<NoteVault>>,
     turn_id: u64,
     start: Result<IngestStart, String>,
@@ -310,7 +314,7 @@ pub fn handle_ingest_start(
 /// stays for a later call.
 pub fn continue_ingest(
     thread: &mut Thread,
-    client: Option<&Arc<RagClient>>,
+    client: Option<&AskEngine>,
     vault: Option<&Arc<NoteVault>>,
     turn_id: u64,
     tx: &AppTx,
@@ -328,7 +332,7 @@ pub fn continue_ingest(
 /// for the changes. With no client nothing happens and this returns `false`.
 pub fn submit_ingest(
     thread: &mut Thread,
-    client: Option<&Arc<RagClient>>,
+    client: Option<&AskEngine>,
     vault: Option<&Arc<NoteVault>>,
     path: VaultPath,
     wiki: bool,
@@ -348,7 +352,7 @@ pub fn submit_ingest(
 /// come here, so both read the note again.
 pub fn spawn_ingest(
     thread: &Thread,
-    client: Option<&Arc<RagClient>>,
+    client: Option<&AskEngine>,
     vault: Option<&Arc<NoteVault>>,
     tx: &AppTx,
     turn_id: u64,
@@ -383,7 +387,7 @@ pub fn spawn_ingest(
 /// when a follow-up turn was added. A turn that is gone does nothing.
 pub fn actions_done(
     thread: &mut Thread,
-    client: Option<&Arc<RagClient>>,
+    client: Option<&AskEngine>,
     vault: Option<&Arc<NoteVault>>,
     turn_id: u64,
     results: Vec<(usize, Result<ItemDone, String>)>,
@@ -413,7 +417,7 @@ pub fn actions_done(
 /// again (it is in flight, its group runs, or it only starts an ingest).
 pub fn regenerate(
     thread: &mut Thread,
-    client: Option<&Arc<RagClient>>,
+    client: Option<&AskEngine>,
     vault: Option<&Arc<NoteVault>>,
     id: u64,
     tx: &AppTx,
@@ -500,8 +504,17 @@ pub fn action_notices(
             VaultAction::SetProperty { path, .. }
             | VaultAction::AddToList { path, .. }
             | VaultAction::RemoveProperty { path, .. }
-            | VaultAction::ReviseNote { path, .. } => {
+            | VaultAction::ReviseNote { path, .. }
+            | VaultAction::CiteSource { page: path, .. } => {
                 notices.push(AppMessage::NoteReloadFromDisk(path.clone()));
+            }
+            // A log entry is an append to the log note, which the job names
+            // in `saved`. It can create the log, so the file list hears of it.
+            VaultAction::AddLogEntry { .. } => {
+                if let Some(log) = &done.saved {
+                    notices.push(AppMessage::NoteReloadFromDisk(log.clone()));
+                    notices.push(AppMessage::FileOp(FileOp::Created(log.clone())));
+                }
             }
             // A stamp rewrites only the frontmatter of sources: no file is
             // added or moved, so the file list needs no notice. A `Created` of
@@ -607,13 +620,13 @@ mod tests {
 
     type Rx = tokio::sync::mpsc::UnboundedReceiver<AppMessage>;
 
-    async fn setup(wiki: bool) -> (Arc<Stub>, Arc<RagClient>, Arc<NoteVault>, AppTx, Rx) {
+    async fn setup(wiki: bool) -> (Arc<Stub>, AskEngine, Arc<NoteVault>, AppTx, Rx) {
         let vault = crate::test_support::temp_vault("ask_session").await;
         if wiki {
             vault.wiki_init(WikiInitOptions::default()).await.unwrap();
         }
         let stub = Arc::new(Stub::default());
-        let client = Arc::new(RagClient::with_transport(stub.clone()));
+        let client = AskEngine::Server(Arc::new(RagClient::with_transport(stub.clone())));
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         (stub, client, vault, tx, rx)
     }
@@ -889,7 +902,7 @@ mod tests {
 
     async fn start(
         thread: &mut Thread,
-        client: &Arc<RagClient>,
+        client: &AskEngine,
         vault: &Arc<NoteVault>,
         tx: &AppTx,
         rx: &mut Rx,
@@ -1297,6 +1310,43 @@ mod tests {
             [format!("reload {}", np("a"))]
         );
         assert!(action_notices(&group, &[(0, Err("boom".into()))]).is_empty());
+    }
+
+    #[test]
+    fn a_cite_reloads_its_page_and_a_log_entry_reloads_the_log() {
+        use crate::ask::actions::CardProposal;
+        let mut group = ActionGroup::from_card_proposals(
+            vec![
+                CardProposal::CiteSource {
+                    path: "wiki/memory".into(),
+                    source: "wiki/sources/wozniak".into(),
+                },
+                CardProposal::AddLogEntry {
+                    text: "Ingested wozniak.".into(),
+                },
+            ],
+            0,
+            "kimun/m".into(),
+        )
+        .unwrap();
+        group.begin();
+        let log = np("wiki/log");
+        let logged = ItemDone {
+            saved: Some(log.clone()),
+            already: false,
+        };
+        let memory = np("wiki/memory");
+        assert_eq!(
+            words(action_notices(
+                &group,
+                &[(0, Ok(ItemDone::default())), (1, Ok(logged))]
+            )),
+            vec![
+                format!("reload {memory}"),
+                format!("reload {log}"),
+                format!("created {log}"),
+            ]
+        );
     }
 
     fn revise_group_thread() -> (Thread, u64) {

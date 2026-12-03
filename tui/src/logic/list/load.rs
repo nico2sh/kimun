@@ -55,7 +55,7 @@ impl<R: ListRow> LoadEngine<R> {
                 continue;
             }
             match &ev {
-                Loaded::Replace(_) | Loaded::Done => self.loading = false,
+                Loaded::Replace(_) | Loaded::Done | Loaded::Failed(_) => self.loading = false,
                 Loaded::Push(_) => {}
             }
             out.push(ev);

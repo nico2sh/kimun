@@ -1172,3 +1172,118 @@ fn apply_keys_leaves_other_gui_keys_alone() {
     assert_eq!(out.gui.rail(), RailPosition::Right);
     assert_eq!(out.gui.key_overrides(), m.gui_key_overrides);
 }
+
+// ── Ask provider (llm.toml) ──────────────────────────────────────────────────
+
+mod llm {
+    use super::super::*;
+    use crate::agent::config::{self, KeySource, LlmFields, LlmFileView};
+    use crate::agent::llm::Provider;
+
+    fn temp_path(dir: &tempfile::TempDir) -> SystemPath {
+        SystemPath::try_absolute(dir.path().join("llm.toml")).unwrap()
+    }
+
+    fn no_env(_: &str) -> Option<String> {
+        None
+    }
+
+    fn loaded(provider: Provider, has_file_key: bool) -> LlmDraft {
+        LlmDraft::from_loaded(Ok(Some(LlmFileView {
+            fields: LlmFields {
+                provider,
+                model: "m".into(),
+                base_url: None,
+            },
+            has_file_key,
+        })))
+    }
+
+    #[test]
+    fn set_provider_writes_llm_toml() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = temp_path(&dir);
+        let mut draft = LlmDraft::from_loaded(Ok(None));
+        assert!(!draft.dirty(), "no file and nothing typed is clean");
+        draft.set_provider(Provider::OpenAi);
+        draft.set_model(" llama3 ");
+        draft.set_base_url("http://localhost:11434/v1");
+        assert!(draft.dirty());
+        assert!(draft.save_to(&path).unwrap(), "a dirty draft writes");
+        assert!(!draft.dirty(), "saved, the draft is clean");
+        let back = config::load_file_at(&path).unwrap().unwrap();
+        assert_eq!(
+            back.fields,
+            LlmFields {
+                provider: Provider::OpenAi,
+                model: "llama3".into(),
+                base_url: Some("http://localhost:11434/v1".into()),
+            }
+        );
+        assert!(!back.has_file_key);
+        assert!(
+            !draft.save_to(&path).unwrap(),
+            "a clean draft writes nothing"
+        );
+    }
+
+    #[test]
+    fn base_url_is_kept_for_openai_only() {
+        let mut draft = LlmDraft::from_loaded(Ok(None));
+        draft.set_provider(Provider::OpenAi);
+        draft.set_model("m");
+        draft.set_base_url("http://h/v1");
+        assert!(draft.shows_base_url());
+        draft.set_provider(Provider::Anthropic);
+        assert!(!draft.shows_base_url());
+        assert_eq!(draft.fields().unwrap().base_url, None);
+    }
+
+    #[test]
+    fn an_empty_model_is_not_saved() {
+        let mut draft = loaded(Provider::Anthropic, true);
+        draft.set_model("   ");
+        assert!(draft.fields().is_none());
+        assert!(!draft.dirty());
+    }
+
+    #[test]
+    fn cycle_provider_wraps_both_ways() {
+        let mut draft = loaded(Provider::Anthropic, false);
+        draft.cycle_provider(false);
+        assert_eq!(draft.provider, Provider::OpenRouter);
+        draft.cycle_provider(true);
+        assert_eq!(draft.provider, Provider::Anthropic);
+    }
+
+    #[test]
+    fn key_status_names_env_var() {
+        let draft = loaded(Provider::Anthropic, true);
+        let env = |name: &str| (name == "ANTHROPIC_API_KEY").then(|| "k".to_string());
+        assert_eq!(
+            draft.key_source_with(&env),
+            KeySource::Env("ANTHROPIC_API_KEY")
+        );
+        let line = draft.key_line_with(&env);
+        assert!(line.contains("key: from ANTHROPIC_API_KEY"), "{line}");
+        assert!(line.contains(LLM_KEY_COMMAND), "{line}");
+        assert!(draft.key_line_with(&no_env).contains("key: from file"));
+        let none = loaded(Provider::Gemini, false);
+        assert!(none.key_line_with(&no_env).contains("key: not set"));
+    }
+
+    #[test]
+    fn a_broken_file_is_shown_and_never_saved_over() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = temp_path(&dir);
+        let mut draft = LlmDraft::from_loaded(Err(config::ConfigError::Invalid {
+            path: "llm.toml".into(),
+            message: "bad".into(),
+        }));
+        assert!(draft.load_error.as_deref().unwrap().contains("llm.toml"));
+        draft.set_model("m");
+        assert!(!draft.dirty());
+        assert!(!draft.save_to(&path).unwrap());
+        assert!(!path.as_path().exists());
+    }
+}

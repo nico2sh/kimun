@@ -86,6 +86,9 @@ pub enum VaultError {
         /// What is wrong and, for an unknown source, which sources exist.
         message: String,
     },
+    /// A call was given input it cannot use, such as too many queries.
+    #[error("{0}")]
+    InvalidInput(String),
     /// `.kimun/wiki.toml` does not parse or breaks a declaration rule.
     #[error("{message}")]
     InvalidWikiDeclaration {
@@ -191,12 +194,19 @@ impl VaultError {
                 "Could not parse existing frontmatter in '{path}': {message}"
             )),
             VaultError::PathIsNotDirectory { path } => Some(format!("Not a directory: {path}")),
+            // Every search fails until the file is fixed: say which file, and
+            // the parser's first line (the rest is a code excerpt).
+            VaultError::FSError(FSError::InvalidSearchFile { file, message }) => Some(format!(
+                "Search is off: {file} has an error ({}). Fix the file or remove it.",
+                message.lines().next().unwrap_or("").trim()
+            )),
             // These error Displays are already clear, single-path messages.
             VaultError::ReplaceTextNotFound { .. }
             | VaultError::ReplaceTextNotUnique { .. }
             | VaultError::TaskChanged { .. }
             | VaultError::InvalidRegex { .. }
             | VaultError::InvalidDateFilter { .. }
+            | VaultError::InvalidInput(_)
             | VaultError::InvalidWikiDeclaration { .. }
             | VaultError::WikiNotDeclared
             | VaultError::SourceProtected { .. }
@@ -270,6 +280,15 @@ pub enum FSError {
     /// failed to (de)serialize.
     #[error("Serialization error: {0}")]
     SerializationError(String),
+    /// A vault settings file that every search reads (`.kimun/synonyms.toml`)
+    /// does not parse. Search fails until the file is fixed or removed.
+    #[error("{file} could not be read: {message}")]
+    InvalidSearchFile {
+        /// The file, relative to the vault root.
+        file: &'static str,
+        /// What the parser said.
+        message: String,
+    },
     /// A host-level file operation (`system`, e.g. an atomic replace) failed.
     #[error(transparent)]
     System(#[from] SystemError),

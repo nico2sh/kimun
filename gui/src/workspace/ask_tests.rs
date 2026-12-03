@@ -34,11 +34,12 @@ use tokio::runtime::Runtime;
 use super::ask::{
     APPLYING, ASK_ID, AskThen, AskView, BACK_ID, CLEARED, COMPOSER_ID, COMPOSER_PLACEHOLDER,
     COMPOSER_TITLE, COPIED, COPY_ANSWER, COPY_SELECTION, EMPTY_ID, EMPTY_INGEST_ID, EMPTY_INTRO,
-    EMPTY_LINT_ID, LineKind, ListMarker, NEW_ID, NO_SERVER, RunStyle, SEND_ID, SOURCES_PART_ID,
+    EMPTY_LINT_ID, LineKind, ListMarker, NEW_ID, NO_PROVIDER, RunStyle, SEND_ID, SOURCES_PART_ID,
     THINKING, TURNS_ID, answer_item_id, answer_label, answer_line_id, answer_lines, apply_label,
     card_confirm_id, card_detail_id, card_dismiss_id, card_hidden_id, card_id, card_key_id,
     card_mark_id, card_row_id, footer_copy_id, footer_regenerate_id, footer_save_id, retry_id,
     sources_toggle_id, turn_answer_id, turn_element_id, turn_question_id, turn_status_id,
+    turn_usage_id,
 };
 use super::ask_sources::READER_ID;
 use super::files::row_id;
@@ -51,6 +52,7 @@ use super::view_menu::{INGEST_ITEM, LEAVE_ZOOM_ITEM, LINT_ITEM, SlotMenuEntry, Z
 use super::{rail_cell_id, slot_id};
 use crate::startup::FirstNote;
 use crate::test_vault::{TestVault, test_vault};
+use kimun_core::system::SystemPath;
 
 /// The zoom chord with the default Linux/Windows keymap.
 const ZOOM: &str = "alt-m";
@@ -241,6 +243,33 @@ pub(super) fn ready_with(
 fn status(s: &Started, status: RagStatus, cx: &mut TestAppContext) {
     send(s, AppMessage::RagStatus(status), cx);
     cx.run_until_parked();
+}
+
+/// A valid `llm.toml`: a local OpenAI-compatible model, which needs no key.
+const VALID_LLM: &str =
+    "provider = \"openai\"\nmodel = \"test-model\"\nbase_url = \"http://localhost:0\"\n";
+/// A `llm.toml` that cannot be used: an unknown provider.
+const BROKEN_LLM: &str = "provider = \"x\"\nmodel = \"m\"\n";
+
+/// Point the app's `llm.toml` (`AppSettings::llm_path`) at a file in a new
+/// temp dir, holding `text` when there is some. The dir lives as long as
+/// the returned value.
+fn use_llm_toml(v: &TestVault, text: Option<&str>) -> (tempfile::TempDir, SystemPath) {
+    let dir = tempfile::TempDir::new().unwrap();
+    let path = SystemPath::try_absolute(dir.path().join("llm.toml")).unwrap();
+    if let Some(text) = text {
+        std::fs::write(path.as_path(), text).unwrap();
+    }
+    v.settings.write().unwrap().llm_path = Some(path.clone());
+    (dir, path)
+}
+
+/// The error a broken `llm.toml` at `path` gives: the reason Ask shows.
+fn llm_error(path: &SystemPath) -> &'static str {
+    let text = kimun_notes::agent::config::load_settings_at(path)
+        .expect_err("the file is broken")
+        .to_string();
+    Box::leak(text.into_boxed_str())
 }
 
 pub(super) fn view(s: &Started, cx: &TestAppContext) -> Entity<AskView> {
@@ -764,6 +793,7 @@ fn a_stale_answer_is_dropped(cx: &mut TestAppContext) {
             result: Ok(("stale".to_string(), Vec::new())),
             actions: None,
             review: Vec::new(),
+            usage: None,
         })
     };
     send(&started, stale(id + 99), cx);
@@ -900,15 +930,44 @@ fn the_empty_lint_button_starts_a_lint_turn(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn an_empty_thread_without_a_server_says_how_to_get_one(cx: &mut TestAppContext) {
+fn an_empty_thread_without_a_provider_says_how_to_get_one(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
     let (_v, s) = ready(cx, &rt, Stub::with(Vec::new()));
     open_view(&s, &rt, cx);
-    status(&s, SEARCH_ONLY, cx);
-    assert_eq!(label(&s, EMPTY_ID, cx).as_deref(), Some(NO_SERVER));
+    // No server to speak of: Ask needs an AI provider.
+    status(&s, RagStatus::Offline, cx);
+    assert_eq!(label(&s, EMPTY_ID, cx).as_deref(), Some(NO_PROVIDER));
+    assert!(NO_PROVIDER.contains("Preferences, AI provider"));
+    assert!(!NO_PROVIDER.contains("server"));
     assert!(label(&s, EMPTY_INGEST_ID, cx).is_none());
-    assert_eq!(placeholder(&s, COMPOSER_ID, cx).as_deref(), Some(NO_SERVER));
+    assert_eq!(
+        placeholder(&s, COMPOSER_ID, cx).as_deref(),
+        Some(NO_PROVIDER)
+    );
+    // A reachable server without a model keeps the server wording.
+    status(&s, SEARCH_ONLY, cx);
+    let server_text = kimun_notes::ask::availability::ASK_SERVER_HAS_NO_LLM;
+    assert_eq!(label(&s, EMPTY_ID, cx).as_deref(), Some(server_text));
+    assert_eq!(
+        placeholder(&s, COMPOSER_ID, cx).as_deref(),
+        Some(server_text)
+    );
+}
+
+/// A broken `llm.toml`: the empty thread and the composer show its error,
+/// not the provider text.
+#[gpui_kit::test]
+fn an_empty_thread_with_a_broken_llm_toml_shows_its_error(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (v, s) = ready(cx, &rt, Stub::with(Vec::new()));
+    open_view(&s, &rt, cx);
+    let (_dir, llm) = use_llm_toml(&v, Some(BROKEN_LLM));
+    let broken = llm_error(&llm);
+    status(&s, ONLINE, cx);
+    assert_eq!(label(&s, EMPTY_ID, cx).as_deref(), Some(broken));
+    assert_eq!(placeholder(&s, COMPOSER_ID, cx).as_deref(), Some(broken));
 }
 
 /// Regenerate on an older turn rewinds it and asks its question again, with
@@ -1017,7 +1076,7 @@ fn ask_loses_capability_keeps_thread_readable_with_asking_disabled(cx: &mut Test
     assert!(drawn_el(&started, SOURCES_PART_ID, cx));
     assert_eq!(
         placeholder(&started, COMPOSER_ID, cx).as_deref(),
-        Some(NO_SERVER)
+        Some(NO_PROVIDER)
     );
     assert_eq!(
         label(&started, turn_answer_id(id), cx).as_deref(),
@@ -1041,7 +1100,7 @@ fn ask_loses_capability_keeps_thread_readable_with_asking_disabled(cx: &mut Test
         assert_eq!(window.find(footer_regenerate_id(id)).disabled(), Some(true));
         assert_eq!(
             window.find(footer_regenerate_id(id)).description(),
-            Some(NO_LLM),
+            Some(NO_PROVIDER),
             "Regenerate says why it is off"
         );
         for id in [footer_copy_id(id), footer_save_id(id)] {
@@ -1060,8 +1119,9 @@ fn ask_loses_capability_keeps_thread_readable_with_asking_disabled(cx: &mut Test
             w.route_block(&w.route_of(action), Panel::Editor, cx)
         })
     };
-    assert_eq!(block(LeaderAction::AskNew, cx), Some(NO_LLM));
-    assert_eq!(block(LeaderAction::AskRegenerate, cx), Some(NO_LLM));
+    // The server went away: Ask needs an AI provider.
+    assert_eq!(block(LeaderAction::AskNew, cx), Some(NO_PROVIDER));
+    assert_eq!(block(LeaderAction::AskRegenerate, cx), Some(NO_PROVIDER));
     assert_eq!(block(LeaderAction::AskFocus, cx), None, "already shown");
     assert_eq!(
         block(LeaderAction::OpenDrawer(DrawerView::Ask), cx),
@@ -1070,7 +1130,7 @@ fn ask_loses_capability_keeps_thread_readable_with_asking_disabled(cx: &mut Test
     );
     assert_eq!(block(LeaderAction::AskCopy, cx), None);
     leader(&started, LeaderAction::AskRegenerate, cx);
-    assert_eq!(started.flash(cx).as_deref(), Some(NO_LLM));
+    assert_eq!(started.flash(cx).as_deref(), Some(NO_PROVIDER));
     assert_eq!(stub.asked().len(), 1);
 
     status(&started, ONLINE, cx);
@@ -2808,4 +2868,134 @@ fn digit_hints_show_only_with_the_keyboard_on_the_turns(cx: &mut TestAppContext)
     assert!(!drawn_el(&s, card_key_id(id, 0), cx));
     press(&s, "escape", cx);
     assert!(drawn_el(&s, card_key_id(id, 1), cx));
+}
+
+// ---- The in-app agent ----------------------------------------------------------
+
+/// A model that answers every chat with one text and reports fixed tokens.
+fn fake_llm() -> kimun_notes::agent::testing::ScriptedLlm {
+    kimun_notes::agent::testing::ScriptedLlm::always(
+        "Alpha it is [1].",
+        kimun_notes::agent::llm::Usage {
+            input: 1000,
+            cached_input: 200,
+            output: 50,
+        },
+    )
+}
+
+/// A vault with `llm.toml` set up and no server: ASK is in the rail from the
+/// start, a question goes to the agent, and its answer shows the muted usage
+/// line. A server status that cannot answer leaves the agent in place.
+#[gpui_kit::test]
+fn the_agent_answers_without_a_server_and_shows_its_usage(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let v = rt.block_on(test_vault(NOTES, &[]));
+    let _llm = use_llm_toml(&v, Some(VALID_LLM));
+    let started = open_started(
+        cx,
+        vault_start(&v, FirstNote::Note(path("a.md"))),
+        v.settings.clone(),
+    );
+    drive(&rt, cx, |cx| {
+        started.text(cx) == "alpha" && !started.indexing(cx)
+    });
+    assert!(cx.read(|cx| started.workspace.read(cx).rag_caps().ask));
+    assert!(has_client(&started, cx));
+    status(&started, SEARCH_ONLY, cx);
+    assert!(has_client(&started, cx), "the agent needs no server");
+    assert!(cx.read(|cx| started.workspace.read(cx).ask_unavailable().is_none()));
+    // The agent from the file talks to a real provider: a scripted model
+    // answers instead.
+    let agent = kimun_notes::ask::engine::AskEngine::Agent {
+        vault: v.vault.clone(),
+        llm: Arc::new(fake_llm()),
+        model: "test-model".into(),
+    };
+    view(&started, cx).update(cx, |view, cx| view.set_client(Some(agent), None, cx));
+
+    ask(&started, &rt, "alpha", cx);
+    let id = turn_ids(&started, cx)[0];
+    assert_eq!(
+        label(&started, turn_answer_id(id), cx).as_deref(),
+        Some("Alpha it is [1].")
+    );
+    assert_eq!(
+        label(&started, turn_usage_id(id), cx).as_deref(),
+        Some("1200 in · 50 out tokens")
+    );
+}
+
+/// A server answer reports no tokens, so it shows no usage line.
+#[gpui_kit::test]
+fn a_server_answer_shows_no_usage_line(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, started) = ready(cx, &rt, Stub::with(Vec::new()));
+    ask(&started, &rt, "why?", cx);
+    let id = turn_ids(&started, cx)[0];
+    assert!(drawn_el(&started, turn_answer_id(id), cx));
+    assert!(!drawn_el(&started, turn_usage_id(id), cx));
+}
+
+/// A broken `llm.toml` keeps Ask off with the file's error as the reason,
+/// even with a server that can answer: Ask never falls back to it.
+#[gpui_kit::test]
+fn a_broken_llm_toml_shows_its_error_and_never_asks_the_server(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let v = rt.block_on(test_vault(NOTES, &[]));
+    let started = open_started(
+        cx,
+        vault_start(&v, FirstNote::Note(path("a.md"))),
+        v.settings.clone(),
+    );
+    drive(&rt, cx, |cx| {
+        started.text(cx) == "alpha" && !started.indexing(cx)
+    });
+    let (_dir, llm) = use_llm_toml(&v, Some(BROKEN_LLM));
+    let broken = llm_error(&llm);
+    started.workspace.update(cx, |w, _| {
+        w.ask_test_client = Some(Arc::new(RagClient::with_transport(Stub::with(Vec::new()))));
+    });
+    status(&started, ONLINE, cx);
+    assert!(!has_client(&started, cx), "the server is not asked");
+    let w = |cx: &TestAppContext| {
+        cx.read(|cx| {
+            let w = started.workspace.read(cx);
+            (
+                w.rag_caps().ask,
+                w.ask_unavailable(),
+                w.ask_block(kimun_notes::logic::leader_route::AskStep::Focus),
+            )
+        })
+    };
+    assert_eq!(w(cx), (false, Some(broken), Some(broken)));
+}
+
+/// `llm.toml` is read again on each server status change: a file written
+/// while the app runs makes Ask available on the next status, with no
+/// server that can answer.
+#[gpui_kit::test]
+fn an_edited_llm_toml_takes_effect_on_the_next_status_change(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let v = rt.block_on(test_vault(NOTES, &[]));
+    let (_dir, llm) = use_llm_toml(&v, None);
+    let started = open_started(
+        cx,
+        vault_start(&v, FirstNote::Note(path("a.md"))),
+        v.settings.clone(),
+    );
+    drive(&rt, cx, |cx| {
+        started.text(cx) == "alpha" && !started.indexing(cx)
+    });
+    assert!(!cx.read(|cx| started.workspace.read(cx).rag_caps().ask));
+    assert!(!has_client(&started, cx));
+    std::fs::write(llm.as_path(), VALID_LLM).unwrap();
+    status(&started, SEARCH_ONLY, cx);
+    assert!(cx.read(|cx| started.workspace.read(cx).rag_caps().ask));
+    assert!(has_client(&started, cx));
+    assert!(cx.read(|cx| started.workspace.read(cx).ask_unavailable().is_none()));
 }

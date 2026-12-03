@@ -187,6 +187,7 @@ impl NoteListVisitorBuilder {
             to_delete: take_arc_mutex(self.notes_to_delete).into_keys().collect(),
             to_add: take_arc_mutex(self.notes_to_add),
             to_modify: take_arc_mutex(self.notes_to_modify),
+            cards: Vec::new(),
         }
     }
 

@@ -41,6 +41,34 @@ current_workspace = "default"
 path = "~/Documents/Notes"
 ```
 
+## AI provider
+
+Ask can use an AI provider without a server. Kimün keeps the provider in its own file, `llm.toml`, in the same folder as `config.toml`:
+
+- Linux and macOS: `~/.config/kimun/llm.toml`
+- Windows: `%USERPROFILE%\kimun\llm.toml`
+
+The file can hold your API key. On Linux and macOS, only your user can read it. Do not share it or sync it. The `--config` option does not change where this file is.
+
+Set the provider in Preferences, under **AI provider**, or with `kimun llm set`. Set the key with `kimun llm key`. Preferences never shows the key. An example file:
+
+```toml
+provider = "anthropic"
+model = "<model>"
+api_key = "<your key>"
+```
+
+| Setting | What it does |
+|---|---|
+| `provider` | `anthropic`, `openai`, `gemini`, `mistral` or `openrouter`. |
+| `model` | The name of the model, as the provider spells it. |
+| `base_url` | For `openai` only: the address of a server that works like OpenAI, such as Ollama. A local server needs no key. |
+| `api_key` | Your API key. An environment variable such as `ANTHROPIC_API_KEY` replaces it. |
+
+Ask sends your question and the notes it reads to this provider. A local server, such as Ollama, keeps everything on your computer. Ask also writes card files to `.kimun/cards/` in your vault. They sync with the vault and show up in git. To stop this, put `write_cards = false` in `.kimun/retrieval.toml` in your vault.
+
+See [Ask without a server](@/using-kimun/ai.md#ask-without-a-server) and [What Ask sends and writes](@/using-kimun/ai.md#what-ask-sends-and-writes).
+
 ## Quick notes
 
 A quick note is a short note that you save with `Ctrl+W`. Kimün saves it in the `/inbox` folder of your workspace. To use a different folder, set `inbox_path` in the workspace block:

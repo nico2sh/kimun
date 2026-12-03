@@ -704,6 +704,11 @@ pub(crate) struct Workspace {
     /// answer (tests: a stub transport), instead of the configured one.
     #[cfg(test)]
     pub(crate) ask_test_client: Option<Arc<kimun_notes::server_client::RagClient>>,
+    /// What `llm.toml` said about the in-app agent at the last
+    /// `availability::resolve` (the vault opening, then each server status
+    /// change): a ready agent keeps ASK on whatever the server's status; a
+    /// broken file keeps it off with the file's error.
+    ask_agent: kimun_notes::ask::availability::AgentState,
     /// The vault change under way ([`reopen`]): the open note's flush, then
     /// the new vault being opened. It holds the note like a file operation.
     reopening: Option<Task<()>>,
@@ -953,6 +958,7 @@ impl Workspace {
             ask_saving: None,
             #[cfg(test)]
             ask_test_client: None,
+            ask_agent: Default::default(),
             reopening: None,
             reopen_again: false,
             switch_to: None,

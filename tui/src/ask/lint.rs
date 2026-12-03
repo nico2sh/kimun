@@ -1,34 +1,31 @@
 //! The lint run of an Ask question.
 //!
-//! A lint turn runs `wiki check` in the app and sends a capped report with a
-//! fixed question. The server never reads the vault. This module has no GUI or
-//! terminal code. Core reads every file.
+//! A lint turn runs `wiki check` in the app and sends its report with a
+//! fixed question. `capped()` on the report applies the limits. The server
+//! never reads the vault. This module has no GUI or terminal code. Core reads
+//! every file.
 
-use std::collections::HashMap;
 use std::fmt;
 use std::time::Duration;
 
 use kimun_core::nfs::VaultPath;
-use kimun_core::{NoteVault, WikiReport, WikiRule};
+use kimun_core::{NoteVault, WikiReport};
 
 use super::wiki_check::{CheckError, check_within, is_explain_only, rule_counts};
 
-pub use crate::server_client::dto::{LintFinding, LintReport, RuleCount};
+pub use crate::agent::context::{LintFinding, LintReport, RuleCount};
 
 /// How long the wiki check may run before the lint turn fails.
 pub const LINT_LIMIT: Duration = Duration::from_secs(30);
 /// The question the user sees for a lint turn started from the leader menu.
 pub const LINT_TITLE: &str = "Lint wiki";
-/// The question text the server gets for a lint turn.
+/// The question text the Ask engine (the in-app agent or the server) gets
+/// for a lint turn. Its last sentence covers a server too old to read the
+/// lint report; the agent always gets the report.
 pub const LINT_QUESTION: &str = "Lint this wiki using the lint report that came with this request. Say what it found, grouped by rule. If you received no lint report, say that the server cannot lint.";
 
 /// How many notes one lint turn links for review.
 const MAX_REVIEW: usize = 10;
-
-const MAX_PER_RULE: usize = 10;
-const MAX_TOTAL: usize = 50;
-const MAX_MESSAGE_CHARS: usize = 300;
-const MAX_PATH_CHARS: usize = 500;
 
 /// Whether the text is the word `lint` alone, in any case.
 pub fn is_lint_word(text: &str) -> bool {
@@ -56,26 +53,24 @@ impl fmt::Display for LintError {
     }
 }
 
-/// Cap a check report for the wire.
+/// The report of a check: every finding, in report order. Nothing is cut
+/// here: `capped()` on the report applies the limits and counts what it
+/// leaves out.
 pub fn summarize(report: &WikiReport) -> LintReport {
-    let mut findings: Vec<LintFinding> = Vec::new();
-    let mut seen: HashMap<WikiRule, usize> = HashMap::new();
-    for f in &report.findings {
-        let seen = seen.entry(f.rule).and_modify(|n| *n += 1).or_insert(1);
-        if findings.len() < MAX_TOTAL && *seen <= MAX_PER_RULE {
-            findings.push(LintFinding {
-                rule: f.rule.as_str().to_string(),
-                severity: f.severity.as_str().to_string(),
-                path: f.path.to_string().chars().take(MAX_PATH_CHARS).collect(),
-                message: f.message.chars().take(MAX_MESSAGE_CHARS).collect(),
-            });
-        }
-    }
     LintReport {
         notes_checked: report.notes_checked,
-        left_out: report.findings.len() - findings.len(),
         counts: rule_counts(report),
-        findings,
+        findings: report
+            .findings
+            .iter()
+            .map(|f| LintFinding {
+                rule: f.rule.as_str().to_string(),
+                severity: f.severity.as_str().to_string(),
+                path: f.path.to_string(),
+                message: f.message.clone(),
+            })
+            .collect(),
+        left_out: 0,
     }
 }
 
@@ -94,15 +89,15 @@ pub fn review_paths(report: &WikiReport) -> Vec<VaultPath> {
     paths
 }
 
-/// One lint run: the capped report for the wire, and the notes to link.
+/// One lint run: the report, and the notes to link.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LintRun {
     pub report: LintReport,
     pub review: Vec<VaultPath>,
 }
 
-/// Run `wiki check` fresh and cap its report. The check runs in its own task
-/// and stops when `limit` passes.
+/// Run `wiki check` fresh and summarize its report. The check runs in its own
+/// task and stops when `limit` passes.
 pub async fn build_report(vault: &NoteVault, limit: Duration) -> Result<LintRun, LintError> {
     match vault.wiki_declaration().await {
         Ok(Some(_)) => {}
@@ -146,7 +141,7 @@ mod tests {
             notes_checked: 40,
             findings,
         };
-        let out = summarize(&report);
+        let out = summarize(&report).capped();
         assert_eq!(out.notes_checked, 40);
         assert_eq!(out.findings.len(), 11);
         assert_eq!(out.left_out, 5);
@@ -174,10 +169,22 @@ mod tests {
             declared: true,
             notes_checked: 60,
             findings: many,
-        });
+        })
+        .capped();
         assert_eq!(out.findings.len(), 50);
         assert_eq!(out.left_out, 10);
         assert_eq!(out.counts.iter().map(|c| c.count).sum::<usize>(), 60);
+    }
+
+    #[test]
+    fn summarize_keeps_every_finding_whole() {
+        let findings: Vec<WikiFinding> = (0..60)
+            .map(|i| finding(WikiRule::Orphan, &format!("o{i}"), &"é".repeat(400)))
+            .collect();
+        let out = summarize(&report_of(findings));
+        assert_eq!(out.findings.len(), 60);
+        assert_eq!(out.left_out, 0);
+        assert_eq!(out.findings[0].message.chars().count(), 400);
     }
 
     fn report_of(findings: Vec<WikiFinding>) -> WikiReport {
@@ -230,7 +237,7 @@ mod tests {
             notes_checked: 1,
             findings: vec![finding(WikiRule::Orphan, "a", &"é".repeat(400))],
         };
-        let out = summarize(&report);
+        let out = summarize(&report).capped();
         assert_eq!(out.findings[0].message.chars().count(), 300);
     }
 
@@ -242,7 +249,7 @@ mod tests {
             notes_checked: 1,
             findings: vec![finding(WikiRule::Orphan, &name, "m")],
         };
-        let out = summarize(&report);
+        let out = summarize(&report).capped();
         assert_eq!(out.findings[0].path.chars().count(), 500);
     }
 

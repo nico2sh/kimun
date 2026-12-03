@@ -420,6 +420,12 @@ impl<R: PickerRow> NotePicker<R> {
         self.core.is_loading()
     }
 
+    /// Why the current load listed nothing, when its source failed (tests).
+    #[cfg(test)]
+    pub(crate) fn load_error(&self) -> Option<&str> {
+        self.core.load_error()
+    }
+
     /// The query typed (tests).
     #[cfg(test)]
     pub(crate) fn query(&self) -> &str {
@@ -805,6 +811,16 @@ impl<R: PickerRow> Render for NotePicker<R> {
             .into_any_element()
         } else if self.core.is_loading() {
             self.render_note("Loading…", cx)
+        } else if let Some(reason) = self.core.load_error() {
+            // The search itself failed (a broken `.kimun/synonyms.toml`):
+            // say why instead of "No notes match".
+            div()
+                .px_3()
+                .py_2()
+                .text_sm()
+                .text_color(theme::error(&theme::current(cx)))
+                .child(SharedString::from(reason.to_string()))
+                .into_any_element()
         } else {
             match self.kind {
                 PickerKind::Finder if self.core.query().trim().is_empty() => {

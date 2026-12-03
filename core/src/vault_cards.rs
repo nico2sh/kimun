@@ -1,0 +1,100 @@
+//! Cards on the vault: the hash a card is checked against, and writing and
+//! reading a note's card file. See [`crate::card`] for what a card is.
+
+use chrono::Utc;
+use log::warn;
+
+use crate::card::{source_hash_of, Card, CardError, CardFile, CardStamp, CARD_PROMPT_VERSION};
+use crate::error::VaultError;
+use crate::index::IndexedCard;
+use crate::nfs::{self, retrieval_settings::read_retrieval_settings, VaultPath};
+use crate::note::text_below_frontmatter;
+use crate::NoteVault;
+
+impl NoteVault {
+    /// The content hash of the note at `path`, as 16 lowercase hex digits.
+    /// It depends on the note's text only, not on its path or modification
+    /// time. A caller reads it with the note and hands it back to
+    /// [`write_card`](Self::write_card), which refuses the card when the note
+    /// changed in between.
+    pub async fn note_source_hash(&self, path: &VaultPath) -> Result<String, VaultError> {
+        let text = nfs::load_note(self.workspace_path(), path).await?;
+        Ok(source_hash_of(&text))
+    }
+
+    /// Writes the card of the note at `path` to
+    /// `.kimun/cards/<note path>.json` and indexes it with the note.
+    ///
+    /// The checks, in order: card writing must be on in
+    /// `.kimun/retrieval.toml` ([`CardError::Disabled`]); the path must be a
+    /// note outside the wiki folder, because a wiki page carries its card in
+    /// its frontmatter ([`CardError::Invalid`]); the note must exist
+    /// ([`CardError::NoSuchNote`]); `source_hash` must be the note's current
+    /// [`note_source_hash`](Self::note_source_hash) ([`CardError::Stale`]);
+    /// and the card must fit the schema ([`CardError::Invalid`]). Keywords
+    /// are lowercased and deduplicated. The app stamps `source_path`,
+    /// `source_hash`, `prompt_version` and `generated_at`; `stamp` gives the
+    /// rest.
+    ///
+    /// When the file is written but the index update fails, the call still
+    /// succeeds: the next scan sees the new card file and indexes it.
+    pub async fn write_card(
+        &self,
+        path: &VaultPath,
+        source_hash: &str,
+        card: Card,
+        stamp: CardStamp,
+    ) -> Result<(), CardError> {
+        let workspace = self.workspace_path();
+        if !read_retrieval_settings(workspace).await?.write_cards {
+            return Err(CardError::Disabled);
+        }
+        path.ensure_note()
+            .map_err(|e| CardError::Invalid(e.to_string()))?;
+        if self.index.is_wiki_page(path) {
+            return Err(CardError::Invalid(format!(
+                "{path} is a wiki page. A wiki page carries its card in its frontmatter."
+            )));
+        }
+        let _guard = self.lock_note(path).await;
+        let text = match nfs::load_note(workspace, path).await {
+            Ok(text) => text,
+            Err(e) if e.is_not_found() => return Err(CardError::NoSuchNote),
+            Err(e) => return Err(e.into()),
+        };
+        let current = source_hash_of(&text);
+        if !source_hash.trim().eq_ignore_ascii_case(&current) {
+            return Err(CardError::Stale);
+        }
+        let note_words = text_below_frontmatter(&text).split_whitespace().count();
+        let card = card.validated(note_words).map_err(CardError::Invalid)?;
+        let file = CardFile {
+            source_path: path.canonical(),
+            source_hash: current,
+            prompt_version: CARD_PROMPT_VERSION,
+            model: stamp.model,
+            generated_at: Utc::now(),
+            generated_by: stamp.generated_by,
+            card,
+        };
+        let written = nfs::cards::write_card_file(workspace, &file).await?;
+        let indexed = IndexedCard {
+            card: file.card,
+            file_hash: nfs::hash_text(&written),
+        };
+        if let Err(e) = self.index.set_card(path, Some(&indexed)).await {
+            warn!("Card for {path} written, but not indexed until the next scan: {e}");
+        }
+        Ok(())
+    }
+
+    /// The card file of the note at `path`, or `None` when it has none. A
+    /// wiki page's card is its frontmatter, so this gives `None` for it
+    /// unless a card file exists anyway. A file that does not parse gives
+    /// a serialization error naming the file.
+    pub async fn read_card(&self, path: &VaultPath) -> Result<Option<CardFile>, VaultError> {
+        Ok(nfs::cards::read_card_file(self.workspace_path(), path)
+            .await?
+            .map(|(card, _)| card))
+    }
+}

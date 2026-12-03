@@ -1,7 +1,8 @@
 //! The note actions an answer proposes, and the user's choice over them. Pure
 //! state with no drawing code, so a GUI can share it. The group is built from
-//! the server proposals, the user ticks items, and [`ActionGroup::begin`] hands
-//! the ticked ones to a job that applies them through core.
+//! the proposals of the server or the in-app agent, the user ticks items, and
+//! [`ActionGroup::begin`] hands the ticked ones to a job that applies them
+//! through core, as the actor that [`ActionGroup::generated_by`] names.
 
 use kimun_core::nfs::VaultPath;
 use kimun_core::{NoteVault, RegroupFolder, RegroupParent, RegroupPlan, VaultAction};
@@ -10,6 +11,42 @@ use crate::logic::sort::truncate_cells;
 use crate::server_client::ProposedAction;
 use crate::server_client::dto::{RegroupFolderWire, RegroupParentWire};
 use crate::util::text::plural;
+
+/// The actor of the actions the Kimün server proposes.
+pub const SERVER_ACTOR: &str = "kimun/server";
+
+/// The actor of a group of client steps. A client step runs no vault action,
+/// so nothing stamps it.
+pub const APP_ACTOR: &str = "kimun";
+
+/// The actor of the actions the in-app agent proposes with `model`.
+pub fn agent_actor(model: &str) -> String {
+    format!("kimun/{model}")
+}
+
+/// A proposal as the cards read it: the server's wire form, or a kind that
+/// only the in-app agent proposes. The server keeps its wire form until it
+/// is removed (plan decision 8 of the OKF wiki plan), so the new kinds live
+/// here and not in [`ProposedAction`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum CardProposal {
+    Wire(ProposedAction),
+    /// Cite the source note `source` on the wiki page `path`.
+    CiteSource {
+        path: String,
+        source: String,
+    },
+    /// Add one entry to the wiki log.
+    AddLogEntry {
+        text: String,
+    },
+}
+
+impl From<ProposedAction> for CardProposal {
+    fn from(p: ProposedAction) -> Self {
+        CardProposal::Wire(p)
+    }
+}
 
 /// Where one action stands.
 #[derive(Debug, Clone, PartialEq)]
@@ -137,6 +174,9 @@ pub struct ActionGroup {
     /// Proposals not shown: the server dropped them, or their path did not parse.
     pub dropped: usize,
     pub state: GroupState,
+    /// The actor the confirmed actions run as. Core writes it into the
+    /// `generated` stamp of each wiki page they change.
+    pub generated_by: String,
 }
 
 /// A note path from the model's raw string. `None` when the raw string is not
@@ -151,7 +191,21 @@ fn path(s: &str) -> Option<VaultPath> {
     p.ensure_note().is_ok().then_some(p)
 }
 
-fn convert(p: ProposedAction) -> Option<VaultAction> {
+fn convert(p: CardProposal) -> Option<VaultAction> {
+    match p {
+        CardProposal::Wire(p) => convert_wire(p),
+        CardProposal::CiteSource { path: page, source } => Some(VaultAction::CiteSource {
+            page: path(&page)?,
+            source: path(&source)?,
+        }),
+        // An empty entry is no change to confirm, and core refuses it.
+        CardProposal::AddLogEntry { text } => {
+            (!text.trim().is_empty()).then_some(VaultAction::AddLogEntry { text })
+        }
+    }
+}
+
+fn convert_wire(p: ProposedAction) -> Option<VaultAction> {
     Some(match p {
         ProposedAction::CreateNote { path: p, text } => VaultAction::CreateNote {
             path: path(&p)?,
@@ -225,7 +279,7 @@ fn regroup_plan(
         .map(|f| {
             Some(RegroupFolder {
                 folder: folder_path(&f.folder)?,
-                summary: f.summary,
+                description: f.summary,
                 pages: f.pages.iter().map(|p| path(p)).collect::<Option<_>>()?,
             })
         })
@@ -233,7 +287,7 @@ fn regroup_plan(
     let parent = match parent {
         Some(p) => Some(RegroupParent {
             group_page: path(&p.group_page)?,
-            summary: p.summary,
+            description: p.summary,
         }),
         None => None,
     };
@@ -407,6 +461,14 @@ fn label(action: &VaultAction) -> String {
                 plural(plan.folders.len(), "folder", "folders")
             )
         }
+        VaultAction::CiteSource { page, source } => {
+            format!(
+                "Cite {} on {}",
+                source.to_bare_string(),
+                page.to_bare_string()
+            )
+        }
+        VaultAction::AddLogEntry { text } => format!("Add to the log: {}", one_line(text)),
     }
 }
 
@@ -433,12 +495,23 @@ impl ActionGroup {
         self.is_open() && self.items.is_empty()
     }
 
-    /// Builds the group from the server proposals. A proposal whose path does
-    /// not parse is dropped and counted. `dropped` is `server_dropped` plus
-    /// that count. Returns `None` only when no item is left and `dropped` is 0.
-    /// With no item but `dropped > 0` the group has empty `items`, so the card
-    /// can still say that N items were hidden.
+    /// Builds the group from the server proposals, run as [`SERVER_ACTOR`];
+    /// see [`Self::from_card_proposals`].
     pub fn from_proposals(p: Vec<ProposedAction>, server_dropped: usize) -> Option<ActionGroup> {
+        let p = p.into_iter().map(CardProposal::Wire).collect();
+        Self::from_card_proposals(p, server_dropped, SERVER_ACTOR.to_string())
+    }
+
+    /// Builds the group from the proposals, run as `generated_by`. A
+    /// proposal whose path does not parse is dropped and counted. `dropped`
+    /// is `server_dropped` plus that count. Returns `None` only when no item
+    /// is left and `dropped` is 0. With no item but `dropped > 0` the group
+    /// has empty `items`, so the card can still say that N items were hidden.
+    pub fn from_card_proposals(
+        p: Vec<CardProposal>,
+        server_dropped: usize,
+        generated_by: String,
+    ) -> Option<ActionGroup> {
         let total = p.len();
         let items: Vec<ActionItem> = p
             .into_iter()
@@ -461,6 +534,7 @@ impl ActionGroup {
             items,
             dropped,
             state: GroupState::Open,
+            generated_by,
         })
     }
 
@@ -478,6 +552,7 @@ impl ActionGroup {
             }],
             dropped: 0,
             state: GroupState::Open,
+            generated_by: APP_ACTOR.to_string(),
         }
     }
 
@@ -1202,6 +1277,74 @@ mod tests {
         assert_eq!(o, n);
         assert!(o.starts_with("Bees are flying") && o.ends_with('…'), "{o}");
         assert!(!o.contains('\n'));
+    }
+
+    fn agent_group(p: CardProposal) -> Option<ActionGroup> {
+        ActionGroup::from_card_proposals(vec![p], 0, "kimun/test-model".into())
+    }
+
+    #[test]
+    fn cite_source_becomes_a_vault_action_with_a_label() {
+        let g = agent_group(CardProposal::CiteSource {
+            path: "wiki/memory".into(),
+            source: "wiki/sources/wozniak.md".into(),
+        })
+        .unwrap();
+        assert_eq!(g.generated_by, "kimun/test-model");
+        assert_eq!(
+            g.items[0].action.clone().into_vault(),
+            VaultAction::CiteSource {
+                page: note("wiki/memory"),
+                source: note("wiki/sources/wozniak"),
+            }
+        );
+        assert_eq!(
+            g.items[0].label,
+            format!(
+                "Cite {} on {}",
+                bare("wiki/sources/wozniak"),
+                bare("wiki/memory")
+            )
+        );
+        for (path, source) in [("bad?", "wiki/sources/a"), ("wiki/a", "")] {
+            let g = agent_group(CardProposal::CiteSource {
+                path: path.into(),
+                source: source.into(),
+            })
+            .unwrap();
+            assert!(g.items.is_empty(), "{path} {source}");
+            assert_eq!(g.dropped, 1);
+        }
+    }
+
+    #[test]
+    fn add_log_entry_becomes_a_vault_action_with_a_label() {
+        let g = agent_group(CardProposal::AddLogEntry {
+            text: "Ingested wozniak.\nMore".into(),
+        })
+        .unwrap();
+        assert_eq!(
+            g.items[0].action.clone().into_vault(),
+            VaultAction::AddLogEntry {
+                text: "Ingested wozniak.\nMore".into()
+            }
+        );
+        assert_eq!(g.items[0].label, "Add to the log: Ingested wozniak.");
+        let g = agent_group(CardProposal::AddLogEntry { text: "  ".into() }).unwrap();
+        assert!(g.items.is_empty(), "an empty entry is no change");
+        assert_eq!(g.dropped, 1);
+    }
+
+    #[test]
+    fn a_server_group_runs_as_the_server_and_a_client_group_as_kimun() {
+        assert_eq!(group(1).generated_by, "kimun/server");
+        let g = ActionGroup::client(
+            ClientStep::ClipSource {
+                url: "https://a.example".into(),
+            },
+            "Save".into(),
+        );
+        assert_eq!(g.generated_by, "kimun");
     }
 
     #[test]

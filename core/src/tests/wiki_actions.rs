@@ -1,0 +1,562 @@
+// Gated with the inner attribute: TempDir fixtures call `std::fs` directly.
+#![cfg(test)]
+
+use chrono::{NaiveDate, TimeZone, Utc};
+
+use crate::error::VaultError;
+use crate::nfs::wiki_declaration::write_wiki_declaration;
+use crate::nfs::VaultPath;
+use crate::note::properties::NoteProperties;
+use crate::note::FrontmatterFormat;
+use crate::wiki_okf::{read_generated, read_sources, OkfSource};
+use crate::{NoteVault, VaultAction, VaultConfig, WikiDeclaration};
+use tempfile::TempDir;
+
+const ACTOR: &str = "kimun/0.1 (test-model)";
+
+/// A wiki vault with `/wiki` for pages and `/wiki/sources` for sources.
+async fn vault() -> (TempDir, NoteVault) {
+    let dir = TempDir::new().unwrap();
+    let ws = crate::system::sys(dir.path());
+    let declaration =
+        WikiDeclaration::with_folders(&VaultPath::new("/wiki/sources"), &VaultPath::new("/wiki"));
+    write_wiki_declaration(&ws, &declaration).await.unwrap();
+    let vault = NoteVault::new(VaultConfig::new(ws)).await.unwrap();
+    vault.validate_and_init().await.unwrap();
+    (dir, vault)
+}
+
+async fn add(vault: &NoteVault, path: &str, text: &str) {
+    vault
+        .create_note(&VaultPath::new(path), text)
+        .await
+        .unwrap();
+}
+
+async fn text(vault: &NoteVault, path: &str) -> String {
+    vault.get_note_text(&VaultPath::new(path)).await.unwrap()
+}
+
+async fn sources_of(vault: &NoteVault, path: &str) -> Vec<OkfSource> {
+    let text = text(vault, path).await;
+    let node = NoteProperties::new(&text, FrontmatterFormat::Yaml)
+        .node("sources")
+        .unwrap();
+    read_sources(&node).unwrap()
+}
+
+fn source(resource: &str, id: &str) -> OkfSource {
+    OkfSource {
+        resource: Some(resource.to_string()),
+        id: Some(id.to_string()),
+    }
+}
+
+const PAGE: &str = "/wiki/bees/a.md";
+const SOURCE: &str = "/wiki/sources/2026-12-03-x.md";
+
+#[tokio::test]
+async fn cite_source_adds_a_relative_resource_and_an_id() {
+    let (_d, vault) = vault().await;
+    add(&vault, SOURCE, "raw").await;
+    add(&vault, PAGE, "---\ntype: Topic\n---\n# A\n").await;
+
+    vault
+        .wiki_cite_source(&VaultPath::new(PAGE), &VaultPath::new(SOURCE))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        sources_of(&vault, PAGE).await,
+        vec![source("../sources/2026-12-03-x.md", "2026-12-03-x")]
+    );
+    // Other keys keep their text.
+    assert!(text(&vault, PAGE).await.starts_with("---\ntype: Topic\n"));
+}
+
+#[tokio::test]
+async fn cite_source_twice_writes_once() {
+    let (_d, vault) = vault().await;
+    add(&vault, SOURCE, "raw").await;
+    add(&vault, PAGE, "---\ntype: Topic\n---\n# A\n").await;
+    let page = VaultPath::new(PAGE);
+    let src = VaultPath::new(SOURCE);
+
+    vault.wiki_cite_source(&page, &src).await.unwrap();
+    let once = text(&vault, PAGE).await;
+    vault.wiki_cite_source(&page, &src).await.unwrap();
+
+    assert_eq!(text(&vault, PAGE).await, once);
+    assert_eq!(sources_of(&vault, PAGE).await.len(), 1);
+}
+
+#[tokio::test]
+async fn cite_source_refuses_a_note_outside_the_sources() {
+    let (_d, vault) = vault().await;
+    add(&vault, PAGE, "---\ntype: Topic\n---\n# A\n").await;
+    add(&vault, "/wiki/bees/b.md", "---\ntype: Topic\n---\n# B\n").await;
+    add(&vault, SOURCE, "raw").await;
+    add(&vault, "/notes/plain.md", "plain").await;
+    let before = text(&vault, PAGE).await;
+
+    let err = vault
+        .wiki_cite_source(&VaultPath::new(PAGE), &VaultPath::new("/wiki/bees/b.md"))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("sources folder"), "{err}");
+    assert_eq!(text(&vault, PAGE).await, before);
+
+    // A page outside the wiki cannot cite either.
+    let err = vault
+        .wiki_cite_source(&VaultPath::new("/notes/plain.md"), &VaultPath::new(SOURCE))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("not a wiki page"), "{err}");
+    assert_eq!(text(&vault, "/notes/plain.md").await, "plain");
+}
+
+#[tokio::test]
+async fn cite_source_makes_a_taken_id_unique() {
+    let (_d, vault) = vault().await;
+    add(&vault, SOURCE, "raw").await;
+    add(
+        &vault,
+        PAGE,
+        "---\nsources:\n  - resource: \"../sources/old.md\"\n    id: \"2026-12-03-x\"\n  - resource: \"https://e.com\"\n    id: \"2026-12-03-x-2\"\n---\n# A\n",
+    )
+    .await;
+
+    vault
+        .wiki_cite_source(&VaultPath::new(PAGE), &VaultPath::new(SOURCE))
+        .await
+        .unwrap();
+
+    let sources = sources_of(&vault, PAGE).await;
+    assert_eq!(sources.len(), 3);
+    assert_eq!(
+        sources[2],
+        source("../sources/2026-12-03-x.md", "2026-12-03-x-3")
+    );
+}
+
+fn day(d: u32) -> NaiveDate {
+    NaiveDate::from_ymd_opt(2026, 12, d).unwrap()
+}
+
+#[tokio::test]
+async fn log_entry_goes_under_today_at_the_top() {
+    let (_d, vault) = vault().await;
+    add(
+        &vault,
+        "/wiki/log.md",
+        "# Wiki log\n\n## 2026-12-02\n\n* Old entry.\n",
+    )
+    .await;
+
+    vault
+        .wiki_add_log_entry_on("**Update**: Added\nbees.", day(3))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        text(&vault, "/wiki/log.md").await,
+        "# Wiki log\n\n## 2026-12-03\n\n* **Update**: Added bees.\n\n## 2026-12-02\n\n* Old entry.\n"
+    );
+}
+
+#[tokio::test]
+async fn log_entry_joins_an_existing_heading() {
+    let (_d, vault) = vault().await;
+    add(
+        &vault,
+        "/wiki/log.md",
+        "# Wiki log\n\n## 2026-12-03\n\n* First.\n\n## 2026-12-02\n\n* Old.\n",
+    )
+    .await;
+
+    vault
+        .wiki_add_log_entry_on("Second.", day(3))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        text(&vault, "/wiki/log.md").await,
+        "# Wiki log\n\n## 2026-12-03\n\n* Second.\n* First.\n\n## 2026-12-02\n\n* Old.\n"
+    );
+}
+
+#[tokio::test]
+async fn log_entry_without_a_heading_goes_at_the_end() {
+    let (_d, vault) = vault().await;
+    add(&vault, "/wiki/log.md", "# Wiki log\n").await;
+
+    vault.wiki_add_log_entry_on("New.", day(3)).await.unwrap();
+
+    assert_eq!(
+        text(&vault, "/wiki/log.md").await,
+        "# Wiki log\n\n## 2026-12-03\n\n* New.\n"
+    );
+}
+
+#[tokio::test]
+async fn log_entry_creates_a_missing_log_from_the_template() {
+    let (_d, vault) = vault().await;
+    vault
+        .delete_note(&VaultPath::new("/wiki/log.md"))
+        .await
+        .ok();
+
+    vault.wiki_add_log_entry_on("New.", day(3)).await.unwrap();
+
+    assert_eq!(
+        text(&vault, "/wiki/log.md").await,
+        "# Wiki log\n\n## 2026-12-03\n\n* New.\n* **Creation**: Set up the wiki.\n"
+    );
+}
+
+#[tokio::test]
+async fn log_entry_action_stamps_nothing() {
+    let (_d, vault) = vault().await;
+    vault
+        .apply_action(
+            &VaultAction::AddLogEntry {
+                text: "Hello.".into(),
+            },
+            ACTOR,
+        )
+        .await
+        .unwrap();
+    let log = text(&vault, "/wiki/log.md").await;
+    assert!(log.contains("* Hello.\n"), "{log}");
+    assert!(!log.starts_with("---"), "{log}");
+}
+
+fn generated_of(text: &str) -> crate::wiki_okf::Generated {
+    let node = NoteProperties::new(text, FrontmatterFormat::Yaml)
+        .node("generated")
+        .expect("a generated key");
+    read_generated(&node).unwrap()
+}
+
+#[tokio::test]
+async fn action_on_a_wiki_page_stamps_generated() {
+    let (_d, vault) = vault().await;
+    vault
+        .apply_action(
+            &VaultAction::CreateNote {
+                path: VaultPath::new(PAGE),
+                text: "---\ntype: Topic\ngenerated:\n  by: model\n  at: 2020-01-01\n---\n# A\n"
+                    .into(),
+            },
+            ACTOR,
+        )
+        .await
+        .unwrap();
+    let g = generated_of(&text(&vault, PAGE).await);
+    assert_eq!(g.by.as_deref(), Some(ACTOR));
+    assert!(g.at.is_some(), "{:?}", g.at_text);
+
+    // An exact time through the `_at` variant, after a property edit.
+    let now = Utc.with_ymd_and_hms(2026, 12, 3, 10, 0, 0).unwrap();
+    vault
+        .apply_action_at(
+            &VaultAction::SetProperty {
+                path: VaultPath::new(PAGE),
+                key: "description".into(),
+                value: "About bees.".into(),
+            },
+            ACTOR,
+            now,
+        )
+        .await
+        .unwrap();
+    let page = text(&vault, PAGE).await;
+    assert_eq!(
+        generated_of(&page).at_text.as_deref(),
+        Some("2026-12-03T10:00:00Z")
+    );
+    assert!(page.starts_with("---\ntype: Topic\n"), "{page}");
+}
+
+#[tokio::test]
+async fn set_property_on_a_bare_wiki_page_writes_yaml_and_stamps() {
+    let (_d, vault) = vault().await;
+    add(&vault, PAGE, "# A\n").await;
+    let now = Utc.with_ymd_and_hms(2026, 12, 3, 10, 0, 0).unwrap();
+    vault
+        .apply_action_at(
+            &VaultAction::SetProperty {
+                path: VaultPath::new(PAGE),
+                key: "type".into(),
+                value: "Topic".into(),
+            },
+            ACTOR,
+            now,
+        )
+        .await
+        .unwrap();
+    let page = text(&vault, PAGE).await;
+    assert!(page.starts_with("---\n"), "{page}");
+    assert!(page.ends_with("# A\n"), "{page}");
+    let properties = NoteProperties::new(&page, FrontmatterFormat::Yaml);
+    assert!(properties.parses(), "{page}");
+    assert!(properties.node("type").is_some(), "{page}");
+    let g = generated_of(&page);
+    assert_eq!(g.by.as_deref(), Some(ACTOR));
+    assert_eq!(g.at_text.as_deref(), Some("2026-12-03T10:00:00Z"));
+
+    // A plain note outside the wiki still gets a TOML block.
+    let plain = VaultPath::new("/notes/plain.md");
+    vault.create_note(&plain, "body\n").await.unwrap();
+    vault
+        .apply_action(
+            &VaultAction::SetProperty {
+                path: plain.clone(),
+                key: "status".into(),
+                value: "raw".into(),
+            },
+            ACTOR,
+        )
+        .await
+        .unwrap();
+    let plain_text = vault.get_note_text(&plain).await.unwrap();
+    assert!(plain_text.starts_with("+++\n"), "{plain_text}");
+}
+
+#[tokio::test]
+async fn cite_source_action_stamps_the_page() {
+    let (_d, vault) = vault().await;
+    add(&vault, SOURCE, "raw").await;
+    add(&vault, PAGE, "---\ntype: Topic\n---\n# A\n").await;
+    vault
+        .apply_action(
+            &VaultAction::CiteSource {
+                page: VaultPath::new(PAGE),
+                source: VaultPath::new(SOURCE),
+            },
+            ACTOR,
+        )
+        .await
+        .unwrap();
+    let page = text(&vault, PAGE).await;
+    assert_eq!(generated_of(&page).by.as_deref(), Some(ACTOR));
+    assert_eq!(sources_of(&vault, PAGE).await.len(), 1);
+    // The source itself is untouched.
+    assert_eq!(text(&vault, SOURCE).await, "raw");
+}
+
+#[tokio::test]
+async fn action_on_a_plain_note_stamps_nothing() {
+    let (_d, vault) = vault().await;
+    vault
+        .apply_action(
+            &VaultAction::CreateNote {
+                path: VaultPath::new("/notes/plain.md"),
+                text: "plain\n".into(),
+            },
+            ACTOR,
+        )
+        .await
+        .unwrap();
+    assert_eq!(text(&vault, "/notes/plain.md").await, "plain\n");
+
+    // Nor on the log note, which is reserved.
+    vault
+        .apply_action(
+            &VaultAction::AppendNote {
+                path: VaultPath::new("/wiki/log.md"),
+                text: "* More.".into(),
+            },
+            ACTOR,
+        )
+        .await
+        .unwrap();
+    assert!(!text(&vault, "/wiki/log.md").await.starts_with("---"));
+}
+
+#[tokio::test]
+async fn action_on_a_wiki_page_refreshes_the_index() {
+    let (_d, vault) = vault().await;
+    vault
+        .apply_action(
+            &VaultAction::CreateNote {
+                path: VaultPath::new("/wiki/bees.md"),
+                text: "---\ntype: Topic\ndescription: All about bees.\n---\n# Bees\n".into(),
+            },
+            ACTOR,
+        )
+        .await
+        .unwrap();
+    let index = text(&vault, "/wiki/index.md").await;
+    assert!(index.contains("(bees.md) - All about bees."), "{index}");
+
+    vault
+        .apply_action(
+            &VaultAction::RenameNote {
+                from: VaultPath::new("/wiki/bees.md"),
+                to: VaultPath::new("/wiki/honey-bees.md"),
+            },
+            ACTOR,
+        )
+        .await
+        .unwrap();
+    let index = text(&vault, "/wiki/index.md").await;
+    assert!(index.contains("(honey-bees.md)"), "{index}");
+    assert!(!index.contains("(bees.md)"), "{index}");
+}
+
+#[tokio::test]
+async fn set_generated_leaves_a_toml_block_alone() {
+    let (_d, vault) = vault().await;
+    add(&vault, PAGE, "+++\ntitle = \"A\"\n+++\n# A\n").await;
+    vault
+        .set_generated(&VaultPath::new(PAGE), ACTOR, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(text(&vault, PAGE).await, "+++\ntitle = \"A\"\n+++\n# A\n");
+}
+
+#[tokio::test]
+async fn set_generated_gives_a_bare_note_a_yaml_block() {
+    let (_d, vault) = vault().await;
+    add(&vault, PAGE, "# A\n").await;
+    let now = Utc.with_ymd_and_hms(2026, 12, 3, 10, 0, 0).unwrap();
+    vault
+        .set_generated(&VaultPath::new(PAGE), ACTOR, now)
+        .await
+        .unwrap();
+    let page = text(&vault, PAGE).await;
+    assert!(page.starts_with("---\n"), "{page}");
+    assert_eq!(
+        generated_of(&page).at_text.as_deref(),
+        Some("2026-12-03T10:00:00Z")
+    );
+    assert!(page.ends_with("# A\n"), "{page}");
+}
+
+#[tokio::test]
+async fn cite_source_without_a_declaration_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let vault = NoteVault::new(VaultConfig::new(crate::system::sys(dir.path())))
+        .await
+        .unwrap();
+    vault.validate_and_init().await.unwrap();
+    let err = vault
+        .wiki_cite_source(&VaultPath::new(PAGE), &VaultPath::new(SOURCE))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, VaultError::WikiNotDeclared), "{err}");
+}
+
+#[tokio::test]
+async fn cite_source_action_that_changes_nothing_keeps_the_stamp() {
+    let (_d, vault) = vault().await;
+    add(&vault, SOURCE, "raw").await;
+    add(&vault, PAGE, "---\ntype: Topic\n---\n# A\n").await;
+    let cite = VaultAction::CiteSource {
+        page: VaultPath::new(PAGE),
+        source: VaultPath::new(SOURCE),
+    };
+    let first = Utc.with_ymd_and_hms(2026, 12, 3, 10, 0, 0).unwrap();
+    let later = Utc.with_ymd_and_hms(2026, 12, 4, 10, 0, 0).unwrap();
+    vault.apply_action_at(&cite, ACTOR, first).await.unwrap();
+    let once = text(&vault, PAGE).await;
+    vault.apply_action_at(&cite, "other", later).await.unwrap();
+    assert_eq!(text(&vault, PAGE).await, once);
+}
+
+#[tokio::test]
+async fn cite_source_keeps_the_other_entry_keys() {
+    let (_d, vault) = vault().await;
+    add(&vault, SOURCE, "raw").await;
+    add(
+        &vault,
+        PAGE,
+        "---\nsources:\n  - resource: \"../sources/a.md\"\n    id: \"a\"\n    title: Foo\n---\n# A\n",
+    )
+    .await;
+
+    vault
+        .wiki_cite_source(&VaultPath::new(PAGE), &VaultPath::new(SOURCE))
+        .await
+        .unwrap();
+
+    let page = text(&vault, PAGE).await;
+    let node = NoteProperties::new(&page, FrontmatterFormat::Yaml)
+        .node("sources")
+        .unwrap();
+    let crate::note::properties::YamlNode::List(items) = node else {
+        panic!("{page}");
+    };
+    assert_eq!(items.len(), 2, "{page}");
+    let crate::note::properties::YamlNode::Map(first) = &items[0] else {
+        panic!("{page}");
+    };
+    assert!(
+        first
+            .iter()
+            .any(|(k, v)| k == "title"
+                && *v == crate::note::properties::YamlNode::Scalar("Foo".into())),
+        "{page}"
+    );
+    assert_eq!(
+        sources_of(&vault, PAGE).await[1],
+        source("../sources/2026-12-03-x.md", "2026-12-03-x")
+    );
+}
+
+#[tokio::test]
+async fn cite_source_keeps_a_non_map_item() {
+    let (_d, vault) = vault().await;
+    add(&vault, SOURCE, "raw").await;
+    add(&vault, PAGE, "---\nsources:\n  - \"[[old]]\"\n---\n# A\n").await;
+
+    vault
+        .wiki_cite_source(&VaultPath::new(PAGE), &VaultPath::new(SOURCE))
+        .await
+        .unwrap();
+
+    let page = text(&vault, PAGE).await;
+    let node = NoteProperties::new(&page, FrontmatterFormat::Yaml)
+        .node("sources")
+        .unwrap();
+    let crate::note::properties::YamlNode::List(items) = node else {
+        panic!("{page}");
+    };
+    assert_eq!(
+        items[0],
+        crate::note::properties::YamlNode::Scalar("[[old]]".into()),
+        "{page}"
+    );
+    assert_eq!(items.len(), 2, "{page}");
+    assert_eq!(
+        sources_of(&vault, PAGE).await[1],
+        source("../sources/2026-12-03-x.md", "2026-12-03-x")
+    );
+}
+
+#[tokio::test]
+async fn cite_source_refuses_sources_that_is_not_a_list() {
+    let (_d, vault) = vault().await;
+    add(&vault, SOURCE, "raw").await;
+    let cases = [
+        ("/wiki/scalar.md", "---\nsources: one\n---\n# A\n"),
+        (
+            "/wiki/map.md",
+            "---\nsources:\n  resource: x.md\n---\n# A\n",
+        ),
+    ];
+    for (page, before) in cases {
+        add(&vault, page, before).await;
+        let err = vault
+            .wiki_cite_source(&VaultPath::new(page), &VaultPath::new(SOURCE))
+            .await
+            .unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("sources") && message.contains("must be a list"),
+            "{message}"
+        );
+        assert_eq!(text(&vault, page).await, before);
+    }
+}

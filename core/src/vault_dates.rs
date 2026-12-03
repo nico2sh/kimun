@@ -82,7 +82,13 @@ impl NoteVault {
     pub async fn date_property_keys(&self) -> Result<Vec<String>, VaultError> {
         let mut keys = Vec::new();
         let nothing_excluded = VaultPath::root();
+        // The implicit `date` (a journal entry's day) is not a date source of
+        // its own: the journal source already covers those days.
+        let implicit_date_only = !self.index.has_explicit_date().await?;
         for key in self.property_keys().await? {
+            if key == "date" && implicit_date_only {
+                continue;
+            }
             let kind = self
                 .index
                 .dominant_property_kind(&key, &nothing_excluded)
@@ -218,6 +224,28 @@ mod tests {
         );
         // date_keys still merges the two.
         assert_eq!(vault.date_keys().await.unwrap(), vec!["due", "journal"]);
+    }
+
+    #[tokio::test]
+    async fn a_frontmatter_date_is_listed_but_the_implicit_one_is_not() {
+        let (_dir, vault) = vault_with_notes().await;
+        assert!(!vault
+            .date_keys()
+            .await
+            .unwrap()
+            .contains(&"date".to_string()));
+        vault
+            .create_note(
+                &VaultPath::new("event.md"),
+                "---\ndate: 2026-05-05\n---\nx\n",
+            )
+            .await
+            .unwrap();
+        vault.validate_and_init().await.unwrap();
+        assert_eq!(
+            vault.date_keys().await.unwrap(),
+            vec!["date", "due", "journal"]
+        );
     }
 
     #[tokio::test]

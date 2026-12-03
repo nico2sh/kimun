@@ -1839,6 +1839,7 @@ fn a_review_number_opens_the_sources_view_at_that_note(cx: &mut TestAppContext) 
             result: Ok(("Stale.".to_string(), Vec::new())),
             actions: None,
             review: vec![path("b.md")],
+            usage: None,
         }),
         cx,
     );

@@ -769,3 +769,24 @@ fn home_relative_reads_only_the_home_marker() {
         assert_eq!(home_relative(r"~\notes"), Some("notes"));
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn private_file_has_mode_0600() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::TempDir::new().unwrap();
+    let target = SystemPath::try_absolute(dir.path().join("llm.toml")).unwrap();
+
+    write_private_file(&target, "api_key = \"a\"\n").unwrap();
+    write_private_file(&target, "api_key = \"b\"\n").unwrap();
+
+    let mode = std::fs::metadata(target.as_path())
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert_eq!(
+        std::fs::read_to_string(target.as_path()).unwrap(),
+        "api_key = \"b\"\n"
+    );
+}

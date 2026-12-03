@@ -1,6 +1,13 @@
-//! The ONE home of citation-marker (`[n]`) logic (CONTEXT.md: **Citation**).
-//! Scanning, stripping (copy, history), and wikilink conversion (saved
-//! answers) all live here; no other module may parse `[n]`.
+//! The home of citation-marker (`[n]`) logic for the Ask views (CONTEXT.md:
+//! **Citation**). Scanning, stripping (copy, history), and wikilink
+//! conversion (saved answers) all live here, and no other view or Ask module
+//! may parse `[n]`.
+//!
+//! The in-app agent has its own small reader for the model's raw output
+//! (`cites_any` and `strip_citation_markers` in `crate::agent::run`), with
+//! edge rules of its own: it counts only markers in range, and keeps a
+//! bracket followed by `(`. It cannot use this module, because the agent
+//! module must not name `crate::ask` (the module-boundary check in CI).
 
 pub struct CitationSpan {
     /// Byte range of the whole marker, e.g. `[12]`, brackets included.

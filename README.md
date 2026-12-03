@@ -45,7 +45,7 @@ Kimün is in heavy development. A new version can break your configuration file 
 
 2. Start the desktop app from your application menu, or type `kimun` in a terminal.
 3. Follow the setup guide and choose a folder for your notes.
-4. Optional: install the Kimün server for search by meaning and Ask. See [Semantic search and Ask](#semantic-search-and-ask-optional).
+4. Optional: set an AI provider to ask questions about your notes. See [Ask](https://nico2sh.github.io/kimun/using-kimun/ai/#ask-without-a-server). The optional Kimün server adds search by meaning. See [Semantic search](#semantic-search-and-ask-optional).
 
 Then you can write:
 
@@ -76,7 +76,7 @@ The [documentation site](https://nico2sh.github.io/kimun/) has guides for both a
 - Themes: choose from 67 built-in themes, or make your own.
 - Command line: use `kimun` in scripts. For example, `kimun journal "Finished the deploy"` adds a line to today's journal.
 - Wiki: build a knowledge base that your AI assistant writes and keeps up to date, with the [Karpathy method](#a-wiki-that-your-ai-assistant-keeps) as a built-in feature.
-- AI (optional): an AI assistant can read and write your notes. It uses an [MCP server or a skill](https://nico2sh.github.io/kimun/using-kimun/ai/). The optional [Kimün server](server/README.md) adds search by meaning and Ask. Ask answers questions from your notes.
+- AI (optional): an AI assistant can read and write your notes. It uses an [MCP server or a skill](https://nico2sh.github.io/kimun/using-kimun/ai/). Ask answers questions from your notes with an AI provider that you choose. The optional [Kimün server](server/README.md) adds search by meaning.
 
 <div align="center">
   <img src="assets/screenshot.png" alt="The Kimün terminal app with the rail, the file list, and the editor" width="100%" />
@@ -130,6 +130,7 @@ Kimün supports the wiki method that Andrej Karpathy [described](https://gist.gi
 Kimün gives you the frame for it:
 
 - Layout: `kimun wiki init` builds the folders, the rules note, and the log note. The apps do the same from Preferences, Wiki. You choose the folder names.
+- Open format: the wiki uses the [Open Knowledge Format](https://github.com/open-knowledge-format/open-knowledge-format) (OKF). Kimün writes an `index.md` file in each wiki folder. Other tools and agents can read the wiki folder without Kimün.
 - Skills: the `kimun-wiki` skill teaches your assistant the routine. It saves a source, updates the pages, answers from the wiki, and checks it.
 - Tools: your assistant can save a web page as a source and check the wiki for stale pages, broken links, and missing facts.
 - Protection: Kimün refuses edits to the sources folder, so the sources stay as you saved them.
@@ -141,7 +142,7 @@ Your assistant writes and judges. Kimün saves, protects, and checks. Kimün mak
 
 ## Semantic search and Ask (optional)
 
-The Kimün server finds notes by meaning and answers questions from your notes. It can run fully on your computer. To install it and start it at login, run this command:
+Ask needs no server: set an AI provider in Preferences, or run `kimun llm set`. The Kimün server adds search by meaning, and it can also answer questions. It can run fully on your computer. To install it and start it at login, run this command:
 
 ```bash
 curl -fsSL https://kimun.2co.dev/install-server.sh | sh -s -- --service

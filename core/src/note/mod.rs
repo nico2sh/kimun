@@ -9,6 +9,7 @@ pub(crate) mod link_target;
 pub(crate) mod properties;
 mod property_links;
 mod rendered_match;
+pub(crate) mod stemming;
 pub(crate) mod tasks;
 mod walk;
 

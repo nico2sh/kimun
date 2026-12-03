@@ -129,20 +129,21 @@ fn move_vault(v: &TestVault, to: &std::path::Path) {
     entry.resolved_path = None;
 }
 
-/// The section list has ten sections and Wiki follows Server; the
-/// section is listed and opens.
+/// The section list has eleven sections and Wiki follows the AI provider,
+/// which follows Server; the section is listed and opens.
 #[gpui_kit::test]
-fn the_section_list_has_ten_sections_and_wiki_follows_server(cx: &mut TestAppContext) {
+fn the_section_list_has_eleven_sections_and_wiki_follows_the_ai_provider(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
     let v = vault(&rt);
     let s = wiki_section(cx, &rt, &v);
-    assert_eq!(Section::ALL.len(), 10);
+    assert_eq!(Section::ALL.len(), 11);
     let ix = Section::ALL
         .iter()
         .position(|s| *s == Section::Server)
         .unwrap();
-    assert_eq!(Section::ALL[ix + 1], Section::Wiki);
+    assert_eq!(Section::ALL[ix + 1], Section::Llm);
+    assert_eq!(Section::ALL[ix + 2], Section::Wiki);
     assert!(s.pf_shows(section_id(Section::Wiki), cx));
     assert!(s.pf_shows(WIKI_STATE_ID, cx));
     settle(&rt, cx);
@@ -162,7 +163,7 @@ fn a_vault_that_is_not_a_wiki_shows_the_state_line_the_defaults_and_set_up_wiki(
         label(&s, WIKI_STATE_ID, cx).as_deref(),
         Some("This vault is not a wiki.")
     );
-    assert_eq!(value(&s, WikiField::Sources, cx), "/sources");
+    assert_eq!(value(&s, WikiField::Sources, cx), "/wiki/sources");
     assert_eq!(value(&s, WikiField::Wiki, cx), "/wiki");
     assert_eq!(value(&s, WikiField::Log, cx), "/wiki/log.md");
     assert_eq!(value(&s, WikiField::Schema, cx), "/wiki/schema.md");
@@ -214,7 +215,7 @@ fn a_broken_declaration_shows_its_message_and_the_defaults(cx: &mut TestAppConte
     let detail = label(&s, WIKI_DETAIL_ID, cx).unwrap();
     assert!(detail.contains("wiki.toml"), "{detail}");
     assert!(detail.lines().count() > 1, "{detail}");
-    assert_eq!(value(&s, WikiField::Sources, cx), "/sources");
+    assert_eq!(value(&s, WikiField::Sources, cx), "/wiki/sources");
     assert_eq!(label(&s, WIKI_APPLY_ID, cx).as_deref(), Some("Set up wiki"));
     assert!(!s.pf_disabled(WIKI_APPLY_ID, cx));
     settle(&rt, cx);
@@ -230,14 +231,14 @@ fn apply_creates_the_folders_and_shows_the_result_lines(cx: &mut TestAppContext)
     let s = wiki_section(cx, &rt, &v);
     s.pf_click(WIKI_APPLY_ID, cx);
     until_applied(&s, &rt, cx);
-    assert!(root(&v).join("sources").is_dir());
+    assert!(root(&v).join("wiki").join("sources").is_dir());
     assert!(root(&v).join("wiki").join("log.md").is_file());
     let result = label(&s, WIKI_RESULT_ID, cx).unwrap();
-    assert!(result.contains("Created folder /sources."), "{result}");
+    assert!(result.contains("Created folder /wiki/sources."), "{result}");
     assert!(!s.pf_read(cx, |v| v.is_dirty()), "the draft stays clean");
     // FILES lists the new folders without a reopen.
     drive(&rt, cx, |cx| {
-        files_rows(&s, cx).contains(&"sources/".to_string())
+        files_rows(&s, cx).contains(&"wiki/".to_string())
     });
     settle(&rt, cx);
 }
@@ -322,7 +323,7 @@ fn a_second_press_while_an_apply_runs_does_nothing(cx: &mut TestAppContext) {
         v.wiki_apply(window, cx);
     });
     until_applied(&s, &rt, cx);
-    assert!(root(&v).join("sources").is_dir());
+    assert!(root(&v).join("wiki").join("sources").is_dir());
     assert!(!root(&v).join("second").exists(), "no second apply");
     settle(&rt, cx);
 }
@@ -404,12 +405,12 @@ fn changing_the_sources_folder_shows_the_protection_note_before_the_apply(cx: &m
     type_into(&s, WikiField::Sources, "raw", cx);
     let effect = label(&s, WIKI_EFFECT_ID, cx).unwrap();
     assert!(
-        effect.contains("Notes in /sources stay where they are and are no longer protected.")
+        effect.contains("Notes in /wiki/sources stay where they are and are no longer protected.")
             && effect.contains("/raw is the new protected folder."),
         "{effect}"
     );
     assert!(!root(&v).join("raw").exists(), "nothing is applied yet");
-    type_into(&s, WikiField::Sources, "/wiki/raw", cx);
+    type_into(&s, WikiField::Sources, "/wiki", cx);
     assert!(s.pf_shows(WIKI_ERROR_ID, cx));
     assert!(s.pf_disabled(WIKI_APPLY_ID, cx));
     settle(&rt, cx);
@@ -482,7 +483,7 @@ fn returning_without_edits_reads_the_declaration_again(cx: &mut TestAppContext) 
     let _guard = rt.enter();
     let v = vault(&rt);
     let s = wiki_section(cx, &rt, &v);
-    assert_eq!(value(&s, WikiField::Sources, cx), "/sources");
+    assert_eq!(value(&s, WikiField::Sources, cx), "/wiki/sources");
     s.pf_section(cx, Section::Display);
     make_wiki(&rt, &v);
     s.pf_section(cx, Section::Wiki);
@@ -543,7 +544,7 @@ fn tab_visits_the_five_fields_then_the_button_and_enter_applies(cx: &mut TestApp
     s.pf_press("enter", cx);
     assert!(s.pf_read(cx, |v| v.wiki_running()), "Enter applies");
     until_applied(&s, &rt, cx);
-    assert!(root(&v).join("sources").is_dir());
+    assert!(root(&v).join("wiki").join("sources").is_dir());
     assert!(s.pf_is_open(cx), "the view stays");
     assert_eq!(s.pf_read(cx, |v| v.section()), Section::Wiki);
     settle(&rt, cx);

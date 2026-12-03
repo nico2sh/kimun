@@ -125,7 +125,8 @@ async fn wiki_check_paths_prints_only_the_notes_with_findings() {
     // Paths change the format, not the verdict.
     assert_eq!(check.status.code(), Some(1), "stderr: {}", stderr(&check));
     let out = stdout(&check);
-    assert_eq!(out, "/wiki/page\n", "stdout: {out}");
+    // A page written by hand leaves the root index stale.
+    assert_eq!(out, "/wiki/page\n/wiki/index\n", "stdout: {out}");
 }
 
 #[tokio::test]
@@ -168,7 +169,7 @@ async fn wiki_check_json_has_rule_names_in_snake_case() {
 async fn wiki_check_json_marks_an_unstamped_source_as_info() {
     let f = Fixture::new().await;
     f.kimun(&["wiki", "init"]);
-    f.write("sources/a.md", "# Source\n\nraw text\n");
+    f.write("wiki/sources/a.md", "# Source\n\nraw text\n");
     let check = f.kimun(&["wiki", "check", "--format", "json"]);
     assert_eq!(check.status.code(), Some(0), "stdout: {}", stdout(&check));
     let json: serde_json::Value = serde_json::from_str(&stdout(&check)).unwrap();
@@ -188,7 +189,7 @@ async fn wiki_catalogue_overviews_the_wiki_and_cuts_a_group() {
     for n in ["a", "b", "c"] {
         f.write(
             &format!("wiki/{n}.md"),
-            &format!("---\nsummary: Page {n}\n---\n# Page {n}\n"),
+            &format!("---\ndescription: Page {n}\n---\n# Page {n}\n"),
         );
     }
     // A flat wiki is one group: over the limit it gives the first pages.
@@ -201,7 +202,10 @@ async fn wiki_catalogue_overviews_the_wiki_and_cuts_a_group() {
         "stdout: {text}"
     );
 
-    f.write("wiki/bees/d.md", "---\nsummary: Page d\n---\n# Page d\n");
+    f.write(
+        "wiki/bees/d.md",
+        "---\ndescription: Page d\n---\n# Page d\n",
+    );
     let out = f.kimun(&["wiki", "catalogue", "--limit", "1"]);
     assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
     let text = stdout(&out);
@@ -251,7 +255,7 @@ async fn wiki_stamp_without_a_declaration_exits_two_with_the_message() {
 async fn wiki_check_with_only_info_findings_exits_zero() {
     let f = Fixture::new().await;
     f.kimun(&["wiki", "init"]);
-    f.write("sources/a.md", "# Source\n\nraw text\n");
+    f.write("wiki/sources/a.md", "# Source\n\nraw text\n");
     let check = f.kimun(&["wiki", "check"]);
     assert_eq!(check.status.code(), Some(0), "stdout: {}", stdout(&check));
     assert!(
@@ -263,7 +267,7 @@ async fn wiki_check_with_only_info_findings_exits_zero() {
     let stamp = f.kimun(&["wiki", "stamp"]);
     assert_eq!(stamp.status.code(), Some(0), "stderr: {}", stderr(&stamp));
     assert!(
-        stdout(&stamp).contains("/sources/a"),
+        stdout(&stamp).contains("/wiki/sources/a"),
         "stdout: {}",
         stdout(&stamp)
     );
@@ -284,13 +288,13 @@ async fn wiki_check_without_a_declaration_runs_the_generic_rules() {
 async fn wiki_stamp_lists_a_skipped_source_and_exits_one() {
     let f = Fixture::new().await;
     f.kimun(&["wiki", "init"]);
-    f.write("sources/a.md", "# A\n\ntext\n");
-    f.write("sources/b.md", "---\nkey: [unclosed\n---\nbody\n");
+    f.write("wiki/sources/a.md", "# A\n\ntext\n");
+    f.write("wiki/sources/b.md", "---\nkey: [unclosed\n---\nbody\n");
     let stamp = f.kimun(&["wiki", "stamp"]);
     assert_eq!(stamp.status.code(), Some(1), "stderr: {}", stderr(&stamp));
     let out = stdout(&stamp);
-    assert!(out.contains("/sources/a\n"), "stdout: {out}");
-    assert!(out.contains("skipped  /sources/b  "), "stdout: {out}");
+    assert!(out.contains("/wiki/sources/a\n"), "stdout: {out}");
+    assert!(out.contains("skipped  /wiki/sources/b  "), "stdout: {out}");
     assert!(stderr(&stamp).is_empty(), "stderr: {}", stderr(&stamp));
 }
 
@@ -326,4 +330,31 @@ async fn wiki_clip_without_a_declaration_exits_two() {
         "stderr: {}",
         stderr(&out)
     );
+}
+
+#[tokio::test]
+async fn wiki_index_writes_and_then_reports_up_to_date() {
+    let f = Fixture::new().await;
+    f.kimun(&["wiki", "init"]);
+    f.write("wiki/a.md", "---\ndescription: Page a\n---\n# Page a\n");
+    let first = f.kimun(&["wiki", "index"]);
+    assert_eq!(first.status.code(), Some(0), "stderr: {}", stderr(&first));
+    assert!(
+        stdout(&first).contains("index"),
+        "stdout: {}",
+        stdout(&first)
+    );
+    assert!(
+        f.workspace.path().join("wiki/index.md").exists(),
+        "index.md was not written"
+    );
+    let second = f.kimun(&["wiki", "index"]);
+    assert_eq!(second.status.code(), Some(0));
+    assert_eq!(stdout(&second), "The index files are up to date.\n");
+    let json = f.kimun(&["wiki", "index", "--format", "json"]);
+    let v: serde_json::Value = serde_json::from_str(&stdout(&json)).unwrap();
+    assert_eq!(v["written"].as_array().unwrap().len(), 0);
+    let none = Fixture::new().await;
+    let out = none.kimun(&["wiki", "index"]);
+    assert_eq!(out.status.code(), Some(2));
 }

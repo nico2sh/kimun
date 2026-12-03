@@ -14,6 +14,7 @@ readme = "README.md"
 ##############
 ## Serialization
 serde = { workspace = true }
+serde_json = "1.0"
 toml = { workspace = true }
 ## Debug
 log = { workspace = true }
@@ -39,7 +40,14 @@ futures-util = "0.3"
 ## Async stuff
 tokio = { workspace = true }
 toml_edit = "0.25.20"
+## Stemmed search column: language detection and Snowball stemmers
+whatlang = "0.18"
+rust-stemmers = "1.2"
 yaml-rust2 = "0.13.2"
+## Optional section embeddings. No `hf-hub`: a model is read from a local
+## folder and the crate never touches the network. `fancy-regex` is the
+## tokenizer's pure-Rust regex backend (no C build for `onig`).
+model2vec-rs = { version = "0.5.1", default-features = false, features = ["local-only", "fancy-regex"], optional = true }
 
 # Restart Manager, to name the process holding a file kimün cannot rename or
 # delete. Windows refuses those operations while any handle is open and its
@@ -51,9 +59,14 @@ windows-sys = { version = "0.61", features = [
   "Win32_System_RestartManager",
 ] }
 
+[features]
+# Section embeddings: a Model2Vec static model loaded from a local folder adds
+# one more ranked list to the fused search. Off in release builds, which carry
+# no model and no vector code. See design/adr/0072.
+embeddings = ["dep:model2vec-rs"]
+
 [dev-dependencies]
 tempfile = "3.27"
-serde_json = "1.0"
 criterion = { version = "0.5", features = ["html_reports"] }
 
 [[bench]]

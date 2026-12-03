@@ -127,6 +127,7 @@ impl DrawerRow for SemanticHit {
             hit_title(self),
             hit_filename(self),
             &self.chunk,
+            false,
             Some(score_label(self.score)),
             &[],
             t,

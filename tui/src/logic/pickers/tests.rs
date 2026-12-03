@@ -130,6 +130,22 @@ async fn finder_provider_lists_every_note_and_leads_with_create() {
 }
 
 #[tokio::test]
+async fn search_source_says_why_a_broken_synonyms_file_lists_nothing() {
+    let vault = crate::test_support::temp_vault("pickers_synonyms").await;
+    vault.create_note(&p("alpha.md"), "alpha").await.unwrap();
+    crate::test_support::break_synonyms(&vault);
+    let source = resolving_search_source(vault, Vec::new(), None);
+    let (emit, rx) = Emit::capture();
+    source.load("alpha", emit).await;
+    match rx.try_recv().expect("one event") {
+        (_, Loaded::Failed(reason)) => {
+            assert!(reason.contains(".kimun/synonyms.toml"), "{reason}");
+        }
+        _ => panic!("expected a Failed"),
+    }
+}
+
+#[tokio::test]
 async fn note_row_carries_the_journal_date() {
     let vault = crate::test_support::temp_vault("pickers_journal").await;
     let path = vault

@@ -91,6 +91,8 @@ fn load_settings() -> AppSettings {
         AppSettings::default()
     });
     sanitize(&mut settings);
+    // Found once here: Ask and Preferences read and write this `llm.toml`.
+    settings.llm_path = kimun_notes::logic::preferences::llm_path();
     settings
 }
 

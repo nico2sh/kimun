@@ -29,18 +29,20 @@ pub struct WikiDeclaration {
 
 /// The names of the properties a wiki page can carry with its own text.
 /// Every other file refers to these, so a name is spelled once.
-pub const PROP_SUMMARY: &str = "summary";
-pub const PROP_SOURCES: &str = "sources";
-pub const PROP_UPDATED: &str = "updated";
 pub const PROP_TYPE: &str = "type";
+pub const PROP_TITLE: &str = "title";
+pub const PROP_DESCRIPTION: &str = "description";
+pub const PROP_GENERATED: &str = "generated";
+pub const PROP_SOURCES: &str = "sources";
 
 /// The properties a new wiki requires on every page, in order.
-pub const DEFAULT_REQUIRED_PROPERTIES: [&str; 3] = [PROP_SUMMARY, PROP_SOURCES, PROP_UPDATED];
+pub const DEFAULT_REQUIRED_PROPERTIES: [&str; 4] =
+    [PROP_TYPE, PROP_DESCRIPTION, PROP_SOURCES, PROP_GENERATED];
 
 impl WikiDeclaration {
-    /// The default layout: `/sources`, `/wiki`, `/wiki/log.md`, `/wiki/schema.md`.
+    /// The default layout: `/wiki`, `/wiki/sources`, `/wiki/log.md`, `/wiki/schema.md`.
     pub fn defaults() -> Self {
-        Self::with_folders(&VaultPath::new("/sources"), &VaultPath::new("/wiki"))
+        Self::with_folders(&VaultPath::new("/wiki/sources"), &VaultPath::new("/wiki"))
     }
 
     /// The default declaration with other folders. The log and schema notes
@@ -111,8 +113,10 @@ impl WikiDeclaration {
         if sources.is_like(&wiki) {
             return Err("sources and wiki must be different folders".to_string());
         }
-        if sources.is_ancestor_of(&wiki) || wiki.is_ancestor_of(&sources) {
-            return Err("sources and wiki folders must not contain each other".to_string());
+        // The sources folder may sit inside the wiki folder. The wiki folder
+        // inside the sources folder is not allowed.
+        if sources.is_ancestor_of(&wiki) {
+            return Err("the wiki folder must not be inside the sources folder".to_string());
         }
         let log = self.log_path();
         let schema = self.schema_path();
@@ -121,6 +125,25 @@ impl WikiDeclaration {
         }
         if !schema.is_note() {
             return Err(format!("schema must be a note path, got '{}'", self.schema));
+        }
+        // Kimün writes the index files, so a schema note there would be lost.
+        if crate::wiki_okf::is_reserved_note(&schema) {
+            return Err(format!(
+                "schema must not be named index or log, as OKF reserves index.md and log.md, got '{}'",
+                self.schema
+            ));
+        }
+        // The index writer would overwrite such a log without a backup.
+        // Other names stay valid here. `wiki check` reports them as
+        // `log_name`.
+        if log
+            .get_clean_name()
+            .eq_ignore_ascii_case(crate::wiki_okf::INDEX_NOTE)
+        {
+            return Err(format!(
+                "log must not be named index, as OKF reserves index.md, got '{}'",
+                self.log
+            ));
         }
         if log.is_like(&schema) {
             return Err("log and schema must be different notes".to_string());

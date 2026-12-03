@@ -831,7 +831,7 @@ fn source_row(rank: usize, source: &AskSource, theme: &Theme) -> RichRow {
     row = row
         .glyph_style(rank_style)
         .filename(source.path.to_string());
-    if !review {
+    if source.shows_score() {
         row = row.meta(format!("{}%", score_percent(source.score)));
     }
     // The role word sits dim after the path. A row with no role is unchanged.
@@ -1429,6 +1429,7 @@ mod tests {
             result: Ok(("x".into(), vec![])),
             actions: None,
             review: Vec::new(),
+            usage: None,
         });
         assert!(p.reader.is_loading());
     }

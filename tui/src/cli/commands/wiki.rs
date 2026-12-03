@@ -7,8 +7,8 @@ use clap::Subcommand;
 use color_eyre::eyre::Result;
 use kimun_core::nfs::VaultPath;
 use kimun_core::{
-    CATALOGUE_CAP, CATALOGUE_SUMMARY_CHARS, CatalogueGroup, CatalogueView, NoteVault, Severity,
-    StampReport, WikiInitOptions, WikiInitReport, WikiReport,
+    CATALOGUE_CAP, CATALOGUE_DESCRIPTION_CHARS, CatalogueGroup, CatalogueView, NoteVault, Severity,
+    StampReport, WikiIndexReport, WikiInitOptions, WikiInitReport, WikiReport,
 };
 
 use crate::cli::output::OutputFormat;
@@ -16,18 +16,18 @@ use crate::cli::{CheckFailed, UserError};
 use crate::clip::{ClipFailure, ClipOutcome, FetchPolicy, clip_url, thin_page_warning};
 use crate::util::text::plural;
 
-/// The widest a summary gets in the text listing, in characters. Core cuts
-/// summaries at the same width, so this only flattens them onto one line.
-const SUMMARY_WIDTH: usize = CATALOGUE_SUMMARY_CHARS;
+/// The widest a description gets in the text listing, in characters. Core cuts
+/// descriptions at the same width, so this only flattens them onto one line.
+const DESCRIPTION_WIDTH: usize = CATALOGUE_DESCRIPTION_CHARS;
 
 #[derive(Subcommand)]
 pub enum WikiSubcommand {
-    /// Set up a wiki: the declaration, the two folders, the schema and log notes
+    /// Set up a wiki: the declaration, the two folders, the schema and log notes, and the first index.md
     Init {
-        /// Folder for the raw source notes (default: sources)
+        /// Folder for the raw source notes (default: /wiki/sources)
         #[arg(long)]
         sources: Option<String>,
-        /// Folder for the wiki pages (default: wiki)
+        /// Folder for the wiki pages (default: /wiki)
         #[arg(long)]
         wiki: Option<String>,
     },
@@ -36,7 +36,7 @@ pub enum WikiSubcommand {
         #[arg(long, value_enum, default_value = "text")]
         format: OutputFormat,
     },
-    /// List the wiki pages with their title, type and summary. A wiki with
+    /// List the wiki pages with their title, type and description. A wiki with
     /// more pages than the limit gives an overview of its groups instead
     Catalogue {
         /// Most pages to list
@@ -52,6 +52,11 @@ pub enum WikiSubcommand {
     /// If a source cannot be stamped, the command skips it, prints it, and
     /// exits with code 1.
     Stamp,
+    /// Rewrite the index.md files of the wiki from its pages.
+    Index {
+        #[arg(long, value_enum, default_value = "text")]
+        format: OutputFormat,
+    },
     /// Save a web page as a source. Needs an https address.
     Clip {
         /// The address of the page
@@ -105,6 +110,14 @@ pub async fn run(subcommand: WikiSubcommand, vault: &NoteVault) -> Result<()> {
                 Err(ClipFailure::Clip(e)) => return Err(UserError(e.to_string()).into()),
             };
             print!("{}", clip_text(&outcome));
+            Ok(())
+        }
+        WikiSubcommand::Index { format } => {
+            let report = vault.wiki_index().await?;
+            match format {
+                OutputFormat::Json => println!("{}", serde_json::to_string_pretty(&report)?),
+                OutputFormat::Text | OutputFormat::Paths => print!("{}", index_text(&report)),
+            }
             Ok(())
         }
         WikiSubcommand::Stamp => {
@@ -193,14 +206,14 @@ pub(crate) fn check_paths(report: &WikiReport) -> String {
     out
 }
 
-/// A summary on one line: whitespace runs, newlines included, become single
-/// spaces. A long one is cut at `SUMMARY_WIDTH` characters with `...`.
-fn one_line(summary: &str) -> String {
-    let flat = summary.split_whitespace().collect::<Vec<_>>().join(" ");
-    if flat.chars().count() <= SUMMARY_WIDTH {
+/// A description on one line: whitespace runs, newlines included, become single
+/// spaces. A long one is cut at `DESCRIPTION_WIDTH` characters with `...`.
+fn one_line(description: &str) -> String {
+    let flat = description.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() <= DESCRIPTION_WIDTH {
         return flat;
     }
-    let cut: String = flat.chars().take(SUMMARY_WIDTH - 3).collect();
+    let cut: String = flat.chars().take(DESCRIPTION_WIDTH - 3).collect();
     format!("{}...", cut.trim_end())
 }
 
@@ -221,16 +234,16 @@ pub(crate) fn catalogue_text(view: &CatalogueView) -> String {
         CatalogueView::Pages(catalogue) => {
             let mut out = String::new();
             for e in &catalogue.entries {
-                let summary = e.summary.as_deref().map(one_line).unwrap_or_default();
+                let description = e.description.as_deref().map(one_line).unwrap_or_default();
                 let page_type = e.page_type.as_deref().map(one_line).unwrap_or_default();
-                // An empty type keeps its column so summaries line up. The line
+                // An empty type keeps its column so descriptions line up. The line
                 // itself never ends in spaces.
                 let line = format!(
                     "{}  {}  {}  {}",
                     e.path.to_bare_string(),
                     one_line(&e.title),
                     page_type,
-                    summary
+                    description
                 );
                 out.push_str(line.trim_end());
                 out.push('\n');
@@ -257,10 +270,10 @@ pub(crate) fn catalogue_text(view: &CatalogueView) -> String {
     }
 }
 
-/// `group <folder>  <n> pages  <summary or sample titles>`
+/// `group <folder>  <n> pages  <description or sample titles>`
 fn group_line(g: &CatalogueGroup) -> String {
-    let detail = match &g.summary {
-        Some(summary) => one_line(summary),
+    let detail = match &g.description {
+        Some(description) => one_line(description),
         None if g.sample_titles.is_empty() => String::new(),
         None => {
             let titles: Vec<String> = g.sample_titles.iter().map(|t| one_line(t)).collect();
@@ -289,6 +302,21 @@ fn catalogue_paths(view: &CatalogueView) -> String {
             .map(|g| format!("{}\n", g.folder.to_bare_string()))
             .collect(),
     }
+}
+
+pub(crate) fn index_text(report: &WikiIndexReport) -> String {
+    if report.written.is_empty() && report.removed.is_empty() {
+        return "The index files are up to date.\n".to_string();
+    }
+    let written = report
+        .written
+        .iter()
+        .map(|p| format!("written  {}\n", p.to_bare_string()));
+    let removed = report
+        .removed
+        .iter()
+        .map(|p| format!("removed  {}\n", p.to_bare_string()));
+    written.chain(removed).collect()
 }
 
 pub(crate) fn stamp_text(report: &StampReport) -> String {
@@ -414,18 +442,23 @@ mod tests {
         assert!(!catalogue_text(&whole).contains("shown"));
     }
 
-    fn group(folder: &str, summary: Option<&str>, pages: usize, titles: &[&str]) -> CatalogueGroup {
+    fn group(
+        folder: &str,
+        description: Option<&str>,
+        pages: usize,
+        titles: &[&str],
+    ) -> CatalogueGroup {
         CatalogueGroup {
             folder: VaultPath::new(folder),
             group_page: None,
-            summary: summary.map(str::to_string),
+            description: description.map(str::to_string),
             pages,
             sample_titles: titles.iter().map(|t| t.to_string()).collect(),
         }
     }
 
     #[test]
-    fn the_overview_shows_the_summary_or_the_titles_of_each_group() {
+    fn the_overview_shows_the_description_or_the_titles_of_each_group() {
         let view = CatalogueView::Overview {
             groups: vec![
                 group("/wiki", None, 2, &["A", "B"]),
@@ -478,14 +511,14 @@ mod tests {
                     path: VaultPath::new("/wiki/a.md"),
                     group: VaultPath::new("/wiki"),
                     title: "A".into(),
-                    summary: Some("first".into()),
+                    description: Some("first".into()),
                     page_type: Some("concept".into()),
                 },
                 CatalogueEntry {
                     path: VaultPath::new("/wiki/b.md"),
                     group: VaultPath::new("/wiki"),
                     title: "B".into(),
-                    summary: Some("second".into()),
+                    description: Some("second".into()),
                     page_type: None,
                 },
             ],
@@ -503,10 +536,10 @@ mod tests {
     }
 
     #[test]
-    fn one_line_truncates_a_long_summary_with_a_marker() {
+    fn one_line_truncates_a_long_description_with_a_marker() {
         let long = "word ".repeat(60);
         let out = one_line(&long);
-        assert!(out.chars().count() <= SUMMARY_WIDTH);
+        assert!(out.chars().count() <= DESCRIPTION_WIDTH);
         assert!(out.ends_with("..."));
         assert_eq!(one_line("short"), "short");
     }
@@ -518,7 +551,7 @@ mod tests {
                 path: VaultPath::new("/wiki/a.md"),
                 group: VaultPath::new("/wiki"),
                 title: "A".into(),
-                summary: Some("first\nsecond".into()),
+                description: Some("first\nsecond".into()),
                 page_type: None,
             }],
             total: 1,
@@ -529,31 +562,31 @@ mod tests {
         );
     }
 
-    fn entry(summary: Option<&str>, page_type: Option<&str>) -> CatalogueEntry {
+    fn entry(description: Option<&str>, page_type: Option<&str>) -> CatalogueEntry {
         CatalogueEntry {
             path: VaultPath::new("/wiki/a.md"),
             group: VaultPath::new("/wiki"),
             title: "A".into(),
-            summary: summary.map(str::to_string),
+            description: description.map(str::to_string),
             page_type: page_type.map(str::to_string),
         }
     }
 
     #[test]
     fn catalogue_text_has_no_trailing_whitespace() {
-        for (summary, page_type) in [
+        for (description, page_type) in [
             (None, None),
             (None, Some("concept")),
             (Some("s"), None),
             (Some("  "), None),
         ] {
             let c = Catalogue {
-                entries: vec![entry(summary, page_type)],
+                entries: vec![entry(description, page_type)],
                 total: 1,
             };
             let text = catalogue_text(&CatalogueView::Pages(c));
             for line in text.lines() {
-                assert_eq!(line, line.trim_end(), "{summary:?} {page_type:?}");
+                assert_eq!(line, line.trim_end(), "{description:?} {page_type:?}");
             }
         }
         let c = Catalogue {
@@ -571,10 +604,10 @@ mod tests {
         // Three bytes per character.
         let three = "\u{20ac}".repeat(300);
         let out = one_line(&three);
-        assert_eq!(out.chars().count(), SUMMARY_WIDTH);
+        assert_eq!(out.chars().count(), DESCRIPTION_WIDTH);
         assert!(out.ends_with("..."));
         // A 4-byte emoji sits exactly at the cut.
-        let cut = SUMMARY_WIDTH - 3;
+        let cut = DESCRIPTION_WIDTH - 3;
         let emoji = format!("{}\u{1F600}{}", "a".repeat(cut - 1), "b".repeat(50));
         let out = one_line(&emoji);
         assert!(out.contains('\u{1F600}'));

@@ -41,7 +41,11 @@
 //! });
 //! ```
 
+pub(crate) mod card;
 pub(crate) mod dates;
+/// Optional section embeddings for the fused search (feature `embeddings`).
+#[cfg(feature = "embeddings")]
+pub mod embeddings;
 /// Error types returned across the crate's public API.
 pub mod error;
 pub(crate) mod index;
@@ -60,10 +64,12 @@ pub mod system;
 mod vault_actions;
 mod vault_attachments;
 mod vault_browse;
+mod vault_cards;
 mod vault_clip;
 mod vault_config;
 mod vault_dates;
 mod vault_entries;
+mod vault_fused;
 mod vault_guard;
 mod vault_journal;
 mod vault_links;
@@ -75,7 +81,12 @@ mod vault_results;
 mod vault_saved_searches;
 mod vault_search;
 mod vault_wiki;
+mod vault_wiki_index;
 mod wiki;
+mod wiki_okf;
+pub use card::{
+    Card, CardError, CardFile, CardStamp, Entity, EntityKind, NoteType, CARD_PROMPT_VERSION,
+};
 pub use index::file::IndexFile;
 pub use index::search_terms::{
     expand_bare_note_prefixes, query_has_unterminated_quote, query_token_spans, quote_query_term,
@@ -86,7 +97,9 @@ pub use index::{
     IndexDiff, IndexObserver, NoteChange, NoteSuggestion, PropertySortValue, TagSuggestion,
 };
 pub use nfs::pinned_notes::{PinOutcome, PinToggle, PINNED_NOTES_CAP};
+pub use nfs::retrieval_settings::{read_retrieval_settings, RetrievalSettings};
 pub use nfs::saved_searches::{saved_search_name_matches, SavedSearch};
+pub use nfs::synonyms::{read_synonyms, Synonyms};
 pub use nfs::vault_id::VaultId;
 pub use nfs::wiki_declaration::{normalize_path_text, WikiDeclaration};
 pub use nfs::EntryKind;
@@ -97,6 +110,7 @@ pub use vault_config::{
     VaultConfig, DEFAULT_ASSETS_PATH, DEFAULT_INBOX_PATH, DEFAULT_JOURNAL_PATH,
 };
 pub use vault_dates::{NoteDate, JOURNAL_DATE_SOURCE};
+pub use vault_fused::{FusedHit, FusedResults};
 pub use vault_regroup::{RegroupFolder, RegroupParent, RegroupPlan, RegroupPreview};
 pub use vault_results::{
     AttachmentContent, AttachmentDetails, DirectoryDetails, LinkResolution, ReplacePreview,
@@ -106,8 +120,8 @@ pub use vault_search::{DateFilter, DateSource};
 pub use wiki::{
     group_page_path, regroup_target, source_slug, split_parent_target, Catalogue, CatalogueEntry,
     CatalogueGroup, CatalogueView, SaveClipRequest, SaveSourceRequest, Severity, SkippedSource,
-    StampReport, WikiFinding, WikiInitEntry, WikiInitOptions, WikiInitReport, WikiReport, WikiRule,
-    CATALOGUE_CAP, CATALOGUE_SUMMARY_CHARS, OVERVIEW_SAMPLE_TITLES,
+    StampReport, WikiFinding, WikiIndexReport, WikiInitEntry, WikiInitOptions, WikiInitReport,
+    WikiReport, WikiRule, CATALOGUE_CAP, CATALOGUE_DESCRIPTION_CHARS, OVERVIEW_SAMPLE_TITLES,
 };
 
 use std::{
@@ -223,10 +237,24 @@ impl NoteVault {
         let index_file = config
             .index
             .unwrap_or_else(|| IndexFile::legacy_in_workspace(&workspace_path));
-        let index = NoteIndex::open(&index_file).await?;
+        let journal_path = VaultPath::new(DEFAULT_JOURNAL_PATH);
+        // A declaration that cannot be read or is invalid gives no wiki folder
+        // here; the wiki commands report that error themselves.
+        let (wiki, sources) = match nfs::wiki_declaration::read_wiki_declaration(&workspace_path)
+            .await
+        {
+            Ok(Some(d)) if d.validate().is_ok() => (Some(d.wiki_path()), Some(d.sources_path())),
+            _ => (None, None),
+        };
+        let implicit = index::ImplicitProps {
+            journal: journal_path.clone(),
+            wiki,
+            sources,
+        };
+        let index = NoteIndex::open_with(&index_file, implicit).await?;
         let note_vault = Self {
             workspace_path: Arc::new(workspace_path),
-            journal_path: VaultPath::new(DEFAULT_JOURNAL_PATH),
+            journal_path,
             inbox_path: VaultPath::new(DEFAULT_INBOX_PATH),
             index,
             backup,

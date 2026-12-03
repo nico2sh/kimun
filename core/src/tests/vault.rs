@@ -846,6 +846,81 @@ async fn rename_note_updates_markdown_link_in_backlink() {
 }
 
 #[tokio::test]
+async fn encoded_link_is_a_backlink() {
+    let dir = TempDir::new().unwrap();
+    let vault = setup_vault_with_notes(dir.path()).await;
+    vault
+        .save_note(&VaultPath::new("/wiki/my page.md"), "# My page")
+        .await
+        .unwrap();
+    vault
+        .save_note(
+            &VaultPath::new("/wiki/index.md"),
+            "# Index\n[p](my%20page.md)",
+        )
+        .await
+        .unwrap();
+    let backlinks: Vec<VaultPath> = vault
+        .get_backlinks(&VaultPath::new("/wiki/my page.md"))
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(entry, _)| entry.path)
+        .collect();
+    assert_eq!(backlinks, vec![VaultPath::new("/wiki/index.md")]);
+}
+
+/// Moves `/wiki/my page.md` to `to`; the text of `/wiki/index.md`, which
+/// held `link` to it, after the move.
+async fn index_after_move(link: &str, to: &str) -> String {
+    let dir = TempDir::new().unwrap();
+    let vault = setup_vault_with_notes(dir.path()).await;
+    vault
+        .save_note(&VaultPath::new("/wiki/my page.md"), "# My page")
+        .await
+        .unwrap();
+    vault
+        .save_note(
+            &VaultPath::new("/wiki/index.md"),
+            &format!("# Index\n{link}\n"),
+        )
+        .await
+        .unwrap();
+    vault
+        .rename_note(&VaultPath::new("/wiki/my page.md"), &VaultPath::new(to))
+        .await
+        .unwrap();
+    nfs::load_note(
+        &crate::system::sys(dir.path()),
+        &VaultPath::new("/wiki/index.md"),
+    )
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn rename_keeps_the_encoded_form() {
+    assert_eq!(
+        index_after_move("[p](my%20page.md)", "/wiki/bees/my page.md").await,
+        "# Index\n[p](bees/my%20page.md)\n"
+    );
+    // A rename in the same folder encodes the new name.
+    assert_eq!(
+        index_after_move("[p](my%20page.md#Part%201)", "/wiki/your (new) page.md").await,
+        "# Index\n[p](your%20%28new%29%20page.md#Part%201)\n"
+    );
+}
+
+// Pin: a destination written without encoding stays without encoding.
+#[tokio::test]
+async fn rename_keeps_an_unencoded_form() {
+    assert_eq!(
+        index_after_move("[p](<my page.md>)", "/wiki/bees/my page.md").await,
+        "# Index\n[p](<bees/my page.md>)\n"
+    );
+}
+
+#[tokio::test]
 async fn rename_note_does_not_touch_unrelated_notes() {
     let dir = TempDir::new().unwrap();
     let vault = setup_vault_with_notes(dir.path()).await;
@@ -2393,4 +2468,899 @@ async fn dated_search_accented_vault_unknown_key_lists_the_search_form() {
         msg.contains("Unknown date property 'nope'") && msg.contains("echeance"),
         "{msg}"
     );
+}
+
+// ---- implicit `date` and `kind` properties ----
+
+async fn found(vault: &NoteVault, query: &str) -> Vec<String> {
+    let mut got = names(&vault.search_notes(query).await.unwrap());
+    got.sort();
+    got
+}
+
+#[tokio::test]
+async fn journal_note_gets_implicit_date_and_kind() {
+    let dir = TempDir::new().unwrap();
+    let vault = make_vault(dir.path()).await;
+    for path in [
+        "/journal/2026-03-14.md",
+        "/journal/2026-02-01.md",
+        "/other.md",
+    ] {
+        vault
+            .create_note(&VaultPath::new(path), "# t\nbody\n")
+            .await
+            .unwrap();
+    }
+    vault.validate_and_init().await.unwrap();
+    assert_eq!(
+        found(&vault, "%date>=2026-03-01 %kind=journal").await,
+        vec!["/journal/2026-03-14.md"]
+    );
+    assert_eq!(found(&vault, "%kind=free").await, vec!["/other.md"]);
+}
+
+#[tokio::test]
+async fn frontmatter_date_wins_over_implicit_date() {
+    let dir = TempDir::new().unwrap();
+    let vault = make_vault(dir.path()).await;
+    vault
+        .create_note(
+            &VaultPath::new("/journal/2026-03-14.md"),
+            "---\ndate: 2025-01-01\n---\nbody\n",
+        )
+        .await
+        .unwrap();
+    vault.validate_and_init().await.unwrap();
+    assert!(found(&vault, "%date>=2026-03-01").await.is_empty());
+    assert_eq!(
+        found(&vault, "%date=2025-01-01").await,
+        vec!["/journal/2026-03-14.md"]
+    );
+}
+
+#[tokio::test]
+async fn wiki_page_gets_kind_wiki() {
+    let dir = TempDir::new().unwrap();
+    let wiki_page;
+    {
+        let vault = make_vault(dir.path()).await;
+        vault.wiki_init(WikiInitOptions::default()).await.unwrap();
+        wiki_page = vault.wiki_declaration().await.unwrap().unwrap().wiki_path();
+        vault
+            .create_note(
+                &wiki_page.append(&VaultPath::note_path_from("page")),
+                "# p\nbody\n",
+            )
+            .await
+            .unwrap();
+        vault
+            .create_note(&VaultPath::new("/plain.md"), "# p\nbody\n")
+            .await
+            .unwrap();
+    }
+    // Reopening sees the declaration, so the index is rebuilt with it.
+    let vault = make_vault(dir.path()).await;
+    vault.validate_and_init().await.unwrap();
+    let got = found(&vault, "%kind=wiki body").await;
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].ends_with("/page.md"), "{got:?}");
+    assert_eq!(found(&vault, "%kind=free body").await, vec!["/plain.md"]);
+}
+
+#[tokio::test]
+async fn renaming_into_journal_sets_implicit_date_and_kind() {
+    let dir = TempDir::new().unwrap();
+    let vault = make_vault(dir.path()).await;
+    vault
+        .create_note(&VaultPath::new("/draft.md"), "# t\nbody\n")
+        .await
+        .unwrap();
+    vault.validate_and_init().await.unwrap();
+    assert_eq!(found(&vault, "%kind=free").await, vec!["/draft.md"]);
+    vault
+        .rename_note(
+            &VaultPath::new("/draft.md"),
+            &VaultPath::new("/journal/2026-03-14.md"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        found(&vault, "%date>=2026-03-01 %kind=journal").await,
+        vec!["/journal/2026-03-14.md"]
+    );
+    assert!(found(&vault, "%kind=free").await.is_empty());
+    // And back out: the implicit rows go away.
+    vault
+        .rename_note(
+            &VaultPath::new("/journal/2026-03-14.md"),
+            &VaultPath::new("/draft.md"),
+        )
+        .await
+        .unwrap();
+    assert!(found(&vault, "%date>=2026-03-01").await.is_empty());
+    assert_eq!(found(&vault, "%kind=free").await, vec!["/draft.md"]);
+}
+
+#[tokio::test]
+async fn renaming_journal_note_updates_implicit_date() {
+    let dir = TempDir::new().unwrap();
+    let vault = make_vault(dir.path()).await;
+    vault
+        .create_note(&VaultPath::new("/journal/2026-03-14.md"), "# t\nbody\n")
+        .await
+        .unwrap();
+    vault.validate_and_init().await.unwrap();
+    vault
+        .rename_note(
+            &VaultPath::new("/journal/2026-03-14.md"),
+            &VaultPath::new("/journal/2026-03-15.md"),
+        )
+        .await
+        .unwrap();
+    assert!(found(&vault, "%date=2026-03-14").await.is_empty());
+    assert_eq!(
+        found(&vault, "%date=2026-03-15").await,
+        vec!["/journal/2026-03-15.md"]
+    );
+}
+
+#[tokio::test]
+async fn moving_directory_into_wiki_sets_kind_wiki() {
+    let dir = TempDir::new().unwrap();
+    let wiki;
+    {
+        let vault = make_vault(dir.path()).await;
+        vault.wiki_init(WikiInitOptions::default()).await.unwrap();
+        wiki = vault.wiki_declaration().await.unwrap().unwrap().wiki_path();
+    }
+    let vault = make_vault(dir.path()).await;
+    vault
+        .create_note(&VaultPath::new("/stuff/page.md"), "# p\nbody\n")
+        .await
+        .unwrap();
+    vault
+        .create_note(
+            &VaultPath::new("/stuff/mine.md"),
+            "---\nkind: project\n---\nbody\n",
+        )
+        .await
+        .unwrap();
+    vault.validate_and_init().await.unwrap();
+    // The generated log note is not a wiki page, so it is free too.
+    let free = |all: Vec<String>| all.into_iter().filter(|p| p.contains("/stuff/")).count();
+    assert_eq!(free(found(&vault, "%kind=free").await), 1);
+    vault
+        .rename_directory(
+            &VaultPath::new("/stuff"),
+            &wiki.append(&VaultPath::new("stuff")),
+        )
+        .await
+        .unwrap();
+    let got = found(&vault, "%kind=wiki body").await;
+    assert_eq!(got.len(), 1, "{got:?}");
+    assert!(got[0].ends_with("/stuff/page.md"), "{got:?}");
+    // The note's own frontmatter `kind` survives the move.
+    let mine = found(&vault, "%kind=project").await;
+    assert_eq!(mine.len(), 1, "{mine:?}");
+    assert!(mine[0].ends_with("/stuff/mine.md"), "{mine:?}");
+    assert_eq!(free(found(&vault, "%kind=free").await), 0);
+}
+
+#[tokio::test]
+async fn frontmatter_kind_survives_a_note_move() {
+    let dir = TempDir::new().unwrap();
+    let vault = make_vault(dir.path()).await;
+    vault
+        .create_note(
+            &VaultPath::new("/a.md"),
+            "---\nkind: project\ndate: 2025-01-01\n---\nbody\n",
+        )
+        .await
+        .unwrap();
+    vault.validate_and_init().await.unwrap();
+    vault
+        .rename_note(
+            &VaultPath::new("/a.md"),
+            &VaultPath::new("/journal/2026-03-14.md"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        found(&vault, "%kind=project").await,
+        vec!["/journal/2026-03-14.md"]
+    );
+    assert_eq!(
+        found(&vault, "%date=2025-01-01").await,
+        vec!["/journal/2026-03-14.md"]
+    );
+    assert!(found(&vault, "%kind=journal").await.is_empty());
+}
+
+// ---- synonyms file ----
+
+async fn synonym_vault(synonyms: Option<&str>) -> (TempDir, NoteVault) {
+    let dir = TempDir::new().unwrap();
+    if let Some(body) = synonyms {
+        std::fs::create_dir_all(dir.path().join(".kimun")).unwrap();
+        std::fs::write(dir.path().join(".kimun").join("synonyms.toml"), body).unwrap();
+    }
+    let vault = make_vault(dir.path()).await;
+    for (path, body) in [
+        ("a.md", "# A\nflow control in kafka\n"),
+        ("b.md", "# B\nflow control in rabbit\n"),
+        ("c.md", "# C\nthrottling in kafka\n"),
+        ("d.md", "# D\nbackpressure in rabbit\n"),
+    ] {
+        vault
+            .create_note(&VaultPath::new(path), body)
+            .await
+            .unwrap();
+    }
+    (dir, vault)
+}
+
+async fn sorted_names(vault: &NoteVault, query: &str) -> Vec<String> {
+    let mut got = names(&vault.search_notes(query).await.unwrap());
+    got.sort();
+    got
+}
+
+const BACKPRESSURE: &str = r#"backpressure = ["throttling", "flow control"]"#;
+
+#[tokio::test]
+async fn synonym_keeps_and_semantics() {
+    let (_d, vault) = synonym_vault(Some(BACKPRESSURE)).await;
+    assert_eq!(
+        sorted_names(&vault, "backpressure kafka").await,
+        vec!["/a.md", "/c.md"]
+    );
+    assert_eq!(
+        sorted_names(&vault, "backpressure").await,
+        vec!["/a.md", "/b.md", "/c.md", "/d.md"]
+    );
+    // both directions
+    assert_eq!(
+        sorted_names(&vault, "throttling rabbit").await,
+        vec!["/b.md", "/d.md"]
+    );
+}
+
+#[tokio::test]
+async fn synonyms_do_not_touch_exclusions() {
+    let (_d, vault) = synonym_vault(Some(BACKPRESSURE)).await;
+    assert_eq!(
+        sorted_names(&vault, "kafka -backpressure").await,
+        vec!["/a.md", "/c.md"]
+    );
+}
+
+#[tokio::test]
+async fn no_synonyms_file_changes_nothing() {
+    let (_d, vault) = synonym_vault(None).await;
+    assert_eq!(sorted_names(&vault, "backpressure").await, vec!["/d.md"]);
+}
+
+#[tokio::test]
+async fn broken_synonyms_file_reports_an_error() {
+    let (_d, vault) = synonym_vault(Some("backpressure = [")).await;
+    let err = vault.search_notes("backpressure").await.unwrap_err();
+    assert!(err.to_string().contains(".kimun/synonyms.toml"), "{err}");
+    vault
+        .create_note(&VaultPath::new("/journal/2026-03-14.md"), "# day\nhello\n")
+        .await
+        .unwrap();
+    let filter = DateFilter {
+        source: DateSource::Journal,
+        from: NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(),
+        to: NaiveDate::from_ymd_opt(2026, 12, 31).unwrap(),
+    };
+    let err = vault
+        .search_notes_dated("backpressure", &filter)
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains(".kimun/synonyms.toml"), "{err}");
+}
+
+// ---- fused search ----
+
+#[tokio::test]
+async fn fused_search_rejects_eleven_queries() {
+    let dir = TempDir::new().unwrap();
+    let vault = make_vault(dir.path()).await;
+    let queries: Vec<String> = (0..11).map(|i| format!("q{i}")).collect();
+    let err = vault.search_fused(&queries, 10).await.unwrap_err();
+    assert!(err.user_message().is_some());
+    assert!(vault.search_fused(&[], 10).await.is_err());
+}
+
+#[tokio::test]
+async fn fused_search_ranks_note_found_by_both_variants_first() {
+    let (_d, vault) = synonym_vault(None).await;
+    let queries = vec!["kafka".to_string(), "flow".to_string()];
+    let r = vault.search_fused(&queries, 100).await.unwrap();
+    assert_eq!(r.total_hits, 3);
+    assert_eq!(r.hits[0].entry.path.to_string(), "/a.md");
+    assert_eq!(r.hits[0].matched_by, vec![0, 1]);
+    assert!(r.hits[0].fused_score > r.hits[1].fused_score);
+    let one = vault.search_fused(&queries, 1).await.unwrap();
+    assert_eq!(one.hits.len(), 1);
+    assert_eq!(one.total_hits, 3);
+}
+
+// ---- cards ----
+
+async fn search_paths(vault: &NoteVault, query: &str) -> Vec<String> {
+    vault
+        .search_notes(query)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|(e, _)| e.path.to_string())
+        .collect()
+}
+
+fn sample_card() -> Card {
+    Card {
+        summary: "How the service lost messages under load.".to_string(),
+        keywords: [
+            "backpressure",
+            "queue",
+            "overflow",
+            "messages",
+            "load",
+            "throttling",
+            "buffer",
+            "drops",
+        ]
+        .map(String::from)
+        .to_vec(),
+        questions: [
+            "Why were messages lost?",
+            "What happens when the queue is full?",
+            "How do we slow producers down?",
+        ]
+        .map(String::from)
+        .to_vec(),
+        entities: vec![Entity {
+            name: "Kafka".to_string(),
+            kind: EntityKind::Technology,
+        }],
+        note_type: NoteType::Decision,
+        dates: vec![],
+        language: "en".to_string(),
+    }
+}
+
+fn stamp() -> CardStamp {
+    CardStamp {
+        model: "test-model".to_string(),
+        generated_by: "test".to_string(),
+    }
+}
+
+fn card_file_on_disk(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    dir.join(".kimun").join("cards").join(name)
+}
+
+/// A card file as a sync tool would deliver it.
+fn card_json(note: &str, source_hash: &str, keyword: &str, generated_at: &str) -> String {
+    let mut card = sample_card();
+    card.keywords[0] = keyword.to_string();
+    let file = CardFile {
+        source_path: VaultPath::new(note),
+        source_hash: source_hash.to_string(),
+        prompt_version: CARD_PROMPT_VERSION,
+        model: "m".to_string(),
+        generated_at: generated_at.parse().unwrap(),
+        generated_by: "other machine".to_string(),
+        card,
+    };
+    serde_json::to_string_pretty(&file).unwrap()
+}
+
+async fn vault_with_note(text: &str) -> (TempDir, NoteVault, VaultPath) {
+    let dir = TempDir::new().unwrap();
+    let vault = make_vault(dir.path()).await;
+    vault.validate_and_init().await.unwrap();
+    let path = VaultPath::new("/a.md");
+    vault.create_note(&path, text).await.unwrap();
+    vault
+        .create_note(&VaultPath::new("/b.md"), "something unrelated")
+        .await
+        .unwrap();
+    (dir, vault, path)
+}
+
+#[tokio::test]
+async fn card_keywords_make_a_note_findable() {
+    let (dir, vault, path) = vault_with_note("we dropped messages when the queue filled").await;
+    assert!(search_paths(&vault, "backpressure").await.is_empty());
+    let hash = vault.note_source_hash(&path).await.unwrap();
+    vault
+        .write_card(&path, &hash, sample_card(), stamp())
+        .await
+        .unwrap();
+    assert_eq!(search_paths(&vault, "backpressure").await, vec!["/a.md"]);
+    // A word from a question finds it too.
+    assert_eq!(search_paths(&vault, "producers").await, vec!["/a.md"]);
+
+    let written = std::fs::read_to_string(card_file_on_disk(dir.path(), "a.md.json")).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&written).unwrap();
+    assert_eq!(json["source_hash"], hash.as_str());
+    assert_eq!(json["prompt_version"], CARD_PROMPT_VERSION);
+    assert_eq!(json["model"], "test-model");
+    assert_eq!(json["card"]["note_type"], "decision");
+    assert_eq!(json["card"]["entities"][0]["type"], "technology");
+
+    let read = vault.read_card(&path).await.unwrap().unwrap();
+    assert_eq!(read.card, sample_card());
+    assert_eq!(read.generated_by, "test");
+}
+
+#[tokio::test]
+async fn card_survives_a_save_and_is_not_a_section() {
+    let (_d, vault, path) = vault_with_note("we dropped messages when the queue filled").await;
+    let hash = vault.note_source_hash(&path).await.unwrap();
+    vault
+        .write_card(&path, &hash, sample_card(), stamp())
+        .await
+        .unwrap();
+    vault
+        .save_note(&path, "we dropped messages when the queue filled up")
+        .await
+        .unwrap();
+    assert_eq!(search_paths(&vault, "backpressure").await, vec!["/a.md"]);
+    vault.index_notes(NotesValidation::Full).await.unwrap();
+    assert_eq!(search_paths(&vault, "backpressure").await, vec!["/a.md"]);
+    let chunks = vault.get_note_chunks(&path).await.unwrap();
+    let sections = chunks.values().flatten().collect::<Vec<_>>();
+    assert!(!sections.is_empty());
+    assert!(sections.iter().all(|c| !c.text.contains("lost messages")));
+}
+
+#[tokio::test]
+async fn stale_card_is_refused() {
+    let (dir, vault, path) = vault_with_note("first text").await;
+    let hash = vault.note_source_hash(&path).await.unwrap();
+    vault.save_note(&path, "second text").await.unwrap();
+    let err = vault
+        .write_card(&path, &hash, sample_card(), stamp())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CardError::Stale), "{err:?}");
+    assert!(!card_file_on_disk(dir.path(), "a.md.json").exists());
+}
+
+#[tokio::test]
+async fn invalid_card_is_refused() {
+    let long_note = vec!["word"; 80].join(" ");
+    let (dir, vault, path) = vault_with_note(&long_note).await;
+    let hash = vault.note_source_hash(&path).await.unwrap();
+    let mut card = sample_card();
+    card.summary = vec!["word"; 61].join(" ");
+    let err = vault
+        .write_card(&path, &hash, card, stamp())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CardError::Invalid(_)), "{err:?}");
+    let mut card = sample_card();
+    card.keywords.truncate(7);
+    let err = vault
+        .write_card(&path, &hash, card, stamp())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CardError::Invalid(_)), "{err:?}");
+    assert!(!card_file_on_disk(dir.path(), "a.md.json").exists());
+    let err = vault
+        .write_card(&VaultPath::new("/gone.md"), &hash, sample_card(), stamp())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CardError::NoSuchNote), "{err:?}");
+}
+
+#[test]
+fn source_hash_ignores_path_and_mtime() {
+    let text = "# Same\n\nsame text";
+    let (a, _, _) = NoteDetails::index_data_of(&VaultPath::new("/a.md"), text);
+    let (b, _, _) = NoteDetails::index_data_of(&VaultPath::new("/deep/b.md"), text);
+    assert_eq!(a.hash, b.hash);
+    assert_eq!(
+        crate::card::source_hash_of(text),
+        format!("{:016x}", a.hash)
+    );
+}
+
+#[tokio::test]
+async fn note_source_hash_is_the_same_for_the_same_text() {
+    let (_d, vault, path) = vault_with_note("same text").await;
+    let other = VaultPath::new("/sub/c.md");
+    vault.create_note(&other, "same text").await.unwrap();
+    let a = vault.note_source_hash(&path).await.unwrap();
+    assert_eq!(a, vault.note_source_hash(&other).await.unwrap());
+    assert_eq!(a.len(), 16);
+}
+
+#[tokio::test]
+async fn card_arriving_by_sync_is_indexed_on_next_scan() {
+    let (dir, vault, path) = vault_with_note("we dropped messages when the queue filled").await;
+    let hash = vault.note_source_hash(&path).await.unwrap();
+    let file = card_file_on_disk(dir.path(), "a.md.json");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(
+        &file,
+        card_json("/a.md", &hash, "zebrafish", "2026-12-01T10:00:00Z"),
+    )
+    .unwrap();
+    vault.index_notes(NotesValidation::Fast).await.unwrap();
+    assert_eq!(search_paths(&vault, "zebrafish").await, vec!["/a.md"]);
+
+    // The card changes and the note does not: the next scan sees it.
+    std::fs::write(
+        &file,
+        card_json("/a.md", &hash, "platypus", "2026-12-01T11:00:00Z"),
+    )
+    .unwrap();
+    vault.index_notes(NotesValidation::None).await.unwrap();
+    assert_eq!(search_paths(&vault, "platypus").await, vec!["/a.md"]);
+    assert!(search_paths(&vault, "zebrafish").await.is_empty());
+
+    // The card goes away: so does its row.
+    std::fs::remove_file(&file).unwrap();
+    vault.index_notes(NotesValidation::None).await.unwrap();
+    assert!(search_paths(&vault, "platypus").await.is_empty());
+}
+
+#[tokio::test]
+async fn conflict_copy_with_matching_hash_wins() {
+    let (dir, vault, path) = vault_with_note("we dropped messages when the queue filled").await;
+    let hash = vault.note_source_hash(&path).await.unwrap();
+    let own = card_file_on_disk(dir.path(), "a.md.json");
+    let copy = card_file_on_disk(
+        dir.path(),
+        "a.md.sync-conflict-20261201-120000-ABCDEFG.json",
+    );
+    std::fs::create_dir_all(own.parent().unwrap()).unwrap();
+    // The own file is newer but stale; the copy matches the note.
+    std::fs::write(
+        &own,
+        card_json(
+            "/a.md",
+            "0000000000000000",
+            "zebrafish",
+            "2026-12-01T12:00:00Z",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &copy,
+        card_json("/a.md", &hash, "platypus", "2026-12-01T09:00:00Z"),
+    )
+    .unwrap();
+    vault.index_notes(NotesValidation::Fast).await.unwrap();
+    assert_eq!(search_paths(&vault, "platypus").await, vec!["/a.md"]);
+    assert!(search_paths(&vault, "zebrafish").await.is_empty());
+    assert!(!copy.exists());
+    assert!(std::fs::read_to_string(&own).unwrap().contains("platypus"));
+}
+
+#[tokio::test]
+async fn conflict_copy_without_matching_hash_keeps_the_later_card() {
+    let (dir, vault, _path) = vault_with_note("we dropped messages when the queue filled").await;
+    let own = card_file_on_disk(dir.path(), "a.md.json");
+    let copy = card_file_on_disk(dir.path(), "a.md (Ana's conflicted copy 2026-12-01).json");
+    std::fs::create_dir_all(own.parent().unwrap()).unwrap();
+    std::fs::write(
+        &own,
+        card_json(
+            "/a.md",
+            "0000000000000000",
+            "zebrafish",
+            "2026-12-01T08:00:00Z",
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        &copy,
+        card_json(
+            "/a.md",
+            "0000000000000001",
+            "platypus",
+            "2026-12-01T09:00:00Z",
+        ),
+    )
+    .unwrap();
+    vault.index_notes(NotesValidation::Fast).await.unwrap();
+    assert_eq!(search_paths(&vault, "platypus").await, vec!["/a.md"]);
+    assert!(!copy.exists());
+}
+
+#[tokio::test]
+async fn wiki_frontmatter_is_the_card() {
+    let dir = TempDir::new().unwrap();
+    let ws = crate::system::sys(dir.path());
+    let declaration =
+        WikiDeclaration::with_folders(&VaultPath::new("/sources"), &VaultPath::new("/wiki"));
+    crate::nfs::wiki_declaration::write_wiki_declaration(&ws, &declaration)
+        .await
+        .unwrap();
+    let vault = make_vault(dir.path()).await;
+    vault.validate_and_init().await.unwrap();
+    let page = VaultPath::new("/wiki/queues.md");
+    vault
+        .create_note(
+            &page,
+            "---\ndescription: How queues fill.\nkeywords: [backpressure, overflow]\n---\n# Queues\n",
+        )
+        .await
+        .unwrap();
+    let row = vault.index.card_row(&page).await.unwrap();
+    assert_eq!(
+        row,
+        Some((
+            "How queues fill.".to_string(),
+            "backpressure overflow".to_string()
+        ))
+    );
+    let free = VaultPath::new("/free.md");
+    vault
+        .create_note(&free, "---\nsummary: Not a wiki page.\n---\ntext")
+        .await
+        .unwrap();
+    assert_eq!(vault.index.card_row(&free).await.unwrap(), None);
+
+    let hash = vault.note_source_hash(&page).await.unwrap();
+    let err = vault
+        .write_card(&page, &hash, sample_card(), stamp())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CardError::Invalid(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn orphan_card_is_ignored() {
+    let (dir, vault, path) = vault_with_note("we dropped messages when the queue filled").await;
+    let gone = card_file_on_disk(dir.path(), "gone.md.json");
+    std::fs::create_dir_all(gone.parent().unwrap()).unwrap();
+    std::fs::write(
+        &gone,
+        card_json(
+            "/gone.md",
+            "0000000000000000",
+            "zebrafish",
+            "2026-12-01T08:00:00Z",
+        ),
+    )
+    .unwrap();
+    let hash = vault.note_source_hash(&path).await.unwrap();
+    vault
+        .write_card(&path, &hash, sample_card(), stamp())
+        .await
+        .unwrap();
+    vault.index_notes(NotesValidation::Full).await.unwrap();
+    assert!(search_paths(&vault, "zebrafish").await.is_empty());
+
+    // A card whose note was deleted does not appear either, and stays.
+    vault.delete_note(&path).await.unwrap();
+    vault.index_notes(NotesValidation::Full).await.unwrap();
+    assert!(search_paths(&vault, "backpressure").await.is_empty());
+    assert!(gone.exists());
+    assert!(card_file_on_disk(dir.path(), "a.md.json").exists());
+}
+
+#[tokio::test]
+async fn write_card_is_refused_when_switched_off() {
+    let (dir, vault, path) = vault_with_note("we dropped messages when the queue filled").await;
+    std::fs::create_dir_all(dir.path().join(".kimun")).unwrap();
+    std::fs::write(
+        dir.path().join(".kimun").join("retrieval.toml"),
+        "write_cards = false\n",
+    )
+    .unwrap();
+    // Disabled comes before every other check, a stale hash included.
+    let err = vault
+        .write_card(&path, "0000000000000000", sample_card(), stamp())
+        .await
+        .unwrap_err();
+    assert!(matches!(err, CardError::Disabled), "{err:?}");
+    assert!(err.to_string().contains(".kimun/retrieval.toml"));
+    assert!(!card_file_on_disk(dir.path(), "a.md.json").exists());
+}
+
+#[tokio::test]
+async fn missing_retrieval_toml_allows_cards() {
+    let (dir, vault, path) = vault_with_note("we dropped messages when the queue filled").await;
+    assert!(!dir.path().join(".kimun").join("retrieval.toml").exists());
+    let hash = vault.note_source_hash(&path).await.unwrap();
+    vault
+        .write_card(&path, &hash, sample_card(), stamp())
+        .await
+        .unwrap();
+    assert!(card_file_on_disk(dir.path(), "a.md.json").exists());
+}
+
+#[tokio::test]
+async fn card_word_does_not_match_every_carded_note() {
+    let (_d, vault, path) = vault_with_note("we dropped messages when the queue filled").await;
+    let hash = vault.note_source_hash(&path).await.unwrap();
+    vault
+        .write_card(&path, &hash, sample_card(), stamp())
+        .await
+        .unwrap();
+    assert_eq!(search_paths(&vault, "backpressure").await, vec!["/a.md"]);
+    assert!(search_paths(&vault, "card").await.is_empty());
+    assert!(search_paths(&vault, "@card").await.is_empty());
+}
+
+/// Writes a card for `note` as a sync tool would, with `keyword` first.
+fn put_card_file(dir: &std::path::Path, note: &str, file: &str, hash: &str, keyword: &str) {
+    let path = card_file_on_disk(dir, file);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &path,
+        card_json(note, hash, keyword, "2026-12-01T10:00:00Z"),
+    )
+    .unwrap();
+}
+
+#[tokio::test]
+async fn card_term_and_body_term_combine() {
+    let (_d, vault, path) = vault_with_note("we read from kafka when the queue filled").await;
+    let hash = vault.note_source_hash(&path).await.unwrap();
+    vault
+        .write_card(&path, &hash, sample_card(), stamp())
+        .await
+        .unwrap();
+    // "backpressure" is only in the card, "kafka" only in the body.
+    assert_eq!(
+        search_paths(&vault, "backpressure kafka").await,
+        vec!["/a.md"]
+    );
+    // A question word combines with a body word too.
+    assert_eq!(search_paths(&vault, "producers kafka").await, vec!["/a.md"]);
+    // A query matched only by card words still finds the note.
+    assert_eq!(
+        search_paths(&vault, "backpressure throttling").await,
+        vec!["/a.md"]
+    );
+    // The card words survive a save of the note and a full rescan.
+    vault
+        .save_note(&path, "we read from kafka when the queue filled up")
+        .await
+        .unwrap();
+    assert_eq!(
+        search_paths(&vault, "backpressure kafka").await,
+        vec!["/a.md"]
+    );
+    vault.index_notes(NotesValidation::Full).await.unwrap();
+    assert_eq!(
+        search_paths(&vault, "backpressure kafka").await,
+        vec!["/a.md"]
+    );
+    // The summary is not copied to the sections.
+    assert!(search_paths(&vault, "service kafka").await.is_empty());
+}
+
+#[tokio::test]
+async fn card_change_replaces_the_words_on_the_sections() {
+    let (dir, vault, path) = vault_with_note("we read from kafka when the queue filled").await;
+    let hash = vault.note_source_hash(&path).await.unwrap();
+    put_card_file(dir.path(), "/a.md", "a.md.json", &hash, "zebrafish");
+    vault.index_notes(NotesValidation::Fast).await.unwrap();
+    assert_eq!(search_paths(&vault, "zebrafish kafka").await, vec!["/a.md"]);
+    put_card_file(dir.path(), "/a.md", "a.md.json", &hash, "platypus");
+    vault.index_notes(NotesValidation::None).await.unwrap();
+    assert_eq!(search_paths(&vault, "platypus kafka").await, vec!["/a.md"]);
+    assert!(search_paths(&vault, "zebrafish kafka").await.is_empty());
+    std::fs::remove_file(card_file_on_disk(dir.path(), "a.md.json")).unwrap();
+    vault.index_notes(NotesValidation::None).await.unwrap();
+    assert!(search_paths(&vault, "platypus kafka").await.is_empty());
+    assert_eq!(search_paths(&vault, "kafka").await, vec!["/a.md"]);
+}
+
+#[tokio::test]
+async fn wiki_card_term_and_body_term_combine() {
+    let dir = TempDir::new().unwrap();
+    let ws = crate::system::sys(dir.path());
+    let declaration =
+        WikiDeclaration::with_folders(&VaultPath::new("/sources"), &VaultPath::new("/wiki"));
+    crate::nfs::wiki_declaration::write_wiki_declaration(&ws, &declaration)
+        .await
+        .unwrap();
+    let vault = make_vault(dir.path()).await;
+    vault.validate_and_init().await.unwrap();
+    let page = VaultPath::new("/wiki/queues.md");
+    vault
+        .create_note(
+            &page,
+            "---\nsummary: How queues fill.\nkeywords: [backpressure, overflow]\n---\n# Queues\n\nkafka topics\n",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        search_paths(&vault, "backpressure kafka").await,
+        vec!["/wiki/queues.md"]
+    );
+}
+
+#[tokio::test]
+async fn exclusion_ignores_card_words() {
+    let (_d, vault, path) = vault_with_note("we read from kafka when the queue filled").await;
+    let hash = vault.note_source_hash(&path).await.unwrap();
+    let mut card = sample_card();
+    card.keywords[0] = "meeting".to_string();
+    vault.write_card(&path, &hash, card, stamp()).await.unwrap();
+    // The card says "meeting", the note does not: `-meeting` keeps it.
+    assert_eq!(search_paths(&vault, "kafka -meeting").await, vec!["/a.md"]);
+    // A word of the note still excludes it.
+    assert!(search_paths(&vault, "kafka -queue").await.is_empty());
+}
+
+#[tokio::test]
+async fn rebuild_indexes_every_card() {
+    let dir = TempDir::new().unwrap();
+    let vault = make_vault(dir.path()).await;
+    vault.validate_and_init().await.unwrap();
+    let words = ["zebrafish", "platypus", "axolotl", "narwhal", "pangolin"];
+    for (i, word) in words.iter().enumerate() {
+        let path = VaultPath::new(format!("/n{i}.md"));
+        vault
+            .create_note(&path, &format!("kafka note number {i}"))
+            .await
+            .unwrap();
+        let hash = vault.note_source_hash(&path).await.unwrap();
+        put_card_file(
+            dir.path(),
+            &format!("/n{i}.md"),
+            &format!("n{i}.md.json"),
+            &hash,
+            word,
+        );
+    }
+    vault.recreate_index().await.unwrap();
+    for (i, word) in words.iter().enumerate() {
+        assert_eq!(search_paths(&vault, word).await, vec![format!("/n{i}.md")]);
+        assert_eq!(
+            search_paths(&vault, &format!("{word} kafka")).await,
+            vec![format!("/n{i}.md")]
+        );
+    }
+}
+
+#[tokio::test]
+async fn subtree_scan_indexes_its_cards() {
+    let dir = TempDir::new().unwrap();
+    let vault = make_vault(dir.path()).await;
+    vault.validate_and_init().await.unwrap();
+    let words = ["zebrafish", "platypus", "axolotl"];
+    for (i, _) in words.iter().enumerate() {
+        vault
+            .create_note(
+                &VaultPath::new(format!("/sub/n{i}.md")),
+                &format!("kafka note number {i}"),
+            )
+            .await
+            .unwrap();
+    }
+    for (i, word) in words.iter().enumerate() {
+        let path = VaultPath::new(format!("/sub/n{i}.md"));
+        let hash = vault.note_source_hash(&path).await.unwrap();
+        put_card_file(
+            dir.path(),
+            &format!("/sub/n{i}.md"),
+            &format!("sub/n{i}.md.json"),
+            &hash,
+            word,
+        );
+    }
+    let options = VaultBrowseOptionsBuilder::new(&VaultPath::new("/sub"))
+        .recursive(true)
+        .build();
+    vault.browse_vault(options).await.unwrap();
+    for (i, word) in words.iter().enumerate() {
+        assert_eq!(
+            search_paths(&vault, &format!("{word} kafka")).await,
+            vec![format!("/sub/n{i}.md")]
+        );
+    }
 }

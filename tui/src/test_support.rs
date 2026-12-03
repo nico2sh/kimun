@@ -41,6 +41,15 @@ pub async fn temp_vault(prefix: &str) -> Arc<NoteVault> {
     Arc::new(NoteVault::new(VaultConfig::new(sys(&dir))).await.unwrap())
 }
 
+/// Writes a `.kimun/synonyms.toml` that does not parse, so every search of
+/// `vault` fails.
+#[allow(dead_code)]
+pub fn break_synonyms(vault: &NoteVault) {
+    let dir = vault.workspace_path().as_path().join(".kimun");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("synonyms.toml"), "a = [1, 2]\n").unwrap();
+}
+
 #[allow(dead_code)]
 pub fn key_event(code: KeyCode) -> InputEvent {
     InputEvent::Key(KeyEvent {

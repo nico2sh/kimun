@@ -283,28 +283,34 @@ impl Workspace {
     }
 
     /// What the server can do changed (`AppMessage::RagStatus`): the Footer
-    /// words it; a capability that flipped rebuilds the rail (a view placed
-    /// in a slot stays put, only its cell comes or goes; the rail cursor
-    /// stays on its view when it can); SEM learns whether it can search.
+    /// words it; who answers Ask is worked out again (`llm.toml` read again,
+    /// so an edited file takes effect here: [`ask`](super::ask)); a
+    /// capability that flipped rebuilds the rail (a view placed in a slot
+    /// stays put, only its cell comes or goes; the rail cursor stays on its
+    /// view when it can); SEM learns whether it can search.
     pub(crate) fn on_rag_status(&mut self, status: RagStatus, cx: &mut Context<Self>) {
         self.rag_status = status;
         self.status.rag = status.label();
-        let now = Caps::from_status(status);
-        let flip = Caps::changed(self.rag_caps, now);
-        if flip.any() {
-            let cursor = self.rail_cursor_view();
-            self.rag_caps = now;
-            self.place_rail_cursor(cursor);
-        }
-        // The Thread's client follows ASK ([`ask`](super::ask)).
-        if flip.ask {
-            self.refresh_ask_client(cx);
-        }
+        self.refresh_ask(cx);
+        // Without a vault Ask is not worked out; SEM still follows.
+        self.sync_rail_caps();
         let unavailable = self.semantic_block();
         if let Some(semantic) = self.semantic.clone() {
             semantic.update(cx, |view, cx| view.set_unavailable(unavailable, cx));
         }
         cx.notify();
+    }
+
+    /// The rail's capabilities for the server's status and what `llm.toml`
+    /// said: a capability that flipped rebuilds the rail, the rail cursor
+    /// staying on its view when it can.
+    pub(super) fn sync_rail_caps(&mut self) {
+        let now = Caps::from_status(self.rag_status).with_agent(self.ask_agent);
+        if Caps::changed(self.rag_caps, now).any() {
+            let cursor = self.rail_cursor_view();
+            self.rag_caps = now;
+            self.place_rail_cursor(cursor);
+        }
     }
 
     /// Why SEM cannot be opened now, in the TUI's words, or `None` when the

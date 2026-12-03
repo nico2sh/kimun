@@ -239,6 +239,13 @@ pub struct AppSettings {
     /// Not serialized — it's a runtime-only override.
     #[serde(skip)]
     pub config_file: Option<PathBuf>,
+    /// This machine's `llm.toml`, found once when the app starts
+    /// ([`crate::logic::preferences::llm_path`]). Ask
+    /// ([`crate::ask::availability::resolve`]) and the AI provider section of
+    /// Preferences read and write this file. `None` means there is no file to
+    /// read or write, as in a test. Not serialized: runtime only.
+    #[serde(skip)]
+    pub llm_path: Option<SystemPath>,
 }
 
 fn default_keybindings() -> KeyBindings {
@@ -537,6 +544,7 @@ impl Default for AppSettings {
             remote_image_hosts: Vec::new(),
             gui: gui::GuiSettings::default(),
             config_file: None,
+            llm_path: None,
         }
     }
 }

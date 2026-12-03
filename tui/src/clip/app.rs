@@ -162,7 +162,7 @@ mod tests {
         .unwrap();
         let o = saved(r);
         assert!(
-            o.path.to_bare_string().starts_with("/sources/"),
+            o.path.to_bare_string().starts_with("/wiki/sources/"),
             "{:?}",
             o.path
         );

@@ -9,7 +9,7 @@ use yaml_rust2::{yaml::Hash, ScanError, Yaml, YamlLoader};
 
 use super::{
     date_in_text, duplicate_key_error, finite, format_number, keys_match, nested_key_error,
-    FrontmatterError, PropertyEntry, PropertyFormatter, PropertyValue,
+    FrontmatterError, PropertyEntry, PropertyFormatter, PropertyValue, YamlNode,
 };
 use crate::dates::format_iso_date;
 
@@ -548,12 +548,175 @@ fn double_quote(s: &str) -> String {
     format!("\"{escaped}\"")
 }
 
+// ---- One nested top-level entry (maps, lists of maps) ----
+// Separate from the property readers: `parse` still drops nested values and
+// `set` still refuses them. These two read and write one entry whole.
+
+/// The top-level value of `key` as a [`YamlNode`]. `None` for an absent key
+/// or a block that does not parse.
+pub(super) fn node(block: &str, key: &str) -> Option<YamlNode> {
+    let root = root(block).ok()??;
+    root.iter()
+        .find(|(k, _)| key_matches(k, key))
+        .map(|(_, v)| to_node(v))
+}
+
+fn to_node(v: &Yaml) -> YamlNode {
+    match v {
+        Yaml::Array(items) => YamlNode::List(items.iter().map(to_node).collect()),
+        Yaml::Hash(h) => YamlNode::Map(
+            h.iter()
+                .filter_map(|(k, v)| Some((scalar_text(k)?, to_node(v))))
+                .collect(),
+        ),
+        Yaml::Null | Yaml::BadValue | Yaml::Alias(_) => YamlNode::Null,
+        other => YamlNode::Scalar(scalar_text(other).unwrap_or_default()),
+    }
+}
+
+/// `block` with the top-level entry `key` set to `node`. Every other entry
+/// stays as written, or the edit is refused.
+pub(super) fn set_node(
+    block: &str,
+    key: &str,
+    node: &YamlNode,
+) -> Result<String, FrontmatterError> {
+    root(block)?;
+    let mut lines: Vec<String> = block.lines().map(str::to_string).collect();
+    let entries = entry_ranges(&lines, key);
+    let written_key = entries
+        .first()
+        .map_or_else(|| key.to_string(), |(_, k)| k.clone());
+    let mut rendered = render_node_entry(&written_key, node);
+    if let Some((range, _)) = entries.first() {
+        if let Some(comment) = inline_comment(&lines[range.start]) {
+            rendered[0].push_str(comment);
+        }
+    }
+    for (range, _) in entries.iter().skip(1).rev() {
+        lines.drain(leading_comments(&lines, range.start)..range.end);
+    }
+    match entries.first() {
+        Some((range, _)) => {
+            lines.splice(range.clone(), rendered);
+        }
+        None => {
+            let at = append_at(&lines);
+            lines.splice(at..at, rendered);
+        }
+    }
+    let out = join_lines(&lines);
+    verify(&out, key, true)?;
+    if self::node(&out, key).as_ref() != Some(node) {
+        return Err(FrontmatterError::Refused(format!(
+            "could not edit '{key}' safely in the YAML block; edit it by hand"
+        )));
+    }
+    verify_others(block, &out, key)?;
+    Ok(out)
+}
+
+/// A map key, plain when it is a simple word, double-quoted otherwise.
+fn node_key(key: &str) -> String {
+    let plain = !key.is_empty()
+        && !key.starts_with('-')
+        && key
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '-');
+    if plain && plain_ok(key) {
+        key.to_string()
+    } else {
+        double_quote(key)
+    }
+}
+
+fn render_node_entry(key: &str, node: &YamlNode) -> Vec<String> {
+    let k = render_key(key);
+    match node {
+        YamlNode::Null => vec![format!("{k}:")],
+        YamlNode::Scalar(s) => vec![format!("{k}: {}", double_quote(s))],
+        YamlNode::List(items) if items.is_empty() => vec![format!("{k}: []")],
+        YamlNode::Map(entries) if entries.is_empty() => vec![format!("{k}: {{}}")],
+        YamlNode::Map(entries)
+            if entries
+                .iter()
+                .all(|(_, v)| matches!(v, YamlNode::Scalar(_))) =>
+        {
+            let fields: Vec<String> = entries
+                .iter()
+                .filter_map(|(ek, v)| match v {
+                    YamlNode::Scalar(s) => Some(format!("{}: {}", node_key(ek), double_quote(s))),
+                    _ => None,
+                })
+                .collect();
+            vec![format!("{k}: {{ {} }}", fields.join(", "))]
+        }
+        YamlNode::List(items) => std::iter::once(format!("{k}:"))
+            .chain(list_lines(items, 2))
+            .collect(),
+        YamlNode::Map(entries) => std::iter::once(format!("{k}:"))
+            .chain(map_lines(entries, 2))
+            .collect(),
+    }
+}
+
+/// The block lines of a list at `indent` spaces.
+fn list_lines(items: &[YamlNode], indent: usize) -> Vec<String> {
+    let pad = " ".repeat(indent);
+    let mut out = Vec::new();
+    for item in items {
+        match item {
+            YamlNode::Null => out.push(format!("{pad}- null")),
+            YamlNode::Scalar(s) => out.push(format!("{pad}- {}", double_quote(s))),
+            YamlNode::List(inner) if inner.is_empty() => out.push(format!("{pad}- []")),
+            YamlNode::Map(m) if m.is_empty() => out.push(format!("{pad}- {{}}")),
+            YamlNode::List(inner) => out.extend(dash_first(list_lines(inner, indent + 2), indent)),
+            YamlNode::Map(m) => out.extend(dash_first(map_lines(m, indent + 2), indent)),
+        }
+    }
+    out
+}
+
+/// Replaces the first line's indent (`indent + 2` spaces) with `indent`
+/// spaces and a `- `.
+fn dash_first(mut lines: Vec<String>, indent: usize) -> Vec<String> {
+    if let Some(first) = lines.first_mut() {
+        *first = format!("{}- {}", " ".repeat(indent), &first[indent + 2..]);
+    }
+    lines
+}
+
+/// The block lines of a map at `indent` spaces.
+fn map_lines(entries: &[(String, YamlNode)], indent: usize) -> Vec<String> {
+    let pad = " ".repeat(indent);
+    let mut out = Vec::new();
+    for (ek, v) in entries {
+        let k = node_key(ek);
+        match v {
+            YamlNode::Null => out.push(format!("{pad}{k}:")),
+            YamlNode::Scalar(s) => out.push(format!("{pad}{k}: {}", double_quote(s))),
+            YamlNode::List(i) if i.is_empty() => out.push(format!("{pad}{k}: []")),
+            YamlNode::Map(m) if m.is_empty() => out.push(format!("{pad}{k}: {{}}")),
+            YamlNode::List(i) => {
+                out.push(format!("{pad}{k}:"));
+                out.extend(list_lines(i, indent + 2));
+            }
+            YamlNode::Map(m) => {
+                out.push(format!("{pad}{k}:"));
+                out.extend(map_lines(m, indent + 2));
+            }
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::{TimeZone, Utc};
 
     use super::super::tests::d;
     use super::super::PropertyDateTime;
+    use super::super::{FrontmatterFormat, NoteProperties};
     use super::*;
 
     fn parse(block: &str) -> Vec<(String, PropertyValue)> {
@@ -791,5 +954,117 @@ mod tests {
             let meta = Yaml::String("meta".into());
             assert_eq!(before.get(&meta), after.get(&meta), "{out:?}");
         }
+    }
+
+    // ---- nested entries ----
+
+    fn scalar_node(s: &str) -> YamlNode {
+        YamlNode::Scalar(s.to_string())
+    }
+
+    fn entry(k: &str, s: &str) -> (String, YamlNode) {
+        (k.to_string(), scalar_node(s))
+    }
+
+    #[test]
+    fn node_reads_a_flow_map() {
+        let block = "generated: { by: a/b, at: \"2026-12-03T10:00:00Z\" }\n";
+        assert_eq!(
+            node(block, "generated"),
+            Some(YamlNode::Map(vec![
+                entry("by", "a/b"),
+                entry("at", "2026-12-03T10:00:00Z")
+            ]))
+        );
+    }
+
+    #[test]
+    fn node_reads_a_block_list_of_maps() {
+        let block = "sources:\n  - resource: sources/a.md\n    id: a\n  - resource: sources/b.md\n    id: b\n";
+        assert_eq!(
+            node(block, "sources"),
+            Some(YamlNode::List(vec![
+                YamlNode::Map(vec![entry("resource", "sources/a.md"), entry("id", "a")]),
+                YamlNode::Map(vec![entry("resource", "sources/b.md"), entry("id", "b")]),
+            ]))
+        );
+        assert_eq!(node(block, "missing"), None);
+        assert_eq!(node("a: [", "a"), None);
+    }
+
+    fn source(r: &str, id: &str) -> YamlNode {
+        YamlNode::Map(vec![entry("resource", r), entry("id", id)])
+    }
+
+    #[test]
+    fn set_node_replaces_only_its_entry() {
+        let block = "type: concept\nsources:\n  - resource: \"sources/a.md\"\n    id: \"a\"\ntags:\n  - x\n";
+        let new = YamlNode::List(vec![
+            source("sources/a.md", "a"),
+            source("sources/b.md", "b"),
+            source("sources/c.md", "c"),
+        ]);
+        let out = set_node(block, "sources", &new).unwrap();
+        assert_eq!(
+            out,
+            "type: concept\nsources:\n  - resource: \"sources/a.md\"\n    id: \"a\"\n  - resource: \"sources/b.md\"\n    id: \"b\"\n  - resource: \"sources/c.md\"\n    id: \"c\"\ntags:\n  - x\n"
+        );
+        assert_eq!(node(&out, "sources"), Some(new));
+    }
+
+    #[test]
+    fn set_node_appends_a_missing_key() {
+        let block = "type: concept\n";
+        let new = YamlNode::Map(vec![
+            entry("by", "kimun/m"),
+            entry("at", "2026-12-03T10:00:00Z"),
+        ]);
+        let out = set_node(block, "generated", &new).unwrap();
+        assert_eq!(
+            out,
+            "type: concept\ngenerated: { by: \"kimun/m\", at: \"2026-12-03T10:00:00Z\" }\n"
+        );
+        assert_eq!(
+            set_node("", "k", &YamlNode::List(vec![])).unwrap(),
+            "k: []\n"
+        );
+    }
+
+    #[test]
+    fn set_node_refuses_toml() {
+        let text = "+++\na = 1\n+++\nbody\n";
+        let props = NoteProperties::new(text, FrontmatterFormat::Yaml);
+        assert!(matches!(
+            props.set_node("sources", &YamlNode::List(vec![])),
+            Err(FrontmatterError::Refused(_))
+        ));
+        assert_eq!(props.node("a"), None);
+    }
+
+    #[test]
+    fn set_node_makes_a_yaml_block_when_there_is_none() {
+        let props = NoteProperties::new("body\n", FrontmatterFormat::Toml);
+        let out = props.set_node("sources", &YamlNode::List(vec![])).unwrap();
+        assert_eq!(out, "---\nsources: []\n---\nbody\n");
+    }
+
+    #[test]
+    fn set_keeps_a_nested_entry_byte_for_byte() {
+        let text = "---\ndescription: Old\ngenerated: { by: \"kimun/m\", at: \"2026-12-03T10:00:00Z\" }\nsources:\n  - resource: \"sources/a.md\"\n    id: \"a\"\n---\nbody\n";
+        let out = NoteProperties::new(text, FrontmatterFormat::Yaml)
+            .set("description", &PropertyValue::Text("New".into()))
+            .unwrap();
+        assert_eq!(out, text.replace("description: Old", "description: New"));
+    }
+
+    #[test]
+    fn has_key_counts_a_map_and_skips_an_empty_value() {
+        let text = "---\ngenerated: { by: a }\nempty:\ntype: \"\"\nsources: []\n---\n";
+        let props = NoteProperties::new(text, FrontmatterFormat::Yaml);
+        assert!(props.has_key("generated"));
+        assert!(props.has_key("GENERATED"));
+        assert!(!props.has_key("empty"));
+        assert!(!props.has_key("type"));
+        assert!(!props.has_key("absent"));
     }
 }

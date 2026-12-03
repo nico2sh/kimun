@@ -273,6 +273,9 @@ pub enum AskData {
         /// The notes a lint answer explains without a fix card, to link from
         /// the answer. Empty for any other turn.
         review: Vec<VaultPath>,
+        /// The tokens of the turn, shown under the answer. Only the in-app
+        /// agent reports them; a server answer has `None`.
+        usage: Option<crate::agent::llm::Usage>,
     },
     /// The outcome of running a confirmed action group: one entry per item that
     /// ran, in order, ending at the first failure.
@@ -540,6 +543,7 @@ mod tests {
                 result: _,
                 actions: _,
                 review: _,
+                usage: _,
             }) => {}
             AppMessage::Ask(AskData::ActionsDone {
                 turn_id: _,
@@ -557,6 +561,7 @@ mod tests {
             result: Ok(("answer".to_string(), vec![])),
             actions: None,
             review: Vec::new(),
+            usage: None,
         });
         let _ = AppMessage::Ask(AskData::ActionsDone {
             turn_id: 3,
@@ -570,6 +575,7 @@ mod tests {
             result: Err("failed".to_string()),
             actions: None,
             review: Vec::new(),
+            usage: None,
         });
         let _ = AppMessage::Ask(AskData::ReaderNote {
             path: VaultPath::new("note.md"),

@@ -112,6 +112,15 @@ impl PropertySet {
         }
     }
 
+    /// Adds an entry the note does not write itself. Skipped when the note has
+    /// the key already, with or without a value.
+    pub(crate) fn add_implicit(&mut self, key: &str, value: PropertyValue) {
+        let wanted = match_key(key);
+        if self.entries.iter().all(|(k, _)| match_key(k) != wanted) {
+            self.entries.push((key.to_string(), Some(value)));
+        }
+    }
+
     /// Every key the note has, with its value when it has a usable one.
     pub(crate) fn into_entries(self) -> Vec<PropertyEntry> {
         self.entries
@@ -187,6 +196,17 @@ pub(crate) trait PropertyFormatter: Send + Sync {
     /// is absent. Callers have checked that `new` names no *other* entry.
     fn rename(&self, block: &str, old: &str, new: &str)
         -> Result<Option<String>, FrontmatterError>;
+}
+
+/// A nested YAML value: what [`NoteProperties::node`] reads and
+/// [`NoteProperties::set_node`] writes. A map keeps the key order of the
+/// file. Integers, reals and booleans are `Scalar`s with their written text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum YamlNode {
+    Null,
+    Scalar(String),
+    List(Vec<YamlNode>),
+    Map(Vec<(String, YamlNode)>),
 }
 
 /// Where a note's frontmatter block sits in its text.
@@ -290,6 +310,42 @@ impl<'t> NoteProperties<'t> {
         self.span.is_some()
             && self.format == FrontmatterFormat::Yaml
             && yaml_formatter::has_non_scalar_items(&crate::nfs::to_lf(self.block()), key)
+    }
+
+    /// The top-level value of `key` as a [`YamlNode`], whatever its shape.
+    /// `None` for an absent key, a block that is not YAML and a block that
+    /// does not parse.
+    pub(crate) fn node(&self, key: &str) -> Option<YamlNode> {
+        if self.span.is_none() || self.format != FrontmatterFormat::Yaml {
+            return None;
+        }
+        yaml_formatter::node(&crate::nfs::to_lf(self.block()), key)
+    }
+
+    /// Whether `key` is present with a value that is not null and not an
+    /// empty scalar. Maps and lists count.
+    pub(crate) fn has_key(&self, key: &str) -> bool {
+        match self.node(key) {
+            None | Some(YamlNode::Null) => false,
+            Some(YamlNode::Scalar(s)) => !s.trim().is_empty(),
+            Some(_) => true,
+        }
+    }
+
+    /// The note's text with `key` set to `node`. A text with no block gets a
+    /// YAML block. A TOML block is refused.
+    pub(crate) fn set_node(&self, key: &str, node: &YamlNode) -> Result<String, FrontmatterError> {
+        if self.span.is_some() && self.format != FrontmatterFormat::Yaml {
+            return Err(FrontmatterError::Refused(
+                "nested values need a YAML block, and this note has a TOML block".to_string(),
+            ));
+        }
+        if self.span.is_none() && self.format != FrontmatterFormat::Yaml {
+            // A new block is always YAML here, whatever the default format.
+            return NoteProperties::new(self.text, FrontmatterFormat::Yaml).set_node(key, node);
+        }
+        let block = yaml_formatter::set_node(self.block(), key, node)?;
+        self.checked(&block)
     }
 
     /// The note's text with `key` (already normalized) set to `value`.

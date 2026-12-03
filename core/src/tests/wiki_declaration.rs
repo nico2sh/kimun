@@ -50,17 +50,17 @@ async fn unknown_key_is_an_error() {
 #[test]
 fn validate_rejects_equal_folders() {
     let mut d = WikiDeclaration::defaults();
-    d.wiki = "/Sources/".to_string();
+    d.sources = "/Wiki/".to_string();
     assert!(d.validate().is_err());
 }
 
 #[test]
 fn validate_rejects_wiki_inside_sources() {
     let mut d = WikiDeclaration::defaults();
+    d.sources = "/sources".to_string();
     d.wiki = "/sources/wiki".to_string();
-    assert!(d.validate().is_err());
-    let mut d = WikiDeclaration::defaults();
-    d.sources = "/wiki/sources".to_string();
+    d.log = "/sources/wiki/log.md".to_string();
+    d.schema = "/sources/wiki/schema.md".to_string();
     assert!(d.validate().is_err());
 }
 
@@ -154,10 +154,10 @@ async fn a_declared_sources_path_that_is_not_a_usable_folder_is_rejected() {
 #[test]
 fn validate_rejects_a_log_or_schema_inside_the_sources_folder() {
     let mut d = WikiDeclaration::defaults();
-    d.log = "/sources/log.md".to_string();
+    d.log = "/wiki/sources/log.md".to_string();
     assert!(d.validate().is_err());
     let mut d = WikiDeclaration::defaults();
-    d.schema = "/sources/deep/schema.md".to_string();
+    d.schema = "/wiki/sources/deep/schema.md".to_string();
     assert!(d.validate().is_err());
 }
 
@@ -210,11 +210,38 @@ fn with_folders_stores_flat_absolute_paths() {
 #[test]
 fn defaults_are_the_default_folders() {
     let d = WikiDeclaration::defaults();
-    assert_eq!(d.sources, "/sources");
+    assert_eq!(d.sources, "/wiki/sources");
     assert_eq!(d.wiki, "/wiki");
     assert_eq!(d.log, "/wiki/log.md");
     assert_eq!(d.schema, "/wiki/schema.md");
-    assert_eq!(d.required_properties, ["summary", "sources", "updated"]);
+    assert_eq!(
+        d.required_properties,
+        ["type", "description", "sources", "generated"]
+    );
+}
+
+#[test]
+fn defaults_put_the_sources_inside_the_wiki() {
+    let d = WikiDeclaration::defaults();
+    assert!(d.wiki_path().is_ancestor_of(&d.sources_path()));
+    assert!(d.validate().is_ok());
+}
+
+#[test]
+fn validate_allows_sources_inside_the_wiki() {
+    let mut d = WikiDeclaration::defaults();
+    d.sources = "/wiki/raw/deep".to_string();
+    assert!(d.validate().is_ok());
+}
+
+#[test]
+fn validate_refuses_the_wiki_inside_the_sources() {
+    let mut d = WikiDeclaration::defaults();
+    d.sources = "/raw".to_string();
+    d.wiki = "/raw/wiki".to_string();
+    d.log = "/raw/wiki/log.md".to_string();
+    d.schema = "/raw/wiki/schema.md".to_string();
+    assert!(d.validate().is_err());
 }
 
 #[test]
@@ -240,8 +267,13 @@ fn rule_and_severity_names_match_their_json() {
         WikiRule::StalePage,
         WikiRule::Unstamped,
         WikiRule::CatalogueTooLarge,
-        WikiRule::LongSummary,
         WikiRule::MissingGroupPage,
+        WikiRule::LongDescription,
+        WikiRule::InvalidProperty,
+        WikiRule::WikilinkInWiki,
+        WikiRule::SourcesOutsideWiki,
+        WikiRule::LogName,
+        WikiRule::StaleIndex,
     ];
     for rule in rules {
         assert_eq!(serde_json::to_value(rule).unwrap(), rule.as_str());
@@ -249,4 +281,27 @@ fn rule_and_severity_names_match_their_json() {
     for severity in [Severity::Problem, Severity::Info] {
         assert_eq!(serde_json::to_value(severity).unwrap(), severity.as_str());
     }
+}
+
+#[test]
+fn validate_refuses_a_schema_named_index() {
+    let mut d = WikiDeclaration::defaults();
+    d.schema = "/wiki/index.md".to_string();
+    let err = d.validate().unwrap_err();
+    assert!(err.contains("OKF reserves index.md and log.md"), "{err}");
+    d.schema = "/wiki/meta/Log.md".to_string();
+    assert!(d.validate().is_err());
+}
+
+#[test]
+fn validate_refuses_a_log_named_index() {
+    let mut d = WikiDeclaration::defaults();
+    d.log = "/wiki/index.md".to_string();
+    let err = d.validate().unwrap_err();
+    assert!(err.contains("log must not be named index"), "{err}");
+    d.log = "/wiki/meta/Index.md".to_string();
+    assert!(d.validate().is_err());
+    // Another name stays valid here. `wiki check` reports it as `log_name`.
+    d.log = "/wiki/journal.md".to_string();
+    assert!(d.validate().is_ok());
 }

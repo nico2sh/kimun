@@ -105,7 +105,11 @@ use gpui_kit::{
 };
 use kimun_core::NoteVault;
 use kimun_core::nfs::VaultPath;
+use kimun_core::system::SystemPath;
+use kimun_notes::agent::llm::Usage;
 use kimun_notes::ask::actions::{ActionGroup, GroupState, hidden_note};
+use kimun_notes::ask::availability::{self, AgentState, AskAvailability, LlmFile};
+use kimun_notes::ask::engine::AskEngine;
 use kimun_notes::ask::ingest::{IngestArg, IngestStart};
 use kimun_notes::ask::lint::LintError;
 use kimun_notes::ask::session::{self, Typed};
@@ -116,7 +120,6 @@ use kimun_notes::logic::layout_tree::{Focus, Leaf};
 use kimun_notes::logic::leader_route::AskStep;
 use kimun_notes::logic::message::{AppTx, AskData};
 use kimun_notes::logic::nav::DrawerView;
-use kimun_notes::logic::rag_caps::{self, Caps};
 use kimun_notes::logic::view_registry;
 use kimun_notes::rag::RagStatus;
 use kimun_notes::server_client::RagClient;
@@ -251,6 +254,12 @@ pub(crate) fn retry_id(id: u64) -> SharedString {
     format!("ask-retry-{id}").into()
 }
 
+/// The element id of the usage line under the turn `id`'s agent answer,
+/// named by its text.
+pub(crate) fn turn_usage_id(id: u64) -> SharedString {
+    format!("ask-turn-usage:{id}").into()
+}
+
 /// The element id of the turn `id`'s status line (pending or failed),
 /// named by its text.
 pub(crate) fn turn_status_id(id: u64) -> SharedString {
@@ -294,9 +303,9 @@ pub(crate) const COPY_ANSWER: &str = "Copy answer";
 pub(crate) const COMPOSER_TITLE: &str = "Ask a question";
 /// The composer's placeholder while a server can answer.
 pub(crate) const COMPOSER_PLACEHOLDER: &str = "Ask a question, or type ingest and a URL";
-/// What the empty thread and the composer's placeholder say with no server.
-pub(crate) const NO_SERVER: &str =
-    "Ask needs a server with a model. Set one up in Preferences, Server.";
+/// What the empty thread and the composer's placeholder say when nothing
+/// can answer and no other reason is known: Ask needs an AI provider.
+pub(crate) const NO_PROVIDER: &str = availability::ASK_NEEDS_PROVIDER;
 /// What the empty thread says.
 pub(crate) const EMPTY_INTRO: &str =
     "Ask a question about your notes. Answers cite the notes they come from.";
@@ -495,9 +504,10 @@ pub(crate) enum Want {
 /// The Ask view. See the module docs.
 pub(crate) struct AskView {
     thread: Thread,
-    /// The live client while the server can answer questions; `None`
-    /// disables the composer, never the thread.
-    client: Option<Arc<RagClient>>,
+    /// The engine while one can answer (the in-app agent, or the server
+    /// when it can answer questions); `None` disables the composer, never
+    /// the thread.
+    client: Option<AskEngine>,
     /// The vault the questions are about. The ask job builds the vault
     /// context of the thread from it.
     vault: Arc<NoteVault>,
@@ -508,9 +518,9 @@ pub(crate) struct AskView {
     /// Whether the composer held non-blank text at its last change: the one
     /// thing of its text the Thread draws (Send's state).
     composer_has_text: bool,
-    /// Whether the composer's placeholder is the no-server text (set in
-    /// `render`, which has the window the input state needs).
-    placeholder_no_server: bool,
+    /// The composer's placeholder now: the prompt, or why nothing can
+    /// answer (set in `render`, which has the window the input state needs).
+    placeholder: &'static str,
     turns_focus: FocusHandle,
     /// What takes the keyboard when the view gets it: the composer (while
     /// a server can answer), the turn list, or the sources part (while it
@@ -567,10 +577,13 @@ impl AskView {
             thread: Thread::default(),
             client: None,
             vault,
-            unavailable: rag_caps::ask_unavailable_message(RagStatus::Disabled),
+            unavailable: availability::ask_unavailable_message(
+                RagStatus::Disabled,
+                AgentState::Missing,
+            ),
             composer,
             composer_has_text: false,
-            placeholder_no_server: false,
+            placeholder: COMPOSER_PLACEHOLDER,
             turns_focus: cx.focus_handle(),
             want: Want::Composer,
             scroll: ScrollHandle::new(),
@@ -791,18 +804,53 @@ impl AskView {
         self.client.is_some()
     }
 
-    /// The server's capability changed: `client` answers from now on
-    /// (`None`: nothing can be asked; the thread stays readable), and
-    /// `unavailable` says why not.
+    /// The Ask capability changed: `client` answers from now on (`None`:
+    /// nothing can be asked; the thread stays readable), and `unavailable`
+    /// says why not.
     pub(crate) fn set_client(
         &mut self,
-        client: Option<Arc<RagClient>>,
+        client: Option<AskEngine>,
         unavailable: Option<&'static str>,
         cx: &mut Context<Self>,
     ) {
         self.client = client;
         self.unavailable = unavailable;
         cx.notify();
+    }
+
+    /// A server that can answer is getting its client: why nothing can
+    /// answer is `unavailable` meanwhile. A server client already held stays
+    /// until the new one comes; an agent goes, `llm.toml` no longer sets one
+    /// up.
+    pub(crate) fn wait_for_server(
+        &mut self,
+        unavailable: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.client.as_ref().is_some_and(AskEngine::is_agent) {
+            self.client = None;
+            cx.notify();
+        }
+        self.set_unavailable(unavailable, cx);
+    }
+
+    /// Why nothing can answer changed, with no change of client.
+    pub(crate) fn set_unavailable(
+        &mut self,
+        unavailable: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.unavailable != unavailable {
+            self.unavailable = unavailable;
+            cx.notify();
+        }
+    }
+
+    /// Why nothing can answer, for the empty thread and the composer's
+    /// placeholder: the reason set with the client (a broken `llm.toml`
+    /// names the file), else [`NO_PROVIDER`].
+    fn unavailable_text(&self) -> &'static str {
+        self.unavailable.unwrap_or(NO_PROVIDER)
     }
 
     /// Whether the vault declares a wiki (Lint wiki is offered).
@@ -837,7 +885,7 @@ impl AskView {
     pub(crate) fn regenerate_check(&self, id: u64) -> Result<(), &'static str> {
         match (self.client.is_some(), self.thread.can_regenerate(id)) {
             (true, Ok(())) => Ok(()),
-            (_, again) => Err(self.unavailable.or(again.err()).unwrap_or(NO_SERVER)),
+            (_, again) => Err(self.unavailable.or(again.err()).unwrap_or(NO_PROVIDER)),
         }
     }
 
@@ -1021,6 +1069,7 @@ impl AskView {
         result: Result<(String, Vec<AskSource>), String>,
         actions: Option<ActionGroup>,
         review: Vec<VaultPath>,
+        usage: Option<Usage>,
         cx: &mut Context<Self>,
     ) {
         let selected = self.thread.selected().map(|t| t.id) == Some(turn_id);
@@ -1029,6 +1078,9 @@ impl AskView {
                 let done = self
                     .thread
                     .complete_with_review(turn_id, answer, sources, actions, &review);
+                if done {
+                    self.thread.set_usage(turn_id, usage);
+                }
                 // Accepted only: a stale id does no work.
                 if done && let Some(turn) = self.turn(turn_id) {
                     let drawn = DrawnAnswer::of(turn);
@@ -1333,6 +1385,20 @@ impl AskView {
             }
             TurnStatus::Done => self.render_answer(turn, cx),
         };
+        // The tokens of an agent answer, one muted line under it.
+        let usage = matches!(turn.status, TurnStatus::Done)
+            .then(|| turn.usage_line())
+            .flatten()
+            .map(|line| {
+                let line: SharedString = line.into();
+                div()
+                    .id(turn_usage_id(id))
+                    .test_support()
+                    .aria_label(line.clone())
+                    .text_sm()
+                    .text_color(theme::muted(t))
+                    .child(line)
+            });
         let card = (matches!(turn.status, TurnStatus::Done))
             .then(|| turn.actions.as_ref())
             .flatten()
@@ -1370,6 +1436,7 @@ impl AskView {
                     .child(turn.question.clone()),
             )
             .child(body)
+            .children(usage)
             .children(card)
             .children(footer)
             .into_any_element()
@@ -1868,7 +1935,11 @@ impl AskView {
         let theme = theme::current(cx);
         let t = &*theme;
         let has_server = self.client.is_some();
-        let text = if has_server { EMPTY_INTRO } else { NO_SERVER };
+        let text = if has_server {
+            EMPTY_INTRO
+        } else {
+            self.unavailable_text()
+        };
         div()
             .flex()
             .flex_col()
@@ -1987,13 +2058,12 @@ impl AskView {
 impl Render for AskView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.rehome_focus_when_drilled(window, cx);
-        let no_server = self.client.is_none();
-        if std::mem::replace(&mut self.placeholder_no_server, no_server) != no_server {
-            let text = if no_server {
-                NO_SERVER
-            } else {
-                COMPOSER_PLACEHOLDER
-            };
+        let text = if self.client.is_none() {
+            self.unavailable_text()
+        } else {
+            COMPOSER_PLACEHOLDER
+        };
+        if std::mem::replace(&mut self.placeholder, text) != text {
             self.composer
                 .update(cx, |input, cx| input.set_placeholder(text, window, cx));
         }
@@ -2095,6 +2165,105 @@ impl Workspace {
         self._ask_events = Some(cx.subscribe_in(&view, window, Self::on_ask_event));
         self.ask = Some(view);
         self.ask_flow.enter();
+        // The in-app agent needs no server: with `llm.toml` set up, ASK is
+        // there from the start.
+        self.refresh_ask(cx);
+    }
+
+    /// This machine's `llm.toml`, found when the app started
+    /// (`AppSettings::llm_path`); `None` without settings, as in a test.
+    fn llm_path(&self) -> Option<SystemPath> {
+        self.settings
+            .as_ref()?
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .llm_path
+            .clone()
+    }
+
+    /// Who answers Ask now ([`availability::resolve`]): this status's read of
+    /// `llm.toml` (`llm`), the server's status, and its client `server`.
+    /// `None` with no vault.
+    fn resolve_ask(
+        &self,
+        server: Option<&Arc<RagClient>>,
+        llm: &LlmFile,
+    ) -> Option<AskAvailability> {
+        let vault = self.vault()?;
+        Some(availability::resolve(&vault, &self.rag_status, server, llm))
+    }
+
+    /// Work out again who answers Ask: when the vault opens and on every
+    /// server status change (`on_rag_status`), so an edited `llm.toml` takes
+    /// effect then. A ready agent answers whatever the server's status; a
+    /// broken file keeps Ask off with its error, and the server is never
+    /// asked. With no file, a server that can answer gets its client, built
+    /// on tokio (it reads the vault id), and Ask is worked out again when it
+    /// comes. `llm.toml` is read once per call, and the second pass reuses
+    /// that read.
+    pub(super) fn refresh_ask(&mut self, cx: &mut Context<Self>) {
+        #[cfg(test)]
+        let server = self.ask_test_client.clone();
+        #[cfg(not(test))]
+        let server: Option<Arc<RagClient>> = None;
+        let llm = LlmFile::read(self.llm_path().as_ref());
+        let Some(available) = self.resolve_ask(server.as_ref(), &llm) else {
+            return;
+        };
+        let fetch = available.wants_server_client(&self.rag_status);
+        self.adopt_ask(available, fetch, cx);
+        if fetch {
+            self.fetch_ask_server(llm, cx);
+        } else {
+            self.ask_client_task = None;
+        }
+    }
+
+    /// Take what [`availability::resolve`] decided: the rail's ASK entry,
+    /// the Thread's engine and why nothing can answer. `waiting`: the
+    /// server's client is still being built, so the Thread keeps its server
+    /// client meanwhile.
+    fn adopt_ask(&mut self, available: AskAvailability, waiting: bool, cx: &mut Context<Self>) {
+        self.ask_agent = available.agent;
+        self.sync_rail_caps();
+        if let Some(view) = self.ask.clone() {
+            view.update(cx, |view, cx| {
+                if waiting {
+                    view.wait_for_server(available.reason, cx);
+                } else {
+                    view.set_client(available.engine, available.reason, cx);
+                }
+            });
+        }
+        cx.notify();
+    }
+
+    /// Build the server's client on tokio (it reads the vault id), then
+    /// work out again who answers Ask with it and the same read of
+    /// `llm.toml` (`llm`). A newer status drops the build under way
+    /// (`ask_client_task`).
+    fn fetch_ask_server(&mut self, llm: LlmFile, cx: &mut Context<Self>) {
+        let (Some(settings), Some(vault)) = (self.settings.clone(), self.vault()) else {
+            return;
+        };
+        let status = self.rag_status;
+        let client = tokio::spawn(async move {
+            Ok::<_, String>(availability::server_client(&settings, &vault, status).await)
+        });
+        self.ask_client_task = Some(cx.spawn(async move |this, cx| {
+            let client = tasks::joined(client).await;
+            this.update(cx, |workspace, cx| {
+                workspace.ask_client_task = None;
+                let client = client.unwrap_or_else(|e| {
+                    tracing::warn!("the Ask client could not be built: {e}");
+                    None
+                });
+                if let Some(available) = workspace.resolve_ask(client.as_ref(), &llm) {
+                    workspace.adopt_ask(available, false, cx);
+                }
+            })
+            .ok();
+        }));
     }
 
     fn on_ask_event(
@@ -2121,9 +2290,9 @@ impl Workspace {
         self.ask.is_some() && self.is_shown(DrawerView::Ask)
     }
 
-    /// Why the server cannot answer questions now, in the TUI's words.
+    /// Why nothing can answer questions now.
     pub(crate) fn ask_unavailable(&self) -> Option<&'static str> {
-        rag_caps::ask_unavailable_message(self.rag_status)
+        availability::ask_unavailable_message(self.rag_status, self.ask_agent)
     }
 
     /// Why the leader's `+ask` `step` cannot run now, or `None` when it
@@ -2349,54 +2518,6 @@ impl Workspace {
         }));
     }
 
-    /// The kimün server's status changed (from `on_rag_status`): on an ASK
-    /// flip the Thread gets a client (built from the config on tokio: it
-    /// reads the vault id) or loses it. A client that arrives after the
-    /// server went again is dropped.
-    pub(super) fn refresh_ask_client(&mut self, cx: &mut Context<Self>) {
-        let unavailable = self.ask_unavailable();
-        let Some(view) = self.ask.clone() else {
-            return;
-        };
-        if !Caps::from_status(self.rag_status).ask {
-            self.ask_client_task = None;
-            view.update(cx, |view, cx| view.set_client(None, unavailable, cx));
-            return;
-        }
-        #[cfg(test)]
-        if let Some(client) = self.ask_test_client.clone() {
-            view.update(cx, |view, cx| {
-                view.set_client(Some(client), unavailable, cx)
-            });
-            return;
-        }
-        let (Some(settings), Some(vault)) = (self.settings.clone(), self.vault()) else {
-            return;
-        };
-        let status = self.rag_status;
-        let client = tokio::spawn(async move {
-            Ok::<_, String>(rag_caps::ask_client(&settings, &vault, status).await)
-        });
-        self.ask_client_task = Some(cx.spawn(async move |this, cx| {
-            let client = tasks::joined(client).await;
-            this.update(cx, |workspace, cx| {
-                workspace.ask_client_task = None;
-                if !Caps::from_status(workspace.rag_status).ask {
-                    return;
-                }
-                let client = client.unwrap_or_else(|e| {
-                    tracing::warn!("the Ask client could not be built: {e}");
-                    None
-                });
-                let unavailable = workspace.ask_unavailable();
-                if let Some(view) = workspace.ask.clone() {
-                    view.update(cx, |view, cx| view.set_client(client, unavailable, cx));
-                }
-            })
-            .ok();
-        }));
-    }
-
     /// An Ask result from the app channel: an answer goes to the thread,
     /// shown or not; when it is the selected turn's, the sources part
     /// lists its new sources (`AskFlow::answer_ready`).
@@ -2407,12 +2528,13 @@ impl Workspace {
                 result,
                 actions,
                 review,
+                usage,
             } => {
                 let Some(view) = self.ask.clone() else {
                     return;
                 };
                 view.update(cx, |view, cx| {
-                    view.answer_ready(turn_id, result, actions, review, cx)
+                    view.answer_ready(turn_id, result, actions, review, usage, cx)
                 });
                 let selected = view.read(cx).selected_id();
                 if self.ask_flow.answer_ready(turn_id, selected) {

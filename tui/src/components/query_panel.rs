@@ -790,10 +790,18 @@ impl QueryPanel {
         }
 
         if self.list.visible_rows().is_empty() {
-            f.render_widget(
-                Paragraph::new("  No results").style(Style::default().fg(gray).bg(bg)),
-                inner,
-            );
+            match self.list.load_error() {
+                // The search itself failed: say why, not "No results".
+                Some(reason) => f.render_widget(
+                    crate::components::search_list::load_error_paragraph(reason, theme)
+                        .style(Style::default().fg(theme.red.to_ratatui()).bg(bg)),
+                    inner,
+                ),
+                None => f.render_widget(
+                    Paragraph::new("  No results").style(Style::default().fg(gray).bg(bg)),
+                    inner,
+                ),
+            }
             self.list.render_autocomplete(f, rect, theme);
             return;
         }
@@ -805,10 +813,7 @@ impl QueryPanel {
             self.list.set_content_rect(rect);
             if let Some(entry) = self.list.selected_row() {
                 let entry = entry.clone();
-                let text = entry
-                    .full_text
-                    .clone()
-                    .unwrap_or_else(|| entry.context.clone());
+                let text = entry.preview_text();
                 let needles = self.cached_needles().to_vec();
                 self.preview.render_full(
                     f,
@@ -905,10 +910,7 @@ impl QueryPanel {
             && let Some(entry) = self.list.selected_row()
         {
             let entry = entry.clone();
-            let text = entry
-                .full_text
-                .clone()
-                .unwrap_or_else(|| entry.context.clone());
+            let text = entry.preview_text();
             let needles = self.cached_needles().to_vec();
             self.preview
                 .render_context(f, area, &text, Highlight::Needles(&needles), theme);
@@ -1883,6 +1885,28 @@ mod tests {
             panel.preview.is_collapsed(),
             "and does not toggle the preview"
         );
+    }
+
+    /// A broken `.kimun/synonyms.toml` makes the search fail: the panel
+    /// names the file instead of showing "No results".
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_failed_search_shows_its_reason_instead_of_no_results() {
+        let vault = crate::test_support::temp_vault("qp-synonyms-render").await;
+        vault.validate_and_init().await.unwrap();
+        vault
+            .create_note(&VaultPath::note_path_from("/hit.md"), "#todo body")
+            .await
+            .unwrap();
+        crate::test_support::break_synonyms(&vault);
+        let mut panel = make_panel(vault);
+        panel.set_active_query("#todo".to_string());
+        settle(&mut panel).await;
+        let buf = draw(&mut panel, 80, 20);
+        assert!(
+            crate::test_support::find_text(&buf, "synonyms.toml").is_some(),
+            "the reason names the file"
+        );
+        assert!(crate::test_support::find_text(&buf, "No results").is_none());
     }
 
     /// In full-expand, a click on the fixed title header collapses the view

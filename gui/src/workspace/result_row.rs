@@ -4,7 +4,8 @@
 //! Line 1 is the note's title, the similarity just after it when the
 //! result has one (SEM: `Coffee notes · 87%`; the title gives way first,
 //! and the line stays clear of the chevron's zone); line 2 the filename;
-//! line 3 one line of context (FIND's paragraph, SEM's matched chunk), its
+//! line 3 one line of context (FIND's paragraph, or the note's card summary
+//! behind a muted "card" label when it has one; SEM's matched chunk), its
 //! whitespace run together and cut to [`CONTEXT_CHARS`].
 
 use std::ops::Range;
@@ -18,6 +19,7 @@ use gpui_kit::{
     Div, InteractiveElement as _, IntoElement, ParentElement as _, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, StyledText, div,
 };
+use kimun_notes::logic::query::CARD_LABEL;
 use kimun_notes::logic::text_match::match_ranges;
 use kimun_notes::settings::themes::Theme;
 
@@ -53,6 +55,17 @@ pub(crate) fn filename_id(row_id: &SharedString) -> SharedString {
 /// The element id of the context line on the row `row_id` (tests).
 pub(crate) fn context_id(row_id: &SharedString) -> SharedString {
     format!("{row_id}:context").into()
+}
+
+/// The element id of the line that holds the "card" label and the summary.
+fn card_line_id(row_id: &SharedString) -> SharedString {
+    format!("{row_id}:card-line").into()
+}
+
+/// The element id of the "card" label on the row `row_id`, shown before a
+/// card summary (tests).
+pub(crate) fn card_label_id(row_id: &SharedString) -> SharedString {
+    format!("{row_id}:card-label").into()
 }
 
 /// `context` as one line: every run of whitespace (line breaks too) one
@@ -104,7 +117,8 @@ pub(crate) fn score_beside_title(
 /// A search result's row (see the module docs): `title` (already the
 /// filename when the note has none), `filename`, `context` and, when
 /// present, `score` (`87%`). `marks` are the words to highlight, in the
-/// accent colour, in the context line.
+/// accent colour, in the context line. With `card` set, `context` is a
+/// note's card summary and a muted "card" label leads the line.
 #[expect(
     clippy::too_many_arguments,
     reason = "each argument is distinct context; a parameter struct would only move the list"
@@ -115,6 +129,7 @@ pub(crate) fn result_row(
     title: &str,
     filename: &str,
     context: &str,
+    card: bool,
     score: Option<String>,
     marks: &[String],
     t: &Theme,
@@ -165,8 +180,8 @@ pub(crate) fn result_row(
                 selected,
             )
             .into_any_element(),
-            clear_of_zone_while_shown(
-                if highlights.is_empty() {
+            {
+                let text = if highlights.is_empty() {
                     ellipsis(context.clone())
                 } else {
                     let mark = HighlightStyle {
@@ -182,10 +197,33 @@ pub(crate) fn result_row(
                 .test_support()
                 .aria_label(context)
                 .text_xs()
-                .text_color(theme::muted(t)),
-                selected,
-            )
-            .into_any_element(),
+                .text_color(theme::muted(t));
+                if card {
+                    clear_of_zone_while_shown(
+                        div()
+                            .id(card_line_id(&id))
+                            .flex()
+                            .gap_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .id(card_label_id(&id))
+                                    .test_support()
+                                    .aria_label(CARD_LABEL)
+                                    .flex_none()
+                                    .text_xs()
+                                    .text_color(theme::muted(t))
+                                    .child(CARD_LABEL),
+                            )
+                            .child(text.flex_1()),
+                        selected,
+                    )
+                    .into_any_element()
+                } else {
+                    clear_of_zone_while_shown(text, selected).into_any_element()
+                }
+            },
         ],
         t,
     )

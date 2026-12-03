@@ -12,7 +12,9 @@ use color_eyre::eyre::{Result, eyre};
 use crate::rag::state::{HostOs, ServerReport, report_for};
 use crate::settings::AppSettings;
 
-use super::mcp::PROBE_TIMEOUT;
+/// How long a health probe may take. A server that does not answer in time
+/// counts as unreachable.
+pub(crate) const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The last line of `server use`.
 const RESTART_LINE: &str = "Restart your agent app so the MCP server picks up the change.";

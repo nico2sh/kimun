@@ -463,7 +463,7 @@ fn the_sections_walk_with_keys_and_clicks(cx: &mut TestAppContext) {
     let v = vault(&rt);
     let s = with_prefs(cx, &rt, &v);
     let mut seen = vec![s.pf_read(cx, |v| v.section())];
-    for _ in 0..10 {
+    for _ in 0..11 {
         s.pf_press("down", cx);
         seen.push(s.pf_read(cx, |v| v.section()));
     }
@@ -477,6 +477,7 @@ fn the_sections_walk_with_keys_and_clicks(cx: &mut TestAppContext) {
             Section::Indexing,
             Section::Editor,
             Section::Server,
+            Section::Llm,
             Section::Wiki,
             Section::RemoteImages,
             Section::Keyboard,
@@ -1778,5 +1779,124 @@ fn tab_leaves_the_section_list(cx: &mut TestAppContext) {
     assert!(s.pf_focused(1, cx), "to the theme list");
     s.pf_press("down", cx);
     assert!(!s.pf_disabled(SAVE_ID, cx), "its arrows work there");
+    settle(&rt, cx);
+}
+
+// ── AI provider ─────────────────────────────────────────────────────────────
+
+impl Started {
+    /// Point the AI provider section at `path` (read again from it).
+    fn pf_llm_at(&self, path: &std::path::Path, cx: &mut TestAppContext) {
+        let path = kimun_core::system::SystemPath::try_absolute(path).unwrap();
+        self.pf_with_view(cx, |v, window, cx| v.set_llm_path(path, window, cx));
+    }
+
+    /// Give the model field the keyboard and replace its text by typing.
+    fn pf_type_llm_model(&self, text: &str, cx: &mut TestAppContext) {
+        self.pf_section(cx, Section::Llm);
+        let input = self.pf_read(cx, |v| v.llm_model_input().clone());
+        cx.update_window(self.handle, |_, window, cx| {
+            input.update(cx, |i, cx| i.set_value("", window, cx));
+            let handle = input.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        self.pf_typed(text, cx);
+    }
+}
+
+/// The section follows Server, shows where the key comes from and names the
+/// command that sets it; the key itself is never there. The base URL field
+/// is there for openai only.
+#[gpui_kit::test]
+fn the_ai_provider_section_names_the_key_command(cx: &mut TestAppContext) {
+    use super::preferences::llm::{LLM_BASE_URL_ID, LLM_KEY_ID, LLM_MODEL_ID, LLM_PROVIDER_ID};
+    let rt = runtime();
+    let _guard = rt.enter();
+    let v = vault(&rt);
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = dir.path().join("llm.toml");
+    std::fs::write(
+        &file,
+        "provider = \"anthropic\"\nmodel = \"m1\"\napi_key = \"s3cr3t\"\n",
+    )
+    .unwrap();
+    let s = with_prefs(cx, &rt, &v);
+    let ix = |sec| Section::ALL.iter().position(|x| *x == sec).unwrap();
+    assert_eq!(ix(Section::Llm), ix(Section::Server) + 1);
+    s.pf_llm_at(&file, cx);
+    s.pf_section(cx, Section::Llm);
+    assert!(s.pf_shows(LLM_PROVIDER_ID, cx));
+    assert!(s.pf_shows(LLM_MODEL_ID, cx));
+    assert!(
+        !s.pf_shows(LLM_BASE_URL_ID, cx),
+        "anthropic has no base URL"
+    );
+    let (label, _) = s.pf_named(LLM_KEY_ID, cx);
+    let label = label.unwrap();
+    assert!(label.contains("kimun llm key"), "{label}");
+    assert!(
+        label.contains("key: from file") || label.contains("key: from ANTHROPIC_API_KEY"),
+        "{label}"
+    );
+    assert!(!label.contains("s3cr3t"));
+    assert!(s.pf_disabled(SAVE_ID, cx), "nothing changed yet");
+    // openai shows the base URL field.
+    s.pf_with_view(cx, |v, window, cx| {
+        let select = v.llm_provider_select().clone();
+        select.update(cx, |sel, cx| {
+            sel.set_selected_value(&kimun_notes::agent::llm::Provider::OpenAi, window, cx);
+            cx.emit(SelectEvent::Confirm(Some(
+                kimun_notes::agent::llm::Provider::OpenAi,
+            )));
+        });
+    });
+    assert!(s.pf_shows(LLM_BASE_URL_ID, cx));
+    assert!(!s.pf_disabled(SAVE_ID, cx), "a new provider can be saved");
+    settle(&rt, cx);
+}
+
+/// A new model is written to `llm.toml` with the key kept, and the save
+/// reopens the workspace so Ask reads the file again.
+#[gpui_kit::test]
+fn an_ai_provider_change_writes_llm_toml_and_reopens(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let v = vault(&rt);
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = dir.path().join("llm.toml");
+    std::fs::write(
+        &file,
+        "provider = \"mistral\"\nmodel = \"old\"\napi_key = \"s3cr3t\"\n",
+    )
+    .unwrap();
+    let s = with_prefs(cx, &rt, &v);
+    let files = s.files_id(cx);
+    s.pf_llm_at(&file, cx);
+    s.pf_type_llm_model("new-model", cx);
+    assert!(s.pf_read(cx, |v| v.llm_draft().unwrap().dirty()));
+    s.pf_save(&rt, cx);
+    assert_ne!(s.files_id(cx), files, "an AI provider change reopens");
+    let raw = std::fs::read_to_string(&file).unwrap();
+    assert!(raw.contains("model = \"new-model\""), "{raw}");
+    assert!(raw.contains("provider = \"mistral\""), "{raw}");
+    assert!(raw.contains("s3cr3t"), "the key is kept: {raw}");
+    drive(&rt, cx, |cx| s.text(cx) == "# A");
+    settle(&rt, cx);
+}
+
+/// An unchanged AI provider counts for nothing: Esc closes at once.
+#[gpui_kit::test]
+fn an_untouched_ai_provider_leaves_the_draft_clean(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let v = vault(&rt);
+    let s = with_prefs(cx, &rt, &v);
+    s.pf_section(cx, Section::Llm);
+    assert!(!s.pf_read(cx, |v| v.llm_draft().unwrap().dirty()));
+    assert!(s.pf_disabled(SAVE_ID, cx));
+    s.pf_press("escape", cx);
+    assert!(!s.pf_is_open(cx));
     settle(&rt, cx);
 }

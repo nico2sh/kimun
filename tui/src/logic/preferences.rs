@@ -18,6 +18,8 @@ use kimun_core::nfs::filename::validate_filename;
 use kimun_core::system::SystemPath;
 use kimun_core::{IndexFile, NoteVault, NotesValidation, VaultConfig};
 
+use crate::agent::config::{ConfigError, KeySource, LlmFields, LlmFileView};
+use crate::agent::llm::Provider;
 use crate::keys::action_shortcuts::ActionShortcuts;
 use crate::logic::layout_tree::RailPosition;
 use crate::logic::startup::IndexOutcome;
@@ -221,6 +223,176 @@ pub fn check_server_url(raw: &str) -> Result<Option<String>, ServerUrlError> {
         }
         _ => Err(ServerUrlError::NotHttp),
     }
+}
+
+// ── Ask provider (llm.toml) ──────────────────────────────────────────────────
+
+/// The command that sets the API key. The key is never shown or edited in
+/// Preferences; the rows name this command instead.
+pub const LLM_KEY_COMMAND: &str = "kimun llm key";
+
+/// Shown in an empty base URL field: Ollama's OpenAI-compatible address.
+pub const BASE_URL_HINT: &str = "http://localhost:11434/v1";
+
+/// The Ask provider section's draft: the fields of `llm.toml` without the
+/// key, edited here and written by [`LlmDraft::save_to`]. It is not part of
+/// [`PreferencesModel`] because it lives in its own file, not in the
+/// settings: a frontend keeps it beside the model, counts it in its dirty
+/// check and saves it with the settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LlmDraft {
+    pub provider: Provider,
+    pub model: String,
+    /// Used for `openai` only (an OpenAI-compatible server such as Ollama).
+    pub base_url: String,
+    /// The fields as loaded or last saved; `None` when there is no file.
+    initial: Option<LlmFields>,
+    has_file_key: bool,
+    /// Why `llm.toml` could not be read. The section shows it, and the draft
+    /// never writes over that file: it may hold the key.
+    pub load_error: Option<String>,
+}
+
+impl LlmDraft {
+    /// The draft for what loading `llm.toml` gave.
+    pub fn from_loaded(loaded: Result<Option<LlmFileView>, ConfigError>) -> Self {
+        let (initial, has_file_key, load_error) = match loaded {
+            Ok(Some(view)) => (Some(view.fields), view.has_file_key, None),
+            Ok(None) => (None, false, None),
+            Err(e) => (None, false, Some(e.to_string())),
+        };
+        let (provider, model, base_url) = match &initial {
+            Some(f) => (
+                f.provider,
+                f.model.clone(),
+                f.base_url.clone().unwrap_or_default(),
+            ),
+            None => (Provider::Anthropic, String::new(), String::new()),
+        };
+        Self {
+            provider,
+            model,
+            base_url,
+            initial,
+            has_file_key,
+            load_error,
+        }
+    }
+
+    /// The draft for the `llm.toml` at `path`; an empty draft for `None`
+    /// (no file to read, as in a test).
+    pub fn load_from(path: Option<&SystemPath>) -> Self {
+        match path {
+            Some(path) => Self::from_loaded(crate::agent::config::load_file_at(path)),
+            None => Self::from_loaded(Ok(None)),
+        }
+    }
+
+    pub fn set_provider(&mut self, provider: Provider) {
+        self.provider = provider;
+    }
+
+    /// The next (`forward`) or previous provider, wrapping.
+    pub fn cycle_provider(&mut self, forward: bool) {
+        self.provider = if forward {
+            next_choice(&Provider::ALL, self.provider)
+        } else {
+            let len = Provider::ALL.len();
+            let i = Provider::ALL
+                .iter()
+                .position(|p| *p == self.provider)
+                .unwrap_or(0);
+            Provider::ALL[(i + len - 1) % len]
+        };
+    }
+
+    pub fn set_model(&mut self, raw: &str) {
+        self.model = raw.to_string();
+    }
+
+    pub fn set_base_url(&mut self, raw: &str) {
+        self.base_url = raw.to_string();
+    }
+
+    /// Whether the base URL applies: for `openai` only.
+    pub fn shows_base_url(&self) -> bool {
+        self.provider == Provider::OpenAi
+    }
+
+    /// The fields the draft stands for, trimmed; `None` while the model is
+    /// empty (nothing to save yet). The base URL is dropped for every
+    /// provider but `openai`, so switching away from a local server never
+    /// sends a hosted provider's requests there.
+    pub fn fields(&self) -> Option<LlmFields> {
+        let model = self.model.trim();
+        if model.is_empty() {
+            return None;
+        }
+        let base_url = self.base_url.trim();
+        Some(LlmFields {
+            provider: self.provider,
+            model: model.to_string(),
+            base_url: (self.shows_base_url() && !base_url.is_empty()).then(|| base_url.to_string()),
+        })
+    }
+
+    /// Whether saving would write `llm.toml`: a complete draft that differs
+    /// from the file, which could be read.
+    pub fn dirty(&self) -> bool {
+        self.load_error.is_none() && self.fields().is_some_and(|f| Some(f) != self.initial)
+    }
+
+    /// Where the key comes from for the draft's provider.
+    pub fn key_source_with(&self, env: &dyn Fn(&str) -> Option<String>) -> KeySource {
+        LlmFileView {
+            fields: LlmFields {
+                provider: self.provider,
+                model: String::new(),
+                base_url: None,
+            },
+            has_file_key: self.has_file_key,
+        }
+        .key_source_with(env)
+    }
+
+    /// The key row: where the key comes from, and the command that sets it.
+    pub fn key_line_with(&self, env: &dyn Fn(&str) -> Option<String>) -> String {
+        format!(
+            "{}. Set it with `{LLM_KEY_COMMAND}`.",
+            self.key_source_with(env).label()
+        )
+    }
+
+    /// [`Self::key_line_with`] the process environment.
+    pub fn key_line(&self) -> String {
+        self.key_line_with(&|name| std::env::var(name).ok())
+    }
+
+    /// Write the draft to the `llm.toml` at `path` when it is dirty; the key
+    /// in the file is kept. `true` when it wrote.
+    pub fn save_to(&mut self, path: &SystemPath) -> Result<bool, ConfigError> {
+        if !self.dirty() {
+            return Ok(false);
+        }
+        let Some(fields) = self.fields() else {
+            return Ok(false);
+        };
+        crate::agent::config::save_fields_at(path, &fields)?;
+        self.initial = Some(fields);
+        Ok(true)
+    }
+}
+
+/// This machine's `llm.toml`, where kimün's app directory says it is. Each app
+/// calls this once at startup and keeps the answer in
+/// [`AppSettings::llm_path`](crate::settings::AppSettings::llm_path); tests
+/// set that field to `None` or a temp path, so a developer's own file never
+/// changes what a test sees. `None`, logged, when the app directory cannot
+/// be found or made.
+pub fn llm_path() -> Option<SystemPath> {
+    crate::agent::config::llm_config_path()
+        .inspect_err(|e| log::warn!("cannot find llm.toml: {e}"))
+        .ok()
 }
 
 // ── Themes ───────────────────────────────────────────────────────────────────

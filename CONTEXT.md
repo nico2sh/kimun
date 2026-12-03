@@ -471,8 +471,36 @@ _Avoid_: stagger, sequence.
 ### Ask
 
 **Ask workspace**:
-The question-answering surface. In the GUI it is a single **drawer view**, ASK: the **Thread**, with the **Sources view** and **Source reader** folded in as a part that expands in place under the selected **Turn**. Toggled from its own **Activity rail** entry like any other view, placed in a **slot** on the right by default, and kept in the saved layout like any other view; it never replaces the editor area, so the open note stays visible. **Zoom** gives it the full width for reading. The TUI keeps the older pair: selecting ASK swaps its **Drawer** to the Sources view and its editor area to the Thread. Not an **Overlay** (the superseded ask surface was) and not a separate screen. The rail entry is only offered when the **Kimün server** is reachable *and* has an LLM configured (full capability) — a *semantic-only* or **unconfigured** server never shows it. Losing that capability mid-use never evicts the user: an open Ask workspace stays readable (its answers are already local) with asking disabled until capability returns; only the rail entry disappears. Likewise a GUI layout that places ASK shows it, read-only, while the server lacks the capability: an empty Thread with asking disabled.
+The question-answering surface. In the GUI it is a single **drawer view**, ASK: the **Thread**, with the **Sources view** and **Source reader** folded in as a part that expands in place under the selected **Turn**. Toggled from its own **Activity rail** entry like any other view, placed in a **slot** on the right by default, and kept in the saved layout like any other view; it never replaces the editor area, so the open note stays visible. **Zoom** gives it the full width for reading. The TUI keeps the older pair: selecting ASK swaps its **Drawer** to the Sources view and its editor area to the Thread. Not an **Overlay** (the superseded ask surface was) and not a separate screen. Ask answers with the **Agent** when an **AI provider** is set (a valid `llm.toml`); a broken `llm.toml` makes Ask unavailable with the file's error and does not fall back to the server; with no `llm.toml`, it answers with a **Kimün server** that is reachable and has an LLM configured (full capability); otherwise it is unavailable (`ask::availability::resolve` picks, and the choice is an **Ask engine**). The rail entry is only offered when one of the two can answer — a *semantic-only* or **unconfigured** server alone never shows it. Losing that capability mid-use never evicts the user: an open Ask workspace stays readable (its answers are already local) with asking disabled until capability returns; only the rail entry disappears. Likewise a GUI layout that places ASK shows it, read-only, while the server lacks the capability: an empty Thread with asking disabled.
 _Avoid_: RAG screen (RAG names the technique, not the surface), ask overlay (the superseded modal), ask view (the pre-zoom name for the two-part drawer-plus-editor-area surface).
+
+**AI provider**:
+The per-machine `llm.toml` that names the model the **Agent** talks to: provider, model and key. It lives next to `config.toml` in the app's config folder, never in the **Vault**, so it is not synced with the notes. The Preferences section is named "AI provider" in the TUI and the GUI. Setting it is what turns the **Agent** on for **Ask**.
+_Avoid_: LLM settings, model config (the file holds the provider and the key, not only the model), server (that is the **Kimün server**, which has its own model).
+
+**Agent**:
+The bounded tool loop in `tui/src/agent` (`agent::run::run`) that answers one **Turn** inside the app: the model searches the vault, reads notes and may propose a **Proposed action**, within a cap on tool rounds, calls per round and prompt size, using the core search and read operations directly. It records a **Trail** as it goes. Not the **Agent connector**, where an outside agent in another harness drives the vault through MCP.
+_Avoid_: bot, assistant (the **Trail** and the UI already say "the assistant" in user words), local server (the agent runs in the app, with no server).
+
+**Ask engine**:
+Whichever of the **Agent** or the **Kimün server** answers **Ask** right now (`AskEngine`, `tui/src/ask/engine.rs`). It is chosen when the vault opens and again on each server status, from the **AI provider** and the server's capability. Nothing to do with the editor: the vim and nvim "engines" belong to the **Editor backend**.
+_Avoid_: backend (collides with **Editor backend**), engine alone in Ask code or text (say "Ask engine"), provider (that is the **AI provider**).
+
+**Card**:
+The retrieval card of one note: a small file in `.kimun/cards/<note path>.json` (`CardFile`, written by `NoteVault::write_card`) holding a summary, keywords, likely questions, entities and dates that the index reads, so a search can find a note by what it is about. A wiki page keeps its card in its frontmatter instead. Not the card the **Thread** shows for an **Action group**, which is a piece of UI; say "retrieval card" next to the other kind.
+_Avoid_: summary file, note metadata (too generic), proposal card (that is the UI card for an **Action group**).
+
+**Fused search**:
+Several rewrites of one question run together and merged into one ranking with reciprocal rank fusion, RRF (`NoteVault::search_fused`, 1 to 10 queries). The **Agent** and the MCP tools use it so that a differently worded note still ranks. Without the `embeddings` cargo feature, fused search merges text queries only. With it, the **Agent**'s search tool adds one embedding list per query variant through `NoteVault::search_fused_with`, when vectors are loaded; today only the evaluation runner loads them, so the Ask views never use them (`design/adr/0072`). Not semantic search through the server's embeddings.
+_Avoid_: multi-search, hybrid search (without the `embeddings` feature, and in every Ask view today, the merge is text only, so the name would promise embeddings that are not there).
+
+**Synonyms file**:
+`.kimun/synonyms.toml` in the **Vault** (`Synonyms`): words that the vault treats as equal in search, one key with one or a list of values, working in both directions. It is part of the vault, so it syncs with the notes.
+_Avoid_: thesaurus, aliases (that is a note property).
+
+**Implicit properties**:
+The properties a note has without writing them: `date` for a journal entry (taken from its path) and `kind` (`journal`, `wiki` or `free`). The index adds them (`ImplicitProps`) so a search can filter by them like any frontmatter property. A changed vault layout (the journal or wiki folder) rebuilds the index.
+_Avoid_: computed properties, system properties, built-in properties.
 
 **Thread**:
 The conversation the **Ask workspace** shows — the ordered sequence of **turns**, oldest first, with the question composer docked at the end. In the GUI the selected turn carries the **Sources view** under it, expanded on demand; keys typed there never act on the Thread. Follow-up questions continue the thread: prior completed turns travel with the new question as conversation history (a bounded recent window, citation markers stripped), so answers can refer back. One thread at a time, in memory only: it survives switching panels and server blips, and dies with the app or a workspace switch — starting a new conversation is an explicit action, never a side effect.
@@ -533,28 +561,48 @@ A normal, visible note that holds the wiki conventions in prose for the AI. It s
 _Avoid_: CLAUDE.md (that is one agent's file name, the schema note serves every agent), instructions.
 
 **Wiki catalogue**:
-The list of the wiki pages, with the path, title, `summary` and `type` of each. Kimün builds it from the pages each time, so it cannot drift from them. It is the index of the wiki in the method of Karpathy: a model reads it first and picks the pages to read by what they cover, not by the exact words of the question. A page with a weak `summary` is hard to find through it. The log note and the schema note are not in it. A small wiki gives one list. A wiki too large for one list gives an overview of **Catalogue groups** first.
+The list of the wiki pages, with the path, title, `description` and `type` of each. Kimün builds it from the pages each time, so it cannot drift from them. It is the index of the wiki in the method of Karpathy for Kimün's own tools: a model reads it first and picks the pages to read by what they cover, not by the exact words of the question. A page with a weak `description` is hard to find through it. The **Wiki index notes** hold the same entries for other tools. The log note and the schema note are not in it. A small wiki gives one list. A wiki too large for one list gives an overview of **Catalogue groups** first.
 
 **Catalogue group**:
 The wiki pages of one subfolder of the wiki folder, as one part of the **Wiki catalogue**. The pages at the top of the wiki folder form one more group. A model picks a group from the overview, then reads the entries of that group. A wiki starts flat and gets groups only through a **Regroup**.
 _Avoid_: category, type (that names the `type` property of a wiki page), sub-catalogue.
 
 **Group page**:
-The wiki page that heads a **Catalogue group**. It has the same name as its subfolder and lives in it, as in `/wiki/bees-biology/bees-biology.md`. Its `summary` says what the group holds, and its text links each page of the group. The overview of the **Wiki catalogue** shows this summary for the group. The top of the wiki folder has no group page.
+The wiki page that heads a **Catalogue group**. It has the same name as its subfolder and lives in it, as in `/wiki/bees-biology/bees-biology.md`. Its `description` says what the group holds, and its text links each page of the group. The overview of the **Wiki catalogue** and the `# Topics` line of a **Wiki index note** show this description for the group. It needs `type`, `description` and `generated`, and no `sources`. The top of the wiki folder has no group page.
 _Avoid_: folder note, index page, hub.
 
 **Parent page**:
-A wiki page directly at the top of the wiki folder that links at least one **Group page**. Like a group page, it needs only `summary` and `updated`, and it never gets an orphan finding. A split leaves the old group page at the top of the wiki as a parent page.
+A wiki page directly at the top of the wiki folder that links at least one **Group page**. Like a group page, it needs no `sources`, and it never gets an orphan finding. A split leaves the old group page at the top of the wiki as a parent page.
 _Avoid_: index page, hub, root page.
 
 **Regroup**:
 The move of wiki pages into subfolders by topic. Its trigger is one **Catalogue group** with more pages than the catalogue shows. A flat wiki splits into subfolders. A subfolder that is too large splits into sibling subfolders, never into nested ones. The user confirms all the moves at once, and each move keeps the links to the page. Kimün never merges groups back.
 _Avoid_: reorganize, sort, split (as a term, because a regroup also covers the first move out of a flat wiki).
-_Avoid_: index, index.md (no index note exists, and **Index file** names the search database).
+_Avoid_: index (that names a **Wiki index note** or the search database, the **Index file**).
+
+**Open Knowledge Format** (OKF):
+The open format of a Kimün wiki, version 0.3. The wiki folder is an OKF bundle: Markdown pages with YAML frontmatter, every path relative to the file that holds it, an `index.md` in each folder of pages, and a `log.md`. Another tool reads the wiki folder without Kimün. Kimün-only keys, such as `keywords`, stay in the pages, and OKF tools keep and ignore them. See `design/specs/2026-12-03-okf-wiki-design.md`.
+_Avoid_: export format (no export step exists, the files are the format).
+
+**Wiki index note**:
+An `index.md` note that Kimün writes from its own index in the wiki folder and in each of its subfolders that holds pages. It has a `# Pages` section with one `* [Title](page.md) - description` line per page, and a `# Topics` section with one line per subfolder. Only the one in the wiki folder has frontmatter (`okf_version` and `title`). Kimün rewrites it after each change that it makes in the wiki, and `wiki index` rewrites it on demand. A hand edit gives a `stale_index` finding. It is not a wiki page.
+_Avoid_: index file (that names the search database), catalogue (that is Kimün's capped view for its own tools).
+
+**Wiki log**:
+The note `log.md` in the wiki folder, where each piece of work gets one `*` bullet under a `## YYYY-MM-DD` heading, newest day first. It has no frontmatter. Ask adds an entry with the `add_log_entry` action, and an MCP agent adds one with `replace_in_note`. It is not a wiki page, and a link from it does not save a page from the orphan rule.
+_Avoid_: journal (that is the user's dated notes), changelog.
+
+**Generated stamp**:
+The `generated: { by, at }` property of a wiki page: who changed it last and when. `by` is `<producer>/<version>` for an agent or `human:<id>` for a person, and `at` is an ISO 8601 time with an offset or a date. An agent writes it, and Kimün sets it with `by: kimun/<model>` after an Ask action changes a page. The editor never writes it. The `stale_page` rule compares it with the `ingested_at` of each cited source.
+_Avoid_: updated, modified date (the file time is not used).
+
+**Source entry**:
+One item of the `sources` list of a wiki page: a map with a `resource`, the path of a source note relative to the page, and an `id`. The text cites it with a footnote `[^id]`. Ask adds one with the `cite_source` action. Its `id` is the file name of the source without its extension. A taken id gets `-2`, `-3`. A move of the page rewrites its `resource` paths.
+_Avoid_: source link (it is a path, not a note link), citation (that names the footnote in the text, or an Ask **Citation**).
 
 **Vault context**:
 The facts about a wiki that the app sends with a question to the **Kimün server**. They are the **Wiki declaration**, the text of the **Wiki schema note** (cut at 8,000 characters on a line boundary), and a summary of the findings of `wiki check`. It lets the model know which notes are wiki pages and sources, and which pages have known problems. It changes only what the model knows. The search still covers the whole **Vault**, so a journal entry or any other note stays in scope. The app builds it once for each **Thread**. A vault with no declaration sends none. It is not pushed with the notes, so it never causes re-embedding.
-_Avoid_: wiki index (no index note exists), prompt (the server decides where the context goes).
+_Avoid_: prompt (the server decides where the context goes).
 
 **Note role**:
 What a note is in a wiki: a wiki page, a source, or neither. It follows from the note's path and the **Wiki declaration**. The Sources view of the **Ask workspace** shows a small word for the first two. A note with neither role shows nothing.
@@ -658,7 +706,7 @@ _Avoid_: span helpers / zone helpers (each names a part), parser utilities
 A typed key/value pair in a note's frontmatter block (`+++` TOML or `---` YAML): text, number, bool, date, date-time or list of text. Keys are matched case-insensitively but spelled as written (in the note, and in what `get_properties` returns); the index stores them lowercase. Indexed in the `properties` table and queried with `prop:`/`%`. The `tags` property also feeds **Labels**. Read leniently (a malformed block yields none); written strictly (a malformed block refuses the write).
 
 **Property link**:
-A `[[wikilink]]` inside a **Property** value. The user can follow it from the properties dialog. It is not a note link: it gives no backlink, the orphan check ignores it, and a rename does not change it. The `sources` property of a page that Ask creates holds one, which is how the user opens the source.
+A `[[wikilink]]` inside a **Property** value. The user can follow it from the properties dialog. It is not a note link: it gives no backlink, the orphan check ignores it, and a rename does not change it. A wiki page never holds one: its `sources` entries are paths (see **Source entry**).
 _Avoid_: frontmatter link (the user sees properties, not frontmatter).
 
 ### Note editing

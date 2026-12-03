@@ -823,21 +823,26 @@ async fn test_note_overwrite_of_a_source_is_refused_with_exit_2() {
     )
     .await
     .unwrap();
-    let source = workspace_dir.path().join("sources").join("a.md");
+    let source = workspace_dir
+        .path()
+        .join("wiki")
+        .join("sources")
+        .join("a.md");
     std::fs::create_dir_all(source.parent().unwrap()).unwrap();
     std::fs::write(&source, "source text").unwrap();
     write_config(&config_path, workspace_dir.path()).await;
 
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_kimun"))
         .args(["--config", config_path.to_str().unwrap()])
-        .args(["note", "overwrite", "/sources/a", "changed", "--force"])
+        .args(["note", "overwrite", "/wiki/sources/a", "changed", "--force"])
         .output()
         .unwrap();
 
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(2), "stderr: {stderr}");
     assert!(
-        stderr.contains("/sources/a.md is in the sources folder that .kimun/wiki.toml protects"),
+        stderr
+            .contains("/wiki/sources/a.md is in the sources folder that .kimun/wiki.toml protects"),
         "stderr: {stderr}"
     );
     assert_eq!(std::fs::read_to_string(&source).unwrap(), "source text");

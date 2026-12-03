@@ -2,6 +2,7 @@
 pub mod doctor;
 pub mod journal;
 pub mod labels;
+pub mod llm;
 pub mod mcp;
 pub mod note_ops;
 pub mod notes;

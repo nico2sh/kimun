@@ -17,11 +17,11 @@ The Kimün server is optional. Most tools work without it. Both the tools and th
 | `get_chunks` and `show_note` | No |
 | The links tools and the properties tools | No |
 | The writing tools | No |
-| The wiki tools (`wiki_init`, `wiki_check`, `wiki_catalogue`, `wiki_stamp`, `wiki_clip`) | No. `wiki_clip` needs internet access |
+| The wiki tools (`wiki_init`, `wiki_check`, `wiki_catalogue`, `wiki_stamp`, `wiki_index`, `wiki_clip`) | No. `wiki_clip` needs internet access |
 | `vault_info` | No |
-| `semantic_search` | Yes, with an embedder. No LLM key is needed |
+| `write_card` | No |
 
-An embedder is the model that turns text into numbers for the search. The [Kimün server](@/using-kimun/server.md) holds it. Without a server, the assistant uses word search.
+Search needs no model and no server. The AI app writes several variants of a question, and Kimün searches them together.
 
 ## Quick start
 
@@ -75,3 +75,56 @@ Windows has no install script. Use Docker or WSL2 (Linux inside Windows). The [s
 ## Semantic search and Ask
 
 Kimün can also use AI inside the apps. The server finds notes by meaning and answers questions from your notes. You do not need it to use Kimün.
+
+## Ask without a server
+
+Ask can talk to an AI provider directly. Then you do not need a server to ask questions about your notes. Set the provider in one of two ways:
+
+- Open Preferences and go to **AI provider**. Choose the provider and type the model name.
+- Run `kimun llm set --provider anthropic --model <model>` in a terminal.
+
+Then give Kimün your API key. An API key is the secret that the provider gives you. Run this command and type the key at the prompt. The key does not show while you type:
+
+```sh
+kimun llm key
+```
+
+Preferences never shows the key. It shows only where the key comes from: `key: from file`, `key: from ANTHROPIC_API_KEY`, or `key: not set`.
+
+Kimün can use these providers:
+
+| Provider | Name in `llm.toml` | Environment variable for the key |
+| --- | --- | --- |
+| Anthropic | `anthropic` | `ANTHROPIC_API_KEY` |
+| OpenAI | `openai` | `OPENAI_API_KEY` |
+| Gemini | `gemini` | `GEMINI_API_KEY` |
+| Mistral | `mistral` | `MISTRAL_API_KEY` |
+| OpenRouter | `openrouter` | `OPENROUTER_API_KEY` |
+
+If the environment variable is set, Kimün uses it instead of the key in the file.
+
+To use a local model, choose `openai` and set a base URL. The base URL is the address of a server that works like OpenAI, for example Ollama:
+
+```sh
+kimun llm set --provider openai --model llama3.2 --base-url http://localhost:11434/v1
+```
+
+A local server needs no key.
+
+Ollama gives a model only 2,000 to 4,000 tokens of context by default. A longer prompt is cut without a warning, and the answer gets worse. Set `OLLAMA_CONTEXT_LENGTH` to 32768 or more before you start Ollama. Choose a model that supports tool calling, because Ask uses tools to search and read your notes.
+
+Kimün keeps these settings in a file named `llm.toml`, in the same folder as `config.toml`. See [Settings](@/getting-started/configuration.md#ai-provider). When this file is set up, Ask uses it, and not the server. When you save a change in Preferences, Ask uses the new provider at once. If you change the file with `kimun llm`, restart the app.
+
+### What Ask sends and writes
+
+Ask sends your question to the provider you chose. It also sends the text of the notes that it reads to answer. A hosted provider gets this text. A local server that works like OpenAI, such as Ollama, keeps everything on your computer.
+
+While Ask reads a note, it can write a card for it. A card is a short summary of the note, with keywords and questions. Cards help search find a note by meaning. Kimün saves each card as a file in the folder `.kimun/cards/` of your vault. These files sync with your vault. If you keep the vault in git, they show up in git.
+
+To stop Ask from writing cards, create the file `.kimun/retrieval.toml` in your vault with this line:
+
+```toml
+write_cards = false
+```
+
+The cards that exist stay, and search still uses them.

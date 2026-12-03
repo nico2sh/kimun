@@ -331,6 +331,25 @@ fn typing_runs_the_query_search(cx: &mut TestAppContext) {
     }
 }
 
+/// A broken `.kimun/synonyms.toml` makes the search fail: the browser says
+/// why, naming the file, instead of "No notes match".
+#[gpui_kit::test]
+fn a_failed_search_shows_its_reason(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (v, started) = started_on(cx, &rt, NOTES, &[], "a.md");
+    let kimun = v.workspace.as_path().join(".kimun");
+    std::fs::create_dir_all(&kimun).unwrap();
+    std::fs::write(kimun.join("synonyms.toml"), "a = [1, 2]\n").unwrap();
+    press(&started, "ctrl-k", cx);
+    search(&started, &rt, "delta", cx);
+    assert!(rows(&started, &rt, cx).is_empty());
+    let view = picker(&started, cx);
+    let reason = cx.read(|cx| view.read(cx).load_error().map(str::to_string));
+    let reason = reason.expect("the load failed with a reason");
+    assert!(reason.contains(".kimun/synonyms.toml"), "{reason}");
+}
+
 /// A query is not a note name: the search browser never offers `Create:`,
 /// for a match, for no match, or for query syntax. Up from the first match
 /// stays on it.

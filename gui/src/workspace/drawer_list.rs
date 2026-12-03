@@ -463,6 +463,12 @@ impl<R: DrawerRow> DrawerList<R> {
         &self.empty
     }
 
+    /// Why the current load listed nothing, when its source failed.
+    #[cfg(test)]
+    pub(crate) fn load_error(&self) -> Option<&str> {
+        self.core.as_ref().and_then(ListCore::load_error)
+    }
+
     /// How many rows are shown.
     pub(crate) fn len(&self) -> usize {
         self.core.as_ref().map_or(0, ListCore::visible_len)
@@ -733,16 +739,25 @@ impl<R: DrawerRow> Render for DrawerList<R> {
             .size_full()
             .into_any_element()
         } else {
-            let text = if loading {
-                self.loading.clone()
-            } else {
-                self.empty.clone()
+            let t = theme::current(cx);
+            // A failed load says why (a broken `.kimun/synonyms.toml`), not
+            // the empty-list text.
+            let failed = self
+                .core
+                .as_ref()
+                .and_then(ListCore::load_error)
+                .filter(|_| !loading)
+                .map(|reason| SharedString::from(reason.to_string()));
+            let (text, color) = match failed {
+                Some(reason) => (reason, theme::error(&t)),
+                None if loading => (self.loading.clone(), theme::muted(&t)),
+                None => (self.empty.clone(), theme::muted(&t)),
             };
             div()
                 .px_3()
                 .py_2()
                 .text_sm()
-                .text_color(theme::muted(&theme::current(cx)))
+                .text_color(color)
                 .child(text)
                 .into_any_element()
         };

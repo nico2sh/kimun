@@ -16,6 +16,7 @@ use crate::app_screen::editor_input::{
 use crate::app_screen::overlay_host::OverlayHost;
 use crate::app_screen::panel_set::PanelSet;
 use crate::app_screen::{AppScreen, ScreenKind};
+use crate::ask::availability::{self, AgentState};
 use crate::components::ask_thread::ThreadPanel;
 use crate::components::attachment_view::AttachmentView;
 use crate::components::dialogs::ActiveDialog;
@@ -110,11 +111,17 @@ pub struct EditorScreen {
     overlays: OverlayHost<PanelKind>,
     /// A Set up wiki job is running; a second press does nothing.
     wiki_setup_running: bool,
+    /// What `llm.toml` said about the in-app agent at the last
+    /// [`availability::resolve`] (the screen opening, then each server status
+    /// change): a ready agent makes Ask available whatever the server's
+    /// status; a broken file makes it unavailable with the file's error.
+    ask_agent: AgentState,
 }
 
 impl EditorScreen {
     pub fn new(vault: Arc<NoteVault>, path: VaultPath, settings: SharedSettings) -> Self {
         let s = settings.read().expect("settings lock poisoned");
+        let llm_path = s.llm_path.clone();
         let kb = s.key_bindings.clone();
         let theme = s.get_theme();
         let footer = FooterBar::new();
@@ -150,23 +157,38 @@ impl EditorScreen {
         let rail_icons = icons.clone();
         let ask = AskCoordinator::new(settings.clone(), vault.clone());
         let session = NoteSession::new(vault.clone(), settings.clone(), path);
+        // The in-app agent needs no server: with `llm.toml` set up, ASK is
+        // there from the start. No RAG status has arrived yet.
+        let available = availability::resolve(
+            &vault,
+            &crate::rag::RagStatus::Disabled,
+            None,
+            &availability::LlmFile::read(llm_path.as_ref()),
+        );
+        let ask_agent = available.agent;
+        // SEM starts hidden, and so does ASK without the agent: no RAG status
+        // has arrived yet, so the server's search/LLM capability is unknown.
+        // The rail rebuilds when the first health probe lands (both are
+        // status-driven).
+        let mut panels = PanelSet::from_panels(
+            drawer,
+            editor,
+            rail_icons,
+            rail_kb,
+            Caps::default().with_agent(ask_agent),
+        );
+        // Until the first status lands, the composer says why Ask waits:
+        // the `llm.toml` error, or an AI provider to set up.
+        panels.set_ask_unavailable(available.reason);
+        if let Some(agent) = available.engine {
+            panels.set_ask_vault(vault.clone());
+            panels.set_ask_client(Some(agent));
+        }
         Self {
             settings,
             icons,
             theme,
-            // SEM and ASK both start hidden: no RAG status has arrived yet, so
-            // the server's search/LLM capability is unknown. The rail rebuilds
-            // when the first health probe lands (both are status-driven).
-            panels: PanelSet::from_panels(
-                drawer,
-                editor,
-                rail_icons,
-                rail_kb,
-                crate::components::activity_rail::RailCaps {
-                    semantic: false,
-                    ask: false,
-                },
-            ),
+            panels,
             doc_meta: crate::logic::doc_meta::DocMeta::new(vault.clone()),
             update: None,
             rag_status: crate::rag::RagStatus::Disabled,
@@ -182,6 +204,7 @@ impl EditorScreen {
             app_tx: None,
             overlays: OverlayHost::new(),
             wiki_setup_running: false,
+            ask_agent,
         }
     }
 }
@@ -1449,26 +1472,28 @@ impl EditorScreen {
     async fn handle_owned_message(&mut self, msg: AppMessage, tx: &AppTx) {
         match msg {
             AppMessage::RagStatus(status) => {
-                let was = Caps::from_status(self.rag_status);
+                let was = Caps::from_status(self.rag_status).with_agent(self.ask_agent);
                 self.rag_status = status;
+                // Who answers Ask is worked out again on every status: the
+                // server's, and `llm.toml` as it is now (an edited file takes
+                // effect here). The reason why Ask cannot answer follows too.
+                self.ask_agent = self
+                    .ask
+                    .refresh_capability(&mut self.panels, self.rag_status)
+                    .await;
                 // Both rail entries are live-status-driven: ASK on whether the
-                // server can answer questions, SEM on whether it can search.
+                // in-app agent or the server can answer questions, SEM on
+                // whether the server can search.
                 // Rebuild the rail when either flips (an active view
                 // stays put when its capability drops — only the rail entry
-                // goes). The Ask client only needs refreshing on the ASK flip.
-                let now = Caps::from_status(status);
-                let flip = Caps::changed(was, now);
-                if flip.any() {
+                // goes).
+                let now = Caps::from_status(status).with_agent(self.ask_agent);
+                if Caps::changed(was, now).any() {
                     let (kb, icons) = {
                         let s = self.settings.read().unwrap();
                         (s.key_bindings.clone(), s.icons())
                     };
                     self.panels.rebuild_rail(kb, icons, now);
-                }
-                if flip.ask {
-                    self.ask
-                        .refresh_capability(&mut self.panels, self.rag_status)
-                        .await;
                 }
             }
             AppMessage::ServerUpdate(latest) => self.server_update = latest,
@@ -1575,9 +1600,12 @@ impl EditorScreen {
                         self.rag_status,
                         crate::rag::rag_configured(&self.settings),
                     ),
-                    // ASK needs an LLM-configured server (the rail hides its
-                    // entry otherwise); gate every route the same way.
-                    DrawerView::Ask => rag_caps::ask_unavailable_message(self.rag_status),
+                    // ASK needs the in-app agent or an LLM-configured server
+                    // (the rail hides its entry otherwise); gate every route
+                    // the same way.
+                    DrawerView::Ask => {
+                        availability::ask_unavailable_message(self.rag_status, self.ask_agent)
+                    }
                     _ => None,
                 };
                 if let Some(msg) = unavailable {
@@ -1936,9 +1964,9 @@ impl EditorScreen {
     }
 
     /// Switch to the Ask workspace and drop the cursor on the composer (the
-    /// Ask shortcut / leader `a a`). The rail hides the ASK entry when the
-    /// server can't answer questions, so this shortcut is the only remaining
-    /// way in — hence the `llm_available` gate. The gate only
+    /// Ask shortcut / leader `a a`). The rail hides the ASK entry when
+    /// neither the in-app agent nor the server can answer questions, so this
+    /// shortcut is the only remaining way in — hence the gate. The gate only
     /// applies to that enter-from-outside path: when Ask is already showing,
     /// focusing the composer is ungated, matching the sibling `a n`/`a
     /// y`/`a s`/`a r` actions, which work fine on a degraded (capability-off)
@@ -1948,7 +1976,9 @@ impl EditorScreen {
             return;
         }
         if !self.panels.is_showing_ask() {
-            if let Some(msg) = rag_caps::ask_unavailable_message(self.rag_status) {
+            if let Some(msg) =
+                availability::ask_unavailable_message(self.rag_status, self.ask_agent)
+            {
                 tx.send(AppMessage::FlashMessage(msg.into())).ok();
                 return;
             }
@@ -2220,7 +2250,9 @@ impl EditorScreen {
             AskStep::Ingest => {
                 // The word, ready for its argument, in the question box with
                 // the keys, as `a a` leaves it. Nothing is sent.
-                if let Some(msg) = rag_caps::ask_unavailable_message(self.rag_status) {
+                if let Some(msg) =
+                    availability::ask_unavailable_message(self.rag_status, self.ask_agent)
+                {
                     tx.send(AppMessage::FlashMessage(msg.into())).ok();
                     return;
                 }
@@ -4300,13 +4332,16 @@ mod tests {
             "no client, no turn"
         );
 
-        screen.panels.ask_mut().set_client(Some(std::sync::Arc::new(
-            crate::server_client::RagClient::new(
-                "http://localhost:0".to_string(),
-                None,
-                "vault".to_string(),
-            ),
-        )));
+        screen
+            .panels
+            .ask_mut()
+            .set_client(Some(crate::ask::engine::AskEngine::Server(
+                std::sync::Arc::new(crate::server_client::RagClient::new(
+                    "http://localhost:0".to_string(),
+                    None,
+                    "vault".to_string(),
+                )),
+            )));
         screen.perform_ask_step(AskStep::Lint, &tx);
         let turn = screen.panels.ask().thread().selected().expect("a turn");
         assert_eq!(turn.question, "Lint wiki");
@@ -4366,12 +4401,44 @@ mod tests {
         let (mut screen, _, _, _dir) = test_screen().await;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         screen.perform_ask_step(AskStep::Ingest, &tx);
-        let want = rag_caps::ask_unavailable_message(screen.rag_status).unwrap();
+        let want =
+            availability::ask_unavailable_message(screen.rag_status, screen.ask_agent).unwrap();
         assert!(matches!(
             rx.try_recv(),
             Ok(AppMessage::FlashMessage(m)) if m == want
         ));
         assert_eq!(screen.panels.ask().composer_value(), "");
+    }
+
+    /// With no Ask, the composer says why, and the reason follows the
+    /// server: an AI provider to set up, then a server without a model.
+    #[tokio::test]
+    async fn the_ask_composer_reason_follows_the_status() {
+        let (mut screen, _, _, _dir) = test_screen().await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        assert_eq!(
+            screen.panels.ask().composer_title(),
+            availability::ASK_NEEDS_PROVIDER
+        );
+        screen
+            .handle_owned_message(AppMessage::RagStatus(crate::rag::RagStatus::Offline), &tx)
+            .await;
+        assert_eq!(
+            screen.panels.ask().composer_title(),
+            availability::ASK_NEEDS_PROVIDER
+        );
+        screen
+            .handle_owned_message(
+                AppMessage::RagStatus(crate::rag::RagStatus::Online {
+                    llm_available: false,
+                }),
+                &tx,
+            )
+            .await;
+        assert_eq!(
+            screen.panels.ask().composer_title(),
+            availability::ASK_SERVER_HAS_NO_LLM
+        );
     }
 
     /// New while a confirmed card runs is refused with the busy message:
@@ -4408,6 +4475,7 @@ mod tests {
                     result: Ok(("the answer".into(), vec![])),
                     actions: None,
                     review: Vec::new(),
+                    usage: None,
                 }),
                 &tx,
             )
@@ -4427,10 +4495,12 @@ mod tests {
         std::mem::forget(_dir);
         screen.open_drawer_view(DrawerView::Ask, &tx);
         let panel = screen.panels.ask_mut();
-        panel.set_client(Some(Arc::new(crate::server_client::RagClient::new(
-            "http://localhost:0".to_string(),
-            None,
-            "vault".to_string(),
+        panel.set_client(Some(crate::ask::engine::AskEngine::Server(Arc::new(
+            crate::server_client::RagClient::new(
+                "http://localhost:0".to_string(),
+                None,
+                "vault".to_string(),
+            ),
         ))));
         let thread = panel.thread_mut();
         let id = thread.ask_ingest_start("Ingest https://a.example/x".into());
@@ -4739,6 +4809,7 @@ mod tests {
                 result: Ok(("the answer".into(), vec![])),
                 actions: None,
                 review: Vec::new(),
+                usage: None,
             },
             &tx,
         );

@@ -21,7 +21,8 @@
 //!    untouched and the index is unchanged: clean abort.
 //! 5. *commit* — write the rewritten victims (concurrency-bounded) and rewrite
 //!    the renamed note's self-links at its new path (after a move, its other
-//!    relative links too, so they keep their targets).
+//!    relative links and the relative `resource` of each OKF source too, so
+//!    they keep their targets).
 //! 6. *index* — one atomic index operation: rename the source rows and update
 //!    each victim's chunks and links. If this fails, the filesystem is
 //!    consistent with the rename but the index is stale — the next sync pass
@@ -305,8 +306,15 @@ impl Prepared<'_> {
         // Self-links inside the renamed file, rewritten at its new location;
         // after a move its other relative links too, so they keep their
         // targets from the new folder.
+        // The relative `resource` of each OKF source is rewritten in the
+        // same save, so the one backup of the source covers both.
         let text = nfs::load_note(workspace_path, &to).await?;
-        let (updated, changed) = note::replace_note_links(&text, &from, &from, &to, &namesakes);
+        let (mut updated, mut changed) =
+            note::replace_note_links(&text, &from, &from, &to, &namesakes);
+        if let Some(moved) = crate::wiki_okf::move_sources(&updated, &from, &to) {
+            updated = moved;
+            changed = true;
+        }
         if changed {
             let (entry, written) = nfs::save_note(workspace_path, &to, &updated).await?;
             out.push((entry, written));
@@ -453,6 +461,48 @@ mod tests {
         assert!(f.ws.join("wiki").join("hive.md").exists());
         assert_eq!(f.text("/notes/day.md").await, "See [[/wiki/hive]].");
         assert!(!backups_dir(&f.ws).exists());
+    }
+
+    #[tokio::test]
+    async fn move_rewrites_the_relative_resources_of_the_moved_note() {
+        let f = Fixture::new().await;
+        let page = f
+            .note(
+                "/wiki/a.md",
+                "---\ntitle: A\nsources:\n  - resource: sources/x.md\n    id: x\n  - resource: https://e.com\n# kept\ntags: [a]\n---\n# A\n",
+            )
+            .await;
+
+        f.rename(true)
+            .rename(&page, &VaultPath::new("/wiki/bees/a.md"))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            f.text("/wiki/bees/a.md").await,
+            "---\ntitle: A\nsources:\n  - resource: \"../sources/x.md\"\n    id: \"x\"\n  - resource: \"https://e.com\"\n# kept\ntags: [a]\n---\n# A\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn move_leaves_sources_that_are_not_a_list_of_maps() {
+        let f = Fixture::new().await;
+        let texts = [
+            ("/wiki/a.md", "---\nsources: sources/x.md\n---\n# A\n"),
+            ("/wiki/b.md", "---\nsources:\n  - sources/x.md\n---\n# B\n"),
+            ("/wiki/c.md", "+++\nsources = \"sources/x.md\"\n+++\n# C\n"),
+            ("/wiki/d.md", "# D\n\nresource: sources/x.md\n"),
+            (
+                "/wiki/e.md",
+                "---\nsources:\n  - resource: /sources/x.md\n---\n# E\n",
+            ),
+        ];
+        for (path, text) in texts {
+            let page = f.note(path, text).await;
+            let to = VaultPath::new("/wiki/bees").append(&VaultPath::new(page.get_name()));
+            f.rename(false).rename(&page, &to).await.unwrap();
+            assert_eq!(f.text(&to.to_string()).await, text, "{path}");
+        }
     }
 
     fn backups_dir(ws: &SystemPath) -> std::path::PathBuf {

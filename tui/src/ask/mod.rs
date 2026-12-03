@@ -1,5 +1,9 @@
 pub mod actions;
+pub mod agent_input;
+pub mod agent_output;
+pub mod availability;
 pub mod citations;
+pub mod engine;
 pub mod ingest;
 pub mod jobs;
 pub mod lint;
@@ -7,12 +11,14 @@ pub mod locate;
 pub mod markdown;
 pub mod role;
 pub mod save;
+pub mod server_request;
 pub mod session;
 pub mod vault_context;
 pub mod wiki_check;
 
 use std::sync::Arc;
 
+use crate::agent::context::VaultContext;
 use crate::server_client::dto::ChunkResult;
 use kimun_core::NoteVault;
 use kimun_core::nfs::VaultPath;
@@ -20,7 +26,8 @@ use kimun_core::note::BREADCRUMB_SEP;
 
 pub use role::NoteRole;
 
-/// How many trailing `Done` turns feed conversation history sent to the server.
+/// How many trailing `Done` turns feed the conversation history sent to the
+/// Ask engine (the in-app agent or the server).
 const HISTORY_WINDOW: usize = 5;
 
 /// Human-readable joiner for a chunk's nested heading segments, replacing core's
@@ -78,6 +85,13 @@ impl AskSource {
     /// Whether this is a review row built by [`AskSource::review`].
     pub fn is_review(&self) -> bool {
         self.heading.is_empty() && self.text.is_empty() && self.score == 0.0
+    }
+
+    /// Whether the row shows a similarity score. A review row has none, and
+    /// neither has a passage of the in-app agent, which ranks by no
+    /// similarity (its score is 0).
+    pub fn shows_score(&self) -> bool {
+        !self.is_review() && self.score > 0.0
     }
 
     /// Build from a wire chunk at 0-based `position` in its list. The ordinal is
@@ -180,6 +194,9 @@ pub struct Turn {
     pub pending_ingest: Option<PendingIngest>,
     /// The note an ingest follow-up reads. A regenerate reads it again.
     pub ingest_path: Option<VaultPath>,
+    /// The tokens of the answer, for the usage line under it. Only an answer
+    /// of the in-app agent has them.
+    pub usage: Option<crate::agent::llm::Usage>,
 }
 
 /// What a turn with a first card remembers for the follow-up.
@@ -190,6 +207,12 @@ pub struct PendingIngest {
 }
 
 impl Turn {
+    /// The usage line under the answer: `<input> in · <output> out tokens`,
+    /// or `None` for an answer that reports no usage (the server's).
+    pub fn usage_line(&self) -> Option<String> {
+        self.usage.as_ref().map(agent_output::usage_line)
+    }
+
     /// Resolve a `[n]` citation to the source it addresses — matched by the
     /// source's `ordinal`, NOT its position in `sources`. This is the single
     /// seam every citation lookup goes through, so the pairing survives any
@@ -206,16 +229,13 @@ impl Turn {
 /// arrive at the same time build it once.
 #[derive(Default)]
 pub struct ContextSlot {
-    built: std::sync::Mutex<Arc<tokio::sync::OnceCell<Option<Arc<vault_context::BuiltContext>>>>>,
+    built: std::sync::Mutex<Arc<tokio::sync::OnceCell<Option<Arc<VaultContext>>>>>,
 }
 
 impl ContextSlot {
     /// The stored context. The first call builds it from `vault`, with
     /// [`vault_context::CHECK_LIMIT`] for the wiki check.
-    pub async fn get_or_build(
-        &self,
-        vault: &NoteVault,
-    ) -> Option<Arc<vault_context::BuiltContext>> {
+    pub async fn get_or_build(&self, vault: &NoteVault) -> Option<Arc<VaultContext>> {
         let cell = self.built.lock().expect("context slot poisoned").clone();
         cell.get_or_init(|| async {
             vault_context::build(vault, vault_context::CHECK_LIMIT)
@@ -272,6 +292,7 @@ impl Thread {
             ingest_start: false,
             pending_ingest: None,
             ingest_path: None,
+            usage: None,
         });
         self.selected = self.turns.len() - 1;
         id
@@ -406,6 +427,18 @@ impl Thread {
         true
     }
 
+    /// Record the tokens of the answer of turn `id`, once it is `Done`.
+    /// Returns `false` for a turn that is gone or not done.
+    pub fn set_usage(&mut self, id: u64, usage: Option<crate::agent::llm::Usage>) -> bool {
+        match self.turns.iter_mut().find(|t| t.id == id) {
+            Some(turn) if matches!(turn.status, TurnStatus::Done) => {
+                turn.usage = usage;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Record the outcome of the action group of turn `id`. Returns `false`
     /// for a turn that no longer exists or has no group.
     pub fn finish_actions(
@@ -494,6 +527,7 @@ impl Thread {
         let turn = self.turns.iter_mut().find(|t| t.id == id)?;
         turn.status = TurnStatus::Thinking;
         turn.actions = None;
+        turn.usage = None;
         Some((turn.question.clone(), turn.lint))
     }
 
@@ -674,6 +708,7 @@ mod tests {
             ingest_start: false,
             pending_ingest: None,
             ingest_path: None,
+            usage: None,
         }
     }
 

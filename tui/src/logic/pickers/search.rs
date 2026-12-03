@@ -7,7 +7,7 @@ use kimun_core::{NoteVault, strip_order_directive};
 
 use crate::logic::files::{FileListEntry, entry_order, format_journal_date};
 use crate::logic::list::{Emit, ResolvingRowSource, RowSource, Unresolvable};
-use crate::logic::query::QueryContext;
+use crate::logic::query::{QueryContext, search_failure};
 use crate::logic::sort::{
     SortField, SortOrder, directive_of_query, is_blank_property, property_key,
 };
@@ -103,13 +103,15 @@ impl RowSource<FileListEntry> for SearchNotesProvider {
                 .map(|(entry, content)| self.to_entry(entry, content))
                 .collect()
         } else {
-            self.vault
-                .search_notes(query)
-                .await
-                .unwrap_or_default()
-                .into_iter()
-                .map(|(entry, content)| self.to_entry(entry, content))
-                .collect()
+            match self.vault.search_notes(query).await {
+                Ok(found) => found
+                    .into_iter()
+                    .map(|(entry, content)| self.to_entry(entry, content))
+                    .collect(),
+                // A failed search (a broken `.kimun/synonyms.toml`) says why,
+                // instead of looking like no match.
+                Err(e) => return emit.fail(search_failure(&e)),
+            }
         };
         if sort_only {
             self.sort_recents(query, &mut entries).await;

@@ -6,11 +6,6 @@ pub mod config_print;
 mod info;
 pub mod prompts;
 mod results;
-mod semantic;
-mod sync;
-
-/// How long a health probe may take, shared with `kimun server`.
-pub(crate) use info::PROBE_TIMEOUT;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -60,41 +55,35 @@ pub struct ShowNoteParams {
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 pub struct SearchNotesParams {
-    /// Search query. Optional when a date range is given.
+    /// Search query. Optional when a date range is given. Give this or `queries`, never both.
     pub query: Option<String>,
+    /// 1 to 10 variants of one question, searched together and fused into one ranked list. Give this or `query`, never both. Not combined with a date range.
+    pub queries: Option<Vec<String>>,
     /// First day in range, YYYY-MM-DD (requires date_key)
     pub from: Option<String>,
     /// Last day in range, YYYY-MM-DD (requires date_key)
     pub to: Option<String>,
     /// Which date the range tests: `journal` (the date in a journal note's name) or a date property key. Use `property:journal` for a property literally named journal.
     pub date_key: Option<String>,
-    /// Most hits to return (default 20, max 100)
+    /// Most hits to return (default 20, max 100; max 40 with `queries`)
     pub limit: Option<u32>,
 }
 
-#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
-pub struct SemanticSearchParams {
-    /// What the notes should be about, in natural language. Required. For a date range with no query, use search_notes.
-    pub query: Option<String>,
-    /// First day in range, YYYY-MM-DD (requires date_key)
-    pub from: Option<String>,
-    /// Last day in range, YYYY-MM-DD (requires date_key)
-    pub to: Option<String>,
-    /// Which date the range tests: `journal` or a date property key.
-    pub date_key: Option<String>,
-    /// Only notes under this folder
-    pub folder: Option<String>,
-    /// Only notes carrying all of these tags
-    pub tags: Option<Vec<String>>,
-    /// Most hits to return (default 10, max 40)
-    pub limit: Option<u32>,
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct WriteCardParams {
+    /// The note the card describes
+    pub path: String,
+    /// The `source_hash` line from `show_note`, as it was when you read the note
+    pub source_hash: String,
+    /// The card, a JSON object: `summary` (text, at most 60 words), `keywords` (8 to 20 words that are not in the note, such as synonyms), `questions` (3 to 6 questions the note answers), `entities` (a list of `{"name": "...", "type": "person|project|organization|technology|place|other"}`), `note_type` (one of meeting, decision, idea, reference, howto, reflection, log, plan, todo, research, other), `dates` (a list of `YYYY-MM-DD`) and `language` (such as `en`). A note under 50 words may have fewer keywords and questions, at least one each.
+    pub card: serde_json::Value,
 }
 
 #[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 pub struct WikiInitParams {
-    /// Folder for the raw source notes (default: sources)
+    /// Folder for the raw source notes (default: sources inside the wiki folder, /wiki/sources)
     pub sources: Option<String>,
-    /// Folder for the wiki pages (default: wiki)
+    /// Folder for the wiki pages (default: /wiki)
     pub wiki: Option<String>,
 }
 
@@ -312,11 +301,6 @@ fn property_input(value: &serde_json::Value, kind: Option<&str>) -> Result<Prope
 #[derive(Clone)]
 pub struct KimunHandler {
     vault: Arc<NoteVault>,
-    /// Settings that tell `vault_info` about the server. Without them the
-    /// semantic search state is `none`.
-    settings: Option<crate::settings::SharedSettings>,
-    /// The config folder and system the server report reads. `None` means the real ones.
-    server_env: Option<info::ServerEnv>,
     /// The limits and switches for `wiki_clip`. Strict unless a test says otherwise.
     fetch_policy: crate::clip::FetchPolicy,
     // Read at runtime by the `#[tool_handler]` / `#[prompt_handler]` generated
@@ -387,67 +371,22 @@ impl KimunHandler {
         Self::from_shared(Arc::new(vault))
     }
 
-    /// A handler over a vault that another task also uses, such as the sync
-    /// loop in [`run`].
+    /// A handler over a vault that another task also uses.
     pub fn from_shared(vault: Arc<NoteVault>) -> Self {
         Self {
             vault,
-            settings: None,
-            server_env: None,
             fetch_policy: crate::clip::FetchPolicy::strict(),
             tool_router: Self::tool_router(),
             prompt_router: Self::prompt_router(),
         }
     }
 
-    /// Gives the handler the settings that `vault_info` reads the server from.
-    pub fn with_settings(mut self, settings: crate::settings::SharedSettings) -> Self {
-        self.settings = Some(settings);
-        self
-    }
-
-    /// Gives the handler a config folder and system for the server report, so a test does not
-    /// read the real home folder.
-    #[cfg(test)]
-    fn with_server_env(mut self, env: info::ServerEnv) -> Self {
-        self.server_env = Some(env);
-        self
-    }
-
     #[tool(
-        description = "Report today's date (local), the date keys the search tools accept as date_key, whether semantic_search is available, and whether the vault is a wiki: when it is, the reply names the wiki folders, the log note, the schema note and the required properties. Call it before a dated search, and read the schema note before you write wiki pages."
+        description = "Report today's date (local), the date keys the search tools accept as date_key, and whether the vault is a wiki: when it is, the reply names the wiki folders, the log note, the schema note and the required properties. Call it before a dated search, and read the schema note before you write wiki pages."
     )]
     async fn vault_info(&self) -> Result<CallToolResult, McpError> {
-        match info::render(
-            &self.vault,
-            self.settings.as_ref(),
-            self.server_env.as_ref(),
-        )
-        .await
-        {
+        match info::render(&self.vault).await {
             Ok(text) => Ok(CallToolResult::success(vec![Content::text(text)])),
-            Err(e) => vault_err(e),
-        }
-    }
-
-    #[tool(
-        description = "Search notes by meaning, using the Kimun server's embeddings. Needs a configured server (see vault_info). Use it for questions about meaning or topic, when you do not know the exact words. For exact words, names, tags, links and properties, use search_notes. A query is required. For a date range with no query, use search_notes, which lists every note in the range newest first. Optional filters: from and/or to (YYYY-MM-DD, inclusive) with date_key (`journal` or a date property key), folder, and tags (a note must carry all of them). limit sets the most hits (default 10, max 40). Each hit shows `path — title`, then date, score, rank and the best matching chunk of text."
-    )]
-    async fn semantic_search(
-        &self,
-        Parameters(p): Parameters<SemanticSearchParams>,
-    ) -> Result<CallToolResult, McpError> {
-        match semantic::run(
-            &self.vault,
-            self.settings.as_ref(),
-            p,
-            semantic::TIMEOUT,
-            semantic::PROBE_TIMEOUT,
-            self.server_env.as_ref(),
-        )
-        .await
-        {
-            Ok(r) => Ok(r),
             Err(e) => vault_err(e),
         }
     }
@@ -463,8 +402,16 @@ impl KimunHandler {
         self
     }
 
+    /// Refreshes the wiki index files after a write. A failure is logged and
+    /// never changes the result of the tool that wrote.
+    async fn after_write(&self, paths: &[VaultPath]) {
+        if let Err(e) = self.vault.wiki_refresh_index(paths).await {
+            log::warn!("could not refresh the wiki index: {e}");
+        }
+    }
+
     #[tool(
-        description = "Set up a wiki in this vault: the declaration file, the sources folder, the wiki folder, and the schema and log notes. Call it first, before the other wiki tools. Anything that already exists is kept, so a second call changes nothing. Optional: sources and wiki name the two folders (defaults: sources and wiki).",
+        description = "Set up a wiki in this vault: the declaration file, the sources folder (inside the wiki folder), the wiki folder, and the schema and log notes. Call it first, before the other wiki tools. Anything that already exists is kept, so a second call changes nothing. Optional: sources and wiki name the two folders (defaults: /wiki/sources and /wiki).",
         annotations(destructive_hint = false)
     )]
     async fn wiki_init(
@@ -497,7 +444,7 @@ impl KimunHandler {
     }
 
     #[tool(
-        description = "List the wiki pages with their title, type and summary, one per line. Needs a declared wiki: call wiki_init first. limit sets the most pages (default 200). When the wiki has more pages than limit and the pages fall into two or more groups (a group is a folder under the wiki folder; the pages at the top of the wiki count as one group), the result is an overview instead: one line per group with its page count and its summary or first titles. Call again with group set to a folder from the overview to list that group's pages. When the pages form one group only, the result is the first limit pages. Whenever pages are left out of a list, the last line says how many are shown, as \"N of M pages shown\".",
+        description = "List the wiki pages with their title, type and description, one per line. Needs a declared wiki: call wiki_init first. limit sets the most pages (default 200). When the wiki has more pages than limit and the pages fall into two or more groups (a group is a folder under the wiki folder; the pages at the top of the wiki count as one group), the result is an overview instead: one line per group with its page count and its description or first titles. Call again with group set to a folder from the overview to list that group's pages. When the pages form one group only, the result is the first limit pages. Whenever pages are left out of a list, the last line says how many are shown, as \"N of M pages shown\".",
         annotations(read_only_hint = true)
     )]
     async fn wiki_catalogue(
@@ -531,6 +478,19 @@ impl KimunHandler {
     }
 
     #[tool(
+        description = "Rewrite the index.md files of the wiki from its pages. Needs a wiki declaration.",
+        annotations(destructive_hint = false)
+    )]
+    async fn wiki_index(&self) -> Result<CallToolResult, McpError> {
+        match self.vault.wiki_index().await {
+            Ok(report) => Ok(CallToolResult::success(vec![Content::text(
+                super::wiki::index_text(&report),
+            )])),
+            Err(e) => vault_err(e),
+        }
+    }
+
+    #[tool(
         description = "Fetch a web page and save it as a source note in the wiki. Needs a declared wiki (call wiki_init first) and an https address. Pages on private or local networks are refused. The reply gives the note path and the page title.",
         annotations(open_world_hint = true, destructive_hint = false)
     )]
@@ -558,10 +518,13 @@ impl KimunHandler {
     ) -> Result<CallToolResult, McpError> {
         let vault_path = Self::resolve_path(&p.path);
         match self.vault.create_note(&vault_path, &p.content).await {
-            Ok(_) => Ok(CallToolResult::success(vec![Content::text(format!(
-                "Note created: {}",
-                vault_path
-            ))])),
+            Ok(_) => {
+                self.after_write(std::slice::from_ref(&vault_path)).await;
+                Ok(CallToolResult::success(vec![Content::text(format!(
+                    "Note created: {}",
+                    vault_path
+                ))]))
+            }
             Err(e) => vault_err(e),
         }
     }
@@ -579,6 +542,7 @@ impl KimunHandler {
         {
             return vault_err(e);
         }
+        self.after_write(std::slice::from_ref(&vault_path)).await;
         Ok(CallToolResult::success(vec![Content::text(format!(
             "Note saved: {}",
             vault_path
@@ -586,7 +550,7 @@ impl KimunHandler {
     }
 
     #[tool(
-        description = "Replace a note's entire content with new markdown. The previous content is backed up first. Destructive.",
+        description = "Replace a note's entire content with new markdown. The previous content is backed up first. Destructive. Never include a `source_hash:` line from show_note: it is metadata, not part of the note.",
         annotations(destructive_hint = true)
     )]
     async fn overwrite_note(
@@ -600,10 +564,13 @@ impl KimunHandler {
             )]));
         }
         match self.vault.save_note(&vault_path, &p.content).await {
-            Ok(_) => Ok(CallToolResult::success(vec![Content::text(format!(
-                "Note saved: {}",
-                vault_path
-            ))])),
+            Ok(_) => {
+                self.after_write(std::slice::from_ref(&vault_path)).await;
+                Ok(CallToolResult::success(vec![Content::text(format!(
+                    "Note saved: {}",
+                    vault_path
+                ))]))
+            }
             Err(e) => vault_err(e),
         }
     }
@@ -639,10 +606,13 @@ impl KimunHandler {
             .replace_in_note(&vault_path, &p.old, &p.new, all, regex)
             .await
         {
-            Ok(n) => Ok(CallToolResult::success(vec![Content::text(format!(
-                "Replaced {} occurrence(s) in {}",
-                n, vault_path
-            ))])),
+            Ok(n) => {
+                self.after_write(std::slice::from_ref(&vault_path)).await;
+                Ok(CallToolResult::success(vec![Content::text(format!(
+                    "Replaced {} occurrence(s) in {}",
+                    n, vault_path
+                ))]))
+            }
             Err(e) => vault_err(e),
         }
     }
@@ -657,10 +627,13 @@ impl KimunHandler {
     ) -> Result<CallToolResult, McpError> {
         let vault_path = Self::resolve_path(&p.path);
         match self.vault.delete_note(&vault_path).await {
-            Ok(()) => Ok(CallToolResult::success(vec![Content::text(format!(
-                "Note deleted: {}",
-                vault_path
-            ))])),
+            Ok(()) => {
+                self.after_write(std::slice::from_ref(&vault_path)).await;
+                Ok(CallToolResult::success(vec![Content::text(format!(
+                    "Note deleted: {}",
+                    vault_path
+                ))]))
+            }
             Err(e) => vault_err(e),
         }
     }
@@ -713,13 +686,16 @@ impl KimunHandler {
             .set_property_from_input(&vault_path, &p.key, &input, format)
             .await
         {
-            Ok(value) => Ok(CallToolResult::success(vec![Content::text(format!(
-                "Set {} = {} ({}) in {}",
-                p.key,
-                value,
-                value.kind(),
-                vault_path
-            ))])),
+            Ok(value) => {
+                self.after_write(std::slice::from_ref(&vault_path)).await;
+                Ok(CallToolResult::success(vec![Content::text(format!(
+                    "Set {} = {} ({}) in {}",
+                    p.key,
+                    value,
+                    value.kind(),
+                    vault_path
+                ))]))
+            }
             Err(e) => vault_err(e),
         }
     }
@@ -734,10 +710,13 @@ impl KimunHandler {
     ) -> Result<CallToolResult, McpError> {
         let vault_path = Self::resolve_path(&p.path);
         match self.vault.remove_property(&vault_path, &p.key).await {
-            Ok(true) => Ok(CallToolResult::success(vec![Content::text(format!(
-                "Removed {} from {}",
-                p.key, vault_path
-            ))])),
+            Ok(true) => {
+                self.after_write(std::slice::from_ref(&vault_path)).await;
+                Ok(CallToolResult::success(vec![Content::text(format!(
+                    "Removed {} from {}",
+                    p.key, vault_path
+                ))]))
+            }
             Ok(false) => Ok(CallToolResult::success(vec![Content::text(format!(
                 "No property '{}' in {}",
                 p.key, vault_path
@@ -746,27 +725,78 @@ impl KimunHandler {
         }
     }
 
-    #[tool(description = "Return the full markdown content of a note.")]
+    #[tool(
+        description = "Return the full markdown content of a note. The first line, `source_hash: <hex>`, identifies this version of the note. Pass it to write_card. That line is metadata, not part of the note: never write it back into a note."
+    )]
     async fn show_note(
         &self,
         Parameters(p): Parameters<ShowNoteParams>,
     ) -> Result<CallToolResult, McpError> {
         let vault_path = Self::resolve_path(&p.path);
-        match self.vault.get_note_text(&vault_path).await {
-            Ok(text) => Ok(CallToolResult::success(vec![Content::text(text)])),
-            Err(e) => vault_err(e),
+        let text = match self.vault.get_note_text(&vault_path).await {
+            Ok(text) => text,
+            Err(e) => return vault_err(e),
+        };
+        let hash = match self.vault.note_source_hash(&vault_path).await {
+            Ok(hash) => hash,
+            Err(e) => return vault_err(e),
+        };
+        Ok(CallToolResult::success(vec![Content::text(format!(
+            "source_hash: {hash}\n\n{text}"
+        ))]))
+    }
+
+    #[tool(
+        description = "Save a card for a note: a summary, keywords, questions and entities that make the note easier to find by meaning. Write one after you read a note that has no card. Take source_hash from the first line of show_note, taken when you read the note. If the note changed since, the call is refused: read it again. The card is a JSON object (see its schema). Keywords should be words the note does not use, such as synonyms and broader terms. If the reply says card writing is turned off, stop calling this tool for the rest of the session.",
+        annotations(destructive_hint = false)
+    )]
+    async fn write_card(
+        &self,
+        Parameters(p): Parameters<WriteCardParams>,
+    ) -> Result<CallToolResult, McpError> {
+        use crate::agent::tools::card_error_text;
+        let tool_error = |msg: String| Ok(CallToolResult::error(vec![Content::text(msg)]));
+        let card: kimun_core::Card = match serde_json::from_value(p.card) {
+            Ok(card) => card,
+            Err(e) => return tool_error(format!("The card does not match the schema: {e}")),
+        };
+        let path = Self::resolve_path(&p.path);
+        let stamp = kimun_core::CardStamp {
+            model: "harness".to_string(),
+            generated_by: "kimun:mcp".to_string(),
+        };
+        match self
+            .vault
+            .write_card(&path, p.source_hash.trim(), card, stamp)
+            .await
+        {
+            Ok(()) => Ok(CallToolResult::success(vec![Content::text(format!(
+                "Card saved for {path}."
+            ))])),
+            Err(e) => tool_error(card_error_text(&e)),
         }
     }
 
     #[tool(
-        description = "Search notes by query. Supports =name (or name:name) to match by note name, @heading (or in:heading), /path prefix, #label (or lb:label) for hashtag-derived labels, <note (or lk:note) for notes that link to the given note (its backlinks), >note (or fwd:note) for the notes the given note links to (its forward links), %key<op>value (or prop:key<op>value) for frontmatter properties with op one of = != < <= > >= (e.g. %status=done, %priority>=2, %due<2024-04-01; numbers compare numerically, dates chronologically, on a list = means contains; quote values or keys with spaces: %status=\"in progress\", %\"due date\"<2024-04-01; * is a wildcard with = and !=: %status=d*) or a bare %key for notes that have the property at all, ^%key (or or:prop:key; ^%\"due date\" for a key with spaces) to sort by a property (-^%key descending; notes without it last), and - prefix for exclusion (e.g. -term, -#label, -lb:label, -=name, -@heading, -/path, -<note, -lk:note, ->note, -fwd:note, -%key, -%key=value). The link filters match by note name (the .md extension is optional, case-insensitive); a bare name matches a linked note in any folder, a path like <dir/note disambiguates, and * wildcards are allowed (<proj*). Labels (#label) come from hashtags in note body text and from the frontmatter `tags` property (a list, or one string) — hashtags written inside frontmatter, fenced code blocks, inline code, HTML, markdown link bodies, and [[wikilinks]] are not indexed. Inline label names are ASCII [A-Za-z0-9_]+; all labels are matched case-insensitively. Long queries are truncated at 8 KB. Optional date range: from and/or to (YYYY-MM-DD, inclusive) with date_key (`journal` for the date in a journal note's name, or a date property key; `property:journal` for a property literally named journal). With a range and no query, notes in range are listed newest first; with a query, in relevance order. Give a query, a range, or both. limit sets the most hits returned (default 20, max 100). Each hit shows `path — title`, then its dates, tags, link counts and a snippet. For questions about meaning or topic, try semantic_search first when a Kimun server is available."
+        description = "Search notes by query. Supports =name (or name:name) to match by note name, @heading (or in:heading), /path prefix, #label (or lb:label) for hashtag-derived labels, <note (or lk:note) for notes that link to the given note (its backlinks), >note (or fwd:note) for the notes the given note links to (its forward links), %key<op>value (or prop:key<op>value) for frontmatter properties with op one of = != < <= > >= (e.g. %status=done, %priority>=2, %due<2024-04-01; numbers compare numerically, dates chronologically, on a list = means contains; quote values or keys with spaces: %status=\"in progress\", %\"due date\"<2024-04-01; * is a wildcard with = and !=: %status=d*) or a bare %key for notes that have the property at all, ^%key (or or:prop:key; ^%\"due date\" for a key with spaces) to sort by a property (-^%key descending; notes without it last), and - prefix for exclusion (e.g. -term, -#label, -lb:label, -=name, -@heading, -/path, -<note, -lk:note, ->note, -fwd:note, -%key, -%key=value). The link filters match by note name (the .md extension is optional, case-insensitive); a bare name matches a linked note in any folder, a path like <dir/note disambiguates, and * wildcards are allowed (<proj*). Labels (#label) come from hashtags in note body text and from the frontmatter `tags` property (a list, or one string) — hashtags written inside frontmatter, fenced code blocks, inline code, HTML, markdown link bodies, and [[wikilinks]] are not indexed. Inline label names are ASCII [A-Za-z0-9_]+; all labels are matched case-insensitively. Long queries are truncated at 8 KB. Optional date range: from and/or to (YYYY-MM-DD, inclusive) with date_key (`journal` for the date in a journal note's name, or a date property key; `property:journal` for a property literally named journal). With a range and no query, notes in range are listed newest first; with a query, in relevance order. Give a query, a range, or both. limit sets the most hits returned (default 20, max 100). Each hit shows `path — title`, then its dates, tags, link counts and a snippet. With `query`, results come in relevance order (best match of the words, with stems and synonyms). For a question about meaning or topic, give `queries` instead: 4 to 10 short variants of the question (1 to 10 allowed), each 2 to 6 words, with synonyms, broader and narrower terms, answer-shaped phrases, entity names and other languages the vault uses. The variants are searched together and merged into one list; each hit adds `matched_by` (the lists that found it: `q1` is the first variant) and the note's card summary when it has one. A first line `weak: true` means the evidence is thin: search again with different variants. Give `query` or `queries`, never both; `queries` does not take a date range, and its limit is at most 40."
     )]
     async fn search_notes(
         &self,
         Parameters(p): Parameters<SearchNotesParams>,
     ) -> Result<CallToolResult, McpError> {
         let tool_error = |msg: String| Ok(CallToolResult::error(vec![Content::text(msg)]));
-        let query = p.query.as_deref().map(str::trim).unwrap_or("");
+        let query = results::present(p.query.as_deref()).unwrap_or("");
+        // Some agent apps fill an optional list with `[]`: that means not set.
+        let queries = p.queries.as_deref().filter(|q| !q.is_empty());
+        if !query.is_empty() && queries.is_some() {
+            return tool_error(
+                "Give either query or queries, not both. Use queries for several variants of one question."
+                    .to_string(),
+            );
+        }
+        if let Some(queries) = queries {
+            return self.search_fused_tool(queries, &p).await;
+        }
         let range = match results::resolve_range(
             &self.vault,
             p.from.as_deref(),
@@ -817,6 +847,77 @@ impl KimunHandler {
         let mut text = hits.join("\n");
         if total > cap {
             text.push_str(&format!("\n(showing {cap} of {total} results)"));
+        }
+        Ok(CallToolResult::success(vec![Content::text(text)]))
+    }
+
+    /// The `queries` form of `search_notes`: one fused, ranked list.
+    async fn search_fused_tool(
+        &self,
+        queries: &[String],
+        p: &SearchNotesParams,
+    ) -> Result<CallToolResult, McpError> {
+        let tool_error = |msg: String| Ok(CallToolResult::error(vec![Content::text(msg)]));
+        if let Err(msg) = crate::agent::tools::check_queries(queries) {
+            return tool_error(msg);
+        }
+        let queries: Vec<String> = queries.iter().map(|q| q.trim().to_string()).collect();
+        if results::present(p.from.as_deref()).is_some()
+            || results::present(p.to.as_deref()).is_some()
+            || results::present(p.date_key.as_deref()).is_some()
+        {
+            return tool_error(
+                "A date range works with query, not with queries. Search with query and a date range, or use queries alone."
+                    .to_string(),
+            );
+        }
+        let cap = (p.limit.map(|l| l as usize).unwrap_or(results::DEFAULT_HITS))
+            .clamp(1, results::MAX_FUSED_HITS);
+        let fused = match self.vault.search_fused(&queries, cap).await {
+            Ok(r) => r,
+            Err(e) => return vault_err(e),
+        };
+        if fused.hits.is_empty() {
+            return Ok(CallToolResult::success(vec![Content::text(
+                "No results found.",
+            )]));
+        }
+        let mut hits = Vec::new();
+        for found in &fused.hits {
+            let mut hit = match results::build_hit(
+                &self.vault,
+                &found.entry.path,
+                &found.content.title,
+            )
+            .await
+            {
+                Ok(hit) => hit,
+                Err(e) => return vault_err(e),
+            };
+            hit.matched_by = found
+                .matched_by
+                .iter()
+                .map(|&i| crate::agent::tools::matched_label(i, queries.len()))
+                .collect();
+            // The agent's search and FIND read the same card description, so a
+            // wiki page shows its `description` property.
+            hit.card = crate::agent::tools::card_summary(&self.vault, &found.entry.path)
+                .await
+                .map(|summary| results::cap_chars(&summary, 600));
+            hits.push(results::render_hit(&hit));
+        }
+        let mut text = String::new();
+        if let Some(line) = crate::agent::tools::weak_line(fused.weak, queries.len()) {
+            text.push_str(line);
+            text.push('\n');
+        }
+        text.push_str(&hits.join("\n"));
+        if fused.total_hits > fused.hits.len() {
+            text.push_str(&format!(
+                "\n(showing {} of {} results)",
+                fused.hits.len(),
+                fused.total_hits
+            ));
         }
         Ok(CallToolResult::success(vec![Content::text(text)]))
     }
@@ -893,6 +994,7 @@ impl KimunHandler {
         {
             return vault_err(e);
         }
+        self.after_write(std::slice::from_ref(&vault_path)).await;
 
         Ok(CallToolResult::success(vec![Content::text(format!(
             "Note saved: {}",
@@ -1030,10 +1132,13 @@ impl KimunHandler {
             .absolute();
 
         match self.vault.rename_note(&from, &to).await {
-            Ok(()) => Ok(CallToolResult::success(vec![Content::text(format!(
-                "Note renamed: {} → {}",
-                from, to
-            ))])),
+            Ok(()) => {
+                self.after_write(&[from.clone(), to.clone()]).await;
+                Ok(CallToolResult::success(vec![Content::text(format!(
+                    "Note renamed: {} → {}",
+                    from, to
+                ))]))
+            }
             Err(e) => rename_err(e, &from, &to),
         }
     }
@@ -1049,10 +1154,13 @@ impl KimunHandler {
         let to = Self::resolve_path(&p.new_path);
 
         match self.vault.rename_note(&from, &to).await {
-            Ok(()) => Ok(CallToolResult::success(vec![Content::text(format!(
-                "Note moved: {} → {}",
-                from, to
-            ))])),
+            Ok(()) => {
+                self.after_write(&[from.clone(), to.clone()]).await;
+                Ok(CallToolResult::success(vec![Content::text(format!(
+                    "Note moved: {} → {}",
+                    from, to
+                ))]))
+            }
             Err(e) => rename_err(e, &from, &to),
         }
     }
@@ -1070,10 +1178,13 @@ impl KimunHandler {
             )]));
         }
         match self.vault.quick_note(&p.content).await {
-            Ok(details) => Ok(CallToolResult::success(vec![Content::text(format!(
-                "Note saved: {}",
-                details.path
-            ))])),
+            Ok(details) => {
+                self.after_write(std::slice::from_ref(&details.path)).await;
+                Ok(CallToolResult::success(vec![Content::text(format!(
+                    "Note saved: {}",
+                    details.path
+                ))]))
+            }
             Err(e) => Err(McpError::internal_error(e.to_string(), None)),
         }
     }
@@ -1225,21 +1336,10 @@ impl ServerHandler for KimunHandler {
 
 pub async fn run(config_path: Option<PathBuf>) -> Result<()> {
     use crate::cli::helpers::create_and_init_vault_with_settings;
-    let (vault, settings, _) = create_and_init_vault_with_settings(config_path).await?;
-    let vault = Arc::new(vault);
-    let settings: crate::settings::SharedSettings = Arc::new(std::sync::RwLock::new(settings));
-
-    // Notes written through the tools reach the Kimun server, when one is
-    // configured, the same way they do from the apps.
-    let sync_task = sync::spawn(vault.clone(), &settings);
-    let handler = KimunHandler::from_shared(vault.clone()).with_settings(settings.clone());
+    let (vault, _settings, _) = create_and_init_vault_with_settings(config_path).await?;
+    let handler = KimunHandler::from_shared(Arc::new(vault));
     let service = handler.serve(stdio()).await.map_err(|e| eyre!("{e}"))?;
     let served = service.waiting().await;
-
-    if let Some(task) = sync_task {
-        task.abort();
-    }
-    sync::flush_once(&vault, &settings).await;
     served.map_err(|e| eyre!("{e}"))?;
     Ok(())
 }
@@ -1269,27 +1369,26 @@ mod tests {
     }
 
     #[test]
-    fn full_guidance_has_the_server_rule_and_the_older_binary_line() {
-        assert!(GUIDANCE.contains("## When the server is missing"));
-        assert!(GUIDANCE.contains("Once per session"));
-        assert!(GUIDANCE.contains("Never run the command yourself"));
+    fn full_guidance_teaches_queries_and_cards_and_has_the_older_binary_line() {
+        assert!(!GUIDANCE.contains("semantic_search"));
+        assert!(GUIDANCE.contains("## Writing the variants"));
+        assert!(GUIDANCE.contains("`write_card`"));
+        assert!(GUIDANCE.contains("card writing is turned off"));
         assert!(GUIDANCE.contains("search_notes"));
         let line = GUIDANCE
             .lines()
             .find(|l| l.contains("older than this method"))
             .expect("older-binary line");
         assert!(line.contains("vault_info"));
-        assert!(line.contains("semantic_search"));
+        assert!(line.contains("queries"));
         assert!(line.contains("update Kimün"));
     }
 
     #[test]
     fn short_block_does_not_mention_the_server_rule() {
         let short = short_guidance(GUIDANCE);
-        assert!(!short.contains("## When the server is missing"));
-        assert!(!short.contains("Once per session"));
+        assert!(!short.contains("## When the tools are missing"));
         assert!(!short.contains("older than this method"));
-        assert!(!short.contains("Never run the command yourself"));
     }
 
     #[tokio::test]
@@ -1312,7 +1411,7 @@ mod tests {
     }
 
     /// A handler over a vault with source protection on and a wiki declared.
-    /// `/sources/a` exists and is protected.
+    /// `/wiki/sources/a` exists and is protected.
     async fn make_protected_handler() -> (KimunHandler, TempDir) {
         let dir = TempDir::new().unwrap();
         let vault = NoteVault::new(
@@ -1326,7 +1425,10 @@ mod tests {
             .await
             .unwrap();
         vault
-            .create_note(&VaultPath::note_path_from("/sources/a"), "# A\n\nraw text")
+            .create_note(
+                &VaultPath::note_path_from("/wiki/sources/a"),
+                "# A\n\nraw text",
+            )
             .await
             .unwrap();
         (KimunHandler::new(vault), dir)
@@ -1337,7 +1439,7 @@ mod tests {
         let (handler, _dir) = make_protected_handler().await;
         let result = handler
             .append_note(Parameters(AppendNoteParams {
-                path: "/sources/a".to_string(),
+                path: "/wiki/sources/a".to_string(),
                 content: "more".to_string(),
             }))
             .await
@@ -1351,7 +1453,7 @@ mod tests {
         let (handler, _dir) = make_protected_handler().await;
         let result = handler
             .rename_note(Parameters(RenameNoteParams {
-                path: "/sources/a".to_string(),
+                path: "/wiki/sources/a".to_string(),
                 new_name: "b".to_string(),
             }))
             .await
@@ -1367,7 +1469,7 @@ mod tests {
         let (handler, _dir) = make_protected_handler().await;
         let result = handler
             .move_note(Parameters(MoveNoteParams {
-                path: "/sources/a".to_string(),
+                path: "/wiki/sources/a".to_string(),
                 new_path: "/elsewhere/a".to_string(),
             }))
             .await
@@ -1391,7 +1493,7 @@ mod tests {
         handler
             .vault
             .create_note(
-                &VaultPath::note_path_from("/sources/linker"),
+                &VaultPath::note_path_from("/wiki/sources/linker"),
                 "# Linker\n\nsee [[page]]",
             )
             .await
@@ -1510,8 +1612,10 @@ mod tests {
                 .and_then(|t| t.description.as_ref().map(|d| d.to_string()))
                 .unwrap_or_else(|| panic!("no tool {name}"))
         };
-        assert!(desc("semantic_search").contains("search_notes"));
-        assert!(desc("search_notes").contains("semantic_search"));
+        assert!(desc("search_notes").contains("queries"));
+        assert!(desc("write_card").contains("show_note"));
+        assert!(desc("show_note").contains("write_card"));
+        assert!(!tools.iter().any(|t| t.name == "semantic_search"));
     }
 
     #[test]
@@ -1927,6 +2031,236 @@ mod tests {
             "search result did not include 'alpha/one': {}",
             result_text(&result)
         );
+    }
+
+    async fn note_with(handler: &KimunHandler, path: &str, content: &str) {
+        handler
+            .create_note(Parameters(CreateNoteParams {
+                path: path.to_string(),
+                content: content.to_string(),
+            }))
+            .await
+            .unwrap();
+    }
+
+    fn sample_card_json() -> serde_json::Value {
+        serde_json::json!({
+            "summary": "How the service lost messages under load.",
+            "keywords": ["backpressure", "queue"],
+            "questions": ["Why were messages lost?"],
+            "entities": [{"name": "Kafka", "type": "technology"}],
+            "note_type": "reference",
+            "dates": [],
+            "language": "en"
+        })
+    }
+
+    async fn source_hash_of_note(handler: &KimunHandler, path: &str) -> String {
+        let shown = handler
+            .show_note(Parameters(ShowNoteParams {
+                path: path.to_string(),
+            }))
+            .await
+            .unwrap();
+        plain_text(&shown)
+            .lines()
+            .next()
+            .unwrap()
+            .strip_prefix("source_hash: ")
+            .unwrap()
+            .to_string()
+    }
+
+    #[tokio::test]
+    async fn mcp_matched_by_uses_query_labels() {
+        let (handler, _dir) = make_handler().await;
+        note_with(&handler, "a/one", "# One\n\nthe zebrafish swims upstream").await;
+        note_with(&handler, "a/two", "# Two\n\nnothing relevant here").await;
+        let result = handler
+            .search_notes(Parameters(SearchNotesParams {
+                queries: Some(vec!["zebrafish".to_string(), "upstream".to_string()]),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        let text = plain_text(&result);
+        assert!(is_success(&result), "{text}");
+        assert!(text.contains("a/one"), "{text}");
+        assert!(!text.contains("a/two"), "{text}");
+        assert!(text.contains("  matched_by: q1, q2"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn search_notes_with_queries_shows_the_card_summary() {
+        let (handler, _dir) = make_handler().await;
+        note_with(&handler, "a/one", "# One\n\nthe zebrafish swims upstream").await;
+        let hash = source_hash_of_note(&handler, "a/one").await;
+        let saved = handler
+            .write_card(Parameters(WriteCardParams {
+                path: "a/one".to_string(),
+                source_hash: hash,
+                card: sample_card_json(),
+            }))
+            .await
+            .unwrap();
+        assert!(is_success(&saved), "{}", plain_text(&saved));
+        let result = handler
+            .search_notes(Parameters(SearchNotesParams {
+                queries: Some(vec!["zebrafish".to_string()]),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        let text = plain_text(&result);
+        assert!(
+            text.contains("  card: How the service lost messages under load."),
+            "{text}"
+        );
+        assert!(!text.contains("snippet:"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn search_notes_with_queries_shows_a_wiki_page_description() {
+        let (handler, _dir) = make_handler().await;
+        // A wiki page has no card file: its card is the `description` property.
+        note_with(
+            &handler,
+            "wiki/zebrafish",
+            "---\ndescription: How zebrafish  swim\n  upstream.\n---\n# Zebrafish\n\nthe zebrafish swims upstream",
+        )
+        .await;
+        let result = handler
+            .search_notes(Parameters(SearchNotesParams {
+                queries: Some(vec!["zebrafish".to_string()]),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        let text = plain_text(&result);
+        assert!(
+            text.contains("  card: How zebrafish swim upstream."),
+            "{text}"
+        );
+        assert!(!text.contains("snippet:"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn search_notes_rejects_query_and_queries_together() {
+        let (handler, _dir) = make_handler().await;
+        let result = handler
+            .search_notes(Parameters(SearchNotesParams {
+                query: Some("alpha".to_string()),
+                queries: Some(vec!["beta".to_string()]),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        assert!(!is_success(&result));
+        assert!(plain_text(&result).contains("either query or queries"));
+    }
+
+    #[tokio::test]
+    async fn search_notes_rejects_too_many_queries() {
+        let (handler, _dir) = make_handler().await;
+        let result = handler
+            .search_notes(Parameters(SearchNotesParams {
+                queries: Some((0..11).map(|i| format!("word{i}")).collect()),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        assert!(!is_success(&result));
+        assert!(plain_text(&result).contains("1 to 10"));
+    }
+
+    #[tokio::test]
+    async fn write_card_tool_refuses_stale_hash() {
+        let (handler, _dir) = make_handler().await;
+        note_with(&handler, "a/one", "# One\n\nthe zebrafish swims upstream").await;
+        let result = handler
+            .write_card(Parameters(WriteCardParams {
+                path: "a/one".to_string(),
+                source_hash: "0000000000000000".to_string(),
+                card: sample_card_json(),
+            }))
+            .await
+            .unwrap();
+        assert!(!is_success(&result));
+        assert_eq!(
+            plain_text(&result),
+            "The note changed since you read it; read it again and retry."
+        );
+    }
+
+    #[tokio::test]
+    async fn write_card_tool_reports_switch_off() {
+        let (handler, dir) = make_handler().await;
+        note_with(&handler, "a/one", "# One\n\nthe zebrafish swims upstream").await;
+        let hash = source_hash_of_note(&handler, "a/one").await;
+        std::fs::create_dir_all(dir.path().join(".kimun")).unwrap();
+        std::fs::write(
+            dir.path().join(".kimun").join("retrieval.toml"),
+            "write_cards = false\n",
+        )
+        .unwrap();
+        let result = handler
+            .write_card(Parameters(WriteCardParams {
+                path: "a/one".to_string(),
+                source_hash: hash,
+                card: sample_card_json(),
+            }))
+            .await
+            .unwrap();
+        assert!(!is_success(&result));
+        assert_eq!(
+            plain_text(&result),
+            "Card writing is turned off in .kimun/retrieval.toml."
+        );
+    }
+
+    #[tokio::test]
+    async fn write_card_tool_reports_bad_card_and_missing_note() {
+        let (handler, _dir) = make_handler().await;
+        note_with(&handler, "a/one", "# One\n\nthe zebrafish swims upstream").await;
+        let hash = source_hash_of_note(&handler, "a/one").await;
+        let bad = handler
+            .write_card(Parameters(WriteCardParams {
+                path: "a/one".to_string(),
+                source_hash: hash.clone(),
+                card: serde_json::json!({"summary": "x"}),
+            }))
+            .await
+            .unwrap();
+        assert!(!is_success(&bad));
+        assert!(plain_text(&bad).contains("does not match the schema"));
+        let missing = handler
+            .write_card(Parameters(WriteCardParams {
+                path: "a/none".to_string(),
+                source_hash: hash,
+                card: sample_card_json(),
+            }))
+            .await
+            .unwrap();
+        assert!(!is_success(&missing));
+        assert_eq!(plain_text(&missing), "No such note.");
+    }
+
+    #[tokio::test]
+    async fn show_note_prints_source_hash() {
+        let (handler, _dir) = make_handler().await;
+        note_with(&handler, "a/one", "# One\n\nbody text").await;
+        let shown = handler
+            .show_note(Parameters(ShowNoteParams {
+                path: "a/one".to_string(),
+            }))
+            .await
+            .unwrap();
+        let text = plain_text(&shown);
+        let first = text.lines().next().unwrap();
+        let hash = first.strip_prefix("source_hash: ").expect(first);
+        assert_eq!(hash.len(), 16);
+        assert!(hash.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(text.contains("body text"));
     }
 
     #[tokio::test]
@@ -2863,6 +3197,14 @@ mod tests {
         (handler, dir)
     }
 
+    fn destructive_of(tools: &[rmcp::model::Tool], name: &str) -> Option<bool> {
+        tools
+            .iter()
+            .find(|t| t.name == name)
+            .and_then(|t| t.annotations.as_ref())
+            .and_then(|a| a.destructive_hint)
+    }
+
     #[tokio::test]
     async fn wiki_tools_are_listed_with_descriptions_that_name_the_precondition() {
         let (handler, _dir) = make_handler().await;
@@ -2881,6 +3223,11 @@ mod tests {
             assert!(d.contains("wiki_init"), "{name}: {d}");
         }
         assert!(desc("wiki_clip").contains("https"));
+        assert_eq!(
+            desc("wiki_index"),
+            "Rewrite the index.md files of the wiki from its pages. Needs a wiki declaration."
+        );
+        assert_eq!(destructive_of(&tools, "wiki_index"), Some(false));
         assert!(desc("wiki_check").contains("succeeds even when it finds problems"));
         let open_world = |name: &str| {
             find(name)
@@ -2952,7 +3299,7 @@ mod tests {
                 .vault
                 .create_note(
                     &VaultPath::note_path_from(format!("/wiki/{n}")),
-                    &format!("---\nsummary: Page {n}\n---\n# Page {n}\n"),
+                    &format!("---\ndescription: Page {n}\n---\n# Page {n}\n"),
                 )
                 .await
                 .unwrap();
@@ -2974,7 +3321,7 @@ mod tests {
             .vault
             .create_note(
                 &VaultPath::note_path_from("/wiki/bees/d"),
-                "---\nsummary: Page d\n---\n# Page d\n",
+                "---\ndescription: Page d\n---\n# Page d\n",
             )
             .await
             .unwrap();
@@ -3035,11 +3382,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wiki_index_tool_writes_the_index() {
+        let (handler, dir) = wiki_handler(true, false).await;
+        std::fs::write(
+            dir.path().join("wiki/a.md"),
+            "---\ndescription: Page a\n---\n# Page a\n",
+        )
+        .unwrap();
+        let result = handler.wiki_index().await.unwrap();
+        assert!(is_success(&result), "{}", plain_text(&result));
+        assert!(dir.path().join("wiki/index.md").exists());
+        let again = handler.wiki_index().await.unwrap();
+        assert_eq!(plain_text(&again), "The index files are up to date.\n");
+    }
+
+    #[tokio::test]
+    async fn create_note_in_the_wiki_refreshes_the_index() {
+        let (handler, dir) = wiki_handler(true, false).await;
+        let result = handler
+            .create_note(Parameters(CreateNoteParams {
+                path: "/wiki/topic".to_string(),
+                content: "---\ndescription: A topic\n---\n# Topic\n".to_string(),
+            }))
+            .await
+            .unwrap();
+        assert!(is_success(&result), "{}", plain_text(&result));
+        let index = std::fs::read_to_string(dir.path().join("wiki/index.md")).unwrap();
+        assert!(index.contains("(topic.md) - A topic"), "{index}");
+    }
+
+    #[tokio::test]
+    async fn move_note_out_of_the_wiki_refreshes_the_index() {
+        let (handler, dir) = wiki_handler(true, false).await;
+        handler
+            .create_note(Parameters(CreateNoteParams {
+                path: "/wiki/topic".to_string(),
+                content: "# Topic\n".to_string(),
+            }))
+            .await
+            .unwrap();
+        let result = handler
+            .move_note(Parameters(MoveNoteParams {
+                path: "/wiki/topic".to_string(),
+                new_path: "/elsewhere/topic".to_string(),
+            }))
+            .await
+            .unwrap();
+        assert!(is_success(&result), "{}", plain_text(&result));
+        let index = std::fs::read_to_string(dir.path().join("wiki/index.md")).unwrap();
+        assert!(!index.contains("topic.md"), "{index}");
+    }
+
+    #[tokio::test]
+    async fn create_note_outside_the_wiki_writes_no_index() {
+        let (handler, dir) = wiki_handler(true, false).await;
+        // A page written behind the server's back is not in the index yet.
+        std::fs::write(dir.path().join("wiki/late.md"), "# Late\n").unwrap();
+        let before = std::fs::read_to_string(dir.path().join("wiki/index.md")).unwrap();
+        let result = handler
+            .create_note(Parameters(CreateNoteParams {
+                path: "/elsewhere/n".to_string(),
+                content: "# N\n".to_string(),
+            }))
+            .await
+            .unwrap();
+        assert!(is_success(&result));
+        let after = std::fs::read_to_string(dir.path().join("wiki/index.md")).unwrap();
+        assert_eq!(before, after, "a write outside the wiki must not refresh");
+    }
+
+    #[tokio::test]
     async fn wiki_stamp_stamps_and_reports_skipped_sources() {
         let (handler, dir) = wiki_handler(true, false).await;
-        std::fs::write(dir.path().join("sources/a.md"), "# A\n\ntext\n").unwrap();
+        std::fs::write(dir.path().join("wiki/sources/a.md"), "# A\n\ntext\n").unwrap();
         std::fs::write(
-            dir.path().join("sources/b.md"),
+            dir.path().join("wiki/sources/b.md"),
             "---\nkey: [unclosed\n---\nbody\n",
         )
         .unwrap();
@@ -3049,11 +3466,11 @@ mod tests {
             "a skipped source is not a tool failure"
         );
         let text = plain_text(&result);
-        assert!(text.contains("/sources/a\n"), "{text}");
-        assert!(text.contains("skipped  /sources/b  "), "{text}");
+        assert!(text.contains("/wiki/sources/a\n"), "{text}");
+        assert!(text.contains("skipped  /wiki/sources/b  "), "{text}");
         let stamped = handler
             .vault
-            .get_note_text(&VaultPath::note_path_from("/sources/a"))
+            .get_note_text(&VaultPath::note_path_from("/wiki/sources/a"))
             .await
             .unwrap();
         assert!(stamped.contains("content_hash:"), "{stamped}");
@@ -3075,7 +3492,7 @@ mod tests {
             .unwrap();
         assert!(is_success(&result), "{}", plain_text(&result));
         let text = plain_text(&result);
-        assert!(text.starts_with("Saved /sources/"), "{text}");
+        assert!(text.starts_with("Saved /wiki/sources/"), "{text}");
         assert!(text.contains("Title: My Post"), "{text}");
         assert!(text.contains(" words)"), "{text}");
         let report = handler.vault.wiki_check().await.unwrap();
@@ -3131,7 +3548,7 @@ mod tests {
         use crate::clip::test_server::{ok_page, serve};
         let (handler, dir) = wiki_handler(true, true).await;
         // A source written outside the tools, as a person would add one.
-        std::fs::write(dir.path().join("sources/a.md"), "# A\n\ntext\n").unwrap();
+        std::fs::write(dir.path().join("wiki/sources/a.md"), "# A\n\ntext\n").unwrap();
         let stamp = handler.wiki_stamp().await.unwrap();
         assert!(is_success(&stamp), "{}", plain_text(&stamp));
         let server = serve(false, |_| {

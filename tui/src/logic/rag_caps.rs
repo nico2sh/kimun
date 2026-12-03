@@ -1,16 +1,12 @@
-//! What the Kimün server can do right now, from its [`RagStatus`]: whether the
-//! **SEM** (semantic search) and **ASK** surfaces are offered, when either
-//! flips, and the flash a route to an unavailable one shows. The background
-//! sync (`crate::rag::spawn_rag_sync`) reports the status; a UI rebuilds its
-//! rail on a [`Flip`] and swaps the Ask client with [`ask_client`].
+//! What the Kimün server can do right now: whether the **SEM** (semantic
+//! search) and **ASK** surfaces are offered, when either flips, and the flash
+//! a route to SEM shows when the server cannot search. The background sync
+//! (`crate::rag::spawn_rag_sync`) reports the server's [`RagStatus`]. Who
+//! answers Ask, and why it cannot, is decided in
+//! [`crate::ask::availability`]. A UI rebuilds its rail on a [`Flip`].
 
-use std::sync::Arc;
-
-use kimun_core::NoteVault;
-
+use crate::ask::availability::AgentState;
 use crate::rag::RagStatus;
-use crate::server_client::RagClient;
-use crate::settings::SharedSettings;
 
 /// Which server-gated surfaces are offered. Named fields instead of two
 /// positional bools so a caller can't silently swap SEM and ASK.
@@ -20,7 +16,8 @@ pub struct Caps {
     /// configured) — `RagStatus::search_available`, mirroring how `ask` tracks
     /// `RagStatus::llm_available`.
     pub semantic: bool,
-    /// ASK appears when the server can answer questions (an LLM configured).
+    /// ASK appears when the in-app agent is set up (`llm.toml`) or the
+    /// server can answer questions (an LLM configured).
     pub ask: bool,
 }
 
@@ -47,6 +44,19 @@ impl Caps {
         }
     }
 
+    /// These capabilities with the in-app agent's state: a ready agent
+    /// turns ASK on whatever the server can do, a broken `llm.toml` turns it
+    /// off (Ask never falls back to the server then), and no `llm.toml`
+    /// leaves the server's answer.
+    pub fn with_agent(self, agent: AgentState) -> Self {
+        let ask = match agent {
+            AgentState::Missing => self.ask,
+            AgentState::Ready => true,
+            AgentState::Broken(_) => false,
+        };
+        Self { ask, ..self }
+    }
+
     /// What changed from `prev` to `next`. A rail rebuilds on [`Flip::any`];
     /// only an ASK flip needs a fresh Ask client.
     pub fn changed(prev: Caps, next: Caps) -> Flip {
@@ -67,28 +77,6 @@ pub fn semantic_unavailable_message(status: RagStatus, configured: bool) -> Opti
         Some("Semantic search needs a reachable server with an embedder")
     } else {
         Some("Set kimun_server_url in config to use semantic search")
-    }
-}
-
-/// The flash for a route into ASK that the server can't serve, or `None` when
-/// it can answer questions.
-pub fn ask_unavailable_message(status: RagStatus) -> Option<&'static str> {
-    (!status.llm_available())
-        .then_some("Ask needs an LLM-configured server; this one is semantic-search only")
-}
-
-/// The Ask client for `status`: built from config when the server can answer
-/// questions, else `None` (the composer disables; the thread stays readable).
-/// Async: reads the vault id.
-pub async fn ask_client(
-    settings: &SharedSettings,
-    vault: &NoteVault,
-    status: RagStatus,
-) -> Option<Arc<RagClient>> {
-    if status.llm_available() {
-        crate::rag::rag_client(settings, vault).await.map(Arc::new)
-    } else {
-        None
     }
 }
 
@@ -176,7 +164,7 @@ mod tests {
 
     #[test]
     fn unavailable_messages_match_each_status() {
-        for (status, semantic, ask) in TABLE {
+        for (status, semantic, _) in TABLE {
             if semantic {
                 assert_eq!(semantic_unavailable_message(status, true), None);
                 assert_eq!(semantic_unavailable_message(status, false), None);
@@ -190,9 +178,24 @@ mod tests {
                     Some("Set kimun_server_url in config to use semantic search")
                 );
             }
-            let expected = (!ask)
-                .then_some("Ask needs an LLM-configured server; this one is semantic-search only");
-            assert_eq!(ask_unavailable_message(status), expected, "{status:?}");
         }
+    }
+
+    #[test]
+    fn the_agent_turns_ask_on_for_every_status() {
+        for (status, semantic, _) in TABLE {
+            assert_eq!(
+                Caps::from_status(status).with_agent(AgentState::Ready),
+                Caps {
+                    semantic,
+                    ask: true
+                },
+                "{status:?}"
+            );
+        }
+        assert_eq!(
+            Caps::default().with_agent(AgentState::Missing),
+            Caps::default()
+        );
     }
 }

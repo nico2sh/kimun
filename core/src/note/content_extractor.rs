@@ -10,7 +10,7 @@ use crate::{
 };
 
 use super::properties::FrontmatterFormat;
-use super::walk::{overlaps_any, retarget_links, walk, TextLine};
+use super::walk::{overlaps_any, retarget_links, walk, TextLine, WalkLinkKind};
 use super::NoteLink;
 
 const _MAX_TITLE_LENGTH: usize = 40;
@@ -704,6 +704,22 @@ pub(crate) fn get_markdown_and_links<S: AsRef<str>>(
 ) -> (String, Vec<NoteLink>) {
     let note = md_text.as_ref();
     walk(note).render_markdown(note, reference_path)
+}
+
+/// The target of each `[[wikilink]]` the walk lists in `md_text`, as written
+/// before any `|` (`[[b|B]]` gives `b`), in document order. Markdown links
+/// are left out, and so is an image embed (`![[pic.png]]`), which is no
+/// note link (ADR 0051).
+pub(crate) fn wikilink_targets(md_text: &str) -> Vec<String> {
+    walk(md_text)
+        .listed_links()
+        .filter(|link| match link.kind {
+            WalkLinkKind::Wiki => true,
+            WalkLinkKind::WikiEmbed => !target_looks_like_image(&link.target),
+            _ => false,
+        })
+        .map(|link| link.target.clone())
+        .collect()
 }
 
 /// Rewrites every link in `md_text` that points at `old_path` so it points

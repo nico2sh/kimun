@@ -6,7 +6,7 @@
 //! do nothing.
 //!
 //! **Layout.** A section list on the left (Workspaces, Appearance, Display,
-//! Sorting, Indexing, Editor, Server, Wiki: the TUI's order, and like the TUI
+//! Sorting, Indexing, Editor, Server, AI provider, Wiki: the TUI's order, and like the TUI
 //! they open on Workspaces; Remote images and Keyboard at the end, which the
 //! TUI does not have),
 //! the selected section's controls on the right, a
@@ -22,6 +22,9 @@
 //!
 //! **Wiki** ([`wiki`]) acts at once too: its button applies the wiki
 //! declaration to the vault, outside the draft.
+//!
+//! **AI provider** ([`llm`]) edits a draft like Server, but of its own file,
+//! `llm.toml`: Save writes it first, then the settings.
 //!
 //! **Remote images** ([`remote_images`]) acts at once too: a removed host is
 //! written as it is removed, and the image cache is emptied as asked.
@@ -101,6 +104,7 @@ use super::{LayoutStore, Workspace, reopen};
 use kimun_notes::logic::preferences::SavePlan;
 
 pub(crate) mod keyboard;
+pub(crate) mod llm;
 pub(crate) mod remote_images;
 pub(crate) mod wiki;
 pub(crate) mod workspaces;
@@ -204,13 +208,14 @@ pub(crate) enum Section {
     Indexing,
     Editor,
     Server,
+    Llm,
     Wiki,
     RemoteImages,
     Keyboard,
 }
 
 impl Section {
-    pub(crate) const ALL: [Section; 10] = [
+    pub(crate) const ALL: [Section; 11] = [
         Section::Workspaces,
         Section::Appearance,
         Section::Display,
@@ -218,6 +223,7 @@ impl Section {
         Section::Indexing,
         Section::Editor,
         Section::Server,
+        Section::Llm,
         Section::Wiki,
         Section::RemoteImages,
         Section::Keyboard,
@@ -233,6 +239,7 @@ impl Section {
             Section::Sorting => "Sorting",
             Section::Editor => "Editor",
             Section::Server => "Server",
+            Section::Llm => "AI provider",
             Section::RemoteImages => "Remote images",
             Section::Keyboard => "Keyboard",
         }
@@ -248,6 +255,7 @@ impl Section {
             Section::Sorting => "sorting",
             Section::Editor => "editor",
             Section::Server => "server",
+            Section::Llm => "ai-provider",
             Section::RemoteImages => "remote-images",
             Section::Keyboard => "keyboard",
         }
@@ -463,6 +471,8 @@ pub(crate) struct PreferencesView {
     ws: workspaces::Workspaces,
     /// Preferences > Indexing, the reindex under way and its panels.
     index: workspaces::Indexing,
+    /// Preferences > AI provider ([`llm`]).
+    llm: llm::LlmPane,
     /// Preferences > Wiki ([`wiki`]).
     wiki: wiki::WikiPane,
     /// Preferences > Remote images ([`remote_images`]).
@@ -515,7 +525,13 @@ impl PreferencesView {
             )
             .searchable(true)
         });
-        let subscriptions = vec![
+        let llm_path = settings
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .llm_path
+            .clone();
+        let (llm, llm_subscriptions) = llm::LlmPane::new(llm_path, window, cx);
+        let mut subscriptions = vec![
             cx.subscribe(&server_input, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
                     this.server_changed(cx);
@@ -534,12 +550,18 @@ impl PreferencesView {
             // gives it to the dropdown (`render` syncs it).
             cx.observe_global_in::<MonoFamilies>(window, |_, _, cx| cx.notify()),
         ];
+        subscriptions.extend(llm_subscriptions);
         let read = settings.clone();
+        let read_llm = {
+            let path = llm.path.clone();
+            move || kimun_notes::logic::preferences::LlmDraft::load_from(path.as_ref())
+        };
         let load = cx.spawn_in(window, async move |this, cx| {
             let model = blocking(move || {
                 let s = read.read().unwrap_or_else(|e| e.into_inner());
                 // The desktop app has no nvim engine: not offered.
-                PreferencesModel::new(&s).without_backend(EditorBackendSetting::Nvim)
+                let model = PreferencesModel::new(&s).without_backend(EditorBackendSetting::Nvim);
+                (model, read_llm())
             })
             .await;
             this.update_in(cx, |view, window, cx| view.loaded(model, window, cx))
@@ -575,6 +597,7 @@ impl PreferencesView {
             content_scroll: ScrollHandle::new(),
             ws: workspaces::Workspaces::new(cx.focus_handle().tab_stop(true)),
             index: workspaces::Indexing::new(),
+            llm,
             wiki: wiki::WikiPane::new(window, cx),
             remote: remote_images::RemoteSection::new(cx.focus_handle().tab_stop(true)),
             keyboard: keyboard::KeyboardSection::new(
@@ -591,13 +614,14 @@ impl PreferencesView {
 
     fn loaded(
         &mut self,
-        model: Result<PreferencesModel, String>,
+        model: Result<(PreferencesModel, kimun_notes::logic::preferences::LlmDraft), String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self._load = None;
         match model {
-            Ok(model) => {
+            Ok((model, llm)) => {
+                self.llm_loaded(llm, window, cx);
                 let url = model.server_url.clone().unwrap_or_default();
                 self.theme_scroll
                     .scroll_to_item(model.theme_idx, ScrollStrategy::Nearest);
@@ -763,10 +787,11 @@ impl PreferencesView {
         if let Some(dirty) = self.dirty.get() {
             return dirty;
         }
-        let dirty = self
-            .model
-            .as_ref()
-            .is_some_and(|m| m.dirty(&self.settings.read().unwrap_or_else(|e| e.into_inner())));
+        let dirty = self.llm_dirty()
+            || self
+                .model
+                .as_ref()
+                .is_some_and(|m| m.dirty(&self.settings.read().unwrap_or_else(|e| e.into_inner())));
         self.dirty.set(Some(dirty));
         dirty
     }
@@ -1121,14 +1146,39 @@ impl PreferencesView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let write = reopen::write_settings(self.store.clone(), self.settings.clone(), move |s| {
-            model.apply(s);
-            if indexed {
-                s.report_indexed();
-            }
-        });
+        // The AI provider first ([`llm`]): a changed one reopens the
+        // workspace, so Ask reads the new file.
+        let llm_job = self.llm_save_job();
+        let reopen = reopen || llm_job.is_some();
+        let store = self.store.clone();
+        let settings = self.settings.clone();
         self.saving = Some(cx.spawn_in(window, async move |this, cx| {
-            let written = write.await;
+            let llm_written = match llm_job {
+                Some((mut draft, path)) => blocking(move || {
+                    draft
+                        .save_to(&path)
+                        .map(|_| Some(draft))
+                        .map_err(|e| e.to_string())
+                })
+                .await
+                .and_then(|r| r),
+                None => Ok(None),
+            };
+            let written = match llm_written {
+                Ok(saved) => {
+                    if let Some(draft) = saved {
+                        this.update(cx, |view, _| view.llm.draft = Some(draft)).ok();
+                    }
+                    reopen::write_settings(store, settings, move |s| {
+                        model.apply(s);
+                        if indexed {
+                            s.report_indexed();
+                        }
+                    })
+                    .await
+                }
+                Err(e) => Err(e),
+            };
             this.update_in(cx, |view, window, cx| {
                 view.saved(written, theme, reopen, window, cx)
             })
@@ -1183,7 +1233,7 @@ impl PreferencesView {
         if self.chooser_field_focused(window, cx) {
             return;
         }
-        if self.server_focused(window, cx) {
+        if self.server_focused(window, cx) || self.llm_field_focused(window, cx) {
             self.save(window, cx);
             cx.stop_propagation();
         } else if self.ws_field_focused(window, cx) {
@@ -1203,7 +1253,7 @@ impl PreferencesView {
         if self.chooser_field_focused(window, cx) {
             return;
         }
-        if self.server_focused(window, cx) {
+        if self.server_focused(window, cx) || self.llm_field_focused(window, cx) {
             self.cancel(false, window, cx);
             cx.stop_propagation();
         } else if self.ws_field_focused(window, cx) {
@@ -2374,6 +2424,7 @@ impl PreferencesView {
                     Section::Sorting => self.render_sorting(model, cx),
                     Section::Editor => self.render_editor(model, window, cx),
                     Section::Server => self.render_server(cx),
+                    Section::Llm => self.render_llm(cx),
                     Section::RemoteImages => self.render_remote_images(window, cx),
                     Section::Keyboard => self.render_keyboard(cx),
                 },

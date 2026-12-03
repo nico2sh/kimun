@@ -93,9 +93,16 @@ flate2 = "1.1.11"
 rustix = { version = "1", features = ["termios"] }
 
 [features]
+# The scripted model (`agent::testing::ScriptedLlm`) for the GUI's tests. Never in
+# a shipped build.
+test-support = []
 # The scripted update backend (`logic::update::ScriptedUpdates`): a test fake
 # and the GUI manual gate's `KIMUN_GUI_FAKE_UPDATE`. Never in a shipped build.
 scripted-updates = []
+# Optional section embeddings: the agent's search adds a ranked list of the
+# nearest sections from a Model2Vec model named by `embedding_model_path` in
+# llm.toml. Release builds leave it off (design/adr/0072).
+embeddings = ["kimun_core/embeddings"]
 
 [dev-dependencies]
 tempfile = "3"
@@ -104,6 +111,12 @@ criterion = { version = "0.5", features = ["html_reports"] }
 # Pins what the editor paints, cell by cell — see tests/editor_render_snapshots.rs.
 insta = "1"
 minisign = "0.10.0"
+
+# The retrieval evaluation runner. `test = true` makes `cargo test` run its
+# unit tests, which an example skips by default.
+[[example]]
+name = "eval_retrieval"
+test = true
 
 [[bench]]
 name = "editor_parse"

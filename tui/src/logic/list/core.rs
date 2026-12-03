@@ -102,6 +102,9 @@ pub struct ListCore<R: ListRow> {
     /// rows before applying it — required for streamed (`Push`) sources, which
     /// would otherwise append onto a superseded load's rows.
     applied_generation: u64,
+    /// Why the current load listed nothing, when its source failed
+    /// ([`Emit::fail`](super::Emit::fail)). Cleared by the next load.
+    load_error: Option<String>,
 }
 
 /// Whatever keeps a [`ListCore`]: the core itself, for a UI that draws its
@@ -183,6 +186,7 @@ impl<R: ListRow> ListCore<R> {
             query: setup.query,
             loader: LoadEngine::new(redraw),
             applied_generation: 0,
+            load_error: None,
         }
     }
 
@@ -203,12 +207,16 @@ impl<R: ListRow> ListCore<R> {
             self.selected = None;
             self.selection_pinned = false;
             self.applied_generation = current_gen;
+            self.load_error = None;
             out.restarted = true;
         }
         // Pushes only append, so row indices stay valid across the drain
         // and the selection can follow its row wherever `order` puts it.
         // A `Replace` swaps the whole set; indices mean nothing after it.
-        let keep = if drained.iter().any(|ev| matches!(ev, Loaded::Replace(_))) {
+        let keep = if drained
+            .iter()
+            .any(|ev| matches!(ev, Loaded::Replace(_) | Loaded::Failed(_)))
+        {
             None
         } else {
             self.selection_to_carry()
@@ -217,11 +225,16 @@ impl<R: ListRow> ListCore<R> {
             match ev {
                 Loaded::Replace(rows) => {
                     self.rows = rows;
+                    self.load_error = None;
                 }
                 Loaded::Push(row) => {
                     self.rows.push(row);
                 }
                 Loaded::Done => {}
+                Loaded::Failed(reason) => {
+                    self.rows.clear();
+                    self.load_error = Some(reason);
+                }
             }
         }
         self.recompute_and_seed();
@@ -309,6 +322,12 @@ impl<R: ListRow> ListCore<R> {
 
     pub fn is_loading(&self) -> bool {
         self.loader.loading
+    }
+
+    /// Why the current load listed nothing, when its source failed. A
+    /// surface shows it in place of its empty-list text.
+    pub fn load_error(&self) -> Option<&str> {
+        self.load_error.as_deref()
     }
 
     /// Set the query and start a load (for `reload_on_query` sources) or
@@ -627,6 +646,37 @@ mod tests {
             core.visible_rows(),
             vec![&Row::Item("create"), &Row::Item("zeta")]
         );
+    }
+
+    /// Fails on the query "broken", lists one row otherwise.
+    struct Failing;
+
+    #[async_trait]
+    impl RowSource<Row> for Failing {
+        async fn load(&self, query: &str, emit: Emit<Row>) {
+            if query == "broken" {
+                emit.fail("Search is off: fix the file");
+            } else {
+                emit.replace(vec![Row::Item("alpha")]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_load_keeps_its_reason_until_the_next_load() {
+        let mut core = ListCore::new(Arc::new(Failing), noop(), ListSetup::default());
+        core.poll_until_idle().await;
+        assert_eq!(core.load_error(), None);
+        assert_eq!(core.visible_len(), 1);
+        core.set_query("broken");
+        core.poll_until_idle().await;
+        assert_eq!(core.load_error(), Some("Search is off: fix the file"));
+        assert_eq!(core.visible_len(), 0);
+        assert!(!core.is_loading());
+        core.set_query("fine");
+        core.poll_until_idle().await;
+        assert_eq!(core.load_error(), None);
+        assert_eq!(core.visible_len(), 1);
     }
 
     fn items(names: &[&'static str]) -> Vec<Row> {

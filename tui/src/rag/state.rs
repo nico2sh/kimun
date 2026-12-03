@@ -31,7 +31,7 @@ const TELL_USER_RUN: &str = "Tell the user to run this. Do not run it yourself."
 /// The closing words of a hint that names no command.
 const TELL_USER: &str = "Tell the user. Do not run any command yourself.";
 
-/// What the agent can expect from `semantic_search`.
+/// What the agent can expect from semantic search.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ServerState {
     /// No server address is configured.
@@ -179,7 +179,7 @@ pub fn hint_parts(state: ServerState, ctx: &HintContext) -> Option<Hint> {
             };
             (
                 format!(
-                    "No Kimun server is set up, so semantic_search is not available. {install} Then run {server_use} and restart your agent app."
+                    "No Kimun server is set up, so semantic search is not available. {install} Then run {server_use} and restart your agent app."
                 ),
                 TELL_USER_RUN,
             )
@@ -223,7 +223,7 @@ pub fn hint_parts(state: ServerState, ctx: &HintContext) -> Option<Hint> {
             unreachable
         }
         (ServerState::Unconfigured, _) => (
-            "The Kimun server has no embedder. Configure an embedder on the server to enable semantic_search.".to_string(),
+            "The Kimun server has no embedder. Configure an embedder on the server to enable semantic search.".to_string(),
             TELL_USER,
         ),
         (ServerState::SemanticOnly | ServerState::Full, _) => return None,
@@ -463,7 +463,7 @@ mod tests {
                 ]
             }
             (ServerState::Unconfigured, _) => vec![
-                "The Kimun server has no embedder. Configure an embedder on the server to enable semantic_search.".into(),
+                "The Kimun server has no embedder. Configure an embedder on the server to enable semantic search.".into(),
             ],
             (ServerState::SemanticOnly | ServerState::Full, _) => vec![],
         }

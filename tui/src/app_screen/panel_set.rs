@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use crate::server_client::RagClient;
+use crate::ask::engine::AskEngine;
 use kimun_core::NoteVault;
 use ratatui::Frame;
 use ratatui::crossterm::event::{MouseButton, MouseEventKind};
@@ -130,8 +130,8 @@ pub struct PanelSet {
     /// The Ask workspace's conversation thread + composer. Like `editor`, a
     /// permanent resident: retained for the whole screen lifetime so the
     /// conversation survives switching the editor area to another view and
-    /// back, the same way the note editor does. Owns its own `RagClient`. Shown only
-    /// when `content` is `EditorAreaContent::Ask`.
+    /// back, the same way the note editor does. Owns its own `AskEngine`.
+    /// Shown only when `content` is `EditorAreaContent::Ask`.
     ask: ThreadPanel,
     /// Which content the editor *area* currently shows: the note editor
     /// (resident `editor`), a read-only attachment view, or the Ask workspace
@@ -190,13 +190,20 @@ impl PanelSet {
         self.rail.shows(view)
     }
 
-    /// The single injection point for the live RAG client: hands it to the
-    /// resident Ask panel, which derives its composer-enabled state from the
-    /// client's presence (a present client enables submission,
-    /// `None` disables it without evicting the thread). Because the panel is
+    /// The single injection point for the Ask engine (the in-app agent or
+    /// the server's client): hands it to the resident Ask panel, which
+    /// derives its composer-enabled state from the engine's presence (a
+    /// present engine enables submission, `None` disables it without
+    /// evicting the thread). Because the panel is
     /// resident, one call keeps it correct whether or not Ask is on screen.
-    pub fn set_ask_client(&mut self, client: Option<Arc<RagClient>>) {
+    pub fn set_ask_client(&mut self, client: Option<AskEngine>) {
         self.ask.set_client(client);
+    }
+
+    /// Tell the resident Ask panel why Ask is unavailable, for its composer
+    /// while there is no Ask engine.
+    pub fn set_ask_unavailable(&mut self, reason: Option<&'static str>) {
+        self.ask.set_unavailable(reason);
     }
 
     /// Hand the vault of the questions to the resident Ask panel. Its ask
@@ -1062,7 +1069,7 @@ mod tests {
             None,
             "vault".to_string(),
         ));
-        ps.set_ask_client(Some(client));
+        ps.set_ask_client(Some(AskEngine::Server(client)));
         assert!(ps.ask().has_client());
     }
 

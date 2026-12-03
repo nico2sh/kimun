@@ -466,6 +466,7 @@ impl Workspace {
         self.property_write = None;
         self.note_reload.clear();
         self.ask_client_task = None;
+        self.ask_agent = Default::default();
         self.ask_saving = None;
         // The views over the vault, with their subscriptions.
         self.files = None;

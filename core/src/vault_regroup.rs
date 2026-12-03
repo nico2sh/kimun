@@ -6,24 +6,28 @@
 
 use std::collections::{BTreeSet, HashSet};
 
+use chrono::{DateTime, Utc};
+
 use crate::error::{FSError, VaultError};
-use crate::nfs::wiki_declaration::{PROP_SUMMARY, PROP_UPDATED};
+use crate::nfs::wiki_declaration::{PROP_DESCRIPTION, PROP_GENERATED, PROP_TYPE};
 use crate::nfs::{self, VaultPath};
-use crate::note::properties::NoteProperties;
+use crate::note::properties::{NoteProperties, YamlNode};
 use crate::note::{FrontmatterFormat, LinkType, NoteDetails, PropertyValue};
 use crate::note_rename::NoteRename;
 use crate::vault_wiki::{cut_text, is_group_page};
+use crate::vault_wiki_index::{entry as index_entry, one_line};
 use crate::wiki::{group_page_path, regroup_target, split_parent_target};
+use crate::wiki_okf::{generated_node, is_reserved_note, okf_link_path, page_title};
 use crate::{LinkResolution, NoteVault, ResultType, VaultBrowseOptionsBuilder};
 
-/// One folder of a regroup: a direct child of the wiki folder, the summary
-/// of its group page, and the pages that move into it.
+/// One folder of a regroup: a direct child of the wiki folder, the
+/// description of its group page, and the pages that move into it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RegroupFolder {
     /// The folder, a direct child of the wiki folder.
     pub folder: VaultPath,
-    /// The `summary` of the folder's group page. Must not be blank.
-    pub summary: String,
+    /// The `description` of the folder's group page. Must not be blank.
+    pub description: String,
     /// The wiki pages that move into the folder, by their current path.
     pub pages: Vec<VaultPath>,
 }
@@ -34,8 +38,8 @@ pub struct RegroupFolder {
 pub struct RegroupParent {
     /// The group page `<wiki>/<f>/<f>` of the folder that splits.
     pub group_page: VaultPath,
-    /// Its new `summary`. Must not be blank.
-    pub summary: String,
+    /// Its new `description`. Must not be blank.
+    pub description: String,
 }
 
 /// The full map of a regroup: which pages go into which folder, and, for a
@@ -58,15 +62,19 @@ pub struct RegroupPreview {
     /// The notes outside the wiki folder whose text a move changes.
     pub outside_notes: usize,
     /// One line per moving page, in plan order: `<page> to <folder>`.
-    /// Then one line per folder, in plan order, with the summary its group
-    /// page gets, and for a split one line for the old group page. Each
-    /// summary is cut to 40 characters.
+    /// Then one line per folder, in plan order, with the description its
+    /// group page gets, and for a split one line for the old group page.
+    /// Each description is cut to 40 characters.
     pub lines: Vec<String>,
 }
 
-/// The longest summary a line of [`RegroupPreview::lines`] shows, `...`
-/// included.
-const PREVIEW_SUMMARY_CHARS: usize = 40;
+/// The longest description a line of [`RegroupPreview::lines`] shows,
+/// `...` included.
+const PREVIEW_DESCRIPTION_CHARS: usize = 40;
+
+/// The OKF `type` of a group page the regroup writes. An existing `type`
+/// stays as it is.
+const GROUP_PAGE_TYPE: &str = "Topic";
 
 /// One page move of a checked plan.
 struct Move {
@@ -81,7 +89,7 @@ struct Group {
     /// Whether the group page exists before the regroup.
     exists: bool,
     title: String,
-    summary: String,
+    description: String,
     /// Where each page of the group ends up, the group page left out.
     pages: Vec<VaultPath>,
 }
@@ -92,7 +100,7 @@ struct Parent {
     from: Option<VaultPath>,
     /// Its path at the top of the wiki folder.
     to: VaultPath,
-    summary: String,
+    description: String,
 }
 
 /// A plan that passed every check, with all paths resolved.
@@ -138,7 +146,7 @@ impl NoteVault {
                     .map(|p| p.canonical()),
             );
         }
-        let summary = |s: &str| cut_text(s, PREVIEW_SUMMARY_CHARS);
+        let cut = |s: &str| cut_text(s, PREVIEW_DESCRIPTION_CHARS);
         let mut lines: Vec<String> = checked
             .moves
             .iter()
@@ -148,24 +156,24 @@ impl NoteVault {
             let page = group.group_page.to_bare_string();
             lines.push(if group.exists {
                 format!(
-                    "Group page {page} gets the summary \"{}\"",
-                    summary(&group.summary)
+                    "Group page {page} gets the description \"{}\"",
+                    cut(&group.description)
                 )
             } else {
-                format!("New group page {page}: \"{}\"", summary(&group.summary))
+                format!("New group page {page}: \"{}\"", cut(&group.description))
             });
         }
         if let Some(parent) = &checked.parent {
             let to = parent.to.to_bare_string();
             lines.push(match &parent.from {
                 Some(from) => format!(
-                    "Move {} to {to}, summary \"{}\"",
+                    "Move {} to {to}, description \"{}\"",
                     from.to_bare_string(),
-                    summary(&parent.summary)
+                    cut(&parent.description)
                 ),
                 None => format!(
-                    "Parent page {to} gets the summary \"{}\"",
-                    summary(&parent.summary)
+                    "Parent page {to} gets the description \"{}\"",
+                    cut(&parent.description)
                 ),
             });
         }
@@ -180,13 +188,29 @@ impl NoteVault {
     /// Runs `plan` as an automated edit: checks the whole plan, moves each
     /// page with [`Self::rename_note`] (so links to it keep working), creates
     /// or updates the group page of each folder, moves the old group page of
-    /// a split to the top of the wiki folder, and removes each folder that
-    /// pages left when nothing is left in it. A page already in place is
-    /// skipped. A failure after the first move keeps the moves that ran.
-    pub async fn regroup(&self, plan: &RegroupPlan) -> Result<(), VaultError> {
+    /// a split to the top of the wiki folder, rewrites the index files, and
+    /// removes each folder that pages left when nothing is left in it. A
+    /// page already in place is skipped. A failure after the first move
+    /// keeps the moves that ran.
+    ///
+    /// Each group page it writes gets `type: Topic` (an existing `type`
+    /// stays), the plan's `description`, and a `generated` map by `actor`
+    /// at the current time. It links each page with a Markdown link.
+    pub async fn regroup(&self, plan: &RegroupPlan, actor: &str) -> Result<(), VaultError> {
+        self.regroup_at(plan, actor, Utc::now()).await
+    }
+
+    /// [`Self::regroup`] with `generated.at` set to `now`, so a test can run
+    /// a plan twice and compare the texts.
+    pub(crate) async fn regroup_at(
+        &self,
+        plan: &RegroupPlan,
+        actor: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), VaultError> {
         let vault = self.automated();
         let checked = vault.check_regroup(plan).await?;
-        let today = chrono::Local::now().date_naive();
+        let generated = generated_node(actor, now);
 
         for m in &checked.moves {
             vault.rename_note(&m.from, &m.to).await?;
@@ -196,9 +220,9 @@ impl NoteVault {
                 .write_group_page(
                     &group.group_page,
                     &group.title,
-                    &group.summary,
+                    &group.description,
                     &group.pages,
-                    today,
+                    &generated,
                 )
                 .await?;
         }
@@ -213,9 +237,18 @@ impl NoteVault {
                 .collect();
             let title = parent.to.get_clean_name();
             vault
-                .write_group_page(&parent.to, &title, &parent.summary, &group_pages, today)
+                .write_group_page(
+                    &parent.to,
+                    &title,
+                    &parent.description,
+                    &group_pages,
+                    &generated,
+                )
                 .await?;
         }
+        // Before the folders go: the index rewrite deletes the `index.md` of
+        // each folder with no page left, so it does not keep the folder.
+        vault.wiki_index().await?;
         for folder in &checked.vacated {
             vault.remove_if_empty(folder).await?;
         }
@@ -230,6 +263,7 @@ impl NoteVault {
             .await?
             .ok_or(VaultError::WikiNotDeclared)?;
         let wiki = declaration.wiki_path();
+        let sources = declaration.sources_path();
         let (log, schema) = (declaration.log_path(), declaration.schema_path());
         if plan.folders.is_empty() {
             return Err(plan_error(&wiki, "The regroup names no folder."));
@@ -248,10 +282,26 @@ impl NoteVault {
 
         for entry in &plan.folders {
             let folder = entry.folder.flatten();
+            if sources.is_like(&folder) || sources.is_ancestor_of(&folder) {
+                return Err(plan_error(
+                    &folder,
+                    &format!(
+                        "is the sources folder {sources} or inside it. A regroup moves wiki pages into wiki folders."
+                    ),
+                ));
+            }
             if folder.is_note_file() || !folder.get_parent_path().0.is_like(&wiki) {
                 return Err(plan_error(
                     &folder,
                     &format!("is not a folder directly inside the wiki folder {wiki}."),
+                ));
+            }
+            // The group page of a folder has the folder's name, and OKF
+            // reserves `index.md` and `log.md`.
+            if is_reserved_note(&group_page_path(&folder)) {
+                return Err(plan_error(
+                    &folder,
+                    "is named index or log, and OKF reserves those names. Pick another folder name.",
                 ));
             }
             if !folders_seen.insert(folder.canonical()) {
@@ -263,27 +313,30 @@ impl NoteVault {
                     "is the folder that the split empties. Pick a new folder name.",
                 ));
             }
-            require_summary(&entry.summary, &format!("The folder {folder}"))?;
+            require_description(&entry.description, &format!("The folder {folder}"))?;
             if entry.pages.is_empty() {
                 return Err(plan_error(&folder, "has no pages."));
             }
             let group_page = group_page_path(&folder);
             let group_page_exists = self.exists(&group_page).await;
             if group_page_exists {
-                self.check_property_edit(&group_page, &entry.summary)
+                self.check_property_edit(&group_page, &entry.description)
                     .await?;
             }
 
             let mut group_pages = Vec::new();
             for page in &entry.pages {
                 let page = as_note(page);
-                let is_wiki_page =
-                    wiki.is_ancestor_of(&page) && !page.is_like(&log) && !page.is_like(&schema);
+                let is_wiki_page = wiki.is_ancestor_of(&page)
+                    && !sources.is_ancestor_of(&page)
+                    && !page.is_like(&log)
+                    && !page.is_like(&schema)
+                    && !is_reserved_note(&page);
                 if !is_wiki_page {
                     return Err(plan_error(
                         &page,
                         &format!(
-                            "is not a wiki page. A regroup moves only the pages inside {wiki}, not the log or schema note."
+                            "is not a wiki page. A regroup moves only the pages inside {wiki}, not the sources, an index, the log or the schema note."
                         ),
                     ));
                 }
@@ -348,7 +401,7 @@ impl NoteVault {
                 group_page,
                 exists: group_page_exists,
                 title: folder.get_name(),
-                summary: entry.summary.trim().to_string(),
+                description: entry.description.trim().to_string(),
                 pages: group_pages,
             });
         }
@@ -357,7 +410,7 @@ impl NoteVault {
             (Some(entry), Some(page)) => {
                 let group_pages: Vec<&VaultPath> = groups.iter().map(|g| &g.group_page).collect();
                 let parent = self
-                    .check_parent(&wiki, &page, &entry.summary, &group_pages)
+                    .check_parent(&wiki, &page, &entry.description, &group_pages)
                     .await?;
                 self.check_split_covers_folder(&page, &plan_pages).await?;
                 Some(parent)
@@ -413,7 +466,7 @@ impl NoteVault {
         &self,
         wiki: &VaultPath,
         page: &VaultPath,
-        summary: &str,
+        description: &str,
         group_pages: &[&VaultPath],
     ) -> Result<Parent, VaultError> {
         if !is_group_page(wiki, page) {
@@ -422,8 +475,8 @@ impl NoteVault {
                 "is not a group page. A group page has the name of its folder and lives in it, directly inside the wiki folder.",
             ));
         }
-        require_summary(
-            summary,
+        require_description(
+            description,
             &format!("The group page {}", page.to_bare_string()),
         )?;
         let to = split_parent_target(page);
@@ -439,7 +492,7 @@ impl NoteVault {
             }
             self.ensure_rename_not_protected(page).await?;
             self.ensure_not_protected(&to).await?;
-            self.check_property_edit(page, summary).await?;
+            self.check_property_edit(page, description).await?;
             Some(page.clone())
         } else if self.exists(&to).await
             && !self.holds_notes(&page.get_parent_path().0).await?
@@ -447,7 +500,7 @@ impl NoteVault {
         {
             // An earlier run of the same plan moved it and emptied its
             // folder. That run wrote the new group pages before the move.
-            self.check_property_edit(&to, summary).await?;
+            self.check_property_edit(&to, description).await?;
             None
         } else if self.exists(&to).await {
             // The note at the top is another note: the folder still holds
@@ -465,13 +518,14 @@ impl NoteVault {
         Ok(Parent {
             from,
             to,
-            summary: summary.trim().to_string(),
+            description: description.trim().to_string(),
         })
     }
 
     /// Refuses a split that does not empty the folder of `parent`, its old
     /// group page. At least one page of the plan must come from that folder,
-    /// and every note in it but `parent` must be one of `plan_pages`. A page
+    /// and every note in it but `parent` and the index and log notes must be
+    /// one of `plan_pages`. A page
     /// left behind would keep the folder without a group page, and a second
     /// run of the plan would then fail.
     async fn check_split_covers_folder(
@@ -500,7 +554,8 @@ impl NoteVault {
             .into_iter()
             .filter(|e| matches!(e.rtype, ResultType::Note(_)))
             .map(|e| e.path)
-            .filter(|p| !p.is_like(parent) && !plan_pages.iter().any(|q| q.is_like(p)))
+            .filter(|p| !p.is_like(parent) && !is_reserved_note(p))
+            .filter(|p| !plan_pages.iter().any(|q| q.is_like(p)))
             .map(|p| p.to_bare_string())
             .collect();
         if missing.is_empty() {
@@ -517,24 +572,30 @@ impl NoteVault {
     }
 
     /// Refuses an existing group page whose frontmatter would refuse the
-    /// `summary` or `updated` edit. The edit runs in memory only.
-    async fn check_property_edit(&self, path: &VaultPath, summary: &str) -> Result<(), VaultError> {
+    /// `type`, `description` or `generated` edit. The edit runs in memory
+    /// only, with a placeholder actor.
+    async fn check_property_edit(
+        &self,
+        path: &VaultPath,
+        description: &str,
+    ) -> Result<(), VaultError> {
         let text = nfs::to_lf(&self.get_note_text(path).await?);
-        let today = chrono::Local::now().date_naive();
-        set_group_properties(path, &text, summary, today).map(|_| ())
+        let generated = generated_node("kimun", Utc::now());
+        set_group_properties(path, &text, description, &generated).map(|_| ())
     }
 
     /// Creates the group page at `path`, or updates the one there: sets its
-    /// `summary` and `updated`, and adds a list item linking each of `pages`
-    /// that it does not link yet. Text it already has stays. Writes nothing
-    /// when nothing changes.
+    /// `type` when it has none, its `description` and its `generated`, and
+    /// adds a list item `* [Title](link)` for each of `pages` that it does not
+    /// link yet. Text it already has stays. Writes nothing when nothing
+    /// changes.
     async fn write_group_page(
         &self,
         path: &VaultPath,
         title: &str,
-        summary: &str,
+        description: &str,
         pages: &[VaultPath],
-        today: chrono::NaiveDate,
+        generated: &YamlNode,
     ) -> Result<(), VaultError> {
         let exists = self.exists(path).await;
         let (before, linked) = if exists {
@@ -544,14 +605,17 @@ impl NoteVault {
         } else {
             (format!("# {title}\n\n"), Vec::new())
         };
-        let mut text = set_group_properties(path, &before, summary, today)?;
+        let mut text = set_group_properties(path, &before, description, generated)?;
         let mut items = String::new();
         for page in pages {
             if linked.iter().any(|l| l.is_like(page)) {
                 continue;
             }
-            let link = self.wikilink_target_for(page).await?;
-            items.push_str(&format!("- [[{link}]]\n"));
+            let link = okf_link_path(page, path);
+            let page_text = self.get_note_text(page).await?;
+            let label = one_line(&page_title(&page_text, page));
+            items.push_str(&index_entry(&label, &link, None));
+            items.push('\n');
         }
         if !items.is_empty() {
             if !text.is_empty() && !text.ends_with('\n') {
@@ -598,7 +662,8 @@ impl NoteVault {
         false
     }
 
-    /// Whether `folder` exists and holds a note at any depth.
+    /// Whether `folder` exists and holds a note at any depth. An index or
+    /// log note does not count: the index rewrite deletes a stale one.
     async fn holds_notes(&self, folder: &VaultPath) -> Result<bool, VaultError> {
         if !nfs::is_directory(self.workspace_path(), folder).await? {
             return Ok(false);
@@ -610,7 +675,7 @@ impl NoteVault {
             .browse_vault(options)
             .await?
             .iter()
-            .any(|e| matches!(e.rtype, ResultType::Note(_))))
+            .any(|e| matches!(e.rtype, ResultType::Note(_)) && !is_reserved_note(&e.path)))
     }
 
     /// Removes `folder` when a non-recursive browse finds nothing in it and
@@ -644,12 +709,12 @@ fn as_note(path: &VaultPath) -> VaultPath {
     VaultPath::new(path.flatten().to_string_with_ext())
 }
 
-/// Refuses a blank summary. `what` names its owner.
-fn require_summary(summary: &str, what: &str) -> Result<(), VaultError> {
-    if summary.trim().is_empty() {
+/// Refuses a blank description. `what` names its owner.
+fn require_description(description: &str, what: &str) -> Result<(), VaultError> {
+    if description.trim().is_empty() {
         return Err(VaultError::InvalidProperty {
-            key: PROP_SUMMARY.to_string(),
-            message: format!("{what} has no summary. A regroup needs one for each new folder and for the old group page of a split."),
+            key: PROP_DESCRIPTION.to_string(),
+            message: format!("{what} has no description. A regroup needs one for each new folder and for the old group page of a split."),
         });
     }
     Ok(())
@@ -663,26 +728,29 @@ fn plan_error(path: &VaultPath, message: &str) -> VaultError {
     })
 }
 
-/// `text` with `summary` and `updated` set. A new block is YAML, so the
-/// summary is quoted when YAML needs it.
+/// `text` with `type` set when it has none, and `description` and
+/// `generated` set. A new block is YAML, so the description is quoted when
+/// YAML needs it. Every other key keeps its text.
 fn set_group_properties(
     path: &VaultPath,
     text: &str,
-    summary: &str,
-    today: chrono::NaiveDate,
+    description: &str,
+    generated: &YamlNode,
 ) -> Result<String, VaultError> {
-    let values = [
-        (
-            PROP_SUMMARY,
-            PropertyValue::Text(summary.trim().to_string()),
-        ),
-        (PROP_UPDATED, PropertyValue::Date(today)),
-    ];
+    let error = |key: &'static str| move |e| NoteVault::frontmatter_error(path, key, e);
     let mut text = text.to_string();
-    for (key, value) in &values {
+    if !NoteProperties::new(&text, FrontmatterFormat::Yaml).has_key(PROP_TYPE) {
         text = NoteProperties::new(&text, FrontmatterFormat::Yaml)
-            .set(key, value)
-            .map_err(|e| NoteVault::frontmatter_error(path, key, e))?;
+            .set(PROP_TYPE, &PropertyValue::Text(GROUP_PAGE_TYPE.to_string()))
+            .map_err(error(PROP_TYPE))?;
     }
-    Ok(text)
+    text = NoteProperties::new(&text, FrontmatterFormat::Yaml)
+        .set(
+            PROP_DESCRIPTION,
+            &PropertyValue::Text(description.trim().to_string()),
+        )
+        .map_err(error(PROP_DESCRIPTION))?;
+    NoteProperties::new(&text, FrontmatterFormat::Yaml)
+        .set_node(PROP_GENERATED, generated)
+        .map_err(error(PROP_GENERATED))
 }

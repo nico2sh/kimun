@@ -212,10 +212,11 @@ impl App {
     /// Load settings from `config_path` (or the default location) and build
     /// the app on them.
     pub async fn new(config_path: Option<std::path::PathBuf>) -> eyre::Result<Self> {
-        let loaded_settings = match config_path {
+        let mut loaded_settings = match config_path {
             Some(path) => AppSettings::load_from_file(path)?,
             None => AppSettings::load_from_disk()?,
         };
+        loaded_settings.llm_path = crate::logic::preferences::llm_path();
         Ok(Self::from_settings(Arc::new(RwLock::new(loaded_settings))).await)
     }
 

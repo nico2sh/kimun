@@ -369,6 +369,11 @@ impl<R: SearchRow> SearchList<R> {
         self.core.is_loading()
     }
 
+    /// Why the current load listed nothing, when its source failed.
+    pub fn load_error(&self) -> Option<&str> {
+        self.core.load_error()
+    }
+
     /// Set the query programmatically: updates the visible input widget (cursor
     /// to end) AND the query string, then starts a load (for `reload_on_query`
     /// sources) or recomputes the display. This is the setter every external
@@ -685,6 +690,14 @@ impl<R: SearchRow> SearchList<R> {
 
     pub fn render(&mut self, f: &mut Frame, area: Rect, theme: &Theme, focused: bool) {
         self.poll();
+        // A failed load says why, in place of an empty list.
+        if self.visible_len() == 0
+            && let Some(reason) = self.core.load_error()
+        {
+            f.render_widget(load_error_paragraph(reason, theme), area);
+            self.list_rect = area;
+            return;
+        }
         let sel = self.core.selected();
         let items: Vec<ListItem> = (0..self.visible_len())
             .filter_map(|pos| {
@@ -961,6 +974,14 @@ impl<R: SearchRow> SearchList<R> {
         }
         self.poll();
     }
+}
+
+/// The line a list shows when its load failed: the reason, in the theme's
+/// error color, wrapped to the area.
+pub fn load_error_paragraph<'a>(reason: &str, theme: &Theme) -> ratatui::widgets::Paragraph<'a> {
+    ratatui::widgets::Paragraph::new(format!("  ⚠ {reason}"))
+        .style(Style::default().fg(theme.red.to_ratatui()))
+        .wrap(ratatui::widgets::Wrap { trim: false })
 }
 
 /// A `SearchList` is the TUI's holder of its [`ListCore`]: a feature model

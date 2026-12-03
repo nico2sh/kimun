@@ -129,3 +129,13 @@ canonicalised `notes.path` but left link destinations as written.
   they move to `wikilink_target_for` (follow-up).
 - There is no dangling-link view yet. `NoteTarget` and `resolve_note_target`
   make one cheap (follow-up).
+
+## Amendment, 2026-12-03: percent-decoded destinations
+
+The Open Knowledge Format (OKF) wiki writes Markdown links with percent-encoded paths, such as `my%20page.md`. Other Markdown tools do the same. See `design/specs/2026-12-03-okf-wiki-design.md`.
+
+1. A Markdown note-link destination is percent-decoded before it becomes a path. `[x](my%20page.md)` finds the note `my page.md`.
+2. A wikilink is not decoded. `[[my%20page]]` names a note with `%20` in its name.
+3. A note whose file name holds a literal `%XX` needs `%25` in a Markdown link. `[x](a%2541.md)` finds the note `a%41.md`.
+4. The rename rewriter keeps the encoded form of a destination.
+5. Attachment links and image links are not decoded yet. This is a follow-up.

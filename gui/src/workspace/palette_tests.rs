@@ -867,15 +867,15 @@ fn the_row_creates_a_wiki_and_flashes_what_it_created(cx: &mut TestAppContext) {
     let flash = run_wiki_row(&started, &shell, &rt, cx);
     assert_eq!(
         flash,
-        "Wiki set up: created .kimun/wiki.toml, folder /sources, folder /wiki, \
-         note /wiki/schema.md, note /wiki/log.md."
+        "Wiki set up: created .kimun/wiki.toml, folder /wiki, folder /wiki/sources, \
+         note /wiki/schema.md, note /wiki/log.md, note /wiki/index.md."
     );
     let root = v.workspace.clone().into_path_buf();
-    assert!(root.join("sources").is_dir());
+    assert!(root.join("wiki").join("sources").is_dir());
     assert!(root.join("wiki").join("log.md").is_file());
     // FILES lists the new folders without a reopen (the GUI has no watcher).
     drive(&rt, cx, |cx| {
-        super::reopen_tests::files_rows(&started, cx).contains(&"sources/".to_string())
+        super::reopen_tests::files_rows(&started, cx).contains(&"wiki/".to_string())
     });
 }
 

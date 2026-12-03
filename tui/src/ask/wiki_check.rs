@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use kimun_core::{NoteVault, WikiReport, WikiRule};
 
-use crate::server_client::dto::RuleCount;
+use crate::agent::context::RuleCount;
 
 /// The rules whose findings have no fix card: they say a page may be wrong.
 /// The lint answer explains them and the turn links the notes. The vault

@@ -1,0 +1,220 @@
+//! The implicit properties a note gets from where it sits in the vault:
+//! `date` for a journal entry and `kind` (`journal`, `wiki` or `free`).
+
+use sqlx::{Sqlite, Transaction};
+
+use super::{NoteIndex, PropertyRow};
+use crate::error::DBError;
+use crate::nfs::VaultPath;
+use crate::note::properties::PropertySet;
+use crate::note::PropertyValue;
+
+/// The vault layout that gives a note its implicit properties: `date` for a
+/// journal entry, and `kind` (`journal`, `wiki` or `free`). The index stores
+/// a fingerprint of it, so a changed layout rebuilds the index.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ImplicitProps {
+    pub(crate) journal: VaultPath,
+    pub(crate) wiki: Option<VaultPath>,
+    /// The sources folder. A note under it is never a wiki page, even when
+    /// the folder sits inside the wiki folder.
+    pub(crate) sources: Option<VaultPath>,
+}
+
+impl ImplicitProps {
+    /// Whether the note is a wiki page. A wiki page carries its card in its
+    /// frontmatter, so the index ignores a card file for it. A note under
+    /// the sources folder and a generated `index` or `log` note are not
+    /// wiki pages.
+    pub(crate) fn is_wiki_page(&self, note_path: &VaultPath) -> bool {
+        self.wiki
+            .as_ref()
+            .is_some_and(|w| w.is_ancestor_of(note_path))
+            && !self
+                .sources
+                .as_ref()
+                .is_some_and(|s| s.is_ancestor_of(note_path))
+            && !crate::wiki_okf::is_reserved_note(note_path)
+    }
+
+    /// The day of a journal entry: a `YYYY-MM-DD` note directly under the
+    /// journal folder.
+    pub(crate) fn journal_date(&self, note_path: &VaultPath) -> Option<chrono::NaiveDate> {
+        crate::vault_journal::journal_date_in(&self.journal, note_path)
+    }
+
+    /// `wiki` under the wiki folder, else `journal` for a journal entry, else
+    /// `free`.
+    fn kind(&self, note_path: &VaultPath) -> &'static str {
+        if self.is_wiki_page(note_path) {
+            "wiki"
+        } else if self.journal_date(note_path).is_some() {
+            "journal"
+        } else {
+            "free"
+        }
+    }
+
+    /// The three folders as one string. `\x1f` cannot appear in a vault path.
+    pub(super) fn fingerprint(&self) -> String {
+        let text = |p: &Option<VaultPath>| p.as_ref().map(|p| p.to_string()).unwrap_or_default();
+        format!(
+            "{}\x1f{}\x1f{}",
+            self.journal,
+            text(&self.wiki),
+            text(&self.sources)
+        )
+    }
+
+    /// The value the layout gives `key` to a note at `note_path`, if any.
+    fn value_of(&self, note_path: &VaultPath, key: ImplicitKey) -> Option<PropertyValue> {
+        match key {
+            ImplicitKey::Date => self.journal_date(note_path).map(PropertyValue::Date),
+            ImplicitKey::Kind => Some(PropertyValue::Text(self.kind(note_path).to_string())),
+        }
+    }
+
+    /// Adds `date` and `kind` to `properties`, unless the note's frontmatter
+    /// has the key already. They are typed as frontmatter values are.
+    pub(super) fn add_to(&self, note_path: &VaultPath, properties: &mut PropertySet) {
+        for key in ImplicitKey::ALL {
+            if let Some(value) = self.value_of(note_path, key) {
+                properties.add_implicit(key.as_str(), value);
+            }
+        }
+    }
+}
+
+/// A property the vault layout gives a note.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ImplicitKey {
+    /// The day of a journal entry.
+    Date,
+    /// `journal`, `wiki` or `free`.
+    Kind,
+}
+
+impl ImplicitKey {
+    /// Every implicit key, in the order they are added.
+    const ALL: [ImplicitKey; 2] = [ImplicitKey::Date, ImplicitKey::Kind];
+
+    /// The property key, as frontmatter writes it.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            ImplicitKey::Date => "date",
+            ImplicitKey::Kind => "kind",
+        }
+    }
+}
+
+/// After a move, gives the note now at `to` the implicit values its new path
+/// earns. A key is rewritten only when the layout gives it another value, and
+/// only when the stored rows are what the layout gave the old path `from`:
+/// anything else came from frontmatter and stays. (A frontmatter value that
+/// equals the old implicit one cannot be told apart and is rewritten too.)
+pub(super) async fn rederive_implicit(
+    tx: &mut Transaction<'_, Sqlite>,
+    implicit: &ImplicitProps,
+    from: &VaultPath,
+    to: &VaultPath,
+) -> Result<(), DBError> {
+    let path = to.to_string();
+    for key in ImplicitKey::ALL {
+        let old = implicit.value_of(from, key);
+        let new = implicit.value_of(to, key);
+        if old == new {
+            continue;
+        }
+        let key = key.as_str();
+        let has_key: Option<(String,)> =
+            sqlx::query_as("SELECT key FROM property_keys WHERE path = ? AND key = ?")
+                .bind(&path)
+                .bind(key)
+                .fetch_optional(&mut **tx)
+                .await?;
+        let ours = match &old {
+            None => has_key.is_none(),
+            Some(value) => {
+                let expected = PropertyRow::rows(0, key.to_string(), value.clone());
+                let rows: Vec<(i64, String, String, Option<f64>)> = sqlx::query_as(
+                    "SELECT list_index, value_type, value_text, value_num FROM properties \
+                     WHERE path = ? AND key = ? ORDER BY list_index",
+                )
+                .bind(&path)
+                .bind(key)
+                .fetch_all(&mut **tx)
+                .await?;
+                rows.len() == expected.len()
+                    && rows.into_iter().zip(&expected).all(|(row, e)| {
+                        PropertyRow::stored(row).is_some_and(|stored| stored.matches(e))
+                    })
+            }
+        };
+        if !ours {
+            continue;
+        }
+        sqlx::query("DELETE FROM properties WHERE path = ? AND key = ?")
+            .bind(&path)
+            .bind(key)
+            .execute(&mut **tx)
+            .await?;
+        sqlx::query("DELETE FROM property_keys WHERE path = ? AND key = ?")
+            .bind(&path)
+            .bind(key)
+            .execute(&mut **tx)
+            .await?;
+        if let Some(value) = new {
+            sqlx::query("INSERT INTO property_keys (path, key, value_type) VALUES (?, ?, ?)")
+                .bind(&path)
+                .bind(key)
+                .bind(value.kind().as_str())
+                .execute(&mut **tx)
+                .await?;
+            for row in PropertyRow::rows(0, key.to_string(), value) {
+                sqlx::query(
+                    "INSERT INTO properties (path, key, list_index, value_type, value_text, \
+                     value_num) VALUES (?, ?, ?, ?, ?, ?)",
+                )
+                .bind(&path)
+                .bind(&row.key)
+                .bind(row.list_index)
+                .bind(row.value_type)
+                .bind(&row.value_text)
+                .bind(row.value_num)
+                .execute(&mut **tx)
+                .await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+impl NoteIndex {
+    /// Whether any note has a `date` of its own: a stored `date` row that is
+    /// not the journal date the layout gives that note's path. Rows are not
+    /// marked as implicit, so a frontmatter `date` equal to the journal date
+    /// of its own note cannot be told apart and counts as implicit.
+    pub(crate) async fn has_explicit_date(&self) -> Result<bool, DBError> {
+        let rows: Vec<(String, i64, String, String, Option<f64>)> = sqlx::query_as(
+            "SELECT path, list_index, value_type, value_text, value_num FROM properties \
+             WHERE key = ? ORDER BY path, list_index",
+        )
+        .bind(ImplicitKey::Date.as_str())
+        .fetch_all(&self.pool)
+        .await?;
+        let date = ImplicitKey::Date;
+        for (path, list_index, value_type, value_text, value_num) in rows {
+            let expected = self
+                .implicit
+                .value_of(&VaultPath::new(&path), date)
+                .map(|v| PropertyRow::rows(0, date.as_str().to_string(), v));
+            let stored = PropertyRow::stored((list_index, value_type, value_text, value_num));
+            let is_implicit = matches!((&expected, &stored), (Some(e), Some(s)) if e.len() == 1
+                && s.matches(&e[0]));
+            if !is_implicit {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}

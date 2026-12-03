@@ -140,7 +140,7 @@ impl WikiField {
 /// What the last apply gave.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Outcome {
-    /// One line for each item, such as `Created folder /sources.`
+    /// One line for each item, such as `Created folder /wiki/sources.`
     Lines(Vec<String>),
     /// The core's error. Nothing changed.
     Failed(String),
@@ -1014,7 +1014,7 @@ mod tests {
             s.handle_input(&key(KeyCode::Char('x')), &tx),
             EventState::NotConsumed
         );
-        assert_eq!(s.inputs[0].value(), "/sources");
+        assert_eq!(s.inputs[0].value(), "/wiki/sources");
         assert_eq!(
             s.handle_input(&key(KeyCode::Enter), &tx),
             EventState::NotConsumed
@@ -1040,7 +1040,7 @@ mod tests {
         let other = not_a_wiki();
         s.enter(target(&other), &tx);
         deliver_load(&mut s, &mut rx).await;
-        assert_eq!(s.inputs[0].value(), "/sources");
+        assert_eq!(s.inputs[0].value(), "/wiki/sources");
         assert!(!s.settings().is_edited());
     }
 

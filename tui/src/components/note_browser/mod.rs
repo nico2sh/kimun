@@ -1109,6 +1109,41 @@ mod tests {
         );
     }
 
+    /// A broken `.kimun/synonyms.toml` makes the search fail: the browser
+    /// names the file instead of an empty list.
+    #[tokio::test]
+    async fn a_failed_search_shows_its_reason() {
+        use crate::components::note_browser::search_provider::resolving_search_source;
+        use ratatui::{Terminal, backend::TestBackend};
+        let vault = temp_vault("modal_synonyms").await;
+        vault.validate_and_init().await.unwrap();
+        vault
+            .create_note(&VaultPath::note_path_from("alpha"), "alpha")
+            .await
+            .unwrap();
+        crate::test_support::break_synonyms(&vault);
+        let settings = AppSettings::default();
+        let (tx, _rx) = unbounded_channel();
+        let mut modal = NoteBrowserModal::with_initial_query(
+            "test",
+            BrowserScope::Query,
+            resolving_search_source(vault.clone(), Vec::new(), None),
+            vault,
+            &settings,
+            tx,
+            "alpha",
+        );
+        modal.list.poll_until_idle().await;
+        assert!(modal.list.load_error().is_some());
+        let theme = crate::settings::themes::Theme::default();
+        let mut t = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        t.draw(|f| modal.render(f, f.area(), &theme)).unwrap();
+        assert!(
+            crate::test_support::find_text(t.backend().buffer(), "synonyms.toml").is_some(),
+            "the reason names the file"
+        );
+    }
+
     /// A long line in the preview wraps inside the pane instead of being
     /// cut at its edge: the end of the line is on screen.
     #[tokio::test]

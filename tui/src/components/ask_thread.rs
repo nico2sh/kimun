@@ -1,7 +1,8 @@
 //! `ThreadPanel` — the editor area's Ask-workspace content (see CONTEXT.md:
 //! **Ask workspace**, **Thread**). Owns the conversation `Thread`,
-//! the docked question composer, and the live `RagClient` (when the Kimün
-//! server can answer questions).
+//! the docked question composer, and the live `AskEngine` (the in-app agent
+//! when `llm.toml` sets up a model, or the Kimün server when it can answer
+//! questions).
 //!
 //! The panel is a permanent resident of `PanelSet`, like the note editor:
 //! its conversation survives the user switching the editor area to
@@ -17,7 +18,7 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use crate::server_client::RagClient;
+use crate::ask::engine::AskEngine;
 use kimun_core::NoteVault;
 #[cfg(test)]
 use kimun_core::nfs::VaultPath;
@@ -127,12 +128,18 @@ fn plain(key: &KeyEvent) -> bool {
 pub struct ThreadPanel {
     thread: Thread,
     composer: SingleLineInput,
-    /// The live RAG client when the Kimün server can answer questions, else
-    /// `None`. Its presence is the single source of truth for whether the
-    /// composer is enabled: losing the client disables submission without
+    /// The engine that answers (the in-app agent, or the Kimün server when
+    /// it can answer questions), else `None`. Its presence is the single
+    /// source of truth for whether the composer is enabled: losing the
+    /// engine disables submission without
     /// evicting the thread (the answers are already local — CONTEXT.md:
     /// **Ask workspace**).
-    client: Option<Arc<RagClient>>,
+    client: Option<AskEngine>,
+    /// Why Ask is unavailable while there is no engine: the composer's
+    /// title then. `None` falls back to [`ASK_NEEDS_PROVIDER`].
+    ///
+    /// [`ASK_NEEDS_PROVIDER`]: crate::ask::availability::ASK_NEEDS_PROVIDER
+    unavailable: Option<&'static str>,
     /// The vault the questions are about. The ask job builds the vault
     /// context of the thread from it. `None` until the screen sets it, and a
     /// question without it goes without a context.
@@ -177,6 +184,7 @@ impl ThreadPanel {
             thread: Thread::default(),
             composer: SingleLineInput::new(),
             client: None,
+            unavailable: None,
             vault: None,
             focus: ThreadFocus::Composer,
             scroll: 0,
@@ -205,11 +213,28 @@ impl ThreadPanel {
         self.icons = icons;
     }
 
-    /// Set (or clear) the live RAG client — the single injection point
-    /// `PanelSet::set_ask_client` drives. A present client enables the
+    /// Set (or clear) the Ask engine — the single injection point
+    /// `PanelSet::set_ask_client` drives. A present engine enables the
     /// composer; `None` disables it without touching the thread.
-    pub fn set_client(&mut self, client: Option<Arc<RagClient>>) {
+    pub fn set_client(&mut self, client: Option<AskEngine>) {
         self.client = client;
+    }
+
+    /// Set why Ask is unavailable (the composer's title while there is no
+    /// engine): an AI provider to set up, a server without a model, or the
+    /// `llm.toml` error. `PanelSet::set_ask_unavailable` drives it.
+    pub fn set_unavailable(&mut self, reason: Option<&'static str>) {
+        self.unavailable = reason;
+    }
+
+    /// The composer's title: the prompt, or why nothing can answer.
+    pub(crate) fn composer_title(&self) -> &'static str {
+        if self.client.is_some() {
+            "Ask a question"
+        } else {
+            self.unavailable
+                .unwrap_or(crate::ask::availability::ASK_NEEDS_PROVIDER)
+        }
     }
 
     /// Set the vault the questions are about. `PanelSet::set_ask_vault`
@@ -224,7 +249,7 @@ impl ThreadPanel {
         self.vault.is_some()
     }
 
-    /// Whether a live RAG client is set — i.e. the composer can submit.
+    /// Whether an Ask engine is set — i.e. the composer can submit.
     pub fn has_client(&self) -> bool {
         self.client.is_some()
     }
@@ -321,6 +346,7 @@ impl ThreadPanel {
             result,
             actions,
             review,
+            usage,
         } = data
         {
             // Bottom-follow only when the turn that just completed is the one
@@ -329,11 +355,13 @@ impl ThreadPanel {
             let completed_is_selected = self.thread.selected().map(|t| t.id) == Some(turn_id);
             match result {
                 Ok((answer, sources)) => {
-                    if self
+                    let done = self
                         .thread
-                        .complete_with_review(turn_id, answer, sources, actions, &review)
-                        && completed_is_selected
-                    {
+                        .complete_with_review(turn_id, answer, sources, actions, &review);
+                    if done {
+                        self.thread.set_usage(turn_id, usage);
+                    }
+                    if done && completed_is_selected {
                         // The answer landed: bring its (now full) content into
                         // view so a long answer doesn't complete off-screen.
                         self.follow_bottom();
@@ -846,7 +874,7 @@ impl ThreadPanel {
     }
 
     /// Spawn the ask job ([`crate::ask::jobs::ask`]) for `turn_id`: it calls
-    /// the RAG client with the question and history and delivers an
+    /// the Ask engine with the question and history and delivers an
     /// `AskData::AnswerReady` on completion. Shared verbatim by `submit` and
     /// `regenerate_selected` — both re-retrieve, so both take the fresh
     /// sources from the response. The job gets the vault and the context slot
@@ -854,7 +882,7 @@ impl ThreadPanel {
     fn spawn_ask(
         &self,
         tx: &AppTx,
-        client: &Arc<RagClient>,
+        client: &AskEngine,
         question: String,
         history: Vec<(String, String)>,
         turn_id: u64,
@@ -1005,12 +1033,7 @@ impl ThreadPanel {
         self.composer_rect = rect;
 
         let enabled = self.client.is_some();
-        let title = if enabled {
-            "Ask a question"
-        } else {
-            "server unavailable"
-        };
-        let block = panel_block(title, theme, focused);
+        let block = panel_block(self.composer_title(), theme, focused);
         let inner = block.inner(rect);
         f.render_widget(block, rect);
 
@@ -1186,6 +1209,9 @@ fn render_turn(
         }
         TurnStatus::Done => {
             render_answer(turn, width, md, out);
+            if let Some(line) = turn.usage_line() {
+                out.push((RowSlot::Turn(turn.id), Line::from(Span::styled(line, dim))));
+            }
             if let Some(group) = &turn.actions {
                 render_card(turn.id, group, width, dim, err, action, out);
             }
@@ -1443,16 +1469,17 @@ fn word_ranges(text: &str, range: Range<usize>) -> Vec<Range<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::server_client::RagClient;
     use ratatui::crossterm::event::KeyModifiers;
 
     /// A throwaway RAG client — never actually called (localhost:0), just
     /// present so the composer is enabled.
-    fn test_client() -> Arc<RagClient> {
-        Arc::new(RagClient::new(
+    fn test_client() -> AskEngine {
+        AskEngine::Server(Arc::new(RagClient::new(
             "http://localhost:0".to_string(),
             None,
             "vault".to_string(),
-        ))
+        )))
     }
 
     /// An offline panel (no client) with pending composer text.
@@ -1490,6 +1517,18 @@ mod tests {
         assert!(panel.has_client());
         panel.set_client(None);
         assert!(!panel.has_client());
+    }
+
+    #[test]
+    fn the_composer_title_says_why_ask_is_unavailable() {
+        use crate::ask::availability::ASK_NEEDS_PROVIDER;
+        let mut panel = ThreadPanel::new();
+        assert_eq!(panel.composer_title(), ASK_NEEDS_PROVIDER);
+        assert!(!panel.composer_title().contains("server"));
+        panel.set_unavailable(Some("invalid llm.toml: no API key"));
+        assert_eq!(panel.composer_title(), "invalid llm.toml: no API key");
+        panel.set_client(Some(test_client()));
+        assert_eq!(panel.composer_title(), "Ask a question");
     }
 
     #[test]
@@ -1534,6 +1573,7 @@ mod tests {
             result: Ok(("a".into(), vec![])),
             actions: Some(group),
             review: Vec::new(),
+            usage: None,
         });
         (p, id)
     }
@@ -1570,6 +1610,7 @@ mod tests {
             result: Ok(("x".into(), vec![])),
             actions: None,
             review: Vec::new(),
+            usage: None,
         });
         assert!(matches!(
             p.thread().selected().unwrap().status,
@@ -1580,6 +1621,7 @@ mod tests {
             result: Ok(("a".into(), vec![])),
             actions: None,
             review: Vec::new(),
+            usage: None,
         });
         assert!(matches!(
             p.thread().selected().unwrap().status,
@@ -1885,6 +1927,7 @@ mod tests {
             result: Ok(("Stale.".into(), vec![])),
             actions: None,
             review: vec![kimun_core::nfs::VaultPath::new("/wiki/a.md")],
+            usage: None,
         });
         let turn = p.thread().selected().unwrap();
         let answer = turn.answer.clone();
@@ -1970,6 +2013,73 @@ mod tests {
                     p.render(f, area, theme, focused);
                 })
                 .unwrap();
+        }
+
+        fn draw_buffer(p: &mut ThreadPanel, theme: &Theme) -> ratatui::buffer::Buffer {
+            let mut terminal = Terminal::new(TestBackend::new(60, 12)).unwrap();
+            terminal
+                .draw(|f| {
+                    let area = f.area();
+                    p.render(f, area, theme, false);
+                })
+                .unwrap();
+            terminal.backend().buffer().clone()
+        }
+
+        /// An agent answer shows one muted usage line under it; a server
+        /// answer (no usage) shows none.
+        #[test]
+        fn an_agent_answer_shows_its_usage_line_and_a_server_answer_none() {
+            let theme = Theme::default();
+            let mut p = ThreadPanel::new();
+            let id = p.thread_mut().ask("why?".into());
+            p.handle_data(AskData::AnswerReady {
+                turn_id: id,
+                result: Ok(("Because.".into(), vec![])),
+                actions: None,
+                review: Vec::new(),
+                usage: Some(crate::agent::llm::Usage {
+                    input: 1000,
+                    cached_input: 200,
+                    output: 50,
+                }),
+            });
+            let buf = draw_buffer(&mut p, &theme);
+            let (ax, ay) = crate::test_support::find_text(&buf, "Because.").expect("the answer");
+            let (x, y) =
+                crate::test_support::find_text(&buf, "1200 in · 50 out tokens").expect("usage");
+            assert_eq!((x, y), (ax, ay + 1), "right under the answer");
+            assert_eq!(buf[(x, y)].fg, theme.gray.to_ratatui(), "muted");
+
+            let mut p = ThreadPanel::new();
+            let id = p.thread_mut().ask("why?".into());
+            p.handle_data(AskData::AnswerReady {
+                turn_id: id,
+                result: Ok(("Because.".into(), vec![])),
+                actions: None,
+                review: Vec::new(),
+                usage: None,
+            });
+            let buf = draw_buffer(&mut p, &theme);
+            assert!(crate::test_support::find_text(&buf, "Because.").is_some());
+            assert!(crate::test_support::find_text(&buf, "tokens").is_none());
+        }
+
+        /// A regenerate forgets the usage of the answer it replaces.
+        #[test]
+        fn a_regenerate_clears_the_usage() {
+            let mut p = ThreadPanel::new();
+            let id = p.thread_mut().ask("why?".into());
+            p.handle_data(AskData::AnswerReady {
+                turn_id: id,
+                result: Ok(("Because.".into(), vec![])),
+                actions: None,
+                review: Vec::new(),
+                usage: Some(crate::agent::llm::Usage::default()),
+            });
+            assert!(p.thread().turns()[0].usage_line().is_some());
+            assert!(p.thread_mut().regenerate(id).is_some());
+            assert!(p.thread().turns()[0].usage_line().is_none());
         }
 
         /// Clicking the separator row that opens a turn selects that turn — the
@@ -2154,6 +2264,7 @@ mod tests {
                 result: Ok((answer, vec![])),
                 actions: None,
                 review: Vec::new(),
+                usage: None,
             });
             // Terminal height 8 − actions(1) − composer(3) = 4 turn rows. Rows
             // total 12 (question 1 + 10 answer + trailing blank 1) → end pins
@@ -2188,6 +2299,7 @@ mod tests {
                 result: Ok(("regenerated".into(), vec![])),
                 actions: None,
                 review: Vec::new(),
+                usage: None,
             });
             assert_eq!(p.scroll, 4, "unselected completion must not move scroll");
             assert!(!p.follow_selection, "follow flags untouched");
@@ -2200,6 +2312,7 @@ mod tests {
                 result: Ok(("visible".into(), vec![])),
                 actions: None,
                 review: Vec::new(),
+                usage: None,
             });
             assert!(
                 p.bottom_follow_pending,
@@ -2594,7 +2707,9 @@ mod ingest_tests {
         }
         let stub = Arc::new(Stub::default());
         let mut p = ThreadPanel::new();
-        p.set_client(Some(Arc::new(RagClient::with_transport(stub.clone()))));
+        p.set_client(Some(AskEngine::Server(Arc::new(
+            crate::server_client::RagClient::with_transport(stub.clone()),
+        ))));
         p.set_vault(Some(vault.clone()));
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         (p, stub, vault, tx, rx)
@@ -2682,10 +2797,13 @@ mod ingest_tests {
     #[tokio::test]
     async fn ingest_of_a_note_in_the_sources_folder_starts_the_follow_up_at_once() {
         let (mut p, stub, v, tx, mut rx) = panel(true).await;
-        v.create_note(&VaultPath::note_path_from("sources/bees"), "Bees sting.")
-            .await
-            .unwrap();
-        type_ingest(&mut p, &tx, &mut rx, "ingest sources/bees").await;
+        v.create_note(
+            &VaultPath::note_path_from("wiki/sources/bees"),
+            "Bees sting.",
+        )
+        .await
+        .unwrap();
+        type_ingest(&mut p, &tx, &mut rx, "ingest wiki/sources/bees").await;
         assert_eq!(p.thread().turns().len(), 1, "no card, one turn");
         assert_eq!(p.thread().turns()[0].question, "Ingest bees: wiki changes");
         assert!(matches!(p.thread().turns()[0].status, TurnStatus::Thinking));
@@ -2985,9 +3103,9 @@ mod ingest_tests {
     async fn an_ingest_with_no_vault_or_no_client_does_nothing() {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let mut p = ThreadPanel::new();
-        p.set_client(Some(Arc::new(RagClient::with_transport(Arc::new(
-            Stub::default(),
-        )))));
+        p.set_client(Some(AskEngine::Server(Arc::new(
+            crate::server_client::RagClient::with_transport(Arc::new(Stub::default())),
+        ))));
         p.composer.set_value("ingest https://a.example/x");
         p.submit(&tx);
         assert!(p.thread().is_empty(), "no vault");

@@ -191,7 +191,8 @@ impl NoteVault {
         search_query: S,
     ) -> Result<Vec<(NoteEntryData, NoteContentData)>, VaultError> {
         let search_query = search_query.as_ref();
-        let a = self.index.search(search_query).await?;
+        let synonyms = crate::nfs::synonyms::read_synonyms(self.workspace_path()).await?;
+        let a = self.index.search(search_query, &synonyms).await?;
         Ok(a)
     }
 

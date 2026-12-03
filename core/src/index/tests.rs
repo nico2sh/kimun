@@ -136,7 +136,7 @@ fn test_search_terms_query_simple_terms() {
             "SELECT DISTINCT notes.path as path, title, size, modified, hash, noteName FROM notesContent JOIN notes ON notesContent.path = notes.path WHERE notesContent MATCH ?1"
         );
     assert_eq!(params.len(), 1);
-    assert_eq!(params[0], "\"foo\" \"bar\"");
+    assert_eq!(params[0], "({path breadcrumb text keywords} : \"foo\" OR stemmed : \"foo\") AND ({path breadcrumb text keywords} : \"bar\" OR stemmed : \"bar\")");
 }
 
 #[test]
@@ -147,7 +147,10 @@ fn test_search_terms_query_single_term() {
             "SELECT DISTINCT notes.path as path, title, size, modified, hash, noteName FROM notesContent JOIN notes ON notesContent.path = notes.path WHERE notesContent MATCH ?1"
         );
     assert_eq!(params.len(), 1);
-    assert_eq!(params[0], "\"keyword\"");
+    assert_eq!(
+        params[0],
+        "({path breadcrumb text keywords} : \"keyword\" OR stemmed : \"keyword\")"
+    );
 }
 
 #[test]
@@ -155,10 +158,10 @@ fn test_search_terms_query_breadcrumb_only() {
     let (sql, params) = build_search_sql_query("@heading");
     assert_eq!(
             sql,
-            "SELECT DISTINCT notes.path as path, title, size, modified, hash, noteName FROM notesContent JOIN notes ON notesContent.path = notes.path WHERE notesContent.breadcrumb MATCH ?1"
+            "SELECT DISTINCT notes.path as path, title, size, modified, hash, noteName FROM notesContent JOIN notes ON notesContent.path = notes.path WHERE notesContent MATCH ?1"
         );
     assert_eq!(params.len(), 1);
-    assert_eq!(params[0], "\"heading\"");
+    assert_eq!(params[0], "breadcrumb : (\"heading\")");
 }
 
 #[test]
@@ -166,10 +169,10 @@ fn test_search_terms_query_breadcrumb_with_in() {
     let (sql, params) = build_search_sql_query("in:section");
     assert_eq!(
             sql,
-            "SELECT DISTINCT notes.path as path, title, size, modified, hash, noteName FROM notesContent JOIN notes ON notesContent.path = notes.path WHERE notesContent.breadcrumb MATCH ?1"
+            "SELECT DISTINCT notes.path as path, title, size, modified, hash, noteName FROM notesContent JOIN notes ON notesContent.path = notes.path WHERE notesContent MATCH ?1"
         );
     assert_eq!(params.len(), 1);
-    assert_eq!(params[0], "\"section\"");
+    assert_eq!(params[0], "breadcrumb : (\"section\")");
 }
 
 #[test]
@@ -177,10 +180,10 @@ fn test_search_terms_query_multiple_breadcrumbs() {
     let (sql, params) = build_search_sql_query("@heading1 in:heading2");
     assert_eq!(
             sql,
-            "SELECT DISTINCT notes.path as path, title, size, modified, hash, noteName FROM notesContent JOIN notes ON notesContent.path = notes.path WHERE notesContent.breadcrumb MATCH ?1"
+            "SELECT DISTINCT notes.path as path, title, size, modified, hash, noteName FROM notesContent JOIN notes ON notesContent.path = notes.path WHERE notesContent MATCH ?1"
         );
     assert_eq!(params.len(), 1);
-    assert_eq!(params[0], "\"heading1\" \"heading2\"");
+    assert_eq!(params[0], "breadcrumb : (\"heading1\" \"heading2\")");
 }
 
 #[test]
@@ -224,11 +227,14 @@ fn test_search_terms_query_terms_and_breadcrumb() {
     let (sql, params) = build_search_sql_query("keyword @section");
     assert_eq!(
             sql,
-            "SELECT DISTINCT notes.path as path, title, size, modified, hash, noteName FROM notesContent JOIN notes ON notesContent.path = notes.path WHERE notesContent MATCH ?1 INTERSECT SELECT DISTINCT notes.path as path, title, size, modified, hash, noteName FROM notesContent JOIN notes ON notesContent.path = notes.path WHERE notesContent.breadcrumb MATCH ?2"
+            "SELECT DISTINCT notes.path as path, title, size, modified, hash, noteName FROM notesContent JOIN notes ON notesContent.path = notes.path WHERE notesContent MATCH ?1 INTERSECT SELECT DISTINCT notes.path as path, title, size, modified, hash, noteName FROM notesContent JOIN notes ON notesContent.path = notes.path WHERE notesContent MATCH ?2"
         );
     assert_eq!(params.len(), 2);
-    assert_eq!(params[0], "\"keyword\"");
-    assert_eq!(params[1], "\"section\"");
+    assert_eq!(
+        params[0],
+        "({path breadcrumb text keywords} : \"keyword\" OR stemmed : \"keyword\")"
+    );
+    assert_eq!(params[1], "breadcrumb : (\"section\")");
 }
 
 #[test]
@@ -239,7 +245,10 @@ fn test_search_terms_query_terms_and_path() {
             "SELECT DISTINCT notes.path as path, title, size, modified, hash, noteName FROM notesContent JOIN notes ON notesContent.path = notes.path WHERE notesContent MATCH ?1 INTERSECT SELECT DISTINCT notes.path as path, title, size, modified, hash, noteName FROM notesContent JOIN notes ON notesContent.path = notes.path WHERE notes.noteName LIKE ?2 ESCAPE '\\'"
         );
     assert_eq!(params.len(), 2);
-    assert_eq!(params[0], "\"keyword\"");
+    assert_eq!(
+        params[0],
+        "({path breadcrumb text keywords} : \"keyword\" OR stemmed : \"keyword\")"
+    );
     assert_eq!(params[1], "%file%");
 }
 
@@ -248,10 +257,10 @@ fn test_search_terms_query_breadcrumb_and_path() {
     let (sql, params) = build_search_sql_query("@heading =file");
     assert_eq!(
             sql,
-            "SELECT DISTINCT notes.path as path, title, size, modified, hash, noteName FROM notesContent JOIN notes ON notesContent.path = notes.path WHERE notesContent.breadcrumb MATCH ?1 INTERSECT SELECT DISTINCT notes.path as path, title, size, modified, hash, noteName FROM notesContent JOIN notes ON notesContent.path = notes.path WHERE notes.noteName LIKE ?2 ESCAPE '\\'"
+            "SELECT DISTINCT notes.path as path, title, size, modified, hash, noteName FROM notesContent JOIN notes ON notesContent.path = notes.path WHERE notesContent MATCH ?1 INTERSECT SELECT DISTINCT notes.path as path, title, size, modified, hash, noteName FROM notesContent JOIN notes ON notesContent.path = notes.path WHERE notes.noteName LIKE ?2 ESCAPE '\\'"
         );
     assert_eq!(params.len(), 2);
-    assert_eq!(params[0], "\"heading\"");
+    assert_eq!(params[0], "breadcrumb : (\"heading\")");
     assert_eq!(params[1], "%file%");
 }
 
@@ -260,11 +269,14 @@ fn test_search_terms_query_all_combined() {
     let (sql, params) = build_search_sql_query("keyword @heading =file");
     assert_eq!(
             sql,
-            "SELECT DISTINCT notes.path as path, title, size, modified, hash, noteName FROM notesContent JOIN notes ON notesContent.path = notes.path WHERE notesContent MATCH ?1 INTERSECT SELECT DISTINCT notes.path as path, title, size, modified, hash, noteName FROM notesContent JOIN notes ON notesContent.path = notes.path WHERE notesContent.breadcrumb MATCH ?2 INTERSECT SELECT DISTINCT notes.path as path, title, size, modified, hash, noteName FROM notesContent JOIN notes ON notesContent.path = notes.path WHERE notes.noteName LIKE ?3 ESCAPE '\\'"
+            "SELECT DISTINCT notes.path as path, title, size, modified, hash, noteName FROM notesContent JOIN notes ON notesContent.path = notes.path WHERE notesContent MATCH ?1 INTERSECT SELECT DISTINCT notes.path as path, title, size, modified, hash, noteName FROM notesContent JOIN notes ON notesContent.path = notes.path WHERE notesContent MATCH ?2 INTERSECT SELECT DISTINCT notes.path as path, title, size, modified, hash, noteName FROM notesContent JOIN notes ON notesContent.path = notes.path WHERE notes.noteName LIKE ?3 ESCAPE '\\'"
         );
     assert_eq!(params.len(), 3);
-    assert_eq!(params[0], "\"keyword\"");
-    assert_eq!(params[1], "\"heading\"");
+    assert_eq!(
+        params[0],
+        "({path breadcrumb text keywords} : \"keyword\" OR stemmed : \"keyword\")"
+    );
+    assert_eq!(params[1], "breadcrumb : (\"heading\")");
     assert_eq!(params[2], "%file%");
 }
 
@@ -276,7 +288,10 @@ fn test_search_terms_query_quoted_terms() {
             "SELECT DISTINCT notes.path as path, title, size, modified, hash, noteName FROM notesContent JOIN notes ON notesContent.path = notes.path WHERE notesContent MATCH ?1"
         );
     assert_eq!(params.len(), 1);
-    assert_eq!(params[0], "\"exact phrase\" \"keyword\"");
+    assert_eq!(
+        params[0],
+        "({path breadcrumb text keywords} : \"exact phrase\" OR stemmed : \"exact phrase\" OR stemmed : \"exact phras\") AND ({path breadcrumb text keywords} : \"keyword\" OR stemmed : \"keyword\")"
+    );
 }
 
 #[test]
@@ -287,7 +302,10 @@ fn test_search_terms_query_order_by_title_asc() {
             "SELECT DISTINCT notes.path as path, title, size, modified, hash, noteName FROM notesContent JOIN notes ON notesContent.path = notes.path WHERE notesContent MATCH ?1"
         );
     assert_eq!(params.len(), 1);
-    assert_eq!(params[0], "\"keyword\"");
+    assert_eq!(
+        params[0],
+        "({path breadcrumb text keywords} : \"keyword\" OR stemmed : \"keyword\")"
+    );
 }
 
 #[test]
@@ -298,7 +316,10 @@ fn test_search_terms_query_order_by_title_desc() {
             "SELECT DISTINCT notes.path as path, title, size, modified, hash, noteName FROM notesContent JOIN notes ON notesContent.path = notes.path WHERE notesContent MATCH ?1"
         );
     assert_eq!(params.len(), 1);
-    assert_eq!(params[0], "\"keyword\"");
+    assert_eq!(
+        params[0],
+        "({path breadcrumb text keywords} : \"keyword\" OR stemmed : \"keyword\")"
+    );
 }
 
 #[test]
@@ -309,7 +330,10 @@ fn test_search_terms_query_order_by_filename_asc() {
             "SELECT DISTINCT notes.path as path, title, size, modified, hash, noteName FROM notesContent JOIN notes ON notesContent.path = notes.path WHERE notesContent MATCH ?1"
         );
     assert_eq!(params.len(), 1);
-    assert_eq!(params[0], "\"keyword\"");
+    assert_eq!(
+        params[0],
+        "({path breadcrumb text keywords} : \"keyword\" OR stemmed : \"keyword\")"
+    );
 }
 
 #[test]
@@ -320,7 +344,10 @@ fn test_search_terms_query_order_by_file_shorthand() {
             "SELECT DISTINCT notes.path as path, title, size, modified, hash, noteName FROM notesContent JOIN notes ON notesContent.path = notes.path WHERE notesContent MATCH ?1"
         );
     assert_eq!(params.len(), 1);
-    assert_eq!(params[0], "\"keyword\"");
+    assert_eq!(
+        params[0],
+        "({path breadcrumb text keywords} : \"keyword\" OR stemmed : \"keyword\")"
+    );
 }
 
 #[test]
@@ -331,7 +358,10 @@ fn test_search_terms_query_order_by_title_shorthand() {
             "SELECT DISTINCT notes.path as path, title, size, modified, hash, noteName FROM notesContent JOIN notes ON notesContent.path = notes.path WHERE notesContent MATCH ?1"
         );
     assert_eq!(params.len(), 1);
-    assert_eq!(params[0], "\"keyword\"");
+    assert_eq!(
+        params[0],
+        "({path breadcrumb text keywords} : \"keyword\" OR stemmed : \"keyword\")"
+    );
 }
 
 #[test]
@@ -342,7 +372,10 @@ fn test_search_terms_query_multiple_order_by() {
             "SELECT DISTINCT notes.path as path, title, size, modified, hash, noteName FROM notesContent JOIN notes ON notesContent.path = notes.path WHERE notesContent MATCH ?1"
         );
     assert_eq!(params.len(), 1);
-    assert_eq!(params[0], "\"keyword\"");
+    assert_eq!(
+        params[0],
+        "({path breadcrumb text keywords} : \"keyword\" OR stemmed : \"keyword\")"
+    );
 }
 
 #[test]
@@ -350,11 +383,14 @@ fn test_search_terms_query_complex_with_order() {
     let (sql, params) = build_search_sql_query("keyword @section =file ^title");
     assert_eq!(
             sql,
-            "SELECT DISTINCT notes.path as path, title, size, modified, hash, noteName FROM notesContent JOIN notes ON notesContent.path = notes.path WHERE notesContent MATCH ?1 INTERSECT SELECT DISTINCT notes.path as path, title, size, modified, hash, noteName FROM notesContent JOIN notes ON notesContent.path = notes.path WHERE notesContent.breadcrumb MATCH ?2 INTERSECT SELECT DISTINCT notes.path as path, title, size, modified, hash, noteName FROM notesContent JOIN notes ON notesContent.path = notes.path WHERE notes.noteName LIKE ?3 ESCAPE '\\'"
+            "SELECT DISTINCT notes.path as path, title, size, modified, hash, noteName FROM notesContent JOIN notes ON notesContent.path = notes.path WHERE notesContent MATCH ?1 INTERSECT SELECT DISTINCT notes.path as path, title, size, modified, hash, noteName FROM notesContent JOIN notes ON notesContent.path = notes.path WHERE notesContent MATCH ?2 INTERSECT SELECT DISTINCT notes.path as path, title, size, modified, hash, noteName FROM notesContent JOIN notes ON notesContent.path = notes.path WHERE notes.noteName LIKE ?3 ESCAPE '\\'"
         );
     assert_eq!(params.len(), 3);
-    assert_eq!(params[0], "\"keyword\"");
-    assert_eq!(params[1], "\"section\"");
+    assert_eq!(
+        params[0],
+        "({path breadcrumb text keywords} : \"keyword\" OR stemmed : \"keyword\")"
+    );
+    assert_eq!(params[1], "breadcrumb : (\"section\")");
     assert_eq!(params[2], "%file%");
 }
 
@@ -373,7 +409,10 @@ fn test_search_terms_query_invalid_order_by_field() {
             "SELECT DISTINCT notes.path as path, title, size, modified, hash, noteName FROM notesContent JOIN notes ON notesContent.path = notes.path WHERE notesContent MATCH ?1"
         );
     assert_eq!(params.len(), 1);
-    assert_eq!(params[0], "\"keyword\"");
+    assert_eq!(
+        params[0],
+        "({path breadcrumb text keywords} : \"keyword\" OR stemmed : \"keyword\")"
+    );
 }
 
 #[test]
@@ -381,11 +420,14 @@ fn test_search_terms_query_whitespace_handling() {
     let (sql, params) = build_search_sql_query("  keyword   @section  ");
     assert_eq!(
             sql,
-            "SELECT DISTINCT notes.path as path, title, size, modified, hash, noteName FROM notesContent JOIN notes ON notesContent.path = notes.path WHERE notesContent MATCH ?1 INTERSECT SELECT DISTINCT notes.path as path, title, size, modified, hash, noteName FROM notesContent JOIN notes ON notesContent.path = notes.path WHERE notesContent.breadcrumb MATCH ?2"
+            "SELECT DISTINCT notes.path as path, title, size, modified, hash, noteName FROM notesContent JOIN notes ON notesContent.path = notes.path WHERE notesContent MATCH ?1 INTERSECT SELECT DISTINCT notes.path as path, title, size, modified, hash, noteName FROM notesContent JOIN notes ON notesContent.path = notes.path WHERE notesContent MATCH ?2"
         );
     assert_eq!(params.len(), 2);
-    assert_eq!(params[0], "\"keyword\"");
-    assert_eq!(params[1], "\"section\"");
+    assert_eq!(
+        params[0],
+        "({path breadcrumb text keywords} : \"keyword\" OR stemmed : \"keyword\")"
+    );
+    assert_eq!(params[1], "breadcrumb : (\"section\")");
 }
 
 #[test]
@@ -399,8 +441,8 @@ fn test_fts4_mixed_exclusion_sql_generation() {
         .contains("SELECT DISTINCT notesContent.path FROM notesContent WHERE notesContent MATCH"));
     // params: first is the excluded term (NOT IN subquery), second is the positive term
     assert_eq!(params.len(), 2);
-    assert!(params.contains(&"\"cancelled\"".to_string()));
-    assert!(params.contains(&"\"meeting\"".to_string()));
+    assert!(params.contains(&"{path breadcrumb text} : (\"cancelled\")".to_string()));
+    assert!(params.contains(&"({path breadcrumb text keywords} : \"meeting\" OR stemmed : \"meet\" OR stemmed : \"meeting\")".to_string()));
 
     assert!(sql.contains("SELECT DISTINCT"));
 }
@@ -417,7 +459,7 @@ fn test_exclusion_only_sql_generation() {
     assert!(sql
         .contains("SELECT DISTINCT notesContent.path FROM notesContent WHERE notesContent MATCH"));
     assert_eq!(params.len(), 1);
-    assert_eq!(params[0], "\"cancelled\"");
+    assert_eq!(params[0], "{path breadcrumb text} : (\"cancelled\")");
 }
 
 #[test]
@@ -426,13 +468,16 @@ fn test_breadcrumb_exclusion_sql_generation() {
 
     // Positive breadcrumb is a column-scoped MATCH; the exclusion is a
     // robust NOT IN subquery (not the old, broken inline `breadcrumb: -term`).
-    assert!(sql.contains("notesContent.breadcrumb MATCH ?1"));
+    assert!(sql.contains("notesContent MATCH ?1"));
     assert!(sql.contains(
-            "notes.path NOT IN (SELECT DISTINCT notesContent.path FROM notesContent WHERE notesContent.breadcrumb MATCH ?2)"
+            "notes.path NOT IN (SELECT DISTINCT notesContent.path FROM notesContent WHERE notesContent MATCH ?2 AND notesContent.kind = '')"
         ));
     assert_eq!(
         params,
-        vec!["\"project\"".to_string(), "\"draft\"".to_string()]
+        vec![
+            "breadcrumb : (\"project\")".to_string(),
+            "breadcrumb : (\"draft\")".to_string()
+        ]
     );
 }
 
@@ -708,7 +753,7 @@ fn test_search_terms_query_links_combined_with_operators() {
     assert_eq!(
         params,
         vec![
-            "\"meeting\"".to_string(),
+            "({path breadcrumb text keywords} : \"meeting\" OR stemmed : \"meet\" OR stemmed : \"meeting\")".to_string(),
             "urgent".to_string(),
             "spec.md".to_string()
         ]
@@ -727,31 +772,49 @@ async fn search_combining_links_with_other_operators() {
     .unwrap();
 
     // backlink + free-text term.
-    let r = db.search("<spec meeting").await.unwrap();
+    let r = db
+        .search("<spec meeting", &Synonyms::default())
+        .await
+        .unwrap();
     assert_eq!(paths(&r), vec!["/work/a.md".to_string()]);
 
     // backlink + label.
-    let r = db.search("<spec #urgent").await.unwrap();
+    let r = db
+        .search("<spec #urgent", &Synonyms::default())
+        .await
+        .unwrap();
     assert_eq!(paths(&r), vec!["/work/a.md".to_string()]);
 
     // backlink + excluded label.
-    let r = db.search("<spec -#urgent").await.unwrap();
+    let r = db
+        .search("<spec -#urgent", &Synonyms::default())
+        .await
+        .unwrap();
     assert_eq!(paths(&r), vec!["/b.md".to_string()]);
 
     // backlink + path filter.
-    let r = db.search("<spec /work").await.unwrap();
+    let r = db
+        .search("<spec /work", &Synonyms::default())
+        .await
+        .unwrap();
     assert_eq!(paths(&r), vec!["/work/a.md".to_string()]);
 
     // backlink + section (breadcrumb) filter.
-    let r = db.search("<spec @tasks").await.unwrap();
+    let r = db
+        .search("<spec @tasks", &Synonyms::default())
+        .await
+        .unwrap();
     assert_eq!(paths(&r), vec!["/work/a.md".to_string()]);
 
     // backlink + filename filter.
-    let r = db.search("<spec =b").await.unwrap();
+    let r = db.search("<spec =b", &Synonyms::default()).await.unwrap();
     assert_eq!(paths(&r), vec!["/b.md".to_string()]);
 
     // label without link still matches the non-linking note.
-    let r = db.search("#urgent -spec").await.unwrap();
+    let r = db
+        .search("#urgent -spec", &Synonyms::default())
+        .await
+        .unwrap();
     assert!(paths(&r).contains(&"/c.md".to_string()));
 
     db.close().await;
@@ -768,7 +831,10 @@ async fn multiple_filename_terms_are_anded() {
     .unwrap();
 
     // =report =2024 must match ONLY the file containing both, not either.
-    let r = db.search("=report =2024").await.unwrap();
+    let r = db
+        .search("=report =2024", &Synonyms::default())
+        .await
+        .unwrap();
     assert_eq!(paths(&r), vec!["/report-2024.md".to_string()]);
 
     db.close().await;
@@ -793,11 +859,11 @@ async fn link_search_follows_rename() {
     .await
     .unwrap();
 
-    let r = db.search("<renamed").await.unwrap();
+    let r = db.search("<renamed", &Synonyms::default()).await.unwrap();
     assert_eq!(paths(&r), vec!["/a.md".to_string()]);
 
     // The old name no longer matches.
-    let r = db.search("<target").await.unwrap();
+    let r = db.search("<target", &Synonyms::default()).await.unwrap();
     assert!(r.is_empty());
 
     db.close().await;
@@ -815,40 +881,46 @@ async fn search_by_link_returns_linking_notes() {
     .unwrap();
 
     // Notes that link to "projects" (backlinks).
-    let r = db.search("<projects").await.unwrap();
+    let r = db.search("<projects", &Synonyms::default()).await.unwrap();
     assert_eq!(
         paths(&r),
         vec!["/b.md".to_string(), "/index.md".to_string()]
     );
 
     // Extension optional.
-    let r = db.search("<projects.md").await.unwrap();
+    let r = db
+        .search("<projects.md", &Synonyms::default())
+        .await
+        .unwrap();
     assert_eq!(
         paths(&r),
         vec!["/b.md".to_string(), "/index.md".to_string()]
     );
 
     // Bare name matches a note in a subfolder (name-anywhere).
-    let r = db.search("<spec").await.unwrap();
+    let r = db.search("<spec", &Synonyms::default()).await.unwrap();
     assert_eq!(paths(&r), vec!["/index.md".to_string()]);
 
     // Path-qualified match.
-    let r = db.search("<work/spec").await.unwrap();
+    let r = db.search("<work/spec", &Synonyms::default()).await.unwrap();
     assert_eq!(paths(&r), vec!["/index.md".to_string()]);
 
     // Wildcard.
-    let r = db.search("<proj*").await.unwrap();
+    let r = db.search("<proj*", &Synonyms::default()).await.unwrap();
     assert_eq!(
         paths(&r),
         vec!["/b.md".to_string(), "/index.md".to_string()]
     );
 
     // Exclusion: all notes that do NOT link to projects (index and b both link it).
-    let r = db.search("-<projects").await.unwrap();
+    let r = db.search("-<projects", &Synonyms::default()).await.unwrap();
     assert_eq!(paths(&r), vec!["/c.md".to_string()]);
 
     // Unknown target → no results.
-    let r = db.search("<nonexistent").await.unwrap();
+    let r = db
+        .search("<nonexistent", &Synonyms::default())
+        .await
+        .unwrap();
     assert!(r.is_empty());
 
     db.close().await;
@@ -868,27 +940,27 @@ async fn search_by_forward_link_returns_targets() {
     .unwrap();
 
     // Forward links of A: the notes A links *to* (B and C).
-    let r = db.search(">a").await.unwrap();
+    let r = db.search(">a", &Synonyms::default()).await.unwrap();
     assert_eq!(paths(&r), vec!["/b.md".to_string(), "/c.md".to_string()]);
 
     // Long form.
-    let r = db.search("fwd:a").await.unwrap();
+    let r = db.search("fwd:a", &Synonyms::default()).await.unwrap();
     assert_eq!(paths(&r), vec!["/b.md".to_string(), "/c.md".to_string()]);
 
     // Backlinks of B: the notes that link *to* B (A).
-    let r = db.search("<b").await.unwrap();
+    let r = db.search("<b", &Synonyms::default()).await.unwrap();
     assert_eq!(paths(&r), vec!["/a.md".to_string()]);
 
     // Forward links of D: A.
-    let r = db.search(">d").await.unwrap();
+    let r = db.search(">d", &Synonyms::default()).await.unwrap();
     assert_eq!(paths(&r), vec!["/a.md".to_string()]);
 
     // Exclusion: notes that are NOT forward links of A (everything but B and C).
-    let r = db.search("->a").await.unwrap();
+    let r = db.search("->a", &Synonyms::default()).await.unwrap();
     assert_eq!(paths(&r), vec!["/a.md".to_string(), "/d.md".to_string()]);
 
     // A note with no outgoing links has no forward links.
-    let r = db.search(">b").await.unwrap();
+    let r = db.search(">b", &Synonyms::default()).await.unwrap();
     assert!(r.is_empty());
 
     db.close().await;
@@ -909,31 +981,46 @@ async fn fts_content_and_breadcrumb_combinations() {
     .unwrap();
 
     // content AND breadcrumb (both must hold).
-    let r = db.search("meeting @work").await.unwrap();
+    let r = db
+        .search("meeting @work", &Synonyms::default())
+        .await
+        .unwrap();
     assert_eq!(paths(&r), vec!["/a.md".to_string()]);
 
     // two content terms AND (only /a.md has both "meeting" and "notes").
-    let r = db.search("meeting notes").await.unwrap();
+    let r = db
+        .search("meeting notes", &Synonyms::default())
+        .await
+        .unwrap();
     assert_eq!(paths(&r), vec!["/a.md".to_string()]);
 
     // content positive + content exclusion.
-    let r = db.search("meeting -done").await.unwrap();
+    let r = db
+        .search("meeting -done", &Synonyms::default())
+        .await
+        .unwrap();
     assert_eq!(paths(&r), vec!["/b.md".to_string()]);
 
     // breadcrumb positive + content exclusion.
-    let r = db.search("@work -budget").await.unwrap();
+    let r = db
+        .search("@work -budget", &Synonyms::default())
+        .await
+        .unwrap();
     assert_eq!(paths(&r), vec!["/a.md".to_string()]);
 
     // breadcrumb positive + breadcrumb exclusion.
-    let r = db.search("@work -@personal").await.unwrap();
+    let r = db
+        .search("@work -@personal", &Synonyms::default())
+        .await
+        .unwrap();
     assert_eq!(paths(&r), vec!["/a.md".to_string(), "/c.md".to_string()]);
 
     // pure content exclusion (no positives anywhere).
-    let r = db.search("-meeting").await.unwrap();
+    let r = db.search("-meeting", &Synonyms::default()).await.unwrap();
     assert_eq!(paths(&r), vec!["/c.md".to_string()]);
 
     // pure breadcrumb exclusion.
-    let r = db.search("-@work").await.unwrap();
+    let r = db.search("-@work", &Synonyms::default()).await.unwrap();
     assert_eq!(paths(&r), vec!["/b.md".to_string()]);
 
     db.close().await;
@@ -950,13 +1037,16 @@ async fn search_by_label_returns_matching_notes() {
     .await
     .unwrap();
 
-    let results = db.search("#important").await.unwrap();
+    let results = db.search("#important", &Synonyms::default()).await.unwrap();
     assert_eq!(paths(&results), vec!["/a.md".to_string()]);
 
-    let results = db.search("#important #todo").await.unwrap();
+    let results = db
+        .search("#important #todo", &Synonyms::default())
+        .await
+        .unwrap();
     assert_eq!(paths(&results), vec!["/a.md".to_string()]);
 
-    let results = db.search("#nope").await.unwrap();
+    let results = db.search("#nope", &Synonyms::default()).await.unwrap();
     assert!(results.is_empty());
 
     db.close().await;
@@ -983,21 +1073,30 @@ async fn search_orders_results_by_the_order_directive() {
         rows.iter().map(|(e, _)| e.path.to_string()).collect()
     };
 
-    let r = db.search("meeting or:title").await.unwrap();
+    let r = db
+        .search("meeting or:title", &Synonyms::default())
+        .await
+        .unwrap();
     assert_eq!(
         in_order(&r),
         vec!["/b.md", "/c.md", "/a.md"],
         "title ascending, case-insensitive"
     );
 
-    let r = db.search("meeting -or:title").await.unwrap();
+    let r = db
+        .search("meeting -or:title", &Synonyms::default())
+        .await
+        .unwrap();
     assert_eq!(
         in_order(&r),
         vec!["/a.md", "/c.md", "/b.md"],
         "title descending"
     );
 
-    let r = db.search("meeting or:file").await.unwrap();
+    let r = db
+        .search("meeting or:file", &Synonyms::default())
+        .await
+        .unwrap();
     assert_eq!(
         in_order(&r),
         vec!["/a.md", "/b.md", "/c.md"],
@@ -1241,7 +1340,7 @@ async fn search_by_filename_wildcard() {
     .unwrap();
 
     // Substring (non-wildcard): =task → task.md and tasks.md
-    let r = db.search("=task").await.unwrap();
+    let r = db.search("=task", &Synonyms::default()).await.unwrap();
     assert_eq!(
         paths(&r),
         vec!["/task.md".to_string(), "/tasks.md".to_string()],
@@ -1249,7 +1348,7 @@ async fn search_by_filename_wildcard() {
     );
 
     // Prefix wildcard: =task* → task.md and tasks.md, NOT weekly-report.md
-    let r = db.search("=task*").await.unwrap();
+    let r = db.search("=task*", &Synonyms::default()).await.unwrap();
     assert_eq!(
         paths(&r),
         vec!["/task.md".to_string(), "/tasks.md".to_string()],
@@ -1257,7 +1356,7 @@ async fn search_by_filename_wildcard() {
     );
 
     // Suffix wildcard: =*report → weekly-report.md only
-    let r = db.search("=*report").await.unwrap();
+    let r = db.search("=*report", &Synonyms::default()).await.unwrap();
     assert_eq!(
         paths(&r),
         vec!["/weekly-report.md".to_string()],
@@ -1265,7 +1364,7 @@ async fn search_by_filename_wildcard() {
     );
 
     // Exclusion with wildcard: -=task* → other.md and weekly-report.md
-    let r = db.search("-=task*").await.unwrap();
+    let r = db.search("-=task*", &Synonyms::default()).await.unwrap();
     assert_eq!(
         paths(&r),
         vec!["/other.md".to_string(), "/weekly-report.md".to_string()],
@@ -1288,29 +1387,29 @@ async fn search_by_path_wildcard() {
     .unwrap();
 
     // Prefix (non-wildcard) is unchanged: /work matches the folder + subfolders.
-    let r = db.search("/work").await.unwrap();
+    let r = db.search("/work", &Synonyms::default()).await.unwrap();
     assert_eq!(
         paths(&r),
         vec!["/work/a.md".to_string(), "/work/sub/b.md".to_string()],
     );
 
     // Wildcard prefix: /wo* behaves like the prefix form.
-    let r = db.search("/wo*").await.unwrap();
+    let r = db.search("/wo*", &Synonyms::default()).await.unwrap();
     assert_eq!(
         paths(&r),
         vec!["/work/a.md".to_string(), "/work/sub/b.md".to_string()],
     );
 
     // Suffix wildcard on the folder path: /*sub → only notes whose folder ends in "sub".
-    let r = db.search("/*sub").await.unwrap();
+    let r = db.search("/*sub", &Synonyms::default()).await.unwrap();
     assert_eq!(paths(&r), vec!["/work/sub/b.md".to_string()]);
 
     // Subfolder wildcard: /work/* → only notes strictly under /work/.
-    let r = db.search("/work/*").await.unwrap();
+    let r = db.search("/work/*", &Synonyms::default()).await.unwrap();
     assert_eq!(paths(&r), vec!["/work/sub/b.md".to_string()]);
 
     // Excluded wildcard: -/wo* drops everything under /work.
-    let r = db.search("-/wo*").await.unwrap();
+    let r = db.search("-/wo*", &Synonyms::default()).await.unwrap();
     assert_eq!(
         paths(&r),
         vec!["/d.md".to_string(), "/personal/c.md".to_string()],
@@ -1390,7 +1489,10 @@ async fn path_search_with_underscore_does_not_treat_as_wildcard() {
     .unwrap();
 
     // pt:my_notes search must only match /my_notes/, not /myXnotes/.
-    let results = db.search("pt:my_notes").await.unwrap();
+    let results = db
+        .search("pt:my_notes", &Synonyms::default())
+        .await
+        .unwrap();
     assert_eq!(
         paths(&results),
         vec!["/my_notes/a.md".to_string()],
@@ -1409,7 +1511,7 @@ async fn filename_search_with_underscore_does_not_treat_as_wildcard() {
     .await
     .unwrap();
 
-    let results = db.search("=my_note").await.unwrap();
+    let results = db.search("=my_note", &Synonyms::default()).await.unwrap();
     assert_eq!(
         paths(&results),
         vec!["/my_note.md".to_string()],
@@ -1442,7 +1544,7 @@ async fn fts_term_with_metachar_does_not_error() {
         "in:",
         "name:",
     ] {
-        let res = db.search(q).await;
+        let res = db.search(q, &Synonyms::default()).await;
         assert!(
             res.is_ok(),
             "query {:?} must not error; got {:?}",
@@ -1462,7 +1564,7 @@ async fn breadcrumb_term_with_metachar_does_not_error() {
         .unwrap();
 
     for q in &["@(heading", "@*", "in:title:", ">(heading", ">*"] {
-        let res = db.search(q).await;
+        let res = db.search(q, &Synonyms::default()).await;
         assert!(
             res.is_ok(),
             "breadcrumb query {:?} must not error; got {:?}",
@@ -1776,7 +1878,7 @@ type PropRow = (String, i64, String, String, Option<f64>);
 async fn prop_rows(db: &NoteIndex, path: &str) -> Vec<PropRow> {
     sqlx::query_as(
         "SELECT key, list_index, value_type, value_text, value_num FROM properties \
-         WHERE path = ? ORDER BY key, list_index",
+         WHERE path = ? AND key NOT IN ('kind', 'date') ORDER BY key, list_index",
     )
     .bind(path)
     .fetch_all(db.pool())
@@ -1784,14 +1886,17 @@ async fn prop_rows(db: &NoteIndex, path: &str) -> Vec<PropRow> {
     .unwrap()
 }
 
-/// Every `property_keys` key of `path`, sorted.
+/// Every `property_keys` key of `path`, sorted. The implicit `date` and `kind`
+/// are left out: these tests are about what frontmatter indexes.
 async fn key_rows(db: &NoteIndex, path: &str) -> Vec<String> {
-    let rows: Vec<(String,)> =
-        sqlx::query_as("SELECT key FROM property_keys WHERE path = ? ORDER BY key")
-            .bind(path)
-            .fetch_all(db.pool())
-            .await
-            .unwrap();
+    let rows: Vec<(String,)> = sqlx::query_as(
+        "SELECT key FROM property_keys WHERE path = ? AND key NOT IN ('kind', 'date') \
+             ORDER BY key",
+    )
+    .bind(path)
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
     rows.into_iter().map(|(k,)| k).collect()
 }
 
@@ -1931,7 +2036,7 @@ async fn frontmatter_tags_unify_with_inline_labels() {
         .unwrap()
         .is_empty());
     assert_eq!(
-        paths(&db.search("#rust").await.unwrap()),
+        paths(&db.search("#rust", &Synonyms::default()).await.unwrap()),
         vec!["/a.md".to_string()]
     );
     // `tags` is also an ordinary property row.
@@ -2089,22 +2194,30 @@ async fn prop_fixture() -> (tempfile::TempDir, NoteIndex) {
 async fn prop_has_property() {
     let (_tmp, db) = prop_fixture().await;
     assert_eq!(
-        paths(&db.search("%status").await.unwrap()),
+        paths(&db.search("%status", &Synonyms::default()).await.unwrap()),
         vec!["/a.md", "/b.md"]
     );
     assert_eq!(
-        paths(&db.search("prop:TAGS").await.unwrap()),
+        paths(&db.search("prop:TAGS", &Synonyms::default()).await.unwrap()),
         vec!["/a.md", "/b.md"]
     );
     assert_eq!(
-        paths(&db.search("-%status").await.unwrap()),
+        paths(&db.search("-%status", &Synonyms::default()).await.unwrap()),
         vec!["/c.md", "/d.md"]
     );
     assert_eq!(
-        paths(&db.search("%priority -%tags").await.unwrap()),
+        paths(
+            &db.search("%priority -%tags", &Synonyms::default())
+                .await
+                .unwrap()
+        ),
         vec!["/c.md"]
     );
-    assert!(db.search("%missing").await.unwrap().is_empty());
+    assert!(db
+        .search("%missing", &Synonyms::default())
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 // A YAML key with no value (`status:`, Obsidian's unset property) is a
@@ -2116,20 +2229,28 @@ async fn prop_valueless_yaml_key_counts_as_present() {
         .await
         .unwrap();
     assert_eq!(
-        paths(&db.search("%status").await.unwrap()),
+        paths(&db.search("%status", &Synonyms::default()).await.unwrap()),
         vec!["/a.md", "/b.md", "/f.md"]
     );
     assert_eq!(
-        paths(&db.search("-%status").await.unwrap()),
+        paths(&db.search("-%status", &Synonyms::default()).await.unwrap()),
         vec!["/c.md", "/d.md"]
     );
     assert_eq!(
-        paths(&db.search("%status!=done").await.unwrap()),
+        paths(
+            &db.search("%status!=done", &Synonyms::default())
+                .await
+                .unwrap()
+        ),
         vec!["/b.md", "/f.md"],
         "has status, and it isn't done"
     );
     assert_eq!(
-        paths(&db.search("%status=done").await.unwrap()),
+        paths(
+            &db.search("%status=done", &Synonyms::default())
+                .await
+                .unwrap()
+        ),
         vec!["/a.md"]
     );
 }
@@ -2142,22 +2263,26 @@ async fn prop_empty_list_counts_as_present() {
         .await
         .unwrap();
     assert_eq!(
-        paths(&db.search("%tags").await.unwrap()),
+        paths(&db.search("%tags", &Synonyms::default()).await.unwrap()),
         vec!["/a.md", "/b.md", "/e.md"]
     );
     assert_eq!(
-        paths(&db.search("%tags=y").await.unwrap()),
+        paths(&db.search("%tags=y", &Synonyms::default()).await.unwrap()),
         vec!["/a.md", "/b.md"]
     );
     assert_eq!(
-        paths(&db.search("%tags!=x").await.unwrap()),
+        paths(&db.search("%tags!=x", &Synonyms::default()).await.unwrap()),
         vec!["/b.md", "/e.md"],
         "has tags, none equal x"
     );
-    assert!(db.search("%tags>a").await.unwrap().is_empty());
+    assert!(db
+        .search("%tags>a", &Synonyms::default())
+        .await
+        .unwrap()
+        .is_empty());
     // Sorting treats an empty list like a missing value: last.
     let order: Vec<String> = db
-        .search("%tags or:%tags")
+        .search("%tags or:%tags", &Synonyms::default())
         .await
         .unwrap()
         .into_iter()
@@ -2170,62 +2295,114 @@ async fn prop_empty_list_counts_as_present() {
 async fn prop_equality_per_type() {
     let (_tmp, db) = prop_fixture().await;
     assert_eq!(
-        paths(&db.search("prop:status=done").await.unwrap()),
+        paths(
+            &db.search("prop:status=done", &Synonyms::default())
+                .await
+                .unwrap()
+        ),
         vec!["/a.md"]
     );
     assert_eq!(
-        paths(&db.search("%status=DONE").await.unwrap()),
+        paths(
+            &db.search("%status=DONE", &Synonyms::default())
+                .await
+                .unwrap()
+        ),
         vec!["/a.md"]
     );
     assert_eq!(
-        paths(&db.search("%priority=3").await.unwrap()),
+        paths(
+            &db.search("%priority=3", &Synonyms::default())
+                .await
+                .unwrap()
+        ),
         vec!["/b.md"]
     );
     assert_eq!(
-        paths(&db.search("%priority=2.5").await.unwrap()),
+        paths(
+            &db.search("%priority=2.5", &Synonyms::default())
+                .await
+                .unwrap()
+        ),
         vec!["/c.md"]
     );
     assert_eq!(
-        paths(&db.search("%due=2024-03-01").await.unwrap()),
+        paths(
+            &db.search("%due=2024-03-01", &Synonyms::default())
+                .await
+                .unwrap()
+        ),
         vec!["/b.md"]
     );
     assert_eq!(
-        paths(&db.search("%done=true").await.unwrap()),
+        paths(&db.search("%done=true", &Synonyms::default()).await.unwrap()),
         vec!["/a.md"]
     );
     assert_eq!(
-        paths(&db.search("%version=10").await.unwrap()),
+        paths(
+            &db.search("%version=10", &Synonyms::default())
+                .await
+                .unwrap()
+        ),
         vec!["/c.md"],
         "numeric-looking query still matches text"
     );
-    assert!(db.search("%missing=x").await.unwrap().is_empty());
+    assert!(db
+        .search("%missing=x", &Synonyms::default())
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 #[tokio::test]
 async fn prop_ordering_numeric_and_date() {
     let (_tmp, db) = prop_fixture().await;
     assert_eq!(
-        paths(&db.search("%priority>1").await.unwrap()),
+        paths(
+            &db.search("%priority>1", &Synonyms::default())
+                .await
+                .unwrap()
+        ),
         vec!["/b.md", "/c.md"]
     );
     assert_eq!(
-        paths(&db.search("%priority>=2.5").await.unwrap()),
+        paths(
+            &db.search("%priority>=2.5", &Synonyms::default())
+                .await
+                .unwrap()
+        ),
         vec!["/b.md", "/c.md"]
     );
     assert_eq!(
-        paths(&db.search("%priority<2").await.unwrap()),
+        paths(
+            &db.search("%priority<2", &Synonyms::default())
+                .await
+                .unwrap()
+        ),
         vec!["/a.md"]
     );
     assert_eq!(
-        paths(&db.search("%priority<=1").await.unwrap()),
+        paths(
+            &db.search("%priority<=1", &Synonyms::default())
+                .await
+                .unwrap()
+        ),
         vec!["/a.md"]
     );
     assert_eq!(
-        paths(&db.search("%due<2024-02-01").await.unwrap()),
+        paths(
+            &db.search("%due<2024-02-01", &Synonyms::default())
+                .await
+                .unwrap()
+        ),
         vec!["/a.md"]
     );
     assert_eq!(
-        paths(&db.search("%due>=2024-01-10").await.unwrap()),
+        paths(
+            &db.search("%due>=2024-01-10", &Synonyms::default())
+                .await
+                .unwrap()
+        ),
         vec!["/a.md", "/b.md"]
     );
 }
@@ -2241,27 +2418,47 @@ async fn prop_datetime_values_are_normalized() {
     .unwrap();
     // Obsidian's offset-less form compares as the canonical UTC date-time.
     assert_eq!(
-        paths(&db.search("%m=2024-01-15T14:30").await.unwrap()),
+        paths(
+            &db.search("%m=2024-01-15T14:30", &Synonyms::default())
+                .await
+                .unwrap()
+        ),
         vec!["/o.md"]
     );
     assert_eq!(
-        paths(&db.search("%m<=2024-01-15T14:30").await.unwrap()),
+        paths(
+            &db.search("%m<=2024-01-15T14:30", &Synonyms::default())
+                .await
+                .unwrap()
+        ),
         vec!["/o.md"]
     );
-    assert!(db.search("%m>2024-01-15T14:30").await.unwrap().is_empty());
+    assert!(db
+        .search("%m>2024-01-15T14:30", &Synonyms::default())
+        .await
+        .unwrap()
+        .is_empty());
     // An offset value is converted to UTC before comparing:
     // 11:00+02:00 is 09:00Z, so 10:00Z is after it.
     assert_eq!(
-        paths(&db.search("%at>2024-01-31T11:00:00+02:00").await.unwrap()),
+        paths(
+            &db.search("%at>2024-01-31T11:00:00+02:00", &Synonyms::default())
+                .await
+                .unwrap()
+        ),
         vec!["/z.md"]
     );
     assert!(db
-        .search("%at<2024-01-31T11:00:00+02:00")
+        .search("%at<2024-01-31T11:00:00+02:00", &Synonyms::default())
         .await
         .unwrap()
         .is_empty());
     assert_eq!(
-        paths(&db.search("%at=2024-01-31T12:00:00+02:00").await.unwrap()),
+        paths(
+            &db.search("%at=2024-01-31T12:00:00+02:00", &Synonyms::default())
+                .await
+                .unwrap()
+        ),
         vec!["/z.md"]
     );
 }
@@ -2270,15 +2467,24 @@ async fn prop_datetime_values_are_normalized() {
 async fn prop_type_mismatch_is_no_match() {
     let (_tmp, db) = prop_fixture().await;
     assert!(
-        db.search("%due>5").await.unwrap().is_empty(),
+        db.search("%due>5", &Synonyms::default())
+            .await
+            .unwrap()
+            .is_empty(),
         "number vs date"
     );
     assert!(
-        db.search("%tags>a").await.unwrap().is_empty(),
+        db.search("%tags>a", &Synonyms::default())
+            .await
+            .unwrap()
+            .is_empty(),
         "ordering on a list"
     );
     assert!(
-        db.search("%done>a").await.unwrap().is_empty(),
+        db.search("%done>a", &Synonyms::default())
+            .await
+            .unwrap()
+            .is_empty(),
         "ordering on a bool"
     );
 }
@@ -2286,18 +2492,25 @@ async fn prop_type_mismatch_is_no_match() {
 #[tokio::test]
 async fn prop_list_contains_and_not_contains() {
     let (_tmp, db) = prop_fixture().await;
-    assert_eq!(paths(&db.search("%tags=x").await.unwrap()), vec!["/a.md"]);
     assert_eq!(
-        paths(&db.search("%tags=y").await.unwrap()),
+        paths(&db.search("%tags=x", &Synonyms::default()).await.unwrap()),
+        vec!["/a.md"]
+    );
+    assert_eq!(
+        paths(&db.search("%tags=y", &Synonyms::default()).await.unwrap()),
         vec!["/a.md", "/b.md"]
     );
     assert_eq!(
-        paths(&db.search("%tags!=x").await.unwrap()),
+        paths(&db.search("%tags!=x", &Synonyms::default()).await.unwrap()),
         vec!["/b.md"],
         "has tags, none equal x"
     );
     assert_eq!(
-        paths(&db.search("%status!=done").await.unwrap()),
+        paths(
+            &db.search("%status!=done", &Synonyms::default())
+                .await
+                .unwrap()
+        ),
         vec!["/b.md"]
     );
 }
@@ -2306,15 +2519,23 @@ async fn prop_list_contains_and_not_contains() {
 async fn prop_exclusion() {
     let (_tmp, db) = prop_fixture().await;
     assert_eq!(
-        paths(&db.search("-prop:status=done").await.unwrap()),
+        paths(
+            &db.search("-prop:status=done", &Synonyms::default())
+                .await
+                .unwrap()
+        ),
         vec!["/b.md", "/c.md", "/d.md"]
     );
     assert_eq!(
-        paths(&db.search("-%tags=y").await.unwrap()),
+        paths(&db.search("-%tags=y", &Synonyms::default()).await.unwrap()),
         vec!["/c.md", "/d.md"]
     );
     assert_eq!(
-        paths(&db.search("%priority>0 -%status=open").await.unwrap()),
+        paths(
+            &db.search("%priority>0 -%status=open", &Synonyms::default())
+                .await
+                .unwrap()
+        ),
         vec!["/a.md", "/c.md"]
     );
 }
@@ -2330,7 +2551,7 @@ async fn prop_quoted_value_with_spaces() {
         "%label='in progress'",
     ] {
         assert_eq!(
-            paths(&db.search(query).await.unwrap()),
+            paths(&db.search(query, &Synonyms::default()).await.unwrap()),
             vec!["/a.md"],
             "{query}"
         );
@@ -2347,16 +2568,28 @@ async fn sort_by_property() {
     };
     // `-#zzz` matches every note (exclusion of an unused label).
     assert_eq!(
-        order(db.search("-#zzz or:prop:priority").await.unwrap()),
+        order(
+            db.search("-#zzz or:prop:priority", &Synonyms::default())
+                .await
+                .unwrap()
+        ),
         vec!["/a.md", "/c.md", "/b.md", "/d.md"]
     );
     assert_eq!(
-        order(db.search("-#zzz -or:%priority").await.unwrap()),
+        order(
+            db.search("-#zzz -or:%priority", &Synonyms::default())
+                .await
+                .unwrap()
+        ),
         vec!["/b.md", "/c.md", "/a.md", "/d.md"],
         "missing values stay last when descending"
     );
     assert_eq!(
-        order(db.search("-#zzz or:%due").await.unwrap())[..2],
+        order(
+            db.search("-#zzz or:%due", &Synonyms::default())
+                .await
+                .unwrap()
+        )[..2],
         ["/a.md".to_string(), "/b.md".to_string()]
     );
 }
@@ -2415,7 +2648,7 @@ async fn prop_comparisons_stay_within_their_kind() {
     .unwrap();
     let hits = |q: &'static str| {
         let db = &db;
-        async move { paths(&db.search(q).await.unwrap()) }
+        async move { paths(&db.search(q, &Synonyms::default()).await.unwrap()) }
     };
     assert_eq!(
         hits("%due<today").await,
@@ -2453,7 +2686,7 @@ async fn prop_wildcards_match_by_pattern() {
     .unwrap();
     let hits = |q: &'static str| {
         let db = &db;
-        async move { paths(&db.search(q).await.unwrap()) }
+        async move { paths(&db.search(q, &Synonyms::default()).await.unwrap()) }
     };
     assert_eq!(hits("%status=d*").await, vec!["/a.md", "/b.md"]);
     assert_eq!(hits("%status=*o*").await, vec!["/a.md", "/c.md"]);
@@ -2489,7 +2722,7 @@ async fn prop_date_text_and_partial_dates_compare_as_dates() {
     .unwrap();
     let hits = |q: &'static str| {
         let db = &db;
-        async move { paths(&db.search(q).await.unwrap()) }
+        async move { paths(&db.search(q, &Synonyms::default()).await.unwrap()) }
     };
     assert_eq!(hits("%due<2024-02-01").await, vec!["/tdate.md", "/tstr.md"]);
     assert_eq!(
@@ -2527,7 +2760,7 @@ async fn prop_a_quoted_value_is_literal() {
     .unwrap();
     let hits = |q: &'static str| {
         let db = &db;
-        async move { paths(&db.search(q).await.unwrap()) }
+        async move { paths(&db.search(q, &Synonyms::default()).await.unwrap()) }
     };
     assert_eq!(hits("%rating=\"***\"").await, vec!["/stars.md"]);
     assert_eq!(hits("%rating!=\"*\"").await, vec!["/stars.md", "/word.md"]);
@@ -2552,7 +2785,7 @@ async fn prop_dates_compare_and_sort_as_instants() {
     .unwrap();
     let hits = |q: &'static str| {
         let db = &db;
-        async move { paths(&db.search(q).await.unwrap()) }
+        async move { paths(&db.search(q, &Synonyms::default()).await.unwrap()) }
     };
     assert_eq!(
         hits("%at<2024-01-15T00:00").await,
@@ -2567,7 +2800,7 @@ async fn prop_dates_compare_and_sort_as_instants() {
     );
     assert_eq!(hits("%at<=2024-01-15").await, vec!["/day.md"]);
     let order: Vec<String> = db
-        .search("%at or:%at")
+        .search("%at or:%at", &Synonyms::default())
         .await
         .unwrap()
         .into_iter()
@@ -2590,7 +2823,7 @@ async fn prop_partial_dates_compare_as_their_whole_period() {
     let hits = |q: &'static str| {
         let db = &db;
         async move {
-            let mut found = paths(&db.search(q).await.unwrap());
+            let mut found = paths(&db.search(q, &Synonyms::default()).await.unwrap());
             found.sort();
             found
         }
@@ -2620,7 +2853,7 @@ async fn prop_sort_places_date_text_among_dates() {
     .await
     .unwrap();
     let order: Vec<String> = db
-        .search("%d or:%d")
+        .search("%d or:%d", &Synonyms::default())
         .await
         .unwrap()
         .into_iter()
@@ -2772,7 +3005,7 @@ async fn backlink_filter_reads_the_target_as_a_root_wikilink() {
     let (_tmp, db) = link_filter_fixture().await;
     let search = |q: &'static str| {
         let db = &db;
-        async move { paths(&db.search(q).await.unwrap()) }
+        async move { paths(&db.search(q, &Synonyms::default()).await.unwrap()) }
     };
     let s = |v: &[&str]| -> Vec<String> {
         let mut v: Vec<String> = v.iter().map(|p| format!("/s/{p}.md")).collect();
@@ -2825,7 +3058,7 @@ async fn forward_link_filter_resolves_each_link_by_its_form() {
     let (_tmp, db) = link_filter_fixture().await;
     let search = |q: &'static str| {
         let db = &db;
-        async move { paths(&db.search(q).await.unwrap()) }
+        async move { paths(&db.search(q, &Synonyms::default()).await.unwrap()) }
     };
     let all = vec![
         "/a/work/dup.md".to_string(),
@@ -2923,7 +3156,7 @@ async fn an_0_18_index_self_heals_with_link_forms() {
         .await
         .unwrap();
     assert_eq!(version, VERSION);
-    assert_eq!(VERSION, "0.19");
+    assert_eq!(VERSION, "0.20");
     let stale: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM links")
         .fetch_one(db.pool())
         .await
@@ -2941,4 +3174,508 @@ async fn an_0_18_index_self_heals_with_link_forms() {
         )]
     );
     db.close().await;
+}
+
+#[tokio::test]
+async fn accented_query_matches_unaccented_text() {
+    let (_d, index) = open_temp().await;
+    index
+        .apply(added(vec![note("a.md", "Fui al cafe")]))
+        .await
+        .unwrap();
+    let hits = index.search("café", &Synonyms::default()).await.unwrap();
+    assert_eq!(paths(&hits), vec!["/a.md"]);
+}
+
+#[tokio::test]
+async fn schema_version_is_0_20() {
+    let (_d, index) = open_temp().await;
+    assert_eq!(index.stored_version().await.unwrap(), "0.20");
+}
+
+#[tokio::test]
+async fn fts5_prefix_and_whole_token() {
+    let (_d, index) = open_temp().await;
+    index
+        .apply(added(vec![
+            note("zebra.md", "caffeine and cafes"),
+            note("b.md", "decaf"),
+        ]))
+        .await
+        .unwrap();
+    assert_eq!(
+        paths(&index.search("caf*", &Synonyms::default()).await.unwrap()),
+        vec!["/zebra.md"]
+    );
+    assert!(index
+        .search("caff", &Synonyms::default())
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn plain_term_matches_heading_word() {
+    let (_d, index) = open_temp().await;
+    index
+        .apply(added(vec![note("a.md", "# Backpressure\nsome body")]))
+        .await
+        .unwrap();
+    assert_eq!(
+        paths(
+            &index
+                .search("backpressure", &Synonyms::default())
+                .await
+                .unwrap()
+        ),
+        vec!["/a.md"]
+    );
+}
+
+/// Paths in the order the rows came back (unlike [`paths`], which sorts).
+fn in_order<T>(rows: &[(NoteEntryData, T)]) -> Vec<String> {
+    rows.iter().map(|(e, _)| e.path.to_string()).collect()
+}
+
+#[tokio::test]
+async fn free_text_results_are_ranked_by_relevance() {
+    let (_tmp, index) = open_temp().await;
+    index
+        .apply(added(vec![
+            note(
+                "a.md",
+                "# Alpha\n\nbackpressure is one idea among many words here",
+            ),
+            note("b.md", "# Beta\n\nbackpressure backpressure backpressure"),
+        ]))
+        .await
+        .unwrap();
+    let hits = index
+        .search("backpressure", &Synonyms::default())
+        .await
+        .unwrap();
+    assert_eq!(in_order(&hits), vec!["/b.md", "/a.md"]);
+    let scored = index
+        .search_scored("backpressure", &Synonyms::default())
+        .await
+        .unwrap();
+    assert!(scored[0].score.unwrap() > scored[1].score.unwrap());
+}
+
+#[tokio::test]
+async fn plain_term_matches_path_word() {
+    let (_tmp, index) = open_temp().await;
+    index
+        .apply(added(vec![
+            note(
+                "projects/backpressure.md",
+                "# Plan\n\nnothing relevant inside",
+            ),
+            note("other.md", "# Other\n\nunrelated words"),
+        ]))
+        .await
+        .unwrap();
+    let hits = index
+        .search("backpressure", &Synonyms::default())
+        .await
+        .unwrap();
+    assert_eq!(in_order(&hits), vec!["/projects/backpressure.md"]);
+}
+
+#[tokio::test]
+async fn path_match_does_not_outrank_body_match() {
+    let (_tmp, index) = open_temp().await;
+    index
+        .apply(added(vec![
+            note("backpressure.md", "# Plan\n\nnothing relevant inside"),
+            note("b.md", "# Beta\n\nbackpressure appears once in this body"),
+        ]))
+        .await
+        .unwrap();
+    let hits = index
+        .search("backpressure", &Synonyms::default())
+        .await
+        .unwrap();
+    assert_eq!(in_order(&hits), vec!["/b.md", "/backpressure.md"]);
+}
+
+#[tokio::test]
+async fn note_score_is_its_best_section() {
+    let (_tmp, index) = open_temp().await;
+    index
+        .apply(added(vec![
+            note(
+                "weak.md",
+                "# Aardvark\n\n## One\n\nmention of kafka among a long run of unrelated filler words \
+                 that dilute the match quite a lot\n\n## Two\n\nanother kafka mention inside plenty \
+                 of other unrelated filler words as well",
+            ),
+            note("strong.md", "# Strong\n\n## Only\n\nkafka kafka kafka kafka"),
+        ]))
+        .await
+        .unwrap();
+    let hits = index.search("kafka", &Synonyms::default()).await.unwrap();
+    assert_eq!(in_order(&hits), vec!["/strong.md", "/weak.md"]);
+}
+
+#[tokio::test]
+async fn operator_only_query_is_ordered_by_title() {
+    let (_tmp, index) = open_temp().await;
+    index
+        .apply(added(vec![
+            note("c.md", "# Gamma\n\n#rust"),
+            note("a.md", "# Alpha\n\n#rust"),
+            note("b.md", "# Beta\n\n#rust"),
+        ]))
+        .await
+        .unwrap();
+    let scored = index
+        .search_scored("#rust", &Synonyms::default())
+        .await
+        .unwrap();
+    assert!(scored.iter().all(|s| s.score.is_none()));
+    let titles: Vec<&str> = scored.iter().map(|s| s.content.title.as_str()).collect();
+    assert_eq!(titles, vec!["Alpha", "Beta", "Gamma"]);
+}
+
+#[tokio::test]
+async fn exclusion_only_query_is_ordered_by_title() {
+    let (_tmp, index) = open_temp().await;
+    index
+        .apply(added(vec![
+            note("c.md", "# Gamma\n\nplain"),
+            note("a.md", "# Alpha\n\nplain"),
+            note("k.md", "# Kilo\n\nkafka"),
+            note("b.md", "# Beta\n\nplain"),
+        ]))
+        .await
+        .unwrap();
+    let hits = index.search("-kafka", &Synonyms::default()).await.unwrap();
+    assert_eq!(in_order(&hits), vec!["/a.md", "/b.md", "/c.md"]);
+}
+
+#[tokio::test]
+async fn explicit_sort_wins_over_relevance() {
+    let (_tmp, index) = open_temp().await;
+    index
+        .apply(added(vec![
+            note("a.md", "# Alpha\n\nbackpressure once among filler words"),
+            note("b.md", "# Beta\n\nbackpressure backpressure backpressure"),
+        ]))
+        .await
+        .unwrap();
+    let hits = index
+        .search("backpressure ^title", &Synonyms::default())
+        .await
+        .unwrap();
+    assert_eq!(in_order(&hits), vec!["/a.md", "/b.md"]);
+}
+
+#[tokio::test]
+async fn heading_and_text_terms_in_different_sections_still_score() {
+    let (_tmp, index) = open_temp().await;
+    index
+        .apply(added(vec![note(
+            "a.md",
+            "# Alpha\n\n## Meeting\n\nnothing here\n\n## Other\n\nbackpressure appears",
+        )]))
+        .await
+        .unwrap();
+    let scored = index
+        .search_scored("backpressure @meeting", &Synonyms::default())
+        .await
+        .unwrap();
+    assert_eq!(scored.len(), 1);
+    assert!(scored[0].score.is_some());
+}
+
+#[tokio::test]
+async fn inflected_query_matches_through_stems() {
+    let (_d, index) = open_temp().await;
+    index
+        .apply(added(vec![
+            note("a.md", "we throttled the consumer"),
+            note("b.md", "nothing relevant here"),
+        ]))
+        .await
+        .unwrap();
+    assert_eq!(
+        paths(
+            &index
+                .search("throttling", &Synonyms::default())
+                .await
+                .unwrap()
+        ),
+        vec!["/a.md"]
+    );
+}
+
+#[tokio::test]
+async fn spanish_inflection_matches_through_stems() {
+    let (_d, index) = open_temp().await;
+    index
+        .apply(added(vec![note(
+            "a.md",
+            "las canciones que cantamos en la escuela eran muy bonitas",
+        )]))
+        .await
+        .unwrap();
+    assert_eq!(
+        paths(&index.search("canción", &Synonyms::default()).await.unwrap()),
+        vec!["/a.md"]
+    );
+}
+
+#[tokio::test]
+async fn exact_match_outranks_stem_match() {
+    let (_d, index) = open_temp().await;
+    // The stem-only note sorts first by title, so only the score can lift
+    // the exact one above it.
+    index
+        .apply(added(vec![
+            note("a.md", "# Aaa\n\nwe throttled the consumer"),
+            note("b.md", "# Bbb\n\nwe are throttling the consumer"),
+        ]))
+        .await
+        .unwrap();
+    assert_eq!(
+        in_order(
+            &index
+                .search("throttling", &Synonyms::default())
+                .await
+                .unwrap()
+        ),
+        vec!["/b.md", "/a.md"]
+    );
+}
+
+#[tokio::test]
+async fn prefix_query_does_not_use_stems() {
+    let (_d, index) = open_temp().await;
+    index
+        .apply(added(vec![
+            note("a.md", "throttled requests"),
+            note("b.md", "a thrott of things"),
+        ]))
+        .await
+        .unwrap();
+    // `thrott*` is a prefix of the written word; the stem `throttl` of the
+    // query is not searched, and the prefix form still finds `throttled`.
+    let (_sql, params) = build_search_sql_query("thrott*");
+    assert_eq!(params[0], "({path breadcrumb text keywords} : \"thrott\"*)");
+    assert_eq!(
+        paths(&index.search("thrott*", &Synonyms::default()).await.unwrap()),
+        vec!["/a.md", "/b.md"]
+    );
+}
+
+#[tokio::test]
+async fn exclusion_is_exact_and_not_stemmed() {
+    let (_d, index) = open_temp().await;
+    index
+        .apply(added(vec![
+            note("a.md", "# Aaa\n\nwe throttled the consumer"),
+            note("b.md", "# Bbb\n\nthe consumer is throttling"),
+        ]))
+        .await
+        .unwrap();
+    assert_eq!(
+        paths(
+            &index
+                .search("consumer -throttling", &Synonyms::default())
+                .await
+                .unwrap()
+        ),
+        vec!["/a.md"]
+    );
+}
+
+/// A changed journal folder changes the fingerprint, so the index is rebuilt
+/// (healed, empty) and the old entries stop being `kind=journal`.
+#[tokio::test]
+async fn changing_the_journal_folder_rebuilds_implicit_props() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let file = file::IndexFile::at(crate::system::sys(tmp.path().join("kimun.sqlite")));
+    let props = |journal: &str| super::ImplicitProps {
+        journal: VaultPath::new(journal),
+        wiki: None,
+        sources: None,
+    };
+
+    let first = NoteIndex::open_with(&file, props("/journal"))
+        .await
+        .unwrap();
+    first.mark_synced();
+    first.close().await;
+
+    let same = NoteIndex::open_with(&file, props("/journal"))
+        .await
+        .unwrap();
+    assert!(same.ready(), "same layout must not rebuild");
+    same.close().await;
+
+    let changed = NoteIndex::open_with(&file, props("/diary")).await.unwrap();
+    assert!(!changed.ready(), "a new journal folder must rebuild");
+    changed.close().await;
+
+    let wiki = super::ImplicitProps {
+        journal: VaultPath::new("/diary"),
+        wiki: Some(VaultPath::new("/wiki")),
+        sources: None,
+    };
+    let with_wiki = NoteIndex::open_with(&file, wiki).await.unwrap();
+    assert!(!with_wiki.ready(), "a new wiki folder must rebuild");
+    with_wiki.close().await;
+}
+
+/// The implicit rows themselves: a journal note has a typed `date` row and
+/// `kind` = `journal`, and a note elsewhere has `kind` = `free`.
+#[tokio::test]
+async fn implicit_rows_are_typed_like_frontmatter_values() {
+    let (_tmp, db) = open_temp().await;
+    db.apply(added(vec![
+        note("/journal/2026-03-14.md", "# j\n"),
+        note("/other.md", "# o\n"),
+    ]))
+    .await
+    .unwrap();
+    let rows: Vec<(String, String, String, Option<f64>)> = sqlx::query_as(
+        "SELECT key, value_type, value_text, value_num FROM properties \
+         WHERE path = '/journal/2026-03-14.md' ORDER BY key",
+    )
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    let midnight = chrono::NaiveDate::from_ymd_opt(2026, 3, 14)
+        .unwrap()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc()
+        .timestamp() as f64;
+    assert_eq!(
+        rows,
+        vec![
+            (
+                "date".into(),
+                "date".into(),
+                "2026-03-14".into(),
+                Some(midnight)
+            ),
+            ("kind".into(), "text".into(), "journal".into(), None),
+        ]
+    );
+    let keys: Vec<String> = sqlx::query_scalar(
+        "SELECT key FROM property_keys WHERE path = '/journal/2026-03-14.md' ORDER BY key",
+    )
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(keys, ["date", "kind"]);
+    let kind: String = sqlx::query_scalar(
+        "SELECT value_text FROM properties WHERE path = '/other.md' AND key = 'kind'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(kind, "free");
+}
+
+/// `BM25_WEIGHTS` is positional: one weight per `notesContent` column, in
+/// the order the `CREATE VIRTUAL TABLE` statement declares them.
+#[test]
+fn bm25_weights_follow_the_column_order() {
+    let body = NOTES_CONTENT_SCHEMA
+        .split_once("fts5(")
+        .and_then(|(_, rest)| rest.rsplit_once(')'))
+        .map(|(cols, _)| cols)
+        .expect("an fts5 column list");
+    let columns: Vec<&str> = body
+        .split(',')
+        .map(str::trim)
+        .filter(|c| !c.is_empty() && !c.contains('='))
+        .map(|c| c.split_whitespace().next().unwrap())
+        .collect();
+    assert_eq!(
+        columns,
+        ["path", "breadcrumb", "text", "stemmed", "keywords", "kind"]
+    );
+    let weights: Vec<f64> = BM25_WEIGHTS
+        .split(',')
+        .map(|w| w.trim().parse().unwrap())
+        .collect();
+    assert_eq!(weights.len(), columns.len());
+    // The path and the unindexed kind never raise the rank.
+    assert_eq!(weights[0], 0.0);
+    assert_eq!(weights[columns.len() - 1], 0.0);
+}
+
+/// An index whose layout has the sources folder inside the wiki folder.
+async fn open_wiki_layout() -> (tempfile::TempDir, NoteIndex) {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let file = file::IndexFile::at(crate::system::sys(tmp.path().join("kimun.sqlite")));
+    let layout = super::ImplicitProps {
+        journal: VaultPath::new("/journal"),
+        wiki: Some(VaultPath::new("/wiki")),
+        sources: Some(VaultPath::new("/wiki/sources")),
+    };
+    let db = NoteIndex::open_with(&file, layout).await.unwrap();
+    (tmp, db)
+}
+
+async fn kind_of(db: &NoteIndex, path: &str) -> String {
+    sqlx::query_scalar("SELECT value_text FROM properties WHERE path = ? AND key = 'kind'")
+        .bind(path)
+        .fetch_one(db.pool())
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_source_inside_the_wiki_is_not_a_wiki_page() {
+    let (_tmp, db) = open_wiki_layout().await;
+    db.apply(added(vec![
+        note("/wiki/sources/raw.md", "# raw\n"),
+        note("/wiki/page.md", "# page\n"),
+    ]))
+    .await
+    .unwrap();
+    assert!(db.is_wiki_page(&VaultPath::note_path_from("/wiki/page")));
+    assert!(!db.is_wiki_page(&VaultPath::note_path_from("/wiki/sources/raw")));
+    assert_eq!(kind_of(&db, "/wiki/sources/raw.md").await, "free");
+    assert_eq!(kind_of(&db, "/wiki/page.md").await, "wiki");
+}
+
+#[tokio::test]
+async fn index_and_log_are_not_wiki_pages() {
+    let (_tmp, db) = open_wiki_layout().await;
+    db.apply(added(vec![
+        note("/wiki/index.md", "# i\n"),
+        note("/wiki/bees/log.md", "# l\n"),
+        note("/wiki/bees/Index.md", "# i\n"),
+    ]))
+    .await
+    .unwrap();
+    for p in ["/wiki/index", "/wiki/bees/log", "/wiki/bees/Index"] {
+        assert!(!db.is_wiki_page(&VaultPath::note_path_from(p)), "{p}");
+    }
+    assert_eq!(kind_of(&db, "/wiki/index.md").await, "free");
+}
+
+#[tokio::test]
+async fn changing_the_sources_folder_rebuilds_implicit_props() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let file = file::IndexFile::at(crate::system::sys(tmp.path().join("kimun.sqlite")));
+    let layout = |sources: Option<&str>| super::ImplicitProps {
+        journal: VaultPath::new("/journal"),
+        wiki: Some(VaultPath::new("/wiki")),
+        sources: sources.map(VaultPath::new),
+    };
+    let first = NoteIndex::open_with(&file, layout(None)).await.unwrap();
+    first.mark_synced();
+    first.close().await;
+    let changed = NoteIndex::open_with(&file, layout(Some("/wiki/sources")))
+        .await
+        .unwrap();
+    assert!(!changed.ready(), "a new sources folder must rebuild");
+    changed.close().await;
 }

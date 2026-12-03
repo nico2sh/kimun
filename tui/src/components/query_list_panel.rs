@@ -338,7 +338,16 @@ impl<S: ListPanelSpec> QueryListPanel<S> {
             // nothing yet on screen, or when a completed query found nothing;
             // otherwise the (possibly stale) results stay visible.
             let query_empty = list.query().trim().is_empty();
-            if count == 0 && (loading || !query_empty) {
+            if count == 0
+                && !loading
+                && let Some(reason) = list.load_error()
+            {
+                // The search itself failed: say why, not "No results".
+                f.render_widget(
+                    crate::components::search_list::load_error_paragraph(reason, theme),
+                    rows[1],
+                );
+            } else if count == 0 && (loading || !query_empty) {
                 let msg = if loading {
                     "Searching…"
                 } else {

@@ -9,6 +9,7 @@ use std::sync::Arc;
 use kimun_core::NoteVault;
 
 use crate::app_screen::panel_set::PanelSet;
+use crate::ask::availability::{self, AgentState, LlmFile};
 use crate::logic::ask_flow::{AskFlow, Transition};
 use crate::logic::message::{AppTx, AskData};
 use crate::logic::nav::DrawerView;
@@ -68,16 +69,34 @@ impl AskCoordinator {
         }
     }
 
-    /// Push the Ask capability decision into the resident panel: rebuild the
-    /// client from config when the server can answer questions, else clear it,
-    /// so the composer-enabled state follows client presence (no
+    /// Push who answers Ask ([`availability::resolve`]) into the resident
+    /// panel: the in-app agent when `llm.toml` sets one up, else a client
+    /// built from config when the server can answer questions, else nothing,
+    /// so the composer-enabled state follows engine presence (no
     /// forever-`Thinking` turn; carry-forward #2). `set_ask_client` is the
-    /// single injection point, so this one call is enough.
-    pub async fn refresh_capability(&self, panels: &mut PanelSet, rag_status: RagStatus) {
-        let client =
-            crate::logic::rag_caps::ask_client(&self.settings, &self.vault, rag_status).await;
+    /// single injection point, so this one call is enough. Returns what
+    /// `llm.toml` said, for the rail.
+    pub async fn refresh_capability(
+        &self,
+        panels: &mut PanelSet,
+        rag_status: RagStatus,
+    ) -> AgentState {
+        let llm_path = self
+            .settings
+            .read()
+            .expect("settings lock poisoned")
+            .llm_path
+            .clone();
+        let llm = LlmFile::read(llm_path.as_ref());
+        let mut available = availability::resolve(&self.vault, &rag_status, None, &llm);
+        if available.wants_server_client(&rag_status) {
+            let server = availability::server_client(&self.settings, &self.vault, rag_status).await;
+            available = availability::resolve(&self.vault, &rag_status, server.as_ref(), &llm);
+        }
         panels.set_ask_vault(self.vault.clone());
-        panels.set_ask_client(client);
+        panels.set_ask_unavailable(available.reason);
+        panels.set_ask_client(available.engine);
+        available.agent
     }
 
     /// Route an Ask async result. The answer always lands on the resident

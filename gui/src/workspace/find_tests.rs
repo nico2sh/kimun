@@ -687,6 +687,25 @@ fn typing_is_debounced(cx: &mut TestAppContext) {
     );
 }
 
+/// A broken `.kimun/synonyms.toml` makes the search fail: FIND says why,
+/// naming the file, instead of "No notes match".
+#[gpui_kit::test]
+fn a_failed_search_shows_its_reason(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (v, started) = started_on(cx, &rt, NOTES, "alpha.md");
+    let kimun = v.workspace.as_path().join(".kimun");
+    std::fs::create_dir_all(&kimun).unwrap();
+    std::fs::write(kimun.join("synonyms.toml"), "a = [1, 2]\n").unwrap();
+    open_find_on_backlinks(&started, cx);
+    search(&started, &rt, "#go", cx);
+    assert!(find_rows(&started, &rt, cx).is_empty());
+    let list = find_list(&started, cx);
+    let reason = cx.read(|cx| list.read(cx).load_error().map(str::to_string));
+    let reason = reason.expect("the load failed with a reason");
+    assert!(reason.contains(".kimun/synonyms.toml"), "{reason}");
+}
+
 /// Hiding and revealing FIND keeps the query as typed, and its rows.
 #[gpui_kit::test]
 fn a_reveal_keeps_the_query(cx: &mut TestAppContext) {
@@ -1209,7 +1228,9 @@ fn find_large_vault_timings(cx: &mut TestAppContext) {
     // The TUI's loader, for comparison: every hit read and kept.
     for q in ["body", "#ten"] {
         let t = Instant::now();
-        let rows = rt.block_on(kimun_notes::logic::query::load_query(&v.vault, q));
+        let rows = rt
+            .block_on(kimun_notes::logic::query::load_query(&v.vault, q))
+            .unwrap();
         let bytes: usize = rows
             .iter()
             .map(|r| r.full_text.as_ref().map_or(0, String::len) + r.context.len())
@@ -1220,12 +1241,14 @@ fn find_large_vault_timings(cx: &mut TestAppContext) {
             t.elapsed()
         );
         let t = Instant::now();
-        let page = rt.block_on(kimun_notes::logic::query::load_query_page(
-            &v.vault,
-            q,
-            super::find::ROW_CAP,
-            super::find::CONTEXT_CHARS,
-        ));
+        let page = rt
+            .block_on(kimun_notes::logic::query::load_query_page(
+                &v.vault,
+                q,
+                super::find::ROW_CAP,
+                super::find::CONTEXT_CHARS,
+            ))
+            .unwrap();
         eprintln!(
             "load_query_page {q:?}: {} of {} rows in {:?}",
             page.entries.len(),
@@ -1479,6 +1502,65 @@ fn find_row_context_highlights_matched_words(cx: &mut TestAppContext) {
         text.unwrap().as_deref(),
         Some("back to [[alpha]] here #rust"),
         "the aria label stays the plain text"
+    );
+}
+
+/// A note with a card shows the card summary in place of the matched
+/// context, behind a muted "card" label; a note without one keeps its
+/// context. (The label's absence on that row is not asserted: the test
+/// harness panics on an id the frame does not hold.)
+#[gpui_kit::test]
+fn find_row_shows_the_card_summary(cx: &mut TestAppContext) {
+    use super::result_row::{card_label_id, context_id};
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (v, started) = started_on(cx, &rt, NOTES, "alpha.md");
+    let beta = path("/beta.md");
+    rt.block_on(async {
+        let hash = v.vault.note_source_hash(&beta).await.unwrap();
+        let card = kimun_core::Card {
+            summary: "Beta  is the\nrust sibling.".into(),
+            keywords: vec!["beta".into()],
+            questions: vec!["What is beta?".into()],
+            entities: Vec::new(),
+            note_type: kimun_core::NoteType::Reference,
+            dates: Vec::new(),
+            language: "en".into(),
+        };
+        let stamp = kimun_core::CardStamp {
+            model: "m".into(),
+            generated_by: "t".into(),
+        };
+        v.vault.write_card(&beta, &hash, card, stamp).await.unwrap();
+    });
+    click(&started, rail_cell_id(DrawerView::Find), cx);
+    search(&started, &rt, "rust", cx);
+    let (card_row, card_label, plain_row) = cx
+        .update_window(started.handle, |_, window, cx| {
+            window.render_frame(cx);
+            let beta_id = find_row_id(&beta);
+            let alpha_id = find_row_id(&path("/alpha.md"));
+            (
+                window
+                    .find(context_id(&beta_id))
+                    .label()
+                    .map(str::to_string),
+                window
+                    .find(card_label_id(&beta_id))
+                    .label()
+                    .map(str::to_string),
+                window
+                    .find(context_id(&alpha_id))
+                    .label()
+                    .map(str::to_string),
+            )
+        })
+        .unwrap();
+    assert_eq!(card_row.as_deref(), Some("Beta is the rust sibling."));
+    assert_eq!(card_label.as_deref(), Some("card"));
+    assert!(
+        plain_row.unwrap().contains("alpha note"),
+        "a note without a card keeps its context"
     );
 }
 

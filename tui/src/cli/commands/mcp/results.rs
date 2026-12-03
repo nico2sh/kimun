@@ -11,6 +11,8 @@ use kimun_core::{DateSource, NoteDate, NoteVault, nfs::VaultPath};
 pub(super) const DEFAULT_HITS: usize = 20;
 /// The most hits a caller can ask for.
 pub(super) const MAX_HITS: usize = 100;
+/// The most hits a fused search (`queries`) returns.
+pub(super) const MAX_FUSED_HITS: usize = 40;
 /// Longest snippet, in characters.
 pub(super) const SNIPPET_CHARS: usize = 240;
 
@@ -24,6 +26,11 @@ pub(super) struct NoteHit {
     pub links_out: usize,
     pub links_in: usize,
     pub snippet: String,
+    /// 0-based indexes of the query variants that found the note. Empty for a
+    /// single query.
+    pub matched_by: Vec<String>,
+    /// The summary of the note's card. When set, it replaces the snippet.
+    pub card: Option<String>,
 }
 
 /// Cut `text` to at most `max` characters on a character boundary. When it
@@ -59,7 +66,12 @@ pub(super) fn render_hit(hit: &NoteHit) -> String {
             hit.links_out, hit.links_in
         ));
     }
-    if !hit.snippet.is_empty() {
+    if !hit.matched_by.is_empty() {
+        out.push_str(&format!("\n  matched_by: {}", hit.matched_by.join(", ")));
+    }
+    if let Some(card) = hit.card.as_deref().filter(|c| !c.is_empty()) {
+        out.push_str(&format!("\n  card: {card}"));
+    } else if !hit.snippet.is_empty() {
         out.push_str(&format!("\n  snippet: {}", hit.snippet));
     }
     out
@@ -111,6 +123,7 @@ async fn full_hit(
         links_out,
         links_in,
         snippet,
+        ..Default::default()
     })
 }
 
@@ -247,6 +260,7 @@ mod tests {
             links_out: 3,
             links_in: 2,
             snippet: "hello".into(),
+            ..Default::default()
         };
         let text = render_hit(&hit);
         let lines: Vec<&str> = text.lines().collect();

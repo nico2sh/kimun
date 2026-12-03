@@ -211,8 +211,9 @@ impl DrawerRow for SourceRow {
                     .test_support(),
             )
         })
-        // A lint review row names a page and has no similarity to show.
-        .when(!source.is_review(), |line| {
+        // A lint review row names a page and has no similarity to show, and
+        // a passage of the in-app agent has no similarity either.
+        .when(source.shows_score(), |line| {
             line.child(score_beside_title(
                 score_id(&id),
                 score_label(source.score).into(),

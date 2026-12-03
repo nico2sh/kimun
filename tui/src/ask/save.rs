@@ -95,6 +95,7 @@ mod tests {
             ingest_start: false,
             pending_ingest: None,
             ingest_path: None,
+            usage: None,
         }
     }
 

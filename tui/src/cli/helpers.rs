@@ -133,8 +133,7 @@ pub async fn create_and_init_vault(config_path: Option<PathBuf>) -> Result<(Note
 }
 
 /// [`create_and_init_vault`] that also hands back the loaded settings, for a
-/// caller that needs more of the configuration than the vault, such as the
-/// MCP server's sync with the Kimun server.
+/// caller that needs more of the configuration than the vault.
 pub async fn create_and_init_vault_with_settings(
     config_path: Option<PathBuf>,
 ) -> Result<(NoteVault, AppSettings, String)> {

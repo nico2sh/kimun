@@ -85,16 +85,20 @@ impl NoteVault {
     /// Parses the date out of a journal note path, or `None` when `note_path`
     /// is not a `YYYY-MM-DD` note directly under the journal directory.
     pub fn journal_date(&self, note_path: &VaultPath) -> Option<NaiveDate> {
-        if !note_path.is_note() {
-            return None;
-        }
+        journal_date_in(&self.journal_path, note_path)
+    }
+}
 
-        let (parent, _) = note_path.get_parent_path();
-        if parent.eq(&self.journal_path) {
-            let name = note_path.get_clean_name();
-            crate::dates::parse_iso_date(&name)
-        } else {
-            None
-        }
+/// The one rule for a journal entry's day: a `YYYY-MM-DD` note directly under
+/// `journal`. The vault and the index both read it from here.
+pub(crate) fn journal_date_in(journal: &VaultPath, note_path: &VaultPath) -> Option<NaiveDate> {
+    if !note_path.is_note() {
+        return None;
+    }
+    let (parent, _) = note_path.get_parent_path();
+    if parent.eq(journal) {
+        crate::dates::parse_iso_date(&note_path.get_clean_name())
+    } else {
+        None
     }
 }
