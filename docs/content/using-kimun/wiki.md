@@ -161,10 +161,13 @@ If a file name has a space, write it as `%20` in a Markdown link, such as `[my p
 
 When Kimün moves a page, it rewrites the links to it and the relative links in it. It also rewrites the `resource` paths of the moved page, so its sources stay correct.
 
-Two moves do not update the `sources` of a page yet:
+A rename or a move of a source note rewrites the `resource` entries of the pages that cite it.
 
-- A move of a whole folder does not rewrite the `resource` paths of the pages in it. Move the pages one at a time, or fix the paths after the move.
-- A rename or a move of a source note does not change the pages that cite it. `wiki check` then reports `missing_source` on each such page.
+A rename or a move of a folder rewrites the `resource` paths of the notes inside it. It also rewrites the pages outside the folder that cite sources inside it. A folder move does not rewrite the body links of the notes in it. It does not refresh the index files either. When the moved folder holds pages, `wiki check` then reports `stale_index`. Run `kimun wiki index` to fix it.
+
+A move of the sources folder or the wiki folder does not change `.kimun/wiki.toml`. Change the folder in the wiki declaration too.
+
+The `sources` list of a page can have an item that is not an entry with keys, such as a plain line of text. Kimün then leaves that page alone. `wiki check` reports `missing_source` on it. Fix the `resource` by hand.
 
 ## Index files
 

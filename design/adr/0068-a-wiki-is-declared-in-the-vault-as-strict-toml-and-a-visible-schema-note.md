@@ -77,3 +77,13 @@ The on-disk format of a wiki is now the Open Knowledge Format (OKF) v0.3. Other 
 7. **Commands and tools.** The command group adds `kimun wiki index`, and the MCP server adds `wiki_index`. Both rewrite the index files on demand. This extends decision 14 to six commands and six tools.
 8. **Kimün writes the OKF structures.** A model never writes `generated` or a `sources` entry as YAML text. Ask has two actions for this. `cite_source` adds a `sources` entry, with the file name of the source without its extension as the `id`. `add_log_entry` adds a log entry under today's heading. After Ask applies an action to a wiki page, Kimün stamps `generated` with `by: kimun/<model>`. A model writes nested YAML badly, and the design says that Kimün keeps the files valid without a model. An MCP agent has no such tools. It writes the two keys itself, as the skill and the schema note teach.
 9. **A move keeps `sources` working.** Core rewrites each relative `resource` of a note that moves. The path then names the same note from the new folder. Without this, every regroup breaks the sources of every moved page. ADR 0051 already rewrites the relative body links of a moved note, so this extends the same rule to the frontmatter. Two gaps stay open. A move of a folder does not rewrite the `resource` paths of the notes in it. A rename of a source note does not change the pages that cite it, so `wiki check` reports `missing_source`.
+
+## Amendment, 2026-12-03: sources follow renames and folder moves
+
+The two gaps in the amendment "OKF as the wiki format" are closed. The plan is `design/plans/2026-12-03-okf-moves-plan.md`.
+
+1. **A source rename keeps citations working.** A rename or a move of a source note rewrites the `resource` entries of the wiki pages that cite it.
+2. **A folder move keeps `resource` paths working.** A rename or a move of a folder rewrites the `resource` entries of the notes inside it. It also rewrites the wiki pages outside the folder that cite sources inside it.
+3. **A folder move still rewrites no body links.** This is the ADR 0051 gap, and plan decision 5 keeps it.
+4. **A folder move does not refresh the index files.** Plan decision 6 keeps this. `wiki check` reports `stale_index`, and `kimun wiki index` fixes it.
+5. **A refused edit leaves the page alone.** If the frontmatter of a page refuses the edit, Kimün does not change that page. `wiki check` reports `missing_source` on it.

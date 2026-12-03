@@ -18,6 +18,7 @@ mod wiki_configure;
 mod wiki_declaration;
 mod wiki_index;
 mod wiki_init;
+mod wiki_moves;
 mod wiki_protection;
 mod wiki_regroup;
 mod wiki_save_source;

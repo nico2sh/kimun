@@ -10,6 +10,7 @@ use crate::nfs::wiki_declaration::{
 };
 use crate::nfs::{self, VaultPath};
 use crate::note::content_extractor::wikilink_targets;
+use crate::note::link_target::percent_decode;
 use crate::note::properties::{FrontmatterError, NoteProperties, YamlNode};
 use crate::note::property_keys_match;
 use crate::note::{FrontmatterFormat, LinkType, NoteDetails, PropertyEntry, PropertyValue};
@@ -712,6 +713,145 @@ impl NoteVault {
         Ok(pages)
     }
 
+    /// The wiki pages whose text holds the file name of one of `sources`,
+    /// in any case, as written or after its `%XX` sequences are decoded the
+    /// way a `resource` is. These are the pages that may cite one of them.
+    /// It is a cheap filter before the frontmatter is parsed, so a page in
+    /// the list may still cite none. A page that cannot be read is left out,
+    /// and a page under `skip` is left out without being read.
+    pub(crate) async fn pages_naming_sources(
+        &self,
+        d: &WikiDeclaration,
+        sources: &[VaultPath],
+        skip: Option<&VaultPath>,
+    ) -> Result<Vec<VaultPath>, VaultError> {
+        let mut names: Vec<String> = sources
+            .iter()
+            .map(|source| source.get_name().to_lowercase())
+            .collect();
+        names.sort();
+        names.dedup();
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut pages = Vec::new();
+        for page in self.wiki_pages(d).await? {
+            if skip.is_some_and(|folder| folder.is_ancestor_of(&page)) {
+                continue;
+            }
+            let Ok(text) = nfs::load_note(self.workspace_path(), &page).await else {
+                continue;
+            };
+            let plain = text.to_lowercase();
+            // Decoded line by line: one `%XX` that is not UTF-8 makes the
+            // decode give the raw text, and must not hide the other lines.
+            let decoded: String = text
+                .lines()
+                .map(|line| percent_decode(line).to_lowercase())
+                .collect::<Vec<_>>()
+                .join("\n");
+            let names_one =
+                |name: &String| plain.contains(name.as_str()) || decoded.contains(name.as_str());
+            if names.iter().any(names_one) {
+                pages.push(page);
+            }
+        }
+        Ok(pages)
+    }
+
+    /// The notes whose `sources` entries a move of the folder `from` to `to`
+    /// may change, each as its path before and after the move. These are
+    /// every note under `from`, and, when the folder can hold sources, the
+    /// wiki pages outside it that name one of the moved sources (notes and
+    /// attachments). Empty
+    /// when the vault has no valid declaration. Never an error: a failed
+    /// scan is logged and gives what it found, so the move goes on.
+    pub(crate) async fn folder_source_candidates(
+        &self,
+        from: &VaultPath,
+        to: &VaultPath,
+    ) -> Vec<(VaultPath, VaultPath)> {
+        let Some(d) = self.wiki_declaration().await.ok().flatten() else {
+            return Vec::new();
+        };
+        let (from, to) = (from.flatten().absolute(), to.flatten().absolute());
+        // Attachments too: a page may cite a PDF or an image.
+        let files = self.files_under(&from).await.unwrap_or_else(|e| {
+            log::warn!("wiki: could not list the files of a moved folder: {e}");
+            Vec::new()
+        });
+        let mut notes: Vec<(VaultPath, VaultPath)> = files
+            .iter()
+            .filter(|file| file.is_note())
+            .filter_map(|note| moved_by_folder(note, &from, &to).map(|n| (note.clone(), n)))
+            .collect();
+        let sources = d.sources_path().flatten().absolute();
+        let holds_sources = sources.is_like(&from)
+            || from.is_ancestor_of(&sources)
+            || sources.is_ancestor_of(&from);
+        if !holds_sources {
+            return notes;
+        }
+        let moved: Vec<VaultPath> = files
+            .into_iter()
+            .filter(|file| sources.is_ancestor_of(file))
+            .collect();
+        // The pages under `from` are in `notes` already, so the scan
+        // skips them without reading them.
+        match self.pages_naming_sources(&d, &moved, Some(&from)).await {
+            Ok(pages) => notes.extend(pages.into_iter().map(|page| (page.clone(), page))),
+            Err(e) => log::warn!("wiki: could not scan the pages that cite moved sources: {e}"),
+        }
+        notes
+    }
+
+    /// The new text of each of `notes` (paths before and after a move of
+    /// the folder `from` to `to`) whose `sources` entries change, as the
+    /// path before, the path after and the text. A note that cannot be
+    /// read, has nothing to change, or whose frontmatter refuses the edit is
+    /// left out.
+    pub(crate) async fn folder_source_rewrites(
+        &self,
+        from: &VaultPath,
+        to: &VaultPath,
+        notes: &[(VaultPath, VaultPath)],
+    ) -> Vec<(VaultPath, VaultPath, String)> {
+        let (from, to) = (from.flatten().absolute(), to.flatten().absolute());
+        let moved = |target: &VaultPath| moved_by_folder(target, &from, &to);
+        let mut out = Vec::new();
+        for (old, new) in notes {
+            let Ok(text) = nfs::load_note(self.workspace_path(), old).await else {
+                continue;
+            };
+            if let Some(updated) =
+                crate::wiki_okf::retarget_sources(&nfs::to_lf(&text), old, new, moved)
+            {
+                out.push((old.clone(), new.clone(), updated));
+            }
+        }
+        out
+    }
+
+    /// The wiki pages a rename of the note `from` may have to rewrite, so
+    /// that their `sources` entries follow it. `None` when the rename moves
+    /// no source: the vault has no valid declaration, or `from` lies outside
+    /// the sources folder. Never an error: a failed scan gives an empty list
+    /// and the rename goes on.
+    pub(crate) async fn source_citing_pages(&self, from: &VaultPath) -> Option<Vec<VaultPath>> {
+        let declaration = self.wiki_declaration().await.ok().flatten()?;
+        let from = from.flatten().absolute();
+        if !from.is_note() || !declaration.sources_path().is_ancestor_of(&from) {
+            return None;
+        }
+        match self.pages_naming_sources(&declaration, &[from], None).await {
+            Ok(pages) => Some(pages),
+            Err(e) => {
+                log::warn!("wiki: could not scan the pages that cite a renamed source: {e}");
+                Some(Vec::new())
+            }
+        }
+    }
+
     /// Adds `source` to the `sources` list of `page`, as an entry with a
     /// `resource` relative to the page and an `id` from the source's file
     /// name. A taken `id` gets `-2`, `-3` and so on. An entry that already
@@ -881,21 +1021,42 @@ impl NoteVault {
         &self,
         folder: &VaultPath,
     ) -> Result<Vec<VaultPath>, VaultError> {
+        self.entries_under(folder, |t| matches!(t, ResultType::Note(_)))
+            .await
+    }
+
+    /// Every note and attachment under `folder`, at any depth, sorted by
+    /// path. A missing folder gives an empty list.
+    pub(crate) async fn files_under(
+        &self,
+        folder: &VaultPath,
+    ) -> Result<Vec<VaultPath>, VaultError> {
+        self.entries_under(folder, |t| !matches!(t, ResultType::Directory))
+            .await
+    }
+
+    /// The entries under `folder`, at any depth, whose type `keep` accepts,
+    /// sorted by path. A missing folder gives an empty list.
+    async fn entries_under(
+        &self,
+        folder: &VaultPath,
+        keep: impl Fn(&ResultType) -> bool,
+    ) -> Result<Vec<VaultPath>, VaultError> {
         if !self.exists(folder).await {
             return Ok(Vec::new());
         }
         let options = VaultBrowseOptionsBuilder::new(folder)
             .recursive(true)
             .build();
-        let mut notes: Vec<VaultPath> = self
+        let mut paths: Vec<VaultPath> = self
             .browse_vault(options)
             .await?
             .into_iter()
-            .filter(|e| matches!(e.rtype, ResultType::Note(_)))
+            .filter(|e| keep(&e.rtype))
             .map(|e| e.path)
             .collect();
-        notes.sort();
-        Ok(notes)
+        paths.sort();
+        Ok(paths)
     }
 
     /// Stamps one note. A note whose frontmatter does not parse, or parses but
@@ -1170,4 +1331,15 @@ fn check_declaration(d: &WikiDeclaration, findings: &mut Vec<WikiFinding>) {
             ),
         ));
     }
+}
+
+/// Where `path` lands when the folder `from` moves to `to`: the same place
+/// below `to`. `None` when `path` is not `from` or below it.
+fn moved_by_folder(path: &VaultPath, from: &VaultPath, to: &VaultPath) -> Option<VaultPath> {
+    let path = path.flatten().absolute();
+    if path.is_like(from) {
+        return Some(to.clone());
+    }
+    from.is_ancestor_of(&path)
+        .then(|| to.append(&path.get_relative_to(from)).flatten().absolute())
 }

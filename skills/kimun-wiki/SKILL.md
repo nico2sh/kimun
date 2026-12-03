@@ -165,7 +165,7 @@ Call `wiki_check` (`kimun wiki check`). Each line gives the level, the rule, the
 | `ambiguous_link` | Rename a note, or write the link as a path relative to the page. |
 | `missing_property` | Add the property to the page. If the message says that the frontmatter does not parse, fix the line that it names. |
 | `invalid_property` | Fix the value that the message names. Examples are an empty `type`, a `generated` with no `by`, and an `at` that is not a date or a time. |
-| `missing_source` | Fix the `resource` of the entry, or save the source. A renamed source leaves the old path on the pages that cite it. |
+| `missing_source` | Fix the `resource` of the entry, or save the source. Kimün rewrites the `resource` of the pages that cite a renamed or moved source. A page that refuses the edit keeps the old path. |
 | `source_modified` | A source changed after it was saved. Tell the user. Read the new text and update the pages that cite it. |
 | `stale_page` | A source is newer than the page. Read the source, update the page, and set `generated` to the current time. |
 | `stale_index` | An `index.md` file does not match the pages. Call `wiki_index` (`kimun wiki index`). |
@@ -202,7 +202,7 @@ Rules:
 - Never delete an old group page. If a split replaces it, move it to the top of the wiki. It stays there as a parent page.
 - Never name a group page like a note that exists elsewhere in the vault. A regroup refuses such a folder, because the links to that note then become ambiguous.
 - Never merge groups back unless the user asks.
-- Move pages one at a time. A move of a whole folder does not rewrite the `resource` paths of the pages in it.
+- Move pages one at a time, so the links to each page keep working. A move of a whole folder keeps the `resource` paths correct. It does not rewrite the links to the pages in it, and it does not refresh the index files. After you move a folder that holds pages, call `wiki_index` (`kimun wiki index`).
 - After the first regroup, put each new page in the folder of its topic. Link it from the group page.
 
 ## Report

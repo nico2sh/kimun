@@ -6,7 +6,8 @@
 //! order is a compile error, not a broken vault:
 //!
 //! 1. *scout* — one index query for the notes linking to the source (the
-//!    victims).
+//!    victims). When the source is a wiki source, the wiki pages that may
+//!    cite it join the victims (see [`NoteRename::citing_pages`]).
 //! 2. *lock* — source, destination and every victim are locked for the rest
 //!    of the rename (in a stable order, so two overlapping renames can't
 //!    deadlock), so a concurrent in-process write to any of them can't
@@ -14,9 +15,10 @@
 //! 3. *prepare* — look up the notes named like the source or the destination
 //!    (the facts the pure rewriter needs: is a name link ambiguous, which
 //!    suffix names the destination alone), read every victim, rewrite its
-//!    links in memory, and take a fail-closed backup of each note about to
-//!    change. No filesystem
-//!    mutation: a failure here aborts the rename cleanly.
+//!    links in memory (and the `sources` entries that cite a renamed wiki
+//!    source, in the same text), and take a fail-closed backup of each note
+//!    about to change. No filesystem mutation: a failure here aborts the
+//!    rename cleanly.
 //! 4. *move* — rename the source note on disk. If this fails, victims remain
 //!    untouched and the index is unchanged: clean abort.
 //! 5. *commit* — write the rewritten victims (concurrency-bounded) and rewrite
@@ -55,6 +57,10 @@ pub(crate) struct NoteRename<'a> {
     /// rewritten (rename's collateral rewrites are automated edits).
     backup: bool,
     locks: &'a NoteLocks,
+    /// Set when the renamed note is a wiki source: the wiki pages that may
+    /// cite it. Each one joins the victims, and its `sources` entries are
+    /// rewritten to follow the note.
+    citing: Option<Vec<VaultPath>>,
 }
 
 impl<'a> NoteRename<'a> {
@@ -69,7 +75,18 @@ impl<'a> NoteRename<'a> {
             workspace_path,
             backup,
             locks,
+            citing: None,
         }
+    }
+
+    /// Marks the rename as the move of a wiki source. `pages` are the wiki
+    /// pages that may cite it. They are locked, backed up, written and
+    /// re-indexed with the backlinking notes. A page whose `sources` entries
+    /// need no change, or whose frontmatter refuses the edit, is not written.
+    /// `None` leaves the rename as a plain note rename.
+    pub(crate) fn citing_pages(mut self, pages: Option<Vec<VaultPath>>) -> Self {
+        self.citing = pages;
+        self
     }
 
     /// Renames the note `from` to `to`, rewriting links to it (wikilinks,
@@ -157,10 +174,14 @@ impl<'a> NoteRename<'a> {
     /// source itself is excluded — its self-links are rewritten at the new
     /// path during [`Prepared::commit`], never written back to `from` (which
     /// would resurrect a file at the old path).
-    async fn scout(self, from: &VaultPath, to: &VaultPath) -> Result<Scouted<'a>, VaultError> {
+    ///
+    /// The wiki pages that may cite a renamed source join the victims, once
+    /// each, so a page that also links to the note is written once with both
+    /// changes.
+    async fn scout(mut self, from: &VaultPath, to: &VaultPath) -> Result<Scouted<'a>, VaultError> {
         let from = from.flatten();
         let to = to.flatten();
-        let victims: Vec<VaultPath> = self
+        let mut victims: Vec<VaultPath> = self
             .index
             .get_backlinks(&from)
             .await?
@@ -168,11 +189,25 @@ impl<'a> NoteRename<'a> {
             .map(|(e, _)| e.path)
             .filter(|p| *p != from)
             .collect();
+        let citing: Vec<VaultPath> = self
+            .citing
+            .take()
+            .unwrap_or_default()
+            .iter()
+            .map(VaultPath::flatten)
+            .filter(|page| !page.is_like(&from))
+            .collect();
+        for page in &citing {
+            if !victims.iter().any(|v| v.is_like(page)) {
+                victims.push(page.clone());
+            }
+        }
         Ok(Scouted {
             base: self,
             from,
             to,
             victims,
+            citing,
         })
     }
 }
@@ -197,6 +232,10 @@ struct Scouted<'a> {
     from: VaultPath,
     to: VaultPath,
     victims: Vec<VaultPath>,
+    /// The wiki pages that may cite the renamed source, also in `victims`.
+    /// Their `sources` entries that name it are rewritten too. Empty for a
+    /// note that is not a wiki source.
+    citing: Vec<VaultPath>,
 }
 
 impl<'a> Scouted<'a> {
@@ -214,6 +253,7 @@ impl<'a> Scouted<'a> {
             from,
             to,
             victims,
+            citing,
         } = self;
 
         // The index facts the pure rewriter needs: every other note named
@@ -227,8 +267,22 @@ impl<'a> Scouted<'a> {
             let namesakes = &namesakes;
             async move {
                 let text = nfs::load_note(workspace, &path).await?;
-                let (updated, changed) =
+                let (mut updated, mut changed) =
                     note::replace_note_links(&text, &path, from, to, namesakes);
+                // A page that cites the renamed source follows it in the
+                // same write. A refused frontmatter leaves the entries alone.
+                if citing.iter().any(|c| c.is_like(&path)) {
+                    let moved = |t: &VaultPath| t.is_like(from).then(|| to.clone());
+                    if let Some(cited) = crate::wiki_okf::retarget_sources(
+                        &nfs::to_lf(&updated),
+                        &path,
+                        &path,
+                        moved,
+                    ) {
+                        updated = cited;
+                        changed = true;
+                    }
+                }
                 Ok(changed.then_some((path, updated)))
             }
         }))

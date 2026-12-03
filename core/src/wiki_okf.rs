@@ -154,12 +154,30 @@ pub(crate) fn resolve_resource(page: &VaultPath, resource: &str) -> Option<Vault
 
 /// `text`, the text of a note that moved from `from` to `to`, with each
 /// relative `resource` of its `sources` list rewritten so that it names the
-/// same note or file from the new folder. A relative resource has no URI
-/// scheme and no leading `/`. Other entry keys, the order and every other
-/// frontmatter key stay as written. `None` when nothing changes: no YAML
-/// block, a `sources` value that is not a list of maps, or no resource that
-/// needs a new text.
+/// same note or file from the new folder. A resource that named the note
+/// itself names it at `to`. See [`retarget_sources`] for what stays and when
+/// the result is `None`.
 pub(crate) fn move_sources(text: &str, from: &VaultPath, to: &VaultPath) -> Option<String> {
+    let (from, to) = (from.flatten().absolute(), to.flatten().absolute());
+    retarget_sources(text, &from, &to, |t| t.is_like(&from).then(|| to.clone()))
+}
+
+/// `text`, the text of a note that moved from `holder_from` to `holder_to`
+/// (the same path when it stays), with each relative `resource` of its
+/// `sources` list rewritten to the path from the note's new place to the
+/// target's new place. `moved` gives the new place of a target that moved,
+/// and `None` for a target that stays. A relative resource has no URI
+/// scheme and no leading `/`. A resource that already names the right place
+/// keeps its text. Other entry keys, the order and every other frontmatter
+/// key stay as written. `None` when nothing changes: no YAML block, a
+/// `sources` value that is not a list of maps, or no resource that needs a
+/// new text.
+pub(crate) fn retarget_sources(
+    text: &str,
+    holder_from: &VaultPath,
+    holder_to: &VaultPath,
+    moved: impl Fn(&VaultPath) -> Option<VaultPath>,
+) -> Option<String> {
     let properties = NoteProperties::new(text, FrontmatterFormat::Yaml);
     let YamlNode::List(items) = properties.node(PROP_SOURCES)? else {
         return None;
@@ -178,7 +196,7 @@ pub(crate) fn move_sources(text: &str, from: &VaultPath, to: &VaultPath) -> Opti
                 .into_iter()
                 .map(|(key, value)| match &value {
                     YamlNode::Scalar(resource) if key == "resource" => {
-                        match moved_resource(resource, from, to) {
+                        match retargeted_resource(resource, holder_from, holder_to, &moved) {
                             Some(new) => {
                                 changed = true;
                                 (key, YamlNode::Scalar(new))
@@ -200,19 +218,22 @@ pub(crate) fn move_sources(text: &str, from: &VaultPath, to: &VaultPath) -> Opti
         .ok()
 }
 
-/// The new text of `resource` after its page moved from `from` to `to`, or
-/// `None` when it stays: a URI, a leading `/`, or a text that already names
-/// the same target from `to`. A resource that named the page itself names it
-/// at `to`.
-fn moved_resource(resource: &str, from: &VaultPath, to: &VaultPath) -> Option<String> {
+/// The new text of `resource`, held by a note that moved from `from` to
+/// `to`, after its target moved as `moved` says. `None` when it stays: a URI,
+/// a leading `/`, an empty text, or a text that already names the target's
+/// new place from `to`.
+fn retargeted_resource(
+    resource: &str,
+    from: &VaultPath,
+    to: &VaultPath,
+    moved: &impl Fn(&VaultPath) -> Option<VaultPath>,
+) -> Option<String> {
     let resource = resource.trim();
     if resource.is_empty() || resource.starts_with('/') || has_uri_scheme(resource) {
         return None;
     }
-    let mut target = resolve_resource(from, resource)?;
-    if target.is_like(&from.flatten().absolute()) {
-        target = to.flatten().absolute();
-    }
+    let target = resolve_resource(from, resource)?;
+    let target = moved(&target).map_or(target, |t| t.flatten().absolute());
     if resolve_resource(to, resource).is_some_and(|now| now.is_like(&target)) {
         return None;
     }
@@ -389,6 +410,81 @@ mod tests {
         assert_eq!(move_sources(text, &from, &vp("/wiki/b.md")).unwrap(), "---\nsources:\n  - id: \"x\"\n    resource: \"x.md\"\n  - resource: \"b.md\"\n---\nbody");
         let plain = "---\nsources:\n  - resource: x.md\n---\nbody";
         assert_eq!(move_sources(plain, &from, &vp("/wiki/b.md")), None);
+    }
+
+    /// A `moved` mapping for one note that moves from `from` to `to`.
+    fn one_move(from: &str, to: &str) -> impl Fn(&VaultPath) -> Option<VaultPath> {
+        let (from, to) = (vp(from), vp(to));
+        move |t: &VaultPath| t.is_like(&from).then(|| to.clone())
+    }
+
+    #[test]
+    fn retarget_follows_a_moved_target() {
+        let text = "---\nsources:\n  - resource: sources/a.md\n---\nbody";
+        let page = vp("/wiki/p.md");
+        let out = retarget_sources(
+            text,
+            &page,
+            &page,
+            one_move("/wiki/sources/a.md", "/wiki/sources/old/a.md"),
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            "---\nsources:\n  - resource: \"sources/old/a.md\"\n---\nbody"
+        );
+    }
+
+    #[test]
+    fn retarget_follows_both_moves() {
+        let text = "---\nsources:\n  - resource: sources/a.md\n---\nbody";
+        let out = retarget_sources(
+            text,
+            &vp("/wiki/p.md"),
+            &vp("/wiki/bees/p.md"),
+            one_move("/wiki/sources/a.md", "/wiki/sources/old/a.md"),
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            "---\nsources:\n  - resource: \"../sources/old/a.md\"\n---\nbody"
+        );
+    }
+
+    #[test]
+    fn retarget_leaves_urls_absolute_and_unrelated_entries() {
+        let text = "---\nsources:\n  - resource: https://e.com/a.md\n  - resource: /wiki/sources/a.md\n  - resource: sources/b.md\n  - resource: sources/a.md\n---\nbody";
+        let page = vp("/wiki/p.md");
+        let out = retarget_sources(
+            text,
+            &page,
+            &page,
+            one_move("/wiki/sources/a.md", "/wiki/sources/old/a.md"),
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            "---\nsources:\n  - resource: \"https://e.com/a.md\"\n  - resource: \"/wiki/sources/a.md\"\n  - resource: \"sources/b.md\"\n  - resource: \"sources/old/a.md\"\n---\nbody"
+        );
+    }
+
+    #[test]
+    fn retarget_returns_none_when_nothing_changes() {
+        let page = vp("/wiki/p.md");
+        let moved = || one_move("/wiki/sources/a.md", "/wiki/sources/old/a.md");
+        let other = "---\nsources:\n  - resource: sources/b.md\n---\nbody";
+        assert_eq!(retarget_sources(other, &page, &page, moved()), None);
+        // Already right: the entry names the new place.
+        let right = "---\nsources:\n  - resource: sources/old/a.md\n---\nbody";
+        assert_eq!(retarget_sources(right, &page, &page, moved()), None);
+        // Refused shapes.
+        let scalar = "---\nsources: sources/a.md\n---\nbody";
+        assert_eq!(retarget_sources(scalar, &page, &page, moved()), None);
+        let loose = "---\nsources:\n  - sources/a.md\n  - resource: sources/a.md\n---\nbody";
+        assert_eq!(retarget_sources(loose, &page, &page, moved()), None);
+        let toml = "+++\nsources = [{ resource = \"sources/a.md\" }]\n+++\nbody";
+        assert_eq!(retarget_sources(toml, &page, &page, moved()), None);
+        assert_eq!(retarget_sources("body", &page, &page, moved()), None);
     }
 
     #[test]

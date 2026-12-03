@@ -5,6 +5,7 @@
 
 use crate::error::VaultError;
 use crate::nfs::{self, pinned_notes, VaultPath};
+use crate::note::NoteDetails;
 use crate::note_rename::{rename_dest_err, NoteRename};
 use crate::{EntryKind, NoteVault};
 
@@ -58,18 +59,25 @@ impl NoteVault {
     /// rewritten one names `to` by the shortest suffix that names it alone
     /// (at least as many folders as written); a move keeping a unique name
     /// rewrites no name link. After a move, the note's own relative links
-    /// are rewritten from its new folder. Fails if `to` already exists.
+    /// are rewritten from its new folder. When the vault is a wiki and `from`
+    /// lies in its sources folder, every wiki page that cites `from` in its
+    /// `sources` list gets the entry rewritten to name `to`, in the same
+    /// locks, backups and index update as the link rewrites. A page whose
+    /// frontmatter refuses the edit is left alone. Fails if `to` already
+    /// exists.
     /// The whole operation — locks, filesystem move, link rewrites, index
     /// commit — is `NoteRename`'s (`note_rename.rs`); see its docs for the stage order and
     /// failure atomicity.
     pub async fn rename_note(&self, from: &VaultPath, to: &VaultPath) -> Result<(), VaultError> {
         self.ensure_rename_not_protected(from).await?;
+        let citing = self.source_citing_pages(from).await;
         NoteRename::new(
             &self.index,
             self.workspace_path(),
             self.backup,
             &self.note_locks,
         )
+        .citing_pages(citing)
         .rename(from, to)
         .await
     }
@@ -78,6 +86,16 @@ impl NoteVault {
     /// notes beneath it. Fails if `to` already exists. No link text is
     /// rewritten: path links into the folder, and wikilinks naming it as a
     /// folder part, break (a known gap).
+    ///
+    /// When the vault is a wiki, the relative `resource` of each `sources`
+    /// entry keeps its target. A note under the folder gets the path from
+    /// its new place. When the folder holds source notes, or lies inside the
+    /// sources folder, each wiki page outside it that cites a moved source
+    /// gets the source's new path. These notes are locked for the whole
+    /// move and backed up before it (when backups are on), the same as the
+    /// notes a note rename rewrites. A note whose frontmatter refuses the
+    /// edit is left alone. A rewrite that fails after the move is logged and
+    /// never fails the rename.
     pub async fn rename_directory(
         &self,
         from: &VaultPath,
@@ -86,6 +104,28 @@ impl NoteVault {
         let from = from.flatten();
         let to = to.flatten();
         self.ensure_directory_not_protected(&from).await?;
+
+        // A first pass finds the notes whose `sources` change. They are
+        // locked at their old and new paths for the rest of the move, read
+        // again under the locks, and backed up before the move, so a failed
+        // backup aborts cleanly (fail-closed).
+        let candidates = self.folder_source_candidates(&from, &to).await;
+        let changing: Vec<(VaultPath, VaultPath)> = self
+            .folder_source_rewrites(&from, &to, &candidates)
+            .await
+            .into_iter()
+            .map(|(old, new, _)| (old, new))
+            .collect();
+        let _guards = self
+            .note_locks
+            .lock_notes(changing.iter().flat_map(|(old, new)| [old, new]))
+            .await;
+        let rewrites = self.folder_source_rewrites(&from, &to, &changing).await;
+        if self.backup {
+            for (old, _, _) in &rewrites {
+                nfs::backup_note(self.workspace_path(), old).await?;
+            }
+        }
 
         nfs::rename_directory(self.workspace_path(), &from, &to)
             .await
@@ -96,7 +136,27 @@ impl NoteVault {
         // cannot roll back the filesystem move either.
         pinned_notes::on_directory_renamed(self.workspace_path(), &from, &to).await;
 
+        // Written before the index moves, so a failed index update leaves
+        // the files right. Each one is best-effort: the folder has moved.
+        let mut written = Vec::with_capacity(rewrites.len());
+        for (_, new, text) in rewrites {
+            match nfs::save_note(self.workspace_path(), &new, &text).await {
+                Ok(saved) => written.push((new, saved)),
+                Err(e) => log::warn!("wiki: could not rewrite the sources of {new}: {e}"),
+            }
+        }
+
         self.index.rename_directory(&from, &to).await?;
+
+        for (path, (entry, text)) in written {
+            if let Err(e) = self
+                .index
+                .save_note(&entry, &NoteDetails::new(&path, text))
+                .await
+            {
+                log::warn!("wiki: could not index the rewritten sources of {path}: {e}");
+            }
+        }
 
         Ok(())
     }
