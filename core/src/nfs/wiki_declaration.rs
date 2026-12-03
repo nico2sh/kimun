@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::FSError;
 use crate::nfs::VaultPath;
-use crate::system::SystemPath;
+use crate::system::{self, SystemPath};
 
 /// The wiki declaration. Paths are strings, as written in the file. Use the
 /// `*_path` methods to get `VaultPath` values. They resolve `.` and `..`, and
@@ -191,17 +191,18 @@ pub async fn read_wiki_declaration(
     }
 }
 
-/// Write the declaration, creating `.kimun/` if needed.
+/// Write the declaration, creating `.kimun/` if needed. The write is an
+/// atomic replace (`system::replace_atomically`), so a crash never leaves a
+/// half-written file that turns every wiki command into an error.
 pub async fn write_wiki_declaration(
     workspace_path: &SystemPath,
     declaration: &WikiDeclaration,
 ) -> Result<(), FSError> {
     let path = wiki_declaration_path(workspace_path);
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
     let body = toml::to_string_pretty(declaration)
         .map_err(|e| FSError::SerializationError(e.to_string()))?;
-    tokio::fs::write(&path, body).await?;
+    tokio::task::spawn_blocking(move || system::replace_atomically(&path, body.as_bytes()))
+        .await
+        .map_err(|e| FSError::ReadFileError(std::io::Error::other(e)))??;
     Ok(())
 }

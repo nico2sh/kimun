@@ -180,11 +180,19 @@ impl MoveDialog {
                         // A move is a cross-directory rename; core classifies the
                         // entry and routes to the right rename (note / directory
                         // / attachment).
-                        let msg = match file_ops::move_entry(&vault, &from, &new_path).await {
-                            Ok(op) => AppMessage::FileOp(op),
-                            Err(e) => AppMessage::OverlayData(OverlayData::Error(e)),
-                        };
-                        tx2.send(msg).ok();
+                        match file_ops::move_entry(&vault, &from, &new_path).await {
+                            Ok((op, notice)) => {
+                                tx2.send(AppMessage::FileOp(op)).ok();
+                                // The wiki declaration followed the move.
+                                if let Some(notice) = notice {
+                                    tx2.send(AppMessage::LongFlash(notice)).ok();
+                                }
+                            }
+                            Err(e) => {
+                                tx2.send(AppMessage::OverlayData(OverlayData::Error(e)))
+                                    .ok();
+                            }
+                        }
                     });
                 }
             }
@@ -485,6 +493,54 @@ mod tests {
                 AppMessage::OverlayData(OverlayData::Error(e)) => panic!("move failed: {e}"),
                 _ => {}
             }
+        }
+        // No wiki declaration: no notice follows the move.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        while let Ok(m) = rx.try_recv() {
+            assert!(
+                !matches!(m, AppMessage::FlashMessage(_) | AppMessage::LongFlash(_)),
+                "a move outside the declaration flashes nothing"
+            );
+        }
+    }
+
+    /// Moving the declared sources folder: the move's `FileOp`, then the
+    /// long footer flash that says how `.kimun/wiki.toml` followed it.
+    #[tokio::test]
+    async fn moving_the_sources_folder_flashes_the_declaration_notice() {
+        let vault = crate::test_support::temp_vault("move-dialog-wiki").await;
+        vault
+            .wiki_init(kimun_core::WikiInitOptions::default())
+            .await
+            .unwrap();
+        vault.create_directory(&VaultPath::new("/b")).await.unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut d = MoveDialog::new(VaultPath::new("/wiki/sources"), vault, &tx);
+        let dirs = loop {
+            if let AppMessage::OverlayData(OverlayData::MoveDirectoriesLoaded(r)) =
+                next(&mut rx).await
+            {
+                break r;
+            }
+        };
+        d.on_directories(dirs, &tx);
+        pick(&mut d, "/b", &tx).await;
+        settle(&mut d, &mut rx).await;
+        assert_eq!(d.dest_validation, ValidationState::Available);
+        d.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &tx);
+        loop {
+            match next(&mut rx).await {
+                AppMessage::FileOp(_) => break,
+                AppMessage::OverlayData(OverlayData::Error(e)) => panic!("move failed: {e}"),
+                _ => {}
+            }
+        }
+        match next(&mut rx).await {
+            AppMessage::LongFlash(text) => assert_eq!(
+                text,
+                "Updated .kimun/wiki.toml to follow the move: sources is now /b/sources."
+            ),
+            other => panic!("expected the notice, got {other:?}"),
         }
     }
 }

@@ -165,7 +165,11 @@ A rename or a move of a source note rewrites the `resource` entries of the pages
 
 A rename or a move of a folder rewrites the `resource` paths of the notes inside it. It also rewrites the pages outside the folder that cite sources inside it. A folder move does not rewrite the body links of the notes in it. It does not refresh the index files either. When the moved folder holds pages, `wiki check` then reports `stale_index`. Run `kimun wiki index` to fix it.
 
-A move of the sources folder or the wiki folder does not change `.kimun/wiki.toml`. Change the folder in the wiki declaration too.
+A rename or a move of the sources folder, the wiki folder, the log note, or the schema note also changes `.kimun/wiki.toml`. The file then names the new place. The terminal app and the desktop app show a notice, such as `Updated .kimun/wiki.toml to follow the move: sources is now /wiki/raw.` A move of the wiki folder changes each declared path inside it, and the notice names each one.
+
+Kimün refuses a move that would make the declaration invalid. Nothing moves, and the message starts with `This move would break .kimun/wiki.toml`. For example, Kimün refuses to move the wiki folder into the sources folder. It also refuses to move the log note into the sources folder. Source protection then refuses each new line in the log.
+
+Kimün writes the declaration file again after such a move. Comments that you typed in the file are lost. Kimün does not change the schema note. Its text can still name the old folder. If that matters to you, edit the schema note.
 
 The `sources` list of a page can have an item that is not an entry with keys, such as a plain line of text. Kimün then leaves that page alone. `wiki check` reports `missing_source` on it. Fix the `resource` by hand.
 

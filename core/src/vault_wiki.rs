@@ -23,10 +23,10 @@ use crate::wiki_okf::{
     read_generated, read_sources, resolve_resource, source_id, GeneratedAt, INDEX_NOTE, LOG_NOTE,
 };
 use crate::{
-    Catalogue, CatalogueEntry, CatalogueGroup, CatalogueView, LinkResolution, NoteVault,
-    ResultType, SaveSourceRequest, SkippedSource, StampReport, VaultBrowseOptionsBuilder,
-    WikiDeclaration, WikiFinding, WikiInitEntry, WikiInitOptions, WikiInitReport, WikiReport,
-    WikiRule,
+    Catalogue, CatalogueEntry, CatalogueGroup, CatalogueView, DeclarationChange, LinkResolution,
+    NoteVault, RenameOutcome, ResultType, SaveSourceRequest, SkippedSource, StampReport,
+    VaultBrowseOptionsBuilder, WikiDeclaration, WikiDeclarationKey, WikiFinding, WikiInitEntry,
+    WikiInitOptions, WikiInitReport, WikiReport, WikiRule,
 };
 
 const CONTENT_HASH: &str = "content_hash";
@@ -759,19 +759,49 @@ impl NoteVault {
         Ok(pages)
     }
 
+    /// The valid declaration a rename reads once, before it moves
+    /// anything. `None` when the vault has no declaration or its file does
+    /// not parse or breaks a rule: such a rename goes on as before.
+    pub(crate) async fn declaration_for_rename(&self) -> Option<WikiDeclaration> {
+        self.wiki_declaration().await.ok().flatten()
+    }
+
+    /// Writes `moved`, the declaration a rename made, after the move on
+    /// disk. A failed write is logged and gives an empty outcome: the
+    /// rename has happened, and `wiki check` shows the result.
+    pub(crate) async fn write_moved_declaration(
+        &self,
+        moved: Option<MovedDeclaration>,
+    ) -> RenameOutcome {
+        let Some((declaration, changes)) = moved else {
+            return RenameOutcome::default();
+        };
+        match wiki_declaration::write_wiki_declaration(self.workspace_path(), &declaration).await {
+            Ok(()) => RenameOutcome {
+                declaration_changes: changes,
+            },
+            Err(e) => {
+                log::warn!("wiki: could not update {DECLARATION_LABEL} after a move: {e}");
+                RenameOutcome::default()
+            }
+        }
+    }
+
     /// The notes whose `sources` entries a move of the folder `from` to `to`
     /// may change, each as its path before and after the move. These are
     /// every note under `from`, and, when the folder can hold sources, the
     /// wiki pages outside it that name one of the moved sources (notes and
     /// attachments). Empty
-    /// when the vault has no valid declaration. Never an error: a failed
-    /// scan is logged and gives what it found, so the move goes on.
+    /// when the vault has no valid declaration (`declaration` is `None`).
+    /// Never an error: a failed scan is logged and gives what it found, so
+    /// the move goes on.
     pub(crate) async fn folder_source_candidates(
         &self,
+        declaration: Option<&WikiDeclaration>,
         from: &VaultPath,
         to: &VaultPath,
     ) -> Vec<(VaultPath, VaultPath)> {
-        let Some(d) = self.wiki_declaration().await.ok().flatten() else {
+        let Some(d) = declaration else {
             return Vec::new();
         };
         let (from, to) = (from.flatten().absolute(), to.flatten().absolute());
@@ -798,7 +828,7 @@ impl NoteVault {
             .collect();
         // The pages under `from` are in `notes` already, so the scan
         // skips them without reading them.
-        match self.pages_naming_sources(&d, &moved, Some(&from)).await {
+        match self.pages_naming_sources(d, &moved, Some(&from)).await {
             Ok(pages) => notes.extend(pages.into_iter().map(|page| (page.clone(), page))),
             Err(e) => log::warn!("wiki: could not scan the pages that cite moved sources: {e}"),
         }
@@ -834,16 +864,20 @@ impl NoteVault {
 
     /// The wiki pages a rename of the note `from` may have to rewrite, so
     /// that their `sources` entries follow it. `None` when the rename moves
-    /// no source: the vault has no valid declaration, or `from` lies outside
-    /// the sources folder. Never an error: a failed scan gives an empty list
-    /// and the rename goes on.
-    pub(crate) async fn source_citing_pages(&self, from: &VaultPath) -> Option<Vec<VaultPath>> {
-        let declaration = self.wiki_declaration().await.ok().flatten()?;
+    /// no source: the vault has no valid declaration (`declaration` is
+    /// `None`), or `from` lies outside the sources folder. Never an error: a
+    /// failed scan gives an empty list and the rename goes on.
+    pub(crate) async fn source_citing_pages(
+        &self,
+        declaration: Option<&WikiDeclaration>,
+        from: &VaultPath,
+    ) -> Option<Vec<VaultPath>> {
+        let declaration = declaration?;
         let from = from.flatten().absolute();
         if !from.is_note() || !declaration.sources_path().is_ancestor_of(&from) {
             return None;
         }
-        match self.pages_naming_sources(&declaration, &[from], None).await {
+        match self.pages_naming_sources(declaration, &[from], None).await {
             Ok(pages) => Some(pages),
             Err(e) => {
                 log::warn!("wiki: could not scan the pages that cite a renamed source: {e}");
@@ -1318,7 +1352,7 @@ fn check_declaration(d: &WikiDeclaration, findings: &mut Vec<WikiFinding>) {
             WikiRule::SourcesOutsideWiki,
             &sources,
             format!(
-                "The sources folder is outside the wiki folder {wiki}, so a copy of the wiki folder does not hold its sources. Move the sources into {wiki} and change \"sources\" in {DECLARATION_LABEL}."
+                "The sources folder is outside the wiki folder {wiki}, so a copy of the wiki folder does not hold its sources. Move the sources folder into {wiki} in Kimün, and Kimün updates {DECLARATION_LABEL}. If you move the files outside Kimün, change \"sources\" in {DECLARATION_LABEL} by hand."
             ),
         ));
     }
@@ -1327,7 +1361,7 @@ fn check_declaration(d: &WikiDeclaration, findings: &mut Vec<WikiFinding>) {
             WikiRule::LogName,
             &log,
             format!(
-                "OKF reserves the name log.md for the log. Rename the log note to log.md and change \"log\" in {DECLARATION_LABEL}."
+                "OKF reserves the name log.md for the log. Rename the log note to log.md in Kimün, and Kimün updates {DECLARATION_LABEL}. If you rename the file outside Kimün, change \"log\" in {DECLARATION_LABEL} by hand."
             ),
         ));
     }
@@ -1342,4 +1376,71 @@ fn moved_by_folder(path: &VaultPath, from: &VaultPath, to: &VaultPath) -> Option
     }
     from.is_ancestor_of(&path)
         .then(|| to.append(&path.get_relative_to(from)).flatten().absolute())
+}
+
+/// A declaration after a move, and the keys the move changed with their
+/// new paths, in the order sources, wiki, log, schema.
+pub(crate) type MovedDeclaration = (WikiDeclaration, Vec<DeclarationChange>);
+
+/// `declaration` after a move of `from` to `to`, a folder or a note. A
+/// declared path that is `from` or lies below it moves with it, and its
+/// new text is the flat absolute form `wiki init` writes. The other paths
+/// keep their text. `None` when the move changes no declared path.
+pub(crate) fn declaration_after_move(
+    declaration: &WikiDeclaration,
+    from: &VaultPath,
+    to: &VaultPath,
+) -> Option<MovedDeclaration> {
+    let (from, to) = (from.flatten().absolute(), to.flatten().absolute());
+    let mut moved = declaration.clone();
+    let mut changes = Vec::new();
+    let fields = [
+        (
+            WikiDeclarationKey::Sources,
+            declaration.sources_path(),
+            &mut moved.sources,
+        ),
+        (
+            WikiDeclarationKey::Wiki,
+            declaration.wiki_path(),
+            &mut moved.wiki,
+        ),
+        (
+            WikiDeclarationKey::Log,
+            declaration.log_path(),
+            &mut moved.log,
+        ),
+        (
+            WikiDeclarationKey::Schema,
+            declaration.schema_path(),
+            &mut moved.schema,
+        ),
+    ];
+    for (key, path, text) in fields {
+        let new = moved_by_folder(&path, &from, &to).filter(|new| !new.is_like(&path));
+        if let Some(new) = new {
+            *text = new.to_string();
+            changes.push(DeclarationChange { key, path: new });
+        }
+    }
+    (!changes.is_empty()).then_some((moved, changes))
+}
+
+/// [`declaration_after_move`] on the declaration a rename read, checked
+/// with [`WikiDeclaration::validate`]. A move that would break the
+/// declaration is refused before anything changes on disk.
+pub(crate) fn checked_declaration_move(
+    declaration: Option<&WikiDeclaration>,
+    from: &VaultPath,
+    to: &VaultPath,
+) -> Result<Option<MovedDeclaration>, VaultError> {
+    let Some(moved) = declaration.and_then(|d| declaration_after_move(d, from, to)) else {
+        return Ok(None);
+    };
+    moved.0.validate().map_err(|detail| {
+        VaultError::InvalidInput(format!(
+            "This move would break {DECLARATION_LABEL}: {detail}. Nothing was moved."
+        ))
+    })?;
+    Ok(Some(moved))
 }

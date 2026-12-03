@@ -128,6 +128,10 @@ pub enum AppMessage {
     ExecuteLeaderAction(crate::keys::leader::LeaderAction),
     /// Show a transient footer flash — async tasks report results with it.
     FlashMessage(String),
+    /// A footer flash that stays long enough to read a full sentence, as a
+    /// clip result does. Sent with the notice that `.kimun/wiki.toml`
+    /// followed a move.
+    LongFlash(String),
     /// A background web clip ended. The editor shows `text` where it can be
     /// read in full (a notice dialog when `notice` is set and no dialog is
     /// open, a longer flash otherwise) and opens `open` only when no dialog is

@@ -254,6 +254,65 @@ pub struct WikiInitReport {
     pub entries: Vec<WikiInitEntry>,
 }
 
+/// A path that `.kimun/wiki.toml` declares. The variants sort in the order
+/// the declaration lists them: sources, wiki, log, schema.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WikiDeclarationKey {
+    /// The sources folder.
+    Sources,
+    /// The wiki folder.
+    Wiki,
+    /// The log note.
+    Log,
+    /// The schema note.
+    Schema,
+}
+
+impl WikiDeclarationKey {
+    /// The key as `.kimun/wiki.toml` spells it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sources => "sources",
+            Self::Wiki => "wiki",
+            Self::Log => "log",
+            Self::Schema => "schema",
+        }
+    }
+}
+
+impl std::fmt::Display for WikiDeclarationKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One declared path that a rename changed in `.kimun/wiki.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclarationChange {
+    /// The key that changed.
+    pub key: WikiDeclarationKey,
+    /// Its new path. Its text is what the file now holds.
+    pub path: VaultPath,
+}
+
+/// What [`NoteVault::rename_entry`](crate::NoteVault::rename_entry) changed
+/// beyond the move itself.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RenameOutcome {
+    /// The paths of `.kimun/wiki.toml` that followed the move, in the order
+    /// sources, wiki, log, schema. Empty when the declaration did not
+    /// change: the vault has none, it does not parse, the move touched no
+    /// declared path, or writing it failed (the failure is logged).
+    pub declaration_changes: Vec<DeclarationChange>,
+}
+
+impl RenameOutcome {
+    /// Whether the rename changed `.kimun/wiki.toml`.
+    pub fn declaration_changed(&self) -> bool {
+        !self.declaration_changes.is_empty()
+    }
+}
+
 /// A rule of `wiki check`. Findings sort in this order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
 #[serde(rename_all = "snake_case")]

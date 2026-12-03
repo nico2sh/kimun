@@ -119,9 +119,10 @@ pub use vault_results::{
 pub use vault_search::{DateFilter, DateSource};
 pub use wiki::{
     group_page_path, regroup_target, source_slug, split_parent_target, Catalogue, CatalogueEntry,
-    CatalogueGroup, CatalogueView, SaveClipRequest, SaveSourceRequest, Severity, SkippedSource,
-    StampReport, WikiFinding, WikiIndexReport, WikiInitEntry, WikiInitOptions, WikiInitReport,
-    WikiReport, WikiRule, CATALOGUE_CAP, CATALOGUE_DESCRIPTION_CHARS, OVERVIEW_SAMPLE_TITLES,
+    CatalogueGroup, CatalogueView, DeclarationChange, RenameOutcome, SaveClipRequest,
+    SaveSourceRequest, Severity, SkippedSource, StampReport, WikiDeclarationKey, WikiFinding,
+    WikiIndexReport, WikiInitEntry, WikiInitOptions, WikiInitReport, WikiReport, WikiRule,
+    CATALOGUE_CAP, CATALOGUE_DESCRIPTION_CHARS, OVERVIEW_SAMPLE_TITLES,
 };
 
 use std::{

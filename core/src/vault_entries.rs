@@ -7,7 +7,8 @@ use crate::error::VaultError;
 use crate::nfs::{self, pinned_notes, VaultPath};
 use crate::note::NoteDetails;
 use crate::note_rename::{rename_dest_err, NoteRename};
-use crate::{EntryKind, NoteVault};
+use crate::vault_wiki::checked_declaration_move;
+use crate::{EntryKind, NoteVault, RenameOutcome};
 
 impl NoteVault {
     /// Deletes the note at `path` (backing it up first when backups are
@@ -65,13 +66,29 @@ impl NoteVault {
     /// locks, backups and index update as the link rewrites. A page whose
     /// frontmatter refuses the edit is left alone. Fails if `to` already
     /// exists.
+    /// When `from` is the log or the schema note that `.kimun/wiki.toml`
+    /// declares, the declaration follows the rename. A rename that would
+    /// break the declaration is refused before anything changes. See
+    /// [`Self::rename_entry`], which also says what changed.
     /// The whole operation — locks, filesystem move, link rewrites, index
     /// commit — is `NoteRename`'s (`note_rename.rs`); see its docs for the stage order and
     /// failure atomicity.
     pub async fn rename_note(&self, from: &VaultPath, to: &VaultPath) -> Result<(), VaultError> {
+        self.rename_note_outcome(from, to).await.map(|_| ())
+    }
+
+    /// [`Self::rename_note`], giving what it changed beyond the move.
+    async fn rename_note_outcome(
+        &self,
+        from: &VaultPath,
+        to: &VaultPath,
+    ) -> Result<RenameOutcome, VaultError> {
         self.ensure_rename_not_protected(from).await?;
-        let citing = self.source_citing_pages(from).await;
-        NoteRename::new(
+        // Read once, checked before anything changes on disk.
+        let declaration = self.declaration_for_rename().await;
+        let moved = checked_declaration_move(declaration.as_ref(), from, to)?;
+        let citing = self.source_citing_pages(declaration.as_ref(), from).await;
+        let renamed = NoteRename::new(
             &self.index,
             self.workspace_path(),
             self.backup,
@@ -79,7 +96,18 @@ impl NoteVault {
         )
         .citing_pages(citing)
         .rename(from, to)
-        .await
+        .await;
+        match renamed {
+            Ok(()) => Ok(self.write_moved_declaration(moved).await),
+            Err(e) => {
+                // A step after the move on disk can fail. The note has moved
+                // then, so the declaration follows it all the same.
+                if moved.is_some() && self.exists(to).await && !self.exists(from).await {
+                    self.write_moved_declaration(moved).await;
+                }
+                Err(e)
+            }
+        }
     }
 
     /// Renames the directory `from` to `to`, updating the index paths of all
@@ -96,20 +124,39 @@ impl NoteVault {
     /// notes a note rename rewrites. A note whose frontmatter refuses the
     /// edit is left alone. A rewrite that fails after the move is logged and
     /// never fails the rename.
+    ///
+    /// When the folder is, or holds, a folder or note that
+    /// `.kimun/wiki.toml` declares, the declaration follows the move. A move
+    /// that would break the declaration is refused before anything changes.
+    /// See [`Self::rename_entry`], which also says what changed.
     pub async fn rename_directory(
         &self,
         from: &VaultPath,
         to: &VaultPath,
     ) -> Result<(), VaultError> {
+        self.rename_directory_outcome(from, to).await.map(|_| ())
+    }
+
+    /// [`Self::rename_directory`], giving what it changed beyond the move.
+    async fn rename_directory_outcome(
+        &self,
+        from: &VaultPath,
+        to: &VaultPath,
+    ) -> Result<RenameOutcome, VaultError> {
         let from = from.flatten();
         let to = to.flatten();
         self.ensure_directory_not_protected(&from).await?;
+        // Read once, checked before anything changes on disk.
+        let declaration = self.declaration_for_rename().await;
+        let moved = checked_declaration_move(declaration.as_ref(), &from, &to)?;
 
         // A first pass finds the notes whose `sources` change. They are
         // locked at their old and new paths for the rest of the move, read
         // again under the locks, and backed up before the move, so a failed
         // backup aborts cleanly (fail-closed).
-        let candidates = self.folder_source_candidates(&from, &to).await;
+        let candidates = self
+            .folder_source_candidates(declaration.as_ref(), &from, &to)
+            .await;
         let changing: Vec<(VaultPath, VaultPath)> = self
             .folder_source_rewrites(&from, &to, &candidates)
             .await
@@ -136,6 +183,9 @@ impl NoteVault {
         // cannot roll back the filesystem move either.
         pinned_notes::on_directory_renamed(self.workspace_path(), &from, &to).await;
 
+        // Best-effort too, and before the index call for the same reason.
+        let outcome = self.write_moved_declaration(moved).await;
+
         // Written before the index moves, so a failed index update leaves
         // the files right. Each one is best-effort: the folder has moved.
         let mut written = Vec::with_capacity(rewrites.len());
@@ -158,7 +208,7 @@ impl NoteVault {
             }
         }
 
-        Ok(())
+        Ok(outcome)
     }
 
     /// Classifies the entry at `path` with a single filesystem stat: a
@@ -189,11 +239,25 @@ impl NoteVault {
     /// notes beneath it), or an attachment (plain file rename — references to it
     /// are not rewritten). A move is just a cross-directory rename. The one door
     /// the UI uses to rename or move any entry without classifying it itself.
-    pub async fn rename_entry(&self, from: &VaultPath, to: &VaultPath) -> Result<(), VaultError> {
+    ///
+    /// When the move takes a folder or note that `.kimun/wiki.toml`
+    /// declares, the declaration follows it, and the [`RenameOutcome`] names
+    /// each key that changed and its new path. A move that would break the
+    /// declaration is refused before anything changes, with an error that
+    /// names `.kimun/wiki.toml`. A vault without a valid declaration renames
+    /// as before and gets an empty outcome.
+    pub async fn rename_entry(
+        &self,
+        from: &VaultPath,
+        to: &VaultPath,
+    ) -> Result<RenameOutcome, VaultError> {
         match self.entry_kind(from).await? {
-            EntryKind::Note => self.rename_note(from, to).await,
-            EntryKind::Directory => self.rename_directory(from, to).await,
-            EntryKind::Attachment => self.rename_attachment(from, to).await,
+            EntryKind::Note => self.rename_note_outcome(from, to).await,
+            EntryKind::Directory => self.rename_directory_outcome(from, to).await,
+            EntryKind::Attachment => self
+                .rename_attachment(from, to)
+                .await
+                .map(|()| RenameOutcome::default()),
         }
     }
 }

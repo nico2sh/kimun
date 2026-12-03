@@ -37,7 +37,7 @@
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::{App, AppContext as _, ClickEvent, Context, ParentElement as _, Window};
 use kimun_core::nfs::VaultPath;
-use kimun_notes::logic::file_ops::{self, path_at_or_below, relocated};
+use kimun_notes::logic::file_ops::{self, MoveReport, path_at_or_below, relocated};
 use kimun_notes::logic::layout_tree::GroupId;
 use kimun_notes::logic::message::FileOp;
 use kimun_notes::logic::nav::DrawerView;
@@ -84,10 +84,13 @@ impl FileOpRequest {
         }
     }
 
-    /// Run it through core.
-    async fn run(self, vault: &kimun_core::NoteVault) -> Result<FileOp, String> {
+    /// Run it through core. A rename or move that changed the wiki
+    /// declaration comes back with the notice to flash.
+    async fn run(self, vault: &kimun_core::NoteVault) -> Result<MoveReport, String> {
         match self {
-            FileOpRequest::Delete(path) => file_ops::delete(vault, &path).await,
+            FileOpRequest::Delete(path) => {
+                file_ops::delete(vault, &path).await.map(|op| (op, None))
+            }
             FileOpRequest::Rename { from, to } => file_ops::rename(vault, &from, &to).await,
             FileOpRequest::Move { from, to } => file_ops::move_entry(vault, &from, &to).await,
         }
@@ -458,17 +461,24 @@ impl Workspace {
 
     /// Core ran the operation. On success the dialog closes, the history
     /// and FILES follow, and every open note is followed, discarded or left
-    /// alone (module docs). Returns the reads of the notes followed to new
-    /// paths: the operation is not over until they land.
+    /// alone (module docs). A changed wiki declaration flashes its notice.
+    /// Returns the reads of the notes followed to new paths: the operation
+    /// is not over until they land.
     fn file_op_finished(
         &mut self,
-        result: Result<FileOp, String>,
+        result: Result<MoveReport, String>,
         touched: Vec<GroupId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<(GroupId, ReadRequest)> {
         let op = match result {
-            Ok(op) => op,
+            Ok((op, notice)) => {
+                // The wiki declaration followed the rename or move.
+                if let Some(notice) = notice {
+                    self.flash(notice, cx);
+                }
+                op
+            }
             Err(error) => {
                 self.file_op_failed(error, &touched, window, cx);
                 return Vec::new();

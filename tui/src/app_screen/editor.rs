@@ -658,7 +658,7 @@ impl EditorScreen {
         tx: &AppTx,
     ) {
         if self.overlays.is_open() {
-            self.footer.flash_for(text, CLIP_FLASH, tx);
+            self.footer.flash_for(text, LONG_FLASH, tx);
             return;
         }
         if let Some(path) = open {
@@ -1504,6 +1504,7 @@ impl EditorScreen {
             AppMessage::FlashMessage(msg) => {
                 self.footer.flash(msg, tx);
             }
+            AppMessage::LongFlash(msg) => self.footer.flash_for(msg, LONG_FLASH, tx),
             AppMessage::ClipFinished { text, notice, open } => {
                 self.on_clip_finished(text, notice, open, tx).await;
             }
@@ -2630,8 +2631,9 @@ impl AppScreen for EditorScreen {
     }
 }
 
-/// How long a clip result stays in the footer when a dialog holds the screen.
-const CLIP_FLASH: std::time::Duration = std::time::Duration::from_secs(10);
+/// How long a message that takes time to read stays in the footer: a clip
+/// result when a dialog holds the screen, and an [`AppMessage::LongFlash`].
+const LONG_FLASH: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[cfg(test)]
 mod tests {
@@ -2711,6 +2713,20 @@ mod tests {
             .unwrap();
         wc.global.current_workspace = "main".to_string();
         settings.write().unwrap().workspace_config = Some(wc);
+    }
+
+    /// The notice that `.kimun/wiki.toml` followed a move stays as long as a
+    /// clip result, not the 2 s of a plain flash.
+    #[tokio::test]
+    async fn a_long_flash_stays_as_long_as_a_clip_result() {
+        let (mut screen, _vault, _settings, _dir) = test_screen().await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let text = "Updated .kimun/wiki.toml to follow the move: log is now /wiki/journal.md.";
+        screen
+            .handle_app_message(AppMessage::LongFlash(text.to_string()), &tx)
+            .await;
+        assert_eq!(screen.footer.flash_text(), Some(text));
+        assert_eq!(screen.footer.flash_duration(), Some(LONG_FLASH));
     }
 
     #[tokio::test]

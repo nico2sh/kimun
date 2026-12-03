@@ -1003,6 +1003,10 @@ async fn sources_outside_the_wiki_is_info() {
     let found = of_rule(&report, WikiRule::SourcesOutsideWiki);
     assert_eq!(paths(&found), vec![VaultPath::new("/sources")]);
     assert_eq!(found[0].severity, Severity::Info);
+    assert_eq!(
+        found[0].message,
+        "The sources folder is outside the wiki folder /wiki, so a copy of the wiki folder does not hold its sources. Move the sources folder into /wiki in Kimün, and Kimün updates .kimun/wiki.toml. If you move the files outside Kimün, change \"sources\" in .kimun/wiki.toml by hand."
+    );
     assert_eq!(report.findings.len(), 1, "{:?}", report.findings);
 }
 
@@ -1017,6 +1021,6 @@ async fn log_with_another_name_is_reported() {
     assert_eq!(found[0].severity, Severity::Problem);
     assert_eq!(
         found[0].message,
-        "OKF reserves the name log.md for the log. Rename the log note to log.md and change \"log\" in .kimun/wiki.toml."
+        "OKF reserves the name log.md for the log. Rename the log note to log.md in Kimün, and Kimün updates .kimun/wiki.toml. If you rename the file outside Kimün, change \"log\" in .kimun/wiki.toml by hand."
     );
 }

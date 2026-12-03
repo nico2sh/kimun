@@ -8,8 +8,12 @@ use crate::nfs::wiki_declaration::write_wiki_declaration;
 use crate::nfs::VaultPath;
 use crate::note::properties::NoteProperties;
 use crate::note::FrontmatterFormat;
+use crate::vault_wiki::declaration_after_move;
 use crate::wiki_okf::{read_sources, resolve_resource};
-use crate::{NoteVault, VaultConfig, WikiDeclaration, WikiRule};
+use crate::{
+    DeclarationChange, NoteVault, RenameOutcome, VaultConfig, WikiDeclaration, WikiDeclarationKey,
+    WikiRule,
+};
 use tempfile::TempDir;
 
 /// A vault with the default wiki layout: pages in `/wiki`, sources in
@@ -408,28 +412,26 @@ async fn moving_the_sources_folder_rewrites_the_citing_pages() {
         cited(&vault, "/wiki/p.md").await,
         vec![Some(VaultPath::new("/wiki/raw/a.md"))]
     );
-    // The declaration still names `/wiki/sources`. The check has no rule
-    // for a missing sources folder today. It reads the moved source as a
-    // wiki page, so the findings are about that page and its new folder.
+    // The declaration follows the move, so the moved source is still a
+    // source: `wiki check` reads it neither as a page nor as a group. The
+    // test source was never ingested, so it is `unstamped`, as it was
+    // before the move.
+    assert_eq!(
+        vault.wiki_declaration().await.unwrap().unwrap().sources,
+        "/wiki/raw"
+    );
     let report = vault.wiki_check().await.unwrap();
     let found: Vec<(WikiRule, String)> = report
         .findings
         .iter()
         .map(|f| (f.rule, f.path.to_string()))
         .collect();
-    let raw = |rule| (rule, "/wiki/raw/a.md".to_string());
     assert_eq!(
         found,
         vec![
             (WikiRule::Orphan, "/wiki/p.md".to_string()),
-            raw(WikiRule::Orphan),
-            raw(WikiRule::MissingProperty),
-            raw(WikiRule::MissingProperty),
-            raw(WikiRule::MissingProperty),
-            raw(WikiRule::MissingProperty),
-            (WikiRule::MissingGroupPage, "/wiki/raw".to_string()),
+            (WikiRule::Unstamped, "/wiki/raw/a.md".to_string()),
             (WikiRule::StaleIndex, "/wiki/index.md".to_string()),
-            (WikiRule::StaleIndex, "/wiki/raw/index.md".to_string()),
         ]
     );
 }
@@ -589,5 +591,366 @@ async fn a_folder_move_reindexes_the_citing_pages_and_keeps_crlf() {
         raw.matches('\n').count(),
         raw.matches("\r\n").count(),
         "{raw:?}"
+    );
+}
+
+// ---- The declaration follows a move ----
+
+/// A move of `from` to `to` mapped through the default declaration.
+fn mapped(from: &str, to: &str) -> Option<(WikiDeclaration, Vec<DeclarationChange>)> {
+    declaration_after_move(
+        &WikiDeclaration::defaults(),
+        &VaultPath::new(from),
+        &VaultPath::new(to),
+    )
+}
+
+fn change(key: WikiDeclarationKey, path: &str) -> DeclarationChange {
+    DeclarationChange {
+        key,
+        path: VaultPath::new(path),
+    }
+}
+
+#[test]
+fn a_sources_folder_move_maps_the_sources_key() {
+    let (d, changes) = mapped("/wiki/sources", "/wiki/raw").unwrap();
+    assert_eq!(d.sources, "/wiki/raw");
+    assert_eq!(d.wiki, "/wiki");
+    assert_eq!(d.log, "/wiki/log.md");
+    assert_eq!(d.schema, "/wiki/schema.md");
+    assert_eq!(
+        changes,
+        vec![change(WikiDeclarationKey::Sources, "/wiki/raw")]
+    );
+}
+
+#[test]
+fn a_wiki_folder_move_maps_every_path_inside_it() {
+    let (d, changes) = mapped("/wiki", "/kb/wiki").unwrap();
+    assert_eq!(d.sources, "/kb/wiki/sources");
+    assert_eq!(d.wiki, "/kb/wiki");
+    assert_eq!(d.log, "/kb/wiki/log.md");
+    assert_eq!(d.schema, "/kb/wiki/schema.md");
+    assert_eq!(
+        changes,
+        vec![
+            change(WikiDeclarationKey::Sources, "/kb/wiki/sources"),
+            change(WikiDeclarationKey::Wiki, "/kb/wiki"),
+            change(WikiDeclarationKey::Log, "/kb/wiki/log.md"),
+            change(WikiDeclarationKey::Schema, "/kb/wiki/schema.md"),
+        ]
+    );
+}
+
+#[test]
+fn a_log_note_rename_maps_the_log_key() {
+    let (d, changes) = mapped("/wiki/log.md", "/wiki/journal.md").unwrap();
+    assert_eq!(d.log, "/wiki/journal.md");
+    assert_eq!(d.sources, "/wiki/sources");
+    assert_eq!(
+        changes,
+        vec![change(WikiDeclarationKey::Log, "/wiki/journal.md")]
+    );
+}
+
+#[test]
+fn a_move_of_no_declared_path_maps_to_none() {
+    assert_eq!(mapped("/wiki/bees", "/wiki/ants"), None);
+    assert_eq!(mapped("/wiki/p.md", "/wiki/q.md"), None);
+    assert_eq!(mapped("/notes", "/wiki/notes"), None);
+}
+
+#[test]
+fn a_sibling_folder_with_the_same_prefix_is_not_moved() {
+    assert_eq!(mapped("/wiki2", "/other"), None);
+    assert_eq!(mapped("/wiki/sources2", "/wiki/raw"), None);
+}
+
+#[test]
+fn a_mapped_path_keeps_the_text_of_untouched_keys() {
+    let mut declaration = WikiDeclaration::defaults();
+    declaration.wiki = "wiki/".to_string();
+    declaration.log = "./wiki/log.md".to_string();
+    let (d, _) = declaration_after_move(
+        &declaration,
+        &VaultPath::new("/wiki/sources"),
+        &VaultPath::new("/wiki/raw"),
+    )
+    .unwrap();
+    assert_eq!(d.wiki, "wiki/");
+    assert_eq!(d.log, "./wiki/log.md");
+    assert_eq!(d.sources, "/wiki/raw");
+}
+
+/// The text of `.kimun/wiki.toml` in the vault at `dir`.
+fn declaration_text(dir: &TempDir) -> String {
+    std::fs::read_to_string(dir.path().join(".kimun").join("wiki.toml")).unwrap()
+}
+
+#[tokio::test]
+async fn moving_the_sources_folder_updates_the_declaration() {
+    let (_d, vault) = wiki_vault().await;
+    add(&vault, "/wiki/sources/a.md", "Text\n").await;
+    add(&vault, "/wiki/p.md", &page("\n  - resource: sources/a.md")).await;
+
+    let outcome = vault
+        .rename_entry(
+            &VaultPath::new("/wiki/sources"),
+            &VaultPath::new("/wiki/raw"),
+        )
+        .await
+        .unwrap();
+
+    assert!(outcome.declaration_changed());
+    assert_eq!(
+        outcome.declaration_changes,
+        vec![change(WikiDeclarationKey::Sources, "/wiki/raw")]
+    );
+    let declaration = vault.wiki_declaration().await.unwrap().unwrap();
+    assert_eq!(declaration.sources, "/wiki/raw");
+    assert_eq!(declaration.wiki, "/wiki");
+
+    // Source protection covers the moved notes.
+    let moved = VaultPath::new("/wiki/raw/a.md");
+    match vault.automated().save_note(&moved, "changed").await {
+        Err(crate::error::VaultError::SourceProtected { path }) => assert_eq!(path, moved),
+        other => panic!("expected SourceProtected, got {other:?}"),
+    }
+
+    // `wiki check` reads the moved sources as sources.
+    let report = vault.wiki_check().await.unwrap();
+    for f in &report.findings {
+        let on_raw = f.path.to_string().starts_with("/wiki/raw");
+        let rule = matches!(
+            f.rule,
+            WikiRule::Orphan | WikiRule::MissingProperty | WikiRule::MissingGroupPage
+        );
+        assert!(!(on_raw && rule), "unexpected finding {f:?}");
+    }
+}
+
+#[tokio::test]
+async fn moving_the_wiki_folder_updates_every_declared_path() {
+    let (dir, vault) = wiki_vault().await;
+    add(&vault, "/wiki/sources/a.md", "Text\n").await;
+    add(&vault, "/wiki/log.md", "# Log\n").await;
+    add(&vault, "/wiki/schema.md", "# Schema\n").await;
+
+    let outcome = vault
+        .rename_entry(&VaultPath::new("/wiki"), &VaultPath::new("/kb/wiki"))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        outcome.declaration_changes,
+        vec![
+            change(WikiDeclarationKey::Sources, "/kb/wiki/sources"),
+            change(WikiDeclarationKey::Wiki, "/kb/wiki"),
+            change(WikiDeclarationKey::Log, "/kb/wiki/log.md"),
+            change(WikiDeclarationKey::Schema, "/kb/wiki/schema.md"),
+        ]
+    );
+    let declaration = vault.wiki_declaration().await.unwrap().unwrap();
+    assert_eq!(declaration.sources, "/kb/wiki/sources");
+    assert_eq!(declaration.wiki, "/kb/wiki");
+    assert_eq!(declaration.log, "/kb/wiki/log.md");
+    assert_eq!(declaration.schema, "/kb/wiki/schema.md");
+    assert!(!declaration_text(&dir).contains("\"/wiki"));
+}
+
+#[tokio::test]
+async fn renaming_the_log_note_updates_the_declaration() {
+    let (_d, vault) = wiki_vault().await;
+    add(&vault, "/wiki/log.md", "# Log\n").await;
+
+    let outcome = vault
+        .rename_entry(
+            &VaultPath::new("/wiki/log.md"),
+            &VaultPath::new("/wiki/journal.md"),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(
+        outcome.declaration_changes,
+        vec![change(WikiDeclarationKey::Log, "/wiki/journal.md")]
+    );
+    let declaration = vault.wiki_declaration().await.unwrap().unwrap();
+    assert_eq!(declaration.log, "/wiki/journal.md");
+    assert_eq!(declaration.schema, "/wiki/schema.md");
+}
+
+#[tokio::test]
+async fn a_move_that_breaks_the_declaration_is_refused() {
+    let dir = TempDir::new().unwrap();
+    let ws = crate::system::sys(dir.path());
+    let declaration =
+        WikiDeclaration::with_folders(&VaultPath::new("/sources"), &VaultPath::new("/wiki"));
+    write_wiki_declaration(&ws, &declaration).await.unwrap();
+    let vault = NoteVault::new(VaultConfig::new(ws)).await.unwrap();
+    vault.validate_and_init().await.unwrap();
+    add(&vault, "/sources/a.md", "Text\n").await;
+    add(&vault, "/wiki/p.md", "Page\n").await;
+    add(&vault, "/wiki/log.md", "# Log\n").await;
+    let before = declaration_text(&dir);
+
+    // The wiki folder may not sit inside the sources folder.
+    let err = vault
+        .rename_entry(&VaultPath::new("/wiki"), &VaultPath::new("/sources/wiki"))
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains(".kimun/wiki.toml"), "{err}");
+    assert_eq!(text(&vault, "/wiki/p.md").await, "Page\n");
+    assert!(!vault.exists(&VaultPath::new("/sources/wiki/p.md")).await);
+
+    // The log may not be named index.
+    let err = vault
+        .rename_entry(
+            &VaultPath::new("/wiki/log.md"),
+            &VaultPath::new("/wiki/index.md"),
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains(".kimun/wiki.toml"), "{err}");
+    assert_eq!(text(&vault, "/wiki/log.md").await, "# Log\n");
+
+    assert_eq!(declaration_text(&dir), before);
+}
+
+#[tokio::test]
+async fn moving_the_log_into_the_sources_folder_is_refused() {
+    let (dir, vault) = wiki_vault().await;
+    add(&vault, "/wiki/sources/a.md", "Text\n").await;
+    add(&vault, "/wiki/log.md", "# Log\n").await;
+    let before = declaration_text(&dir);
+
+    // Source protection would refuse every automated log append after it.
+    let err = vault
+        .rename_entry(
+            &VaultPath::new("/wiki/log.md"),
+            &VaultPath::new("/wiki/sources/log.md"),
+        )
+        .await
+        .unwrap_err();
+
+    assert!(
+        err.to_string()
+            .contains("This move would break .kimun/wiki.toml"),
+        "{err}"
+    );
+    assert_eq!(text(&vault, "/wiki/log.md").await, "# Log\n");
+    assert!(!vault.exists(&VaultPath::new("/wiki/sources/log.md")).await);
+    assert_eq!(declaration_text(&dir), before);
+}
+
+#[tokio::test]
+async fn moving_the_sources_folder_onto_a_taken_name_leaves_the_declaration() {
+    let (dir, vault) = wiki_vault().await;
+    add(&vault, "/wiki/sources/a.md", "Text\n").await;
+    add(&vault, "/wiki/raw/b.md", "Other\n").await;
+    let before = declaration_text(&dir);
+
+    let result = vault
+        .rename_entry(
+            &VaultPath::new("/wiki/sources"),
+            &VaultPath::new("/wiki/raw"),
+        )
+        .await;
+
+    assert!(result.is_err(), "{result:?}");
+    assert!(vault.exists(&VaultPath::new("/wiki/sources/a.md")).await);
+    assert_eq!(declaration_text(&dir), before);
+}
+
+#[tokio::test]
+async fn a_move_outside_the_declared_paths_leaves_the_declaration_alone() {
+    let (dir, vault) = wiki_vault().await;
+    add(&vault, "/wiki/bees/q.md", "Page\n").await;
+    add(&vault, "/notes/n.md", "Note\n").await;
+    let file = dir.path().join(".kimun").join("wiki.toml");
+    let before = declaration_text(&dir);
+    let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
+
+    let folder = vault
+        .rename_entry(&VaultPath::new("/wiki/bees"), &VaultPath::new("/wiki/ants"))
+        .await
+        .unwrap();
+    let note = vault
+        .rename_entry(
+            &VaultPath::new("/notes/n.md"),
+            &VaultPath::new("/notes/m.md"),
+        )
+        .await
+        .unwrap();
+
+    assert!(!folder.declaration_changed());
+    assert!(!note.declaration_changed());
+    assert_eq!(folder, RenameOutcome::default());
+    assert_eq!(declaration_text(&dir), before);
+    assert_eq!(
+        std::fs::metadata(&file).unwrap().modified().unwrap(),
+        modified
+    );
+}
+
+#[tokio::test]
+async fn a_rename_without_a_declaration_reports_no_change() {
+    let dir = TempDir::new().unwrap();
+    let vault = NoteVault::new(VaultConfig::new(crate::system::sys(dir.path())))
+        .await
+        .unwrap();
+    vault.validate_and_init().await.unwrap();
+    add(&vault, "/wiki/sources/a.md", "Text\n").await;
+
+    let outcome = vault
+        .rename_entry(
+            &VaultPath::new("/wiki/sources"),
+            &VaultPath::new("/wiki/raw"),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(outcome, RenameOutcome::default());
+    assert!(vault.exists(&VaultPath::new("/wiki/raw/a.md")).await);
+    assert!(!dir.path().join(".kimun").join("wiki.toml").exists());
+}
+
+#[tokio::test]
+async fn a_declaration_that_does_not_parse_does_not_stop_a_rename() {
+    let dir = TempDir::new().unwrap();
+    let kimun = dir.path().join(".kimun");
+    std::fs::create_dir_all(&kimun).unwrap();
+    let broken = "sources = \"/wiki/sources\"\nthis is not toml\n";
+    std::fs::write(kimun.join("wiki.toml"), broken).unwrap();
+    let vault = NoteVault::new(VaultConfig::new(crate::system::sys(dir.path())))
+        .await
+        .unwrap();
+    vault.validate_and_init().await.unwrap();
+    add(&vault, "/wiki/sources/a.md", "Text\n").await;
+    add(&vault, "/wiki/log.md", "# Log\n").await;
+
+    let folder = vault
+        .rename_entry(
+            &VaultPath::new("/wiki/sources"),
+            &VaultPath::new("/wiki/raw"),
+        )
+        .await
+        .unwrap();
+    let note = vault
+        .rename_entry(
+            &VaultPath::new("/wiki/log.md"),
+            &VaultPath::new("/wiki/journal.md"),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(folder, RenameOutcome::default());
+    assert_eq!(note, RenameOutcome::default());
+    assert!(vault.exists(&VaultPath::new("/wiki/raw/a.md")).await);
+    assert!(vault.exists(&VaultPath::new("/wiki/journal.md")).await);
+    assert_eq!(
+        std::fs::read_to_string(kimun.join("wiki.toml")).unwrap(),
+        broken
     );
 }

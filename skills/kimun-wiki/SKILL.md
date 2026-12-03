@@ -169,7 +169,7 @@ Call `wiki_check` (`kimun wiki check`). Each line gives the level, the rule, the
 | `source_modified` | A source changed after it was saved. Tell the user. Read the new text and update the pages that cite it. |
 | `stale_page` | A source is newer than the page. Read the source, update the page, and set `generated` to the current time. |
 | `stale_index` | An `index.md` file does not match the pages. Call `wiki_index` (`kimun wiki index`). |
-| `log_name` | The log note must be named `log`. Tell the user to change `log` in `.kimun/wiki.toml`. |
+| `log_name` | The log note must be named `log`. Tell the user to rename the log note to `log` in Kimün. Kimün then updates `.kimun/wiki.toml`. When the file was renamed outside Kimün, tell the user to change `log` in `.kimun/wiki.toml` by hand. |
 | `wikilink_in_wiki` | This is information only. Replace the wikilink with a Markdown link and a relative path. |
 | `sources_outside_wiki` | This is information only. The sources folder is outside the wiki folder, so a copy of the wiki folder misses them. Tell the user. |
 | `unstamped` | This is information only. Call `wiki_stamp` for a source that you trust. |

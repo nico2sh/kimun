@@ -15,9 +15,9 @@
 //! frontends use them. The unvalidated `*_candidate` builders under them are
 //! private.
 
-use kimun_core::NoteVault;
 use kimun_core::error::{FSError, VaultError};
 use kimun_core::nfs::VaultPath;
+use kimun_core::{NoteVault, RenameOutcome};
 
 use crate::logic::list::{ListRow, fuzzy_rank};
 use crate::logic::message::{AppTx, AppTxExt, FileOp};
@@ -189,32 +189,65 @@ pub async fn delete(vault: &NoteVault, path: &VaultPath) -> Result<FileOp, Strin
         .map_err(|e| e.to_string())
 }
 
+/// What a rename or a move reports: the [`FileOp`], and the notice to flash
+/// when the move changed `.kimun/wiki.toml` ([`declaration_notice`]).
+pub type MoveReport = (FileOp, Option<String>);
+
+/// The notice a frontend flashes when a rename or a move changed the wiki
+/// declaration: one clause per changed key, in core's order (sources, wiki,
+/// log, schema). `None` when the declaration did not change.
+pub fn declaration_notice(outcome: &RenameOutcome) -> Option<String> {
+    if !outcome.declaration_changed() {
+        return None;
+    }
+    let clauses: Vec<String> = outcome
+        .declaration_changes
+        .iter()
+        .map(|change| format!("{} is now {}", change.key, change.path))
+        .collect();
+    Some(format!(
+        "Updated .kimun/wiki.toml to follow the move: {}.",
+        clauses.join(", ")
+    ))
+}
+
 /// Rename `from` to `to` (core classifies the entry and rewrites links for
-/// notes).
-pub async fn rename(vault: &NoteVault, from: &VaultPath, to: &VaultPath) -> Result<FileOp, String> {
+/// notes). The notice is set when the declaration followed the rename.
+pub async fn rename(
+    vault: &NoteVault,
+    from: &VaultPath,
+    to: &VaultPath,
+) -> Result<MoveReport, String> {
     vault
         .rename_entry(from, to)
         .await
-        .map(|()| FileOp::Renamed {
-            from: from.clone(),
-            to: to.clone(),
+        .map(|outcome| {
+            let op = FileOp::Renamed {
+                from: from.clone(),
+                to: to.clone(),
+            };
+            (op, declaration_notice(&outcome))
         })
         .map_err(|e| e.to_string())
 }
 
 /// Move `from` to `to` — a cross-directory rename, reported as
-/// [`FileOp::Moved`].
+/// [`FileOp::Moved`]. The notice is set when the declaration followed the
+/// move.
 pub async fn move_entry(
     vault: &NoteVault,
     from: &VaultPath,
     to: &VaultPath,
-) -> Result<FileOp, String> {
+) -> Result<MoveReport, String> {
     vault
         .rename_entry(from, to)
         .await
-        .map(|()| FileOp::Moved {
-            from: from.clone(),
-            to: to.clone(),
+        .map(|outcome| {
+            let op = FileOp::Moved {
+                from: from.clone(),
+                to: to.clone(),
+            };
+            (op, declaration_notice(&outcome))
         })
         .map_err(|e| e.to_string())
 }

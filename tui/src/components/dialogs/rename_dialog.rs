@@ -139,11 +139,19 @@ impl RenameDialog {
                     tokio::spawn(async move {
                         // Core classifies the entry and routes to the right
                         // rename (note / directory / attachment).
-                        let msg = match file_ops::rename(&vault, &from, &new_path).await {
-                            Ok(op) => AppMessage::FileOp(op),
-                            Err(e) => AppMessage::OverlayData(OverlayData::Error(e)),
-                        };
-                        tx2.send(msg).ok();
+                        match file_ops::rename(&vault, &from, &new_path).await {
+                            Ok((op, notice)) => {
+                                tx2.send(AppMessage::FileOp(op)).ok();
+                                // The wiki declaration followed the move.
+                                if let Some(notice) = notice {
+                                    tx2.send(AppMessage::LongFlash(notice)).ok();
+                                }
+                            }
+                            Err(e) => {
+                                tx2.send(AppMessage::OverlayData(OverlayData::Error(e)))
+                                    .ok();
+                            }
+                        }
                     });
                 }
                 EventState::Consumed
@@ -453,6 +461,38 @@ mod tests {
                 AppMessage::OverlayData(OverlayData::Error(e)) => panic!("rename failed: {e}"),
                 _ => {}
             }
+        }
+    }
+
+    /// Renaming the declared log note: the rename's `FileOp`, then the long
+    /// footer flash that says how `.kimun/wiki.toml` followed it.
+    #[tokio::test]
+    async fn renaming_the_log_note_sends_the_declaration_notice_as_a_long_flash() {
+        let vault = crate::test_support::temp_vault("rename-dialog-wiki").await;
+        vault
+            .wiki_init(kimun_core::WikiInitOptions::default())
+            .await
+            .unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut d = RenameDialog::new(VaultPath::new("/wiki/log.md"), vault);
+        clear(&mut d, &tx);
+        type_text(&mut d, "journal", &tx);
+        settle(&mut d, &mut rx).await;
+        assert_eq!(d.validation_state, ValidationState::Available);
+        press(&mut d, KeyCode::Enter, &tx);
+        loop {
+            match next(&mut rx).await {
+                AppMessage::FileOp(_) => break,
+                AppMessage::OverlayData(OverlayData::Error(e)) => panic!("rename failed: {e}"),
+                _ => {}
+            }
+        }
+        match next(&mut rx).await {
+            AppMessage::LongFlash(text) => assert_eq!(
+                text,
+                "Updated .kimun/wiki.toml to follow the move: log is now /wiki/journal.md."
+            ),
+            other => panic!("expected the notice, got {other:?}"),
         }
     }
 

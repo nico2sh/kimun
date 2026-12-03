@@ -87,3 +87,18 @@ The two gaps in the amendment "OKF as the wiki format" are closed. The plan is `
 3. **A folder move still rewrites no body links.** This is the ADR 0051 gap, and plan decision 5 keeps it.
 4. **A folder move does not refresh the index files.** Plan decision 6 keeps this. `wiki check` reports `stale_index`, and `kimun wiki index` fixes it.
 5. **A refused edit leaves the page alone.** If the frontmatter of a page refuses the edit, Kimün does not change that page. `wiki check` reports `missing_source` on it.
+
+## Amendment, 2026-12-03: the declaration follows a move
+
+Before this amendment, a move of the sources folder left `.kimun/wiki.toml` naming the old folder. The moved sources lost their protection, and `wiki check` read them as pages. Now the declaration follows a move. The decisions are 8 to 15 of the section "Amendment, 2026-12-03: the declaration follows a move" in `design/plans/2026-12-03-okf-moves-plan.md`.
+
+1. **The four paths follow a move.** When a folder rename or a note rename moves `sources`, `wiki`, `log` or `schema`, core writes the new paths to `.kimun/wiki.toml`. The other paths keep their text. A move that touches none of them does not write the file. (Plan decision 8.)
+2. **A move that breaks the declaration is refused.** Core checks the new declaration with `WikiDeclaration::validate` before anything changes on disk. If it is not valid, the rename fails and nothing changes. An example is a move of the wiki folder into the sources folder. (Plan decision 9.)
+3. **The write is atomic and comes after the move.** Core writes the file with `system::replace_atomically`, for every caller of `write_wiki_declaration`. If this write fails after the move, the rename still succeeds. The error is logged, and `wiki check` shows the result. (Plan decision 10.)
+4. **Hand-typed comments are lost.** Core serializes the file again, as `wiki_configure` does. (Plan decision 11.)
+5. **One form for a new path.** A new path takes the form that `wiki init` writes. (Plan decision 12.)
+6. **The apps show a notice.** `NoteVault::rename_entry` says which keys changed. The shared frontend logic turns that into one notice, and the terminal app and the desktop app show it in their footer flash. The text is `Updated .kimun/wiki.toml to follow the move: <key> is now <path>.` Clauses for more than one key are joined with a comma, in the order sources, wiki, log, schema. (Plan decision 13.)
+7. **The schema note is not rewritten.** It is a note that the user owns, and its text can still name an old folder. (Plan decision 14.)
+8. **Automated renames keep their rules.** Source protection still refuses an automated move of the sources folder. An automated rename of the log or the schema note, or of a wiki folder that does not hold the sources folder, updates the declaration too. Only the apps show the notice. (Plan decision 15.)
+
+A vault with no declaration, or with one that does not parse, behaves as before.

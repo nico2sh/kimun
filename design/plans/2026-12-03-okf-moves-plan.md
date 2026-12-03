@@ -125,3 +125,74 @@ Files:
 - [ ] Step 5: Write the hand check for the owner in the final report:
   - In the TUI file tree, rename a source note. Open a page that cites it, and run `kimun wiki check`. No `missing_source`.
   - In the TUI file tree, move a page folder one level deeper. Run `kimun wiki check`. No `missing_source`. A `stale_index` finding is expected, and `kimun wiki index` fixes it.
+
+## Amendment, 2026-12-03: the declaration follows a move
+
+The owner decided that `.kimun/wiki.toml` follows a move of a declared folder or note. Before this amendment, a move of the sources folder left the declaration naming the old folder. The moved sources then lost their protection, `wiki check` read them as pages, and the next ingest created the old folder again. The owner also asked for a notice in the TUI and the GUI each time a move changes the declaration.
+
+### Decisions this amendment adds
+
+8. The declaration names four paths: `sources`, `wiki`, `log` and `schema`. When a folder rename or a note rename moves any of them, core writes the new paths to `.kimun/wiki.toml`. Paths that the move does not touch keep their text. A move that touches none of them does not write the file.
+9. Core builds the new declaration and runs `WikiDeclaration::validate` on it before anything changes on disk. If the new declaration is not valid, core refuses the rename with a clear error, and nothing changes. For example, a move that puts the wiki folder inside the sources folder is refused.
+10. Core writes the declaration after the move on disk, with `kimun_core::system::replace_atomically`. A crash cannot leave a half-written file. `write_wiki_declaration` uses the atomic write for every caller, so `wiki_configure` and `wiki_init` get it too. If this write fails after the move, the rename still succeeds. The error is logged, and `wiki check` shows the result, as plan decision 7 says for page rewrites.
+11. The file is serialized again, as `wiki_configure` already does. Comments that a user typed into `.kimun/wiki.toml` by hand are lost. The docs say so.
+12. A new path is written in the form that `wiki_init` writes for its defaults. The form does not depend on how the old value was written.
+13. `NoteVault::rename_entry` returns what the rename changed beyond the move itself. The return value says whether the declaration changed and which keys changed. The shared frontend logic (`tui/src/logic/file_ops.rs`, which the GUI also uses) turns a changed declaration into one notice. The TUI and the GUI show it in their existing footer flash. The text is `Updated .kimun/wiki.toml to follow the move: <key> is now <path>.` When more than one key changes, the clauses are joined with `, `, in the order sources, wiki, log, schema.
+14. The schema note is not rewritten. Its text names the folders as they were at init, and it is a note that the user owns. The docs say that the schema note can name an old folder after a move.
+15. Automated renames keep their current rules. Source protection already refuses an automated move of the sources folder. An automated rename of the log or the schema note, or of a wiki folder that does not hold the sources folder, updates the declaration too. Only the TUI and the GUI show the notice.
+
+    Corrected 2026-12-03 after the final review.
+
+### Global constraints of this amendment
+
+- All global constraints above still hold.
+- A vault with no declaration, or with a declaration that does not parse, behaves exactly as before. Its rename never fails because of the declaration.
+- The note and folder rename paths keep their existing order of steps, locks and backups. The declaration check runs before the move, and the declaration write runs after it.
+- The TUI has users. The only visible TUI change is the new notice.
+
+### Review focus of this amendment
+
+6. A user moves `/wiki/sources` to `/wiki/raw` in the TUI. `.kimun/wiki.toml` now names `wiki/raw` as the sources folder. Source protection covers the moved notes. `wiki check` reports no finding that the earlier test recorded. The footer shows the notice. Test in Task 4: `moving_the_sources_folder_updates_the_declaration`.
+7. A user moves the wiki folder. All four declared paths that lie inside it follow. Test in Task 4: `moving_the_wiki_folder_updates_every_declared_path`.
+8. A move that would make the declaration invalid is refused before any change on disk. Test in Task 4: `a_move_that_breaks_the_declaration_is_refused`.
+
+### Task 4: Core, the declaration follows a move
+
+Files:
+- Modify: `core/src/nfs/wiki_declaration.rs` (`write_wiki_declaration` uses the atomic write)
+- Modify: `core/src/vault_entries.rs` (`rename_entry`, `rename_directory`, `rename_note`, and their doc comments)
+- Modify: `core/src/vault_wiki.rs` (a function that maps a declaration through a move)
+- Test: `core/src/tests/wiki_moves.rs`. Change the existing test `moving_the_sources_folder_rewrites_the_citing_pages`, because its recorded `wiki check` findings change.
+
+Interfaces:
+- Consumes: `WikiDeclaration` and its `*_path` methods, `WikiDeclaration::validate`, `read_wiki_declaration`, the `moved` mapping of Task 2, `system::replace_atomically`.
+- Produces:
+  - A pure function that takes a declaration and a move (`from`, `to`, folder or note) and returns `None` when no declared path changes. Otherwise it returns the new declaration and the list of changed keys with their new paths.
+  - A public return type for `NoteVault::rename_entry` that tells the caller whether the declaration changed, and the changed keys and paths. Choose a small named struct with a doc comment. `rename_note` and `rename_directory` return the same type, or `rename_entry` builds it, whichever keeps the existing callers simplest.
+
+- [ ] Step 1: Write the failing tests:
+  - unit tests of the pure function: a sources folder move, a wiki folder move that carries the sources folder, the log and the schema inside it, a note rename of the log note, a move that touches no declared path (`None`), and a sibling-prefix folder (`/wiki2`) that is not moved.
+  - `moving_the_sources_folder_updates_the_declaration`: rename `/wiki/sources` to `/wiki/raw`. The declaration names the new folder. The return value names the `sources` key. An automated edit of a note in `/wiki/raw` is refused as a source edit. `wiki check` reports no `orphan`, no `missing_property` and no `missing_group_page` for the moved sources.
+  - `moving_the_wiki_folder_updates_every_declared_path`.
+  - `renaming_the_log_note_updates_the_declaration`.
+  - `a_move_that_breaks_the_declaration_is_refused`: the folder and the declaration stay as they were, and the error names `.kimun/wiki.toml`.
+  - `a_move_outside_the_declared_paths_leaves_the_declaration_alone`: the file text and its modified time stay the same, and the return value says that nothing changed.
+  - `no_declaration_changes_nothing` and the vault with a declaration that does not parse: renames succeed as before.
+- [ ] Step 2: Run them. Expected: they fail.
+- [ ] Step 3: Implement. Make `write_wiki_declaration` atomic first, and run the existing wiki tests.
+- [ ] Step 4: Run the kimun_core, kimun-notes and kimun-gui suites and the gates. Fix every caller of `rename_entry` that no longer compiles, with no change in behavior. Task 5 adds the notice. Expected: all green.
+
+### Task 5: The notice, docs and records
+
+Files:
+- Modify: `tui/src/logic/file_ops.rs` (`rename`, `move_entry`), and the TUI and GUI code that shows their result
+- Modify: `docs/content/using-kimun/wiki.md`, `design/adr/0068-a-wiki-is-declared-in-the-vault-as-strict-toml-and-a-visible-schema-note.md`
+- Modify, only where they say the declaration stays stale: `skills/kimun-wiki/SKILL.md` and its byte-identical copy `tui/src/cli/commands/skill/kimun-wiki.md`
+- Test: the existing file-ops tests of the TUI and the GUI
+
+- [ ] Step 1: Write the failing tests. In the TUI, a folder move that changes the declaration shows the exact notice text of decision 13 in the footer. A move that does not change it shows no new notice. Do the same in the GUI.
+- [ ] Step 2: Run them. Expected: they fail.
+- [ ] Step 3: Implement. Use the existing footer flash of each frontend. Do not add a new notice widget. Keep the current messages that a rename or move already sends.
+- [ ] Step 4: Update the docs. Replace the sentence that tells the user to change the declaration by hand. Say that the declaration follows the move, that the app shows a notice, that hand-typed comments in the file are lost, and that the schema note can name the old folder. Add `## Amendment, 2026-12-03: the declaration follows a move` to ADR 0068, with decisions 8 to 15 in short form.
+- [ ] Step 5: Run every gate. Report each result and the test counts of each crate.
+- [ ] Step 6: Add to the hand check for the owner. In the TUI file tree, move the sources folder. The footer shows the notice. `.kimun/wiki.toml` names the new folder. `kimun wiki check` shows no finding for the moved sources.

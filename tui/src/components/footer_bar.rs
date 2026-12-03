@@ -104,6 +104,12 @@ impl FooterBar {
         self.key_flash.as_ref().map(|(t, _, _)| t.as_str())
     }
 
+    /// How long the flash being shown lasts, if any.
+    #[cfg(test)]
+    pub fn flash_duration(&self) -> Option<Duration> {
+        self.key_flash.as_ref().map(|(_, _, d)| *d)
+    }
+
     /// Show a key-flash message for 2 seconds. Schedules a delayed redraw so
     /// the message disappears even when no user input arrives in the meantime.
     pub fn flash(&mut self, text: String, tx: &AppTx) {

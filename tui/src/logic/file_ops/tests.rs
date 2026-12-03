@@ -270,7 +270,8 @@ async fn rename_moves_a_note_a_directory_and_an_attachment() {
     attachment(&v, "img.png").await;
     for (from, input) in [("n.md", "m"), ("d", "e"), ("img.png", "pic.png")] {
         let to = rename_target(&p(from), input).unwrap();
-        let op = rename(&v, &p(from), &to).await.unwrap();
+        let (op, notice) = rename(&v, &p(from), &to).await.unwrap();
+        assert_eq!(notice, None, "{from}: no wiki, no notice");
         assert!(
             matches!(op, FileOp::Renamed { from: ref f, to: ref t } if *f == p(from) && *t == to),
             "{from}"
@@ -304,7 +305,8 @@ async fn move_entry_moves_a_note_a_directory_and_an_attachment() {
     for from in ["n.md", "d", "img.png"] {
         let to = move_target(&p(from), &p("dest")).unwrap();
         assert_eq!(availability(&v, &to).await, Availability::Free, "{from}");
-        let op = move_entry(&v, &p(from), &to).await.unwrap();
+        let (op, notice) = move_entry(&v, &p(from), &to).await.unwrap();
+        assert_eq!(notice, None, "{from}: no wiki, no notice");
         assert!(
             matches!(op, FileOp::Moved { from: ref f, to: ref t } if *f == p(from) && *t == to),
             "{from}"
@@ -313,6 +315,64 @@ async fn move_entry_moves_a_note_a_directory_and_an_attachment() {
         assert!(v.exists(&to).await, "{from}");
     }
     assert!(v.exists(&p("dest/d/inner.md")).await);
+}
+
+// ---- the wiki declaration follows a move ------------------------------------
+
+/// A vault with the default wiki declaration (`/wiki`, `/wiki/sources`,
+/// `/wiki/log.md`, `/wiki/schema.md`).
+async fn wiki_vault(prefix: &str) -> Arc<NoteVault> {
+    let v = vault(prefix).await;
+    v.wiki_init(kimun_core::WikiInitOptions::default())
+        .await
+        .unwrap();
+    v
+}
+
+#[tokio::test]
+async fn renaming_the_sources_folder_reports_the_declaration_notice() {
+    let v = wiki_vault("fileops_notice_rename").await;
+    note(&v, "wiki/sources/a.md", "text").await;
+    let to = rename_target(&p("/wiki/sources"), "raw").unwrap();
+    let (op, notice) = rename(&v, &p("/wiki/sources"), &to).await.unwrap();
+    assert!(matches!(op, FileOp::Renamed { .. }));
+    assert_eq!(
+        notice.as_deref(),
+        Some("Updated .kimun/wiki.toml to follow the move: sources is now /wiki/raw.")
+    );
+}
+
+#[tokio::test]
+async fn moving_the_wiki_folder_joins_every_changed_key_in_order() {
+    let v = wiki_vault("fileops_notice_move").await;
+    dir(&v, "archive").await;
+    let to = move_target(&p("/wiki"), &p("/archive")).unwrap();
+    let (op, notice) = move_entry(&v, &p("/wiki"), &to).await.unwrap();
+    assert!(matches!(op, FileOp::Moved { .. }));
+    assert_eq!(
+        notice.as_deref(),
+        Some(
+            "Updated .kimun/wiki.toml to follow the move: \
+             sources is now /archive/wiki/sources, \
+             wiki is now /archive/wiki, \
+             log is now /archive/wiki/log.md, \
+             schema is now /archive/wiki/schema.md."
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_move_outside_the_declared_paths_reports_no_notice() {
+    let v = wiki_vault("fileops_notice_none").await;
+    dir(&v, "dest").await;
+    note(&v, "n.md", "x").await;
+    note(&v, "d/inner.md", "y").await;
+    let to = rename_target(&p("n.md"), "m").unwrap();
+    let (_, notice) = rename(&v, &p("n.md"), &to).await.unwrap();
+    assert_eq!(notice, None);
+    let to = move_target(&p("d"), &p("dest")).unwrap();
+    let (_, notice) = move_entry(&v, &p("d"), &to).await.unwrap();
+    assert_eq!(notice, None);
 }
 
 #[tokio::test]
