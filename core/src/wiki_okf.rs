@@ -184,7 +184,8 @@ pub(crate) fn move_sources(text: &str, from: &VaultPath, to: &VaultPath) -> Opti
 /// `sources` list rewritten to the path from the note's new place to the
 /// target's new place. `moved` gives the new place of a target that moved,
 /// and `None` for a target that stays. A relative resource has no URI
-/// scheme and no leading `/`. A resource that already names the right place
+/// scheme and no leading `/`. A resource with a leading `/` follows a target
+/// that moved, in absolute form. A resource that already names the right place
 /// keeps its text. Only the changed resource texts are rewritten: other
 /// entry keys, their values, the comments between items and every other
 /// frontmatter key stay as written. `None` when nothing changes: no YAML block, a
@@ -242,8 +243,10 @@ pub(crate) fn retarget_sources(
 
 /// The new text of `resource`, held by a note that moved from `from` to
 /// `to`, after its target moved as `moved` says. `None` when it stays: a URI,
-/// a leading `/`, an empty text, or a text that already names the target's
-/// new place from `to`.
+/// an empty text, or a text that already names the target's new place from
+/// `to`. A leading `/` counts from the vault root, so the note's own move
+/// never changes it: it changes only when its target moves, and keeps its
+/// absolute form.
 fn retargeted_resource(
     resource: &str,
     from: &VaultPath,
@@ -251,8 +254,16 @@ fn retargeted_resource(
     moved: &impl Fn(&VaultPath) -> Option<VaultPath>,
 ) -> Option<String> {
     let resource = resource.trim();
-    if resource.is_empty() || resource.starts_with(PATH_SEPARATOR) || has_uri_scheme(resource) {
+    if resource.is_empty() || has_uri_scheme(resource) {
         return None;
+    }
+    if resource.starts_with(PATH_SEPARATOR) {
+        let target = resolve_resource(from, resource)?;
+        let new = moved(&target)?.flatten().absolute();
+        if new.is_like(&target) {
+            return None;
+        }
+        return Some(percent_encode(&new.to_string()));
     }
     let target = resolve_resource(from, resource)?;
     let target = moved(&target).map_or(target, |t| t.flatten().absolute());
@@ -476,8 +487,11 @@ mod tests {
         );
     }
 
+    /// A URL and an unrelated entry stay. A resource with a leading `/`
+    /// counts from the vault root: it follows its target in the same
+    /// absolute form.
     #[test]
-    fn retarget_leaves_urls_absolute_and_unrelated_entries() {
+    fn retarget_leaves_urls_and_follows_an_absolute_target() {
         let text = "---\nsources:\n  - resource: https://e.com/a.md\n  - resource: /wiki/sources/a.md\n  - resource: sources/b.md\n  - resource: sources/a.md\n---\nbody";
         let page = vp("/wiki/p.md");
         let out = retarget_sources(
@@ -489,8 +503,22 @@ mod tests {
         .unwrap();
         assert_eq!(
             out,
-            "---\nsources:\n  - resource: https://e.com/a.md\n  - resource: /wiki/sources/a.md\n  - resource: sources/b.md\n  - resource: sources/old/a.md\n---\nbody"
+            "---\nsources:\n  - resource: https://e.com/a.md\n  - resource: /wiki/sources/old/a.md\n  - resource: sources/b.md\n  - resource: sources/old/a.md\n---\nbody"
         );
+    }
+
+    /// When only the citing page moves, an absolute resource still names
+    /// its target, so it stays.
+    #[test]
+    fn retarget_keeps_an_absolute_resource_when_only_the_page_moves() {
+        let text = "---\nsources:\n  - resource: /wiki/sources/a.md\n---\nbody";
+        let out = retarget_sources(
+            text,
+            &vp("/wiki/p.md"),
+            &vp("/wiki/bees/p.md"),
+            one_move("/wiki/sources/zzz.md", "/wiki/sources/old/zzz.md"),
+        );
+        assert_eq!(out, None);
     }
 
     /// A retarget changes the bytes of the one resource that moved. A
