@@ -659,6 +659,10 @@ mod tests {
         assert!(flat.contains(KEY_LINE_REMOVED), "{flat}");
         assert!(flat.contains(UNDO_REMOVE_KEY_LABEL), "{flat}");
         assert!(!flat.contains('•'), "the field was cleared: {flat}");
+        assert!(
+            flat.contains(crate::logic::preferences::KEY_PLACEHOLDER_REMOVING),
+            "the empty field matches the removal: {flat}"
+        );
         s.handle_input(&key(KeyCode::Char(' ')), &mut d, &mut c);
         assert!(!d.removing_key());
         assert!(!d.dirty());

@@ -76,3 +76,4 @@ These changes came from the code review of the built feature.
 These changes came from the second code review of the built feature.
 
 1. Decision 11 covers a session with no workspace. A workspace whose folder does not exist also disables the row, with the reason "The workspace folder does not exist. Choose an existing folder to change this." Without this rule, a save created the missing folders for the card file.
+2. Decision 14 names two placeholders. While "Remove key" is marked, the empty field shows a third one: "The saved key will be removed. Type to replace it."

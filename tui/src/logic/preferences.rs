@@ -186,6 +186,10 @@ pub const KEY_PLACEHOLDER_NEW: &str = "Type a new key";
 /// endpoint. The field never shows that key.
 pub const KEY_PLACEHOLDER_SAVED: &str = "A key is saved. Type to replace it.";
 
+/// The placeholder of the key field while the saved key is marked for
+/// removal. A typed key replaces the removal.
+pub const KEY_PLACEHOLDER_REMOVING: &str = "The saved key will be removed. Type to replace it.";
+
 /// The key hint while the model is empty: `llm.toml` needs a model, so a
 /// typed key cannot be saved yet.
 pub const KEY_HINT_NEEDS_MODEL: &str = "Type a model first.";
@@ -425,9 +429,11 @@ impl LlmDraft {
     }
 
     /// The placeholder of the key field: it says whether a key is saved for
-    /// the draft's endpoint, never the key.
+    /// the draft's endpoint, or marked for removal, never the key.
     pub fn key_placeholder(&self) -> &'static str {
-        if self.has_saved_key() {
+        if self.removing_key() {
+            KEY_PLACEHOLDER_REMOVING
+        } else if self.has_saved_key() {
             KEY_PLACEHOLDER_SAVED
         } else {
             KEY_PLACEHOLDER_NEW

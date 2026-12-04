@@ -2129,6 +2129,11 @@ fn remove_key_marks_the_key_and_save_removes_it(cx: &mut TestAppContext) {
     assert_eq!(label.as_deref(), Some(UNDO_REMOVE_KEY_LABEL));
     let (line, _) = s.pf_named(LLM_KEY_ID, cx);
     assert_eq!(line.as_deref(), Some(KEY_LINE_REMOVED));
+    assert_eq!(
+        key_placeholder(&s, cx),
+        kimun_notes::logic::preferences::KEY_PLACEHOLDER_REMOVING,
+        "the empty field matches the removal"
+    );
     // Undo takes the mark back, and the draft is clean again.
     s.pf_click(LLM_REMOVE_KEY_ID, cx);
     assert!(s.pf_disabled(SAVE_ID, cx));

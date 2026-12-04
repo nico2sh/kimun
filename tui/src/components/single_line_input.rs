@@ -197,8 +197,9 @@ impl SingleLineInput {
     }
 
     /// An empty input that draws one [`MASK_CHAR`] per character, for a
-    /// secret. [`Self::render`] never draws its value. A styled line through
-    /// [`Self::render_line`] would show it, so a masked input never takes one.
+    /// secret. No render path draws its value: [`Self::render`] and
+    /// [`Self::render_line`] both draw the mask, and `render_line` ignores
+    /// the styled line it is given.
     pub fn masked() -> Self {
         Self {
             masked: true,

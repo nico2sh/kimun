@@ -1377,9 +1377,11 @@ mod llm {
         draft.remove_key();
         assert!(draft.removing_key());
         assert_eq!(draft.key_line_with(&no_env), KEY_LINE_REMOVED);
+        assert_eq!(draft.key_placeholder(), KEY_PLACEHOLDER_REMOVING);
         assert!(draft.dirty());
         draft.undo_remove_key();
         assert!(!draft.removing_key());
+        assert_eq!(draft.key_placeholder(), KEY_PLACEHOLDER_SAVED);
         assert!(!draft.dirty());
         assert_eq!(draft.key_line_with(&no_env), "key: from file");
         draft.remove_key();

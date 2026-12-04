@@ -566,8 +566,8 @@ impl PreferencesView {
             )
             .child(note(
                 "Ask uses this provider when it is set. Saving a change to the provider, \
-                 the model or the key reopens the workspace so Ask picks it up. The open \
-                 note is saved first.",
+                 the model, the base URL or the key reopens the workspace so Ask picks it \
+                 up. The open note is saved first.",
                 t,
             ))
             .child(cards)
