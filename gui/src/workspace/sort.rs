@@ -756,7 +756,8 @@ impl Workspace {
                 let picker = self.picker.as_ref()?.upgrade()?;
                 let query = picker.read(cx).input.read(cx).value().to_string();
                 // The empty query lists the recent notes, most recent first.
-                let unsorted = query.trim().is_empty();
+                // A free-text query lists by relevance, the same as FIND.
+                let unsorted = query.trim().is_empty() || ranks_by_relevance(&query);
                 Some((query_state(&query), unsorted))
             }
         }

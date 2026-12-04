@@ -68,7 +68,7 @@ use kimun_notes::logic::pickers::{
     FileFinderProvider, LinkResultsProvider, PickerOpen, picker_open,
 };
 use kimun_notes::logic::query::{QueryContext, emphasis_needles, error_reason, resolve_query};
-use kimun_notes::logic::sort::{SortField, SortOrder, order_of_query, query_with_sort};
+use kimun_notes::logic::sort::{SortField, SortOrder, query_chip_label, query_with_sort};
 use kimun_notes::settings::themes::Theme;
 
 use super::Workspace;
@@ -79,7 +79,7 @@ use super::modal::{self, ModalKind, Slot};
 use super::note::OpenAt;
 use super::query_tools::{QueryToolIds, QueryTools};
 use super::search::SearchPreview;
-use super::sort::{chip_label, sort_chip};
+use super::sort::sort_chip;
 use crate::theme;
 
 /// Element ids, for tests.
@@ -533,15 +533,14 @@ impl<R: PickerRow> NotePicker<R> {
         self.set_query(query, cx);
     }
 
-    /// The search browser's sort chip: the query's order, or "Unsorted" on
-    /// the recent notes.
+    /// The search browser's sort chip: the label of the FIND chip
+    /// ([`query_chip_label`]), or "Unsorted" on the recent notes.
     fn render_sort_chip(&self, cx: &mut Context<Self>) -> impl IntoElement + use<R> {
         let query = self.core.query();
         let label = if query.trim().is_empty() {
             SharedString::from("Unsorted")
         } else {
-            let (field, order) = order_of_query(query);
-            chip_label(&field, order)
+            query_chip_label(query).trim().to_string().into()
         };
         sort_chip(BROWSER_SORT_ID, label, &theme::current(cx))
             .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
