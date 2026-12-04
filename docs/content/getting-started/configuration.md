@@ -63,7 +63,7 @@ api_key = "<your key>"
 | `provider` | `anthropic`, `openai`, `gemini`, `mistral` or `openrouter`. |
 | `model` | The name of the model, as the provider spells it. |
 | `base_url` | For `openai` only: the address of a server that works like OpenAI, such as Ollama. A local server needs no key. |
-| `api_key` | Your API key. An environment variable such as `ANTHROPIC_API_KEY` replaces it. |
+| `api_key` | Your API key. An environment variable such as `ANTHROPIC_API_KEY` replaces it, but not when `base_url` is set. |
 
 Ask sends your question and the notes it reads to this provider. A local server, such as Ollama, keeps everything on your computer. Ask also writes card files to `.kimun/cards/` in your vault. They sync with the vault and show up in git. To stop this, put `write_cards = false` in `.kimun/retrieval.toml` in your vault.
 

@@ -205,7 +205,7 @@ async fn a_page_that_links_and_cites_the_source_gets_both_changes() {
 
     assert_eq!(
         text(&vault, "/wiki/p.md").await,
-        "---\ntype: Concept\nsources:\n  - resource: \"sources/2026/b.md\"\n---\nSee [the source](sources/2026/b.md).\n"
+        "---\ntype: Concept\nsources:\n  - resource: sources/2026/b.md\n---\nSee [the source](sources/2026/b.md).\n"
     );
 }
 
@@ -454,7 +454,7 @@ async fn no_declaration_changes_nothing() {
         .await
         .unwrap();
     let moved = text(&vault, "/notes/deep/p.md").await;
-    assert_eq!(moved, page("\n  - resource: \"../../src/a.md\""));
+    assert_eq!(moved, page("\n  - resource: ../../src/a.md"));
 
     // A folder rename changes no text.
     vault

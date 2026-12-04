@@ -132,6 +132,26 @@ impl NoteVault {
         notes
     }
 
+    /// The notes under the folder `from`, each with its path after a move of
+    /// the folder to `to`. Read before the move. A folder that cannot be
+    /// listed gives an empty list, and the move goes on.
+    pub(crate) async fn notes_moved_with(
+        &self,
+        from: &VaultPath,
+        to: &VaultPath,
+    ) -> Vec<(VaultPath, VaultPath)> {
+        let (from, to) = (from.flatten().absolute(), to.flatten().absolute());
+        let files = self.files_under(&from).await.unwrap_or_else(|e| {
+            log::warn!("wiki: could not list the notes of a moved folder: {e}");
+            Vec::new()
+        });
+        files
+            .into_iter()
+            .filter(|file| file.is_note())
+            .filter_map(|note| note.relocated(&from, &to).map(|n| (note, n)))
+            .collect()
+    }
+
     /// The new text of each of `notes` (paths before and after a move of
     /// the folder `from` to `to`) whose `sources` entries change, as the
     /// path before, the path after and the text. A note that cannot be

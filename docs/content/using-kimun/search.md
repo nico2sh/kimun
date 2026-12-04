@@ -127,7 +127,7 @@ When you rename or move a note, Kimün updates the links that point to it.
 
 Add `^title` to sort by title, `^file` to sort by file name, or `^%due` to sort by a property. Put `-` before it to reverse the order: `-^title`. In the apps, press `Ctrl+R` to pick a sort from a list.
 
-Without a sort, a search that has words or `@` headings lists the best matches first. A note that uses your words often, or in its headings, ranks higher. A search that has only filters, such as `#rust`, lists the notes by title. A `^` sort always wins over the ranking.
+Without a sort, a search that has words or `@` headings lists the best matches first. A note that uses your words often, or in its headings, ranks higher. A search that has only filters, such as `#rust`, lists the notes by title. A `^` sort always wins over the ranking. While the best matches come first, the sort label of the search reads `Relevance`.
 
 ## Synonyms
 

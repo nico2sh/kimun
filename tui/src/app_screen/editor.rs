@@ -5316,7 +5316,9 @@ mod sort_routing_tests {
         screen
             .panels
             .query_mut()
-            .set_active_query(r#"#x "open"#.to_string());
+            // `or:file` keeps the chip at its narrowest ("Name ↑"), so the
+            // error still fits beside it in the test's drawer.
+            .set_active_query(r#"#x or:file "open"#.to_string());
         assert!(
             find_drawn(&mut screen, "⚠").is_some(),
             "error segment drawn"
@@ -5483,13 +5485,13 @@ mod sort_routing_tests {
         let (mut screen, tx, mut rx) = make_editor().await;
         screen.panels.open_drawer_view(DrawerView::Find);
         assert!(
-            find_drawn(&mut screen, "Name ↑").is_none(),
+            find_drawn(&mut screen, "Title ↑").is_none(),
             "nothing to sort yet"
         );
         screen
             .handle_app_message(AppMessage::RunTagQuery("x".into()), &tx)
             .await;
-        let (col, row) = find_drawn(&mut screen, "Name ↑").expect("a running query is sortable");
+        let (col, row) = find_drawn(&mut screen, "Title ↑").expect("a running query is sortable");
         let (_, query_row) = find_drawn(&mut screen, " Query").expect("query box drawn");
         assert_eq!(row, query_row, "the chip sits on the query box");
         while rx.try_recv().is_ok() {}

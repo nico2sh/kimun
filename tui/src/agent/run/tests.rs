@@ -1089,6 +1089,31 @@ async fn bad_proposals_do_not_end_the_loop_and_valid_ones_survive() {
     assert!(results[1].1.starts_with("error:"), "{}", results[1].1);
 }
 
+/// A call cut at the length limit does not run and gets an error result.
+/// It is not malformed: cut calls in a row do not end the loop, so the
+/// proposals already queued stay.
+#[tokio::test]
+async fn a_cut_call_fails_without_dropping_queued_proposals() {
+    let (_d, vault) = vault().await;
+    let cut = |id: &str| ModelToolCall {
+        cut: true,
+        ..propose(id, "/wiki/half")
+    };
+    let llm = ScriptedLlm::new(vec![
+        calls(vec![propose("p1", "/wiki/a")]),
+        calls(vec![cut("c1")]),
+        calls(vec![cut("c2")]),
+        text("done"),
+    ]);
+    let run = ask_with(&vault, &llm, with_actions(&[])).await;
+    assert_eq!(llm.asks(), 0, "no fallback");
+    assert!(run.outcome.text.ends_with("done"), "{}", run.outcome.text);
+    assert_eq!(run.outcome.proposals.len(), 1, "only the whole call queued");
+    let chats = llm.seen_chats();
+    let results = tool_results(&chats[2].messages);
+    assert_eq!(results[1].1, CUT_CALL_ERROR);
+}
+
 #[tokio::test]
 async fn without_the_flag_the_propose_tool_is_not_offered() {
     let (_d, vault) = vault().await;

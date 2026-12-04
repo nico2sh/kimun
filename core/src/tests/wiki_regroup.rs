@@ -818,7 +818,7 @@ async fn regroup_keeps_the_sources_of_a_moved_page() {
 
     let moved = text(&vault, "/wiki/bees/hive.md").await;
     assert!(
-        moved.contains("  - resource: \"../../sources/x.md\"\n    id: \"x\"\n"),
+        moved.contains("  - resource: ../../sources/x.md\n    id: x\n"),
         "{moved}"
     );
     assert!(moved.contains("https://e.com/hive"), "{moved}");

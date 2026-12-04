@@ -131,15 +131,15 @@ impl Proposal {
     }
 }
 
-/// True when `path` is inside `folder`. Both are vault paths, compared by
-/// component and ignoring case and a leading separator. An empty folder holds
-/// nothing.
+/// True when `path` is inside `folder`. Both are vault paths, flattened
+/// (`.` and `..` resolved) and then compared by component, ignoring case and
+/// a leading separator. An empty folder holds nothing.
 fn inside(path: &str, folder: &str) -> bool {
-    let folder = VaultPath::new(folder.trim());
+    let folder = VaultPath::new(folder.trim()).flatten();
     if folder.is_root_or_empty() {
         return false;
     }
-    folder.is_ancestor_of(&VaultPath::new(path.trim()))
+    folder.is_ancestor_of(&VaultPath::new(path.trim()).flatten())
 }
 
 impl Proposal {
@@ -328,6 +328,21 @@ mod tests {
         assert_eq!(kept.len(), MAX_PROPOSALS);
         assert!(!kept.contains(&revise("x.md")), "the revise is cut");
         assert_eq!(dropped, 1);
+    }
+
+    /// The folder and the paths are flattened before they are compared:
+    /// `./sources/` is the sources folder, and `wiki/../sources/x.md` is
+    /// inside it.
+    #[test]
+    fn filter_flattens_the_folder_and_the_paths() {
+        let (kept, dropped) = filter(vec![create("wiki/../sources/x.md")], Some("sources"));
+        assert!(kept.is_empty());
+        assert_eq!(dropped, 1);
+        let (kept, dropped) = filter(vec![create("sources/x.md")], Some("./sources/"));
+        assert!(kept.is_empty());
+        assert_eq!(dropped, 1);
+        let (kept, _) = filter(vec![create("sources/../wiki/x.md")], Some("sources"));
+        assert_eq!(kept.len(), 1, "a path that leaves the folder stays");
     }
 
     #[test]

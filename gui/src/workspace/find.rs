@@ -75,7 +75,7 @@ use kimun_notes::logic::query::{
     QueryContext, QueryHit, QueryPageSource, SavedSearchBreadcrumb, emphasis_needles, error_reason,
     is_default_query, query_has_variables, resolve_collection_query, resolve_query,
 };
-use kimun_notes::logic::sort::{SortField, SortOrder, order_of_query, query_with_sort};
+use kimun_notes::logic::sort::{SortField, SortOrder, query_chip_label, query_with_sort};
 use kimun_notes::settings::themes::Theme;
 
 use super::Workspace;
@@ -89,7 +89,7 @@ use super::query_tools::{QueryToolIds, QueryTools};
 use super::result_row::result_row;
 use super::search::SearchPreview;
 use super::search::label_query;
-use super::sort::{chip_label, sort_chip};
+use super::sort::sort_chip;
 use crate::input;
 use crate::keymap;
 use crate::theme;
@@ -680,8 +680,8 @@ impl FindView {
         let theme = theme::current(cx);
         let querying = !query.trim().is_empty();
         let chip = querying.then(|| {
-            let (field, order) = order_of_query(query);
-            sort_chip(FIND_SORT_ID, chip_label(&field, order), &theme)
+            let label: SharedString = query_chip_label(query).trim().to_string().into();
+            sort_chip(FIND_SORT_ID, label, &theme)
                 .on_click(cx.listener(|_, _: &ClickEvent, _, cx| cx.emit(FindEvent::Sort)))
                 .test_support()
                 .into_any_element()

@@ -163,15 +163,27 @@ fn load_from(
         ),
     })?;
     let base_url = file.base_url.filter(|u| !u.trim().is_empty());
-    let from_env = env(provider.env_var()).filter(|k| !k.is_empty());
+    // The provider's variable holds a key for the provider's own host. With
+    // a base URL the requests go to another host, so only the file's key,
+    // which a base URL change clears, may go there.
+    let from_env = match base_url {
+        Some(_) => None,
+        None => env(provider.env_var()).filter(|k| !k.is_empty()),
+    };
     let api_key = from_env.unwrap_or(file.api_key);
     if api_key.is_empty() && !(provider == Provider::OpenAi && base_url.is_some()) {
-        return Err(ConfigError::Invalid {
-            path: shown,
-            message: format!(
+        let message = match base_url {
+            Some(_) => "no API key: set it with `kimun llm key` (with a base URL, the \
+                        environment variable is not used)"
+                .to_string(),
+            None => format!(
                 "no API key: set it with `kimun llm key`, or the {} environment variable",
                 provider.env_var()
             ),
+        };
+        return Err(ConfigError::Invalid {
+            path: shown,
+            message,
         });
     }
     Ok(Some(LlmSettings {
@@ -229,10 +241,17 @@ pub struct LlmFileView {
 
 impl LlmFileView {
     /// Where the key comes from, with `env` looking a variable up. The
-    /// provider's variable wins over the file, as when Ask loads it.
+    /// provider's variable wins over the file, as when Ask loads it, except
+    /// with a base URL: the variable is then never sent, so it is not the
+    /// source.
     pub fn key_source_with(&self, env: &dyn Fn(&str) -> Option<String>) -> KeySource {
         let var = self.fields.provider.env_var();
-        if env(var).is_some_and(|k| !k.is_empty()) {
+        let custom_host = self
+            .fields
+            .base_url
+            .as_deref()
+            .is_some_and(|u| !u.trim().is_empty());
+        if !custom_host && env(var).is_some_and(|k| !k.is_empty()) {
             KeySource::Env(var)
         } else if self.has_file_key {
             KeySource::File
@@ -410,6 +429,55 @@ mod tests {
         // Another provider's variable is never read.
         let other = |name: &str| (name == "OPENAI_API_KEY").then(|| "env".to_string());
         assert_eq!(load_from(&path, &other).unwrap().unwrap().api_key, "file");
+    }
+
+    /// A base URL sends requests to another host: the provider's variable
+    /// is not used there, and Preferences says the key comes from the file.
+    #[test]
+    fn env_key_never_goes_to_a_base_url() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = write(
+            &dir,
+            "provider = \"openai\"\nmodel = \"m\"\nbase_url = \"https://proxy.example/v1\"\napi_key = \"file\"\n",
+        );
+        let env = |name: &str| (name == "OPENAI_API_KEY").then(|| "env".to_string());
+        assert_eq!(load_from(&path, &env).unwrap().unwrap().api_key, "file");
+        // Without a file key, a local server runs keyless: still no env key.
+        let path = write(
+            &dir,
+            "provider = \"openai\"\nmodel = \"m\"\nbase_url = \"http://localhost:11434/v1\"\n",
+        );
+        assert_eq!(load_from(&path, &env).unwrap().unwrap().api_key, "");
+        // A hosted provider with a base URL and no file key is an error that
+        // does not point at the variable.
+        let path = write(
+            &dir,
+            "provider = \"anthropic\"\nmodel = \"m\"\nbase_url = \"https://proxy.example\"\n",
+        );
+        let anthropic = |name: &str| (name == "ANTHROPIC_API_KEY").then(|| "env".to_string());
+        let err = load_from(&path, &anthropic).unwrap_err().to_string();
+        assert!(err.contains("`kimun llm key`"), "{err}");
+
+        let view = |base_url: Option<&str>, has_file_key| LlmFileView {
+            fields: LlmFields {
+                provider: Provider::OpenAi,
+                model: "m".into(),
+                base_url: base_url.map(str::to_string),
+            },
+            has_file_key,
+        };
+        assert_eq!(
+            view(Some("https://proxy.example/v1"), true).key_source_with(&env),
+            KeySource::File
+        );
+        assert_eq!(
+            view(Some("https://proxy.example/v1"), false).key_source_with(&env),
+            KeySource::NotSet
+        );
+        assert_eq!(
+            view(None, true).key_source_with(&env),
+            KeySource::Env("OPENAI_API_KEY")
+        );
     }
 
     #[test]

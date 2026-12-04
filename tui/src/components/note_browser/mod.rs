@@ -1277,12 +1277,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sort_state_defaults_to_name_ascending() {
+    async fn sort_state_defaults_to_title_ascending() {
+        // The index lists a structural query by title (ADR 0070).
         let (modal, _tx) = search_modal(BrowserScope::Query, "#work").await;
         assert_eq!(
             modal.sort_state(),
             SortState {
-                field: SortField::Name,
+                field: SortField::Title,
                 order: SortOrder::Ascending,
                 group_dirs: None,
             }

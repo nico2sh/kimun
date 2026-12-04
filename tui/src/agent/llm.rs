@@ -172,7 +172,23 @@ pub struct ModelToolCall {
     /// Provider data the wire must send back with this call on the next turn,
     /// opaque to the caller. Only Gemini sets it: `{"thoughtSignature": "…"}`.
     pub extra: Option<Value>,
+    /// The reply stopped at the model's length limit inside this call, so
+    /// its arguments may be incomplete. The caller does not run it: see
+    /// [`CUT_CALL_ERROR`].
+    pub cut: bool,
 }
+
+/// The line added under a text answer that stopped at the model's length
+/// limit.
+pub const CUT_NOTICE: &str = "(The answer stopped here: it reached the model's length limit.)";
+
+/// The result a cut call ([`ModelToolCall::cut`]) gets instead of running.
+pub const CUT_CALL_ERROR: &str = "error: the call was cut off at the length limit of the reply, so \
+     it did not run. Send it again with shorter arguments.";
+
+/// The most tokens Anthropic may write in one reply. Every current Claude
+/// model accepts it on a request that does not stream.
+const ANTHROPIC_MAX_TOKENS: u32 = 16_000;
 
 impl ModelToolCall {
     pub fn new(id: impl Into<String>, name: impl Into<String>, args: Value) -> Self {
@@ -181,6 +197,7 @@ impl ModelToolCall {
             name: name.into(),
             args,
             extra: None,
+            cut: false,
         }
     }
 }
@@ -459,12 +476,22 @@ fn joined_text(parts: impl IntoIterator<Item = String>) -> String {
 }
 
 /// The reply for the text and calls of one model turn. No calls and no text is
-/// the "no answer text" error.
+/// the "no answer text" error. A turn `cut` at the length limit marks its
+/// last call cut (the one the limit stopped), or ends its text answer with
+/// [`CUT_NOTICE`].
 fn model_reply(
     text: String,
-    calls: Vec<ModelToolCall>,
+    mut calls: Vec<ModelToolCall>,
     provider: &str,
+    cut: bool,
 ) -> Result<ModelReply, LlmError> {
+    if cut {
+        if let Some(last) = calls.last_mut() {
+            last.cut = true;
+        } else if !text.is_empty() {
+            return Ok(ModelReply::Text(format!("{text}\n\n{CUT_NOTICE}")));
+        }
+    }
     if !calls.is_empty() {
         return Ok(ModelReply::Calls { text, calls });
     }
@@ -607,7 +634,7 @@ fn anthropic_chat_body(
         .into_iter()
         .map(|(role, content)| json!({"role": role, "content": content}))
         .collect();
-    let mut body = json!({"model": model, "max_tokens": 4096, "messages": msgs});
+    let mut body = json!({"model": model, "max_tokens": ANTHROPIC_MAX_TOKENS, "messages": msgs});
     if !system.is_empty() {
         body["system"] = json!([{
             "type": "text",
@@ -776,6 +803,10 @@ fn gemini_schema(schema: &Value) -> Value {
 fn openai_reply(response: ChatResponse, provider: &str) -> Result<ModelReply, LlmError> {
     let mut texts = Vec::new();
     let mut calls = Vec::new();
+    let cut = response
+        .choices
+        .iter()
+        .any(|c| c.finish_reason.as_deref() == Some("length"));
     for choice in response.choices {
         texts.extend(choice.message.content);
         for c in choice.message.tool_calls.unwrap_or_default() {
@@ -795,7 +826,7 @@ fn openai_reply(response: ChatResponse, provider: &str) -> Result<ModelReply, Ll
             calls.push(ModelToolCall::new(id, c.function.name, args));
         }
     }
-    model_reply(joined_text(texts), calls, provider)
+    model_reply(joined_text(texts), calls, provider, cut)
 }
 
 fn anthropic_reply(response: AnthropicResponse, provider: &str) -> Result<ModelReply, LlmError> {
@@ -808,7 +839,8 @@ fn anthropic_reply(response: AnthropicResponse, provider: &str) -> Result<ModelR
             _ => {}
         }
     }
-    model_reply(joined_text(texts), calls, provider)
+    let cut = response.stop_reason.as_deref() == Some("max_tokens");
+    model_reply(joined_text(texts), calls, provider, cut)
 }
 
 /// A Gemini reply. Gemini gives calls no ids, so they get `call_0`, `call_1`,
@@ -828,6 +860,7 @@ fn gemini_reply(response: GeminiResponse, provider: &str) -> Result<ModelReply, 
         .iter()
         .find_map(|c| c.finish_reason.clone())
         .filter(|r| r != "STOP");
+    let cut = finish.as_deref() == Some("MAX_TOKENS");
     let mut texts = Vec::new();
     let mut calls = Vec::new();
     for part in response
@@ -843,6 +876,7 @@ fn gemini_reply(response: GeminiResponse, provider: &str) -> Result<ModelReply, 
                     .thought_signature
                     .map(|sig| json!({ GEMINI_SIGNATURE: sig })),
                 id: format!("call_{}", calls.len()),
+                cut: false,
                 name: fc.name,
                 args: if fc.args.is_null() {
                     json!({})
@@ -858,7 +892,7 @@ fn gemini_reply(response: GeminiResponse, provider: &str) -> Result<ModelReply, 
             "{provider} returned no answer (finish reason: {reason})."
         )));
     }
-    model_reply(text, calls, provider)
+    model_reply(text, calls, provider, cut)
 }
 
 // ── Wire types ──────────────────────────────────────────────────────────────
@@ -877,6 +911,9 @@ struct ChatResponse {
 #[derive(Deserialize)]
 struct ChatChoice {
     message: ChatResponseMessage,
+    /// `length` when the reply stopped at the token limit.
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
 /// A response message. `content` is `null` or absent when a reasoning model
@@ -943,6 +980,9 @@ impl ChatResponse {
 #[derive(Deserialize)]
 struct AnthropicResponse {
     content: Vec<AnthropicContent>,
+    /// `max_tokens` when the reply stopped at the token limit.
+    #[serde(default)]
+    stop_reason: Option<String>,
     #[serde(default)]
     usage: Option<AnthropicUsage>,
 }
@@ -1335,7 +1375,7 @@ mod tests {
         assert_eq!(seen.path, "/v1/messages");
         assert_eq!(seen.headers["x-api-key"], "sk-test");
         assert_eq!(seen.headers["anthropic-version"], "2023-06-01");
-        assert_eq!(seen.body["max_tokens"], 4096);
+        assert_eq!(seen.body["max_tokens"], ANTHROPIC_MAX_TOKENS);
     }
 
     #[tokio::test]
@@ -1848,7 +1888,7 @@ mod tests {
         msgs.push(ChatMessage::User("and then?".into()));
         let body = anthropic_chat_body("m", "SYSTEM", &msgs, &[spec("search", search_schema())]);
         assert_eq!(body["model"], "m");
-        assert_eq!(body["max_tokens"], 4096);
+        assert_eq!(body["max_tokens"], ANTHROPIC_MAX_TOKENS);
         assert_eq!(
             body["system"],
             json!([{"type": "text", "text": "SYSTEM", "cache_control": {"type": "ephemeral"}}])
@@ -2241,6 +2281,79 @@ mod tests {
         let err = gemini_reply(response, "gemini").unwrap_err().to_string();
         assert!(err.contains("RECITATION"), "{err}");
         assert!(!err.contains("decoding"), "{err}");
+    }
+
+    /// A reply cut at the length limit says so on every wire: a text
+    /// answer ends with the notice, and the last call is marked cut.
+    #[test]
+    fn a_reply_cut_at_the_length_limit_is_marked() {
+        let cut_text = |reply: Result<ModelReply, LlmError>| match reply.unwrap() {
+            ModelReply::Text(text) => text,
+            other => panic!("{other:?}"),
+        };
+        let cut_calls = |reply: Result<ModelReply, LlmError>| match reply.unwrap() {
+            ModelReply::Calls { calls, .. } => calls.iter().map(|c| c.cut).collect::<Vec<_>>(),
+            other => panic!("{other:?}"),
+        };
+
+        let openai = |reason: &str, calls: Value| -> ChatResponse {
+            serde_json::from_value(json!({"choices": [{
+                "message": {"content": "Half an ans", "tool_calls": calls},
+                "finish_reason": reason
+            }]}))
+            .unwrap()
+        };
+        let text = cut_text(openai_reply(openai("length", json!(null)), "openai"));
+        assert!(
+            text.starts_with("Half an ans") && text.ends_with(CUT_NOTICE),
+            "{text}"
+        );
+        let text = cut_text(openai_reply(openai("stop", json!(null)), "openai"));
+        assert_eq!(text, "Half an ans");
+        let two = json!([
+            {"id": "a", "function": {"name": "search", "arguments": "{}"}},
+            {"id": "b", "function": {"name": "search", "arguments": "{\"qu"}}
+        ]);
+        assert_eq!(
+            cut_calls(openai_reply(openai("length", two), "openai")),
+            [false, true]
+        );
+
+        let anthropic = |stop: &str, content: Value| -> AnthropicResponse {
+            serde_json::from_value(json!({"content": content, "stop_reason": stop})).unwrap()
+        };
+        let text = json!([{"type": "text", "text": "Half"}]);
+        assert!(
+            cut_text(anthropic_reply(
+                anthropic("max_tokens", text.clone()),
+                "anthropic"
+            ))
+            .ends_with(CUT_NOTICE)
+        );
+        assert_eq!(
+            cut_text(anthropic_reply(anthropic("end_turn", text), "anthropic")),
+            "Half"
+        );
+        let call = json!([{"type": "tool_use", "id": "t", "name": "search", "input": {}}]);
+        assert_eq!(
+            cut_calls(anthropic_reply(anthropic("max_tokens", call), "anthropic")),
+            [true]
+        );
+
+        let gemini = |reason: &str, parts: Value| -> GeminiResponse {
+            serde_json::from_value(json!({"candidates": [{
+                "content": {"role": "model", "parts": parts},
+                "finishReason": reason
+            }]}))
+            .unwrap()
+        };
+        let text = json!([{"text": "Half"}]);
+        assert!(cut_text(gemini_reply(gemini("MAX_TOKENS", text), "gemini")).ends_with(CUT_NOTICE));
+        let call = json!([{"functionCall": {"name": "search", "args": {}}}]);
+        assert_eq!(
+            cut_calls(gemini_reply(gemini("MAX_TOKENS", call), "gemini")),
+            [true]
+        );
     }
 
     #[test]

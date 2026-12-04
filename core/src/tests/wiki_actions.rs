@@ -465,6 +465,28 @@ async fn cite_source_action_that_changes_nothing_keeps_the_stamp() {
     assert_eq!(text(&vault, PAGE).await, once);
 }
 
+/// A new citation goes at the end of the list. The entries above it keep
+/// every byte: a number, a boolean and a comment between items.
+#[tokio::test]
+async fn cite_source_appends_without_rewriting_the_list() {
+    let (_d, vault) = vault().await;
+    add(&vault, SOURCE, "raw").await;
+    let head = "---\nsources:\n  - resource: ../sources/a.md\n    id: 12\n    primary: true\n  # the second one\n  - resource: https://e.com # web\n    id: web\n";
+    add(&vault, PAGE, &format!("{head}tags: [x]\n---\n# A\n")).await;
+
+    vault
+        .wiki_cite_source(&VaultPath::new(PAGE), &VaultPath::new(SOURCE))
+        .await
+        .unwrap();
+
+    assert_eq!(
+        text(&vault, PAGE).await,
+        format!(
+            "{head}  - resource: \"../sources/2026-12-03-x.md\"\n    id: \"2026-12-03-x\"\ntags: [x]\n---\n# A\n"
+        )
+    );
+}
+
 #[tokio::test]
 async fn cite_source_keeps_the_other_entry_keys() {
     let (_d, vault) = vault().await;

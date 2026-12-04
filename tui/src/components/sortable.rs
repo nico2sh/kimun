@@ -8,7 +8,7 @@
 use crate::logic::message::AppTx;
 pub use crate::logic::sort::{
     PropertySort, SORT_CHIP_MAX_NAME, directive_of_query, is_blank_property, order_of_query,
-    property_key, query_with_sort, sort_chip_label,
+    property_key, query_chip_label, query_with_sort, ranks_by_relevance, sort_chip_label,
 };
 use crate::logic::sort::{SortField, SortOrder, SortState};
 
@@ -19,10 +19,16 @@ pub fn sort_chip_line(
     order: SortOrder,
     theme: &crate::settings::themes::Theme,
 ) -> ratatui::text::Line<'static> {
-    ratatui::text::Line::from(ratatui::text::Span::styled(
-        sort_chip_label(field, order),
-        theme.action(),
-    ))
+    chip_text_line(sort_chip_label(field, order), theme)
+}
+
+/// A ready chip `label` (such as [`query_chip_label`]) as a border-title line
+/// in the theme's action style.
+pub fn chip_text_line(
+    label: String,
+    theme: &crate::settings::themes::Theme,
+) -> ratatui::text::Line<'static> {
+    ratatui::text::Line::from(ratatui::text::Span::styled(label, theme.action()))
 }
 
 /// A list the sort dialog can sort.

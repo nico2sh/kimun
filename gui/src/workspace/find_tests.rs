@@ -320,8 +320,9 @@ fn backlinks_follow_the_open_note(cx: &mut TestAppContext) {
     assert_eq!(find_names(&started, &rt, cx), ["epsilon"]);
 }
 
-/// The sort chip reads the query's order directive (Name ascending when
-/// it has none).
+/// The sort chip reads the query's order directive: Title ascending when a
+/// query of structural operators has none, and Relevance for free text
+/// with none (ADR 0070).
 #[gpui_kit::test]
 fn the_sort_chip_shows_the_directive(cx: &mut TestAppContext) {
     let rt = runtime();
@@ -336,17 +337,20 @@ fn the_sort_chip_shows_the_directive(cx: &mut TestAppContext) {
         .unwrap()
         .unwrap_or_default()
     };
-    let name_up = chip(cx);
-    assert!(name_up.starts_with("Sorted by Name"), "{name_up}");
+    let title_up = chip(cx);
+    assert!(title_up.starts_with("Sorted by Title"), "{title_up}");
     search(&started, &rt, "#rust -or:title", cx);
     let title_down = chip(cx);
     assert!(title_down.starts_with("Sorted by Title"), "{title_down}");
     assert_ne!(
         title_down.trim_start_matches("Sorted by Title"),
-        name_up.trim_start_matches("Sorted by Name"),
+        title_up.trim_start_matches("Sorted by Title"),
         "the other direction"
     );
     assert_eq!(find_names(&started, &rt, cx), ["epsilon", "beta", "alpha"]);
+    search(&started, &rt, "rust", cx);
+    let ranked = chip(cx);
+    assert!(ranked.starts_with("Sorted by Relevance"), "{ranked}");
 }
 
 /// The preview grows Collapsed → Context → Full with Right, shrinks with

@@ -13,7 +13,7 @@ use kimun_core::{Card, CardError, CardStamp, DateFilter, DateSource, LinkResolut
 
 use super::*;
 use crate::agent::catalogue::{self, Catalogue};
-use crate::agent::llm::ModelToolCall;
+use crate::agent::llm::{CUT_CALL_ERROR, ModelToolCall};
 use crate::agent::proposal::Proposal;
 use crate::agent::sources::{AgentSource, Sources};
 use crate::agent::text::{collapse_whitespace, first_chars};
@@ -278,6 +278,10 @@ impl<'a> ToolRunner<'a> {
     /// failure comes back as an `error:` text; a call over the budget gets
     /// the budget text and does not run.
     pub async fn run(&mut self, call: &ModelToolCall) -> ToolOutput {
+        if call.cut {
+            let message = CUT_CALL_ERROR.trim_start_matches("error: ");
+            return ToolOutput::error(message.to_string(), format!("Called {}", call.name));
+        }
         match parse_call(&call.name, &call.args) {
             Ok(parsed) => self.run_parsed(&parsed).await,
             Err(message) => ToolOutput::error(message, format!("Called {}", call.name)),

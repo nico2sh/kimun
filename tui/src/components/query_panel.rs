@@ -19,7 +19,10 @@ use crate::components::search_list::{
     Focus, KeyReaction, ListRow, ResolvingRowSource, SearchList, SearchMouse, SearchRow,
     Unresolvable, VaultSuggestions,
 };
-use crate::components::sortable::{SortableList, order_of_query, query_with_sort, sort_chip_line};
+use crate::components::sortable::{
+    SortableList, chip_text_line, order_of_query, query_chip_label, query_with_sort,
+    ranks_by_relevance,
+};
 use crate::keys::KeyBindings;
 use crate::keys::action_shortcuts::ActionShortcuts;
 use crate::keys::key_combo::KeyCombo;
@@ -101,11 +104,11 @@ pub struct QueryPanel {
     /// The row chevron and its Alt+Right / Alt+Left chords, intercepted
     /// before the query box sees them, so they work while typing.
     expand: ExpandControl,
-    /// Memoised sort field/order parsed from the query's order directive, plus
-    /// the query string it was parsed from. `render` reparses only when the
-    /// query changes, so the per-frame title indicator avoids a full query
-    /// parse every frame.
-    order_cache: (SortField, SortOrder),
+    /// Memoised sort chip label ([`query_chip_label`]), plus the query
+    /// string it was parsed from. `render` reparses only when the query
+    /// changes, so the per-frame title indicator avoids a full query parse
+    /// every frame.
+    order_cache: String,
     order_cache_query: String,
     /// Memoised `is_default_query` result for `order_cache_query` — the title
     /// reads it every frame, and the helper allocates (strip + expand), so it
@@ -192,7 +195,7 @@ impl QueryPanel {
             follow_link_combos,
             expand,
             // An empty query carries no order directive → (Name, Ascending).
-            order_cache: (SortField::Name, SortOrder::Ascending),
+            order_cache: String::new(),
             order_cache_query: String::new(),
             // The panel starts empty; the first render's query-changed gate
             // recomputes this anyway.
@@ -349,7 +352,8 @@ impl QueryPanel {
     }
 
     /// Current sort field/order, derived from the active query's order
-    /// directive. Defaults to (Name, Ascending) when the query has none.
+    /// directive. Defaults to (Title, Ascending) when the query has none,
+    /// the index's order for structural queries (ADR 0070).
     /// Parses the query each call — cheap for the rare callers (dialog open).
     /// The per-frame render path uses the memoised `order_cache` instead.
     pub fn current_order(&self) -> (SortField, SortOrder) {
@@ -694,11 +698,10 @@ impl QueryPanel {
         // Reparse the order only when the query changed (memoised) — render runs
         // every frame and `from_query_string` is a full allocating parse.
         if self.list.query() != self.order_cache_query {
-            self.order_cache = self.current_order();
+            self.order_cache = query_chip_label(self.list.query());
             self.is_default_cache = is_default_query(self.list.query());
             self.order_cache_query = self.list.query().to_string();
         }
-        let (sort_field, sort_order) = &self.order_cache;
         // The saved-search name lives on the query searchbox border (the
         // breadcrumb below), not here, so the outer title stays generic.
         // `is_default_query` ignores the order directive and recognizes every
@@ -755,7 +758,7 @@ impl QueryPanel {
                 search_block,
                 rows[0],
                 Edge::Top,
-                sort_chip_line(sort_field, *sort_order, theme),
+                chip_text_line(self.order_cache.clone(), theme),
             );
         } else {
             self.sort_chip.hide();
@@ -940,6 +943,12 @@ impl SortableList for QueryPanel {
 
     fn allows_property(&self) -> bool {
         true
+    }
+
+    /// A free-text query with no sort lists by relevance (ADR 0070), which
+    /// is none of the dialog's sorts.
+    fn is_unsorted(&self) -> bool {
+        ranks_by_relevance(self.list.query())
     }
 }
 
@@ -1575,11 +1584,18 @@ mod tests {
             panel.current_order(),
             (SortField::Title, SortOrder::Descending)
         );
-        panel.set_active_query("widget".to_string());
+        panel.set_active_query("#widget".to_string());
         assert_eq!(
             panel.current_order(),
-            (SortField::Name, SortOrder::Ascending)
+            (SortField::Title, SortOrder::Ascending)
         );
+        assert!(!panel.is_unsorted(), "a structural query lists by title");
+        // ADR 0070: free text with no sort comes back by relevance, which
+        // the dialog reports as no sort of its own.
+        panel.set_active_query("widget".to_string());
+        assert!(panel.is_unsorted());
+        panel.set_active_query("widget or:title".to_string());
+        assert!(!panel.is_unsorted());
     }
 
     #[tokio::test(flavor = "multi_thread")]

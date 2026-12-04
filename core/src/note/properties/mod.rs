@@ -348,6 +348,44 @@ impl<'t> NoteProperties<'t> {
         self.checked(&block)
     }
 
+    /// The note's text with the scalar under `field` rewritten in place in
+    /// the listed items of the top-level YAML list `key` (item index, new
+    /// text). Every other byte stays. Refused for a block that is not YAML or
+    /// a list this edit cannot read in place: the caller can fall back to
+    /// [`Self::set_node`].
+    pub(crate) fn set_list_field_scalars(
+        &self,
+        key: &str,
+        field: &str,
+        edits: &[(usize, String)],
+    ) -> Result<String, FrontmatterError> {
+        let block = self.yaml_block()?;
+        let block = yaml_formatter::set_list_field_scalars(&block, key, field, edits)?;
+        self.checked(&block)
+    }
+
+    /// The note's text with `item` added at the end of the top-level YAML
+    /// block list `key`. Every other byte stays. Refused when there is no
+    /// such block list yet: the caller can fall back to [`Self::set_node`].
+    pub(crate) fn push_list_item(
+        &self,
+        key: &str,
+        item: &YamlNode,
+    ) -> Result<String, FrontmatterError> {
+        let block = self.yaml_block()?;
+        let block = yaml_formatter::push_list_item(&block, key, item)?;
+        self.checked(&block)
+    }
+
+    /// The YAML block with LF line ends, or a refusal for no block or a
+    /// TOML one.
+    fn yaml_block(&self) -> Result<String, FrontmatterError> {
+        if self.span.is_none() || self.format != FrontmatterFormat::Yaml {
+            return Err(FrontmatterError::Refused("no YAML block".to_string()));
+        }
+        Ok(crate::nfs::to_lf(self.block()))
+    }
+
     /// The note's text with `key` (already normalized) set to `value`.
     /// Strict: a malformed existing block is an error, never guessed at.
     pub(crate) fn set(&self, key: &str, value: &PropertyValue) -> Result<String, FrontmatterError> {

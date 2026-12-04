@@ -99,7 +99,12 @@ impl NoteVault {
         .rename(from, to)
         .await;
         match renamed {
-            Ok(()) => Ok(self.write_moved_declaration(moved).await),
+            Ok(()) => {
+                let outcome = self.write_moved_declaration(moved).await;
+                self.reindex_moved_cards(&[(from.clone(), to.clone())])
+                    .await;
+                Ok(outcome)
+            }
             Err(e) => {
                 // A step after the move on disk can fail. The note has moved
                 // then, so the declaration follows it all the same.
@@ -158,6 +163,11 @@ impl NoteVault {
             .folder_source_candidates(declaration.as_ref(), &from, &to)
             .await;
         let rewrites = self.lock_source_rewrites(&from, &to, &candidates).await?;
+        // Without a wiki, no note is a wiki page before or after the move.
+        let moved_notes = match declaration.as_ref() {
+            Some(_) => self.notes_moved_with(&from, &to).await,
+            None => Vec::new(),
+        };
 
         nfs::rename_directory(self.workspace_path(), &from, &to)
             .await
@@ -179,6 +189,7 @@ impl NoteVault {
         self.index.rename_directory(&from, &to).await?;
 
         self.index_source_rewrites(written).await;
+        self.reindex_moved_cards(&moved_notes).await;
 
         Ok(outcome)
     }

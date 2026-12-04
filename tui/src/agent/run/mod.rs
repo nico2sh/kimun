@@ -18,7 +18,9 @@ use serde_json::json;
 use super::catalogue::{CATALOGUE_TOOL, Catalogue};
 use super::citations;
 use super::context::{IngestSource, LintReport, VaultContext};
-use super::llm::{ChatMessage, LlmClient, LlmError, ModelReply, ModelToolCall, ToolSpec, Usage};
+use super::llm::{
+    CUT_CALL_ERROR, ChatMessage, LlmClient, LlmError, ModelReply, ModelToolCall, ToolSpec, Usage,
+};
 use super::prompt::{
     FirstSearch, PromptParts, fallback_message, fallback_system, first_message, system_prompt,
 };
@@ -630,6 +632,16 @@ impl<'a> ToolLoop<'a, '_, '_> {
     async fn run_calls(&mut self, calls: &[ModelToolCall], past_cap: bool) -> Result<(), Fallback> {
         let (run_now, dropped) = calls.split_at(calls.len().min(MAX_CALLS_PER_ROUND));
         for call in run_now {
+            if call.cut {
+                // Its arguments may be incomplete, so it does not run. It is
+                // not malformed either: counting it could end the loop and
+                // drop the proposals already queued.
+                self.messages.push(ChatMessage::ToolResult {
+                    call_id: call.id.clone(),
+                    text: CUT_CALL_ERROR.to_string(),
+                });
+                continue;
+            }
             let result = match parse_call(&call.name, &call.args) {
                 Ok(ToolCall::Propose(p)) => {
                     self.state.call_parsed();

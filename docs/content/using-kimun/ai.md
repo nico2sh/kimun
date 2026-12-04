@@ -122,7 +122,7 @@ Kimün can use these providers:
 | Mistral | `mistral` | `MISTRAL_API_KEY` |
 | OpenRouter | `openrouter` | `OPENROUTER_API_KEY` |
 
-If the environment variable is set, Kimün uses it instead of the key in the file.
+If the environment variable is set, Kimün uses it instead of the key in the file. If `llm.toml` sets a base URL, Kimün does not use the environment variable, because the requests go to another host. Kimün then uses only the key in the file.
 
 To use a local model, choose `openai` and set a base URL. The base URL is the address of a local program that works like OpenAI, for example Ollama:
 

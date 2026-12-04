@@ -91,6 +91,55 @@ impl NoteVault {
         Ok(())
     }
 
+    /// Re-indexes the card of each moved note, given as (path before, path
+    /// after), whose move took it into or out of the wiki. A wiki page's card
+    /// is its frontmatter and any other note's is its card file, but a move
+    /// keeps the card row it had, and a scan never looks at a wiki page's
+    /// card. Best-effort: the move has happened, so a failure is logged and
+    /// the next save of the note corrects it.
+    pub(crate) async fn reindex_moved_cards(&self, moved: &[(VaultPath, VaultPath)]) {
+        for (from, to) in moved {
+            let in_wiki = self.index.is_wiki_page(to);
+            if self.index.is_wiki_page(from) == in_wiki {
+                continue;
+            }
+            if let Err(e) = self.reindex_card(to, in_wiki).await {
+                warn!("Could not index the card of {to} after its move: {e}");
+            }
+        }
+    }
+
+    /// [`Self::reindex_moved_cards`] for one note at `path`.
+    async fn reindex_card(&self, path: &VaultPath, in_wiki: bool) -> Result<(), VaultError> {
+        let _guard = self.lock_note(path).await;
+        // Clears the card row, its file hash and its words.
+        self.index.set_card(path, None).await?;
+        if in_wiki {
+            // A save takes the card from the frontmatter.
+            let text = nfs::load_note(self.workspace_path(), path).await?;
+            if let Some((entry, _)) = self
+                .index
+                .search_note_by_path(path)
+                .await?
+                .into_iter()
+                .next()
+            {
+                self.index
+                    .save_note(&entry, &crate::note::NoteDetails::new(path, text))
+                    .await?;
+            }
+        } else if let Some((file, text)) =
+            nfs::cards::read_card_file(self.workspace_path(), path).await?
+        {
+            let indexed = IndexedCard {
+                card: file.card,
+                file_hash: nfs::hash_text(&text),
+            };
+            self.index.set_card(path, Some(&indexed)).await?;
+        }
+        Ok(())
+    }
+
     /// The card file of the note at `path`, or `None` when it has none. A
     /// wiki page's card is its frontmatter, so this gives `None` for it
     /// unless a card file exists anyway. A file that does not parse gives
