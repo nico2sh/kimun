@@ -12,7 +12,7 @@
 
 use chrono::NaiveDate;
 use kimun_core::nfs::VaultPath;
-use kimun_core::{CardStamp, NoteVault, WikiDeclarationKey, read_retrieval_settings};
+use kimun_core::{CardStamp, NoteVault, WikiDeclarationKey};
 use serde_json::json;
 
 use super::catalogue::{CATALOGUE_TOOL, Catalogue};
@@ -212,7 +212,7 @@ fn estimate_tokens(system: &str, tools: &[ToolSpec], messages: &[ChatMessage]) -
 /// Whether this turn may write cards: the switch in `.kimun/retrieval.toml`.
 /// A file that cannot be read turns it off.
 async fn write_cards_on(vault: &NoteVault) -> bool {
-    match read_retrieval_settings(vault.workspace_path()).await {
+    match vault.retrieval_settings().await {
         Ok(settings) => settings.write_cards,
         Err(e) => {
             log::warn!("The retrieval settings could not be read ({e}); no cards are written");

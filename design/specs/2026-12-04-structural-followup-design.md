@@ -104,3 +104,7 @@ Likelihood and impact describe how contributors meet the code, unless the row sa
 - The split of a task into steps.
 - The order of tasks 7 to 13. Tasks that share no files can run in any order.
 - Whether the SC13 half of task 5 fits. If it grows the task past about 80 lines, skip it and say so.
+
+## Amendment, 2026-12-04: after the LLM preferences merge
+
+Tasks 8 and 14 ran after the LLM preferences merge, not with tasks 1 to 13. Task 8 keeps `read_retrieval_settings_blocking` and `write_write_cards` as exported free functions. Preferences uses them with a workspace path and no open vault. Only the async reader became `NoteVault::retrieval_settings()`. Task 14 adds `needs_key(provider, base_url)` as a free function with an `LlmFields::needs_key()` method. It is used at three sites, because LLM preferences added the Preferences key hint as a third copy of the rule. The GUI lint review row now shows the note's name, as the terminal app does.

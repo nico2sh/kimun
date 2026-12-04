@@ -215,15 +215,6 @@ fn section_of(source: &AskSource) -> Mark {
     })
 }
 
-/// The reader header's title for `source`: its heading, else its path.
-fn reader_title(source: &AskSource) -> String {
-    if source.heading.is_empty() {
-        source.path.to_string()
-    } else {
-        source.heading.clone()
-    }
-}
-
 /// The Sources view. See the module docs.
 pub(crate) struct SourcesView {
     pub(crate) list: Entity<DrawerList<SourceRow>>,
@@ -491,7 +482,7 @@ impl SourcesView {
     /// The open reader's one-line header: the selected source's title and
     /// the chevron. `None` with no source selected.
     fn reader_header(&self, t: &Theme, cx: &Context<Self>) -> Option<impl IntoElement + use<>> {
-        let title = reader_title(&self.list.read(cx).selected_row()?.source);
+        let title = self.list.read(cx).selected_row()?.source.row_title();
         Some(step_header(
             READER_HEADER_ID,
             title.into(),

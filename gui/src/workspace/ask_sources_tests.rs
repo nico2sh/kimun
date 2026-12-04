@@ -1790,4 +1790,9 @@ fn a_review_number_opens_the_sources_view_at_that_note(cx: &mut TestAppContext) 
         label_of_id(&started, source_row_id(1), cx).as_deref(),
         Some("1 b")
     );
+    // The reader header names the note too, not its path.
+    assert_eq!(
+        label_of(&started, READER_HEADER_ID, cx).as_deref(),
+        Some("b")
+    );
 }

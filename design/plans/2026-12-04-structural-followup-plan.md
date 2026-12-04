@@ -215,19 +215,22 @@ Interfaces:
 
 ## Task 8: narrow the settings readers (SC9)
 
-Start this task only after the LLM preferences plan merges. That plan adds a writer for `write_cards` in `core/src/nfs/retrieval_settings.rs` and exports it from `core/src/lib.rs`. This task also makes that writer a `NoteVault` method, next to `retrieval_settings()`, and moves its callers to the method.
+Start this task only after the LLM preferences plan merges.
+
+Amendment after the merge: LLM preferences added `read_retrieval_settings_blocking` and `write_write_cards` in `core/src/nfs/retrieval_settings.rs`, exported from `core/src/lib.rs`. Preferences calls them with a workspace path, without an open vault, and it can target a workspace other than the open one. So these two stay exported free functions. A vault-scoped caller uses the new `NoteVault` method instead.
 
 Files:
-- Modify: `core/src/lib.rs:100,102`, `core/src/nfs/mod.rs:7`, `core/src/nfs/synonyms.rs`, `core/src/nfs/retrieval_settings.rs`, `core/src/vault_cards.rs:12`
+- Modify: `core/src/lib.rs` (the `retrieval_settings` and `synonyms` export lines), `core/src/nfs/mod.rs:7`, `core/src/nfs/synonyms.rs`, `core/src/nfs/retrieval_settings.rs`, `core/src/vault_cards.rs:12`
 - Modify: `tui/src/agent/run/mod.rs:215`
 
 Interfaces:
 - Produces: `pub async fn retrieval_settings(&self) -> Result<RetrievalSettings, _>` on `NoteVault`, in the same file and shape as the pinned notes and saved searches methods. Use the error type that `read_retrieval_settings` returns today.
-- Produces: the synonyms module is `pub(crate)`, and `kimun_core` no longer exports `Synonyms` or `read_synonyms`. `read_retrieval_settings` is no longer exported.
+- Produces: the synonyms module is `pub(crate)`, and `kimun_core` no longer exports `Synonyms` or `read_synonyms`. The async `read_retrieval_settings` is no longer exported.
+- Unchanged: `read_retrieval_settings_blocking` and `write_write_cards` stay exported. Their doc comments say they take a workspace path because Preferences edits a workspace that may not be open.
 
-- [ ] Step 1: Record the baseline counts of the `kimun_core` and `kimun-notes` suites.
+- [ ] Step 1: Record the baseline counts of the `kimun_core`, `kimun-notes` and `kimun-gui` suites.
 - [ ] Step 2: Make the changes. The agent call site becomes `vault.retrieval_settings().await`.
-- [ ] Step 3: Run the suites. These tests prove the behavior is unchanged: `retrieval_settings::tests`, `synonyms::tests` and `agent::run::tests::write_cards_override_off_beats_the_vault_switch`.
+- [ ] Step 3: Run the suites. These tests prove the behavior is unchanged: `retrieval_settings::tests`, `synonyms::tests`, `agent::run::tests::write_cards_override_off_beats_the_vault_switch`, `logic::preferences::tests` and the GUI `preferences_tests`.
 - [ ] Step 4: Run the gates.
 
 ## Task 9: path moves use `VaultPath::relocated` (SC1)
@@ -309,9 +312,10 @@ Files:
 - Modify: `tui/src/agent/config.rs`. The functions to check are `save_llm_settings` (line 112), private `save_to` (116), `LlmFileView::key_source` (263), `write_path` (269), `load_llm_file` (311), `save_llm_fields` (342) and `set_llm_key` (398). The "unknown provider" text is at lines 161 and 323. The key rule is at line 176.
 - Modify: `tui/src/agent/llm.rs` (`provider == "openrouter"` at 505, the `&str` provider in `no_answer_error` and the reply parsers near 485, 803, 832 and 848)
 - Modify: `tui/src/cli/commands/llm.rs:42,138`
+- Modify: `tui/src/logic/preferences.rs` (`key_hint`, about line 446, added by LLM preferences: a third copy of the no-key rule)
 
 Interfaces:
-- Produces: `impl LlmFields { pub fn needs_key(&self) -> bool }` in `config.rs`. It returns `!(self.provider == Provider::OpenAi && is_other_host(self.provider, self.base_url.as_deref()))`. The Ask key check and `kimun llm set` both call it.
+- Produces: `pub fn needs_key(provider: Provider, base_url: Option<&str>) -> bool` in `config.rs`, and `impl LlmFields { pub fn needs_key(&self) -> bool }` that calls it. The free function returns `!(provider == Provider::OpenAi && is_other_host(provider, base_url))`. The Preferences key hint calls the free function with its provider and effective base URL. `is_other_host` goes back to private if nothing else needs it. The Ask key check and `kimun llm set` both call it.
 - Produces: `fn unknown_provider(name: &str) -> String` in `config.rs`, used at both sites and by `cli/commands/llm.rs:42`.
 - Produces: `Provider` in place of `&str` in `agent/llm.rs`.
 - Deleted: each of the seven functions in the Files block that still has no caller outside tests. Keep `load_llm_settings` and `load_embedding_model_path`, because `examples/eval_retrieval.rs` calls them. The two `Debug` impls stay as they are.
@@ -319,7 +323,7 @@ Interfaces:
 - [ ] Step 1: Record the baseline count of the `kimun-notes` suite.
 - [ ] Step 2: Write `set_shows_the_key_hint_for_openai_on_its_own_host` in the `cli/commands/llm.rs` tests. Use `provider = "openai"`, `base_url = "https://api.openai.com/v1"`, no key in the file and no key in the environment. Assert that the output of `set` contains "Set the key with `kimun llm key`". Write `needs_key_follows_the_host` in the `config.rs` tests. For `openai`, it expects `true` with no base URL and `true` with `https://api.openai.com/v1`. It expects `false` with `http://localhost:11434/v1`. For `openrouter`, it expects `true` with any base URL.
 - [ ] Step 3: Run both. Expected: the CLI test fails, because the CLI hides the hint whenever a base URL is set. The `config.rs` test fails to compile, because `needs_key` does not exist. Record the RED runs.
-- [ ] Step 4: Add `needs_key` and use it at both sites.
+- [ ] Step 4: Add `needs_key` and use it at all three sites. The Preferences key hint keeps its current results, and `logic::preferences::tests` proves it.
 - [ ] Step 5: Pass `Provider` through `agent/llm.rs`, and add `unknown_provider`.
 - [ ] Step 6: Delete the functions with no caller. Move the tests `saving_keeps_the_embedding_model_path` and `save_then_load_round_trips_with_reasoning` to `save_fields_at`.
 - [ ] Step 7: Run the suite. Expected: the two new tests pass. These tests prove the rest is unchanged: `agent::config::tests` (21, including `parse_error_does_not_echo_api_key`), `agent::llm::tests` (47), the `cli/commands/llm.rs` tests (12, including the local server test) and `logic::preferences::tests` (60).

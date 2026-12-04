@@ -722,7 +722,7 @@ impl SourcesPanel {
         self.preview_page = area.height.saturating_sub(if full { 2 } else { 0 });
 
         let (selected, title, filename) = match self.selected_source() {
-            Some(s) => (Some(s.path.clone()), s.heading.clone(), s.path.to_string()),
+            Some(s) => (Some(s.path.clone()), s.row_title(), s.path.to_string()),
             None => (None, "Source".to_string(), String::new()),
         };
         let mode = if full {
@@ -786,7 +786,8 @@ fn build_list(
 }
 
 /// Build the shared [`RichRow`] for a source: the 1-based `rank` as the leading
-/// glyph, the heading as the title, and the path on the dim filename line.
+/// glyph, the row title (the heading, or the note's name for a review row) as
+/// the title, and the path on the dim filename line.
 fn source_row(rank: usize, source: &AskSource, theme: &Theme) -> RichRow {
     let bold = Style::default()
         .fg(theme.fg_bright.to_ratatui())
@@ -1540,6 +1541,38 @@ mod tests {
         p.handle_input(&press, &tx);
         p.handle_input(&press, &tx);
         assert_eq!(opened(&mut rx), Some(VaultPath::new("wiki/honey.md")));
+    }
+
+    /// The full reader's header shows a review row's note name as its title,
+    /// not an empty heading.
+    #[tokio::test]
+    async fn a_review_row_titles_the_full_reader_with_the_note_name() {
+        use ratatui::{Terminal, backend::TestBackend};
+        // The folder lives to the end of the test and is then removed.
+        let (_dir, vault) = test_vault().await;
+        let path = VaultPath::new("wiki/honey.md");
+        vault.create_note(&path, "# h\nbody text\n").await.unwrap();
+        let mut p = SourcesPanel::new(Arc::new(vault), &key_bindings());
+        p.set_turn(1, vec![AskSource::review(path, 1)], &noop_tx());
+        p.settle().await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        p.open_reader(0, &tx);
+        p.handle_input(&InputEvent::Key(key(KeyCode::Char('l'))), &tx);
+        assert!(p.reader.preview.is_full());
+        let AppMessage::Ask(data) = rx.recv().await.expect("a ReaderNote") else {
+            panic!("expected an Ask event");
+        };
+        p.handle_data(data);
+        let theme = Theme::default();
+        let mut t = Terminal::new(TestBackend::new(40, 20)).unwrap();
+        t.draw(|f| p.render(f, f.area(), &theme, true)).unwrap();
+        let buf = t.backend().buffer();
+        let (_, y) = crate::test_support::find_text(buf, "honey").expect("the header is drawn");
+        let row: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+        assert!(
+            row.split_whitespace().any(|word| word == "honey"),
+            "the header title is the note's name: {row}"
+        );
     }
 
     #[test]
