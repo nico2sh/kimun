@@ -7,6 +7,63 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0](https://github.com/nico2sh/kimun/compare/kimun_core-v0.10.0...kimun_core-v0.11.0) - 2026-12-04
+
+### Added
+
+- *(preferences)* set the API key and the card switch in Preferences
+- OKF support in wiki
+- *(core)* the add_to_list action
+- *(core)* the links in a property value
+- *(core)* revise and stamp actions for Ask
+- lint command
+- *(core)* apply an Ask action as an automated edit
+- web clip capture
+- wiki_configure replaces the declaration and keeps notes in place
+- automatic writes protection
+
+### Fixed
+
+- *(agent)* no "no card" label on notes that take no card file
+- *(core)* a move that rewrites the wiki declaration keeps page cards
+- *(wiki)* follow a moved target of a resource with a leading slash
+- *(search)* stop flagging agreeing fused results as weak
+- *(cards)* re-index the card of a note moved across the wiki border
+- *(wiki)* rewrite a moved source's resource in place
+- *(core)* refuse a split that does not empty the old group's folder
+- guardrails for the classification
+- *(core)* revise matches tab-indented nested list items
+- *(core)* an append that creates a note checks its frontmatter
+- *(core)* a revise reads the index bullet of a list item
+- *(core)* a revise matches the text that Ask reads
+- *(core)* add_to_list refuses a list with a non-scalar item instead of deleting it
+- *(tui)* refuse an Ask regenerate while its actions run
+- *(core)* Ask actions never create a new source
+- a clip skips an indexed note whose file is gone
+- consistency on normalization and other fixes
+- wiki declarations
+- wiki stamp gap
+
+### Other
+
+- Last fixes
+- Dices on the llm config
+- structural follow-up after the server removal
+- Failing test with cards
+- [**breaking**] remove the Kimün server
+- Cards lifecycle
+- renaming cites or links changes the references and other fixes
+- move directories from the wiki carry update the wiki definition
+- rename and move notes changes source links
+- OKF work, links with % encoding
+- bugfixes
+- better wiki query
+- publish the design records in design/
+- *(core)* shared frontmatter check, property update and link spans
+- *(core)* add_to_list gives a note without a block a TOML block
+- Fix dialogs for broken wiki.toml
+- use page2md
+
 ## [0.10.0](https://github.com/nico2sh/kimun/compare/kimun_core-v0.9.1...kimun_core-v0.10.0) - 2026-11-26
 
 ### Added
