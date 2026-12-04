@@ -30,6 +30,17 @@ enum Row {
 }
 
 impl Row {
+    /// Gives `value`, the text of this row's field, to the draft. Only the
+    /// text rows have a field: the others are never passed here.
+    fn commit(self, value: &str, draft: &mut LlmDraft) {
+        match self {
+            Row::Model => draft.set_model(value),
+            Row::BaseUrl => draft.set_base_url(value),
+            Row::Key => draft.set_key_text(value),
+            Row::Provider | Row::RemoveKey | Row::Cards => {}
+        }
+    }
+
     const ALL: [Row; 6] = [
         Row::Provider,
         Row::Model,
@@ -49,8 +60,12 @@ impl Row {
 
     /// Whether the row shows for `draft`. The base URL is for `openai` only.
     /// "Remove key" needs a saved key for the draft's endpoint, or a marked
-    /// removal to take back.
+    /// removal to take back. A `llm.toml` that cannot be read leaves only the
+    /// card row: the card switch lives in the vault, not in that file.
     fn shown(self, draft: &LlmDraft) -> bool {
+        if draft.load_error.is_some() {
+            return self == Row::Cards;
+        }
         match self {
             Row::BaseUrl => draft.shows_base_url(),
             Row::RemoveKey => draft.has_saved_key() || draft.removing_key(),
@@ -94,6 +109,16 @@ impl LlmSection {
         self.key_input.clear();
     }
 
+    /// The text field of `row`. `None` for a row without one.
+    fn input_mut(&mut self, row: Row) -> Option<&mut SingleLineInput> {
+        match row {
+            Row::Model => Some(&mut self.model_input),
+            Row::BaseUrl => Some(&mut self.base_url_input),
+            Row::Key => Some(&mut self.key_input),
+            Row::Provider | Row::RemoveKey | Row::Cards => None,
+        }
+    }
+
     /// The rows that show for `draft`, in screen order.
     fn rows(draft: &LlmDraft) -> Vec<Row> {
         Row::ALL.into_iter().filter(|r| r.shown(draft)).collect()
@@ -109,6 +134,7 @@ impl LlmSection {
                 .rev()
                 .copied()
                 .find(|r| r.shown(draft))
+                .or_else(|| Row::ALL.into_iter().find(|r| r.shown(draft)))
                 .unwrap_or(Row::Provider);
         }
     }
@@ -133,9 +159,6 @@ impl LlmSection {
         let InputEvent::Key(key) = event else {
             return EventState::NotConsumed;
         };
-        if draft.load_error.is_some() {
-            return EventState::NotConsumed;
-        }
         self.settle_selection(draft);
         let rows = Self::rows(draft);
         let at = rows.iter().position(|r| *r == self.selected).unwrap_or(0);
@@ -150,7 +173,8 @@ impl LlmSection {
             }
             _ => {}
         }
-        let input = match self.selected {
+        let row = self.selected;
+        let input = match row {
             Row::Provider => {
                 return match key.code {
                     KeyCode::Left | KeyCode::Char('h') => {
@@ -191,17 +215,13 @@ impl LlmSection {
                     _ => EventState::NotConsumed,
                 };
             }
-            Row::Model => &mut self.model_input,
-            Row::BaseUrl => &mut self.base_url_input,
-            Row::Key => &mut self.key_input,
+            Row::Model | Row::BaseUrl | Row::Key => {
+                self.input_mut(row).expect("a text row has a field")
+            }
         };
         match input.handle_key(key) {
             InputOutcome::Changed => {
-                match self.selected {
-                    Row::Model => draft.set_model(input.value()),
-                    Row::BaseUrl => draft.set_base_url(input.value()),
-                    _ => draft.set_key_text(input.value()),
-                }
+                row.commit(input.value(), draft);
                 EventState::Consumed
             }
             InputOutcome::Consumed => EventState::Consumed,
@@ -216,23 +236,14 @@ impl LlmSection {
     /// Newlines are dropped, since each field holds one line. Other rows
     /// ignore a paste. A pasted key shows as dots, like a typed one.
     pub fn handle_paste(&mut self, text: &str, draft: &mut LlmDraft) -> EventState {
-        if draft.load_error.is_some() {
-            return EventState::NotConsumed;
-        }
         self.settle_selection(draft);
-        let input = match self.selected {
-            Row::Model => &mut self.model_input,
-            Row::BaseUrl => &mut self.base_url_input,
-            Row::Key => &mut self.key_input,
-            Row::Provider | Row::RemoveKey | Row::Cards => return EventState::NotConsumed,
+        let row = self.selected;
+        let Some(input) = self.input_mut(row) else {
+            return EventState::NotConsumed;
         };
         let line: String = text.chars().filter(|c| !matches!(c, '\r' | '\n')).collect();
         input.insert_str(&line);
-        match self.selected {
-            Row::Model => draft.set_model(input.value()),
-            Row::BaseUrl => draft.set_base_url(input.value()),
-            _ => draft.set_key_text(input.value()),
-        }
+        row.commit(input.value(), draft);
         EventState::Consumed
     }
 
@@ -258,20 +269,42 @@ impl LlmSection {
             .fg(theme.gray.to_ratatui())
             .bg(theme.bg.to_ratatui());
 
+        self.settle_selection(draft);
+        let value_style = |selected: Row, row: Row| {
+            if focused && selected == row {
+                Style::default()
+                    .fg(theme.accent.to_ratatui())
+                    .bg(theme.bg.to_ratatui())
+            } else {
+                theme.base_style()
+            }
+        };
+
         if let Some(error) = &draft.load_error {
+            // The error, then the card switch, which does not depend on the
+            // file.
             let text = format!(
                 "{error}\n\nFix the file by hand (it may hold your key), or delete it and run `kimun llm set`."
             );
+            let parts = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(6),
+                    Constraint::Length(1),
+                    Constraint::Min(0),
+                ])
+                .split(inner);
             f.render_widget(
                 Paragraph::new(text)
                     .style(theme.base_style())
                     .wrap(Wrap { trim: false }),
-                inner,
+                parts[0],
             );
+            let style = value_style(self.selected, Row::Cards);
+            self.render_cards(f, parts[1], parts[2], theme, style, cards);
             return;
         }
 
-        self.settle_selection(draft);
         let shows_base_url = Row::BaseUrl.shown(draft);
         let shows_remove = Row::RemoveKey.shown(draft);
         let key_hint = draft.key_hint();
@@ -302,15 +335,8 @@ impl LlmSection {
             ])
             .split(inner);
 
-        let value_style = |row: Row| {
-            if focused && self.selected == row {
-                Style::default()
-                    .fg(theme.accent.to_ratatui())
-                    .bg(theme.bg.to_ratatui())
-            } else {
-                theme.base_style()
-            }
-        };
+        let selected = self.selected;
+        let value_style = |row: Row| value_style(selected, row);
 
         // Provider.
         self.clicks.row(rows[0], Row::Provider.id());
@@ -360,11 +386,7 @@ impl LlmSection {
                 rows[label_row],
             );
             let caret = focused && self.selected == row;
-            let input = match row {
-                Row::Model => &mut self.model_input,
-                Row::BaseUrl => &mut self.base_url_input,
-                _ => &mut self.key_input,
-            };
+            let input = self.input_mut(row).expect("a text row has a field");
             if input.is_empty() {
                 f.render_widget(
                     Paragraph::new(format!("  {placeholder}")).style(gray),
@@ -414,14 +436,31 @@ impl LlmSection {
             rows[15],
         );
 
+        self.render_cards(f, rows[17], rows[18], theme, value_style(Row::Cards), cards);
+    }
+
+    /// The card switch in `checkbox_row`, with its reason and hint below it
+    /// in `hint_area`.
+    fn render_cards(
+        &mut self,
+        f: &mut Frame,
+        checkbox_row: Rect,
+        hint_area: Rect,
+        theme: &Theme,
+        row_style: Style,
+        cards: &RetrievalDraft,
+    ) {
+        let gray = Style::default()
+            .fg(theme.gray.to_ratatui())
+            .bg(theme.bg.to_ratatui());
         // The card switch: label, then `[x]`, as the Display section draws
         // its checkboxes. A disabled switch draws gray and takes no click.
         let label = format!("{WRITE_CARDS_LABEL}  ");
         let checkbox = if cards.write_cards() { "[x]" } else { "[ ]" };
-        self.clicks.row(rows[17], Row::Cards.id());
+        self.clicks.row(checkbox_row, Row::Cards.id());
         if cards.enabled() {
             self.clicks.control(
-                text_rect(rows[17], label.width() as u16, 3),
+                text_rect(checkbox_row, label.width() as u16, 3),
                 Row::Cards.id(),
                 KeyCode::Enter,
             );
@@ -436,8 +475,8 @@ impl LlmSection {
                 Span::raw(label),
                 Span::styled(checkbox, box_style),
             ]))
-            .style(value_style(Row::Cards)),
-            rows[17],
+            .style(row_style),
+            checkbox_row,
         );
         let mut text = vec![];
         if let Some(reason) = cards.disabled_reason() {
@@ -448,7 +487,7 @@ impl LlmSection {
             Paragraph::new(text)
                 .style(theme.base_style())
                 .wrap(Wrap { trim: false }),
-            rows[18],
+            hint_area,
         );
     }
 }
@@ -703,6 +742,36 @@ mod tests {
         // The hint wraps in 80 columns; the words are there either way.
         assert!(flat.contains("delete it and run `kimun llm"), "{flat}");
         assert!(flat.contains("may hold your key"), "{flat}");
+    }
+
+    #[test]
+    fn a_broken_file_still_shows_the_card_switch() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut d = LlmDraft::from_loaded(Err(ConfigError::Invalid {
+            path: "llm.toml".into(),
+            message: "bad".into(),
+        }));
+        let mut c = RetrievalDraft::load_for(Some(&workspace(&dir)));
+        let mut s = LlmSection::new(&d);
+        let flat = render_with(&mut s, &d, &c);
+        assert!(flat.contains("llm.toml"), "{flat}");
+        assert!(
+            flat.contains(&format!("{WRITE_CARDS_LABEL}  [x]")),
+            "{flat}"
+        );
+        // The card row is the only row, so the selection lands on it.
+        assert_eq!(
+            s.handle_input(&key(KeyCode::Char(' ')), &mut d, &mut c),
+            EventState::Consumed
+        );
+        assert!(!c.write_cards());
+        assert!(c.dirty());
+        assert!(!d.dirty(), "the broken file is never written");
+        assert_eq!(
+            s.handle_paste("text", &mut d),
+            EventState::NotConsumed,
+            "the card row takes no paste"
+        );
     }
 
     #[test]

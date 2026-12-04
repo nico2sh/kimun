@@ -99,9 +99,9 @@ pub(crate) fn read_retrieval(workspace: Option<SystemPath>) -> RetrievalRead {
     (workspace, draft)
 }
 
-/// The vault folder `settings` name now, as the Wiki section finds it.
+/// The vault folder `settings` name now, as the terminal app finds it.
 pub(crate) fn named_vault(settings: &kimun_notes::settings::AppSettings) -> Option<SystemPath> {
-    prefs::reindex_target(settings).map(|(workspace, _)| workspace)
+    settings.resolve_workspace_path()
 }
 
 /// The section's controls and the drafts they edit.
