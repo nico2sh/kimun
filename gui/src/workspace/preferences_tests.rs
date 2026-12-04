@@ -1904,7 +1904,13 @@ fn a_typed_key_never_reaches_the_accessibility_tree(cx: &mut TestAppContext) {
         input.update(cx, |i, cx| i.set_value("", window, cx));
     });
     cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("sk-pasted".into()));
-    s.pf_press("ctrl-v", cx);
+    // The kit binds paste to the host's chord.
+    let paste = if cfg!(target_os = "macos") {
+        "cmd-v"
+    } else {
+        "ctrl-v"
+    };
+    s.pf_press(paste, cx);
     assert_eq!(key_text(&s, cx), "sk-pasted");
     let (label, _) = s.pf_named(LLM_KEY_INPUT_ID, cx);
     assert_eq!(label.as_deref(), Some(KEY_LABEL));
