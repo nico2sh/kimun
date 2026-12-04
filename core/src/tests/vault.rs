@@ -3560,9 +3560,7 @@ async fn a_card_written_long_ago_but_just_arrived_is_kept() {
         .set_modified(month_ago)
         .unwrap();
     vault.index_notes(NotesValidation::Fast).await.unwrap();
-    if std::fs::metadata(&file).unwrap().created().is_ok() {
-        assert!(file.exists());
-    }
+    assert!(file.exists());
 
     let later = VaultPath::new("/later.md");
     vault.create_note(&later, text).await.unwrap();

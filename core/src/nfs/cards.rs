@@ -349,7 +349,7 @@ pub(crate) async fn scan_cards(
             let arrived = tokio::fs::metadata(&base)
                 .await
                 .ok()
-                .and_then(|m| m.created().or_else(|_| m.modified()).ok());
+                .and_then(|m| crate::system::arrival_time(&m));
             cards.insert(
                 note,
                 ScannedCard {

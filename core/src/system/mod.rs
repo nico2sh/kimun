@@ -1014,6 +1014,35 @@ pub fn exe_name_for(host: Host, stem: &str) -> String {
     }
 }
 
+/// When a file arrived on this machine, as the host measures it. A sync tool
+/// sets the original modified time on a file it delivers, so the modified time
+/// says when the file was written, not when it arrived.
+///
+/// - Unix (Linux and macOS): the status change time. No program can set it,
+///   and setting the modified time moves it to now. A rename or a permission
+///   change also moves it, which only makes a file look younger. The creation
+///   time is not used here because on macOS, setting a modified time before
+///   the creation time moves the creation time back too.
+/// - Windows: the creation time. Setting the modified time leaves it alone.
+/// - Neither known: the modified time.
+pub(crate) fn arrival_time(meta: &std::fs::Metadata) -> Option<std::time::SystemTime> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let secs = u64::try_from(meta.ctime()).ok()?;
+        let nanos = u32::try_from(meta.ctime_nsec()).unwrap_or(0);
+        Some(std::time::UNIX_EPOCH + std::time::Duration::new(secs, nanos))
+    }
+    #[cfg(windows)]
+    {
+        meta.created().or_else(|_| meta.modified()).ok()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        meta.modified().ok()
+    }
+}
+
 /// A [`SystemPath`] for a path a test has already made absolute (a `TempDir`,
 /// a host literal). Panics rather than returning a `Result` because a test
 /// that hands over a relative path is a broken test, not a failure case.
