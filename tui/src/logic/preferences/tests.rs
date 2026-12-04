@@ -1567,4 +1567,21 @@ mod retrieval {
                 .write_cards
         );
     }
+
+    /// A workspace whose folder does not exist disables the switch and
+    /// says why, so a save never creates folders for it.
+    #[test]
+    fn a_missing_workspace_folder_disables_the_switch() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let gone = SystemPath::try_absolute(dir.path().join("gone")).unwrap();
+        let mut draft = RetrievalDraft::load_for(Some(&gone));
+        assert!(!draft.enabled());
+        assert_eq!(draft.disabled_reason(), Some(WRITE_CARDS_NO_FOLDER));
+        assert_eq!(draft.load_error, None);
+        draft.set_write_cards(false);
+        assert!(draft.write_cards(), "a disabled switch ignores edits");
+        assert!(!draft.dirty());
+        assert!(!draft.save().unwrap());
+        assert!(!dir.path().join("gone").exists(), "no folder is created");
+    }
 }

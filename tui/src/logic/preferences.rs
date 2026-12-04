@@ -516,6 +516,10 @@ pub const WRITE_CARDS_HINT: &str = "A card is a short summary that Ask writes fo
 /// What the card switch says with no workspace open.
 pub const WRITE_CARDS_NO_WORKSPACE: &str = "Open a workspace to change this.";
 
+/// What the card switch says when the workspace folder is not there.
+pub const WRITE_CARDS_NO_FOLDER: &str =
+    "The workspace folder does not exist. Choose an existing folder to change this.";
+
 /// The card switch's draft: `write_cards` in the open vault's
 /// `.kimun/retrieval.toml`. Like [`LlmDraft`], it is not part of
 /// [`PreferencesModel`]: a frontend keeps it beside the model, counts it in
@@ -525,6 +529,9 @@ pub const WRITE_CARDS_NO_WORKSPACE: &str = "Open a workspace to change this.";
 pub struct RetrievalDraft {
     /// The open workspace. `None` disables the switch.
     workspace: Option<SystemPath>,
+    /// The workspace folder is not a directory. The switch is disabled, so
+    /// a save never creates folders for a vault that does not exist.
+    missing_folder: bool,
     /// The value in effect: the file's, or `true` with no file or key.
     saved: bool,
     /// The value the switch shows.
@@ -538,7 +545,8 @@ impl RetrievalDraft {
     /// The draft for the vault at `workspace`, read now. `None` (no workspace
     /// open) gives a disabled draft.
     pub fn load_for(workspace: Option<&SystemPath>) -> Self {
-        let (saved, load_error) = match workspace {
+        let missing_folder = workspace.is_some_and(|path| !path.is_dir());
+        let (saved, load_error) = match workspace.filter(|_| !missing_folder) {
             Some(path) => match kimun_core::read_retrieval_settings_blocking(path) {
                 Ok(settings) => (settings.write_cards, None),
                 Err(e) => (true, Some(e.to_string())),
@@ -547,6 +555,7 @@ impl RetrievalDraft {
         };
         Self {
             workspace: workspace.cloned(),
+            missing_folder,
             saved,
             write_cards: saved,
             load_error,
@@ -565,18 +574,20 @@ impl RetrievalDraft {
         }
     }
 
-    /// Whether the switch can change: a workspace is open and its file could
-    /// be read.
+    /// Whether the switch can change: a workspace is open, its folder
+    /// exists, and its file could be read.
     pub fn enabled(&self) -> bool {
-        self.workspace.is_some() && self.load_error.is_none()
+        self.workspace.is_some() && !self.missing_folder && self.load_error.is_none()
     }
 
-    /// Why the switch is disabled, for the row to show: the read error, or
-    /// [`WRITE_CARDS_NO_WORKSPACE`]. `None` while it is enabled.
+    /// Why the switch is disabled, for the row to show: the read error,
+    /// [`WRITE_CARDS_NO_WORKSPACE`] or [`WRITE_CARDS_NO_FOLDER`]. `None`
+    /// while it is enabled.
     pub fn disabled_reason(&self) -> Option<&str> {
         match (&self.workspace, &self.load_error) {
             (_, Some(e)) => Some(e),
             (None, None) => Some(WRITE_CARDS_NO_WORKSPACE),
+            (Some(_), None) if self.missing_folder => Some(WRITE_CARDS_NO_FOLDER),
             (Some(_), None) => None,
         }
     }

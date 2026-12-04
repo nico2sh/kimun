@@ -2436,3 +2436,35 @@ fn the_override_line_shows_when_the_env_var_is_set(cx: &mut TestAppContext) {
     assert_eq!(key_line.as_deref(), Some("key: from file"));
     settle(&rt, cx);
 }
+
+/// A workspace whose folder does not exist disables the checkbox and says
+/// why, so a Save never creates folders for it.
+#[gpui_kit::test]
+fn a_missing_workspace_folder_disables_the_card_checkbox(cx: &mut TestAppContext) {
+    use super::preferences::llm::{LLM_CARDS_ID, LLM_CARDS_REASON_ID};
+    use kimun_notes::logic::preferences::WRITE_CARDS_NO_FOLDER;
+    let rt = runtime();
+    let _guard = rt.enter();
+    let v = vault(&rt);
+    let s = with_prefs(cx, &rt, &v);
+    s.pf_section(cx, Section::Llm);
+    until_cards_read(&s, &rt, cx);
+    let dir = tempfile::TempDir::new().unwrap();
+    let gone = dir.path().join("gone");
+    {
+        let mut settings = v.settings.write().unwrap();
+        let wc = settings.workspace_config.as_mut().unwrap();
+        wc.add_workspace("gone".to_string(), gone.clone()).unwrap();
+        wc.global.current_workspace = "gone".to_string();
+    }
+    // The next frame sees the new vault and reads it.
+    s.pf_shows(SAVE_ID, cx);
+    until_cards_read(&s, &rt, cx);
+    assert!(s.pf_disabled(LLM_CARDS_ID, cx));
+    let (reason, _) = s.pf_named(LLM_CARDS_REASON_ID, cx);
+    assert_eq!(reason.as_deref(), Some(WRITE_CARDS_NO_FOLDER));
+    s.pf_click(LLM_CARDS_ID, cx);
+    assert!(!s.pf_read(cx, |v| v.llm_retrieval().unwrap().dirty()));
+    assert!(!gone.exists(), "no folder is created");
+    settle(&rt, cx);
+}
