@@ -3763,3 +3763,36 @@ async fn a_full_scan_with_read_errors_keeps_orphan_cards() {
     full_scan_with_no_grace(&vault).await;
     assert!(!card_file_on_disk(dir.path(), "d/a.md.json").exists());
 }
+
+/// A move that takes the declaration along (the wiki folder itself, here)
+/// keeps every page a wiki page, so each page keeps its card row. The index
+/// still holds the layout from the vault's open, which must not decide it.
+#[tokio::test]
+async fn moving_the_wiki_folder_keeps_the_page_cards() {
+    let dir = TempDir::new().unwrap();
+    let ws = crate::system::sys(dir.path());
+    let declaration =
+        WikiDeclaration::with_folders(&VaultPath::new("/sources"), &VaultPath::new("/wiki"));
+    crate::nfs::wiki_declaration::write_wiki_declaration(&ws, &declaration)
+        .await
+        .unwrap();
+    let vault = make_vault(dir.path()).await;
+    vault.validate_and_init().await.unwrap();
+    let page = VaultPath::new("/wiki/queues.md");
+    vault
+        .create_note(
+            &page,
+            "---\ndescription: How queues fill.\nkeywords: [backpressure, overflow]\n---\n# Queues\n",
+        )
+        .await
+        .unwrap();
+    let card = vault.index.card_row(&page).await.unwrap();
+    assert!(card.is_some());
+
+    vault
+        .rename_directory(&VaultPath::new("/wiki"), &VaultPath::new("/kb"))
+        .await
+        .unwrap();
+    let moved = VaultPath::new("/kb/queues.md");
+    assert_eq!(vault.index.card_row(&moved).await.unwrap(), card);
+}
