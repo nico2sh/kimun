@@ -194,7 +194,7 @@ impl QueryPanel {
             redraw_tx,
             follow_link_combos,
             expand,
-            // An empty query carries no order directive → (Name, Ascending).
+            // An empty query carries no order directive → (Title, Ascending).
             order_cache: String::new(),
             order_cache_query: String::new(),
             // The panel starts empty; the first render's query-changed gate

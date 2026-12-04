@@ -134,7 +134,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn load_falls_back_to_lowercase_file_name() {
+    async fn load_without_a_sort_lists_by_title() {
         let vault = vault_with(
             "col-name",
             &[
