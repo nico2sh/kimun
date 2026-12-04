@@ -168,3 +168,7 @@ Corrected 2026-12-04: the arrival time in decision 13 is the status change time 
 ## Amendment, 2026-12-04: a move across the wiki border re-indexes the card
 
 This replaces rule 19 of the card lifecycle amendment. A note or folder move that takes a note into or out of the wiki folder now indexes the note's card again at once. A note moved into the wiki gets its frontmatter card. A page moved out of the wiki gets the card from its card file, or no card when it has none. No reindex and no new card is needed.
+
+## Amendment, 2026-12-04: the flat rule is relative to one list
+
+This closes open question 1 of the 2026-12-02 amendment. Variants that agree on the order keep the ratio of one list, about 1.31, whatever their count. So the fixed 1.5 threshold flagged every agreeing result as weak, which is the opposite of what the flag means. The flat rule now compares the top score with the score of result 20 against the best ratio that one ranked list can reach, `(60 + 20) / (60 + 1)`. A result is flat when its ratio is below half of that gain: below `1 + 0.5 × (1.31 − 1)`, about 1.16. Agreeing variants are never flat. Variants that each put a different note first give flat scores and are weak. The share of 0.5 can still be tuned on the evaluation set.

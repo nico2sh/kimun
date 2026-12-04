@@ -21,8 +21,18 @@ const WEAK_TOP: usize = 5;
 const WEAK_MIN_AVERAGE: f64 = 2.0;
 /// The position whose score the top score is compared with.
 const FLAT_POSITION: usize = 20;
-/// The top score must beat the score at [`FLAT_POSITION`] by this factor.
-const FLAT_RATIO: f64 = 1.5;
+/// The share of [`best_single_list_ratio`] the top score must reach over
+/// the score at [`FLAT_POSITION`]. Variants that agree reach all of it, and
+/// a list whose top hit is no better than its 20th reaches none of it.
+const FLAT_SHARE: f64 = 0.5;
+
+/// How far the top score of one ranked list stands above its score at
+/// [`FLAT_POSITION`]: `(RRF_K + FLAT_POSITION) / (RRF_K + 1)`, about 1.31.
+/// Variants that agree on the order keep this ratio, whatever their count,
+/// so no fixed ratio above it can be reached by agreement alone.
+fn best_single_list_ratio() -> f64 {
+    (RRF_K + FLAT_POSITION as f64) / (RRF_K + 1.0)
+}
 
 /// One note found by a fused search.
 #[derive(Debug, Clone)]
@@ -87,8 +97,10 @@ fn final_order(fused: &mut [(VaultPath, f64, Vec<usize>)], title: impl Fn(&Vault
 
 /// Whether a fused list is thin evidence. True when it is empty, when the
 /// top [`WEAK_TOP`] hits average fewer than [`WEAK_MIN_AVERAGE`] matching
-/// variants, or when the top score is under [`FLAT_RATIO`] times the score
-/// at position [`FLAT_POSITION`]. The second rule needs that many results.
+/// variants, or when the scores are flat: the top score stands above the
+/// score at position [`FLAT_POSITION`] by less than [`FLAT_SHARE`] of what
+/// one ranked list gives ([`best_single_list_ratio`]). The flat rule needs
+/// that many results.
 /// `text_variants` is the number of text queries: matches by the embedding
 /// lists after them do not count.
 pub(crate) fn is_weak(fused: &[(VaultPath, f64, Vec<usize>)], text_variants: usize) -> bool {
@@ -103,7 +115,8 @@ pub(crate) fn is_weak(fused: &[(VaultPath, f64, Vec<usize>)], text_variants: usi
     if average < WEAK_MIN_AVERAGE {
         return true;
     }
-    fused.len() >= FLAT_POSITION && fused[0].1 < FLAT_RATIO * fused[FLAT_POSITION - 1].1
+    let flat_ratio = 1.0 + FLAT_SHARE * (best_single_list_ratio() - 1.0);
+    fused.len() >= FLAT_POSITION && fused[0].1 < flat_ratio * fused[FLAT_POSITION - 1].1
 }
 
 impl NoteVault {
@@ -303,14 +316,34 @@ mod tests {
         assert!(!is_weak(&f, 2));
     }
 
+    /// 25 notes as three variants list them, each variant starting the
+    /// same order at a different note.
+    fn rotated(by: &[usize]) -> Vec<Vec<VaultPath>> {
+        by.iter()
+            .map(|start| {
+                (0..25)
+                    .map(|i| VaultPath::new(format!("/n{}.md", (i + start) % 25)))
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Real RRF scores: variants that disagree on the order give flat
+    /// scores, with every top hit still found by all three.
     #[test]
     fn weak_when_top_score_is_flat() {
-        let mut f: Vec<_> = (0..20).map(|i| entry(i, &[0, 1])).collect();
-        f[0].1 = 1.4;
-        f[19].1 = 1.0;
-        assert!(is_weak(&f, 2));
-        f[0].1 = 1.6;
-        assert!(!is_weak(&f, 2));
+        let fused = rrf(&rotated(&[0, 8, 16]));
+        assert!(fused[..WEAK_TOP].iter().all(|f| f.2.len() == 3));
+        assert!(is_weak(&fused, 3));
+    }
+
+    /// Three variants that agree on 25 notes are strong evidence: the top
+    /// score stands above the 20th as far as one list allows.
+    #[test]
+    fn agreeing_variants_are_not_weak() {
+        let fused = rrf(&rotated(&[0, 0, 0]));
+        assert_eq!(fused.len(), 25);
+        assert!(!is_weak(&fused, 3));
     }
 
     #[test]
