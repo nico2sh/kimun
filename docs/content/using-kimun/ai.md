@@ -104,7 +104,7 @@ Ask talks to an AI provider directly. Set the provider in one of two ways:
 
 Then give Kimün your API key. An API key is the secret that the provider gives you. You can set it in two ways:
 
-- In Preferences, under **AI provider**, type the key in the **API key** field and press Save. In both apps, you can paste the key. It shows as dots. In the desktop app, the button at the end of the field shows the key that you typed. It never shows a saved key.
+- In Preferences, under **AI provider**, type the key in the **API key** field and press Save. In both apps, you can paste the key. It shows as dots in the desktop app and as asterisks (`*`) in the terminal app. In the desktop app, the button at the end of the field shows the key that you typed. It never shows a saved key.
 - In a terminal, run `kimun llm key` and type the key at the prompt. The key does not show while you type.
 
 A first-time user can choose the provider, type the model and type the key, then press Save once. A typed key needs a model first. Until you type a model, the key does not count as a change, and the field says `Type a model first.`
@@ -151,7 +151,7 @@ Ask sends your question to the provider you chose. It also sends the text of the
 
 While Ask reads a note, it can write a card for it. A card is a short summary of the note, with keywords and questions. Cards help search find a note by meaning. Kimün saves each card as a file in the folder `.kimun/cards/` of your vault. These files sync with your vault. If you keep the vault in git, they show up in git. When you rename, move or delete a note in Kimün, its card moves or goes away with it. When a note changes after Ask wrote its card, Ask writes a new card the next time it reads the note. If you move or delete notes outside Kimün, the next time Kimün opens the vault, or when you run `kimun workspace reindex`, each card goes back to its note or is removed 7 days after it reached this computer. A computer that does not see a note, for example because of a partial sync, removes the card of that note, and the removal syncs to your other computers. Ask then writes the card again.
 
-To stop Ask from writing cards, clear the checkbox **Write retrieval cards during Ask** in Preferences, under **AI provider**, and press Save. The checkbox is on until you clear it. The setting is for the open vault. If no workspace is open, the checkbox is disabled and you cannot change it.
+To stop Ask from writing cards, clear the checkbox **Write retrieval cards during Ask** in Preferences, under **AI provider**, and press Save. The checkbox is on until you clear it. The setting is for the open vault. If no workspace is open, or the folder of the workspace does not exist, the checkbox is disabled and you cannot change it. If you change the current workspace in Preferences before you press Save, Kimün drops the change to the checkbox and tells you so. Set the checkbox again for the new workspace.
 
 Kimün saves the setting in `.kimun/retrieval.toml` in your vault, so it applies on every computer that syncs the vault. The next question uses it. You do not need to reopen the workspace.
 

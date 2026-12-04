@@ -70,3 +70,12 @@ These changes came from the code review of the built feature.
 1. Decision 17 asks for "Remove key" only. Both apps make it a toggle. After a press, the button reads "Undo remove", and a second press keeps the key. The user docs describe this.
 2. Decision 1 says that both apps get both controls. In the terminal app, a `llm.toml` that cannot be read hid the card checkbox. The section now shows the error and the checkbox below it, as the desktop app does.
 3. The masked field of the terminal app draws one `•` per character on every render path, in every build.
+
+## Amendment, 2026-12-04: Second review of the built feature
+
+These changes came from the second code review of the built feature.
+
+1. Decision 11 covers a session with no workspace. A workspace whose folder does not exist also disables the row, with the reason "The workspace folder does not exist. Choose an existing folder to change this." Without this rule, a save created the missing folders for the card file.
+2. Decision 14 names two placeholders. While "Remove key" is marked, the empty field shows a third one: "The saved key will be removed. Type to replace it."
+3. A card change belongs to the vault it was made for. If the workspace changes inside Preferences before Save, both apps drop the change, as before, and the row now says "The workspace changed, so your unsaved change to this switch was dropped." The next change of the switch takes the line away.
+4. Decision 15 and item 3 of the first amendment name `•` as the mask of the terminal app. That character is ambiguous width: some CJK terminals draw it two columns wide, and the cursor then drifts. The mask is now `*`, which is always one column wide.

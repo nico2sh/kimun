@@ -1377,9 +1377,11 @@ mod llm {
         draft.remove_key();
         assert!(draft.removing_key());
         assert_eq!(draft.key_line_with(&no_env), KEY_LINE_REMOVED);
+        assert_eq!(draft.key_placeholder(), KEY_PLACEHOLDER_REMOVING);
         assert!(draft.dirty());
         draft.undo_remove_key();
         assert!(!draft.removing_key());
+        assert_eq!(draft.key_placeholder(), KEY_PLACEHOLDER_SAVED);
         assert!(!draft.dirty());
         assert_eq!(draft.key_line_with(&no_env), "key: from file");
         draft.remove_key();
@@ -1542,5 +1544,60 @@ mod retrieval {
         assert!(!draft.dirty());
         assert!(!draft.save().unwrap());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "write_cards = 3\n");
+    }
+
+    /// A write that fails returns the error and keeps the edit, so the
+    /// switch is still dirty and a retry writes it.
+    #[test]
+    fn a_failed_write_keeps_the_edit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let ws = workspace(&dir);
+        let mut draft = RetrievalDraft::load_for(Some(&ws));
+        draft.set_write_cards(false);
+        // A folder where the file goes: core can neither read nor replace it.
+        let file = settings_file(&dir);
+        std::fs::create_dir_all(&file).unwrap();
+        assert!(draft.save().is_err());
+        assert!(!draft.write_cards(), "the edit stays");
+        assert!(draft.dirty(), "still to save");
+        std::fs::remove_dir(&file).unwrap();
+        assert!(draft.save().unwrap());
+        assert!(!draft.dirty());
+        assert!(
+            !kimun_core::read_retrieval_settings_blocking(&ws)
+                .unwrap()
+                .write_cards
+        );
+    }
+
+    /// A workspace whose folder does not exist disables the switch and
+    /// says why, so a save never creates folders for it.
+    #[test]
+    fn a_missing_workspace_folder_disables_the_switch() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let gone = SystemPath::try_absolute(dir.path().join("gone")).unwrap();
+        let mut draft = RetrievalDraft::load_for(Some(&gone));
+        assert!(!draft.enabled());
+        assert_eq!(draft.disabled_reason(), Some(WRITE_CARDS_NO_FOLDER));
+        assert_eq!(draft.load_error, None);
+        draft.set_write_cards(false);
+        assert!(draft.write_cards(), "a disabled switch ignores edits");
+        assert!(!draft.dirty());
+        assert!(!draft.save().unwrap());
+        assert!(!dir.path().join("gone").exists(), "no folder is created");
+    }
+
+    /// A draft marked as the replacement of an unsaved change says so until
+    /// the switch changes.
+    #[test]
+    fn a_dropped_edit_notice_lasts_until_the_switch_changes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut draft = RetrievalDraft::load_for(Some(&workspace(&dir)));
+        assert_eq!(draft.notice(), None);
+        draft.set_dropped_edit(true);
+        assert_eq!(draft.notice(), Some(WRITE_CARDS_DROPPED));
+        assert!(!draft.dirty(), "the notice is not a change");
+        draft.set_write_cards(false);
+        assert_eq!(draft.notice(), None);
     }
 }

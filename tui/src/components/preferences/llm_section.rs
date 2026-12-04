@@ -79,7 +79,7 @@ impl Row {
 /// ([`RetrievalDraft`]). Provider is a `◀ ▶` choice, model and base URL are
 /// fields. The base URL row is there for `openai` only. The API key is a
 /// masked field that only takes a new key: the saved key is never shown, and
-/// the field draws one `•` per typed character. "Remove key" marks the saved
+/// the field draws one `*` per typed character. "Remove key" marks the saved
 /// key for removal. Every edit commits to the drafts, which the screen saves
 /// with the settings.
 pub struct LlmSection {
@@ -482,6 +482,9 @@ impl LlmSection {
         if let Some(reason) = cards.disabled_reason() {
             text.push(Line::styled(reason.to_string(), theme.base_style()));
         }
+        if let Some(notice) = cards.notice() {
+            text.push(Line::styled(notice, theme.base_style()));
+        }
         text.push(Line::styled(WRITE_CARDS_HINT, gray));
         f.render_widget(
             Paragraph::new(text)
@@ -591,7 +594,7 @@ mod tests {
         down(&mut s, &mut d, &mut c, 1);
         s.handle_input(&key(KeyCode::Char('k')), &mut d, &mut c);
         assert_eq!(d.model, "m");
-        assert!(render(&mut s, &d).contains("•"));
+        assert!(render(&mut s, &d).contains("*"));
     }
 
     #[test]
@@ -610,7 +613,7 @@ mod tests {
         }
         assert!(d.dirty(), "the typed key reaches the draft");
         let flat = render(&mut s, &d);
-        assert!(flat.contains("•••••••••"), "{flat}");
+        assert!(flat.contains("*********"), "{flat}");
         assert!(!flat.contains("sk-secret"), "{flat}");
         assert!(!flat.contains("secret"), "{flat}");
         assert!(flat.contains(&d.key_line()), "{flat}");
@@ -632,9 +635,9 @@ mod tests {
         );
         assert!(d.dirty(), "the model is set, so the pasted key counts");
         let flat = render(&mut s, &d);
-        assert!(flat.contains("•••••••••"), "{flat}");
+        assert!(flat.contains("*********"), "{flat}");
         assert!(
-            !flat.contains("••••••••••"),
+            !flat.contains("**********"),
             "the newlines were dropped: {flat}"
         );
         assert!(!flat.contains("pasted"), "{flat}");
@@ -658,7 +661,11 @@ mod tests {
         let flat = render(&mut s, &d);
         assert!(flat.contains(KEY_LINE_REMOVED), "{flat}");
         assert!(flat.contains(UNDO_REMOVE_KEY_LABEL), "{flat}");
-        assert!(!flat.contains('•'), "the field was cleared: {flat}");
+        assert!(!flat.contains('*'), "the field was cleared: {flat}");
+        assert!(
+            flat.contains(crate::logic::preferences::KEY_PLACEHOLDER_REMOVING),
+            "the empty field matches the removal: {flat}"
+        );
         s.handle_input(&key(KeyCode::Char(' ')), &mut d, &mut c);
         assert!(!d.removing_key());
         assert!(!d.dirty());

@@ -967,12 +967,26 @@ impl PreferencesView {
             self.confirm = Some(Discard { close_window });
             window.focus(&self.focus, cx);
         } else {
+            self.leave(close_window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Close the view without saving, back to the window's theme. When an
+    /// earlier save wrote `llm.toml` and then failed, the workspace is
+    /// entered again instead, so Ask reads the new file. A window that
+    /// closes needs no reopen.
+    fn leave(&mut self, close_window: bool, cx: &mut Context<Self>) {
+        let theme = self.original.clone();
+        if self.llm.reopen_owed && !close_window {
+            self.llm.reopen_owed = false;
+            cx.emit(PreferencesEvent::Reopen { theme });
+        } else {
             cx.emit(PreferencesEvent::Close {
-                theme: self.original.clone(),
+                theme,
                 close_window,
             });
         }
-        cx.notify();
     }
 
     /// The window's close asked: true when it may close now (nothing to
@@ -997,10 +1011,7 @@ impl PreferencesView {
     /// closes (and the window, when it was its close that asked).
     pub(crate) fn discard(&mut self, cx: &mut Context<Self>) {
         if let Some(Discard { close_window }) = self.confirm.take() {
-            cx.emit(PreferencesEvent::Close {
-                theme: self.original.clone(),
-                close_window,
-            });
+            self.leave(close_window, cx);
         }
         cx.notify();
     }
@@ -1075,7 +1086,9 @@ impl PreferencesView {
         // the agent reads it at the start of each question.
         let llm_job = self.llm_save_job();
         let cards_job = self.llm_cards_save_job();
-        let reopen = reopen || llm_job.is_some();
+        // A provider written by an earlier save that failed later still owes
+        // its reopen.
+        let reopen = reopen || llm_job.is_some() || self.llm.reopen_owed;
         let store = self.store.clone();
         let settings = self.settings.clone();
         self.saving = Some(cx.spawn_in(window, async move |this, cx| {
@@ -1148,6 +1161,7 @@ impl PreferencesView {
             // The shared settings took the draft in the write.
             (Ok(()), Some(_)) => {
                 self.dirty.set(None);
+                self.llm.reopen_owed = false;
                 // The saved family is the one just written: read once per
                 // save, so an old "(not installed)" entry goes.
                 self.saved_font_family = self.initial().gui.editor_font_family();
