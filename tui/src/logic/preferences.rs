@@ -18,7 +18,7 @@ use kimun_core::nfs::filename::validate_filename;
 use kimun_core::system::SystemPath;
 use kimun_core::{IndexFile, NoteVault, NotesValidation, VaultConfig};
 
-use crate::agent::config::{ConfigError, KeySource, LlmFields, LlmFileView};
+use crate::agent::config::{ConfigError, KeyChange, KeySource, LlmFields, LlmFileView};
 use crate::agent::llm::Provider;
 use crate::keys::action_shortcuts::ActionShortcuts;
 use crate::logic::layout_tree::RailPosition;
@@ -175,17 +175,45 @@ pub fn backend_label(b: EditorBackendSetting) -> &'static str {
 
 // ── AI provider (llm.toml) ───────────────────────────────────────────────────
 
-/// The command that sets the API key. The key is never shown or edited in
-/// Preferences; the rows name this command instead.
-pub const LLM_KEY_COMMAND: &str = "kimun llm key";
+/// The label of the API key field.
+pub const KEY_LABEL: &str = "API key";
+
+/// The placeholder of the key field when no key is saved for the draft's
+/// endpoint.
+pub const KEY_PLACEHOLDER_NEW: &str = "Type a new key";
+
+/// The placeholder of the key field when a key is saved for the draft's
+/// endpoint. The field never shows that key.
+pub const KEY_PLACEHOLDER_SAVED: &str = "A key is saved. Type to replace it.";
+
+/// The placeholder of the key field while the saved key is marked for
+/// removal. A typed key replaces the removal.
+pub const KEY_PLACEHOLDER_REMOVING: &str = "The saved key will be removed. Type to replace it.";
+
+/// The key hint while the model is empty: `llm.toml` needs a model, so a
+/// typed key cannot be saved yet.
+pub const KEY_HINT_NEEDS_MODEL: &str = "Type a model first.";
+
+/// The key hint for `openai` with a base URL on another host.
+pub const KEY_HINT_LOCAL_SERVER: &str = "Optional for a local server.";
+
+/// The key line while the draft marks the saved key for removal.
+pub const KEY_LINE_REMOVED: &str = "key: will be removed";
+
+/// The action that marks the saved key for removal.
+pub const REMOVE_KEY_LABEL: &str = "Remove key";
+
+/// The same action while the removal is marked: it takes the mark back.
+pub const UNDO_REMOVE_KEY_LABEL: &str = "Undo remove";
 
 /// Shown in an empty base URL field: Ollama's OpenAI-compatible address.
 pub const BASE_URL_HINT: &str = "http://localhost:11434/v1";
 
-/// The AI provider section's draft: the fields of `llm.toml` without the
-/// key, edited here and written by [`LlmDraft::save_to`]. It is not part of
-/// [`PreferencesModel`] because it lives in its own file, not in the
-/// settings: a frontend keeps it beside the model, counts it in its dirty
+/// The AI provider section's draft: the fields of `llm.toml` and a change of
+/// its key, edited here and written by [`LlmDraft::save_to`]. The draft holds
+/// a typed key only until the save, and its `Debug` output hides it. It is
+/// not part of [`PreferencesModel`] because it lives in its own file, not in
+/// the settings: a frontend keeps it beside the model, counts it in its dirty
 /// check and saves it with the settings.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LlmDraft {
@@ -196,6 +224,9 @@ pub struct LlmDraft {
     /// The fields as loaded or last saved; `None` when there is no file.
     initial: Option<LlmFields>,
     has_file_key: bool,
+    /// What the next save does with the key. `Keep` after a load and after a
+    /// save that worked.
+    key: KeyChange,
     /// Why `llm.toml` could not be read. The section shows it, and the draft
     /// never writes over that file: it may hold the key.
     pub load_error: Option<String>,
@@ -223,6 +254,7 @@ impl LlmDraft {
             base_url,
             initial,
             has_file_key,
+            key: KeyChange::Keep,
             load_error,
         }
     }
@@ -290,38 +322,140 @@ impl LlmDraft {
         (self.shows_base_url() && !base_url.is_empty()).then(|| base_url.to_string())
     }
 
-    /// Whether saving would write `llm.toml`: a complete draft that differs
-    /// from the file, which could be read.
+    /// The text of the key field, as the user typed it. Empty text or only
+    /// spaces keeps the saved key. Other text replaces it at the next save,
+    /// trimmed then, and cancels a marked removal: the typed key wins. Empty
+    /// text leaves a marked removal as it is, so a frontend that sends its
+    /// cleared field does not undo the mark.
+    pub fn set_key_text(&mut self, raw: &str) {
+        if !raw.trim().is_empty() {
+            self.key = KeyChange::Set(raw.to_string());
+        } else if self.key != KeyChange::Remove {
+            self.key = KeyChange::Keep;
+        }
+    }
+
+    /// Marks the saved key for removal at the next save. A typed key is
+    /// dropped, so the frontend clears its key field.
+    pub fn remove_key(&mut self) {
+        self.key = KeyChange::Remove;
+    }
+
+    /// Takes a marked removal back: the saved key stays. Does nothing when no
+    /// removal is marked, so a typed key stays too.
+    pub fn undo_remove_key(&mut self) {
+        if self.key == KeyChange::Remove {
+            self.key = KeyChange::Keep;
+        }
+    }
+
+    /// Whether the next save removes the key. The GUI button then reads
+    /// [`UNDO_REMOVE_KEY_LABEL`].
+    pub fn removing_key(&self) -> bool {
+        self.key == KeyChange::Remove
+    }
+
+    /// Whether the file holds a key for the draft's provider and base URL.
+    /// A save with another endpoint drops the key, so it then counts as no
+    /// key. A frontend offers [`REMOVE_KEY_LABEL`] only when this is true.
+    pub fn has_saved_key(&self) -> bool {
+        self.has_file_key && self.same_endpoint_as_file()
+    }
+
+    /// Whether the key part of the draft would change the file: a typed key,
+    /// or a removal while the file holds a key.
+    fn key_dirty(&self) -> bool {
+        match self.key {
+            KeyChange::Keep => false,
+            KeyChange::Set(_) => true,
+            KeyChange::Remove => self.has_file_key,
+        }
+    }
+
+    /// Whether saving would write `llm.toml`: a complete draft whose fields
+    /// or key differ from the file, which could be read. Without a model
+    /// nothing is saved, so a typed key alone does not count.
     pub fn dirty(&self) -> bool {
-        self.load_error.is_none() && self.fields().is_some_and(|f| Some(f) != self.initial)
+        self.load_error.is_none()
+            && self
+                .fields()
+                .is_some_and(|f| Some(f) != self.initial || self.key_dirty())
     }
 
     /// Where the key comes from for the draft's endpoint. The file's key
     /// counts only for the provider and base URL it was saved with, since a
-    /// save with another endpoint drops it.
+    /// save with another endpoint drops it. With a base URL on another host,
+    /// the environment variable is never sent, so it is not the source.
     pub fn key_source_with(&self, env: &dyn Fn(&str) -> Option<String>) -> KeySource {
         LlmFileView {
             fields: LlmFields {
                 provider: self.provider,
                 model: String::new(),
-                base_url: None,
+                base_url: self.effective_base_url(),
             },
-            has_file_key: self.has_file_key && self.same_endpoint_as_file(),
+            has_file_key: self.has_saved_key(),
         }
         .key_source_with(env)
     }
 
-    /// The key row: where the key comes from, and the command that sets it.
+    /// The key line: where the key comes from, or [`KEY_LINE_REMOVED`] while
+    /// a removal is marked. It never holds the key itself.
     pub fn key_line_with(&self, env: &dyn Fn(&str) -> Option<String>) -> String {
-        format!(
-            "{}. Set it with `{LLM_KEY_COMMAND}`.",
+        if self.removing_key() {
+            KEY_LINE_REMOVED.to_string()
+        } else {
             self.key_source_with(env).label()
-        )
+        }
     }
 
     /// [`Self::key_line_with`] the process environment.
     pub fn key_line(&self) -> String {
         self.key_line_with(&|name| std::env::var(name).ok())
+    }
+
+    /// The line that says the provider's environment variable is the key in
+    /// effect, so a key saved here is not used while it is set. `None` when
+    /// the variable is not the source, as with a base URL on another host.
+    pub fn override_line_with(&self, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+        match self.key_source_with(env) {
+            KeySource::Env(var) => Some(format!("{var} is set and overrides the key saved here.")),
+            KeySource::File | KeySource::NotSet => None,
+        }
+    }
+
+    /// [`Self::override_line_with`] the process environment.
+    pub fn override_line(&self) -> Option<String> {
+        self.override_line_with(&|name| std::env::var(name).ok())
+    }
+
+    /// The placeholder of the key field: it says whether a key is saved for
+    /// the draft's endpoint, or marked for removal, never the key.
+    pub fn key_placeholder(&self) -> &'static str {
+        if self.removing_key() {
+            KEY_PLACEHOLDER_REMOVING
+        } else if self.has_saved_key() {
+            KEY_PLACEHOLDER_SAVED
+        } else {
+            KEY_PLACEHOLDER_NEW
+        }
+    }
+
+    /// The hint under the key field: [`KEY_HINT_NEEDS_MODEL`] while the model
+    /// is empty, [`KEY_HINT_LOCAL_SERVER`] for `openai` with a base URL on
+    /// another host, else `None`.
+    pub fn key_hint(&self) -> Option<&'static str> {
+        if self.model.trim().is_empty() {
+            Some(KEY_HINT_NEEDS_MODEL)
+        } else if self.provider == Provider::OpenAi
+            && crate::agent::config::is_other_host(
+                self.provider,
+                self.effective_base_url().as_deref(),
+            )
+        {
+            Some(KEY_HINT_LOCAL_SERVER)
+        } else {
+            None
+        }
     }
 
     /// Whether the draft's provider and base URL are the endpoint the file
@@ -337,9 +471,12 @@ impl LlmDraft {
             .is_some_and(|f| crate::agent::config::same_endpoint(f, &draft))
     }
 
-    /// Write the draft to the `llm.toml` at `path` when it is dirty; the key
-    /// in the file is kept while the provider and base URL stay the same,
-    /// and dropped when either changes. `true` when it wrote.
+    /// Write the draft to the `llm.toml` at `path` when it is dirty, the
+    /// fields and the key in one write. A typed key is stored and a marked
+    /// removal removes the key. With neither, the key in the file is kept
+    /// while the provider and base URL stay the same, and dropped when
+    /// either changes. `true` when it wrote, so a changed key, like a changed
+    /// provider, makes the frontend reopen the workspace.
     pub fn save_to(&mut self, path: &SystemPath) -> Result<bool, ConfigError> {
         if !self.dirty() {
             return Ok(false);
@@ -347,8 +484,13 @@ impl LlmDraft {
         let Some(fields) = self.fields() else {
             return Ok(false);
         };
-        crate::agent::config::save_fields_at(path, &fields)?;
-        self.has_file_key = self.has_file_key && self.same_endpoint_as_file();
+        crate::agent::config::save_fields_and_key_at(path, &fields, &self.key)?;
+        self.has_file_key = match self.key {
+            KeyChange::Set(_) => true,
+            KeyChange::Remove => false,
+            KeyChange::Keep => self.has_saved_key(),
+        };
+        self.key = KeyChange::Keep;
         self.initial = Some(fields);
         Ok(true)
     }
@@ -364,6 +506,139 @@ pub fn llm_path() -> Option<SystemPath> {
     crate::agent::config::llm_config_path()
         .inspect_err(|e| log::warn!("cannot find llm.toml: {e}"))
         .ok()
+}
+
+// ── Retrieval cards (.kimun/retrieval.toml) ─────────────────────────────────
+
+/// The label of the card switch.
+pub const WRITE_CARDS_LABEL: &str = "Write retrieval cards during Ask";
+
+/// The hint under the card switch.
+pub const WRITE_CARDS_HINT: &str = "A card is a short summary that Ask writes for each note it \
+     reads, with keywords and likely questions. Search uses these words to find a note even \
+     when your words differ from the note's words. Saved in this vault (.kimun/retrieval.toml), \
+     so it applies on every computer that syncs it. Existing cards stay.";
+
+/// What the card switch says with no workspace open.
+pub const WRITE_CARDS_NO_WORKSPACE: &str = "Open a workspace to change this.";
+
+/// What the card switch says after the workspace changed inside
+/// Preferences while the switch held an unsaved change.
+pub const WRITE_CARDS_DROPPED: &str =
+    "The workspace changed, so your unsaved change to this switch was dropped.";
+
+/// What the card switch says when the workspace folder is not there.
+pub const WRITE_CARDS_NO_FOLDER: &str =
+    "The workspace folder does not exist. Choose an existing folder to change this.";
+
+/// The card switch's draft: `write_cards` in the open vault's
+/// `.kimun/retrieval.toml`. Like [`LlmDraft`], it is not part of
+/// [`PreferencesModel`]: a frontend keeps it beside the model, counts it in
+/// its dirty check and saves it with the settings. Core reads and writes the
+/// file. The draft only decides whether a save writes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetrievalDraft {
+    /// The open workspace. `None` disables the switch.
+    workspace: Option<SystemPath>,
+    /// The workspace folder is not a directory. The switch is disabled, so
+    /// a save never creates folders for a vault that does not exist.
+    missing_folder: bool,
+    /// The value in effect: the file's, or `true` with no file or key.
+    saved: bool,
+    /// The value the switch shows.
+    write_cards: bool,
+    /// Why the file could not be read. The row shows it, the switch is
+    /// disabled, and the draft never writes over that file.
+    pub load_error: Option<String>,
+    /// The draft it replaced, of another vault, held an unsaved change.
+    /// The row says so ([`WRITE_CARDS_DROPPED`]) until the switch changes.
+    dropped_edit: bool,
+}
+
+impl RetrievalDraft {
+    /// The draft for the vault at `workspace`, read now. `None` (no workspace
+    /// open) gives a disabled draft.
+    pub fn load_for(workspace: Option<&SystemPath>) -> Self {
+        let missing_folder = workspace.is_some_and(|path| !path.is_dir());
+        let (saved, load_error) = match workspace.filter(|_| !missing_folder) {
+            Some(path) => match kimun_core::read_retrieval_settings_blocking(path) {
+                Ok(settings) => (settings.write_cards, None),
+                Err(e) => (true, Some(e.to_string())),
+            },
+            None => (true, None),
+        };
+        Self {
+            workspace: workspace.cloned(),
+            missing_folder,
+            saved,
+            write_cards: saved,
+            load_error,
+            dropped_edit: false,
+        }
+    }
+
+    /// Marks this draft, read for another vault, as the replacement of a
+    /// draft that held an unsaved change (`dropped`), so the row says that
+    /// change was dropped.
+    pub fn set_dropped_edit(&mut self, dropped: bool) {
+        self.dropped_edit = dropped;
+    }
+
+    /// The line that says an unsaved change of the previous vault's switch
+    /// was dropped. `None` once the switch changes.
+    pub fn notice(&self) -> Option<&'static str> {
+        self.dropped_edit.then_some(WRITE_CARDS_DROPPED)
+    }
+
+    /// The value the switch shows.
+    pub fn write_cards(&self) -> bool {
+        self.write_cards
+    }
+
+    /// Edits the switch. Ignored while it is disabled.
+    pub fn set_write_cards(&mut self, on: bool) {
+        if self.enabled() {
+            self.write_cards = on;
+            self.dropped_edit = false;
+        }
+    }
+
+    /// Whether the switch can change: a workspace is open, its folder
+    /// exists, and its file could be read.
+    pub fn enabled(&self) -> bool {
+        self.workspace.is_some() && !self.missing_folder && self.load_error.is_none()
+    }
+
+    /// Why the switch is disabled, for the row to show: the read error,
+    /// [`WRITE_CARDS_NO_WORKSPACE`] or [`WRITE_CARDS_NO_FOLDER`]. `None`
+    /// while it is enabled.
+    pub fn disabled_reason(&self) -> Option<&str> {
+        match (&self.workspace, &self.load_error) {
+            (_, Some(e)) => Some(e),
+            (None, None) => Some(WRITE_CARDS_NO_WORKSPACE),
+            (Some(_), None) if self.missing_folder => Some(WRITE_CARDS_NO_FOLDER),
+            (Some(_), None) => None,
+        }
+    }
+
+    /// Whether saving would write the file: the switch differs from the
+    /// value in effect. A vault whose switch is never changed never gets a
+    /// new file to sync.
+    pub fn dirty(&self) -> bool {
+        self.enabled() && self.write_cards != self.saved
+    }
+
+    /// Writes the switch through core when the draft is dirty. Then the new
+    /// value is the value in effect. `true` when it wrote. On an error the
+    /// edit stays, so the user can try again.
+    pub fn save(&mut self) -> Result<bool, kimun_core::error::FSError> {
+        let Some(workspace) = self.workspace.as_ref().filter(|_| self.dirty()) else {
+            return Ok(false);
+        };
+        kimun_core::write_write_cards(workspace, self.write_cards)?;
+        self.saved = self.write_cards;
+        Ok(true)
+    }
 }
 
 // ── Themes ───────────────────────────────────────────────────────────────────

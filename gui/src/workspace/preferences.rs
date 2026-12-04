@@ -24,7 +24,8 @@
 //! declaration to the vault, outside the draft.
 //!
 //! **AI provider** ([`llm`]) edits a draft like Editor, but of its own file,
-//! `llm.toml`: Save writes it first, then the settings.
+//! `llm.toml`, with the API key, and of the open vault's card switch
+//! (`.kimun/retrieval.toml`): Save writes both first, then the settings.
 //!
 //! **Remote images** ([`remote_images`]) acts at once too: a removed host is
 //! written as it is removed, and the image cache is emptied as asked.
@@ -498,12 +499,11 @@ impl PreferencesView {
             )
             .searchable(true)
         });
-        let llm_path = settings
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .llm_path
-            .clone();
-        let (llm, llm_subscriptions) = llm::LlmPane::new(llm_path, window, cx);
+        let (llm_path, vault) = {
+            let s = settings.read().unwrap_or_else(|e| e.into_inner());
+            (s.llm_path.clone(), llm::named_vault(&s))
+        };
+        let (llm, llm_subscriptions) = llm::LlmPane::new(llm_path, vault.clone(), window, cx);
         let mut subscriptions = vec![
             cx.subscribe(
                 &font_family,
@@ -529,7 +529,7 @@ impl PreferencesView {
                 let s = read.read().unwrap_or_else(|e| e.into_inner());
                 // The desktop app has no nvim engine: not offered.
                 let model = PreferencesModel::new(&s).without_backend(EditorBackendSetting::Nvim);
-                (model, read_llm())
+                (model, read_llm(), llm::read_retrieval(vault))
             })
             .await;
             this.update_in(cx, |view, window, cx| view.loaded(model, window, cx))
@@ -579,14 +579,22 @@ impl PreferencesView {
 
     fn loaded(
         &mut self,
-        model: Result<(PreferencesModel, kimun_notes::logic::preferences::LlmDraft), String>,
+        model: Result<
+            (
+                PreferencesModel,
+                kimun_notes::logic::preferences::LlmDraft,
+                llm::RetrievalRead,
+            ),
+            String,
+        >,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self._load = None;
         match model {
-            Ok((model, llm)) => {
+            Ok((model, llm, retrieval)) => {
                 self.llm_loaded(llm, window, cx);
+                self.llm_retrieval_loaded(retrieval, cx);
                 self.theme_scroll
                     .scroll_to_item(model.theme_idx, ScrollStrategy::Nearest);
                 self.model = Some(model);
@@ -959,12 +967,26 @@ impl PreferencesView {
             self.confirm = Some(Discard { close_window });
             window.focus(&self.focus, cx);
         } else {
+            self.leave(close_window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Close the view without saving, back to the window's theme. When an
+    /// earlier save wrote `llm.toml` and then failed, the workspace is
+    /// entered again instead, so Ask reads the new file. A window that
+    /// closes needs no reopen.
+    fn leave(&mut self, close_window: bool, cx: &mut Context<Self>) {
+        let theme = self.original.clone();
+        if self.llm.reopen_owed && !close_window {
+            self.llm.reopen_owed = false;
+            cx.emit(PreferencesEvent::Reopen { theme });
+        } else {
             cx.emit(PreferencesEvent::Close {
-                theme: self.original.clone(),
+                theme,
                 close_window,
             });
         }
-        cx.notify();
     }
 
     /// The window's close asked: true when it may close now (nothing to
@@ -989,10 +1011,7 @@ impl PreferencesView {
     /// closes (and the window, when it was its close that asked).
     pub(crate) fn discard(&mut self, cx: &mut Context<Self>) {
         if let Some(Discard { close_window }) = self.confirm.take() {
-            cx.emit(PreferencesEvent::Close {
-                theme: self.original.clone(),
-                close_window,
-            });
+            self.leave(close_window, cx);
         }
         cx.notify();
     }
@@ -1061,10 +1080,15 @@ impl PreferencesView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // The AI provider first ([`llm`]): a changed one reopens the
-        // workspace, so Ask reads the new file.
+        // The AI provider first ([`llm`]): a changed one, or a changed key,
+        // reopens the workspace, so Ask reads the new file. The card switch
+        // next, in the same job: a change to it alone does not reopen, since
+        // the agent reads it at the start of each question.
         let llm_job = self.llm_save_job();
-        let reopen = reopen || llm_job.is_some();
+        let cards_job = self.llm_cards_save_job();
+        // A provider written by an earlier save that failed later still owes
+        // its reopen.
+        let reopen = reopen || llm_job.is_some() || self.llm.reopen_owed;
         let store = self.store.clone();
         let settings = self.settings.clone();
         self.saving = Some(cx.spawn_in(window, async move |this, cx| {
@@ -1079,11 +1103,33 @@ impl PreferencesView {
                 .and_then(|r| r),
                 None => Ok(None),
             };
-            let written = match llm_written {
+            let mut drafts_written = match llm_written {
                 Ok(saved) => {
                     if let Some(draft) = saved {
-                        this.update(cx, |view, _| view.llm.draft = Some(draft)).ok();
+                        this.update_in(cx, |view, window, cx| view.llm_saved(draft, window, cx))
+                            .ok();
                     }
+                    Ok(())
+                }
+                Err(e) => Err(e),
+            };
+            if drafts_written.is_ok()
+                && let Some(mut cards) = cards_job
+            {
+                let cards_written =
+                    blocking(move || cards.save().map(|_| cards).map_err(|e| e.to_string()))
+                        .await
+                        .and_then(|r| r);
+                match cards_written {
+                    Ok(cards) => {
+                        this.update(cx, |view, cx| view.llm_cards_saved(cards, cx))
+                            .ok();
+                    }
+                    Err(e) => drafts_written = Err(e),
+                }
+            }
+            let written = match drafts_written {
+                Ok(()) => {
                     reopen::write_settings(store, settings, move |s| {
                         model.apply(s);
                         if indexed {
@@ -1115,6 +1161,7 @@ impl PreferencesView {
             // The shared settings took the draft in the write.
             (Ok(()), Some(_)) => {
                 self.dirty.set(None);
+                self.llm.reopen_owed = false;
                 // The saved family is the one just written: read once per
                 // save, so an old "(not installed)" entry goes.
                 self.saved_font_family = self.initial().gui.editor_font_family();
@@ -2375,6 +2422,12 @@ impl Render for PreferencesView {
         if self.section == Section::Wiki {
             // A workspace change names another vault: read it.
             self.wiki_follow_vault(window, cx);
+        }
+        if self.section == Section::Llm {
+            // A workspace change names another vault: read its card switch.
+            // The key field's placeholder follows the draft.
+            self.llm_follow_vault(cx);
+            self.llm_sync_key(window, cx);
         }
         let t = theme::current(cx);
         let narrow = window.viewport_size().width < window.rem_size() * NARROW_REMS;

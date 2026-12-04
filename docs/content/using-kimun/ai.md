@@ -102,15 +102,24 @@ Ask talks to an AI provider directly. Set the provider in one of two ways:
 - Open Preferences and go to **AI provider**. Choose the provider and type the model name.
 - Run `kimun llm set --provider anthropic --model <model>` in a terminal.
 
-Then give Kimün your API key. An API key is the secret that the provider gives you. Run this command and type the key at the prompt. The key does not show while you type:
+Then give Kimün your API key. An API key is the secret that the provider gives you. You can set it in two ways:
 
-```sh
-kimun llm key
-```
+- In Preferences, under **AI provider**, type the key in the **API key** field and press Save. In both apps, you can paste the key. It shows as dots in the desktop app and as asterisks (`*`) in the terminal app. In the desktop app, the button at the end of the field shows the key that you typed. It never shows a saved key.
+- In a terminal, run `kimun llm key` and type the key at the prompt. The key does not show while you type.
 
-Preferences never shows the key. It shows only where the key comes from: `key: from file`, `key: from ANTHROPIC_API_KEY`, or `key: not set`.
+A first-time user can choose the provider, type the model and type the key, then press Save once. A typed key needs a model first. Until you type a model, the key does not count as a change, and the field says `Type a model first.`
 
-When you change the provider or the base URL, Kimün removes the stored key from the file, so the key never goes to another host. Give the key again with `kimun llm key`. A change of the model keeps the key.
+The **API key** field never shows a stored key. If a key is saved, the field says `A key is saved. Type to replace it.` If you leave the field empty, Kimün keeps the saved key. To delete the saved key, press **Remove key**. The key line then reads `key: will be removed`, and Save deletes the key. Press **Undo remove** to keep it.
+
+Under the field, Preferences shows where the key comes from: `key: from file`, `key: from ANTHROPIC_API_KEY`, or `key: not set`.
+
+After you press Save, the next question in Ask uses the new key. You do not need to restart the app.
+
+If the environment variable of the provider is set, it overrides the saved key. Preferences then shows a line such as `ANTHROPIC_API_KEY is set and overrides the key saved here.` You can still save a key. If you remove the variable later, Kimün uses the saved key.
+
+If you set a `base_url` for another host, Kimün never sends the environment variable to that host. Kimün then uses the saved key, and Preferences does not show the override line.
+
+When you change the provider or the base URL, Kimün removes the stored key from the file, so the key never goes to another host. If you type a new key in the same Save, Kimün keeps the new key. If you type no key, give the key again. A change of the model keeps the key.
 
 Kimün can use these providers:
 
@@ -122,7 +131,7 @@ Kimün can use these providers:
 | Mistral | `mistral` | `MISTRAL_API_KEY` |
 | OpenRouter | `openrouter` | `OPENROUTER_API_KEY` |
 
-If the environment variable is set, Kimün uses it instead of the key in the file. If `llm.toml` sets a base URL, Kimün does not use the environment variable, because the requests go to another host. Kimün then uses only the key in the file.
+If the environment variable is set, Kimün uses it instead of the key in the file. If `llm.toml` sets a base URL for another host, Kimün does not use the environment variable, because the requests go to that host. Kimün then uses only the key in the file.
 
 To use a local model, choose `openai` and set a base URL. The base URL is the address of a local program that works like OpenAI, for example Ollama:
 
@@ -142,13 +151,21 @@ Ask sends your question to the provider you chose. It also sends the text of the
 
 While Ask reads a note, it can write a card for it. A card is a short summary of the note, with keywords and questions. Cards help search find a note by meaning. Kimün saves each card as a file in the folder `.kimun/cards/` of your vault. These files sync with your vault. If you keep the vault in git, they show up in git. When you rename, move or delete a note in Kimün, its card moves or goes away with it. When a note changes after Ask wrote its card, Ask writes a new card the next time it reads the note. If you move or delete notes outside Kimün, the next time Kimün opens the vault, or when you run `kimun workspace reindex`, each card goes back to its note or is removed 7 days after it reached this computer. A computer that does not see a note, for example because of a partial sync, removes the card of that note, and the removal syncs to your other computers. Ask then writes the card again.
 
-To stop Ask from writing cards, create the file `.kimun/retrieval.toml` in your vault with this line:
+To stop Ask from writing cards, clear the checkbox **Write retrieval cards during Ask** in Preferences, under **AI provider**, and press Save. The checkbox is on until you clear it. The setting is for the open vault. If no workspace is open, or the folder of the workspace does not exist, the checkbox is disabled and you cannot change it. If you change the current workspace in Preferences before you press Save, Kimün drops the change to the checkbox and tells you so. Set the checkbox again for the new workspace.
+
+Kimün saves the setting in `.kimun/retrieval.toml` in your vault, so it applies on every computer that syncs the vault. The next question uses it. You do not need to reopen the workspace.
+
+Each card adds output tokens to a question, because Ask writes the card with the provider. If you want fewer tokens, turn cards off. Without new cards, search has no card words to find a note by meaning.
+
+If you edit the file yourself, put this line in `.kimun/retrieval.toml`:
 
 ```toml
 write_cards = false
 ```
 
-The cards that exist stay, and search still uses them.
+If the file has an error, Preferences shows the error and disables the checkbox. Kimün does not write over the file. While Ask cannot read the file, it writes no cards.
+
+When you turn cards off, the cards that exist stay, and search still uses them.
 
 ### Search by meaning
 

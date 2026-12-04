@@ -11,6 +11,11 @@
 //!
 //! `handle_key` returns [`InputOutcome`] so callers can branch on Submit /
 //! Cancel / textual mutation without re-matching the raw key.
+//!
+//! A masked input ([`SingleLineInput::masked`]) draws one `*` per character
+//! instead of the value, for a secret such as an API key. Editing is the
+//! same. Only the drawing changes, and the scroll and the caret follow the
+//! `*` text.
 
 use ratatui::Frame;
 use ratatui::crossterm::event::KeyEvent;
@@ -22,6 +27,9 @@ use crate::logic::editor::line_field::{FieldOutcome, LineField};
 
 /// Outcome of [`SingleLineInput::handle_key`] — the logic field's outcome.
 pub type InputOutcome = FieldOutcome;
+
+/// The character a masked input draws for each character of its value.
+pub const MASK_CHAR: char = '*';
 
 /// The terminal drawing state of one line field: the horizontal scroll that
 /// keeps the caret visible, and where the caret was last placed.
@@ -63,14 +71,44 @@ impl FieldView {
             width: rect.width.saturating_sub(value_offset_x),
             ..rect
         };
-        let scroll_x = self.scroll_into_view(field, inner.width);
+        let total = field.display_width();
+        let cursor_col = field.cursor_display_col();
+        let scroll_x = self.scroll_into_view(total, cursor_col, inner.width);
         f.render_widget(
             Paragraph::new(field.value())
                 .style(style)
                 .scroll((0, scroll_x)),
             inner,
         );
-        self.place_caret(f, field, inner, focused);
+        self.place_caret(f, cursor_col, inner, focused);
+    }
+
+    /// Like [`Self::render`], but draws one [`MASK_CHAR`] per character of
+    /// the value, never the value itself. The `*` is one column wide, so the
+    /// scroll and the caret count characters, not the value's own widths.
+    pub fn render_masked(
+        &mut self,
+        f: &mut Frame,
+        field: &LineField,
+        rect: Rect,
+        style: Style,
+        value_offset_x: u16,
+        focused: bool,
+    ) {
+        let inner = Rect {
+            x: rect.x.saturating_add(value_offset_x),
+            width: rect.width.saturating_sub(value_offset_x),
+            ..rect
+        };
+        let total = field.value().chars().count();
+        let cursor_col = field.cursor_char_offset();
+        let scroll_x = self.scroll_into_view(total, cursor_col, inner.width);
+        let mask: String = std::iter::repeat_n(MASK_CHAR, total).collect();
+        f.render_widget(
+            Paragraph::new(mask).style(style).scroll((0, scroll_x)),
+            inner,
+        );
+        self.place_caret(f, cursor_col, inner, focused);
     }
 
     /// Like [`Self::render`], but with a pre-styled line (e.g. the query
@@ -86,19 +124,21 @@ impl FieldView {
         base_style: Style,
         focused: bool,
     ) {
-        let scroll_x = self.scroll_into_view(field, rect.width);
+        let cursor_col = field.cursor_display_col();
+        let scroll_x = self.scroll_into_view(field.display_width(), cursor_col, rect.width);
         f.render_widget(
             Paragraph::new(line).style(base_style).scroll((0, scroll_x)),
             rect,
         );
-        self.place_caret(f, field, rect, focused);
+        self.place_caret(f, cursor_col, rect, focused);
     }
 
-    /// Adjust the horizontal scroll so the caret falls inside a window of
+    /// Adjust the horizontal scroll so the caret, at display column
+    /// `cursor_col` of a text `total` columns wide, falls inside a window of
     /// `width` display columns, and return the resulting offset. Scrolls only
     /// when the caret crosses a window edge, so cursor movement inside the
     /// window leaves the text in place.
-    fn scroll_into_view(&mut self, field: &LineField, width: u16) -> u16 {
+    fn scroll_into_view(&mut self, total: usize, cursor_col: usize, width: u16) -> u16 {
         if width == 0 {
             self.scroll_x = 0;
             return 0;
@@ -106,10 +146,10 @@ impl FieldView {
         // The caret can sit one column past the last char, so the maximum
         // useful offset keeps that extra cell — not just the last char —
         // inside the window. Also clamps stale offsets after the value shrank.
-        let total = u16::try_from(field.display_width()).unwrap_or(u16::MAX);
+        let total = u16::try_from(total).unwrap_or(u16::MAX);
         let max_scroll = total.saturating_add(1).saturating_sub(width);
         self.scroll_x = self.scroll_x.min(max_scroll);
-        let cursor_col = u16::try_from(field.cursor_display_col()).unwrap_or(u16::MAX);
+        let cursor_col = u16::try_from(cursor_col).unwrap_or(u16::MAX);
         if cursor_col < self.scroll_x {
             self.scroll_x = cursor_col;
         } else if cursor_col >= self.scroll_x.saturating_add(width) {
@@ -118,13 +158,14 @@ impl FieldView {
         self.scroll_x
     }
 
-    /// Shared caret placement for both render paths.
-    fn place_caret(&mut self, f: &mut Frame, field: &LineField, inner: Rect, focused: bool) {
+    /// Shared caret placement for every render path. `cursor_col` is the
+    /// caret's display column in the drawn text.
+    fn place_caret(&mut self, f: &mut Frame, cursor_col: usize, inner: Rect, focused: bool) {
         self.last_caret_pos = None;
         if focused {
             let caret_x = inner
                 .x
-                .saturating_add((field.cursor_display_col() as u16).saturating_sub(self.scroll_x))
+                .saturating_add((cursor_col as u16).saturating_sub(self.scroll_x))
                 .min(inner.x + inner.width.saturating_sub(1));
             f.set_cursor_position(Position {
                 x: caret_x,
@@ -139,6 +180,8 @@ impl FieldView {
 pub struct SingleLineInput {
     field: LineField,
     view: FieldView,
+    /// Draw one [`MASK_CHAR`] per character instead of the value.
+    masked: bool,
 }
 
 impl SingleLineInput {
@@ -149,7 +192,18 @@ impl SingleLineInput {
     pub fn with_value(value: impl Into<String>) -> Self {
         Self {
             field: LineField::with_value(value),
-            view: FieldView::default(),
+            ..Self::default()
+        }
+    }
+
+    /// An empty input that draws one [`MASK_CHAR`] per character, for a
+    /// secret. No render path draws its value: [`Self::render`] and
+    /// [`Self::render_line`] both draw the mask, and `render_line` ignores
+    /// the styled line it is given.
+    pub fn masked() -> Self {
+        Self {
+            masked: true,
+            ..Self::default()
         }
     }
 
@@ -235,6 +289,7 @@ impl SingleLineInput {
     }
 
     /// Render the value text at `rect` using `style` ([`FieldView::render`]).
+    /// A masked input draws its `*` text instead ([`FieldView::render_masked`]).
     pub fn render(
         &mut self,
         f: &mut Frame,
@@ -243,11 +298,18 @@ impl SingleLineInput {
         value_offset_x: u16,
         focused: bool,
     ) {
-        self.view
-            .render(f, &self.field, rect, style, value_offset_x, focused);
+        if self.masked {
+            self.view
+                .render_masked(f, &self.field, rect, style, value_offset_x, focused);
+        } else {
+            self.view
+                .render(f, &self.field, rect, style, value_offset_x, focused);
+        }
     }
 
-    /// Render a pre-styled line ([`FieldView::render_line`]).
+    /// Render a pre-styled line ([`FieldView::render_line`]). A masked input
+    /// ignores `line`, which holds the value, and draws its `*` text instead
+    /// over the whole `rect`.
     pub fn render_line(
         &mut self,
         f: &mut Frame,
@@ -256,8 +318,13 @@ impl SingleLineInput {
         base_style: Style,
         focused: bool,
     ) {
-        self.view
-            .render_line(f, &self.field, rect, line, base_style, focused);
+        if self.masked {
+            self.view
+                .render_masked(f, &self.field, rect, base_style, 0, focused);
+        } else {
+            self.view
+                .render_line(f, &self.field, rect, line, base_style, focused);
+        }
     }
 }
 
@@ -480,6 +547,49 @@ mod tests {
             let (t, caret) = draw(&mut i, 10);
             assert_eq!(row(&t, 10), "abcdefghij");
             assert_eq!(caret, Some((0, 0)));
+        }
+
+        #[test]
+        fn masked_draws_one_dot_per_char_never_the_value() {
+            let mut i = SingleLineInput::masked();
+            for c in "sk-あ1".chars() {
+                i.handle_key(&k(KeyCode::Char(c)));
+            }
+            assert_eq!(i.value(), "sk-あ1", "editing is the same");
+            let (t, caret) = draw(&mut i, 10);
+            // The wide char is one `*`, so the caret sits after 5 columns.
+            assert_eq!(row(&t, 10), "*****     ");
+            assert_eq!(caret, Some((5, 0)));
+        }
+
+        #[test]
+        fn masked_ignores_a_styled_line_and_draws_dots() {
+            let mut i = SingleLineInput::masked();
+            i.insert_str("sk-1");
+            let mut t = Terminal::new(TestBackend::new(10, 1)).unwrap();
+            t.draw(|f| {
+                let line = ratatui::text::Line::from("sk-1");
+                i.render_line(f, Rect::new(0, 0, 10, 1), line, Style::default(), true);
+            })
+            .unwrap();
+            assert_eq!(row(&t, 10), "****      ");
+        }
+
+        #[test]
+        fn masked_scrolls_and_moves_the_caret_on_the_dots() {
+            let mut i = SingleLineInput::masked();
+            i.insert_str("あいうえおかきくけこさしすせそ");
+            let (t, caret) = draw(&mut i, 10);
+            // 15 dots in 10 columns, caret at the end: scrolled by 6.
+            assert_eq!(row(&t, 10), "********* ");
+            assert_eq!(caret, Some((9, 0)));
+            i.handle_key(&k(KeyCode::Home));
+            let (t, caret) = draw(&mut i, 10);
+            assert_eq!(row(&t, 10), "**********");
+            assert_eq!(caret, Some((0, 0)));
+            i.handle_key(&k(KeyCode::Right));
+            let (_, caret) = draw(&mut i, 10);
+            assert_eq!(caret, Some((1, 0)));
         }
 
         #[test]

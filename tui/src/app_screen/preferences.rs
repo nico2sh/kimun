@@ -30,7 +30,7 @@ use crate::components::preferences::workspaces_section::{
 };
 use crate::logic::message::{AppMessage, AppTx};
 use crate::logic::preferences::{
-    self as prefs, LlmDraft, PreferencesModel, SavePlan, WorkspaceError,
+    self as prefs, LlmDraft, PreferencesModel, RetrievalDraft, SavePlan, WorkspaceError,
 };
 use crate::logic::startup::IndexOutcome;
 use crate::settings::AppSettings;
@@ -109,6 +109,12 @@ pub struct PreferencesScreen {
     /// The AI provider (`llm.toml`): its own file, so its draft sits beside
     /// the model and is saved with the settings (`do_save`).
     llm: LlmDraft,
+    /// The card switch of the current workspace (`.kimun/retrieval.toml`),
+    /// drawn in the AI provider section and saved with the settings.
+    retrieval: RetrievalDraft,
+    /// The workspace `retrieval` was read for. Entering the AI provider
+    /// section reads the switch again when the current workspace changed.
+    retrieval_workspace: Option<kimun_core::system::SystemPath>,
     llm_section: LlmSection,
     wiki_section: WikiSection,
     pub overlay: Overlay,
@@ -152,6 +158,8 @@ impl PreferencesScreen {
         let initial_settings = s.clone();
         let workspaces_section = WorkspacesSection::new(&s);
         let llm = LlmDraft::load_from(s.llm_path.as_ref());
+        let retrieval_workspace = s.resolve_workspace_path();
+        let retrieval = RetrievalDraft::load_for(retrieval_workspace.as_ref());
         drop(s);
         Self {
             appearance_section: AppearanceSection::new(),
@@ -163,6 +171,8 @@ impl PreferencesScreen {
             editor_section: EditorSection::new(),
             llm_section: LlmSection::new(&llm),
             llm,
+            retrieval,
+            retrieval_workspace,
             wiki_section: WikiSection::new(),
             settings,
             initial_settings,
@@ -208,10 +218,12 @@ impl PreferencesScreen {
         s
     }
 
-    /// Whether anything would be saved: the settings or the AI provider.
+    /// Whether anything would be saved: the settings, the AI provider or
+    /// the card switch.
     fn changed(&self) -> bool {
         *self.settings.read().expect("settings lock poisoned") != self.initial_settings
             || self.llm.dirty()
+            || self.retrieval.dirty()
     }
 
     fn do_save(&mut self, tx: &AppTx) {
@@ -224,9 +236,21 @@ impl PreferencesScreen {
             .expect("settings lock poisoned")
             .llm_path
             .clone();
-        if let Some(path) = llm_path
-            && let Err(e) = self.llm.save_to(&path)
-        {
+        if let Some(path) = llm_path {
+            match self.llm.save_to(&path) {
+                // The draft keeps the saved key again, so the typed key
+                // leaves the field.
+                Ok(true) => self.llm_section.clear_key(),
+                Ok(false) => {}
+                Err(e) => {
+                    IndexOutcome::Failed(e.to_string()).send(tx);
+                    return;
+                }
+            }
+        }
+        // The card switch next: core writes it into the vault, and the agent
+        // reads it at the start of each question.
+        if let Err(e) = self.retrieval.save() {
             IndexOutcome::Failed(e.to_string()).send(tx);
             return;
         }
@@ -343,6 +367,27 @@ impl PreferencesScreen {
         if section == PreferencesSection::Wiki && was != section {
             let target = self.wiki_target();
             self.wiki_section.enter(target, tx);
+        }
+        if section == PreferencesSection::Llm && was != section {
+            self.reload_retrieval_if_moved();
+        }
+    }
+
+    /// Reads the card switch again when the current workspace is no longer
+    /// the one it was read for, so the section never shows or saves another
+    /// vault's switch. An unsaved edit of the old vault's switch is dropped,
+    /// and the row says so.
+    fn reload_retrieval_if_moved(&mut self) {
+        let current = self
+            .settings
+            .read()
+            .expect("settings lock poisoned")
+            .resolve_workspace_path();
+        if current != self.retrieval_workspace {
+            let dropped = self.retrieval.dirty();
+            self.retrieval = RetrievalDraft::load_for(current.as_ref());
+            self.retrieval.set_dropped_edit(dropped);
+            self.retrieval_workspace = current;
         }
     }
 
@@ -695,6 +740,15 @@ impl AppScreen for PreferencesScreen {
             }
         }
 
+        // A paste goes to the AI provider section's fields, so a pasted key
+        // reaches the masked key field. No other section takes a paste.
+        if let InputEvent::Paste(text) = event {
+            if self.focus == PreferencesFocus::Content && self.section == PreferencesSection::Llm {
+                return self.llm_section.handle_paste(text, &mut self.llm);
+            }
+            return EventState::NotConsumed;
+        }
+
         // No active overlay — handle global keys.
         let InputEvent::Key(key) = event else {
             return EventState::NotConsumed;
@@ -886,9 +940,11 @@ impl AppScreen for PreferencesScreen {
                             self.sync_section();
                             r
                         }
-                        PreferencesSection::Llm => {
-                            self.llm_section.handle_input(&app_event, &mut self.llm)
-                        }
+                        PreferencesSection::Llm => self.llm_section.handle_input(
+                            &app_event,
+                            &mut self.llm,
+                            &mut self.retrieval,
+                        ),
                         PreferencesSection::Wiki => self.wiki_section.handle_input(&app_event, tx),
                     }
                 }
@@ -1084,10 +1140,14 @@ impl AppScreen for PreferencesScreen {
                 self.editor_section
                     .render(f, cols[1], &theme, content_focused, &self.model)
             }
-            PreferencesSection::Llm => {
-                self.llm_section
-                    .render(f, cols[1], &theme, content_focused, &self.llm)
-            }
+            PreferencesSection::Llm => self.llm_section.render(
+                f,
+                cols[1],
+                &theme,
+                content_focused,
+                &self.llm,
+                &self.retrieval,
+            ),
             PreferencesSection::Wiki => {
                 self.wiki_section
                     .render(f, cols[1], &theme, content_focused)
@@ -1409,6 +1469,260 @@ mod settings_screen_tests {
         screen.handle_input(&key(KeyCode::Esc), &tx);
         assert!(matches!(screen.overlay, Overlay::ConfirmSave { .. }));
         assert!(rx.try_recv().is_err(), "nothing closed or saved yet");
+    }
+
+    /// A screen on temp files only: the config, `llm.toml`, and a vault
+    /// named `main` that is the current workspace.
+    fn screen_on_temp_files(dir: &tempfile::TempDir) -> PreferencesScreen {
+        let vault = dir.path().join("vault");
+        std::fs::create_dir_all(&vault).unwrap();
+        let mut settings = AppSettings::default();
+        settings.config_file = Some(dir.path().join("config.toml"));
+        settings.llm_path = Some(
+            kimun_core::system::SystemPath::try_absolute(dir.path().join("llm.toml")).unwrap(),
+        );
+        let mut wc = crate::settings::workspace_config::WorkspaceConfig::new_empty();
+        wc.add_workspace("main".to_string(), vault).unwrap();
+        settings.workspace_config = Some(wc);
+        let mut screen = PreferencesScreen::new(Arc::new(RwLock::new(settings)));
+        screen.section = PreferencesSection::Llm;
+        screen.focus = PreferencesFocus::Content;
+        screen
+    }
+
+    #[tokio::test]
+    async fn the_card_checkbox_alone_makes_the_screen_dirty() {
+        let (tx, _rx) = unbounded_channel();
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut screen = screen_on_temp_files(&dir);
+        assert!(screen.retrieval.enabled());
+        assert!(!screen.changed());
+        // Up from the provider row wraps to the card row.
+        screen.handle_input(&key(KeyCode::Up), &tx);
+        screen.handle_input(&key(KeyCode::Char(' ')), &tx);
+        assert!(!screen.retrieval.write_cards());
+        assert!(screen.changed());
+        screen.handle_input(&key(KeyCode::Esc), &tx);
+        assert!(matches!(screen.overlay, Overlay::ConfirmSave { .. }));
+    }
+
+    #[tokio::test]
+    async fn entering_the_section_reads_the_switch_of_the_current_workspace() {
+        let (tx, _rx) = unbounded_channel();
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut screen = screen_on_temp_files(&dir);
+        let other = tempfile::TempDir::new().unwrap();
+        {
+            let mut s = screen.settings.write().unwrap();
+            let wc = s.workspace_config.as_mut().unwrap();
+            wc.add_workspace("other".to_string(), other.path().to_path_buf())
+                .unwrap();
+            wc.global.current_workspace = "other".to_string();
+        }
+        screen.goto(PreferencesSection::Editor, &tx);
+        screen.goto(PreferencesSection::Llm, &tx);
+        let expected = kimun_core::system::SystemPath::try_absolute(other.path()).unwrap();
+        assert_eq!(screen.retrieval_workspace, Some(expected));
+    }
+
+    /// A card change made for one vault is dropped when the workspace
+    /// changes inside Preferences before Save, and the row says so. The
+    /// next change of the switch takes the notice away.
+    #[tokio::test]
+    async fn a_dropped_card_change_says_so() {
+        let (tx, _rx) = unbounded_channel();
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut screen = screen_on_temp_files(&dir);
+        screen.handle_input(&key(KeyCode::Up), &tx);
+        screen.handle_input(&key(KeyCode::Char(' ')), &tx);
+        assert!(screen.retrieval.dirty());
+        assert_eq!(screen.retrieval.notice(), None);
+        let other = tempfile::TempDir::new().unwrap();
+        {
+            let mut s = screen.settings.write().unwrap();
+            let wc = s.workspace_config.as_mut().unwrap();
+            wc.add_workspace("other".to_string(), other.path().to_path_buf())
+                .unwrap();
+            wc.global.current_workspace = "other".to_string();
+        }
+        screen.goto(PreferencesSection::Editor, &tx);
+        screen.goto(PreferencesSection::Llm, &tx);
+        assert!(!screen.retrieval.dirty(), "the change is dropped");
+        assert_eq!(screen.retrieval.notice(), Some(prefs::WRITE_CARDS_DROPPED));
+        let flat = drawn(&mut screen);
+        assert!(flat.contains("unsaved change to this switch"), "{flat}");
+        // A vault change with nothing unsaved says nothing.
+        {
+            let mut s = screen.settings.write().unwrap();
+            let wc = s.workspace_config.as_mut().unwrap();
+            wc.global.current_workspace = "main".to_string();
+        }
+        screen.goto(PreferencesSection::Editor, &tx);
+        screen.goto(PreferencesSection::Llm, &tx);
+        assert_eq!(screen.retrieval.notice(), None);
+    }
+
+    #[tokio::test]
+    async fn a_paste_reaches_the_key_field_through_the_screen() {
+        let (tx, _rx) = unbounded_channel();
+        let mut screen = make_screen();
+        screen.section = PreferencesSection::Llm;
+        screen.focus = PreferencesFocus::Content;
+        // The model field: type a model, then move to the key field.
+        screen.handle_input(&key(KeyCode::Down), &tx);
+        screen.handle_input(&key(KeyCode::Char('m')), &tx);
+        screen.handle_input(&key(KeyCode::Down), &tx);
+        let r = screen.handle_input(&InputEvent::Paste("sk-1\n".into()), &tx);
+        assert_eq!(r, EventState::Consumed);
+        assert!(screen.llm.dirty());
+        assert!(screen.changed());
+    }
+
+    #[tokio::test]
+    async fn save_writes_the_key_and_the_card_switch() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let (tx, mut rx) = unbounded_channel();
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut screen = screen_on_temp_files(&dir);
+        // Model, then the key field, then the card row (no saved key, so no
+        // "Remove key" row).
+        screen.handle_input(&key(KeyCode::Down), &tx);
+        screen.handle_input(&key(KeyCode::Char('m')), &tx);
+        screen.handle_input(&key(KeyCode::Down), &tx);
+        for c in "sk-1".chars() {
+            screen.handle_input(&key(KeyCode::Char(c)), &tx);
+        }
+        screen.handle_input(&key(KeyCode::Down), &tx);
+        screen.handle_input(&key(KeyCode::Char(' ')), &tx);
+        assert!(screen.changed());
+
+        screen.do_save(&tx);
+        assert!(matches!(rx.try_recv(), Ok(AppMessage::PreferencesSaved)));
+        let llm_path = screen.settings.read().unwrap().llm_path.clone().unwrap();
+        let view = crate::agent::config::load_file_at(&llm_path)
+            .unwrap()
+            .expect("llm.toml written");
+        assert_eq!(view.fields.model, "m");
+        assert!(view.has_file_key, "the key went into the same write");
+        let vault = kimun_core::system::SystemPath::try_absolute(dir.path().join("vault")).unwrap();
+        assert!(
+            !kimun_core::read_retrieval_settings_blocking(&vault)
+                .unwrap()
+                .write_cards
+        );
+        assert!(!screen.changed());
+
+        // The typed key left the field.
+        let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
+        terminal.draw(|f| screen.render(f)).unwrap();
+        let flat: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            !flat.contains(crate::components::single_line_input::MASK_CHAR),
+            "{flat}"
+        );
+        assert!(flat.contains(prefs::KEY_PLACEHOLDER_SAVED), "{flat}");
+    }
+
+    /// Make the card switch's write fail: a folder sits where
+    /// `.kimun/retrieval.toml` goes, so core cannot read or replace it.
+    fn block_card_write(dir: &tempfile::TempDir) -> PathBuf {
+        let blocker = dir
+            .path()
+            .join("vault")
+            .join(".kimun")
+            .join("retrieval.toml");
+        std::fs::create_dir_all(&blocker).unwrap();
+        blocker
+    }
+
+    /// The screen drawn, as one string.
+    fn drawn(screen: &mut PreferencesScreen) -> String {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
+        terminal.draw(|f| screen.render(f)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    }
+
+    /// A Save that writes `llm.toml` and then fails on the card switch shows
+    /// the error, writes no settings and keeps the screen open. The typed key
+    /// is saved, so its field is cleared. The card change stays: Esc asks
+    /// to save it, and Discard closes, which opens a new editor that reads
+    /// the new `llm.toml`. A retried Save writes the card change.
+    #[tokio::test]
+    async fn a_failed_card_write_after_the_key_shows_the_error_and_keeps_the_edit() {
+        use crate::components::single_line_input::MASK_CHAR;
+        let (tx, mut rx) = unbounded_channel();
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut screen = screen_on_temp_files(&dir);
+        screen.handle_input(&key(KeyCode::Down), &tx);
+        screen.handle_input(&key(KeyCode::Char('m')), &tx);
+        screen.handle_input(&key(KeyCode::Down), &tx);
+        for c in "sk-1".chars() {
+            screen.handle_input(&key(KeyCode::Char(c)), &tx);
+        }
+        screen.handle_input(&key(KeyCode::Down), &tx);
+        screen.handle_input(&key(KeyCode::Char(' ')), &tx);
+        let blocker = block_card_write(&dir);
+
+        screen.do_save(&tx);
+        let msg = rx.try_recv().expect("the failure is reported");
+        assert!(rx.try_recv().is_err(), "no PreferencesSaved");
+        screen.handle_app_message(msg, &tx).await;
+        assert!(matches!(
+            screen.overlay,
+            Overlay::IndexingProgress(IndexingProgressState::Failed(_))
+        ));
+        assert!(
+            !dir.path().join("config.toml").exists(),
+            "the settings are not written"
+        );
+        let llm_path = screen.settings.read().unwrap().llm_path.clone().unwrap();
+        let view = crate::agent::config::load_file_at(&llm_path)
+            .unwrap()
+            .expect("llm.toml written");
+        assert!(view.has_file_key);
+        assert!(!screen.llm.dirty());
+        assert!(screen.retrieval.dirty(), "the card change stays");
+        screen.handle_input(&key(KeyCode::Esc), &tx);
+        assert!(matches!(screen.overlay, Overlay::None));
+        let flat = drawn(&mut screen);
+        assert!(
+            !flat.contains(MASK_CHAR),
+            "the key field is cleared: {flat}"
+        );
+        assert!(flat.contains(prefs::KEY_PLACEHOLDER_SAVED), "{flat}");
+
+        // Esc asks, Discard closes: the app opens a new editor on close.
+        screen.handle_input(&key(KeyCode::Esc), &tx);
+        assert!(matches!(screen.overlay, Overlay::ConfirmSave { .. }));
+        screen.handle_input(&key(KeyCode::Right), &tx);
+        screen.handle_input(&key(KeyCode::Enter), &tx);
+        assert!(matches!(rx.try_recv(), Ok(AppMessage::ClosePreferences)));
+
+        // A retry instead writes the card change and saves.
+        std::fs::remove_dir(&blocker).unwrap();
+        screen.do_save(&tx);
+        assert!(matches!(rx.try_recv(), Ok(AppMessage::PreferencesSaved)));
+        let vault = kimun_core::system::SystemPath::try_absolute(dir.path().join("vault")).unwrap();
+        assert!(
+            !kimun_core::read_retrieval_settings_blocking(&vault)
+                .unwrap()
+                .write_cards
+        );
     }
 
     #[tokio::test]

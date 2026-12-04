@@ -359,7 +359,7 @@ fn normal_url(url: Option<&str>) -> &str {
 
 /// Whether `base_url` sends the requests to a host other than `provider`'s
 /// own: it is set, and it is not [`Provider::default_base_url`].
-fn is_other_host(provider: Provider, base_url: Option<&str>) -> bool {
+pub(crate) fn is_other_host(provider: Provider, base_url: Option<&str>) -> bool {
     let url = normal_url(base_url);
     !url.is_empty() && url != normal_url(Some(provider.default_base_url()))
 }
@@ -367,19 +367,59 @@ fn is_other_host(provider: Provider, base_url: Option<&str>) -> bool {
 /// [`save_llm_fields`] for the file at `path`: the stored key stays only while
 /// [`same_endpoint`] holds for the file's provider and base URL.
 pub fn save_fields_at(path: &SystemPath, fields: &LlmFields) -> Result<(), ConfigError> {
+    save_fields_and_key_at(path, fields, &KeyChange::Keep)
+}
+
+/// What one save does with the stored key.
+#[derive(Clone, PartialEq, Eq)]
+pub enum KeyChange {
+    /// Leave the key as the endpoint rule of [`save_fields_at`] has it.
+    Keep,
+    /// Store this key, trimmed, whatever the endpoint. Only spaces count as no
+    /// key typed, so it acts as `Keep`.
+    Set(String),
+    /// Store no key.
+    Remove,
+}
+
+impl std::fmt::Debug for KeyChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            KeyChange::Keep => f.write_str("Keep"),
+            KeyChange::Set(_) => f.write_str("Set(<redacted>)"),
+            KeyChange::Remove => f.write_str("Remove"),
+        }
+    }
+}
+
+/// Writes `fields` and the key change in one write of the file at `path`. The
+/// file is created when it does not exist. The reasoning effort and the
+/// embedding model path already in it are kept. A file that does not parse is
+/// an error and is not written over.
+pub fn save_fields_and_key_at(
+    path: &SystemPath,
+    fields: &LlmFields,
+    key: &KeyChange,
+) -> Result<(), ConfigError> {
     let old = read_raw(path)?;
-    let (api_key, reasoning, embedding_model_path) = old.map_or((String::new(), None, None), |f| {
-        let same = Provider::parse(&f.provider).is_some_and(|provider| {
-            let old_fields = LlmFields {
-                provider,
-                model: String::new(),
-                base_url: f.base_url.clone(),
-            };
-            same_endpoint(&old_fields, fields)
+    let (kept_key, reasoning, embedding_model_path) =
+        old.map_or((String::new(), None, None), |f| {
+            let same = Provider::parse(&f.provider).is_some_and(|provider| {
+                let old_fields = LlmFields {
+                    provider,
+                    model: String::new(),
+                    base_url: f.base_url.clone(),
+                };
+                same_endpoint(&old_fields, fields)
+            });
+            let api_key = if same { f.api_key } else { String::new() };
+            (api_key, f.reasoning, f.embedding_model_path)
         });
-        let api_key = if same { f.api_key } else { String::new() };
-        (api_key, f.reasoning, f.embedding_model_path)
-    });
+    let api_key = match key {
+        KeyChange::Set(typed) if !typed.trim().is_empty() => typed.trim().to_string(),
+        KeyChange::Remove => String::new(),
+        KeyChange::Keep | KeyChange::Set(_) => kept_key,
+    };
     write_raw(
         path,
         &LlmFile {
@@ -767,6 +807,97 @@ mod tests {
         assert!(!err.contains("sk-secret"), "{err}");
         let raw = std::fs::read_to_string(path.as_path()).unwrap();
         assert!(raw.contains("sk-secret"));
+    }
+
+    fn openai_fields(base: Option<&str>) -> LlmFields {
+        LlmFields {
+            provider: Provider::OpenAi,
+            model: "b".into(),
+            base_url: base.map(String::from),
+        }
+    }
+
+    const FULL_FILE: &str = "provider = \"anthropic\"\nmodel = \"a\"\napi_key = \"old\"\nreasoning = \"high\"\nembedding_model_path = \"/m\"\n";
+
+    #[test]
+    fn set_writes_the_trimmed_key_for_a_new_endpoint() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = write(&dir, FULL_FILE);
+        let f = openai_fields(Some("http://localhost:11434/v1"));
+        save_fields_and_key_at(&path, &f, &KeyChange::Set(" new\n".into())).unwrap();
+        let raw = std::fs::read_to_string(path.as_path()).unwrap();
+        assert!(raw.contains("api_key = \"new\""), "{raw}");
+        assert!(!raw.contains("old"), "{raw}");
+        assert!(raw.contains("high") && raw.contains("/m"), "{raw}");
+        assert_eq!(load_file_at(&path).unwrap().unwrap().fields, f);
+    }
+
+    #[test]
+    fn set_creates_the_file_when_there_is_none() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = SystemPath::try_absolute(dir.path().join(FILE_NAME)).unwrap();
+        let f = openai_fields(None);
+        save_fields_and_key_at(&path, &f, &KeyChange::Set("k".into())).unwrap();
+        let back = load_file_at(&path).unwrap().unwrap();
+        assert_eq!(back.fields, f);
+        assert!(back.has_file_key);
+    }
+
+    #[test]
+    fn remove_leaves_no_key_and_keeps_the_other_fields() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = write(&dir, FULL_FILE);
+        let f = LlmFields {
+            provider: Provider::Anthropic,
+            model: "b".into(),
+            base_url: None,
+        };
+        save_fields_and_key_at(&path, &f, &KeyChange::Remove).unwrap();
+        let raw = std::fs::read_to_string(path.as_path()).unwrap();
+        assert!(!raw.contains("api_key") && !raw.contains("old"), "{raw}");
+        assert!(raw.contains("high") && raw.contains("/m"), "{raw}");
+    }
+
+    #[test]
+    fn keep_and_a_blank_set_follow_the_endpoint_rule() {
+        for key in [KeyChange::Keep, KeyChange::Set("  \n".into())] {
+            for (f, kept) in [
+                (
+                    LlmFields {
+                        provider: Provider::Anthropic,
+                        model: "b".into(),
+                        base_url: None,
+                    },
+                    true,
+                ),
+                (openai_fields(None), false),
+            ] {
+                let dir = tempfile::TempDir::new().unwrap();
+                let path = write(&dir, FULL_FILE);
+                save_fields_and_key_at(&path, &f, &key).unwrap();
+                let raw = std::fs::read_to_string(path.as_path()).unwrap();
+                assert_eq!(raw.contains("old"), kept, "{key:?} {raw}");
+                assert!(raw.contains("high") && raw.contains("/m"), "{raw}");
+            }
+        }
+    }
+
+    #[test]
+    fn save_with_a_key_refuses_a_broken_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = write(&dir, "api_key = \"sk-secret\n");
+        let err = save_fields_and_key_at(&path, &openai_fields(None), &KeyChange::Set("k".into()))
+            .unwrap_err()
+            .to_string();
+        assert!(!err.contains("sk-secret"), "{err}");
+        let raw = std::fs::read_to_string(path.as_path()).unwrap();
+        assert!(raw.contains("sk-secret"));
+    }
+
+    #[test]
+    fn key_change_debug_hides_the_key() {
+        let shown = format!("{:?}", KeyChange::Set("sk-secret".into()));
+        assert!(!shown.contains("sk-secret"), "{shown}");
     }
 
     #[test]
