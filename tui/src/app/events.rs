@@ -16,7 +16,7 @@
 use std::io;
 use std::pin::Pin;
 
-use crossterm::event::{Event as CrosstermEvent, EventStream, KeyEventKind};
+use crossterm::event::{Event as CrosstermEvent, EventStream, KeyCode, KeyEventKind};
 use futures::{Stream, StreamExt};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TryRecvError;
@@ -113,9 +113,30 @@ impl EventHandler {
 /// The crossterm adapter: the terminal's event stream, decoded.
 fn crossterm_input(ctrl_h: CtrlHPolicy) -> impl Stream<Item = AppEvent> + Send {
     EventStream::new().filter_map(move |event| {
-        tracing::debug!("RAW EVENT: {:?}", event);
+        tracing::debug!("RAW EVENT: {}", log_line(&event));
         futures::future::ready(decode(event, ctrl_h))
     })
+}
+
+/// How one terminal event reads in the debug log. It never holds what the
+/// user typed or pasted, because that can be a secret such as an API key: a
+/// character key shows as `Char` with its modifiers, and a paste shows its
+/// length only. Every other event shows as it is.
+fn log_line(event: &io::Result<CrosstermEvent>) -> String {
+    match event {
+        Ok(CrosstermEvent::Key(key)) => {
+            let code = match key.code {
+                KeyCode::Char(_) => "Char".to_string(),
+                code => format!("{code:?}"),
+            };
+            format!("Key({code}, {:?}, {:?})", key.modifiers, key.kind)
+        }
+        Ok(CrosstermEvent::Paste(text)) => {
+            format!("Paste({} chars)", text.chars().count())
+        }
+        Ok(other) => format!("{other:?}"),
+        Err(e) => format!("Err({e})"),
+    }
 }
 
 /// What one crossterm event means to the loop. Key releases are dropped (the
@@ -162,6 +183,22 @@ mod tests {
 
     /// The rule that changes nothing, for the tests that are not about it.
     const CHORD: CtrlHPolicy = CtrlHPolicy::Chord;
+
+    /// The debug log never holds a typed character or a pasted text: a key
+    /// typed into the API key field, or a pasted key, must not reach
+    /// `kimun.log`. Other keys keep their name.
+    #[test]
+    fn the_log_line_holds_no_typed_or_pasted_text() {
+        let typed = log_line(&Ok(key(KeyCode::Char('q'), KeyEventKind::Press)));
+        assert!(!typed.contains('q'), "{typed}");
+        assert!(typed.starts_with("Key(Char,"), "{typed}");
+        let pasted = log_line(&Ok(CrosstermEvent::Paste("sk-secret".into())));
+        assert_eq!(pasted, "Paste(9 chars)");
+        let enter = log_line(&Ok(key(KeyCode::Enter, KeyEventKind::Press)));
+        assert!(enter.starts_with("Key(Enter,"), "{enter}");
+        let resize = log_line(&Ok(CrosstermEvent::Resize(80, 24)));
+        assert_eq!(resize, "Resize(80, 24)");
+    }
 
     #[test]
     fn decode_keeps_presses_and_drops_releases() {
