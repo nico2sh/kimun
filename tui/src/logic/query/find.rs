@@ -707,7 +707,7 @@ mod tests {
         assert_eq!(count("  ", &open_a).await, QueryCount::Blank);
         assert_eq!(
             count("#t \"open", &none).await,
-            QueryCount::Problem("unterminated quote")
+            QueryCount::Problem("open quote")
         );
         // A sort directive doesn't change the count.
         assert_eq!(count("#t -or:title", &none).await, QueryCount::Matches(2));

@@ -606,6 +606,35 @@ fn the_browser_sort_stacks_and_rewrites_its_query(cx: &mut TestAppContext) {
     assert_eq!(started.shown_modal(cx), None);
 }
 
+/// ADR 0070: a free-text query in the browser lists by relevance, so its
+/// chip says "Relevance" and the dialog opens on "Unsorted", the same as
+/// FIND. A query of structural operators names its sort.
+#[gpui_kit::test]
+fn the_browser_chip_says_relevance_for_free_text(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, started) = started(cx, &rt);
+    press(&started, "ctrl-k", cx);
+    type_in(&started, "rust", cx);
+    browser_rows(&started, &rt, cx);
+    assert_eq!(
+        label_of(&started, BROWSER_SORT_ID, cx).as_deref(),
+        Some("Sorted by Relevance")
+    );
+    click(&started, BROWSER_SORT_ID, cx);
+    assert!(sort_open(&started, cx));
+    assert!(with_dialog(&started, cx, |d| d.is_unsorted()));
+    press(&started, "escape", cx);
+    started.settle_dialog(cx);
+
+    press(&started, select_all_key(), cx);
+    press(&started, "backspace", cx);
+    type_in(&started, "#rust", cx);
+    browser_rows(&started, &rt, cx);
+    let label = label_of(&started, BROWSER_SORT_ID, cx).unwrap_or_default();
+    assert!(label.starts_with("Sorted by Title"), "{label}");
+}
+
 // ── Doors ────────────────────────────────────────────────────────────────
 
 /// Ctrl+R in the editor is not the sort (vim's redo, the plain editor's

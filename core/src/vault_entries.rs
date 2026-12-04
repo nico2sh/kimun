@@ -100,9 +100,14 @@ impl NoteVault {
         .await;
         match renamed {
             Ok(()) => {
+                let after = moved.as_ref().map(|(d, _)| d.clone());
                 let outcome = self.write_moved_declaration(moved).await;
-                self.reindex_moved_cards(&[(from.clone(), to.clone())])
-                    .await;
+                self.reindex_moved_cards(
+                    declaration.as_ref(),
+                    after.as_ref().or(declaration.as_ref()),
+                    &[(from.clone(), to.clone())],
+                )
+                .await;
                 Ok(outcome)
             }
             Err(e) => {
@@ -180,6 +185,7 @@ impl NoteVault {
         nfs::cards::on_directory_renamed(self.workspace_path(), &from, &to).await;
 
         // Best-effort too, and before the index call for the same reason.
+        let after = moved.as_ref().map(|(d, _)| d.clone());
         let outcome = self.write_moved_declaration(moved).await;
 
         // Written before the index moves, so a failed index update leaves
@@ -189,7 +195,12 @@ impl NoteVault {
         self.index.rename_directory(&from, &to).await?;
 
         self.index_source_rewrites(written).await;
-        self.reindex_moved_cards(&moved_notes).await;
+        self.reindex_moved_cards(
+            declaration.as_ref(),
+            after.as_ref().or(declaration.as_ref()),
+            &moved_notes,
+        )
+        .await;
 
         Ok(outcome)
     }

@@ -166,20 +166,23 @@ fn load_from(
     // The provider's variable holds a key for the provider's own host. With
     // a base URL the requests go to another host, so only the file's key,
     // which a base URL change clears, may go there.
-    let from_env = match base_url {
-        Some(_) => None,
-        None => env(provider.env_var()).filter(|k| !k.is_empty()),
+    let custom_host = is_other_host(provider, base_url.as_deref());
+    let from_env = if custom_host {
+        None
+    } else {
+        env(provider.env_var()).filter(|k| !k.is_empty())
     };
     let api_key = from_env.unwrap_or(file.api_key);
-    if api_key.is_empty() && !(provider == Provider::OpenAi && base_url.is_some()) {
-        let message = match base_url {
-            Some(_) => "no API key: set it with `kimun llm key` (with a base URL, the \
-                        environment variable is not used)"
-                .to_string(),
-            None => format!(
+    if api_key.is_empty() && !(provider == Provider::OpenAi && custom_host) {
+        let message = if custom_host {
+            "no API key: set it with `kimun llm key` (with a base URL, the \
+             environment variable is not used)"
+                .to_string()
+        } else {
+            format!(
                 "no API key: set it with `kimun llm key`, or the {} environment variable",
                 provider.env_var()
-            ),
+            )
         };
         return Err(ConfigError::Invalid {
             path: shown,
@@ -246,11 +249,7 @@ impl LlmFileView {
     /// source.
     pub fn key_source_with(&self, env: &dyn Fn(&str) -> Option<String>) -> KeySource {
         let var = self.fields.provider.env_var();
-        let custom_host = self
-            .fields
-            .base_url
-            .as_deref()
-            .is_some_and(|u| !u.trim().is_empty());
+        let custom_host = is_other_host(self.fields.provider, self.fields.base_url.as_deref());
         if !custom_host && env(var).is_some_and(|k| !k.is_empty()) {
             KeySource::Env(var)
         } else if self.has_file_key {
@@ -348,11 +347,21 @@ pub fn save_llm_fields(fields: &LlmFields) -> Result<(), ConfigError> {
 /// same base URL, compared after trimming spaces and one trailing `/`. A
 /// missing base URL equals an empty one. The model plays no part.
 pub fn same_endpoint(old: &LlmFields, new: &LlmFields) -> bool {
-    fn normal(url: &Option<String>) -> &str {
-        let url = url.as_deref().unwrap_or("").trim();
-        url.strip_suffix('/').unwrap_or(url)
-    }
-    old.provider == new.provider && normal(&old.base_url) == normal(&new.base_url)
+    old.provider == new.provider
+        && normal_url(old.base_url.as_deref()) == normal_url(new.base_url.as_deref())
+}
+
+/// `url` trimmed and without one trailing `/`; empty for none.
+fn normal_url(url: Option<&str>) -> &str {
+    let url = url.unwrap_or("").trim();
+    url.strip_suffix('/').unwrap_or(url)
+}
+
+/// Whether `base_url` sends the requests to a host other than `provider`'s
+/// own: it is set, and it is not [`Provider::default_base_url`].
+fn is_other_host(provider: Provider, base_url: Option<&str>) -> bool {
+    let url = normal_url(base_url);
+    !url.is_empty() && url != normal_url(Some(provider.default_base_url()))
 }
 
 /// [`save_llm_fields`] for the file at `path`: the stored key stays only while
@@ -429,6 +438,33 @@ mod tests {
         // Another provider's variable is never read.
         let other = |name: &str| (name == "OPENAI_API_KEY").then(|| "env".to_string());
         assert_eq!(load_from(&path, &other).unwrap().unwrap().api_key, "file");
+    }
+
+    /// A base URL that names the provider's own host, with or without a
+    /// trailing slash, is no other host: the provider's variable is used.
+    #[test]
+    fn the_official_base_url_keeps_the_env_key() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let env = |name: &str| (name == "OPENAI_API_KEY").then(|| "env".to_string());
+        for url in ["https://api.openai.com/v1", " https://api.openai.com/v1/ "] {
+            let path = write(
+                &dir,
+                &format!("provider = \"openai\"\nmodel = \"m\"\nbase_url = \"{url}\"\n"),
+            );
+            assert_eq!(load_from(&path, &env).unwrap().unwrap().api_key, "env");
+            // Without the variable, the official host needs a key.
+            let err = load_from(&path, &no_env).unwrap_err().to_string();
+            assert!(err.contains("OPENAI_API_KEY"), "{err}");
+            let view = LlmFileView {
+                fields: LlmFields {
+                    provider: Provider::OpenAi,
+                    model: "m".into(),
+                    base_url: Some(url.to_string()),
+                },
+                has_file_key: true,
+            };
+            assert_eq!(view.key_source_with(&env), KeySource::Env("OPENAI_API_KEY"));
+        }
     }
 
     /// A base URL sends requests to another host: the provider's variable

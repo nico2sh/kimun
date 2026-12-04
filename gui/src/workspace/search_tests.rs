@@ -396,7 +396,7 @@ fn a_typed_query_never_offers_create(cx: &mut TestAppContext) {
     assert!(selected(&started, cx).is_none());
 }
 
-/// An unterminated quote says so under the results.
+/// An open (unterminated) quote says so under the results.
 #[gpui_kit::test]
 fn an_invalid_query_says_why(cx: &mut TestAppContext) {
     let rt = runtime();
@@ -412,7 +412,7 @@ fn an_invalid_query_says_why(cx: &mut TestAppContext) {
             window.find(QUERY_ERROR_ID).label().map(str::to_string)
         })
         .unwrap();
-    assert_eq!(label.as_deref(), Some("Unterminated quote in the query"));
+    assert_eq!(label.as_deref(), Some("Open quote in the query"));
     type_in(&started, "\"", cx);
     assert!(!started.shows(QUERY_ERROR_ID, cx));
 }

@@ -11,7 +11,7 @@ use crate::error::VaultError;
 use crate::index::IndexedCard;
 use crate::nfs::{self, retrieval_settings::read_retrieval_settings, VaultPath};
 use crate::note::text_below_frontmatter;
-use crate::NoteVault;
+use crate::{NoteVault, WikiDeclaration};
 
 impl NoteVault {
     /// The content hash of the note at `path`, as 16 lowercase hex digits.
@@ -97,10 +97,22 @@ impl NoteVault {
     /// keeps the card row it had, and a scan never looks at a wiki page's
     /// card. Best-effort: the move has happened, so a failure is logged and
     /// the next save of the note corrects it.
-    pub(crate) async fn reindex_moved_cards(&self, moved: &[(VaultPath, VaultPath)]) {
+    ///
+    /// `before` is the declaration the move read and `after` the one it left,
+    /// which differ when the move rewrote the declaration. The index keeps
+    /// the layout of the vault's open, so it cannot answer for `after`.
+    pub(crate) async fn reindex_moved_cards(
+        &self,
+        before: Option<&WikiDeclaration>,
+        after: Option<&WikiDeclaration>,
+        moved: &[(VaultPath, VaultPath)],
+    ) {
+        let page_of = |d: Option<&WikiDeclaration>, path: &VaultPath| {
+            d.is_some_and(|d| crate::wiki::is_wiki_page_of(d, path))
+        };
         for (from, to) in moved {
-            let in_wiki = self.index.is_wiki_page(to);
-            if self.index.is_wiki_page(from) == in_wiki {
+            let in_wiki = page_of(after, to);
+            if page_of(before, from) == in_wiki {
                 continue;
             }
             if let Err(e) = self.reindex_card(to, in_wiki).await {
