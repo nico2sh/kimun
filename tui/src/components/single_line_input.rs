@@ -12,10 +12,10 @@
 //! `handle_key` returns [`InputOutcome`] so callers can branch on Submit /
 //! Cancel / textual mutation without re-matching the raw key.
 //!
-//! A masked input ([`SingleLineInput::masked`]) draws one `•` per character
+//! A masked input ([`SingleLineInput::masked`]) draws one `*` per character
 //! instead of the value, for a secret such as an API key. Editing is the
 //! same. Only the drawing changes, and the scroll and the caret follow the
-//! `•` text.
+//! `*` text.
 
 use ratatui::Frame;
 use ratatui::crossterm::event::KeyEvent;
@@ -29,7 +29,7 @@ use crate::logic::editor::line_field::{FieldOutcome, LineField};
 pub type InputOutcome = FieldOutcome;
 
 /// The character a masked input draws for each character of its value.
-pub const MASK_CHAR: char = '•';
+pub const MASK_CHAR: char = '*';
 
 /// The terminal drawing state of one line field: the horizontal scroll that
 /// keeps the caret visible, and where the caret was last placed.
@@ -84,7 +84,7 @@ impl FieldView {
     }
 
     /// Like [`Self::render`], but draws one [`MASK_CHAR`] per character of
-    /// the value, never the value itself. The `•` is one column wide, so the
+    /// the value, never the value itself. The `*` is one column wide, so the
     /// scroll and the caret count characters, not the value's own widths.
     pub fn render_masked(
         &mut self,
@@ -289,7 +289,7 @@ impl SingleLineInput {
     }
 
     /// Render the value text at `rect` using `style` ([`FieldView::render`]).
-    /// A masked input draws its `•` text instead ([`FieldView::render_masked`]).
+    /// A masked input draws its `*` text instead ([`FieldView::render_masked`]).
     pub fn render(
         &mut self,
         f: &mut Frame,
@@ -308,7 +308,7 @@ impl SingleLineInput {
     }
 
     /// Render a pre-styled line ([`FieldView::render_line`]). A masked input
-    /// ignores `line`, which holds the value, and draws its `•` text instead
+    /// ignores `line`, which holds the value, and draws its `*` text instead
     /// over the whole `rect`.
     pub fn render_line(
         &mut self,
@@ -557,8 +557,8 @@ mod tests {
             }
             assert_eq!(i.value(), "sk-あ1", "editing is the same");
             let (t, caret) = draw(&mut i, 10);
-            // The wide char is one `•`, so the caret sits after 5 columns.
-            assert_eq!(row(&t, 10), "•••••     ");
+            // The wide char is one `*`, so the caret sits after 5 columns.
+            assert_eq!(row(&t, 10), "*****     ");
             assert_eq!(caret, Some((5, 0)));
         }
 
@@ -572,7 +572,7 @@ mod tests {
                 i.render_line(f, Rect::new(0, 0, 10, 1), line, Style::default(), true);
             })
             .unwrap();
-            assert_eq!(row(&t, 10), "••••      ");
+            assert_eq!(row(&t, 10), "****      ");
         }
 
         #[test]
@@ -581,11 +581,11 @@ mod tests {
             i.insert_str("あいうえおかきくけこさしすせそ");
             let (t, caret) = draw(&mut i, 10);
             // 15 dots in 10 columns, caret at the end: scrolled by 6.
-            assert_eq!(row(&t, 10), "••••••••• ");
+            assert_eq!(row(&t, 10), "********* ");
             assert_eq!(caret, Some((9, 0)));
             i.handle_key(&k(KeyCode::Home));
             let (t, caret) = draw(&mut i, 10);
-            assert_eq!(row(&t, 10), "••••••••••");
+            assert_eq!(row(&t, 10), "**********");
             assert_eq!(caret, Some((0, 0)));
             i.handle_key(&k(KeyCode::Right));
             let (_, caret) = draw(&mut i, 10);

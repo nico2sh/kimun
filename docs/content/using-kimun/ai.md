@@ -104,7 +104,7 @@ Ask talks to an AI provider directly. Set the provider in one of two ways:
 
 Then give Kimün your API key. An API key is the secret that the provider gives you. You can set it in two ways:
 
-- In Preferences, under **AI provider**, type the key in the **API key** field and press Save. In both apps, you can paste the key. It shows as dots. In the desktop app, the button at the end of the field shows the key that you typed. It never shows a saved key.
+- In Preferences, under **AI provider**, type the key in the **API key** field and press Save. In both apps, you can paste the key. It shows as dots in the desktop app and as asterisks (`*`) in the terminal app. In the desktop app, the button at the end of the field shows the key that you typed. It never shows a saved key.
 - In a terminal, run `kimun llm key` and type the key at the prompt. The key does not show while you type.
 
 A first-time user can choose the provider, type the model and type the key, then press Save once. A typed key needs a model first. Until you type a model, the key does not count as a change, and the field says `Type a model first.`

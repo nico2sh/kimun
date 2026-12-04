@@ -1623,7 +1623,10 @@ mod settings_screen_tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
-        assert!(!flat.contains('•'), "{flat}");
+        assert!(
+            !flat.contains(crate::components::single_line_input::MASK_CHAR),
+            "{flat}"
+        );
         assert!(flat.contains(prefs::KEY_PLACEHOLDER_SAVED), "{flat}");
     }
 
