@@ -126,6 +126,11 @@ pub(crate) struct LlmPane {
     retrieval_for: Option<SystemPath>,
     /// A read of the switch after the first, under way.
     retrieval_loading: Option<Task<()>>,
+    /// `llm.toml` was written, but the save that wrote it did not finish
+    /// (the card switch or the settings failed after it). The workspace
+    /// still owes a reopen, so Ask reads the new file: a later Save or
+    /// close of the view gives it.
+    pub(crate) reopen_owed: bool,
 }
 
 impl LlmPane {
@@ -187,6 +192,7 @@ impl LlmPane {
             retrieval: None,
             retrieval_for: workspace,
             retrieval_loading: None,
+            reopen_owed: false,
         };
         (pane, subscriptions)
     }
@@ -253,13 +259,15 @@ impl PreferencesView {
     }
 
     /// `llm.toml` is written: the draft is the saved one, and the key field
-    /// is cleared, since the typed key is the saved key now.
+    /// is cleared, since the typed key is the saved key now. The workspace
+    /// owes a reopen until the save finishes or the view closes.
     pub(crate) fn llm_saved(
         &mut self,
         draft: LlmDraft,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.llm.reopen_owed = true;
         self.dirty.set(None);
         self.llm.draft = Some(draft);
         self.llm.key.update(cx, |i, cx| i.set_value("", window, cx));

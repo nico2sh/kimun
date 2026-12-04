@@ -1943,7 +1943,9 @@ fn a_typed_key_with_a_model_is_saved_to_llm_toml(cx: &mut TestAppContext) {
 
 /// A save whose `llm.toml` write worked clears the key field, and the
 /// placeholder then says a key is saved. Here the settings write after it
-/// fails, so the view stays to show it.
+/// fails, so the view stays to show it. Nothing is left to save, but the
+/// workspace still owes the reopen: closing the view gives it, so Ask reads
+/// the new key.
 #[gpui_kit::test]
 fn a_saved_key_leaves_the_field(cx: &mut TestAppContext) {
     use kimun_notes::logic::preferences::KEY_PLACEHOLDER_SAVED;
@@ -1954,8 +1956,10 @@ fn a_saved_key_leaves_the_field(cx: &mut TestAppContext) {
     let file = dir.path().join("llm.toml");
     std::fs::write(&file, "provider = \"mistral\"\nmodel = \"m1\"\n").unwrap();
     let s = with_prefs(cx, &rt, &v);
+    let files = s.files_id(cx);
     s.pf_llm_at(&file, cx);
     s.pf_type_llm_key("sk-new", cx);
+    let good_config = std::fs::read_to_string(config(&v)).unwrap();
     std::fs::write(config(&v), "this is [not toml").unwrap();
     s.pf_click(SAVE_ID, cx);
     drive(&rt, cx, |cx| s.pf_read(cx, |v| v.message().is_some()));
@@ -1966,6 +1970,128 @@ fn a_saved_key_leaves_the_field(cx: &mut TestAppContext) {
     assert_eq!(placeholder, KEY_PLACEHOLDER_SAVED);
     assert_eq!(key_text(&s, cx), "", "the field is empty");
     assert!(!s.pf_read(cx, |v| v.llm_draft().unwrap().dirty()));
+    // Nothing is dirty, so Esc closes at once, and the window enters the
+    // workspace again.
+    std::fs::write(config(&v), good_config).unwrap();
+    assert!(!s.pf_read(cx, |v| v.is_dirty()));
+    s.pf_press("escape", cx);
+    s.until_reopened(&rt, files, cx);
+    drive(&rt, cx, |cx| s.text(cx) == "# A");
+    settle(&rt, cx);
+}
+
+impl Started {
+    /// Wait until Preferences are gone and the window entered the vault
+    /// again (FILES is not `files` any more).
+    fn until_reopened(&self, rt: &Runtime, files: EntityId, cx: &mut TestAppContext) {
+        drive(rt, cx, |cx| {
+            cx.read(|cx| {
+                let w = self.workspace.read(cx);
+                w.preferences.is_none()
+                    && !w.reopen_running()
+                    && !w.status.indexing
+                    && w.files.as_ref().is_some_and(|f| f.entity_id() != files)
+            })
+        });
+    }
+}
+
+/// Make the card switch's write fail: a folder sits where
+/// `.kimun/retrieval.toml` goes, so core cannot read or replace it. The
+/// returned path is the folder, to remove for a retry.
+fn block_card_write(v: &TestVault) -> PathBuf {
+    let blocker = v.workspace.as_path().join(".kimun").join("retrieval.toml");
+    std::fs::create_dir_all(&blocker).unwrap();
+    blocker
+}
+
+/// A Save that writes `llm.toml` and then fails on the card switch shows the
+/// error, keeps the view open and writes no settings. The typed key is saved,
+/// so its field is cleared. The card change stays, and a retried Save writes
+/// it and reopens the workspace that the key change owes.
+#[gpui_kit::test]
+fn a_failed_card_write_after_the_key_keeps_the_reopen(cx: &mut TestAppContext) {
+    use super::preferences::llm::LLM_CARDS_ID;
+    let rt = runtime();
+    let _guard = rt.enter();
+    let v = vault(&rt);
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = dir.path().join("llm.toml");
+    std::fs::write(&file, "provider = \"mistral\"\nmodel = \"m1\"\n").unwrap();
+    let s = with_prefs(cx, &rt, &v);
+    let files = s.files_id(cx);
+    let config_before = std::fs::read_to_string(config(&v)).unwrap();
+    // A settings change too, to see that it is not written.
+    s.pf_section(cx, Section::Display);
+    s.pf_click(UPDATE_CHECK_ID, cx);
+    s.pf_llm_at(&file, cx);
+    s.pf_type_llm_key("sk-new", cx);
+    until_cards_read(&s, &rt, cx);
+    s.pf_click(LLM_CARDS_ID, cx);
+    let blocker = block_card_write(&v);
+    s.pf_click(SAVE_ID, cx);
+    drive(&rt, cx, |cx| !s.pf_read(cx, |v| v.saving()));
+    assert!(s.pf_is_open(cx), "the view stays");
+    let message = s.pf_read(cx, |v| v.message().map(str::to_string)).unwrap();
+    assert!(
+        message.contains("Couldn't save the preferences"),
+        "{message}"
+    );
+    assert!(s.pf_shows(MESSAGE_ID, cx));
+    assert_eq!(
+        std::fs::read_to_string(config(&v)).unwrap(),
+        config_before,
+        "the settings are not written"
+    );
+    let raw = std::fs::read_to_string(&file).unwrap();
+    assert!(raw.contains("api_key = \"sk-new\""), "{raw}");
+    assert_eq!(key_text(&s, cx), "", "the saved key left the field");
+    assert!(
+        s.pf_read(cx, |v| v.llm_retrieval().unwrap().dirty()),
+        "the card change stays"
+    );
+    assert_eq!(s.files_id(cx), files, "no reopen yet");
+    // The retry has no `llm.toml` to write, but still reopens.
+    std::fs::remove_dir(&blocker).unwrap();
+    s.pf_save(&rt, cx);
+    assert_ne!(s.files_id(cx), files, "the key change reopens");
+    let settings = kimun_core::read_retrieval_settings_blocking(&v.workspace).unwrap();
+    assert!(!settings.write_cards);
+    assert_ne!(
+        std::fs::read_to_string(config(&v)).unwrap(),
+        config_before,
+        "the settings are written now"
+    );
+    drive(&rt, cx, |cx| s.text(cx) == "# A");
+    settle(&rt, cx);
+}
+
+/// The same failure, then Discard: the view closes and the workspace is
+/// entered again, since the key was saved.
+#[gpui_kit::test]
+fn discard_after_a_failed_card_write_still_reopens(cx: &mut TestAppContext) {
+    use super::preferences::llm::LLM_CARDS_ID;
+    let rt = runtime();
+    let _guard = rt.enter();
+    let v = vault(&rt);
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = dir.path().join("llm.toml");
+    std::fs::write(&file, "provider = \"mistral\"\nmodel = \"m1\"\n").unwrap();
+    let s = with_prefs(cx, &rt, &v);
+    let files = s.files_id(cx);
+    s.pf_llm_at(&file, cx);
+    s.pf_type_llm_key("sk-new", cx);
+    until_cards_read(&s, &rt, cx);
+    s.pf_click(LLM_CARDS_ID, cx);
+    let _blocker = block_card_write(&v);
+    s.pf_click(SAVE_ID, cx);
+    drive(&rt, cx, |cx| !s.pf_read(cx, |v| v.saving()));
+    assert!(s.pf_is_open(cx));
+    // The card change is still a change: Esc asks first.
+    s.pf_press("escape", cx);
+    s.pf_click(DISCARD_ID, cx);
+    s.until_reopened(&rt, files, cx);
+    drive(&rt, cx, |cx| s.text(cx) == "# A");
     settle(&rt, cx);
 }
 
