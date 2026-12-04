@@ -51,3 +51,9 @@ The server is removed. The change took out these parts: the server crate (`serve
 ## Amendment, 2026-12-04: which records lost their subject
 
 The Status line says that ADRs 0020 and 0066 have no subject after the server goes. That is not correct. ADRs 0019, 0020 and 0066 were amended, not superseded. Parts of each still hold: core stays free of network code (0019), the Vault ID stays (0020), and the agent connector never changes the machine (0066). ADRs 0018, 0024, 0025, 0026, 0046 and 0059 are superseded.
+
+## Amendment, 2026-12-04: the two catalogue renderers and the full list of superseded records
+
+The in-app agent and the MCP server each list the wiki catalogue with their own renderer. This is on purpose. The MCP tool lists up to `limit` pages, 200 (`CATALOGUE_CAP`) by default, and the caller can ask for more. It adds a page-type column. The in-app tool keeps at most 1000 entries (`MAX_CATALOGUE_ENTRIES`) and returns them in pages of at most 12,000 characters. The MCP cap is a page count the caller sets. The in-app caps are fixed and bound the size of a tool result. A shared cap would change what the model sees in one of the two tools. The agent now takes core's catalogue types, but it keeps its own renderer.
+
+The list of superseded records is now complete. ADRs 0018, 0022, 0024, 0025, 0026, 0027, 0028, 0029, 0046 and 0059 are superseded by this ADR. The earlier 2026-12-04 amendment names 0018, 0024, 0025, 0026, 0046 and 0059. This amendment adds 0022, 0027, 0028 and 0029. The Status lines of 0027 and 0029 already name this ADR. The Status line of ADR 0071 names the `weak` flag of ADR 0070 as the cause for those two. Both causes hold.

@@ -1,8 +1,6 @@
 //! A note action the model proposes during an agentic ask. The agent never
 //! runs it: the proposals go to the Ask view, which asks the user and applies
-//! them through core. The views read them as `crate::ask`'s
-//! `ProposedAction`, where the regroup `description` is named `summary`;
-//! `cite_source` and `add_log_entry` have card kinds of their own there.
+//! them through core. The action cards hold these proposals as they are.
 
 use kimun_core::nfs::VaultPath;
 use serde::{Deserialize, Serialize};

@@ -1,7 +1,7 @@
 //! The glue between the Ask jobs and a turn, shared by both frontends: it
 //! ticks, dismisses and confirms an action group, starts a lint run, and runs
 //! an ingest from its first card to its follow-up. The functions take the
-//! thread state, the engine, the vault and the app channel, and know no keys
+//! thread state, the Ask engine, the vault and the app channel, and know no keys
 //! and no drawing. A frontend keeps its own input handling and scroll
 //! follow, and calls these.
 
@@ -60,7 +60,7 @@ pub struct TurnRequest {
     pub lint: LintMode,
 }
 
-/// The job of a turn: the engine, the vault and context slot of the thread,
+/// The job of a turn: the Ask engine, the vault and context slot of the thread,
 /// and the request values. The job always allows actions: both apps show the cards.
 pub fn ask_job(
     thread: &Thread,
@@ -139,13 +139,13 @@ pub enum LintStart {
     Started,
     /// Ask is busy: nothing started. The caller shows [`BUSY`].
     Busy,
-    /// No engine: nothing started and nothing is shown.
+    /// No Ask engine: nothing started and nothing is shown.
     NoEngine,
 }
 
 /// Start the lint run: a turn that shows `Lint wiki`, and the job that runs
 /// the wiki check. While the thread is busy it starts nothing and returns
-/// [`LintStart::Busy`]. Without an engine it does nothing, so no turn is left
+/// [`LintStart::Busy`]. Without an Ask engine it does nothing, so no turn is left
 /// `Thinking` for ever.
 pub fn submit_lint(
     thread: &mut Thread,
@@ -196,11 +196,11 @@ pub enum Typed {
     Busy,
     /// A plain question: nothing started, the caller sends it as usual.
     Question,
-    /// A typed `lint` run: `true` when its turn started (without an engine
+    /// A typed `lint` run: `true` when its turn started (without an Ask engine
     /// nothing happens and the caller leaves the box as it is).
     Lint(bool),
-    /// A typed `ingest <arg>`: `true` when its start turn began (without a
-    /// engine or vault nothing happens).
+    /// A typed `ingest <arg>`: `true` when its start turn began (without an
+    /// Ask engine or vault nothing happens).
     Ingest(bool),
 }
 
@@ -254,7 +254,7 @@ pub fn start_typed(
 
 /// Start `ingest <arg>`: a turn that asks the vault how the ingest begins.
 /// The answer comes back as `AskData::IngestStart`, and goes to
-/// [`handle_ingest_start`]. With no engine or no vault nothing happens and
+/// [`handle_ingest_start`]. With no Ask engine or no vault nothing happens and
 /// this returns `false`.
 pub fn submit_ingest_start(
     thread: &mut Thread,
@@ -310,7 +310,7 @@ pub fn handle_ingest_start(
 
 /// After the first card ran: when it finished well, start the follow-up with
 /// the note it saved. A failed or dismissed card starts nothing. Returns
-/// `true` when a follow-up turn was added. Without an engine the follow-up
+/// `true` when a follow-up turn was added. Without an Ask engine the follow-up
 /// stays for a later call.
 pub fn continue_ingest(
     thread: &mut Thread,
@@ -329,7 +329,7 @@ pub fn continue_ingest(
 }
 
 /// Start the follow-up turn of an ingest: it reads `path` and asks the model
-/// for the changes. With no engine nothing happens and this returns `false`.
+/// for the changes. With no Ask engine nothing happens and this returns `false`.
 pub fn submit_ingest(
     thread: &mut Thread,
     engine: Option<&AskEngine>,
@@ -412,8 +412,8 @@ pub fn actions_done(
 
 /// Run the selected turn `id` again: an ingest follow-up reads its note again,
 /// any other turn asks its question again. Both re-retrieve, so the answer
-/// brings fresh sources. Returns `false`, and leaves the turn alone, without a
-/// engine, for an ingest turn without a vault, and when the turn cannot run
+/// brings fresh sources. Returns `false`, and leaves the turn alone, without an
+/// Ask engine, for an ingest turn without a vault, and when the turn cannot run
 /// again (it is in flight, its group runs, or it only starts an ingest).
 pub fn regenerate(
     thread: &mut Thread,
@@ -564,11 +564,11 @@ mod tests {
     use kimun_core::{NoteVault, WikiInitOptions};
 
     use super::*;
+    use crate::agent::proposal::Proposal;
     use crate::agent::testing::ScriptedLlm;
     use crate::ask::actions::{ActionGroup, ClientStep, ItemAction, ItemDone, ItemState};
     use crate::ask::ingest::IngestArg;
     use crate::ask::jobs::LintMode;
-    use crate::ask::proposed_action::ProposedAction;
     use crate::ask::{Thread, TurnStatus};
     use crate::logic::message::{AppMessage, AppTx, AskData, FileOp};
 
@@ -593,11 +593,11 @@ mod tests {
         let id = thread.ask("q".into());
         let group = ActionGroup::from_proposals(
             vec![
-                ProposedAction::AppendNote {
+                Proposal::AppendNote {
                     path: "a".into(),
                     text: "t".into(),
                 },
-                ProposedAction::AppendNote {
+                Proposal::AppendNote {
                     path: "b".into(),
                     text: "t".into(),
                 },
@@ -1031,19 +1031,19 @@ mod tests {
             .collect()
     }
 
-    fn running(p: ProposedAction) -> ActionGroup {
+    fn running(p: Proposal) -> ActionGroup {
         running_all(vec![p])
     }
 
     /// A `Running` group built from `proposals`, every item ticked.
-    fn running_all(proposals: Vec<ProposedAction>) -> ActionGroup {
+    fn running_all(proposals: Vec<Proposal>) -> ActionGroup {
         let mut group = ActionGroup::from_proposals(proposals, 0).unwrap();
         group.begin();
         group
     }
 
-    fn append(path: &str) -> ProposedAction {
-        ProposedAction::AppendNote {
+    fn append(path: &str) -> Proposal {
+        Proposal::AppendNote {
             path: path.into(),
             text: "t".into(),
         }
@@ -1066,20 +1066,20 @@ mod tests {
     #[test]
     fn create_rename_and_property_writes_send_the_sibling_messages() {
         let group = running_all(vec![
-            ProposedAction::CreateNote {
+            Proposal::CreateNote {
                 path: "c".into(),
                 text: "t".into(),
             },
-            ProposedAction::RenameNote {
+            Proposal::RenameNote {
                 from: "old".into(),
                 to: "new".into(),
             },
-            ProposedAction::SetProperty {
+            Proposal::SetProperty {
                 path: "s".into(),
                 key: "k".into(),
                 value: "v".into(),
             },
-            ProposedAction::RemoveProperty {
+            Proposal::RemoveProperty {
                 path: "r".into(),
                 key: "k".into(),
             },
@@ -1100,12 +1100,12 @@ mod tests {
     #[test]
     fn action_notices_for_a_revise_and_a_stamp() {
         let group = running_all(vec![
-            ProposedAction::ReviseNote {
+            Proposal::ReviseNote {
                 path: "wiki/bees".into(),
                 old: "a".into(),
                 new: "b".into(),
             },
-            ProposedAction::StampSources,
+            Proposal::StampSources,
         ]);
         let bees = np("wiki/bees");
         assert_eq!(
@@ -1122,17 +1122,17 @@ mod tests {
 
     #[test]
     fn a_regroup_renames_the_pages_that_moved_and_reloads_the_group_pages() {
-        use crate::ask::proposed_action::{RegroupFolderWire, RegroupParentWire};
-        let group = running_all(vec![ProposedAction::Regroup {
+        use crate::agent::proposal::{RegroupFolderWire, RegroupParentWire};
+        let group = running_all(vec![Proposal::Regroup {
             folders: vec![RegroupFolderWire {
                 folder: "/wiki/bees".into(),
-                summary: "s".into(),
+                description: "s".into(),
                 // The second page is already in place.
                 pages: vec!["/wiki/hive.md".into(), "/wiki/bees/queen.md".into()],
             }],
             parent: Some(RegroupParentWire {
                 group_page: "/wiki/old/old.md".into(),
-                summary: "s".into(),
+                description: "s".into(),
             }),
         }]);
         let got = words(action_notices(&group, &[(0, Ok(ItemDone::default()))]));
@@ -1230,7 +1230,7 @@ mod tests {
     fn notices_for_create_rename_revise_and_add() {
         let np = VaultPath::note_path_from;
         let ok = [(0, Ok(ItemDone::default()))];
-        let group = running(ProposedAction::CreateNote {
+        let group = running(Proposal::CreateNote {
             path: "a".into(),
             text: "t".into(),
         });
@@ -1238,7 +1238,7 @@ mod tests {
             words(action_notices(&group, &ok)),
             [format!("created {}", np("a"))]
         );
-        let group = running(ProposedAction::RenameNote {
+        let group = running(Proposal::RenameNote {
             from: "a".into(),
             to: "b".into(),
         });
@@ -1246,7 +1246,7 @@ mod tests {
             words(action_notices(&group, &ok)),
             [format!("renamed {} {}", np("a"), np("b"))]
         );
-        let group = running(ProposedAction::ReviseNote {
+        let group = running(Proposal::ReviseNote {
             path: "a".into(),
             old: "x".into(),
             new: "y".into(),
@@ -1255,7 +1255,7 @@ mod tests {
             words(action_notices(&group, &ok)),
             [format!("reload {}", np("a"))]
         );
-        let group = running(ProposedAction::AddToList {
+        let group = running(Proposal::AddToList {
             path: "a".into(),
             key: "sources".into(),
             item: "[[s]]".into(),
@@ -1269,14 +1269,13 @@ mod tests {
 
     #[test]
     fn a_cite_reloads_its_page_and_a_log_entry_reloads_the_log() {
-        use crate::ask::actions::CardProposal;
-        let mut group = ActionGroup::from_card_proposals(
+        let mut group = ActionGroup::from_agent_proposals(
             vec![
-                CardProposal::CiteSource {
+                Proposal::CiteSource {
                     path: "wiki/memory".into(),
                     source: "wiki/sources/wozniak".into(),
                 },
-                CardProposal::AddLogEntry {
+                Proposal::AddLogEntry {
                     text: "Ingested wozniak.".into(),
                 },
             ],
@@ -1308,7 +1307,7 @@ mod tests {
         let mut thread = Thread::default();
         let id = thread.ask("q".into());
         let group = ActionGroup::from_proposals(
-            vec![ProposedAction::ReviseNote {
+            vec![Proposal::ReviseNote {
                 path: "a".into(),
                 old: "x".into(),
                 new: "y".into(),

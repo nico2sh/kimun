@@ -108,25 +108,15 @@ pub fn load_embedding_model_path() -> Result<Option<SystemPath>, ConfigError> {
     .map_err(invalid)
 }
 
-/// Writes `settings` to `llm.toml`, readable by this user only.
-pub fn save_llm_settings(settings: &LlmSettings) -> Result<(), ConfigError> {
-    save_to(&write_path()?, settings)
-}
-
-fn save_to(path: &SystemPath, settings: &LlmSettings) -> Result<(), ConfigError> {
-    let embedding_model_path = read_raw(path)
-        .ok()
-        .flatten()
-        .and_then(|f| f.embedding_model_path);
-    let file = LlmFile {
-        provider: settings.provider.id().to_string(),
-        model: settings.model.clone(),
-        base_url: settings.base_url.clone(),
-        api_key: settings.api_key.clone(),
-        reasoning: settings.reasoning,
-        embedding_model_path,
-    };
-    write_raw(path, &file)
+/// The error text for a provider name that is not one of `Provider::ALL`:
+/// a name in `llm.toml` or one given to `kimun llm set --provider`.
+pub fn unknown_provider(name: &str) -> String {
+    let ids: Vec<&str> = Provider::ALL.iter().map(|p| p.id()).collect();
+    let (last, rest) = ids.split_last().expect("there is at least one provider");
+    format!(
+        "unknown provider \"{name}\" (expected {} or {last})",
+        rest.join(", ")
+    )
 }
 
 /// Describes a parse failure by line, column and the parser's own message.
@@ -157,10 +147,7 @@ fn load_from(
     };
     let provider = Provider::parse(&file.provider).ok_or_else(|| ConfigError::Invalid {
         path: shown.clone(),
-        message: format!(
-            "unknown provider \"{}\" (expected anthropic, openai, gemini, mistral or openrouter)",
-            file.provider
-        ),
+        message: unknown_provider(&file.provider),
     })?;
     let base_url = file.base_url.filter(|u| !u.trim().is_empty());
     // The provider's variable holds a key for the provider's own host. With
@@ -173,7 +160,7 @@ fn load_from(
         env(provider.env_var()).filter(|k| !k.is_empty())
     };
     let api_key = from_env.unwrap_or(file.api_key);
-    if api_key.is_empty() && !(provider == Provider::OpenAi && custom_host) {
+    if api_key.is_empty() && needs_key(provider, base_url.as_deref()) {
         let message = if custom_host {
             "no API key: set it with `kimun llm key` (with a base URL, the \
              environment variable is not used)"
@@ -234,6 +221,13 @@ pub struct LlmFields {
     pub base_url: Option<String>,
 }
 
+impl LlmFields {
+    /// Whether these fields need an API key, see [`needs_key`].
+    pub fn needs_key(&self) -> bool {
+        needs_key(self.provider, self.base_url.as_deref())
+    }
+}
+
 /// What `llm.toml` holds, without the key: its fields and whether it has a
 /// key of its own.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -258,19 +252,6 @@ impl LlmFileView {
             KeySource::NotSet
         }
     }
-
-    /// [`Self::key_source_with`] the process environment.
-    pub fn key_source(&self) -> KeySource {
-        self.key_source_with(&|name| std::env::var(name).ok())
-    }
-}
-
-/// The real path, or the error a write reports.
-fn write_path() -> Result<SystemPath, ConfigError> {
-    llm_config_path().map_err(|e| ConfigError::Write {
-        path: FILE_NAME.to_string(),
-        message: e.to_string(),
-    })
 }
 
 /// The raw file at `path`, `None` when there is none. A file that does not
@@ -307,22 +288,15 @@ fn write_raw(path: &SystemPath, file: &LlmFile) -> Result<(), ConfigError> {
     })
 }
 
-/// `llm.toml` without its key; `None` when there is no file.
-pub fn load_llm_file() -> Result<Option<LlmFileView>, ConfigError> {
-    load_file_at(&llm_config_path().map_err(path_error)?)
-}
-
-/// [`load_llm_file`] for the file at `path`.
+/// `llm.toml` without its key, from the file at `path`; `None` when there
+/// is no file.
 pub fn load_file_at(path: &SystemPath) -> Result<Option<LlmFileView>, ConfigError> {
     let Some(file) = read_raw(path)? else {
         return Ok(None);
     };
     let provider = Provider::parse(&file.provider).ok_or_else(|| ConfigError::Invalid {
         path: path.as_path().display().to_string(),
-        message: format!(
-            "unknown provider \"{}\" (expected anthropic, openai, gemini, mistral or openrouter)",
-            file.provider
-        ),
+        message: unknown_provider(&file.provider),
     })?;
     Ok(Some(LlmFileView {
         fields: LlmFields {
@@ -332,15 +306,6 @@ pub fn load_file_at(path: &SystemPath) -> Result<Option<LlmFileView>, ConfigErro
         },
         has_file_key: !file.api_key.is_empty(),
     }))
-}
-
-/// Writes `fields` to `llm.toml`. The reasoning effort already in the file is
-/// kept. The stored key belongs to one endpoint, the provider together with
-/// its base URL: if either changes, the key is dropped, so a key never goes to
-/// another vendor or host. A change of the model keeps it. The environment key
-/// is not stored, so this rule does not touch it.
-pub fn save_llm_fields(fields: &LlmFields) -> Result<(), ConfigError> {
-    save_fields_at(&write_path()?, fields)
 }
 
 /// Whether `old` and `new` name the same endpoint: the same provider and the
@@ -359,12 +324,22 @@ fn normal_url(url: Option<&str>) -> &str {
 
 /// Whether `base_url` sends the requests to a host other than `provider`'s
 /// own: it is set, and it is not [`Provider::default_base_url`].
-pub(crate) fn is_other_host(provider: Provider, base_url: Option<&str>) -> bool {
+fn is_other_host(provider: Provider, base_url: Option<&str>) -> bool {
     let url = normal_url(base_url);
     !url.is_empty() && url != normal_url(Some(provider.default_base_url()))
 }
 
-/// [`save_llm_fields`] for the file at `path`: the stored key stays only while
+/// Whether requests to `provider` at `base_url` need an API key. Only an
+/// OpenAI-compatible server on another host goes without one.
+pub fn needs_key(provider: Provider, base_url: Option<&str>) -> bool {
+    !(provider == Provider::OpenAi && is_other_host(provider, base_url))
+}
+
+/// Writes `fields` to the file at `path`. The reasoning effort already in the
+/// file is kept. The stored key belongs to one endpoint, the provider together
+/// with its base URL: if either changes, the key is dropped, so a key never goes
+/// to another vendor or host. A change of the model keeps it. The environment
+/// key is not stored, so this rule does not touch it. The key stays only while
 /// [`same_endpoint`] holds for the file's provider and base URL.
 pub fn save_fields_at(path: &SystemPath, fields: &LlmFields) -> Result<(), ConfigError> {
     save_fields_and_key_at(path, fields, &KeyChange::Keep)
@@ -433,13 +408,8 @@ pub fn save_fields_and_key_at(
     )
 }
 
-/// Sets the key in `llm.toml`; an empty `key` removes it. The file must
-/// exist: the provider and model come first (`kimun llm set`).
-pub fn set_llm_key(key: &str) -> Result<(), ConfigError> {
-    set_key_at(&write_path()?, key)
-}
-
-/// [`set_llm_key`] for the file at `path`.
+/// Sets the key in the file at `path`; an empty `key` removes it. The file
+/// must exist: the provider and model come first (`kimun llm set`).
 pub fn set_key_at(path: &SystemPath, key: &str) -> Result<(), ConfigError> {
     let Some(mut file) = read_raw(path)? else {
         return Err(ConfigError::Write {
@@ -569,13 +539,29 @@ mod tests {
             base_url: None,
         };
         save_fields_at(&path, &fields).unwrap();
-        let settings = load_from(&path, &no_env).unwrap().unwrap();
-        save_to(&path, &settings).unwrap();
         let text = std::fs::read_to_string(path.as_path()).unwrap();
         assert!(
             text.contains("embedding_model_path = \"/models/m2v\""),
             "{text}"
         );
+    }
+
+    #[test]
+    fn needs_key_follows_the_host() {
+        assert!(needs_key(Provider::OpenAi, None));
+        assert!(needs_key(
+            Provider::OpenAi,
+            Some("https://api.openai.com/v1")
+        ));
+        assert!(!needs_key(
+            Provider::OpenAi,
+            Some("http://localhost:11434/v1")
+        ));
+        assert!(needs_key(Provider::OpenRouter, None));
+        assert!(needs_key(
+            Provider::OpenRouter,
+            Some("http://localhost:11434/v1")
+        ));
     }
 
     #[test]
@@ -614,6 +600,14 @@ mod tests {
     }
 
     #[test]
+    fn unknown_provider_text_lists_every_provider() {
+        assert_eq!(
+            unknown_provider("x"),
+            "unknown provider \"x\" (expected anthropic, openai, gemini, mistral or openrouter)"
+        );
+    }
+
+    #[test]
     fn unknown_provider_is_an_error_that_names_the_file() {
         let dir = tempfile::TempDir::new().unwrap();
         let path = write(
@@ -628,17 +622,19 @@ mod tests {
     #[test]
     fn save_then_load_round_trips_with_reasoning() {
         let dir = tempfile::TempDir::new().unwrap();
-        let path = SystemPath::try_absolute(dir.path().join(FILE_NAME)).unwrap();
-        let settings = LlmSettings {
+        let path = write(
+            &dir,
+            "provider = \"openrouter\"\nmodel = \"a\"\napi_key = \"secret\"\nreasoning = \"high\"\n",
+        );
+        let fields = LlmFields {
             provider: Provider::OpenRouter,
             model: "m".into(),
             base_url: None,
-            api_key: "secret".into(),
-            reasoning: Some(ReasoningEffort::High),
         };
-        save_to(&path, &settings).unwrap();
+        save_fields_at(&path, &fields).unwrap();
         let back = load_from(&path, &no_env).unwrap().unwrap();
         assert_eq!(back.provider, Provider::OpenRouter);
+        assert_eq!(back.model, "m");
         assert_eq!(back.api_key, "secret");
         assert_eq!(back.reasoning, Some(ReasoningEffort::High));
     }

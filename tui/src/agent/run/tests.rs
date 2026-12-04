@@ -1,12 +1,14 @@
 #![cfg(test)]
 
 use super::*;
-use crate::agent::catalogue::{Catalogue, CatalogueEntry};
-use crate::agent::context::{CheckSummary, Declaration, Finding, LintFinding, RuleCount};
+use crate::agent::catalogue::Catalogue;
+use crate::agent::context::{CheckSummary, RuleCount};
 use crate::agent::testing::{CANNED_ASK, Script, ScriptedLlm};
 use crate::agent::tools::{READ_TOOL, WRITE_CARD_TOOL};
 use kimun_core::nfs::VaultPath;
-use kimun_core::{SystemPath, VaultConfig};
+use kimun_core::{
+    CatalogueEntry, Severity, SystemPath, VaultConfig, WikiDeclaration, WikiFinding, WikiRule,
+};
 use serde_json::Value;
 use std::sync::Mutex;
 use tempfile::TempDir;
@@ -196,21 +198,24 @@ fn read_rounds() -> Vec<Script> {
 
 fn wiki_context(schema: &str) -> VaultContext {
     VaultContext {
-        declaration: Declaration {
+        declaration: WikiDeclaration {
             sources: "/sources".into(),
             wiki: "/wiki-folder".into(),
-            ..Default::default()
+            log: String::new(),
+            schema: String::new(),
+            required_properties: Vec::new(),
         },
         schema: Some(schema.into()),
         check: Some(CheckSummary {
             counts: vec![RuleCount {
-                rule: "stale_page".into(),
+                rule: WikiRule::StalePage,
                 count: 1,
             }],
-            findings: vec![Finding {
-                rule: "stale_page".into(),
-                severity: "problem".into(),
-                path: "/wiki-folder/bees.md".into(),
+            findings: vec![WikiFinding {
+                rule: WikiRule::StalePage,
+                severity: Severity::Problem,
+                path: VaultPath::new("/wiki-folder/bees.md"),
+                message: String::new(),
             }],
         }),
         catalogue: None,
@@ -221,10 +226,11 @@ fn wiki_context(schema: &str) -> VaultContext {
 fn with_catalogue(mut ctx: VaultContext) -> VaultContext {
     ctx.catalogue = Some(Catalogue {
         entries: vec![CatalogueEntry {
-            path: "wiki/bees.md".into(),
+            path: VaultPath::new("wiki/bees.md"),
+            group: VaultPath::new("wiki"),
             title: "Bees".into(),
             description: Some("About bees".into()),
-            group: "wiki".into(),
+            page_type: None,
         }],
         groups: vec![],
         total: 1,
@@ -236,13 +242,13 @@ fn lint_report() -> LintReport {
     LintReport {
         notes_checked: 9,
         counts: vec![RuleCount {
-            rule: "orphan".into(),
+            rule: WikiRule::Orphan,
             count: 1,
         }],
-        findings: vec![LintFinding {
-            rule: "orphan".into(),
-            severity: "info".into(),
-            path: "/wiki-folder/lonely.md".into(),
+        findings: vec![WikiFinding {
+            rule: WikiRule::Orphan,
+            severity: Severity::Info,
+            path: VaultPath::new("/wiki-folder/lonely.md"),
             message: "no page links here".into(),
         }],
         left_out: 0,
@@ -1519,10 +1525,11 @@ async fn the_context_and_the_report_are_capped_again() {
     let (_d, vault) = vault().await;
     let mut ctx = wiki_context("Pages are short.");
     ctx.check.as_mut().unwrap().findings = (0..30)
-        .map(|i| Finding {
-            rule: "orphan".into(),
-            severity: "info".into(),
-            path: format!("/wiki-folder/p{i}.md"),
+        .map(|i| WikiFinding {
+            rule: WikiRule::Orphan,
+            severity: Severity::Info,
+            path: VaultPath::new(format!("/wiki-folder/p{i}.md")),
+            message: String::new(),
         })
         .collect();
     let system = system_with(
@@ -1541,10 +1548,10 @@ async fn the_context_and_the_report_are_capped_again() {
 
     let mut report = lint_report();
     report.findings = (0..30)
-        .map(|i| LintFinding {
-            rule: "orphan".into(),
-            severity: "info".into(),
-            path: format!("/wiki-folder/p{i}.md"),
+        .map(|i| WikiFinding {
+            rule: WikiRule::Orphan,
+            severity: Severity::Info,
+            path: VaultPath::new(format!("/wiki-folder/p{i}.md")),
             message: "m".into(),
         })
         .collect();

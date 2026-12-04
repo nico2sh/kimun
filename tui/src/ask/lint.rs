@@ -12,7 +12,7 @@ use kimun_core::{NoteVault, WikiReport};
 
 use super::wiki_check::{CheckError, check_within, is_explain_only, rule_counts};
 
-pub use crate::agent::context::{LintFinding, LintReport, RuleCount};
+pub use crate::agent::context::{LintReport, RuleCount};
 
 /// How long the wiki check may run before the lint turn fails.
 pub const LINT_LIMIT: Duration = Duration::from_secs(30);
@@ -58,16 +58,7 @@ pub fn summarize(report: &WikiReport) -> LintReport {
     LintReport {
         notes_checked: report.notes_checked,
         counts: rule_counts(report),
-        findings: report
-            .findings
-            .iter()
-            .map(|f| LintFinding {
-                rule: f.rule.as_str().to_string(),
-                severity: f.severity.as_str().to_string(),
-                path: f.path.to_string(),
-                message: f.message.clone(),
-            })
-            .collect(),
+        findings: report.findings.clone(),
         left_out: 0,
     }
 }
@@ -143,12 +134,12 @@ mod tests {
         assert_eq!(out.notes_checked, 40);
         assert_eq!(out.findings.len(), 11);
         assert_eq!(out.left_out, 5);
-        assert_eq!(out.counts[0].rule, "orphan");
+        assert_eq!(out.counts[0].rule, WikiRule::Orphan);
         assert_eq!(out.counts[0].count, 15);
-        assert_eq!(out.counts[1].rule, "stale_page");
-        assert_eq!(out.findings[10].rule, "stale_page");
-        assert_eq!(out.findings[0].path, "/wiki/o0.md");
-        assert_eq!(out.findings[0].severity, "problem");
+        assert_eq!(out.counts[1].rule, WikiRule::StalePage);
+        assert_eq!(out.findings[10].rule, WikiRule::StalePage);
+        assert_eq!(out.findings[0].path, VaultPath::new("/wiki/o0.md"));
+        assert_eq!(out.findings[0].severity, Severity::Problem);
 
         let many: Vec<WikiFinding> = (0..60)
             .map(|i| {
@@ -247,8 +238,11 @@ mod tests {
             notes_checked: 1,
             findings: vec![finding(WikiRule::Orphan, &name, "m")],
         };
-        let out = summarize(&report).capped();
-        assert_eq!(out.findings[0].path.chars().count(), 500);
+        // A `VaultPath` holds no string to cut, so the render cuts it.
+        let text = summarize(&report).capped().render();
+        let line = text.lines().find(|l| l.starts_with("orphan ")).unwrap();
+        let path = line.split(' ').nth(1).unwrap();
+        assert_eq!(path.chars().count(), 500);
     }
 
     #[test]
@@ -324,10 +318,10 @@ mod tests {
         let orphan = report
             .findings
             .iter()
-            .find(|f| f.rule == "orphan" && f.path == "/wiki/lonely.md")
+            .find(|f| f.rule == WikiRule::Orphan && f.path == VaultPath::new("/wiki/lonely.md"))
             .unwrap_or_else(|| panic!("no orphan finding: {report:?}"));
         assert!(!orphan.message.is_empty());
-        assert!(report.counts.iter().any(|c| c.rule == "orphan"));
+        assert!(report.counts.iter().any(|c| c.rule == WikiRule::Orphan));
         assert!(report.notes_checked > 0);
     }
 

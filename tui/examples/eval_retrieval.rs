@@ -167,22 +167,32 @@ fn dedup(paths: impl IntoIterator<Item = String>) -> Vec<String> {
         .collect()
 }
 
-async fn open_vault(path: &Path) -> Result<NoteVault> {
-    let abs = if path.is_absolute() {
+/// The vault argument as an absolute path, so every cache key names the same input.
+fn absolute_vault(path: &Path) -> Result<PathBuf> {
+    Ok(if path.is_absolute() {
         path.to_path_buf()
     } else {
         std::env::current_dir()?.join(path)
-    };
-    let root = SystemPath::try_absolute(&abs)?;
-    // The index goes to the temp dir, so the owner's vault stays untouched.
+    })
+}
+
+/// A file in the temp dir named after the absolute vault path. The index and
+/// the embedding cache both use it, so they share one key.
+fn eval_temp_path(abs: &Path, ext: &str) -> PathBuf {
     let key: u64 = abs
         .to_string_lossy()
         .bytes()
         .fold(1469598103934665603, |h, b| {
             (h ^ b as u64).wrapping_mul(1099511628211)
         });
-    let index =
-        SystemPath::try_absolute(std::env::temp_dir().join(format!("kimun-eval-{key:x}.sqlite")))?;
+    std::env::temp_dir().join(format!("kimun-eval-{key:x}.{ext}"))
+}
+
+async fn open_vault(path: &Path) -> Result<NoteVault> {
+    let abs = absolute_vault(path)?;
+    let root = SystemPath::try_absolute(&abs)?;
+    // The index goes to the temp dir, so the owner's vault stays untouched.
+    let index = SystemPath::try_absolute(eval_temp_path(&abs, "sqlite"))?;
     let index = IndexFile::at(index);
     // Start from no index, so edited and deleted notes are reflected.
     let _ = index.remove();
@@ -200,15 +210,8 @@ async fn load_embeddings(vault: &NoteVault, vault_arg: &Path) -> Result<()> {
     let model = kimun_notes::agent::config::load_embedding_model_path()
         .map_err(|e| anyhow!("cannot read llm.toml: {e}"))?
         .ok_or_else(|| anyhow!("set embedding_model_path in llm.toml to a Model2Vec folder"))?;
-    let key: u64 = vault_arg
-        .to_string_lossy()
-        .bytes()
-        .fold(1469598103934665603, |h, b| {
-            (h ^ b as u64).wrapping_mul(1099511628211)
-        });
-    let cache = SystemPath::try_absolute(
-        std::env::temp_dir().join(format!("kimun-eval-{key:x}.embeddings")),
-    )?;
+    let cache =
+        SystemPath::try_absolute(eval_temp_path(&absolute_vault(vault_arg)?, "embeddings"))?;
     let vectors = SectionVectors::load_or_build(&cache, &model, vault).await?;
     eprintln!(
         "embeddings: {} sections, {} encoded this run",
@@ -316,8 +319,15 @@ async fn run_agent(vault: &NoteVault, llm: &ChatClient, model: &str, q: &Questio
             if let Ok(found) = fused_search(vault, v, FUSED_LIMIT).await
                 && let Some(h) = found.hits.iter().find(|h| h.entry.path.is_like(&target))
             {
-                let text = h.matched_by.iter().filter(|i| **i < v.len()).count();
-                by_embedding |= h.matched_by.iter().any(|i| *i >= v.len());
+                let text = h
+                    .matched_by
+                    .iter()
+                    .filter(|m| matches!(m, kimun_core::MatchedBy::Query(_)))
+                    .count();
+                by_embedding |= h
+                    .matched_by
+                    .iter()
+                    .any(|m| matches!(m, kimun_core::MatchedBy::Embedding(_)));
                 best = Some(best.unwrap_or(0).max(text));
             }
         }

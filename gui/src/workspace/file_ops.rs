@@ -88,9 +88,9 @@ impl FileOpRequest {
     /// declaration comes back with the notice to flash.
     async fn run(self, vault: &kimun_core::NoteVault) -> Result<MoveReport, String> {
         match self {
-            FileOpRequest::Delete(path) => {
-                file_ops::delete(vault, &path).await.map(|op| (op, None))
-            }
+            FileOpRequest::Delete(path) => file_ops::delete(vault, &path)
+                .await
+                .map(|op| MoveReport { op, notice: None }),
             FileOpRequest::Rename { from, to } => file_ops::rename(vault, &from, &to).await,
             FileOpRequest::Move { from, to } => file_ops::move_entry(vault, &from, &to).await,
         }
@@ -472,12 +472,12 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> Vec<(GroupId, ReadRequest)> {
         let op = match result {
-            Ok((op, notice)) => {
+            Ok(report) => {
                 // The wiki declaration followed the rename or move.
-                if let Some(notice) = notice {
+                if let Some(notice) = report.notice {
                     self.flash(notice, cx);
                 }
-                op
+                report.op
             }
             Err(error) => {
                 self.file_op_failed(error, &touched, window, cx);

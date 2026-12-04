@@ -5,10 +5,12 @@ use chrono::Utc;
 use log::warn;
 
 use crate::card::{
-    source_hash_of, Card, CardError, CardFile, CardStamp, CardStatus, CARD_PROMPT_VERSION,
+    source_hash_matches, source_hash_of, Card, CardError, CardFile, CardStamp, CardStatus,
+    CARD_PROMPT_VERSION,
 };
 use crate::error::VaultError;
 use crate::index::IndexedCard;
+use crate::nfs::wiki_declaration::PROP_DESCRIPTION;
 use crate::nfs::{self, retrieval_settings::read_retrieval_settings, VaultPath};
 use crate::note::text_below_frontmatter;
 use crate::{NoteVault, WikiDeclaration};
@@ -30,7 +32,8 @@ impl NoteVault {
     /// The checks, in order: card writing must be on in
     /// `.kimun/retrieval.toml` ([`CardError::Disabled`]); the path must not
     /// be a wiki page, because a wiki page carries its card in its
-    /// frontmatter ([`CardError::Invalid`]). Other notes in the wiki folder,
+    /// frontmatter, and not a wiki `index` or `log` note
+    /// ([`CardError::Invalid`]). Other notes in the wiki folder,
     /// such as sources, take a card file; the note must exist
     /// ([`CardError::NoSuchNote`]); `source_hash` must be the note's current
     /// [`note_source_hash`](Self::note_source_hash) ([`CardError::Stale`]);
@@ -59,6 +62,11 @@ impl NoteVault {
                 "{path} is a wiki page. A wiki page carries its card in its frontmatter."
             )));
         }
+        if self.index.is_wiki_reserved_note(path) {
+            return Err(CardError::Invalid(format!(
+                "{path} has a name the wiki reserves for its index or log. OKF decision 31 keeps cards off these notes."
+            )));
+        }
         let _guard = self.lock_note(path).await;
         let text = match nfs::load_note(workspace, path).await {
             Ok(text) => text,
@@ -66,7 +74,7 @@ impl NoteVault {
             Err(e) => return Err(e.into()),
         };
         let current = source_hash_of(&text);
-        if !source_hash.trim().eq_ignore_ascii_case(&current) {
+        if !source_hash_matches(source_hash, &current) {
             return Err(CardError::Stale);
         }
         let note_words = text_below_frontmatter(&text).split_whitespace().count();
@@ -107,9 +115,8 @@ impl NoteVault {
         after: Option<&WikiDeclaration>,
         moved: &[(VaultPath, VaultPath)],
     ) {
-        let page_of = |d: Option<&WikiDeclaration>, path: &VaultPath| {
-            d.is_some_and(|d| crate::wiki::is_wiki_page_of(d, path))
-        };
+        let page_of =
+            |d: Option<&WikiDeclaration>, path: &VaultPath| d.is_some_and(|d| d.is_page(path));
         for (from, to) in moved {
             let in_wiki = page_of(after, to);
             if page_of(before, from) == in_wiki {
@@ -177,10 +184,7 @@ impl NoteVault {
             Err(e) => return Err(e.into()),
         };
         Ok(
-            if card
-                .source_hash
-                .eq_ignore_ascii_case(&source_hash_of(&text))
-            {
+            if source_hash_matches(&card.source_hash, &source_hash_of(&text)) {
                 CardStatus::Current(card)
             } else {
                 CardStatus::Stale(card)
@@ -190,6 +194,13 @@ impl NoteVault {
 }
 
 impl NoteVault {
+    /// Whether core accepts a card file for the note at `path`. A wiki page
+    /// carries its card in its frontmatter, and a wiki `index` or `log`
+    /// note takes no card, so [`NoteVault::write_card`] refuses both.
+    pub fn takes_card_file(&self, path: &VaultPath) -> bool {
+        !self.index.is_wiki_page(path) && !self.index.is_wiki_reserved_note(path)
+    }
+
     /// The card summary a note shows, on one line (every run of whitespace
     /// as one space). It is the summary of the note's current card file. A
     /// stale card counts as no card, so the agent writes a new one. A wiki
@@ -206,7 +217,7 @@ impl NoteVault {
         if !self.index.is_wiki_page(path) {
             return None;
         }
-        let Ok(Some(Some(summary))) = self.get_property(path, "description").await else {
+        let Ok(Some(Some(summary))) = self.get_property(path, PROP_DESCRIPTION).await else {
             return None;
         };
         let summary = one_line(&summary.to_string());

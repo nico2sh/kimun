@@ -39,14 +39,39 @@ pub(crate) struct IndexedCard {
     pub(crate) file_hash: u64,
 }
 
+/// The text the index stores for a card: the summary, then one question per
+/// line.
+pub(crate) fn index_text(card: &Card) -> String {
+    std::iter::once(card.summary.as_str())
+        .chain(card.questions.iter().map(String::as_str))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The keywords the index stores for a card, space-separated.
+pub(crate) fn index_keywords(card: &Card) -> String {
+    card.keywords.join(" ")
+}
+
+/// The card words the index also stores on every section of the note: the
+/// keywords, then the questions. A query term found here and a term found in
+/// the note's text then match the same row. The summary is left out to keep
+/// the index small.
+pub(crate) fn section_keywords(card: &Card) -> String {
+    std::iter::once(index_keywords(card))
+        .chain(card.questions.iter().cloned())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 impl ChunkRow {
     /// The row that holds a card, marked by [`RowKind::Card`]. Its breadcrumb is
     /// empty, so neither a plain term nor an `@` heading term matches a note
     /// only because it has a card. Its stems come from the card's text and
     /// keywords.
     pub(super) fn card(path_idx: usize, card: &Card) -> Self {
-        let text = card.index_text();
-        let keywords = card.index_keywords();
+        let text = index_text(card);
+        let keywords = index_keywords(card);
         Self {
             path_idx,
             breadcrumb: String::new(),
@@ -86,7 +111,7 @@ pub(super) fn card_slot(
 /// Replaces the card rows of the notes in `cards` with their card, or
 /// removes them, records each card file's hash in `notes.card_hash`, and
 /// writes the card's words to the `keywords` column of every section row of
-/// the note (see [`Card::section_keywords`]). A path with no note row (an
+/// the note (see [`section_keywords`]). A path with no note row (an
 /// orphan card) is left out. Every step is one statement per chunk of
 /// paths, never one per card: a statement that filters `notesContent` by
 /// path scans the whole table.
@@ -125,7 +150,7 @@ pub(super) async fn replace_cards(
     bulk_delete_content(tx, RowKind::Card, &paths).await?;
     let terms: Vec<String> = kept
         .iter()
-        .map(|card| card.map(|c| c.card.section_keywords()).unwrap_or_default())
+        .map(|card| card.map(|c| section_keywords(&c.card)).unwrap_or_default())
         .collect();
     let mut rows = Vec::new();
     for (idx, card) in kept.iter().enumerate() {
@@ -199,10 +224,7 @@ impl CardSlot {
     pub(super) fn section_keywords(&self) -> String {
         match self {
             CardSlot::Keep => String::new(),
-            CardSlot::Replace(card) => card
-                .as_ref()
-                .map(Card::section_keywords)
-                .unwrap_or_default(),
+            CardSlot::Replace(card) => card.as_ref().map(section_keywords).unwrap_or_default(),
         }
     }
 }

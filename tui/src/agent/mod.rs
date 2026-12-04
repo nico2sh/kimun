@@ -5,8 +5,7 @@
 //! Some AI-adjacent pieces live in `crate::ask`, next to the Ask views that
 //! use them: the lint question (`ask::lint::LINT_QUESTION`), the ingest
 //! retrieval question (`ask::ingest::retrieval_question`), the history
-//! window (`ask::HISTORY_WINDOW`), and the mapping of a proposal into the cards'
-//! `CardProposal` (`ask::agent_output::proposed_action`).
+//! window (`ask::HISTORY_WINDOW`).
 
 pub mod catalogue;
 pub mod citations;

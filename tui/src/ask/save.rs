@@ -109,11 +109,10 @@ mod tests {
         AskSource {
             path: VaultPath::new(path),
             heading: heading.to_string(),
-            date: None,
-            score: 1.0,
             text: String::new(),
             ordinal,
             role: None,
+            review: false,
         }
     }
 
@@ -128,6 +127,7 @@ mod tests {
             vec![source("wiki/x.md", "h")],
             None,
             &review,
+            None,
         );
         let body = note_content(thread.selected().unwrap());
         assert!(

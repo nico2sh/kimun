@@ -9,7 +9,9 @@ use kimun_core::nfs::VaultPath;
 use kimun_core::note::{
     BREADCRUMB_SEP, LinkType, NoteTarget, section_path_parts, text_below_frontmatter,
 };
-use kimun_core::{Card, CardError, CardStamp, DateFilter, DateSource, LinkResolution, NoteVault};
+use kimun_core::{
+    Card, CardError, CardStamp, DateFilter, DateSource, LinkResolution, MatchedBy, NoteVault,
+};
 
 use super::*;
 use crate::agent::catalogue::{self, Catalogue};
@@ -187,12 +189,11 @@ pub fn card_error_text(err: &CardError) -> String {
 }
 
 /// The label of one list in a hit's `matched_by`: `q1` for the first query,
-/// and `e1` for the embedding list of the first query. Core numbers the
-/// embedding lists after the text queries, from `query_count` up.
-pub fn matched_label(index: usize, query_count: usize) -> String {
-    match index.checked_sub(query_count) {
-        Some(e) => format!("e{}", e + 1),
-        None => format!("q{}", index + 1),
+/// and `e1` for the embedding list of the first query.
+pub fn matched_label(m: &MatchedBy) -> String {
+    match m {
+        MatchedBy::Query(i) => format!("q{}", i + 1),
+        MatchedBy::Embedding(i) => format!("e{}", i + 1),
     }
 }
 
@@ -469,22 +470,23 @@ impl<'a> ToolRunner<'a> {
                     .collect();
                 line.push_str(&format!("  {}", dates.join(", ")));
             }
-            let matched: Vec<String> = hit
-                .matched_by
-                .iter()
-                .map(|&i| matched_label(i, queries.len()))
-                .collect();
+            let matched: Vec<String> = hit.matched_by.iter().map(matched_label).collect();
             line.push_str(&format!("  matched_by: {}", matched.join(", ")));
-            // The label tells the model which notes still need a card.
+            // The label tells the model which notes still need a card. A
+            // note that core takes no card file for (a wiki page, or the
+            // wiki's index and log notes) shows its snippet without it.
             if has_card {
                 line.push_str("  — card: ");
                 line.push_str(&excerpt);
-            } else {
+            } else if self.vault.takes_card_file(&path) {
                 line.push_str("  — no card");
                 if !excerpt.is_empty() {
                     line.push_str(", snippet: ");
                     line.push_str(&excerpt);
                 }
+            } else if !excerpt.is_empty() {
+                line.push_str("  — snippet: ");
+                line.push_str(&excerpt);
             }
             let len = line.chars().count() + 1;
             if used + len > TOOL_RESULT_CAP {
@@ -1096,6 +1098,63 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn search_hit_says_no_card_only_for_notes_that_take_a_card_file() {
+        let (d, vault) = vault().await;
+        vault.validate_and_init().await.unwrap();
+        vault
+            .wiki_init(kimun_core::WikiInitOptions::default())
+            .await
+            .unwrap();
+        // The index learns the wiki layout when the vault opens.
+        drop(vault);
+        let root = SystemPath::try_absolute(d.path()).unwrap();
+        let vault = NoteVault::new(VaultConfig::new(root)).await.unwrap();
+        // Wiki init made the index and log notes, so the test overwrites them.
+        for (path, text) in [
+            ("wiki/index.md", "# Index\nkafka index entry\n"),
+            ("wiki/log.md", "# Log\nkafka log entry\n"),
+        ] {
+            vault.save_note(&VaultPath::new(path), text).await.unwrap();
+        }
+        note(&vault, "wiki/bare.md", "# Bare\nkafka bare page\n").await;
+        note(
+            &vault,
+            "wiki/described.md",
+            "---\ndescription: The wiki gist.\n---\n# Described\nkafka described page\n",
+        )
+        .await;
+        note(&vault, "plain.md", "# Plain\nkafka plain note\n").await;
+        let mut runner = ToolRunner::new(&vault, false, true);
+        let out = runner
+            .run(&call(SEARCH_TOOL, json!({"queries": ["kafka"]})))
+            .await;
+        let line_of = |path: &str| -> String {
+            out.text
+                .lines()
+                .find(|l| l.contains(&format!("] {path}  ")))
+                .unwrap_or_else(|| panic!("no hit for {path}: {}", out.text))
+                .to_string()
+        };
+        // Core refuses a card file for the reserved notes and for wiki
+        // pages, so the label must not ask for one. The snippet stays.
+        for (path, words) in [
+            ("/wiki/index.md", "kafka index entry"),
+            ("/wiki/log.md", "kafka log entry"),
+            ("/wiki/bare.md", "kafka bare page"),
+        ] {
+            let line = line_of(path);
+            assert!(!line.contains("no card"), "{line}");
+            assert!(line.contains("— snippet: "), "{line}");
+            assert!(line.contains(words), "{line}");
+        }
+        let line = line_of("/wiki/described.md");
+        assert!(line.contains("— card: The wiki gist."), "{line}");
+        let line = line_of("/plain.md");
+        assert!(line.contains("— no card, snippet: "), "{line}");
+        assert!(line.contains("kafka plain note"), "{line}");
+    }
+
+    #[tokio::test]
     async fn ninth_read_is_refused_with_budget_text() {
         let (_d, vault) = vault().await;
         for i in 0..9 {
@@ -1477,10 +1536,10 @@ mod tests {
 
     #[test]
     fn embedding_lists_are_labelled_apart_from_the_queries() {
-        assert_eq!(matched_label(0, 2), "q1");
-        assert_eq!(matched_label(1, 2), "q2");
-        assert_eq!(matched_label(2, 2), "e1");
-        assert_eq!(matched_label(3, 2), "e2");
+        assert_eq!(matched_label(&MatchedBy::Query(0)), "q1");
+        assert_eq!(matched_label(&MatchedBy::Query(1)), "q2");
+        assert_eq!(matched_label(&MatchedBy::Embedding(0)), "e1");
+        assert_eq!(matched_label(&MatchedBy::Embedding(1)), "e2");
     }
 
     #[tokio::test]
@@ -1544,11 +1603,12 @@ mod tests {
                 .is_error()
         );
         let c = Catalogue {
-            entries: vec![crate::agent::catalogue::CatalogueEntry {
-                path: "wiki/bees".into(),
+            entries: vec![kimun_core::CatalogueEntry {
+                path: VaultPath::new("wiki/bees"),
+                group: VaultPath::new("wiki"),
                 title: "Bees".into(),
                 description: None,
-                group: "wiki".into(),
+                page_type: None,
             }],
             groups: vec![],
             total: 1,

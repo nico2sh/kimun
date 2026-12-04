@@ -9,7 +9,6 @@ pub mod jobs;
 pub mod lint;
 pub mod locate;
 pub mod markdown;
-pub mod proposed_action;
 pub mod role;
 pub mod save;
 pub mod session;
@@ -50,11 +49,6 @@ pub fn readable_heading(title: &str) -> String {
 pub struct AskSource {
     pub path: VaultPath,
     pub heading: String,
-    /// The chunk's journal date (`YYYY-MM-DD`), when the note is a dated journal
-    /// entry — carried separately from `heading` so the two render as distinct,
-    /// spaced elements. `None` for a non-journal note.
-    pub date: Option<String>,
-    pub score: f64,
     pub text: String,
     /// The 1-based `[n]` citation number this source answers to — the explicit
     /// pairing every citation lookup keys on, never vec position.
@@ -62,33 +56,38 @@ pub struct AskSource {
     /// The role of the note in a wiki vault, for the Sources view. `None` in
     /// a plain vault and for a note with no role.
     pub role: Option<NoteRole>,
+    /// Whether this is a review row of a lint answer, built by
+    /// [`AskSource::review`]: it names a page the answer only explains.
+    pub review: bool,
 }
 
 impl AskSource {
     /// A review row of a lint answer: it names a page the answer only
-    /// explains, so it has no heading, no text and no score.
+    /// explains, so it has no heading and no text.
     pub fn review(path: VaultPath, ordinal: usize) -> Self {
         Self {
             path,
             heading: String::new(),
-            date: None,
-            score: 0.0,
             text: String::new(),
             ordinal,
             role: None,
+            review: true,
         }
     }
 
     /// Whether this is a review row built by [`AskSource::review`].
     pub fn is_review(&self) -> bool {
-        self.heading.is_empty() && self.text.is_empty() && self.score == 0.0
+        self.review
     }
 
-    /// Whether the row shows a similarity score. A review row has none, and
-    /// neither has a passage of the in-app agent, which ranks by no
-    /// similarity (its score is 0).
-    pub fn shows_score(&self) -> bool {
-        !self.is_review() && self.score > 0.0
+    /// The title of the source's row in the Sources view: the heading, or
+    /// the note's name for a review row, which has no heading.
+    pub fn row_title(&self) -> String {
+        if self.review {
+            self.path.get_clean_name()
+        } else {
+            self.heading.clone()
+        }
     }
 
     /// The innermost heading segment — the one that identifies the retrieved
@@ -100,17 +99,6 @@ impl AskSource {
             .rsplit(HEADING_JOINER)
             .next()
             .unwrap_or(&self.heading)
-    }
-
-    /// The heading with its date rejoined for a single-line title (the source
-    /// reader's panel title): `"2026-04-08 · Afternoon"` for a journal entry,
-    /// the bare heading otherwise.
-    pub fn display_heading(&self) -> String {
-        match &self.date {
-            Some(date) if !self.heading.is_empty() => format!("{date} · {}", self.heading),
-            Some(date) => date.clone(),
-            None => self.heading.clone(),
-        }
     }
 }
 
@@ -331,14 +319,15 @@ impl Thread {
         sources: Vec<AskSource>,
         actions: Option<actions::ActionGroup>,
     ) -> bool {
-        self.complete_with_review(id, answer, sources, actions, &[])
+        self.complete_with_review(id, answer, sources, actions, &[], None)
     }
 
     /// [`Thread::complete`] for an answer that may explain notes without a fix
     /// card. For a lint turn with a non-empty `review` list, each note becomes a
     /// source numbered after the last one (a note that is a source already
     /// keeps its number), and a `Pages to review:` line with those numbers ends
-    /// the answer. Any other turn ignores `review`.
+    /// the answer. Any other turn ignores `review`. `usage` is the tokens of
+    /// the answer, if the model reported them.
     pub fn complete_with_review(
         &mut self,
         id: u64,
@@ -346,6 +335,7 @@ impl Thread {
         mut sources: Vec<AskSource>,
         actions: Option<actions::ActionGroup>,
         review: &[VaultPath],
+        usage: Option<crate::agent::llm::Usage>,
     ) -> bool {
         let Some(turn) = self.thinking_turn_mut(id) else {
             return false;
@@ -370,20 +360,9 @@ impl Thread {
         turn.answer = answer;
         turn.sources = sources;
         turn.actions = actions;
+        turn.usage = usage;
         turn.status = TurnStatus::Done;
         true
-    }
-
-    /// Record the tokens of the answer of turn `id`, once it is `Done`.
-    /// Returns `false` for a turn that is gone or not done.
-    pub fn set_usage(&mut self, id: u64, usage: Option<crate::agent::llm::Usage>) -> bool {
-        match self.turns.iter_mut().find(|t| t.id == id) {
-            Some(turn) if matches!(turn.status, TurnStatus::Done) => {
-                turn.usage = usage;
-                true
-            }
-            _ => false,
-        }
     }
 
     /// Record the outcome of the action group of turn `id`. Returns `false`
@@ -608,7 +587,7 @@ mod tests {
     fn regenerate_is_refused_while_the_group_runs() {
         let mut t = Thread::default();
         let id = t.ask("q".into());
-        let create = crate::ask::proposed_action::ProposedAction::CreateNote {
+        let create = crate::agent::proposal::Proposal::CreateNote {
             path: "n".into(),
             text: "t".into(),
         };
@@ -634,11 +613,10 @@ mod tests {
         AskSource {
             path: VaultPath::new(path),
             heading: "h".into(),
-            date: None,
-            score: 1.0,
             text: String::new(),
             ordinal,
             role: None,
+            review: false,
         }
     }
 
@@ -700,11 +678,10 @@ mod tests {
                 "Chapter{}Section",
                 kimun_core::note::BREADCRUMB_SEP
             )),
-            date: None,
-            score: 0.0,
             text: "normalized, not verbatim".into(),
             ordinal: 1,
             role: None,
+            review: false,
         };
         assert_eq!(src.heading, "Chapter \u{203a} Section");
         assert!(!src.heading.contains('\u{1f}'), "no control char leaks");
@@ -825,11 +802,10 @@ mod tests {
         let src = AskSource {
             path: kimun_core::nfs::VaultPath::new("a.md"),
             heading: "h".into(),
-            date: None,
-            score: 0.9,
             text: "body".into(),
             ordinal: 1,
             role: None,
+            review: false,
         };
         t.complete(id, "a".into(), vec![src], None);
         assert_eq!(t.regenerate(id).as_deref(), Some("q"));
@@ -845,7 +821,7 @@ mod tests {
         assert!(t.selected_open_group().is_none());
         let id = t.ask("q".into());
         assert!(t.busy(), "a pending turn");
-        let create = crate::ask::proposed_action::ProposedAction::CreateNote {
+        let create = crate::agent::proposal::Proposal::CreateNote {
             path: "n".into(),
             text: "t".into(),
         };
@@ -874,15 +850,35 @@ mod tests {
         assert!(!review_src("/wiki/a.md", 1).is_review());
     }
 
+    #[test]
+    fn an_agent_passage_with_an_empty_heading_is_not_a_review_row() {
+        let s = AskSource {
+            path: kimun_core::nfs::VaultPath::new("/notes/a.md"),
+            heading: String::new(),
+            text: String::new(),
+            ordinal: 1,
+            role: None,
+            review: false,
+        };
+        assert!(!s.is_review());
+    }
+
+    /// A review row shows its note's name, and a passage its heading.
+    #[test]
+    fn a_review_row_title_is_the_note_name() {
+        let review = AskSource::review(kimun_core::nfs::VaultPath::new("wiki/honey-bees.md"), 3);
+        assert_eq!(review.row_title(), "honey-bees");
+        assert_eq!(review_src("/wiki/a.md", 1).row_title(), "h");
+    }
+
     fn review_src(path: &str, ordinal: usize) -> AskSource {
         AskSource {
             path: kimun_core::nfs::VaultPath::new(path),
             heading: "h".into(),
-            date: None,
-            score: 1.0,
             text: "body".into(),
             ordinal,
             role: None,
+            review: false,
         }
     }
 
@@ -902,7 +898,8 @@ mod tests {
                 "Two are stale [1].".into(),
                 sources,
                 None,
-                &review
+                &review,
+                None
             ));
             let turn = t.selected().unwrap();
             assert_eq!(
@@ -922,7 +919,7 @@ mod tests {
         let id = t.ask_lint();
         let sources = vec![review_src("/wiki/x.md", 1), review_src("/wiki/a.md", 2)];
         let review = paths(&["/wiki/a.md", "/wiki/b.md"]);
-        t.complete_with_review(id, "Stale.".into(), sources, None, &review);
+        t.complete_with_review(id, "Stale.".into(), sources, None, &review, None);
         let turn = t.selected().unwrap();
         assert_eq!(
             turn.answer,
@@ -935,7 +932,7 @@ mod tests {
     fn a_lint_answer_with_no_explain_only_findings_gets_no_line() {
         let mut t = Thread::default();
         let id = t.ask_lint();
-        t.complete_with_review(id, "Clean.".into(), vec![], None, &[]);
+        t.complete_with_review(id, "Clean.".into(), vec![], None, &[], None);
         let turn = t.selected().unwrap();
         assert_eq!(turn.answer, "Clean.");
         assert!(turn.sources.is_empty());
@@ -952,6 +949,7 @@ mod tests {
             vec![review_src("/a.md", 1)],
             None,
             &paths(&["/wiki/a.md"]),
+            None,
         );
         let turn = t.selected().unwrap();
         assert_eq!(turn.answer, "Plain [1].");

@@ -34,7 +34,6 @@ use super::ask_sources::{
 use super::ask_tests::{Read, Stub, lose_ask, regain_ask, use_agent};
 use super::drawer_list::chevron_id;
 use super::files::row_id;
-use super::result_row::score_id;
 use super::search::{PREVIEW_DEBOUNCE, READER_FAILED};
 use super::start_tests::{Started, drive, open_started, runtime, send, vault_start};
 use super::{rail_cell_id, slot_id};
@@ -409,11 +408,10 @@ fn source(p: &str, heading: &str, text: &str, ordinal: usize) -> AskSource {
     AskSource {
         path: path(p),
         heading: heading.to_string(),
-        date: None,
-        score: 0.5,
         text: text.to_string(),
         ordinal,
         role: None,
+        review: false,
     }
 }
 
@@ -1786,32 +1784,15 @@ fn a_review_number_opens_the_sources_view_at_that_note(cx: &mut TestAppContext) 
     settle(&rt, cx, |cx| {
         reader_note(&started, cx) == Some(path("b.md"))
     });
-}
-
-/// A lint review row names a page and has no similarity: it shows no score,
-/// as the terminal app's Sources view. A searched row keeps its score.
-#[gpui_kit::test]
-fn a_review_row_shows_no_score(cx: &mut TestAppContext) {
-    let rt = runtime();
-    let _guard = rt.enter();
-    let (_v, started) = ready(cx, &rt, stub(Vec::new()));
-    ask(&started, &rt, "why?", cx);
-    let rows = vec![
-        AskSource::review(path("b.md"), 1),
-        source("a.md", "Details", "alpha details here", 2),
-    ];
-    with_sources(&started, cx, |view, window, cx| {
-        view.refresh(7, rows.clone(), window, cx)
-    });
-    let score_drawn = |rank: usize, cx: &mut TestAppContext| {
-        let id = score_id(&source_row_id(rank));
-        cx.update_window(started.handle, |_, window, cx| {
-            window.render_frame(cx);
-            window.try_find(id).is_some_and(|e| e.visible())
-        })
-        .unwrap()
-    };
-    assert!(drawn(&started, source_row_id(1), cx), "the rows are drawn");
-    assert!(!score_drawn(1, cx), "the review row has no score");
-    assert!(score_drawn(2, cx), "a searched row keeps its score");
+    // The review row has no heading: it shows the note's name, as in the
+    // terminal app.
+    assert_eq!(
+        label_of_id(&started, source_row_id(1), cx).as_deref(),
+        Some("1 b")
+    );
+    // The reader header names the note too, not its path.
+    assert_eq!(
+        label_of(&started, READER_HEADER_ID, cx).as_deref(),
+        Some("b")
+    );
 }

@@ -306,8 +306,8 @@ enum Wire {
 pub struct ChatClient {
     http: reqwest::Client,
     wire: Wire,
-    /// Provider id for error messages and logs.
-    provider: &'static str,
+    /// For error messages and logs.
+    provider: Provider,
     /// No trailing slash.
     base_url: String,
     model: String,
@@ -326,7 +326,7 @@ impl ChatClient {
                 reasoning: settings.reasoning,
             },
         };
-        let provider = settings.provider.id();
+        let provider = settings.provider;
         let default_url = settings.provider.default_base_url();
         let base_url = settings.base_url.as_deref().unwrap_or(default_url);
         Self {
@@ -422,7 +422,10 @@ impl ChatClient {
         };
         debug!(
             "{} tokens: {} input ({} cached), {} output",
-            self.provider, usage.input, usage.cached_input, usage.output
+            self.provider.id(),
+            usage.input,
+            usage.cached_input,
+            usage.output
         );
         Ok((reply, usage))
     }
@@ -449,13 +452,14 @@ const ERROR_LINE_CHARS: usize = 200;
 /// talks about tools or functions means the endpoint or model rejects tool
 /// calling: that becomes [`LlmError::ToolsUnsupported`], so the caller falls
 /// back.
-fn chat_api_error(provider: &'static str, status: reqwest::StatusCode, body: &str) -> LlmError {
+fn chat_api_error(provider: Provider, status: reqwest::StatusCode, body: &str) -> LlmError {
     let client_error = matches!(status.as_u16(), 400 | 404 | 422);
     let lower = body.to_lowercase();
     // `tool` also covers `tools` and `tool_choice`.
     if client_error && (lower.contains("tool") || lower.contains("function")) {
         warn!(
-            "{provider} rejected tools ({status}): {}",
+            "{} rejected tools ({status}): {}",
+            provider.id(),
             first_line(body, ERROR_LINE_CHARS)
         );
         return LlmError::ToolsUnsupported;
@@ -482,7 +486,7 @@ fn joined_text(parts: impl IntoIterator<Item = String>) -> String {
 fn model_reply(
     text: String,
     mut calls: Vec<ModelToolCall>,
-    provider: &str,
+    provider: Provider,
     cut: bool,
 ) -> Result<ModelReply, LlmError> {
     if cut {
@@ -502,15 +506,16 @@ fn model_reply(
 }
 
 /// The error for a reply with no answer text.
-fn no_answer_error(provider: &str) -> LlmError {
+fn no_answer_error(provider: Provider) -> LlmError {
     // Only OpenRouter has a reasoning setting to point the user at.
-    let hint = if provider == "openrouter" {
+    let hint = if provider == Provider::OpenRouter {
         " A reasoning model can use its whole token budget thinking: set a lower `reasoning` effort or pick another model."
     } else {
         ""
     };
     LlmError::Protocol(format!(
-        "{provider} returned no answer text (empty content).{hint}"
+        "{} returned no answer text (empty content).{hint}",
+        provider.id()
     ))
 }
 
@@ -800,7 +805,7 @@ fn gemini_schema(schema: &Value) -> Value {
 /// string or `null` is no arguments: local servers send it for a tool that
 /// takes none. Null, absent and blank content all count as "no text": a
 /// reasoning model that spends its whole budget thinking returns one of them.
-fn openai_reply(response: ChatResponse, provider: &str) -> Result<ModelReply, LlmError> {
+fn openai_reply(response: ChatResponse, provider: Provider) -> Result<ModelReply, LlmError> {
     let mut texts = Vec::new();
     let mut calls = Vec::new();
     let cut = response
@@ -829,7 +834,10 @@ fn openai_reply(response: ChatResponse, provider: &str) -> Result<ModelReply, Ll
     model_reply(joined_text(texts), calls, provider, cut)
 }
 
-fn anthropic_reply(response: AnthropicResponse, provider: &str) -> Result<ModelReply, LlmError> {
+fn anthropic_reply(
+    response: AnthropicResponse,
+    provider: Provider,
+) -> Result<ModelReply, LlmError> {
     let mut texts = Vec::new();
     let mut calls = Vec::new();
     for block in response.content {
@@ -845,14 +853,15 @@ fn anthropic_reply(response: AnthropicResponse, provider: &str) -> Result<ModelR
 
 /// A Gemini reply. Gemini gives calls no ids, so they get `call_0`, `call_1`,
 /// … in reply order.
-fn gemini_reply(response: GeminiResponse, provider: &str) -> Result<ModelReply, LlmError> {
+fn gemini_reply(response: GeminiResponse, provider: Provider) -> Result<ModelReply, LlmError> {
     if let Some(reason) = response
         .prompt_feedback
         .and_then(|f| f.block_reason)
         .filter(|_| response.candidates.is_empty())
     {
         return Err(LlmError::Protocol(format!(
-            "{provider} blocked the question ({reason}). Ask it in other words."
+            "{} blocked the question ({reason}). Ask it in other words.",
+            provider.id()
         )));
     }
     let finish = response
@@ -889,7 +898,8 @@ fn gemini_reply(response: GeminiResponse, provider: &str) -> Result<ModelReply, 
     let text = joined_text(texts);
     if let Some(reason) = finish.filter(|_| text.is_empty() && calls.is_empty()) {
         return Err(LlmError::Protocol(format!(
-            "{provider} returned no answer (finish reason: {reason})."
+            "{} returned no answer (finish reason: {reason}).",
+            provider.id()
         )));
     }
     model_reply(text, calls, provider, cut)
@@ -1193,7 +1203,7 @@ mod tests {
         ChatClient {
             http: reqwest::Client::new(),
             wire,
-            provider: "test",
+            provider: Provider::OpenAi,
             base_url,
             model: "test-model".to_string(),
             api_key: "sk-test".to_string(),
@@ -1347,9 +1357,13 @@ mod tests {
             choices: vec![],
             usage: None,
         };
-        let or = openai_reply(empty(), "openrouter").unwrap_err().to_string();
+        let or = openai_reply(empty(), Provider::OpenRouter)
+            .unwrap_err()
+            .to_string();
         assert!(or.contains("`reasoning`"), "{or}");
-        let oa = openai_reply(empty(), "openai").unwrap_err().to_string();
+        let oa = openai_reply(empty(), Provider::OpenAi)
+            .unwrap_err()
+            .to_string();
         assert!(!oa.contains("reasoning"), "{oa}");
     }
 
@@ -1473,7 +1487,7 @@ mod tests {
             ),
             (StatusCode::BAD_REQUEST, "Function calling is not enabled"),
         ] {
-            let err = chat_api_error("test", status, body);
+            let err = chat_api_error(Provider::OpenAi, status, body);
             assert!(
                 matches!(err, LlmError::ToolsUnsupported),
                 "{status} {body} must map: {err:?}"
@@ -1484,7 +1498,7 @@ mod tests {
             (StatusCode::UNAUTHORIZED, "invalid tool key"),
             (StatusCode::INTERNAL_SERVER_ERROR, "tools crashed"),
         ] {
-            let err = chat_api_error("test", status, body);
+            let err = chat_api_error(Provider::OpenAi, status, body);
             assert!(
                 matches!(&err, LlmError::Status { status: s, body: b }
                     if *s == status.as_u16() && b == body),
@@ -1568,7 +1582,7 @@ mod tests {
         for (provider, url, expected, name) in cases {
             let c = ChatClient::new(&settings(provider, url));
             assert_eq!(c.base_url, expected, "{name}");
-            assert_eq!(c.provider, name);
+            assert_eq!(c.provider.id(), name);
             assert_eq!(c.model, "m");
         }
         let wire = |p| ChatClient::new(&settings(p, None)).wire;
@@ -2126,7 +2140,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            openai_reply(response, "test").unwrap(),
+            openai_reply(response, Provider::OpenAi).unwrap(),
             ModelReply::Calls {
                 text: "Searching.".into(),
                 calls: vec![
@@ -2144,14 +2158,16 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            openai_reply(text, "test").unwrap(),
+            openai_reply(text, Provider::OpenAi).unwrap(),
             ModelReply::Text("the answer".into())
         );
         let blank: ChatResponse = serde_json::from_value(json!({
             "choices": [{"message": {"role": "assistant", "content": null}}]
         }))
         .unwrap();
-        let err = openai_reply(blank, "test").unwrap_err().to_string();
+        let err = openai_reply(blank, Provider::OpenAi)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("no answer text"), "{err}");
     }
 
@@ -2163,7 +2179,8 @@ mod tests {
             ]}}]
         }))
         .unwrap();
-        let ModelReply::Calls { calls, .. } = openai_reply(response, "test").unwrap() else {
+        let ModelReply::Calls { calls, .. } = openai_reply(response, Provider::OpenAi).unwrap()
+        else {
             panic!("no calls");
         };
         calls[0].args.clone()
@@ -2198,7 +2215,8 @@ mod tests {
             ]}}]
         }))
         .unwrap();
-        let ModelReply::Calls { calls, .. } = openai_reply(response, "test").unwrap() else {
+        let ModelReply::Calls { calls, .. } = openai_reply(response, Provider::OpenAi).unwrap()
+        else {
             panic!("calls expected");
         };
         let ids: Vec<&str> = calls.iter().map(|c| c.id.as_str()).collect();
@@ -2216,7 +2234,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            anthropic_reply(response, "test").unwrap(),
+            anthropic_reply(response, Provider::OpenAi).unwrap(),
             ModelReply::Calls {
                 text: "Let me check.".into(),
                 calls: vec![call("toolu_1", "search", json!({"query": "x"}))],
@@ -2227,12 +2245,14 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            anthropic_reply(text, "test").unwrap(),
+            anthropic_reply(text, Provider::OpenAi).unwrap(),
             ModelReply::Text("a\nb".into())
         );
         let blank: AnthropicResponse =
             serde_json::from_value(json!({"content": [{"type": "text", "text": " "}]})).unwrap();
-        let err = anthropic_reply(blank, "test").unwrap_err().to_string();
+        let err = anthropic_reply(blank, Provider::OpenAi)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("no answer text"), "{err}");
     }
 
@@ -2247,7 +2267,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            gemini_reply(response, "test").unwrap(),
+            gemini_reply(response, Provider::OpenAi).unwrap(),
             ModelReply::Calls {
                 text: "Looking.".into(),
                 calls: vec![
@@ -2258,7 +2278,9 @@ mod tests {
         );
         let blank: GeminiResponse =
             serde_json::from_value(json!({"candidates": [{"content": {"parts": []}}]})).unwrap();
-        let err = gemini_reply(blank, "test").unwrap_err().to_string();
+        let err = gemini_reply(blank, Provider::OpenAi)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("no answer text"), "{err}");
     }
 
@@ -2268,7 +2290,9 @@ mod tests {
             "promptFeedback": {"blockReason": "SAFETY"}
         }))
         .unwrap();
-        let err = gemini_reply(response, "gemini").unwrap_err().to_string();
+        let err = gemini_reply(response, Provider::Gemini)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("blocked") && err.contains("SAFETY"), "{err}");
     }
 
@@ -2278,7 +2302,9 @@ mod tests {
             "candidates": [{"finishReason": "RECITATION"}]
         }))
         .unwrap();
-        let err = gemini_reply(response, "gemini").unwrap_err().to_string();
+        let err = gemini_reply(response, Provider::Gemini)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("RECITATION"), "{err}");
         assert!(!err.contains("decoding"), "{err}");
     }
@@ -2303,19 +2329,22 @@ mod tests {
             }]}))
             .unwrap()
         };
-        let text = cut_text(openai_reply(openai("length", json!(null)), "openai"));
+        let text = cut_text(openai_reply(
+            openai("length", json!(null)),
+            Provider::OpenAi,
+        ));
         assert!(
             text.starts_with("Half an ans") && text.ends_with(CUT_NOTICE),
             "{text}"
         );
-        let text = cut_text(openai_reply(openai("stop", json!(null)), "openai"));
+        let text = cut_text(openai_reply(openai("stop", json!(null)), Provider::OpenAi));
         assert_eq!(text, "Half an ans");
         let two = json!([
             {"id": "a", "function": {"name": "search", "arguments": "{}"}},
             {"id": "b", "function": {"name": "search", "arguments": "{\"qu"}}
         ]);
         assert_eq!(
-            cut_calls(openai_reply(openai("length", two), "openai")),
+            cut_calls(openai_reply(openai("length", two), Provider::OpenAi)),
             [false, true]
         );
 
@@ -2326,17 +2355,23 @@ mod tests {
         assert!(
             cut_text(anthropic_reply(
                 anthropic("max_tokens", text.clone()),
-                "anthropic"
+                Provider::Anthropic
             ))
             .ends_with(CUT_NOTICE)
         );
         assert_eq!(
-            cut_text(anthropic_reply(anthropic("end_turn", text), "anthropic")),
+            cut_text(anthropic_reply(
+                anthropic("end_turn", text),
+                Provider::Anthropic
+            )),
             "Half"
         );
         let call = json!([{"type": "tool_use", "id": "t", "name": "search", "input": {}}]);
         assert_eq!(
-            cut_calls(anthropic_reply(anthropic("max_tokens", call), "anthropic")),
+            cut_calls(anthropic_reply(
+                anthropic("max_tokens", call),
+                Provider::Anthropic
+            )),
             [true]
         );
 
@@ -2348,10 +2383,13 @@ mod tests {
             .unwrap()
         };
         let text = json!([{"text": "Half"}]);
-        assert!(cut_text(gemini_reply(gemini("MAX_TOKENS", text), "gemini")).ends_with(CUT_NOTICE));
+        assert!(
+            cut_text(gemini_reply(gemini("MAX_TOKENS", text), Provider::Gemini))
+                .ends_with(CUT_NOTICE)
+        );
         let call = json!([{"functionCall": {"name": "search", "args": {}}}]);
         assert_eq!(
-            cut_calls(gemini_reply(gemini("MAX_TOKENS", call), "gemini")),
+            cut_calls(gemini_reply(gemini("MAX_TOKENS", call), Provider::Gemini)),
             [true]
         );
     }
@@ -2359,7 +2397,9 @@ mod tests {
     #[test]
     fn a_chat_reply_without_choices_is_no_answer() {
         let response: ChatResponse = serde_json::from_value(json!({})).unwrap();
-        let err = openai_reply(response, "openai").unwrap_err().to_string();
+        let err = openai_reply(response, Provider::OpenAi)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("no answer text"), "{err}");
     }
 
@@ -2373,7 +2413,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(
-            gemini_reply(response, "test").unwrap(),
+            gemini_reply(response, Provider::OpenAi).unwrap(),
             ModelReply::Calls {
                 text: String::new(),
                 calls: vec![

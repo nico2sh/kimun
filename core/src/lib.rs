@@ -78,6 +78,7 @@ mod vault_pinned_notes;
 mod vault_properties;
 mod vault_regroup;
 mod vault_results;
+mod vault_retrieval_settings;
 mod vault_saved_searches;
 mod vault_search;
 mod vault_wiki;
@@ -98,10 +99,9 @@ pub use index::search_terms::{
 pub use index::{NoteSuggestion, PropertySortValue, TagSuggestion};
 pub use nfs::pinned_notes::{PinOutcome, PinToggle, PINNED_NOTES_CAP};
 pub use nfs::retrieval_settings::{
-    read_retrieval_settings, read_retrieval_settings_blocking, write_write_cards, RetrievalSettings,
+    read_retrieval_settings_blocking, write_write_cards, RetrievalSettings,
 };
 pub use nfs::saved_searches::{saved_search_name_matches, SavedSearch};
-pub use nfs::synonyms::{read_synonyms, Synonyms};
 pub use nfs::vault_id::VaultId;
 pub use nfs::wiki_declaration::{
     normalize_path_text, DeclarationChange, WikiDeclaration, WikiDeclarationKey,
@@ -115,7 +115,7 @@ pub use vault_config::{
     VaultConfig, DEFAULT_ASSETS_PATH, DEFAULT_INBOX_PATH, DEFAULT_JOURNAL_PATH,
 };
 pub use vault_dates::{NoteDate, JOURNAL_DATE_SOURCE};
-pub use vault_fused::{FusedHit, FusedResults};
+pub use vault_fused::{FusedHit, FusedResults, MatchedBy, MAX_QUERIES};
 pub use vault_regroup::{RegroupFolder, RegroupParent, RegroupPlan, RegroupPreview};
 pub use vault_results::{
     AttachmentContent, AttachmentDetails, DirectoryDetails, LinkResolution, ReplacePreview,

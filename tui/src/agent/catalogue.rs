@@ -4,7 +4,10 @@
 //! module only renders it.
 
 use kimun_core::nfs::VaultPath;
-use serde::{Deserialize, Serialize};
+use kimun_core::{CatalogueEntry, CatalogueGroup};
+
+use super::context::path_text;
+use super::text::plural;
 
 /// The name of the tool that lists the catalogue.
 pub const CATALOGUE_TOOL: &str = "wiki_catalogue";
@@ -12,62 +15,30 @@ pub const CATALOGUE_TOOL: &str = "wiki_catalogue";
 /// Room kept in a catalogue result for the closing line, in characters.
 const CATALOGUE_CLOSING_ROOM: usize = 200;
 
-/// The wiki pages as the app lists them.
-#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
+/// The wiki pages as the app lists them. Core's `Catalogue` holds pages
+/// only, and its `CatalogueView` holds pages or groups. The agent keeps both
+/// together, so a group of a large wiki can list its pages.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Catalogue {
-    #[serde(default)]
     pub entries: Vec<CatalogueEntry>,
-    #[serde(default)]
     pub groups: Vec<CatalogueGroup>,
     /// How many pages the wiki has, as the app counted them.
-    #[serde(default)]
     pub total: usize,
 }
 
-/// One wiki page.
-#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
-pub struct CatalogueEntry {
-    #[serde(default)]
-    pub path: String,
-    #[serde(default)]
-    pub title: String,
-    #[serde(default)]
-    pub description: Option<String>,
-    /// The group folder the page sits in.
-    #[serde(default)]
-    pub group: String,
-}
-
-/// One group folder of the wiki, for the overview.
-#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq)]
-pub struct CatalogueGroup {
-    #[serde(default)]
-    pub folder: String,
-    #[serde(default)]
-    pub description: Option<String>,
-    #[serde(default)]
-    pub pages: usize,
-    #[serde(default)]
-    pub sample_titles: Vec<String>,
-}
-
-/// Two folder names name the same folder: compared by component, ignoring
-/// case and leading or trailing separators.
-fn same_folder(a: &str, b: &str) -> bool {
-    VaultPath::new(a.trim()).is_like(&VaultPath::new(b.trim()))
+/// Whether `folder` is the folder the model named: compared by component,
+/// ignoring case and leading or trailing separators.
+fn is_folder(folder: &VaultPath, wanted: &str) -> bool {
+    folder.is_like(&VaultPath::new(wanted.trim()))
 }
 
 fn entry_line(e: &CatalogueEntry) -> String {
-    let mut line = format!("{}  {}", e.path, e.title);
+    let mut line = format!("{}  {}", path_text(&e.path), e.title);
     if let Some(description) = e.description.as_deref().filter(|s| !s.is_empty()) {
         line.push_str("  ");
         line.push_str(description);
     }
     line
-}
-
-fn plural(n: usize, one: &str, many: &str) -> String {
-    format!("{n} {}", if n == 1 { one } else { many })
 }
 
 /// Joins `lines` from `offset` while the text stays under `cap`, and never
@@ -138,10 +109,10 @@ pub fn render(
             let lines: Vec<String> = c
                 .entries
                 .iter()
-                .filter(|e| same_folder(&e.group, wanted))
+                .filter(|e| is_folder(&e.group, wanted))
                 .map(entry_line)
                 .collect();
-            let known = c.groups.iter().find(|x| same_folder(&x.folder, wanted));
+            let known = c.groups.iter().find(|x| is_folder(&x.folder, wanted));
             if lines.is_empty() {
                 return match known {
                     Some(x) if x.pages == 0 => {
@@ -166,13 +137,13 @@ pub fn render(
                 .map(|g| {
                     let pages = plural(g.pages, "page", "pages");
                     match g.description.as_deref().filter(|s| !s.is_empty()) {
-                        Some(s) => format!("group {}  {pages}  {s}", g.folder),
+                        Some(s) => format!("group {}  {pages}  {s}", path_text(&g.folder)),
                         None if g.sample_titles.is_empty() => {
-                            format!("group {}  {pages}", g.folder)
+                            format!("group {}  {pages}", path_text(&g.folder))
                         }
                         None => format!(
                             "group {}  {pages}  titles: {}",
-                            g.folder,
+                            path_text(&g.folder),
                             g.sample_titles.join(", ")
                         ),
                     }
@@ -205,10 +176,11 @@ mod tests {
 
     fn entry(n: usize, group: &str) -> CatalogueEntry {
         CatalogueEntry {
-            path: format!("{group}/p{n}"),
+            path: VaultPath::new(format!("{group}/p{n}")),
+            group: VaultPath::new(group),
             title: format!("Page {n}"),
             description: Some(format!("about {n}")),
-            group: group.to_string(),
+            page_type: None,
         }
     }
 
@@ -228,9 +200,11 @@ mod tests {
         let c = Catalogue {
             entries: vec![entry(1, "wiki/bees"), entry(2, "wiki/ants")],
             groups: vec![CatalogueGroup {
-                folder: "wiki/bees".into(),
+                folder: VaultPath::new("wiki/bees"),
+                group_page: None,
+                description: None,
                 pages: 1,
-                ..Default::default()
+                sample_titles: vec![],
             }],
             total: 2,
         };
@@ -259,7 +233,8 @@ mod tests {
         let c = Catalogue {
             entries: vec![],
             groups: vec![CatalogueGroup {
-                folder: "wiki/bees".into(),
+                folder: VaultPath::new("wiki/bees"),
+                group_page: None,
                 description: None,
                 pages: 3,
                 sample_titles: vec!["Hives".into()],

@@ -9,16 +9,14 @@ use std::collections::{BTreeSet, HashSet};
 use chrono::{DateTime, Utc};
 
 use crate::error::{FSError, VaultError};
-use crate::nfs::wiki_declaration::{PROP_DESCRIPTION, PROP_GENERATED, PROP_TYPE};
+use crate::nfs::wiki_declaration::{is_reserved_note, PROP_DESCRIPTION, PROP_GENERATED, PROP_TYPE};
 use crate::nfs::{self, VaultPath};
 use crate::note::properties::{NoteProperties, YamlNode};
 use crate::note::{FrontmatterFormat, LinkType, NoteDetails, PropertyValue};
 use crate::note_rename::NoteRename;
 use crate::vault_wiki_index::{entry as index_entry, one_line};
-use crate::wiki::{
-    cut_text, group_page_path, is_group_page, is_wiki_page_of, regroup_target, split_parent_target,
-};
-use crate::wiki_okf::{generated_node, is_reserved_note, okf_link_path, page_title};
+use crate::wiki::{cut_text, group_page_path, is_group_page, regroup_target, split_parent_target};
+use crate::wiki_okf::{generated_node, okf_link_path, page_title};
 use crate::{LinkResolution, NoteVault, ResultType, VaultBrowseOptionsBuilder};
 
 /// One folder of a regroup: a direct child of the wiki folder, the
@@ -327,7 +325,7 @@ impl NoteVault {
             let mut group_pages = Vec::new();
             for page in &entry.pages {
                 let page = as_note(page);
-                if !is_wiki_page_of(&declaration, &page) {
+                if !declaration.is_page(&page) {
                     return Err(plan_error(
                         &page,
                         &format!(

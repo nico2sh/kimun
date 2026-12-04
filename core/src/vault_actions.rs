@@ -8,7 +8,6 @@ use crate::error::VaultError;
 use crate::nfs::VaultPath;
 use crate::note::properties::NoteProperties;
 use crate::note::{rendered_span, FrontmatterFormat, PropertyInput, RenderedMatch};
-use crate::wiki::is_wiki_page_of;
 use crate::{NoteVault, RegroupPlan};
 
 /// One change to the vault that the user confirmed.
@@ -177,7 +176,7 @@ impl NoteVault {
                 }
             };
             if let Some(declaration) = declaration {
-                for path in touched.iter().filter(|p| is_wiki_page_of(&declaration, p)) {
+                for path in touched.iter().filter(|p| declaration.is_page(p)) {
                     if let Err(e) = vault.set_generated(path, actor, now).await {
                         log::warn!("Could not set generated on {path}: {e}");
                     }
@@ -201,7 +200,7 @@ impl NoteVault {
     /// `generated` stamp read only YAML. Any other note gets TOML.
     async fn new_block_format(&self, path: &VaultPath) -> FrontmatterFormat {
         match self.wiki_declaration().await {
-            Ok(Some(declaration)) if is_wiki_page_of(&declaration, path) => FrontmatterFormat::Yaml,
+            Ok(Some(declaration)) if declaration.is_page(path) => FrontmatterFormat::Yaml,
             _ => FrontmatterFormat::Toml,
         }
     }

@@ -15,20 +15,6 @@ use crate::note::{FrontmatterFormat, PropertyEntry, PropertyValue};
 
 /// The OKF version a root index declares.
 pub(crate) const OKF_VERSION: &str = "0.3";
-/// File name of an index note, without extension.
-pub(crate) const INDEX_NOTE: &str = "index";
-/// File name of a log note, without extension.
-pub(crate) const LOG_NOTE: &str = "log";
-
-/// True when the note is an `index` or a `log` note. They are not pages.
-pub(crate) fn is_reserved_note(path: &VaultPath) -> bool {
-    if !path.is_note() {
-        return false;
-    }
-    let name = path.get_clean_name().to_lowercase();
-    name == INDEX_NOTE || name == LOG_NOTE
-}
-
 /// When a page was generated: a day, or an instant with an offset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GeneratedAt {
@@ -331,6 +317,7 @@ pub(crate) fn is_stale<Tz: TimeZone>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::nfs::wiki_declaration::is_reserved_note;
 
     fn vp(s: &str) -> VaultPath {
         VaultPath::new(s)

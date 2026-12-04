@@ -1,9 +1,8 @@
 //! The row FIND draws a search result with: one shape and one height
 //! ([`ROW_REMS`]).
 //!
-//! Line 1 is the note's title, the similarity just after it when the
-//! result has one (`Coffee notes · 87%`; the title gives way first, and the
-//! line stays clear of the chevron's zone); line 2 the filename; line 3 one
+//! Line 1 is the note's title (it gives way first, and the line stays clear
+//! of the chevron's zone); line 2 the filename; line 3 one
 //! line of context (FIND's paragraph, or the note's card summary behind a
 //! muted "card" label when it has one), its whitespace run together and cut
 //! to [`CONTEXT_CHARS`].
@@ -14,7 +13,6 @@ use gpui_kit::HighlightStyle;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::Icon;
-use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Div, InteractiveElement as _, IntoElement, ParentElement as _, SharedString, Stateful,
     StatefulInteractiveElement as _, Styled as _, StyledText, div,
@@ -31,12 +29,7 @@ use crate::theme;
 /// A result row's height, in rems: title, filename and one line of context.
 pub(crate) const ROW_REMS: f32 = 3.75;
 
-/// The element id of the score on the row `row_id` (tests).
-pub(crate) fn score_id(row_id: &SharedString) -> SharedString {
-    format!("{row_id}:score").into()
-}
-
-/// The element id of the first line (title and score) on the row `row_id`
+/// The element id of the first line (the title) on the row `row_id`
 /// (tests).
 pub(crate) fn first_line_id(row_id: &SharedString) -> SharedString {
     format!("{row_id}:first-line").into()
@@ -92,32 +85,9 @@ pub(crate) fn context_highlights(line: &str, marks: &[String]) -> Vec<Range<usiz
         .collect()
 }
 
-/// The score as it follows a title (the Sources view): `· 87%`, dim
-/// and never cut short (`flex_none`), `id` its element id and the score
-/// its accessible name.
-pub(crate) fn score_beside_title(
-    id: SharedString,
-    score: SharedString,
-    t: &Theme,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .test_support()
-        .aria_label(score.clone())
-        .flex()
-        .flex_none()
-        .gap_1()
-        .whitespace_nowrap()
-        .text_xs()
-        .text_color(theme::muted(t))
-        .child("·")
-        .child(score)
-}
-
 /// A search result's row (see the module docs): `title` (already the
-/// filename when the note has none), `filename`, `context` and, when
-/// present, `score` (`87%`). `marks` are the words to highlight, in the
-/// accent colour, in the context line. With `card` set, `context` is a
+/// filename when the note has none), `filename` and `context`. `marks` are the
+/// words to highlight, in the accent colour, in the context line. With `card` set, `context` is a
 /// note's card summary and a muted "card" label leads the line.
 #[expect(
     clippy::too_many_arguments,
@@ -130,7 +100,6 @@ pub(crate) fn result_row(
     filename: &str,
     context: &str,
     card: bool,
-    score: Option<String>,
     marks: &[String],
     t: &Theme,
 ) -> Stateful<Div> {
@@ -140,9 +109,9 @@ pub(crate) fn result_row(
     let icon = Icon::new(IconName::FileText)
         .size_4()
         .text_color(theme::foreground(t));
-    // The title gives way (an ellipsis) before the score does. Every line
-    // stops short of the chevron's zone while the zone is there, so the
-    // score always shows, and the line clips there, however narrow the row.
+    // Every line stops short of the chevron's zone while the zone is there,
+    // so the title's ellipsis shows, and the line clips there, however
+    // narrow the row.
     let first = clear_of_zone_while_shown(
         div()
             .id(first_line_id(&id))
@@ -159,10 +128,7 @@ pub(crate) fn result_row(
             .id(title_id(&id))
             .test_support()
             .text_color(theme::foreground(t)),
-    )
-    .when_some(score, |line, score| {
-        line.child(score_beside_title(score_id(&id), score.into(), t))
-    });
+    );
     lane_row(
         id.clone(),
         title,

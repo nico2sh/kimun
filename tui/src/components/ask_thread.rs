@@ -6,7 +6,7 @@
 //! The panel is a permanent resident of `PanelSet`, like the note editor:
 //! its conversation survives the user switching the editor area to
 //! another view because the panel itself is never dropped or moved. Losing the
-//! engine (no AI provider) disables the composer without evicting the thread —
+//! Ask engine (no AI provider) disables the composer without evicting the thread —
 //! the thread's answers are already local.
 //!
 //! Input runs through the inherent [`ThreadPanel::handle_input`], not the
@@ -127,13 +127,13 @@ fn plain(key: &KeyEvent) -> bool {
 pub struct ThreadPanel {
     thread: Thread,
     composer: SingleLineInput,
-    /// The engine that answers (the in-app agent), else `None`. Its presence is the single
+    /// The Ask engine that answers (the in-app agent), else `None`. Its presence is the single
     /// source of truth for whether the composer is enabled: losing the
-    /// engine disables submission without
+    /// Ask engine disables submission without
     /// evicting the thread (the answers are already local — CONTEXT.md:
     /// **Ask workspace**).
     engine: Option<AskEngine>,
-    /// Why Ask is unavailable while there is no engine: the composer's
+    /// Why Ask is unavailable while there is no Ask engine: the composer's
     /// title then. `None` falls back to [`ASK_NEEDS_PROVIDER`].
     ///
     /// [`ASK_NEEDS_PROVIDER`]: crate::ask::availability::ASK_NEEDS_PROVIDER
@@ -212,14 +212,15 @@ impl ThreadPanel {
     }
 
     /// Set (or clear) the Ask engine — the single injection point
-    /// `PanelSet::set_ask_engine` drives. A present engine enables the
+    /// `PanelSet::set_ask_engine` drives. A present Ask engine enables the
     /// composer; `None` disables it without touching the thread.
     pub fn set_engine(&mut self, engine: Option<AskEngine>) {
         self.engine = engine;
     }
 
     /// Set why Ask is unavailable (the composer's title while there is no
-    /// engine): an AI provider to set up, or the `llm.toml` error. `PanelSet::set_ask_unavailable` drives it.
+    /// Ask engine): an AI provider to set up, or the `llm.toml` error.
+    /// `PanelSet::set_ask_unavailable` drives it.
     pub fn set_unavailable(&mut self, reason: Option<&'static str>) {
         self.unavailable = reason;
     }
@@ -312,7 +313,7 @@ impl ThreadPanel {
     // ── Input ────────────────────────────────────────────────────────────
 
     /// Handle an input event. Submission/regeneration derive from the panel's
-    /// own `engine`: with no engine the composer is disabled and nothing is
+    /// own `engine`: with no Ask engine the composer is disabled and nothing is
     /// ever spawned (no orphaned `Thinking` turn).
     pub fn handle_input(&mut self, event: &InputEvent, tx: &AppTx) -> EventState {
         match event {
@@ -354,10 +355,7 @@ impl ThreadPanel {
                 Ok((answer, sources)) => {
                     let done = self
                         .thread
-                        .complete_with_review(turn_id, answer, sources, actions, &review);
-                    if done {
-                        self.thread.set_usage(turn_id, usage);
-                    }
+                        .complete_with_review(turn_id, answer, sources, actions, &review, usage);
                     if done && completed_is_selected {
                         // The answer landed: bring its (now full) content into
                         // view so a long answer doesn't complete off-screen.
@@ -612,7 +610,7 @@ impl ThreadPanel {
         }
     }
 
-    /// Enable the chips that can act right now: Send needs an engine and a
+    /// Enable the chips that can act right now: Send needs an Ask engine and a
     /// question; the turn actions and New need a turn.
     fn sync_actions(&mut self) {
         let has_turn = self.thread.selected().is_some();
@@ -702,10 +700,10 @@ impl ThreadPanel {
     // ── Turn actions ─────────────────────────────────────────────────────
 
     /// Pre-spawn half of `submit`, factored out for testability: validates
-    /// that an engine is present and the composer text is non-empty, pushes a
+    /// that an Ask engine is present and the composer text is non-empty, pushes a
     /// `Thinking` turn, and returns what the spawn needs. `None` — and no
-    /// thread mutation — when there is no engine or the composer is
-    /// (effectively) empty. Checking the engine here (not just in `submit`) is
+    /// thread mutation — when there is no Ask engine or the composer is
+    /// (effectively) empty. Checking the Ask engine here (not just in `submit`) is
     /// what keeps a clientless submit from orphaning a forever-`Thinking` turn.
     fn begin_turn(&mut self) -> Option<PendingTurn> {
         self.engine.as_ref()?;
@@ -723,8 +721,8 @@ impl ThreadPanel {
         Some((question, history, turn_id))
     }
 
-    /// Submit the composer's question. `begin_turn` already guarantees a
-    /// engine is present (else it pushes no turn), so this spawns the ask job,
+    /// Submit the composer's question. `begin_turn` already guarantees an
+    /// Ask engine is present (else it pushes no turn), so this spawns the ask job,
     /// delivering `AppMessage::Ask(AskData::AnswerReady)` on completion.
     fn submit(&mut self, tx: &AppTx) {
         let typed = session::start_typed(
@@ -760,7 +758,7 @@ impl ThreadPanel {
     }
 
     /// Start the lint turn of the leader menu: the turn shows `Lint wiki` and
-    /// the job runs the wiki check. Does nothing without an engine, so no
+    /// the job runs the wiki check. Does nothing without an Ask engine, so no
     /// orphaned `Thinking` turn. While Ask is busy it flashes the busy message.
     pub(crate) fn submit_lint(&mut self, tx: &AppTx) {
         match session::submit_lint(
@@ -846,9 +844,9 @@ impl ThreadPanel {
     /// targets, and saved-note wikilinks aligned. (`Thread::regenerate` leaves
     /// the old sources in place while the turn is `Thinking`, so the previous
     /// evidence stays visible during regeneration; only completion swaps them.)
-    /// No-op without an engine, when the selected turn is currently in
+    /// No-op without an Ask engine, when the selected turn is currently in
     /// flight, or while its action group runs (`Thread::regenerate` rejects
-    /// both cases). The engine is checked
+    /// both cases). The Ask engine is checked
     /// first, before any rewind, so a clientless regenerate leaves the turn
     /// `Done` rather than orphaning it as `Thinking`. A turn that cannot run
     /// again ([`crate::ask::Thread::can_regenerate`]) flashes why not.
@@ -1468,12 +1466,12 @@ mod tests {
     use super::*;
     use ratatui::crossterm::event::KeyModifiers;
 
-    /// A throwaway engine, just present so the composer is enabled.
+    /// A throwaway Ask engine, just present so the composer is enabled.
     fn test_engine() -> AskEngine {
         crate::test_support::placeholder_ask_engine()
     }
 
-    /// An offline panel (no engine) with pending composer text.
+    /// An offline panel (no Ask engine) with pending composer text.
     fn test_panel() -> ThreadPanel {
         let mut p = ThreadPanel::new();
         p.composer.set_value("q");
@@ -1531,11 +1529,11 @@ mod tests {
 
     #[tokio::test]
     async fn enter_submits_only_with_an_engine() {
-        let mut p = test_panel(); // "q" pending, no engine
+        let mut p = test_panel(); // "q" pending, no Ask engine
         let _ = p_handle_enter(&mut p);
         assert!(p.thread().is_empty(), "no engine → no turn");
 
-        // An engine enables submission; the composer text (untouched by the
+        // An Ask engine enables submission; the composer text (untouched by the
         // clientless attempt) now pushes a Thinking turn. The spawned job runs
         // in the background — we only assert the synchronous half here.
         p.set_engine(Some(test_engine()));
@@ -1551,7 +1549,7 @@ mod tests {
         let mut p = test_panel_online();
         let id = p.thread_mut().ask("q".into());
         let mut group = crate::ask::actions::ActionGroup::from_proposals(
-            vec![crate::ask::proposed_action::ProposedAction::CreateNote {
+            vec![crate::agent::proposal::Proposal::CreateNote {
                 path: "idea".into(),
                 text: "t".into(),
             }],
@@ -1622,7 +1620,7 @@ mod tests {
 
     #[test]
     fn begin_turn_is_none_without_an_engine() {
-        let mut p = ThreadPanel::new(); // no engine
+        let mut p = ThreadPanel::new(); // no Ask engine
         p.composer.set_value("hello");
         assert!(p.begin_turn().is_none());
         assert!(
@@ -1746,8 +1744,8 @@ mod tests {
 
     #[test]
     fn regenerate_without_an_engine_does_nothing() {
-        // Without an engine, regenerate must not even rewind the turn — the
-        // engine check comes before the rewind, so no orphaned Thinking turn.
+        // Without an Ask engine, regenerate must not even rewind the turn — the
+        // Ask engine check comes before the rewind, so no orphaned Thinking turn.
         let mut p = ThreadPanel::new();
         let id = p.thread_mut().ask("q".into());
         p.thread_mut().complete(id, "a".into(), vec![], None);
@@ -1873,11 +1871,10 @@ mod tests {
             vec![AskSource {
                 path: kimun_core::nfs::VaultPath::new("a.md"),
                 heading: "h".into(),
-                date: None,
-                score: 1.0,
                 text: String::new(),
                 ordinal: 1,
                 role: None,
+                review: false,
             }],
             None,
         );
@@ -2165,11 +2162,10 @@ mod tests {
                 vec![AskSource {
                     path: kimun_core::nfs::VaultPath::new("a.md"),
                     heading: "h".into(),
-                    date: None,
-                    score: 1.0,
                     text: String::new(),
                     ordinal: 1,
                     role: None,
+                    review: false,
                 }],
                 None,
             );
@@ -2346,8 +2342,8 @@ mod tests {
 
         // ── Action group card ────────────────────────────────────────────
 
-        fn create(path: &str) -> crate::ask::proposed_action::ProposedAction {
-            crate::ask::proposed_action::ProposedAction::CreateNote {
+        fn create(path: &str) -> crate::agent::proposal::Proposal {
+            crate::agent::proposal::Proposal::CreateNote {
                 path: path.into(),
                 text: "t".into(),
             }
@@ -2645,7 +2641,7 @@ mod ingest_tests {
 
     type Rx = tokio::sync::mpsc::UnboundedReceiver<AppMessage>;
 
-    /// A panel with a stub engine and a vault, a wiki when `wiki` is set.
+    /// A panel with a stub Ask engine and a vault, a wiki when `wiki` is set.
     async fn panel(wiki: bool) -> (ThreadPanel, Arc<Stub>, Arc<NoteVault>, AppTx, Rx) {
         let vault = crate::test_support::temp_vault("ingest_panel").await;
         if wiki {

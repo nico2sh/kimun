@@ -12,7 +12,7 @@
 
 use chrono::NaiveDate;
 use kimun_core::nfs::VaultPath;
-use kimun_core::{CardStamp, NoteVault, read_retrieval_settings};
+use kimun_core::{CardStamp, NoteVault, WikiDeclarationKey};
 use serde_json::json;
 
 use super::catalogue::{CATALOGUE_TOOL, Catalogue};
@@ -212,7 +212,7 @@ fn estimate_tokens(system: &str, tools: &[ToolSpec], messages: &[ChatMessage]) -
 /// Whether this turn may write cards: the switch in `.kimun/retrieval.toml`.
 /// A file that cannot be read turns it off.
 async fn write_cards_on(vault: &NoteVault) -> bool {
-    match read_retrieval_settings(vault.workspace_path()).await {
+    match vault.retrieval_settings().await {
         Ok(settings) => settings.write_cards,
         Err(e) => {
             log::warn!("The retrieval settings could not be read ({e}); no cards are written");
@@ -400,10 +400,10 @@ pub async fn run(
     let needs_citation = lint.is_none() && ingest.is_none() && !answered_from_catalogue;
     let text = with_notice(text, needs_citation, sources.len());
     let sources_folder = vault_context
-        .map(|c| c.declaration.sources.trim())
+        .map(|c| c.declared(WikiDeclarationKey::Sources))
         .filter(|s| !s.is_empty());
     let queued_count = queued.len();
-    let (proposals, proposals_dropped) = proposal::filter(queued, sources_folder);
+    let (proposals, proposals_dropped) = proposal::filter(queued, sources_folder.as_deref());
     log::info!(
         "Ask answered: lint={}, ingest={}, allow_actions={allow_actions}, \
          tool_rounds={tool_rounds}, closing_rounds={}, tool_calls=[{}], \

@@ -674,7 +674,7 @@ pub(crate) struct Workspace {
     ask_flow: AskFlow,
     /// The free path for a saved answer being found.
     ask_saving: Option<Task<()>>,
-    /// The engine the Thread gets on every `refresh_ask` that finds a valid
+    /// The Ask engine the Thread gets on every `refresh_ask` that finds a valid
     /// `llm.toml` (tests: an agent over a scripted model), instead of the
     /// one the file sets up.
     #[cfg(test)]

@@ -2523,7 +2523,10 @@ async fn fused_search_ranks_note_found_by_both_variants_first() {
     let r = vault.search_fused(&queries, 100).await.unwrap();
     assert_eq!(r.total_hits, 3);
     assert_eq!(r.hits[0].entry.path.to_string(), "/a.md");
-    assert_eq!(r.hits[0].matched_by, vec![0, 1]);
+    assert_eq!(
+        r.hits[0].matched_by,
+        vec![MatchedBy::Query(0), MatchedBy::Query(1)]
+    );
     assert!(r.hits[0].fused_score > r.hits[1].fused_score);
     let one = vault.search_fused(&queries, 1).await.unwrap();
     assert_eq!(one.hits.len(), 1);
@@ -2914,6 +2917,71 @@ async fn wiki_frontmatter_is_the_card() {
         .await
         .unwrap_err();
     assert!(matches!(err, CardError::Invalid(_)), "{err:?}");
+}
+
+#[tokio::test]
+async fn write_card_refuses_a_wiki_index_or_log_note() {
+    let dir = TempDir::new().unwrap();
+    let ws = crate::system::sys(dir.path());
+    let declaration =
+        WikiDeclaration::with_folders(&VaultPath::new("/wiki/sources"), &VaultPath::new("/wiki"));
+    crate::nfs::wiki_declaration::write_wiki_declaration(&ws, &declaration)
+        .await
+        .unwrap();
+    let vault = make_vault(dir.path()).await;
+    vault.validate_and_init().await.unwrap();
+    let text = vec!["word"; 80].join(" ");
+    for p in [
+        "/wiki/index.md",
+        "/wiki/bees/log.md",
+        "/notes/index.md",
+        "/wiki/sources/index.md",
+    ] {
+        vault.create_note(&VaultPath::new(p), &text).await.unwrap();
+    }
+    for p in ["/wiki/index.md", "/wiki/bees/log.md"] {
+        let path = VaultPath::new(p);
+        let hash = vault.note_source_hash(&path).await.unwrap();
+        let err = vault
+            .write_card(&path, &hash, sample_card(), stamp())
+            .await
+            .unwrap_err();
+        // The message names the reason: the name is reserved. The note may
+        // be one the user wrote, so it does not call the note generated.
+        assert!(
+            matches!(&err, CardError::Invalid(m) if m.contains("reserves")),
+            "{p}: {err:?}"
+        );
+    }
+    let cards = dir.path().join(".kimun").join("cards");
+    let written = std::fs::read_dir(&cards).map(|d| d.count()).unwrap_or(0);
+    assert_eq!(written, 0, "a refused note left a card file");
+    for p in ["/notes/index.md", "/wiki/sources/index.md"] {
+        let free = VaultPath::new(p);
+        let hash = vault.note_source_hash(&free).await.unwrap();
+        vault
+            .write_card(&free, &hash, sample_card(), stamp())
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn takes_card_file_is_false_for_wiki_pages_and_reserved_notes() {
+    let dir = TempDir::new().unwrap();
+    let ws = crate::system::sys(dir.path());
+    let declaration =
+        WikiDeclaration::with_folders(&VaultPath::new("/wiki/sources"), &VaultPath::new("/wiki"));
+    crate::nfs::wiki_declaration::write_wiki_declaration(&ws, &declaration)
+        .await
+        .unwrap();
+    let vault = make_vault(dir.path()).await;
+    for p in ["/wiki/queues.md", "/wiki/index.md", "/wiki/log.md"] {
+        assert!(!vault.takes_card_file(&VaultPath::new(p)), "{p}");
+    }
+    for p in ["/free.md", "/notes/index.md", "/wiki/sources/index.md"] {
+        assert!(vault.takes_card_file(&VaultPath::new(p)), "{p}");
+    }
 }
 
 #[tokio::test]

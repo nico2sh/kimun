@@ -23,24 +23,31 @@ pub fn tool_specs(allow_actions: bool, write_cards: bool) -> Vec<ToolSpec> {
 }
 
 fn read_tool_specs() -> Vec<ToolSpec> {
+    let queries_description = format!(
+        "{SUGGESTED_MIN_QUERIES} to {MAX_QUERIES} queries for the same thing (1 to {MAX_QUERIES} allowed)."
+    );
     vec![
         ToolSpec {
             name: SEARCH_TOOL,
-            description: "Search the notes. Give 1 to 10 queries: the question in its \
-                          own words, plus other words for the same thing (synonyms, \
-                          names, a narrower or a broader term). Each query is a Kimün \
-                          search: words, \"exact phrases\", #tags, /folder, @heading and \
-                          %property filters. The results are fused, best first: one line \
-                          for each note with its [n], path, title, dates, the queries \
-                          that found it (matched_by: q1 is the first query) and either \
-                          \"card: <summary>\" or \"no card, snippet: <start of its text>\". weak: true means the top \
-                          notes match few of the queries or score alike: search again \
-                          with other words before you answer."
-                .to_string(),
+            description: format!(
+                "Search the notes. Give {SUGGESTED_MIN_QUERIES} to {MAX_QUERIES} queries \
+                 (1 to {MAX_QUERIES} allowed): the question in its \
+                 own words, plus other words for the same thing (synonyms, \
+                 names, a narrower or a broader term). Each query is a Kimün \
+                 search: words, \"exact phrases\", #tags, /folder, @heading and \
+                 %property filters. The results are fused, best first: one line \
+                 for each note with its [n], path, title, dates, the queries \
+                 that found it (matched_by: q1 is the first query) and \
+                 one of \"card: <summary>\", \"no card, snippet: <start of its \
+                 text>\", or \"snippet: <start of its text>\" for a note that \
+                 takes no card. weak: true means the top notes match few of \
+                 the queries or score alike: search again \
+                 with other words before you answer."
+            ),
             schema: json!({
                 "type": "object",
                 "properties": {
-                    "queries": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": MAX_QUERIES, "description": "1 to 10 queries for the same thing."},
+                    "queries": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": MAX_QUERIES, "description": queries_description},
                     "limit": {"type": "integer", "description": "How many notes to return, 1 to 40. Default 10."}
                 },
                 "required": ["queries"]
@@ -258,5 +265,24 @@ mod tests {
         ] {
             assert!(on.contains(&name), "{name} missing: {on:?}");
         }
+    }
+
+    #[test]
+    fn the_search_tool_and_the_prompt_state_the_same_counts() {
+        let spec = tool_specs(false, false)
+            .into_iter()
+            .find(|s| s.name == SEARCH_TOOL)
+            .unwrap();
+        assert!(
+            spec.description
+                .contains("4 to 10 queries (1 to 10 allowed)"),
+            "{}",
+            spec.description
+        );
+        assert_eq!(
+            spec.schema["properties"]["queries"]["description"],
+            "4 to 10 queries for the same thing (1 to 10 allowed)."
+        );
+        assert!(crate::agent::prompt::HOW_TO_WORK.contains("4 to 10 variants"));
     }
 }

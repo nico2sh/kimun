@@ -12,7 +12,7 @@ const RRF_K: f64 = 60.0;
 /// Only this many top hits of each variant contribute to the fused score.
 const RRF_DEPTH: usize = 50;
 /// The most query variants one call accepts.
-const MAX_QUERIES: usize = 10;
+pub const MAX_QUERIES: usize = 10;
 /// The most hits one call returns.
 const MAX_LIMIT: usize = 40;
 /// How many top hits the weak check averages over.
@@ -34,6 +34,17 @@ fn best_single_list_ratio() -> f64 {
     (RRF_K + FLAT_POSITION as f64) / (RRF_K + 1.0)
 }
 
+/// One ranked list that found a note: the list of a query variant, or the
+/// embedding list of a query variant. Both indexes are 0-based and count
+/// the queries in the order they were given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MatchedBy {
+    /// The text search of query `i`.
+    Query(usize),
+    /// The embedding search of query `i`.
+    Embedding(usize),
+}
+
 /// One note found by a fused search.
 #[derive(Debug, Clone)]
 pub struct FusedHit {
@@ -43,8 +54,10 @@ pub struct FusedHit {
     pub content: NoteContentData,
     /// The reciprocal rank fusion sum over the variants that found it.
     pub fused_score: f64,
-    /// 0-based indexes of the query variants that found this note.
-    pub matched_by: Vec<usize>,
+    /// The lists that found this note: the text search of a query variant,
+    /// or its embedding search. Each entry carries the 0-based index of the
+    /// query variant.
+    pub matched_by: Vec<MatchedBy>,
 }
 
 /// The result of [`NoteVault::search_fused`].
@@ -135,7 +148,7 @@ impl NoteVault {
     /// [`Self::search_fused`] with one more ranked list per query variant:
     /// the notes whose sections are nearest to the variant in `embeddings`
     /// (`None` is the same as `search_fused`). The list for variant `i` is
-    /// reported in `matched_by` as `queries.len() + i`. Only the agent's
+    /// reported in `matched_by` as `MatchedBy::Embedding(i)`. Only the agent's
     /// search uses this; typed search never does.
     #[cfg(feature = "embeddings")]
     pub async fn search_fused_with(
@@ -215,7 +228,8 @@ impl NoteVault {
 
         let mut fused = rrf(&lists);
         final_order(&mut fused, |p| notes[p].1.title.to_lowercase());
-        let weak = is_weak(&fused, queries.len());
+        let text_variants = queries.len();
+        let weak = is_weak(&fused, text_variants);
         let total_hits = notes.len();
         let hits = fused
             .into_iter()
@@ -226,7 +240,13 @@ impl NoteVault {
                     entry,
                     content,
                     fused_score,
-                    matched_by,
+                    matched_by: matched_by
+                        .into_iter()
+                        .map(|i| match i.checked_sub(text_variants) {
+                            Some(e) => MatchedBy::Embedding(e),
+                            None => MatchedBy::Query(i),
+                        })
+                        .collect(),
                 }
             })
             .collect();

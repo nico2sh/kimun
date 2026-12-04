@@ -9,13 +9,11 @@
 use std::time::Duration;
 
 use kimun_core::nfs::VaultPath;
-use kimun_core::{CatalogueView, NoteVault, WikiReport};
+use kimun_core::{CatalogueView, NoteVault, WikiFinding, WikiReport};
 
 use super::wiki_check::{check_within, rule_counts};
-use crate::agent::catalogue::{Catalogue, CatalogueEntry, CatalogueGroup};
-use crate::agent::context::{
-    CheckSummary, Declaration, Finding, MAX_CATALOGUE_ENTRIES, VaultContext,
-};
+use crate::agent::catalogue::Catalogue;
+use crate::agent::context::{CheckSummary, MAX_CATALOGUE_ENTRIES, VaultContext};
 
 /// How long the wiki check may run before the summary is left out.
 pub const CHECK_LIMIT: Duration = Duration::from_secs(2);
@@ -23,27 +21,18 @@ pub const CHECK_LIMIT: Duration = Duration::from_secs(2);
 /// Every finding of the check, in report order. `capped()` on the context
 /// orders them and keeps the first ones.
 fn summarize(report: &WikiReport) -> CheckSummary {
+    // The summary carries no message text, because a message can quote a note.
     let findings = report
         .findings
         .iter()
-        .map(|f| Finding {
-            rule: f.rule.as_str().to_string(),
-            severity: f.severity.as_str().to_string(),
-            path: f.path.to_string(),
+        .map(|f| WikiFinding {
+            message: String::new(),
+            ..f.clone()
         })
         .collect();
     CheckSummary {
         counts: rule_counts(report),
         findings,
-    }
-}
-
-fn entry(e: kimun_core::CatalogueEntry) -> CatalogueEntry {
-    CatalogueEntry {
-        path: e.path.to_string(),
-        title: e.title,
-        description: e.description,
-        group: e.group.to_string(),
     }
 }
 
@@ -69,12 +58,12 @@ async fn catalogue(vault: &NoteVault) -> Option<Catalogue> {
     }
     match view {
         CatalogueView::Pages(c) => Some(Catalogue {
-            entries: c.entries.into_iter().map(entry).collect(),
+            entries: c.entries,
             groups: Vec::new(),
             total: c.total,
         }),
         CatalogueView::Overview { groups, total } => {
-            let mut entries: Vec<CatalogueEntry> = Vec::new();
+            let mut entries: Vec<kimun_core::CatalogueEntry> = Vec::new();
             for group in &groups {
                 let room = MAX_CATALOGUE_ENTRIES - entries.len();
                 if room == 0 {
@@ -85,17 +74,8 @@ async fn catalogue(vault: &NoteVault) -> Option<Catalogue> {
                 else {
                     continue;
                 };
-                entries.extend(c.entries.into_iter().take(room).map(entry));
+                entries.extend(c.entries.into_iter().take(room));
             }
-            let groups = groups
-                .into_iter()
-                .map(|g| CatalogueGroup {
-                    folder: g.folder.to_string(),
-                    description: g.description,
-                    pages: g.pages,
-                    sample_titles: g.sample_titles,
-                })
-                .collect();
             Some(Catalogue {
                 entries,
                 groups,
@@ -159,13 +139,7 @@ pub async fn build(vault: &NoteVault, check_limit: Duration) -> Option<VaultCont
         .map(|report| summarize(&report));
     let catalogue = catalogue(vault).await;
     Some(VaultContext {
-        declaration: Declaration {
-            sources: declaration.sources_path().to_string(),
-            wiki: declaration.wiki_path().to_string(),
-            log: declaration.log_path().to_string(),
-            schema: declaration.schema_path().to_string(),
-            required_properties: declaration.required_properties.clone(),
-        },
+        declaration,
         schema,
         check,
         catalogue,
@@ -179,7 +153,7 @@ mod tests {
     use crate::agent::context::MAX_FINDINGS;
     use crate::test_support::temp_vault;
     use kimun_core::nfs::VaultPath;
-    use kimun_core::{Severity, WikiInitOptions, WikiRule};
+    use kimun_core::{Severity, WikiDeclarationKey, WikiInitOptions, WikiRule};
 
     async fn wiki_vault() -> std::sync::Arc<NoteVault> {
         let vault = temp_vault("vault_context").await;
@@ -225,18 +199,23 @@ mod tests {
             .await
             .unwrap();
         let ctx = build(&vault, CHECK_LIMIT).await.unwrap();
-        assert_eq!(ctx.declaration.wiki, "/wiki");
-        assert_eq!(ctx.declaration.sources, "/wiki/sources");
-        assert_eq!(ctx.declaration.schema, "/wiki/schema.md");
+        assert_eq!(ctx.declared(WikiDeclarationKey::Wiki), "/wiki");
+        assert_eq!(ctx.declared(WikiDeclarationKey::Sources), "/wiki/sources");
+        assert_eq!(ctx.declared(WikiDeclarationKey::Schema), "/wiki/schema.md");
         assert_eq!(ctx.schema.as_deref(), Some("Pages are short."));
         let check = ctx.check.unwrap();
         assert!(
             check
                 .findings
                 .iter()
-                .any(|f| f.rule == "missing_property" && f.severity == "problem")
+                .any(|f| f.rule == WikiRule::MissingProperty && f.severity == Severity::Problem)
         );
-        assert!(check.counts.iter().any(|c| c.rule == "missing_property"));
+        assert!(
+            check
+                .counts
+                .iter()
+                .any(|c| c.rule == WikiRule::MissingProperty)
+        );
     }
 
     #[tokio::test]
@@ -247,10 +226,10 @@ mod tests {
             "sources = \"Src\"\nwiki = \"KB\"\nlog = \"KB/log.md\"\nschema = \"KB/schema.md\"\nrequired_properties = []\n",
         );
         let ctx = build(&vault, CHECK_LIMIT).await.unwrap();
-        assert_eq!(ctx.declaration.wiki, "/kb");
-        assert_eq!(ctx.declaration.sources, "/src");
-        assert_eq!(ctx.declaration.log, "/kb/log.md");
-        assert_eq!(ctx.declaration.schema, "/kb/schema.md");
+        assert_eq!(ctx.declared(WikiDeclarationKey::Wiki), "/kb");
+        assert_eq!(ctx.declared(WikiDeclarationKey::Sources), "/src");
+        assert_eq!(ctx.declared(WikiDeclarationKey::Log), "/kb/log.md");
+        assert_eq!(ctx.declared(WikiDeclarationKey::Schema), "/kb/schema.md");
     }
 
     #[tokio::test]
@@ -262,7 +241,7 @@ mod tests {
             .unwrap();
         let ctx = build(&vault, CHECK_LIMIT).await.unwrap();
         assert!(ctx.schema.is_none());
-        assert_eq!(ctx.declaration.wiki, "/wiki");
+        assert_eq!(ctx.declared(WikiDeclarationKey::Wiki), "/wiki");
         assert!(ctx.check.is_some());
     }
 
@@ -303,17 +282,21 @@ mod tests {
         let problems = check
             .findings
             .iter()
-            .take_while(|f| f.severity == "problem")
+            .take_while(|f| f.severity == Severity::Problem)
             .count();
         assert!(problems >= 15);
         assert!(
             check.findings[problems..]
                 .iter()
-                .all(|f| f.severity == "info")
+                .all(|f| f.severity == Severity::Info)
         );
         let total: usize = check.counts.iter().map(|c| c.count).sum();
         assert!(total > MAX_FINDINGS, "counts cover all findings: {total}");
-        let unstamped = check.counts.iter().find(|c| c.rule == "unstamped").unwrap();
+        let unstamped = check
+            .counts
+            .iter()
+            .find(|c| c.rule == WikiRule::Unstamped)
+            .unwrap();
         assert_eq!(unstamped.count, 15);
     }
 
@@ -343,9 +326,9 @@ mod tests {
         .check
         .unwrap();
         assert_eq!(summary.findings.len(), MAX_FINDINGS);
-        assert_eq!(summary.findings[0].rule, "stale_page");
-        assert_eq!(summary.findings[0].path, "/wiki/old.md");
-        assert_eq!(summary.findings[1].rule, "orphan");
+        assert_eq!(summary.findings[0].rule, WikiRule::StalePage);
+        assert_eq!(summary.findings[0].path, VaultPath::new("/wiki/old.md"));
+        assert_eq!(summary.findings[1].rule, WikiRule::Orphan);
     }
 
     #[tokio::test]
@@ -355,7 +338,7 @@ mod tests {
         let ctx = build(&vault, Duration::ZERO).await.unwrap();
         assert!(ctx.check.is_none());
         assert_eq!(ctx.schema.as_deref(), Some("Pages are short."));
-        assert_eq!(ctx.declaration.wiki, "/wiki");
+        assert_eq!(ctx.declared(WikiDeclarationKey::Wiki), "/wiki");
     }
 
     #[tokio::test]
@@ -374,10 +357,10 @@ mod tests {
         let bees = catalogue
             .entries
             .iter()
-            .find(|e| e.path == "/wiki/bees.md")
+            .find(|e| e.path == VaultPath::new("/wiki/bees.md"))
             .expect("the page is listed");
         assert_eq!(bees.description.as_deref(), Some("All about bees"));
-        assert_eq!(bees.group, "/wiki");
+        assert_eq!(bees.group, VaultPath::new("/wiki"));
         assert!(catalogue.groups.is_empty());
     }
 
@@ -420,14 +403,18 @@ mod tests {
         let ctx = build(&vault, CHECK_LIMIT).await.unwrap();
         let catalogue = ctx.catalogue.expect("a wiki sends its catalogue");
         assert!(catalogue.total > kimun_core::CATALOGUE_CAP);
-        let folders: Vec<&str> = catalogue.groups.iter().map(|g| g.folder.as_str()).collect();
-        assert!(folders.contains(&"/wiki/bees"), "{folders:?}");
-        assert!(folders.contains(&"/wiki/wasps"), "{folders:?}");
+        let folders: Vec<String> = catalogue
+            .groups
+            .iter()
+            .map(|g| g.folder.to_string())
+            .collect();
+        assert!(folders.contains(&"/wiki/bees".to_string()), "{folders:?}");
+        assert!(folders.contains(&"/wiki/wasps".to_string()), "{folders:?}");
         for group in ["/wiki/bees", "/wiki/wasps"] {
             let count = catalogue
                 .entries
                 .iter()
-                .filter(|e| e.group == group)
+                .filter(|e| e.group == VaultPath::new(group))
                 .count();
             assert_eq!(count, per_group, "{group}");
         }

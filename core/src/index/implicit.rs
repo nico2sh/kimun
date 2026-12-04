@@ -8,7 +8,6 @@ use crate::error::DBError;
 use crate::nfs::VaultPath;
 use crate::note::properties::PropertySet;
 use crate::note::PropertyValue;
-use crate::wiki::is_wiki_page_of;
 use crate::WikiDeclaration;
 
 /// The vault layout that gives a note its implicit properties: `date` for a
@@ -24,20 +23,27 @@ pub(crate) struct ImplicitProps {
 
 impl ImplicitProps {
     /// Whether the note is a wiki page, by the one rule of
-    /// [`is_wiki_page_of`]. A wiki page carries its card in its frontmatter,
+    /// [`WikiDeclaration::is_page`]. A wiki page carries its card in its frontmatter,
     /// so the index ignores a card file for it. A note under the sources
     /// folder, the declared log and schema notes, and a generated `index` or
     /// `log` note are not wiki pages.
     pub(crate) fn is_wiki_page(&self, note_path: &VaultPath) -> bool {
+        self.wiki.as_ref().is_some_and(|d| d.is_page(note_path))
+    }
+
+    /// Whether the note is an `index` or `log` note under the declared wiki
+    /// folder, outside its sources folder. Such a note is not a wiki page
+    /// and takes no card.
+    pub(crate) fn is_wiki_reserved_note(&self, note_path: &VaultPath) -> bool {
         self.wiki
             .as_ref()
-            .is_some_and(|d| is_wiki_page_of(d, note_path))
+            .is_some_and(|d| d.is_reserved_wiki_note(note_path))
     }
 
     /// The day of a journal entry: a `YYYY-MM-DD` note directly under the
     /// journal folder.
     pub(crate) fn journal_date(&self, note_path: &VaultPath) -> Option<chrono::NaiveDate> {
-        crate::vault_journal::journal_date_in(&self.journal, note_path)
+        crate::dates::journal_date_in(&self.journal, note_path)
     }
 
     /// `wiki` for a wiki page, else `journal` for a journal entry, else

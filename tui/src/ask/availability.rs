@@ -166,7 +166,7 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let path = valid_file(&dir);
         let got = resolve(&vault, &LlmFile::read(Some(&path)));
-        let Some(AskEngine::Agent {
+        let Some(AskEngine {
             model, vault: v, ..
         }) = got.engine
         else {

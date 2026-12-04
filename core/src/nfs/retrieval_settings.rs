@@ -51,7 +51,7 @@ fn retrieval_path(workspace_path: &SystemPath) -> std::path::PathBuf {
 /// Reads the vault's retrieval settings. A missing file gives the defaults.
 /// A file that does not parse gives [`FSError::SerializationError`] naming
 /// the file.
-pub async fn read_retrieval_settings(
+pub(crate) async fn read_retrieval_settings(
     workspace_path: &SystemPath,
 ) -> Result<RetrievalSettings, FSError> {
     match tokio::fs::read_to_string(retrieval_path(workspace_path)).await {
@@ -69,9 +69,11 @@ fn read_body_blocking(workspace_path: &SystemPath) -> Result<Option<String>, FSE
     }
 }
 
-/// Blocking twin of [`read_retrieval_settings`], for callers that are not
-/// async, such as a save handler. A missing file gives the defaults. A file
-/// that does not parse gives [`FSError::SerializationError`] naming the file.
+/// Blocking reader that takes a workspace path, for callers without an open
+/// vault or that are not async. Preferences edits a workspace that may not be
+/// open, so it uses this and not `NoteVault::retrieval_settings`. A missing
+/// file gives the defaults. A file that does not parse gives
+/// [`FSError::SerializationError`] naming the file.
 pub fn read_retrieval_settings_blocking(
     workspace_path: &SystemPath,
 ) -> Result<RetrievalSettings, FSError> {
@@ -84,6 +86,9 @@ pub fn read_retrieval_settings_blocking(
 /// Sets `write_cards` in the vault's retrieval settings and leaves every
 /// other key and comment as they are. Creates `.kimun/` and the file when
 /// they are missing. The write is an atomic replace.
+///
+/// It takes a workspace path, for callers without an open vault. Preferences
+/// edits a workspace that may not be open.
 ///
 /// If the existing file does not parse, returns the error and writes
 /// nothing. This function always writes. The rule "write only when the value

@@ -153,7 +153,6 @@ impl DrawerRow for QueryHit {
             &entry.filename,
             entry.summary_text(),
             entry.card_summary.is_some(),
-            None,
             marks,
             t,
         )

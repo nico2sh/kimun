@@ -1,5 +1,12 @@
 //! Text helpers of the agent: cutting and flattening strings that go into a
-//! prompt, a tool result or a log line.
+//! prompt, a tool result or a log line, and [`plural`], which the CLI and
+//! Ask also use. They live here because the agent module may not reach
+//! into the rest of the crate.
+
+/// `n` followed by `one` when `n` is 1, else by `many`: `1 page`, `3 pages`.
+pub fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
 
 /// Cut `text` to at most `max_chars` characters, on a character boundary.
 pub fn cut_chars(text: &mut String, max_chars: usize) {
@@ -54,6 +61,13 @@ pub fn flatten_controls(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plural_picks_the_form_by_count() {
+        assert_eq!(plural(1, "page", "pages"), "1 page");
+        assert_eq!(plural(0, "page", "pages"), "0 pages");
+        assert_eq!(plural(3, "page", "pages"), "3 pages");
+    }
 
     #[test]
     fn cut_chars_cuts_on_a_character_boundary() {

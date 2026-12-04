@@ -96,9 +96,9 @@ test-support = []
 # The scripted update backend (`logic::update::ScriptedUpdates`): a test fake
 # and the GUI manual gate's `KIMUN_GUI_FAKE_UPDATE`. Never in a shipped build.
 scripted-updates = []
-# Optional section embeddings: the agent's search adds a ranked list of the
-# nearest sections from a Model2Vec model named by `embedding_model_path` in
-# llm.toml. Release builds leave it off (design/adr/0072).
+# Optional section embeddings. Only the eval runner (`examples/eval_retrieval`)
+# loads a Model2Vec model named by `embedding_model_path` in llm.toml. The app
+# does not load one yet (design/adr/0072).
 embeddings = ["kimun_core/embeddings"]
 
 [dev-dependencies]

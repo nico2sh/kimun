@@ -63,61 +63,46 @@ pub async fn answer(
             .and_then(|d| note_role(d, &source.path));
         source
     };
-    match engine {
-        AskEngine::Agent { vault, llm, model } => {
-            let vault_context = with_folder_tree(context.cloned(), vault).await;
-            let input = AskInput {
-                question,
-                history,
-                today: chrono::Local::now().date_naive(),
-                model,
-                vault_context: vault_context.as_ref(),
-                allow_actions: true,
-                lint,
-                ingest,
-                write_cards: None,
-            };
-            // The views show no steps while a turn thinks, so the trail goes
-            // to the log.
-            let on_step = |step: &str| log::debug!("Ask step: {step}");
-            let outcome = crate::agent::run::run(vault, llm.as_ref(), input, &on_step)
-                .await
-                .map_err(|e| e.to_string())?;
-            let proposals = outcome
-                .proposals
-                .into_iter()
-                .map(agent_output::proposed_action)
-                .collect();
-            let actions = ActionGroup::from_card_proposals(
-                proposals,
-                outcome.proposals_dropped,
-                agent_actor(model),
-            );
-            Ok(Answered {
-                text: outcome.text,
-                sources: outcome
-                    .sources
-                    .into_iter()
-                    .map(|s| with_role(agent_output::ask_source(s)))
-                    .collect(),
-                actions,
-                usage: Some(outcome.usage),
-            })
-        }
-    }
+    let AskEngine { vault, llm, model } = engine;
+    let vault_context = with_folder_tree(context.cloned(), vault).await;
+    let input = AskInput {
+        question,
+        history,
+        today: chrono::Local::now().date_naive(),
+        model,
+        vault_context: vault_context.as_ref(),
+        allow_actions: true,
+        lint,
+        ingest,
+        write_cards: None,
+    };
+    // The views show no steps while a turn thinks, so the trail goes
+    // to the log.
+    let on_step = |step: &str| log::debug!("Ask step: {step}");
+    let outcome = crate::agent::run::run(vault, llm.as_ref(), input, &on_step)
+        .await
+        .map_err(|e| e.to_string())?;
+    let actions = ActionGroup::from_agent_proposals(
+        outcome.proposals,
+        outcome.proposals_dropped,
+        agent_actor(model),
+    );
+    Ok(Answered {
+        text: outcome.text,
+        sources: outcome
+            .sources
+            .into_iter()
+            .map(|s| with_role(agent_output::ask_source(s)))
+            .collect(),
+        actions,
+        usage: Some(outcome.usage),
+    })
 }
 
 /// The wiki declaration of `context`, for the roles of the sources. A
 /// context with no wiki facts gives `None`, so no note gets a role.
 fn wiki_declaration(context: &VaultContext) -> Option<WikiDeclaration> {
-    let d = &context.declaration;
-    context.has_wiki().then(|| WikiDeclaration {
-        sources: d.sources.clone(),
-        wiki: d.wiki.clone(),
-        log: d.log.clone(),
-        schema: d.schema.clone(),
-        required_properties: d.required_properties.clone(),
-    })
+    context.has_wiki().then(|| context.declaration.clone())
 }
 
 /// How a run relates to the wiki lint report.

@@ -6,12 +6,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::VaultError;
-use crate::nfs::wiki_declaration::{PROP_DESCRIPTION, PROP_TITLE};
+use crate::nfs::wiki_declaration::{INDEX_NOTE, PROP_DESCRIPTION, PROP_OKF_VERSION, PROP_TITLE};
 use crate::nfs::VaultPath;
 use crate::note::properties::NoteProperties;
 use crate::note::{text_below_frontmatter, FrontmatterFormat, PropertyValue};
-use crate::wiki::{group_page_path, is_wiki_page_of};
-use crate::wiki_okf::{okf_folder_link, okf_link_path, value_of, INDEX_NOTE, OKF_VERSION};
+use crate::wiki::group_page_path;
+use crate::wiki_okf::{okf_folder_link, okf_link_path, value_of, OKF_VERSION};
 use crate::{NoteVault, WikiDeclaration, WikiFinding, WikiIndexReport, WikiRule};
 
 const STALE_INDEX_MESSAGE: &str =
@@ -441,7 +441,7 @@ impl NoteVault {
             .await?
             .into_iter()
             .map(|(entry, _)| entry.path.canonical())
-            .filter(|path| is_wiki_page_of(&declaration, path))
+            .filter(|path| declaration.is_page(path))
             .collect();
         let layout = Layout::new(&wiki, &paths);
         let shown: BTreeSet<VaultPath> = affected
@@ -646,9 +646,6 @@ const DESCRIPTION_SEPARATOR: &str = " - ";
 /// The section headings of an index note.
 const PAGES_HEADING: &str = "Pages";
 const TOPICS_HEADING: &str = "Topics";
-
-/// The frontmatter key of the root index note that names the OKF version.
-const PROP_OKF_VERSION: &str = "okf_version";
 
 /// One index line: `* [label](link)`, then ` - description` when there is one.
 /// The label is escaped.

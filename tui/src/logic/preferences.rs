@@ -446,12 +446,10 @@ impl LlmDraft {
     pub fn key_hint(&self) -> Option<&'static str> {
         if self.model.trim().is_empty() {
             Some(KEY_HINT_NEEDS_MODEL)
-        } else if self.provider == Provider::OpenAi
-            && crate::agent::config::is_other_host(
-                self.provider,
-                self.effective_base_url().as_deref(),
-            )
-        {
+        } else if !crate::agent::config::needs_key(
+            self.provider,
+            self.effective_base_url().as_deref(),
+        ) {
             Some(KEY_HINT_LOCAL_SERVER)
         } else {
             None

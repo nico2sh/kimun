@@ -166,7 +166,11 @@ pub async fn delete(vault: &NoteVault, path: &VaultPath) -> Result<FileOp, Strin
 
 /// What a rename or a move reports: the [`FileOp`], and the notice to flash
 /// when the move changed `.kimun/wiki.toml` ([`declaration_notice`]).
-pub type MoveReport = (FileOp, Option<String>);
+#[derive(Debug, Clone)]
+pub struct MoveReport {
+    pub op: FileOp,
+    pub notice: Option<String>,
+}
 
 /// The notice a frontend flashes when a rename or a move changed the wiki
 /// declaration: one clause per changed key, in core's order (sources, wiki,
@@ -202,7 +206,10 @@ pub async fn rename(
                 from: from.clone(),
                 to: to.clone(),
             };
-            (op, declaration_notice(&outcome))
+            MoveReport {
+                op,
+                notice: declaration_notice(&outcome),
+            }
         })
         .map_err(|e| e.to_string())
 }
@@ -223,7 +230,10 @@ pub async fn move_entry(
                 from: from.clone(),
                 to: to.clone(),
             };
-            (op, declaration_notice(&outcome))
+            MoveReport {
+                op,
+                notice: declaration_notice(&outcome),
+            }
         })
         .map_err(|e| e.to_string())
 }

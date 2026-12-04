@@ -36,13 +36,7 @@ pub enum LlmSubcommand {
 }
 
 fn provider_arg(name: &str) -> Result<Provider, String> {
-    Provider::parse(name.trim()).ok_or_else(|| {
-        let names: Vec<&str> = Provider::ALL.iter().map(|p| p.id()).collect();
-        format!(
-            "unknown provider \"{name}\": use one of {}",
-            names.join(", ")
-        )
-    })
+    Provider::parse(name.trim()).ok_or_else(|| config::unknown_provider(name))
 }
 
 pub fn run(sub: LlmSubcommand) -> Result<()> {
@@ -134,9 +128,7 @@ fn run_in(
                         .unwrap_or_else(|| provider.default_base_url())
                 ));
             }
-            if source == config::KeySource::NotSet
-                && !(provider == Provider::OpenAi && view.fields.base_url.is_some())
-            {
+            if source == config::KeySource::NotSet && view.fields.needs_key() {
                 out.push_str(&format!(
                     "\nSet the key with `kimun llm key`, or the {} environment variable.",
                     provider.env_var()
@@ -408,6 +400,17 @@ mod tests {
             Provider::OpenAi,
             "a refused set writes nothing"
         );
+    }
+
+    #[test]
+    fn set_shows_the_key_hint_for_openai_on_its_own_host() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let out = go(
+            set(Provider::OpenAi, "gpt", Some("https://api.openai.com/v1")),
+            &path_in(&dir),
+        )
+        .unwrap();
+        assert!(out.contains("Set the key with `kimun llm key`"), "{out}");
     }
 
     #[test]

@@ -8,6 +8,7 @@
 //! message.
 
 use chrono::{Datelike, Duration, NaiveDate, Weekday};
+use kimun_core::WikiDeclarationKey;
 
 use super::context::{IngestSource, LintReport, VaultContext};
 use super::sources::AgentSource;
@@ -28,7 +29,7 @@ const FOLLOWUP_INSTRUCTION: &str = "If the user's latest message is a short or a
 const RECAP_TAIL_CHARS: usize = 200;
 
 /// How the planner works through a question.
-const HOW_TO_WORK: &str = "How to work:
+pub(crate) const HOW_TO_WORK: &str = "How to work:
 1. Orient: read the question against the vault context. Time-bound? Use date filters (%date>=, %date<=) or journal. Likely in the wiki? Read it first, then verify specifics in its sources.
 2. Search with expansion: every search call takes 4 to 10 variants. One call with many variants beats many calls with one each.
 3. Triage results: pick notes likely to contain the answer; specific over generic, recent over old unless the question is historical.
@@ -310,13 +311,13 @@ const INGEST_PLAIN_ACTIONS: &str = "This vault has no wiki, so no wiki rule appl
 fn declaration_lines(ctx: &VaultContext) -> String {
     let d = &ctx.declaration;
     let mut out = String::new();
-    for (label, value) in [
-        ("The schema note is", &d.schema),
-        ("The log note is", &d.log),
-        ("The folder of the wiki pages is", &d.wiki),
-        ("The folder of the sources is", &d.sources),
+    for (label, key) in [
+        ("The schema note is", WikiDeclarationKey::Schema),
+        ("The log note is", WikiDeclarationKey::Log),
+        ("The folder of the wiki pages is", WikiDeclarationKey::Wiki),
+        ("The folder of the sources is", WikiDeclarationKey::Sources),
     ] {
-        let value = flatten_controls(value);
+        let value = flatten_controls(&ctx.declared(key));
         if !value.is_empty() {
             out.push_str(&format!("{label} {value}.\n"));
         }
@@ -584,7 +585,9 @@ pub fn fallback_message(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::context::{CheckSummary, Declaration, Finding, LintFinding, RuleCount};
+    use crate::agent::context::{CheckSummary, RuleCount};
+    use kimun_core::nfs::VaultPath;
+    use kimun_core::{Severity, WikiDeclaration, WikiFinding, WikiRule};
 
     fn day(s: &str) -> NaiveDate {
         NaiveDate::parse_from_str(s, "%Y-%m-%d").unwrap()
@@ -592,21 +595,24 @@ mod tests {
 
     fn wiki_context(schema: &str) -> VaultContext {
         VaultContext {
-            declaration: Declaration {
+            declaration: WikiDeclaration {
                 sources: "/sources".into(),
                 wiki: "/wiki-folder".into(),
-                ..Default::default()
+                log: String::new(),
+                schema: String::new(),
+                required_properties: Vec::new(),
             },
             schema: Some(schema.into()),
             check: Some(CheckSummary {
                 counts: vec![RuleCount {
-                    rule: "stale_page".into(),
+                    rule: WikiRule::StalePage,
                     count: 1,
                 }],
-                findings: vec![Finding {
-                    rule: "stale_page".into(),
-                    severity: "problem".into(),
-                    path: "/wiki-folder/bees.md".into(),
+                findings: vec![WikiFinding {
+                    rule: WikiRule::StalePage,
+                    severity: Severity::Problem,
+                    path: VaultPath::new("/wiki-folder/bees.md"),
+                    message: String::new(),
                 }],
             }),
             catalogue: None,
@@ -632,13 +638,13 @@ mod tests {
         LintReport {
             notes_checked: 9,
             counts: vec![RuleCount {
-                rule: "orphan".into(),
+                rule: WikiRule::Orphan,
                 count: 1,
             }],
-            findings: vec![LintFinding {
-                rule: "orphan".into(),
-                severity: "info".into(),
-                path: "/wiki-folder/lonely.md".into(),
+            findings: vec![WikiFinding {
+                rule: WikiRule::Orphan,
+                severity: Severity::Info,
+                path: VaultPath::new("/wiki-folder/lonely.md"),
                 message: "no page links here".into(),
             }],
             left_out: 0,
