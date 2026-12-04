@@ -5316,14 +5316,12 @@ mod sort_routing_tests {
         screen
             .panels
             .query_mut()
-            // `or:file` keeps the chip at its narrowest ("Name ↑"), so the
-            // error still fits beside it in the test's drawer.
-            .set_active_query(r#"#x or:file "open"#.to_string());
+            .set_active_query(r#"#x "open"#.to_string());
         assert!(
             find_drawn(&mut screen, "⚠").is_some(),
             "error segment drawn"
         );
-        let (col, row) = find_drawn(&mut screen, "Name ↑").expect("chip still drawn");
+        let (col, row) = find_drawn(&mut screen, "Title ↑").expect("chip still drawn");
         let (ecol, erow) = find_drawn(&mut screen, "⚠").unwrap();
         assert_eq!(row, erow);
         assert!(col > ecol, "the chip is the rightmost segment");
@@ -5334,6 +5332,15 @@ mod sort_routing_tests {
                 .into_iter()
                 .any(|e| matches!(e, AppMessage::OpenSortDialog(SortTarget::Query)))
         );
+        // The widest chip, beside free text, leaves the warning room too.
+        screen
+            .panels
+            .query_mut()
+            .set_active_query(r#"widget "open"#.to_string());
+        let (col, row) = find_drawn(&mut screen, "Relevance").expect("chip drawn");
+        let (ecol, erow) = find_drawn(&mut screen, "⚠").expect("error segment drawn");
+        assert_eq!(row, erow);
+        assert!(col > ecol);
     }
 
     /// On a narrow terminal the title bar's right side shrinks instead of
