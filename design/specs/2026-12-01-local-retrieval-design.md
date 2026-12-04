@@ -164,3 +164,7 @@ The item "Card garbage collection and moving a card on rename" in Deferred is no
 19. A note moved into the wiki folder takes its card file along. The index then ignores that file, and the page's frontmatter becomes its card at the next edit. A wiki page moved out of the wiki folder keeps its frontmatter card row. The row stays until a reindex (`kimun workspace reindex`), or until Ask writes a card for the note.
 
 Corrected 2026-12-04: the arrival time in decision 13 is the status change time of the file on Linux and macOS, and the creation time on Windows. On macOS, setting a modified time before the creation time also moves the creation time back, so a card that a sync tool delivered late looked old and was removed too soon. The status change time cannot be set by any program. Rule 17 (copy tools that keep the creation time) now applies to Windows only.
+
+## Amendment, 2026-12-04: a move across the wiki border re-indexes the card
+
+This replaces rule 19 of the card lifecycle amendment. A note or folder move that takes a note into or out of the wiki folder now indexes the note's card again at once. A note moved into the wiki gets its frontmatter card. A page moved out of the wiki gets the card from its card file, or no card when it has none. No reindex and no new card is needed.

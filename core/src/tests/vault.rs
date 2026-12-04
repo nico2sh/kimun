@@ -3595,6 +3595,78 @@ async fn a_folder_scan_never_removes_cards() {
     assert!(!card_file_on_disk(dir.path(), "d/gone.md.json").exists());
 }
 
+/// A move that takes a note into or out of the wiki folder re-indexes its
+/// card: the frontmatter card in the wiki, the card file outside it. A scan
+/// skips wiki pages, so nothing else would correct it. Both a note move and
+/// a folder move, in both directions.
+#[tokio::test]
+async fn a_move_across_the_wiki_border_reindexes_the_card() {
+    let dir = TempDir::new().unwrap();
+    let ws = crate::system::sys(dir.path());
+    let declaration =
+        WikiDeclaration::with_folders(&VaultPath::new("/sources"), &VaultPath::new("/wiki"));
+    crate::nfs::wiki_declaration::write_wiki_declaration(&ws, &declaration)
+        .await
+        .unwrap();
+    let vault = make_vault(dir.path()).await;
+    vault.validate_and_init().await.unwrap();
+    let text = "---\ndescription: How queues fill.\nkeywords: [backpressure, overflow]\n---\n# Q\n";
+    let frontmatter_card = Some((
+        "How queues fill.".to_string(),
+        "backpressure overflow".to_string(),
+    ));
+    for (note, file) in [
+        ("/notes/q.md", "notes/q.md.json"),
+        ("/notes/dir/r.md", "notes/dir/r.md.json"),
+    ] {
+        vault
+            .create_note(&VaultPath::new(note), text)
+            .await
+            .unwrap();
+        let card = card_file_on_disk(dir.path(), file);
+        std::fs::create_dir_all(card.parent().unwrap()).unwrap();
+        std::fs::write(
+            &card,
+            card_json(note, "0", "cardword", "2026-12-01T10:00:00Z"),
+        )
+        .unwrap();
+    }
+    vault.index_notes(NotesValidation::Fast).await.unwrap();
+    let outside = vault
+        .index
+        .card_row(&VaultPath::new("/notes/q.md"))
+        .await
+        .unwrap();
+    assert!(
+        outside
+            .as_ref()
+            .is_some_and(|(_, k)| k.contains("cardword")),
+        "{outside:?}"
+    );
+
+    // A note move, in and out.
+    let (from, to) = (VaultPath::new("/notes/q.md"), VaultPath::new("/wiki/q.md"));
+    vault.rename_note(&from, &to).await.unwrap();
+    assert_eq!(vault.index.card_row(&to).await.unwrap(), frontmatter_card);
+    vault.rename_note(&to, &from).await.unwrap();
+    assert_eq!(vault.index.card_row(&from).await.unwrap(), outside);
+
+    // A folder move, in and out.
+    let (from, to) = (VaultPath::new("/notes/dir"), VaultPath::new("/wiki/dir"));
+    let (note_out, note_in) = (
+        VaultPath::new("/notes/dir/r.md"),
+        VaultPath::new("/wiki/dir/r.md"),
+    );
+    let before = vault.index.card_row(&note_out).await.unwrap();
+    vault.rename_directory(&from, &to).await.unwrap();
+    assert_eq!(
+        vault.index.card_row(&note_in).await.unwrap(),
+        frontmatter_card
+    );
+    vault.rename_directory(&to, &from).await.unwrap();
+    assert_eq!(vault.index.card_row(&note_out).await.unwrap(), before);
+}
+
 #[tokio::test]
 async fn a_wiki_pages_stray_card_survives_a_full_scan() {
     let dir = TempDir::new().unwrap();
