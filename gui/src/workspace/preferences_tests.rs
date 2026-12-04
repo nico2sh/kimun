@@ -2227,3 +2227,212 @@ fn the_card_switch_follows_the_vault_the_window_names(cx: &mut TestAppContext) {
     assert!(!s.pf_read(cx, |v| v.llm_retrieval().unwrap().write_cards()));
     settle(&rt, cx);
 }
+
+/// A model, a key and a card change go out in one Save: `llm.toml` takes
+/// the key, the vault takes the switch, and the key change reopens.
+#[gpui_kit::test]
+fn a_key_and_a_card_change_save_together(cx: &mut TestAppContext) {
+    use super::preferences::llm::LLM_CARDS_ID;
+    let rt = runtime();
+    let _guard = rt.enter();
+    let v = vault(&rt);
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = dir.path().join("llm.toml");
+    let s = with_prefs(cx, &rt, &v);
+    let files = s.files_id(cx);
+    s.pf_llm_at(&file, cx);
+    s.pf_type_llm_model("m1", cx);
+    s.pf_type_llm_key("sk-new", cx);
+    until_cards_read(&s, &rt, cx);
+    s.pf_click(LLM_CARDS_ID, cx);
+    s.pf_save(&rt, cx);
+    assert_ne!(s.files_id(cx), files, "the key change reopens");
+    let raw = std::fs::read_to_string(&file).unwrap();
+    assert!(raw.contains("api_key = \"sk-new\""), "{raw}");
+    let settings = kimun_core::read_retrieval_settings_blocking(&v.workspace).unwrap();
+    assert!(!settings.write_cards);
+    drive(&rt, cx, |cx| s.text(cx) == "# A");
+    settle(&rt, cx);
+}
+
+/// The placeholder the key field shows.
+fn key_placeholder(s: &Started, cx: &TestAppContext) -> String {
+    let input = s.pf_read(cx, |v| v.llm_key_input().clone());
+    cx.read(|cx| input.read(cx).presentation().placeholder().to_string())
+}
+
+/// The key field itself (not only the draft) says whether a key is saved,
+/// and a provider change, which drops the saved key, says to type a new one.
+#[gpui_kit::test]
+fn the_key_fields_placeholder_follows_the_draft(cx: &mut TestAppContext) {
+    use kimun_notes::logic::preferences::{KEY_PLACEHOLDER_NEW, KEY_PLACEHOLDER_SAVED};
+    let rt = runtime();
+    let _guard = rt.enter();
+    let v = vault(&rt);
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = dir.path().join("llm.toml");
+    std::fs::write(
+        &file,
+        "provider = \"mistral\"\nmodel = \"m1\"\napi_key = \"s3cr3t\"\n",
+    )
+    .unwrap();
+    let s = with_prefs(cx, &rt, &v);
+    s.pf_llm_at(&file, cx);
+    s.pf_section(cx, Section::Llm);
+    assert_eq!(key_placeholder(&s, cx), KEY_PLACEHOLDER_SAVED);
+    s.pf_with_view(cx, |v, window, cx| {
+        let select = v.llm_provider_select().clone();
+        select.update(cx, |sel, cx| {
+            sel.set_selected_value(&kimun_notes::agent::llm::Provider::Gemini, window, cx);
+            cx.emit(SelectEvent::Confirm(Some(
+                kimun_notes::agent::llm::Provider::Gemini,
+            )));
+        });
+    });
+    // The next frame gives the field the new placeholder.
+    s.pf_shows(SAVE_ID, cx);
+    assert_eq!(key_placeholder(&s, cx), KEY_PLACEHOLDER_NEW);
+    settle(&rt, cx);
+}
+
+/// A Save whose card draft belongs to a vault the window no longer names
+/// writes the switch to neither vault. In the turn of the vault change, no
+/// frame has run, so the section still holds the old vault's dirty draft:
+/// the save job's own check drops it. A Save then runs (the vault moved,
+/// so it reindexes first), and neither vault gets the file.
+#[gpui_kit::test]
+fn a_save_never_writes_the_card_switch_of_another_vault(cx: &mut TestAppContext) {
+    use super::preferences::llm::LLM_CARDS_ID;
+    let rt = runtime();
+    let _guard = rt.enter();
+    let v = vault(&rt);
+    let s = with_prefs(cx, &rt, &v);
+    s.pf_section(cx, Section::Llm);
+    until_cards_read(&s, &rt, cx);
+    s.pf_click(LLM_CARDS_ID, cx);
+    assert!(s.pf_read(cx, |v| v.llm_retrieval().unwrap().dirty()));
+    let other = tempfile::TempDir::new().unwrap();
+    let other_path = kimun_core::system::SystemPath::try_absolute(other.path()).unwrap();
+    let settings = v.settings.clone();
+    let other_dir = other.path().to_path_buf();
+    s.pf_with_view(cx, move |view, window, cx| {
+        {
+            let mut settings = settings.write().unwrap();
+            let wc = settings.workspace_config.as_mut().unwrap();
+            wc.add_workspace("other".to_string(), other_dir).unwrap();
+            wc.global.current_workspace = "other".to_string();
+        }
+        assert!(
+            view.llm_retrieval().unwrap().dirty(),
+            "the old draft is still there"
+        );
+        assert!(
+            view.llm_cards_save_job().is_none(),
+            "the save job drops another vault's draft"
+        );
+        view.save(window, cx);
+    });
+    drive(&rt, cx, |cx| {
+        cx.read(|cx| {
+            let w = s.workspace.read(cx);
+            w.preferences.is_none() && !w.reopen_running() && !w.status.indexing
+        })
+    });
+    assert!(
+        !v.workspace
+            .as_path()
+            .join(".kimun")
+            .join("retrieval.toml")
+            .exists(),
+        "the old vault's switch is not written"
+    );
+    assert!(
+        !other_path
+            .as_path()
+            .join(".kimun")
+            .join("retrieval.toml")
+            .exists(),
+        "nor the new vault's"
+    );
+    settle(&rt, cx);
+}
+
+/// A broken `llm.toml` shows its error, and the card checkbox below it
+/// still works.
+#[gpui_kit::test]
+fn a_broken_llm_toml_keeps_a_working_card_checkbox(cx: &mut TestAppContext) {
+    use super::preferences::llm::{LLM_CARDS_ID, LLM_ERROR_ID};
+    let rt = runtime();
+    let _guard = rt.enter();
+    let v = vault(&rt);
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = dir.path().join("llm.toml");
+    std::fs::write(&file, "this is [not toml").unwrap();
+    let s = with_prefs(cx, &rt, &v);
+    s.pf_llm_at(&file, cx);
+    s.pf_section(cx, Section::Llm);
+    until_cards_read(&s, &rt, cx);
+    assert!(s.pf_shows(LLM_ERROR_ID, cx));
+    assert!(!s.pf_disabled(LLM_CARDS_ID, cx));
+    s.pf_click(LLM_CARDS_ID, cx);
+    assert!(s.pf_read(cx, |v| v.llm_retrieval().unwrap().dirty()));
+    assert!(!s.pf_disabled(SAVE_ID, cx), "the card change can be saved");
+    settle(&rt, cx);
+}
+
+/// A broken `.kimun/retrieval.toml` disables the checkbox and shows the
+/// file's error in its place.
+#[gpui_kit::test]
+fn a_broken_retrieval_toml_disables_the_card_checkbox(cx: &mut TestAppContext) {
+    use super::preferences::llm::{LLM_CARDS_ID, LLM_CARDS_REASON_ID};
+    let rt = runtime();
+    let _guard = rt.enter();
+    let v = vault(&rt);
+    let file = v.workspace.as_path().join(".kimun").join("retrieval.toml");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(&file, "write_cards = 3\n").unwrap();
+    let s = with_prefs(cx, &rt, &v);
+    s.pf_section(cx, Section::Llm);
+    until_cards_read(&s, &rt, cx);
+    assert!(s.pf_disabled(LLM_CARDS_ID, cx));
+    let (reason, _) = s.pf_named(LLM_CARDS_REASON_ID, cx);
+    let reason = reason.unwrap();
+    assert!(reason.contains("retrieval.toml"), "{reason}");
+    s.pf_click(LLM_CARDS_ID, cx);
+    assert!(s.pf_disabled(SAVE_ID, cx), "a click changes nothing");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "write_cards = 3\n");
+    settle(&rt, cx);
+}
+
+/// With the provider's environment variable set, a line says it overrides
+/// the saved key. Without it, the line is gone and the key comes from the
+/// file.
+#[gpui_kit::test]
+fn the_override_line_shows_when_the_env_var_is_set(cx: &mut TestAppContext) {
+    use super::preferences::llm::{LLM_KEY_ID, LLM_OVERRIDE_ID};
+    let rt = runtime();
+    let _guard = rt.enter();
+    let v = vault(&rt);
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = dir.path().join("llm.toml");
+    std::fs::write(
+        &file,
+        "provider = \"mistral\"\nmodel = \"m1\"\napi_key = \"s3cr3t\"\n",
+    )
+    .unwrap();
+    let s = with_prefs(cx, &rt, &v);
+    s.pf_llm_at(&file, cx);
+    s.pf_with_view(cx, |v, _, _| {
+        v.set_llm_env(|name| (name == "MISTRAL_API_KEY").then(|| "from-env".to_string()))
+    });
+    s.pf_section(cx, Section::Llm);
+    let (line, _) = s.pf_named(LLM_OVERRIDE_ID, cx);
+    let line = line.unwrap();
+    assert!(line.contains("MISTRAL_API_KEY is set"), "{line}");
+    assert!(!line.contains("from-env"));
+    s.pf_with_view(cx, |v, _, _| v.set_llm_env(|_| None));
+    assert!(!s.pf_shows(LLM_OVERRIDE_ID, cx));
+    let (key_line, _) = s.pf_named(LLM_KEY_ID, cx);
+    assert_eq!(key_line.as_deref(), Some("key: from file"));
+    settle(&rt, cx);
+}

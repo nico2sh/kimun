@@ -1587,6 +1587,101 @@ mod settings_screen_tests {
         assert!(flat.contains(prefs::KEY_PLACEHOLDER_SAVED), "{flat}");
     }
 
+    /// Make the card switch's write fail: a folder sits where
+    /// `.kimun/retrieval.toml` goes, so core cannot read or replace it.
+    fn block_card_write(dir: &tempfile::TempDir) -> PathBuf {
+        let blocker = dir
+            .path()
+            .join("vault")
+            .join(".kimun")
+            .join("retrieval.toml");
+        std::fs::create_dir_all(&blocker).unwrap();
+        blocker
+    }
+
+    /// The screen drawn, as one string.
+    fn drawn(screen: &mut PreferencesScreen) -> String {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
+        terminal.draw(|f| screen.render(f)).unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    }
+
+    /// A Save that writes `llm.toml` and then fails on the card switch shows
+    /// the error, writes no settings and keeps the screen open. The typed key
+    /// is saved, so its field is cleared. The card change stays: Esc asks
+    /// to save it, and Discard closes, which opens a new editor that reads
+    /// the new `llm.toml`. A retried Save writes the card change.
+    #[tokio::test]
+    async fn a_failed_card_write_after_the_key_shows_the_error_and_keeps_the_edit() {
+        use crate::components::single_line_input::MASK_CHAR;
+        let (tx, mut rx) = unbounded_channel();
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut screen = screen_on_temp_files(&dir);
+        screen.handle_input(&key(KeyCode::Down), &tx);
+        screen.handle_input(&key(KeyCode::Char('m')), &tx);
+        screen.handle_input(&key(KeyCode::Down), &tx);
+        for c in "sk-1".chars() {
+            screen.handle_input(&key(KeyCode::Char(c)), &tx);
+        }
+        screen.handle_input(&key(KeyCode::Down), &tx);
+        screen.handle_input(&key(KeyCode::Char(' ')), &tx);
+        let blocker = block_card_write(&dir);
+
+        screen.do_save(&tx);
+        let msg = rx.try_recv().expect("the failure is reported");
+        assert!(rx.try_recv().is_err(), "no PreferencesSaved");
+        screen.handle_app_message(msg, &tx).await;
+        assert!(matches!(
+            screen.overlay,
+            Overlay::IndexingProgress(IndexingProgressState::Failed(_))
+        ));
+        assert!(
+            !dir.path().join("config.toml").exists(),
+            "the settings are not written"
+        );
+        let llm_path = screen.settings.read().unwrap().llm_path.clone().unwrap();
+        let view = crate::agent::config::load_file_at(&llm_path)
+            .unwrap()
+            .expect("llm.toml written");
+        assert!(view.has_file_key);
+        assert!(!screen.llm.dirty());
+        assert!(screen.retrieval.dirty(), "the card change stays");
+        screen.handle_input(&key(KeyCode::Esc), &tx);
+        assert!(matches!(screen.overlay, Overlay::None));
+        let flat = drawn(&mut screen);
+        assert!(
+            !flat.contains(MASK_CHAR),
+            "the key field is cleared: {flat}"
+        );
+        assert!(flat.contains(prefs::KEY_PLACEHOLDER_SAVED), "{flat}");
+
+        // Esc asks, Discard closes: the app opens a new editor on close.
+        screen.handle_input(&key(KeyCode::Esc), &tx);
+        assert!(matches!(screen.overlay, Overlay::ConfirmSave { .. }));
+        screen.handle_input(&key(KeyCode::Right), &tx);
+        screen.handle_input(&key(KeyCode::Enter), &tx);
+        assert!(matches!(rx.try_recv(), Ok(AppMessage::ClosePreferences)));
+
+        // A retry instead writes the card change and saves.
+        std::fs::remove_dir(&blocker).unwrap();
+        screen.do_save(&tx);
+        assert!(matches!(rx.try_recv(), Ok(AppMessage::PreferencesSaved)));
+        let vault = kimun_core::system::SystemPath::try_absolute(dir.path().join("vault")).unwrap();
+        assert!(
+            !kimun_core::read_retrieval_settings_blocking(&vault)
+                .unwrap()
+                .write_cards
+        );
+    }
+
     #[tokio::test]
     async fn the_wiki_section_without_a_vault_says_so_and_tab_returns_to_the_sidebar() {
         use ratatui::Terminal;

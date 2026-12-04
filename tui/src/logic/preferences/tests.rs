@@ -1543,4 +1543,28 @@ mod retrieval {
         assert!(!draft.save().unwrap());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "write_cards = 3\n");
     }
+
+    /// A write that fails returns the error and keeps the edit, so the
+    /// switch is still dirty and a retry writes it.
+    #[test]
+    fn a_failed_write_keeps_the_edit() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let ws = workspace(&dir);
+        let mut draft = RetrievalDraft::load_for(Some(&ws));
+        draft.set_write_cards(false);
+        // A folder where the file goes: core can neither read nor replace it.
+        let file = settings_file(&dir);
+        std::fs::create_dir_all(&file).unwrap();
+        assert!(draft.save().is_err());
+        assert!(!draft.write_cards(), "the edit stays");
+        assert!(draft.dirty(), "still to save");
+        std::fs::remove_dir(&file).unwrap();
+        assert!(draft.save().unwrap());
+        assert!(!draft.dirty());
+        assert!(
+            !kimun_core::read_retrieval_settings_blocking(&ws)
+                .unwrap()
+                .write_cards
+        );
+    }
 }

@@ -131,6 +131,14 @@ pub(crate) struct LlmPane {
     /// still owes a reopen, so Ask reads the new file: a later Save or
     /// close of the view gives it.
     pub(crate) reopen_owed: bool,
+    /// Where the key line and the override line look up an environment
+    /// variable: the process environment, or a test's own.
+    env: fn(&str) -> Option<String>,
+}
+
+/// The process environment, for the key line and the override line.
+fn process_env(name: &str) -> Option<String> {
+    std::env::var(name).ok()
 }
 
 impl LlmPane {
@@ -193,6 +201,7 @@ impl LlmPane {
             retrieval_for: workspace,
             retrieval_loading: None,
             reopen_owed: false,
+            env: process_env,
         };
         (pane, subscriptions)
     }
@@ -409,6 +418,13 @@ impl PreferencesView {
         &self.llm.model
     }
 
+    /// Look environment variables up in `env` instead of the process
+    /// environment, for a test.
+    #[cfg(test)]
+    pub(crate) fn set_llm_env(&mut self, env: fn(&str) -> Option<String>) {
+        self.llm.env = env;
+    }
+
     /// The key field, for a test.
     #[cfg(test)]
     pub(crate) fn llm_key_input(&self) -> &Entity<InputState> {
@@ -478,7 +494,7 @@ impl PreferencesView {
         // The label is a constant: it never holds what was typed.
         let key = input(&self.llm.key, LLM_KEY_INPUT_ID, KEY_LABEL).mask_toggle();
         let key_hint = draft.key_hint().map(|hint| help(LLM_KEY_HINT_ID, hint, t));
-        let key_line: SharedString = draft.key_line().into();
+        let key_line: SharedString = draft.key_line_with(&self.llm.env).into();
         let removing = draft.removing_key();
         let remove = (draft.has_saved_key() || removing).then(|| {
             Button::new(LLM_REMOVE_KEY_ID)
@@ -494,7 +510,7 @@ impl PreferencesView {
                     this.llm_toggle_remove_key(window, cx)
                 }))
         });
-        let override_line = draft.override_line().map(|line| {
+        let override_line = draft.override_line_with(&self.llm.env).map(|line| {
             let line: SharedString = line.into();
             div()
                 .id(LLM_OVERRIDE_ID)
