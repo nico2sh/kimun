@@ -13,7 +13,7 @@ use std::time::{Duration, SystemTime};
 
 use log::warn;
 
-use crate::card::{format_source_hash, Card, CardFile};
+use crate::card::{format_source_hash, source_hash_matches, Card, CardFile};
 use crate::error::FSError;
 use crate::nfs::{hash_text, VaultPath};
 use crate::system::SystemPath;
@@ -404,8 +404,8 @@ async fn resolve_conflict(
         .iter()
         .enumerate()
         .max_by(|(_, a), (_, b)| {
-            let a_matches = a.1.source_hash.eq_ignore_ascii_case(&current);
-            let b_matches = b.1.source_hash.eq_ignore_ascii_case(&current);
+            let a_matches = source_hash_matches(&a.1.source_hash, &current);
+            let b_matches = source_hash_matches(&b.1.source_hash, &current);
             a_matches
                 .cmp(&b_matches)
                 .then(a.1.generated_at.cmp(&b.1.generated_at))

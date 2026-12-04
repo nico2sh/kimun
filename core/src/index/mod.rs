@@ -455,11 +455,8 @@ impl NoteIndex {
         let to = to.canonical();
         let mut tx = self.pool.begin().await?;
         rename_directory(&mut tx, &from, &to).await?;
-        let from_prefix = dir_prefix(&from);
-        let to_prefix = dir_prefix(&to);
         for (path, _) in notes_under(&mut tx, &to).await? {
-            if let Some(rest) = path.to_string().strip_prefix(&to_prefix) {
-                let old = VaultPath::new(format!("{from_prefix}{rest}"));
+            if let Some(old) = path.relocated(&to, &from) {
                 rederive_implicit(&mut tx, &self.implicit, &old, &path).await?;
             }
         }
@@ -794,6 +791,11 @@ impl NoteIndex {
     /// frontmatter.
     pub(crate) fn is_wiki_page(&self, path: &VaultPath) -> bool {
         self.implicit.is_wiki_page(&path.canonical())
+    }
+
+    /// Whether the note at `path` is a generated wiki `index` or `log` note.
+    pub(crate) fn is_wiki_reserved_note(&self, path: &VaultPath) -> bool {
+        self.implicit.is_wiki_reserved_note(&path.canonical())
     }
 
     /// Replaces the card row of one note, or removes it. A path with no note

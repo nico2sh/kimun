@@ -18,9 +18,9 @@
 //! `view_menu::view_header_button`), and the slot menu starts with New
 //! conversation, Ingest… and, in a wiki vault, Lint wiki, then the shared
 //! Zoom, Move view… and Close slot (`view_menu`). The commands are enabled
-//! by the TUI's rule (`sync_actions`): Send needs an engine and a
+//! by the TUI's rule (`sync_actions`): Send needs an Ask engine and a
 //! question, the turn actions a turn; Regenerate and New also need the
-//! engine (the leader gates them so).
+//! Ask engine (the leader gates them so).
 //!
 //! **Sources, beside or instead.** The toggle (or `s` on the turn list,
 //! leader `a o`, a citation) opens the selected turn's sources: the
@@ -449,16 +449,16 @@ impl DrawnAnswer {
 // ---- The view ------------------------------------------------------------------
 
 /// Which view-wide actions can run now (the TUI's `sync_actions`, plus the
-/// engine for New). Regenerate is per turn: [`AskView::regenerate_check`].
+/// Ask engine for New). Regenerate is per turn: [`AskView::regenerate_check`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Actions {
     pub(crate) send: bool,
     pub(crate) new: bool,
-    /// Why New is off: no engine, or Ask is busy (a run that is
+    /// Why New is off: no Ask engine, or Ask is busy (a run that is
     /// still going needs its turn to send the reload of the notes it
     /// changes).
     pub(crate) new_tip: Option<&'static str>,
-    /// Lint and Ingest: an engine, and no turn or group running.
+    /// Lint and Ingest: an Ask engine, and no turn or group running.
     pub(crate) run: bool,
     /// What the Lint and Ingest tooltip says: Ask is busy, else why
     /// nothing can answer.
@@ -502,7 +502,7 @@ pub(crate) enum Want {
 /// The Ask view. See the module docs.
 pub(crate) struct AskView {
     thread: Thread,
-    /// The engine while one can answer (the in-app agent); `None`
+    /// The Ask engine while one can answer (the in-app agent); `None`
     /// disables the composer, never the thread.
     engine: Option<AskEngine>,
     /// The vault the questions are about. The ask job builds the vault
@@ -674,7 +674,7 @@ impl AskView {
 
     /// Start `ingest <arg>` (the chooser's pick, the shared
     /// `session::submit_ingest_start`): the turn shows at once, and the vault
-    /// says how it begins (`AskData::IngestStart`). Busy or without an engine
+    /// says how it begins (`AskData::IngestStart`). Busy or without an Ask engine
     /// it says so instead.
     pub(crate) fn ingest(&mut self, arg: IngestArg, cx: &mut Context<Self>) {
         if self.busy() {
@@ -813,7 +813,7 @@ impl AskView {
     }
 
     /// Why nothing can answer, for the empty thread and the composer's
-    /// placeholder: the reason set with the engine (a broken `llm.toml`
+    /// placeholder: the reason set with the Ask engine (a broken `llm.toml`
     /// names the file), else [`NO_PROVIDER`].
     fn unavailable_text(&self) -> &'static str {
         self.unavailable.unwrap_or(NO_PROVIDER)
@@ -845,7 +845,7 @@ impl AskView {
     }
 
     /// Whether Regenerate (and a failed turn's Retry) can run on the turn
-    /// `id`, and if not, why (the disabled control's tooltip): an engine,
+    /// `id`, and if not, why (the disabled control's tooltip): an Ask engine,
     /// and the thread's rule for that turn. The one home of that rule for
     /// the footer, the answer menu and Retry.
     pub(crate) fn regenerate_check(&self, id: u64) -> Result<(), &'static str> {
@@ -910,7 +910,7 @@ impl AskView {
     }
 
     /// Send the composer's question (the TUI's `begin_turn`): nothing
-    /// without an engine or with a blank question; else a pending turn,
+    /// without an Ask engine or with a blank question; else a pending turn,
     /// selected and followed, and the ask job on tokio.
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(engine) = self.engine.clone() else {
@@ -961,7 +961,7 @@ impl AskView {
 
     /// Rewind the selected turn and ask its question again (the TUI's
     /// `regenerate_selected`, the shared `session::regenerate`): refused,
-    /// and the turn left as it is, without an engine, while the turn is
+    /// and the turn left as it is, without an Ask engine, while the turn is
     /// pending, and while its action group runs.
     pub(crate) fn regenerate(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.thread.selected().map(|t| t.id) else {
@@ -1043,10 +1043,7 @@ impl AskView {
             Ok((answer, sources)) => {
                 let done = self
                     .thread
-                    .complete_with_review(turn_id, answer, sources, actions, &review);
-                if done {
-                    self.thread.set_usage(turn_id, usage);
-                }
+                    .complete_with_review(turn_id, answer, sources, actions, &review, usage);
                 // Accepted only: a stale id does no work.
                 if done && let Some(turn) = self.turn(turn_id) {
                     let drawn = DrawnAnswer::of(turn);
@@ -1896,7 +1893,7 @@ impl Focusable for AskView {
 
 impl AskView {
     /// The empty thread: what Ask does and the starter buttons, or, with no
-    /// engine, how to get one (and no buttons).
+    /// Ask engine, how to get one (and no buttons).
     fn render_empty(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = theme::current(cx);
         let t = &*theme;
@@ -2150,7 +2147,7 @@ impl Workspace {
     /// vault opens and on each route into Ask that does not find it shown,
     /// so an edited `llm.toml` takes effect then. A ready agent answers; a
     /// broken file keeps Ask off with its error; no file asks for an AI
-    /// provider. Then the rail's ASK entry, the Thread's engine and why
+    /// provider. Then the rail's ASK entry, the Thread's Ask engine and why
     /// nothing can answer follow. No vault: nothing to work out.
     pub(super) fn refresh_ask(&mut self, cx: &mut Context<Self>) {
         let Some(vault) = self.vault() else {
@@ -2168,7 +2165,7 @@ impl Workspace {
     }
 
     /// Who answers Ask, from one read of `llm.toml` ([`availability::resolve`]).
-    /// In a test, its engine (`ask_test_engine`) answers in place of the
+    /// In a test, its Ask engine (`ask_test_engine`) answers in place of the
     /// one a valid file sets up.
     fn resolve_ask(&self, vault: &Arc<NoteVault>) -> AskAvailability {
         let available = availability::resolve(vault, &LlmFile::read(self.llm_path().as_ref()));

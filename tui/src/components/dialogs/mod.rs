@@ -32,6 +32,7 @@ use crate::components::event_state::EventState;
 use crate::components::events::InputEvent;
 use crate::components::hint_row::HintRow;
 use crate::components::overlay::{Overlay, OverlayKind, OverlayMsg};
+use crate::logic::file_ops::MoveReport;
 use crate::logic::message::{AppMessage, AppTx, OverlayData, SaveSource, SortTarget};
 use crate::logic::sort::SortState;
 use crate::settings::themes::Theme;
@@ -43,6 +44,23 @@ pub(crate) fn spawn_property_keys(vault: Arc<NoteVault>, tx: &AppTx) {
     tokio::spawn(async move {
         crate::logic::properties::load_keys(&vault, &tx).await;
     });
+}
+
+/// Send what a rename or a move produced: the file operation and, when the wiki
+/// declaration followed it, the notice as a long flash. A failure opens the
+/// error overlay. Shared by the rename and move dialogs.
+pub(crate) fn send_move_result(result: Result<MoveReport, String>, tx: &AppTx) {
+    match result {
+        Ok(MoveReport { op, notice }) => {
+            tx.send(AppMessage::FileOp(op)).ok();
+            if let Some(notice) = notice {
+                tx.send(AppMessage::LongFlash(notice)).ok();
+            }
+        }
+        Err(e) => {
+            tx.send(AppMessage::OverlayData(OverlayData::Error(e))).ok();
+        }
+    }
 }
 
 // `ValidationState` — shared by RenameDialog and MoveDialog — lives in the

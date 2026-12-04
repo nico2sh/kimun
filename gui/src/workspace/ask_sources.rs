@@ -6,10 +6,10 @@
 //! colour and scrolled into view.
 //!
 //! **Rows** are the turn's sources, built here and now (no load): the rank
-//! in the lane, the heading (a journal source's date beside it, a bare
-//! date when it has no heading) and the score just after it, the path under
-//! it. The filter above the list narrows them by heading and path (the
-//! TUI's fuzzy filter). No sources: the TUI's prompt alone.
+//! in the lane, the heading (a lint review row: the note's name), the path
+//! under it. The filter above the list
+//! narrows them by heading and path (the TUI's fuzzy filter). No sources: the
+//! TUI's prompt alone.
 //!
 //! **The reader** is FIND's preview ([`SearchPreview`]) marking a section
 //! instead of needles, driven by the same `PreviewModel`: Collapsed (the
@@ -68,7 +68,7 @@ use super::chevron::{PreviewSteps, clear_of_zone_while_shown, step_header, sync_
 use super::drawer_list::{DrawerList, DrawerListEvent, DrawerRow, EXPAND, MenuItem, OPEN_NOTE};
 use super::files::{ClickPolicy, NOTE_ROW_REMS, ellipsis, lane_row};
 use super::query_field::{self, query_field};
-use super::result_row::{filename_id, first_line_id, score_beside_title, score_id, title_id};
+use super::result_row::{filename_id, first_line_id, title_id};
 use super::search::{Mark, SearchPreview, SectionMark};
 use crate::input;
 use crate::theme;
@@ -94,32 +94,16 @@ pub(crate) fn source_row_id(rank: usize) -> SharedString {
     format!("ask-source:{rank}").into()
 }
 
-/// The element id of the journal date on the row `row_id` (tests).
-pub(crate) fn date_id(row_id: &SharedString) -> SharedString {
-    format!("{row_id}:date").into()
-}
-
 /// The element id of the role word on the row `row_id` (tests).
 pub(crate) fn role_id(row_id: &SharedString) -> SharedString {
     format!("{row_id}:role").into()
 }
 
-/// How readily a row's journal date gives way, next to its title's 1: a
-/// tenth, so the title takes nearly all of the cut and the date gives way
+/// How readily a row's role word gives way, next to its title's 1: a
+/// tenth, so the title takes nearly all of the cut and the word gives way
 /// only once the title is all but gone. (A much smaller factor leaves the
 /// layout a few pixels over the line's end.)
-const DATE_SHRINK: f32 = 0.1;
-
-/// The similarity as a whole percentage (the TUI's: a `0.0..=1.0` score,
-/// clamped).
-fn score_percent(score: f64) -> u32 {
-    (score.clamp(0.0, 1.0) * 100.0).round() as u32
-}
-
-/// The similarity as a row shows it: `87%` (the Sources view's).
-pub(super) fn score_label(score: f64) -> String {
-    format!("{}%", score_percent(score))
-}
+const ROLE_SHRINK: f32 = 0.1;
 
 /// One row: a turn's source and its 1-based rank in the turn's ranked list
 /// (kept on the row, so a filter does not renumber it).
@@ -163,21 +147,18 @@ impl DrawerRow for SourceRow {
 
     fn render_row(&self, selected: bool, t: &Theme) -> Stateful<Div> {
         let source = &self.source;
-        let label = SharedString::from(format!("{} {}", self.rank, source.display_heading()));
-        // A dated source with no heading shows its date as the title.
-        let (title, title_color, date) = match (&source.date, source.heading.is_empty()) {
-            (Some(date), true) => (date.clone(), theme::journal_date(t), None),
-            (date, _) => (source.heading.clone(), theme::foreground(t), date.clone()),
-        };
+        // A lint review row has no heading: it shows the note's name.
+        let title = source.row_title();
+        let label = SharedString::from(format!("{} {}", self.rank, title));
         let rank = div()
             .text_xs()
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(theme::accent(t))
             .child(self.rank.to_string());
         let id = self.element_id();
-        // The title gives way (an ellipsis) first, then the date and the role
-        // word. The score never does. The line stops short of the chevron's
-        // zone and clips there, however narrow the drawer.
+        // The title gives way (an ellipsis) first, then the role word. The
+        // line stops short of the chevron's zone and clips there, however
+        // narrow the drawer.
         let heading = clear_of_zone_while_shown(
             div()
                 .id(first_line_id(&id))
@@ -194,31 +175,16 @@ impl DrawerRow for SourceRow {
                 .id(title_id(&id))
                 .test_support()
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(title_color),
+                .text_color(theme::foreground(t)),
         )
-        .when_some(date, |line, date| {
-            let mut date = ellipsis(date).text_xs().text_color(theme::journal_date(t));
-            date.style().flex_shrink = Some(DATE_SHRINK);
-            line.child(date.id(date_id(&id)).test_support())
-        })
         .when_some(source.role, |line, role| {
-            // The role word gives way like the date, before the score.
             let mut word = ellipsis(role.label()).text_xs().text_color(theme::muted(t));
-            word.style().flex_shrink = Some(DATE_SHRINK);
+            word.style().flex_shrink = Some(ROLE_SHRINK);
             line.child(
                 word.id(role_id(&id))
                     .aria_label(role.label())
                     .test_support(),
             )
-        })
-        // A lint review row names a page and has no similarity to show, and
-        // a passage of the in-app agent has no similarity either.
-        .when(source.shows_score(), |line| {
-            line.child(score_beside_title(
-                score_id(&id),
-                score_label(source.score).into(),
-                t,
-            ))
         });
         let path_line = clear_of_zone_while_shown(
             ellipsis(source.path.to_string())
@@ -249,14 +215,12 @@ fn section_of(source: &AskSource) -> Mark {
     })
 }
 
-/// The reader header's title for `source`: the heading the row's label
-/// reads (a journal source's date joined in), else its path.
+/// The reader header's title for `source`: its heading, else its path.
 fn reader_title(source: &AskSource) -> String {
-    let heading = source.display_heading();
-    if heading.is_empty() {
+    if source.heading.is_empty() {
         source.path.to_string()
     } else {
-        heading
+        source.heading.clone()
     }
 }
 

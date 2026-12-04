@@ -11,10 +11,10 @@ use kimun_core::{
     StampReport, WikiIndexReport, WikiInitOptions, WikiInitReport, WikiReport,
 };
 
+use crate::agent::text::plural;
 use crate::cli::output::OutputFormat;
 use crate::cli::{CheckFailed, UserError};
 use crate::clip::{ClipFailure, ClipOutcome, FetchPolicy, clip_url, thin_page_warning};
-use crate::util::text::plural;
 
 /// The widest a description gets in the text listing, in characters. Core cuts
 /// descriptions at the same width, so this only flattens them onto one line.

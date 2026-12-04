@@ -35,3 +35,11 @@ BM25 with stemming, the synonyms file, cards, and an LLM that writes several que
 - Embeddings never mix into typed search results, because a note found by meaning can lack the typed words. They join only the fused search that the planner and the evaluation use.
 - The code path behind the feature needs its own CI job, or it decays.
 - A later decision to bundle changes only the build and the model path. The search code stays as it is.
+
+## Amendment, 2026-12-04: only the eval runner loads the model
+
+Decision 3 says the app loads a Model2Vec model when the feature is on. That is not true today.
+
+Only the eval runner in `tui/examples/eval_retrieval.rs` loads the model. It does this through `set_embeddings`. No other code in core, the terminal app or the desktop app loads a model.
+
+Ask does not use section embeddings until they are keyed by vault. The feature stays off in release builds.

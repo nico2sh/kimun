@@ -12,7 +12,7 @@
 
 use chrono::NaiveDate;
 use kimun_core::nfs::VaultPath;
-use kimun_core::{CardStamp, NoteVault, read_retrieval_settings};
+use kimun_core::{CardStamp, NoteVault, WikiDeclarationKey, read_retrieval_settings};
 use serde_json::json;
 
 use super::catalogue::{CATALOGUE_TOOL, Catalogue};
@@ -400,10 +400,10 @@ pub async fn run(
     let needs_citation = lint.is_none() && ingest.is_none() && !answered_from_catalogue;
     let text = with_notice(text, needs_citation, sources.len());
     let sources_folder = vault_context
-        .map(|c| c.declaration.sources.trim())
+        .map(|c| c.declared(WikiDeclarationKey::Sources))
         .filter(|s| !s.is_empty());
     let queued_count = queued.len();
-    let (proposals, proposals_dropped) = proposal::filter(queued, sources_folder);
+    let (proposals, proposals_dropped) = proposal::filter(queued, sources_folder.as_deref());
     log::info!(
         "Ask answered: lint={}, ingest={}, allow_actions={allow_actions}, \
          tool_rounds={tool_rounds}, closing_rounds={}, tool_calls=[{}], \

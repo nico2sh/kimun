@@ -115,7 +115,7 @@ pub use vault_config::{
     VaultConfig, DEFAULT_ASSETS_PATH, DEFAULT_INBOX_PATH, DEFAULT_JOURNAL_PATH,
 };
 pub use vault_dates::{NoteDate, JOURNAL_DATE_SOURCE};
-pub use vault_fused::{FusedHit, FusedResults};
+pub use vault_fused::{FusedHit, FusedResults, MatchedBy, MAX_QUERIES};
 pub use vault_regroup::{RegroupFolder, RegroupParent, RegroupPlan, RegroupPreview};
 pub use vault_results::{
     AttachmentContent, AttachmentDetails, DirectoryDetails, LinkResolution, ReplacePreview,

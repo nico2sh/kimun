@@ -9,7 +9,9 @@ use kimun_core::nfs::VaultPath;
 use kimun_core::note::{
     BREADCRUMB_SEP, LinkType, NoteTarget, section_path_parts, text_below_frontmatter,
 };
-use kimun_core::{Card, CardError, CardStamp, DateFilter, DateSource, LinkResolution, NoteVault};
+use kimun_core::{
+    Card, CardError, CardStamp, DateFilter, DateSource, LinkResolution, MatchedBy, NoteVault,
+};
 
 use super::*;
 use crate::agent::catalogue::{self, Catalogue};
@@ -187,12 +189,11 @@ pub fn card_error_text(err: &CardError) -> String {
 }
 
 /// The label of one list in a hit's `matched_by`: `q1` for the first query,
-/// and `e1` for the embedding list of the first query. Core numbers the
-/// embedding lists after the text queries, from `query_count` up.
-pub fn matched_label(index: usize, query_count: usize) -> String {
-    match index.checked_sub(query_count) {
-        Some(e) => format!("e{}", e + 1),
-        None => format!("q{}", index + 1),
+/// and `e1` for the embedding list of the first query.
+pub fn matched_label(m: &MatchedBy) -> String {
+    match m {
+        MatchedBy::Query(i) => format!("q{}", i + 1),
+        MatchedBy::Embedding(i) => format!("e{}", i + 1),
     }
 }
 
@@ -469,11 +470,7 @@ impl<'a> ToolRunner<'a> {
                     .collect();
                 line.push_str(&format!("  {}", dates.join(", ")));
             }
-            let matched: Vec<String> = hit
-                .matched_by
-                .iter()
-                .map(|&i| matched_label(i, queries.len()))
-                .collect();
+            let matched: Vec<String> = hit.matched_by.iter().map(matched_label).collect();
             line.push_str(&format!("  matched_by: {}", matched.join(", ")));
             // The label tells the model which notes still need a card.
             if has_card {
@@ -1477,10 +1474,10 @@ mod tests {
 
     #[test]
     fn embedding_lists_are_labelled_apart_from_the_queries() {
-        assert_eq!(matched_label(0, 2), "q1");
-        assert_eq!(matched_label(1, 2), "q2");
-        assert_eq!(matched_label(2, 2), "e1");
-        assert_eq!(matched_label(3, 2), "e2");
+        assert_eq!(matched_label(&MatchedBy::Query(0)), "q1");
+        assert_eq!(matched_label(&MatchedBy::Query(1)), "q2");
+        assert_eq!(matched_label(&MatchedBy::Embedding(0)), "e1");
+        assert_eq!(matched_label(&MatchedBy::Embedding(1)), "e2");
     }
 
     #[tokio::test]
@@ -1544,11 +1541,12 @@ mod tests {
                 .is_error()
         );
         let c = Catalogue {
-            entries: vec![crate::agent::catalogue::CatalogueEntry {
-                path: "wiki/bees".into(),
+            entries: vec![kimun_core::CatalogueEntry {
+                path: VaultPath::new("wiki/bees"),
+                group: VaultPath::new("wiki"),
                 title: "Bees".into(),
                 description: None,
-                group: "wiki".into(),
+                page_type: None,
             }],
             groups: vec![],
             total: 1,

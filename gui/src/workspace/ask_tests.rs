@@ -19,9 +19,9 @@ use kimun_notes::agent::llm::{
     ChatMessage, LlmClient, LlmError, ModelReply, ModelToolCall, ToolSpec, Usage,
 };
 use kimun_notes::agent::prompt::FALLBACK_OPENING;
+use kimun_notes::agent::proposal::Proposal;
 use kimun_notes::agent::tools::{PROPOSE_TOOL, READ_TOOL};
 use kimun_notes::ask::actions::{GroupState, ItemState};
-use kimun_notes::ask::proposed_action::ProposedAction;
 use kimun_notes::ask::{TurnStatus, citations, save};
 use kimun_notes::keys::leader::LeaderAction;
 use kimun_notes::logic::layout::{Panel, Side};
@@ -88,7 +88,7 @@ pub(super) struct Stub {
     asked: Mutex<Asked>,
     /// The proposals of the next answers that may propose, one entry for
     /// each.
-    proposals: Mutex<VecDeque<Vec<ProposedAction>>>,
+    proposals: Mutex<VecDeque<Vec<Proposal>>>,
     /// The `propose_action` tool was offered, for each question.
     flags: Mutex<Vec<bool>>,
     /// Whether each question came with a lint report.
@@ -144,7 +144,7 @@ impl Stub {
     }
 
     /// A model whose answers each propose `proposals`.
-    fn proposing(proposals: Vec<ProposedAction>) -> Arc<Self> {
+    fn proposing(proposals: Vec<Proposal>) -> Arc<Self> {
         let stub = Self::default();
         stub.proposals.lock().unwrap().push_back(proposals);
         Arc::new(stub)
@@ -164,42 +164,8 @@ impl Stub {
 }
 
 /// `p` as the arguments of a `propose_action` call.
-fn proposal_args(p: &ProposedAction) -> serde_json::Value {
-    use serde_json::json;
-    match p {
-        ProposedAction::CreateNote { path, text } => {
-            json!({"kind": "create_note", "path": path, "text": text})
-        }
-        ProposedAction::AppendNote { path, text } => {
-            json!({"kind": "append_note", "path": path, "text": text})
-        }
-        ProposedAction::RenameNote { from, to } => {
-            json!({"kind": "rename_note", "from": from, "to": to})
-        }
-        ProposedAction::SetProperty { path, key, value } => {
-            json!({"kind": "set_property", "path": path, "key": key, "value": value})
-        }
-        ProposedAction::RemoveProperty { path, key } => {
-            json!({"kind": "remove_property", "path": path, "key": key})
-        }
-        ProposedAction::ReviseNote { path, old, new } => {
-            json!({"kind": "revise_note", "path": path, "old": old, "new": new})
-        }
-        ProposedAction::StampSources => json!({"kind": "stamp_sources"}),
-        ProposedAction::AddToList { path, key, item } => {
-            json!({"kind": "add_to_list", "path": path, "key": key, "item": item})
-        }
-        ProposedAction::Regroup { folders, parent } => json!({
-            "kind": "regroup",
-            "folders": folders
-                .iter()
-                .map(|f| json!({"folder": f.folder, "description": f.summary, "pages": f.pages}))
-                .collect::<Vec<_>>(),
-            "parent": parent
-                .as_ref()
-                .map(|p| json!({"group_page": p.group_page, "description": p.summary})),
-        }),
-    }
+fn proposal_args(p: &Proposal) -> serde_json::Value {
+    serde_json::to_value(p).expect("a proposal serializes")
 }
 
 #[async_trait::async_trait]
@@ -1900,8 +1866,8 @@ fn the_doors_say_why_while_nothing_can_answer(cx: &mut TestAppContext) {
 
 // ---- The Action group card -------------------------------------------------------
 
-fn create(p: &str, text: &str) -> ProposedAction {
-    ProposedAction::CreateNote {
+fn create(p: &str, text: &str) -> Proposal {
+    Proposal::CreateNote {
         path: p.to_string(),
         text: text.to_string(),
     }
@@ -2112,7 +2078,7 @@ fn the_d_key_opens_the_list_after_a_confirm(cx: &mut TestAppContext) {
 fn a_second_confirm_sends_no_second_job(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let stub = Stub::proposing(vec![ProposedAction::AppendNote {
+    let stub = Stub::proposing(vec![Proposal::AppendNote {
         path: "a.md".to_string(),
         text: "\nmore".to_string(),
     }]);
@@ -2180,7 +2146,7 @@ fn a_finished_run_shows_done_failed_and_not_run(cx: &mut TestAppContext) {
     let _guard = rt.enter();
     let stub = Stub::proposing(vec![
         create("c1.md", "one"),
-        ProposedAction::RenameNote {
+        Proposal::RenameNote {
             from: "nothing-here.md".to_string(),
             to: "elsewhere.md".to_string(),
         },
@@ -2201,7 +2167,7 @@ fn a_finished_run_shows_done_failed_and_not_run(cx: &mut TestAppContext) {
 fn a_finished_run_reloads_the_open_note(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let stub = Stub::proposing(vec![ProposedAction::AppendNote {
+    let stub = Stub::proposing(vec![Proposal::AppendNote {
         path: "a.md".to_string(),
         text: "\nmore".to_string(),
     }]);
@@ -2935,7 +2901,7 @@ fn the_apply_button_follows_the_ticks(cx: &mut TestAppContext) {
 fn a_running_card_draws_both_buttons_off_and_says_applying(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let stub = Stub::proposing(vec![ProposedAction::AppendNote {
+    let stub = Stub::proposing(vec![Proposal::AppendNote {
         path: "a.md".to_string(),
         text: "\nmore".to_string(),
     }]);

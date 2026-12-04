@@ -14,7 +14,8 @@ use std::collections::{BTreeMap, HashSet};
 
 use crate::error::{FSError, VaultError};
 use crate::nfs::wiki_declaration::{
-    self, PROP_DESCRIPTION, PROP_GENERATED, PROP_SOURCES, PROP_TYPE, WIKI_DECLARATION_LABEL,
+    self, is_reserved_note, INDEX_NOTE, LOG_NOTE, PROP_DESCRIPTION, PROP_GENERATED, PROP_SOURCES,
+    PROP_TYPE, WIKI_DECLARATION_LABEL,
 };
 use crate::nfs::{self, VaultPath};
 use crate::note::content_extractor::wikilink_targets;
@@ -22,14 +23,13 @@ use crate::note::properties::{FrontmatterError, NoteProperties, YamlNode};
 use crate::note::property_keys_match;
 use crate::note::{FrontmatterFormat, LinkType, NoteDetails, PropertyEntry, PropertyValue};
 use crate::wiki::{
-    body_hash, clip_title, cut_text, group_folder_of, is_group_page, is_wiki_page_of, log_template,
-    schema_template, source_slug, with_heading, with_log_entry, CATALOGUE_CAP,
-    CATALOGUE_DESCRIPTION_CHARS, OVERVIEW_SAMPLE_TITLES, SOURCE_URL,
+    body_hash, clip_title, cut_text, group_folder_of, is_group_page, log_template, schema_template,
+    source_slug, with_heading, with_log_entry, CATALOGUE_CAP, CATALOGUE_DESCRIPTION_CHARS,
+    OVERVIEW_SAMPLE_TITLES, SOURCE_URL,
 };
 use crate::wiki_okf::{
-    generated_node, has_uri_scheme, is_reserved_note, is_stale, okf_link_path, page_title,
-    read_generated, read_sources, resolve_resource, source_id, value_of, GeneratedAt, INDEX_NOTE,
-    LOG_NOTE,
+    generated_node, has_uri_scheme, is_stale, okf_link_path, page_title, read_generated,
+    read_sources, resolve_resource, source_id, value_of, GeneratedAt,
 };
 use crate::{
     Catalogue, CatalogueEntry, CatalogueGroup, CatalogueView, LinkResolution, NoteVault,
@@ -718,7 +718,7 @@ impl NoteVault {
         d: &WikiDeclaration,
     ) -> Result<Vec<VaultPath>, VaultError> {
         let mut pages = self.notes_under(&d.wiki_path()).await?;
-        pages.retain(|p| is_wiki_page_of(d, p));
+        pages.retain(|p| d.is_page(p));
         Ok(pages)
     }
 
@@ -754,7 +754,7 @@ impl NoteVault {
                 declaration.sources_path()
             )));
         }
-        if !is_wiki_page_of(&declaration, &page) {
+        if !declaration.is_page(&page) {
             return Err(VaultError::InvalidInput(format!(
                 "{page} is not a wiki page. Only a wiki page can cite a source."
             )));

@@ -80,11 +80,55 @@ pub const PROP_DESCRIPTION: &str = "description";
 pub const PROP_GENERATED: &str = "generated";
 pub const PROP_SOURCES: &str = "sources";
 
+/// The frontmatter key of the root index note that names the OKF version.
+pub const PROP_OKF_VERSION: &str = "okf_version";
+
+/// File name of an index note, without extension.
+pub(crate) const INDEX_NOTE: &str = "index";
+/// File name of a log note, without extension.
+pub(crate) const LOG_NOTE: &str = "log";
+
+/// True when the note is an `index` or a `log` note. They are not pages.
+pub(crate) fn is_reserved_note(path: &VaultPath) -> bool {
+    if !path.is_note() {
+        return false;
+    }
+    let name = path.get_clean_name().to_lowercase();
+    name == INDEX_NOTE || name == LOG_NOTE
+}
+
 /// The properties a new wiki requires on every page, in order.
 pub const DEFAULT_REQUIRED_PROPERTIES: [&str; 4] =
     [PROP_TYPE, PROP_DESCRIPTION, PROP_SOURCES, PROP_GENERATED];
 
 impl WikiDeclaration {
+    /// Whether `path` is a page of the wiki this declares: a note under the
+    /// wiki folder that is not the declared log or schema note, not under the
+    /// sources folder, and not an `index` or `log` note. It reads the
+    /// declaration, not the index, so it also holds for a wiki declared after
+    /// the vault was opened.
+    pub(crate) fn is_page(&self, path: &VaultPath) -> bool {
+        let path = path.flatten().absolute();
+        path.is_note()
+            && self.wiki_path().is_ancestor_of(&path)
+            && !path.is_like(&self.log_path())
+            && !path.is_like(&self.schema_path())
+            && !self.sources_path().is_ancestor_of(&path)
+            && !is_reserved_note(&path)
+    }
+
+    /// Whether `path` is an `index` or `log` note that the wiki generates: a
+    /// note under the wiki folder, outside the sources folder, that
+    /// [`is_reserved_note`] matches. The index writer never writes into the
+    /// sources folder, so a source note with such a name is not generated.
+    pub(crate) fn is_generated_note(&self, path: &VaultPath) -> bool {
+        let path = path.flatten().absolute();
+        path.is_note()
+            && self.wiki_path().is_ancestor_of(&path)
+            && !self.sources_path().is_ancestor_of(&path)
+            && is_reserved_note(&path)
+    }
+
     /// The default layout: `/wiki`, `/wiki/sources`, `/wiki/log.md`, `/wiki/schema.md`.
     pub fn defaults() -> Self {
         Self::with_folders(&VaultPath::new("/wiki/sources"), &VaultPath::new("/wiki"))
@@ -172,7 +216,7 @@ impl WikiDeclaration {
             return Err(format!("schema must be a note path, got '{}'", self.schema));
         }
         // Kimün writes the index notes, so a schema note there would be lost.
-        if crate::wiki_okf::is_reserved_note(&schema) {
+        if is_reserved_note(&schema) {
             return Err(format!(
                 "schema must not be named index or log, as OKF reserves index.md and log.md, got '{}'",
                 self.schema
@@ -181,10 +225,7 @@ impl WikiDeclaration {
         // The index writer would overwrite such a log without a backup.
         // Other names stay valid here. `wiki check` reports them as
         // `log_name`.
-        if log
-            .get_clean_name()
-            .eq_ignore_ascii_case(crate::wiki_okf::INDEX_NOTE)
-        {
+        if log.get_clean_name().eq_ignore_ascii_case(INDEX_NOTE) {
             return Err(format!(
                 "log must not be named index, as OKF reserves index.md, got '{}'",
                 self.log
@@ -288,4 +329,21 @@ pub async fn write_wiki_declaration(
         .await
         .map_err(|e| FSError::ReadFileError(std::io::Error::other(e)))??;
     Ok(())
+}
+
+#[cfg(test)]
+mod page_tests {
+    use super::*;
+
+    #[test]
+    fn a_wiki_page_matches_the_declaration_in_any_case() {
+        let declaration = WikiDeclaration::with_folders(
+            &VaultPath::new("/Wiki/Sources"),
+            &VaultPath::new("/Wiki"),
+        );
+        let page = VaultPath::note_path_from("/wiki/Queues");
+        assert!(declaration.is_page(&page));
+        let source = VaultPath::note_path_from("/wiki/sources/raw");
+        assert!(!declaration.is_page(&source));
+    }
 }

@@ -421,7 +421,10 @@ mod tests {
             .unwrap();
         assert_eq!(with.hits.len(), 1);
         assert_eq!(with.hits[0].entry.path, VaultPath::new("/pets.md"));
-        assert_eq!(with.hits[0].matched_by, vec![1]);
+        assert_eq!(
+            with.hits[0].matched_by,
+            vec![crate::MatchedBy::Embedding(0)]
+        );
         let none = f.vault.search_fused_with(&queries, 10, None).await.unwrap();
         assert!(none.hits.is_empty());
     }

@@ -70,7 +70,7 @@ impl AskCoordinator {
 
     /// Push who answers Ask ([`availability::resolve`]) into the resident
     /// panel: the in-app agent when `llm.toml` sets one up, else nothing, so
-    /// the composer-enabled state follows engine presence (no
+    /// the composer-enabled state follows Ask engine presence (no
     /// forever-`Thinking` turn). `set_ask_engine` is the single injection
     /// point, so this one call is enough. Reads `llm.toml` as it is now, so
     /// an edited file takes effect. Returns what `llm.toml` said, for the

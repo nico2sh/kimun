@@ -139,19 +139,8 @@ impl RenameDialog {
                     tokio::spawn(async move {
                         // Core classifies the entry and routes to the right
                         // rename (note / directory / attachment).
-                        match file_ops::rename(&vault, &from, &new_path).await {
-                            Ok((op, notice)) => {
-                                tx2.send(AppMessage::FileOp(op)).ok();
-                                // The wiki declaration followed the move.
-                                if let Some(notice) = notice {
-                                    tx2.send(AppMessage::LongFlash(notice)).ok();
-                                }
-                            }
-                            Err(e) => {
-                                tx2.send(AppMessage::OverlayData(OverlayData::Error(e)))
-                                    .ok();
-                            }
-                        }
+                        let result = file_ops::rename(&vault, &from, &new_path).await;
+                        super::send_move_result(result, &tx2);
                     });
                 }
                 EventState::Consumed

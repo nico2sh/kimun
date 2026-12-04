@@ -116,7 +116,6 @@ pub struct EditorScreen {
 impl EditorScreen {
     pub fn new(vault: Arc<NoteVault>, path: VaultPath, settings: SharedSettings) -> Self {
         let s = settings.read().expect("settings lock poisoned");
-        let llm_path = s.llm_path.clone();
         let kb = s.key_bindings.clone();
         let theme = s.get_theme();
         let footer = FooterBar::new();
@@ -145,25 +144,10 @@ impl EditorScreen {
         let rail_icons = icons.clone();
         let ask = AskCoordinator::new(settings.clone(), vault.clone());
         let session = NoteSession::new(vault.clone(), settings.clone(), path);
-        // With `llm.toml` set up, ASK is there from the start.
-        let available =
-            availability::resolve(&vault, &availability::LlmFile::read(llm_path.as_ref()));
-        let ask_agent = available.agent;
-        let mut panels = PanelSet::from_panels(
-            drawer,
-            editor,
-            rail_icons,
-            rail_kb,
-            Caps::from_agent(ask_agent),
-        );
-        // Without an agent, the composer says why Ask waits: the `llm.toml`
-        // error, or an AI provider to set up.
-        panels.set_ask_unavailable(available.reason);
-        if let Some(agent) = available.engine {
-            panels.set_ask_vault(vault.clone());
-            panels.set_ask_engine(Some(agent));
-        }
-        Self {
+        let panels = PanelSet::from_panels(drawer, editor, rail_icons, rail_kb, Caps::default());
+        // With `llm.toml` set up, ASK is there from the start: the first
+        // refresh resolves it and builds the rail once.
+        let mut screen = Self {
             settings,
             icons,
             theme,
@@ -181,8 +165,10 @@ impl EditorScreen {
             app_tx: None,
             overlays: OverlayHost::new(),
             wiki_setup_running: false,
-            ask_agent,
-        }
+            ask_agent: AgentState::default(),
+        };
+        screen.refresh_ask();
+        screen
     }
 }
 
@@ -4304,7 +4290,7 @@ mod tests {
     }
 
     /// The `+ask` lint leaf opens the Ask workspace and starts a `Lint wiki`
-    /// turn in command mode; with no engine it only opens the workspace.
+    /// turn in command mode; with no Ask engine it only opens the workspace.
     #[tokio::test]
     async fn performing_the_lint_step_starts_a_lint_turn() {
         let (mut screen, _, _, _dir) = test_screen().await;
@@ -4466,7 +4452,7 @@ mod tests {
     }
 
     /// A screen in the Ask workspace whose first turn holds an ingest card
-    /// that runs: the card saves `sources/page`. The engine never answers.
+    /// that runs: the card saves `sources/page`. The Ask engine never answers.
     async fn screen_with_a_running_ingest_card() -> (EditorScreen, AppTx, u64, VaultPath) {
         use crate::ask::actions::{ActionGroup, ClientStep};
         let (mut screen, _vault, tx, _rx, _dir) = screen_on_note().await;
@@ -4737,14 +4723,14 @@ mod tests {
         );
     }
 
-    /// Engine presence at the screen seam: with no AI provider there is
-    /// no engine, so the resident Ask panel's composer is disabled (never a
+    /// Ask engine presence at the screen seam: with no AI provider there is
+    /// no Ask engine, so the resident Ask panel's composer is disabled (never a
     /// forever-`Thinking` turn; carry-forward #2).
     #[tokio::test]
     async fn refresh_ask_capability_disables_without_an_engine() {
         let (mut screen, _, _, _dir) = test_screen().await;
 
-        // No `llm.toml` here → no engine → composer disabled.
+        // No `llm.toml` here → no Ask engine → composer disabled.
         screen.ask.refresh_capability(&mut screen.panels);
         assert!(
             !screen.panels.ask().has_engine(),

@@ -110,7 +110,7 @@ impl SearchRow for SourceRow {
     }
 
     fn visual_height(&self) -> u16 {
-        // Title line + dim filename line (the date is inline on the title).
+        // Title line + dim filename line.
         2
     }
 }
@@ -722,11 +722,7 @@ impl SourcesPanel {
         self.preview_page = area.height.saturating_sub(if full { 2 } else { 0 });
 
         let (selected, title, filename) = match self.selected_source() {
-            Some(s) => (
-                Some(s.path.clone()),
-                s.display_heading(),
-                s.path.to_string(),
-            ),
+            Some(s) => (Some(s.path.clone()), s.heading.clone(), s.path.to_string()),
             None => (None, "Source".to_string(), String::new()),
         };
         let mode = if full {
@@ -789,51 +785,21 @@ fn build_list(
         .build_with_rows(rows)
 }
 
-/// The similarity as a whole-percent integer (`score` is a normalized
-/// `0.0..=1.0` similarity — clamped defensively).
-fn score_percent(score: f64) -> u32 {
-    (score.clamp(0.0, 1.0) * 100.0).round() as u32
-}
-
 /// Build the shared [`RichRow`] for a source: the 1-based `rank` as the leading
-/// glyph, the journal date and heading kept as distinct spaced elements (never
-/// the wire's glued `2026-04-08Afternoon`), the score percentage as dim meta,
-/// and the path on the dim filename line.
+/// glyph, the heading as the title, and the path on the dim filename line.
 fn source_row(rank: usize, source: &AskSource, theme: &Theme) -> RichRow {
     let bold = Style::default()
         .fg(theme.fg_bright.to_ratatui())
         .add_modifier(Modifier::BOLD);
-    let date_style = Style::default().fg(theme.color_journal_date.to_ratatui());
     let rank_style = Style::default()
         .fg(theme.accent.to_ratatui())
         .add_modifier(Modifier::BOLD);
     // A lint review row names a page the answer only explains: it has no
-    // heading, no text and no score. It shows the note's name and no
-    // similarity.
-    let review = source.is_review();
-
-    let mut row = if review {
-        RichRow::new(rank.to_string(), source.path.get_clean_name()).title_style(bold)
-    } else if source.heading.is_empty() {
-        // A bare-date chunk (empty heading) shows just the date as its title,
-        // in the date color, so there is no dangling separator.
-        match &source.date {
-            Some(date) => RichRow::new(rank.to_string(), date.clone()).title_style(date_style),
-            None => RichRow::new(rank.to_string(), String::new()).title_style(bold),
-        }
-    } else {
-        let mut r = RichRow::new(rank.to_string(), source.heading.clone()).title_style(bold);
-        if let Some(date) = &source.date {
-            r = r.date(date.clone(), Some(date_style));
-        }
-        r
-    };
-    row = row
+    // heading and no text. It shows the note's name.
+    let row = RichRow::new(rank.to_string(), source.row_title())
+        .title_style(bold)
         .glyph_style(rank_style)
         .filename(source.path.to_string());
-    if source.shows_score() {
-        row = row.meta(format!("{}%", score_percent(source.score)));
-    }
     // The role word sits dim after the path. A row with no role is unchanged.
     match source.role {
         Some(role) => row.tag(role.label()),
@@ -851,27 +817,14 @@ mod tests {
     use ratatui::crossterm::event::{KeyEvent, KeyModifiers};
     use tempfile::TempDir;
 
-    fn source(path: &str, heading: &str, score: f64, text: &str) -> AskSource {
+    fn source(path: &str, heading: &str, text: &str) -> AskSource {
         AskSource {
             path: VaultPath::new(path),
             heading: heading.to_string(),
-            date: None,
-            score,
             text: text.to_string(),
             ordinal: 0,
             role: None,
-        }
-    }
-
-    fn dated_source(path: &str, heading: &str, date: &str, score: f64) -> AskSource {
-        AskSource {
-            path: VaultPath::new(path),
-            heading: heading.to_string(),
-            date: Some(date.to_string()),
-            score,
-            text: String::new(),
-            ordinal: 0,
-            role: None,
+            review: false,
         }
     }
 
@@ -918,8 +871,8 @@ mod tests {
         p.set_turn(
             1,
             vec![
-                source("a.md", "A", 0.9, "alpha body"),
-                source("b.md", "B", 0.5, "beta body"),
+                source("a.md", "A", "alpha body"),
+                source("b.md", "B", "beta body"),
             ],
             &noop_tx(),
         );
@@ -964,20 +917,6 @@ mod tests {
         p.source_at(i).map(|s| s.heading.clone())
     }
 
-    #[test]
-    fn score_percent_rounds_and_clamps() {
-        assert_eq!(score_percent(0.874), 87);
-        assert_eq!(score_percent(1.5), 100);
-        assert_eq!(score_percent(-0.2), 0);
-    }
-
-    #[test]
-    fn dated_source_display_heading_separates_date_and_heading() {
-        let s = dated_source("journal/2026-04-08.md", "Afternoon", "2026-04-08", 0.9);
-        assert_eq!(s.display_heading(), "2026-04-08 \u{b7} Afternoon");
-        assert_eq!(source("n.md", "Ideas", 0.5, "").display_heading(), "Ideas");
-    }
-
     #[tokio::test]
     async fn new_panel_starts_empty_and_collapsed() {
         let p = test_panel().await;
@@ -988,7 +927,7 @@ mod tests {
     #[tokio::test]
     async fn set_turn_populates_and_collapses() {
         let mut p = test_panel().await;
-        p.set_turn(1, vec![source("a.md", "A", 0.9, "text a")], &noop_tx());
+        p.set_turn(1, vec![source("a.md", "A", "text a")], &noop_tx());
         p.settle().await;
         assert_eq!(p.turn_id, Some(1));
         assert_eq!(p.match_count(), 1, "the engine mirrors the turn's rows");
@@ -1001,7 +940,7 @@ mod tests {
         two_source_panel(&mut p).await;
         select_index(&mut p, 1).await;
         assert_eq!(selected_heading(&p).as_deref(), Some("B"));
-        p.set_turn(1, vec![source("c.md", "C", 0.1, "text c")], &noop_tx());
+        p.set_turn(1, vec![source("c.md", "C", "text c")], &noop_tx());
         p.settle().await;
         assert_eq!(
             selected_heading(&p).as_deref(),
@@ -1018,7 +957,7 @@ mod tests {
         two_source_panel(&mut p).await;
         select_index(&mut p, 1).await;
         p.reader.preview.toggle(Some(VaultPath::new("a.md")));
-        p.set_turn(2, vec![source("c.md", "C", 0.1, "text c")], &noop_tx());
+        p.set_turn(2, vec![source("c.md", "C", "text c")], &noop_tx());
         p.settle().await;
         assert_eq!(selected_heading(&p).as_deref(), Some("C"));
         assert_eq!(p.match_count(), 1);
@@ -1028,9 +967,9 @@ mod tests {
     #[tokio::test]
     async fn focus_source_points_selection_by_ordinal_through_the_engine() {
         let mut p = test_panel().await;
-        let mut a = source("a.md", "A", 0.9, "a");
+        let mut a = source("a.md", "A", "a");
         a.ordinal = 3;
-        let mut b = source("b.md", "B", 0.5, "b");
+        let mut b = source("b.md", "B", "b");
         b.ordinal = 7;
         p.set_turn(1, vec![a, b], &noop_tx());
         p.settle().await;
@@ -1057,7 +996,7 @@ mod tests {
     async fn refresh_applies_rows_synchronously_no_redraw_needed() {
         let mut p = test_panel().await;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        p.refresh(1, vec![source("a.md", "A", 0.9, "alpha body")], &tx);
+        p.refresh(1, vec![source("a.md", "A", "alpha body")], &tx);
         // No poll, no settle: the rows are live now.
         assert_eq!(
             p.match_count(),
@@ -1084,9 +1023,9 @@ mod tests {
     async fn cross_turn_focus_source_applies_immediately() {
         let mut p = test_panel().await;
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut a = source("a.md", "A", 0.9, "a");
+        let mut a = source("a.md", "A", "a");
         a.ordinal = 3;
-        let mut b = source("b.md", "B", 0.5, "b");
+        let mut b = source("b.md", "B", "b");
         b.ordinal = 7;
         // New turn + citation focus in the same tick: rows are present now.
         p.set_turn(2, vec![a, b], &tx);
@@ -1113,7 +1052,7 @@ mod tests {
         let mut p = SourcesPanel::new(Arc::new(vault), &key_bindings());
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         // Fresh turn + open the top source in the same tick — no settle between.
-        p.set_turn(9, vec![source("a.md", "ha", 0.9, "alpha text")], &tx);
+        p.set_turn(9, vec![source("a.md", "ha", "alpha text")], &tx);
         p.open_reader(0, &tx);
         assert!(
             p.reader.preview.is_context(),
@@ -1139,9 +1078,9 @@ mod tests {
         p.set_turn(
             1,
             vec![
-                source("alpha.md", "Alpha section", 0.9, "a"),
-                source("beta.md", "Beta section", 0.5, "b"),
-                source("gamma.md", "Gamma section", 0.3, "g"),
+                source("alpha.md", "Alpha section", "a"),
+                source("beta.md", "Beta section", "b"),
+                source("gamma.md", "Gamma section", "g"),
             ],
             &noop_tx(),
         );
@@ -1166,8 +1105,8 @@ mod tests {
         p.set_turn(
             1,
             vec![
-                source("notes/alpha.md", "One", 0.9, "a"),
-                source("journal/beta.md", "Two", 0.5, "b"),
+                source("notes/alpha.md", "One", "a"),
+                source("journal/beta.md", "Two", "b"),
             ],
             &noop_tx(),
         );
@@ -1376,7 +1315,7 @@ mod tests {
     #[tokio::test]
     async fn reader_note_for_the_wrong_path_is_dropped() {
         let mut p = test_panel().await;
-        p.set_turn(1, vec![source("a.md", "A", 0.9, "alpha body")], &noop_tx());
+        p.set_turn(1, vec![source("a.md", "A", "alpha body")], &noop_tx());
         p.reader
             .set_loading(test_anchor(&p, VaultPath::new("a.md"), 0));
         p.handle_data(AskData::ReaderNote {
@@ -1392,7 +1331,7 @@ mod tests {
     #[tokio::test]
     async fn reader_note_for_the_right_path_loads_and_highlights() {
         let mut p = test_panel().await;
-        p.set_turn(1, vec![source("a.md", "b", 0.9, "beta body")], &noop_tx());
+        p.set_turn(1, vec![source("a.md", "b", "beta body")], &noop_tx());
         p.settle().await;
         p.reader
             .set_loading(test_anchor(&p, VaultPath::new("a.md"), 0));
@@ -1408,7 +1347,7 @@ mod tests {
     #[tokio::test]
     async fn reader_note_load_failure_is_recorded() {
         let mut p = test_panel().await;
-        p.set_turn(1, vec![source("a.md", "A", 0.9, "alpha body")], &noop_tx());
+        p.set_turn(1, vec![source("a.md", "A", "alpha body")], &noop_tx());
         p.reader
             .set_loading(test_anchor(&p, VaultPath::new("a.md"), 0));
         p.handle_data(AskData::ReaderNote {
@@ -1421,7 +1360,7 @@ mod tests {
     #[tokio::test]
     async fn handle_data_ignores_answer_ready() {
         let mut p = test_panel().await;
-        p.set_turn(1, vec![source("a.md", "A", 0.9, "alpha body")], &noop_tx());
+        p.set_turn(1, vec![source("a.md", "A", "alpha body")], &noop_tx());
         p.reader
             .set_loading(test_anchor(&p, VaultPath::new("a.md"), 0));
         p.handle_data(AskData::AnswerReady {
@@ -1441,11 +1380,7 @@ mod tests {
         vault.create_note(&path, "# h\nbody text\n").await.unwrap();
 
         let mut p = SourcesPanel::new(Arc::new(vault), &key_bindings());
-        p.set_turn(
-            1,
-            vec![source("note.md", "h", 0.9, "body text")],
-            &noop_tx(),
-        );
+        p.set_turn(1, vec![source("note.md", "h", "body text")], &noop_tx());
         p.settle().await;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         p.open_reader(0, &tx);
@@ -1500,13 +1435,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn row_render_carries_rank_and_score() {
+    async fn row_render_carries_rank() {
         let mut p = test_panel().await;
         p.set_turn(
             1,
             vec![
-                dated_source("journal/2026-04-08.md", "Afternoon", "2026-04-08", 0.9),
-                source("b.md", "Beta section", 0.42, "beta body"),
+                source("journal/2026-04-08.md", "Afternoon", ""),
+                source("b.md", "Beta section", "beta body"),
             ],
             &noop_tx(),
         );
@@ -1516,13 +1451,6 @@ mod tests {
         let text = buffer_text(&mut p, 60, 11);
         assert!(text.contains("1 "), "rank 1 leads the first row: {text}");
         assert!(text.contains("2 "), "rank 2 leads the second row: {text}");
-        assert!(text.contains("90%"), "score percent shown: {text}");
-        assert!(text.contains("42%"), "second score shown: {text}");
-        assert!(text.contains("2026-04-08"), "date kept: {text}");
-        assert!(
-            text.contains('\u{b7}'),
-            "date \u{b7} heading separation: {text}"
-        );
         assert!(text.contains("Afternoon"), "heading kept: {text}");
     }
 
@@ -1540,16 +1468,12 @@ mod tests {
         let bold = Style::default()
             .fg(theme.fg_bright.to_ratatui())
             .add_modifier(Modifier::BOLD);
-        let date_style = Style::default().fg(theme.color_journal_date.to_ratatui());
         let rank_style = Style::default()
             .fg(theme.accent.to_ratatui())
             .add_modifier(Modifier::BOLD);
-        let mut row = RichRow::new(rank.to_string(), source.heading.clone()).title_style(bold);
-        if let Some(date) = &source.date {
-            row = row.date(date.clone(), Some(date_style));
-        }
-        row.glyph_style(rank_style)
-            .meta(format!("{}%", score_percent(source.score)))
+        RichRow::new(rank.to_string(), source.heading.clone())
+            .title_style(bold)
+            .glyph_style(rank_style)
             .filename(source.path.to_string())
             .into_list_item(theme)
     }
@@ -1563,8 +1487,8 @@ mod tests {
     fn a_row_with_no_role_is_unchanged() {
         let theme = Theme::default();
         for source in [
-            source("b.md", "Beta section", 0.42, "beta body"),
-            dated_source("journal/2026-04-08.md", "Afternoon", "2026-04-08", 0.9),
+            source("b.md", "Beta section", "beta body"),
+            source("journal/2026-04-08.md", "Afternoon", ""),
         ] {
             assert_eq!(
                 row_buffer(source_row(2, &source, &theme).into_list_item(&theme)),
@@ -1574,21 +1498,15 @@ mod tests {
         }
     }
 
-    /// A lint review row (a page the answer only names: no heading, no text,
-    /// no score) shows the note's name as its title and no similarity.
+    /// A lint review row (a page the answer only names: no heading, no text)
+    /// shows the note's name as its title.
     #[test]
-    fn a_review_row_shows_the_note_name_and_no_score() {
+    fn a_review_row_shows_the_note_name() {
         let theme = Theme::default();
-        let review = source("wiki/honey-bees.md", "", 0.0, "");
+        let review = AskSource::review(VaultPath::new("wiki/honey-bees.md"), 3);
         let buf = row_buffer(source_row(3, &review, &theme).into_list_item(&theme));
         let title: String = (0..buf.area.width).map(|x| buf[(x, 0)].symbol()).collect();
         assert!(title.contains("honey-bees"), "{title}");
-        assert!(!title.contains('%'), "{title}");
-        // A real source with an empty heading keeps its score.
-        let real = source("wiki/bees.md", "", 0.42, "body");
-        let buf = row_buffer(source_row(1, &real, &theme).into_list_item(&theme));
-        let title: String = (0..buf.area.width).map(|x| buf[(x, 0)].symbol()).collect();
-        assert!(title.contains("42%"), "{title}");
     }
 
     /// A review row opens like any source, with `o` and a double-click.
@@ -1596,7 +1514,11 @@ mod tests {
     async fn a_review_row_opens_with_o_and_a_double_click() {
         use ratatui::{Terminal, backend::TestBackend};
         let mut p = test_panel().await;
-        p.set_turn(1, vec![source("wiki/honey.md", "", 0.0, "")], &noop_tx());
+        p.set_turn(
+            1,
+            vec![AskSource::review(VaultPath::new("wiki/honey.md"), 1)],
+            &noop_tx(),
+        );
         p.settle().await;
         let opened = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<AppMessage>| {
             crate::test_support::drain(rx)
@@ -1624,7 +1546,7 @@ mod tests {
     fn a_row_shows_the_word_of_its_role_dim_after_the_path() {
         let theme = Theme::default();
         for (role, word) in [(NoteRole::WikiPage, "Wiki"), (NoteRole::Source, "Source")] {
-            let marked = with_role(source("kb/bees.md", "Bees", 0.42, "x"), role);
+            let marked = with_role(source("kb/bees.md", "Bees", "x"), role);
             let buf = row_buffer(source_row(1, &marked, &theme).into_list_item(&theme));
             let (x, y) = crate::test_support::find_text(&buf, word).expect("the word is drawn");
             let (path_x, path_y) =
@@ -1637,10 +1559,9 @@ mod tests {
                 !cell.modifier.contains(Modifier::UNDERLINED),
                 "{word} has no underline"
             );
-            // The title line and its score are the same as with no role.
+            // The title line is the same as with no role.
             let plain = row_buffer(
-                source_row(1, &source("kb/bees.md", "Bees", 0.42, "x"), &theme)
-                    .into_list_item(&theme),
+                source_row(1, &source("kb/bees.md", "Bees", "x"), &theme).into_list_item(&theme),
             );
             for col in 0..buf.area.width {
                 assert_eq!(buf[(col, 0)], plain[(col, 0)], "{word}: title line kept");
@@ -1654,12 +1575,12 @@ mod tests {
         p.set_turn(
             1,
             vec![
-                with_role(source("wiki/bees.md", "Bees", 0.9, "x"), NoteRole::WikiPage),
+                with_role(source("wiki/bees.md", "Bees", "x"), NoteRole::WikiPage),
                 with_role(
-                    source("sources/article.md", "Article", 0.5, "x"),
+                    source("sources/article.md", "Article", "x"),
                     NoteRole::Source,
                 ),
-                source("inbox/idea.md", "Idea", 0.4, "x"),
+                source("inbox/idea.md", "Idea", "x"),
             ],
             &noop_tx(),
         );
@@ -1684,11 +1605,7 @@ mod tests {
     #[tokio::test]
     async fn filter_box_is_bordered_and_always_visible() {
         let mut p = test_panel().await;
-        p.set_turn(
-            1,
-            vec![source("a.md", "Alpha", 0.9, "alpha body")],
-            &noop_tx(),
-        );
+        p.set_turn(1, vec![source("a.md", "Alpha", "alpha body")], &noop_tx());
         p.settle().await;
 
         // Sources opens on the list (CONTEXT.md "List focus"), but the filter
@@ -1722,7 +1639,7 @@ mod tests {
     #[tokio::test]
     async fn zero_match_filter_shows_no_results() {
         let mut p = test_panel().await;
-        p.set_turn(1, vec![source("a.md", "Alpha", 0.9, "body")], &noop_tx());
+        p.set_turn(1, vec![source("a.md", "Alpha", "body")], &noop_tx());
         p.settle().await;
         p.list.set_query("zzznomatch");
         assert_eq!(p.list.visible_rows().len(), 0, "filter narrows to nothing");
@@ -1740,7 +1657,7 @@ mod tests {
     async fn context_list_pane_shrinks_when_filter_narrows() {
         let mut p = test_panel().await;
         let srcs: Vec<_> = (0..10)
-            .map(|i| source(&format!("n{i}.md"), &format!("Alpha{i}"), 0.9, "body"))
+            .map(|i| source(&format!("n{i}.md"), &format!("Alpha{i}"), "body"))
             .collect();
         p.set_turn(1, srcs, &noop_tx());
         p.settle().await;
@@ -1775,8 +1692,8 @@ mod tests {
         p.set_turn(
             1,
             vec![
-                dated_source("journal/2026-04-08.md", "Afternoon", "2026-04-08", 0.9),
-                source("b.md", "Beta section", 0.4, "beta body"),
+                source("journal/2026-04-08.md", "Afternoon", ""),
+                source("b.md", "Beta section", "beta body"),
             ],
             &noop_tx(),
         );
@@ -1810,7 +1727,7 @@ mod tests {
     #[tokio::test]
     async fn full_preview_anchors_scroll_to_the_highlighted_section() {
         let mut p = test_panel().await;
-        p.set_turn(1, vec![source("a.md", "b", 0.9, "beta body")], &noop_tx());
+        p.set_turn(1, vec![source("a.md", "b", "beta body")], &noop_tx());
         p.settle().await;
         // Open to Full and load a note where the section is several lines down.
         p.reader.preview.toggle(Some(VaultPath::new("a.md"))); // Context
@@ -1940,9 +1857,9 @@ mod tests {
         std::mem::forget(_dir);
         let mut p = SourcesPanel::new(Arc::new(vault), &key_bindings());
         // Two sources in the SAME note, different sections (distinct ordinals).
-        let mut s0 = source("doc.md", "Alpha", 0.9, "alpha body");
+        let mut s0 = source("doc.md", "Alpha", "alpha body");
         s0.ordinal = 1;
-        let mut s1 = source("doc.md", "Beta", 0.8, "beta body");
+        let mut s1 = source("doc.md", "Beta", "beta body");
         s1.ordinal = 2;
         p.set_turn(1, vec![s0, s1], &noop_tx());
         p.settle().await;
@@ -1991,9 +1908,9 @@ mod tests {
             .await
             .unwrap();
         let mut p = SourcesPanel::new(Arc::new(vault), &key_bindings());
-        let mut s0 = source("a.md", "ha", 0.9, "alpha text");
+        let mut s0 = source("a.md", "ha", "alpha text");
         s0.ordinal = 1;
-        let mut s1 = source("b.md", "hb", 0.8, "beta text");
+        let mut s1 = source("b.md", "hb", "beta text");
         s1.ordinal = 2;
         p.set_turn(1, vec![s0, s1], &noop_tx());
         p.settle().await;

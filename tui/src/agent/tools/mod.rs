@@ -62,8 +62,10 @@ pub const ALREADY_READ: &str = "already read above";
 
 /// Hits a `search` returns when the call names no limit.
 const DEFAULT_SEARCH_LIMIT: usize = 10;
-/// Query variants one `search` call takes.
-pub const MAX_QUERIES: usize = 10;
+/// Query variants one `search` call takes. The one limit lives in core.
+pub use kimun_core::MAX_QUERIES;
+/// The fewest variants the prompt and the search tool ask for. One is still allowed.
+pub const SUGGESTED_MIN_QUERIES: usize = 4;
 /// Notes each list of `related` holds when the call names no limit.
 const DEFAULT_RELATED_LIMIT: usize = 20;
 const MAX_RELATED_LIMIT: usize = 50;

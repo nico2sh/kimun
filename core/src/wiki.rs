@@ -6,7 +6,6 @@ use crate::nfs;
 use crate::nfs::wiki_declaration::{PROP_DESCRIPTION, PROP_GENERATED, PROP_SOURCES, PROP_TYPE};
 use crate::nfs::VaultPath;
 use crate::note::text_below_frontmatter;
-use crate::wiki_okf::is_reserved_note;
 use crate::{DeclarationChange, WikiDeclaration};
 
 /// The hash of a note's body: the text below the frontmatter block, with LF
@@ -181,21 +180,6 @@ pub(crate) fn group_folder_of(wiki: &VaultPath, page: &VaultPath) -> VaultPath {
 pub(crate) fn is_group_page(wiki: &VaultPath, page: &VaultPath) -> bool {
     let folder = group_folder_of(wiki, page);
     !folder.is_like(wiki) && page.is_like(&group_page_path(&folder))
-}
-
-/// Whether `path` is a page of the wiki that `d` declares: a note under the
-/// wiki folder that is not the declared log or schema note, not under the
-/// sources folder, and not an `index` or `log` note. It reads the
-/// declaration, not the index, so it also holds for a wiki declared after
-/// the vault was opened.
-pub(crate) fn is_wiki_page_of(d: &WikiDeclaration, path: &VaultPath) -> bool {
-    let path = path.flatten().absolute();
-    path.is_note()
-        && d.wiki_path().is_ancestor_of(&path)
-        && !path.is_like(&d.log_path())
-        && !path.is_like(&d.schema_path())
-        && !d.sources_path().is_ancestor_of(&path)
-        && !is_reserved_note(&path)
 }
 
 /// The most pages a catalogue lists before it turns into an overview.

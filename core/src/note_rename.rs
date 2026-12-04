@@ -273,7 +273,7 @@ impl<'a> Scouted<'a> {
                 // A page that cites the renamed source follows it in the
                 // same write. A refused frontmatter leaves the entries alone.
                 if citing.iter().any(|c| c.is_like(&path)) {
-                    let moved = |t: &VaultPath| t.is_like(from).then(|| to.clone());
+                    let moved = |t: &VaultPath| t.relocated(from, to);
                     if let Some(cited) = crate::wiki_okf::retarget_sources(
                         &nfs::to_lf(&updated),
                         &path,

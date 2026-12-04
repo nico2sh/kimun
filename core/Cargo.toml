@@ -60,9 +60,9 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [features]
-# Section embeddings: a Model2Vec static model loaded from a local folder adds
-# one more ranked list to the fused search. Off in release builds, which carry
-# no model and no vector code. See design/adr/0072.
+# Section embeddings: the code to build and search vectors from a Model2Vec
+# model. Only the eval runner loads a model today, the app does not. Off in
+# release builds. See design/adr/0072.
 embeddings = ["dep:model2vec-rs"]
 
 [dev-dependencies]

@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::error::FSError;
+use crate::nfs::wiki_declaration::PROP_DESCRIPTION;
 use crate::nfs::VaultPath;
 use crate::note::PropertyValue;
 
@@ -152,6 +153,12 @@ pub(crate) fn format_source_hash(hash: u64) -> String {
     format!("{hash:016x}")
 }
 
+/// Whether a stored `source_hash` is the hash `hash`: both sides are trimmed
+/// and compared without case, so a card edited by hand still matches.
+pub(crate) fn source_hash_matches(stored: &str, hash: &str) -> bool {
+    stored.trim().eq_ignore_ascii_case(hash.trim())
+}
+
 fn word_count(text: &str) -> usize {
     text.split_whitespace().count()
 }
@@ -228,7 +235,7 @@ impl Card {
         for (key, value) in properties {
             let key = key.to_lowercase();
             match key.as_str() {
-                "description" => card.summary = value.to_string(),
+                PROP_DESCRIPTION => card.summary = value.to_string(),
                 "keywords" => card.keywords = items(value),
                 "questions" => card.questions = items(value),
                 "entities" => {
@@ -245,31 +252,6 @@ impl Card {
             found = true;
         }
         found.then_some(card)
-    }
-
-    /// The text the index stores for the card: the summary, then one
-    /// question per line.
-    pub(crate) fn index_text(&self) -> String {
-        std::iter::once(self.summary.as_str())
-            .chain(self.questions.iter().map(String::as_str))
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
-
-    /// The keywords the index stores for the card, space-separated.
-    pub(crate) fn index_keywords(&self) -> String {
-        self.keywords.join(" ")
-    }
-
-    /// The card words the index also stores on every section of the note:
-    /// the keywords, then the questions. A query term found here and a term
-    /// found in the note's text then match the same row. The summary is left
-    /// out to keep the index small.
-    pub(crate) fn section_keywords(&self) -> String {
-        std::iter::once(self.index_keywords())
-            .chain(self.questions.iter().cloned())
-            .collect::<Vec<_>>()
-            .join("\n")
     }
 }
 
@@ -376,5 +358,20 @@ mod tests {
             .chars()
             .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
         assert_eq!(format_source_hash(1), "0000000000000001");
+    }
+
+    #[test]
+    fn source_hash_matches_ignores_case_and_spaces() {
+        assert!(source_hash_matches("00000000000000AB", "00000000000000ab"));
+        assert!(source_hash_matches(
+            " 00000000000000ab\n",
+            "00000000000000ab"
+        ));
+        assert!(source_hash_matches(
+            "00000000000000ab",
+            "  00000000000000AB "
+        ));
+        assert!(!source_hash_matches("00000000000000ab", "00000000000000ac"));
+        assert!(!source_hash_matches("", "00000000000000ab"));
     }
 }

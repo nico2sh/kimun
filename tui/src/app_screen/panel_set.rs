@@ -192,8 +192,8 @@ impl PanelSet {
 
     /// The single injection point for the Ask engine (the in-app agent):
     /// hands it to the resident Ask panel, which
-    /// derives its composer-enabled state from the engine's presence (a
-    /// present engine enables submission, `None` disables it without
+    /// derives its composer-enabled state from the Ask engine's presence (a
+    /// present Ask engine enables submission, `None` disables it without
     /// evicting the thread). Because the panel is
     /// resident, one call keeps it correct whether or not Ask is on screen.
     pub fn set_ask_engine(&mut self, engine: Option<AskEngine>) {
@@ -468,7 +468,7 @@ impl PanelSet {
 
     /// Deliver an input event to the editor-area content. The Ask arm calls
     /// the resident panel's inherent `ThreadPanel::handle_input` (it derives
-    /// submission from its own engine); the others use the trait. Each arm
+    /// submission from its own Ask engine); the others use the trait. Each arm
     /// borrows a distinct field, disjoint from `content`.
     fn editor_area_handle_input(&mut self, event: &InputEvent, tx: &AppTx) -> EventState {
         match &mut self.content {
@@ -1042,14 +1042,14 @@ mod tests {
     }
 
     /// `set_ask_engine` is the single injection point: it drives the resident
-    /// Ask panel's engine, which is its composer-enabled signal. No engine ⇒
-    /// disabled (never a forever-`Thinking` turn); a present engine ⇒ enabled.
+    /// Ask panel's engine, which is its composer-enabled signal. No Ask engine ⇒
+    /// disabled (never a forever-`Thinking` turn); a present Ask engine ⇒ enabled.
     #[tokio::test]
     async fn set_ask_engine_drives_the_resident_panels_engine() {
         let mut ps = make_panel_set().await;
         ps.set_ask_engine(None);
         assert!(!ps.ask().has_engine());
-        // Handing an engine back enables it. (A scripted model is fine: it is
+        // Handing an Ask engine back enables it. (A scripted model is fine: it is
         // never called here.)
         let vault = crate::test_support::temp_vault("panelset-ask").await;
         let llm = std::sync::Arc::new(crate::agent::testing::ScriptedLlm::new(Vec::new()));

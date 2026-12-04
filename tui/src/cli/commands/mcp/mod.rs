@@ -896,7 +896,7 @@ impl KimunHandler {
             hit.matched_by = found
                 .matched_by
                 .iter()
-                .map(|&i| crate::agent::tools::matched_label(i, queries.len()))
+                .map(crate::agent::tools::matched_label)
                 .collect();
             // The agent's search and FIND show the same card summary, from
             // core: a current card file, or a wiki page's `description`.

@@ -22,15 +22,13 @@ use kimun_notes::logic::list::ListRow;
 use kimun_notes::logic::preview::PreviewModel;
 use kimun_notes::settings::themes::Theme;
 
-use super::ask_sources::{SourceRow, date_id, role_id};
+use super::ask_sources::{SourceRow, role_id};
 use super::chevron::{
     ChevronLook, Reach, ZONE_REMS, ZoneOn, chevron, chevron_hover, preview_header,
 };
 use super::drawer_list::{DrawerList, DrawerListEvent, DrawerRow, EXPAND, OPEN_NOTE, chevron_id};
 use super::files::{ClickPolicy, row_frame};
-use super::result_row::{
-    ROW_REMS, context_id, filename_id, first_line_id, result_row, score_id, title_id,
-};
+use super::result_row::{ROW_REMS, context_id, filename_id, first_line_id, result_row, title_id};
 use crate::theme;
 
 #[derive(Debug, Clone)]
@@ -296,7 +294,6 @@ impl DrawerRow for Hit {
             "a-title.md",
             "Some context that runs on and on until it is cut short at the end",
             false,
-            Some("87%".into()),
             &[],
             t,
         )
@@ -312,20 +309,12 @@ fn source(rank: usize) -> SourceRow {
             path: VaultPath::new("a-source.md"),
             heading: "A heading long enough to reach the right end of its row, and then more"
                 .into(),
-            date: None,
-            score: 0.87,
             text: "the chunk".into(),
             ordinal: rank,
             role: None,
+            review: false,
         },
     )
-}
-
-/// [`source`], a journal entry: its date beside the heading.
-fn dated_source(rank: usize) -> SourceRow {
-    let mut row = source(rank);
-    row.source.date = Some("2026-04-08".into());
-    row
 }
 
 /// A list of `R` filling the window.
@@ -677,77 +666,6 @@ fn zone_masks_the_text_beneath(cx: &mut TestAppContext) {
     }
 }
 
-/// Where the row `id`'s title, score and zone lie.
-fn title_score_zone(
-    id: &SharedString,
-    cx: &mut VisualTestContext,
-) -> (Bounds<Pixels>, Bounds<Pixels>, Bounds<Pixels>) {
-    (
-        bounds(title_id(id), cx).expect("title"),
-        bounds(score_id(id), cx).expect("score"),
-        bounds(chevron_id(id), cx).expect("zone"),
-    )
-}
-
-/// The rows `first` (selected) and `second` (hovered) of `list`: wide, the
-/// score sits just after the whole title; narrow, the title is cut short
-/// (its box narrower than its text), the score keeps its whole width, and
-/// it ends left of the zone in both states.
-fn assert_score_beside_title(
-    first: SharedString,
-    second: SharedString,
-    cx: &mut VisualTestContext,
-) {
-    let rem = cx.update(|window, _| window.rem_size());
-    hover(second.clone(), cx);
-    let mut wide = Vec::new();
-    for id in [&first, &second] {
-        let (title, score, _) = title_score_zone(id, cx);
-        assert!(
-            score.left() >= title.right() && score.left() - title.right() <= rem,
-            "{id}: the score {score:?} just after the title {title:?}"
-        );
-        wide.push((title, score));
-    }
-    cx.simulate_resize(size(px(360.), px(600.)));
-    cx.run_until_parked();
-    hover(second.clone(), cx);
-    for (id, (wide_title, wide_score)) in [&first, &second].into_iter().zip(wide) {
-        let (title, score, zone) = title_score_zone(id, cx);
-        assert!(
-            title.size.width < wide_title.size.width,
-            "{id}: the title {title:?} cut short (its text is {wide_title:?})"
-        );
-        assert!(
-            score.left() >= title.right(),
-            "{id}: {score:?} after {title:?}"
-        );
-        assert_eq!(
-            score.size.width, wide_score.size.width,
-            "{id}: the score keeps its width"
-        );
-        assert!(
-            score.right() <= zone.left() && !score.intersects(&zone),
-            "{id}: the score {score:?} left of the zone {zone:?}"
-        );
-    }
-}
-
-/// A search result row and the Sources view's row put the score just after the
-/// title, never under the zone: a long title gives way (an ellipsis), the
-/// score does not.
-#[gpui_kit::test]
-fn score_sits_next_to_the_title_on_a_result_row(cx: &mut TestAppContext) {
-    let (_, cx) = list_of(cx, (0..2).map(Hit).collect());
-    assert_score_beside_title(Hit(0).element_id(), Hit(1).element_id(), cx);
-}
-
-#[gpui_kit::test]
-fn score_sits_next_to_the_title_on_a_source_row(cx: &mut TestAppContext) {
-    let (_, cx) = list_of(cx, vec![source(1), source(2)]);
-    assert_score_beside_title(source(1).element_id(), source(2).element_id(), cx);
-}
-
 /// A press on the row right after a chevron click (the OS counts it as
 /// the second of a double-click) is a click of its own: it selects, and
 /// does not open the row's note.
@@ -803,42 +721,6 @@ fn a_row_press_after_the_chevron_is_no_double_click(cx: &mut TestAppContext) {
     );
 }
 
-/// In a very narrow drawer a journal source's heading line (title, date,
-/// score) still ends short of the zone: the title gives way, then the date;
-/// nothing of the line reaches under the zone, selected or hovered.
-#[gpui_kit::test]
-fn a_dated_source_row_stays_clear_of_the_zone_when_narrow(cx: &mut TestAppContext) {
-    let (_, cx) = list_of(cx, vec![dated_source(1), dated_source(2)]);
-    let wide_score = bounds(score_id(&dated_source(1).element_id()), cx)
-        .expect("score")
-        .size
-        .width;
-    for width in [px(360.), px(240.), px(180.), px(150.)] {
-        cx.simulate_resize(size(width, px(600.)));
-        cx.run_until_parked();
-        hover(dated_source(2).element_id(), cx);
-        for rank in [1, 2] {
-            let id = dated_source(rank).element_id();
-            let zone = bounds(chevron_id(&id), cx).expect("zone");
-            let score = bounds(score_id(&id), cx).expect("score");
-            assert_eq!(
-                score.size.width, wide_score,
-                "{id} at {width:?}: whole score"
-            );
-            for (part, at) in [
-                ("title", bounds(title_id(&id), cx).expect("title")),
-                ("date", bounds(date_id(&id), cx).expect("date")),
-                ("score", score),
-            ] {
-                assert!(
-                    at.right() <= zone.left() && !at.intersects(&zone),
-                    "{id} at {width:?}: the {part} {at:?} reaches the zone {zone:?}"
-                );
-            }
-        }
-    }
-}
-
 /// [`source`] with `role`.
 fn role_source(rank: usize, role: Option<NoteRole>) -> SourceRow {
     let mut row = source(rank);
@@ -873,46 +755,28 @@ fn a_source_row_shows_the_role_of_its_note(cx: &mut TestAppContext) {
     assert_eq!(role_word(&id(1), cx).as_deref(), Some("Wiki"));
     assert_eq!(role_word(&id(2), cx).as_deref(), Some("Source"));
     assert_eq!(role_word(&id(3), cx), None);
-    // The word sits between the title and the score.
+    // The word sits after the title.
     let title = bounds(title_id(&id(1)), cx).expect("title");
     let role = bounds(role_id(&id(1)), cx).expect("role");
-    let score = bounds(score_id(&id(1)), cx).expect("score");
     assert!(role.left() >= title.right(), "{role:?} after {title:?}");
-    assert!(score.left() >= role.right(), "{score:?} after {role:?}");
 }
 
-/// In a very narrow drawer the role word gives way before the score does:
-/// the score keeps its whole width, and nothing of the line reaches under
-/// the zone.
+/// In a very narrow drawer nothing of a row's heading line reaches under
+/// the zone, the role word included.
 #[gpui_kit::test]
-fn a_role_word_gives_way_before_the_score(cx: &mut TestAppContext) {
-    let dated = |rank| {
-        let mut row = role_source(rank, Some(NoteRole::WikiPage));
-        row.source.date = Some("2026-04-08".into());
-        row
-    };
-    let (_, cx) = list_of(cx, vec![dated(1), dated(2)]);
-    let wide_score = bounds(score_id(&dated(1).element_id()), cx)
-        .expect("score")
-        .size
-        .width;
+fn a_role_word_stays_clear_of_the_zone_when_narrow(cx: &mut TestAppContext) {
+    let wiki = |rank| role_source(rank, Some(NoteRole::WikiPage));
+    let (_, cx) = list_of(cx, vec![wiki(1), wiki(2)]);
     for width in [px(360.), px(240.), px(180.), px(150.)] {
         cx.simulate_resize(size(width, px(600.)));
         cx.run_until_parked();
-        hover(dated(2).element_id(), cx);
+        hover(wiki(2).element_id(), cx);
         for rank in [1, 2] {
-            let id = dated(rank).element_id();
+            let id = wiki(rank).element_id();
             let zone = bounds(chevron_id(&id), cx).expect("zone");
-            let score = bounds(score_id(&id), cx).expect("score");
-            assert_eq!(
-                score.size.width, wide_score,
-                "{id} at {width:?}: whole score"
-            );
             for (part, at) in [
                 ("title", bounds(title_id(&id), cx).expect("title")),
-                ("date", bounds(date_id(&id), cx).expect("date")),
                 ("role", bounds(role_id(&id), cx).expect("role")),
-                ("score", score),
             ] {
                 assert!(
                     at.right() <= zone.left() && !at.intersects(&zone),
@@ -923,39 +787,7 @@ fn a_role_word_gives_way_before_the_score(cx: &mut TestAppContext) {
     }
 }
 
-/// In a very narrow drawer a result row's first line (title, score) still
-/// ends short of the zone: the title gives way, the score keeps its width
-/// and ends left of the zone, selected or hovered.
-#[gpui_kit::test]
-fn a_result_row_score_stays_clear_of_the_zone_when_narrow(cx: &mut TestAppContext) {
-    let (_, cx) = list_of(cx, (0..2).map(Hit).collect());
-    let wide_score = bounds(score_id(&Hit(0).element_id()), cx)
-        .expect("score")
-        .size
-        .width;
-    for width in [px(360.), px(240.), px(180.), px(150.), px(120.), px(100.)] {
-        cx.simulate_resize(size(width, px(600.)));
-        cx.run_until_parked();
-        hover(Hit(1).element_id(), cx);
-        for row in [0, 1] {
-            let id = Hit(row).element_id();
-            let zone = bounds(chevron_id(&id), cx).expect("zone");
-            let score = bounds(score_id(&id), cx).expect("score");
-            let line = bounds(first_line_id(&id), cx).expect("first line");
-            assert_eq!(score.size.width, wide_score, "{id} at {width:?}");
-            assert!(
-                score.right() <= zone.left() && !score.intersects(&zone),
-                "{id} at {width:?}: the score {score:?} reaches the zone {zone:?}"
-            );
-            assert!(
-                line.right() <= zone.left(),
-                "{id} at {width:?}: the line {line:?} runs under the zone {zone:?}"
-            );
-        }
-    }
-}
-
-/// A FIND row: [`Hit`]'s, without a score.
+/// A FIND row: [`Hit`]'s, with a longer filename.
 #[derive(Debug, Clone)]
 struct Found(usize);
 
@@ -974,7 +806,6 @@ impl DrawerRow for Found {
             "a-title-that-is-just-as-long-as-the-title-is-and-runs-past-the-end.md",
             "Some context that runs on and on until it is cut short at the end, and then it runs on again",
             false,
-            None,
             &[],
             t,
         )

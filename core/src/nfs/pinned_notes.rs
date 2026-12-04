@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use serde::{Deserialize, Serialize};
 
 use crate::error::FSError;
-use crate::nfs::{VaultPath, PATH_SEPARATOR};
+use crate::nfs::VaultPath;
 use crate::system::{self, SystemPath};
 
 /// The most notes a vault can pin. The cap is the feature: every pinned
@@ -247,19 +247,6 @@ pub fn rewrite_note_rename(notes: &mut Vec<VaultPath>, from: &VaultPath, to: &Va
     }
 }
 
-/// `"dir"` → `"/dir/"` so a prefix test cannot match `/dirx/`. Canonicalizes
-/// `dir` itself, so every caller of this prefix — and every note string it
-/// is compared against — shares one representation (absolute, flattened)
-/// regardless of the form either side started in.
-fn dir_prefix(dir: &VaultPath) -> String {
-    let s = dir.canonical().to_string();
-    if s.ends_with(PATH_SEPARATOR) {
-        s
-    } else {
-        format!("{s}{PATH_SEPARATOR}")
-    }
-}
-
 /// A directory was renamed: rewrite every pin beneath it. Stale pins the
 /// rewrite lands on are dropped (see `dedup`).
 pub fn rewrite_directory_rename(
@@ -269,12 +256,10 @@ pub fn rewrite_directory_rename(
 ) -> bool {
     let from = from.canonical();
     let to = to.canonical();
-    let from_prefix = dir_prefix(&from);
-    let to_prefix = dir_prefix(&to);
     let mut changed = false;
     for slot in notes.iter_mut() {
-        if let Some(rest) = slot.canonical().to_string().strip_prefix(&from_prefix) {
-            *slot = VaultPath::new(format!("{to_prefix}{rest}"));
+        if let Some(moved) = slot.relocated(&from, &to) {
+            *slot = moved.canonical();
             changed = true;
         }
     }
@@ -287,9 +272,8 @@ pub fn rewrite_directory_rename(
 /// A directory was deleted: drop every pin beneath it.
 pub fn remove_under_directory(notes: &mut Vec<VaultPath>, dir: &VaultPath) -> bool {
     let dir = dir.canonical();
-    let prefix = dir_prefix(&dir);
     let before = notes.len();
-    notes.retain(|n| !n.canonical().to_string().starts_with(&prefix));
+    notes.retain(|n| !dir.is_ancestor_of(n));
     notes.len() != before
 }
 

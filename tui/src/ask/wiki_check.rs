@@ -54,11 +54,10 @@ pub async fn check_within(vault: &NoteVault, limit: Duration) -> Result<WikiRepo
 pub fn rule_counts(report: &WikiReport) -> Vec<RuleCount> {
     let mut counts: Vec<RuleCount> = Vec::new();
     for finding in &report.findings {
-        let rule = finding.rule.as_str();
-        match counts.iter_mut().find(|c| c.rule == rule) {
+        match counts.iter_mut().find(|c| c.rule == finding.rule) {
             Some(count) => count.count += 1,
             None => counts.push(RuleCount {
-                rule: rule.to_string(),
+                rule: finding.rule,
                 count: 1,
             }),
         }

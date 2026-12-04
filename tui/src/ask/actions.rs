@@ -7,9 +7,9 @@
 use kimun_core::nfs::VaultPath;
 use kimun_core::{NoteVault, RegroupFolder, RegroupParent, RegroupPlan, VaultAction};
 
-use crate::ask::proposed_action::{ProposedAction, RegroupFolderWire, RegroupParentWire};
+use crate::agent::proposal::{Proposal, RegroupFolderWire, RegroupParentWire};
+use crate::agent::text::plural;
 use crate::logic::sort::truncate_cells;
-use crate::util::text::plural;
 
 /// The actor of a group of client steps. A client step runs no vault action,
 /// so nothing stamps it.
@@ -18,28 +18,6 @@ pub const APP_ACTOR: &str = "kimun";
 /// The actor of the actions the in-app agent proposes with `model`.
 pub fn agent_actor(model: &str) -> String {
     format!("kimun/{model}")
-}
-
-/// A proposal as the cards read it: a [`ProposedAction`], or a cite or a log
-/// entry, which only the wiki work proposes.
-#[derive(Debug, Clone, PartialEq)]
-pub enum CardProposal {
-    Wire(ProposedAction),
-    /// Cite the source note `source` on the wiki page `path`.
-    CiteSource {
-        path: String,
-        source: String,
-    },
-    /// Add one entry to the wiki log.
-    AddLogEntry {
-        text: String,
-    },
-}
-
-impl From<ProposedAction> for CardProposal {
-    fn from(p: ProposedAction) -> Self {
-        CardProposal::Wire(p)
-    }
 }
 
 /// Where one action stands.
@@ -185,35 +163,23 @@ fn path(s: &str) -> Option<VaultPath> {
     p.ensure_note().is_ok().then_some(p)
 }
 
-fn convert(p: CardProposal) -> Option<VaultAction> {
-    match p {
-        CardProposal::Wire(p) => convert_wire(p),
-        CardProposal::CiteSource { path: page, source } => Some(VaultAction::CiteSource {
-            page: path(&page)?,
-            source: path(&source)?,
-        }),
-        // An empty entry is no change to confirm, and core refuses it.
-        CardProposal::AddLogEntry { text } => {
-            (!text.trim().is_empty()).then_some(VaultAction::AddLogEntry { text })
-        }
-    }
-}
-
-fn convert_wire(p: ProposedAction) -> Option<VaultAction> {
+/// The vault action a proposal asks for. `None` when a path does not parse
+/// or the proposal is no change to confirm.
+fn to_vault_action(p: Proposal) -> Option<VaultAction> {
     Some(match p {
-        ProposedAction::CreateNote { path: p, text } => VaultAction::CreateNote {
+        Proposal::CreateNote { path: p, text } => VaultAction::CreateNote {
             path: path(&p)?,
             text,
         },
-        ProposedAction::AppendNote { path: p, text } => VaultAction::AppendNote {
+        Proposal::AppendNote { path: p, text } => VaultAction::AppendNote {
             path: path(&p)?,
             text,
         },
-        ProposedAction::RenameNote { from, to } => VaultAction::RenameNote {
+        Proposal::RenameNote { from, to } => VaultAction::RenameNote {
             from: path(&from)?,
             to: path(&to)?,
         },
-        ProposedAction::SetProperty {
+        Proposal::SetProperty {
             path: p,
             key,
             value,
@@ -222,16 +188,16 @@ fn convert_wire(p: ProposedAction) -> Option<VaultAction> {
             key,
             value,
         },
-        ProposedAction::AddToList { path: p, key, item } => VaultAction::AddToList {
+        Proposal::AddToList { path: p, key, item } => VaultAction::AddToList {
             path: path(&p)?,
             key,
             item,
         },
-        ProposedAction::RemoveProperty { path: p, key } => VaultAction::RemoveProperty {
+        Proposal::RemoveProperty { path: p, key } => VaultAction::RemoveProperty {
             path: path(&p)?,
             key,
         },
-        ProposedAction::ReviseNote { path: p, old, new } => {
+        Proposal::ReviseNote { path: p, old, new } => {
             // An empty `old` matches everywhere, so it is no edit to confirm.
             if old.is_empty() {
                 return None;
@@ -242,9 +208,20 @@ fn convert_wire(p: ProposedAction) -> Option<VaultAction> {
                 new,
             }
         }
-        ProposedAction::StampSources => VaultAction::StampSources,
-        ProposedAction::Regroup { folders, parent } => {
+        Proposal::StampSources => VaultAction::StampSources,
+        Proposal::Regroup { folders, parent } => {
             VaultAction::Regroup(regroup_plan(folders, parent)?)
+        }
+        Proposal::CiteSource { path: page, source } => VaultAction::CiteSource {
+            page: path(&page)?,
+            source: path(&source)?,
+        },
+        // An empty entry is no change to confirm, and core refuses it.
+        Proposal::AddLogEntry { text } => {
+            if text.trim().is_empty() {
+                return None;
+            }
+            VaultAction::AddLogEntry { text }
         }
     })
 }
@@ -273,7 +250,7 @@ fn regroup_plan(
         .map(|f| {
             Some(RegroupFolder {
                 folder: folder_path(&f.folder)?,
-                description: f.summary,
+                description: f.description,
                 pages: f.pages.iter().map(|p| path(p)).collect::<Option<_>>()?,
             })
         })
@@ -281,7 +258,7 @@ fn regroup_plan(
     let parent = match parent {
         Some(p) => Some(RegroupParent {
             group_page: path(&p.group_page)?,
-            description: p.summary,
+            description: p.description,
         }),
         None => None,
     };
@@ -490,11 +467,10 @@ impl ActionGroup {
     }
 
     /// Builds the group from `p` as a test makes it, run as the scripted
-    /// model's actor; see [`Self::from_card_proposals`].
+    /// model's actor; see [`Self::from_agent_proposals`].
     #[cfg(test)]
-    pub fn from_proposals(p: Vec<ProposedAction>, dropped: usize) -> Option<ActionGroup> {
-        let p = p.into_iter().map(CardProposal::Wire).collect();
-        Self::from_card_proposals(p, dropped, agent_actor("test-model"))
+    pub fn from_proposals(p: Vec<Proposal>, dropped: usize) -> Option<ActionGroup> {
+        Self::from_agent_proposals(p, dropped, agent_actor("test-model"))
     }
 
     /// Builds the group from the proposals, run as `generated_by`. A
@@ -502,15 +478,15 @@ impl ActionGroup {
     /// is `model_dropped` (what the agent dropped before) plus that count. Returns `None` only when no item
     /// is left and `dropped` is 0. With no item but `dropped > 0` the group
     /// has empty `items`, so the card can still say that N items were hidden.
-    pub fn from_card_proposals(
-        p: Vec<CardProposal>,
+    pub fn from_agent_proposals(
+        p: Vec<Proposal>,
         model_dropped: usize,
         generated_by: String,
     ) -> Option<ActionGroup> {
         let total = p.len();
         let items: Vec<ActionItem> = p
             .into_iter()
-            .filter_map(convert)
+            .filter_map(to_vault_action)
             .map(|action| ActionItem {
                 label: label(&action),
                 action: ItemAction::Vault(action),
@@ -674,8 +650,8 @@ impl ActionGroup {
 mod tests {
     use super::*;
 
-    fn create(path: &str) -> ProposedAction {
-        ProposedAction::CreateNote {
+    fn create(path: &str) -> Proposal {
+        Proposal::CreateNote {
             path: path.into(),
             text: "t".into(),
         }
@@ -686,11 +662,11 @@ mod tests {
         ActionGroup::from_proposals(p, 0).unwrap()
     }
 
-    fn regroup(pages: &[&str]) -> ProposedAction {
-        ProposedAction::Regroup {
+    fn regroup(pages: &[&str]) -> Proposal {
+        Proposal::Regroup {
             folders: vec![RegroupFolderWire {
                 folder: "/wiki/bees".into(),
-                summary: "Bee biology".into(),
+                description: "Bee biology".into(),
                 pages: pages.iter().map(|p| p.to_string()).collect(),
             }],
             parent: None,
@@ -807,19 +783,19 @@ mod tests {
     #[test]
     fn a_regroup_with_a_bad_path_is_dropped_and_counted() {
         let bad_page = regroup(&["wiki/bad?.md"]);
-        let empty = ProposedAction::Regroup {
+        let empty = Proposal::Regroup {
             folders: vec![],
             parent: None,
         };
-        let bad_parent = ProposedAction::Regroup {
+        let bad_parent = Proposal::Regroup {
             folders: vec![RegroupFolderWire {
                 folder: "wiki/bees".into(),
-                summary: "s".into(),
+                description: "s".into(),
                 pages: vec!["wiki/a.md".into()],
             }],
             parent: Some(RegroupParentWire {
                 group_page: "wiki/bad?.md".into(),
-                summary: "s".into(),
+                description: "s".into(),
             }),
         };
         let g =
@@ -864,7 +840,7 @@ mod tests {
         assert!(!empty.only_dismiss());
     }
 
-    fn only(p: ProposedAction) -> VaultAction {
+    fn only(p: Proposal) -> VaultAction {
         ActionGroup::from_proposals(vec![p], 0)
             .unwrap()
             .items
@@ -884,14 +860,14 @@ mod tests {
         };
         assert!(path.ensure_note().is_ok());
         assert_eq!(path, note("projects/todo"));
-        let VaultAction::AppendNote { path, .. } = only(ProposedAction::AppendNote {
+        let VaultAction::AppendNote { path, .. } = only(Proposal::AppendNote {
             path: "projects/todo".into(),
             text: "t".into(),
         }) else {
             panic!()
         };
         assert!(path.ensure_note().is_ok());
-        let VaultAction::RenameNote { from, to } = only(ProposedAction::RenameNote {
+        let VaultAction::RenameNote { from, to } = only(Proposal::RenameNote {
             from: "a/x".into(),
             to: "b/y".into(),
         }) else {
@@ -918,7 +894,7 @@ mod tests {
             assert_eq!(g.items.len(), 1, "{bad:?}");
             assert_eq!(g.dropped, 1, "{bad:?}");
         }
-        let rename = ProposedAction::RenameNote {
+        let rename = Proposal::RenameNote {
             from: "a".into(),
             to: "b?".into(),
         };
@@ -936,7 +912,7 @@ mod tests {
         assert_eq!(g.dropped, 4);
     }
 
-    fn label_of(p: ProposedAction) -> String {
+    fn label_of(p: Proposal) -> String {
         ActionGroup::from_proposals(vec![p], 0)
             .unwrap()
             .items
@@ -950,7 +926,7 @@ mod tests {
 
     #[test]
     fn a_create_label_shows_a_short_text_whole() {
-        let l = label_of(ProposedAction::CreateNote {
+        let l = label_of(Proposal::CreateNote {
             path: "notes/idea".into(),
             text: "Buy milk".into(),
         });
@@ -960,7 +936,7 @@ mod tests {
     #[test]
     fn an_append_label_cuts_a_long_text_and_counts_its_characters() {
         let text = "word ".repeat(48);
-        let l = label_of(ProposedAction::AppendNote {
+        let l = label_of(Proposal::AppendNote {
             path: "log".into(),
             text: text.clone(),
         });
@@ -977,7 +953,7 @@ mod tests {
 
     #[test]
     fn a_text_with_a_line_break_shows_only_its_first_line() {
-        let l = label_of(ProposedAction::CreateNote {
+        let l = label_of(Proposal::CreateNote {
             path: "n".into(),
             text: "\nFirst line\nSecond line".into(),
         });
@@ -991,7 +967,7 @@ mod tests {
     #[test]
     fn a_unicode_text_is_cut_on_a_character_boundary() {
         let text = "日本語のテキスト".repeat(10);
-        let l = label_of(ProposedAction::AppendNote {
+        let l = label_of(Proposal::AppendNote {
             path: "n".into(),
             text,
         });
@@ -1001,13 +977,13 @@ mod tests {
 
     #[test]
     fn a_property_label_shows_the_key_and_the_value() {
-        let l = label_of(ProposedAction::SetProperty {
+        let l = label_of(Proposal::SetProperty {
             path: "n".into(),
             key: "status".into(),
             value: "draft".into(),
         });
         assert_eq!(l, format!("Set status = draft on {}", bare("n")));
-        let l = label_of(ProposedAction::RemoveProperty {
+        let l = label_of(Proposal::RemoveProperty {
             path: "n".into(),
             key: "status".into(),
         });
@@ -1016,7 +992,7 @@ mod tests {
 
     #[test]
     fn the_add_to_list_label_names_the_item_the_key_and_the_page() {
-        let l = label_of(ProposedAction::AddToList {
+        let l = label_of(Proposal::AddToList {
             path: "n".into(),
             key: "sources".into(),
             item: "[[a]]\nb".into(),
@@ -1026,7 +1002,7 @@ mod tests {
 
     #[test]
     fn convert_add_to_list_uses_a_note_path_and_drops_a_bad_path() {
-        let VaultAction::AddToList { path, key, item } = only(ProposedAction::AddToList {
+        let VaultAction::AddToList { path, key, item } = only(Proposal::AddToList {
             path: "wiki/bees".into(),
             key: "sources".into(),
             item: "[[a]]".into(),
@@ -1036,7 +1012,7 @@ mod tests {
         assert_eq!(path, note("wiki/bees"));
         assert_eq!((key.as_str(), item.as_str()), ("sources", "[[a]]"));
         let g = ActionGroup::from_proposals(
-            vec![ProposedAction::AddToList {
+            vec![Proposal::AddToList {
                 path: "bad?name".into(),
                 key: "k".into(),
                 item: "i".into(),
@@ -1050,7 +1026,7 @@ mod tests {
 
     #[test]
     fn a_rename_label_names_both_notes() {
-        let l = label_of(ProposedAction::RenameNote {
+        let l = label_of(Proposal::RenameNote {
             from: "a".into(),
             to: "b/c".into(),
         });
@@ -1150,8 +1126,8 @@ mod tests {
         assert_eq!(g.state, GroupState::Finished);
     }
 
-    fn revise(path: &str, old: &str, new: &str) -> ProposedAction {
-        ProposedAction::ReviseNote {
+    fn revise(path: &str, old: &str, new: &str) -> Proposal {
+        Proposal::ReviseNote {
             path: path.into(),
             old: old.into(),
             new: new.into(),
@@ -1172,10 +1148,7 @@ mod tests {
         let g = ActionGroup::from_proposals(vec![revise("wiki/bees", "", "b")], 0).unwrap();
         assert!(g.items.is_empty());
         assert_eq!(g.dropped, 1);
-        assert_eq!(
-            only(ProposedAction::StampSources),
-            VaultAction::StampSources
-        );
+        assert_eq!(only(Proposal::StampSources), VaultAction::StampSources);
     }
 
     #[test]
@@ -1274,13 +1247,13 @@ mod tests {
         assert!(!o.contains('\n'));
     }
 
-    fn agent_group(p: CardProposal) -> Option<ActionGroup> {
-        ActionGroup::from_card_proposals(vec![p], 0, "kimun/test-model".into())
+    fn agent_group(p: Proposal) -> Option<ActionGroup> {
+        ActionGroup::from_agent_proposals(vec![p], 0, "kimun/test-model".into())
     }
 
     #[test]
     fn cite_source_becomes_a_vault_action_with_a_label() {
-        let g = agent_group(CardProposal::CiteSource {
+        let g = agent_group(Proposal::CiteSource {
             path: "wiki/memory".into(),
             source: "wiki/sources/wozniak.md".into(),
         })
@@ -1302,7 +1275,7 @@ mod tests {
             )
         );
         for (path, source) in [("bad?", "wiki/sources/a"), ("wiki/a", "")] {
-            let g = agent_group(CardProposal::CiteSource {
+            let g = agent_group(Proposal::CiteSource {
                 path: path.into(),
                 source: source.into(),
             })
@@ -1314,7 +1287,7 @@ mod tests {
 
     #[test]
     fn add_log_entry_becomes_a_vault_action_with_a_label() {
-        let g = agent_group(CardProposal::AddLogEntry {
+        let g = agent_group(Proposal::AddLogEntry {
             text: "Ingested wozniak.\nMore".into(),
         })
         .unwrap();
@@ -1325,7 +1298,7 @@ mod tests {
             }
         );
         assert_eq!(g.items[0].label, "Add to the log: Ingested wozniak.");
-        let g = agent_group(CardProposal::AddLogEntry { text: "  ".into() }).unwrap();
+        let g = agent_group(Proposal::AddLogEntry { text: "  ".into() }).unwrap();
         assert!(g.items.is_empty(), "an empty entry is no change");
         assert_eq!(g.dropped, 1);
     }
@@ -1345,7 +1318,7 @@ mod tests {
     #[test]
     fn label_of_stamp_sources() {
         assert_eq!(
-            label_of(ProposedAction::StampSources),
+            label_of(Proposal::StampSources),
             "Stamp the sources that have no hash"
         );
     }
