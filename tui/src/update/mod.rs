@@ -21,7 +21,6 @@ mod state;
 mod terminal_app;
 
 pub use channel::InstallChannel;
-pub(crate) use platform::platform as release_platform;
 pub use platform::{Product, bundle_asset_name};
 pub use provider::{LatestRelease, ReleaseProvider};
 pub use state::UpdateState;
@@ -41,12 +40,6 @@ pub use terminal_app::{TerminalApp, detect_terminal_app};
 /// adjust those.
 fn provider() -> impl ReleaseProvider {
     manifest::ManifestProvider
-}
-
-/// The raw text of the release manifest, for a reader of another series than the app's
-/// (the server's update in [`crate::server_manage`]). One place fetches it.
-pub(crate) fn fetch_manifest_body() -> Result<String, UpdateError> {
-    manifest::fetch_manifest()
 }
 
 /// Human-facing releases page for the active provider (shown when self-update

@@ -129,3 +129,23 @@ canonicalised `notes.path` but left link destinations as written.
   they move to `wikilink_target_for` (follow-up).
 - There is no dangling-link view yet. `NoteTarget` and `resolve_note_target`
   make one cheap (follow-up).
+
+## Amendment, 2026-12-03: percent-decoded destinations
+
+The Open Knowledge Format (OKF) wiki writes Markdown links with percent-encoded paths, such as `my%20page.md`. Other Markdown tools do the same. See `design/specs/2026-12-03-okf-wiki-design.md`.
+
+1. A Markdown note-link destination is percent-decoded before it becomes a path. `[x](my%20page.md)` finds the note `my page.md`.
+2. A wikilink is not decoded. `[[my%20page]]` names a note with `%20` in its name.
+3. A note whose file name holds a literal `%XX` needs `%25` in a Markdown link. `[x](a%2541.md)` finds the note `a%41.md`.
+4. The rename rewriter keeps the encoded form of a destination.
+5. Attachment links and image links are not decoded yet. This is a follow-up.
+
+## Amendment, 2026-12-03: attachment and image destinations
+
+This closes point 5 of the amendment above.
+
+1. A Markdown link to an attachment is now percent-decoded with the note rule. `[d](my%20doc.pdf)` finds the file `my doc.pdf`.
+2. A Markdown image is decoded the same way. `![p](my%20pic.png)` shows the file `my pic.png`.
+3. A destination that does not decode to a valid path stays as written. A destination with no `%` reads as before.
+4. A wikilink embed is not decoded. `![[my%20pic.png]]` names a file with `%20` in its name.
+5. The link keeps its destination as written in `raw_link`. The index and the rendered Markdown use the decoded path.

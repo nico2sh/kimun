@@ -1,13 +1,13 @@
 //! Wiki mode: public types and pure helpers. The vault operations live in
-//! `vault_wiki.rs`.
+//! `vault_wiki.rs`, `vault_wiki_index.rs`, `vault_regroup.rs` and
+//! `vault_wiki_moves.rs`.
 
 use crate::nfs;
-use crate::nfs::wiki_declaration::{
-    DEFAULT_REQUIRED_PROPERTIES, PROP_SOURCES, PROP_SUMMARY, PROP_TYPE, PROP_UPDATED,
-};
+use crate::nfs::wiki_declaration::{PROP_DESCRIPTION, PROP_GENERATED, PROP_SOURCES, PROP_TYPE};
 use crate::nfs::VaultPath;
-use crate::note::{text_below_frontmatter, PropertyValue};
-use crate::WikiDeclaration;
+use crate::note::text_below_frontmatter;
+use crate::wiki_okf::is_reserved_note;
+use crate::{DeclarationChange, WikiDeclaration};
 
 /// The hash of a note's body: the text below the frontmatter block, with LF
 /// line endings, as 16 lower-case hex digits. The frontmatter is left out so
@@ -135,6 +135,17 @@ pub struct SkippedSource {
     pub reason: String,
 }
 
+/// What `wiki index` changed.
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize)]
+pub struct WikiIndexReport {
+    /// The index notes it created or rewrote, sorted by path.
+    pub written: Vec<VaultPath>,
+    /// The index notes it deleted from folders with no pages, sorted by path.
+    pub removed: Vec<VaultPath>,
+    /// How many index notes already had the right text.
+    pub unchanged: usize,
+}
+
 /// The group page of a wiki group folder: the note in `folder` with the
 /// folder's name, `<folder>/<name>`.
 pub fn group_page_path(folder: &VaultPath) -> VaultPath {
@@ -153,13 +164,58 @@ pub fn split_parent_target(group_page: &VaultPath) -> VaultPath {
     regroup_target(&folder.get_parent_path().0, group_page)
 }
 
+/// The direct child folder of `wiki` that holds `page`, or `wiki` for a page
+/// at the top.
+pub(crate) fn group_folder_of(wiki: &VaultPath, page: &VaultPath) -> VaultPath {
+    let depth = wiki.get_slices().len();
+    let slices = page.get_slices();
+    if slices.len() > depth + 1 {
+        wiki.append(&VaultPath::new(&slices[depth]))
+    } else {
+        wiki.clone()
+    }
+}
+
+/// Whether `page` is the group page of a direct child folder `f` of `wiki`,
+/// that is `<wiki>/<f>/<f>`.
+pub(crate) fn is_group_page(wiki: &VaultPath, page: &VaultPath) -> bool {
+    let folder = group_folder_of(wiki, page);
+    !folder.is_like(wiki) && page.is_like(&group_page_path(&folder))
+}
+
+/// Whether `path` is a page of the wiki that `d` declares: a note under the
+/// wiki folder that is not the declared log or schema note, not under the
+/// sources folder, and not an `index` or `log` note. It reads the
+/// declaration, not the index, so it also holds for a wiki declared after
+/// the vault was opened.
+pub(crate) fn is_wiki_page_of(d: &WikiDeclaration, path: &VaultPath) -> bool {
+    let path = path.flatten().absolute();
+    path.is_note()
+        && d.wiki_path().is_ancestor_of(&path)
+        && !path.is_like(&d.log_path())
+        && !path.is_like(&d.schema_path())
+        && !d.sources_path().is_ancestor_of(&path)
+        && !is_reserved_note(&path)
+}
+
 /// The most pages a catalogue lists before it turns into an overview.
 pub const CATALOGUE_CAP: usize = 200;
-/// The most characters of a summary in the catalogue. A longer summary is cut
+/// The most characters of a description in the catalogue. A longer one is cut
 /// and ends with `...`.
-pub const CATALOGUE_SUMMARY_CHARS: usize = 200;
-/// How many page titles an overview shows for a group with no summary.
+pub const CATALOGUE_DESCRIPTION_CHARS: usize = 200;
+/// How many page titles an overview shows for a group with no description.
 pub const OVERVIEW_SAMPLE_TITLES: usize = 5;
+
+/// `text`, or its first characters and `...` when it has more than `max`
+/// characters, so the result has at most `max`. The cut is on a character
+/// boundary.
+pub(crate) fn cut_text(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let kept: String = text.chars().take(max.saturating_sub(3)).collect();
+    format!("{kept}...")
+}
 
 /// One page in the wiki catalogue.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -171,8 +227,8 @@ pub struct CatalogueEntry {
     pub group: VaultPath,
     /// The page's title.
     pub title: String,
-    /// The `summary` property, when it is text.
-    pub summary: Option<String>,
+    /// The `description` property, when it is text.
+    pub description: Option<String>,
     /// The `type` property, when it is text.
     pub page_type: Option<String>,
 }
@@ -194,12 +250,12 @@ pub struct CatalogueGroup {
     pub folder: VaultPath,
     /// The group page, `<folder>/<name>`, when the group has one.
     pub group_page: Option<VaultPath>,
-    /// The group page's `summary`, when it is text.
-    pub summary: Option<String>,
+    /// The group page's `description`, when it is text.
+    pub description: Option<String>,
     /// How many pages the group has, at any depth. The group page is not
     /// counted.
     pub pages: usize,
-    /// The titles of the first pages. Empty when `summary` is set.
+    /// The titles of the first pages. Empty when `description` is set.
     pub sample_titles: Vec<String>,
 }
 
@@ -245,6 +301,24 @@ pub struct WikiInitReport {
     pub entries: Vec<WikiInitEntry>,
 }
 
+/// What [`NoteVault::rename_entry`](crate::NoteVault::rename_entry) changed
+/// beyond the move itself.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct RenameOutcome {
+    /// The paths of `.kimun/wiki.toml` that followed the move, in the order
+    /// sources, wiki, log, schema. Empty when the declaration did not
+    /// change: the vault has none, it does not parse, the move touched no
+    /// declared path, or writing it failed (the failure is logged).
+    pub declaration_changes: Vec<DeclarationChange>,
+}
+
+impl RenameOutcome {
+    /// Whether the rename changed `.kimun/wiki.toml`.
+    pub fn declaration_changed(&self) -> bool {
+        !self.declaration_changes.is_empty()
+    }
+}
+
 /// A rule of `wiki check`. Findings sort in this order.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -257,22 +331,35 @@ pub enum WikiRule {
     AmbiguousLink,
     /// A wiki page lacks a required property.
     MissingProperty,
-    /// An item of a page's `sources` property is no note link, or names no
-    /// note.
+    /// A page's `sources` property is not a list of entries with a
+    /// `resource`, or a `resource` names no note.
     MissingSource,
     /// A source's text no longer matches its `content_hash`.
     SourceModified,
-    /// A page's `updated` date is before the `ingested_at` date of a source
-    /// it cites.
+    /// A page's `generated.at` is on an earlier local day than the
+    /// `ingested_at` date of a source it cites.
     StalePage,
     /// A source has no `content_hash`, so it has no baseline.
     Unstamped,
     /// A catalogue group holds more pages than the overview can list.
     CatalogueTooLarge,
-    /// A page summary is longer than the catalogue shows.
-    LongSummary,
-    /// A wiki folder has no group page, or a group page has no summary.
+    /// A wiki folder has no group page, or a group page has no
+    /// `description`.
     MissingGroupPage,
+    /// A page `description` is longer than the catalogue shows.
+    LongDescription,
+    /// A page property is there but its value is wrong, such as an empty
+    /// `type` or a `generated.at` that does not parse.
+    InvalidProperty,
+    /// A wiki page has a `[[wikilink]]`, which other OKF tools cannot follow.
+    WikilinkInWiki,
+    /// The declared sources folder is not inside the wiki folder.
+    SourcesOutsideWiki,
+    /// The declared log note has another name than `log`.
+    LogName,
+    /// An index note does not match the pages, is missing, or sits in a
+    /// folder with no pages.
+    StaleIndex,
 }
 
 impl WikiRule {
@@ -289,8 +376,13 @@ impl WikiRule {
             WikiRule::StalePage => "stale_page",
             WikiRule::Unstamped => "unstamped",
             WikiRule::CatalogueTooLarge => "catalogue_too_large",
-            WikiRule::LongSummary => "long_summary",
             WikiRule::MissingGroupPage => "missing_group_page",
+            WikiRule::LongDescription => "long_description",
+            WikiRule::InvalidProperty => "invalid_property",
+            WikiRule::WikilinkInWiki => "wikilink_in_wiki",
+            WikiRule::SourcesOutsideWiki => "sources_outside_wiki",
+            WikiRule::LogName => "log_name",
+            WikiRule::StaleIndex => "stale_index",
         }
     }
 
@@ -299,8 +391,10 @@ impl WikiRule {
         match self {
             WikiRule::Unstamped
             | WikiRule::CatalogueTooLarge
-            | WikiRule::LongSummary
-            | WikiRule::MissingGroupPage => Severity::Info,
+            | WikiRule::LongDescription
+            | WikiRule::MissingGroupPage
+            | WikiRule::WikilinkInWiki
+            | WikiRule::SourcesOutsideWiki => Severity::Info,
             _ => Severity::Problem,
         }
     }
@@ -361,106 +455,153 @@ impl WikiReport {
     }
 }
 
-/// True when a page last updated on `page_updated` is older than a source
-/// ingested on `source_ingested`. It compares the date parts of `Date` and
-/// `DateTime` values. The same day is not stale. Any other value type gives
-/// false.
-pub(crate) fn is_stale(page_updated: &PropertyValue, source_ingested: &PropertyValue) -> bool {
-    match (date_part(page_updated), date_part(source_ingested)) {
-        (Some(page), Some(source)) => page < source,
-        _ => false,
-    }
+/// The file name of the example source in the schema note, without the
+/// extension. It is also the `id` of the example `sources` entry.
+const EXAMPLE_SOURCE: &str = "wozniak-supermemo";
+/// The file name of the example page in the schema note, without the
+/// extension.
+const EXAMPLE_PAGE: &str = "spaced-repetition";
+/// The example `generated` line of the schema note (design decision 5).
+const EXAMPLE_GENERATED: &str = "generated: { by: claude-code/opus-5.5, at: 2026-12-03T10:00:00Z }";
+
+/// The page keys that the schema note explains with their own text, in the
+/// order of the example page. Each one gives its name and its bullet. A
+/// required name that is not here gets a `<name>: <value>` line.
+const PAGE_KEYS: [(&str, &str); 9] = [
+    (
+        PROP_TYPE,
+        "- `type` says what kind of thing the page is about. It is free text, such as `Concept`, `Person`, `Project` or `Topic`.",
+    ),
+    (
+        "title",
+        "- `title` is the name of the page. Without it, tools show the file name.",
+    ),
+    (
+        PROP_DESCRIPTION,
+        "- `description` is one sentence that says what the page covers. The index notes and the catalogue show it. Keep it under 200 characters.",
+    ),
+    ("tags", "- `tags` is a list of short labels."),
+    (
+        PROP_GENERATED,
+        "- `generated` says who changed the page last, and when. See \"The generated stamp\".",
+    ),
+    (
+        PROP_SOURCES,
+        "- `sources` lists the source notes that the page draws on. See \"Sources and citations\".",
+    ),
+    (
+        "keywords",
+        "- `keywords`, `questions` and `entities` are optional. They help Kimün search find the page. Other tools ignore them.",
+    ),
+    ("questions", ""),
+    ("entities", ""),
+];
+
+/// True when the schema note explains `name` with its own text.
+fn known_property(name: &str) -> bool {
+    PAGE_KEYS
+        .iter()
+        .any(|(key, _)| key.eq_ignore_ascii_case(name))
 }
 
-fn date_part(value: &PropertyValue) -> Option<chrono::NaiveDate> {
-    match value {
-        PropertyValue::Date(d) => Some(*d),
-        PropertyValue::DateTime(dt) => Some(dt.naive_local().date()),
-        _ => None,
-    }
+/// The `sources` lines of the example page, with `resource` relative to
+/// `page`.
+fn example_sources(d: &WikiDeclaration, page: &VaultPath) -> String {
+    let source = d
+        .sources_path()
+        .append(&VaultPath::note_path_from(EXAMPLE_SOURCE));
+    format!(
+        "sources:\n  - resource: {}\n    id: {EXAMPLE_SOURCE}",
+        crate::wiki_okf::okf_link_path(&source, page)
+    )
 }
 
-/// The example line and the bullet for a property that has its own text.
-fn known_property(name: &str) -> Option<(&'static str, &'static str)> {
-    match name {
-        PROP_SUMMARY => Some((
-            "summary: One sentence that says what the page is about.",
-            "- `summary` is one short sentence.",
-        )),
-        PROP_SOURCES => Some((
-            "sources: [\"[[a-source]]\", \"[[another-source]]\"]",
-            "- `sources` lists the source notes the page draws on. Quote every wikilink in a property, as in the example.",
-        )),
-        PROP_UPDATED => Some((
-            "updated: 2026-01-31",
-            "- `updated` is the date of the last change.",
-        )),
-        PROP_TYPE => Some((
-            "type: concept",
-            "- `type` says what kind of page it is, such as `concept`, `person` or `topic`.",
-        )),
-        _ => None,
-    }
-}
-
-/// The frontmatter example lines and the bullet list of the "Page format"
-/// section. Required names come first, in order. `type` follows as optional
-/// unless it is required.
-fn page_format_parts(required: &[String]) -> (String, String) {
-    let mut example = String::new();
-    let mut bullets = Vec::new();
-    for name in required {
-        match known_property(name) {
-            Some((line, bullet)) => {
-                example.push_str(line);
-                bullets.push(bullet.to_string());
-            }
-            None => {
-                example.push_str(&format!("{name}: <value>"));
-                bullets.push(format!("- `{name}` is required on every page."));
-            }
+/// The frontmatter of the example page and the bullet list of the "Page
+/// format" section. The example is the full OKF page (design decision 5),
+/// with a `<name>: <value>` line for each required name that has no text of
+/// its own. The last lines name the required properties. `type` is always
+/// required, whatever the declaration lists.
+fn page_format_parts(d: &WikiDeclaration, page: &VaultPath) -> (String, String) {
+    let mut example = [
+        "type: Concept".to_string(),
+        "title: Spaced repetition".to_string(),
+        "description: Reviewing at growing intervals beats cramming for long-term recall."
+            .to_string(),
+        "tags: [learning, memory]".to_string(),
+        EXAMPLE_GENERATED.to_string(),
+        example_sources(d, page),
+        "keywords: [srs, anki]".to_string(),
+        "questions: [what interval works best?]".to_string(),
+    ]
+    .join("\n");
+    example.push('\n');
+    let mut bullets: Vec<String> = PAGE_KEYS
+        .iter()
+        .filter(|(_, bullet)| !bullet.is_empty())
+        .map(|(_, bullet)| bullet.to_string())
+        .collect();
+    let mut required = vec![format!("`{PROP_TYPE}`")];
+    for name in &d.required_properties {
+        if name.eq_ignore_ascii_case(PROP_TYPE) {
+            continue;
         }
-        example.push('\n');
+        if !known_property(name) {
+            example.push_str(&format!("{name}: <value>\n"));
+            bullets.push(format!("- `{name}` is required on every page."));
+        }
+        required.push(format!("`{name}`"));
     }
-    if !required.iter().any(|n| n == PROP_TYPE) {
-        let (line, bullet) = known_property(PROP_TYPE).expect("type is known");
-        example.push_str(line);
-        example.push('\n');
-        // The default list keeps the long-standing wording. A custom list
-        // says that `type` is optional.
-        let is_default = required == DEFAULT_REQUIRED_PROPERTIES;
-        bullets.push(if is_default {
-            bullet.to_string()
-        } else {
-            format!("{bullet} It is optional.")
-        });
-    }
+    let list = match required.split_last() {
+        Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+        _ => required.join(""),
+    };
+    bullets.push(String::new());
+    bullets.push(format!("Every page must have {list}."));
     (example, bullets.join("\n"))
 }
 
 /// The text of the schema note, with the declared folder names filled in.
+/// It teaches an agent with no Kimün code to write a valid page (design
+/// constraint 3): every path in an example is relative to its file.
 pub fn schema_template(d: &WikiDeclaration) -> String {
     let sources = &d.sources;
     let wiki = &d.wiki;
     let log = &d.log;
-    let (example, bullets) = page_format_parts(&d.required_properties);
+    let page = d
+        .wiki_path()
+        .append(&VaultPath::note_path_from(EXAMPLE_PAGE));
+    let source = d
+        .sources_path()
+        .append(&VaultPath::note_path_from(EXAMPLE_SOURCE));
+    let (example, bullets) = page_format_parts(d, &page);
+    let sources_block = example_sources(d, &page);
+    let log_path = d.log_path();
+    let log_source = crate::wiki_okf::okf_link_path(&source, &log_path);
+    let log_page = crate::wiki_okf::okf_link_path(&page, &log_path);
     format!(
         "# Wiki schema
 
 This note tells you how this wiki works. An AI agent and a human both follow it.
 Edit it to fit your needs.
 
-## The three layers
+## The bundle
+
+This wiki uses the Open Knowledge Format (OKF) v0.3. Other tools can read it without Kimün.
+The folder `{wiki}` is the bundle. If you copy that folder, the wiki works in another tool.
 
 - Sources are in `{sources}`. They are raw notes. They are the ground truth.
 - The wiki is in `{wiki}`. It holds pages that you write and keep up to date.
 - This schema note tells you how to do the work.
 
-Write only under `{wiki}`. Never edit anything under `{sources}`.
+Write pages only under `{wiki}`. Never change a note in `{sources}` after it is saved.
+
+In this note, a path that starts with `/` is a vault path for the Kimün tools.
+Inside a wiki file, every path is relative to the file that holds it. It never starts with `/`.
 
 ## Page format
 
-Every wiki page starts with a frontmatter block. It has these properties:
+Every wiki page starts with a YAML frontmatter block between two `---` lines.
+This example page is `{page}`:
 
 ```
 ---
@@ -473,68 +614,161 @@ Every wiki page starts with a frontmatter block. It has these properties:
 
 Use kebab-case for page names. Use lower case. Use hyphens between words.
 Example: `spaced-repetition`.
+Never name a page `index` or `log`. Those names belong to Kimün's files.
+
+## The generated stamp
+
+Each time you create or change a page, set `generated` on it:
+
+```
+{EXAMPLE_GENERATED}
+```
+
+- `by` names who made the change. An agent writes `<producer>/<version>`, such as `claude-code/opus-5.5`. A person writes `human:<id>`, such as `human:ana`.
+- `at` is the time of the change in ISO 8601, with an offset such as `Z` or `+02:00`. If you do not know the exact time with its offset, write the date alone, for example `at: 2026-12-03`.
+
+## Sources and citations
+
+Each entry of `sources` names one source note:
+
+```
+{sources_block}
+```
+
+- `resource` is the path of the source note, relative to the page. From a page in a subfolder, the path starts with `../`.
+- `id` is the file name of the source without its extension. If another entry of the page has that id, add `-2`, then `-3`, and so on.
+- Cite the source in the text with a footnote whose label is the id, such as `[^{EXAMPLE_SOURCE}]`. At the end of the page, define the footnote with the name of the source.
+
+## Links
+
+- Link pages to each other with Markdown links and paths relative to the page, such as `[forgetting curve](forgetting-curve.md)`.
+- Never use wikilinks. Other tools cannot follow them.
+- Link each concept page from a parent page, so that no page is an orphan. A link from an `index.md` file or from the log does not count.
 
 ## Folders
 
 While the wiki has no subfolders, put each page at the top of `{wiki}`.
 When the wiki has subfolders, put each page in the subfolder of its topic, and link it from the group page of that subfolder.
 A group page has the name of its subfolder, such as `{wiki}/bees/bees`.
+A group page has a `description` that says what the group holds. It needs no `sources`.
 
-## Linking
+## The log
 
-- Link each concept page from a parent page, so that no page is an orphan.
-- Cite sources with wikilinks in the `sources` property.
-- Link related pages to each other with wikilinks.
+The log is `{log}`. Add one entry to it for each piece of work.
+
+- Each day has a heading `## YYYY-MM-DD`. The newest day comes first.
+- Add each entry as the first bullet under today's heading. If that heading is missing, add it above the other days.
+- Each entry is one bullet that starts with `*`. It says what you did, the source, the pages you touched, and the main finding. Link the source and the pages with paths relative to the log.
+- The log has no frontmatter.
+
+```
+## 2026-12-03
+
+* Ingest of [Wozniak on SuperMemo]({log_source}). Created [spaced repetition]({log_page}). Reviews at growing intervals beat cramming.
+```
+
+## Index notes
+
+Kimün writes an `index.md` file in `{wiki}` and in each of its subfolders that holds pages.
+Each one lists the pages of its folder with their descriptions, and its subfolders.
+To find pages without Kimün, start at the `index.md` file of `{wiki}`.
+Never create or edit an `index.md` file yourself.
+Kimün rewrites the index notes after each change that its MCP tools or Ask make. Other changes leave the index notes as they were. If you change pages with the command line or another tool, run `kimun wiki index` at the end of your work, or call the `wiki_index` tool.
 
 ## Ingest
 
 Follow these steps for each new source:
 
-1. Read the source in full.
-2. Find the wiki pages that the source touches.
-3. Update those pages. Create a new page when a concept has none.
-4. Add the source to the `sources` property of every page you touched.
-5. Set `updated` to today on every page you touched.
-6. Add an entry to the log at `{log}`.
+1. Save the source as a new note in `{sources}`. With Kimün, `wiki clip` saves a web page, and `wiki stamp` stamps a source that you saved yourself.
+2. Read the source in full.
+3. Find the wiki pages that the source touches.
+4. Change those pages. Create a new page when a concept has none.
+5. Add the source to the `sources` of every page you touched, and cite it with a footnote.
+6. Set `generated` on every page you created or changed.
+7. Add an entry to the log at `{log}`.
 
 ## Answer a question
 
 1. Read the catalogue (`wiki catalogue`) and pick the pages that fit the question.
 2. Read those pages. Follow links when you need more.
 3. Search the rest of the vault when the wiki does not cover the question.
-4. Check the sources when the wiki is unclear or seems wrong.
+4. Read the sources when the wiki is unclear or seems wrong.
 5. Say which pages you used.
 6. When you find a gap, fix it in the wiki.
 
 ## Lint
 
-Check the wiki for these problems:
+Run `wiki check` for the rules that Kimün tests. Then look for these problems:
 
 - Pages that miss a required property.
 - Pages that no other page links to.
-- Links that point to notes that do not exist.
+- Links that point to files that do not exist.
 - Claims that the cited sources do not support.
-- Pages that have not been updated after a source changed.
+- Pages whose `generated` time is before the `ingested_at` date of a source that they cite.
+- Pages that contradict each other.
 
-Fix what you can. Report the rest.
-
-## Log entries
-
-Add one entry at the end of `{log}` for each piece of work. Each entry has:
-
-- The date.
-- The source.
-- The pages you touched.
-- The main finding.
+Fix what you can, and set `generated` on each page that you change. Report the rest.
 "
     )
 }
 
 /// The text of the log note when `wiki init` creates it.
-pub fn log_template() -> String {
-    "# Wiki log
+pub fn log_template(today: chrono::NaiveDate) -> String {
+    format!(
+        "# Wiki log
 
-One entry for each piece of work. Newest at the end. Each entry has the date, the source, the pages touched, and the main finding.
-"
-    .to_string()
+## {}
+
+* **Creation**: Set up the wiki.
+",
+        today.format("%Y-%m-%d")
+    )
+}
+
+/// `log`, the LF text of a log note, with `* <entry>` as the first bullet
+/// under `## <today>` (design decisions 22 and 23). A missing heading goes
+/// above the first `## ` heading, or at the end when there is none. A line
+/// break in `entry` becomes a space, so the entry stays one bullet.
+pub(crate) fn with_log_entry(log: &str, today: chrono::NaiveDate, entry: &str) -> String {
+    let entry = entry
+        .split(['\r', '\n'])
+        .map(str::trim)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let bullet = format!("* {entry}");
+    let heading = format!("## {}", today.format("%Y-%m-%d"));
+    let mut lines: Vec<&str> = log.split('\n').collect();
+    if let Some(at) = lines.iter().position(|l| l.trim_end() == heading) {
+        let next = (at + 1..lines.len())
+            .find(|&i| !lines[i].trim().is_empty())
+            .unwrap_or(lines.len());
+        let is_bullet = |l: &str| l.starts_with("* ") || l.starts_with("- ");
+        if next < lines.len() && is_bullet(lines[next]) {
+            lines.insert(next, &bullet);
+        } else {
+            // No bullet under the heading yet.
+            let rest = lines.split_off(next);
+            lines.truncate(at + 1);
+            lines.extend(["", &bullet]);
+            if rest.iter().any(|l| !l.is_empty()) {
+                lines.push("");
+            }
+            lines.extend(rest);
+            if lines.last() != Some(&"") {
+                lines.push("");
+            }
+        }
+        return lines.join("\n");
+    }
+    if let Some(at) = lines.iter().position(|l| l.starts_with("## ")) {
+        lines.splice(at..at, [heading.as_str(), "", &bullet, ""]);
+        return lines.join("\n");
+    }
+    let mut text = log.trim_end_matches('\n').to_string();
+    if !text.is_empty() {
+        text.push_str("\n\n");
+    }
+    text.push_str(&format!("{heading}\n\n{bullet}\n"));
+    text
 }

@@ -481,10 +481,10 @@ mod tests {
     #[test]
     fn overlapping_folders_give_the_validate_message() {
         let mut s = WikiSettings::new(WikiState::NotAWiki);
-        s.set_sources("/wiki/raw");
+        s.set_sources("/wiki");
         let message = s.declaration().unwrap_err();
         let mut d = WikiDeclaration::defaults();
-        d.sources = "/wiki/raw".into();
+        d.sources = "/wiki".into();
         assert_eq!(message, d.validate().unwrap_err());
         assert_eq!(s.error(), Some(message));
     }
@@ -646,7 +646,7 @@ mod tests {
         let d = WikiDeclaration::defaults();
         let report = apply(ws(&dir), None, d.clone()).await.unwrap();
         assert!(report.entries.iter().any(|e| e.created));
-        assert!(dir.path().join("sources").is_dir());
+        assert!(dir.path().join("wiki").join("sources").is_dir());
         assert!(dir.path().join("wiki").join("log.md").is_file());
         assert!(declaration_file(&dir).is_file());
         assert_eq!(load(ws(&dir), None).await.state, WikiState::Wiki(d));

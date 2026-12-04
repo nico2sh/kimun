@@ -4,7 +4,7 @@ Date: 2026-07-13
 
 ## Status
 
-Accepted
+Superseded by design/adr/0071. It was: Accepted
 
 Amended by 0024 — the generated first-run config no longer includes an
 embedder, so a zero-config first run boots an *unconfigured* server (web UI
@@ -69,3 +69,7 @@ case bolted onto a mandatory-LLM assumption.
 - The generated first-run config is serialized (`save_to`), so it is
   comment-less and omits `[llm]` entirely. `config.example.toml` remains the
   annotated reference for hand-editors.
+
+## Amendment, 2026-12-03: superseded
+
+The Kimün server was removed. Ask now uses the AI provider that the user sets in the app (design/adr/0071).

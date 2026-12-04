@@ -54,10 +54,13 @@ async fn append_makes_a_backup_even_when_the_vault_has_backups_off() {
     assert_eq!(backup_files(&dir), 0);
 
     vault
-        .apply_action(&VaultAction::AppendNote {
-            path: p.clone(),
-            text: "two".into(),
-        })
+        .apply_action(
+            &VaultAction::AppendNote {
+                path: p.clone(),
+                text: "two".into(),
+            },
+            "kimun",
+        )
         .await
         .unwrap();
 
@@ -72,10 +75,13 @@ async fn rename_of_a_source_is_refused() {
     vault.create_note(&from, "x").await.unwrap();
 
     let res = vault
-        .apply_action(&VaultAction::RenameNote {
-            from: from.clone(),
-            to: VaultPath::new("/b.md"),
-        })
+        .apply_action(
+            &VaultAction::RenameNote {
+                from: from.clone(),
+                to: VaultPath::new("/b.md"),
+            },
+            "kimun",
+        )
         .await;
 
     assert!(
@@ -91,10 +97,13 @@ async fn create_in_the_sources_folder_is_refused() {
     let p = VaultPath::new("/sources/new.md");
 
     let res = vault
-        .apply_action(&VaultAction::CreateNote {
-            path: p.clone(),
-            text: "x".into(),
-        })
+        .apply_action(
+            &VaultAction::CreateNote {
+                path: p.clone(),
+                text: "x".into(),
+            },
+            "kimun",
+        )
         .await;
 
     assert!(
@@ -111,10 +120,13 @@ async fn create_on_an_existing_note_fails_with_note_exists() {
     vault.create_note(&p, "x").await.unwrap();
 
     let res = vault
-        .apply_action(&VaultAction::CreateNote {
-            path: p,
-            text: "y".into(),
-        })
+        .apply_action(
+            &VaultAction::CreateNote {
+                path: p,
+                text: "y".into(),
+            },
+            "kimun",
+        )
         .await;
 
     assert!(matches!(res, Err(VaultError::NoteExists { .. })), "{res:?}");
@@ -127,11 +139,14 @@ async fn set_property_then_remove_property_round_trips() {
     vault.create_note(&p, "body\n").await.unwrap();
 
     vault
-        .apply_action(&VaultAction::SetProperty {
-            path: p.clone(),
-            key: "status".into(),
-            value: "draft".into(),
-        })
+        .apply_action(
+            &VaultAction::SetProperty {
+                path: p.clone(),
+                key: "status".into(),
+                value: "draft".into(),
+            },
+            "kimun",
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -140,10 +155,13 @@ async fn set_property_then_remove_property_round_trips() {
     );
 
     vault
-        .apply_action(&VaultAction::RemoveProperty {
-            path: p.clone(),
-            key: "status".into(),
-        })
+        .apply_action(
+            &VaultAction::RemoveProperty {
+                path: p.clone(),
+                key: "status".into(),
+            },
+            "kimun",
+        )
         .await
         .unwrap();
     assert_eq!(vault.get_property(&p, "status").await.unwrap(), None);
@@ -156,10 +174,13 @@ async fn remove_of_a_missing_property_is_an_error() {
     vault.create_note(&p, "body\n").await.unwrap();
 
     let err = vault
-        .apply_action(&VaultAction::RemoveProperty {
-            path: p,
-            key: "nokey".into(),
-        })
+        .apply_action(
+            &VaultAction::RemoveProperty {
+                path: p,
+                key: "nokey".into(),
+            },
+            "kimun",
+        )
         .await
         .unwrap_err();
 
@@ -172,10 +193,13 @@ async fn append_to_a_missing_note_in_the_sources_folder_is_refused() {
     let p = VaultPath::new("/sources/new.md");
 
     let res = vault
-        .apply_action(&VaultAction::AppendNote {
-            path: p.clone(),
-            text: "x".into(),
-        })
+        .apply_action(
+            &VaultAction::AppendNote {
+                path: p.clone(),
+                text: "x".into(),
+            },
+            "kimun",
+        )
         .await;
 
     assert!(
@@ -193,10 +217,13 @@ async fn rename_into_the_sources_folder_is_refused() {
     vault.create_note(&from, "keep").await.unwrap();
 
     let res = vault
-        .apply_action(&VaultAction::RenameNote {
-            from: from.clone(),
-            to: to.clone(),
-        })
+        .apply_action(
+            &VaultAction::RenameNote {
+                from: from.clone(),
+                to: to.clone(),
+            },
+            "kimun",
+        )
         .await;
 
     assert!(
@@ -218,7 +245,7 @@ async fn assert_source_note_unchanged_after(action: impl Fn(VaultPath) -> VaultA
     // sources, only `apply_action` forces it.
     vault.create_note(&p, text).await.unwrap();
 
-    let res = vault.apply_action(&action(p.clone())).await;
+    let res = vault.apply_action(&action(p.clone()), "kimun").await;
 
     assert!(
         matches!(res, Err(VaultError::SourceProtected { .. })),
@@ -251,10 +278,13 @@ async fn create_refuses_frontmatter_that_does_not_parse_and_writes_nothing() {
     let (dir, vault) = vault_with(false, false).await;
     let p = VaultPath::new("page.md");
     let err = vault
-        .apply_action(&VaultAction::CreateNote {
-            path: p.clone(),
-            text: "---\nsummary: Mites: how to count them.\n---\nBody\n".into(),
-        })
+        .apply_action(
+            &VaultAction::CreateNote {
+                path: p.clone(),
+                text: "---\nsummary: Mites: how to count them.\n---\nBody\n".into(),
+            },
+            "kimun",
+        )
         .await
         .unwrap_err();
     match err {
@@ -277,10 +307,13 @@ async fn append_to_a_missing_or_empty_note_refuses_frontmatter_that_does_not_par
     let bad = "---\nsummary: Mites: how to count them.\n---\nBody\n";
     let missing = VaultPath::new("missing.md");
     let err = vault
-        .apply_action(&VaultAction::AppendNote {
-            path: missing.clone(),
-            text: bad.into(),
-        })
+        .apply_action(
+            &VaultAction::AppendNote {
+                path: missing.clone(),
+                text: bad.into(),
+            },
+            "kimun",
+        )
         .await
         .unwrap_err();
     assert!(
@@ -291,10 +324,13 @@ async fn append_to_a_missing_or_empty_note_refuses_frontmatter_that_does_not_par
 
     std::fs::write(dir.path().join("empty.md"), "").unwrap();
     let err = vault
-        .apply_action(&VaultAction::AppendNote {
-            path: VaultPath::new("empty.md"),
-            text: bad.into(),
-        })
+        .apply_action(
+            &VaultAction::AppendNote {
+                path: VaultPath::new("empty.md"),
+                text: bad.into(),
+            },
+            "kimun",
+        )
         .await
         .unwrap_err();
     assert!(
@@ -310,10 +346,13 @@ async fn append_to_a_missing_or_empty_note_refuses_frontmatter_that_does_not_par
     // only body text.
     std::fs::write(dir.path().join("full.md"), "Some text\n").unwrap();
     vault
-        .apply_action(&VaultAction::AppendNote {
-            path: VaultPath::new("full.md"),
-            text: bad.into(),
-        })
+        .apply_action(
+            &VaultAction::AppendNote {
+                path: VaultPath::new("full.md"),
+                text: bad.into(),
+            },
+            "kimun",
+        )
         .await
         .unwrap();
 }
@@ -322,17 +361,24 @@ async fn append_to_a_missing_or_empty_note_refuses_frontmatter_that_does_not_par
 async fn create_accepts_quoted_frontmatter_and_a_note_without_frontmatter() {
     let (_dir, vault) = vault_with(false, false).await;
     vault
-        .apply_action(&VaultAction::CreateNote {
-            path: VaultPath::new("quoted.md"),
-            text: "---\nsummary: \"Mites: how to count them.\"\nsources: []\n---\nBody\n".into(),
-        })
+        .apply_action(
+            &VaultAction::CreateNote {
+                path: VaultPath::new("quoted.md"),
+                text: "---\nsummary: \"Mites: how to count them.\"\nsources: []\n---\nBody\n"
+                    .into(),
+            },
+            "kimun",
+        )
         .await
         .unwrap();
     vault
-        .apply_action(&VaultAction::CreateNote {
-            path: VaultPath::new("plain.md"),
-            text: "Just text: with a colon\n".into(),
-        })
+        .apply_action(
+            &VaultAction::CreateNote {
+                path: VaultPath::new("plain.md"),
+                text: "Just text: with a colon\n".into(),
+            },
+            "kimun",
+        )
         .await
         .unwrap();
     assert!(vault.exists(&VaultPath::new("quoted.md")).await);
@@ -354,7 +400,10 @@ async fn revise_replaces_one_exact_span_and_makes_a_backup_even_when_backups_are
     vault.create_note(&p, "one two three\n").await.unwrap();
     assert_eq!(backup_files(&dir), 0);
 
-    vault.apply_action(&revise(&p, "two", "2")).await.unwrap();
+    vault
+        .apply_action(&revise(&p, "two", "2"), "kimun")
+        .await
+        .unwrap();
 
     assert_eq!(vault.get_note_text(&p).await.unwrap(), "one 2 three\n");
     assert!(backup_files(&dir) >= 1);
@@ -366,7 +415,7 @@ async fn revise_with_a_missing_span_fails_and_writes_nothing() {
     let p = VaultPath::new("page.md");
     vault.create_note(&p, "one two\n").await.unwrap();
     let err = vault
-        .apply_action(&revise(&p, "zzz", "x"))
+        .apply_action(&revise(&p, "zzz", "x"), "kimun")
         .await
         .unwrap_err();
     assert!(
@@ -382,7 +431,7 @@ async fn revise_with_a_span_that_appears_twice_fails_and_writes_nothing() {
     let p = VaultPath::new("page.md");
     vault.create_note(&p, "ab ab\n").await.unwrap();
     let err = vault
-        .apply_action(&revise(&p, "ab", "x"))
+        .apply_action(&revise(&p, "ab", "x"), "kimun")
         .await
         .unwrap_err();
     assert!(
@@ -398,7 +447,7 @@ async fn revise_of_a_page_in_the_sources_folder_is_refused() {
     let p = VaultPath::new("/sources/a.md");
     vault.create_note(&p, "one two\n").await.unwrap();
     let err = vault
-        .apply_action(&revise(&p, "two", "2"))
+        .apply_action(&revise(&p, "two", "2"), "kimun")
         .await
         .unwrap_err();
     assert!(matches!(err, VaultError::SourceProtected { .. }), "{err:?}");
@@ -412,7 +461,7 @@ async fn revise_that_would_break_the_frontmatter_is_refused() {
     let text = "---\nsummary: ok\n---\nBody\n";
     vault.create_note(&p, text).await.unwrap();
     let err = vault
-        .apply_action(&revise(&p, "summary: ok", "summary: A: b"))
+        .apply_action(&revise(&p, "summary: ok", "summary: A: b"), "kimun")
         .await
         .unwrap_err();
     match err {
@@ -436,7 +485,7 @@ async fn revise_of_a_note_whose_frontmatter_already_does_not_parse_is_not_blocke
         .await
         .unwrap();
     vault
-        .apply_action(&revise(&p, "summary: A: b", "summary: \"A: b\""))
+        .apply_action(&revise(&p, "summary: A: b", "summary: \"A: b\""), "kimun")
         .await
         .unwrap();
     assert!(vault
@@ -457,7 +506,10 @@ async fn a_revise_matches_a_line_whose_link_the_model_saw_without_brackets() {
     let seen = raw.replace("[[hive-health]]", "hive-health");
     let new = "Varroa mites are counted with a sugar roll. See [[hive-health]].";
 
-    vault.apply_action(&revise(&p, &seen, new)).await.unwrap();
+    vault
+        .apply_action(&revise(&p, &seen, new), "kimun")
+        .await
+        .unwrap();
 
     assert_eq!(
         vault.get_note_text(&p).await.unwrap(),
@@ -474,11 +526,14 @@ async fn a_revise_matches_a_list_item_the_model_saw_with_the_index_bullet() {
     vault.create_note(&p, text).await.unwrap();
 
     vault
-        .apply_action(&revise(
-            &p,
-            "* See hive-health for details",
-            "- See [[hive-health]] for all details",
-        ))
+        .apply_action(
+            &revise(
+                &p,
+                "* See hive-health for details",
+                "- See [[hive-health]] for all details",
+            ),
+            "kimun",
+        )
         .await
         .unwrap();
 
@@ -497,7 +552,7 @@ async fn a_rendered_match_whose_raw_text_also_sits_elsewhere_fails_and_writes_no
     let text = "---\nsummary: \"see [[a]] now\"\n---\nsee [[a]] now\n";
     vault.create_note(&p, text).await.unwrap();
     let err = vault
-        .apply_action(&revise(&p, "see a now", "x"))
+        .apply_action(&revise(&p, "see a now", "x"), "kimun")
         .await
         .unwrap_err();
     assert!(
@@ -514,7 +569,7 @@ async fn a_rendered_match_in_two_places_fails_and_writes_nothing() {
     let text = "See [[a]] now\n\nSee [a](a.md) now\n";
     vault.create_note(&p, text).await.unwrap();
     let err = vault
-        .apply_action(&revise(&p, "See a now", "x"))
+        .apply_action(&revise(&p, "See a now", "x"), "kimun")
         .await
         .unwrap_err();
     assert!(
@@ -531,7 +586,10 @@ async fn a_rendered_match_only_in_the_properties_block_or_across_lines_fails() {
     let text = "---\nsummary: \"see [[a]] now\"\n---\nfirst [[b]]\nsecond\n";
     vault.create_note(&p, text).await.unwrap();
     for old in ["see a now", "b\nsecond", "b second"] {
-        let err = vault.apply_action(&revise(&p, old, "x")).await.unwrap_err();
+        let err = vault
+            .apply_action(&revise(&p, old, "x"), "kimun")
+            .await
+            .unwrap_err();
         assert!(
             matches!(err, VaultError::ReplaceTextNotFound { .. }),
             "{old:?}: {err:?}"
@@ -551,7 +609,7 @@ async fn an_exact_match_does_not_use_the_rendered_match() {
         .unwrap();
 
     vault
-        .apply_action(&revise(&p, "see a now", "changed"))
+        .apply_action(&revise(&p, "see a now", "changed"), "kimun")
         .await
         .unwrap();
 
@@ -571,7 +629,7 @@ async fn a_fallback_revise_still_refuses_a_change_that_breaks_the_properties_blo
     let text = "---\ntitle: see [[a]]: b\nmore\n";
     vault.create_note(&p, text).await.unwrap();
     let err = vault
-        .apply_action(&revise(&p, "see a: b", "see a: b\n---"))
+        .apply_action(&revise(&p, "see a: b", "see a: b\n---"), "kimun")
         .await
         .unwrap_err();
     assert!(
@@ -593,7 +651,7 @@ async fn stamp_sources_stamps_an_unstamped_source_and_skips_a_stamped_one() {
         .unwrap();
 
     vault
-        .apply_action(&VaultAction::StampSources)
+        .apply_action(&VaultAction::StampSources, "kimun")
         .await
         .unwrap();
 
@@ -617,7 +675,7 @@ async fn stamp_sources_stamps_an_unstamped_source_and_skips_a_stamped_one() {
 async fn stamp_sources_without_a_wiki_fails() {
     let (_d, vault) = vault_with(false, false).await;
     let err = vault
-        .apply_action(&VaultAction::StampSources)
+        .apply_action(&VaultAction::StampSources, "kimun")
         .await
         .unwrap_err();
     assert!(matches!(err, VaultError::WikiNotDeclared), "{err:?}");
@@ -650,7 +708,10 @@ async fn note_with(text: &str) -> (TempDir, NoteVault, VaultPath) {
 #[tokio::test]
 async fn add_to_list_creates_a_one_item_list_for_a_missing_key() {
     let (_d, vault, p) = note_with("---\ntitle: T\n---\nbody\n").await;
-    vault.apply_action(&add(&p, "sources", "a")).await.unwrap();
+    vault
+        .apply_action(&add(&p, "sources", "a"), "kimun")
+        .await
+        .unwrap();
     assert_eq!(
         vault.get_property(&p, "sources").await.unwrap(),
         list(&["a"])
@@ -660,7 +721,10 @@ async fn add_to_list_creates_a_one_item_list_for_a_missing_key() {
 #[tokio::test]
 async fn add_to_list_fills_a_key_with_no_value() {
     let (_d, vault, p) = note_with("---\nsources:\n---\nbody\n").await;
-    vault.apply_action(&add(&p, "sources", "a")).await.unwrap();
+    vault
+        .apply_action(&add(&p, "sources", "a"), "kimun")
+        .await
+        .unwrap();
     assert_eq!(
         vault.get_property(&p, "sources").await.unwrap(),
         list(&["a"])
@@ -670,7 +734,10 @@ async fn add_to_list_fills_a_key_with_no_value() {
 #[tokio::test]
 async fn add_to_list_appends_to_a_list() {
     let (_d, vault, p) = note_with("---\nsources:\n  - a\n  - b\n---\nbody\n").await;
-    vault.apply_action(&add(&p, "Sources", "c")).await.unwrap();
+    vault
+        .apply_action(&add(&p, "Sources", "c"), "kimun")
+        .await
+        .unwrap();
     assert_eq!(
         vault.get_property(&p, "sources").await.unwrap(),
         list(&["a", "b", "c"])
@@ -681,7 +748,7 @@ async fn add_to_list_appends_to_a_list() {
 async fn add_to_list_turns_a_text_value_into_a_list() {
     let (_d, vault, p) = note_with("---\nsources: old\n---\nbody\n").await;
     vault
-        .apply_action(&add(&p, "sources", "new"))
+        .apply_action(&add(&p, "sources", "new"), "kimun")
         .await
         .unwrap();
     assert_eq!(
@@ -695,7 +762,7 @@ async fn add_to_list_refuses_a_number_a_bool_and_a_date() {
     for value in ["3", "true", "2024-01-02"] {
         let text = format!("---\nk: {value}\n---\nbody\n");
         let (_d, vault, p) = note_with(&text).await;
-        let res = vault.apply_action(&add(&p, "k", "x")).await;
+        let res = vault.apply_action(&add(&p, "k", "x"), "kimun").await;
         assert!(
             matches!(res, Err(VaultError::InvalidProperty { .. })),
             "{value}: {res:?}"
@@ -716,7 +783,7 @@ async fn add_to_list_skips_an_item_already_there_ignoring_case_and_spaces() {
         .unwrap();
     assert!(!changed);
     vault
-        .apply_action(&add(&p, "sources", "ALPHA"))
+        .apply_action(&add(&p, "sources", "ALPHA"), "kimun")
         .await
         .unwrap();
     assert_eq!(vault.get_note_text(&p).await.unwrap(), text);
@@ -727,7 +794,7 @@ async fn add_to_list_skips_an_item_already_there_ignoring_case_and_spaces() {
 async fn add_to_list_writes_a_wikilink_item_in_quotes() {
     let (_d, vault, p) = note_with("---\nsources:\n  - a\n---\nbody\n").await;
     vault
-        .apply_action(&add(&p, "sources", "[[name]]"))
+        .apply_action(&add(&p, "sources", "[[name]]"), "kimun")
         .await
         .unwrap();
     let got = vault.get_property(&p, "sources").await.unwrap();
@@ -746,7 +813,7 @@ async fn add_to_list_refuses_an_empty_item_and_a_line_break() {
     let text = "---\nsources: []\n---\nbody\n";
     let (_d, vault, p) = note_with(text).await;
     for item in ["", "   ", "a\nb"] {
-        let res = vault.apply_action(&add(&p, "sources", item)).await;
+        let res = vault.apply_action(&add(&p, "sources", item), "kimun").await;
         assert!(
             matches!(res, Err(VaultError::InvalidProperty { .. })),
             "{item:?}: {res:?}"
@@ -764,7 +831,7 @@ async fn add_to_list_refuses_a_page_in_the_sources_folder() {
 async fn add_to_list_refuses_a_block_that_does_not_parse() {
     let text = "---\nsources: [unclosed\n  bad: : :\n---\nbody\n";
     let (_d, vault, p) = note_with(text).await;
-    let res = vault.apply_action(&add(&p, "sources", "a")).await;
+    let res = vault.apply_action(&add(&p, "sources", "a"), "kimun").await;
     assert!(
         matches!(
             res,
@@ -780,12 +847,27 @@ async fn add_to_list_refuses_a_block_that_does_not_parse() {
 #[tokio::test]
 async fn add_to_list_gives_a_note_without_a_block_a_new_one() {
     let (_d, vault, p) = note_with("just body\n").await;
-    vault.apply_action(&add(&p, "sources", "a")).await.unwrap();
+    vault
+        .apply_action(&add(&p, "sources", "a"), "kimun")
+        .await
+        .unwrap();
     assert_eq!(
         vault.get_property(&p, "sources").await.unwrap(),
         list(&["a"])
     );
+    // A wiki page gets YAML, the only format `wiki check` reads.
     let text = vault.get_note_text(&p).await.unwrap();
+    assert!(text.starts_with("---\n"), "{text}");
+    assert!(text.ends_with("just body\n"), "{text}");
+
+    // A note outside the wiki keeps the TOML default.
+    let plain = VaultPath::new("/notes/plain.md");
+    vault.create_note(&plain, "just body\n").await.unwrap();
+    vault
+        .apply_action(&add(&plain, "sources", "a"), "kimun")
+        .await
+        .unwrap();
+    let text = vault.get_note_text(&plain).await.unwrap();
     assert!(text.starts_with("+++\n"), "{text}");
     assert!(text.ends_with("just body\n"), "{text}");
 }
@@ -794,7 +876,9 @@ async fn add_to_list_gives_a_note_without_a_block_a_new_one() {
 async fn add_to_list_refuses_a_list_with_an_unquoted_link_item_and_keeps_the_file() {
     let text = "---\nsources:\n  - [[a]]\n---\nbody\n";
     let (_d, vault, p) = note_with(text).await;
-    let res = vault.apply_action(&add(&p, "sources", "[[b]]")).await;
+    let res = vault
+        .apply_action(&add(&p, "sources", "[[b]]"), "kimun")
+        .await;
     match res {
         Err(VaultError::InvalidProperty { message, .. }) => {
             assert!(message.contains("\"[[name]]\""), "{message}")
@@ -807,7 +891,10 @@ async fn add_to_list_refuses_a_list_with_an_unquoted_link_item_and_keeps_the_fil
 #[tokio::test]
 async fn add_to_list_appends_inside_a_toml_block_and_keeps_it_toml() {
     let (_d, vault, p) = note_with("+++\nsources = [\"a\"]\n+++\nbody\n").await;
-    vault.apply_action(&add(&p, "sources", "b")).await.unwrap();
+    vault
+        .apply_action(&add(&p, "sources", "b"), "kimun")
+        .await
+        .unwrap();
     assert_eq!(
         vault.get_property(&p, "sources").await.unwrap(),
         list(&["a", "b"])
@@ -823,7 +910,7 @@ async fn add_to_list_skips_a_text_value_equal_to_the_item() {
     let (d, vault, p) = note_with(text).await;
     let before = backup_files(&d);
     vault
-        .apply_action(&add(&p, "sources", "  aLPHA "))
+        .apply_action(&add(&p, "sources", "  aLPHA "), "kimun")
         .await
         .unwrap();
     assert_eq!(vault.get_note_text(&p).await.unwrap(), text);

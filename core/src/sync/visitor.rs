@@ -2,7 +2,10 @@ use crate::system::SystemPath;
 use std::{
     collections::HashMap,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
 };
 
 use futures_channel::mpsc::UnboundedSender as Sender;
@@ -23,6 +26,9 @@ struct NoteListVisitor {
     notes_to_delete: Arc<Mutex<HashMap<VaultPath, (NoteEntryData, NoteContentData)>>>,
     notes_to_modify: Arc<Mutex<Vec<(NoteEntryData, String)>>>,
     notes_to_add: Arc<Mutex<Vec<(NoteEntryData, String)>>>,
+    /// Set when the walk could not read a folder or a note, so some notes
+    /// in scope may be missing from the result.
+    read_errors: Arc<AtomicBool>,
     sender: Option<Sender<SearchResult>>,
 }
 
@@ -94,6 +100,7 @@ impl NoteListVisitor {
                         Some(new_content)
                     }
                     Err(e) => {
+                        self.read_errors.store(true, Ordering::Relaxed);
                         warn!(
                             "Could not read note {}: {}; keeping its index entry",
                             data.path, e
@@ -117,6 +124,7 @@ impl NoteListVisitor {
                     Some(content)
                 }
                 Err(e) => {
+                    self.read_errors.store(true, Ordering::Relaxed);
                     warn!("Could not read new note {}: {}; skipping", data.path, e);
                     None
                 }
@@ -132,11 +140,15 @@ impl ParallelVisitor for NoteListVisitor {
                 let os_path = dir.path();
                 match VaultEntry::from_path_sync(&self.workspace_path, os_path) {
                     Ok(entry) => self.verify_cache(&entry, os_path),
-                    Err(e) => error!("{}", e),
+                    Err(e) => {
+                        self.read_errors.store(true, Ordering::Relaxed);
+                        error!("{}", e);
+                    }
                 }
                 ignore::WalkState::Continue
             }
             Err(e) => {
+                self.read_errors.store(true, Ordering::Relaxed);
                 error!("{}", e);
                 ignore::WalkState::Continue
             }
@@ -150,6 +162,9 @@ pub struct NoteListVisitorBuilder {
     notes_to_delete: Arc<Mutex<HashMap<VaultPath, (NoteEntryData, NoteContentData)>>>,
     notes_to_modify: Arc<Mutex<Vec<(NoteEntryData, String)>>>,
     notes_to_add: Arc<Mutex<Vec<(NoteEntryData, String)>>>,
+    /// Set when the walk could not read a folder or a note, so some notes
+    /// in scope may be missing from the result.
+    read_errors: Arc<AtomicBool>,
     sender: Option<Sender<SearchResult>>,
 }
 
@@ -174,8 +189,15 @@ impl NoteListVisitorBuilder {
             notes_to_delete: Arc::new(Mutex::new(notes_to_delete)),
             notes_to_modify: Arc::new(Mutex::new(Vec::new())),
             notes_to_add: Arc::new(Mutex::new(Vec::new())),
+            read_errors: Arc::new(AtomicBool::new(false)),
             sender,
         }
+    }
+
+    /// True when the walk could not read a folder or a note. Call it after
+    /// the walker has finished.
+    pub fn had_read_errors(&self) -> bool {
+        self.read_errors.load(Ordering::Relaxed)
     }
 
     /// Consumes the builder and returns the accumulated [`IndexDiff`]. Must be
@@ -187,6 +209,7 @@ impl NoteListVisitorBuilder {
             to_delete: take_arc_mutex(self.notes_to_delete).into_keys().collect(),
             to_add: take_arc_mutex(self.notes_to_add),
             to_modify: take_arc_mutex(self.notes_to_modify),
+            cards: Vec::new(),
         }
     }
 
@@ -233,6 +256,7 @@ impl<'s> ParallelVisitorBuilder<'s> for NoteListVisitorBuilder {
             notes_to_delete: self.notes_to_delete.clone(),
             notes_to_modify: self.notes_to_modify.clone(),
             notes_to_add: self.notes_to_add.clone(),
+            read_errors: self.read_errors.clone(),
             sender: self.sender.clone(),
         })
     }

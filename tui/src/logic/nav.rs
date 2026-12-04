@@ -6,7 +6,6 @@
 pub enum DrawerView {
     Files,
     Find,
-    Semantic,
     Ask,
     Tags,
     Links,
@@ -20,7 +19,6 @@ impl DrawerView {
         match self {
             DrawerView::Files => "FILES",
             DrawerView::Find => "FIND",
-            DrawerView::Semantic => "SEMANTIC",
             DrawerView::Ask => "ASK",
             DrawerView::Tags => "TAGS",
             DrawerView::Links => "LINKS",
@@ -30,10 +28,9 @@ impl DrawerView {
     }
 
     /// Every view, in rail order (top to bottom; CFG last).
-    pub const ALL: [DrawerView; 8] = [
+    pub const ALL: [DrawerView; 7] = [
         DrawerView::Files,
         DrawerView::Find,
-        DrawerView::Semantic,
         DrawerView::Ask,
         DrawerView::Tags,
         DrawerView::Links,
@@ -48,7 +45,6 @@ impl DrawerView {
         match self {
             DrawerView::Files => "files",
             DrawerView::Find => "find",
-            DrawerView::Semantic => "semantic",
             DrawerView::Ask => "ask",
             DrawerView::Tags => "tags",
             DrawerView::Links => "links",

@@ -2329,7 +2329,7 @@ pub(crate) fn label_query(label: &str) -> String {
 }
 
 impl Workspace {
-    /// Listen to `preview` (the search browser's, FIND's, SEM's, or the
+    /// Listen to `preview` (the search browser's, FIND's, or the
     /// Source reader's): "Always load from" on one of its placeholders
     /// writes the host to the allowed hosts, then loads the image there.
     pub(crate) fn watch_preview(

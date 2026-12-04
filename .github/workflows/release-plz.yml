@@ -9,7 +9,6 @@ on:
       - '**.md'
       - 'install.sh'
       - 'install.ps1'
-      - 'install-server.sh'
 
 jobs:
   release-plz-release:

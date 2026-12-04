@@ -1,5 +1,5 @@
 //! The **drawer list** (M7a G1): the one list component behind the
-//! drawer views — LINKS, OUTLINE, TAGS, FIND, SEM and the Sources view.
+//! drawer views — LINKS, OUTLINE, TAGS, FIND and the Sources view.
 //! A view hands it rows (a [`RowSource`] loaded off the UI thread, or rows it
 //! already has) and says what to show when there are none; the list draws
 //! them and turns keys and clicks into selection and [`DrawerListEvent`]s.
@@ -36,8 +36,8 @@
 //! hover). It is a zone laid over the row's right end, flush with it and
 //! as tall as the row, set off by a thin divider: no row gives up width for
 //! it, and nothing moves when it appears. It covers the right end of every
-//! line, so a row keeps nothing there that only it shows (SEM's and the
-//! Sources view's score sit beside the title instead).
+//! line, so a row keeps nothing there that only it shows (the Sources
+//! view's score sits beside the title instead).
 //! A click on it selects the row and emits [`DrawerListEvent::Verb`] with
 //! [`EXPAND`], and never reaches the row's own click: no activation, no
 //! second select, and a press on the row right after it is not taken for a
@@ -280,7 +280,7 @@ impl<R: DrawerRow> DrawerList<R> {
     }
 
     /// [`Self::spawn`], the list set up by `configure` first (its click
-    /// policy, its loading text).
+    /// policy).
     pub(crate) fn spawn_with<W: 'static>(
         id: &'static str,
         label: &'static str,
@@ -319,23 +319,6 @@ impl<R: DrawerRow> DrawerList<R> {
     pub(crate) fn with_click_policy(mut self, policy: ClickPolicy) -> Self {
         self.click = policy;
         self
-    }
-
-    /// Say `text` instead of "Loading…" while rows are on their way (a
-    /// server search says "Searching…").
-    pub(crate) fn with_loading_text(mut self, text: impl Into<SharedString>) -> Self {
-        self.loading = text.into();
-        self
-    }
-
-    /// Say `text` when the list shows no row, from now on (until the next
-    /// load names its own).
-    pub(crate) fn set_empty(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
-        let text = text.into();
-        if self.empty != text {
-            self.empty = text;
-            cx.notify();
-        }
     }
 
     /// List what `source` loads (off the UI thread); `empty` is what the
@@ -461,6 +444,12 @@ impl<R: DrawerRow> DrawerList<R> {
     #[cfg(test)]
     pub(crate) fn empty_text(&self) -> &str {
         &self.empty
+    }
+
+    /// Why the current load listed nothing, when its source failed.
+    #[cfg(test)]
+    pub(crate) fn load_error(&self) -> Option<&str> {
+        self.core.as_ref().and_then(ListCore::load_error)
     }
 
     /// How many rows are shown.
@@ -733,16 +722,25 @@ impl<R: DrawerRow> Render for DrawerList<R> {
             .size_full()
             .into_any_element()
         } else {
-            let text = if loading {
-                self.loading.clone()
-            } else {
-                self.empty.clone()
+            let t = theme::current(cx);
+            // A failed load says why (a broken `.kimun/synonyms.toml`), not
+            // the empty-list text.
+            let failed = self
+                .core
+                .as_ref()
+                .and_then(ListCore::load_error)
+                .filter(|_| !loading)
+                .map(|reason| SharedString::from(reason.to_string()));
+            let (text, color) = match failed {
+                Some(reason) => (reason, theme::error(&t)),
+                None if loading => (self.loading.clone(), theme::muted(&t)),
+                None => (self.empty.clone(), theme::muted(&t)),
             };
             div()
                 .px_3()
                 .py_2()
                 .text_sm()
-                .text_color(theme::muted(&theme::current(cx)))
+                .text_color(color)
                 .child(text)
                 .into_any_element()
         };

@@ -16,7 +16,7 @@
 //!
 //! - **Followed.** A rename or move of the note, or of a folder holding it:
 //!   the session retargets to where the note went (the same place under the
-//!   new folder, `file_ops::relocated`) and reloads it clean from there (a
+//!   new folder, `VaultPath::relocated`) and reloads it clean from there (a
 //!   note rename may rewrite its self-links). The editor stays; the Footer,
 //!   the FILES marker and the counts follow. Every group holding the note
 //!   follows it, in any tab (ADR-0058).
@@ -37,7 +37,7 @@
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::{App, AppContext as _, ClickEvent, Context, ParentElement as _, Window};
 use kimun_core::nfs::VaultPath;
-use kimun_notes::logic::file_ops::{self, path_at_or_below, relocated};
+use kimun_notes::logic::file_ops::{self, MoveReport};
 use kimun_notes::logic::layout_tree::GroupId;
 use kimun_notes::logic::message::FileOp;
 use kimun_notes::logic::nav::DrawerView;
@@ -84,10 +84,13 @@ impl FileOpRequest {
         }
     }
 
-    /// Run it through core.
-    async fn run(self, vault: &kimun_core::NoteVault) -> Result<FileOp, String> {
+    /// Run it through core. A rename or move that changed the wiki
+    /// declaration comes back with the notice to flash.
+    async fn run(self, vault: &kimun_core::NoteVault) -> Result<MoveReport, String> {
         match self {
-            FileOpRequest::Delete(path) => file_ops::delete(vault, &path).await,
+            FileOpRequest::Delete(path) => {
+                file_ops::delete(vault, &path).await.map(|op| (op, None))
+            }
             FileOpRequest::Rename { from, to } => file_ops::rename(vault, &from, &to).await,
             FileOpRequest::Move { from, to } => file_ops::move_entry(vault, &from, &to).await,
         }
@@ -458,17 +461,24 @@ impl Workspace {
 
     /// Core ran the operation. On success the dialog closes, the history
     /// and FILES follow, and every open note is followed, discarded or left
-    /// alone (module docs). Returns the reads of the notes followed to new
-    /// paths: the operation is not over until they land.
+    /// alone (module docs). A changed wiki declaration flashes its notice.
+    /// Returns the reads of the notes followed to new paths: the operation
+    /// is not over until they land.
     fn file_op_finished(
         &mut self,
-        result: Result<FileOp, String>,
+        result: Result<MoveReport, String>,
         touched: Vec<GroupId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Vec<(GroupId, ReadRequest)> {
         let op = match result {
-            Ok(op) => op,
+            Ok((op, notice)) => {
+                // The wiki declaration followed the rename or move.
+                if let Some(notice) = notice {
+                    self.flash(notice, cx);
+                }
+                op
+            }
             Err(error) => {
                 self.file_op_failed(error, &touched, window, cx);
                 return Vec::new();
@@ -540,7 +550,7 @@ impl Workspace {
     }
 
     /// The notes at or below `from` were renamed or moved to `to`: every
-    /// group holding one follows it to where it went ([`relocated`]) once
+    /// group holding one follows it to where it went (`VaultPath::relocated`) once
     /// its read lands ([`Self::file_op_retargeted`]). Returns those reads;
     /// no group changes until then. A background save still aimed at the
     /// old path is aborted.
@@ -559,11 +569,7 @@ impl Workspace {
             let Some(host) = self.host_in_mut(group) else {
                 continue;
             };
-            let Some(new) = host
-                .note
-                .as_ref()
-                .and_then(|note| relocated(note, from, to))
-            else {
+            let Some(new) = host.note.as_ref().and_then(|note| note.relocated(from, to)) else {
                 continue;
             };
             let at = host.session.path().clone();
@@ -585,7 +591,7 @@ impl Workspace {
     pub(crate) fn note_deleted(&mut self, path: &VaultPath, cx: &mut Context<Self>) -> bool {
         self.forget_note_menu_under(path, cx);
         self.forget_link_menu_under(path, cx);
-        self.empty_groups_where(|note| path_at_or_below(note, path), cx)
+        self.empty_groups_where(|note| note.is_at_or_below(path), cx)
     }
 
     /// Empty every group whose note matches `gone` ([`Self::empty_group`]);
@@ -631,12 +637,14 @@ impl Workspace {
     /// The window became active again. The app watches no files, so what
     /// changed on disk meanwhile (an image saved or rewritten from outside
     /// the app) is read now: every open note's editor lists the vault's
-    /// attachments again and asks again for the **Inline image**s on screen.
+    /// attachments again and asks again for the **Inline image**s on screen,
+    /// and `llm.toml` is read again for Ask (`kimun llm set` in a terminal).
     pub(super) fn window_activated(&mut self, cx: &mut Context<Self>) {
         for state in self.groups.values() {
             state.editor.update(cx, |view, cx| view.refresh_images(cx));
         }
         self.relist_shared_images(cx);
+        self.refresh_ask(cx);
     }
 
     /// The shared attachment list of the read-only views is listed again,

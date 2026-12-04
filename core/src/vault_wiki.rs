@@ -1,20 +1,35 @@
 //! Wiki mode on [`NoteVault`]. This file reads the declaration in
-//! `.kimun/wiki.toml`. It also holds the four wiki operations: init, stamp,
-//! catalogue and check. The public types and pure helpers are in `wiki.rs`.
+//! `.kimun/wiki.toml`. It holds the wiki operations: init and configure,
+//! save and stamp of sources, the catalogue, the check with its page rules,
+//! and the page edits that Ask and the MCP tools make (cite a source, add a
+//! log entry, set `generated`). It also lists the wiki pages and the notes
+//! and files under a folder for the other wiki modules.
+//!
+//! The other wiki code lives next to it. The public types and pure helpers
+//! are in `wiki.rs`, and the OKF page model is in `wiki_okf.rs`. The index
+//! notes are in `vault_wiki_index.rs`, the regroup is in `vault_regroup.rs`,
+//! and what a move changes in a wiki is in `vault_wiki_moves.rs`.
 
 use std::collections::{BTreeMap, HashSet};
 
 use crate::error::{FSError, VaultError};
-use crate::nfs::wiki_declaration::{self, PROP_SOURCES, PROP_SUMMARY, PROP_TYPE, PROP_UPDATED};
-use crate::nfs::{self, VaultPath};
-use crate::note::properties::NoteProperties;
-use crate::note::property_keys_match;
-use crate::note::{
-    FrontmatterFormat, LinkType, NoteDetails, NoteTarget, PropertyEntry, PropertyValue,
+use crate::nfs::wiki_declaration::{
+    self, PROP_DESCRIPTION, PROP_GENERATED, PROP_SOURCES, PROP_TYPE, WIKI_DECLARATION_LABEL,
 };
+use crate::nfs::{self, VaultPath};
+use crate::note::content_extractor::wikilink_targets;
+use crate::note::properties::{FrontmatterError, NoteProperties, YamlNode};
+use crate::note::property_keys_match;
+use crate::note::{FrontmatterFormat, LinkType, NoteDetails, PropertyEntry, PropertyValue};
 use crate::wiki::{
-    body_hash, clip_title, is_stale, log_template, schema_template, source_slug, with_heading,
-    CATALOGUE_CAP, CATALOGUE_SUMMARY_CHARS, OVERVIEW_SAMPLE_TITLES, SOURCE_URL,
+    body_hash, clip_title, cut_text, group_folder_of, is_group_page, is_wiki_page_of, log_template,
+    schema_template, source_slug, with_heading, with_log_entry, CATALOGUE_CAP,
+    CATALOGUE_DESCRIPTION_CHARS, OVERVIEW_SAMPLE_TITLES, SOURCE_URL,
+};
+use crate::wiki_okf::{
+    generated_node, has_uri_scheme, is_reserved_note, is_stale, okf_link_path, page_title,
+    read_generated, read_sources, resolve_resource, source_id, value_of, GeneratedAt, INDEX_NOTE,
+    LOG_NOTE,
 };
 use crate::{
     Catalogue, CatalogueEntry, CatalogueGroup, CatalogueView, LinkResolution, NoteVault,
@@ -24,7 +39,6 @@ use crate::{
 };
 
 const CONTENT_HASH: &str = "content_hash";
-const DECLARATION_LABEL: &str = ".kimun/wiki.toml";
 const INGESTED_AT: &str = "ingested_at";
 const CONTENT_TYPE: &str = "content_type";
 
@@ -47,17 +61,30 @@ impl NoteVault {
         Ok(declaration)
     }
 
-    /// Sets up a wiki. It never overwrites. When a declaration exists, it
+    /// Sets up a wiki. It never overwrites a note it did not generate, with
+    /// one exception: it rewrites the index notes, the root `index.md` too,
+    /// and backs up each existing one first. When a declaration exists, it
     /// keeps it, ignores `options`, and creates only the folders and notes the
     /// declaration names that are missing. Otherwise it checks the new
     /// declaration, writes it, and creates the two folders, the schema note
-    /// and the log note.
+    /// and the log note. Either way it then writes the index notes, so a new
+    /// wiki starts with its root `index.md`.
     pub async fn wiki_init(&self, options: WikiInitOptions) -> Result<WikiInitReport, VaultError> {
+        self.wiki_init_on(options, chrono::Local::now().date_naive())
+            .await
+    }
+
+    /// [`Self::wiki_init`] with `today` as the day in the new log note.
+    pub(crate) async fn wiki_init_on(
+        &self,
+        options: WikiInitOptions,
+        today: chrono::NaiveDate,
+    ) -> Result<WikiInitReport, VaultError> {
         let mut report = WikiInitReport::default();
         let declaration = match self.wiki_declaration().await? {
             Some(d) => {
                 report.entries.push(WikiInitEntry {
-                    what: DECLARATION_LABEL.to_string(),
+                    what: WIKI_DECLARATION_LABEL.to_string(),
                     created: false,
                 });
                 d
@@ -71,13 +98,14 @@ impl NoteVault {
                 d.validate().map_err(invalid)?;
                 wiki_declaration::write_wiki_declaration(self.workspace_path(), &d).await?;
                 report.entries.push(WikiInitEntry {
-                    what: DECLARATION_LABEL.to_string(),
+                    what: WIKI_DECLARATION_LABEL.to_string(),
                     created: true,
                 });
                 d
             }
         };
-        self.ensure_wiki_layout(&declaration, &mut report).await?;
+        self.ensure_wiki_layout(&declaration, today, &mut report)
+            .await?;
         Ok(report)
     }
 
@@ -86,8 +114,9 @@ impl NoteVault {
     /// checks the declaration, cleans the property list, creates the folders
     /// and notes that are missing, and writes `.kimun/wiki.toml` last. It
     /// never reads the old file, so a broken file can be replaced. It never
-    /// moves, renames or deletes a folder or a note. When a step fails, the
-    /// old file is not changed.
+    /// moves, renames or deletes a folder or a note, except that it rewrites
+    /// the index notes as [`Self::wiki_init`] does, with a backup of each
+    /// existing one. When a step fails, the old file is not changed.
     pub async fn wiki_configure(
         &self,
         declaration: WikiDeclaration,
@@ -106,20 +135,25 @@ impl NoteVault {
         declaration.required_properties = properties;
         declaration.validate().map_err(invalid)?;
         let mut report = WikiInitReport::default();
-        self.ensure_wiki_layout(&declaration, &mut report).await?;
+        let today = chrono::Local::now().date_naive();
+        self.ensure_wiki_layout(&declaration, today, &mut report)
+            .await?;
         wiki_declaration::write_wiki_declaration(self.workspace_path(), &declaration).await?;
         Ok(report)
     }
 
     /// Creates the sources and wiki folders and the schema and log notes
     /// that are missing, and adds one report entry for each. It keeps what
-    /// exists. `create_note` makes the parent folder of a note.
+    /// exists. `create_note` makes the parent folder of a note. Then it
+    /// writes the index notes and adds one entry for the root index.
     async fn ensure_wiki_layout(
         &self,
         declaration: &WikiDeclaration,
+        today: chrono::NaiveDate,
         report: &mut WikiInitReport,
     ) -> Result<(), VaultError> {
-        for folder in [declaration.sources_path(), declaration.wiki_path()] {
+        // The wiki folder first: the sources folder may sit inside it.
+        for folder in [declaration.wiki_path(), declaration.sources_path()] {
             let created = match self.create_directory(&folder).await {
                 Ok(_) => true,
                 // A plain file in the way also reads as "exists". It is not a
@@ -138,7 +172,7 @@ impl NoteVault {
         }
         let notes = [
             (declaration.schema_path(), schema_template(declaration)),
-            (declaration.log_path(), log_template()),
+            (declaration.log_path(), log_template(today)),
         ];
         for (path, text) in notes {
             let created = match self.create_note(&path, text).await {
@@ -151,6 +185,15 @@ impl NoteVault {
                 created,
             });
         }
+        // The root index makes the new wiki a conformant OKF bundle at once.
+        let index = self.write_index_notes(declaration, true).await?;
+        let root = declaration
+            .wiki_path()
+            .append(&VaultPath::note_path_from(INDEX_NOTE));
+        report.entries.push(WikiInitEntry {
+            created: index.written.iter().any(|p| p.is_like(&root)),
+            what: format!("note {root}"),
+        });
         Ok(())
     }
 
@@ -217,9 +260,10 @@ impl NoteVault {
     /// that already have a `content_hash` are left alone. A source whose
     /// frontmatter does not parse is left alone and listed in `skipped`.
     pub async fn wiki_stamp(&self) -> Result<StampReport, VaultError> {
-        // The local day, not the UTC day. An agent writes `updated` with the
-        // local date. A UTC date can be one day ahead in the evening west of
-        // UTC, and then every page that cites the source looks stale.
+        // The local day, not the UTC day. The stale page rule compares
+        // `ingested_at` with the local day of each page's `generated.at`. A
+        // UTC date can be one day ahead in the evening west of UTC, and then
+        // every page that cites the source looks stale.
         self.wiki_stamp_on(chrono::Local::now().date_naive()).await
     }
 
@@ -250,6 +294,8 @@ impl NoteVault {
                 }),
             }
         }
+        // Stamping changes sources only, so the refresh writes nothing.
+        self.wiki_refresh_index(&report.stamped).await?;
         Ok(report)
     }
 
@@ -288,7 +334,7 @@ impl NoteVault {
             let (title, properties) = self.title_and_properties(&path).await?;
             entries.push(CatalogueEntry {
                 title,
-                summary: text_property(&properties, PROP_SUMMARY),
+                description: text_property(&properties, PROP_DESCRIPTION),
                 page_type: text_property(&properties, PROP_TYPE),
                 group,
                 path,
@@ -318,13 +364,13 @@ impl NoteVault {
         let mut groups = Vec::new();
         for (folder, members) in folders {
             let group_page = group_pages.remove(&folder);
-            let mut summary = None;
+            let mut description = None;
             if let Some(page) = &group_page {
                 let (_, properties) = self.title_and_properties(page).await?;
-                summary = text_property(&properties, PROP_SUMMARY);
+                description = text_property(&properties, PROP_DESCRIPTION);
             }
             let mut sample_titles = Vec::new();
-            if summary.is_none() {
+            if description.is_none() {
                 for page in members.iter().take(OVERVIEW_SAMPLE_TITLES) {
                     sample_titles.push(self.title_and_properties(page).await?.0);
                 }
@@ -332,7 +378,7 @@ impl NoteVault {
             groups.push(CatalogueGroup {
                 folder,
                 group_page,
-                summary,
+                description,
                 pages: members.len(),
                 sample_titles,
             });
@@ -341,34 +387,38 @@ impl NoteVault {
     }
 
     /// The title of a note and its frontmatter properties.
-    async fn title_and_properties(
+    pub(crate) async fn title_and_properties(
         &self,
         path: &VaultPath,
     ) -> Result<(String, Vec<PropertyEntry>), VaultError> {
         let text = self.get_note_text(path).await?;
         let properties = NoteDetails::properties_of(text.clone());
-        Ok((NoteDetails::get_title_from_text(&text), properties))
+        Ok((page_title(&text, path), properties))
     }
 
     /// Checks the vault against the wiki rules. It makes no change.
     ///
-    /// With a declaration, the wiki pages get the orphan, link, required
-    /// property, `sources` and stale page rules, and the sources get the
-    /// `content_hash` rules. Without one, every note outside the journal and
-    /// inbox folders gets the orphan and link rules. Findings sort by rule,
-    /// then by path.
+    /// With a declaration, the declaration gets the sources folder and log
+    /// name rules, the wiki pages get the orphan, link, wikilink, required
+    /// property, `type`, `generated`, `sources` and stale page rules, the
+    /// sources get the `content_hash` rules, and the index notes get the
+    /// stale index rule. Without one, every note outside the journal and
+    /// inbox folders gets the orphan and link rules.
+    /// Findings sort by rule, then by path.
     pub async fn wiki_check(&self) -> Result<WikiReport, VaultError> {
         let declaration = self.wiki_declaration().await?;
         let mut findings = Vec::new();
         let mut notes_checked = 0;
         match &declaration {
             Some(d) => {
+                check_declaration(d, &mut findings);
                 let wiki = d.wiki_path();
                 let mut groups: BTreeMap<VaultPath, (usize, bool)> = BTreeMap::new();
                 for path in self.wiki_pages(d).await? {
                     let page = self.load_note(&path).await?;
                     let group_page = is_group_page(&wiki, &path);
-                    let links = self.check_links(&page, &mut findings).await?;
+                    let links = self.check_links(&page, true, &mut findings).await?;
+                    check_wikilinks(&page, &mut findings);
                     let kind = if group_page {
                         PageKind::Group
                     } else if is_parent_page(&wiki, &path, &links.targets) {
@@ -403,7 +453,7 @@ impl NoteVault {
                         findings.push(finding(
                             WikiRule::MissingGroupPage,
                             &folder,
-                            "The folder has no group page. Add a note with the folder's name and a summary.".to_string(),
+                            "The folder has no group page. Add a note with the folder's name and a description.".to_string(),
                         ));
                     }
                 }
@@ -411,6 +461,7 @@ impl NoteVault {
                     self.check_source(&path, &mut findings).await?;
                     notes_checked += 1;
                 }
+                self.check_index_notes(d, &mut findings).await?;
             }
             None => {
                 for path in self.notes_under(&VaultPath::root()).await? {
@@ -421,7 +472,7 @@ impl NoteVault {
                     }
                     let note = self.load_note(&path).await?;
                     if !self
-                        .check_links(&note, &mut findings)
+                        .check_links(&note, false, &mut findings)
                         .await?
                         .linked_from_another
                     {
@@ -441,17 +492,18 @@ impl NoteVault {
 
     /// The unresolved and ambiguous link rules. It returns what the orphan
     /// rule and the parent page rule need, so the caller decides on them.
+    /// With `wiki_mode`, a link from an `index` or `log` note does not count
+    /// as a backlink: Kimün writes the index, and it lists every page.
     async fn check_links(
         &self,
         note: &NoteDetails,
+        wiki_mode: bool,
         findings: &mut Vec<WikiFinding>,
     ) -> Result<NoteLinks, VaultError> {
         let path = &note.path;
-        let linked_from_another = self
-            .get_backlinks(path)
-            .await?
-            .iter()
-            .any(|(entry, _)| !entry.path.is_like(path));
+        let linked_from_another = self.get_backlinks(path).await?.iter().any(|(entry, _)| {
+            !entry.path.is_like(path) && !(wiki_mode && is_reserved_note(&entry.path))
+        });
         let mut targets = Vec::new();
         let (_, links) = note.get_markdown_and_links();
         let mut seen = HashSet::new();
@@ -483,7 +535,8 @@ impl NoteVault {
         })
     }
 
-    /// The page rules: missing property, missing source and stale page.
+    /// The page rules: required properties, `type`, `generated`, `sources`,
+    /// stale page, the description length and the group page description.
     async fn check_page(
         &self,
         d: &WikiDeclaration,
@@ -503,43 +556,39 @@ impl NoteVault {
             findings.push(finding(WikiRule::MissingProperty, path, message));
             return Ok(());
         }
-        let properties = page.get_properties();
-        let is_group_page = kind == PageKind::Group;
-        if is_group_page && value_of(&properties, PROP_SUMMARY).is_none() {
+        let props = NoteProperties::new(&page.raw_text, FrontmatterFormat::Yaml);
+        if kind == PageKind::Group && !props.has_key(PROP_DESCRIPTION) {
             findings.push(finding(
                 WikiRule::MissingGroupPage,
                 path,
-                "The group page has no \"summary\" property.".to_string(),
+                "The group page has no \"description\" property.".to_string(),
             ));
         }
-        if let Some(PropertyValue::Text(summary)) = value_of(&properties, PROP_SUMMARY) {
-            let length = summary.chars().count();
-            if length > CATALOGUE_SUMMARY_CHARS {
+        if let Some(YamlNode::Scalar(description)) = props.node(PROP_DESCRIPTION) {
+            let length = description.chars().count();
+            if length > CATALOGUE_DESCRIPTION_CHARS {
                 findings.push(finding(
-                    WikiRule::LongSummary,
+                    WikiRule::LongDescription,
                     path,
                     format!(
-                        "The summary has {length} characters, and the catalogue shows {CATALOGUE_SUMMARY_CHARS}."
+                        "The description has {length} characters, and the catalogue shows {CATALOGUE_DESCRIPTION_CHARS}."
                     ),
                 ));
             }
         }
+        check_type(&props, path, findings);
         for name in &d.required_properties {
-            // A group page and a parent page have no sources: they need a
-            // summary and `updated` only. The missing summary of a group
-            // page has its own rule above.
-            let needed = match kind {
-                PageKind::Plain => true,
-                PageKind::Group => property_keys_match(name, PROP_UPDATED),
-                PageKind::Parent => {
-                    property_keys_match(name, PROP_UPDATED)
-                        || property_keys_match(name, PROP_SUMMARY)
-                }
-            };
-            if !needed {
-                continue;
-            }
-            if value_of(&properties, name).is_none() {
+            // `type` has its own rule above. A group page and a parent page
+            // have no sources. The missing description of a group page has
+            // its own rule above.
+            let is = |key| property_keys_match(name, key);
+            let needed = !is(PROP_TYPE)
+                && match kind {
+                    PageKind::Plain => true,
+                    PageKind::Parent => !is(PROP_SOURCES),
+                    PageKind::Group => !is(PROP_SOURCES) && !is(PROP_DESCRIPTION),
+                };
+            if needed && !props.has_key(name) {
                 findings.push(finding(
                     WikiRule::MissingProperty,
                     path,
@@ -547,65 +596,76 @@ impl NoteVault {
                 ));
             }
         }
-        let items = match value_of(&properties, PROP_SOURCES) {
-            Some(PropertyValue::List(items)) => items.clone(),
-            Some(PropertyValue::Text(item)) => vec![item.clone()],
-            _ => Vec::new(),
-        };
-        if NoteProperties::new(&page.raw_text, FrontmatterFormat::Yaml)
-            .has_non_scalar_items(PROP_SOURCES)
-        {
+        let at = check_generated(&props, path, findings);
+        self.check_sources(&props, path, at, findings).await
+    }
+
+    /// The `sources` rules of one page: the list shape, a `resource` in each
+    /// entry, a note at each resolved path, and stale page against `at`, the
+    /// page's `generated.at`. An entry with a URI scheme is skipped.
+    async fn check_sources(
+        &self,
+        props: &NoteProperties<'_>,
+        path: &VaultPath,
+        at: Option<GeneratedAt>,
+        findings: &mut Vec<WikiFinding>,
+    ) -> Result<(), VaultError> {
+        if !props.has_key(PROP_SOURCES) {
+            return Ok(());
+        }
+        let Some(Ok(sources)) = props.node(PROP_SOURCES).map(|n| read_sources(&n)) else {
             findings.push(finding(
                 WikiRule::MissingSource,
                 path,
-                "The sources list has an item that is not quoted text. Write it as \"[[name]]\"."
-                    .to_string(),
+                "The sources property must be a list of entries with a resource.".to_string(),
             ));
-        }
-        let updated = value_of(&properties, PROP_UPDATED);
-        let mut seen = HashSet::new();
-        for item in items {
-            if !seen.insert(item.clone()) {
-                continue;
-            }
-            let Some(target) = NoteTarget::from_wikilink(link_text(&item), path) else {
+            return Ok(());
+        };
+        let mut checked: Vec<VaultPath> = Vec::new();
+        for (number, source) in sources.iter().enumerate() {
+            let Some(resource) = &source.resource else {
                 findings.push(finding(
                     WikiRule::MissingSource,
                     path,
-                    format!("The source \"{item}\" is not a note link."),
+                    format!(
+                        "Entry {} of sources has no resource. Write each entry as a map with a resource path.",
+                        number + 1
+                    ),
                 ));
                 continue;
             };
-            let source = match self.resolve_note_target(&target).await? {
-                LinkResolution::Note(entry, _) => entry.path,
-                LinkResolution::Missing(_) => {
-                    findings.push(finding(
-                        WikiRule::MissingSource,
-                        path,
-                        format!("The source \"{item}\" names no note."),
-                    ));
-                    continue;
-                }
-                LinkResolution::Ambiguous(hits) => {
-                    findings.push(finding(
-                        WikiRule::AmbiguousLink,
-                        path,
-                        format!("The source \"{item}\" matches {} notes.", hits.len()),
-                    ));
-                    continue;
-                }
-            };
-            let Some(updated) = updated else {
+            if has_uri_scheme(resource) {
+                continue;
+            }
+            let Some(target) = resolve_resource(path, resource) else {
                 continue;
             };
-            let source_properties = self.get_properties(&source).await?;
+            if checked.iter().any(|c| c.is_like(&target)) {
+                continue;
+            }
+            checked.push(target.clone());
+            if !self.exists(&target).await {
+                findings.push(finding(
+                    WikiRule::MissingSource,
+                    path,
+                    format!("The source \"{resource}\" names no note."),
+                ));
+                continue;
+            }
+            let Some(at) = &at else {
+                continue;
+            };
+            if !target.is_note() {
+                continue;
+            }
+            let source_properties = self.get_properties(&target).await?;
             if let Some(ingested) = value_of(&source_properties, INGESTED_AT) {
-                if is_stale(updated, ingested) {
+                if is_stale(at, ingested, &chrono::Local) {
                     findings.push(finding(
                         WikiRule::StalePage,
                         path,
                         format!(
-                            "The source {source} was ingested after the page was last updated."
+                            "The source {target} was ingested after the page was last generated."
                         ),
                     ));
                 }
@@ -651,32 +711,230 @@ impl NoteVault {
     }
 
     /// The notes under the wiki folder, sorted by path, without the declared
-    /// log and schema notes. A missing wiki folder gives an empty list.
-    async fn wiki_pages(&self, d: &WikiDeclaration) -> Result<Vec<VaultPath>, VaultError> {
-        let (log, schema) = (d.log_path(), d.schema_path());
+    /// log and schema notes, the sources subtree and every `index` or `log`
+    /// note. A missing wiki folder gives an empty list.
+    pub(crate) async fn wiki_pages(
+        &self,
+        d: &WikiDeclaration,
+    ) -> Result<Vec<VaultPath>, VaultError> {
         let mut pages = self.notes_under(&d.wiki_path()).await?;
-        pages.retain(|p| !p.is_like(&log) && !p.is_like(&schema));
+        pages.retain(|p| is_wiki_page_of(d, p));
         Ok(pages)
+    }
+
+    /// Adds `source` to the `sources` list of `page`, as an entry with a
+    /// `resource` relative to the page and an `id` from the source's file
+    /// name. A taken `id` gets `-2`, `-3` and so on. An entry that already
+    /// names the source leaves the page unwritten. It refuses a source
+    /// outside the sources folder and a page that is not a wiki page. It
+    /// writes as an automated edit, with a backup. Without a declaration it
+    /// gives `WikiNotDeclared`.
+    pub async fn wiki_cite_source(
+        &self,
+        page: &VaultPath,
+        source: &VaultPath,
+    ) -> Result<(), VaultError> {
+        self.cite_source(page, source).await.map(|_| ())
+    }
+
+    /// [`Self::wiki_cite_source`], giving whether it wrote the page.
+    pub(crate) async fn cite_source(
+        &self,
+        page: &VaultPath,
+        source: &VaultPath,
+    ) -> Result<bool, VaultError> {
+        let declaration = self
+            .wiki_declaration()
+            .await?
+            .ok_or(VaultError::WikiNotDeclared)?;
+        let (page, source) = (page.flatten().absolute(), source.flatten().absolute());
+        if !source.is_note() || !declaration.sources_path().is_ancestor_of(&source) {
+            return Err(VaultError::InvalidInput(format!(
+                "{source} is not in the sources folder {}. A page can only cite a note from the sources folder.",
+                declaration.sources_path()
+            )));
+        }
+        if !is_wiki_page_of(&declaration, &page) {
+            return Err(VaultError::InvalidInput(format!(
+                "{page} is not a wiki page. Only a wiki page can cite a source."
+            )));
+        }
+        let vault = self.automated();
+        let _guard = vault.lock_note(&page).await;
+        let text = nfs::to_lf(&vault.get_note_text(&page).await?);
+        let properties = NoteProperties::new(&text, FrontmatterFormat::Yaml);
+        // Existing items stay exactly as written: maps keep every key, and
+        // an item that is not a map stays too. `wiki check` reports those.
+        let mut items = match properties.node(PROP_SOURCES) {
+            None | Some(YamlNode::Null) => Vec::new(),
+            Some(YamlNode::List(items)) => items,
+            Some(_) => {
+                return Err(VaultError::InvalidProperty {
+                    key: PROP_SOURCES.to_string(),
+                    message: format!(
+                        "{page} has a sources property that is not a list. It must be a list of entries with a resource."
+                    ),
+                })
+            }
+        };
+        let entries = read_sources(&YamlNode::List(items.clone())).unwrap_or_default();
+        let cited = entries.iter().any(|e| {
+            e.resource
+                .as_deref()
+                .and_then(|r| resolve_resource(&page, r))
+                .is_some_and(|target| target.is_like(&source))
+        });
+        if cited {
+            return Ok(false);
+        }
+        let base = source_id(&source);
+        let taken = |id: &str| entries.iter().any(|e| e.id.as_deref() == Some(id));
+        let mut id = base.clone();
+        let mut n = 2;
+        while taken(&id) {
+            id = format!("{base}-{n}");
+            n += 1;
+        }
+        let item = YamlNode::Map(vec![
+            (
+                "resource".to_string(),
+                YamlNode::Scalar(okf_link_path(&source, &page)),
+            ),
+            ("id".to_string(), YamlNode::Scalar(id)),
+        ]);
+        // Added below the existing items, which keep every byte. With no
+        // block list to add to yet, the list is written whole.
+        let updated = match properties.push_list_item(PROP_SOURCES, &item) {
+            Ok(updated) => updated,
+            Err(_) => {
+                items.push(item);
+                properties
+                    .set_node(PROP_SOURCES, &YamlNode::List(items))
+                    .map_err(|e| Self::frontmatter_error(&page, PROP_SOURCES, e))?
+            }
+        };
+        vault.save_note_unlocked(&page, updated).await?;
+        Ok(true)
+    }
+
+    /// Adds `text` to the log note as the first bullet under today's
+    /// heading; see `wiki_add_log_entry_on`.
+    pub async fn wiki_add_log_entry(&self, text: &str) -> Result<(), VaultError> {
+        self.wiki_add_log_entry_on(text, chrono::Local::now().date_naive())
+            .await
+    }
+
+    /// Adds `text` to the declared log note as the first bullet under
+    /// `## <today>`. A missing heading goes above the newest one. A missing
+    /// log note is created from the template first. A line break in `text`
+    /// becomes a space. It writes as an automated edit, with a backup.
+    /// Empty text is refused. Without a declaration it gives
+    /// `WikiNotDeclared`.
+    pub(crate) async fn wiki_add_log_entry_on(
+        &self,
+        text: &str,
+        today: chrono::NaiveDate,
+    ) -> Result<(), VaultError> {
+        if text.trim().is_empty() {
+            return Err(VaultError::InvalidInput(
+                "A log entry needs some text.".to_string(),
+            ));
+        }
+        let declaration = self
+            .wiki_declaration()
+            .await?
+            .ok_or(VaultError::WikiNotDeclared)?;
+        let log = declaration.log_path();
+        let vault = self.automated();
+        let _guard = vault.lock_note(&log).await;
+        let current = match vault.get_note_text(&log).await {
+            Ok(current) => Some(nfs::to_lf(&current)),
+            Err(e) if e.is_not_found() => None,
+            Err(e) => return Err(e),
+        };
+        match current {
+            Some(current) => {
+                let updated = with_log_entry(&current, today, text);
+                vault.save_note_unlocked(&log, updated).await?;
+            }
+            None => {
+                let created = with_log_entry(&log_template(today), today, text);
+                vault.create_note(&log, created).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Sets the `generated` map of `path` to `by` and `at`, keeping the text
+    /// of every other key. A note with no frontmatter gets a YAML block. A
+    /// TOML block cannot hold a map, so that note is left alone with a
+    /// warning. The write goes through this vault, with its backup setting.
+    pub(crate) async fn set_generated(
+        &self,
+        path: &VaultPath,
+        by: &str,
+        at: chrono::DateTime<chrono::Utc>,
+    ) -> Result<(), VaultError> {
+        let _guard = self.lock_note(path).await;
+        let text = nfs::to_lf(&self.get_note_text(path).await?);
+        let updated = match NoteProperties::new(&text, FrontmatterFormat::Yaml)
+            .set_node(PROP_GENERATED, &generated_node(by, at))
+        {
+            Ok(updated) => updated,
+            Err(FrontmatterError::Refused(reason)) => {
+                log::warn!("Did not set generated on {path}: {reason}");
+                return Ok(());
+            }
+            Err(e) => return Err(Self::frontmatter_error(path, PROP_GENERATED, e)),
+        };
+        if updated != text {
+            self.save_note_unlocked(path, updated).await?;
+        }
+        Ok(())
     }
 
     /// Every note under `folder`, at any depth, sorted by path. A missing
     /// folder gives an empty list.
-    async fn notes_under(&self, folder: &VaultPath) -> Result<Vec<VaultPath>, VaultError> {
+    pub(crate) async fn notes_under(
+        &self,
+        folder: &VaultPath,
+    ) -> Result<Vec<VaultPath>, VaultError> {
+        self.entries_under(folder, |t| matches!(t, ResultType::Note(_)))
+            .await
+    }
+
+    /// Every note and attachment under `folder`, at any depth, sorted by
+    /// path. A missing folder gives an empty list.
+    pub(crate) async fn files_under(
+        &self,
+        folder: &VaultPath,
+    ) -> Result<Vec<VaultPath>, VaultError> {
+        self.entries_under(folder, |t| !matches!(t, ResultType::Directory))
+            .await
+    }
+
+    /// The entries under `folder`, at any depth, whose type `keep` accepts,
+    /// sorted by path. A missing folder gives an empty list.
+    async fn entries_under(
+        &self,
+        folder: &VaultPath,
+        keep: impl Fn(&ResultType) -> bool,
+    ) -> Result<Vec<VaultPath>, VaultError> {
         if !self.exists(folder).await {
             return Ok(Vec::new());
         }
         let options = VaultBrowseOptionsBuilder::new(folder)
             .recursive(true)
             .build();
-        let mut notes: Vec<VaultPath> = self
+        let mut paths: Vec<VaultPath> = self
             .browse_vault(options)
             .await?
             .into_iter()
-            .filter(|e| matches!(e.rtype, ResultType::Note(_)))
+            .filter(|e| keep(&e.rtype))
             .map(|e| e.path)
             .collect();
-        notes.sort();
-        Ok(notes)
+        paths.sort();
+        Ok(paths)
     }
 
     /// Stamps one note. A note whose frontmatter does not parse, or parses but
@@ -773,66 +1031,125 @@ fn finding(rule: WikiRule, path: &VaultPath, message: String) -> WikiFinding {
     }
 }
 
-/// The value of property `key`, matched case-insensitively. A key with no
-/// value counts as absent.
-fn value_of<'a>(properties: &'a [PropertyEntry], key: &str) -> Option<&'a PropertyValue> {
-    properties
-        .iter()
-        .find(|(k, _)| crate::note::property_keys_match(k, key))
-        .and_then(|(_, v)| v.as_ref())
-}
-
-/// The link target in a `sources` item: the text inside `[[` and `]]`, with
-/// any `|alias` cut off. An item without the brackets stays as it is.
-fn link_text(item: &str) -> &str {
-    let item = item.trim();
-    let inner = item
-        .strip_prefix("[[")
-        .and_then(|s| s.strip_suffix("]]"))
-        .unwrap_or(item);
-    inner.split('|').next().unwrap_or(inner)
-}
-
 fn invalid(detail: String) -> VaultError {
     VaultError::InvalidWikiDeclaration {
-        message: format!("Invalid .kimun/wiki.toml: {detail}"),
+        message: format!("Invalid {WIKI_DECLARATION_LABEL}: {detail}"),
     }
 }
 
-/// The text value of property `key`, cut to the catalogue summary length.
+/// The text value of property `key`, cut to the catalogue description length.
 fn text_property(properties: &[PropertyEntry], key: &str) -> Option<String> {
     match value_of(properties, key) {
-        Some(PropertyValue::Text(t)) => Some(cut_text(t, CATALOGUE_SUMMARY_CHARS)),
+        Some(PropertyValue::Text(t)) => Some(cut_text(t, CATALOGUE_DESCRIPTION_CHARS)),
         _ => None,
     }
 }
 
-/// `text`, or its first characters and `...` when it has more than `max`
-/// characters, so the result has at most `max`. The cut is on a character
-/// boundary.
-pub(crate) fn cut_text(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_string();
-    }
-    let kept: String = text.chars().take(max.saturating_sub(3)).collect();
-    format!("{kept}...")
+/// The `type` rule: every page needs a non-empty `type`, whatever the
+/// declaration lists (design decision 34).
+fn check_type(props: &NoteProperties<'_>, path: &VaultPath, findings: &mut Vec<WikiFinding>) {
+    let message = match props.node(PROP_TYPE) {
+        None => {
+            findings.push(finding(
+                WikiRule::MissingProperty,
+                path,
+                format!("The page has no \"{PROP_TYPE}\" property."),
+            ));
+            return;
+        }
+        Some(YamlNode::Scalar(text)) if !text.trim().is_empty() => return,
+        Some(YamlNode::Scalar(_) | YamlNode::Null) => {
+            "The \"type\" property is empty. Write what kind of page it is, such as Concept."
+        }
+        Some(_) => "The \"type\" property must be text, such as Concept.",
+    };
+    findings.push(finding(
+        WikiRule::InvalidProperty,
+        path,
+        message.to_string(),
+    ));
 }
 
-/// The direct child folder of `wiki` that holds `page`, or `wiki` for a page
-/// at the top.
-pub(crate) fn group_folder_of(wiki: &VaultPath, page: &VaultPath) -> VaultPath {
-    let depth = wiki.get_slices().len();
-    let slices = page.get_slices();
-    if slices.len() > depth + 1 {
-        wiki.append(&VaultPath::new(&slices[depth]))
-    } else {
-        wiki.clone()
+/// The `generated` rule: when the page has it, it is a map with a non-empty
+/// `by` and an `at` that parses. Each failure is one finding. It returns
+/// `at` when it parses, for the stale page rule.
+fn check_generated(
+    props: &NoteProperties<'_>,
+    path: &VaultPath,
+    findings: &mut Vec<WikiFinding>,
+) -> Option<GeneratedAt> {
+    if !props.has_key(PROP_GENERATED) {
+        return None;
+    }
+    let mut invalid = |message: String| {
+        findings.push(finding(WikiRule::InvalidProperty, path, message));
+    };
+    let generated = match read_generated(&props.node(PROP_GENERATED)?) {
+        Ok(generated) => generated,
+        Err(message) => {
+            invalid(message);
+            return None;
+        }
+    };
+    if generated.by.is_none() {
+        invalid(
+            "generated has no by value, or an empty one (generated.by). Write who made the page, such as claude-code/opus-5.5."
+                .to_string(),
+        );
+    }
+    if generated.at.is_none() {
+        invalid(match &generated.at_text {
+            Some(text) => format!(
+                "generated.at \"{text}\" is not a date or a time with an offset, such as {AT_EXAMPLE}."
+            ),
+            None => format!(
+                "generated.at is empty. Write a date or a time with an offset, such as {AT_EXAMPLE}."
+            ),
+        });
+    }
+    generated.at
+}
+
+/// The example `generated.at` value in the finding messages.
+const AT_EXAMPLE: &str = "2026-12-03T10:00:00Z";
+
+/// The wikilink rule: one finding for each distinct `[[...]]` target in the
+/// body of a wiki page.
+fn check_wikilinks(page: &NoteDetails, findings: &mut Vec<WikiFinding>) {
+    let mut seen = HashSet::new();
+    for target in wikilink_targets(&page.raw_text) {
+        if seen.insert(target.clone()) {
+            findings.push(finding(
+                WikiRule::WikilinkInWiki,
+                &page.path,
+                format!(
+                    "The link \"[[{target}]]\" is a wikilink. Other OKF tools cannot follow it. Write it as a Markdown link with a relative path."
+                ),
+            ));
+        }
     }
 }
 
-/// Whether `page` is the group page of a direct child folder `f` of `wiki`,
-/// that is `<wiki>/<f>/<f>`.
-pub(crate) fn is_group_page(wiki: &VaultPath, page: &VaultPath) -> bool {
-    let folder = group_folder_of(wiki, page);
-    !folder.is_like(wiki) && page.is_like(&crate::wiki::group_page_path(&folder))
+/// The declaration rules: the sources folder sits inside the wiki folder,
+/// and the log note is named `log`.
+fn check_declaration(d: &WikiDeclaration, findings: &mut Vec<WikiFinding>) {
+    let (wiki, sources, log) = (d.wiki_path(), d.sources_path(), d.log_path());
+    if !wiki.is_ancestor_of(&sources) {
+        findings.push(finding(
+            WikiRule::SourcesOutsideWiki,
+            &sources,
+            format!(
+                "The sources folder is outside the wiki folder {wiki}, so a copy of the wiki folder does not hold its sources. Move the sources folder into {wiki} in Kimün, and Kimün updates {WIKI_DECLARATION_LABEL}. If you move the files outside Kimün, change \"sources\" in {WIKI_DECLARATION_LABEL} by hand."
+            ),
+        ));
+    }
+    if !log.get_clean_name().eq_ignore_ascii_case(LOG_NOTE) {
+        findings.push(finding(
+            WikiRule::LogName,
+            &log,
+            format!(
+                "OKF reserves the name log.md for the log. Rename the log note to log.md in Kimün, and Kimün updates {WIKI_DECLARATION_LABEL}. If you rename the file outside Kimün, change \"log\" in {WIKI_DECLARATION_LABEL} by hand."
+            ),
+        ));
+    }
 }

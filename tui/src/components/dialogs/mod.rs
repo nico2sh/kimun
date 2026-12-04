@@ -203,16 +203,6 @@ impl ActiveDialog {
         ActiveDialog::Info(InfoDialog::new(title, headline, body))
     }
 
-    /// The server-update hint (footer `rag:` segment). The TUI can't tell how
-    /// the server was installed, so it only points at the user's own method.
-    pub fn server_update(update: &crate::server_client::sync::ServerUpdate) -> Self {
-        Self::info(
-            "Server Update",
-            update.summary(),
-            "Update it the same way you installed it (install script, Docker image, package manager, …).",
-        )
-    }
-
     pub fn quick_note(vault: Arc<NoteVault>) -> Self {
         ActiveDialog::QuickNote(QuickNoteModal::new(vault))
     }

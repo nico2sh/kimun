@@ -4,7 +4,7 @@ Date: 2026-07-14
 
 ## Status
 
-Accepted
+Superseded by design/adr/0071. It was: Accepted
 
 Amends 0022 (first run no longer configures an embedder, so zero-config no
 longer means working semantic search).
@@ -83,3 +83,7 @@ for no surprise downloads and an explicit model choice.
 - Web pages that need the pipeline (query, collections, dashboard) render with
   a banner and disabled controls when unconfigured, not redirects — jobs and
   status stay visible.
+
+## Amendment, 2026-12-03: superseded
+
+The Kimün server and its embedder settings were removed. Optional local embeddings are now a build feature of the app (design/adr/0072).

@@ -121,3 +121,12 @@ A review of the build found results that were wrong without a warning. These cha
 6. After a confirmed action runs in a thread, the next question builds the vault context again. Decision 34 builds it once for each thread. But a confirmed action can change the pages of the catalogue.
 7. The app does not always send the pages of every group. For such a group, the Ask tool says so and tells the model to search inside the folder. A group that was sent in part says how many of its pages it lists. This extends decision 35.
 8. The skill, the MCP tool and the command line take a group as its full folder path, such as `/wiki/bees`. The overview line shows that path.
+
+## Amendment, 2026-12-03: OKF field names
+
+The wiki now uses the Open Knowledge Format (OKF) v0.3. The design is in `design/specs/2026-12-03-okf-wiki-design.md`, and ADR 0068 has a matching amendment. These changes apply to this design:
+
+1. The `description` property replaces `summary` everywhere in this design. It is the one-sentence entry of a page in the catalogue, in the overview of a group, and in the index files. The 200-character cap stays.
+2. The `long_summary` rule is renamed `long_description`. It is still an info finding, and the lint run can still propose a shorter description. This changes decision 32.
+3. A group page and a parent page need `type`, `description` and `generated`, and no `sources`. This replaces decision 18 and item 3 of the amendment of 2026-12-01, where they needed `summary` and `updated`.
+4. "No `index.md` exists" no longer holds. Kimün writes an `index.md` in each wiki folder that holds pages. The catalogue stays, built from the same page data.

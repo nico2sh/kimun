@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use crate::server_client::RagClient;
+use crate::ask::engine::AskEngine;
 use kimun_core::NoteVault;
 use ratatui::Frame;
 use ratatui::crossterm::event::{MouseButton, MouseEventKind};
@@ -130,8 +130,8 @@ pub struct PanelSet {
     /// The Ask workspace's conversation thread + composer. Like `editor`, a
     /// permanent resident: retained for the whole screen lifetime so the
     /// conversation survives switching the editor area to another view and
-    /// back, the same way the note editor does. Owns its own `RagClient`. Shown only
-    /// when `content` is `EditorAreaContent::Ask`.
+    /// back, the same way the note editor does. Owns its own `AskEngine`.
+    /// Shown only when `content` is `EditorAreaContent::Ask`.
     ask: ThreadPanel,
     /// Which content the editor *area* currently shows: the note editor
     /// (resident `editor`), a read-only attachment view, or the Ask workspace
@@ -169,7 +169,7 @@ impl PanelSet {
     }
 
     /// Rebuild the activity rail with fresh feature visibility — the runtime
-    /// path for SEM/ASK appearing or disappearing (RAG status change). Keeps
+    /// path for ASK appearing or disappearing (an `llm.toml` change). Keeps
     /// the rail cursor on the drawer's active view so navigation continues
     /// from there.
     pub fn rebuild_rail(
@@ -190,13 +190,20 @@ impl PanelSet {
         self.rail.shows(view)
     }
 
-    /// The single injection point for the live RAG client: hands it to the
-    /// resident Ask panel, which derives its composer-enabled state from the
-    /// client's presence (a present client enables submission,
-    /// `None` disables it without evicting the thread). Because the panel is
+    /// The single injection point for the Ask engine (the in-app agent):
+    /// hands it to the resident Ask panel, which
+    /// derives its composer-enabled state from the engine's presence (a
+    /// present engine enables submission, `None` disables it without
+    /// evicting the thread). Because the panel is
     /// resident, one call keeps it correct whether or not Ask is on screen.
-    pub fn set_ask_client(&mut self, client: Option<Arc<RagClient>>) {
-        self.ask.set_client(client);
+    pub fn set_ask_engine(&mut self, engine: Option<AskEngine>) {
+        self.ask.set_engine(engine);
+    }
+
+    /// Tell the resident Ask panel why Ask is unavailable, for its composer
+    /// while there is no Ask engine.
+    pub fn set_ask_unavailable(&mut self, reason: Option<&'static str>) {
+        self.ask.set_unavailable(reason);
     }
 
     /// Hand the vault of the questions to the resident Ask panel. Its ask
@@ -408,9 +415,6 @@ impl PanelSet {
     pub fn query_mut(&mut self) -> &mut QueryPanel {
         self.drawer.query_mut()
     }
-    pub fn semantic_mut(&mut self) -> &mut crate::components::semantic_search::SemanticPanel {
-        self.drawer.semantic_mut()
-    }
     pub fn ask_sources_mut(&mut self) -> &mut crate::components::ask_sources::SourcesPanel {
         self.drawer.ask_sources_mut()
     }
@@ -464,7 +468,7 @@ impl PanelSet {
 
     /// Deliver an input event to the editor-area content. The Ask arm calls
     /// the resident panel's inherent `ThreadPanel::handle_input` (it derives
-    /// submission from its own client); the others use the trait. Each arm
+    /// submission from its own engine); the others use the trait. Each arm
     /// borrows a distinct field, disjoint from `content`.
     fn editor_area_handle_input(&mut self, event: &InputEvent, tx: &AppTx) -> EventState {
         match &mut self.content {
@@ -694,12 +698,6 @@ mod tests {
             settings.icons(),
             settings.yank_combos(),
         );
-        let semantic = crate::components::semantic_search::SemanticPanel::new(
-            vault.clone(),
-            std::sync::Arc::new(std::sync::RwLock::new(settings.clone())),
-            settings.icons(),
-            settings.yank_combos(),
-        );
         let outline = crate::components::drawer_views::OutlinePanel::new(
             settings.icons(),
             settings.yank_combos(),
@@ -710,7 +708,6 @@ mod tests {
             DrawerPanels {
                 sidebar,
                 query,
-                semantic,
                 tags,
                 links,
                 outline,
@@ -721,10 +718,7 @@ mod tests {
             editor,
             settings.icons(),
             settings.key_bindings,
-            RailCaps {
-                semantic: true,
-                ask: true,
-            },
+            RailCaps { ask: true },
         )
     }
 
@@ -1047,23 +1041,20 @@ mod tests {
         assert!(ps.editor().is_some());
     }
 
-    /// `set_ask_client` is the single injection point: it drives the resident
-    /// Ask panel's client, which is its composer-enabled signal. No client ⇒
-    /// disabled (never a forever-`Thinking` turn); a present client ⇒ enabled.
+    /// `set_ask_engine` is the single injection point: it drives the resident
+    /// Ask panel's engine, which is its composer-enabled signal. No engine ⇒
+    /// disabled (never a forever-`Thinking` turn); a present engine ⇒ enabled.
     #[tokio::test]
-    async fn set_ask_client_drives_the_resident_panels_client() {
+    async fn set_ask_engine_drives_the_resident_panels_engine() {
         let mut ps = make_panel_set().await;
-        ps.set_ask_client(None);
-        assert!(!ps.ask().has_client());
-        // Handing a client back enables it. (A bare client over a throwaway
-        // vault id is fine — it's never called here.)
-        let client = std::sync::Arc::new(crate::server_client::RagClient::new(
-            "http://localhost:0".to_string(),
-            None,
-            "vault".to_string(),
-        ));
-        ps.set_ask_client(Some(client));
-        assert!(ps.ask().has_client());
+        ps.set_ask_engine(None);
+        assert!(!ps.ask().has_engine());
+        // Handing an engine back enables it. (A scripted model is fine: it is
+        // never called here.)
+        let vault = crate::test_support::temp_vault("panelset-ask").await;
+        let llm = std::sync::Arc::new(crate::agent::testing::ScriptedLlm::new(Vec::new()));
+        ps.set_ask_engine(Some(AskEngine::with_llm(vault, llm)));
+        assert!(ps.ask().has_engine());
     }
 
     #[tokio::test]

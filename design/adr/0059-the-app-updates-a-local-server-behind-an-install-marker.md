@@ -4,7 +4,7 @@ Date: 2026-11-14
 
 ## Status
 
-Accepted
+Superseded by design/adr/0071. It was: Accepted
 
 ## Context
 
@@ -54,3 +54,7 @@ A review of the first version added these rules. Each closes a way for the updat
 - The app gains two small dependencies, `minisign-verify` and `tar`. It also uses `flate2`, which is already in the build.
 - Old installs need one run of the script before the button appears. This is the price of never guessing.
 - A server that changes its data format at start may not run on the old binary after a rollback. The app cannot know this. The backup is kept until the new server is steady, but a rollback after a data change is the user's to check.
+
+## Amendment, 2026-12-03: superseded
+
+The Kimün server was removed, with its installer, its install marker and the update of a local server by the app. Nothing replaces them.

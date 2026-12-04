@@ -416,6 +416,23 @@ mod tests {
         );
     }
 
+    /// A percent-encoded attachment destination opens the decoded file, and
+    /// so does a markdown image.
+    #[tokio::test]
+    async fn following_an_encoded_attachment_opens_the_file() {
+        let v = vault().await;
+        let expected = v.path_to_pathbuf(&VaultPath::new("/journal/my doc.pdf"));
+        assert_eq!(
+            resolve(&v, &today(), "my%20doc.pdf", Markdown).await,
+            FollowOutcome::OpenFile(expected)
+        );
+        let expected = v.path_to_pathbuf(&VaultPath::new("/journal/my pic.png"));
+        assert_eq!(
+            resolve(&v, &today(), "my%20pic.png", Image).await,
+            FollowOutcome::OpenFile(expected)
+        );
+    }
+
     #[tokio::test]
     async fn a_relative_path_with_no_hit_is_missing_at_the_resolved_path() {
         let v = vault().await;

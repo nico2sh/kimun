@@ -8,13 +8,9 @@
 //!
 //! **Narrow windows.** The path takes only the room the pinned segments
 //! leave, so it shrinks first, with an ellipsis; of the pinned segments the
-//! kimün server's state is cut first, then the note's counts; the caret,
+//! note's counts are cut first; the caret,
 //! the matches and the save, read-only and indexing states keep their
 //! width.
-//!
-//! **The kimün server** (M7c G9): its state in the TUI's words ("rag:
-//! online", "rag: offline", …), muted, at the right end; nothing when no
-//! server is configured.
 //!
 //! **Flashes** are not drawn here: the
 //! [`Workspace`](crate::workspace::Workspace) shows them as the kit's
@@ -59,15 +55,10 @@ pub(crate) const CARET_ID: &str = "status-caret";
 pub(crate) const MATCHES_ID: &str = "status-matches";
 pub(crate) const BACKLINKS_ID: &str = "status-backlinks";
 pub(crate) const PROPERTIES_ID: &str = "status-properties";
-pub(crate) const RAG_ID: &str = "status-rag";
 pub(crate) const ZOOM_ID: &str = "status-zoom";
 pub(crate) const ZOOM_RESTORE_ID: &str = "status-zoom-restore";
 /// The button that hides and shows the rail (ADR-0055 §8).
 pub(crate) const RAIL_TOGGLE_ID: &str = "status-rail-toggle";
-
-/// How much faster than the other shrinking segments the server's state
-/// gives up its room in a narrow window: by far the most, so it goes first.
-const RAG_SHRINK: f32 = 100.;
 
 /// The save state's two labels.
 pub(crate) const UNSAVED: &str = "Unsaved";
@@ -92,10 +83,6 @@ pub(crate) struct Status {
     /// The workspace's git summary (the footer words it `git ✓`, `git ●3`);
     /// `None` when the workspace is not a repository (or `git` is missing).
     pub(crate) git: Option<GitSummary>,
-    /// The kimün server's state as the TUI's footer words it
-    /// (`RagStatus::label`: "rag: online", …); `None` with no server
-    /// configured.
-    pub(crate) rag: Option<&'static str>,
 }
 
 impl Status {
@@ -281,17 +268,6 @@ pub(crate) fn render(
         })
         .when(status.indexing, |bar| {
             bar.right(label(INDEXING_ID, "Indexing…".into(), "Indexing…".into()).flex_none())
-        })
-        // The server's state gives up its room first of all: it shrinks
-        // far faster than the counts, with an ellipsis.
-        .when_some(status.rag, |bar, rag| {
-            bar.right(
-                label(RAG_ID, rag.into(), rag.into())
-                    .min_w_0()
-                    .flex_shrink(RAG_SHRINK)
-                    .overflow_hidden()
-                    .text_ellipsis(),
-            )
         })
         .bg(theme::panel_background(theme))
         .border_color(theme::divider(theme))

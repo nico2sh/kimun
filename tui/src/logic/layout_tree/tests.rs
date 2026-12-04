@@ -520,12 +520,9 @@ mod spec_tests {
     use super::super::spec::*;
     use super::super::*;
     use crate::logic::nav::DrawerView;
-    use crate::logic::rag_caps::Caps;
+    use crate::logic::view_registry::Caps;
 
-    const ALL: Caps = Caps {
-        semantic: true,
-        ask: true,
-    };
+    const ALL: Caps = Caps { ask: true };
 
     const WITH_RAIL: &str = r#"
 [preset.writing]
@@ -855,10 +852,7 @@ children = [{ views = ["files"], rail = "left" }, { editor = true }]
                 slot(&["ask", "outline"], Some("ask")),
             ],
         );
-        let caps = Caps {
-            semantic: false,
-            ask: false,
-        };
+        let caps = Caps { ask: false };
         let (t, warnings) = build(&spec, caps).expect("skips, does not fail");
         assert_eq!(warnings.len(), 2, "{warnings:?}");
         assert!(warnings.iter().any(|w| w.contains("semantic")));
@@ -868,6 +862,32 @@ children = [{ views = ["files"], rail = "left" }, { editor = true }]
         assert_eq!(t.shown(s[0]), Some(DrawerView::Files));
         assert_eq!(t.slot_views(s[1]), vec![DrawerView::Outline]);
         assert_eq!(t.shown(s[1]), None, "shown named a skipped view");
+    }
+
+    /// A layout saved while Kimün had a semantic search view still loads:
+    /// the view is dropped with a warning and the rest of the layout stays.
+    #[test]
+    fn a_saved_layout_with_the_removed_semantic_view_still_loads() {
+        let spec = split(
+            "horizontal",
+            vec![
+                slot(&["semantic"], Some("semantic")),
+                editor(),
+                slot(&["files", "semantic"], Some("semantic")),
+            ],
+        );
+        let (t, warnings) = build(&spec, ALL).expect("a removed view is no error");
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings.iter().all(|w| w.contains("semantic")),
+            "{warnings:?}"
+        );
+        let s = t.slots();
+        assert_eq!(s.len(), 2);
+        assert!(t.slot_views(s[0]).is_empty());
+        assert_eq!(t.shown(s[0]), None);
+        assert_eq!(t.slot_views(s[1]), vec![DrawerView::Files]);
+        assert_eq!(t.shown(s[1]), None, "shown named the removed view");
     }
 
     #[test]

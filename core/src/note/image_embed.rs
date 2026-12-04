@@ -14,7 +14,7 @@ use super::content_extractor::{
     is_remote_url, md_link_matches, split_link_fragment, target_looks_like_image, wikilink_matches,
     ExclusionZones,
 };
-use super::link_target::{markdown_path, resolve_in_folder_of};
+use super::link_target::{markdown_decoded_path, markdown_path, resolve_in_folder_of};
 
 /// A line of a note that is nothing but an image embed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +30,10 @@ pub struct ImageEmbed {
     /// a folder part (`![[dir/name.png]]`) are. A bare `![[name.png]]` is
     /// not, and takes the closest-file rule.
     pub exact: bool,
+    /// Whether the embed is a markdown image (`![alt](path)`). Its `target`
+    /// is percent-decoded when it is resolved, like a markdown link. A
+    /// wikilink embed (`![[name]]`) is read as written.
+    pub markdown: bool,
 }
 
 /// The embed `line` (trimmed, one line) is, when it is nothing else.
@@ -47,6 +51,7 @@ fn whole_line_embed(row: usize, line: &str) -> Option<ImageEmbed> {
             alt: line[m.label].trim().to_string(),
             target: m.target.to_string(),
             exact: true,
+            markdown: true,
         });
     }
     let inner = line.strip_prefix('!')?;
@@ -64,6 +69,7 @@ fn whole_line_embed(row: usize, line: &str) -> Option<ImageEmbed> {
         alt: String::new(),
         target: written.to_string(),
         exact: name.contains(PATH_SEPARATOR),
+        markdown: false,
     })
 }
 
@@ -295,6 +301,8 @@ impl FromIterator<String> for AllowedHosts {
 /// folder, then the nearest parent folder, then the nearest subfolder. A file
 /// elsewhere in the vault (a sibling folder, a root `assets` folder) comes
 /// last, and path order breaks every remaining tie, so the choice is stable.
+/// A markdown image's `%XX` escapes are decoded first, like a markdown
+/// link's. A wikilink embed is read as written.
 pub fn resolve_image_embed(
     embed: &ImageEmbed,
     note: &VaultPath,
@@ -302,7 +310,11 @@ pub fn resolve_image_embed(
 ) -> Option<VaultPath> {
     // Filtered by name first: the text changes on each keystroke, and only
     // the few files of that name are worth a canonical copy.
-    let written = markdown_path(&embed.target)?;
+    let written = if embed.markdown {
+        markdown_decoded_path(&embed.target)?
+    } else {
+        markdown_path(&embed.target)?
+    };
     if embed.exact {
         let path = resolve_in_folder_of(&written, note);
         let name = path.get_name();
@@ -354,6 +366,7 @@ mod tests {
             alt: String::new(),
             target: name.to_string(),
             exact: false,
+            markdown: false,
         }
     }
 
@@ -494,6 +507,29 @@ mod tests {
         // An exact path never falls back to another file of the same name.
         let wrong = image_embeds("![](other/pic.png)").remove(0);
         assert_eq!(resolve_image_embed(&wrong, &note, &files), None);
+    }
+
+    #[test]
+    fn markdown_image_is_percent_decoded() {
+        let files = [vp("/wiki/my pic.png")];
+        let embed = image_embeds("![p](my%20pic.png)").remove(0);
+        assert!(embed.markdown);
+        assert_eq!(embed.target, "my%20pic.png");
+        assert_eq!(
+            resolve_image_embed(&embed, &vp("/wiki/index.md"), &files),
+            Some(vp("/wiki/my pic.png"))
+        );
+    }
+
+    #[test]
+    fn wikilink_embed_is_not_decoded() {
+        let files = [vp("/wiki/my pic.png")];
+        let embed = image_embeds("![[my%20pic.png]]").remove(0);
+        assert!(!embed.markdown);
+        assert_eq!(
+            resolve_image_embed(&embed, &vp("/wiki/index.md"), &files),
+            None
+        );
     }
 
     #[test]

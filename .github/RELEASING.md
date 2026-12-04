@@ -9,8 +9,8 @@ users run). The follow-ups are in `design/plans/m11/follow-ups.md`.
 1. Conventional commits land on `main`. release-plz keeps one **release PR** open, bumping versions and `tui/CHANGELOG.md`.
 2. A step in `release-plz.yml` adds an empty `release-notes/<version>.md` to that PR's branch. **Write the notes there**, in plain words
    for users (see `release-notes/README.md`). The `release-notes` check stays red until you have; make it a required check.
-3. Merge the PR. release-plz tags `kimun-notes-vX.Y.Z` (and `kimun_core-…` / `kimun_server-…` when those changed) and creates the
-   GitHub release, as a **draft** for the app and the server (see "A draft until its assets exist" below). Nobody can install it yet.
+3. Merge the PR. release-plz tags `kimun-notes-vX.Y.Z` (and `kimun_core-…` when it changed) and creates the
+   GitHub release, as a **draft** for the app (see "A draft until its assets exist" below). Nobody can install it yet.
 4. The app tag starts `build.yml`: both apps on five platforms, the macOS app signed and notarized when the Apple secrets exist
    (`assets/packaging/macos/SIGNING.md`), the assets assembled by `release-dist.sh` and **verified** by `verify-release-assets.sh`
    before anything is attached; your notes become the release body; then the draft is **published**, and the Homebrew formula is
@@ -20,7 +20,7 @@ users run). The follow-ups are in `design/plans/m11/follow-ups.md`.
 
 ## A draft until its assets exist
 
-release-plz creates the app's and the server's releases as drafts (`git_release_draft` in `release-plz.toml`). The tag exists at once, so
+release-plz creates the app's release as a draft (`git_release_draft` in `release-plz.toml`). The tag exists at once, so
 the build starts; the build's last step attaches the files and publishes (`draft: false`). Until then the release is invisible to
 `install.sh`, `install.ps1`, the updater and anyone not signed in as a maintainer, so there is no window in which the newest release has
 nothing to download. `kimun_core` has no assets and is published at once.
@@ -30,26 +30,25 @@ and tag (`gh release delete <tag> --cleanup-tag`) and re-tag. The previous stabl
 
 ## The release manifest
 
-`https://kimun.2co.dev/latest.json` names the newest stable app release and server release, every file of each with its URL and sha256
-(`.github/scripts/release_manifest.py`, built into the site by `docs.yml`). `install.sh`, `install-server.sh` and `install.ps1` read it
-first, so they neither page through the GitHub API (newest 100 releases across all three tag series; 60 calls an hour per address) nor
+`https://kimun.2co.dev/latest.json` names the newest stable app release, every file of it with its URL and sha256
+(`.github/scripts/release_manifest.py`, built into the site by `docs.yml`). `install.sh` and `install.ps1` read it
+first, so they neither page through the GitHub API (newest 100 releases across all the tag series; 60 calls an hour per address) nor
 download the checksums file. When it cannot be read (unreachable, a schema they do not know, no entry for the series) they print a
-one-line warning and use the API as before. The site rebuilds when `release-plz`, `release` or `release-server` finish, so it follows a
+one-line warning and use the API as before. The site rebuilds when `release-plz` or `release` finish, so it follows a
 release only once the draft has been published with its files. After a release, check `curl -fsS https://kimun.2co.dev/latest.json`
 names the new version; if not, look at the `Publish latest.json` step of the last `docs` run (it cannot fail the deploy, only leave the file out).
 
 ## Signing
 
 Every release carries `checksums-sha256.txt.minisig`: a [minisign](https://jedisct1.github.io/minisign/) signature of
-`checksums-sha256.txt`, which lists the sha256 of every other file, so one signature covers the release. `build.yml` and
-`build-server.yml` sign it (`.github/scripts/sign-release.sh`) before anything is published. A real release without the key
-**fails at that step**; a manual dry run only warns. The manifest carries `checksums_url` and `signature_url` for each series.
+`checksums-sha256.txt`, which lists the sha256 of every other file, so one signature covers the release. `build.yml` signs it (`.github/scripts/sign-release.sh`) before anything is published. A real release without the key
+**fails at that step**; a manual dry run only warns. The manifest carries `checksums_url` and `signature_url` for the app.
 
-The **installers** (`install.sh`, `install-server.sh`, `install.ps1`) check it when `minisign` is installed. The in-app updater does
+The **installers** (`install.sh` and `install.ps1`) check it when `minisign` is installed. The in-app updater does
 **not** check it yet: it still trusts the sha256 in `latest.json`. Each installer pins the public key in `SIGNING_PUBKEY`; while that is
 empty, signing is not live and nothing is checked. With a key pinned and minisign installed, a bad signature refuses the install, and so
 does a missing one on the latest release (a version pinned with `KIMUN_VERSION` only warns, since it may predate signing). Without
-minisign they install on the sha256 and warn. `test-install-server.sh` checks the shell installers pin the same key as `release-signing.pub`.
+minisign they install on the sha256 and warn. `test-install.sh` checks the installers pin the same key as `release-signing.pub`.
 
 One-time setup, on your own machine (never in CI):
 

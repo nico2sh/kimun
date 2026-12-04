@@ -25,9 +25,9 @@ pub use self::collection::{
 };
 pub use self::emphasis::{emphasis_needles, error_reason};
 pub use self::find::{
-    BacklinkEntry, BacklinkSource, DEFAULT_QUERY, DEFAULT_QUERY_LONG, QueryCount, QueryHit,
-    QueryPage, QueryPageSource, count_query, cut_context, extract_context_multi, is_default_query,
-    load_query, load_query_page, split_paragraphs,
+    BacklinkEntry, BacklinkSource, CARD_LABEL, DEFAULT_QUERY, DEFAULT_QUERY_LONG, QueryCount,
+    QueryHit, QueryPage, QueryPageSource, count_query, cut_context, extract_context_multi,
+    is_default_query, load_query, load_query_page, search_failure, split_paragraphs,
 };
 pub use self::syntax::{SYNTAX, SyntaxSection};
 pub use self::vars::{

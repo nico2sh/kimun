@@ -277,7 +277,7 @@ fn idle_rows_keep_full_width(cx: &mut TestAppContext) {
     }
 }
 
-/// A search result row (FIND, SEM), drawn by the real row.
+/// A search result row (FIND), drawn by the real row.
 #[derive(Debug, Clone)]
 struct Hit(usize);
 
@@ -295,6 +295,7 @@ impl DrawerRow for Hit {
             "A title long enough to reach the right end of its row, and then some more",
             "a-title.md",
             "Some context that runs on and on until it is cut short at the end",
+            false,
             Some("87%".into()),
             &[],
             t,
@@ -442,7 +443,7 @@ fn assert_flush_right(id: &SharedString, cx: &mut VisualTestContext) {
 }
 
 /// The zone of the selected row and of the hovered row, on a one-line row
-/// and on a three-line one (FIND, SEM), at the window's width and at a
+/// and on a three-line one (FIND), at the window's width and at a
 /// narrow one, and on the open preview's header: flush with the right end,
 /// as tall as the row (the header's line), at the right end once painted.
 #[gpui_kit::test]
@@ -649,7 +650,7 @@ fn quad_at(at: Bounds<Pixels>, fill: Hsla, cx: &mut VisualTestContext) -> Option
     })
 }
 
-/// On a selected three-line row (FIND, SEM) the zone is opaque: painted
+/// On a selected three-line row (FIND) the zone is opaque: painted
 /// after the row's fill, in that very fill, so anything of the row that
 /// still reached under it would be hidden. (The text lines stop short of it
 /// now, [`every_line_of_a_result_row_ends_before_the_zone`]; the scene does
@@ -732,7 +733,7 @@ fn assert_score_beside_title(
     }
 }
 
-/// SEM's row and the Sources view's row put the score just after the
+/// A search result row and the Sources view's row put the score just after the
 /// title, never under the zone: a long title gives way (an ellipsis), the
 /// score does not.
 #[gpui_kit::test]
@@ -972,6 +973,7 @@ impl DrawerRow for Found {
             "A title long enough to reach the right end of its row, and then some more",
             "a-title-that-is-just-as-long-as-the-title-is-and-runs-past-the-end.md",
             "Some context that runs on and on until it is cut short at the end, and then it runs on again",
+            false,
             None,
             &[],
             t,

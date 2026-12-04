@@ -85,7 +85,7 @@ usage() {
 # signature is checked and the digest comes from the file it signed. A missing signature is an
 # error for the latest release (what the unsigned manifest names) and a warning for a version
 # pinned with KIMUN_VERSION, which may predate signing. Without minisign the install goes on
-# on the sha256 alone, and says so. install-server.sh carries the same block: keep them identical.
+# on the sha256 alone, and says so.
 SIGNING_PUBKEY="RWS64g2Q9vGQfwr3tC6fK3UgWdkKkLfz5KLmcTZhewdMmCHHkkfIgNf8"
 # verify_signature BASE_URL TMP PINNED: sets SIGNED_LIST to the verified checksums file, or
 # "" when nothing was verified. PINNED=1 when the user chose the version.
@@ -601,7 +601,7 @@ main() {
 
   # Resolve the latest *stable* app release: from the manifest, else from the GitHub
   # API. The API's /releases/latest cannot be used: this repo publishes several tag
-  # series (kimun-notes-v* for the app, kimun_core-v*, kimun_server-v*), and "latest"
+  # series (kimun-notes-v* for the app, kimun_core-v*, and the old kimun_server-v*), and "latest"
   # is the newest of any, often a core release with no binaries. So that list
   # (newest-first, and only the newest 100 across all series) is scanned for the first
   # kimun-notes-v* tag whose version has no pre-release suffix (a hyphen), matching the

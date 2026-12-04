@@ -89,11 +89,8 @@ impl Workspace {
     ) -> Option<&'static str> {
         let has_vault = self.active_state().notes.is_some();
         match route {
-            // SEM only while the server can search (the TUI's words why
-            // not); the rail hides its cell then too.
-            LeaderRoute::Drawer(DrawerView::Semantic) => self.semantic_block(),
-            // ASK only while the server can answer (the rail's rule), or
-            // already shown.
+            // ASK only with an AI provider (the rail's rule), or already
+            // shown.
             LeaderRoute::Drawer(DrawerView::Ask) => self.ask_view_block(),
             LeaderRoute::Drawer(view) if shell_layout::hosts(*view) => None,
             // Every view is hosted (`shell_layout::hosts`); a guard for a
@@ -209,7 +206,6 @@ impl Workspace {
         match route {
             LeaderRoute::Drawer(DrawerView::Files) => self.open_file_browser(window, cx),
             // Gated again: a leaf sent on the channel skips `route_block`.
-            LeaderRoute::Drawer(DrawerView::Semantic) => self.open_semantic(window, cx),
             LeaderRoute::Drawer(DrawerView::Ask) => self.open_ask_view(window, cx),
             LeaderRoute::Drawer(view) if shell_layout::hosts(view) => {
                 self.show_view(view, window, cx)

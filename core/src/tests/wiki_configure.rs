@@ -131,7 +131,8 @@ async fn configure_makes_the_parent_of_a_log_outside_the_wiki_folder() {
     d.log = "/meta/log.md".to_string();
     let report = vault.wiki_configure(d.clone()).await.unwrap();
     assert!(vault.exists(&d.log_path()).await);
-    assert_eq!(4, report.entries.len(), "{report:?}");
+    // Two folders, the schema and log notes, and the root index.
+    assert_eq!(5, report.entries.len(), "{report:?}");
 }
 
 #[tokio::test]

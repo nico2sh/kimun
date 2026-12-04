@@ -68,8 +68,8 @@ impl HeaderHit {
 }
 
 /// The expand control one list host owns: the row chevron it drew last,
-/// and the Alt+Right / Alt+Left chords that step the preview. FIND, SEM
-/// and Sources share it, so the chevron's keys, hit-tests and paint
+/// and the Alt+Right / Alt+Left chords that step the preview. FIND and
+/// Sources share it, so the chevron's keys, hit-tests and paint
 /// cannot drift between them.
 #[derive(Debug)]
 pub struct ExpandControl {

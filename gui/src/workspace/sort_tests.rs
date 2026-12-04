@@ -405,7 +405,8 @@ fn find_gets_the_order_directive_and_reads_edited(cx: &mut TestAppContext) {
     let _guard = rt.enter();
     let (_v, started) = started(cx, &rt);
     find_on(&started, &rt, "#rust", cx);
-    assert_eq!(find_names(&started, &rt, cx), ["a", "b", "c"]);
+    // A structural query lists by title (ADR 0070): Alpha, Mid, Zed.
+    assert_eq!(find_names(&started, &rt, cx), ["b", "c", "a"]);
     on_workspace(&started, cx, |w, window, cx| {
         w.open_find_named("#rust".into(), Some("rusty".into()), window, cx)
     });
@@ -465,6 +466,49 @@ fn find_gets_the_order_directive_and_reads_edited(cx: &mut TestAppContext) {
         cx.read(|cx| started.workspace.read(cx).focused_panel()) != Panel::Editor,
         "the slot keeps the keyboard"
     );
+}
+
+/// ADR 0070: a free-text query keeps the index's relevance order in FIND,
+/// and the sort dialog opens on "Unsorted" for it. A query of structural
+/// operators only lists by title, not by file name.
+#[gpui_kit::test]
+fn find_keeps_relevance_for_free_text(cx: &mut TestAppContext) {
+    const RANKED: &[(&str, &str)] = &[
+        (
+            "aaa.md",
+            "# Mango\none widget in a long paragraph with many other words \
+             that lower the weight of the term in it #t",
+        ),
+        ("mmm.md", "# Apple\na line about something else #t"),
+        ("zzz.md", "# Widget\nwidget widget widget #t"),
+    ];
+    let rt = runtime();
+    let _guard = rt.enter();
+    let v = rt.block_on(test_vault(RANKED, &["aaa.md"]));
+    let started = open_started(
+        cx,
+        vault_start(&v, FirstNote::Note(path("aaa.md"))),
+        v.settings.clone(),
+    );
+    let want = RANKED[0].1;
+    drive(&rt, cx, |cx| {
+        started.text(cx) == want && !started.indexing(cx) && files_listed(&started, cx)
+    });
+    find_on(&started, &rt, "widget", cx);
+    assert_eq!(find_names(&started, &rt, cx), ["zzz", "aaa"]);
+    press(&started, "ctrl-r", cx);
+    assert_eq!(started.shown_modal(cx), Some(ModalKind::Sort));
+    assert!(with_dialog(&started, cx, |d| d.is_unsorted()));
+    press(&started, "escape", cx);
+    started.settle_dialog(cx);
+
+    on_workspace(&started, cx, |w, window, cx| {
+        w.open_find_named("#t".into(), None, window, cx)
+    });
+    cx.executor().advance_clock(FIND_DEBOUNCE);
+    cx.run_until_parked();
+    assert_eq!(find_query(&started, cx), "#t");
+    assert_eq!(find_names(&started, &rt, cx), ["mmm", "aaa", "zzz"]);
 }
 
 /// A property sort in FIND goes into the query: notes with the key first
@@ -560,6 +604,35 @@ fn the_browser_sort_stacks_and_rewrites_its_query(cx: &mut TestAppContext) {
     press(&started, "escape", cx);
     started.settle_dialog(cx);
     assert_eq!(started.shown_modal(cx), None);
+}
+
+/// ADR 0070: a free-text query in the browser lists by relevance, so its
+/// chip says "Relevance" and the dialog opens on "Unsorted", the same as
+/// FIND. A query of structural operators names its sort.
+#[gpui_kit::test]
+fn the_browser_chip_says_relevance_for_free_text(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, started) = started(cx, &rt);
+    press(&started, "ctrl-k", cx);
+    type_in(&started, "rust", cx);
+    browser_rows(&started, &rt, cx);
+    assert_eq!(
+        label_of(&started, BROWSER_SORT_ID, cx).as_deref(),
+        Some("Sorted by Relevance")
+    );
+    click(&started, BROWSER_SORT_ID, cx);
+    assert!(sort_open(&started, cx));
+    assert!(with_dialog(&started, cx, |d| d.is_unsorted()));
+    press(&started, "escape", cx);
+    started.settle_dialog(cx);
+
+    press(&started, select_all_key(), cx);
+    press(&started, "backspace", cx);
+    type_in(&started, "#rust", cx);
+    browser_rows(&started, &rt, cx);
+    let label = label_of(&started, BROWSER_SORT_ID, cx).unwrap_or_default();
+    assert!(label.starts_with("Sorted by Title"), "{label}");
 }
 
 // ── Doors ────────────────────────────────────────────────────────────────

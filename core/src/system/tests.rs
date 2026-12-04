@@ -769,3 +769,48 @@ fn home_relative_reads_only_the_home_marker() {
         assert_eq!(home_relative(r"~\notes"), Some("notes"));
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn private_file_has_mode_0600() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::TempDir::new().unwrap();
+    let target = SystemPath::try_absolute(dir.path().join("llm.toml")).unwrap();
+
+    write_private_file(&target, "api_key = \"a\"\n").unwrap();
+    write_private_file(&target, "api_key = \"b\"\n").unwrap();
+
+    let mode = std::fs::metadata(target.as_path())
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert_eq!(
+        std::fs::read_to_string(target.as_path()).unwrap(),
+        "api_key = \"b\"\n"
+    );
+}
+
+/// A sync tool sets the original modified time on a file it delivers. The
+/// arrival time must still be about now, or a late card looks old and is
+/// removed before its grace period ends.
+#[test]
+fn arrival_time_ignores_a_modified_time_set_far_back() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = dir.path().join("card.json");
+    std::fs::write(&file, "{}").unwrap();
+    let month_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(30 * 24 * 3600);
+    std::fs::File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_modified(month_ago)
+        .unwrap();
+
+    let arrived = arrival_time(&std::fs::metadata(&file).unwrap()).unwrap();
+
+    let age = std::time::SystemTime::now()
+        .duration_since(arrived)
+        .unwrap_or_default();
+    assert!(age < std::time::Duration::from_secs(60), "age was {age:?}");
+}

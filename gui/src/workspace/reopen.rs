@@ -17,8 +17,8 @@
 //! 3. Everything of the old vault goes ([`Workspace::leave_vault`]), the
 //!    window gets a fresh app channel, and the new vault is entered as at
 //!    startup ([`Workspace::enter`]): indexed in the background, the session
-//!    restored, the drawer views rebuilt over it, the server sync restarted
-//!    when one is configured, the window title renamed. The layout, the
+//!    restored, the drawer views rebuilt over it, Ask worked out again from
+//!    `llm.toml`, the window title renamed. The layout, the
 //!    theme, the keymap and the focus handles stay. The tabs and groups do
 //!    not: the old workspace's are written to its session file first, the
 //!    region starts again from one empty group, and the new workspace's
@@ -47,10 +47,9 @@ use kimun_core::NoteVault;
 use kimun_notes::logic::ask_flow::AskFlow;
 use kimun_notes::logic::editor_region::EditorRegion;
 use kimun_notes::logic::layout_tree::GroupId;
-use kimun_notes::logic::rag_caps::Caps;
 use kimun_notes::logic::session::FlushResult;
 use kimun_notes::logic::startup::{VaultOpen, try_open_vault};
-use kimun_notes::rag::RagStatus;
+use kimun_notes::logic::view_registry::Caps;
 use kimun_notes::settings::{AppSettings, SharedSettings};
 use tokio::task::JoinError;
 
@@ -396,7 +395,7 @@ impl Workspace {
 
     /// Let go of everything that belongs to the vault the window is on: the
     /// note session and the editor's text, every drawer view over the vault
-    /// and the Thread, the server sync and what it reported, the attachment,
+    /// and the Thread, the attachment,
     /// every task under way, the modals, a pending leader sequence and the
     /// Footer's state. Kept: the layout (the views' places and the slots'
     /// sizes), the theme, the keymap, the focus handles, the window.
@@ -465,7 +464,7 @@ impl Workspace {
         self.properties_opening = None;
         self.property_write = None;
         self.note_reload.clear();
-        self.ask_client_task = None;
+        self.ask_agent = Default::default();
         self.ask_saving = None;
         // The views over the vault, with their subscriptions.
         self.files = None;
@@ -474,18 +473,15 @@ impl Workspace {
         self.outline = None;
         self.find = None;
         self.tags = None;
-        self.semantic = None;
         self.ask = None;
         self._ask_events = None;
         self.ask_sources = None;
         self._views_events.clear();
         self.ask_flow = AskFlow::new();
-        // The server: its sync stops; nothing is known of the next one's
-        // until it reports (the rail drops SEM and ASK meanwhile).
-        self.rag_sync.stop();
-        self.rag_status = RagStatus::Disabled;
+        // Ask is worked out again for the next vault (the rail drops ASK
+        // meanwhile).
         let cursor = self.rail_cursor_view();
-        self.rag_caps = Caps::default();
+        self.caps = Caps::default();
         self.place_rail_cursor(cursor);
         // What the editor Panel and the Footer said about the old vault.
         self.empty = None;

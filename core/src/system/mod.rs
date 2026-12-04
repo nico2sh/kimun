@@ -838,6 +838,19 @@ fn temp_name_for(path: &Path) -> PathBuf {
 /// target: a crash mid-write leaves the previous contents intact rather than a
 /// truncated file. Missing parent directories are created.
 pub fn replace_atomically(path: &Path, contents: &[u8]) -> Result<(), SystemError> {
+    replace_atomically_with(path, contents, false)
+}
+
+/// Like [`replace_atomically`] for a file that holds a secret (an API key).
+///
+/// On unix the temp file is created with mode 0600 *before* anything is
+/// written, so the contents are never readable by other users, not even
+/// briefly. Windows has no such mode; it gets the plain atomic write.
+pub fn write_private_file(path: &SystemPath, contents: &str) -> Result<(), SystemError> {
+    replace_atomically_with(path.as_path(), contents.as_bytes(), true)
+}
+
+fn replace_atomically_with(path: &Path, contents: &[u8], private: bool) -> Result<(), SystemError> {
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty());
     if let Some(parent) = parent {
         if !parent.is_dir() {
@@ -847,7 +860,16 @@ pub fn replace_atomically(path: &Path, contents: &[u8]) -> Result<(), SystemErro
     }
     let tmp = temp_name_for(path);
     let write = (|| -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&tmp)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        #[cfg(not(unix))]
+        let _ = private;
+        let mut file = options.open(&tmp)?;
         file.write_all(contents)?;
         file.sync_all()
     })();
@@ -928,6 +950,18 @@ pub fn read_dir(dir: &SystemPath) -> Result<Vec<SystemPath>, SystemError> {
     Ok(out)
 }
 
+/// The bytes of the file at `path`, or `None` when there is no such file.
+///
+/// For host files that are not vault content: a model file or a cache the app
+/// keeps in its own directory.
+pub fn read_file(path: &SystemPath) -> Result<Option<Vec<u8>>, SystemError> {
+    match std::fs::read(path.as_path()) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(SystemError::io("read", path.as_path(), e)),
+    }
+}
+
 /// What a path names, when it names something.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PathKind {
@@ -977,6 +1011,35 @@ pub fn exe_name_for(host: Host, stem: &str) -> String {
     match host {
         Host::Unix => stem.to_string(),
         Host::Windows => format!("{stem}.exe"),
+    }
+}
+
+/// When a file arrived on this machine, as the host measures it. A sync tool
+/// sets the original modified time on a file it delivers, so the modified time
+/// says when the file was written, not when it arrived.
+///
+/// - Unix (Linux and macOS): the status change time. No program can set it,
+///   and setting the modified time moves it to now. A rename or a permission
+///   change also moves it, which only makes a file look younger. The creation
+///   time is not used here because on macOS, setting a modified time before
+///   the creation time moves the creation time back too.
+/// - Windows: the creation time. Setting the modified time leaves it alone.
+/// - Neither known: the modified time.
+pub(crate) fn arrival_time(meta: &std::fs::Metadata) -> Option<std::time::SystemTime> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let secs = u64::try_from(meta.ctime()).ok()?;
+        let nanos = u32::try_from(meta.ctime_nsec()).unwrap_or(0);
+        Some(std::time::UNIX_EPOCH + std::time::Duration::new(secs, nanos))
+    }
+    #[cfg(windows)]
+    {
+        meta.created().or_else(|_| meta.modified()).ok()
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        meta.modified().ok()
     }
 }
 

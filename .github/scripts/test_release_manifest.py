@@ -78,9 +78,9 @@ class Pick(unittest.TestCase):
     def test_none_when_the_series_has_nothing_stable(self):
         self.assertIsNone(rm.newest_stable([release("kimun-notes-v1.0.0-rc.1")], "kimun-notes-v"))
 
-    def test_server_prefix(self):
-        rels = [release("kimun-notes-v0.24.8"), release("kimun_server-v0.3.1")]
-        self.assertEqual(rm.newest_stable(rels, "kimun_server-v")[0], "0.3.1")
+    def test_other_series_are_not_the_app(self):
+        rels = [release("kimun_core-v0.3.1"), release("kimun-notes-v0.24.8")]
+        self.assertEqual(rm.newest_stable(rels, "kimun-notes-v")[0], "0.24.8")
 
 
 class Build(unittest.TestCase):
@@ -90,14 +90,13 @@ class Build(unittest.TestCase):
     def warn(self, m):
         self.warnings.append(m)
 
-    def test_both_series_keyed_by_exact_name(self):
+    def test_the_app_series_keyed_by_exact_name(self):
         rels = [
-            release("kimun_server-v0.3.1", ["kimun-server-0.3.1-linux-x64.tar.gz", rm.CHECKSUMS]),
+            release("kimun_core-v0.3.1", []),
             release("kimun-notes-v0.24.8", ["kimun-0.24.8-linux-x64.tar.gz", "kimun-gui-0.24.8-linux-x64.tar.gz", rm.CHECKSUMS]),
         ]
         sums = {
-            f"https://dl/{rm.CHECKSUMS}": f"{H}  kimun-0.24.8-linux-x64.tar.gz\n{H2}  kimun-gui-0.24.8-linux-x64.tar.gz\n"
-            f"{H}  kimun-server-0.3.1-linux-x64.tar.gz\n",
+            f"https://dl/{rm.CHECKSUMS}": f"{H}  kimun-0.24.8-linux-x64.tar.gz\n{H2}  kimun-gui-0.24.8-linux-x64.tar.gz\n",
         }
         m = rm.build(rels, fetcher(sums), self.warn)
         self.assertEqual(m["schema"], 1)
@@ -108,7 +107,7 @@ class Build(unittest.TestCase):
             {"url": "https://dl/kimun-gui-0.24.8-linux-x64.tar.gz", "sha256": H2},
         )
         self.assertNotIn(rm.CHECKSUMS, m["app"]["assets"])
-        self.assertEqual(m["server"]["version"], "0.3.1")
+        self.assertNotIn("server", m)
         self.assertEqual(self.warnings, [])
 
     def test_stable_downloads_are_listed_beside_the_versioned_files(self):
@@ -157,16 +156,6 @@ class Build(unittest.TestCase):
         m = rm.build(rels, fetcher({}), self.warn)
         self.assertNotIn("app", m)
         self.assertTrue(any("cannot read" in w for w in self.warnings), self.warnings)
-
-    def test_one_series_failing_keeps_the_other(self):
-        rels = [
-            release("kimun_server-v0.3.1", ["s.zip"]),  # no checksums
-            release("kimun-notes-v1.0.0", ["a.zip", rm.CHECKSUMS]),
-        ]
-        sums = {f"https://dl/{rm.CHECKSUMS}": f"{H}  a.zip\n"}
-        m = rm.build(rels, fetcher(sums), self.warn)
-        self.assertIn("app", m)
-        self.assertNotIn("server", m)
 
 
 class Flatten(unittest.TestCase):

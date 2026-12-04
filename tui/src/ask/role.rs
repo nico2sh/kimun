@@ -71,7 +71,7 @@ mod tests {
     fn a_note_under_the_sources_folder_is_a_source() {
         let declaration = WikiDeclaration::defaults();
         assert_eq!(
-            note_role(&declaration, &note("/sources", "article")),
+            note_role(&declaration, &note("/wiki/sources", "article")),
             Some(NoteRole::Source)
         );
         let moved = WikiDeclaration::with_folders(&VaultPath::new("raw"), &VaultPath::new("kb"));
@@ -115,7 +115,7 @@ mod tests {
             Some(NoteRole::WikiPage)
         );
         assert_eq!(
-            note_role(&declaration, &note("/SOURCES", "Article")),
+            note_role(&declaration, &note("/WIKI/SOURCES", "Article")),
             Some(NoteRole::Source)
         );
         let upper = WikiDeclaration::with_folders(&VaultPath::new("/Raw"), &VaultPath::new("/KB"));

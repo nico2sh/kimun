@@ -16,7 +16,7 @@ To start it, open Kimün from your application menu. To open one note, run `kimu
 ![The desktop app with several views open: Files, Find, the editor, and Ask](/img/gui-views.png)
 
 
-- The rail is a strip at the edge. It lists the views: FILES, FIND, TAGS, LINKS, and OUTLINE. If you connect a [Kimün server](@/using-kimun/server.md), it also lists SEM (search by meaning) and ASK. Click a view to open it.
+- The rail is a strip at the edge. It lists the views: FILES, FIND, TAGS, LINKS, and OUTLINE. If you set an [AI provider](@/using-kimun/ai.md#set-an-ai-provider), it also lists ASK. Click a view to open it.
 - Views sit in slots next to the editor. Drag a view by its slot header to move it. Drag it to an edge of the window to give it a new slot. Drag a divider to resize a slot.
 - The footer shows the note path, the cursor position, the backlink count, and whether the note is saved.
 - Press `Alt+M` (`Cmd+Option+M` on macOS) to zoom the view that has focus. Press it again to go back. In a tab with several panes, zoom shows the current pane only. The focus keys still move to the other panes, and the zoom then shows the pane they reach. The `⋯` menu in the header of every side view also has `Zoom`.
@@ -68,7 +68,7 @@ If you right-click with text selected in an editor, Kimün copies the text and o
 
 ## The row menu
 
-Right-click a row in FILES, FIND, LINKS, SEM, or the pinned notes to open the row menu. The items depend on the row:
+Right-click a row in FILES, FIND, LINKS, or the pinned notes to open the row menu. The items depend on the row:
 
 - A note: Open, Open in new tab, Open in split right, and Open in split down. Then Copy path, Pin note (or Unpin note), and Reveal in file browser. Then Rename…, Move…, and Delete….
 - A folder: Copy path. Then Rename…, Move…, and Delete….
@@ -192,13 +192,13 @@ Properties are facts about a note, such as `status` or `due`. The footer shows h
 
 A property value can hold a link to a note, such as `[[Project plan]]`. A link shows as underlined text. Click it. The window closes and the note opens. If the note is missing or the name fits more than one note, you see the same message as in the editor. A row with several links, or a link after other text, shows a marker such as `+2` or `link`. Click the marker to see all the links of that row. Use `Back` or press `Esc` to return to the list.
 
-A page that Ask creates has a `sources` property with a link to its source. Click that link to open the source. When you write a link in a property yourself, put it in quotes, such as `"[[Project plan]]"`. Without the quotes, the property shows as `[]` and has no link to follow. A link in a property is not a note link. It does not create a backlink, and the orphan check ignores it.
+When Ask creates a page, it records the source in the `sources` entries of the page. The footnote in the page names the source. Open the source from the sources folder. When you write a link in a property yourself, put it in quotes, such as `"[[Project plan]]"`. Without the quotes, the property shows as `[]` and has no link to follow. A link in a property is not a note link. It does not create a backlink, and the orphan check ignores it.
 
 ![The properties window of a note](/img/gui-properties.png)
 
 ## Ask actions
 
-Ask can change your notes, lint your wiki, and ingest a source. These actions need a [Kimün server](@/using-kimun/server.md). The desktop app and the terminal app share the same rules and the same text. This section describes only what is different in the desktop app.
+Ask can change your notes, lint your wiki, and ingest a source. These actions need Ask: an [AI provider](@/using-kimun/ai.md#set-an-ai-provider). The desktop app and the terminal app share the same rules and the same text. This section describes only what is different in the desktop app.
 
 ### Answers
 
@@ -210,7 +210,7 @@ If an answer fails, a `Retry` button shows under the message. A list in an answe
 
 ### Start a new conversation
 
-Click the `+` button in the Ask header to start a new conversation. The message `Conversation cleared` shows with an `Undo` button. Click `Undo` to bring the conversation back. `Undo` stays for about 10 seconds. It goes away sooner if you send a new question. The `+` button and the `New conversation` item are off while Ask answers or runs changes. They are also off when the conversation is empty or Ask has no server.
+Click the `+` button in the Ask header to start a new conversation. The message `Conversation cleared` shows with an `Undo` button. Click `Undo` to bring the conversation back. `Undo` stays for about 10 seconds. It goes away sooner if you send a new question. The `+` button and the `New conversation` item are off while Ask answers or runs changes. They are also off when the conversation is empty or nothing can answer.
 
 ### The Ask menu
 
@@ -222,13 +222,13 @@ The `⋯` menu in the Ask header has these items:
 - `Zoom` zooms the view. While the view is zoomed, the item says `Leave zoom`.
 - `Move view…` and `Close slot` work as in every view.
 
-The items `Ingest…` and `Lint wiki` are off while Ask answers or runs changes. They are also off when Ask has no server.
+The items `Ingest…` and `Lint wiki` are off while Ask answers or runs changes. They are also off when nothing can answer.
 
-If the conversation is empty and Ask has a server, Ask tells you what it does. It shows the buttons `Ingest a page or note` and, in a vault with a wiki, `Lint wiki`. If Ask has no server, it shows no buttons and says `Ask needs a server with a model. Set one up in Preferences, Server.`
+If the conversation is empty and Ask can answer, Ask tells you what it does. It shows the buttons `Ingest a page or note` and, in a vault with a wiki, `Lint wiki`. If nothing can answer, it shows no buttons and says `Ask needs an AI provider. Set one in Preferences, AI provider, or run kimun llm set.` If your `llm.toml` has a mistake, it shows that error instead.
 
 ### Proposed changes
 
-When Ask proposes changes, a card titled `Proposed changes` shows under the answer. Each change has a row with a checkbox and the same text as in the terminal app. The card also has the buttons `Apply N changes` and `Dismiss`. N is the number of ticked rows. Ask can show up to 15 changes. A line below the rows tells you how many changes are hidden. It shows only when Ask proposed more than 15 changes or a change that cannot be used. The apply button is off while no row is ticked. A card with nothing to apply shows only `Dismiss`. Nothing runs before you press `Apply N changes`. For the list of changes and how they run, see [proposed changes](@/using-kimun/server.md#proposed-changes).
+When Ask proposes changes, a card titled `Proposed changes` shows under the answer. Each change has a row with a checkbox and the same text as in the terminal app. The card also has the buttons `Apply N changes` and `Dismiss`. N is the number of ticked rows. Ask can show up to 15 changes. A line below the rows tells you how many changes are hidden. It shows only when Ask proposed more than 15 changes or a change that cannot be used. The apply button is off while no row is ticked. A card with nothing to apply shows only `Dismiss`. Nothing runs before you press `Apply N changes`. For the list of changes and how they run, see [proposed changes](@/using-kimun/ai.md#proposed-changes).
 
 While the changes run, both buttons are off and the first one says `Applying…`. After a run, each row shows `done`, `done (already saved)`, `failed` with the reason, or `not run`.
 
@@ -242,7 +242,7 @@ You can also click a row to tick or untick it, and click a button to press it. R
 
 ### Lint and ingest
 
-`Lint wiki` and `Ingest…` are in the Ask menu. If Ask has a server, an empty conversation also shows the buttons `Ingest a page or note` and, in a vault with a wiki, `Lint wiki`.
+`Lint wiki` and `Ingest…` are in the Ask menu. If Ask can answer, an empty conversation also shows the buttons `Ingest a page or note` and, in a vault with a wiki, `Lint wiki`.
 
 - `Lint wiki` checks your wiki and explains the problems. It shows only in a vault with a wiki.
 - `Ingest…` adds a web page or a note to your vault. In a vault with a wiki, it adds the source to the wiki. In any other vault, it makes a summary note. It shows in every vault.
@@ -300,7 +300,8 @@ Press `F4` or `Ctrl+,`. The list on the left has these sections:
 - Appearance: pick the theme.
 - Display: the editor font and size, reduce motion, the rail position, and the update check.
 - Keyboard: change the shortcuts. See [Keyboard shortcuts](#keyboard-shortcuts).
-- Sorting, Indexing, Editor, and Server: the other settings.
+- AI provider: the provider and the model that Ask uses. See [Set an AI provider](@/using-kimun/ai.md#set-an-ai-provider).
+- Sorting, Indexing, Editor, and Wiki: the other settings.
 - Wiki: set up a wiki or change its folders. Press `Ctrl+Shift+B v w` to set up the defaults. See [In the desktop app](@/using-kimun/wiki.md#in-the-desktop-app).
 
 ![The Display section of Preferences](/img/gui-preferences.png)

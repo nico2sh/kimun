@@ -15,9 +15,9 @@
 //! frontends use them. The unvalidated `*_candidate` builders under them are
 //! private.
 
-use kimun_core::NoteVault;
 use kimun_core::error::{FSError, VaultError};
 use kimun_core::nfs::VaultPath;
+use kimun_core::{NoteVault, RenameOutcome, WIKI_DECLARATION_LABEL};
 
 use crate::logic::list::{ListRow, fuzzy_rank};
 use crate::logic::message::{AppTx, AppTxExt, FileOp};
@@ -112,35 +112,10 @@ fn move_candidate(from: &VaultPath, dest_dir: &VaultPath) -> VaultPath {
 /// The path `from` would have after moving it into `dest_dir`, refused when `dest_dir` is `from` itself or lies inside
 /// it (a directory cannot move into itself).
 pub fn move_target(from: &VaultPath, dest_dir: &VaultPath) -> Result<VaultPath, String> {
-    if dest_dir.is_like(from) || from.is_ancestor_of(dest_dir) {
+    if dest_dir.is_at_or_below(from) {
         return Err("Cannot move a directory into itself".to_string());
     }
     Ok(move_candidate(from, dest_dir))
-}
-
-/// Where `path` lives after `from` was renamed or moved to `to`: `to` itself
-/// when `path` is `from`, the same place under `to` when `from` is a
-/// directory holding `path`, `None` when the operation did not touch it.
-/// Slice-based (core's `is_ancestor_of` / `get_relative_to` / `append`), so
-/// case and absolute / relative spellings do not matter.
-pub fn relocated(path: &VaultPath, from: &VaultPath, to: &VaultPath) -> Option<VaultPath> {
-    if path.is_like(from) {
-        return Some(to.clone());
-    }
-    if !from.is_ancestor_of(path) {
-        return None;
-    }
-    // `from` is a proper prefix of `path`: what is left is plain components.
-    let rest = path.get_relative_to(from);
-    Some(to.append(&rest))
-}
-
-/// Whether `path` is `base` itself or lies below it (`base` a folder
-/// holding it): what a rename, move or delete of `base` touches. Compared
-/// by components (core's `is_like` / `is_ancestor_of`), so case and
-/// absolute / relative spellings do not matter.
-pub fn path_at_or_below(path: &VaultPath, base: &VaultPath) -> bool {
-    path.is_like(base) || base.is_ancestor_of(path)
 }
 
 /// What a file operation does to the path a view is showing.
@@ -159,10 +134,10 @@ pub enum ShownPathEffect {
 /// it) closes it, anything else leaves it alone.
 pub fn effect_on(shown: &VaultPath, op: &FileOp) -> ShownPathEffect {
     match op {
-        FileOp::Renamed { from, to } | FileOp::Moved { from, to } => {
-            relocated(shown, from, to).map_or(ShownPathEffect::Unchanged, ShownPathEffect::Retarget)
-        }
-        FileOp::Deleted(gone) if path_at_or_below(shown, gone) => ShownPathEffect::Close,
+        FileOp::Renamed { from, to } | FileOp::Moved { from, to } => shown
+            .relocated(from, to)
+            .map_or(ShownPathEffect::Unchanged, ShownPathEffect::Retarget),
+        FileOp::Deleted(gone) if shown.is_at_or_below(gone) => ShownPathEffect::Close,
         _ => ShownPathEffect::Unchanged,
     }
 }
@@ -189,32 +164,66 @@ pub async fn delete(vault: &NoteVault, path: &VaultPath) -> Result<FileOp, Strin
         .map_err(|e| e.to_string())
 }
 
+/// What a rename or a move reports: the [`FileOp`], and the notice to flash
+/// when the move changed `.kimun/wiki.toml` ([`declaration_notice`]).
+pub type MoveReport = (FileOp, Option<String>);
+
+/// The notice a frontend flashes when a rename or a move changed the wiki
+/// declaration: one clause per changed key, in core's order (sources, wiki,
+/// log, schema). `None` when the declaration did not change.
+pub fn declaration_notice(outcome: &RenameOutcome) -> Option<String> {
+    if !outcome.declaration_changed() {
+        return None;
+    }
+    let clauses: Vec<String> = outcome
+        .declaration_changes
+        .iter()
+        .map(|change| format!("{} is now {}", change.key, change.path))
+        .collect();
+    Some(format!(
+        "Updated {} to follow the move: {}.",
+        WIKI_DECLARATION_LABEL,
+        clauses.join(", ")
+    ))
+}
+
 /// Rename `from` to `to` (core classifies the entry and rewrites links for
-/// notes).
-pub async fn rename(vault: &NoteVault, from: &VaultPath, to: &VaultPath) -> Result<FileOp, String> {
+/// notes). The notice is set when the declaration followed the rename.
+pub async fn rename(
+    vault: &NoteVault,
+    from: &VaultPath,
+    to: &VaultPath,
+) -> Result<MoveReport, String> {
     vault
         .rename_entry(from, to)
         .await
-        .map(|()| FileOp::Renamed {
-            from: from.clone(),
-            to: to.clone(),
+        .map(|outcome| {
+            let op = FileOp::Renamed {
+                from: from.clone(),
+                to: to.clone(),
+            };
+            (op, declaration_notice(&outcome))
         })
         .map_err(|e| e.to_string())
 }
 
 /// Move `from` to `to` — a cross-directory rename, reported as
-/// [`FileOp::Moved`].
+/// [`FileOp::Moved`]. The notice is set when the declaration followed the
+/// move.
 pub async fn move_entry(
     vault: &NoteVault,
     from: &VaultPath,
     to: &VaultPath,
-) -> Result<FileOp, String> {
+) -> Result<MoveReport, String> {
     vault
         .rename_entry(from, to)
         .await
-        .map(|()| FileOp::Moved {
-            from: from.clone(),
-            to: to.clone(),
+        .map(|outcome| {
+            let op = FileOp::Moved {
+                from: from.clone(),
+                to: to.clone(),
+            };
+            (op, declaration_notice(&outcome))
         })
         .map_err(|e| e.to_string())
 }

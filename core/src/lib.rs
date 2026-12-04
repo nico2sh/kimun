@@ -41,7 +41,11 @@
 //! });
 //! ```
 
+pub(crate) mod card;
 pub(crate) mod dates;
+/// Optional section embeddings for the fused search (feature `embeddings`).
+#[cfg(feature = "embeddings")]
+pub mod embeddings;
 /// Error types returned across the crate's public API.
 pub mod error;
 pub(crate) mod index;
@@ -60,10 +64,12 @@ pub mod system;
 mod vault_actions;
 mod vault_attachments;
 mod vault_browse;
+mod vault_cards;
 mod vault_clip;
 mod vault_config;
 mod vault_dates;
 mod vault_entries;
+mod vault_fused;
 mod vault_guard;
 mod vault_journal;
 mod vault_links;
@@ -75,20 +81,30 @@ mod vault_results;
 mod vault_saved_searches;
 mod vault_search;
 mod vault_wiki;
+mod vault_wiki_index;
+mod vault_wiki_moves;
 mod wiki;
+mod wiki_okf;
+pub use card::{
+    Card, CardError, CardFile, CardStamp, CardStatus, Entity, EntityKind, NoteType,
+    CARD_PROMPT_VERSION,
+};
 pub use index::file::IndexFile;
 pub use index::search_terms::{
     expand_bare_note_prefixes, query_has_unterminated_quote, query_token_spans, quote_query_term,
     strip_order_directive, with_order_directive, OrderBy, OrderField, PropertyFilter, PropertyOp,
     PropertyTest, QueryTokenClass, QueryTokenSpan, SearchTerms, MAX_QUERY_LEN,
 };
-pub use index::{
-    IndexDiff, IndexObserver, NoteChange, NoteSuggestion, PropertySortValue, TagSuggestion,
-};
+pub use index::{NoteSuggestion, PropertySortValue, TagSuggestion};
 pub use nfs::pinned_notes::{PinOutcome, PinToggle, PINNED_NOTES_CAP};
+pub use nfs::retrieval_settings::{read_retrieval_settings, RetrievalSettings};
 pub use nfs::saved_searches::{saved_search_name_matches, SavedSearch};
+pub use nfs::synonyms::{read_synonyms, Synonyms};
 pub use nfs::vault_id::VaultId;
-pub use nfs::wiki_declaration::{normalize_path_text, WikiDeclaration};
+pub use nfs::wiki_declaration::{
+    normalize_path_text, DeclarationChange, WikiDeclaration, WikiDeclarationKey,
+    WIKI_DECLARATION_LABEL,
+};
 pub use nfs::EntryKind;
 pub use system::{image_extension, Host, ImageCache, SystemPath, IMAGE_CACHE_CAP};
 pub use vault_actions::VaultAction;
@@ -97,6 +113,7 @@ pub use vault_config::{
     VaultConfig, DEFAULT_ASSETS_PATH, DEFAULT_INBOX_PATH, DEFAULT_JOURNAL_PATH,
 };
 pub use vault_dates::{NoteDate, JOURNAL_DATE_SOURCE};
+pub use vault_fused::{FusedHit, FusedResults};
 pub use vault_regroup::{RegroupFolder, RegroupParent, RegroupPlan, RegroupPreview};
 pub use vault_results::{
     AttachmentContent, AttachmentDetails, DirectoryDetails, LinkResolution, ReplacePreview,
@@ -105,9 +122,10 @@ pub use vault_results::{
 pub use vault_search::{DateFilter, DateSource};
 pub use wiki::{
     group_page_path, regroup_target, source_slug, split_parent_target, Catalogue, CatalogueEntry,
-    CatalogueGroup, CatalogueView, SaveClipRequest, SaveSourceRequest, Severity, SkippedSource,
-    StampReport, WikiFinding, WikiInitEntry, WikiInitOptions, WikiInitReport, WikiReport, WikiRule,
-    CATALOGUE_CAP, CATALOGUE_SUMMARY_CHARS, OVERVIEW_SAMPLE_TITLES,
+    CatalogueGroup, CatalogueView, RenameOutcome, SaveClipRequest, SaveSourceRequest, Severity,
+    SkippedSource, StampReport, WikiFinding, WikiIndexReport, WikiInitEntry, WikiInitOptions,
+    WikiInitReport, WikiReport, WikiRule, CATALOGUE_CAP, CATALOGUE_DESCRIPTION_CHARS,
+    OVERVIEW_SAMPLE_TITLES,
 };
 
 use std::{
@@ -185,8 +203,8 @@ pub struct NoteVault {
     /// Per-note in-process write locks; see [`NoteLocks`]. Shared across
     /// clones.
     note_locks: NoteLocks,
-    /// The vault id, read from disk once and then served from memory — every
-    /// RAG query surface asks for it. Shared across clones; the id is stable
+    /// The vault id, read from disk once and then served from memory. Shared
+    /// across clones; the id is stable
     /// for the life of the vault, so caching cannot go stale.
     vault_id: Arc<tokio::sync::OnceCell<nfs::vault_id::VaultId>>,
 }
@@ -223,10 +241,27 @@ impl NoteVault {
         let index_file = config
             .index
             .unwrap_or_else(|| IndexFile::legacy_in_workspace(&workspace_path));
-        let index = NoteIndex::open(&index_file).await?;
+        let journal_path = VaultPath::new(DEFAULT_JOURNAL_PATH);
+        // A declaration that cannot be read or is invalid gives no wiki folder
+        // here; the wiki commands report that error themselves.
+        //
+        // The implicit `date` comes from the journal folder. The implicit
+        // `kind` comes from the journal folder and this declaration, which
+        // core reads once, when the vault opens. A declaration that follows
+        // a move, or one that `wiki_configure` or `wiki_init` writes, leaves
+        // `kind` stale in the note index until the vault opens again.
+        let wiki = match nfs::wiki_declaration::read_wiki_declaration(&workspace_path).await {
+            Ok(Some(d)) if d.validate().is_ok() => Some(d),
+            _ => None,
+        };
+        let implicit = index::ImplicitProps {
+            journal: journal_path.clone(),
+            wiki,
+        };
+        let index = NoteIndex::open_with(&index_file, implicit).await?;
         let note_vault = Self {
             workspace_path: Arc::new(workspace_path),
-            journal_path: VaultPath::new(DEFAULT_JOURNAL_PATH),
+            journal_path,
             inbox_path: VaultPath::new(DEFAULT_INBOX_PATH),
             index,
             backup,
@@ -242,32 +277,10 @@ impl NoteVault {
         &self.workspace_path
     }
 
-    /// Registers an [`IndexObserver`] that is notified of every note change the
-    /// index records (see [`NoteChange`]). Zero-or-one per vault; registering
-    /// again replaces the previous observer. The RAG client is its first
-    /// consumer.
-    pub fn set_index_observer(&self, observer: Arc<dyn IndexObserver>) {
-        self.index.set_observer(observer);
-    }
-
-    /// Removes the registered [`IndexObserver`], so no consumer keeps receiving
-    /// change events (e.g. when the RAG client for this vault is torn down).
-    pub fn clear_index_observer(&self) {
-        self.index.clear_observer();
-    }
-
-    /// Removes the registered [`IndexObserver`] only if it is exactly `observer`
-    /// (by identity). A consumer whose observer has since been replaced by a
-    /// newer one leaves that newer observer in place. Use this on teardown so a
-    /// superseded handle doesn't deregister its successor.
-    pub fn clear_index_observer_if(&self, observer: &Arc<dyn IndexObserver>) {
-        self.index.clear_observer_if(observer);
-    }
-
     /// This vault's stable [`VaultId`], read from `.kimun/vault-id` (or
     /// generated and persisted there) on first call and cached in memory after
-    /// that. Survives renames and moves, and keys the vault's collection on
-    /// the RAG server.
+    /// that. Survives renames and moves. It names the vault's embeddings
+    /// cache (`embeddings` feature).
     pub async fn vault_id(&self) -> Result<VaultId, VaultError> {
         let id = self
             .vault_id

@@ -6,7 +6,8 @@
 //! order is a compile error, not a broken vault:
 //!
 //! 1. *scout* — one index query for the notes linking to the source (the
-//!    victims).
+//!    victims). When the source is a wiki source, the wiki pages that may
+//!    cite it join the victims (see [`NoteRename::citing_pages`]).
 //! 2. *lock* — source, destination and every victim are locked for the rest
 //!    of the rename (in a stable order, so two overlapping renames can't
 //!    deadlock), so a concurrent in-process write to any of them can't
@@ -14,14 +15,16 @@
 //! 3. *prepare* — look up the notes named like the source or the destination
 //!    (the facts the pure rewriter needs: is a name link ambiguous, which
 //!    suffix names the destination alone), read every victim, rewrite its
-//!    links in memory, and take a fail-closed backup of each note about to
-//!    change. No filesystem
-//!    mutation: a failure here aborts the rename cleanly.
+//!    links in memory (and the `sources` entries that cite a renamed wiki
+//!    source, in the same text), and take a fail-closed backup of each note
+//!    about to change. No filesystem mutation: a failure here aborts the
+//!    rename cleanly.
 //! 4. *move* — rename the source note on disk. If this fails, victims remain
 //!    untouched and the index is unchanged: clean abort.
 //! 5. *commit* — write the rewritten victims (concurrency-bounded) and rewrite
 //!    the renamed note's self-links at its new path (after a move, its other
-//!    relative links too, so they keep their targets).
+//!    relative links and the relative `resource` of each OKF source too, so
+//!    they keep their targets).
 //! 6. *index* — one atomic index operation: rename the source rows and update
 //!    each victim's chunks and links. If this fails, the filesystem is
 //!    consistent with the rename but the index is stale — the next sync pass
@@ -54,6 +57,10 @@ pub(crate) struct NoteRename<'a> {
     /// rewritten (rename's collateral rewrites are automated edits).
     backup: bool,
     locks: &'a NoteLocks,
+    /// Set when the renamed note is a wiki source: the wiki pages that may
+    /// cite it. Each one joins the victims, and its `sources` entries are
+    /// rewritten to follow the note.
+    citing: Option<Vec<VaultPath>>,
 }
 
 impl<'a> NoteRename<'a> {
@@ -68,7 +75,18 @@ impl<'a> NoteRename<'a> {
             workspace_path,
             backup,
             locks,
+            citing: None,
         }
+    }
+
+    /// Marks the rename as the move of a wiki source. `pages` are the wiki
+    /// pages that may cite it. They are locked, backed up, written and
+    /// re-indexed with the backlinking notes. A page whose `sources` entries
+    /// need no change, or whose frontmatter refuses the edit, is not written.
+    /// `None` leaves the rename as a plain note rename.
+    pub(crate) fn citing_pages(mut self, pages: Option<Vec<VaultPath>>) -> Self {
+        self.citing = pages;
+        self
     }
 
     /// Renames the note `from` to `to`, rewriting links to it (wikilinks,
@@ -105,6 +123,7 @@ impl<'a> NoteRename<'a> {
         // Stage 4b: the note moved on disk — keep its pin pointing at it.
         // Best-effort: a pin-file failure never fails the rename.
         crate::nfs::pinned_notes::on_note_renamed(workspace_path, &from, &to).await;
+        crate::nfs::cards::on_note_renamed(workspace_path, &from, &to).await;
 
         let notes_with_text = prepared.commit().await?;
 
@@ -156,10 +175,14 @@ impl<'a> NoteRename<'a> {
     /// source itself is excluded — its self-links are rewritten at the new
     /// path during [`Prepared::commit`], never written back to `from` (which
     /// would resurrect a file at the old path).
-    async fn scout(self, from: &VaultPath, to: &VaultPath) -> Result<Scouted<'a>, VaultError> {
+    ///
+    /// The wiki pages that may cite a renamed source join the victims, once
+    /// each, so a page that also links to the note is written once with both
+    /// changes.
+    async fn scout(mut self, from: &VaultPath, to: &VaultPath) -> Result<Scouted<'a>, VaultError> {
         let from = from.flatten();
         let to = to.flatten();
-        let victims: Vec<VaultPath> = self
+        let mut victims: Vec<VaultPath> = self
             .index
             .get_backlinks(&from)
             .await?
@@ -167,11 +190,25 @@ impl<'a> NoteRename<'a> {
             .map(|(e, _)| e.path)
             .filter(|p| *p != from)
             .collect();
+        let citing: Vec<VaultPath> = self
+            .citing
+            .take()
+            .unwrap_or_default()
+            .iter()
+            .map(VaultPath::flatten)
+            .filter(|page| !page.is_like(&from))
+            .collect();
+        for page in &citing {
+            if !victims.iter().any(|v| v.is_like(page)) {
+                victims.push(page.clone());
+            }
+        }
         Ok(Scouted {
             base: self,
             from,
             to,
             victims,
+            citing,
         })
     }
 }
@@ -196,6 +233,10 @@ struct Scouted<'a> {
     from: VaultPath,
     to: VaultPath,
     victims: Vec<VaultPath>,
+    /// The wiki pages that may cite the renamed source, also in `victims`.
+    /// Their `sources` entries that name it are rewritten too. Empty for a
+    /// note that is not a wiki source.
+    citing: Vec<VaultPath>,
 }
 
 impl<'a> Scouted<'a> {
@@ -213,6 +254,7 @@ impl<'a> Scouted<'a> {
             from,
             to,
             victims,
+            citing,
         } = self;
 
         // The index facts the pure rewriter needs: every other note named
@@ -226,8 +268,22 @@ impl<'a> Scouted<'a> {
             let namesakes = &namesakes;
             async move {
                 let text = nfs::load_note(workspace, &path).await?;
-                let (updated, changed) =
+                let (mut updated, mut changed) =
                     note::replace_note_links(&text, &path, from, to, namesakes);
+                // A page that cites the renamed source follows it in the
+                // same write. A refused frontmatter leaves the entries alone.
+                if citing.iter().any(|c| c.is_like(&path)) {
+                    let moved = |t: &VaultPath| t.is_like(from).then(|| to.clone());
+                    if let Some(cited) = crate::wiki_okf::retarget_sources(
+                        &nfs::to_lf(&updated),
+                        &path,
+                        &path,
+                        moved,
+                    ) {
+                        updated = cited;
+                        changed = true;
+                    }
+                }
                 Ok(changed.then_some((path, updated)))
             }
         }))
@@ -305,8 +361,17 @@ impl Prepared<'_> {
         // Self-links inside the renamed file, rewritten at its new location;
         // after a move its other relative links too, so they keep their
         // targets from the new folder.
+        // The relative `resource` of each OKF source is rewritten in the
+        // same save, so the one backup of the source covers both.
         let text = nfs::load_note(workspace_path, &to).await?;
-        let (updated, changed) = note::replace_note_links(&text, &from, &from, &to, &namesakes);
+        let (mut updated, mut changed) =
+            note::replace_note_links(&text, &from, &from, &to, &namesakes);
+        // LF first, as for the victims: the frontmatter edit reads LF text.
+        // The save puts the note's own endings back.
+        if let Some(moved) = crate::wiki_okf::move_sources(&nfs::to_lf(&updated), &from, &to) {
+            updated = moved;
+            changed = true;
+        }
         if changed {
             let (entry, written) = nfs::save_note(workspace_path, &to, &updated).await?;
             out.push((entry, written));
@@ -453,6 +518,48 @@ mod tests {
         assert!(f.ws.join("wiki").join("hive.md").exists());
         assert_eq!(f.text("/notes/day.md").await, "See [[/wiki/hive]].");
         assert!(!backups_dir(&f.ws).exists());
+    }
+
+    #[tokio::test]
+    async fn move_rewrites_the_relative_resources_of_the_moved_note() {
+        let f = Fixture::new().await;
+        let page = f
+            .note(
+                "/wiki/a.md",
+                "---\ntitle: A\nsources:\n  - resource: sources/x.md\n    id: x\n  - resource: https://e.com\n# kept\ntags: [a]\n---\n# A\n",
+            )
+            .await;
+
+        f.rename(true)
+            .rename(&page, &VaultPath::new("/wiki/bees/a.md"))
+            .await
+            .unwrap();
+
+        assert_eq!(
+            f.text("/wiki/bees/a.md").await,
+            "---\ntitle: A\nsources:\n  - resource: ../sources/x.md\n    id: x\n  - resource: https://e.com\n# kept\ntags: [a]\n---\n# A\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn move_leaves_sources_that_are_not_a_list_of_maps() {
+        let f = Fixture::new().await;
+        let texts = [
+            ("/wiki/a.md", "---\nsources: sources/x.md\n---\n# A\n"),
+            ("/wiki/b.md", "---\nsources:\n  - sources/x.md\n---\n# B\n"),
+            ("/wiki/c.md", "+++\nsources = \"sources/x.md\"\n+++\n# C\n"),
+            ("/wiki/d.md", "# D\n\nresource: sources/x.md\n"),
+            (
+                "/wiki/e.md",
+                "---\nsources:\n  - resource: /sources/x.md\n---\n# E\n",
+            ),
+        ];
+        for (path, text) in texts {
+            let page = f.note(path, text).await;
+            let to = VaultPath::new("/wiki/bees").append(&VaultPath::new(page.get_name()));
+            f.rename(false).rename(&page, &to).await.unwrap();
+            assert_eq!(f.text(&to.to_string()).await, text, "{path}");
+        }
     }
 
     fn backups_dir(ws: &SystemPath) -> std::path::PathBuf {

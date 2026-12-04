@@ -72,30 +72,32 @@ kimun workspace use work
 
 See [Workspaces](@/getting-started/workspaces.md).
 
-## Kimün server
+## AI provider
 
 ```sh
-kimun server use http://localhost:7573    # save the address
-kimun server use <url> --token SECRET     # save the address and a token
-kimun server use --off                    # remove the address and the token
-kimun server status                       # show the state and the next step
+kimun llm show                                       # show the provider, the model and where the key comes from
+kimun llm set --provider anthropic --model <model>   # set the provider and the model
+kimun llm set --provider openai --model <model> --base-url http://localhost:11434/v1
+kimun llm key                                        # type the API key at a hidden prompt
+echo "$KEY" | kimun llm key                          # read the key from standard input
 ```
 
-Without `--token`, a changed address clears the saved token. See [Semantic search and Ask](@/using-kimun/server.md).
+The providers are `anthropic`, `openai`, `gemini`, `mistral` and `openrouter`. `--base-url` works with `openai` only. If the provider stays the same, `kimun llm set` keeps a key that is already in the file. If you change the provider, it removes the old key, so that key never goes to the new provider. When `kimun llm key` does not run in a terminal, it reads one line from standard input. An empty key removes the key from the file. No command shows the key. See [Set an AI provider](@/using-kimun/ai.md#set-an-ai-provider).
 
 ## Wiki
 
 ```sh
-kimun wiki init                           # set up the folders, the schema note and the log note
+kimun wiki init                           # set up /wiki, /wiki/sources, the schema note, the log and the first index.md
 kimun wiki clip https://example.com/page  # save a web page as a source
 kimun wiki check                          # check the wiki rules (exit code 1 on a problem)
 kimun wiki check --format json            # the same, as data
 kimun wiki catalogue                      # list the wiki pages, or the groups of a large wiki
 kimun wiki catalogue --group /wiki/bees  # list the pages of one group
 kimun wiki stamp                          # give each source a hash and an ingest date
+kimun wiki index                          # rewrite the index.md files of the wiki
 ```
 
-A wiki of up to 200 pages gives one list. If the pages of a larger wiki fall into two or more groups, you get one line for each group. `--group` lists one group. A larger wiki with only one group gives the first pages and the total, and ends with `N of M pages shown`. With `--format json`, the output has a `view` field. The value is `"pages"` for a list of pages, or `"overview"` for the groups. A wiki is a set of notes that an AI agent keeps up to date from your sources. See [Wiki](@/using-kimun/wiki.md).
+A wiki of up to 200 pages gives one list. If the pages of a larger wiki fall into two or more groups, you get one line for each group. `--group` lists one group. A larger wiki with only one group gives the first pages and the total, and ends with `N of M pages shown`. With `--format json`, the output has a `view` field. The value is `"pages"` for a list of pages, or `"overview"` for the groups. `kimun wiki index` writes one `index.md` file in each wiki folder that holds pages, and prints each file that it changed. A wiki is a set of notes that an AI agent keeps up to date from your sources. See [Wiki](@/using-kimun/wiki.md).
 
 ## AI assistants
 

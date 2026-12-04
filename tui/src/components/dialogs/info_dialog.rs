@@ -23,12 +23,12 @@ const MARGIN: u16 = 2;
 /// is swallowed. Height follows the wrapped body.
 ///
 /// ```text
-/// ┌─ Server Update ──────────────────────────────────────┐
+/// ┌─ Update ─────────────────────────────────────────────┐
 /// │                                                      │
-/// │  server 0.18.0 available                             │
+/// │  kimün 0.18.0 available                              │
 /// │                                                      │
 /// │  Update it the same way you installed it (install    │
-/// │  script, Docker image, package manager, ...).        │
+/// │  script, Homebrew, package manager, ...).            │
 /// │                                                      │
 /// │  [Esc] Close                                         │
 /// └──────────────────────────────────────────────────────┘

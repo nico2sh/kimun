@@ -13,15 +13,13 @@ use kimun_notes::logic::layout::Panel;
 use kimun_notes::logic::layout_tree::spec::{self, ChildSpec};
 use kimun_notes::logic::layout_tree::{LayoutTree, Leaf, RailPosition};
 use kimun_notes::logic::nav::DrawerView;
-use kimun_notes::logic::rag_caps::Caps;
+use kimun_notes::logic::view_registry::Caps;
 use kimun_notes::settings::gui::GuiSettings;
 
-use kimun_notes::rag::RagStatus;
-
+use super::LayoutStore;
 use super::palette::PaletteRun;
 use super::presets::{self, PRESETS_FILE, PresetCommand};
 use super::tests::{Shell, open_shell, saved, temp_config};
-use super::{LayoutStore, rail_cell_id, slot_id};
 use crate::shell_tree;
 
 /// A TOML document, one line per entry.
@@ -106,7 +104,7 @@ fn live(shell: &Shell, cx: &mut TestAppContext) -> LayoutTree<DrawerView> {
     cx.read(|cx| shell.workspace.read(cx).layout.clone())
 }
 
-/// What `name` of `text` builds (all views available but SEM and ASK).
+/// What `name` of `text` builds (all views available but ASK).
 fn built(text: &str, name: &str) -> LayoutTree<DrawerView> {
     let file = spec::parse_presets(text).unwrap();
     spec::build(&file.preset[name], Caps::default()).unwrap().0
@@ -256,13 +254,11 @@ fn apply_preset_copies_into_live_state_and_saves(cx: &mut TestAppContext) {
     assert!(rows(&shell, cx).contains(&("Reset to preset".to_string(), None)));
 }
 
-/// A preset naming SEM, applied before the server reports (caps still
-/// the default, SEM not offered), keeps SEM where the preset puts it, live
-/// and in the saved `[gui.layout]`, with no notice: availability is the
-/// rail's concern, as for the startup restore (Ruling 18). When the server
-/// then says it can search, SEM's cell comes and the view stays shown.
+/// A preset written while Kimün had a semantic search view still applies:
+/// the removed view is dropped with a notice that names it, and the rest of
+/// the preset is placed, live and in the saved `[gui.layout]`.
 #[gpui_kit::test]
-fn apply_preset_keeps_a_view_the_server_does_not_offer_yet(cx: &mut TestAppContext) {
+fn a_preset_naming_the_removed_semantic_view_still_applies(cx: &mut TestAppContext) {
     let (_dir, config) = temp_config();
     let text = lines(&[
         "[preset.sem]",
@@ -273,71 +269,45 @@ fn apply_preset_keeps_a_view_the_server_does_not_offer_yet(cx: &mut TestAppConte
         "]",
     ]);
     let shell = open_with(cx, &config, Some(&text));
-    assert!(!cx.read(|cx| shell.workspace.read(cx).rag_caps().semantic));
     apply(&shell, cx, "sem");
     let got = live(&shell, cx);
     let left = got.slots()[0];
-    assert_eq!(
-        got.slot_views(left),
-        [DrawerView::Files, DrawerView::Semantic]
+    assert_eq!(got.slot_views(left), [DrawerView::Files]);
+    let shown = flashes(&shell, cx);
+    assert!(
+        shown.iter().any(|(f, _)| f.contains("semantic")),
+        "the notice names the dropped view: {shown:?}"
     );
-    assert_eq!(got.shown(left), Some(DrawerView::Semantic));
-    assert!(flashes(&shell, cx).is_empty(), "{:?}", flashes(&shell, cx));
     let back = saved_tree(&config);
-    assert_eq!(
-        back.slot_views(back.slots()[0]),
-        [DrawerView::Files, DrawerView::Semantic]
-    );
-    assert_eq!(back.shown(back.slots()[0]), Some(DrawerView::Semantic));
+    assert_eq!(back.slot_views(back.slots()[0]), [DrawerView::Files]);
     assert_eq!(saved(&config).layout_preset().as_deref(), Some("sem"));
-
-    // The server comes up: SEM is offered on the rail and still shown.
-    cx.update_window(shell.handle, |_, window, cx| {
-        shell.workspace.update(cx, |w, cx| {
-            w.on_rag_status(
-                RagStatus::Online {
-                    llm_available: false,
-                },
-                cx,
-            )
-        });
-        window.render_frame(cx);
-        assert!(
-            window
-                .try_find(rail_cell_id(DrawerView::Semantic))
-                .is_some()
-        );
-        assert!(window.try_find(slot_id(DrawerView::Semantic)).is_some());
-    })
-    .unwrap();
-    assert_eq!(live(&shell, cx).shown(left), Some(DrawerView::Semantic));
 }
 
-/// Before the server reports, a preset placing SEM and ASK keeps both
-/// placements (live and saved): ASK is a regular view (ADR-0053), so a
-/// preset may place it like any other; only its rail entry waits for the
-/// server. No notice: nothing was left out.
+/// Without an AI provider, a preset placing ASK keeps the placement (live
+/// and saved): ASK is a regular view (ADR-0053), so a preset may place it
+/// like any other; only its rail entry waits for an AI provider. No
+/// notice: nothing was left out.
 #[gpui_kit::test]
 fn a_preset_can_place_ask(cx: &mut TestAppContext) {
     let (_dir, config) = temp_config();
     let text = lines(&[
-        "[preset.rag]",
+        "[preset.ask]",
         "split = \"horizontal\"",
         "children = [",
         "    { views = [\"files\"], shown = \"files\" },",
         "    { editor = true },",
         "    { split = \"vertical\", children = [",
-        "        { views = [\"semantic\"], shown = \"semantic\" },",
+        "        { views = [\"tags\"], shown = \"tags\" },",
         "        { views = [\"ask\", \"links\"], shown = \"ask\" },",
         "    ] },",
         "]",
     ]);
     let shell = open_with(cx, &config, Some(&text));
-    apply(&shell, cx, "rag");
+    apply(&shell, cx, "ask");
     let got = live(&shell, cx);
     let slots = got.slots();
     assert_eq!(slots.len(), 3);
-    assert_eq!(got.shown(slots[1]), Some(DrawerView::Semantic));
+    assert_eq!(got.shown(slots[1]), Some(DrawerView::Tags));
     assert_eq!(got.view_slot(&DrawerView::Ask), Some(slots[2]));
     assert_eq!(got.shown(slots[2]), Some(DrawerView::Ask));
     assert_eq!(
@@ -346,9 +316,8 @@ fn a_preset_can_place_ask(cx: &mut TestAppContext) {
     );
     let shown = flashes(&shell, cx);
     assert!(shown.is_empty(), "nothing skipped: {shown:?}");
-    // Saved as the startup restore reads it back: SEM and ASK kept.
+    // Saved as the startup restore reads it back: ASK kept.
     let back = saved_tree(&config);
-    assert_eq!(back.shown(back.slots()[1]), Some(DrawerView::Semantic));
     assert_eq!(back.shown(back.slots()[2]), Some(DrawerView::Ask));
     assert_eq!(spec::to_spec(&back), spec::to_spec(&got));
 }

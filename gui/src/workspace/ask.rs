@@ -18,9 +18,9 @@
 //! `view_menu::view_header_button`), and the slot menu starts with New
 //! conversation, Ingest… and, in a wiki vault, Lint wiki, then the shared
 //! Zoom, Move view… and Close slot (`view_menu`). The commands are enabled
-//! by the TUI's rule (`sync_actions`): Send needs a server and a question,
-//! the turn actions a turn; Regenerate and New also need the server (the
-//! leader gates them so).
+//! by the TUI's rule (`sync_actions`): Send needs an engine and a
+//! question, the turn actions a turn; Regenerate and New also need the
+//! engine (the leader gates them so).
 //!
 //! **Sources, beside or instead.** The toggle (or `s` on the turn list,
 //! leader `a o`, a citation) opens the selected turn's sources: the
@@ -75,8 +75,8 @@
 //! **The workspace's side** (below): ASK is shown and hidden like any view
 //! (rail, leader, side toggles, presets, the saved layout); it never
 //! replaces the editor area, so the open note stays open and untouched
-//! while Ask shows. The rail entry is capability-gated (server reachable
-//! with an LLM); losing the capability keeps the view readable, asking
+//! while Ask shows. The rail entry is capability-gated (an AI provider set
+//! up in `llm.toml`); losing the capability keeps the view readable, asking
 //! disabled. The thread lives in memory for the vault session, one at a
 //! time, shown or not.
 
@@ -105,7 +105,11 @@ use gpui_kit::{
 };
 use kimun_core::NoteVault;
 use kimun_core::nfs::VaultPath;
+use kimun_core::system::SystemPath;
+use kimun_notes::agent::llm::Usage;
 use kimun_notes::ask::actions::{ActionGroup, GroupState, hidden_note};
+use kimun_notes::ask::availability::{self, AgentState, AskAvailability, LlmFile};
+use kimun_notes::ask::engine::AskEngine;
 use kimun_notes::ask::ingest::{IngestArg, IngestStart};
 use kimun_notes::ask::lint::LintError;
 use kimun_notes::ask::session::{self, Typed};
@@ -116,10 +120,7 @@ use kimun_notes::logic::layout_tree::{Focus, Leaf};
 use kimun_notes::logic::leader_route::AskStep;
 use kimun_notes::logic::message::{AppTx, AskData};
 use kimun_notes::logic::nav::DrawerView;
-use kimun_notes::logic::rag_caps::{self, Caps};
-use kimun_notes::logic::view_registry;
-use kimun_notes::rag::RagStatus;
-use kimun_notes::server_client::RagClient;
+use kimun_notes::logic::view_registry::{self, Caps};
 
 use super::ask_line::SelectableLine;
 use super::ask_sources::SourcesView;
@@ -251,6 +252,12 @@ pub(crate) fn retry_id(id: u64) -> SharedString {
     format!("ask-retry-{id}").into()
 }
 
+/// The element id of the usage line under the turn `id`'s agent answer,
+/// named by its text.
+pub(crate) fn turn_usage_id(id: u64) -> SharedString {
+    format!("ask-turn-usage:{id}").into()
+}
+
 /// The element id of the turn `id`'s status line (pending or failed),
 /// named by its text.
 pub(crate) fn turn_status_id(id: u64) -> SharedString {
@@ -292,11 +299,11 @@ pub(crate) const COPY_ANSWER: &str = "Copy answer";
 
 /// The composer's accessible name.
 pub(crate) const COMPOSER_TITLE: &str = "Ask a question";
-/// The composer's placeholder while a server can answer.
+/// The composer's placeholder while the agent can answer.
 pub(crate) const COMPOSER_PLACEHOLDER: &str = "Ask a question, or type ingest and a URL";
-/// What the empty thread and the composer's placeholder say with no server.
-pub(crate) const NO_SERVER: &str =
-    "Ask needs a server with a model. Set one up in Preferences, Server.";
+/// What the empty thread and the composer's placeholder say when nothing
+/// can answer and no other reason is known: Ask needs an AI provider.
+pub(crate) const NO_PROVIDER: &str = availability::ASK_NEEDS_PROVIDER;
 /// What the empty thread says.
 pub(crate) const EMPTY_INTRO: &str =
     "Ask a question about your notes. Answers cite the notes they come from.";
@@ -442,19 +449,19 @@ impl DrawnAnswer {
 // ---- The view ------------------------------------------------------------------
 
 /// Which view-wide actions can run now (the TUI's `sync_actions`, plus the
-/// server for New). Regenerate is per turn: [`AskView::regenerate_check`].
+/// engine for New). Regenerate is per turn: [`AskView::regenerate_check`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Actions {
     pub(crate) send: bool,
     pub(crate) new: bool,
-    /// Why New is off: the server is out, or Ask is busy (a run that is
+    /// Why New is off: no engine, or Ask is busy (a run that is
     /// still going needs its turn to send the reload of the notes it
     /// changes).
     pub(crate) new_tip: Option<&'static str>,
-    /// Lint and Ingest: a server, and no turn or group running.
+    /// Lint and Ingest: an engine, and no turn or group running.
     pub(crate) run: bool,
-    /// What the Lint and Ingest tooltip says: Ask is busy, else why the
-    /// server is out.
+    /// What the Lint and Ingest tooltip says: Ask is busy, else why
+    /// nothing can answer.
     pub(crate) run_tip: Option<&'static str>,
 }
 
@@ -495,25 +502,25 @@ pub(crate) enum Want {
 /// The Ask view. See the module docs.
 pub(crate) struct AskView {
     thread: Thread,
-    /// The live client while the server can answer questions; `None`
+    /// The engine while one can answer (the in-app agent); `None`
     /// disables the composer, never the thread.
-    client: Option<Arc<RagClient>>,
+    engine: Option<AskEngine>,
     /// The vault the questions are about. The ask job builds the vault
     /// context of the thread from it.
     vault: Arc<NoteVault>,
-    /// Why the server cannot answer now (the TUI's words), `None` when it
+    /// Why nothing can answer now (the TUI's words), `None` when the agent
     /// can: the disabled Send and Regenerate say it.
     unavailable: Option<&'static str>,
     pub(crate) composer: Entity<InputState>,
     /// Whether the composer held non-blank text at its last change: the one
     /// thing of its text the Thread draws (Send's state).
     composer_has_text: bool,
-    /// Whether the composer's placeholder is the no-server text (set in
-    /// `render`, which has the window the input state needs).
-    placeholder_no_server: bool,
+    /// The composer's placeholder now: the prompt, or why nothing can
+    /// answer (set in `render`, which has the window the input state needs).
+    placeholder: &'static str,
     turns_focus: FocusHandle,
     /// What takes the keyboard when the view gets it: the composer (while
-    /// a server can answer), the turn list, or the sources part (while it
+    /// the agent can answer), the turn list, or the sources part (while it
     /// is drawn).
     want: Want,
     scroll: ScrollHandle,
@@ -565,12 +572,12 @@ impl AskView {
         });
         let mut view = Self {
             thread: Thread::default(),
-            client: None,
+            engine: None,
             vault,
-            unavailable: rag_caps::ask_unavailable_message(RagStatus::Disabled),
+            unavailable: availability::ask_unavailable_message(AgentState::Missing),
             composer,
             composer_has_text: false,
-            placeholder_no_server: false,
+            placeholder: COMPOSER_PLACEHOLDER,
             turns_focus: cx.focus_handle(),
             want: Want::Composer,
             scroll: ScrollHandle::new(),
@@ -654,7 +661,7 @@ impl AskView {
         if self.busy()
             || session::submit_lint(
                 &mut self.thread,
-                self.client.as_ref(),
+                self.engine.as_ref(),
                 Some(&self.vault),
                 &self.tx,
             ) != session::LintStart::Started
@@ -667,7 +674,7 @@ impl AskView {
 
     /// Start `ingest <arg>` (the chooser's pick, the shared
     /// `session::submit_ingest_start`): the turn shows at once, and the vault
-    /// says how it begins (`AskData::IngestStart`). Busy or without a server
+    /// says how it begins (`AskData::IngestStart`). Busy or without an engine
     /// it says so instead.
     pub(crate) fn ingest(&mut self, arg: IngestArg, cx: &mut Context<Self>) {
         if self.busy() {
@@ -676,7 +683,7 @@ impl AskView {
         }
         if !session::submit_ingest_start(
             &mut self.thread,
-            self.client.as_ref(),
+            self.engine.as_ref(),
             Some(&self.vault),
             arg,
             &self.tx,
@@ -697,7 +704,7 @@ impl AskView {
     ) {
         session::handle_ingest_start(
             &mut self.thread,
-            self.client.as_ref(),
+            self.engine.as_ref(),
             Some(&self.vault),
             turn_id,
             start,
@@ -787,22 +794,29 @@ impl AskView {
     }
 
     #[cfg(test)]
-    pub(crate) fn has_client(&self) -> bool {
-        self.client.is_some()
+    pub(crate) fn has_engine(&self) -> bool {
+        self.engine.is_some()
     }
 
-    /// The server's capability changed: `client` answers from now on
-    /// (`None`: nothing can be asked; the thread stays readable), and
-    /// `unavailable` says why not.
-    pub(crate) fn set_client(
+    /// The Ask capability changed: `engine` answers from now on (`None`:
+    /// nothing can be asked; the thread stays readable), and `unavailable`
+    /// says why not.
+    pub(crate) fn set_engine(
         &mut self,
-        client: Option<Arc<RagClient>>,
+        engine: Option<AskEngine>,
         unavailable: Option<&'static str>,
         cx: &mut Context<Self>,
     ) {
-        self.client = client;
+        self.engine = engine;
         self.unavailable = unavailable;
         cx.notify();
+    }
+
+    /// Why nothing can answer, for the empty thread and the composer's
+    /// placeholder: the reason set with the engine (a broken `llm.toml`
+    /// names the file), else [`NO_PROVIDER`].
+    fn unavailable_text(&self) -> &'static str {
+        self.unavailable.unwrap_or(NO_PROVIDER)
     }
 
     /// Whether the vault declares a wiki (Lint wiki is offered).
@@ -819,25 +833,25 @@ impl AskView {
     pub(crate) fn actions(&self, cx: &App) -> Actions {
         let selected = self.thread.selected();
         let has_turn = selected.is_some();
-        let server = self.client.is_some();
+        let has_engine = self.engine.is_some();
         let busy = self.busy();
         Actions {
-            send: server && !self.composer_text(cx).trim().is_empty(),
+            send: has_engine && !self.composer_text(cx).trim().is_empty(),
             new: has_turn && self.unavailable.is_none() && !busy,
             new_tip: self.unavailable.or(busy.then_some(BUSY)),
-            run: server && !busy,
+            run: has_engine && !busy,
             run_tip: if busy { Some(BUSY) } else { self.unavailable },
         }
     }
 
     /// Whether Regenerate (and a failed turn's Retry) can run on the turn
-    /// `id`, and if not, why (the disabled control's tooltip): a server,
+    /// `id`, and if not, why (the disabled control's tooltip): an engine,
     /// and the thread's rule for that turn. The one home of that rule for
     /// the footer, the answer menu and Retry.
     pub(crate) fn regenerate_check(&self, id: u64) -> Result<(), &'static str> {
-        match (self.client.is_some(), self.thread.can_regenerate(id)) {
+        match (self.engine.is_some(), self.thread.can_regenerate(id)) {
             (true, Ok(())) => Ok(()),
-            (_, again) => Err(self.unavailable.or(again.err()).unwrap_or(NO_SERVER)),
+            (_, again) => Err(self.unavailable.or(again.err()).unwrap_or(NO_PROVIDER)),
         }
     }
 
@@ -896,10 +910,10 @@ impl AskView {
     }
 
     /// Send the composer's question (the TUI's `begin_turn`): nothing
-    /// without a server or with a blank question; else a pending turn,
+    /// without an engine or with a blank question; else a pending turn,
     /// selected and followed, and the ask job on tokio.
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(client) = self.client.clone() else {
+        let Some(engine) = self.engine.clone() else {
             return;
         };
         let question = self.composer_text(cx).trim().to_string();
@@ -910,7 +924,7 @@ impl AskView {
         // check of both apps). Busy, they say so and keep the typed text.
         let typed = session::start_typed(
             &mut self.thread,
-            Some(&client),
+            Some(&engine),
             Some(&self.vault),
             &question,
             &self.tx,
@@ -936,7 +950,7 @@ impl AskView {
             .update(cx, |composer, cx| composer.set_value("", window, cx));
         session::submit_question(
             &mut self.thread,
-            &client,
+            &engine,
             Some(&self.vault),
             &self.tx,
             question,
@@ -947,7 +961,7 @@ impl AskView {
 
     /// Rewind the selected turn and ask its question again (the TUI's
     /// `regenerate_selected`, the shared `session::regenerate`): refused,
-    /// and the turn left as it is, without a server, while the turn is
+    /// and the turn left as it is, without an engine, while the turn is
     /// pending, and while its action group runs.
     pub(crate) fn regenerate(&mut self, cx: &mut Context<Self>) {
         let Some(id) = self.thread.selected().map(|t| t.id) else {
@@ -959,7 +973,7 @@ impl AskView {
         }
         if !session::regenerate(
             &mut self.thread,
-            self.client.as_ref(),
+            self.engine.as_ref(),
             Some(&self.vault),
             id,
             &self.tx,
@@ -1021,6 +1035,7 @@ impl AskView {
         result: Result<(String, Vec<AskSource>), String>,
         actions: Option<ActionGroup>,
         review: Vec<VaultPath>,
+        usage: Option<Usage>,
         cx: &mut Context<Self>,
     ) {
         let selected = self.thread.selected().map(|t| t.id) == Some(turn_id);
@@ -1029,6 +1044,9 @@ impl AskView {
                 let done = self
                     .thread
                     .complete_with_review(turn_id, answer, sources, actions, &review);
+                if done {
+                    self.thread.set_usage(turn_id, usage);
+                }
                 // Accepted only: a stale id does no work.
                 if done && let Some(turn) = self.turn(turn_id) {
                     let drawn = DrawnAnswer::of(turn);
@@ -1057,7 +1075,7 @@ impl AskView {
     ) {
         if session::actions_done(
             &mut self.thread,
-            self.client.as_ref(),
+            self.engine.as_ref(),
             Some(&self.vault),
             turn_id,
             results,
@@ -1333,6 +1351,20 @@ impl AskView {
             }
             TurnStatus::Done => self.render_answer(turn, cx),
         };
+        // The tokens of an agent answer, one muted line under it.
+        let usage = matches!(turn.status, TurnStatus::Done)
+            .then(|| turn.usage_line())
+            .flatten()
+            .map(|line| {
+                let line: SharedString = line.into();
+                div()
+                    .id(turn_usage_id(id))
+                    .test_support()
+                    .aria_label(line.clone())
+                    .text_sm()
+                    .text_color(theme::muted(t))
+                    .child(line)
+            });
         let card = (matches!(turn.status, TurnStatus::Done))
             .then(|| turn.actions.as_ref())
             .flatten()
@@ -1370,6 +1402,7 @@ impl AskView {
                     .child(turn.question.clone()),
             )
             .child(body)
+            .children(usage)
             .children(card)
             .children(footer)
             .into_any_element()
@@ -1786,7 +1819,7 @@ impl AskView {
     fn render_composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme::current(cx);
         let t = &*theme;
-        let enabled = self.client.is_some();
+        let enabled = self.engine.is_some();
         let send = self.actions(cx).send;
         div().flex().flex_col().gap_1().child(
             div()
@@ -1849,13 +1882,13 @@ impl SlotAware for AskView {
 
 impl Focusable for AskView {
     /// The sources list while it is wanted and drawn; the composer while it
-    /// is wanted and a server can answer; else the turn list.
+    /// is wanted and the agent can answer; else the turn list.
     fn focus_handle(&self, cx: &App) -> FocusHandle {
         match (self.want, self.sources.as_ref()) {
             (Want::Sources, Some(sources)) if self.sources_drawn() => {
                 sources.read(cx).focus_handle(cx)
             }
-            (Want::Composer, _) if self.client.is_some() => self.composer.read(cx).focus_handle(cx),
+            (Want::Composer, _) if self.engine.is_some() => self.composer.read(cx).focus_handle(cx),
             _ => self.turns_focus.clone(),
         }
     }
@@ -1863,12 +1896,16 @@ impl Focusable for AskView {
 
 impl AskView {
     /// The empty thread: what Ask does and the starter buttons, or, with no
-    /// server, how to get one (and no buttons).
+    /// engine, how to get one (and no buttons).
     fn render_empty(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = theme::current(cx);
         let t = &*theme;
-        let has_server = self.client.is_some();
-        let text = if has_server { EMPTY_INTRO } else { NO_SERVER };
+        let has_engine = self.engine.is_some();
+        let text = if has_engine {
+            EMPTY_INTRO
+        } else {
+            self.unavailable_text()
+        };
         div()
             .flex()
             .flex_col()
@@ -1882,7 +1919,7 @@ impl AskView {
                     .text_color(theme::muted(t))
                     .child(text),
             )
-            .when(has_server, |col| {
+            .when(has_engine, |col| {
                 col.child(
                     div()
                         .flex()
@@ -1987,13 +2024,12 @@ impl AskView {
 impl Render for AskView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.rehome_focus_when_drilled(window, cx);
-        let no_server = self.client.is_none();
-        if std::mem::replace(&mut self.placeholder_no_server, no_server) != no_server {
-            let text = if no_server {
-                NO_SERVER
-            } else {
-                COMPOSER_PLACEHOLDER
-            };
+        let text = if self.engine.is_none() {
+            self.unavailable_text()
+        } else {
+            COMPOSER_PLACEHOLDER
+        };
+        if std::mem::replace(&mut self.placeholder, text) != text {
             self.composer
                 .update(cx, |input, cx| input.set_placeholder(text, window, cx));
         }
@@ -2080,8 +2116,8 @@ pub(crate) enum AskThen {
 }
 
 impl Workspace {
-    /// Build the Thread for the vault the window opened (empty, no server
-    /// until the status says one can answer). The sources part follows the
+    /// Build the Thread for the vault the window opened (empty, with the
+    /// agent when `llm.toml` sets one up). The sources part follows the
     /// selected turn whether the view shows or not (`AskFlow` held showing:
     /// the part is the view's own, never a second surface to enter).
     pub(super) fn start_ask(
@@ -2095,6 +2131,72 @@ impl Workspace {
         self._ask_events = Some(cx.subscribe_in(&view, window, Self::on_ask_event));
         self.ask = Some(view);
         self.ask_flow.enter();
+        // With `llm.toml` set up, ASK is there from the start.
+        self.refresh_ask(cx);
+    }
+
+    /// This machine's `llm.toml`, found when the app started
+    /// (`AppSettings::llm_path`); `None` without settings, as in a test.
+    fn llm_path(&self) -> Option<SystemPath> {
+        self.settings
+            .as_ref()?
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .llm_path
+            .clone()
+    }
+
+    /// Work out again who answers Ask from `llm.toml` as it is now: when the
+    /// vault opens and on each route into Ask that does not find it shown,
+    /// so an edited `llm.toml` takes effect then. A ready agent answers; a
+    /// broken file keeps Ask off with its error; no file asks for an AI
+    /// provider. Then the rail's ASK entry, the Thread's engine and why
+    /// nothing can answer follow. No vault: nothing to work out.
+    pub(super) fn refresh_ask(&mut self, cx: &mut Context<Self>) {
+        let Some(vault) = self.vault() else {
+            return;
+        };
+        let available = self.resolve_ask(&vault);
+        self.ask_agent = available.agent;
+        self.sync_rail_caps();
+        if let Some(view) = self.ask.clone() {
+            view.update(cx, |view, cx| {
+                view.set_engine(available.engine, available.reason, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    /// Who answers Ask, from one read of `llm.toml` ([`availability::resolve`]).
+    /// In a test, its engine (`ask_test_engine`) answers in place of the
+    /// one a valid file sets up.
+    fn resolve_ask(&self, vault: &Arc<NoteVault>) -> AskAvailability {
+        let available = availability::resolve(vault, &LlmFile::read(self.llm_path().as_ref()));
+        #[cfg(test)]
+        if let (Some(_), Some(engine)) = (&available.engine, self.ask_test_engine.clone()) {
+            return AskAvailability {
+                engine: Some(engine),
+                ..available
+            };
+        }
+        available
+    }
+
+    /// The rail's capabilities for what `llm.toml` said: a change rebuilds
+    /// the rail, the rail cursor staying on its view when it can.
+    pub(super) fn sync_rail_caps(&mut self) {
+        let now = Caps::from_agent(self.ask_agent);
+        if self.caps != now {
+            let cursor = self.rail_cursor_view();
+            self.caps = now;
+            self.place_rail_cursor(cursor);
+        }
+    }
+
+    /// Which gated views the rail offers now (tests).
+    #[cfg(test)]
+    pub(crate) fn caps(&self) -> Caps {
+        self.caps
     }
 
     fn on_ask_event(
@@ -2121,16 +2223,16 @@ impl Workspace {
         self.ask.is_some() && self.is_shown(DrawerView::Ask)
     }
 
-    /// Why the server cannot answer questions now, in the TUI's words.
+    /// Why nothing can answer questions now.
     pub(crate) fn ask_unavailable(&self) -> Option<&'static str> {
-        rag_caps::ask_unavailable_message(self.rag_status)
+        availability::ask_unavailable_message(self.ask_agent)
     }
 
     /// Why the leader's `+ask` `step` cannot run now, or `None` when it
     /// can. Copy and Save only read the thread; focusing the view or
     /// reading a source while it already shows needs nothing (the TUI's
-    /// `open_ask_workspace`); New and Regenerate, and showing it, need a
-    /// server that can answer.
+    /// `open_ask_workspace`); New and Regenerate, and showing it, need an
+    /// AI provider.
     pub(crate) fn ask_block(&self, step: AskStep) -> Option<&'static str> {
         if self.ask.is_none() {
             return Some(NO_WORKSPACE);
@@ -2150,8 +2252,7 @@ impl Workspace {
 
     /// Why the leader's `drawer.ask` (a leader id shared with the TUI, hence
     /// "drawer") cannot show the view now: the rail's
-    /// rule, a server that can answer; a view already shown just takes
-    /// the keyboard.
+    /// rule, an AI provider; a view already shown just takes the keyboard.
     pub(crate) fn ask_view_block(&self) -> Option<&'static str> {
         if self.ask.is_none() {
             return Some(NO_WORKSPACE);
@@ -2167,6 +2268,9 @@ impl Workspace {
     /// view the leader opens. Gated here too: a leaf sent on the channel
     /// skips the route block.
     pub(crate) fn open_ask_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.ask_shown() {
+            self.refresh_ask(cx);
+        }
         if let Some(why) = self.ask_view_block() {
             self.flash(why, cx);
             return;
@@ -2179,6 +2283,9 @@ impl Workspace {
     /// New): checked again here, since a leaf sent on the app channel skips
     /// the route block; a refused step flashes why.
     pub(crate) fn ask_step(&mut self, step: AskStep, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.ask_shown() {
+            self.refresh_ask(cx);
+        }
         if let Some(why) = self.ask_block(step) {
             self.flash(why, cx);
             return;
@@ -2349,54 +2456,6 @@ impl Workspace {
         }));
     }
 
-    /// The kimün server's status changed (from `on_rag_status`): on an ASK
-    /// flip the Thread gets a client (built from the config on tokio: it
-    /// reads the vault id) or loses it. A client that arrives after the
-    /// server went again is dropped.
-    pub(super) fn refresh_ask_client(&mut self, cx: &mut Context<Self>) {
-        let unavailable = self.ask_unavailable();
-        let Some(view) = self.ask.clone() else {
-            return;
-        };
-        if !Caps::from_status(self.rag_status).ask {
-            self.ask_client_task = None;
-            view.update(cx, |view, cx| view.set_client(None, unavailable, cx));
-            return;
-        }
-        #[cfg(test)]
-        if let Some(client) = self.ask_test_client.clone() {
-            view.update(cx, |view, cx| {
-                view.set_client(Some(client), unavailable, cx)
-            });
-            return;
-        }
-        let (Some(settings), Some(vault)) = (self.settings.clone(), self.vault()) else {
-            return;
-        };
-        let status = self.rag_status;
-        let client = tokio::spawn(async move {
-            Ok::<_, String>(rag_caps::ask_client(&settings, &vault, status).await)
-        });
-        self.ask_client_task = Some(cx.spawn(async move |this, cx| {
-            let client = tasks::joined(client).await;
-            this.update(cx, |workspace, cx| {
-                workspace.ask_client_task = None;
-                if !Caps::from_status(workspace.rag_status).ask {
-                    return;
-                }
-                let client = client.unwrap_or_else(|e| {
-                    tracing::warn!("the Ask client could not be built: {e}");
-                    None
-                });
-                let unavailable = workspace.ask_unavailable();
-                if let Some(view) = workspace.ask.clone() {
-                    view.update(cx, |view, cx| view.set_client(client, unavailable, cx));
-                }
-            })
-            .ok();
-        }));
-    }
-
     /// An Ask result from the app channel: an answer goes to the thread,
     /// shown or not; when it is the selected turn's, the sources part
     /// lists its new sources (`AskFlow::answer_ready`).
@@ -2407,12 +2466,13 @@ impl Workspace {
                 result,
                 actions,
                 review,
+                usage,
             } => {
                 let Some(view) = self.ask.clone() else {
                     return;
                 };
                 view.update(cx, |view, cx| {
-                    view.answer_ready(turn_id, result, actions, review, cx)
+                    view.answer_ready(turn_id, result, actions, review, usage, cx)
                 });
                 let selected = view.read(cx).selected_id();
                 if self.ask_flow.answer_ready(turn_id, selected) {

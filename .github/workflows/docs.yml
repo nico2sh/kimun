@@ -1,10 +1,10 @@
 # Docs workflow: Build and deploy Zola documentation to GitHub Pages
 # Triggered on:
 #   - pushes to main that touch docs/ (content changes)
-#   - release and release-server runs (the tag builds), successful or not:
+#   - release runs (the tag build), successful or not:
 #     latest.json and the sidebar release pill (fetched at build time via Zola
 #     load_data) name the newest stable release that has its files, and a release
-#     is only published once build.yml / build-server.yml have attached them.
+#     is only published once build.yml has attached them.
 #     A release-plz run is no trigger: it runs on every push to main and ends
 #     at the tag, when the release is still a draft, so a deploy then would
 #     change nothing. workflow_run always runs in the default-branch context, so
@@ -19,7 +19,7 @@ on:
   workflow_run:
     # No `branches:` filter: a tag build's head branch is the tag, not main. The
     # job's `if:` below keeps out failures and manual dry runs instead.
-    workflows: ["release", "release-server"]
+    workflows: ["release"]
     types: [completed]
   workflow_dispatch:
 
@@ -76,9 +76,8 @@ jobs:
         run: |
           cp install.sh docs/public/install.sh
           cp install.ps1 docs/public/install.ps1
-          cp install-server.sh docs/public/install-server.sh
 
-      # latest.json: the newest stable app and server release with their files'
+      # latest.json: the newest stable app release with its files'
       # URLs and sha256, for the installers and the updater (one small file
       # instead of paging the GitHub API). Built from the published releases, so a
       # draft never shows up. Every deploy replaces the whole site, so when it cannot

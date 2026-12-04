@@ -20,7 +20,8 @@ use crate::components::search_list::{
     KeyReaction, RowSource, SearchList, SearchMouse, VaultSuggestions,
 };
 use crate::components::sortable::{
-    PropertySort, SortableList, is_blank_property, order_of_query, query_with_sort,
+    PropertySort, SortableList, is_blank_property, order_of_query, query_chip_label,
+    query_with_sort, ranks_by_relevance, sort_chip_label,
 };
 use crate::keys::KeyBindings;
 use crate::keys::action_shortcuts::ActionShortcuts;
@@ -436,11 +437,37 @@ impl SortableList for NoteBrowserModal {
 
     /// File finder: until a sort is picked (rows in recency / fuzzy order).
     /// Search browser: on the empty query, which lists the recent notes in
-    /// recency order.
+    /// recency order, and on a free-text query, which the index ranks by
+    /// relevance (ADR 0070).
     fn is_unsorted(&self) -> bool {
         match &self.row_sort {
             Some(rs) => rs.state.is_none(),
-            None => self.scope == BrowserScope::Query && self.list.query().trim().is_empty(),
+            None => self.is_recents() || ranks_by_relevance(self.list.query()),
+        }
+    }
+}
+
+impl NoteBrowserModal {
+    /// The search browser on the empty query, which lists the recent notes.
+    fn is_recents(&self) -> bool {
+        self.row_sort.is_none()
+            && self.scope == BrowserScope::Query
+            && self.list.query().trim().is_empty()
+    }
+
+    /// The text of the sort chip. The search browser uses the label of the
+    /// FIND drawer ([`query_chip_label`]), and "Unsorted" for the recents.
+    fn sort_chip_text(&self) -> String {
+        if self.is_recents() {
+            return " Unsorted ".to_string();
+        }
+        match &self.row_sort {
+            Some(rs) if rs.state.is_none() => " Unsorted ".to_string(),
+            Some(_) => {
+                let state = self.sort_state();
+                sort_chip_label(&state.field, state.order)
+            }
+            None => query_chip_label(self.list.query()),
         }
     }
 }
@@ -615,12 +642,7 @@ impl Overlay for NoteBrowserModal {
         // title (ratatui stacks them leftward). A list still in its natural
         // order says so instead of naming a field.
         if self.is_sortable() {
-            let line = if self.is_unsorted() {
-                ratatui::text::Line::from(ratatui::text::Span::styled(" Unsorted ", theme.action()))
-            } else {
-                let state = self.sort_state();
-                crate::components::sortable::sort_chip_line(&state.field, state.order, theme)
-            };
+            let line = crate::components::sortable::chip_text_line(self.sort_chip_text(), theme);
             search_block = self.sort_chip.place(
                 search_block,
                 rows[0],
@@ -874,7 +896,7 @@ fn highlight_matches<'a>(
 mod tests {
     use super::*;
     use crate::components::search_list::{Emit, RowSource};
-    use crate::components::sortable::SortableList;
+    use crate::components::sortable::{SortableList, query_chip_label};
     use crate::logic::sort::SortState;
     use crate::logic::sort::{SortField, SortOrder};
     use crate::settings::AppSettings;
@@ -1109,6 +1131,41 @@ mod tests {
         );
     }
 
+    /// A broken `.kimun/synonyms.toml` makes the search fail: the browser
+    /// names the file instead of an empty list.
+    #[tokio::test]
+    async fn a_failed_search_shows_its_reason() {
+        use crate::components::note_browser::search_provider::resolving_search_source;
+        use ratatui::{Terminal, backend::TestBackend};
+        let vault = temp_vault("modal_synonyms").await;
+        vault.validate_and_init().await.unwrap();
+        vault
+            .create_note(&VaultPath::note_path_from("alpha"), "alpha")
+            .await
+            .unwrap();
+        crate::test_support::break_synonyms(&vault);
+        let settings = AppSettings::default();
+        let (tx, _rx) = unbounded_channel();
+        let mut modal = NoteBrowserModal::with_initial_query(
+            "test",
+            BrowserScope::Query,
+            resolving_search_source(vault.clone(), Vec::new(), None),
+            vault,
+            &settings,
+            tx,
+            "alpha",
+        );
+        modal.list.poll_until_idle().await;
+        assert!(modal.list.load_error().is_some());
+        let theme = crate::settings::themes::Theme::default();
+        let mut t = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        t.draw(|f| modal.render(f, f.area(), &theme)).unwrap();
+        assert!(
+            crate::test_support::find_text(t.backend().buffer(), "synonyms.toml").is_some(),
+            "the reason names the file"
+        );
+    }
+
     /// A long line in the preview wraps inside the pane instead of being
     /// cut at its edge: the end of the line is on screen.
     #[tokio::test]
@@ -1242,12 +1299,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sort_state_defaults_to_name_ascending() {
+    async fn sort_state_defaults_to_title_ascending() {
+        // The index lists a structural query by title (ADR 0070).
         let (modal, _tx) = search_modal(BrowserScope::Query, "#work").await;
         assert_eq!(
             modal.sort_state(),
             SortState {
-                field: SortField::Name,
+                field: SortField::Title,
                 order: SortOrder::Ascending,
                 group_dirs: None,
             }
@@ -1438,6 +1496,19 @@ mod tests {
         assert!(!term.is_unsorted());
         let (sorted, _) = search_modal(BrowserScope::Query, "or:title").await;
         assert!(!sorted.is_unsorted());
+    }
+
+    /// A free-text query comes back by relevance, so the chip says so, the
+    /// same as the FIND drawer. A query of structural terms names its sort.
+    #[tokio::test]
+    async fn search_browser_chip_says_relevance_for_free_text() {
+        let (ranked, _) = search_modal(BrowserScope::Query, "widget").await;
+        assert!(ranked.is_unsorted());
+        assert_eq!(ranked.sort_chip_text(), " Relevance ");
+        let (term, _) = search_modal(BrowserScope::Query, "#work").await;
+        assert_eq!(term.sort_chip_text(), query_chip_label("#work"));
+        let (empty, _) = search_modal(BrowserScope::Query, "").await;
+        assert_eq!(empty.sort_chip_text(), " Unsorted ");
     }
 
     /// Toggling the order of the same property key reuses the cached

@@ -19,7 +19,6 @@ use kimun_notes::logic::message::{AppMessage, AppTx};
 use kimun_notes::logic::nav::DrawerView;
 use kimun_notes::logic::startup::IndexOutcome;
 use kimun_notes::logic::startup::{VaultOpen, try_open_vault};
-use kimun_notes::rag::RagStatus;
 use kimun_notes::settings::gui::GuiSettings;
 use kimun_notes::settings::themes::Theme;
 use kimun_notes::settings::{AppSettings, SharedSettings};
@@ -257,7 +256,6 @@ impl Started {
                 w.outline.as_ref().unwrap().entity_id(),
                 w.find.as_ref().unwrap().entity_id(),
                 w.tags.as_ref().unwrap().entity_id(),
-                w.semantic.as_ref().unwrap().entity_id(),
                 w.ask.as_ref().unwrap().entity_id(),
                 w.ask_sources.as_ref().unwrap().entity_id(),
             ]
@@ -438,11 +436,6 @@ fn a_switch_leaves_nothing_of_the_old_vault(cx: &mut TestAppContext) {
     assert_eq!(link_rows(&started, &rt, cx), ["bfriend"]);
     started.sw_reveal(DrawerView::Outline, cx);
     drive(&rt, cx, |cx| outline_rows(&started, cx) == ["Beta"]);
-    let sem_rows = cx.read(|cx| {
-        let sem = started.workspace.read(cx).semantic.clone().unwrap();
-        sem.read(cx).list.read(cx).rows().len()
-    });
-    assert_eq!(sem_rows, 0);
 }
 
 /// A dirty note in A is written to A's file before B is entered.
@@ -572,7 +565,6 @@ fn a_late_message_from_the_old_vault_is_ignored(cx: &mut TestAppContext) {
         AppMessage::VaultIndexed(IndexOutcome::Failed("late".into())),
         AppMessage::FlashMessage("from A".into()),
         AppMessage::open(path("afriend.md")),
-        AppMessage::RagStatus(RagStatus::Offline),
     ];
     for message in late {
         assert!(old.send(message).is_err(), "A's channel is closed");
@@ -580,10 +572,6 @@ fn a_late_message_from_the_old_vault_is_ignored(cx: &mut TestAppContext) {
     drive(&rt, cx, |_| true);
     assert!(!started.sw_flashed("late", cx) && !started.sw_flashed("from A", cx));
     assert!(started.sw_is_on("beta.md", cx));
-    assert_eq!(
-        cx.read(|cx| started.workspace.read(cx).rag_status),
-        RagStatus::Disabled
-    );
     // The new channel is the one listened to.
     started
         .sw_tx(cx)
@@ -596,22 +584,13 @@ fn a_late_message_from_the_old_vault_is_ignored(cx: &mut TestAppContext) {
 // ── what is open at the switch ───────────────────────────────────────────
 
 /// An open palette and a pending leader sequence close at a switch; the
-/// Thread and the server sync go with their vault.
+/// Thread goes with its vault.
 #[gpui_kit::test]
-fn modals_the_leader_the_thread_and_the_sync_go(cx: &mut TestAppContext) {
+fn modals_the_leader_and_the_thread_go(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
     let p = rt.block_on(pair());
-    p.settings
-        .write()
-        .unwrap()
-        .workspace_config
-        .as_mut()
-        .unwrap()
-        .global
-        .kimun_server_url = Some("http://127.0.0.1:9".into());
     let started = open_on_a(cx, &rt, &p, LayoutStore::Off);
-    assert!(cx.read(|cx| started.workspace.read(cx).rag_sync_running()));
 
     // A palette open at the switch closes.
     cx.update_window(started.handle, |_, window, cx| {
@@ -638,12 +617,7 @@ fn modals_the_leader_the_thread_and_the_sync_go(cx: &mut TestAppContext) {
         let w = started.workspace.read(cx);
         assert!(!w.leader.is_pending());
         assert!(w.ask.is_none() && !w.ask_shown());
-        assert!(
-            !w.rag_sync_running(),
-            "the sync of the vault left was aborted"
-        );
-        assert_eq!(w.rag_status, RagStatus::Disabled);
-        assert_eq!(w.status.rag, None);
+        assert!(!w.caps().ask, "the rail drops ASK with the vault");
     });
 }
 

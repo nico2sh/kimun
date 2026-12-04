@@ -1,5 +1,5 @@
 [workspace]
-members = ["core", "tui", "server", "gui"]
+members = ["core", "tui", "gui"]
 resolver = "2"
 
 [profile.release]
@@ -7,9 +7,6 @@ opt-level = "z"   # optimise for size (smaller than "s", smaller than 3)
 lto = true        # cross-crate dead-code elimination
 codegen-units = 1 # single CGU lets LLVM inline across the whole crate
 strip = true      # strip debug symbols from the final binary
-# NOTE: intentionally NOT panic = "abort". The kimun-server spawns per-request
-# worker tasks; with unwinding a panicking task is isolated (the runtime catches
-# it) instead of aborting the whole process. Keep the default unwind.
 
 [workspace.dependencies]
 # NOTE: kimun_core is intentionally NOT pinned here. release-plz rewrites this

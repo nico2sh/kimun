@@ -828,13 +828,14 @@ impl NoteSession {
 
     // ---- Changes on disk ---------------------------------------------------
 
-    /// Whether a delete / move / rename of `from` touches what is open: `from`
-    /// is the open path itself (`is_like`) or a directory holding it. The GUI
+    /// Whether a delete / move / rename of `from` touches what is open: the
+    /// open path is at or below `from` ([`VaultPath::is_at_or_below`]), so
+    /// `from` is the open note itself or a directory holding it. The GUI
     /// flushes before such an op and retargets or discards after it (module
     /// docs, hazards). The TUI keeps its `is_like`-only checks
     /// ([`Self::begin_rename`], [`Self::begin_remove`]).
     pub fn affects_open_note(&self, from: &VaultPath) -> bool {
-        from.is_like(&self.path) || from.is_ancestor_of(&self.path)
+        self.path.is_at_or_below(from)
     }
 
     /// A note was renamed `from` → `to`. When it is the open note, abort the

@@ -30,7 +30,7 @@ pub fn emphasis_needles(query: &str) -> Vec<String> {
 /// the FIND header. The lenient grammar's only real error is an unterminated
 /// quote.
 pub fn error_reason(query: &str) -> Option<&'static str> {
-    kimun_core::query_has_unterminated_quote(query).then_some("unterminated quote")
+    kimun_core::query_has_unterminated_quote(query).then_some("open quote")
 }
 
 #[cfg(test)]
@@ -39,7 +39,7 @@ mod tests {
 
     #[test]
     fn error_reason_only_for_unterminated() {
-        assert_eq!(error_reason(r#"a "open"#), Some("unterminated quote"));
+        assert_eq!(error_reason(r#"a "open"#), Some("open quote"));
         assert_eq!(error_reason(r#"a "closed""#), None);
     }
 }

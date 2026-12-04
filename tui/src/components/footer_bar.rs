@@ -48,11 +48,6 @@ pub struct DocState<'a> {
     /// Newer release available, e.g. `⬆ 0.18.0` — clickable, opens the
     /// update dialog.
     pub update: Option<String>,
-    /// RAG server status, e.g. `rag: online` — absent when no server is set.
-    pub rag: Option<String>,
-    /// Set when the server reports an update: replaces the `rag` status with
-    /// this clickable text (opens the server-update dialog).
-    pub rag_update: Option<String>,
 }
 
 /// Everything the status bar shows for the current frame.
@@ -76,8 +71,6 @@ pub enum FooterTarget {
     Props,
     /// `⬆ x.y.z` — opens the update dialog.
     Update,
-    /// `rag: server update` — opens the server-update dialog.
-    ServerUpdate,
     /// `N backlinks` — opens the LINKS drawer on its backlinks tab.
     Backlinks,
     /// `→ target` — follows the link under the cursor (the mouse's Ctrl+U).
@@ -102,6 +95,12 @@ impl FooterBar {
     #[cfg(test)]
     pub fn flash_text(&self) -> Option<&str> {
         self.key_flash.as_ref().map(|(t, _, _)| t.as_str())
+    }
+
+    /// How long the flash being shown lasts, if any.
+    #[cfg(test)]
+    pub fn flash_duration(&self) -> Option<Duration> {
+        self.key_flash.as_ref().map(|(_, _, d)| *d)
     }
 
     /// Show a key-flash message for 2 seconds. Schedules a delayed redraw so
@@ -243,9 +242,6 @@ impl FooterBar {
             if let Some(update) = &doc.update {
                 w += " · ".width() + update.width();
             }
-            if let Some(rag) = doc.rag_update.as_ref().or(doc.rag.as_ref()) {
-                w += " · ".width() + rag.width();
-            }
             w
         };
         let path_budget = (rect.width as usize).saturating_sub(tail_width + 1);
@@ -324,17 +320,6 @@ impl FooterBar {
             push(
                 &mut segments,
                 Span::styled(update.clone(), theme.action().add_modifier(Modifier::BOLD)),
-            );
-        }
-        if let Some(label) = &doc.rag_update {
-            if let Some(r) = target_rect(&segments, label) {
-                self.targets.push((r, FooterTarget::ServerUpdate));
-            }
-            push(&mut segments, Span::styled(label.clone(), theme.action()));
-        } else if let Some(rag) = &doc.rag {
-            push(
-                &mut segments,
-                Span::styled(rag.clone(), Style::default().fg(theme.green.to_ratatui())),
             );
         }
         for (r, _) in &self.targets {

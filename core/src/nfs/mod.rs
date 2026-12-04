@@ -1,7 +1,10 @@
 mod backup;
+pub(crate) mod cards;
 pub mod filename;
 pub mod pinned_notes;
+pub mod retrieval_settings;
 pub mod saved_searches;
+pub mod synonyms;
 pub mod vault_id;
 mod vault_path;
 pub mod wiki_declaration;

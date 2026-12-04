@@ -4,22 +4,19 @@
 //! tested without a window.
 //!
 //! Every view is written where it is placed, ASK included (ADR-0053: Ask
-//! is one regular view; its rail entry, not its placement, waits for the
-//! server).
+//! is one regular view; its rail entry, not its placement, waits for an AI
+//! provider).
 
 use kimun_notes::logic::layout_tree::LayoutTree;
 use kimun_notes::logic::layout_tree::spec::{self, ChildSpec};
 use kimun_notes::logic::nav::DrawerView;
-use kimun_notes::logic::rag_caps::Caps;
+use kimun_notes::logic::view_registry::Caps;
 use kimun_notes::settings::gui::GuiSettings;
 
 /// What the window restores against: every view the layout may hold
-/// whatever the server says now (a SEM or ASK view placed by a session
-/// with the server on is kept).
-pub const RESTORE_CAPS: Caps = Caps {
-    semantic: true,
-    ask: true,
-};
+/// whatever `llm.toml` says now (an ASK view placed by a session with an AI
+/// provider is kept).
+pub const RESTORE_CAPS: Caps = Caps { ask: true };
 
 /// The layout `[gui.layout]` describes, built against `caps` (views it
 /// does not offer are skipped, with a warning in the log). Absent, not a
@@ -134,8 +131,8 @@ mod tests {
     }
 
     /// ASK is a regular view (ADR-0053): recorded where it is placed and
-    /// shown, and restored there whatever the server says at startup (its
-    /// rail entry waits for the server, its placement does not).
+    /// shown, and restored there whatever `llm.toml` says at startup (its
+    /// rail entry waits for an AI provider, its placement does not).
     #[test]
     fn a_saved_layout_keeps_ask() {
         let mut tree = default();
@@ -153,15 +150,25 @@ mod tests {
         assert_eq!(spec::to_spec(&back), spec::to_spec(&tree));
     }
 
+    /// A layout saved while Kimün had a semantic search view still
+    /// restores: the view is dropped and the rest of the layout stays.
     #[test]
-    fn a_placed_semantic_view_survives_with_the_server_off() {
-        let mut tree = default();
-        let right = *tree.slots().last().unwrap();
-        tree.move_view(DrawerView::Semantic, right);
-        let mut settings = GuiSettings::default();
-        record(&tree, &mut settings);
-        let back = restore(&settings, RESTORE_CAPS);
-        assert_eq!(back.shown(right), Some(DrawerView::Semantic));
+    fn a_saved_layout_with_the_removed_semantic_view_still_restores() {
+        let saved = lines(&[
+            "[gui.layout]",
+            "split = \"horizontal\"",
+            "children = [",
+            "{ views = [\"files\", \"semantic\"], shown = \"semantic\" },",
+            "{ editor = true },",
+            "{ views = [\"tags\"], shown = \"tags\" },",
+            "]",
+        ]);
+        let back = restore(&gui(&saved), RESTORE_CAPS);
+        assert_ne!(back, default(), "the saved layout is kept");
+        let slots = back.slots();
+        assert_eq!(back.slot_views(slots[0]), vec![DrawerView::Files]);
+        assert_eq!(back.shown(slots[0]), None);
+        assert_eq!(back.slot_views(slots[1]), vec![DrawerView::Tags]);
     }
 
     #[test]

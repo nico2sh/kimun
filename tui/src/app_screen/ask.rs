@@ -9,10 +9,10 @@ use std::sync::Arc;
 use kimun_core::NoteVault;
 
 use crate::app_screen::panel_set::PanelSet;
+use crate::ask::availability::{self, AgentState, LlmFile};
 use crate::logic::ask_flow::{AskFlow, Transition};
 use crate::logic::message::{AppTx, AskData};
 use crate::logic::nav::DrawerView;
-use crate::rag::RagStatus;
 use crate::settings::SharedSettings;
 
 /// Coordinates the Ask workspace's moving parts so the screen doesn't have to:
@@ -68,16 +68,25 @@ impl AskCoordinator {
         }
     }
 
-    /// Push the Ask capability decision into the resident panel: rebuild the
-    /// client from config when the server can answer questions, else clear it,
-    /// so the composer-enabled state follows client presence (no
-    /// forever-`Thinking` turn; carry-forward #2). `set_ask_client` is the
-    /// single injection point, so this one call is enough.
-    pub async fn refresh_capability(&self, panels: &mut PanelSet, rag_status: RagStatus) {
-        let client =
-            crate::logic::rag_caps::ask_client(&self.settings, &self.vault, rag_status).await;
+    /// Push who answers Ask ([`availability::resolve`]) into the resident
+    /// panel: the in-app agent when `llm.toml` sets one up, else nothing, so
+    /// the composer-enabled state follows engine presence (no
+    /// forever-`Thinking` turn). `set_ask_engine` is the single injection
+    /// point, so this one call is enough. Reads `llm.toml` as it is now, so
+    /// an edited file takes effect. Returns what `llm.toml` said, for the
+    /// rail.
+    pub fn refresh_capability(&self, panels: &mut PanelSet) -> AgentState {
+        let llm_path = self
+            .settings
+            .read()
+            .expect("settings lock poisoned")
+            .llm_path
+            .clone();
+        let available = availability::resolve(&self.vault, &LlmFile::read(llm_path.as_ref()));
         panels.set_ask_vault(self.vault.clone());
-        panels.set_ask_client(client);
+        panels.set_ask_unavailable(available.reason);
+        panels.set_ask_engine(available.engine);
+        available.agent
     }
 
     /// Route an Ask async result. The answer always lands on the resident

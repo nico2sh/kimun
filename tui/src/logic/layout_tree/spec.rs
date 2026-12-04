@@ -28,8 +28,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use super::{Axis, LayoutTree, Leaf, Node, RailPosition, SlotId};
 use crate::logic::nav::DrawerView;
-use crate::logic::rag_caps::Caps;
 use crate::logic::view_registry;
+use crate::logic::view_registry::Caps;
 
 /// A split's axis as written (`"horizontal"` or `"vertical"`). Kept as text
 /// so an unknown name is a [`SpecError::UnknownAxis`] with its path rather
@@ -536,6 +536,14 @@ impl Builder {
         let mut skipped: Vec<&str> = Vec::new();
         for id in views {
             let Some(spec) = view_registry::by_id(id) else {
+                if view_registry::is_removed(id) {
+                    skipped.push(id);
+                    self.warnings.push(format!(
+                        "View \"{id}\" in {} was removed from Kimün and was skipped.",
+                        at(path)
+                    ));
+                    continue;
+                }
                 self.errors.push(SpecError::UnknownView {
                     path: path.to_string(),
                     id: id.clone(),
@@ -555,7 +563,7 @@ impl Builder {
             } else {
                 skipped.push(id);
                 self.warnings.push(format!(
-                    "View \"{id}\" in {} is not available on this server and was skipped.",
+                    "View \"{id}\" in {} is not available now and was skipped.",
                     at(path)
                 ));
             }

@@ -13,7 +13,6 @@ use crate::components::drawer_views::{LinksPanel, OutlinePanel, TagsPanel};
 use crate::components::event_state::EventState;
 use crate::components::events::InputEvent;
 use crate::components::query_panel::QueryPanel;
-use crate::components::semantic_search::SemanticPanel;
 use crate::components::sidebar::SidebarComponent;
 use crate::logic::message::AppTx;
 use crate::logic::nav::DrawerView;
@@ -29,7 +28,6 @@ pub struct DrawerHost {
     active: DrawerView,
     sidebar: SidebarComponent,
     query: QueryPanel,
-    semantic: SemanticPanel,
     /// The Ask workspace's Sources drawer view. Its editor-area companion
     /// (`ThreadPanel`) lives in `PanelSet`; this face lists the selected
     /// turn's sources and flips to the source reader.
@@ -44,7 +42,6 @@ pub struct DrawerHost {
 pub struct DrawerPanels {
     pub sidebar: SidebarComponent,
     pub query: QueryPanel,
-    pub semantic: SemanticPanel,
     pub tags: TagsPanel,
     pub links: LinksPanel,
     pub outline: OutlinePanel,
@@ -59,7 +56,6 @@ impl DrawerHost {
         let DrawerPanels {
             sidebar,
             query,
-            semantic,
             tags,
             links,
             outline,
@@ -68,7 +64,6 @@ impl DrawerHost {
             active: DrawerView::Files,
             sidebar,
             query,
-            semantic,
             // The Sources view owns the vault handle for its note load and the
             // FollowLink combos for its converged open shortcut.
             ask_sources: SourcesPanel::new(vault, key_bindings),
@@ -95,7 +90,7 @@ impl DrawerHost {
     pub fn is_text_input(&self) -> bool {
         // ASK's drawer face is the Sources *list* (the question composer lives
         // in the editor area), so it reads as a list, not a text input.
-        matches!(self.active, DrawerView::Find | DrawerView::Semantic)
+        matches!(self.active, DrawerView::Find)
     }
 
     pub fn set_view(&mut self, view: DrawerView) {
@@ -116,9 +111,6 @@ impl DrawerHost {
     pub fn query_mut(&mut self) -> &mut QueryPanel {
         &mut self.query
     }
-    pub fn semantic_mut(&mut self) -> &mut SemanticPanel {
-        &mut self.semantic
-    }
     pub fn ask_sources_mut(&mut self) -> &mut SourcesPanel {
         &mut self.ask_sources
     }
@@ -136,7 +128,6 @@ impl DrawerHost {
         match self.active {
             DrawerView::Files => self.sidebar.hint_shortcuts(),
             DrawerView::Find => self.query.hint_shortcuts(),
-            DrawerView::Semantic => self.semantic.hint_shortcuts(),
             DrawerView::Ask => self.ask_sources.hint_shortcuts(),
             DrawerView::Tags => self.tags.hint_shortcuts(),
             DrawerView::Links => self.links.hint_shortcuts(),
@@ -157,7 +148,6 @@ impl DrawerHost {
                     EventState::NotConsumed
                 }
             }
-            DrawerView::Semantic => self.semantic.handle_input(event, tx),
             DrawerView::Ask => self.ask_sources.handle_input(event, tx),
             DrawerView::Tags => self.tags.handle_input(event, tx),
             DrawerView::Links => self.links.handle_input(event, tx),
@@ -186,7 +176,6 @@ impl DrawerHost {
         match self.active {
             DrawerView::Files => self.sidebar.render(f, rect, theme, focused),
             DrawerView::Find => self.query.render(f, rect, theme, focused),
-            DrawerView::Semantic => self.semantic.render(f, rect, theme, focused),
             DrawerView::Ask => self.ask_sources.render(f, rect, theme, focused),
             DrawerView::Tags => self.tags.render(f, rect, theme, focused),
             DrawerView::Links => self.links.render(f, rect, theme, focused),
@@ -220,12 +209,6 @@ mod tests {
             settings.key_bindings.clone(),
             settings.icons(),
         );
-        let semantic = crate::components::semantic_search::SemanticPanel::new(
-            vault.clone(),
-            std::sync::Arc::new(std::sync::RwLock::new(settings.clone())),
-            settings.icons(),
-            settings.yank_combos(),
-        );
         let tags = crate::components::drawer_views::TagsPanel::new(
             vault.clone(),
             settings.icons(),
@@ -246,7 +229,6 @@ mod tests {
             DrawerPanels {
                 sidebar,
                 query,
-                semantic,
                 tags,
                 links,
                 outline,
@@ -310,12 +292,11 @@ mod tests {
     /// The status bar's ⌨/≣ indicator: only the query-input views read as
     /// text input.
     #[tokio::test]
-    async fn text_input_views_are_find_and_semantic() {
+    async fn text_input_views_are_find_only() {
         let mut host = make_host().await;
         for (view, expect) in [
             (DrawerView::Files, false),
             (DrawerView::Find, true),
-            (DrawerView::Semantic, true),
             (DrawerView::Ask, false),
             (DrawerView::Tags, false),
             (DrawerView::Links, false),

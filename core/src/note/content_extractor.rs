@@ -10,7 +10,7 @@ use crate::{
 };
 
 use super::properties::FrontmatterFormat;
-use super::walk::{overlaps_any, retarget_links, walk, TextLine};
+use super::walk::{overlaps_any, retarget_links, walk, TextLine, WalkLinkKind};
 use super::NoteLink;
 
 const _MAX_TITLE_LENGTH: usize = 40;
@@ -449,15 +449,15 @@ pub fn is_inside_code_link_or_frontmatter(text: &str, byte_offset: usize) -> boo
 /// Locates the section belonging to the ATX heading whose text equals
 /// `heading`, for callers that only have a heading string to go on (no
 /// [`ContentChunk`] available) — e.g. the Ask workspace's source reader
-/// (`tui::ask::locate::section_range`), matching a server-returned section
-/// title against the note's raw text when the retrieved chunk text is no
-/// longer a verbatim substring.
+/// (`tui::ask::locate::section_range`), matching a source's section title
+/// against the note's raw text when the retrieved chunk text is no longer a
+/// verbatim substring.
 ///
 /// Comparison strips diacritics and folds ASCII case on *both* sides:
-/// `heading` may already be core-normalized (e.g. round-tripped through the
-/// server, which indexes diacritics-stripped section titles), while `text`
-/// is the note's raw source — so a note heading of "Café" matches a
-/// `heading` argument of "cafe".
+/// `heading` may already be core-normalized (the index stores
+/// diacritics-stripped section titles), while `text` is the note's raw
+/// source — so a note heading of "Café" matches a `heading` argument of
+/// "cafe".
 ///
 /// Returns the byte range from the matching heading line's start through to
 /// the start of the next heading line (any level), or the end of `text` if
@@ -704,6 +704,22 @@ pub(crate) fn get_markdown_and_links<S: AsRef<str>>(
 ) -> (String, Vec<NoteLink>) {
     let note = md_text.as_ref();
     walk(note).render_markdown(note, reference_path)
+}
+
+/// The target of each `[[wikilink]]` the walk lists in `md_text`, as written
+/// before any `|` (`[[b|B]]` gives `b`), in document order. Markdown links
+/// are left out, and so is an image embed (`![[pic.png]]`), which is no
+/// note link (ADR 0051).
+pub(crate) fn wikilink_targets(md_text: &str) -> Vec<String> {
+    walk(md_text)
+        .listed_links()
+        .filter(|link| match link.kind {
+            WalkLinkKind::Wiki => true,
+            WalkLinkKind::WikiEmbed => !target_looks_like_image(&link.target),
+            _ => false,
+        })
+        .map(|link| link.target.clone())
+        .collect()
 }
 
 /// Rewrites every link in `md_text` that points at `old_path` so it points

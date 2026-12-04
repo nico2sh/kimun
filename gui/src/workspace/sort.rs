@@ -64,7 +64,7 @@ use kimun_notes::logic::input::{Key, KeyInput};
 use kimun_notes::logic::message::SortTarget;
 use kimun_notes::logic::sort::{
     SortField, SortOrder, SortState, is_blank_property, order_of_query, property_key,
-    sort_chip_label,
+    ranks_by_relevance, sort_chip_label,
 };
 use kimun_notes::settings::themes::Theme;
 
@@ -746,15 +746,18 @@ impl Workspace {
                 .files
                 .as_ref()
                 .map(|files| (files.read(cx).sort_state(), false)),
-            SortTarget::Query => self
-                .find
-                .as_ref()
-                .map(|find| (query_state(&find.read(cx).query(cx)), false)),
+            SortTarget::Query => self.find.as_ref().map(|find| {
+                // A free-text query with no sort lists by relevance
+                // (ADR 0070): none of the dialog's sorts.
+                let query = find.read(cx).query(cx);
+                (query_state(&query), ranks_by_relevance(&query))
+            }),
             SortTarget::Browser => {
                 let picker = self.picker.as_ref()?.upgrade()?;
                 let query = picker.read(cx).input.read(cx).value().to_string();
                 // The empty query lists the recent notes, most recent first.
-                let unsorted = query.trim().is_empty();
+                // A free-text query lists by relevance, the same as FIND.
+                let unsorted = query.trim().is_empty() || ranks_by_relevance(&query);
                 Some((query_state(&query), unsorted))
             }
         }

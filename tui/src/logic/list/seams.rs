@@ -54,11 +54,14 @@ impl YankTarget {
 }
 
 /// How rows arrive from a source. One-shot sources send one `Replace`;
-/// streamed sources send many `Push` then `Done`.
+/// streamed sources send many `Push` then `Done`. A source that cannot list
+/// anything sends `Failed` with the reason, so a surface says why instead of
+/// looking empty.
 pub enum Loaded<R> {
     Replace(Vec<R>),
     Push(R),
     Done,
+    Failed(String),
 }
 
 /// Ranking function for `Filter::Rank`: takes the full row slice, the candidate
@@ -116,6 +119,17 @@ impl<R> Emit<R> {
     /// Streamed: one row at a time.
     pub fn push(&self, row: R) {
         let _ = self.tx.send((self.generation, Loaded::Push(row)));
+        (self.redraw)();
+    }
+
+    /// The load failed: no rows, and `reason` (one line the user can act
+    /// on) for the surface to show. See [`ListCore::load_error`].
+    ///
+    /// [`ListCore::load_error`]: super::ListCore::load_error
+    pub fn fail(&self, reason: impl Into<String>) {
+        let _ = self
+            .tx
+            .send((self.generation, Loaded::Failed(reason.into())));
         (self.redraw)();
     }
 

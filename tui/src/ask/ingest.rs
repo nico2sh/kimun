@@ -1,17 +1,12 @@
 //! The pieces of an ingest that the TUI builds: reading the argument of the
-//! `ingest` command, the text of a source note for the server, and the
+//! `ingest` command, the text of a source note for the answer, and the
 //! question used to retrieve related wiki pages.
 
 use kimun_core::nfs::VaultPath;
 use kimun_core::{NoteVault, WikiDeclaration};
 
 use super::actions::{ActionGroup, ClientStep};
-use crate::server_client::IngestSource;
-
-/// The most characters of a source the TUI sends. It must equal
-/// `MAX_SOURCE_CHARS` in `server/src/ingest.rs`: the server's prompt prints
-/// that number when `truncated` is set, so both sides cut at the same size.
-pub const SOURCE_CHARS: usize = 30_000;
+use crate::agent::context::IngestSource;
 
 /// How many characters of the source start the retrieval question.
 pub const EXCERPT_CHARS: usize = 300;
@@ -67,29 +62,24 @@ pub(crate) fn heading_or(text: &str, fallback: String) -> String {
 }
 
 /// Loads the note at `path` as the source of an ingest. The title is the first
-/// heading or the clean name of the note. The text is cut to [`SOURCE_CHARS`]
-/// characters, and `truncated` says whether it was cut.
+/// heading or the clean name of the note. The text is the whole note:
+/// `capped()` on the source cuts it and sets `truncated`.
 pub async fn read_source(vault: &NoteVault, path: &VaultPath) -> Result<IngestSource, String> {
     let full = vault
         .get_note_text(path)
         .await
         .map_err(|e| format!("Could not read {}: {e}", path.to_bare_string()))?;
     let title = heading_or(&full, path.get_clean_name());
-    let (text, truncated) = match full.char_indices().nth(SOURCE_CHARS) {
-        Some((end, _)) => (full[..end].to_string(), true),
-        None => (full, false),
-    };
     Ok(IngestSource {
         title,
         path: path.to_string(),
-        text,
-        truncated,
+        text: full,
+        truncated: false,
     })
 }
 
-/// The question that retrieves the wiki pages near the source. Its last
-/// sentence covers a server too old to read the `ingest` field: the model then
-/// sees only this question and says so instead of making up a summary.
+/// The question that retrieves the wiki pages near the source. The in-app
+/// agent gets it with the source.
 pub fn retrieval_question(source: &IngestSource) -> String {
     let excerpt: String = source
         .text
@@ -97,11 +87,7 @@ pub fn retrieval_question(source: &IngestSource) -> String {
         .take(EXCERPT_CHARS)
         .map(|c| if c.is_whitespace() { ' ' } else { c })
         .collect();
-    format!(
-        "Ingest the source \"{}\": {} If you received no ingest source, say that the server cannot ingest.",
-        source.title,
-        excerpt.trim()
-    )
+    format!("Ingest the source \"{}\": {}", source.title, excerpt.trim())
 }
 
 /// Whether `path` is a note inside the sources folder of the wiki.
@@ -244,26 +230,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_source_cuts_a_long_source_and_sets_truncated() {
+    async fn read_source_reads_the_whole_note() {
         let (_d, v) = vault().await;
         let p = VaultPath::note_path_from("long");
-        v.create_note(&p, &"é".repeat(SOURCE_CHARS + 5))
-            .await
-            .unwrap();
+        v.create_note(&p, &"é".repeat(40_000)).await.unwrap();
         let s = read_source(&v, &p).await.unwrap();
-        assert!(s.truncated);
-        assert_eq!(s.text.chars().count(), SOURCE_CHARS);
+        // `capped()` on the source cuts it, not the reader.
+        assert!(!s.truncated);
+        assert_eq!(s.text.chars().count(), 40_000);
         let q = VaultPath::note_path_from("short");
         v.create_note(&q, "tiny").await.unwrap();
         let s = read_source(&v, &q).await.unwrap();
         assert!(!s.truncated);
         assert_eq!(s.text, "tiny");
         assert_eq!(s.path, q.to_string());
-        let exact = VaultPath::note_path_from("exact");
-        v.create_note(&exact, &"a".repeat(SOURCE_CHARS))
-            .await
-            .unwrap();
-        assert!(!read_source(&v, &exact).await.unwrap().truncated);
     }
 
     #[tokio::test]
@@ -302,19 +282,18 @@ mod tests {
         let q = retrieval_question(&source);
         assert!(q.starts_with("Ingest the source \"Bees\": line one line two xxx"));
         assert!(!q.contains('\n'));
-        let excerpt = q
-            .strip_prefix("Ingest the source \"Bees\": ")
-            .unwrap()
-            .strip_suffix(" If you received no ingest source, say that the server cannot ingest.")
-            .expect("the old-server sentence ends the question");
+        let excerpt = q.strip_prefix("Ingest the source \"Bees\": ").unwrap();
         assert_eq!(excerpt.chars().count(), EXCERPT_CHARS);
     }
 
     #[test]
     fn in_sources_checks_the_declared_folder() {
         let d = WikiDeclaration::defaults();
-        assert!(in_sources(&d, &VaultPath::note_path_from("sources/a")));
-        assert!(in_sources(&d, &VaultPath::note_path_from("/sources/x/a")));
+        assert!(in_sources(&d, &VaultPath::note_path_from("wiki/sources/a")));
+        assert!(in_sources(
+            &d,
+            &VaultPath::note_path_from("/wiki/sources/x/a")
+        ));
         assert!(!in_sources(&d, &VaultPath::note_path_from("wiki/a")));
         assert!(!in_sources(&d, &VaultPath::note_path_from("sourcesx/a")));
     }
@@ -401,7 +380,7 @@ mod tests {
     async fn a_note_in_the_sources_folder_starts_the_follow_up_at_once() {
         let v = temp_vault("ing").await;
         v.wiki_init(WikiInitOptions::default()).await.unwrap();
-        let p = VaultPath::note_path_from("sources/a");
+        let p = VaultPath::note_path_from("wiki/sources/a");
         v.create_note(&p, "text").await.unwrap();
         match plan_start(&v, IngestArg::Note(p.clone())).await.unwrap() {
             IngestStart::Now { path, wiki } => assert_eq!((path, wiki), (p, true)),

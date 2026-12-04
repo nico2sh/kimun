@@ -4,6 +4,8 @@
 //! [`NoteTarget::matches`]; the index's SQL twin is `link_points_at_sql`
 //! (`index/mod.rs`), and a test runs one case table through both.
 
+use std::borrow::Cow;
+
 use crate::nfs::VaultPath;
 
 use super::content_extractor::{
@@ -100,8 +102,10 @@ impl NoteTarget {
     /// Reads a markdown link destination written in `from_note`: always an
     /// exact path, a relative one (a bare `dup.md` included) resolved
     /// against `from_note`'s folder, the result canonical. A `#section` is
-    /// cut, a `<…>` wrapper unwrapped. `None` for a URL, a destination that is not a valid vault path,
-    /// or one that is not a note (an attachment or image: `doc.pdf`).
+    /// cut, a `<…>` wrapper unwrapped, and `%XX` escapes are decoded
+    /// (`percent_decode`). `None` for a URL, a destination that is not a
+    /// valid vault path, or one that is not a note (an attachment or image:
+    /// `doc.pdf`).
     ///
     /// ```
     /// use kimun_core::{nfs::VaultPath, note::NoteTarget};
@@ -113,7 +117,7 @@ impl NoteTarget {
     /// assert_eq!(NoteTarget::from_markdown("doc.pdf", &at), None);
     /// ```
     pub fn from_markdown(dest: &str, from_note: &VaultPath) -> Option<Self> {
-        let path = markdown_path(dest)?;
+        let path = markdown_decoded_path(dest)?;
         path.is_note()
             .then(|| Self::Path(resolve_in_folder_of(&path, from_note)))
     }
@@ -193,9 +197,9 @@ pub(crate) fn unique_wikilink(note: &VaultPath, min_parts: usize, others: &[Vaul
 /// The vault file a markdown link destination written in `from_note` points
 /// at when it is no note (an attachment, an image): resolved against
 /// `from_note`'s folder like [`NoteTarget::from_markdown`], canonical. A
-/// `#fragment` is cut, a `<…>` wrapper unwrapped. `None` for a URL, a
-/// destination that is not a valid vault path, or a note (that is a
-/// [`NoteTarget`]).
+/// `#fragment` is cut, a `<…>` wrapper unwrapped, and `%XX` escapes are
+/// decoded like a note link's. `None` for a URL, a destination that is not a
+/// valid vault path, or a note (that is a [`NoteTarget`]).
 ///
 /// ```
 /// use kimun_core::{nfs::VaultPath, note::markdown_attachment};
@@ -207,13 +211,39 @@ pub(crate) fn unique_wikilink(note: &VaultPath, min_parts: usize, others: &[Vaul
 /// assert_eq!(markdown_attachment("dup.md", &at), None);
 /// ```
 pub fn markdown_attachment(dest: &str, from_note: &VaultPath) -> Option<VaultPath> {
-    let path = markdown_path(dest)?;
+    let path = markdown_decoded_path(dest)?;
     (!path.is_note()).then(|| resolve_in_folder_of(&path, from_note))
 }
 
 /// A markdown destination as a vault path, as written: `<…>` unwrapped, the
 /// `#fragment` cut. `None` for a URL, an empty or invalid path.
 pub(super) fn markdown_path(dest: &str) -> Option<VaultPath> {
+    let written = markdown_written(dest)?;
+    is_valid_written(written).then(|| VaultPath::new(written))
+}
+
+/// A markdown destination as a vault path, like [`markdown_path`], with its
+/// `%XX` escapes decoded ([`decoded_written`]).
+pub(super) fn markdown_decoded_path(dest: &str) -> Option<VaultPath> {
+    let written = decoded_written(markdown_written(dest)?);
+    is_valid_written(&written).then(|| VaultPath::new(&*written))
+}
+
+/// The path part of a markdown destination with its `%XX` escapes decoded:
+/// a percent-encoded destination (OKF section 6) names the decoded path.
+/// Text that does not decode to a valid path stays as written.
+pub(super) fn decoded_written(written: &str) -> Cow<'_, str> {
+    let decoded = percent_decode(written);
+    if decoded != written && is_valid_written(&decoded) {
+        Cow::Owned(decoded)
+    } else {
+        Cow::Borrowed(written)
+    }
+}
+
+/// The path part of a markdown destination, as written: `<…>` unwrapped,
+/// the `#fragment` cut. `None` for a URL.
+fn markdown_written(dest: &str) -> Option<&str> {
     let dest = dest.trim();
     let dest = dest
         .strip_prefix('<')
@@ -222,8 +252,59 @@ pub(super) fn markdown_path(dest: &str) -> Option<VaultPath> {
     if is_remote_url(dest) {
         return None;
     }
-    let (written, _) = split_link_fragment(dest);
-    (!written.is_empty() && VaultPath::is_valid(written)).then(|| VaultPath::new(written))
+    Some(split_link_fragment(dest).0)
+}
+
+fn is_valid_written(written: &str) -> bool {
+    !written.is_empty() && VaultPath::is_valid(written)
+}
+
+/// `text` with a space, a parenthesis and a percent sign percent-encoded:
+/// the link text Kimün writes for a path (OKF section 6).
+pub(crate) fn percent_encode(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match c {
+            ' ' => out.push_str("%20"),
+            '(' => out.push_str("%28"),
+            ')' => out.push_str("%29"),
+            '%' => out.push_str("%25"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Decodes every `%XX` sequence of two hex digits. An invalid sequence
+/// stays as written. When the decoded bytes are no UTF-8, the whole text
+/// stays as written.
+pub(crate) fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = bytes
+                .get(i + 1..i + 3)
+                .filter(|h| h.iter().all(u8::is_ascii_hexdigit))
+                .and_then(|h| std::str::from_utf8(h).ok())
+                .and_then(|h| u8::from_str_radix(h, 16).ok());
+            if let Some(byte) = hex {
+                out.push(byte);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| text.to_string())
+}
+
+/// Whether `written` holds a `%XX` sequence that decodes: a destination
+/// written percent-encoded.
+pub(crate) fn is_percent_encoded(written: &str) -> bool {
+    percent_decode(written) != written
 }
 
 /// `path` written in the note at `from_note`, resolved against that note's
@@ -359,6 +440,49 @@ pub(crate) mod tests {
                 "{written:?}"
             );
         }
+    }
+
+    #[test]
+    fn attachment_destination_is_percent_decoded() {
+        let at = VaultPath::new("/wiki/index.md");
+        assert_eq!(
+            super::markdown_attachment("my%20doc.pdf", &at),
+            Some(VaultPath::new("/wiki/my doc.pdf"))
+        );
+    }
+
+    #[test]
+    fn raw_space_attachment_still_resolves() {
+        let at = VaultPath::new("/wiki/index.md");
+        for written in ["<my doc.pdf>", "my doc.pdf"] {
+            assert_eq!(
+                super::markdown_attachment(written, &at),
+                Some(VaultPath::new("/wiki/my doc.pdf")),
+                "{written:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_attachment_escape_is_kept() {
+        let at = VaultPath::new("/wiki/index.md");
+        assert_eq!(
+            super::markdown_attachment("50%zz.pdf", &at),
+            Some(VaultPath::new("/wiki/50%zz.pdf"))
+        );
+    }
+
+    #[test]
+    fn percent_decoding_leaves_an_invalid_sequence() {
+        use super::percent_decode;
+        assert_eq!(percent_decode("a%2"), "a%2");
+        assert_eq!(percent_decode("a%zzb"), "a%zzb");
+        assert_eq!(percent_decode("a%+1b"), "a%+1b");
+        assert_eq!(percent_decode("100%25"), "100%");
+        assert_eq!(percent_decode("%41"), "A");
+        assert_eq!(percent_decode("caf%C3%A9"), "café");
+        // Bytes that are no UTF-8 leave the whole text as written.
+        assert_eq!(percent_decode("a%20b%ff"), "a%20b%ff");
     }
 
     #[test]

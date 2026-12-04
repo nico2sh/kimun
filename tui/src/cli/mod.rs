@@ -36,8 +36,8 @@ impl std::error::Error for CheckFailed {}
 use clap::Subcommand;
 use color_eyre::eyre::{Result, eyre};
 use commands::JournalArgs;
+use commands::llm::LlmSubcommand;
 use commands::note_ops::NoteSubcommand;
-use commands::server::ServerSubcommand;
 use commands::skill::SkillSubcommand;
 use commands::wiki::WikiSubcommand;
 use commands::workspace::WorkspaceSubcommand;
@@ -68,10 +68,10 @@ pub enum CliCommand {
         #[command(subcommand)]
         subcommand: WorkspaceSubcommand,
     },
-    /// Set the Kimün server address and see its state
-    Server {
+    /// Set the AI provider that Ask uses
+    Llm {
         #[command(subcommand)]
-        subcommand: ServerSubcommand,
+        subcommand: LlmSubcommand,
     },
     /// Install the Kimün skills for agent apps
     Skill {
@@ -117,10 +117,8 @@ pub async fn run_cli(command: CliCommand, config_path: Option<std::path::PathBuf
             let mut settings = load_settings(config_path)?;
             commands::workspace::run(subcommand, &mut settings).await
         }
-        CliCommand::Server { subcommand } => {
-            let mut settings = load_settings(config_path)?;
-            commands::server::run(subcommand, &mut settings).await
-        }
+        // Vault-independent: it reads and writes only `llm.toml`.
+        CliCommand::Llm { subcommand } => commands::llm::run(subcommand),
         // Vault-independent: it writes only the skill folders it is given.
         CliCommand::Skill { subcommand } => commands::skill::run(subcommand),
         CliCommand::Note { subcommand } => {

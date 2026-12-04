@@ -178,23 +178,6 @@ fn backend_labels() {
     assert_eq!(backend_label(EditorBackendSetting::Nvim), "Nvim (external)");
 }
 
-// ── Server ───────────────────────────────────────────────────────────────────
-
-#[test]
-fn server_url_is_trimmed_and_empty_means_none() {
-    assert_eq!(normalize_server_url(""), None);
-    assert_eq!(normalize_server_url("   "), None);
-    assert_eq!(
-        normalize_server_url(" http://h:1 ").as_deref(),
-        Some("http://h:1")
-    );
-    let mut m = PreferencesModel::new(&AppSettings::default());
-    m.set_server_url("http://myhost:9000");
-    assert_eq!(m.server_url.as_deref(), Some("http://myhost:9000"));
-    m.set_server_url(" ");
-    assert_eq!(m.server_url, None);
-}
-
 // ── Model construction and themes ────────────────────────────────────────────
 
 #[test]
@@ -210,7 +193,6 @@ fn new_reads_every_setting() {
     let wc = s.workspace_config.as_mut().unwrap();
     wc.global.update_check = false;
     wc.global.mouse = false;
-    wc.global.kimun_server_url = Some("http://h:1".to_string());
 
     let m = PreferencesModel::new(&s);
     assert_eq!(m.theme_name, "Gruvbox Light");
@@ -223,7 +205,6 @@ fn new_reads_every_setting() {
     assert_eq!(m.journal_sort_order, SortOrderSetting::Ascending);
     assert_eq!(m.autosave_interval_secs, 30);
     assert_eq!(m.editor_backend, EditorBackendSetting::Vim);
-    assert_eq!(m.server_url.as_deref(), Some("http://h:1"));
     assert!(!m.dirty(&s));
 }
 
@@ -366,7 +347,7 @@ fn dirty_tracks_each_field() {
     let s = with_workspaces(&["main"], "main");
     let base = PreferencesModel::new(&s);
     assert!(!base.dirty(&s));
-    let edits: [Edit; 16] = [
+    let edits: [Edit; 15] = [
         ("theme", |m| m.theme_name = "Gruvbox Light".to_string()),
         ("nerd fonts", |m| m.use_nerd_fonts = !m.use_nerd_fonts),
         ("update check", |m| m.update_check = !m.update_check),
@@ -386,7 +367,6 @@ fn dirty_tracks_each_field() {
         ("journal order", |m| m.cycle_sort(SortSlot::JournalOrder)),
         ("autosave", |m| m.step_autosave(true)),
         ("backend", |m| m.cycle_backend(true)),
-        ("server", |m| m.set_server_url("http://h:1")),
     ];
     for (what, edit) in edits {
         let mut m = base.clone();
@@ -422,7 +402,6 @@ fn apply_writes_every_section() {
     m.journal_sort_order = SortOrderSetting::Ascending;
     m.autosave_interval_secs = 60;
     m.editor_backend = EditorBackendSetting::Vim;
-    m.server_url = Some("http://h:1".to_string());
 
     let mut out = s.clone();
     assert!(m.apply(&mut out), "the theme changed");
@@ -442,15 +421,6 @@ fn apply_writes_every_section() {
     assert_eq!(out.journal_sort_order, SortOrderSetting::Ascending);
     assert_eq!(out.autosave_interval_secs, 60);
     assert_eq!(out.editor_backend, EditorBackendSetting::Vim);
-    assert_eq!(
-        out.workspace_config
-            .as_ref()
-            .unwrap()
-            .global
-            .kimun_server_url
-            .as_deref(),
-        Some("http://h:1")
-    );
     assert_eq!(
         out.workspace_config.as_ref().unwrap().workspaces,
         s.workspace_config.as_ref().unwrap().workspaces,
@@ -477,12 +447,6 @@ fn global_settings_create_the_workspace_config_when_missing() {
     assert!(
         out.workspace_config.is_some(),
         "display writes the global config"
-    );
-    let mut out = s.clone();
-    m.apply_server(&mut out);
-    assert!(
-        out.workspace_config.is_some(),
-        "server writes the global config"
     );
     let mut out = s.clone();
     m.apply_sorting(&mut out);
@@ -713,30 +677,6 @@ fn config_info_summarises_the_settings() {
 }
 
 #[test]
-fn check_server_url_takes_empty_or_an_http_address() {
-    assert_eq!(check_server_url(""), Ok(None));
-    assert_eq!(check_server_url("  "), Ok(None));
-    assert_eq!(
-        check_server_url(" http://localhost:7573 "),
-        Ok(Some("http://localhost:7573".to_string()))
-    );
-    assert_eq!(
-        check_server_url("HTTPS://kimun.example"),
-        Ok(Some("HTTPS://kimun.example".to_string()))
-    );
-    for bad in [
-        "localhost:7573",
-        "ftp://h",
-        "http://",
-        "http:///x",
-        "http://a b",
-    ] {
-        assert_eq!(check_server_url(bad), Err(ServerUrlError::NotHttp), "{bad}");
-    }
-    assert!(ServerUrlError::NotHttp.to_string().contains("http://"));
-}
-
-#[test]
 fn workspace_names_share_one_rule_for_check_add_and_rename() {
     let mut s = with_workspaces(&["work", "a"], "work");
     // Case-variant of an existing name is a duplicate up front, not a silent
@@ -801,29 +741,6 @@ fn steppers_snap_off_grid_and_out_of_range_values_the_right_way() {
     assert_eq!(step_leader_delay(0, false), 0);
     assert_eq!(step_leader_delay(2000, true), 2000);
     assert_eq!(step_leader_delay(5000, true), 2000);
-}
-
-#[test]
-fn try_set_server_url_validates_but_accepts_the_value_already_held() {
-    let mut m = PreferencesModel::new(&settings_with(|s| {
-        s.workspace_config
-            .get_or_insert_with(WorkspaceConfig::new_empty)
-            .global
-            .kimun_server_url = Some("localhost:7573".into());
-    }));
-    // The stored (invalid) value is not an error until it is edited.
-    assert_eq!(m.try_set_server_url(" localhost:7573 "), Ok(()));
-    assert_eq!(m.server_url.as_deref(), Some("localhost:7573"));
-    // An edit to another invalid text is refused and leaves the draft.
-    assert_eq!(
-        m.try_set_server_url("ftp://h"),
-        Err(ServerUrlError::NotHttp)
-    );
-    assert_eq!(m.server_url.as_deref(), Some("localhost:7573"));
-    assert_eq!(m.try_set_server_url("http://h:1"), Ok(()));
-    assert_eq!(m.server_url.as_deref(), Some("http://h:1"));
-    assert_eq!(m.try_set_server_url(""), Ok(()));
-    assert_eq!(m.server_url, None);
 }
 
 #[test]
@@ -1171,4 +1088,192 @@ fn apply_keys_leaves_other_gui_keys_alone() {
     m.apply_keys(&mut out);
     assert_eq!(out.gui.rail(), RailPosition::Right);
     assert_eq!(out.gui.key_overrides(), m.gui_key_overrides);
+}
+
+// ── AI provider (llm.toml) ───────────────────────────────────────────────────
+
+mod llm {
+    use super::super::*;
+    use crate::agent::config::{self, KeySource, LlmFields, LlmFileView};
+    use crate::agent::llm::Provider;
+
+    fn temp_path(dir: &tempfile::TempDir) -> SystemPath {
+        SystemPath::try_absolute(dir.path().join("llm.toml")).unwrap()
+    }
+
+    fn no_env(_: &str) -> Option<String> {
+        None
+    }
+
+    fn loaded(provider: Provider, has_file_key: bool) -> LlmDraft {
+        LlmDraft::from_loaded(Ok(Some(LlmFileView {
+            fields: LlmFields {
+                provider,
+                model: "m".into(),
+                base_url: None,
+            },
+            has_file_key,
+        })))
+    }
+
+    #[test]
+    fn set_provider_writes_llm_toml() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = temp_path(&dir);
+        let mut draft = LlmDraft::from_loaded(Ok(None));
+        assert!(!draft.dirty(), "no file and nothing typed is clean");
+        draft.set_provider(Provider::OpenAi);
+        draft.set_model(" llama3 ");
+        draft.set_base_url("http://localhost:11434/v1");
+        assert!(draft.dirty());
+        assert!(draft.save_to(&path).unwrap(), "a dirty draft writes");
+        assert!(!draft.dirty(), "saved, the draft is clean");
+        let back = config::load_file_at(&path).unwrap().unwrap();
+        assert_eq!(
+            back.fields,
+            LlmFields {
+                provider: Provider::OpenAi,
+                model: "llama3".into(),
+                base_url: Some("http://localhost:11434/v1".into()),
+            }
+        );
+        assert!(!back.has_file_key);
+        assert!(
+            !draft.save_to(&path).unwrap(),
+            "a clean draft writes nothing"
+        );
+    }
+
+    #[test]
+    fn base_url_is_kept_for_openai_only() {
+        let mut draft = LlmDraft::from_loaded(Ok(None));
+        draft.set_provider(Provider::OpenAi);
+        draft.set_model("m");
+        draft.set_base_url("http://h/v1");
+        assert!(draft.shows_base_url());
+        draft.set_provider(Provider::Anthropic);
+        assert!(!draft.shows_base_url());
+        assert_eq!(draft.fields().unwrap().base_url, None);
+    }
+
+    #[test]
+    fn an_empty_model_is_not_saved() {
+        let mut draft = loaded(Provider::Anthropic, true);
+        draft.set_model("   ");
+        assert!(draft.fields().is_none());
+        assert!(!draft.dirty());
+    }
+
+    #[test]
+    fn cycle_provider_wraps_both_ways() {
+        let mut draft = loaded(Provider::Anthropic, false);
+        draft.cycle_provider(false);
+        assert_eq!(draft.provider, Provider::OpenRouter);
+        draft.cycle_provider(true);
+        assert_eq!(draft.provider, Provider::Anthropic);
+    }
+
+    #[test]
+    fn key_status_names_env_var() {
+        let draft = loaded(Provider::Anthropic, true);
+        let env = |name: &str| (name == "ANTHROPIC_API_KEY").then(|| "k".to_string());
+        assert_eq!(
+            draft.key_source_with(&env),
+            KeySource::Env("ANTHROPIC_API_KEY")
+        );
+        let line = draft.key_line_with(&env);
+        assert!(line.contains("key: from ANTHROPIC_API_KEY"), "{line}");
+        assert!(line.contains(LLM_KEY_COMMAND), "{line}");
+        assert!(draft.key_line_with(&no_env).contains("key: from file"));
+        let none = loaded(Provider::Gemini, false);
+        assert!(none.key_line_with(&no_env).contains("key: not set"));
+    }
+
+    /// Writes an `llm.toml` at `path` for anthropic with the key `s3cr3t`.
+    fn anthropic_with_key(path: &SystemPath) {
+        let fields = LlmFields {
+            provider: Provider::Anthropic,
+            model: "m".into(),
+            base_url: None,
+        };
+        config::save_fields_at(path, &fields).unwrap();
+        config::set_key_at(path, "s3cr3t").unwrap();
+    }
+
+    #[test]
+    fn a_provider_change_drops_the_file_key() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = temp_path(&dir);
+        anthropic_with_key(&path);
+        let mut draft = LlmDraft::load_from(Some(&path));
+        assert_eq!(draft.key_source_with(&no_env), KeySource::File);
+        draft.set_provider(Provider::Gemini);
+        assert_eq!(
+            draft.key_source_with(&no_env),
+            KeySource::NotSet,
+            "the anthropic key is not the gemini key"
+        );
+        assert!(draft.save_to(&path).unwrap());
+        assert_eq!(draft.key_source_with(&no_env), KeySource::NotSet);
+        let raw = std::fs::read_to_string(path.as_path()).unwrap();
+        assert!(!raw.contains("s3cr3t"), "{raw}");
+        draft.set_provider(Provider::Anthropic);
+        assert_eq!(
+            draft.key_source_with(&no_env),
+            KeySource::NotSet,
+            "the saved file has no key any more"
+        );
+    }
+
+    #[test]
+    fn a_model_change_keeps_the_file_key() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = temp_path(&dir);
+        anthropic_with_key(&path);
+        let mut draft = LlmDraft::load_from(Some(&path));
+        draft.set_model("other");
+        assert!(draft.save_to(&path).unwrap());
+        assert_eq!(draft.key_source_with(&no_env), KeySource::File);
+        let raw = std::fs::read_to_string(path.as_path()).unwrap();
+        assert!(raw.contains("s3cr3t"), "{raw}");
+    }
+
+    #[test]
+    fn the_key_source_follows_the_endpoint() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = temp_path(&dir);
+        let fields = LlmFields {
+            provider: Provider::OpenAi,
+            model: "m".into(),
+            base_url: None,
+        };
+        config::save_fields_at(&path, &fields).unwrap();
+        config::set_key_at(&path, "s3cr3t").unwrap();
+        let mut draft = LlmDraft::load_from(Some(&path));
+        assert_eq!(draft.key_source_with(&no_env), KeySource::File);
+        draft.set_base_url("https://other.example/v1");
+        assert_eq!(draft.key_source_with(&no_env), KeySource::NotSet);
+        draft.set_base_url("");
+        assert_eq!(draft.key_source_with(&no_env), KeySource::File);
+        draft.set_base_url("https://other.example/v1");
+        assert!(draft.save_to(&path).unwrap());
+        assert_eq!(draft.key_source_with(&no_env), KeySource::NotSet);
+        let raw = std::fs::read_to_string(path.as_path()).unwrap();
+        assert!(!raw.contains("s3cr3t"), "{raw}");
+    }
+
+    #[test]
+    fn a_broken_file_is_shown_and_never_saved_over() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = temp_path(&dir);
+        let mut draft = LlmDraft::from_loaded(Err(config::ConfigError::Invalid {
+            path: "llm.toml".into(),
+            message: "bad".into(),
+        }));
+        assert!(draft.load_error.as_deref().unwrap().contains("llm.toml"));
+        draft.set_model("m");
+        assert!(!draft.dirty());
+        assert!(!draft.save_to(&path).unwrap());
+        assert!(!path.as_path().exists());
+    }
 }

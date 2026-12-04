@@ -14,8 +14,8 @@ commit-level history; this is the part written for the people who use the app.
 4. On the release tag, `build.yml` sets the file as the release body. If it is somehow missing or empty there, it warns and the
    release keeps the generated changelog as its body.
 
-A release PR that does not release the app (a server-only bump, where the app's version already has a tag) needs no notes.
+A release PR that does not release the app (a core-only bump, where the app's version already has a tag) needs no notes.
 `release.sh` (the manual path) creates the same empty file on a version bump.
 
 Tools: `.github/scripts/release_notes.py` (`scaffold`, `check`, `ready`, `unreleased`, `version`, `path`), tested by
-`.github/scripts/test_release_notes.py`. The server has its own releases and no notes file yet.
+`.github/scripts/test_release_notes.py`. The core has its own releases and no notes file.

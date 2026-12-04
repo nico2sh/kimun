@@ -4,7 +4,7 @@ Date: 2026-07-15
 
 ## Status
 
-Accepted
+Superseded by design/adr/0071. It was: Accepted
 
 ## Context
 
@@ -72,3 +72,7 @@ reconciliation (design/adr/0019, design/adr/0025) re-push every vault on next sy
 - Old `rag_lance` directories are orphaned; operators can delete them.
 - The conformance suite (dbembeddings/mod.rs) now runs against `VecSqlite`
   in plain `cargo test`; Qdrant stays `#[ignore]`d behind a live server.
+
+## Amendment, 2026-12-03: superseded
+
+The Kimün server was removed, and its vector store with it. The optional vectors of the app live in one cache file outside the vault (design/adr/0072).

@@ -22,14 +22,16 @@ use crate::components::preferences::appearance_section::AppearanceSection;
 use crate::components::preferences::display_section::DisplaySection;
 use crate::components::preferences::editor_section::EditorSection;
 use crate::components::preferences::indexing_section::IndexingSection;
-use crate::components::preferences::server_section::ServerSection;
+use crate::components::preferences::llm_section::LlmSection;
 use crate::components::preferences::sorting_section::SortingSection;
 use crate::components::preferences::wiki_section::WikiSection;
 use crate::components::preferences::workspaces_section::{
     Mode as WorkspaceMode, WorkspacesSection,
 };
 use crate::logic::message::{AppMessage, AppTx};
-use crate::logic::preferences::{self as prefs, PreferencesModel, SavePlan, WorkspaceError};
+use crate::logic::preferences::{
+    self as prefs, LlmDraft, PreferencesModel, SavePlan, WorkspaceError,
+};
 use crate::logic::startup::IndexOutcome;
 use crate::settings::AppSettings;
 use crate::settings::SharedSettings;
@@ -76,7 +78,7 @@ enum PreferencesSection {
     Sorting,
     Indexing,
     Editor,
-    Server,
+    Llm,
     Wiki,
 }
 
@@ -104,7 +106,10 @@ pub struct PreferencesScreen {
     pending_create_name: Option<String>,
     indexing_section: IndexingSection,
     editor_section: EditorSection,
-    server_section: ServerSection,
+    /// The AI provider (`llm.toml`): its own file, so its draft sits beside
+    /// the model and is saved with the settings (`do_save`).
+    llm: LlmDraft,
+    llm_section: LlmSection,
     wiki_section: WikiSection,
     pub overlay: Overlay,
     pub pending_save_after_index: bool,
@@ -146,6 +151,7 @@ impl PreferencesScreen {
         let vault_available = prefs::has_vault(&s);
         let initial_settings = s.clone();
         let workspaces_section = WorkspacesSection::new(&s);
+        let llm = LlmDraft::load_from(s.llm_path.as_ref());
         drop(s);
         Self {
             appearance_section: AppearanceSection::new(),
@@ -155,7 +161,8 @@ impl PreferencesScreen {
             pending_create_name: None,
             indexing_section: IndexingSection::new(vault_available),
             editor_section: EditorSection::new(),
-            server_section: ServerSection::new(&model),
+            llm_section: LlmSection::new(&llm),
+            llm,
             wiki_section: WikiSection::new(),
             settings,
             initial_settings,
@@ -201,7 +208,28 @@ impl PreferencesScreen {
         s
     }
 
+    /// Whether anything would be saved: the settings or the AI provider.
+    fn changed(&self) -> bool {
+        *self.settings.read().expect("settings lock poisoned") != self.initial_settings
+            || self.llm.dirty()
+    }
+
     fn do_save(&mut self, tx: &AppTx) {
+        // The AI provider first: its file is apart from the vault, and the
+        // `PreferencesSaved` that follows opens the editor again, which
+        // reads it.
+        let llm_path = self
+            .settings
+            .read()
+            .expect("settings lock poisoned")
+            .llm_path
+            .clone();
+        if let Some(path) = llm_path
+            && let Err(e) = self.llm.save_to(&path)
+        {
+            IndexOutcome::Failed(e.to_string()).send(tx);
+            return;
+        }
         let s = self.settings.read().expect("settings lock poisoned");
         match prefs::save_plan(&s, &self.initial_settings) {
             Err(e) => {
@@ -297,13 +325,12 @@ impl PreferencesScreen {
             PreferencesSection::Editor => self
                 .model
                 .apply_editor(&mut self.settings.write().expect("settings lock poisoned")),
-            PreferencesSection::Server => self
-                .model
-                .apply_server(&mut self.settings.write().expect("settings lock poisoned")),
             // Workspaces, Indexing and Wiki act through their own flows and
-            // have nothing to sync here.
+            // have nothing to sync here; the AI provider's draft is not in
+            // the settings.
             PreferencesSection::Workspaces
             | PreferencesSection::Indexing
+            | PreferencesSection::Llm
             | PreferencesSection::Wiki => {}
         }
     }
@@ -383,8 +410,7 @@ impl PreferencesScreen {
             PreferencesSection::Sorting => self.sorting_section.handle_mouse(m),
             PreferencesSection::Indexing => self.indexing_section.handle_mouse(m),
             PreferencesSection::Editor => self.editor_section.handle_mouse(m),
-            // A click on the field just focuses it; typing edits it.
-            PreferencesSection::Server => None,
+            PreferencesSection::Llm => self.llm_section.handle_mouse(m),
             PreferencesSection::Wiki => self.wiki_section.handle_mouse(m),
         };
         // A key runs through the key path, which syncs settings itself. The
@@ -498,7 +524,7 @@ const SECTIONS: [PreferencesSection; 8] = [
     PreferencesSection::Sorting,
     PreferencesSection::Indexing,
     PreferencesSection::Editor,
-    PreferencesSection::Server,
+    PreferencesSection::Llm,
     PreferencesSection::Wiki,
 ];
 
@@ -675,9 +701,7 @@ impl AppScreen for PreferencesScreen {
         };
         match key.code {
             KeyCode::Esc => {
-                let changed =
-                    *self.settings.read().expect("settings lock poisoned") != self.initial_settings;
-                if !changed {
+                if !self.changed() {
                     tx.send(AppMessage::ClosePreferences).ok();
                 } else {
                     self.overlay = Overlay::ConfirmSave {
@@ -713,8 +737,8 @@ impl AppScreen for PreferencesScreen {
                             PreferencesSection::Display => PreferencesSection::Sorting,
                             PreferencesSection::Sorting => PreferencesSection::Indexing,
                             PreferencesSection::Indexing => PreferencesSection::Editor,
-                            PreferencesSection::Editor => PreferencesSection::Server,
-                            PreferencesSection::Server => PreferencesSection::Wiki,
+                            PreferencesSection::Editor => PreferencesSection::Llm,
+                            PreferencesSection::Llm => PreferencesSection::Wiki,
                             PreferencesSection::Wiki => PreferencesSection::Workspaces,
                         };
                         self.goto(next, tx);
@@ -728,8 +752,8 @@ impl AppScreen for PreferencesScreen {
                             PreferencesSection::Sorting => PreferencesSection::Display,
                             PreferencesSection::Indexing => PreferencesSection::Sorting,
                             PreferencesSection::Editor => PreferencesSection::Indexing,
-                            PreferencesSection::Server => PreferencesSection::Editor,
-                            PreferencesSection::Wiki => PreferencesSection::Server,
+                            PreferencesSection::Llm => PreferencesSection::Editor,
+                            PreferencesSection::Wiki => PreferencesSection::Llm,
                         };
                         self.goto(prev, tx);
                         EventState::Consumed
@@ -862,14 +886,8 @@ impl AppScreen for PreferencesScreen {
                             self.sync_section();
                             r
                         }
-                        PreferencesSection::Server => {
-                            let r =
-                                self.server_section
-                                    .handle_input(&app_event, &mut self.model, tx);
-                            if r.is_consumed() {
-                                self.sync_section();
-                            }
-                            r
+                        PreferencesSection::Llm => {
+                            self.llm_section.handle_input(&app_event, &mut self.llm)
                         }
                         PreferencesSection::Wiki => self.wiki_section.handle_input(&app_event, tx),
                     }
@@ -1004,7 +1022,7 @@ impl AppScreen for PreferencesScreen {
             PreferencesSection::Sorting => 3,
             PreferencesSection::Indexing => 4,
             PreferencesSection::Editor => 5,
-            PreferencesSection::Server => 6,
+            PreferencesSection::Llm => 6,
             PreferencesSection::Wiki => 7,
         };
         let items: Vec<ListItem> = [
@@ -1014,7 +1032,7 @@ impl AppScreen for PreferencesScreen {
             "Sorting",
             "Indexing",
             "Editor",
-            "Server",
+            "AI provider",
             "Wiki",
         ]
         .iter()
@@ -1066,9 +1084,9 @@ impl AppScreen for PreferencesScreen {
                 self.editor_section
                     .render(f, cols[1], &theme, content_focused, &self.model)
             }
-            PreferencesSection::Server => {
-                self.server_section
-                    .render(f, cols[1], &theme, content_focused)
+            PreferencesSection::Llm => {
+                self.llm_section
+                    .render(f, cols[1], &theme, content_focused, &self.llm)
             }
             PreferencesSection::Wiki => {
                 self.wiki_section
@@ -1359,12 +1377,14 @@ mod settings_screen_tests {
     }
 
     #[tokio::test]
-    async fn the_wiki_section_follows_server_in_the_sidebar() {
+    async fn the_ai_provider_and_wiki_sections_follow_editor_in_the_sidebar() {
         let (tx, _rx) = unbounded_channel();
         let mut screen = make_screen();
         assert_eq!(SECTIONS.last(), Some(&PreferencesSection::Wiki));
-        screen.section = PreferencesSection::Server;
+        screen.section = PreferencesSection::Editor;
         screen.focus = PreferencesFocus::Sidebar;
+        screen.handle_input(&key(KeyCode::Down), &tx);
+        assert_eq!(screen.section, PreferencesSection::Llm);
         screen.handle_input(&key(KeyCode::Down), &tx);
         assert_eq!(screen.section, PreferencesSection::Wiki);
         screen.handle_input(&key(KeyCode::Down), &tx);
@@ -1374,12 +1394,30 @@ mod settings_screen_tests {
     }
 
     #[tokio::test]
+    async fn an_ai_provider_edit_asks_to_save_on_esc() {
+        let (tx, mut rx) = unbounded_channel();
+        let mut screen = make_screen();
+        screen.section = PreferencesSection::Llm;
+        screen.focus = PreferencesFocus::Content;
+        // Provider row, then the model field.
+        screen.handle_input(&key(KeyCode::Right), &tx);
+        screen.handle_input(&key(KeyCode::Down), &tx);
+        for c in "gpt".chars() {
+            screen.handle_input(&key(KeyCode::Char(c)), &tx);
+        }
+        assert!(screen.llm.dirty());
+        screen.handle_input(&key(KeyCode::Esc), &tx);
+        assert!(matches!(screen.overlay, Overlay::ConfirmSave { .. }));
+        assert!(rx.try_recv().is_err(), "nothing closed or saved yet");
+    }
+
+    #[tokio::test]
     async fn the_wiki_section_without_a_vault_says_so_and_tab_returns_to_the_sidebar() {
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;
         let (tx, mut rx) = unbounded_channel();
         let mut screen = make_screen();
-        screen.section = PreferencesSection::Server;
+        screen.section = PreferencesSection::Llm;
         screen.handle_input(&key(KeyCode::Down), &tx);
         screen.handle_input(&key(KeyCode::Enter), &tx);
         assert_eq!(screen.focus, PreferencesFocus::Content);

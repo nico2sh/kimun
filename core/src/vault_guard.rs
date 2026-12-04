@@ -49,7 +49,7 @@ impl NoteVault {
             return Ok(());
         };
         let dir = dir.flatten();
-        if dir.is_like(&sources) || sources.is_ancestor_of(&dir) {
+        if dir.is_at_or_below(&sources) {
             return Err(VaultError::SourceProtected { path: dir });
         }
         if dir.is_ancestor_of(&sources) {

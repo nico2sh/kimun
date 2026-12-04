@@ -424,6 +424,75 @@ fn renaming_a_folder_follows_the_open_note(cx: &mut TestAppContext) {
     assert_eq!(started.text(cx), "Xalpha");
 }
 
+/// The flashes shown so far, as `(text, is_error)`.
+fn flashes(started: &Started, cx: &TestAppContext) -> Vec<(String, bool)> {
+    cx.read(|cx| {
+        started
+            .workspace
+            .read(cx)
+            .flashes
+            .iter()
+            .map(|(text, error)| (text.to_string(), *error))
+            .collect()
+    })
+}
+
+/// A vault with the default wiki declaration (`/wiki/sources` the sources
+/// folder), started on `a.md`.
+fn started_with_a_wiki(cx: &mut TestAppContext, rt: &Runtime) -> (TestVault, Started) {
+    let v = rt.block_on(test_vault(&[("a.md", "alpha"), ("d/b.md", "beta")], &[]));
+    rt.block_on(v.vault.wiki_init(kimun_core::WikiInitOptions::default()))
+        .unwrap();
+    let started = open_started(
+        cx,
+        vault_start(&v, FirstNote::Note(path("a.md"))),
+        v.settings.clone(),
+    );
+    drive(rt, cx, |cx| {
+        started.text(cx) == "alpha" && !started.indexing(cx)
+    });
+    (v, started)
+}
+
+/// Renaming the declared sources folder: `.kimun/wiki.toml` follows it and
+/// the window flashes the notice that says so.
+#[gpui_kit::test]
+fn renaming_the_sources_folder_flashes_the_declaration_notice(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (v, started) = started_with_a_wiki(cx, &rt);
+    started.open_op_dialog(FileOpKind::Rename, "wiki/sources", cx);
+    assert_eq!(
+        started.rename_to(&rt, "raw", cx),
+        ValidationState::Available
+    );
+    started.hit("enter", cx);
+    started.finish(&rt, cx);
+    assert!(exists(&rt, &v, "wiki/raw"));
+    assert_eq!(
+        flashes(&started, cx).last(),
+        Some(&(
+            "Updated .kimun/wiki.toml to follow the move: sources is now /wiki/raw.".to_string(),
+            false
+        ))
+    );
+}
+
+/// A rename outside the declared paths flashes nothing new.
+#[gpui_kit::test]
+fn a_rename_outside_the_declaration_flashes_no_notice(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (v, started) = started_with_a_wiki(cx, &rt);
+    let before = flashes(&started, cx);
+    started.open_op_dialog(FileOpKind::Rename, "d", cx);
+    assert_eq!(started.rename_to(&rt, "e", cx), ValidationState::Available);
+    started.hit("enter", cx);
+    started.finish(&rt, cx);
+    assert!(exists(&rt, &v, "e/b.md"));
+    assert_eq!(flashes(&started, cx), before);
+}
+
 // ── delete ───────────────────────────────────────────────────────────────
 
 /// Deleting the open note (confirmed in the alert dialog): its edits are

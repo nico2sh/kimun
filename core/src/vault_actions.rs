@@ -2,10 +2,13 @@
 //! them. Every action runs as an automated edit: backed up, and refused inside
 //! the wiki sources folder, whatever the vault's own configuration says.
 
+use chrono::{DateTime, Utc};
+
 use crate::error::VaultError;
 use crate::nfs::VaultPath;
 use crate::note::properties::NoteProperties;
 use crate::note::{rendered_span, FrontmatterFormat, PropertyInput, RenderedMatch};
+use crate::wiki::is_wiki_page_of;
 use crate::{NoteVault, RegroupPlan};
 
 /// One change to the vault that the user confirmed.
@@ -50,6 +53,35 @@ pub enum VaultAction {
     /// Move wiki pages into subfolders and write a group page for each; see
     /// [`NoteVault::regroup`].
     Regroup(RegroupPlan),
+    /// Add a source to a wiki page's `sources` list; see
+    /// [`NoteVault::wiki_cite_source`].
+    CiteSource { page: VaultPath, source: VaultPath },
+    /// Add one entry to the wiki log under today's heading; see
+    /// [`NoteVault::wiki_add_log_entry`].
+    AddLogEntry { text: String },
+}
+
+impl VaultAction {
+    /// The notes a successful run changed, for the index refresh, and
+    /// whether each one gets a `generated` stamp when it is a wiki page. The
+    /// actions that refresh the index themselves (stamp and regroup) and the
+    /// log entry, which is not a page, give none.
+    fn touched(&self) -> (Vec<VaultPath>, bool) {
+        match self {
+            VaultAction::CreateNote { path, .. }
+            | VaultAction::AppendNote { path, .. }
+            | VaultAction::SetProperty { path, .. }
+            | VaultAction::RemoveProperty { path, .. }
+            | VaultAction::AddToList { path, .. }
+            | VaultAction::ReviseNote { path, .. } => (vec![path.clone()], true),
+            VaultAction::CiteSource { page, .. } => (vec![page.clone()], true),
+            // A move does not change the content, so it keeps its stamp.
+            VaultAction::RenameNote { from, to } => (vec![from.clone(), to.clone()], false),
+            VaultAction::StampSources
+            | VaultAction::Regroup(_)
+            | VaultAction::AddLogEntry { .. } => (Vec::new(), false),
+        }
+    }
 }
 
 /// Refuses `text` with [`VaultError::InvalidProperty`] when its YAML
@@ -75,8 +107,109 @@ impl NoteVault {
         vault
     }
 
-    /// Runs `action` as an automated edit; see [`Self::automated`].
-    pub async fn apply_action(&self, action: &VaultAction) -> Result<(), VaultError> {
+    /// Runs `action` as an automated edit; see [`Self::automated`]. After a
+    /// successful run, a wiki page the action created or changed gets a
+    /// `generated` map with `actor` and the current time, and the wiki's
+    /// index notes are refreshed when the change touched the wiki. The
+    /// action has already been applied by then, so a failure of either step
+    /// is logged and does not fail it: `wiki check` reports what is stale.
+    pub async fn apply_action(&self, action: &VaultAction, actor: &str) -> Result<(), VaultError> {
+        self.apply_action_at(action, actor, Utc::now()).await
+    }
+
+    /// [`Self::apply_action`] with `now` as the `generated` time.
+    pub(crate) async fn apply_action_at(
+        &self,
+        action: &VaultAction,
+        actor: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), VaultError> {
+        let touched = self.apply_deferring_index_at(action, actor, now).await?;
+        self.refresh_after_action(&touched).await;
+        Ok(())
+    }
+
+    /// Everything [`Self::apply_action`] does except the index refresh. It
+    /// returns the paths the action touched, which the caller gives to
+    /// [`Self::wiki_refresh_index`] once for a whole group of actions. An
+    /// action that changed nothing gives an empty list.
+    pub async fn apply_action_deferring_index(
+        &self,
+        action: &VaultAction,
+        actor: &str,
+    ) -> Result<Vec<VaultPath>, VaultError> {
+        self.apply_deferring_index_at(action, actor, Utc::now())
+            .await
+    }
+
+    async fn apply_deferring_index_at(
+        &self,
+        action: &VaultAction,
+        actor: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<VaultPath>, VaultError> {
+        if self.run_action(action, actor).await? {
+            Ok(self.stamp_after_action(action, actor, now).await)
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    /// Stamps after a successful `action` and gives the touched paths; see
+    /// [`Self::apply_action`].
+    async fn stamp_after_action(
+        &self,
+        action: &VaultAction,
+        actor: &str,
+        now: DateTime<Utc>,
+    ) -> Vec<VaultPath> {
+        let (touched, stamp) = action.touched();
+        if touched.is_empty() {
+            return touched;
+        }
+        let vault = self.automated();
+        if stamp {
+            let declaration = match vault.wiki_declaration().await {
+                Ok(declaration) => declaration,
+                Err(e) => {
+                    log::warn!("Could not read the wiki declaration to stamp a page: {e}");
+                    None
+                }
+            };
+            if let Some(declaration) = declaration {
+                for path in touched.iter().filter(|p| is_wiki_page_of(&declaration, p)) {
+                    if let Err(e) = vault.set_generated(path, actor, now).await {
+                        log::warn!("Could not set generated on {path}: {e}");
+                    }
+                }
+            }
+        }
+        touched
+    }
+
+    async fn refresh_after_action(&self, touched: &[VaultPath]) {
+        if touched.is_empty() {
+            return;
+        }
+        if let Err(e) = self.automated().wiki_refresh_index(touched).await {
+            log::warn!("Could not refresh the wiki index: {e}");
+        }
+    }
+
+    /// The format of a new frontmatter block that an Ask edit gives a note
+    /// with none. A wiki page must use YAML, as `wiki check` and the
+    /// `generated` stamp read only YAML. Any other note gets TOML.
+    async fn new_block_format(&self, path: &VaultPath) -> FrontmatterFormat {
+        match self.wiki_declaration().await {
+            Ok(Some(declaration)) if is_wiki_page_of(&declaration, path) => FrontmatterFormat::Yaml,
+            _ => FrontmatterFormat::Toml,
+        }
+    }
+
+    /// The edit behind [`Self::apply_action`], without the stamp and the
+    /// refresh. It gives false when the action left the vault as it was: an
+    /// item already in the list, or a source the page already cites.
+    async fn run_action(&self, action: &VaultAction, actor: &str) -> Result<bool, VaultError> {
         let vault = self.automated();
         match action {
             VaultAction::CreateNote { path, text } => {
@@ -117,14 +250,14 @@ impl NoteVault {
             }
             VaultAction::SetProperty { path, key, value } => {
                 let input = PropertyInput::new(vec![value.clone()]);
+                let format = self.new_block_format(path).await;
                 vault
-                    .set_property_from_input(path, key, &input, FrontmatterFormat::Toml)
+                    .set_property_from_input(path, key, &input, format)
                     .await?;
             }
             VaultAction::AddToList { path, key, item } => {
-                vault
-                    .add_to_list_property(path, key, item, FrontmatterFormat::Toml)
-                    .await?;
+                let format = self.new_block_format(path).await;
+                return vault.add_to_list_property(path, key, item, format).await;
             }
             VaultAction::RemoveProperty { path, key } => {
                 if !vault.remove_property(path, key).await? {
@@ -176,9 +309,15 @@ impl NoteVault {
                 vault.wiki_stamp().await?;
             }
             VaultAction::Regroup(plan) => {
-                vault.regroup(plan).await?;
+                vault.regroup(plan, actor).await?;
+            }
+            VaultAction::CiteSource { page, source } => {
+                return vault.cite_source(page, source).await;
+            }
+            VaultAction::AddLogEntry { text } => {
+                vault.wiki_add_log_entry(text).await?;
             }
         }
-        Ok(())
+        Ok(true)
     }
 }

@@ -35,26 +35,26 @@ async fn add(vault: &NoteVault, path: &str, text: &str) {
 }
 
 #[tokio::test]
-async fn catalogue_lists_pages_sorted_with_summary_and_type() {
+async fn catalogue_lists_pages_sorted_with_description_and_type() {
     let (_d, vault) = vault_with(true).await;
     add(
         &vault,
         "/wiki/zeta.md",
-        "---\nsummary: Last one\ntype: topic\n---\n# Zeta Page\n",
+        "---\ndescription: Last one\ntype: topic\n---\n# Zeta Page\n",
     )
     .await;
     add(
         &vault,
         "/wiki/alpha.md",
-        "---\nsummary: First one\ntype: concept\n---\n# Alpha Page\n",
+        "---\ndescription: First one\ntype: concept\n---\n# Alpha Page\n",
     )
     .await;
     let c = pages(vault.wiki_catalogue(None, 10).await.unwrap());
     assert_eq!(c.total, 2);
     assert_eq!(c.entries.len(), 2);
     assert_eq!(c.entries[0].path, VaultPath::new("/wiki/alpha.md"));
-    assert_eq!(c.entries[0].title, "Alpha Page");
-    assert_eq!(c.entries[0].summary.as_deref(), Some("First one"));
+    assert_eq!(c.entries[0].title, "alpha");
+    assert_eq!(c.entries[0].description.as_deref(), Some("First one"));
     assert_eq!(c.entries[0].page_type.as_deref(), Some("concept"));
     assert_eq!(c.entries[1].path, VaultPath::new("/wiki/zeta.md"));
     assert_eq!(c.entries[1].page_type.as_deref(), Some("topic"));
@@ -116,8 +116,8 @@ async fn catalogue_counts_a_page_with_no_properties() {
     add(&vault, "/wiki/bare.md", "# Bare\n").await;
     let c = pages(vault.wiki_catalogue(None, 10).await.unwrap());
     assert_eq!(c.total, 1);
-    assert_eq!(c.entries[0].title, "Bare");
-    assert_eq!(c.entries[0].summary, None);
+    assert_eq!(c.entries[0].title, "bare");
+    assert_eq!(c.entries[0].description, None);
     assert_eq!(c.entries[0].page_type, None);
 }
 
@@ -184,7 +184,7 @@ async fn catalogue_lists_a_page_with_malformed_frontmatter_without_properties() 
     let wiki = dir.path().join("wiki");
     std::fs::write(
         wiki.join("broken.md"),
-        "---\nsummary: [unclosed\ntype: topic\n---\n# Broken\n",
+        "---\ndescription: [unclosed\ntype: topic\n---\n# Broken\n",
     )
     .unwrap();
     let c = pages(vault.wiki_catalogue(None, 10).await.unwrap());
@@ -194,21 +194,21 @@ async fn catalogue_lists_a_page_with_malformed_frontmatter_without_properties() 
         .iter()
         .find(|e| e.path == VaultPath::new("/wiki/broken.md"))
         .expect("the broken page is listed");
-    assert_eq!(broken.summary, None);
+    assert_eq!(broken.description, None);
     assert_eq!(broken.page_type, None);
 }
 
 #[tokio::test]
-async fn catalogue_summary_that_is_a_list_is_none() {
+async fn catalogue_description_that_is_a_list_is_none() {
     let (_d, vault) = vault_with(true).await;
     add(
         &vault,
         "/wiki/listy.md",
-        "---\nsummary:\n  - one\n  - two\n---\n# Listy\n",
+        "---\ndescription:\n  - one\n  - two\n---\n# Listy\n",
     )
     .await;
     let c = pages(vault.wiki_catalogue(None, 10).await.unwrap());
-    assert_eq!(c.entries[0].summary, None);
+    assert_eq!(c.entries[0].description, None);
 }
 
 async fn bee_vault() -> (TempDir, NoteVault) {
@@ -218,7 +218,7 @@ async fn bee_vault() -> (TempDir, NoteVault) {
     add(
         &vault,
         "/wiki/bees/bees.md",
-        "---\nsummary: All about bees\n---\n# Bees\n",
+        "---\ndescription: All about bees\n---\n# Bees\n",
     )
     .await;
     add(&vault, "/wiki/bees/hive.md", "# Hive\n").await;
@@ -266,14 +266,14 @@ async fn a_wiki_over_the_cap_gives_an_overview() {
             CatalogueGroup {
                 folder: VaultPath::new("/wiki"),
                 group_page: None,
-                summary: None,
+                description: None,
                 pages: 2,
-                sample_titles: vec!["A".to_string(), "B".to_string()],
+                sample_titles: vec!["a".to_string(), "b".to_string()],
             },
             CatalogueGroup {
                 folder: VaultPath::new("/wiki/bees"),
                 group_page: Some(VaultPath::new("/wiki/bees/bees.md")),
-                summary: Some("All about bees".to_string()),
+                description: Some("All about bees".to_string()),
                 pages: 2,
                 sample_titles: vec![],
             },
@@ -314,34 +314,34 @@ async fn a_group_over_the_limit_keeps_the_first_entries_and_the_total() {
     assert_eq!(c.total, 2);
 }
 
-async fn summary_of(text: &str) -> String {
+async fn description_of(text: &str) -> String {
     let (_d, vault) = vault_with(true).await;
     add(
         &vault,
         "/wiki/long.md",
-        &format!("---\nsummary: {text}\n---\n# Long\n"),
+        &format!("---\ndescription: {text}\n---\n# Long\n"),
     )
     .await;
     let c = pages(vault.wiki_catalogue(None, 10).await.unwrap());
-    c.entries[0].summary.clone().unwrap()
+    c.entries[0].description.clone().unwrap()
 }
 
 #[tokio::test]
-async fn a_long_summary_is_cut_at_200_characters() {
-    let s = summary_of(&"a".repeat(300)).await;
+async fn a_long_description_is_cut_at_200_characters() {
+    let s = description_of(&"a".repeat(300)).await;
     assert_eq!(s.chars().count(), 200);
     assert!(s.ends_with("..."));
 }
 
 #[tokio::test]
-async fn a_summary_of_exactly_200_characters_is_kept_whole() {
+async fn a_description_of_exactly_200_characters_is_kept_whole() {
     let text = "a".repeat(200);
-    assert_eq!(summary_of(&text).await, text);
+    assert_eq!(description_of(&text).await, text);
 }
 
 #[tokio::test]
 async fn a_cut_at_a_multi_byte_character_does_not_panic() {
-    let s = summary_of(&"\u{20ac}".repeat(300)).await;
+    let s = description_of(&"\u{20ac}".repeat(300)).await;
     assert_eq!(s.chars().count(), 200);
     assert!(s.ends_with("..."));
 }
@@ -352,4 +352,46 @@ async fn a_nested_folder_belongs_to_its_top_level_group() {
     add(&vault, "/wiki/bees/old/x.md", "# X\n").await;
     let c = pages(vault.wiki_catalogue(None, 10).await.unwrap());
     assert_eq!(c.entries[0].group, VaultPath::new("/wiki/bees"));
+}
+
+#[tokio::test]
+async fn catalogue_reads_description_and_ignores_summary() {
+    let (_d, vault) = vault_with(true).await;
+    add(
+        &vault,
+        "/wiki/a.md",
+        "---\ndescription: Real\nsummary: Old\n---\n# A\n",
+    )
+    .await;
+    add(&vault, "/wiki/b.md", "---\nsummary: Old\n---\n# B\n").await;
+    let c = pages(vault.wiki_catalogue(None, 10).await.unwrap());
+    assert_eq!(c.entries[0].description.as_deref(), Some("Real"));
+    assert_eq!(c.entries[1].description, None);
+}
+
+#[tokio::test]
+async fn catalogue_title_is_the_title_property_or_the_file_name() {
+    let (_d, vault) = vault_with(true).await;
+    add(
+        &vault,
+        "/wiki/a.md",
+        "---\ntitle: Nice Title\n---\n# Heading\n",
+    )
+    .await;
+    add(&vault, "/wiki/b.md", "# Heading Only\n").await;
+    let c = pages(vault.wiki_catalogue(None, 10).await.unwrap());
+    assert_eq!(c.entries[0].title, "Nice Title");
+    assert_eq!(c.entries[1].title, "b");
+}
+
+#[tokio::test]
+async fn catalogue_skips_sources_index_and_log() {
+    let (_d, vault) = vault_with(true).await;
+    add(&vault, "/wiki/a.md", "# A\n").await;
+    add(&vault, "/wiki/index.md", "# Index\n").await;
+    add(&vault, "/wiki/log.md", "# Log\n").await;
+    add(&vault, "/sources/s.md", "# S\n").await;
+    let c = pages(vault.wiki_catalogue(None, 10).await.unwrap());
+    let paths: Vec<_> = c.entries.iter().map(|e| e.path.clone()).collect();
+    assert_eq!(paths, vec![VaultPath::new("/wiki/a.md")]);
 }

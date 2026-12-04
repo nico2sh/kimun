@@ -4,7 +4,7 @@ Date: 2026-07-16
 
 ## Status
 
-Accepted
+Superseded by design/adr/0071. It was: Accepted
 
 ## Context
 
@@ -53,3 +53,7 @@ Consequences of the loop shape:
   changes, threads a swap point through every handler and the auth
   middleware, and creates "applied except…" states that are hard to explain.
 - **Re-exec the binary** — POSIX-only, loses Windows.
+
+## Amendment, 2026-12-03: superseded
+
+The Kimün server was removed, and its web UI restart loop with it. Nothing replaces it, because the app has no server to restart.

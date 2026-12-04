@@ -210,7 +210,7 @@ try {
     # The latest *stable* app release: from the manifest (latest.json, see
     # .github/scripts/release_manifest.py), else from the GitHub API. The API's
     # /releases/latest cannot be used: this repo publishes several tag series
-    # (kimun-notes-v* for the app, kimun_core-v*, kimun_server-v*), and "latest" is the
+    # (kimun-notes-v* for the app, kimun_core-v*, and the old kimun_server-v*), and "latest" is the
     # newest of any. So that list (newest first, and only the newest 100 across all
     # series) is scanned for the first app tag with no pre-release suffix (a hyphen).
     $manifestUrl = if ($env:KIMUN_MANIFEST_URL) { $env:KIMUN_MANIFEST_URL } else { "https://kimun.2co.dev/latest.json" }

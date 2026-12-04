@@ -63,3 +63,52 @@ The catalogue stays generated, as decision 10 says. The `summary` of each page i
 5. **New info findings.** `catalogue_too_large` marks a group over the cap, and the top of a flat wiki counts as one group. Other findings mark a summary over 200 characters, a subfolder with no group page, and a group page with no `summary`.
 6. **The regroup.** The finding leads to a move of pages into subfolders by topic, with a group page for each new folder. A large subfolder splits into sibling subfolders, never into nested ones. Its old group page moves to the top of the wiki as a parent page and is never deleted. Kimün never merges groups back.
 7. **Where a page goes.** The default schema note keeps pages at the top of a flat wiki. After a regroup, it puts each page in the subfolder of its topic.
+
+## Amendment, 2026-12-03: OKF as the wiki format
+
+The on-disk format of a wiki is now the Open Knowledge Format (OKF) v0.3. Other agents and tools can then read a Kimün wiki without Kimün. The design is in `design/specs/2026-12-03-okf-wiki-design.md`, and the plan is in `design/plans/2026-12-03-okf-wiki-plan.md`. The wiki feature was not released, so no old format needs support. Each item below replaces or extends the decision that it names.
+
+1. **The default layout.** `wiki init` now uses `/wiki` for pages and `/wiki/sources` for sources. The log is `/wiki/log.md`, and the schema note is `/wiki/schema.md`. The wiki folder is the bundle, so a copy of that one folder moves the wiki. The sources folder can sit inside the wiki folder. The wiki folder cannot sit inside the sources folder. The sources folder is not a wiki group, so the catalogue, the group rules, the orphan rule and the index files skip it. This changes decision 1.
+2. **The required properties.** A new declaration requires `type`, `description`, `sources` and `generated`. Every page needs `type`, in all cases. A group page and a parent page need `type`, `description` and `generated`, and no `sources`. A wiki page must use YAML frontmatter.
+3. **Source entries and the generated stamp.** `sources` is a list of entries. Each entry has a `resource`, a path relative to the page, and an `id`. The text cites an entry with the footnote `[^id]`. `generated: { by, at }` names who changed the page last and when. These two replace the `sources` and `updated` of decision 6. `missing_source` reads `resource` from the folder of the page. `stale_page` compares `generated.at` with the `ingested_at` of each cited source. A `resource` with a URI scheme, such as `https:`, is a web citation and is never a finding.
+4. **Index files.** Kimün writes an `index.md` in the wiki folder and in each of its subfolders that holds pages. Each one lists the pages of its folder with their descriptions, and its subfolders. Only the root one has frontmatter, with `okf_version: "0.3"` and `title`. Kimün writes them from its own index, with no model call. It rewrites them after Ask actions, a regroup, a stamp, init, configure, and every MCP note write in the wiki. `wiki init` and the settings screens back up an existing `index.md` before they replace it. This replaces "No `index.md` exists" in decision 10. It also changes decision 15. `wiki init` no longer leaves every file alone. It rewrites the `index.md` files, and it backs up an old one first. The catalogue stays as Kimün's capped view for its own tools.
+5. **The log format.** The log note must be named `log.md`. Entries sit under `## YYYY-MM-DD` headings, newest day first, and each entry is one `*` bullet. The log has no frontmatter. A new entry goes first under today's heading, and a missing heading goes above the other days. This replaces decision 11.
+6. **New rules.** `wiki check` adds `invalid_property`, `stale_index` and `log_name` as problems. It adds `wikilink_in_wiki` and `sources_outside_wiki` as info. `long_summary` is renamed `long_description`. `index.md` and `log.md` are not pages, and a link from them does not save a page from the orphan rule. This extends decision 6.
+7. **Commands and tools.** The command group adds `kimun wiki index`, and the MCP server adds `wiki_index`. Both rewrite the index files on demand. This extends decision 14 to six commands and six tools.
+8. **Kimün writes the OKF structures.** A model never writes `generated` or a `sources` entry as YAML text. Ask has two actions for this. `cite_source` adds a `sources` entry, with the file name of the source without its extension as the `id`. `add_log_entry` adds a log entry under today's heading. After Ask applies an action to a wiki page, Kimün stamps `generated` with `by: kimun/<model>`. A model writes nested YAML badly, and the design says that Kimün keeps the files valid without a model. An MCP agent has no such tools. It writes the two keys itself, as the skill and the schema note teach.
+9. **A move keeps `sources` working.** Core rewrites each relative `resource` of a note that moves. The path then names the same note from the new folder. Without this, every regroup breaks the sources of every moved page. ADR 0051 already rewrites the relative body links of a moved note, so this extends the same rule to the frontmatter. Two gaps stay open. A move of a folder does not rewrite the `resource` paths of the notes in it. A rename of a source note does not change the pages that cite it, so `wiki check` reports `missing_source`.
+
+## Amendment, 2026-12-03: sources follow renames and folder moves
+
+The two gaps in the amendment "OKF as the wiki format" are closed. The plan is `design/plans/2026-12-03-okf-moves-plan.md`.
+
+1. **A source rename keeps citations working.** A rename or a move of a source note rewrites the `resource` entries of the wiki pages that cite it.
+2. **A folder move keeps `resource` paths working.** A rename or a move of a folder rewrites the `resource` entries of the notes inside it. It also rewrites the wiki pages outside the folder that cite sources inside it.
+3. **A folder move still rewrites no body links.** This is the ADR 0051 gap, and plan decision 5 keeps it.
+4. **A folder move does not refresh the index files.** Plan decision 6 keeps this. `wiki check` reports `stale_index`, and `kimun wiki index` fixes it.
+5. **A refused edit leaves the page alone.** If the frontmatter of a page refuses the edit, Kimün does not change that page. `wiki check` reports `missing_source` on it.
+
+## Amendment, 2026-12-03: the declaration follows a move
+
+Before this amendment, a move of the sources folder left `.kimun/wiki.toml` naming the old folder. The moved sources lost their protection, and `wiki check` read them as pages. Now the declaration follows a move. The decisions are 8 to 15 of the section "Amendment, 2026-12-03: the declaration follows a move" in `design/plans/2026-12-03-okf-moves-plan.md`.
+
+1. **The four paths follow a move.** When a folder rename or a note rename moves `sources`, `wiki`, `log` or `schema`, core writes the new paths to `.kimun/wiki.toml`. The other paths keep their text. A move that touches none of them does not write the file. (Plan decision 8.)
+2. **A move that breaks the declaration is refused.** Core checks the new declaration with `WikiDeclaration::validate` before anything changes on disk. If it is not valid, the rename fails and nothing changes. An example is a move of the wiki folder into the sources folder. (Plan decision 9.)
+3. **The write is atomic and comes after the move.** Core writes the file with `system::replace_atomically`, for every caller of `write_wiki_declaration`. If this write fails after the move, the rename still succeeds. The error is logged, and `wiki check` shows the result. (Plan decision 10.)
+4. **Hand-typed comments are lost.** Core serializes the file again, as `wiki_configure` does. (Plan decision 11.)
+5. **One form for a new path.** A new path takes the form that `wiki init` writes. (Plan decision 12.)
+6. **The apps show a notice.** `NoteVault::rename_entry` says which keys changed. The shared frontend logic turns that into one notice, and the terminal app and the desktop app show it in their footer flash. The text is `Updated .kimun/wiki.toml to follow the move: <key> is now <path>.` Clauses for more than one key are joined with a comma, in the order sources, wiki, log, schema. (Plan decision 13.)
+7. **The schema note is not rewritten.** It is a note that the user owns, and its text can still name an old folder. (Plan decision 14.)
+8. **Automated renames keep their rules.** Source protection still refuses an automated move of the sources folder. An automated rename of the log or the schema note, or of a wiki folder that does not hold the sources folder, updates the declaration too. Only the apps show the notice. (Plan decision 15.)
+
+A vault with no declaration, or with one that does not parse, behaves as before.
+
+## Amendment, 2026-12-03: review fixes
+
+A review of the OKF work found three gaps. The plan is `design/plans/2026-12-03-okf-review-fixes-plan.md`.
+
+1. **A source attachment follows a rename.** A rename or a move of one attachment in the sources folder, such as a PDF or an image, rewrites the `resource` entries of the wiki pages that cite it. It uses the same scan, rewrite, lock, backup and index rules as a folder move.
+2. **A hand-written index note gets a backup.** Before an index run replaces or removes an existing `index.md`, core backs it up. A file with the exact shape that Kimün writes gets no backup. The vault's backup switch still applies. This narrows the rule that no backup is made of a generated file.
+3. **One function decides what a wiki page is.** The regroup and the implicit properties of the search index both call it. The search index no longer tags the declared log note or schema note as `kind = wiki`.
+
+The wiki's `index.md` notes are called index notes, because "Index file" names the search database.

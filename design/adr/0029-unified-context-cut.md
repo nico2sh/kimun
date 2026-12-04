@@ -4,7 +4,7 @@ Date: 2026-07-16
 
 ## Status
 
-Accepted. Amends design/adr/0027 (which scoped the cut to no-reranker answers and
+Superseded by design/adr/0071. It was: Accepted. Amends design/adr/0027 (which scoped the cut to no-reranker answers and
 kept `search` count-based).
 
 ## Context
@@ -70,3 +70,7 @@ score shape — also what the UI displays.
 - **Cut bounded by `top_k` as a cap** — defensible cost ceiling, rejected for
   explainability: "adaptive except sometimes" is harder to reason about than
   choosing `fixed` when you want counts.
+
+## Amendment, 2026-12-03: superseded
+
+The Kimün server was removed, and its search and answer paths with it. The agent loop in the app bounds its context with hard caps (design/adr/0071).

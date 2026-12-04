@@ -56,7 +56,7 @@ async fn property_keys_lists_distinct_search_form_keys_sorted() {
         .unwrap();
     assert_eq!(
         vault.property_keys().await.unwrap(),
-        vec!["due", "empty", "resume", "status"]
+        vec!["due", "empty", "kind", "resume", "status"]
     );
 }
 

@@ -37,7 +37,6 @@ use gpui_kit::{
 };
 use kimun_core::nfs::VaultPath;
 use kimun_core::note::Facet;
-use kimun_notes::logic::file_ops::{path_at_or_below, relocated};
 use kimun_notes::logic::layout_tree::GroupId;
 use kimun_notes::logic::message::FileOp;
 use kimun_notes::logic::query::{CollectionLoad, load_collection};
@@ -387,7 +386,7 @@ impl Workspace {
                     .read(cx)
                     .member_paths()
                     .into_iter()
-                    .filter_map(|member| relocated(&member, from, to).map(|new| (member, new)))
+                    .filter_map(|member| member.relocated(from, to).map(|new| (member, new)))
                     .collect();
                 for (old, new) in moved {
                     view.update(cx, |view, _| view.set_member_path(&old, new.clone()));
@@ -404,7 +403,7 @@ impl Workspace {
                     .read(cx)
                     .member_paths()
                     .into_iter()
-                    .filter(|member| path_at_or_below(member, gone))
+                    .filter(|member| member.is_at_or_below(gone))
                     .collect();
                 // One remove for them all: a folder delete plans once.
                 view.update(cx, |view, cx| view.remove_members(&deleted, cx));

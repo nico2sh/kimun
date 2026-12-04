@@ -1,7 +1,7 @@
 //! The glue between the Ask jobs and a turn, shared by both frontends: it
 //! ticks, dismisses and confirms an action group, starts a lint run, and runs
 //! an ingest from its first card to its follow-up. The functions take the
-//! thread state, the client, the vault and the app channel, and know no keys
+//! thread state, the engine, the vault and the app channel, and know no keys
 //! and no drawing. A frontend keeps its own input handling and scroll
 //! follow, and calls these.
 
@@ -12,13 +12,13 @@ use kimun_core::{NoteVault, VaultAction, group_page_path, regroup_target, split_
 
 use crate::ask::Thread;
 use crate::ask::actions::{ActionGroup, GroupState, ItemAction, ItemDone};
+use crate::ask::engine::AskEngine;
 use crate::ask::ingest::{
     IngestArg, IngestStart, card_answer, follow_up_title, parse_ingest, plan_start, start_title,
 };
 use crate::ask::jobs::{AskJob, LintMode};
 use crate::ask::lint::{LINT_TITLE, is_lint_word};
 use crate::logic::message::{AppMessage, AppTx, AskData, FileOp};
-use crate::server_client::RagClient;
 
 /// Tick or untick item `index` of the group of turn `id`.
 pub fn toggle_item(thread: &mut Thread, id: u64, index: usize) {
@@ -41,10 +41,14 @@ pub fn confirm_group(thread: &mut Thread, vault: Option<&Arc<NoteVault>>, id: u6
     let Some(vault) = vault else {
         return;
     };
-    let Some(items) = thread.group_mut(id).and_then(|g| g.begin()) else {
+    let Some(group) = thread.group_mut(id) else {
         return;
     };
-    crate::ask::jobs::spawn_run_actions(vault.clone(), id, items, tx.clone());
+    let Some(items) = group.begin() else {
+        return;
+    };
+    let generated_by = group.generated_by.clone();
+    crate::ask::jobs::spawn_run_actions(vault.clone(), id, items, generated_by, tx.clone());
 }
 
 /// What one turn asks: the text, the history that goes with it, the turn it
@@ -56,17 +60,17 @@ pub struct TurnRequest {
     pub lint: LintMode,
 }
 
-/// The job of a turn: the client, the vault and context slot of the thread,
+/// The job of a turn: the engine, the vault and context slot of the thread,
 /// and the request values. The job always allows actions: both apps show the cards.
 pub fn ask_job(
     thread: &Thread,
-    client: &Arc<RagClient>,
+    engine: &AskEngine,
     vault: Option<&Arc<NoteVault>>,
     tx: &AppTx,
     request: TurnRequest,
 ) -> AskJob {
     AskJob {
-        client: client.clone(),
+        engine: engine.clone(),
         vault: vault.cloned(),
         slot: thread.context_slot(),
         question: request.question,
@@ -82,13 +86,13 @@ pub fn ask_job(
 /// A new turn and a regenerate both come here, so both take fresh sources.
 pub fn spawn_ask(
     thread: &Thread,
-    client: &Arc<RagClient>,
+    engine: &AskEngine,
     vault: Option<&Arc<NoteVault>>,
     tx: &AppTx,
     request: TurnRequest,
 ) {
     tokio::spawn(crate::ask::jobs::ask(ask_job(
-        thread, client, vault, tx, request,
+        thread, engine, vault, tx, request,
     )));
 }
 
@@ -107,7 +111,7 @@ pub fn begin_question(thread: &mut Thread, question: &str) -> (Vec<(String, Stri
 /// also what `Thread::ask` does.
 pub fn submit_question(
     thread: &mut Thread,
-    client: &Arc<RagClient>,
+    engine: &AskEngine,
     vault: Option<&Arc<NoteVault>>,
     tx: &AppTx,
     question: String,
@@ -115,7 +119,7 @@ pub fn submit_question(
     let (history, turn_id) = begin_question(thread, &question);
     spawn_ask(
         thread,
-        client,
+        engine,
         vault,
         tx,
         TurnRequest {
@@ -135,31 +139,31 @@ pub enum LintStart {
     Started,
     /// Ask is busy: nothing started. The caller shows [`BUSY`].
     Busy,
-    /// No client: nothing started and nothing is shown.
-    NoClient,
+    /// No engine: nothing started and nothing is shown.
+    NoEngine,
 }
 
 /// Start the lint run: a turn that shows `Lint wiki`, and the job that runs
 /// the wiki check. While the thread is busy it starts nothing and returns
-/// [`LintStart::Busy`]. Without a client it does nothing, so no turn is left
+/// [`LintStart::Busy`]. Without an engine it does nothing, so no turn is left
 /// `Thinking` for ever.
 pub fn submit_lint(
     thread: &mut Thread,
-    client: Option<&Arc<RagClient>>,
+    engine: Option<&AskEngine>,
     vault: Option<&Arc<NoteVault>>,
     tx: &AppTx,
 ) -> LintStart {
     if thread.busy() {
         return LintStart::Busy;
     }
-    let Some(client) = client else {
-        return LintStart::NoClient;
+    let Some(engine) = engine else {
+        return LintStart::NoEngine;
     };
     let history = thread.history();
     let turn_id = thread.ask_lint();
     spawn_ask(
         thread,
-        client,
+        engine,
         vault,
         tx,
         TurnRequest {
@@ -176,13 +180,13 @@ pub fn submit_lint(
 pub const BUSY: &str = "Ask is busy. Try again when the answer is done.";
 
 /// Why the turn that starts an ingest cannot run again: it asked the vault,
-/// not the server.
+/// not the model.
 pub const NO_REGENERATE_START: &str =
     "This turn only starts an ingest, so it cannot run again. Type the ingest again.";
 
-/// The message of an ingest turn that cannot ask the server, because Ask has
-/// no client.
-pub const NO_CLIENT: &str = "Ask cannot reach the server, so the ingest stopped.";
+/// The message of an ingest turn that cannot ask the model, because Ask has
+/// no AI provider.
+pub const NO_CLIENT: &str = "Ask has no AI provider, so the ingest stopped.";
 
 /// What typed text did: the shared check of both question boxes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,11 +196,11 @@ pub enum Typed {
     Busy,
     /// A plain question: nothing started, the caller sends it as usual.
     Question,
-    /// A typed `lint` run: `true` when its turn started (without a client
+    /// A typed `lint` run: `true` when its turn started (without an engine
     /// nothing happens and the caller leaves the box as it is).
     Lint(bool),
     /// A typed `ingest <arg>`: `true` when its start turn began (without a
-    /// client or vault nothing happens).
+    /// engine or vault nothing happens).
     Ingest(bool),
 }
 
@@ -213,7 +217,7 @@ pub fn is_typed_run(text: &str) -> bool {
 /// [`Typed::Busy`]; a plain question is still allowed.
 pub fn start_typed(
     thread: &mut Thread,
-    client: Option<&Arc<RagClient>>,
+    engine: Option<&AskEngine>,
     vault: Option<&Arc<NoteVault>>,
     text: &str,
     tx: &AppTx,
@@ -222,12 +226,12 @@ pub fn start_typed(
         return Typed::Busy;
     }
     if let Some(arg) = parse_ingest(text) {
-        return Typed::Ingest(submit_ingest_start(thread, client, vault, arg, tx));
+        return Typed::Ingest(submit_ingest_start(thread, engine, vault, arg, tx));
     }
     if !is_lint_word(text) {
         return Typed::Question;
     }
-    let Some(client) = client else {
+    let Some(engine) = engine else {
         return Typed::Lint(false);
     };
     let question = text.trim().to_string();
@@ -235,7 +239,7 @@ pub fn start_typed(
     let turn_id = thread.ask_with(question.clone(), LintMode::Typed);
     spawn_ask(
         thread,
-        client,
+        engine,
         vault,
         tx,
         TurnRequest {
@@ -250,16 +254,16 @@ pub fn start_typed(
 
 /// Start `ingest <arg>`: a turn that asks the vault how the ingest begins.
 /// The answer comes back as `AskData::IngestStart`, and goes to
-/// [`handle_ingest_start`]. With no client or no vault nothing happens and
+/// [`handle_ingest_start`]. With no engine or no vault nothing happens and
 /// this returns `false`.
 pub fn submit_ingest_start(
     thread: &mut Thread,
-    client: Option<&Arc<RagClient>>,
+    engine: Option<&AskEngine>,
     vault: Option<&Arc<NoteVault>>,
     arg: IngestArg,
     tx: &AppTx,
 ) -> bool {
-    if client.is_none() {
+    if engine.is_none() {
         return false;
     }
     let Some(vault) = vault.cloned() else {
@@ -278,7 +282,7 @@ pub fn submit_ingest_start(
 /// the follow-up at once, or the error as the turn's message.
 pub fn handle_ingest_start(
     thread: &mut Thread,
-    client: Option<&Arc<RagClient>>,
+    engine: Option<&AskEngine>,
     vault: Option<&Arc<NoteVault>>,
     turn_id: u64,
     start: Result<IngestStart, String>,
@@ -288,14 +292,14 @@ pub fn handle_ingest_start(
         Ok(IngestStart::Card { group, wiki }) => {
             thread.ingest_card(turn_id, card_answer(wiki).to_string(), group, wiki);
         }
-        Ok(IngestStart::Now { .. }) if client.is_none() => {
+        Ok(IngestStart::Now { .. }) if engine.is_none() => {
             thread.fail(turn_id, NO_CLIENT.to_string());
         }
         Ok(IngestStart::Now { path, wiki }) => {
             let title = follow_up_title(&path, wiki, false);
             let history = thread.history();
             if thread.ingest_now(turn_id, title, path.clone()) {
-                spawn_ingest(thread, client, vault, tx, turn_id, history, path);
+                spawn_ingest(thread, engine, vault, tx, turn_id, history, path);
             }
         }
         Err(e) => {
@@ -306,41 +310,41 @@ pub fn handle_ingest_start(
 
 /// After the first card ran: when it finished well, start the follow-up with
 /// the note it saved. A failed or dismissed card starts nothing. Returns
-/// `true` when a follow-up turn was added. Without a client the follow-up
+/// `true` when a follow-up turn was added. Without an engine the follow-up
 /// stays for a later call.
 pub fn continue_ingest(
     thread: &mut Thread,
-    client: Option<&Arc<RagClient>>,
+    engine: Option<&AskEngine>,
     vault: Option<&Arc<NoteVault>>,
     turn_id: u64,
     tx: &AppTx,
 ) -> bool {
-    if client.is_none() {
+    if engine.is_none() {
         return false;
     }
     let Some((pending, path, already)) = thread.take_pending_ingest(turn_id) else {
         return false;
     };
-    submit_ingest(thread, client, vault, path, pending.wiki, already, tx)
+    submit_ingest(thread, engine, vault, path, pending.wiki, already, tx)
 }
 
-/// Start the follow-up turn of an ingest: it reads `path` and asks the server
-/// for the changes. With no client nothing happens and this returns `false`.
+/// Start the follow-up turn of an ingest: it reads `path` and asks the model
+/// for the changes. With no engine nothing happens and this returns `false`.
 pub fn submit_ingest(
     thread: &mut Thread,
-    client: Option<&Arc<RagClient>>,
+    engine: Option<&AskEngine>,
     vault: Option<&Arc<NoteVault>>,
     path: VaultPath,
     wiki: bool,
     already: bool,
     tx: &AppTx,
 ) -> bool {
-    if client.is_none() {
+    if engine.is_none() {
         return false;
     }
     let history = thread.history();
     let turn_id = thread.ask_ingest(follow_up_title(&path, wiki, already), path.clone());
-    spawn_ingest(thread, client, vault, tx, turn_id, history, path);
+    spawn_ingest(thread, engine, vault, tx, turn_id, history, path);
     true
 }
 
@@ -348,19 +352,19 @@ pub fn submit_ingest(
 /// come here, so both read the note again.
 pub fn spawn_ingest(
     thread: &Thread,
-    client: Option<&Arc<RagClient>>,
+    engine: Option<&AskEngine>,
     vault: Option<&Arc<NoteVault>>,
     tx: &AppTx,
     turn_id: u64,
     history: Vec<(String, String)>,
     path: VaultPath,
 ) {
-    let Some(client) = client else {
+    let Some(engine) = engine else {
         return;
     };
     let job = ask_job(
         thread,
-        client,
+        engine,
         vault,
         tx,
         TurnRequest {
@@ -383,7 +387,7 @@ pub fn spawn_ingest(
 /// when a follow-up turn was added. A turn that is gone does nothing.
 pub fn actions_done(
     thread: &mut Thread,
-    client: Option<&Arc<RagClient>>,
+    engine: Option<&AskEngine>,
     vault: Option<&Arc<NoteVault>>,
     turn_id: u64,
     results: Vec<(usize, Result<ItemDone, String>)>,
@@ -403,22 +407,22 @@ pub fn actions_done(
     for notice in notices {
         tx.send(notice).ok();
     }
-    continue_ingest(thread, client, vault, turn_id, tx)
+    continue_ingest(thread, engine, vault, turn_id, tx)
 }
 
 /// Run the selected turn `id` again: an ingest follow-up reads its note again,
 /// any other turn asks its question again. Both re-retrieve, so the answer
 /// brings fresh sources. Returns `false`, and leaves the turn alone, without a
-/// client, for an ingest turn without a vault, and when the turn cannot run
+/// engine, for an ingest turn without a vault, and when the turn cannot run
 /// again (it is in flight, its group runs, or it only starts an ingest).
 pub fn regenerate(
     thread: &mut Thread,
-    client: Option<&Arc<RagClient>>,
+    engine: Option<&AskEngine>,
     vault: Option<&Arc<NoteVault>>,
     id: u64,
     tx: &AppTx,
 ) -> bool {
-    let Some(client) = client else {
+    let Some(engine) = engine else {
         return false;
     };
     let ingest_path = thread
@@ -434,10 +438,10 @@ pub fn regenerate(
     };
     let history = thread.history();
     match ingest_path {
-        Some(path) => spawn_ingest(thread, Some(client), vault, tx, id, history, path),
+        Some(path) => spawn_ingest(thread, Some(engine), vault, tx, id, history, path),
         None => spawn_ask(
             thread,
-            client,
+            engine,
             vault,
             tx,
             TurnRequest {
@@ -500,8 +504,17 @@ pub fn action_notices(
             VaultAction::SetProperty { path, .. }
             | VaultAction::AddToList { path, .. }
             | VaultAction::RemoveProperty { path, .. }
-            | VaultAction::ReviseNote { path, .. } => {
+            | VaultAction::ReviseNote { path, .. }
+            | VaultAction::CiteSource { page: path, .. } => {
                 notices.push(AppMessage::NoteReloadFromDisk(path.clone()));
+            }
+            // A log entry is an append to the log note, which the job names
+            // in `saved`. It can create the log, so the file list hears of it.
+            VaultAction::AddLogEntry { .. } => {
+                if let Some(log) = &done.saved {
+                    notices.push(AppMessage::NoteReloadFromDisk(log.clone()));
+                    notices.push(AppMessage::FileOp(FileOp::Created(log.clone())));
+                }
             }
             // A stamp rewrites only the frontmatter of sources: no file is
             // added or moved, so the file list needs no notice. A `Created` of
@@ -545,77 +558,33 @@ pub fn action_notices(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
 
-    use async_trait::async_trait;
     use kimun_core::nfs::VaultPath;
     use kimun_core::{NoteVault, WikiInitOptions};
 
     use super::*;
+    use crate::agent::testing::ScriptedLlm;
     use crate::ask::actions::{ActionGroup, ClientStep, ItemAction, ItemDone, ItemState};
     use crate::ask::ingest::IngestArg;
     use crate::ask::jobs::LintMode;
+    use crate::ask::proposed_action::ProposedAction;
     use crate::ask::{Thread, TurnStatus};
     use crate::logic::message::{AppMessage, AppTx, AskData, FileOp};
-    use crate::server_client::{
-        AnswerOptions, AnswerResult, ChunkResult, ContextSize, IngestSource, ProposedAction,
-        QueryTransport, RagClient, RagError,
-    };
 
-    #[derive(Default)]
-    struct Stub {
-        calls: Mutex<Vec<(String, Option<IngestSource>)>>,
-    }
-
-    #[async_trait]
-    impl QueryTransport for Stub {
-        async fn search(
-            &self,
-            _q: &str,
-            _c: Option<ContextSize>,
-        ) -> Result<Vec<ChunkResult>, RagError> {
-            Ok(Vec::new())
-        }
-        async fn ask(
-            &self,
-            _q: &str,
-            _h: &[(String, String)],
-            _c: Option<ContextSize>,
-        ) -> Result<AnswerResult, RagError> {
-            panic!("the job must call ask_with_context");
-        }
-        async fn ask_with_context(
-            &self,
-            query: &str,
-            _history: &[(String, String)],
-            _c: Option<ContextSize>,
-            options: AnswerOptions<'_>,
-        ) -> Result<AnswerResult, RagError> {
-            self.calls
-                .lock()
-                .unwrap()
-                .push((query.to_string(), options.ingest.cloned()));
-            Ok(AnswerResult {
-                answer: "Done.".into(),
-                sources: vec![],
-                trail: vec![],
-                proposals: vec![],
-                proposals_dropped: 0,
-            })
-        }
-    }
+    type Stub = ScriptedLlm;
 
     type Rx = tokio::sync::mpsc::UnboundedReceiver<AppMessage>;
 
-    async fn setup(wiki: bool) -> (Arc<Stub>, Arc<RagClient>, Arc<NoteVault>, AppTx, Rx) {
+    async fn setup(wiki: bool) -> (Arc<Stub>, AskEngine, Arc<NoteVault>, AppTx, Rx) {
         let vault = crate::test_support::temp_vault("ask_session").await;
         if wiki {
             vault.wiki_init(WikiInitOptions::default()).await.unwrap();
         }
-        let stub = Arc::new(Stub::default());
-        let client = Arc::new(RagClient::with_transport(stub.clone()));
+        let stub = Arc::new(Stub::always("Done.", Default::default()));
+        let engine = AskEngine::with_llm(vault.clone(), stub.clone());
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-        (stub, client, vault, tx, rx)
+        (stub, engine, vault, tx, rx)
     }
 
     /// A thread with one finished turn that holds a group of two appends.
@@ -686,17 +655,17 @@ mod tests {
 
     #[tokio::test]
     async fn dismissing_a_clip_card_forgets_the_follow_up() {
-        let (_stub, client, vault, tx, mut rx) = setup(true).await;
+        let (_stub, engine, vault, tx, mut rx) = setup(true).await;
         let mut thread = Thread::default();
         let arg = IngestArg::Url("https://a.example/x".into());
-        start(&mut thread, &client, &vault, &tx, &mut rx, arg).await;
+        start(&mut thread, &engine, &vault, &tx, &mut rx, arg).await;
         let id = thread.turns()[0].id;
         assert!(thread.turns()[0].pending_ingest.is_some());
         dismiss_group(&mut thread, id);
         assert!(thread.turns()[0].pending_ingest.is_none());
         assert!(!continue_ingest(
             &mut thread,
-            Some(&client),
+            Some(&engine),
             Some(&vault),
             id,
             &tx
@@ -706,12 +675,12 @@ mod tests {
 
     #[tokio::test]
     async fn dismiss_while_the_clip_card_runs_keeps_the_follow_up() {
-        let (_stub, client, vault, tx, mut rx) = setup(true).await;
+        let (_stub, engine, vault, tx, mut rx) = setup(true).await;
         let saved = VaultPath::note_path_from("sources/page");
         vault.create_note(&saved, "Bees sting.").await.unwrap();
         let mut thread = Thread::default();
         let arg = IngestArg::Url("https://a.example/x".into());
-        start(&mut thread, &client, &vault, &tx, &mut rx, arg).await;
+        start(&mut thread, &engine, &vault, &tx, &mut rx, arg).await;
         let id = thread.turns()[0].id;
         thread.group_mut(id).unwrap().begin().unwrap();
         dismiss_group(&mut thread, id);
@@ -723,7 +692,7 @@ mod tests {
         thread.finish_actions(id, vec![(0, Ok(done))]);
         assert!(continue_ingest(
             &mut thread,
-            Some(&client),
+            Some(&engine),
             Some(&vault),
             id,
             &tx
@@ -732,10 +701,10 @@ mod tests {
 
     #[tokio::test]
     async fn confirm_with_nothing_ticked_runs_nothing_and_keeps_the_follow_up() {
-        let (_stub, client, vault, tx, mut rx) = setup(true).await;
+        let (_stub, engine, vault, tx, mut rx) = setup(true).await;
         let mut thread = Thread::default();
         let arg = IngestArg::Url("https://a.example/x".into());
-        start(&mut thread, &client, &vault, &tx, &mut rx, arg).await;
+        start(&mut thread, &engine, &vault, &tx, &mut rx, arg).await;
         let id = thread.turns()[0].id;
         toggle_item(&mut thread, id, 0);
         confirm_group(&mut thread, Some(&vault), id, &tx);
@@ -758,16 +727,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lint_without_a_client_does_nothing() {
-        let (_stub, client, _vault, tx, _rx) = setup(false).await;
+    async fn lint_without_an_engine_does_nothing() {
+        let (_stub, engine, _vault, tx, _rx) = setup(false).await;
         let mut thread = Thread::default();
         assert_eq!(
             submit_lint(&mut thread, None, None, &tx),
-            LintStart::NoClient
+            LintStart::NoEngine
         );
         assert!(thread.is_empty());
         assert_eq!(
-            submit_lint(&mut thread, Some(&client), None, &tx),
+            submit_lint(&mut thread, Some(&engine), None, &tx),
             LintStart::Started
         );
         let turn = thread.selected().unwrap();
@@ -777,9 +746,9 @@ mod tests {
 
     #[tokio::test]
     async fn typed_lint_starts_a_typed_lint_turn() {
-        let (_stub, client, vault, tx, _rx) = setup(true).await;
+        let (_stub, engine, vault, tx, _rx) = setup(true).await;
         let mut thread = Thread::default();
-        let typed = start_typed(&mut thread, Some(&client), Some(&vault), " Lint ", &tx);
+        let typed = start_typed(&mut thread, Some(&engine), Some(&vault), " Lint ", &tx);
         assert_eq!(typed, Typed::Lint(true));
         let turn = thread.selected().unwrap();
         assert_eq!(turn.question, "Lint");
@@ -794,11 +763,11 @@ mod tests {
 
     #[tokio::test]
     async fn typed_ingest_starts_an_ingest_start_turn() {
-        let (_stub, client, vault, tx, mut rx) = setup(true).await;
+        let (_stub, engine, vault, tx, mut rx) = setup(true).await;
         let mut thread = Thread::default();
         let typed = start_typed(
             &mut thread,
-            Some(&client),
+            Some(&engine),
             Some(&vault),
             "ingest https://a.example/x",
             &tx,
@@ -819,11 +788,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_quoted_note_name_of_several_words_starts_an_ingest() {
-        let (_stub, client, vault, tx, _rx) = setup(true).await;
+        let (_stub, engine, vault, tx, _rx) = setup(true).await;
         let mut thread = Thread::default();
         let typed = start_typed(
             &mut thread,
-            Some(&client),
+            Some(&engine),
             Some(&vault),
             "ingest \"Bee health\"",
             &tx,
@@ -834,7 +803,7 @@ mod tests {
 
     #[tokio::test]
     async fn other_text_is_left_as_a_question() {
-        let (_stub, client, vault, tx, _rx) = setup(true).await;
+        let (_stub, engine, vault, tx, _rx) = setup(true).await;
         let mut thread = Thread::default();
         for text in [
             "lint the wiki",
@@ -845,7 +814,7 @@ mod tests {
             "why?",
         ] {
             assert_eq!(
-                start_typed(&mut thread, Some(&client), Some(&vault), text, &tx),
+                start_typed(&mut thread, Some(&engine), Some(&vault), text, &tx),
                 Typed::Question,
                 "{text}"
             );
@@ -855,9 +824,9 @@ mod tests {
 
     #[tokio::test]
     async fn submit_question_sends_one_job() {
-        let (_stub, client, vault, tx, mut rx) = setup(false).await;
+        let (_stub, engine, vault, tx, mut rx) = setup(false).await;
         let mut thread = Thread::default();
-        let id = submit_question(&mut thread, &client, Some(&vault), &tx, "why?".into());
+        let id = submit_question(&mut thread, &engine, Some(&vault), &tx, "why?".into());
         assert_eq!(thread.selected().unwrap().id, id);
         assert_eq!(thread.selected().unwrap().question, "why?");
         assert_eq!(thread.selected().unwrap().lint, LintMode::Off);
@@ -870,26 +839,26 @@ mod tests {
 
     #[tokio::test]
     async fn a_typed_run_is_refused_while_busy_and_a_question_is_not() {
-        let (_stub, client, vault, tx, _rx) = setup(true).await;
+        let (_stub, engine, vault, tx, _rx) = setup(true).await;
         let mut thread = Thread::default();
         thread.ask("pending".into());
         for text in ["lint", "ingest https://a.example/x", "ingest note"] {
             assert_eq!(
-                start_typed(&mut thread, Some(&client), Some(&vault), text, &tx),
+                start_typed(&mut thread, Some(&engine), Some(&vault), text, &tx),
                 Typed::Busy,
                 "{text}"
             );
         }
         assert_eq!(thread.turns().len(), 1, "no second run started");
         assert_eq!(
-            start_typed(&mut thread, Some(&client), Some(&vault), "why?", &tx),
+            start_typed(&mut thread, Some(&engine), Some(&vault), "why?", &tx),
             Typed::Question
         );
     }
 
     async fn start(
         thread: &mut Thread,
-        client: &Arc<RagClient>,
+        engine: &AskEngine,
         vault: &Arc<NoteVault>,
         tx: &AppTx,
         rx: &mut Rx,
@@ -897,7 +866,7 @@ mod tests {
     ) {
         assert!(submit_ingest_start(
             thread,
-            Some(client),
+            Some(engine),
             Some(vault),
             arg,
             tx
@@ -905,15 +874,15 @@ mod tests {
         let Some(AppMessage::Ask(AskData::IngestStart { turn_id, start })) = rx.recv().await else {
             panic!("expected IngestStart");
         };
-        handle_ingest_start(thread, Some(client), Some(vault), turn_id, start, tx);
+        handle_ingest_start(thread, Some(engine), Some(vault), turn_id, start, tx);
     }
 
     #[tokio::test]
-    async fn an_ingest_start_with_a_url_in_a_wiki_vault_makes_the_clip_card_and_no_server_call() {
-        let (stub, client, vault, tx, mut rx) = setup(true).await;
+    async fn an_ingest_start_with_a_url_in_a_wiki_vault_makes_the_clip_card_and_no_model_call() {
+        let (stub, engine, vault, tx, mut rx) = setup(true).await;
         let mut thread = Thread::default();
         let arg = IngestArg::Url("https://a.example/x".into());
-        start(&mut thread, &client, &vault, &tx, &mut rx, arg).await;
+        start(&mut thread, &engine, &vault, &tx, &mut rx, arg).await;
         let turn = &thread.turns()[0];
         assert!(matches!(turn.status, TurnStatus::Done));
         assert!(turn.pending_ingest.is_some_and(|i| i.wiki));
@@ -927,12 +896,12 @@ mod tests {
                 url: "https://a.example/x".into()
             }
         );
-        assert!(stub.calls.lock().unwrap().is_empty());
+        assert!(stub.prompts().is_empty());
     }
 
     #[tokio::test]
-    async fn an_ingest_start_without_a_client_or_vault_starts_nothing() {
-        let (_stub, client, vault, tx, _rx) = setup(false).await;
+    async fn an_ingest_start_without_an_engine_or_vault_starts_nothing() {
+        let (_stub, engine, vault, tx, _rx) = setup(false).await;
         let mut thread = Thread::default();
         let arg = || IngestArg::Url("https://a.example/x".into());
         assert!(!submit_ingest_start(
@@ -944,7 +913,7 @@ mod tests {
         ));
         assert!(!submit_ingest_start(
             &mut thread,
-            Some(&client),
+            Some(&engine),
             None,
             arg(),
             &tx
@@ -954,12 +923,12 @@ mod tests {
 
     #[tokio::test]
     async fn continue_after_the_card_sends_the_follow_up_job() {
-        let (stub, client, vault, tx, mut rx) = setup(true).await;
+        let (stub, engine, vault, tx, mut rx) = setup(true).await;
         let saved = VaultPath::note_path_from("sources/page");
         vault.create_note(&saved, "Bees sting.").await.unwrap();
         let mut thread = Thread::default();
         let arg = IngestArg::Url("https://a.example/x".into());
-        start(&mut thread, &client, &vault, &tx, &mut rx, arg).await;
+        start(&mut thread, &engine, &vault, &tx, &mut rx, arg).await;
         let id = thread.turns()[0].id;
         thread.group_mut(id).unwrap().begin().unwrap();
         let done = ItemDone {
@@ -973,7 +942,7 @@ mod tests {
         ));
         assert!(continue_ingest(
             &mut thread,
-            Some(&client),
+            Some(&engine),
             Some(&vault),
             id,
             &tx
@@ -986,14 +955,13 @@ mod tests {
         let Some(AppMessage::Ask(AskData::AnswerReady { .. })) = rx.recv().await else {
             panic!("expected AnswerReady");
         };
-        let calls = stub.calls.lock().unwrap();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].1.as_ref().unwrap().text, "Bees sting.");
-        drop(calls);
+        let calls = stub.prompts();
+        assert!(!calls.is_empty(), "one follow-up job asked the model");
+        assert!(calls[0].contains("Bees sting."), "{}", calls[0]);
         // The follow-up is taken once.
         assert!(!continue_ingest(
             &mut thread,
-            Some(&client),
+            Some(&engine),
             Some(&vault),
             id,
             &tx
@@ -1001,7 +969,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_ingest_that_starts_at_once_without_a_client_fails_its_turn() {
+    async fn an_ingest_that_starts_at_once_without_an_engine_fails_its_turn() {
         let (_stub, _client, vault, tx, _rx) = setup(true).await;
         let mut thread = Thread::default();
         let id = thread.ask_ingest_start("Ingest page".into());
@@ -1021,13 +989,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn continue_without_a_client_keeps_the_follow_up() {
-        let (_stub, client, vault, tx, mut rx) = setup(true).await;
+    async fn continue_without_an_engine_keeps_the_follow_up() {
+        let (_stub, engine, vault, tx, mut rx) = setup(true).await;
         let saved = VaultPath::note_path_from("sources/page");
         vault.create_note(&saved, "Bees sting.").await.unwrap();
         let mut thread = Thread::default();
         let arg = IngestArg::Url("https://a.example/x".into());
-        start(&mut thread, &client, &vault, &tx, &mut rx, arg).await;
+        start(&mut thread, &engine, &vault, &tx, &mut rx, arg).await;
         let id = thread.turns()[0].id;
         thread.group_mut(id).unwrap().begin().unwrap();
         let done = ItemDone {
@@ -1042,7 +1010,7 @@ mod tests {
         );
         assert!(continue_ingest(
             &mut thread,
-            Some(&client),
+            Some(&engine),
             Some(&vault),
             id,
             &tx
@@ -1154,7 +1122,7 @@ mod tests {
 
     #[test]
     fn a_regroup_renames_the_pages_that_moved_and_reloads_the_group_pages() {
-        use crate::server_client::dto::{RegroupFolderWire, RegroupParentWire};
+        use crate::ask::proposed_action::{RegroupFolderWire, RegroupParentWire};
         let group = running_all(vec![ProposedAction::Regroup {
             folders: vec![RegroupFolderWire {
                 folder: "/wiki/bees".into(),
@@ -1299,6 +1267,43 @@ mod tests {
         assert!(action_notices(&group, &[(0, Err("boom".into()))]).is_empty());
     }
 
+    #[test]
+    fn a_cite_reloads_its_page_and_a_log_entry_reloads_the_log() {
+        use crate::ask::actions::CardProposal;
+        let mut group = ActionGroup::from_card_proposals(
+            vec![
+                CardProposal::CiteSource {
+                    path: "wiki/memory".into(),
+                    source: "wiki/sources/wozniak".into(),
+                },
+                CardProposal::AddLogEntry {
+                    text: "Ingested wozniak.".into(),
+                },
+            ],
+            0,
+            "kimun/m".into(),
+        )
+        .unwrap();
+        group.begin();
+        let log = np("wiki/log");
+        let logged = ItemDone {
+            saved: Some(log.clone()),
+            already: false,
+        };
+        let memory = np("wiki/memory");
+        assert_eq!(
+            words(action_notices(
+                &group,
+                &[(0, Ok(ItemDone::default())), (1, Ok(logged))]
+            )),
+            vec![
+                format!("reload {memory}"),
+                format!("reload {log}"),
+                format!("created {log}"),
+            ]
+        );
+    }
+
     fn revise_group_thread() -> (Thread, u64) {
         let mut thread = Thread::default();
         let id = thread.ask("q".into());
@@ -1318,10 +1323,10 @@ mod tests {
 
     #[tokio::test]
     async fn actions_done_sends_the_reload_notice_and_finishes_the_group() {
-        let (_stub, client, vault, tx, mut rx) = setup(false).await;
+        let (_stub, engine, vault, tx, mut rx) = setup(false).await;
         let (mut thread, id) = revise_group_thread();
         let results = vec![(0, Ok(ItemDone::default()))];
-        let started = actions_done(&mut thread, Some(&client), Some(&vault), id, results, &tx);
+        let started = actions_done(&mut thread, Some(&engine), Some(&vault), id, results, &tx);
         assert!(!started);
         assert_eq!(
             thread.group_mut(id).unwrap().state,
@@ -1336,12 +1341,12 @@ mod tests {
 
     #[tokio::test]
     async fn actions_done_of_the_clip_card_starts_the_follow_up() {
-        let (stub, client, vault, tx, mut rx) = setup(true).await;
+        let (stub, engine, vault, tx, mut rx) = setup(true).await;
         let saved = VaultPath::note_path_from("sources/page");
         vault.create_note(&saved, "Bees sting.").await.unwrap();
         let mut thread = Thread::default();
         let arg = IngestArg::Url("https://a.example/x".into());
-        start(&mut thread, &client, &vault, &tx, &mut rx, arg).await;
+        start(&mut thread, &engine, &vault, &tx, &mut rx, arg).await;
         let id = thread.turns()[0].id;
         thread.group_mut(id).unwrap().begin().unwrap();
         let done = ItemDone {
@@ -1350,7 +1355,7 @@ mod tests {
         };
         let started = actions_done(
             &mut thread,
-            Some(&client),
+            Some(&engine),
             Some(&vault),
             id,
             vec![(0, Ok(done))],
@@ -1366,17 +1371,17 @@ mod tests {
         let Some(AppMessage::Ask(AskData::AnswerReady { .. })) = rx.recv().await else {
             panic!("expected AnswerReady");
         };
-        assert_eq!(stub.calls.lock().unwrap().len(), 1);
+        assert!(!stub.prompts().is_empty(), "the follow-up asked the model");
     }
 
     #[tokio::test]
     async fn actions_done_of_a_removed_turn_does_nothing() {
-        let (_stub, client, vault, tx, mut rx) = setup(false).await;
+        let (_stub, engine, vault, tx, mut rx) = setup(false).await;
         let (mut thread, _id) = revise_group_thread();
         let results = vec![(0, Ok(ItemDone::default()))];
         assert!(!actions_done(
             &mut thread,
-            Some(&client),
+            Some(&engine),
             Some(&vault),
             9999,
             results,
@@ -1387,13 +1392,13 @@ mod tests {
 
     #[tokio::test]
     async fn regenerate_of_a_normal_turn_asks_the_question_again() {
-        let (stub, client, vault, tx, mut rx) = setup(false).await;
+        let (stub, engine, vault, tx, mut rx) = setup(false).await;
         let mut thread = Thread::default();
         let id = thread.ask("why?".into());
         assert!(thread.complete(id, "a".into(), vec![], None));
         assert!(regenerate(
             &mut thread,
-            Some(&client),
+            Some(&engine),
             Some(&vault),
             id,
             &tx
@@ -1402,20 +1407,20 @@ mod tests {
         let Some(AppMessage::Ask(AskData::AnswerReady { .. })) = rx.recv().await else {
             panic!("expected AnswerReady");
         };
-        let calls = stub.calls.lock().unwrap();
-        assert_eq!(calls[0].0, "why?");
-        assert!(calls[0].1.is_none());
+        let calls = stub.prompts();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].contains("why?"), "{}", calls[0]);
     }
 
     #[tokio::test]
     async fn regenerate_of_an_ingest_follow_up_reads_the_note_again() {
-        let (stub, client, vault, tx, mut rx) = setup(true).await;
+        let (stub, engine, vault, tx, mut rx) = setup(true).await;
         let saved = VaultPath::note_path_from("sources/page");
         vault.create_note(&saved, "Bees sting.").await.unwrap();
         let mut thread = Thread::default();
         assert!(submit_ingest(
             &mut thread,
-            Some(&client),
+            Some(&engine),
             Some(&vault),
             saved,
             true,
@@ -1428,7 +1433,7 @@ mod tests {
         assert!(thread.complete(turn_id, "a".into(), vec![], None));
         assert!(regenerate(
             &mut thread,
-            Some(&client),
+            Some(&engine),
             Some(&vault),
             turn_id,
             &tx
@@ -1436,19 +1441,20 @@ mod tests {
         let Some(AppMessage::Ask(AskData::AnswerReady { .. })) = rx.recv().await else {
             panic!("expected AnswerReady");
         };
-        let calls = stub.calls.lock().unwrap();
-        assert_eq!(calls.len(), 2);
-        assert_eq!(calls[1].1.as_ref().unwrap().text, "Bees sting.");
+        let calls = stub.prompts();
+        assert!(calls.len() >= 2, "both jobs asked the model");
+        let last = calls.last().unwrap();
+        assert!(last.contains("Bees sting."), "{last}");
     }
 
     #[tokio::test]
     async fn regenerate_of_an_ingest_without_a_vault_is_refused() {
-        let (_stub, client, vault, tx, _rx) = setup(true).await;
+        let (_stub, engine, vault, tx, _rx) = setup(true).await;
         let mut thread = Thread::default();
         let path = VaultPath::note_path_from("sources/page");
         assert!(submit_ingest(
             &mut thread,
-            Some(&client),
+            Some(&engine),
             Some(&vault),
             path,
             true,
@@ -1457,7 +1463,7 @@ mod tests {
         ));
         let id = thread.turns()[0].id;
         assert!(thread.complete(id, "a".into(), vec![], None));
-        assert!(!regenerate(&mut thread, Some(&client), None, id, &tx));
+        assert!(!regenerate(&mut thread, Some(&engine), None, id, &tx));
         assert!(matches!(thread.turns()[0].status, TurnStatus::Done));
         assert!(!regenerate(&mut thread, None, Some(&vault), id, &tx));
     }

@@ -360,7 +360,7 @@ mod tests {
             .unwrap();
         assert_eq!(outcome.title, "My Post");
         assert!(
-            outcome.path.to_bare_string().starts_with("/sources/"),
+            outcome.path.to_bare_string().starts_with("/wiki/sources/"),
             "{}",
             outcome.path.to_bare_string()
         );

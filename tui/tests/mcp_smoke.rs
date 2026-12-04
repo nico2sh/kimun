@@ -1,7 +1,7 @@
 // tui/tests/mcp_smoke.rs
 //
 // End-to-end smoke test: spawns the real `kimun` binary, sends MCP JSON-RPC
-// messages over stdin, and asserts that `tools/list` returns all 11 expected
+// messages over stdin, and asserts that `tools/list` returns all expected
 // tool names and that `prompts/list` returns all 6 expected prompt names.
 
 use std::io::Write;
@@ -111,6 +111,7 @@ fn mcp_smoke_tools_list() {
         "append_note",
         "show_note",
         "search_notes",
+        "write_card",
         "list_notes",
         "journal",
         "get_backlinks",
@@ -122,6 +123,7 @@ fn mcp_smoke_tools_list() {
         "wiki_check",
         "wiki_catalogue",
         "wiki_stamp",
+        "wiki_index",
         "wiki_clip",
     ];
     for tool in &expected_tools {
@@ -132,6 +134,10 @@ fn mcp_smoke_tools_list() {
             combined
         );
     }
+    assert!(
+        !combined.contains("semantic_search"),
+        "semantic_search is still listed:\n{combined}"
+    );
 }
 
 const PROMPTS_LIST_MSG: &str = r#"{"jsonrpc":"2.0","id":3,"method":"prompts/list","params":{}}"#;

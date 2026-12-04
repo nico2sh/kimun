@@ -18,6 +18,8 @@ use kimun_core::nfs::filename::validate_filename;
 use kimun_core::system::SystemPath;
 use kimun_core::{IndexFile, NoteVault, NotesValidation, VaultConfig};
 
+use crate::agent::config::{ConfigError, KeySource, LlmFields, LlmFileView};
+use crate::agent::llm::Provider;
 use crate::keys::action_shortcuts::ActionShortcuts;
 use crate::logic::layout_tree::RailPosition;
 use crate::logic::startup::IndexOutcome;
@@ -171,56 +173,197 @@ pub fn backend_label(b: EditorBackendSetting) -> &'static str {
         .map_or("", |(_, label)| *label)
 }
 
-// ── Server ───────────────────────────────────────────────────────────────────
+// ── AI provider (llm.toml) ───────────────────────────────────────────────────
 
-/// Shown as the placeholder of an empty server field. Mirrors the server's
-/// built-in bind default (`127.0.0.1:7573` in `kimun-server`'s config).
-pub const DEFAULT_SERVER_URL_HINT: &str = "http://localhost:7573";
+/// The command that sets the API key. The key is never shown or edited in
+/// Preferences; the rows name this command instead.
+pub const LLM_KEY_COMMAND: &str = "kimun llm key";
 
-/// The server URL a field's text stands for: trimmed, `None` when empty
-/// (server features off — the `None` of `GlobalConfig::kimun_server_url`).
-pub fn normalize_server_url(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
+/// Shown in an empty base URL field: Ollama's OpenAI-compatible address.
+pub const BASE_URL_HINT: &str = "http://localhost:11434/v1";
+
+/// The AI provider section's draft: the fields of `llm.toml` without the
+/// key, edited here and written by [`LlmDraft::save_to`]. It is not part of
+/// [`PreferencesModel`] because it lives in its own file, not in the
+/// settings: a frontend keeps it beside the model, counts it in its dirty
+/// check and saves it with the settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LlmDraft {
+    pub provider: Provider,
+    pub model: String,
+    /// Used for `openai` only (an OpenAI-compatible server such as Ollama).
+    pub base_url: String,
+    /// The fields as loaded or last saved; `None` when there is no file.
+    initial: Option<LlmFields>,
+    has_file_key: bool,
+    /// Why `llm.toml` could not be read. The section shows it, and the draft
+    /// never writes over that file: it may hold the key.
+    pub load_error: Option<String>,
 }
 
-/// Why a server field's text is not a server address.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ServerUrlError {
-    /// It does not start with `http://` or `https://`, names no host after
-    /// it, or holds a space.
-    NotHttp,
-}
-
-impl std::fmt::Display for ServerUrlError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            ServerUrlError::NotHttp => write!(
-                f,
-                "Enter an address that starts with http:// or https://, or leave it empty."
+impl LlmDraft {
+    /// The draft for what loading `llm.toml` gave.
+    pub fn from_loaded(loaded: Result<Option<LlmFileView>, ConfigError>) -> Self {
+        let (initial, has_file_key, load_error) = match loaded {
+            Ok(Some(view)) => (Some(view.fields), view.has_file_key, None),
+            Ok(None) => (None, false, None),
+            Err(e) => (None, false, Some(e.to_string())),
+        };
+        let (provider, model, base_url) = match &initial {
+            Some(f) => (
+                f.provider,
+                f.model.clone(),
+                f.base_url.clone().unwrap_or_default(),
             ),
+            None => (Provider::Anthropic, String::new(), String::new()),
+        };
+        Self {
+            provider,
+            model,
+            base_url,
+            initial,
+            has_file_key,
+            load_error,
         }
+    }
+
+    /// The draft for the `llm.toml` at `path`; an empty draft for `None`
+    /// (no file to read, as in a test).
+    pub fn load_from(path: Option<&SystemPath>) -> Self {
+        match path {
+            Some(path) => Self::from_loaded(crate::agent::config::load_file_at(path)),
+            None => Self::from_loaded(Ok(None)),
+        }
+    }
+
+    pub fn set_provider(&mut self, provider: Provider) {
+        self.provider = provider;
+    }
+
+    /// The next (`forward`) or previous provider, wrapping.
+    pub fn cycle_provider(&mut self, forward: bool) {
+        self.provider = if forward {
+            next_choice(&Provider::ALL, self.provider)
+        } else {
+            let len = Provider::ALL.len();
+            let i = Provider::ALL
+                .iter()
+                .position(|p| *p == self.provider)
+                .unwrap_or(0);
+            Provider::ALL[(i + len - 1) % len]
+        };
+    }
+
+    pub fn set_model(&mut self, raw: &str) {
+        self.model = raw.to_string();
+    }
+
+    pub fn set_base_url(&mut self, raw: &str) {
+        self.base_url = raw.to_string();
+    }
+
+    /// Whether the base URL applies: for `openai` only.
+    pub fn shows_base_url(&self) -> bool {
+        self.provider == Provider::OpenAi
+    }
+
+    /// The fields the draft stands for, trimmed; `None` while the model is
+    /// empty (nothing to save yet). The base URL is dropped for every
+    /// provider but `openai`, so switching away from a local server never
+    /// sends a hosted provider's requests there.
+    pub fn fields(&self) -> Option<LlmFields> {
+        let model = self.model.trim();
+        if model.is_empty() {
+            return None;
+        }
+        Some(LlmFields {
+            provider: self.provider,
+            model: model.to_string(),
+            base_url: self.effective_base_url(),
+        })
+    }
+
+    /// The trimmed base URL the draft would save: `None` when it is empty or
+    /// the provider has none.
+    fn effective_base_url(&self) -> Option<String> {
+        let base_url = self.base_url.trim();
+        (self.shows_base_url() && !base_url.is_empty()).then(|| base_url.to_string())
+    }
+
+    /// Whether saving would write `llm.toml`: a complete draft that differs
+    /// from the file, which could be read.
+    pub fn dirty(&self) -> bool {
+        self.load_error.is_none() && self.fields().is_some_and(|f| Some(f) != self.initial)
+    }
+
+    /// Where the key comes from for the draft's endpoint. The file's key
+    /// counts only for the provider and base URL it was saved with, since a
+    /// save with another endpoint drops it.
+    pub fn key_source_with(&self, env: &dyn Fn(&str) -> Option<String>) -> KeySource {
+        LlmFileView {
+            fields: LlmFields {
+                provider: self.provider,
+                model: String::new(),
+                base_url: None,
+            },
+            has_file_key: self.has_file_key && self.same_endpoint_as_file(),
+        }
+        .key_source_with(env)
+    }
+
+    /// The key row: where the key comes from, and the command that sets it.
+    pub fn key_line_with(&self, env: &dyn Fn(&str) -> Option<String>) -> String {
+        format!(
+            "{}. Set it with `{LLM_KEY_COMMAND}`.",
+            self.key_source_with(env).label()
+        )
+    }
+
+    /// [`Self::key_line_with`] the process environment.
+    pub fn key_line(&self) -> String {
+        self.key_line_with(&|name| std::env::var(name).ok())
+    }
+
+    /// Whether the draft's provider and base URL are the endpoint the file
+    /// was loaded or saved with (see [`config::same_endpoint`]).
+    fn same_endpoint_as_file(&self) -> bool {
+        let draft = LlmFields {
+            provider: self.provider,
+            model: String::new(),
+            base_url: self.effective_base_url(),
+        };
+        self.initial
+            .as_ref()
+            .is_some_and(|f| crate::agent::config::same_endpoint(f, &draft))
+    }
+
+    /// Write the draft to the `llm.toml` at `path` when it is dirty; the key
+    /// in the file is kept while the provider and base URL stay the same,
+    /// and dropped when either changes. `true` when it wrote.
+    pub fn save_to(&mut self, path: &SystemPath) -> Result<bool, ConfigError> {
+        if !self.dirty() {
+            return Ok(false);
+        }
+        let Some(fields) = self.fields() else {
+            return Ok(false);
+        };
+        crate::agent::config::save_fields_at(path, &fields)?;
+        self.has_file_key = self.has_file_key && self.same_endpoint_as_file();
+        self.initial = Some(fields);
+        Ok(true)
     }
 }
 
-/// [`normalize_server_url`], refusing text the server client could never
-/// connect to: anything but empty or an `http://` / `https://` address with
-/// a host. (The TUI's field takes any text; a frontend that validates calls
-/// this.)
-pub fn check_server_url(raw: &str) -> Result<Option<String>, ServerUrlError> {
-    let Some(url) = normalize_server_url(raw) else {
-        return Ok(None);
-    };
-    let lower = url.to_ascii_lowercase();
-    let rest = lower
-        .strip_prefix("http://")
-        .or_else(|| lower.strip_prefix("https://"));
-    match rest {
-        Some(rest) if !rest.is_empty() && !rest.starts_with('/') && !url.contains(' ') => {
-            Ok(Some(url))
-        }
-        _ => Err(ServerUrlError::NotHttp),
-    }
+/// This machine's `llm.toml`, where kimün's app directory says it is. Each app
+/// calls this once at startup and keeps the answer in
+/// [`AppSettings::llm_path`](crate::settings::AppSettings::llm_path); tests
+/// set that field to `None` or a temp path, so a developer's own file never
+/// changes what a test sees. `None`, logged, when the app directory cannot
+/// be found or made.
+pub fn llm_path() -> Option<SystemPath> {
+    crate::agent::config::llm_config_path()
+        .inspect_err(|e| log::warn!("cannot find llm.toml: {e}"))
+        .ok()
 }
 
 // ── Themes ───────────────────────────────────────────────────────────────────
@@ -368,8 +511,6 @@ pub struct PreferencesModel {
     /// See [`step_autosave`].
     pub autosave_interval_secs: u64,
     pub editor_backend: EditorBackendSetting,
-    /// `None` = server features off, see [`normalize_server_url`].
-    pub server_url: Option<String>,
     /// The backends the Editor section cycles through.
     backends: Vec<EditorBackendSetting>,
 }
@@ -398,7 +539,6 @@ impl PreferencesModel {
             journal_sort_order: s.journal_sort_order,
             autosave_interval_secs: s.autosave_interval_secs,
             editor_backend: s.editor_backend,
-            server_url: configured_server_url(s),
             backends: BACKEND_CHOICES.iter().map(|(b, _)| *b).collect(),
         }
     }
@@ -559,25 +699,6 @@ impl PreferencesModel {
         self.editor_backend = self.backends[next];
     }
 
-    /// Commit the server field's text, see [`normalize_server_url`].
-    pub fn set_server_url(&mut self, raw: &str) {
-        self.server_url = normalize_server_url(raw);
-    }
-
-    /// [`set_server_url`](Self::set_server_url) for a frontend that
-    /// validates: the draft only takes an address [`check_server_url`]
-    /// accepts. Text that stands for the value the draft already holds is
-    /// accepted as is, so a value saved earlier (a hand-edited config, the
-    /// TUI's permissive field) never blocks a Save the user did not touch
-    /// it for.
-    pub fn try_set_server_url(&mut self, raw: &str) -> Result<(), ServerUrlError> {
-        if normalize_server_url(raw) == self.server_url {
-            return Ok(());
-        }
-        self.server_url = check_server_url(raw)?;
-        Ok(())
-    }
-
     /// Whether the draft differs from `initial` (the settings it was built
     /// from) in any setting [`PreferencesModel::apply`] writes. Workspace
     /// edits are not part of the draft: compare the settings they were made
@@ -606,7 +727,6 @@ impl PreferencesModel {
             || self.journal_sort_order != initial.journal_sort_order
             || self.autosave_interval_secs != initial.autosave_interval_secs
             || self.editor_backend != initial.editor_backend
-            || self.server_url != configured_server_url(initial)
     }
 
     /// Whether the draft's theme is another than the one in effect for
@@ -686,17 +806,8 @@ impl PreferencesModel {
         s.editor_backend = self.editor_backend;
     }
 
-    /// Write the Server draft into the global workspace config (created
-    /// empty when there is none yet).
-    pub fn apply_server(&self, s: &mut AppSettings) {
-        s.workspace_config
-            .get_or_insert_with(WorkspaceConfig::new_empty)
-            .global
-            .kimun_server_url = self.server_url.clone();
-    }
-
     /// Write the whole draft, section by section in sidebar order
-    /// (Appearance, Display, Sorting, Editor, Server). `true` when the theme
+    /// (Appearance, Display, Sorting, Editor). `true` when the theme
     /// changed.
     pub fn apply(&self, s: &mut AppSettings) -> bool {
         let theme_changed = self.apply_appearance(s);
@@ -704,7 +815,6 @@ impl PreferencesModel {
         self.apply_keys(s);
         self.apply_sorting(s);
         self.apply_editor(s);
-        self.apply_server(s);
         theme_changed
     }
 }
@@ -719,13 +829,6 @@ pub fn same_font_family(a: Option<&str>, b: Option<&str>) -> bool {
         (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
         _ => false,
     }
-}
-
-/// The server URL `s` is configured with.
-pub fn configured_server_url(s: &AppSettings) -> Option<String> {
-    s.workspace_config
-        .as_ref()
-        .and_then(|wc| wc.global.kimun_server_url.clone())
 }
 
 // ── Workspaces ───────────────────────────────────────────────────────────────

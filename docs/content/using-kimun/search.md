@@ -16,6 +16,8 @@ To search, press `Ctrl+K` (or `Ctrl+E` for the FIND panel). In a terminal, you c
 
 Type words to find notes that contain all of them. Case and accents do not matter. Use `*` as a wildcard: `kimu*` finds `kimun`.
 
+Plain words also match other forms of the same word, in English and Spanish. For example, `cafe` also finds `cafes`.
+
 You can add filters. Separate the words and filters with spaces. A note must match all of them.
 
 | To find | Type | Example |
@@ -95,6 +97,11 @@ Kimün also reads the YAML style (`---` lines) that other note apps use. To sear
 
 You can use `=`, `!=`, `<`, `<=`, `>`, and `>=`.
 
+Every note also has two properties that you do not write:
+
+- `date` is the day of a journal entry, taken from its file name. `%date>=2026-03-01` finds the entries from March 2026 on. A `date` that you write in the note replaces it.
+- `kind` is `journal` for a journal entry, `wiki` for a wiki page in your wiki folder, and `free` for any other note. The log note and the schema note of the wiki are not wiki pages, so their `kind` is `free`. `%kind=journal` finds the journal entries.
+
 ## Links
 
 Use `<` to find the notes that link to a note, and `>` to find the notes that it links to. Both `[[wikilinks]]` and Markdown links count.
@@ -120,6 +127,22 @@ When you rename or move a note, Kimün updates the links that point to it.
 
 Add `^title` to sort by title, `^file` to sort by file name, or `^%due` to sort by a property. Put `-` before it to reverse the order: `-^title`. In the apps, press `Ctrl+R` to pick a sort from a list.
 
+Without a sort, a search that has words or `@` headings lists the best matches first. A note that uses your words often, or in its headings, ranks higher. A search that has only filters, such as `#rust`, lists the notes by title. A `^` sort always wins over the ranking. While the best matches come first, the sort label of the search reads `Relevance`.
+
+## Synonyms
+
+You can tell Kimün that some words mean the same thing. Make the file `.kimun/synonyms.toml` in your vault. Each line gives a word and its synonyms:
+
+```toml
+backpressure = ["throttling", "flow control", "contrapresión"]
+```
+
+Now a search for `backpressure` also finds notes that say `throttling`, `flow control`, or `contrapresión`. It works both ways: a search for `throttling` also finds `backpressure`. Case and accents do not matter.
+
+A note must still match every word of your query. The search `backpressure kafka` finds a note that says "flow control in kafka". Synonyms do not apply to words with a `*`, to `@` headings, or to words with a `-` in front.
+
+Kimün reads the file at each search, so a change works at once. If the file has a mistake, the search fails and the message names the file.
+
 ## Saved searches
 
 Press `Ctrl+D` to save a query under a name. Press `F3` to see your saved searches. In any search box, type `?` and a name to use one.
@@ -133,6 +156,6 @@ Press `Ctrl+D` to save a query under a name. Press `F3` to see your saved search
 %status=open ^%due              open notes, sorted by due date
 ```
 
-## Search by meaning
+## Ask
 
-This page covers search by exact words. To find notes by meaning, or to ask questions about your notes, see [Semantic search and Ask](@/using-kimun/server.md).
+This page covers search by words. To ask questions about your notes, see [Ask](@/using-kimun/ai.md#ask).

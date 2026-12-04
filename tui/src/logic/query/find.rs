@@ -8,9 +8,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use kimun_core::NoteVault;
-use kimun_core::nfs::NoteEntryData;
+use kimun_core::error::VaultError;
 use kimun_core::nfs::VaultPath;
-use kimun_core::note::NoteContentData;
 
 use crate::logic::list::{Emit, ListRow, RowSource, YankTarget};
 use crate::logic::query::{
@@ -43,8 +42,34 @@ pub struct BacklinkEntry {
     pub filename: String,
     /// The paragraph in this note that contains the link to the current note.
     pub context: String,
+    /// The note's card summary on one line, from core's
+    /// [`NoteVault::card_summary`](kimun_core::NoteVault::card_summary). It shows in place of [`context`](Self::context).
+    pub card_summary: Option<String>,
     /// Full note text, loaded when backlinks are fetched.
     pub full_text: Option<String>,
+}
+
+/// The label a card summary carries wherever it replaces the matched context.
+pub const CARD_LABEL: &str = "card";
+
+impl BacklinkEntry {
+    /// What the row says of the note: the card summary when there is one,
+    /// else the matched context.
+    pub fn summary_text(&self) -> &str {
+        self.card_summary.as_deref().unwrap_or(&self.context)
+    }
+
+    /// The text the preview shows: the note's text (its context when the
+    /// text was not kept), led by the card summary under its label when the
+    /// note has a card. With no text kept, the card replaces the context.
+    pub fn preview_text(&self) -> String {
+        match (&self.card_summary, &self.full_text) {
+            (Some(card), Some(text)) => format!("{CARD_LABEL}: {card}\n\n{text}"),
+            (Some(card), None) => format!("{CARD_LABEL}: {card}"),
+            (None, Some(text)) => text.clone(),
+            (None, None) => self.context.clone(),
+        }
+    }
 }
 
 impl ListRow for BacklinkEntry {
@@ -62,8 +87,9 @@ impl ListRow for BacklinkEntry {
 /// substitutes `{note}` and short-circuits the purely-note-dependent-but-no-note
 /// case to an empty list ([`Unresolvable::Empty`](crate::logic::list::Unresolvable::Empty))
 /// before this source is asked to load. Result ordering comes from the query
-/// string's order directive, applied by the vault DB — the source no longer
-/// sorts in memory beyond the no-directive default.
+/// string's order directive, applied by the vault DB. Without one, the DB
+/// ranks free-text queries by relevance and lists the rest by title
+/// (ADR 0070). The source keeps that order.
 pub struct BacklinkSource {
     vault: Arc<NoteVault>,
 }
@@ -77,28 +103,31 @@ impl BacklinkSource {
 #[async_trait]
 impl RowSource<BacklinkEntry> for BacklinkSource {
     async fn load(&self, query: &str, emit: Emit<BacklinkEntry>) {
-        let mut entries = load_query(&self.vault, query).await;
-        // The DB orders results only when the query carries an `or:` directive
-        // (core applies the sort iff `order_by` is non-empty). Keep that
-        // directive as the source of truth, but fall back to a stable
-        // Name-ascending order when the query has none — otherwise default
-        // backlinks come back in arbitrary DB scan order, and the sort dialog's
-        // reported default (Name/Ascending) would not match the displayed list.
-        if kimun_core::SearchTerms::from_query_string(query)
-            .order_by
-            .is_empty()
-        {
-            entries.sort_by_key(|e| e.filename.to_lowercase());
-        }
+        // The index orders every result (ADR 0070): an `or:` directive
+        // first, then relevance for free-text terms, then title. Sorting
+        // here would hide the ranking.
+        let entries = match load_query(&self.vault, query).await {
+            Ok(entries) => entries,
+            Err(e) => return emit.fail(search_failure(&e)),
+        };
         emit.replace(entries);
     }
 }
 
+/// The one line a search surface shows when the search itself failed, in
+/// place of its empty-list text: the error's user message (a broken
+/// `.kimun/synonyms.toml` names the file), or a generic line.
+pub fn search_failure(e: &VaultError) -> String {
+    e.user_message()
+        .unwrap_or_else(|| format!("Search failed: {e}"))
+}
+
 /// Run `query` (already a resolved plain query string) and build entries.
-/// Sources from full-text / query search via `vault.search_notes`.
-pub async fn load_query(vault: &NoteVault, query: &str) -> Vec<BacklinkEntry> {
+/// Sources from full-text / query search via `vault.search_notes`. Fails
+/// when the search does, so a surface can say why it lists nothing.
+pub async fn load_query(vault: &NoteVault, query: &str) -> Result<Vec<BacklinkEntry>, VaultError> {
     let needles = emphasis_needles(query);
-    let results = vault.search_notes(query).await.unwrap_or_default();
+    let results = vault.search_notes(query).await?;
     let mut entries = Vec::with_capacity(results.len());
     for (entry_data, content_data) in results {
         let text = vault
@@ -106,28 +135,18 @@ pub async fn load_query(vault: &NoteVault, query: &str) -> Vec<BacklinkEntry> {
             .await
             .unwrap_or_default();
         let context = extract_context_multi(&text, &needles);
+        let card_summary = vault.card_summary(&entry_data.path).await;
         let (_p, filename) = entry_data.path.get_parent_path();
         entries.push(BacklinkEntry {
             path: entry_data.path,
             title: content_data.title,
             filename,
             context,
+            card_summary,
             full_text: Some(text),
         });
     }
-    entries
-}
-
-/// Put `results` of `query` in the order the Query panel lists them. The DB
-/// orders only when the query carries an `or:` directive; without one, sort
-/// by lowercase file name (stable, so ties keep the DB's order).
-pub(super) fn order_hits(query: &str, results: &mut [(NoteEntryData, NoteContentData)]) {
-    if kimun_core::SearchTerms::from_query_string(query)
-        .order_by
-        .is_empty()
-    {
-        results.sort_by_key(|(entry, _)| entry.path.get_parent_path().1.to_lowercase());
-    }
+    Ok(entries)
 }
 
 /// One bounded page of a query's results ([`load_query_page`]).
@@ -154,13 +173,12 @@ pub async fn load_query_page(
     query: &str,
     cap: usize,
     context_chars: usize,
-) -> QueryPage {
+) -> Result<QueryPage, VaultError> {
     use futures::StreamExt as _;
     let needles = emphasis_needles(query);
-    let mut results = vault.search_notes(query).await.unwrap_or_default();
-    // The source's no-directive order, taken before the cut so the page is
-    // the head of the same list.
-    order_hits(query, &mut results);
+    // The index's order, so the page is the head of the source's list and
+    // the most relevant hits survive the cut.
+    let mut results = vault.search_notes(query).await?;
     let total = results.len();
     results.truncate(cap);
     let needles = &needles;
@@ -171,19 +189,21 @@ pub async fn load_query_page(
                 .await
                 .unwrap_or_default();
             let context = cut_context(extract_context_multi(&text, needles), context_chars);
+            let card_summary = vault.card_summary(&entry_data.path).await;
             let (_p, filename) = entry_data.path.get_parent_path();
             BacklinkEntry {
                 path: entry_data.path,
                 title: content_data.title,
                 filename,
                 context,
+                card_summary,
                 full_text: None,
             }
         })
         .buffered(PAGE_READS_AT_ONCE)
         .collect()
         .await;
-    QueryPage { entries, total }
+    Ok(QueryPage { entries, total })
 }
 
 /// What a query template matches, for a surface that only wants the number (the
@@ -275,7 +295,10 @@ impl RowSource<QueryHit> for QueryPageSource {
             emit.replace(Vec::new());
             return;
         }
-        let page = load_query_page(&self.vault, query, self.cap, self.context_chars).await;
+        let page = match load_query_page(&self.vault, query, self.cap, self.context_chars).await {
+            Ok(page) => page,
+            Err(e) => return emit.fail(search_failure(&e)),
+        };
         let total = page.total;
         emit.replace(
             page.entries
@@ -361,6 +384,107 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn find_hit_carries_the_card_summary() {
+        let vault = crate::test_support::temp_vault("qcard").await;
+        vault.validate_and_init().await.unwrap();
+        let a = VaultPath::note_path_from("/a.md");
+        vault.create_note(&a, "alpha #todo").await.unwrap();
+        vault
+            .create_note(&VaultPath::note_path_from("/b.md"), "beta #todo")
+            .await
+            .unwrap();
+        let hash = vault.note_source_hash(&a).await.unwrap();
+        let card = serde_json::from_value(serde_json::json!({
+            "summary": "A  note\nabout alpha.",
+            "keywords": ["alpha"], "questions": ["What is alpha?"], "entities": [],
+            "note_type": "reference", "dates": [], "language": "en"
+        }))
+        .unwrap();
+        let stamp = kimun_core::CardStamp {
+            model: "m".into(),
+            generated_by: "t".into(),
+        };
+        vault.write_card(&a, &hash, card, stamp).await.unwrap();
+
+        let page = load_query_page(&vault, "#todo", 10, 300).await.unwrap();
+        let by_name = |n: &str| {
+            page.entries
+                .iter()
+                .find(|e| e.filename.starts_with(n))
+                .unwrap()
+        };
+        assert_eq!(
+            by_name("a").card_summary.as_deref(),
+            Some("A note about alpha.")
+        );
+        assert_eq!(by_name("a").summary_text(), "A note about alpha.");
+        assert_eq!(by_name("b").card_summary, None);
+        assert_eq!(by_name("b").summary_text(), by_name("b").context);
+
+        let all = load_query(&vault, "#todo").await.unwrap();
+        let a_entry = all.iter().find(|e| e.filename.starts_with("a")).unwrap();
+        assert_eq!(a_entry.card_summary.as_deref(), Some("A note about alpha."));
+    }
+
+    #[test]
+    fn preview_text_leads_with_the_labeled_card() {
+        let mut e = BacklinkEntry {
+            path: VaultPath::note_path_from("/a.md"),
+            title: String::new(),
+            filename: "a".into(),
+            context: "ctx".into(),
+            card_summary: None,
+            full_text: Some("full".into()),
+        };
+        assert_eq!(e.preview_text(), "full");
+        e.card_summary = Some("gist".into());
+        assert_eq!(e.preview_text(), "card: gist\n\nfull");
+        e.full_text = None;
+        assert_eq!(e.preview_text(), "card: gist");
+        e.card_summary = None;
+        assert_eq!(e.preview_text(), "ctx");
+    }
+
+    #[tokio::test]
+    async fn a_wiki_page_description_property_is_its_card() {
+        let first = crate::test_support::temp_vault("qwiki").await;
+        first.validate_and_init().await.unwrap();
+        first
+            .wiki_init(kimun_core::WikiInitOptions::default())
+            .await
+            .unwrap();
+        // The index learns the wiki layout when the vault opens.
+        let vault = kimun_core::NoteVault::new(kimun_core::VaultConfig::new(
+            first.workspace_path().clone(),
+        ))
+        .await
+        .unwrap();
+        vault
+            .create_note(
+                &VaultPath::note_path_from("/wiki/w.md"),
+                "---\ndescription: The wiki gist.\n---\nbody #todo",
+            )
+            .await
+            .unwrap();
+        vault
+            .create_note(
+                &VaultPath::note_path_from("/plain.md"),
+                "---\ndescription: Imported gist.\n---\nbody #todo",
+            )
+            .await
+            .unwrap();
+        let page = load_query_page(&vault, "#todo", 10, 300).await.unwrap();
+        let by_name = |n: &str| {
+            page.entries
+                .iter()
+                .find(|e| e.filename.starts_with(n))
+                .unwrap()
+        };
+        assert_eq!(by_name("w").card_summary.as_deref(), Some("The wiki gist."));
+        assert_eq!(by_name("plain").card_summary, None);
+    }
+
+    #[tokio::test]
     async fn query_panel_load_query_lists_matches() {
         let vault = crate::test_support::temp_vault("qp").await;
         vault.validate_and_init().await.unwrap();
@@ -372,7 +496,7 @@ mod tests {
             .create_note(&VaultPath::note_path_from("/b.md"), "beta")
             .await
             .unwrap();
-        let entries = load_query(&vault, "#todo").await;
+        let entries = load_query(&vault, "#todo").await.unwrap();
         assert_eq!(entries.len(), 1);
         assert!(entries[0].filename.contains("a"));
     }
@@ -397,21 +521,118 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let full = load_query(&vault, "#shared").await;
-        let mut sorted = full.clone();
-        sorted.sort_by_key(|e| e.filename.to_lowercase());
-        let page = load_query_page(&vault, "#shared", 3, 12).await;
+        let full = load_query(&vault, "#shared").await.unwrap();
+        let page = load_query_page(&vault, "#shared", 3, 12).await.unwrap();
         assert_eq!(page.total, 5);
         let names = |rows: &[BacklinkEntry]| -> Vec<String> {
             rows.iter().map(|e| e.filename.clone()).collect()
         };
-        assert_eq!(names(&page.entries), names(&sorted[..3]));
+        assert_eq!(names(&page.entries), names(&full[..3]));
         assert_eq!(page.entries[0].context, "the #shared \u{2026}");
         assert!(page.entries.iter().all(|e| e.full_text.is_none()));
         // With an order directive the index's order stands.
-        let page = load_query_page(&vault, "#shared -or:title", 10, 400).await;
+        let page = load_query_page(&vault, "#shared -or:title", 10, 400)
+            .await
+            .unwrap();
         assert_eq!(page.total, 5);
         assert!(page.entries[0].filename.to_lowercase().starts_with("echo"));
+    }
+
+    /// Notes whose file name order, title order and relevance order all
+    /// differ, for the order tests.
+    async fn order_vault(prefix: &str) -> Arc<NoteVault> {
+        let vault = crate::test_support::temp_vault(prefix).await;
+        vault.validate_and_init().await.unwrap();
+        for (name, body) in [
+            (
+                "aaa",
+                "# Mango\n\none widget in a long paragraph with many other words \
+                 that lower the weight of the term in it #t",
+            ),
+            ("mmm", "# Apple\n\na line about something else #t"),
+            ("zzz", "# Widget\n\nwidget widget widget #t"),
+        ] {
+            vault
+                .create_note(&VaultPath::note_path_from(name), body)
+                .await
+                .unwrap();
+        }
+        vault
+    }
+
+    /// ADR 0070: a free-text query with no sort keeps the index's relevance
+    /// order, in the source, the bounded page (before its cut) and the
+    /// collection. A query of structural operators only lists by title.
+    #[tokio::test]
+    async fn find_keeps_relevance_for_free_text_and_titles_otherwise() {
+        let vault = order_vault("qp-order-rank").await;
+        let names = |rows: &[BacklinkEntry]| -> Vec<String> {
+            rows.iter().map(|e| e.filename.to_lowercase()).collect()
+        };
+        let source = |query: &'static str| {
+            let vault = vault.clone();
+            async move {
+                let (emit, rx) = crate::logic::list::Emit::capture();
+                BacklinkSource::new(vault).load(query, emit).await;
+                match rx.recv() {
+                    Ok((_, crate::logic::list::Loaded::Replace(rows))) => rows,
+                    _ => panic!("expected the rows"),
+                }
+            }
+        };
+        let full = source("widget").await;
+        assert_eq!(names(&full), ["zzz.md", "aaa.md"]);
+        let page = load_query_page(&vault, "widget", 1, 40).await.unwrap();
+        assert_eq!(page.total, 2);
+        assert_eq!(
+            names(&page.entries),
+            ["zzz.md"],
+            "the best hit survives the cap"
+        );
+        let collection = super::super::collection::load_collection(&vault, "widget")
+            .await
+            .unwrap();
+        let collected: Vec<String> = collection
+            .notes
+            .iter()
+            .map(|n| n.path.get_parent_path().1.to_lowercase())
+            .collect();
+        assert_eq!(collected, ["zzz.md", "aaa.md"]);
+
+        let structural = source("#t").await;
+        assert_eq!(names(&structural), ["mmm.md", "aaa.md", "zzz.md"]);
+        let page = load_query_page(&vault, "#t", 10, 40).await.unwrap();
+        assert_eq!(names(&page.entries), ["mmm.md", "aaa.md", "zzz.md"]);
+    }
+
+    /// A broken `.kimun/synonyms.toml` fails both FIND sources with a
+    /// reason that names the file, instead of an empty list.
+    #[tokio::test]
+    async fn the_find_sources_say_why_a_broken_synonyms_file_lists_nothing() {
+        use crate::logic::list::{Emit, Loaded};
+        let vault = crate::test_support::temp_vault("qp-synonyms").await;
+        vault.validate_and_init().await.unwrap();
+        vault
+            .create_note(&VaultPath::note_path_from("a"), "#t here")
+            .await
+            .unwrap();
+        crate::test_support::break_synonyms(&vault);
+        let (emit, rx) = Emit::capture();
+        BacklinkSource::new(vault.clone()).load("#t", emit).await;
+        match rx.recv() {
+            Ok((_, Loaded::Failed(reason))) => {
+                assert!(reason.contains(".kimun/synonyms.toml"), "{reason}")
+            }
+            _ => panic!("expected a Failed"),
+        }
+        let (emit, rx) = Emit::capture();
+        QueryPageSource::new(vault, 2, 100).load("#t", emit).await;
+        match rx.recv() {
+            Ok((_, Loaded::Failed(reason))) => {
+                assert!(reason.contains(".kimun/synonyms.toml"), "{reason}")
+            }
+            _ => panic!("expected a Failed"),
+        }
     }
 
     /// The page source tags every row with the total, and lists nothing
@@ -486,7 +707,7 @@ mod tests {
         assert_eq!(count("  ", &open_a).await, QueryCount::Blank);
         assert_eq!(
             count("#t \"open", &none).await,
-            QueryCount::Problem("unterminated quote")
+            QueryCount::Problem("open quote")
         );
         // A sort directive doesn't change the count.
         assert_eq!(count("#t -or:title", &none).await, QueryCount::Matches(2));

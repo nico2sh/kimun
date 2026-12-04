@@ -48,10 +48,12 @@ usvg = "0.46"
 winresource = "0.1"
 
 [dev-dependencies]
-kimun-notes = { path = "../tui", features = ["scripted-updates"] }
+kimun-notes = { path = "../tui", features = ["scripted-updates", "test-support"] }
 async-trait = "0.1"
 gpui-kit = { version = "0.12.0", features = ["test-support"] }
 tempfile = "3"
+# The arguments of the scripted model's tool calls in the Ask tests.
+serde_json = "1.0"
 
 # A real text system for the UI font's tests (`ui_font`): Linux's
 # cosmic-text backend, built without system fonts. Already in the tree

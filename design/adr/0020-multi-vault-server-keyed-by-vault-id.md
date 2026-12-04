@@ -65,3 +65,7 @@ mis-mapping a workspace to the wrong collection.
   collection as its original. If independent collections are ever wanted for a
   copy, the id must be regenerated — noted here so the collision is not a
   surprise.
+
+## Amendment, 2026-12-03: the server is removed
+
+The Kimün server was removed (design/adr/0071), so no server serves many vaults. The Vault ID still holds. Core still creates it once and keeps it under `.kimun/` (`core/src/nfs/vault_id.rs`). The server keying that this record decides is gone.

@@ -1,7 +1,8 @@
 //! Sort field / order, the state the sort dialog edits, the property
 //! values a listing orders by ([`PropertySort`]), and the query order
 //! directive helpers every query-backed list shares ([`order_of_query`],
-//! [`directive_of_query`], [`query_with_sort`], [`sort_chip_label`]).
+//! [`ranks_by_relevance`], [`directive_of_query`], [`query_with_sort`],
+//! [`sort_chip_label`]).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -344,10 +345,37 @@ pub(crate) fn truncate_cells(s: &str, max: usize) -> std::borrow::Cow<'_, str> {
 }
 
 /// The sort a query string asks for, read from its first order directive.
-/// `(Name, Ascending)` when the query has none. Shared by every query-backed
-/// list so the dialog opens on what the query actually says.
+/// `(Title, Ascending)` when the query has none, because the index lists
+/// such results by title (ADR 0070). Shared by every query-backed list so
+/// the dialog opens on what the query actually says. A free-text query
+/// with no directive comes back by relevance instead: see
+/// [`ranks_by_relevance`].
 pub fn order_of_query(query: &str) -> (SortField, SortOrder) {
-    directive_of_query(query).unwrap_or((SortField::Name, SortOrder::Ascending))
+    directive_of_query(query).unwrap_or((SortField::Title, SortOrder::Ascending))
+}
+
+/// True when the index returns `query`'s results by relevance: the query
+/// has no order directive, and it has free-text or `@` terms, which the
+/// index ranks with BM25 (ADR 0070). A list showing such results is in its
+/// natural order, not in any order the sort dialog offers.
+pub fn ranks_by_relevance(query: &str) -> bool {
+    let terms = SearchTerms::from_query_string(query);
+    terms.order_by.is_empty() && (!terms.terms.is_empty() || !terms.breadcrumb.is_empty())
+}
+
+/// The word a sort chip shows for a list in relevance order.
+pub const RELEVANCE_LABEL: &str = "Relevance";
+
+/// The sort chip of a query-backed list: [`RELEVANCE_LABEL`] while the index
+/// ranks the query ([`ranks_by_relevance`]), else [`sort_chip_label`] of
+/// [`order_of_query`].
+pub fn query_chip_label(query: &str) -> String {
+    if ranks_by_relevance(query) {
+        format!(" {RELEVANCE_LABEL} ")
+    } else {
+        let (field, order) = order_of_query(query);
+        sort_chip_label(&field, order)
+    }
 }
 
 /// The sort a query's first usable order directive asks for; `None` when it
@@ -425,7 +453,24 @@ mod directive_tests {
         );
         assert_eq!(
             order_of_query("widget"),
-            (SortField::Name, SortOrder::Ascending)
+            (SortField::Title, SortOrder::Ascending)
+        );
+    }
+
+    /// ADR 0070: free text or `@` with no sort is ranked; structural
+    /// operators alone, or any sort directive, are not.
+    #[test]
+    fn ranks_by_relevance_follows_the_index() {
+        assert!(ranks_by_relevance("widget"));
+        assert!(ranks_by_relevance("#work widget"));
+        assert!(ranks_by_relevance("@heading"));
+        assert!(!ranks_by_relevance("#work"));
+        assert!(!ranks_by_relevance("<plan %due"));
+        assert!(!ranks_by_relevance("widget or:title"));
+        assert_eq!(query_chip_label("widget"), " Relevance ");
+        assert_eq!(
+            query_chip_label("#work"),
+            sort_chip_label(&SortField::Title, SortOrder::Ascending)
         );
     }
 

@@ -12,8 +12,6 @@ fn workspace_config_serializes_to_toml() {
             current_workspace: "default".to_string(),
             update_check: true,
             mouse: true,
-            kimun_server_url: None,
-            kimun_server_token: None,
         },
         workspaces: BTreeMap::from([(
             "default".to_string(),
@@ -59,8 +57,6 @@ fn workspace_serialization_order_is_deterministic() {
             current_workspace: "personal".to_string(),
             update_check: true,
             mouse: true,
-            kimun_server_url: None,
-            kimun_server_token: None,
         },
         // Inserted out of alphabetical order on purpose.
         workspaces: BTreeMap::from([
@@ -105,8 +101,6 @@ fn mouse_false_round_trips() {
             current_workspace: "default".to_string(),
             update_check: true,
             mouse: false,
-            kimun_server_url: None,
-            kimun_server_token: None,
         },
         workspaces: BTreeMap::new(),
     };

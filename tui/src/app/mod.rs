@@ -142,7 +142,6 @@ pub async fn run_tui(config_path: Option<PathBuf>) -> Result<()> {
     ));
 
     spawn_update_check(&app, events.app_sender());
-    respawn_rag(&mut app, &events.app_sender());
 
     let outcome = run_app(session.terminal_mut(), &mut app, &mut events).await;
     drop(session);
@@ -194,28 +193,17 @@ pub struct App {
     /// is shown once and not re-flashed on every later screen swap (unlike
     /// `update`, which is a standing indicator and is re-seeded).
     pub parked_flashes: Vec<String>,
-
-    /// The background RAG sync task for the current vault, when a server is
-    /// configured. Aborted and respawned when the vault is rebuilt.
-    pub rag_sync_task: crate::logic::task_slot::TaskSlot,
-
-    /// Latest RAG status from the background task, held app-globally so a
-    /// freshly-opened editor can be seeded immediately (like `update`) instead
-    /// of showing nothing until the next sync tick.
-    pub rag_status: crate::rag::RagStatus,
-    /// Newer server release reported by the server, if any. Seeded into each
-    /// screen alongside `rag_status`.
-    pub server_update: Option<crate::server_client::sync::ServerUpdate>,
 }
 
 impl App {
     /// Load settings from `config_path` (or the default location) and build
     /// the app on them.
     pub async fn new(config_path: Option<std::path::PathBuf>) -> eyre::Result<Self> {
-        let loaded_settings = match config_path {
+        let mut loaded_settings = match config_path {
             Some(path) => AppSettings::load_from_file(path)?,
             None => AppSettings::load_from_disk()?,
         };
+        loaded_settings.llm_path = crate::logic::preferences::llm_path();
         Ok(Self::from_settings(Arc::new(RwLock::new(loaded_settings))).await)
     }
 
@@ -232,25 +220,8 @@ impl App {
             screen_generation: 0,
             update: None,
             parked_flashes: Vec::new(),
-            rag_sync_task: Default::default(),
-            rag_status: crate::rag::RagStatus::Disabled,
-            server_update: None,
         }
     }
-}
-
-/// (Re)starts the background RAG sync for the current vault: aborts any prior
-/// task and spawns a fresh one bound to the current `app.vault`. A no-op sync
-/// (no server configured, or no vault) leaves the task `None`.
-fn respawn_rag(app: &mut App, tx: &crate::logic::message::AppTx) {
-    // Stop the old loop before the new one starts: two for one vault would
-    // replace each other's index observer.
-    app.rag_sync_task.stop();
-    let task = app
-        .vault
-        .clone()
-        .and_then(|vault| crate::rag::spawn_rag_sync(vault, &app.settings, tx.clone()));
-    app.rag_sync_task.replace(task);
 }
 
 async fn switch_screen(app: &mut App, tx: &AppTx, new_screen: ScreenEvent) {
@@ -300,12 +271,6 @@ async fn switch_screen(app: &mut App, tx: &AppTx, new_screen: ScreenEvent) {
             .handle_app_message(AppMessage::FlashMessage(msg), tx)
             .await;
     }
-    screen
-        .handle_app_message(AppMessage::RagStatus(app.rag_status), tx)
-        .await;
-    screen
-        .handle_app_message(AppMessage::ServerUpdate(app.server_update.clone()), tx)
-        .await;
     app.current_screen = screen;
     // Bumped here (not at every swap site) because every swap goes through
     // this function. The main loop watches this counter to break its inner
@@ -716,7 +681,6 @@ async fn handle_app_message(msg: AppMessage, app: &mut App, tx: &AppTx) -> io::R
             // Rebuild the vault so workspace path and inbox_path changes take effect.
             app.vault = crate::logic::startup::open_vault(&app.settings).await;
             app.vault_status = VaultStatus::default();
-            respawn_rag(app, tx);
             tx.send(AppMessage::OpenScreen(ScreenEvent::Start)).ok();
         }
         AppMessage::ClosePreferences => {
@@ -732,7 +696,6 @@ async fn handle_app_message(msg: AppMessage, app: &mut App, tx: &AppTx) -> io::R
                 // and on disk: the vault opens again once the clash is fixed.
                 // Not forwarded to the current screen: the swap replaces it.
                 app.vault = None;
-                respawn_rag(app, tx);
                 switch_screen(app, tx, ScreenEvent::OpenPreferencesWithError(msg)).await;
             } else {
                 // A clean pass after a conflict (the user fixed the folder and
@@ -743,7 +706,6 @@ async fn handle_app_message(msg: AppMessage, app: &mut App, tx: &AppTx) -> io::R
                 if was_conflicted && matches!(outcome, IndexOutcome::Done(_)) && app.vault.is_none()
                 {
                     app.vault = crate::logic::startup::open_vault(&app.settings).await;
-                    respawn_rag(app, tx);
                 }
                 // Done and Failed belong to the screen that started the pass
                 // (Start restores the session, Preferences finishes a Save).
@@ -762,7 +724,6 @@ async fn handle_app_message(msg: AppMessage, app: &mut App, tx: &AppTx) -> io::R
             }
             app.vault = crate::logic::startup::open_vault(&app.settings).await;
             app.vault_status = VaultStatus::default();
-            respawn_rag(app, tx);
             tx.send(AppMessage::OpenScreen(ScreenEvent::Start)).ok();
         }
         AppMessage::Update(flow) => {
@@ -786,20 +747,6 @@ async fn handle_app_message(msg: AppMessage, app: &mut App, tx: &AppTx) -> io::R
             }
             app.current_screen
                 .handle_app_message(AppMessage::Update(flow), tx)
-                .await;
-        }
-        AppMessage::RagStatus(status) => {
-            // Same pattern as update: keep app-globally for screen seeding, and
-            // forward for immediate display.
-            app.rag_status = status;
-            app.current_screen
-                .handle_app_message(AppMessage::RagStatus(status), tx)
-                .await;
-        }
-        AppMessage::ServerUpdate(latest) => {
-            app.server_update = latest.clone();
-            app.current_screen
-                .handle_app_message(AppMessage::ServerUpdate(latest), tx)
                 .await;
         }
         AppMessage::FileOp(op) => {

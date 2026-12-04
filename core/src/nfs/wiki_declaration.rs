@@ -6,7 +6,11 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::FSError;
 use crate::nfs::VaultPath;
-use crate::system::SystemPath;
+use crate::system::{self, SystemPath};
+
+/// The declaration file as users read it in messages: its path from the
+/// vault root. Messages that name the file use this text.
+pub const WIKI_DECLARATION_LABEL: &str = ".kimun/wiki.toml";
 
 /// The wiki declaration. Paths are strings, as written in the file. Use the
 /// `*_path` methods to get `VaultPath` values. They resolve `.` and `..`, and
@@ -27,20 +31,63 @@ pub struct WikiDeclaration {
     pub required_properties: Vec<String>,
 }
 
+/// A path that `.kimun/wiki.toml` declares. The variants sort in the order
+/// the declaration lists them: sources, wiki, log, schema.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum WikiDeclarationKey {
+    /// The sources folder.
+    Sources,
+    /// The wiki folder.
+    Wiki,
+    /// The log note.
+    Log,
+    /// The schema note.
+    Schema,
+}
+
+impl WikiDeclarationKey {
+    /// The key as `.kimun/wiki.toml` spells it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sources => "sources",
+            Self::Wiki => "wiki",
+            Self::Log => "log",
+            Self::Schema => "schema",
+        }
+    }
+}
+
+impl std::fmt::Display for WikiDeclarationKey {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One declared path that a rename changed in `.kimun/wiki.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeclarationChange {
+    /// The key that changed.
+    pub key: WikiDeclarationKey,
+    /// Its new path. Its text is what the file now holds.
+    pub path: VaultPath,
+}
+
 /// The names of the properties a wiki page can carry with its own text.
 /// Every other file refers to these, so a name is spelled once.
-pub const PROP_SUMMARY: &str = "summary";
-pub const PROP_SOURCES: &str = "sources";
-pub const PROP_UPDATED: &str = "updated";
 pub const PROP_TYPE: &str = "type";
+pub const PROP_TITLE: &str = "title";
+pub const PROP_DESCRIPTION: &str = "description";
+pub const PROP_GENERATED: &str = "generated";
+pub const PROP_SOURCES: &str = "sources";
 
 /// The properties a new wiki requires on every page, in order.
-pub const DEFAULT_REQUIRED_PROPERTIES: [&str; 3] = [PROP_SUMMARY, PROP_SOURCES, PROP_UPDATED];
+pub const DEFAULT_REQUIRED_PROPERTIES: [&str; 4] =
+    [PROP_TYPE, PROP_DESCRIPTION, PROP_SOURCES, PROP_GENERATED];
 
 impl WikiDeclaration {
-    /// The default layout: `/sources`, `/wiki`, `/wiki/log.md`, `/wiki/schema.md`.
+    /// The default layout: `/wiki`, `/wiki/sources`, `/wiki/log.md`, `/wiki/schema.md`.
     pub fn defaults() -> Self {
-        Self::with_folders(&VaultPath::new("/sources"), &VaultPath::new("/wiki"))
+        Self::with_folders(&VaultPath::new("/wiki/sources"), &VaultPath::new("/wiki"))
     }
 
     /// The default declaration with other folders. The log and schema notes
@@ -111,8 +158,10 @@ impl WikiDeclaration {
         if sources.is_like(&wiki) {
             return Err("sources and wiki must be different folders".to_string());
         }
-        if sources.is_ancestor_of(&wiki) || wiki.is_ancestor_of(&sources) {
-            return Err("sources and wiki folders must not contain each other".to_string());
+        // The sources folder may sit inside the wiki folder. The wiki folder
+        // inside the sources folder is not allowed.
+        if sources.is_ancestor_of(&wiki) {
+            return Err("the wiki folder must not be inside the sources folder".to_string());
         }
         let log = self.log_path();
         let schema = self.schema_path();
@@ -122,6 +171,25 @@ impl WikiDeclaration {
         if !schema.is_note() {
             return Err(format!("schema must be a note path, got '{}'", self.schema));
         }
+        // Kimün writes the index notes, so a schema note there would be lost.
+        if crate::wiki_okf::is_reserved_note(&schema) {
+            return Err(format!(
+                "schema must not be named index or log, as OKF reserves index.md and log.md, got '{}'",
+                self.schema
+            ));
+        }
+        // The index writer would overwrite such a log without a backup.
+        // Other names stay valid here. `wiki check` reports them as
+        // `log_name`.
+        if log
+            .get_clean_name()
+            .eq_ignore_ascii_case(crate::wiki_okf::INDEX_NOTE)
+        {
+            return Err(format!(
+                "log must not be named index, as OKF reserves index.md, got '{}'",
+                self.log
+            ));
+        }
         if log.is_like(&schema) {
             return Err("log and schema must be different notes".to_string());
         }
@@ -129,6 +197,44 @@ impl WikiDeclaration {
             return Err("log and schema must not be inside the sources folder".to_string());
         }
         Ok(())
+    }
+
+    /// This declaration after a move of `from` to `to`, a folder or a
+    /// note, with the keys the move changed and their new paths, in the
+    /// order sources, wiki, log, schema. A declared path that is `from` or
+    /// lies below it moves with it, and its new text is the flat absolute
+    /// form `wiki init` writes. The other paths keep their text. `None` when
+    /// the move changes no declared path.
+    pub(crate) fn after_move(
+        &self,
+        from: &VaultPath,
+        to: &VaultPath,
+    ) -> Option<(WikiDeclaration, Vec<DeclarationChange>)> {
+        let (from, to) = (from.flatten().absolute(), to.flatten().absolute());
+        let mut moved = self.clone();
+        let mut changes = Vec::new();
+        let fields = [
+            (
+                WikiDeclarationKey::Sources,
+                self.sources_path(),
+                &mut moved.sources,
+            ),
+            (WikiDeclarationKey::Wiki, self.wiki_path(), &mut moved.wiki),
+            (WikiDeclarationKey::Log, self.log_path(), &mut moved.log),
+            (
+                WikiDeclarationKey::Schema,
+                self.schema_path(),
+                &mut moved.schema,
+            ),
+        ];
+        for (key, path, text) in fields {
+            let new = path.relocated(&from, &to).filter(|new| !new.is_like(&path));
+            if let Some(new) = new {
+                *text = new.to_string();
+                changes.push(DeclarationChange { key, path: new });
+            }
+        }
+        (!changes.is_empty()).then_some((moved, changes))
     }
 }
 
@@ -168,17 +274,18 @@ pub async fn read_wiki_declaration(
     }
 }
 
-/// Write the declaration, creating `.kimun/` if needed.
+/// Write the declaration, creating `.kimun/` if needed. The write is an
+/// atomic replace (`system::replace_atomically`), so a crash never leaves a
+/// half-written file that turns every wiki command into an error.
 pub async fn write_wiki_declaration(
     workspace_path: &SystemPath,
     declaration: &WikiDeclaration,
 ) -> Result<(), FSError> {
     let path = wiki_declaration_path(workspace_path);
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
     let body = toml::to_string_pretty(declaration)
         .map_err(|e| FSError::SerializationError(e.to_string()))?;
-    tokio::fs::write(&path, body).await?;
+    tokio::task::spawn_blocking(move || system::replace_atomically(&path, body.as_bytes()))
+        .await
+        .map_err(|e| FSError::ReadFileError(std::io::Error::other(e)))??;
     Ok(())
 }

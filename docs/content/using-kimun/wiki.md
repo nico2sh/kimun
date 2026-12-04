@@ -15,6 +15,8 @@ The method has three parts:
 - Wiki pages are notes that the agent writes and updates. Each page says which sources it draws on.
 - The schema note is a normal note with the rules. You and the agent both follow it.
 
+The wiki uses the [Open Knowledge Format](https://github.com/open-knowledge-format/open-knowledge-format) (OKF) v0.3. OKF is an open format for a folder of Markdown pages with YAML properties. Other tools and agents can read a Kimün wiki without Kimün. To move the wiki to another tool, copy the wiki folder.
+
 Kimün does the parts that need no judgment. It saves web pages as sources, protects the sources, and checks the wiki for facts that are wrong. The agent does the parts that need judgment, such as writing pages. Kimün makes no call to an AI model for the wiki.
 
 A vault that is not a wiki does not change. Kimün treats a vault as a wiki only after you set it up.
@@ -25,9 +27,9 @@ Kimün supports this method as a built-in feature. It gives you a frame for a kn
 
 - Layout: one command, one click in Preferences, or one key sequence builds the folders and the notes. You choose the folder names.
 - Skills: the `kimun-wiki` skill teaches an agent the routine. The agent learns to save a source, update pages, answer from the wiki, and check it.
-- Tools: an agent can save a web page as a source, stamp a source, list the pages, and check the wiki. The same steps work from the command line.
+- Tools: an agent can save a web page as a source, stamp a source, list the pages, check the wiki, and rewrite the index notes. The same steps work from the command line.
 - Protection: Kimün refuses edits to the sources folder, so the sources stay as you saved them.
-- Retrieval: the pages are normal notes. You find them with search, search by meaning, and Ask. Ask knows which notes are pages and which are sources. It warns you about a page with a known problem.
+- Retrieval: the pages are normal notes. You find them with search and Ask. Search also matches other forms of a word and the words of note cards. Search by meaning is an optional build feature, see [Search by meaning](@/using-kimun/ai.md#search-by-meaning). Ask knows which notes are pages and which are sources. It warns you about a page with a known problem.
 
 The agent writes the pages and judges the facts. Kimün saves, protects, and checks. The agent keeps the pages tidy and linked, so the knowledge base is easy to search.
 
@@ -42,38 +44,42 @@ kimun wiki init
 The command creates these items:
 
 - The file `.kimun/wiki.toml`. It declares the vault as a wiki. It is hidden, so it never appears as a note.
-- The folder `sources`, for raw sources.
 - The folder `wiki`, for the pages.
+- The folder `wiki/sources`, for raw sources. It sits inside the wiki folder, so a copy of the wiki folder takes the sources with it.
 - The note `wiki/schema.md`, with starter rules.
 - The note `wiki/log.md`, where the agent writes one entry for each piece of work.
+- The file `wiki/index.md`, the first [index note](#index-notes).
 
-The command prints one line for each item. The word `created` means that it made the item. The word `kept` means that the item was already there. The command never overwrites anything, so you can run it again at any time.
+The command prints one line for each item. The word `created` means that it made the item. The word `kept` means that the item was already there. The command never overwrites the schema note, the log, the sources, or your pages, so you can run it again at any time. It does rewrite the `index.md` files, and it backs up an old one before it changes it.
 
 To use other folder names, add the flags:
 
 ```sh
-kimun wiki init --sources raw --wiki notes/wiki
+kimun wiki init --sources notes/wiki/raw --wiki notes/wiki
 ```
 
-The log note and the schema note go inside the wiki folder.
+The log note and the schema note go inside the wiki folder. Keep the sources folder inside the wiki folder, as in this example. If you put it outside, `wiki check` reports `sources_outside_wiki`.
+
+If the wiki folder already has an `index.md` file, the command backs it up before it writes its own. The settings screens of both apps do the same.
 
 The schema note has a Folders section. It says that the wiki is flat until the first regroup. After that, each page goes in the subfolder of its topic and gets a link on the group page of that subfolder.
 
-Edit `wiki/schema.md` to fit your needs. It tells the agent how to name pages, which properties to set, and how to ingest a source. The AI agent reads it before it writes.
+Edit `wiki/schema.md` to fit your needs. It tells the agent how to name pages, which properties to set, how to cite a source, and how to ingest a source. It also shows a full example page. An AI agent reads it before it writes. An agent with no Kimün tools can write a valid page from it.
 
 ## The declaration file
 
 The file `.kimun/wiki.toml` holds the rules that Kimün can check. This is the default file:
 
 ```toml
-sources = "/sources"
+sources = "/wiki/sources"
 wiki = "/wiki"
 log = "/wiki/log.md"
 schema = "/wiki/schema.md"
 required_properties = [
-    "summary",
+    "type",
+    "description",
     "sources",
-    "updated",
+    "generated",
 ]
 ```
 
@@ -83,13 +89,157 @@ The keys have these meanings:
 | --- | --- |
 | `sources` | The folder of raw sources. Kimün protects this folder. |
 | `wiki` | The folder of wiki pages. |
-| `log` | The note where the agent logs its work. |
+| `log` | The note where the agent logs its work. Its file name must be `log.md`. |
 | `schema` | The note that holds the prose rules. |
-| `required_properties` | The properties that every wiki page must have. |
+| `required_properties` | The properties that every wiki page must have. Every page also needs `type`. Kimün requires it in all cases. |
 
-Each rule has a limit. The sources folder and the wiki folder must be different, and one must not contain the other. Neither can be the vault root. The log note and the schema note must be different notes, and neither can be inside the sources folder.
+Each rule has a limit. The sources folder and the wiki folder must be different. The sources folder can be inside the wiki folder, but the wiki folder cannot be inside the sources folder. Neither can be the vault root. The log note and the schema note must be different notes, and neither can be inside the sources folder.
 
 An unknown key is an error, so a typo never turns a rule off silently. If the file has a mistake, the commands tell you what to change.
+
+## Wiki pages
+
+A wiki page is a Markdown note with a YAML frontmatter block. Frontmatter is the block of properties between two `---` lines at the top of the note. A wiki page must use YAML. A TOML block (`+++`) cannot hold the lists and maps of the format. So `wiki check` reports each required property of such a page as missing.
+
+This is the page `wiki/spaced-repetition.md`:
+
+```markdown
+---
+type: Concept
+title: Spaced repetition
+description: Reviewing at growing intervals beats cramming for long-term recall.
+tags: [learning, memory]
+generated: { by: claude-code/opus-5.5, at: 2026-12-03T10:00:00Z }
+sources:
+  - resource: sources/wozniak-supermemo.md
+    id: wozniak-supermemo
+keywords: [srs, anki]
+questions: [what interval works best?]
+---
+# Spaced repetition
+
+Reviews at growing intervals keep a memory longer.[^wozniak-supermemo] See also [forgetting curve](forgetting-curve.md).
+
+[^wozniak-supermemo]: Wozniak on SuperMemo.
+```
+
+The properties have these meanings:
+
+| Property | Meaning |
+| --- | --- |
+| `type` | What the page is about, in free text, such as `Concept`, `Person`, `Project` or `Topic`. Every page needs it. |
+| `title` | The name of the page. Without it, Kimün and other tools use the file name. |
+| `description` | One sentence that says what the page covers. The index notes and the catalogue show it. |
+| `tags` | A list of short labels. |
+| `generated` | The author of the last change (`by`) and its time (`at`). |
+| `sources` | The source notes that the page draws on. |
+| `keywords`, `questions`, `entities` | Optional words that help Kimün search find the page. Other tools ignore them. |
+
+Kimün keeps every other property of a page as it is. Other tools do the same with the properties that only Kimün uses.
+
+### The generated stamp
+
+`generated` has two keys. `by` names who made the change: `<producer>/<version>` for an agent, such as `claude-code/opus-5.5`, or `human:<id>` for a person. `at` is the time of the change in ISO 8601 with an offset, such as `2026-12-03T10:00:00Z`. A date alone, such as `2026-12-03`, also works.
+
+The agent writes `generated` each time it creates or changes a page. When Ask changes a wiki page, Kimün sets it, with `by: kimun/<model>`. The editor never sets it. A page that you edit by hand keeps its last stamp.
+
+### Sources and citations
+
+Each entry of `sources` has a `resource` and an `id`. The `resource` is the path of the source note, relative to the page. From a page in a subfolder, the path starts with `../`. The `id` is a short label, usually the file name of the source without its extension.
+
+The text of the page cites a source with a footnote whose label is the `id`, such as `[^wozniak-supermemo]`. Kimün does not compare the footnotes with the entries.
+
+### Links
+
+Wiki pages link to each other with Markdown links and paths relative to the page, such as `[forgetting curve](forgetting-curve.md)` or `[bees](../bees/bees.md)`. A path in a wiki file never starts with `/`. For other tools, a leading `/` means the wiki folder. For Kimün, it means the vault root.
+
+Other tools cannot follow a wikilink, so a wiki page does not use them. `wiki check` reports each one as `wikilink_in_wiki`. The page still works in Kimün.
+
+If a file name has a space, write it as `%20` in a Markdown link, such as `[my page](my%20page.md)`. Kimün decodes the link before it looks for the note. Links to attachments and images are decoded the same way, so `![photo](my%20pic.png)` shows `my pic.png`. A wikilink is not decoded, and neither is an embed such as `![[my%20pic.png]]`. Some file names hold a `%` and two hex digits, such as `a%41.md`. In a link to such a note or file, write the `%` as `%25`, as in `a%2541.md`.
+
+### Move a page
+
+When Kimün moves a page, it rewrites the links to it and the relative links in it. It also rewrites the `resource` paths of the moved page, so its sources stay correct.
+
+A rename or a move of a source note rewrites the `resource` entries of the pages that cite it. This holds for a source file such as a PDF or an image too.
+
+A rename or a move of a folder rewrites the `resource` paths of the notes inside it. It also rewrites the pages outside the folder that cite sources inside it. A folder move does not rewrite the body links of the notes in it. It does not refresh the index notes either. When the moved folder holds pages, `wiki check` then reports `stale_index`. Run `kimun wiki index` to fix it.
+
+A rename or a move of the sources folder, the wiki folder, the log note, or the schema note also changes `.kimun/wiki.toml`. The file then names the new place. The terminal app and the desktop app show a notice, such as `Updated .kimun/wiki.toml to follow the move: sources is now /wiki/raw.` A move of the wiki folder changes each declared path inside it, and the notice names each one.
+
+Kimün refuses a move that would make the declaration invalid. Nothing moves, and the message starts with `This move would break .kimun/wiki.toml`. For example, Kimün refuses to move the wiki folder into the sources folder. It also refuses to move the log note into the sources folder. Source protection then refuses each new line in the log.
+
+Kimün writes the declaration file again after such a move. Comments that you typed in the file are lost. Kimün does not change the schema note. Its text can still name the old folder. If that matters to you, edit the schema note.
+
+The `sources` list of a page can have an item that is not an entry with keys, such as a plain line of text. Kimün then leaves that page alone. `wiki check` reports `missing_source` on it. Fix the `resource` by hand.
+
+## Index notes
+
+Kimün writes an `index.md` file in the wiki folder and in each of its subfolders that holds pages. The sources folder gets none. Other tools and agents start at the `index.md` file of the wiki folder to find the pages. Kimün writes the files from its own index. No AI model is involved.
+
+This is the `index.md` file of a small wiki:
+
+```markdown
+---
+okf_version: "0.3"
+title: "wiki"
+---
+
+# Pages
+* [Forgetting curve](forgetting-curve.md) - Memory of new facts fades fast without review.
+* [Spaced repetition](spaced-repetition.md) - Reviewing at growing intervals beats cramming for long-term recall.
+
+# Topics
+* [Bees](bees/) - How to keep bees and read the hive.
+```
+
+- The `# Pages` section has one line for each page of the folder, sorted by title. The line shows the description of the page.
+- The `# Topics` section has one line for each subfolder. The line shows the description of the [group page](#groups-and-group-pages) of that subfolder.
+- Only the `index.md` file of the wiki folder has frontmatter, with `okf_version` and `title`.
+- A folder with no pages gets no `index.md` file. Kimün deletes one that it finds there.
+- Kimün writes the file names in the index links and the `resource` paths in lower case. Other tools on a disk that tells letter case apart need the exact name, so name your wiki files in lower case.
+
+If you add your own text to an `index.md`, Kimün backs the file up before an index run replaces or removes it. The command line, the MCP tools and Ask actions make this backup. A line in Kimün's entry format counts as Kimün's own, so a change to such a line gets no backup. A key that you add to the frontmatter of the root `index.md` gets a backup. See [Backups](@/using-kimun/cli.md#backups).
+
+Kimün rewrites the index notes after each change that it makes in the wiki. This includes Ask actions, a regroup, `wiki init`, the settings screens, and every MCP tool that writes a note in the wiki folder. A run writes only the files whose text changes. After an Ask action or an MCP tool, Kimün rewrites only the index notes of the folder of the changed note and of the folders above it. `wiki stamp` changes only sources, so it rewrites no index note.
+
+These changes do not rewrite the index notes:
+
+- A save in the editor.
+- The file actions of the terminal app and the desktop app, such as new, rename, move, and delete.
+- The `kimun note` commands of the command line.
+
+After such a change, run this command to rewrite the index notes:
+
+```sh
+kimun wiki index
+```
+
+The command prints each file that it wrote or deleted. The MCP tool `wiki_index` does the same. If an index note does not match the pages, for example after a hand edit, `wiki check` reports `stale_index`.
+
+Do not name a page `index` or `log`. Those names belong to the index notes and the log.
+
+## The log
+
+The log note is `wiki/log.md`. Its file name must be `log.md`, because other tools look for that name. `wiki check` reports another name as `log_name`.
+
+The log has no frontmatter. Each day has a heading `## YYYY-MM-DD`, and the newest day comes first. Each entry is one bullet that starts with `*`:
+
+```markdown
+# Wiki log
+
+## 2026-12-03
+
+* Ingest of [Wozniak on SuperMemo](sources/wozniak-supermemo.md). Created [spaced repetition](spaced-repetition.md).
+
+## 2026-12-01
+
+* **Creation**: Set up the wiki.
+```
+
+A new entry goes first under today's heading. If the heading is missing, it goes above the other days.
+
+A link from the log or from an index note does not save a page from the `orphan` rule. Another page must link to it.
 
 ## Sources are protected
 
@@ -103,7 +253,7 @@ When an automated tool changes a note in the sources folder, Kimün refuses. Thi
 This is the message:
 
 ```
-Error: /sources/bees.md is in the sources folder that .kimun/wiki.toml protects. Automated edits cannot change it.
+Error: /wiki/sources/bees.md is in the sources folder that .kimun/wiki.toml protects. Automated edits cannot change it.
 ```
 
 The command exits with code 2. Creating a new source is allowed. You can still edit a source yourself in the editor, because the rule guards against a mistake of the agent and not against you.
@@ -119,7 +269,7 @@ kimun wiki clip https://example.com/article
 The command fetches the page, keeps the main content, converts it to Markdown, and saves it as a new source. It prints the path, the number of words that it saved, and the title:
 
 ```
-Saved /sources/2026-11-28-example-domain (28 words)
+Saved /wiki/sources/2026-11-28-example-domain (28 words)
 Title: Example Domain
 ```
 
@@ -180,7 +330,7 @@ Each finding is one line. It has the level, the rule, the note, and a message:
 
 ```
 problem  unresolved_link  /wiki/bees  The link "nowhere" points to no note.
-info  unstamped  /sources/bees  The source has no content_hash, so a change to it cannot be found.
+info  unstamped  /wiki/sources/bees  The source has no content_hash, so a change to it cannot be found.
 7 problems, 1 info, 4 notes checked.
 ```
 
@@ -192,17 +342,22 @@ A vault without a wiki declaration gets the first three rules. A wiki gets all o
 | `unresolved_link` | A link that points to no note. This is also a page that is missing. | problem |
 | `ambiguous_link` | A link that matches more than one note. | problem |
 | `missing_property` | A wiki page that lacks a required property. A page whose properties do not parse gets one finding that says so. | problem |
-| `missing_source` | An item in the `sources` property of a page that names no note. | problem |
+| `invalid_property` | A property with a wrong value. Examples are an empty `type`, a `generated` with no `by`, and an `at` that is not a date or a time. | problem |
+| `missing_source` | An entry of `sources` with no `resource`, or with a `resource` that names no note. A `resource` with a web address, such as `https://...`, is never a finding. | problem |
 | `source_modified` | A source whose text no longer matches its `content_hash`. | problem |
-| `stale_page` | A page with an `updated` date before the `ingested_at` date of a source that it cites. The same day is not stale. | problem |
+| `stale_page` | A page whose `generated` time is before the `ingested_at` date of a source that it cites. If `at` is a date alone, the same day is not stale. | problem |
+| `stale_index` | An `index.md` file that does not match the pages, that is missing, or that sits in a folder with no pages. Run `kimun wiki index`. | problem |
+| `log_name` | A declaration whose log note is not named `log.md`. | problem |
 | `unstamped` | A source with no `content_hash`, so Kimün has nothing to compare. | info |
 | `catalogue_too_large` | A group with more than 200 pages. | info |
-| `long_summary` | A summary with more than 200 characters. | info |
-| `missing_group_page` | A subfolder of the wiki without a group page, or a group page without a `summary`. | info |
+| `long_description` | A description with more than 200 characters. | info |
+| `missing_group_page` | A subfolder of the wiki without a group page, or a group page without a `description`. | info |
+| `wikilink_in_wiki` | A wikilink in a wiki page. Other tools cannot follow it. | info |
+| `sources_outside_wiki` | A sources folder outside the wiki folder. A copy of the wiki folder then misses the sources. | info |
 
-Put quotes around a property value that has a colon and a space, such as `summary: "Mites: how to count them"`. Without the quotes, the whole properties block fails to parse. Kimün then reports one `missing_property` finding that says so.
+Put quotes around a property value that has a colon and a space, such as `description: "Mites: how to count them"`. Without the quotes, the whole properties block fails to parse. Kimün then reports one `missing_property` finding that says so.
 
-Give sources and wiki pages different names. If `/sources/bees` and `/wiki/bees` both exist, the link `[[bees]]` is ambiguous. Then the stale check cannot use that source.
+Give sources and wiki pages different names. Then a search by name finds one note only.
 
 If the command finds a problem, it exits with code 1. An `info` finding alone gives code 0. To get the findings as data, add `--format json`:
 
@@ -234,7 +389,7 @@ This is the one write that protection allows on an existing source.
 kimun wiki catalogue
 ```
 
-If the wiki has up to 200 pages, the command lists each page with its path, title, type, and summary. The type comes from the `type` property and the summary from the `summary` property. To change the limit, add `--limit 50`. For data, add `--format json`.
+If the wiki has up to 200 pages, the command lists each page with its path, title, type, and description. The type comes from the `type` property and the description from the `description` property. To change the limit, add `--limit 50`. For data, add `--format json`.
 
 If the wiki has more pages than the limit and its pages fall into two or more groups, the command gives an overview. The pages at the top of the wiki count as one group. The overview shows one line for each group:
 
@@ -244,7 +399,7 @@ group /wiki/honey  18 pages  titles: Harvest, Storage
 212 pages in 9 groups. List one group with the group argument.
 ```
 
-A group is a subfolder of the wiki folder. A line shows the summary of the group page. If the group has no group page summary, the line lists page titles instead. A summary shows at most 200 characters.
+A group is a subfolder of the wiki folder. A line shows the description of the group page. If the group page has no description, the line lists page titles instead. A description shows at most 200 characters.
 
 To list the pages of one group, add its folder path. Use the folder path from the overview line.
 
@@ -252,7 +407,7 @@ To list the pages of one group, add its folder path. Use the folder path from th
 kimun wiki catalogue --group /wiki/bees
 ```
 
-If the group has more pages than the limit, the command cuts the list. The last line then says how many pages it shows. For example, `--group /wiki/bees --limit 20` ends with `20 of 42 pages shown`. If the group has no pages, the command prints `No pages in group /wiki/bees.`
+If the group has more pages than the limit, the command cuts the list. The last line then says how many pages it shows. For example, `--group /wiki/bees --limit 20` ends with `20 of 42 pages shown`. If the group has no pages, the command prints `No pages in group /wiki/bees.` as its only line.
 
 If the wiki has more pages than the limit but no groups, the command never gives an overview. A flat wiki has one group only. The command lists the first pages up to the limit and ends with `N of M pages shown`, with the full total.
 
@@ -260,19 +415,19 @@ The MCP tool `wiki_catalogue` takes the same choice as the argument `group`.
 
 ## Groups and group pages
 
-A group page is a note with the name of its folder, such as `/wiki/bees/bees`. It has a `summary` and an `updated` date. It needs no `sources`. It links to each page of its group. The agent writes it. Group pages never show as orphans.
+A group page is a note with the name of its folder, such as `/wiki/bees/bees`. It has `type`, `description` and `generated`. It needs no `sources`. It links to each page of its group. The agent writes it. Group pages never show as orphans.
 
-A parent page is a wiki page directly at the top of the wiki folder that links at least one group page. Like a group page, it needs only `summary` and `updated`, and it never gets an orphan finding. A split leaves the old group page at the top of the wiki as a parent page.
+A parent page is a wiki page directly at the top of the wiki folder that links at least one group page. Like a group page, it needs no `sources`, and it never gets an orphan finding. A split leaves the old group page at the top of the wiki as a parent page.
 
-The group page gives the overview its text. A group page without a summary makes the line fall back to page titles, and `wiki check` reports `missing_group_page`.
+The group page gives the overview and the index notes their text. A group page without a description makes the overview line fall back to page titles, and `wiki check` reports `missing_group_page`.
 
 ## Regroup a large wiki
 
-If a group has more than 200 pages, `wiki check` reports `catalogue_too_large`. A regroup splits the group into subfolders by topic. Ask proposes it when you lint the wiki. The agent can also do it with the `kimun-wiki` skill.
+If a group has more than 200 pages, `wiki check` reports `catalogue_too_large`. A regroup splits the group into subfolders by topic. When you lint the wiki, Ask proposes it. The agent can also do it with the `kimun-wiki` skill.
 
 The regroup follows these rules:
 
-- Kimün moves each page itself, so links to it keep working. An agent that works through MCP uses the tool `move_note` for the same job.
+- Kimün moves each page itself, so links to it and its `sources` keep working. An agent that works through MCP uses the tool `move_note` for the same job.
 - Each note that Kimün changes is backed up first.
 - Folders never nest. A group is one folder below the wiki folder.
 - If a split replaces an old group page, Kimün moves it to the top of the wiki. It stays there as a parent page. It never deletes it.
@@ -303,7 +458,7 @@ With an AI agent that has a scheduler, give it a task such as this one:
 
 The desktop app sets up a wiki and changes its folders. It has no screen for the other wiki commands.
 
-To set up a wiki, open Preferences and choose Wiki. The section comes after Server. It shows five fields:
+To set up a wiki, open Preferences and choose Wiki. The section comes after AI provider. It shows five fields:
 
 - Sources folder
 - Wiki folder
@@ -313,7 +468,7 @@ To set up a wiki, open Preferences and choose Wiki. The section comes after Serv
 
 The fields start with the defaults of `kimun wiki init`. Separate the required properties with commas. If you change the wiki folder, the log note and the schema note follow it, unless you edited them.
 
-If the vault is not a wiki, the button reads `Set up wiki`. Click it to create the declaration, the folders, and the two notes. Below the button, one line for each folder and note says `Created` or `Kept`.
+If the vault is not a wiki, the button reads `Set up wiki`. Click it to create the declaration, the folders, the two notes, and the first index note. Below the button, one line for each folder and note says `Created` or `Kept`.
 
 If the vault is a wiki, the fields show the saved declaration and the button reads `Apply`. Click it to save your changes. Apply creates what is missing and never moves a note. The old folders and their notes stay where they are.
 
@@ -337,7 +492,7 @@ If you deleted the wiki folder by accident, open Preferences, Wiki and click `Ap
 
 The terminal app sets up a wiki and changes its folders, like the desktop app. It has no screen for the other wiki commands.
 
-To set up a wiki, open Preferences and choose Wiki. The section comes after Server. It shows the same five fields as the desktop app:
+To set up a wiki, open Preferences and choose Wiki. The section comes after AI provider. It shows the same five fields as the desktop app:
 
 - Sources folder
 - Wiki folder
@@ -349,7 +504,7 @@ Each field has a hint under its name. Separate the required properties with comm
 
 Press `Tab` or `Down` to move to the next field. The last stop is the button. Press `Shift+Tab` or `Up` to go back. `Left` and `Right` move the cursor in a field.
 
-If the vault is not a wiki, two lines explain what a wiki is. The button reads `Set up wiki`. Press `Enter` on it, or click it, to create the declaration, the folders, and the two notes. Below the button, one line for each folder and note says `Created` or `Kept`.
+If the vault is not a wiki, two lines explain what a wiki is. The button reads `Set up wiki`. Press `Enter` on it, or click it, to create the declaration, the folders, the two notes, and the first index note. Below the button, one line for each folder and note says `Created` or `Kept`.
 
 If the vault is a wiki, the fields show the saved declaration and the button reads `Apply`. Press `Enter` on it to save your changes. Apply creates what is missing and never moves a note.
 
@@ -375,13 +530,13 @@ Ask has a `wiki_catalogue` tool. The model can call it to list the pages, or the
 
 The app collects these facts once for each thread. If you change a note or fix a finding during a thread, the thread does not see it. Start a new thread to see the change. If the check takes more than two seconds, the thread has no findings. It still has the roles and the schema.
 
-Ask can [propose changes](@/using-kimun/server.md#proposed-changes) to your notes in every vault. In a wiki, the model never creates a file in the sources folder. It never edits the text of a source, so your sources stay as they were. Two actions that you confirm write into that folder. The save on the first card of an [ingest](#ingest-a-source) adds a source. The lint fix for `unstamped` adds the stamp properties to the sources that have none, and does not change their text.
+Ask can [propose changes](@/using-kimun/ai.md#proposed-changes) to your notes in every vault. In a wiki, the model never creates a file in the sources folder. It never edits the text of a source, so your sources stay as they were. Two actions that you confirm write into that folder. The save on the first card of an [ingest](#ingest-a-source) adds a source. The lint fix for `unstamped` adds the stamp properties to the sources that have none, and does not change their text.
 
-A vault that is not a wiki does not change. Ask needs the [server](@/using-kimun/server.md), so a wiki without a server has no Ask.
+A vault that is not a wiki does not change. Ask needs an [AI provider](@/using-kimun/ai.md#set-an-ai-provider). A wiki does not need one for its other tools.
 
 ### Lint your wiki
 
-Lint asks the model to explain the problems of your wiki and to fix some of them. It needs a wiki, the [server](@/using-kimun/server.md), and a language model (LLM) on the server. An older server cannot lint, so its answer can say that, or it can answer from the short summary that it gets with every question.
+Lint asks the model to explain the problems of your wiki and to fix some of them. It needs a wiki and Ask with an [AI provider](@/using-kimun/ai.md#set-an-ai-provider).
 
 To start a lint run, use one of these:
 
@@ -401,16 +556,16 @@ The answer explains the findings in groups. The model reads the pages that the f
 
 Eight kinds of problems get a fix card:
 
-- A page that lacks a required property (`missing_property`). The fix sets the property.
+- A page that lacks a required property (`missing_property`). The fix sets the property. For a missing `sources`, the fix cites a source. A missing `generated` gets no card, because Kimün sets it on each page that a confirmed change touches.
 - A page that no other page links to (`orphan`). The fix links the page from its group page, from a parent page, or from a related page.
 - A link to a page that does not exist (`unresolved_link`). The fix creates the page. If the model is sure which note you meant, the fix edits the link text instead.
 - A link that points to several notes (`ambiguous_link`). If the model is sure which note you meant, the fix edits the link text.
 - A source that has no stamp (`unstamped`). The fix stamps every unstamped source.
 - A group with more than 200 pages (`catalogue_too_large`). The fix is a regroup. See [The regroup card](#the-regroup-card).
-- A summary with more than 200 characters (`long_summary`). The fix sets a shorter summary.
-- A subfolder without a group page, or a group page without a summary (`missing_group_page`). The fix creates the group page or sets its summary.
+- A description with more than 200 characters (`long_description`). The fix sets a shorter description.
+- A subfolder without a group page, or a group page without a description (`missing_group_page`). The fix creates the group page or sets its description.
 
-The card works like the one in Ask. Tick the changes that you want, then press `Confirm` (`Apply N changes` in the desktop app). See [proposed changes](@/using-kimun/server.md#proposed-changes). The model is told never to set `updated` to hide a stale page, and you confirm every change on the card.
+The card works like the one in Ask. Tick the changes that you want, then press `Confirm` (`Apply N changes` in the desktop app). See [proposed changes](@/using-kimun/ai.md#proposed-changes). The model is told never to write `generated` to hide a stale page, and you confirm every change on the card.
 
 Three kinds of problems are only explained: `stale_page`, `source_modified`, and `missing_source`. Each one needs your judgment about the content. A lint answer ends with a line such as `Pages to review: /wiki/old.md [7], /wiki/other.md [8]`. In the terminal app, a click on a number selects that note in the Sources view. Press `o` there to open the note. In the desktop app, a click on a number opens the Sources view at that note.
 
@@ -420,13 +575,13 @@ When you ask again with `r` on a lint answer, Kimün runs a fresh check. The des
 
 A regroup item on the card reads like this: `Regroup: move 212 pages into 9 folders. 3 notes outside the wiki change.` The count covers the notes outside the wiki whose text changes. Those are notes with a link by a full path, or a link by a name that is not unique. Kimün fixes those links.
 
-The item has a list of the moves. The list also shows the summary that each new group page gets, in lines such as `New group page /wiki/bees/bees: "Bees and hives"`. For a split, it also shows the move of the old group page. In the terminal app, a mark shows at the item: `▸` for a closed list and `▾` for an open list. Press `d` to open or close the lists. If a list exists, the key hints show `d`, also after you confirm. A click on a line of the list does nothing. In the desktop app, click the mark, or press `d`.
+The item has a list of the moves. The list also shows the description that each new group page gets, in lines such as `New group page /wiki/bees/bees: "Bees and hives"`. For a split, it also shows the move of the old group page. In the terminal app, a mark shows at the item: `▸` for a closed list and `▾` for an open list. Press `d` to open or close the lists. If a list exists, the key hints show `d`, also after you confirm. A click on a line of the list does nothing. In the desktop app, click the mark, or press `d`.
 
 One confirmation runs every move. Links keep working. Kimün backs up each changed note. A split moves the old group page to the top of the wiki and never deletes it.
 
 ### Ingest a source
 
-Ingest takes a web page or a note and asks the model to add it to your wiki. It needs the [server](@/using-kimun/server.md) and a language model (LLM) on the server. You confirm every change.
+Ingest takes a web page or a note and asks the model to add it to your wiki. It needs Ask with an [AI provider](@/using-kimun/ai.md#set-an-ai-provider). You confirm every change.
 
 To start an ingest, use one of these:
 
@@ -446,19 +601,19 @@ A URL or a note that you saved before is not saved again. The line of the card t
 When the first card ran, the follow-up turn starts by itself. Its title is `Ingest <name>: wiki changes`. If the page was saved before, the title ends with ` (already saved)`. Kimün sends the model the text of the source, up to 30,000 characters. If Kimün cut the text, the answer says so. The model proposes one group of up to 15 changes as cards. In a wiki, the group can hold these changes:
 
 - Updates to existing pages. A revise card shows `Revise <page>: "<old>" becomes "<new>"`. Each text is a short preview of about 60 characters. The preview shows the part of the text that changes.
-- Sources added to existing pages. An existing page that the source touches gets the source in its `sources` list. The card reads `Add "[[name]]" to sources on <page>`, where `name` is the name of the source.
-- New pages. A new page lists the source in its `sources` property.
-- A new date in `updated` on each page that it touches.
-- A `summary` on each new page. Kimün lists the pages of the wiki by their summaries, so no index note exists.
-- A line added to the log.
+- Citations. Each page that the source touches gets an entry for the source in its `sources` list. The card reads `Cite <source> on <page>`. Kimün writes the entry with a `resource` relative to the page and an `id`. The `id` is the file name of the source without its extension. If the page already has that `id`, Kimün adds `-2`, `-3`, and so on. The model cites the source in the text with a footnote such as `[^<id>]`. If Kimün changed the `id`, the footnote does not match it. `wiki check` does not report this.
+- New pages, with `type`, `title`, `description` and `tags`. The model links them with Markdown links.
+- An entry in the log. The card reads `Add to the log: <text>`. Kimün puts the entry first under today's heading.
 
-Kimün matches the old text the way Ask read it. A revise therefore works on a line that holds a link, bold or italic text, a tag, or a list bullet. Ask reads `[[hive-health]]` as `hive-health`. The new text replaces the whole matched text in the file, link included. If the new text leaves out the link, the link is gone.
+The model never writes `generated` or `sources` itself. After a confirmed change to a wiki page, Kimün sets `generated` on that page, with `by: kimun/<model>`. After the group runs, Kimün rewrites the [index notes](#index-notes).
+
+Kimün matches the old text the way Ask read it. A revise therefore works on a line that holds a link, bold or italic text, a tag, or a list bullet. Ask reads `[hive health](hive-health.md)` as `hive health`. The new text replaces the whole matched text in the file, link included. If the new text leaves out the link, the link is gone.
 
 When Ask revises a list item, the new text can use a different bullet, for example `*` in place of `-`. An item of a numbered list can lose its number. Read the revise line before you confirm. If the bullet changed, fix it by hand.
 
 The card shows the changes in the order that Kimün runs them. New pages come first. The other changes come next. The revises come last. A rename keeps its place, and no change moves across it. The changes still run in the order of the card and stop at the first failure. Kimün puts the revises last in each part of the card between renames. A failed revise therefore usually leaves the new pages and the other changes done. If the group is over 15 changes, Kimün usually cuts the revises at the end.
 
-A revise fails with a plain message in three cases. The old text is missing, the old text appears twice, or the change breaks the properties block of the page. The old text must match exactly one place in the page. Some notes have Windows line endings (CRLF). On such a note, a revise whose old text has more than one line fails. The message says that the text is not found. Ask never replaces a whole `sources` list. It adds one source at a time. A source that is already in the list is not added twice.
+A revise fails with a plain message in three cases. The old text is missing, the old text appears twice, or the change breaks the properties block of the page. The old text must match exactly one place in the page. Some notes have Windows line endings (CRLF). On such a note, a revise whose old text has more than one line fails. The message says that the text is not found. Ask never replaces a whole `sources` list. It cites one source at a time. A source that is already in the list is not added twice.
 
 If the source needs more than 15 changes, type `ingest` with the same source again. Kimün shows the first card again. Confirm it (`Apply 1 change` in the desktop app). Kimün does not save the source again, the line of the card reads `done (already saved)`, and the follow-up turn starts. The model then looks for the pages that already cite the source.
 
@@ -470,6 +625,8 @@ The desktop app has an `Ingest…` item in the Ask `⋯` menu. An empty conversa
 
 ## Work with an AI agent
 
-The [MCP server](@/using-kimun/ai-mcp-server.md) has one tool for each wiki command: `wiki_init`, `wiki_check`, `wiki_catalogue`, `wiki_stamp`, and `wiki_clip`. The tool `vault_info` tells the agent whether the vault is a wiki and where the folders are. The tools give the same text as the commands.
+The [MCP server](@/using-kimun/ai-mcp-server.md) has one tool for each wiki command: `wiki_init`, `wiki_check`, `wiki_catalogue`, `wiki_stamp`, `wiki_index`, and `wiki_clip`. The tool `vault_info` tells the agent whether the vault is a wiki and where the folders are. The tools give the same text as the commands.
+
+The MCP server has no tool that cites a source or writes to the log. The agent writes `sources` and `generated` in the frontmatter itself. It adds a log entry under today's heading with `replace_in_note`. The skill and the schema note tell it how.
 
 The `kimun-wiki` [skill](@/using-kimun/ai-skills.md) teaches the agent the method: how to ingest a source, how to answer a question from the wiki, how to check it, and how to regroup a large wiki.
