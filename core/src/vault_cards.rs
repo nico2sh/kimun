@@ -194,6 +194,13 @@ impl NoteVault {
 }
 
 impl NoteVault {
+    /// Whether core accepts a card file for the note at `path`. A wiki page
+    /// carries its card in its frontmatter, and a wiki `index` or `log`
+    /// note takes no card, so [`NoteVault::write_card`] refuses both.
+    pub fn takes_card_file(&self, path: &VaultPath) -> bool {
+        !self.index.is_wiki_page(path) && !self.index.is_wiki_reserved_note(path)
+    }
+
     /// The card summary a note shows, on one line (every run of whitespace
     /// as one space). It is the summary of the note's current card file. A
     /// stale card counts as no card, so the agent writes a new one. A wiki

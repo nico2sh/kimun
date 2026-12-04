@@ -37,9 +37,11 @@ fn read_tool_specs() -> Vec<ToolSpec> {
                  search: words, \"exact phrases\", #tags, /folder, @heading and \
                  %property filters. The results are fused, best first: one line \
                  for each note with its [n], path, title, dates, the queries \
-                 that found it (matched_by: q1 is the first query) and either \
-                 \"card: <summary>\" or \"no card, snippet: <start of its text>\". weak: true means the top \
-                 notes match few of the queries or score alike: search again \
+                 that found it (matched_by: q1 is the first query) and \
+                 one of \"card: <summary>\", \"no card, snippet: <start of its \
+                 text>\", or \"snippet: <start of its text>\" for a note that \
+                 takes no card. weak: true means the top notes match few of \
+                 the queries or score alike: search again \
                  with other words before you answer."
             ),
             schema: json!({

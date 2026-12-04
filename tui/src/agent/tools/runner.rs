@@ -472,16 +472,21 @@ impl<'a> ToolRunner<'a> {
             }
             let matched: Vec<String> = hit.matched_by.iter().map(matched_label).collect();
             line.push_str(&format!("  matched_by: {}", matched.join(", ")));
-            // The label tells the model which notes still need a card.
+            // The label tells the model which notes still need a card. A
+            // note that core takes no card file for (a wiki page, or the
+            // wiki's index and log notes) shows its snippet without it.
             if has_card {
                 line.push_str("  — card: ");
                 line.push_str(&excerpt);
-            } else {
+            } else if self.vault.takes_card_file(&path) {
                 line.push_str("  — no card");
                 if !excerpt.is_empty() {
                     line.push_str(", snippet: ");
                     line.push_str(&excerpt);
                 }
+            } else if !excerpt.is_empty() {
+                line.push_str("  — snippet: ");
+                line.push_str(&excerpt);
             }
             let len = line.chars().count() + 1;
             if used + len > TOOL_RESULT_CAP {
@@ -1090,6 +1095,63 @@ mod tests {
             .await;
         assert!(out.text.contains("— card: The wiki gist."), "{}", out.text);
         assert!(!out.text.contains("no card"), "{}", out.text);
+    }
+
+    #[tokio::test]
+    async fn search_hit_says_no_card_only_for_notes_that_take_a_card_file() {
+        let (d, vault) = vault().await;
+        vault.validate_and_init().await.unwrap();
+        vault
+            .wiki_init(kimun_core::WikiInitOptions::default())
+            .await
+            .unwrap();
+        // The index learns the wiki layout when the vault opens.
+        drop(vault);
+        let root = SystemPath::try_absolute(d.path()).unwrap();
+        let vault = NoteVault::new(VaultConfig::new(root)).await.unwrap();
+        // Wiki init made the index and log notes, so the test overwrites them.
+        for (path, text) in [
+            ("wiki/index.md", "# Index\nkafka index entry\n"),
+            ("wiki/log.md", "# Log\nkafka log entry\n"),
+        ] {
+            vault.save_note(&VaultPath::new(path), text).await.unwrap();
+        }
+        note(&vault, "wiki/bare.md", "# Bare\nkafka bare page\n").await;
+        note(
+            &vault,
+            "wiki/described.md",
+            "---\ndescription: The wiki gist.\n---\n# Described\nkafka described page\n",
+        )
+        .await;
+        note(&vault, "plain.md", "# Plain\nkafka plain note\n").await;
+        let mut runner = ToolRunner::new(&vault, false, true);
+        let out = runner
+            .run(&call(SEARCH_TOOL, json!({"queries": ["kafka"]})))
+            .await;
+        let line_of = |path: &str| -> String {
+            out.text
+                .lines()
+                .find(|l| l.contains(&format!("] {path}  ")))
+                .unwrap_or_else(|| panic!("no hit for {path}: {}", out.text))
+                .to_string()
+        };
+        // Core refuses a card file for the reserved notes and for wiki
+        // pages, so the label must not ask for one. The snippet stays.
+        for (path, words) in [
+            ("/wiki/index.md", "kafka index entry"),
+            ("/wiki/log.md", "kafka log entry"),
+            ("/wiki/bare.md", "kafka bare page"),
+        ] {
+            let line = line_of(path);
+            assert!(!line.contains("no card"), "{line}");
+            assert!(line.contains("— snippet: "), "{line}");
+            assert!(line.contains(words), "{line}");
+        }
+        let line = line_of("/wiki/described.md");
+        assert!(line.contains("— card: The wiki gist."), "{line}");
+        let line = line_of("/plain.md");
+        assert!(line.contains("— no card, snippet: "), "{line}");
+        assert!(line.contains("kafka plain note"), "{line}");
     }
 
     #[tokio::test]

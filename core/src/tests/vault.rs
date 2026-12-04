@@ -2967,6 +2967,24 @@ async fn write_card_refuses_a_wiki_index_or_log_note() {
 }
 
 #[tokio::test]
+async fn takes_card_file_is_false_for_wiki_pages_and_reserved_notes() {
+    let dir = TempDir::new().unwrap();
+    let ws = crate::system::sys(dir.path());
+    let declaration =
+        WikiDeclaration::with_folders(&VaultPath::new("/wiki/sources"), &VaultPath::new("/wiki"));
+    crate::nfs::wiki_declaration::write_wiki_declaration(&ws, &declaration)
+        .await
+        .unwrap();
+    let vault = make_vault(dir.path()).await;
+    for p in ["/wiki/queues.md", "/wiki/index.md", "/wiki/log.md"] {
+        assert!(!vault.takes_card_file(&VaultPath::new(p)), "{p}");
+    }
+    for p in ["/free.md", "/notes/index.md", "/wiki/sources/index.md"] {
+        assert!(vault.takes_card_file(&VaultPath::new(p)), "{p}");
+    }
+}
+
+#[tokio::test]
 async fn card_summary_is_a_wiki_pages_description_only() {
     let dir = TempDir::new().unwrap();
     let ws = crate::system::sys(dir.path());
