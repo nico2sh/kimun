@@ -522,6 +522,11 @@ pub const WRITE_CARDS_HINT: &str = "A card is a short summary that Ask writes fo
 /// What the card switch says with no workspace open.
 pub const WRITE_CARDS_NO_WORKSPACE: &str = "Open a workspace to change this.";
 
+/// What the card switch says after the workspace changed inside
+/// Preferences while the switch held an unsaved change.
+pub const WRITE_CARDS_DROPPED: &str =
+    "The workspace changed, so your unsaved change to this switch was dropped.";
+
 /// What the card switch says when the workspace folder is not there.
 pub const WRITE_CARDS_NO_FOLDER: &str =
     "The workspace folder does not exist. Choose an existing folder to change this.";
@@ -545,6 +550,9 @@ pub struct RetrievalDraft {
     /// Why the file could not be read. The row shows it, the switch is
     /// disabled, and the draft never writes over that file.
     pub load_error: Option<String>,
+    /// The draft it replaced, of another vault, held an unsaved change.
+    /// The row says so ([`WRITE_CARDS_DROPPED`]) until the switch changes.
+    dropped_edit: bool,
 }
 
 impl RetrievalDraft {
@@ -565,7 +573,21 @@ impl RetrievalDraft {
             saved,
             write_cards: saved,
             load_error,
+            dropped_edit: false,
         }
+    }
+
+    /// Marks this draft, read for another vault, as the replacement of a
+    /// draft that held an unsaved change (`dropped`), so the row says that
+    /// change was dropped.
+    pub fn set_dropped_edit(&mut self, dropped: bool) {
+        self.dropped_edit = dropped;
+    }
+
+    /// The line that says an unsaved change of the previous vault's switch
+    /// was dropped. `None` once the switch changes.
+    pub fn notice(&self) -> Option<&'static str> {
+        self.dropped_edit.then_some(WRITE_CARDS_DROPPED)
     }
 
     /// The value the switch shows.
@@ -577,6 +599,7 @@ impl RetrievalDraft {
     pub fn set_write_cards(&mut self, on: bool) {
         if self.enabled() {
             self.write_cards = on;
+            self.dropped_edit = false;
         }
     }
 

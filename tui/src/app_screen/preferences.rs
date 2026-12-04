@@ -375,7 +375,8 @@ impl PreferencesScreen {
 
     /// Reads the card switch again when the current workspace is no longer
     /// the one it was read for, so the section never shows or saves another
-    /// vault's switch. An unsaved edit of the old vault's switch is dropped.
+    /// vault's switch. An unsaved edit of the old vault's switch is dropped,
+    /// and the row says so.
     fn reload_retrieval_if_moved(&mut self) {
         let current = self
             .settings
@@ -383,7 +384,9 @@ impl PreferencesScreen {
             .expect("settings lock poisoned")
             .resolve_workspace_path();
         if current != self.retrieval_workspace {
+            let dropped = self.retrieval.dirty();
             self.retrieval = RetrievalDraft::load_for(current.as_ref());
+            self.retrieval.set_dropped_edit(dropped);
             self.retrieval_workspace = current;
         }
     }
@@ -1520,6 +1523,43 @@ mod settings_screen_tests {
         screen.goto(PreferencesSection::Llm, &tx);
         let expected = kimun_core::system::SystemPath::try_absolute(other.path()).unwrap();
         assert_eq!(screen.retrieval_workspace, Some(expected));
+    }
+
+    /// A card change made for one vault is dropped when the workspace
+    /// changes inside Preferences before Save, and the row says so. The
+    /// next change of the switch takes the notice away.
+    #[tokio::test]
+    async fn a_dropped_card_change_says_so() {
+        let (tx, _rx) = unbounded_channel();
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut screen = screen_on_temp_files(&dir);
+        screen.handle_input(&key(KeyCode::Up), &tx);
+        screen.handle_input(&key(KeyCode::Char(' ')), &tx);
+        assert!(screen.retrieval.dirty());
+        assert_eq!(screen.retrieval.notice(), None);
+        let other = tempfile::TempDir::new().unwrap();
+        {
+            let mut s = screen.settings.write().unwrap();
+            let wc = s.workspace_config.as_mut().unwrap();
+            wc.add_workspace("other".to_string(), other.path().to_path_buf())
+                .unwrap();
+            wc.global.current_workspace = "other".to_string();
+        }
+        screen.goto(PreferencesSection::Editor, &tx);
+        screen.goto(PreferencesSection::Llm, &tx);
+        assert!(!screen.retrieval.dirty(), "the change is dropped");
+        assert_eq!(screen.retrieval.notice(), Some(prefs::WRITE_CARDS_DROPPED));
+        let flat = drawn(&mut screen);
+        assert!(flat.contains("unsaved change to this switch"), "{flat}");
+        // A vault change with nothing unsaved says nothing.
+        {
+            let mut s = screen.settings.write().unwrap();
+            let wc = s.workspace_config.as_mut().unwrap();
+            wc.global.current_workspace = "main".to_string();
+        }
+        screen.goto(PreferencesSection::Editor, &tx);
+        screen.goto(PreferencesSection::Llm, &tx);
+        assert_eq!(screen.retrieval.notice(), None);
     }
 
     #[tokio::test]

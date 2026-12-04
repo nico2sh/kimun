@@ -1586,4 +1586,18 @@ mod retrieval {
         assert!(!draft.save().unwrap());
         assert!(!dir.path().join("gone").exists(), "no folder is created");
     }
+
+    /// A draft marked as the replacement of an unsaved change says so until
+    /// the switch changes.
+    #[test]
+    fn a_dropped_edit_notice_lasts_until_the_switch_changes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut draft = RetrievalDraft::load_for(Some(&workspace(&dir)));
+        assert_eq!(draft.notice(), None);
+        draft.set_dropped_edit(true);
+        assert_eq!(draft.notice(), Some(WRITE_CARDS_DROPPED));
+        assert!(!draft.dirty(), "the notice is not a change");
+        draft.set_write_cards(false);
+        assert_eq!(draft.notice(), None);
+    }
 }

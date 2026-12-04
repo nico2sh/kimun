@@ -67,6 +67,8 @@ pub(crate) const LLM_REMOVE_KEY_ID: &str = "preferences-llm-remove-key";
 pub(crate) const LLM_CARDS_ID: &str = "preferences-llm-cards";
 pub(crate) const LLM_CARDS_HINT_ID: &str = "preferences-llm-cards-hint";
 pub(crate) const LLM_CARDS_REASON_ID: &str = "preferences-llm-cards-reason";
+/// The line that says an unsaved card change was dropped.
+pub(crate) const LLM_CARDS_NOTICE_ID: &str = "preferences-llm-cards-notice";
 /// The line a file that cannot be read shows.
 pub(crate) const LLM_ERROR_ID: &str = "preferences-llm-error";
 
@@ -126,6 +128,9 @@ pub(crate) struct LlmPane {
     retrieval_for: Option<SystemPath>,
     /// A read of the switch after the first, under way.
     retrieval_loading: Option<Task<()>>,
+    /// The workspace changed while the switch held an unsaved change: the
+    /// next read of the switch says that change was dropped.
+    retrieval_dropped: bool,
     /// `llm.toml` was written, but the save that wrote it did not finish
     /// (the card switch or the settings failed after it). The workspace
     /// still owes a reopen, so Ask reads the new file: a later Save or
@@ -200,6 +205,7 @@ impl LlmPane {
             retrieval: None,
             retrieval_for: workspace,
             retrieval_loading: None,
+            retrieval_dropped: false,
             reopen_owed: false,
             env: process_env,
         };
@@ -342,6 +348,8 @@ impl PreferencesView {
             return;
         }
         self.llm.retrieval_loading = None;
+        let mut draft = draft;
+        draft.set_dropped_edit(std::mem::take(&mut self.llm.retrieval_dropped));
         self.llm.retrieval = Some(draft);
         self.dirty.set(None);
         cx.notify();
@@ -349,12 +357,17 @@ impl PreferencesView {
 
     /// The window may name another vault than the switch was read for (a
     /// workspace change): read the new one, off the UI thread. An unsaved
-    /// edit of the old vault's switch is dropped. Called on every frame of
-    /// the section.
+    /// edit of the old vault's switch is dropped, and the new read says so.
+    /// Called on every frame of the section.
     pub(crate) fn llm_follow_vault(&mut self, cx: &mut Context<Self>) {
         let now = self.llm_vault();
         if now == self.llm.retrieval_for {
             return;
+        }
+        // A change in a read still under way (`retrieval` is `None`) was
+        // already counted.
+        if let Some(old) = self.llm.retrieval.as_ref() {
+            self.llm.retrieval_dropped = old.dirty();
         }
         self.dirty.set(None);
         self.llm.retrieval = None;
@@ -608,8 +621,19 @@ impl PreferencesView {
             .on_click(
                 cx.listener(|this, checked: &bool, _, cx| this.llm_set_write_cards(*checked, cx)),
             );
+        let notice = retrieval.and_then(RetrievalDraft::notice).map(|text| {
+            div()
+                .id(LLM_CARDS_NOTICE_ID)
+                .test_support()
+                .role(Role::Label)
+                .aria_label(text)
+                .text_xs()
+                .text_color(theme::muted(t))
+                .child(text)
+        });
         let mut helps = vec![help(LLM_CARDS_HINT_ID, WRITE_CARDS_HINT, t).into_any_element()];
         helps.extend(reason.map(IntoElement::into_any_element));
+        helps.extend(notice.map(IntoElement::into_any_element));
         unheaded_field(checkbox, helps).into_any_element()
     }
 }

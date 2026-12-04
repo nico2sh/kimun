@@ -482,6 +482,9 @@ impl LlmSection {
         if let Some(reason) = cards.disabled_reason() {
             text.push(Line::styled(reason.to_string(), theme.base_style()));
         }
+        if let Some(notice) = cards.notice() {
+            text.push(Line::styled(notice, theme.base_style()));
+        }
         text.push(Line::styled(WRITE_CARDS_HINT, gray));
         f.render_widget(
             Paragraph::new(text)
