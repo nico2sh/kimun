@@ -8,7 +8,6 @@ use kimun_core::NoteVault;
 use kimun_core::error::VaultError;
 use kimun_core::nfs::VaultPath;
 
-use super::find::order_hits;
 use super::vars::{QueryContext, resolve_for_search};
 
 /// The most notes a collection loads; the rest are counted, not read.
@@ -41,15 +40,14 @@ pub fn resolve_collection_query(template: &str, ctx: &QueryContext) -> Option<St
     resolve_for_search(template, ctx)
 }
 
-/// Search `resolved`, order (the `or:` directive, else lowercase file name),
-/// keep at most [`COLLECTION_NOTE_CAP`], read the texts 8 at a time. `total`
+/// Search `resolved` in the index's order (the `or:` directive, else
+/// relevance for free text, else title: ADR 0070), keep at most [`COLLECTION_NOTE_CAP`], read the texts 8 at a time. `total`
 /// is the hits before the cap.
 pub async fn load_collection(
     vault: &NoteVault,
     resolved: &str,
 ) -> Result<CollectionLoad, VaultError> {
     let mut hits = vault.search_notes(resolved).await?;
-    order_hits(resolved, &mut hits);
     let total = hits.len();
     hits.truncate(COLLECTION_NOTE_CAP);
     let read: Vec<Option<LoadedNote>> = futures::stream::iter(hits)

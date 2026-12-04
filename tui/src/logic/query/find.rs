@@ -9,9 +9,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use kimun_core::NoteVault;
 use kimun_core::error::VaultError;
-use kimun_core::nfs::NoteEntryData;
 use kimun_core::nfs::VaultPath;
-use kimun_core::note::NoteContentData;
 
 use crate::logic::list::{Emit, ListRow, RowSource, YankTarget};
 use crate::logic::query::{
@@ -89,8 +87,9 @@ impl ListRow for BacklinkEntry {
 /// substitutes `{note}` and short-circuits the purely-note-dependent-but-no-note
 /// case to an empty list ([`Unresolvable::Empty`](crate::logic::list::Unresolvable::Empty))
 /// before this source is asked to load. Result ordering comes from the query
-/// string's order directive, applied by the vault DB — the source no longer
-/// sorts in memory beyond the no-directive default.
+/// string's order directive, applied by the vault DB. Without one, the DB
+/// ranks free-text queries by relevance and lists the rest by title
+/// (ADR 0070). The source keeps that order.
 pub struct BacklinkSource {
     vault: Arc<NoteVault>,
 }
@@ -104,22 +103,13 @@ impl BacklinkSource {
 #[async_trait]
 impl RowSource<BacklinkEntry> for BacklinkSource {
     async fn load(&self, query: &str, emit: Emit<BacklinkEntry>) {
-        let mut entries = match load_query(&self.vault, query).await {
+        // The index orders every result (ADR 0070): an `or:` directive
+        // first, then relevance for free-text terms, then title. Sorting
+        // here would hide the ranking.
+        let entries = match load_query(&self.vault, query).await {
             Ok(entries) => entries,
             Err(e) => return emit.fail(search_failure(&e)),
         };
-        // The DB orders results only when the query carries an `or:` directive
-        // (core applies the sort iff `order_by` is non-empty). Keep that
-        // directive as the source of truth, but fall back to a stable
-        // Name-ascending order when the query has none — otherwise default
-        // backlinks come back in arbitrary DB scan order, and the sort dialog's
-        // reported default (Name/Ascending) would not match the displayed list.
-        if kimun_core::SearchTerms::from_query_string(query)
-            .order_by
-            .is_empty()
-        {
-            entries.sort_by_key(|e| e.filename.to_lowercase());
-        }
         emit.replace(entries);
     }
 }
@@ -159,18 +149,6 @@ pub async fn load_query(vault: &NoteVault, query: &str) -> Result<Vec<BacklinkEn
     Ok(entries)
 }
 
-/// Put `results` of `query` in the order the Query panel lists them. The DB
-/// orders only when the query carries an `or:` directive; without one, sort
-/// by lowercase file name (stable, so ties keep the DB's order).
-pub(super) fn order_hits(query: &str, results: &mut [(NoteEntryData, NoteContentData)]) {
-    if kimun_core::SearchTerms::from_query_string(query)
-        .order_by
-        .is_empty()
-    {
-        results.sort_by_key(|(entry, _)| entry.path.get_parent_path().1.to_lowercase());
-    }
-}
-
 /// One bounded page of a query's results ([`load_query_page`]).
 #[derive(Debug, Clone, Default)]
 pub struct QueryPage {
@@ -198,10 +176,9 @@ pub async fn load_query_page(
 ) -> Result<QueryPage, VaultError> {
     use futures::StreamExt as _;
     let needles = emphasis_needles(query);
+    // The index's order, so the page is the head of the source's list and
+    // the most relevant hits survive the cut.
     let mut results = vault.search_notes(query).await?;
-    // The source's no-directive order, taken before the cut so the page is
-    // the head of the same list.
-    order_hits(query, &mut results);
     let total = results.len();
     results.truncate(cap);
     let needles = &needles;
@@ -545,14 +522,12 @@ mod tests {
                 .unwrap();
         }
         let full = load_query(&vault, "#shared").await.unwrap();
-        let mut sorted = full.clone();
-        sorted.sort_by_key(|e| e.filename.to_lowercase());
         let page = load_query_page(&vault, "#shared", 3, 12).await.unwrap();
         assert_eq!(page.total, 5);
         let names = |rows: &[BacklinkEntry]| -> Vec<String> {
             rows.iter().map(|e| e.filename.clone()).collect()
         };
-        assert_eq!(names(&page.entries), names(&sorted[..3]));
+        assert_eq!(names(&page.entries), names(&full[..3]));
         assert_eq!(page.entries[0].context, "the #shared \u{2026}");
         assert!(page.entries.iter().all(|e| e.full_text.is_none()));
         // With an order directive the index's order stands.
@@ -561,6 +536,73 @@ mod tests {
             .unwrap();
         assert_eq!(page.total, 5);
         assert!(page.entries[0].filename.to_lowercase().starts_with("echo"));
+    }
+
+    /// Notes whose file name order, title order and relevance order all
+    /// differ, for the order tests.
+    async fn order_vault(prefix: &str) -> Arc<NoteVault> {
+        let vault = crate::test_support::temp_vault(prefix).await;
+        vault.validate_and_init().await.unwrap();
+        for (name, body) in [
+            (
+                "aaa",
+                "# Mango\n\none widget in a long paragraph with many other words \
+                 that lower the weight of the term in it #t",
+            ),
+            ("mmm", "# Apple\n\na line about something else #t"),
+            ("zzz", "# Widget\n\nwidget widget widget #t"),
+        ] {
+            vault
+                .create_note(&VaultPath::note_path_from(name), body)
+                .await
+                .unwrap();
+        }
+        vault
+    }
+
+    /// ADR 0070: a free-text query with no sort keeps the index's relevance
+    /// order, in the source, the bounded page (before its cut) and the
+    /// collection. A query of structural operators only lists by title.
+    #[tokio::test]
+    async fn find_keeps_relevance_for_free_text_and_titles_otherwise() {
+        let vault = order_vault("qp-order-rank").await;
+        let names = |rows: &[BacklinkEntry]| -> Vec<String> {
+            rows.iter().map(|e| e.filename.to_lowercase()).collect()
+        };
+        let source = |query: &'static str| {
+            let vault = vault.clone();
+            async move {
+                let (emit, rx) = crate::logic::list::Emit::capture();
+                BacklinkSource::new(vault).load(query, emit).await;
+                match rx.recv() {
+                    Ok((_, crate::logic::list::Loaded::Replace(rows))) => rows,
+                    _ => panic!("expected the rows"),
+                }
+            }
+        };
+        let full = source("widget").await;
+        assert_eq!(names(&full), ["zzz.md", "aaa.md"]);
+        let page = load_query_page(&vault, "widget", 1, 40).await.unwrap();
+        assert_eq!(page.total, 2);
+        assert_eq!(
+            names(&page.entries),
+            ["zzz.md"],
+            "the best hit survives the cap"
+        );
+        let collection = super::super::collection::load_collection(&vault, "widget")
+            .await
+            .unwrap();
+        let collected: Vec<String> = collection
+            .notes
+            .iter()
+            .map(|n| n.path.get_parent_path().1.to_lowercase())
+            .collect();
+        assert_eq!(collected, ["zzz.md", "aaa.md"]);
+
+        let structural = source("#t").await;
+        assert_eq!(names(&structural), ["mmm.md", "aaa.md", "zzz.md"]);
+        let page = load_query_page(&vault, "#t", 10, 40).await.unwrap();
+        assert_eq!(names(&page.entries), ["mmm.md", "aaa.md", "zzz.md"]);
     }
 
     /// A broken `.kimun/synonyms.toml` fails both FIND sources with a

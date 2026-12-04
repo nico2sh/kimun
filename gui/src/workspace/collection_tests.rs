@@ -1075,7 +1075,8 @@ mod in_a_group {
     }
 
     const A: &str = "# Day\n\nalpha #x\n";
-    const B: &str = "beta #x\n";
+    // A tag query lists by title (ADR 0070): "Day" before "Eve".
+    const B: &str = "# Eve\n\nbeta #x\n";
     const C: &str = "gamma #y\n";
 
     /// `a.md` and `b.md` hold `#x`, `c.md` holds `#y`; started on `first`
