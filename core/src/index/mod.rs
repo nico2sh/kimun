@@ -7,7 +7,7 @@ pub(crate) mod search_terms;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::Arc;
 use std::time::Duration;
 
 pub(crate) use cards::IndexedCard;
@@ -33,27 +33,6 @@ use crate::note::stemming::stem_text;
 use crate::note::{
     ContentChunk, LinkType, NoteContentData, NoteDetails, PropertyKind, PropertyValue,
 };
-
-/// A note change reported by the `NoteIndex` the moment it is recorded, for
-/// consumers outside core (the RAG client). Thin by design — it carries a path,
-/// a content hash, and the kind of change, never chunk text.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NoteChange {
-    /// A note was created or its content rewritten. `hash` is the note's
-    /// full-text [`NoteContentData::hash`].
-    Upsert { path: VaultPath, hash: u64 },
-    /// A note was removed from the index.
-    Delete { path: VaultPath },
-}
-
-/// Observer of index mutations, registered zero-or-one on a vault via
-/// [`NoteVault::set_index_observer`](crate::NoteVault::set_index_observer). The
-/// index calls [`on_change`](IndexObserver::on_change) synchronously right after
-/// a write commits, so an implementation must be cheap and non-blocking — no
-/// network, no `await`; fold the event into a queue and drain it elsewhere.
-pub trait IndexObserver: Send + Sync + std::fmt::Debug {
-    fn on_change(&self, change: &NoteChange);
-}
 
 fn row_to_note_entry(
     row: &sqlx::sqlite::SqliteRow,
@@ -279,10 +258,6 @@ pub(crate) struct NoteIndex {
     /// sync pass has filled the index. Shared across clones (like the pool)
     /// so every handle agrees on readiness.
     healed: Arc<AtomicBool>,
-    /// The registered index observer, if any. Shared across clones (like the
-    /// pool) so every handle emits to the same consumer; `None` until a caller
-    /// registers one, in which case emission is a no-op.
-    observer: Arc<RwLock<Option<Arc<dyn IndexObserver>>>>,
     /// What decides a note's implicit `date` and `kind` properties.
     implicit: ImplicitProps,
 }
@@ -353,76 +328,8 @@ impl NoteIndex {
         Ok(Self {
             pool,
             healed: Arc::new(AtomicBool::new(healed)),
-            observer: Arc::new(RwLock::new(None)),
             implicit,
         })
-    }
-
-    // The slot holds a single `Option` that is only ever assigned whole, so a
-    // poisoned lock still guards valid data: recover instead of panicking.
-    fn observer_ref(&self) -> RwLockReadGuard<'_, Option<Arc<dyn IndexObserver>>> {
-        self.observer.read().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn observer_mut(&self) -> RwLockWriteGuard<'_, Option<Arc<dyn IndexObserver>>> {
-        self.observer.write().unwrap_or_else(|e| e.into_inner())
-    }
-
-    /// Registers the index observer, replacing any previous one. Shared across
-    /// clones of this index.
-    pub(crate) fn set_observer(&self, observer: Arc<dyn IndexObserver>) {
-        *self.observer_mut() = Some(observer);
-    }
-
-    /// Removes the registered observer (if any), so it stops receiving events.
-    pub(crate) fn clear_observer(&self) {
-        *self.observer_mut() = None;
-    }
-
-    /// Removes the observer only if it is the exact one passed in (by identity).
-    /// Lets a consumer deregister its own observer on teardown without wiping a
-    /// newer one that has since replaced it.
-    pub(crate) fn clear_observer_if(&self, observer: &Arc<dyn IndexObserver>) {
-        let mut guard = self.observer_mut();
-        if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, observer)) {
-            *guard = None;
-        }
-    }
-
-    /// Whether an observer is registered. Lets callers skip building events
-    /// (e.g. re-hashing every note in a bulk `apply`) when nobody listens.
-    fn has_observer(&self) -> bool {
-        self.observer_ref().is_some()
-    }
-
-    /// Hands `change` to the registered observer, if any. A no-op when none is
-    /// registered. Paths are normalised to canonical vault-relative form so a
-    /// note has one identity regardless of the write path that produced it.
-    fn emit(&self, change: NoteChange) {
-        // Clone out so the lock is not held during the callback (an observer may
-        // re-register), and contain a panic: the write has already committed.
-        let observer = self.observer_ref().clone();
-        if let Some(observer) = observer {
-            let call = std::panic::AssertUnwindSafe(|| observer.on_change(&change));
-            if std::panic::catch_unwind(call).is_err() {
-                log::warn!("Index observer panicked in on_change; ignoring");
-            }
-        }
-    }
-
-    /// Emits an `Upsert`, normalising the path to canonical vault-relative form.
-    fn emit_upsert(&self, path: &VaultPath, hash: u64) {
-        self.emit(NoteChange::Upsert {
-            path: path.canonical(),
-            hash,
-        });
-    }
-
-    /// Emits a `Delete`, normalising the path to canonical vault-relative form.
-    fn emit_delete(&self, path: &VaultPath) {
-        self.emit(NoteChange::Delete {
-            path: path.canonical(),
-        });
     }
 
     /// `false` when the schema was healed ([`open`](Self::open)) or dropped
@@ -518,16 +425,6 @@ impl NoteIndex {
             .collect();
         replace_cards(&mut tx, &cards).await?;
         tx.commit().await?;
-        // Skip event construction (notably re-hashing every added/modified note)
-        // when nothing is listening — the common case for non-RAG users.
-        if self.has_observer() {
-            for path in &diff.to_delete {
-                self.emit_delete(path);
-            }
-            for (entry, text) in diff.to_add.iter().chain(diff.to_modify.iter()) {
-                self.emit_upsert(&entry.path, crate::nfs::hash_text(text));
-            }
-        }
         Ok(())
     }
 
@@ -542,29 +439,10 @@ impl NoteIndex {
         let from = from.canonical();
         let to = to.canonical();
         let mut tx = self.pool.begin().await?;
-        // Capture the moving note's hash before the rows change, so observers
-        // can be told about the note under its new path (a rename leaves the
-        // content — and therefore the hash — untouched).
-        let moved_hash = if self.has_observer() {
-            note_hash(&mut tx, &from).await?
-        } else {
-            None
-        };
         rename_note(&mut tx, &from, &to).await?;
         rederive_implicit(&mut tx, &self.implicit, &from, &to).await?;
         update_notes(&mut tx, rewritten, &self.implicit).await?;
         tx.commit().await?;
-        if self.has_observer() {
-            if let Some(hash) = moved_hash {
-                self.emit_delete(&from);
-                self.emit_upsert(&to, hash);
-            }
-            // The backlink victims' content changed: their links were
-            // rewritten to the new name.
-            for (entry, text) in rewritten {
-                self.emit_upsert(&entry.path, crate::nfs::hash_text(text));
-            }
-        }
         Ok(())
     }
 
@@ -576,13 +454,6 @@ impl NoteIndex {
         let from = from.canonical();
         let to = to.canonical();
         let mut tx = self.pool.begin().await?;
-        // Capture the affected notes before the prefix rewrite, so observers
-        // learn both sides of every move.
-        let moved = if self.has_observer() {
-            notes_under(&mut tx, &from).await?
-        } else {
-            Vec::new()
-        };
         rename_directory(&mut tx, &from, &to).await?;
         let from_prefix = dir_prefix(&from);
         let to_prefix = dir_prefix(&to);
@@ -593,13 +464,6 @@ impl NoteIndex {
             }
         }
         tx.commit().await?;
-        for (path, hash) in moved {
-            self.emit_delete(&path);
-            // Mirror the SQL prefix rewrite to obtain the post-rename path.
-            if let Some(rest) = path.to_string().strip_prefix(&from_prefix) {
-                self.emit_upsert(&VaultPath::new(format!("{to_prefix}{rest}")), hash);
-            }
-        }
         Ok(())
     }
 
@@ -608,9 +472,6 @@ impl NoteIndex {
         let mut tx = self.pool.begin().await?;
         delete_notes(&mut tx, &canonical).await?;
         tx.commit().await?;
-        for path in &canonical {
-            self.emit_delete(path);
-        }
         Ok(())
     }
 
@@ -620,19 +481,8 @@ impl NoteIndex {
     ) -> Result<(), DBError> {
         let canonical: Vec<VaultPath> = directories.iter().map(|p| p.canonical()).collect();
         let mut tx = self.pool.begin().await?;
-        // Capture the contained notes before the rows go, so observers get a
-        // Delete per note — same contract as delete_notes above.
-        let mut removed = Vec::new();
-        if self.has_observer() {
-            for directory in &canonical {
-                removed.extend(notes_under(&mut tx, directory).await?);
-            }
-        }
         delete_directories(&mut tx, &canonical).await?;
         tx.commit().await?;
-        for (path, _) in removed {
-            self.emit_delete(&path);
-        }
         Ok(())
     }
 
@@ -643,9 +493,7 @@ impl NoteIndex {
         entry_data: &NoteEntryData,
         note_details: &NoteDetails,
     ) -> Result<NoteContentData, DBError> {
-        let data = save_note(&self.pool, entry_data, note_details, &self.implicit).await?;
-        self.emit_upsert(&entry_data.path, data.hash);
-        Ok(data)
+        save_note(&self.pool, entry_data, note_details, &self.implicit).await
     }
 
     /// Runs a search and returns the matching notes in display order, without
@@ -2342,25 +2190,8 @@ fn dir_prefix(path: &VaultPath) -> String {
     }
 }
 
-/// The stored content hash of one indexed note, or `None` when the path has
-/// no row. Read inside the caller's transaction so it reflects pre-mutation
-/// state.
-async fn note_hash(
-    tx: &mut Transaction<'_, Sqlite>,
-    path: &VaultPath,
-) -> Result<Option<u64>, DBError> {
-    let hash: Option<String> = sqlx::query_scalar("SELECT hash FROM notes WHERE path = ?")
-        .bind(path.to_string())
-        .fetch_optional(&mut **tx)
-        .await?;
-    // A non-numeric hash is a corrupt row; 0 keeps the observer informed and
-    // merely forces the consumer to treat the note as changed.
-    Ok(hash.map(|h| h.parse().unwrap_or(0)))
-}
-
 /// `(path, hash)` of every indexed note under `directory` (recursively),
-/// captured inside the caller's transaction so the rename/delete wrappers can
-/// emit observer events for exactly the rows their SQL is about to touch.
+/// read inside the caller's transaction.
 async fn notes_under(
     tx: &mut Transaction<'_, Sqlite>,
     directory: &VaultPath,

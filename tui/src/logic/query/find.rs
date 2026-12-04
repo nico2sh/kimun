@@ -44,8 +44,8 @@ pub struct BacklinkEntry {
     pub filename: String,
     /// The paragraph in this note that contains the link to the current note.
     pub context: String,
-    /// The note's card summary on one line, when it has a card (or a wiki
-    /// page's `description`). It shows in place of [`context`](Self::context).
+    /// The note's card summary on one line, from core's
+    /// [`NoteVault::card_summary`](kimun_core::NoteVault::card_summary). It shows in place of [`context`](Self::context).
     pub card_summary: Option<String>,
     /// Full note text, loaded when backlinks are fetched.
     pub full_text: Option<String>,
@@ -145,7 +145,7 @@ pub async fn load_query(vault: &NoteVault, query: &str) -> Result<Vec<BacklinkEn
             .await
             .unwrap_or_default();
         let context = extract_context_multi(&text, &needles);
-        let card_summary = crate::agent::tools::card_summary(vault, &entry_data.path).await;
+        let card_summary = vault.card_summary(&entry_data.path).await;
         let (_p, filename) = entry_data.path.get_parent_path();
         entries.push(BacklinkEntry {
             path: entry_data.path,
@@ -212,7 +212,7 @@ pub async fn load_query_page(
                 .await
                 .unwrap_or_default();
             let context = cut_context(extract_context_multi(&text, needles), context_chars);
-            let card_summary = crate::agent::tools::card_summary(vault, &entry_data.path).await;
+            let card_summary = vault.card_summary(&entry_data.path).await;
             let (_p, filename) = entry_data.path.get_parent_path();
             BacklinkEntry {
                 path: entry_data.path,
@@ -470,20 +470,41 @@ mod tests {
 
     #[tokio::test]
     async fn a_wiki_page_description_property_is_its_card() {
-        let vault = crate::test_support::temp_vault("qwiki").await;
-        vault.validate_and_init().await.unwrap();
+        let first = crate::test_support::temp_vault("qwiki").await;
+        first.validate_and_init().await.unwrap();
+        first
+            .wiki_init(kimun_core::WikiInitOptions::default())
+            .await
+            .unwrap();
+        // The index learns the wiki layout when the vault opens.
+        let vault = kimun_core::NoteVault::new(kimun_core::VaultConfig::new(
+            first.workspace_path().clone(),
+        ))
+        .await
+        .unwrap();
         vault
             .create_note(
-                &VaultPath::note_path_from("/w.md"),
+                &VaultPath::note_path_from("/wiki/w.md"),
                 "---\ndescription: The wiki gist.\n---\nbody #todo",
             )
             .await
             .unwrap();
+        vault
+            .create_note(
+                &VaultPath::note_path_from("/plain.md"),
+                "---\ndescription: Imported gist.\n---\nbody #todo",
+            )
+            .await
+            .unwrap();
         let page = load_query_page(&vault, "#todo", 10, 300).await.unwrap();
-        assert_eq!(
-            page.entries[0].card_summary.as_deref(),
-            Some("The wiki gist.")
-        );
+        let by_name = |n: &str| {
+            page.entries
+                .iter()
+                .find(|e| e.filename.starts_with(n))
+                .unwrap()
+        };
+        assert_eq!(by_name("w").card_summary.as_deref(), Some("The wiki gist."));
+        assert_eq!(by_name("plain").card_summary, None);
     }
 
     #[tokio::test]

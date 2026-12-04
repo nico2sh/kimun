@@ -4,7 +4,7 @@
 //! ```text
 //! cargo run -p kimun-notes --example eval_retrieval -- \
 //!     --vault <path> --questions <file.toml> \
-//!     --config <server|local|agent|agent-embeddings> [--out <file.json>]
+//!     --config <local|agent|agent-embeddings> [--out <file.json>]
 //! ```
 //!
 //! The questions file is TOML and lives outside the repository:
@@ -15,11 +15,9 @@
 //! expect = ["projects/pipeline/backpressure.md"]
 //! ```
 //!
-//! Side effects on the vault under test: `--config server` creates
-//! `.kimun/vault-id` (the server collection key) if the vault has none. The
-//! search index goes to the temp dir and is rebuilt on every run. `agent` runs
-//! with card writing forced off. Give the server token as `KIMUN_SERVER_TOKEN`
-//! rather than `--server-token`.
+//! Side effects on the vault under test: the search index goes to the temp
+//! dir and is rebuilt on every run. `agent` runs with card writing forced
+//! off.
 //!
 //! `local` searches the question with the agent's stopword-free terms; when
 //! that finds nothing it runs one variant per content word (at most 10)
@@ -51,9 +49,8 @@ use kimun_notes::agent::llm::ChatClient;
 use kimun_notes::agent::run::{AgentOutcome, AskInput, first_search_query, run};
 use kimun_notes::agent::tools::fused_search;
 use kimun_notes::ask::agent_input::agent_context;
-use kimun_notes::ask::vault_context::{CHECK_LIMIT, build};
-use kimun_notes::ask::{citations, server_request};
-use kimun_notes::server_client::{AnswerOptions, RagClient};
+use kimun_notes::ask::citations;
+use kimun_notes::ask::vault_context::CHECK_LIMIT;
 use serde::{Deserialize, Serialize};
 
 /// Notes `local` reports as read: the top of the ranked search.
@@ -63,7 +60,6 @@ const FUSED_LIMIT: usize = 50;
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum Config {
-    Server,
     Local,
     Agent,
     AgentEmbeddings,
@@ -72,7 +68,6 @@ enum Config {
 impl Config {
     fn label(self) -> &'static str {
         match self {
-            Config::Server => "server",
             Config::Local => "local",
             Config::Agent => "agent",
             Config::AgentEmbeddings => "agent-embeddings",
@@ -93,13 +88,6 @@ struct Args {
     /// Write the full results as JSON.
     #[arg(long)]
     out: Option<PathBuf>,
-    /// Base URL of the Kimun server (`--config server`).
-    #[arg(long)]
-    server_url: Option<String>,
-    /// Bearer token of the Kimun server. Falls back to `KIMUN_SERVER_TOKEN`,
-    /// which keeps it out of the shell history.
-    #[arg(long)]
-    server_token: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -275,32 +263,6 @@ async fn run_local(vault: &NoteVault, q: &Question) -> Row {
     row
 }
 
-async fn run_server(vault: &NoteVault, client: &RagClient, q: &Question) -> Row {
-    let mut row = Row::default();
-    let context = build(vault, CHECK_LIMIT)
-        .await
-        .map(|c| server_request::vault_context(&c));
-    let options = AnswerOptions {
-        context: context.as_ref(),
-        ..AnswerOptions::default()
-    };
-    match client.ask_with_context(&q.text, &[], None, options).await {
-        Ok(r) => {
-            row.notes_read = dedup(r.sources.iter().map(|s| s.path.clone()));
-            let numbers: Vec<usize> = r
-                .sources
-                .iter()
-                .enumerate()
-                .map(|(i, s)| if s.ordinal == 0 { i + 1 } else { s.ordinal })
-                .collect();
-            row.citations_valid = Some(citations_valid(&r.answer, &numbers));
-            row.answer = Some(r.answer);
-        }
-        Err(e) => row.error = Some(e.to_string()),
-    }
-    row
-}
-
 async fn run_agent(vault: &NoteVault, llm: &ChatClient, model: &str, q: &Question) -> Row {
     let mut row = Row::default();
     let context = agent_context(vault, CHECK_LIMIT).await;
@@ -433,27 +395,12 @@ async fn main() -> Result<()> {
     } else {
         None
     };
-    let server = if args.config == Config::Server {
-        let url = args
-            .server_url
-            .clone()
-            .ok_or_else(|| anyhow!("--config server needs --server-url"))?;
-        let id = vault.vault_id().await?.to_string();
-        let token = args
-            .server_token
-            .clone()
-            .or_else(|| std::env::var("KIMUN_SERVER_TOKEN").ok());
-        Some(RagClient::new(url, token, id))
-    } else {
-        None
-    };
 
     let mut rows = Vec::new();
     for q in &questions.question {
-        let mut row = match (&agent, &server, args.config) {
-            (Some((llm, model)), _, _) => run_agent(&vault, llm, model, q).await,
-            (_, Some(client), _) => run_server(&vault, client, q).await,
-            _ => run_local(&vault, q).await,
+        let mut row = match &agent {
+            Some((llm, model)) => run_agent(&vault, llm, model, q).await,
+            None => run_local(&vault, q).await,
         };
         let (found, expected) = recall(&q.expect, &row.notes_read);
         row.question = q.text.clone();

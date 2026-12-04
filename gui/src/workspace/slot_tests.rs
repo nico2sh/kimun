@@ -1319,14 +1319,14 @@ fn a_narrow_slot_header_does_not_wrap(cx: &mut TestAppContext) {
          { weight = 0.2, views = [\"tags\"], shown = \"tags\" },\n\
          { weight = 0.8, split = \"vertical\", children = [\n\
          { editor = true },\n\
-         { views = [\"semantic\"], shown = \"semantic\" },\n] },\n]\n");
+         { views = [\"config\"], shown = \"config\" },\n] },\n]\n");
     // 32 px right of the rail.
     let shell = open_shell(cx, 80., &narrow, "", false, LayoutStore::Off);
     let wide = open_shell(
         cx,
         1000.,
         &three(
-            "views = [\"semantic\"], shown = \"semantic\"",
+            "views = [\"config\"], shown = \"config\"",
             "views = [\"tags\"]",
         ),
         "",
@@ -1336,21 +1336,15 @@ fn a_narrow_slot_header_does_not_wrap(cx: &mut TestAppContext) {
     let one_line = cx
         .update_window(wide.handle, |_, window, cx| {
             window.render_frame(cx);
-            let slot = window.within(slot_id(DrawerView::Semantic));
+            let slot = window.within(slot_id(DrawerView::Config));
             f32::from(slot.find("slot-header").bounds().size.height)
         })
         .unwrap();
     cx.update_window(shell.handle, |_, window, cx| {
         window.render_frame(cx);
-        let width = f32::from(
-            window
-                .find(slot_id(DrawerView::Semantic))
-                .bounds()
-                .size
-                .width,
-        );
+        let width = f32::from(window.find(slot_id(DrawerView::Config)).bounds().size.width);
         assert!(width < 40., "the slot is narrow: {width}");
-        let slot = window.within(slot_id(DrawerView::Semantic));
+        let slot = window.within(slot_id(DrawerView::Config));
         let header = slot.find("slot-header").bounds();
         assert!(
             (f32::from(header.size.height) - one_line).abs() < 0.5,
@@ -1644,7 +1638,7 @@ fn close_slot_merges_views_and_focuses_the_absorber(cx: &mut TestAppContext) {
 /// column's slot that overlaps it most (TAGS', not OUTLINE's, the first
 /// in reading order), and from the top of the column in OUTLINE's. The
 /// keyboard follows the view; every move is saved. Each left slot keeps a
-/// hidden view (LINKS, SEMANTIC), so no move empties a slot (which would
+/// hidden view (LINKS, CFG), so no move empties a slot (which would
 /// close it, ADR-0054).
 #[gpui_kit::test]
 fn move_view_to_neighbour_uses_geometry(cx: &mut TestAppContext) {
@@ -1655,7 +1649,7 @@ fn move_view_to_neighbour_uses_geometry(cx: &mut TestAppContext) {
         "children = [",
         "{ weight = 0.2, split = \"vertical\", children = [",
         "  { weight = 0.3, views = [\"files\", \"links\"], shown = \"files\" },",
-        "  { weight = 0.7, views = [\"find\", \"semantic\"], shown = \"find\" },",
+        "  { weight = 0.7, views = [\"find\", \"config\"], shown = \"find\" },",
         "] },",
         "{ weight = 0.6, editor = true },",
         "{ weight = 0.2, split = \"vertical\", children = [",
@@ -1686,14 +1680,14 @@ fn move_view_to_neighbour_uses_geometry(cx: &mut TestAppContext) {
         window.render_frame(cx);
         assert_eq!(layout(cx).shown(tags_s), Some(DrawerView::Find));
         assert_eq!(layout(cx).shown(outline_s), Some(DrawerView::Outline));
-        assert_eq!(layout(cx).slot_views(find_s), [DrawerView::Semantic]);
+        assert_eq!(layout(cx).slot_views(find_s), [DrawerView::Config]);
         assert_eq!(shell.focus(cx), Focus::Leaf(Leaf::Slot(tags_s)));
         assert_eq!(window.find(slot_id(DrawerView::Find)).focused(), Some(true));
         assert_eq!(
             saved_shown(&path),
             [
                 Some(DrawerView::Files),
-                Some(DrawerView::Semantic),
+                Some(DrawerView::Config),
                 Some(DrawerView::Outline),
                 Some(DrawerView::Find)
             ]
@@ -1720,7 +1714,7 @@ fn move_view_to_neighbour_uses_geometry(cx: &mut TestAppContext) {
             saved_placed(&path),
             [
                 vec![DrawerView::Links],
-                vec![DrawerView::Semantic, DrawerView::Files],
+                vec![DrawerView::Config, DrawerView::Files],
                 vec![DrawerView::Outline, DrawerView::Find],
                 vec![DrawerView::Tags]
             ]

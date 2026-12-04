@@ -110,13 +110,13 @@ pub(crate) fn role_id(row_id: &SharedString) -> SharedString {
 /// layout a few pixels over the line's end.)
 const DATE_SHRINK: f32 = 0.1;
 
-/// The similarity as a whole percentage (the TUI's: the server's
-/// `0.0..=1.0` score, clamped).
+/// The similarity as a whole percentage (the TUI's: a `0.0..=1.0` score,
+/// clamped).
 fn score_percent(score: f64) -> u32 {
     (score.clamp(0.0, 1.0) * 100.0).round() as u32
 }
 
-/// The similarity as a row shows it: `87%` (the Sources view's and SEM's).
+/// The similarity as a row shows it: `87%` (the Sources view's).
 pub(super) fn score_label(score: f64) -> String {
     format!("{}%", score_percent(score))
 }

@@ -1214,7 +1214,7 @@ pub(super) fn entry_row(
 }
 
 /// `1 note`, `3 notes`: what a folder row says under its name in FILES,
-/// and the result count FIND and SEM show over their lists.
+/// and the result count FIND shows over its list.
 pub(super) fn note_count_text(n: usize) -> SharedString {
     if n == 1 {
         "1 note".into()

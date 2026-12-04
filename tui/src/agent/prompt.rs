@@ -1,11 +1,11 @@
 //! The prompts of an ask: the system prompt of the tool loop, the first user
-//! message, and the prompt of the no-tools fallback. Ported from
-//! `server/src/agent.rs` and `server/src/llmclients`.
+//! message, and the prompt of the no-tools fallback.
 //!
 //! The system prompt holds no date, so it stays the same from one day to the
-//! next and a provider can cache it. The cache order is system prompt (the
-//! rules, then the lint, ingest and vault context sections), tools, then the
-//! conversation. Today's date goes in the first user message.
+//! next and a provider can cache it. Anthropic's cache order is tools, then
+//! the system prompt (the rules, then the lint, ingest and vault context
+//! sections), then the conversation. Today's date goes in the first user
+//! message.
 
 use chrono::{Datelike, Duration, NaiveDate, Weekday};
 

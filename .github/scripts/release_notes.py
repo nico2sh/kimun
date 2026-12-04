@@ -14,7 +14,7 @@ commit messages (which stays in `tui/CHANGELOG.md` as the commit-level history).
     release_notes.py path [VERSION]      print the file's path
 
 VERSION defaults to the app's current version. The app is the `kimun-notes` crate;
-the server has its own releases and its own tags, and no notes file yet.
+kimun_core has its own releases and its own tags, and no notes file.
 """
 import re
 import subprocess

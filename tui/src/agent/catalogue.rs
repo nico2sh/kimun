@@ -1,8 +1,7 @@
 //! The wiki catalogue the `wiki_catalogue` tool lists: the wiki pages with
 //! their titles and descriptions, or an overview of the wiki's groups. The
 //! caller builds it from the vault and hands it to the tool runner; this
-//! module only renders it. Ported from the catalogue part of
-//! `server/src/vault_context.rs` and its rendering in `server/src/tools.rs`.
+//! module only renders it.
 
 use kimun_core::nfs::VaultPath;
 use serde::{Deserialize, Serialize};

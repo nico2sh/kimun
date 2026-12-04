@@ -57,14 +57,6 @@ pub enum AppMessage {
     // ── App-level messages ───────────────────────────────────────────────────
     Quit,
     Redraw,
-    /// Background RAG sync task reporting its connection/sync status. Rendered
-    /// in the editor footer.
-    RagStatus(crate::rag::RagStatus),
-    /// The connected server is out of date: its update check found a newer
-    /// release, or it predates version reporting (`None` clears it: up to
-    /// date, offline, or check disabled). Shown as a passive hint next to the
-    /// RAG status in the editor footer.
-    ServerUpdate(Option<crate::server_client::sync::ServerUpdate>),
     /// Write the open note(s) if dirty: every note the receiver holds.
     Autosave,
     /// One note session's periodic autosave tick ([`AutosaveTimer`]): the
@@ -222,8 +214,6 @@ pub enum AppMessage {
     /// workspace). Its own family — Ask is a panel, not an overlay, so it is
     /// never routed through `OverlayData`.
     Ask(AskData),
-    /// An async result addressed to the SEM (semantic search) drawer view.
-    Semantic(SemanticData),
 
     /// The Set up wiki leader job ended with this result.
     WikiSetupDone(Result<crate::logic::wiki_settings::PaletteOutcome, String>),
@@ -277,8 +267,8 @@ pub enum AskData {
         /// The notes a lint answer explains without a fix card, to link from
         /// the answer. Empty for any other turn.
         review: Vec<VaultPath>,
-        /// The tokens of the turn, shown under the answer. Only the in-app
-        /// agent reports them; a server answer has `None`.
+        /// The tokens of the turn, shown under the answer. `None` when the
+        /// answer reports no usage.
         usage: Option<crate::agent::llm::Usage>,
     },
     /// The outcome of running a confirmed action group: one entry per item that
@@ -295,17 +285,6 @@ pub enum AskData {
     },
     /// The note text the source reader asked for. `None` = load failed.
     ReaderNote {
-        path: VaultPath,
-        text: Option<String>,
-    },
-}
-
-/// Async data addressed to the SEM (semantic search) drawer view.
-#[derive(Debug)]
-pub enum SemanticData {
-    /// The note text the preview asked for. `None` = load failed. A path
-    /// the preview no longer shows is stale and dropped.
-    PreviewNote {
         path: VaultPath,
         text: Option<String>,
     },

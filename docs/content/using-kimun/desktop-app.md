@@ -16,7 +16,7 @@ To start it, open Kimün from your application menu. To open one note, run `kimu
 ![The desktop app with several views open: Files, Find, the editor, and Ask](/img/gui-views.png)
 
 
-- The rail is a strip at the edge. It lists the views: FILES, FIND, TAGS, LINKS, and OUTLINE. If you set an [AI provider](@/using-kimun/ai.md#ask-without-a-server), it also lists ASK. If you connect a [Kimün server](@/using-kimun/server.md), it lists SEM (search by meaning), and ASK when the server has a language model. Click a view to open it.
+- The rail is a strip at the edge. It lists the views: FILES, FIND, TAGS, LINKS, and OUTLINE. If you set an [AI provider](@/using-kimun/ai.md#set-an-ai-provider), it also lists ASK. Click a view to open it.
 - Views sit in slots next to the editor. Drag a view by its slot header to move it. Drag it to an edge of the window to give it a new slot. Drag a divider to resize a slot.
 - The footer shows the note path, the cursor position, the backlink count, and whether the note is saved.
 - Press `Alt+M` (`Cmd+Option+M` on macOS) to zoom the view that has focus. Press it again to go back. In a tab with several panes, zoom shows the current pane only. The focus keys still move to the other panes, and the zoom then shows the pane they reach. The `⋯` menu in the header of every side view also has `Zoom`.
@@ -68,7 +68,7 @@ If you right-click with text selected in an editor, Kimün copies the text and o
 
 ## The row menu
 
-Right-click a row in FILES, FIND, LINKS, SEM, or the pinned notes to open the row menu. The items depend on the row:
+Right-click a row in FILES, FIND, LINKS, or the pinned notes to open the row menu. The items depend on the row:
 
 - A note: Open, Open in new tab, Open in split right, and Open in split down. Then Copy path, Pin note (or Unpin note), and Reveal in file browser. Then Rename…, Move…, and Delete….
 - A folder: Copy path. Then Rename…, Move…, and Delete….
@@ -198,7 +198,7 @@ When Ask creates a page, it records the source in the `sources` entries of the p
 
 ## Ask actions
 
-Ask can change your notes, lint your wiki, and ingest a source. These actions need Ask: an [AI provider](@/using-kimun/ai.md#ask-without-a-server), or a [Kimün server](@/using-kimun/server.md) with a language model. The desktop app and the terminal app share the same rules and the same text. This section describes only what is different in the desktop app.
+Ask can change your notes, lint your wiki, and ingest a source. These actions need Ask: an [AI provider](@/using-kimun/ai.md#set-an-ai-provider). The desktop app and the terminal app share the same rules and the same text. This section describes only what is different in the desktop app.
 
 ### Answers
 
@@ -228,7 +228,7 @@ If the conversation is empty and Ask can answer, Ask tells you what it does. It 
 
 ### Proposed changes
 
-When Ask proposes changes, a card titled `Proposed changes` shows under the answer. Each change has a row with a checkbox and the same text as in the terminal app. The card also has the buttons `Apply N changes` and `Dismiss`. N is the number of ticked rows. Ask can show up to 15 changes. A line below the rows tells you how many changes are hidden. It shows only when Ask proposed more than 15 changes or a change that cannot be used. The apply button is off while no row is ticked. A card with nothing to apply shows only `Dismiss`. Nothing runs before you press `Apply N changes`. For the list of changes and how they run, see [proposed changes](@/using-kimun/server.md#proposed-changes).
+When Ask proposes changes, a card titled `Proposed changes` shows under the answer. Each change has a row with a checkbox and the same text as in the terminal app. The card also has the buttons `Apply N changes` and `Dismiss`. N is the number of ticked rows. Ask can show up to 15 changes. A line below the rows tells you how many changes are hidden. It shows only when Ask proposed more than 15 changes or a change that cannot be used. The apply button is off while no row is ticked. A card with nothing to apply shows only `Dismiss`. Nothing runs before you press `Apply N changes`. For the list of changes and how they run, see [proposed changes](@/using-kimun/ai.md#proposed-changes).
 
 While the changes run, both buttons are off and the first one says `Applying…`. After a run, each row shows `done`, `done (already saved)`, `failed` with the reason, or `not run`.
 
@@ -300,8 +300,8 @@ Press `F4` or `Ctrl+,`. The list on the left has these sections:
 - Appearance: pick the theme.
 - Display: the editor font and size, reduce motion, the rail position, and the update check.
 - Keyboard: change the shortcuts. See [Keyboard shortcuts](#keyboard-shortcuts).
-- AI provider: the provider and the model that Ask uses. See [Ask without a server](@/using-kimun/ai.md#ask-without-a-server).
-- Sorting, Indexing, Editor, and Server: the other settings.
+- AI provider: the provider and the model that Ask uses. See [Set an AI provider](@/using-kimun/ai.md#set-an-ai-provider).
+- Sorting, Indexing, Editor, and Wiki: the other settings.
 - Wiki: set up a wiki or change its folders. Press `Ctrl+Shift+B v w` to set up the defaults. See [In the desktop app](@/using-kimun/wiki.md#in-the-desktop-app).
 
 ![The Display section of Preferences](/img/gui-preferences.png)

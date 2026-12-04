@@ -18,7 +18,7 @@ const ROW_PROVIDER: usize = 0;
 const ROW_MODEL: usize = 1;
 const ROW_BASE_URL: usize = 2;
 
-/// Preferences section for the AI provider Ask uses without a server: the
+/// Preferences section for the AI provider Ask uses: the
 /// fields of `llm.toml` ([`LlmDraft`]). Provider is a `◀ ▶` choice, model
 /// and base URL are fields; the base URL row is there for `openai` only. The
 /// key is never shown or edited: a line says where it comes from and names

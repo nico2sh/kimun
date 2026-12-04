@@ -38,7 +38,6 @@ use color_eyre::eyre::{Result, eyre};
 use commands::JournalArgs;
 use commands::llm::LlmSubcommand;
 use commands::note_ops::NoteSubcommand;
-use commands::server::ServerSubcommand;
 use commands::skill::SkillSubcommand;
 use commands::wiki::WikiSubcommand;
 use commands::workspace::WorkspaceSubcommand;
@@ -69,12 +68,7 @@ pub enum CliCommand {
         #[command(subcommand)]
         subcommand: WorkspaceSubcommand,
     },
-    /// Set the Kimün server address and see its state
-    Server {
-        #[command(subcommand)]
-        subcommand: ServerSubcommand,
-    },
-    /// Set the AI provider that Ask uses, without a server
+    /// Set the AI provider that Ask uses
     Llm {
         #[command(subcommand)]
         subcommand: LlmSubcommand,
@@ -122,10 +116,6 @@ pub async fn run_cli(command: CliCommand, config_path: Option<std::path::PathBuf
         CliCommand::Workspace { subcommand } => {
             let mut settings = load_settings(config_path)?;
             commands::workspace::run(subcommand, &mut settings).await
-        }
-        CliCommand::Server { subcommand } => {
-            let mut settings = load_settings(config_path)?;
-            commands::server::run(subcommand, &mut settings).await
         }
         // Vault-independent: it reads and writes only `llm.toml`.
         CliCommand::Llm { subcommand } => commands::llm::run(subcommand),

@@ -50,7 +50,6 @@ use crate::logic::message::{
 };
 use crate::logic::nav::DrawerView;
 use crate::logic::preferences::reindex_target;
-use crate::logic::rag_caps::{self, Caps};
 use crate::logic::session::{
     NoteSession, OpenKind, OpenOutcome, ReloadOutcome, RemovedOutcome, RenameOutcome,
     SaveCompleted, SaveOutcome,
@@ -58,6 +57,7 @@ use crate::logic::session::{
 use crate::logic::sort::SortField;
 use crate::logic::sort::SortState;
 use crate::logic::text_action::TextAction;
+use crate::logic::view_registry::Caps;
 use crate::logic::wiki_settings::{self, PaletteOutcome};
 use crate::settings::SharedSettings;
 use crate::settings::icons::Icons;
@@ -89,11 +89,6 @@ pub struct EditorScreen {
     /// App-global update notice, seeded by `AppMessage::Update(UpdateFlow::Available)`. Drives
     /// the footer indicator; `None` when up to date or the check found nothing.
     update: Option<crate::update::UpdateStatus>,
-    /// Latest RAG connection/sync status from the background sync task, shown in
-    /// the footer. `Disabled` (no server) renders nothing.
-    rag_status: crate::rag::RagStatus,
-    /// Newer server release the server reported; footer hint only.
-    server_update: Option<crate::server_client::sync::ServerUpdate>,
     /// The Ask workspace's coordination layer: Thread↔Sources sync, capability
     /// refresh, AskData routing, and show/stash transitions (see `ask.rs`).
     ask: AskCoordinator,
@@ -112,9 +107,9 @@ pub struct EditorScreen {
     /// A Set up wiki job is running; a second press does nothing.
     wiki_setup_running: bool,
     /// What `llm.toml` said about the in-app agent at the last
-    /// [`availability::resolve`] (the screen opening, then each server status
-    /// change): a ready agent makes Ask available whatever the server's
-    /// status; a broken file makes it unavailable with the file's error.
+    /// [`availability::resolve`] (the screen opening, then each route into
+    /// Ask): a ready agent makes Ask available; a broken file makes it
+    /// unavailable with the file's error.
     ask_agent: AgentState,
 }
 
@@ -128,12 +123,6 @@ impl EditorScreen {
         let icons = s.icons();
         let sidebar = SidebarComponent::from_settings(vault.clone(), &s);
         let query_panel = QueryPanel::new(vault.clone(), kb.clone(), icons.clone());
-        let semantic = crate::components::semantic_search::SemanticPanel::new(
-            vault.clone(),
-            settings.clone(),
-            s.icons(),
-            s.yank_combos(),
-        );
         let tags = TagsPanel::new(vault.clone(), s.icons(), s.yank_combos());
         let links = LinksPanel::new(vault.clone(), s.icons(), s.yank_combos());
         let outline = OutlinePanel::new(s.icons(), s.yank_combos());
@@ -143,7 +132,6 @@ impl EditorScreen {
             DrawerPanels {
                 sidebar,
                 query: query_panel,
-                semantic,
                 tags,
                 links,
                 outline,
@@ -157,32 +145,23 @@ impl EditorScreen {
         let rail_icons = icons.clone();
         let ask = AskCoordinator::new(settings.clone(), vault.clone());
         let session = NoteSession::new(vault.clone(), settings.clone(), path);
-        // The in-app agent needs no server: with `llm.toml` set up, ASK is
-        // there from the start. No RAG status has arrived yet.
-        let available = availability::resolve(
-            &vault,
-            &crate::rag::RagStatus::Disabled,
-            None,
-            &availability::LlmFile::read(llm_path.as_ref()),
-        );
+        // With `llm.toml` set up, ASK is there from the start.
+        let available =
+            availability::resolve(&vault, &availability::LlmFile::read(llm_path.as_ref()));
         let ask_agent = available.agent;
-        // SEM starts hidden, and so does ASK without the agent: no RAG status
-        // has arrived yet, so the server's search/LLM capability is unknown.
-        // The rail rebuilds when the first health probe lands (both are
-        // status-driven).
         let mut panels = PanelSet::from_panels(
             drawer,
             editor,
             rail_icons,
             rail_kb,
-            Caps::default().with_agent(ask_agent),
+            Caps::from_agent(ask_agent),
         );
-        // Until the first status lands, the composer says why Ask waits:
-        // the `llm.toml` error, or an AI provider to set up.
+        // Without an agent, the composer says why Ask waits: the `llm.toml`
+        // error, or an AI provider to set up.
         panels.set_ask_unavailable(available.reason);
         if let Some(agent) = available.engine {
             panels.set_ask_vault(vault.clone());
-            panels.set_ask_client(Some(agent));
+            panels.set_ask_engine(Some(agent));
         }
         Self {
             settings,
@@ -191,8 +170,6 @@ impl EditorScreen {
             panels,
             doc_meta: crate::logic::doc_meta::DocMeta::new(vault.clone()),
             update: None,
-            rag_status: crate::rag::RagStatus::Disabled,
-            server_update: None,
             ask,
             session,
             vault,
@@ -205,6 +182,24 @@ impl EditorScreen {
             overlays: OverlayHost::new(),
             wiki_setup_running: false,
             ask_agent,
+        }
+    }
+}
+
+impl EditorScreen {
+    /// Work out again who answers Ask from `llm.toml` as it is now, and
+    /// rebuild the rail when the ASK entry comes or goes (an active view
+    /// stays put when its capability drops: only the rail entry goes).
+    fn refresh_ask(&mut self) {
+        let was = Caps::from_agent(self.ask_agent);
+        self.ask_agent = self.ask.refresh_capability(&mut self.panels);
+        let now = Caps::from_agent(self.ask_agent);
+        if was != now {
+            let (kb, icons) = {
+                let s = self.settings.read().unwrap();
+                (s.key_bindings.clone(), s.icons())
+            };
+            self.panels.rebuild_rail(kb, icons, now);
         }
     }
 }
@@ -697,11 +692,6 @@ impl EditorScreen {
             }
             FooterTarget::Update => {
                 tx.send(AppMessage::Update(UpdateFlow::ShowDialog)).ok();
-            }
-            FooterTarget::ServerUpdate => {
-                if let Some(update) = self.server_update.clone() {
-                    self.present_overlay(Box::new(ActiveDialog::server_update(&update)));
-                }
             }
             FooterTarget::Backlinks => {
                 self.execute_leader_action(
@@ -1471,34 +1461,7 @@ impl EditorScreen {
     /// family. Family events never reach this match.
     async fn handle_owned_message(&mut self, msg: AppMessage, tx: &AppTx) {
         match msg {
-            AppMessage::RagStatus(status) => {
-                let was = Caps::from_status(self.rag_status).with_agent(self.ask_agent);
-                self.rag_status = status;
-                // Who answers Ask is worked out again on every status: the
-                // server's, and `llm.toml` as it is now (an edited file takes
-                // effect here). The reason why Ask cannot answer follows too.
-                self.ask_agent = self
-                    .ask
-                    .refresh_capability(&mut self.panels, self.rag_status)
-                    .await;
-                // Both rail entries are live-status-driven: ASK on whether the
-                // in-app agent or the server can answer questions, SEM on
-                // whether the server can search.
-                // Rebuild the rail when either flips (an active view
-                // stays put when its capability drops — only the rail entry
-                // goes).
-                let now = Caps::from_status(status).with_agent(self.ask_agent);
-                if Caps::changed(was, now).any() {
-                    let (kb, icons) = {
-                        let s = self.settings.read().unwrap();
-                        (s.key_bindings.clone(), s.icons())
-                    };
-                    self.panels.rebuild_rail(kb, icons, now);
-                }
-            }
-            AppMessage::ServerUpdate(latest) => self.server_update = latest,
             AppMessage::Ask(data) => self.ask.handle_data(&mut self.panels, data, tx),
-            AppMessage::Semantic(data) => self.panels.semantic_mut().handle_data(data),
             // Stale completions (for notes we've navigated away from) fall
             // through to the catch-all and are dropped.
             AppMessage::FlashMessage(msg) => {
@@ -1593,19 +1556,14 @@ impl EditorScreen {
                 self.focus_editor();
             }
             AppMessage::OpenDrawerView(view) => {
-                // The rail hides SEM unless the server is reachable for search,
-                // but the leader path (`drawer.semantic`) can still request it —
-                // gate here so every route gets the same answer.
+                // ASK needs the in-app agent (the rail hides its entry
+                // otherwise), but the leader path can still request it. Read
+                // `llm.toml` again first, so a file set up since the screen
+                // opened takes effect, then gate every route the same way.
                 let unavailable = match view {
-                    DrawerView::Semantic => rag_caps::semantic_unavailable_message(
-                        self.rag_status,
-                        crate::rag::rag_configured(&self.settings),
-                    ),
-                    // ASK needs the in-app agent or an LLM-configured server
-                    // (the rail hides its entry otherwise); gate every route
-                    // the same way.
                     DrawerView::Ask => {
-                        availability::ask_unavailable_message(self.rag_status, self.ask_agent)
+                        self.refresh_ask();
+                        availability::ask_unavailable_message(self.ask_agent)
                     }
                     _ => None,
                 };
@@ -1826,9 +1784,10 @@ impl EditorScreen {
 
     /// Ensure the Ask workspace is the editor-area content, for the leader
     /// `a` conversation actions. Ungated: managing an existing thread works
-    /// even when the server can't answer (the composer stays disabled).
+    /// even when nothing can answer (the composer stays disabled).
     fn ensure_ask_workspace(&mut self, tx: &AppTx) {
         if !self.panels.is_showing_ask() {
+            self.refresh_ask();
             self.open_drawer_view(DrawerView::Ask, tx);
         }
     }
@@ -1862,7 +1821,6 @@ impl EditorScreen {
                 let info = crate::logic::preferences::config_info(&self.settings.read().unwrap());
                 self.panels.drawer_set_config_info(info);
             }
-            DrawerView::Semantic => self.panels.semantic_mut().ensure_source(tx),
             DrawerView::Tags => self.panels.tags_mut().refresh(tx),
             DrawerView::Links => self
                 .panels
@@ -1965,8 +1923,8 @@ impl EditorScreen {
     }
 
     /// Switch to the Ask workspace and drop the cursor on the composer (the
-    /// Ask shortcut / leader `a a`). The rail hides the ASK entry when
-    /// neither the in-app agent nor the server can answer questions, so this
+    /// Ask shortcut / leader `a a`). The rail hides the ASK entry when the
+    /// in-app agent is not set up, so this
     /// shortcut is the only remaining way in — hence the gate. The gate only
     /// applies to that enter-from-outside path: when Ask is already showing,
     /// focusing the composer is ungated, matching the sibling `a n`/`a
@@ -1977,9 +1935,8 @@ impl EditorScreen {
             return;
         }
         if !self.panels.is_showing_ask() {
-            if let Some(msg) =
-                availability::ask_unavailable_message(self.rag_status, self.ask_agent)
-            {
+            self.refresh_ask();
+            if let Some(msg) = availability::ask_unavailable_message(self.ask_agent) {
                 tx.send(AppMessage::FlashMessage(msg.into())).ok();
                 return;
             }
@@ -2251,9 +2208,8 @@ impl EditorScreen {
             AskStep::Ingest => {
                 // The word, ready for its argument, in the question box with
                 // the keys, as `a a` leaves it. Nothing is sent.
-                if let Some(msg) =
-                    availability::ask_unavailable_message(self.rag_status, self.ask_agent)
-                {
+                self.refresh_ask();
+                if let Some(msg) = availability::ask_unavailable_message(self.ask_agent) {
                     tx.send(AppMessage::FlashMessage(msg.into())).ok();
                     return;
                 }
@@ -2541,16 +2497,6 @@ impl AppScreen for EditorScreen {
                     .update
                     .as_ref()
                     .map(|u| format!("⬆ {} available", u.latest)),
-                rag: self.rag_status.label().map(str::to_string),
-                // Only replaces a healthy status: offline / unauthorized /
-                // not-configured matter more than a stale update hint.
-                rag_update: matches!(
-                    self.rag_status,
-                    crate::rag::RagStatus::Online { .. } | crate::rag::RagStatus::Syncing { .. }
-                )
-                .then(|| self.server_update.as_ref())
-                .flatten()
-                .map(|u| format!("rag: {}", u.summary())),
             },
         };
         self.footer.render(f, rows[2], theme, &ctx);
@@ -2671,6 +2617,29 @@ mod tests {
         let settings: SharedSettings = Arc::new(RwLock::new(AppSettings::default()));
         let screen = EditorScreen::new(vault.clone(), VaultPath::root(), settings.clone());
         (screen, vault, settings, dir)
+    }
+
+    /// A valid `llm.toml`: a local OpenAI-compatible model, which needs no
+    /// key.
+    const VALID_LLM_TOML: &str =
+        "provider = \"openai\"\nmodel = \"test-model\"\nbase_url = \"http://localhost:0\"\n";
+
+    /// Write `text` as `llm.toml` in `dir` and return its path.
+    fn write_llm_toml(dir: &std::path::Path, text: &str) -> kimun_core::system::SystemPath {
+        let path = crate::test_support::sys(dir.join("llm.toml"));
+        std::fs::write(path.as_path(), text).unwrap();
+        path
+    }
+
+    /// Point `screen`'s settings at a valid `llm.toml`, so the next route
+    /// into Ask finds the in-app agent ready. The file lives in the returned
+    /// folder: keep it for the whole test, and it is removed at the end.
+    #[must_use]
+    fn set_up_agent(screen: &EditorScreen) -> tempfile::TempDir {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = write_llm_toml(dir.path(), VALID_LLM_TOML);
+        screen.settings.write().unwrap().llm_path = Some(path);
+        dir
     }
 
     /// `test_screen` with note `n.md` (text "hi") open in the editor.
@@ -4335,7 +4304,7 @@ mod tests {
     }
 
     /// The `+ask` lint leaf opens the Ask workspace and starts a `Lint wiki`
-    /// turn in command mode; with no client it only opens the workspace.
+    /// turn in command mode; with no engine it only opens the workspace.
     #[tokio::test]
     async fn performing_the_lint_step_starts_a_lint_turn() {
         let (mut screen, _, _, _dir) = test_screen().await;
@@ -4345,19 +4314,13 @@ mod tests {
         assert!(screen.panels.is_showing_ask());
         assert!(
             screen.panels.ask().thread().is_empty(),
-            "no client, no turn"
+            "no engine, no turn"
         );
 
         screen
             .panels
             .ask_mut()
-            .set_client(Some(crate::ask::engine::AskEngine::Server(
-                std::sync::Arc::new(crate::server_client::RagClient::new(
-                    "http://localhost:0".to_string(),
-                    None,
-                    "vault".to_string(),
-                )),
-            )));
+            .set_engine(Some(crate::test_support::placeholder_ask_engine()));
         screen.perform_ask_step(AskStep::Lint, &tx);
         let turn = screen.panels.ask().thread().selected().expect("a turn");
         assert_eq!(turn.question, "Lint wiki");
@@ -4369,9 +4332,7 @@ mod tests {
     #[tokio::test]
     async fn performing_the_ingest_step_fills_the_question_box() {
         let (mut screen, _, _, _dir) = test_screen().await;
-        screen.rag_status = crate::rag::RagStatus::Online {
-            llm_available: true,
-        };
+        let _llm = set_up_agent(&screen);
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         screen.perform_ask_step(AskStep::Ingest, &tx);
         assert!(screen.panels.is_showing_ask());
@@ -4385,9 +4346,7 @@ mod tests {
     #[tokio::test]
     async fn the_ingest_step_focuses_the_question_box_and_keeps_a_draft() {
         let (mut screen, _, _, _dir) = test_screen().await;
-        screen.rag_status = crate::rag::RagStatus::Online {
-            llm_available: true,
-        };
+        let _llm = set_up_agent(&screen);
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         screen.open_drawer_view(DrawerView::Ask, &tx);
         screen
@@ -4410,15 +4369,14 @@ mod tests {
         );
     }
 
-    /// Without a server that can answer, the ingest leaf says so, as `a a`
-    /// does, and fills nothing.
+    /// Without an AI provider, the ingest leaf says so, as `a a` does, and
+    /// fills nothing.
     #[tokio::test]
-    async fn the_ingest_step_without_a_server_flashes_why() {
+    async fn the_ingest_step_without_an_ai_provider_flashes_why() {
         let (mut screen, _, _, _dir) = test_screen().await;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         screen.perform_ask_step(AskStep::Ingest, &tx);
-        let want =
-            availability::ask_unavailable_message(screen.rag_status, screen.ask_agent).unwrap();
+        let want = availability::ASK_NEEDS_PROVIDER;
         assert!(matches!(
             rx.try_recv(),
             Ok(AppMessage::FlashMessage(m)) if m == want
@@ -4426,35 +4384,39 @@ mod tests {
         assert_eq!(screen.panels.ask().composer_value(), "");
     }
 
-    /// With no Ask, the composer says why, and the reason follows the
-    /// server: an AI provider to set up, then a server without a model.
+    /// With no Ask, the composer says why. An `llm.toml` set up after the
+    /// screen opened takes effect on the next route into Ask: a broken file
+    /// gives its error, a valid one turns Ask on and puts ASK on the rail.
     #[tokio::test]
-    async fn the_ask_composer_reason_follows_the_status() {
-        let (mut screen, _, _, _dir) = test_screen().await;
+    async fn the_ask_composer_reason_follows_llm_toml() {
+        let (mut screen, _, _, dir) = test_screen().await;
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         assert_eq!(
             screen.panels.ask().composer_title(),
             availability::ASK_NEEDS_PROVIDER
         );
+        assert!(!screen.panels.rail_shows(DrawerView::Ask));
+
+        let path = write_llm_toml(dir.path(), "provider = \"x\"\nmodel = \"m\"\n");
+        screen.settings.write().unwrap().llm_path = Some(path.clone());
         screen
-            .handle_owned_message(AppMessage::RagStatus(crate::rag::RagStatus::Offline), &tx)
+            .handle_owned_message(AppMessage::OpenDrawerView(DrawerView::Ask), &tx)
             .await;
-        assert_eq!(
-            screen.panels.ask().composer_title(),
-            availability::ASK_NEEDS_PROVIDER
+        let why = screen.panels.ask().composer_title();
+        assert!(why.contains("llm.toml"), "{why}");
+        assert!(
+            !screen.panels.is_showing_ask(),
+            "a broken file opens nothing"
         );
+        assert!(!screen.panels.rail_shows(DrawerView::Ask));
+
+        write_llm_toml(dir.path(), VALID_LLM_TOML);
         screen
-            .handle_owned_message(
-                AppMessage::RagStatus(crate::rag::RagStatus::Online {
-                    llm_available: false,
-                }),
-                &tx,
-            )
+            .handle_owned_message(AppMessage::OpenDrawerView(DrawerView::Ask), &tx)
             .await;
-        assert_eq!(
-            screen.panels.ask().composer_title(),
-            availability::ASK_SERVER_HAS_NO_LLM
-        );
+        assert!(screen.panels.is_showing_ask());
+        assert!(screen.panels.ask().has_engine());
+        assert!(screen.panels.rail_shows(DrawerView::Ask));
     }
 
     /// New while a confirmed card runs is refused with the busy message:
@@ -4504,20 +4466,14 @@ mod tests {
     }
 
     /// A screen in the Ask workspace whose first turn holds an ingest card
-    /// that runs: the card saves `sources/page`. The client never answers.
+    /// that runs: the card saves `sources/page`. The engine never answers.
     async fn screen_with_a_running_ingest_card() -> (EditorScreen, AppTx, u64, VaultPath) {
         use crate::ask::actions::{ActionGroup, ClientStep};
         let (mut screen, _vault, tx, _rx, _dir) = screen_on_note().await;
         std::mem::forget(_dir);
         screen.open_drawer_view(DrawerView::Ask, &tx);
         let panel = screen.panels.ask_mut();
-        panel.set_client(Some(crate::ask::engine::AskEngine::Server(Arc::new(
-            crate::server_client::RagClient::new(
-                "http://localhost:0".to_string(),
-                None,
-                "vault".to_string(),
-            ),
-        ))));
+        panel.set_engine(Some(crate::test_support::placeholder_ask_engine()));
         let thread = panel.thread_mut();
         let id = thread.ask_ingest_start("Ingest https://a.example/x".into());
         let group = ActionGroup::client(
@@ -4704,9 +4660,7 @@ mod tests {
             crate::settings::AppSettings::default(),
         ));
         let mut screen = EditorScreen::new(vault, VaultPath::root(), settings);
-        screen.rag_status = crate::rag::RagStatus::Online {
-            llm_available: true,
-        };
+        let _llm = set_up_agent(&screen);
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
 
         screen
@@ -4783,21 +4737,18 @@ mod tests {
         );
     }
 
-    /// Client presence at the screen seam: with no LLM-capable server there is
-    /// no client, so the resident Ask panel's composer is disabled (never a
+    /// Engine presence at the screen seam: with no AI provider there is
+    /// no engine, so the resident Ask panel's composer is disabled (never a
     /// forever-`Thinking` turn; carry-forward #2).
     #[tokio::test]
-    async fn refresh_ask_capability_disables_without_a_client() {
+    async fn refresh_ask_capability_disables_without_an_engine() {
         let (mut screen, _, _, _dir) = test_screen().await;
 
-        // rag_status is Disabled here → no client → composer disabled.
-        screen
-            .ask
-            .refresh_capability(&mut screen.panels, screen.rag_status)
-            .await;
+        // No `llm.toml` here → no engine → composer disabled.
+        screen.ask.refresh_capability(&mut screen.panels);
         assert!(
-            !screen.panels.ask().has_client(),
-            "the resident Ask panel loses its client without an LLM server"
+            !screen.panels.ask().has_engine(),
+            "the resident Ask panel has no engine without an AI provider"
         );
         assert!(
             screen.panels.ask().has_vault(),
@@ -4838,105 +4789,20 @@ mod tests {
         );
     }
 
-    /// SEM's rail entry is live-status-driven, exactly like ASK: hidden until a
-    /// health probe reports the server reachable for search, shown for a
-    /// semantic-only server (search works, ASK stays hidden), and hidden again
-    /// when the server drops offline.
-    /// A server-reported newer release replaces the RAG status in the footer
-    /// (clickable), and the status returns when the server stops reporting it.
+    /// ASK's rail entry follows `llm.toml`: hidden without an AI provider,
+    /// shown once a valid file is read on a route into Ask.
     #[tokio::test]
-    async fn footer_server_update_replaces_rag_status() {
-        use crate::server_client::sync::ServerUpdate;
+    async fn ask_rail_entry_follows_llm_toml() {
         let (mut screen, _, _, _dir) = test_screen().await;
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        let footer = |screen: &mut EditorScreen| {
-            let mut term =
-                ratatui::Terminal::new(ratatui::backend::TestBackend::new(160, 40)).unwrap();
-            term.draw(|f| screen.render(f)).unwrap();
-            let buf = term.backend().buffer();
-            (0..160u16)
-                .map(|x| buf[(x, 39)].symbol())
-                .collect::<String>()
-        };
-
-        screen
-            .handle_owned_message(
-                AppMessage::RagStatus(crate::rag::RagStatus::Online {
-                    llm_available: false,
-                }),
-                &tx,
-            )
-            .await;
-        screen
-            .handle_owned_message(
-                AppMessage::ServerUpdate(Some(ServerUpdate::Newer("9.9.9".into()))),
-                &tx,
-            )
-            .await;
-        let shown = footer(&mut screen);
-        assert!(shown.contains("rag: server 9.9.9 available"));
-        assert!(
-            !shown.contains("rag: online"),
-            "status is replaced: {shown}"
-        );
-
-        screen
-            .handle_owned_message(AppMessage::ServerUpdate(Some(ServerUpdate::Legacy)), &tx)
-            .await;
-        assert!(footer(&mut screen).contains("rag: server update available"));
-
-        screen
-            .handle_owned_message(AppMessage::ServerUpdate(None), &tx)
-            .await;
-        let cleared = footer(&mut screen);
-        assert!(cleared.contains("rag: online"), "rag status stays");
-        assert!(
-            !cleared.contains("server"),
-            "the whole hint is gone: {cleared}"
-        );
-    }
-
-    #[tokio::test]
-    async fn sem_rail_entry_tracks_search_availability() {
-        let (mut screen, _, _, _dir) = test_screen().await;
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-
-        // Startup: no status yet → SEM (and ASK) hidden.
-        assert!(!screen.panels.rail_shows(DrawerView::Semantic));
         assert!(!screen.panels.rail_shows(DrawerView::Ask));
-
-        // Semantic-only server comes online: SEM appears, ASK stays hidden.
-        screen
-            .handle_owned_message(
-                AppMessage::RagStatus(crate::rag::RagStatus::Online {
-                    llm_available: false,
-                }),
-                &tx,
-            )
-            .await;
-        assert!(screen.panels.rail_shows(DrawerView::Semantic));
-        assert!(!screen.panels.rail_shows(DrawerView::Ask));
-
-        // Server drops offline: SEM disappears too (not driven by config).
-        screen
-            .handle_owned_message(AppMessage::RagStatus(crate::rag::RagStatus::Offline), &tx)
-            .await;
-        assert!(!screen.panels.rail_shows(DrawerView::Semantic));
-
-        // LLM-capable server: both SEM and ASK appear.
-        screen
-            .handle_owned_message(
-                AppMessage::RagStatus(crate::rag::RagStatus::Online {
-                    llm_available: true,
-                }),
-                &tx,
-            )
-            .await;
-        assert!(screen.panels.rail_shows(DrawerView::Semantic));
+        let _llm = set_up_agent(&screen);
+        screen.open_ask_workspace(&tx);
         assert!(screen.panels.rail_shows(DrawerView::Ask));
+        assert!(screen.panels.is_showing_ask());
     }
 
-    /// Leader `a a` (`open_ask_workspace`) gates on `llm_available` only for
+    /// Leader `a a` (`open_ask_workspace`) gates on an AI provider only for
     /// the enter-from-outside path. Once Ask is already showing, the
     /// sibling `a n`/`a y`/`a s`/`a r` actions all work on a degraded
     /// (capability-off) thread, so re-focusing the composer must be
@@ -4946,15 +4812,13 @@ mod tests {
         let (mut screen, _, _, _dir) = test_screen().await;
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
 
-        screen.rag_status = crate::rag::RagStatus::Online {
-            llm_available: true,
-        };
+        let _llm = set_up_agent(&screen);
         screen.open_ask_workspace(&tx);
         assert!(screen.panels.is_showing_ask());
 
         // Capability drops mid-conversation: the thread stays on screen with
         // the composer merely disabled, never evicted.
-        screen.rag_status = crate::rag::RagStatus::Offline;
+        screen.settings.write().unwrap().llm_path = None;
 
         screen.open_ask_workspace(&tx);
         assert!(screen.panels.is_showing_ask(), "still showing Ask");
@@ -5068,33 +4932,6 @@ mod tests {
             shown |= matches!(evt, AppMessage::Update(UpdateFlow::ShowDialog));
         }
         assert!(shown);
-    }
-
-    /// The replaced `rag:` segment is clickable and opens the server-update dialog.
-    #[tokio::test]
-    async fn clicking_server_update_segment_opens_dialog() {
-        let (mut screen, _vault, tx, _rx, _dir) = screen_on_note().await;
-        screen
-            .handle_app_message(
-                AppMessage::RagStatus(crate::rag::RagStatus::Online {
-                    llm_available: false,
-                }),
-                &tx,
-            )
-            .await;
-        screen
-            .handle_app_message(
-                AppMessage::ServerUpdate(Some(crate::server_client::sync::ServerUpdate::Legacy)),
-                &tx,
-            )
-            .await;
-        lay_out(&mut screen);
-        let (col, row) = (0..40u16)
-            .flat_map(|r| (0..120u16).map(move |c| (c, r)))
-            .find(|(c, r)| screen.footer.target_at(*c, *r) == Some(FooterTarget::ServerUpdate))
-            .expect("server update segment laid out");
-        screen.handle_input(&press_at(col, row), &tx);
-        assert!(screen.overlays.is_open(), "dialog presented");
     }
 
     /// `N backlinks` in the footer opens LINKS on its backlinks tab.

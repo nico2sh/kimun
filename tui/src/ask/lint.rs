@@ -1,9 +1,8 @@
 //! The lint run of an Ask question.
 //!
 //! A lint turn runs `wiki check` in the app and sends its report with a
-//! fixed question. `capped()` on the report applies the limits. The server
-//! never reads the vault. This module has no GUI or terminal code. Core reads
-//! every file.
+//! fixed question. `capped()` on the report applies the limits. This module
+//! has no GUI or terminal code. Core reads every file.
 
 use std::fmt;
 use std::time::Duration;
@@ -19,10 +18,9 @@ pub use crate::agent::context::{LintFinding, LintReport, RuleCount};
 pub const LINT_LIMIT: Duration = Duration::from_secs(30);
 /// The question the user sees for a lint turn started from the leader menu.
 pub const LINT_TITLE: &str = "Lint wiki";
-/// The question text the Ask engine (the in-app agent or the server) gets
-/// for a lint turn. Its last sentence covers a server too old to read the
-/// lint report; the agent always gets the report.
-pub const LINT_QUESTION: &str = "Lint this wiki using the lint report that came with this request. Say what it found, grouped by rule. If you received no lint report, say that the server cannot lint.";
+/// The question text the in-app agent gets for a lint turn, with the lint
+/// report.
+pub const LINT_QUESTION: &str = "Lint this wiki using the lint report that came with this request. Say what it found, grouped by rule.";
 
 /// How many notes one lint turn links for review.
 const MAX_REVIEW: usize = 10;
@@ -257,7 +255,7 @@ mod tests {
     fn the_lint_question_is_pinned_and_offers_no_fixes() {
         assert_eq!(
             LINT_QUESTION,
-            "Lint this wiki using the lint report that came with this request. Say what it found, grouped by rule. If you received no lint report, say that the server cannot lint."
+            "Lint this wiki using the lint report that came with this request. Say what it found, grouped by rule."
         );
         assert!(!LINT_QUESTION.contains("propose"));
         assert!(!LINT_QUESTION.contains("fix"));

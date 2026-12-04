@@ -72,17 +72,6 @@ kimun workspace use work
 
 See [Workspaces](@/getting-started/workspaces.md).
 
-## Kimün server
-
-```sh
-kimun server use http://localhost:7573    # save the address
-kimun server use <url> --token SECRET     # save the address and a token
-kimun server use --off                    # remove the address and the token
-kimun server status                       # show the state and the next step
-```
-
-Without `--token`, a changed address clears the saved token. See [Semantic search and Ask](@/using-kimun/server.md).
-
 ## AI provider
 
 ```sh
@@ -93,7 +82,7 @@ kimun llm key                                        # type the API key at a hid
 echo "$KEY" | kimun llm key                          # read the key from standard input
 ```
 
-The providers are `anthropic`, `openai`, `gemini`, `mistral` and `openrouter`. `--base-url` works with `openai` only. `kimun llm set` keeps a key that is already in the file. When `kimun llm key` does not run in a terminal, it reads one line from standard input. An empty key removes the key from the file. No command shows the key. See [Ask without a server](@/using-kimun/ai.md#ask-without-a-server).
+The providers are `anthropic`, `openai`, `gemini`, `mistral` and `openrouter`. `--base-url` works with `openai` only. If the provider stays the same, `kimun llm set` keeps a key that is already in the file. If you change the provider, it removes the old key, so that key never goes to the new provider. When `kimun llm key` does not run in a terminal, it reads one line from standard input. An empty key removes the key from the file. No command shows the key. See [Set an AI provider](@/using-kimun/ai.md#set-an-ai-provider).
 
 ## Wiki
 

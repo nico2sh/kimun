@@ -878,49 +878,6 @@ fn without_a_repository_there_is_no_segment_and_g_s_says_so(cx: &mut TestAppCont
     });
 }
 
-// ── the server's update notice ───────────────────────────────────────────
-
-/// The server reporting a newer release of itself: one toast per news.
-#[gpui_kit::test]
-fn a_newer_server_release_is_toasted_once(cx: &mut TestAppContext) {
-    use kimun_notes::server_client::sync::ServerUpdate;
-    let rt = runtime();
-    let _guard = rt.enter();
-    let (_v, started) = started_on(cx, &rt, &[("a.md", "alpha")], "a.md");
-    let toasts = |cx: &TestAppContext| {
-        flashes(&started, cx)
-            .into_iter()
-            .filter(|t| t.contains("Kimün server"))
-            .collect::<Vec<_>>()
-    };
-    send(
-        &started,
-        AppMessage::ServerUpdate(Some(ServerUpdate::Newer("9.9.9".into()))),
-        cx,
-    );
-    cx.run_until_parked();
-    assert_eq!(
-        toasts(cx),
-        ["Kimün server 9.9.9 is available. Update it the way you installed it."]
-    );
-    // The same news again: nothing new.
-    send(
-        &started,
-        AppMessage::ServerUpdate(Some(ServerUpdate::Newer("9.9.9".into()))),
-        cx,
-    );
-    // Gone, then back: the news is news again.
-    send(&started, AppMessage::ServerUpdate(None), cx);
-    send(
-        &started,
-        AppMessage::ServerUpdate(Some(ServerUpdate::Legacy)),
-        cx,
-    );
-    cx.run_until_parked();
-    assert_eq!(toasts(cx).len(), 2);
-    assert!(toasts(cx)[1].starts_with("A newer Kimün server is available"));
-}
-
 /// A window that closes while the app stays in the dock waits for the layout's last
 /// write: the window opened next reads the config file and must find it.
 #[gpui_kit::test]

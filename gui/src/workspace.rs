@@ -105,18 +105,12 @@
 //! re-sorts FILES in place, or rewrites FIND's or the browser's query order
 //! ([`sort`]). Changes apply live; nothing is saved.
 //!
-//! **The kimün server and SEM (M7c G9).** With a server configured, the
-//! window runs the TUI's background sync and follows the status it reports
-//! ([`server`]): the rail offers SEM while the server can search, and the
-//! Footer says how the server is. SEM is the semantic search view
-//! ([`semantic`]).
-//!
 //! **Ask (M7c G10a/b, ADR-0053).** The view ASK, in a slot like any
 //! other (right by default): the Thread with the selected turn's sources
 //! and the Source reader expanding in place ([`ask`], [`ask_sources`]).
 //! It never replaces the editor, so the open note stays open beside it;
-//! the rail offers ASK while the server can answer, and its placement is
-//! persisted like every view's.
+//! the rail offers ASK while an AI provider is set up (`llm.toml`), and its
+//! placement is persisted like every view's.
 //!
 //! **The setup assistant (M8c).** With no workspace configured, and from
 //! the leader / palette (`guided setup`), the window shows the setup
@@ -127,7 +121,7 @@
 //! **Preferences (M9b).** `OpenPreferences` (F4, Ctrl+,), leader `v p` and
 //! the palette show Preferences in place of the Panels ([`preferences`]),
 //! the same takeover as the setup assistant. A saved draft applies at once;
-//! only a new server address or editor engine enters the vault again.
+//! only a new AI provider or editor engine enters the vault again.
 //! Workspaces (M9b-2) are managed there, each change written as it is made;
 //! a vault that opens with names differing only by case (`IndexOutcome::Conflict`)
 //! stays read-only and brings Preferences up on Workspaces with the vault's
@@ -206,11 +200,10 @@ use kimun_notes::logic::leader_route::AskStep;
 use kimun_notes::logic::list::ListRow as _;
 use kimun_notes::logic::message::{AppMessage, AppTx, FileOp};
 use kimun_notes::logic::nav::{DrawerView, LinksTab};
-use kimun_notes::logic::rag_caps::Caps;
 use kimun_notes::logic::session::{NoteSession, SaveCompleted};
 use kimun_notes::logic::startup::IndexOutcome;
 use kimun_notes::logic::view_registry;
-use kimun_notes::rag::RagStatus;
+use kimun_notes::logic::view_registry::Caps;
 use kimun_notes::settings::themes::Theme;
 use kimun_notes::settings::{AppSettings, SharedSettings};
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -227,7 +220,6 @@ use crate::shell_tree;
 use crate::startup::{self, EmptyState, FirstNote, Start, VaultStart};
 use crate::status_row::{self, DocFacts, Status};
 use crate::theme;
-use kimun_notes::logic::task_slot::TaskSlot;
 
 #[cfg(test)]
 pub(crate) use chrome::FACET_ICON;
@@ -396,7 +388,6 @@ pub(crate) fn rail_icon(view: DrawerView) -> gpui_kit::assets::IconName {
     match view {
         DrawerView::Files => IconName::Folder,
         DrawerView::Find => IconName::Search,
-        DrawerView::Semantic => IconName::Sparkles,
         DrawerView::Ask => IconName::MessageCircleQuestionMark,
         DrawerView::Tags => IconName::Tag,
         DrawerView::Links => IconName::Link,
@@ -545,27 +536,12 @@ pub(crate) struct Workspace {
     /// The FIND and TAGS views, when the window has a vault.
     pub(crate) find: Option<Entity<find::FindView>>,
     pub(crate) tags: Option<Entity<tags::TagsView>>,
-    /// The SEM view, when the window has a vault ([`semantic`]).
-    pub(crate) semantic: Option<Entity<semantic::SemanticView>>,
     _views_events: Vec<Subscription>,
-    /// What the kimün server last reported (`Disabled`: none configured,
-    /// or no report yet), and what it can do then ([`server`]).
-    rag_status: RagStatus,
-    /// The newer server release the server last reported, so the same news
-    /// is told once.
-    server_update: Option<kimun_notes::server_client::sync::ServerUpdate>,
-    /// The server's update: how it is managed here, and the work under way
-    /// ([`server`]).
-    pub(crate) server_host: server::ServerHost,
     /// What Preferences shows about the installed terminal app, and the
     /// lookup under way ([`terminal_app`]).
     terminal_app: terminal_app::TerminalAppHost,
-    /// The vault the running server sync belongs to; `server_update` is
-    /// forgotten only when this changes.
-    rag_sync_root: Option<std::path::PathBuf>,
-    rag_caps: Caps,
-    /// The server sync, while one runs: at most one.
-    rag_sync: TaskSlot,
+    /// Which gated views the rail offers now (ASK with an AI provider).
+    caps: Caps,
     /// The link lookup under way (a newer follow replaces it).
     following: Option<Task<()>>,
     /// Hands URLs, images and attachments to the system's default program.
@@ -696,18 +672,17 @@ pub(crate) struct Workspace {
     pub(crate) ask_sources: Option<Entity<ask_sources::SourcesView>>,
     /// Which turn the sources part mirrors: the one record of it.
     ask_flow: AskFlow,
-    /// The Thread's client being built (a newer status replaces it).
-    ask_client_task: Option<Task<()>>,
     /// The free path for a saved answer being found.
     ask_saving: Option<Task<()>>,
-    /// The client the Thread gets whenever the status says the server can
-    /// answer (tests: a stub transport), instead of the configured one.
+    /// The engine the Thread gets on every `refresh_ask` that finds a valid
+    /// `llm.toml` (tests: an agent over a scripted model), instead of the
+    /// one the file sets up.
     #[cfg(test)]
-    pub(crate) ask_test_client: Option<Arc<kimun_notes::server_client::RagClient>>,
+    pub(crate) ask_test_engine: Option<kimun_notes::ask::engine::AskEngine>,
     /// What `llm.toml` said about the in-app agent at the last
-    /// `availability::resolve` (the vault opening, then each server status
-    /// change): a ready agent keeps ASK on whatever the server's status; a
-    /// broken file keeps it off with the file's error.
+    /// `availability::resolve` (the vault opening, then each route into
+    /// Ask and each window activation): a ready agent turns ASK on; a broken
+    /// file keeps it off with the file's error.
     ask_agent: kimun_notes::ask::availability::AgentState,
     /// The vault change under way ([`reopen`]): the open note's flush, then
     /// the new vault being opened. It holds the note like a file operation.
@@ -891,15 +866,9 @@ impl Workspace {
             outline: None,
             find: None,
             tags: None,
-            semantic: None,
             _views_events: Vec::new(),
-            rag_status: RagStatus::Disabled,
-            server_update: None,
-            server_host: server::ServerHost::new(server::default_backend()),
             terminal_app: terminal_app::TerminalAppHost::new(terminal_app::default_lookup()),
-            rag_sync_root: None,
-            rag_caps: Caps::default(),
-            rag_sync: TaskSlot::default(),
+            caps: Caps::default(),
             following: None,
             opener: follow::system_opener(),
             _editor_watch: editor_watch,
@@ -954,10 +923,9 @@ impl Workspace {
             _ask_events: None,
             ask_sources: None,
             ask_flow: AskFlow::new(),
-            ask_client_task: None,
             ask_saving: None,
             #[cfg(test)]
-            ask_test_client: None,
+            ask_test_engine: None,
             ask_agent: Default::default(),
             reopening: None,
             reopen_again: false,
@@ -1134,10 +1102,8 @@ impl Workspace {
             self.start_outline(tx.clone(), window, cx);
             self.start_find(vault.clone(), tx.clone(), window, cx);
             self.start_tags(vault.clone(), tx.clone(), window, cx);
-            self.start_semantic(vault.clone(), settings.clone(), tx.clone(), window, cx);
             self.start_ask(vault.clone(), tx.clone(), window, cx);
             self.start_ask_sources(vault.clone(), tx.clone(), window, cx);
-            self.start_rag_sync(vault.clone(), &settings, tx.clone());
             self.status.indexing = true;
             let restore = first == FirstNote::Restore;
             self.restore_pending = restore;
@@ -1380,13 +1346,8 @@ impl Workspace {
             // Results addressed to an open modal: the properties dialog's
             // (path-guarded); every other one is stale.
             AppMessage::OverlayData(data) => self.properties_data(data, cx),
-            // The server sync's report ([`server`]).
-            AppMessage::RagStatus(status) => self.on_rag_status(status, cx),
             // An answer for the Thread ([`ask`]).
             AppMessage::Ask(data) => self.ask_data(data, cx),
-            // The server's own update notice (the TUI's footer hint): no
-            // surface here ([`server`]).
-            AppMessage::ServerUpdate(update) => self.on_server_update(update, cx),
             // The configured workspace may have changed (the TUI rebuilds
             // the vault on these): enter it again ([`reopen`]).
             AppMessage::OnboardingFinished | AppMessage::PreferencesSaved => self.reopen(cx),
@@ -1653,7 +1614,6 @@ impl Workspace {
         self.refresh_outline(cx);
         self.refresh_find(cx);
         self.refresh_tags(cx);
-        self.refresh_semantic(cx);
     }
 
     /// Apply what the views' loads delivered.
@@ -1670,10 +1630,6 @@ impl Workspace {
         }
         if let Some(tags) = self.tags.as_ref() {
             let list = tags.read(cx).list.clone();
-            list.update(cx, |list, cx| list.poll(cx));
-        }
-        if let Some(semantic) = self.semantic.as_ref() {
-            let list = semantic.read(cx).list.clone();
             list.update(cx, |list, cx| list.poll(cx));
         }
     }
@@ -1906,7 +1862,6 @@ impl Workspace {
             DrawerView::Outline => self.outline.as_ref().map(|v| v.read(cx).focus_handle(cx)),
             DrawerView::Find => self.find.as_ref().map(|v| v.read(cx).focus_handle(cx)),
             DrawerView::Tags => self.tags.as_ref().map(|v| v.read(cx).focus_handle(cx)),
-            DrawerView::Semantic => self.semantic.as_ref().map(|v| v.read(cx).focus_handle(cx)),
             DrawerView::Ask => self.ask.as_ref().map(|v| v.read(cx).focus_handle(cx)),
             DrawerView::Config => Some(self.config.read(cx).focus_handle(cx)),
         };
@@ -3034,10 +2989,10 @@ impl Workspace {
         true
     }
 
-    /// The views the rail offers now: SEM only while the server can
-    /// search ([`shell_layout::rail_views`]).
+    /// The views the rail offers now: ASK only while an AI provider is set
+    /// up ([`shell_layout::rail_views`]).
     pub(crate) fn rail_views(&self) -> &'static [DrawerView] {
-        shell_layout::rail_views(self.rag_caps)
+        shell_layout::rail_views(self.caps)
     }
 
     /// The view under the rail's keyboard cursor.
@@ -4030,8 +3985,6 @@ mod route;
 mod row_menu;
 mod saved_searches;
 mod search;
-mod semantic;
-mod server;
 mod session;
 mod sort;
 mod switcher;
@@ -4173,8 +4126,6 @@ mod row_menu_tests;
 mod saved_searches_tests;
 #[cfg(test)]
 mod search_tests;
-#[cfg(test)]
-mod semantic_tests;
 #[cfg(test)]
 mod session_tests;
 #[cfg(test)]

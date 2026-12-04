@@ -1158,15 +1158,13 @@ async fn the_fallback_returns_no_proposals() {
 
 #[test]
 fn citation_markers_are_stripped_from_history() {
+    let strip = crate::agent::citations::strip;
     assert_eq!(
-        strip_citation_markers("We moved [1] and then [2][3]. See [the doc](x) and [1](y) [note]."),
+        strip("We moved [1] and then [2][3]. See [the doc](x) and [1](y) [note]."),
         "We moved and then. See [the doc](x) and [1](y) [note]."
     );
-    assert_eq!(strip_citation_markers("no markers"), "no markers");
-    assert_eq!(
-        strip_citation_markers("[12] start, [] and [a1]"),
-        " start, [] and [a1]"
-    );
+    assert_eq!(strip("no markers"), "no markers");
+    assert_eq!(strip("[12] start, [] and [a1]"), "start, [] and [a1]");
 }
 
 #[tokio::test]

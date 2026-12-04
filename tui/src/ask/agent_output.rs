@@ -5,8 +5,7 @@
 use crate::agent::llm::Usage;
 use crate::agent::proposal::{self, Proposal};
 use crate::agent::sources::AgentSource;
-use crate::server_client::ProposedAction;
-use crate::server_client::dto::{RegroupFolderWire, RegroupParentWire};
+use crate::ask::proposed_action::{ProposedAction, RegroupFolderWire, RegroupParentWire};
 
 use super::AskSource;
 use super::actions::CardProposal;
@@ -33,9 +32,9 @@ pub fn ask_source(s: AgentSource) -> AskSource {
     }
 }
 
-/// A proposal of the agent as the action cards read it. A kind the server
-/// knows goes into its wire form, with the regroup `description` in the
-/// server's `summary` field. A cite and a log entry are agent-only kinds.
+/// A proposal of the agent as the action cards read it. Most kinds go into a
+/// [`ProposedAction`], with the regroup `description` in its `summary`
+/// field. A cite and a log entry have card kinds of their own.
 pub fn proposed_action(p: Proposal) -> CardProposal {
     let wire = match p {
         Proposal::CreateNote { path, text } => ProposedAction::CreateNote { path, text },
@@ -120,51 +119,93 @@ mod tests {
     }
 
     #[test]
-    fn every_server_kind_maps_to_the_same_wire_form() {
-        let all = vec![
-            Proposal::CreateNote {
-                path: "n".into(),
-                text: "t".into(),
-            },
-            Proposal::AppendNote {
-                path: "n".into(),
-                text: "t".into(),
-            },
-            Proposal::RenameNote {
-                from: "a".into(),
-                to: "b".into(),
-            },
-            Proposal::SetProperty {
-                path: "n".into(),
-                key: "k".into(),
-                value: "v".into(),
-            },
-            Proposal::RemoveProperty {
-                path: "n".into(),
-                key: "k".into(),
-            },
-            Proposal::ReviseNote {
-                path: "n".into(),
-                old: "o".into(),
-                new: "w".into(),
-            },
-            Proposal::StampSources,
-            Proposal::AddToList {
-                path: "n".into(),
-                key: "k".into(),
-                item: "i".into(),
-            },
+    fn every_shared_kind_maps_to_the_same_card_form() {
+        let pairs = vec![
+            (
+                Proposal::CreateNote {
+                    path: "n".into(),
+                    text: "t".into(),
+                },
+                ProposedAction::CreateNote {
+                    path: "n".into(),
+                    text: "t".into(),
+                },
+            ),
+            (
+                Proposal::AppendNote {
+                    path: "n".into(),
+                    text: "t".into(),
+                },
+                ProposedAction::AppendNote {
+                    path: "n".into(),
+                    text: "t".into(),
+                },
+            ),
+            (
+                Proposal::RenameNote {
+                    from: "a".into(),
+                    to: "b".into(),
+                },
+                ProposedAction::RenameNote {
+                    from: "a".into(),
+                    to: "b".into(),
+                },
+            ),
+            (
+                Proposal::SetProperty {
+                    path: "n".into(),
+                    key: "k".into(),
+                    value: "v".into(),
+                },
+                ProposedAction::SetProperty {
+                    path: "n".into(),
+                    key: "k".into(),
+                    value: "v".into(),
+                },
+            ),
+            (
+                Proposal::RemoveProperty {
+                    path: "n".into(),
+                    key: "k".into(),
+                },
+                ProposedAction::RemoveProperty {
+                    path: "n".into(),
+                    key: "k".into(),
+                },
+            ),
+            (
+                Proposal::ReviseNote {
+                    path: "n".into(),
+                    old: "o".into(),
+                    new: "w".into(),
+                },
+                ProposedAction::ReviseNote {
+                    path: "n".into(),
+                    old: "o".into(),
+                    new: "w".into(),
+                },
+            ),
+            (Proposal::StampSources, ProposedAction::StampSources),
+            (
+                Proposal::AddToList {
+                    path: "n".into(),
+                    key: "k".into(),
+                    item: "i".into(),
+                },
+                ProposedAction::AddToList {
+                    path: "n".into(),
+                    key: "k".into(),
+                    item: "i".into(),
+                },
+            ),
         ];
-        for p in all {
-            // The same JSON read by the cards' parser is the expected value.
-            let json = serde_json::to_value(&p).unwrap();
-            let expected: ProposedAction = serde_json::from_value(json).unwrap();
+        for (p, expected) in pairs {
             assert_eq!(proposed_action(p), CardProposal::Wire(expected));
         }
     }
 
     #[test]
-    fn a_regroup_description_becomes_the_wire_summary() {
+    fn a_regroup_description_becomes_the_card_summary() {
         let p = Proposal::Regroup {
             folders: vec![proposal::RegroupFolderWire {
                 folder: "wiki/g".into(),

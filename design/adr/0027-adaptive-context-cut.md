@@ -4,7 +4,7 @@ Date: 2026-07-16
 
 ## Status
 
-Accepted — scope amended by design/adr/0029: the cut now governs both query
+Superseded by design/adr/0071. It was: Accepted — scope amended by design/adr/0029: the cut now governs both query
 surfaces on both reranker paths, and `fixed` joined as a third strategy.
 
 ## Context
@@ -91,3 +91,7 @@ list. (Superseded by design/adr/0029 — the cut now governs both.)
   distributions can validate or move them.
 - An all-garbage pool still keeps the top of its range (score-range) — the
   cut is purely relative; there is deliberately no absolute quality floor.
+
+## Amendment, 2026-12-03: superseded
+
+The Kimün server was removed, and its answer path with it. The agent loop in the app bounds its context with hard caps (design/adr/0071).

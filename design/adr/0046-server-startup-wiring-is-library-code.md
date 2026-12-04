@@ -4,7 +4,7 @@ Date: 2026-09-09
 
 ## Status
 
-Accepted
+Superseded by design/adr/0071. It was: Accepted
 
 ## Context
 
@@ -75,3 +75,7 @@ but the loop body had grown to carry everything else too.
 - The web UI's per-page re-derivation of unconfigured / semantic-only from
   the raw `rag` field is unchanged; one capability answer on `AppState`
   is a separate decision.
+
+## Amendment, 2026-12-03: superseded
+
+The Kimün server crate was removed, and its startup wiring with it. Nothing replaces it.

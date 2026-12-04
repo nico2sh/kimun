@@ -454,6 +454,51 @@ impl ContentChunk {
     pub fn get_text(&self) -> &str {
         &self.text
     }
+
+    /// Whether the chunk is in the section `wanted` that a caller wrote. The
+    /// match ignores case, surrounding spaces and leading `#` marks. A bare
+    /// heading name matches that heading at any depth of the chunk's path. A
+    /// path such as `A > B` matches a chunk whose path starts with those
+    /// headings, so the subsections of `B` come with it. The parts of a path
+    /// are split as [`section_path_parts`] splits them. The agent's `read`
+    /// and the MCP `get_chunks` both use this rule.
+    pub fn is_in_section(&self, wanted: &str) -> bool {
+        let headings: Vec<String> = self.breadcrumb_parts().map(section_part_key).collect();
+        // A heading that holds a separator itself, such as `A > B`.
+        let whole = section_part_key(wanted);
+        if !whole.is_empty() && headings.contains(&whole) {
+            return true;
+        }
+        match section_path_parts(wanted).as_slice() {
+            [] => false,
+            [name] => headings.contains(name),
+            path => headings.starts_with(path),
+        }
+    }
+}
+
+/// Whether `c` splits the parts of a section path a caller wrote: `>` as the
+/// MCP listing prints paths, `›` as the agent prints them, and
+/// [`BREADCRUMB_SEP`]. Never `/`: a heading can hold one (`Q3/Q4 plan`).
+fn is_section_separator(c: char) -> bool {
+    c == '>' || c == '\u{203a}' || BREADCRUMB_SEP.contains(c)
+}
+
+/// One heading of a section path in match form: trimmed, without leading
+/// `#` marks, lowercased.
+fn section_part_key(part: &str) -> String {
+    part.trim().trim_start_matches('#').trim().to_lowercase()
+}
+
+/// The headings of a section path a caller wrote, in match form (trimmed,
+/// without leading `#` marks, lowercased), empty parts left out. Two paths
+/// with the same parts name the same section.
+pub fn section_path_parts(wanted: &str) -> Vec<String> {
+    wanted
+        .split(is_section_separator)
+        .map(section_part_key)
+        .filter(|p| !p.is_empty())
+        .collect()
 }
 
 /// Classification of a link found in a note.
@@ -558,5 +603,54 @@ impl NoteLink {
             text: alt_text.as_ref().to_string(),
             raw_link: raw_link.as_ref().to_string(),
         }
+    }
+}
+
+#[cfg(test)]
+mod section_tests {
+    use super::*;
+
+    fn chunk(headings: &[&str]) -> ContentChunk {
+        ContentChunk {
+            breadcrumb: headings.join(BREADCRUMB_SEP),
+            text: "text".to_string(),
+        }
+    }
+
+    #[test]
+    fn a_bare_name_matches_a_heading_at_any_depth() {
+        let alpha = chunk(&["Title", "Alpha"]);
+        assert!(alpha.is_in_section("Title"));
+        assert!(alpha.is_in_section("  aLPHA "));
+        assert!(alpha.is_in_section("## Alpha"));
+        assert!(!alpha.is_in_section("Beta"));
+        assert!(!alpha.is_in_section(""));
+    }
+
+    #[test]
+    fn a_path_matches_from_the_top_and_takes_the_subsections() {
+        let child = chunk(&["Title", "Alpha", "Alpha child"]);
+        assert!(child.is_in_section("Title > Alpha"));
+        assert!(child.is_in_section("title>ALPHA>alpha child"));
+        assert!(child.is_in_section("Title \u{203a} Alpha"));
+        assert!(!child.is_in_section("Alpha > Alpha child"));
+        assert!(!child.is_in_section("Title > Beta"));
+    }
+
+    #[test]
+    fn a_heading_that_holds_a_separator_matches_whole() {
+        let odd = chunk(&["Title", "A > B"]);
+        assert!(odd.is_in_section("a > b"));
+        let slash = chunk(&["Q3/Q4 plan"]);
+        assert!(slash.is_in_section("q3/q4 plan"));
+    }
+
+    #[test]
+    fn section_path_parts_ignore_the_separator_spelling() {
+        assert_eq!(
+            section_path_parts("# Title \u{203a} Alpha"),
+            section_path_parts("title>alpha")
+        );
+        assert!(section_path_parts(" > ").is_empty());
     }
 }

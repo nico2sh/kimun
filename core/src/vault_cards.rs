@@ -28,9 +28,10 @@ impl NoteVault {
     /// `.kimun/cards/<note path>.json` and indexes it with the note.
     ///
     /// The checks, in order: card writing must be on in
-    /// `.kimun/retrieval.toml` ([`CardError::Disabled`]); the path must be a
-    /// note outside the wiki folder, because a wiki page carries its card in
-    /// its frontmatter ([`CardError::Invalid`]); the note must exist
+    /// `.kimun/retrieval.toml` ([`CardError::Disabled`]); the path must not
+    /// be a wiki page, because a wiki page carries its card in its
+    /// frontmatter ([`CardError::Invalid`]). Other notes in the wiki folder,
+    /// such as sources, take a card file; the note must exist
     /// ([`CardError::NoSuchNote`]); `source_hash` must be the note's current
     /// [`note_source_hash`](Self::note_source_hash) ([`CardError::Stale`]);
     /// and the card must fit the schema ([`CardError::Invalid`]). Keywords
@@ -125,4 +126,34 @@ impl NoteVault {
             },
         )
     }
+}
+
+impl NoteVault {
+    /// The card summary a note shows, on one line (every run of whitespace
+    /// as one space). It is the summary of the note's current card file. A
+    /// stale card counts as no card, so the agent writes a new one. A wiki
+    /// page has no card file: its card is its frontmatter, so it shows its
+    /// `description` property. Any other note shows `None`, even with a
+    /// `description`. A read that fails counts as no card, so a caller falls
+    /// back to the note's own text.
+    pub async fn card_summary(&self, path: &VaultPath) -> Option<String> {
+        match self.card_status(path).await {
+            Ok(CardStatus::Current(card)) => return Some(one_line(&card.card.summary)),
+            Ok(_) => {}
+            Err(e) => log::debug!("card of {path} unreadable: {e}"),
+        }
+        if !self.index.is_wiki_page(path) {
+            return None;
+        }
+        let Ok(Some(Some(summary))) = self.get_property(path, "description").await else {
+            return None;
+        };
+        let summary = one_line(&summary.to_string());
+        (!summary.is_empty()).then_some(summary)
+    }
+}
+
+/// `text` on one line, every run of whitespace as one space.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }

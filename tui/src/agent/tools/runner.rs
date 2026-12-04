@@ -6,7 +6,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use chrono::NaiveDate;
 use kimun_core::error::VaultError;
 use kimun_core::nfs::VaultPath;
-use kimun_core::note::{BREADCRUMB_SEP, LinkType, NoteTarget, text_below_frontmatter};
+use kimun_core::note::{
+    BREADCRUMB_SEP, LinkType, NoteTarget, section_path_parts, text_below_frontmatter,
+};
 use kimun_core::{Card, CardError, CardStamp, DateFilter, DateSource, LinkResolution, NoteVault};
 
 use super::*;
@@ -85,24 +87,6 @@ fn breadcrumb_text(breadcrumb: &str) -> String {
         .filter(|p| !p.is_empty())
         .collect::<Vec<_>>()
         .join(" \u{203a} ")
-}
-
-/// Separators between the parts of a breadcrumb: the one core joins them
-/// with, ` › ` as the model sees them, and `>`. Never `/`: a heading can hold
-/// one (`Q3/Q4 plan`).
-fn breadcrumb_parts(text: &str) -> Vec<String> {
-    text.split(|c: char| BREADCRUMB_SEP.contains(c) || c == '\u{203a}' || c == '>')
-        .map(|p| p.trim().trim_start_matches('#').trim().to_lowercase())
-        .filter(|p| !p.is_empty())
-        .collect()
-}
-
-/// A section matches by its whole heading path or by the last part of it,
-/// ignoring case.
-fn section_matches(breadcrumb: &str, wanted: &str) -> bool {
-    let have = breadcrumb_parts(breadcrumb);
-    let wanted = breadcrumb_parts(wanted);
-    !wanted.is_empty() && (have == wanted || (wanted.len() == 1 && have.last() == wanted.last()))
 }
 
 /// A vault error as the model reads it.
@@ -188,27 +172,6 @@ fn weak_flag_applies(query_count: usize) -> bool {
 /// is not weak or the flag says nothing (`weak_flag_applies`).
 pub fn weak_line(weak: bool, query_count: usize) -> Option<&'static str> {
     (weak && weak_flag_applies(query_count)).then_some("weak: true")
-}
-
-/// A note's card summary on one line: its card file's summary, or the
-/// `description` frontmatter property (a wiki page's card, which has no card
-/// file). `None` when it has neither. A read that fails counts as no card,
-/// so a caller falls back to the note's own text. A stale card (the note
-/// changed after the card was written) counts as no card, so the agent
-/// writes a new one.
-pub async fn card_summary(vault: &NoteVault, path: &VaultPath) -> Option<String> {
-    match vault.card_status(path).await {
-        Ok(kimun_core::CardStatus::Current(card)) => {
-            return Some(collapse_whitespace(&card.card.summary));
-        }
-        Ok(_) => {}
-        Err(e) => tracing::debug!("card of {path} unreadable: {e}"),
-    }
-    let Ok(Some(Some(summary))) = vault.get_property(path, "description").await else {
-        return None;
-    };
-    let summary = collapse_whitespace(&summary.to_string());
-    (!summary.is_empty()).then_some(summary)
 }
 
 /// What the model reads when a card write is refused. The agent and the MCP
@@ -374,7 +337,7 @@ impl<'a> ToolRunner<'a> {
     /// The `already read above` result when this read was served before.
     fn already_read(&self, path: &str, section: Option<&str>) -> Option<ToolOutput> {
         let key = note_path(path).to_string();
-        let section = section.map(|s| breadcrumb_parts(s).join(" > "));
+        let section = section.map(|s| section_path_parts(s).join(" > "));
         let served = self.read_whole.contains(&key) || self.reads_served.contains(&(key, section));
         served.then(|| {
             ToolOutput::plain(
@@ -539,11 +502,11 @@ impl<'a> ToolRunner<'a> {
         }
     }
 
-    /// What a search hit shows of a note: its card summary, a `description`
-    /// frontmatter property (a wiki page's card), or the start of its text.
-    /// The flag is `true` when the text is a card.
+    /// What a search hit shows of a note: its card summary (core's
+    /// [`NoteVault::card_summary`]), or the start of its text. The flag is
+    /// `true` when the text is a card.
     async fn hit_excerpt(&self, path: &VaultPath) -> (String, bool) {
-        if let Some(summary) = card_summary(self.vault, path).await {
+        if let Some(summary) = self.vault.card_summary(path).await {
             return (summary, true);
         }
         let Ok(text) = self.vault.get_note_text(path).await else {
@@ -567,7 +530,7 @@ impl<'a> ToolRunner<'a> {
         let chunks = note.get_content_chunks();
         let chosen: Vec<_> = chunks
             .iter()
-            .filter(|c| section.is_none_or(|s| section_matches(&c.breadcrumb, s)))
+            .filter(|c| section.is_none_or(|s| c.is_in_section(s)))
             .filter(|c| !c.text.trim().is_empty())
             .collect();
         if chosen.is_empty() {
@@ -629,7 +592,7 @@ impl<'a> ToolRunner<'a> {
             self.read_whole.insert(key.clone());
         }
         self.reads_served
-            .insert((key, section.map(|s| breadcrumb_parts(s).join(" > "))));
+            .insert((key, section.map(|s| section_path_parts(s).join(" > "))));
         ToolOutput {
             text,
             sources,
@@ -1058,10 +1021,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn card_summary_falls_back_to_the_description_when_the_card_is_stale() {
+    async fn search_hit_of_a_plain_note_with_a_description_says_no_card() {
         let (d, vault) = vault().await;
-        note(&vault, "w.md", "---\ndescription: Page summary\n---\n# W\n").await;
-        let path = VaultPath::note_path_from("/w");
+        note(
+            &vault,
+            "w.md",
+            "---\ndescription: Page summary\n---\n# W\nkafka flow control\n",
+        )
+        .await;
+        let mut runner = ToolRunner::new(&vault, false, true);
+        let out = runner
+            .run(&call(SEARCH_TOOL, json!({"queries": ["kafka"]})))
+            .await;
+        assert!(out.text.contains("— no card"), "{}", out.text);
+        assert!(!out.text.contains("card: Page summary"), "{}", out.text);
+
+        // A stale card file does not bring the description back.
         let mut card = short_card();
         card["summary"] = json!("Stale card summary.");
         let file = serde_json::json!({
@@ -1077,31 +1052,43 @@ mod tests {
         std::fs::create_dir_all(file_path.parent().unwrap()).unwrap();
         std::fs::write(&file_path, file.to_string()).unwrap();
         assert!(matches!(
-            vault.card_status(&path).await.unwrap(),
+            vault
+                .card_status(&VaultPath::note_path_from("/w"))
+                .await
+                .unwrap(),
             kimun_core::CardStatus::Stale(_)
         ));
-        assert_eq!(
-            card_summary(&vault, &path).await.as_deref(),
-            Some("Page summary")
-        );
+        let out = runner
+            .run(&call(SEARCH_TOOL, json!({"queries": ["kafka"]})))
+            .await;
+        assert!(out.text.contains("— no card"), "{}", out.text);
+        assert!(!out.text.contains("card: Page summary"), "{}", out.text);
     }
 
     #[tokio::test]
-    async fn card_summary_reads_a_wiki_description() {
-        let (_d, vault) = vault().await;
+    async fn search_hit_of_a_wiki_page_shows_its_description() {
+        let (d, vault) = vault().await;
+        vault.validate_and_init().await.unwrap();
+        vault
+            .wiki_init(kimun_core::WikiInitOptions::default())
+            .await
+            .unwrap();
+        // The index learns the wiki layout when the vault opens.
+        drop(vault);
+        let root = SystemPath::try_absolute(d.path()).unwrap();
+        let vault = NoteVault::new(VaultConfig::new(root)).await.unwrap();
         note(
             &vault,
-            "w.md",
-            "---\ndescription: The wiki  gist.\nsummary: Old.\n---\n# W\n",
+            "wiki/w.md",
+            "---\ndescription: The wiki  gist.\n---\n# W\nkafka flow control\n",
         )
         .await;
-        note(&vault, "o.md", "---\nsummary: Old.\n---\n# O\n").await;
-        let path = |p: &str| VaultPath::note_path_from(p);
-        assert_eq!(
-            card_summary(&vault, &path("/w")).await.as_deref(),
-            Some("The wiki gist.")
-        );
-        assert_eq!(card_summary(&vault, &path("/o")).await, None);
+        let mut runner = ToolRunner::new(&vault, false, true);
+        let out = runner
+            .run(&call(SEARCH_TOOL, json!({"queries": ["kafka"]})))
+            .await;
+        assert!(out.text.contains("— card: The wiki gist."), "{}", out.text);
+        assert!(!out.text.contains("no card"), "{}", out.text);
     }
 
     #[tokio::test]
@@ -1222,6 +1209,40 @@ mod tests {
             .await;
         assert!(missing.is_error(), "{}", missing.text);
         assert!(missing.text.contains("A › One"), "{}", missing.text);
+    }
+
+    #[tokio::test]
+    async fn a_parent_section_read_takes_its_subsections_as_mcp_does() {
+        let (_d, vault) = vault().await;
+        note(
+            &vault,
+            "a.md",
+            "# Title\n\n## Alpha\n\ntext of alpha\n\n## Beta\n\ntext of beta\n",
+        )
+        .await;
+        let mut runner = ToolRunner::new(&vault, false, true);
+        let out = runner
+            .run(&call(READ_TOOL, json!({"path": "a", "section": "Title"})))
+            .await;
+        assert!(!out.is_error(), "{}", out.text);
+        assert!(out.text.contains("text of alpha"), "{}", out.text);
+        assert!(out.text.contains("text of beta"), "{}", out.text);
+        let out = runner
+            .run(&call(
+                READ_TOOL,
+                json!({"path": "a", "section": "title > ALPHA"}),
+            ))
+            .await;
+        assert!(!out.is_error(), "{}", out.text);
+        assert!(out.text.contains("text of alpha"), "{}", out.text);
+        assert!(!out.text.contains("text of beta"), "{}", out.text);
+        let out = runner
+            .run(&call(
+                READ_TOOL,
+                json!({"path": "a", "section": "Alpha > Beta"}),
+            ))
+            .await;
+        assert!(out.is_error(), "{}", out.text);
     }
 
     #[tokio::test]

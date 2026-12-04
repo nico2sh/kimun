@@ -53,15 +53,6 @@ pub struct GlobalConfig {
     /// Read only at startup. Defaults on (today's behavior).
     #[serde(default = "default_mouse")]
     pub mouse: bool,
-    /// Base URL of the optional RAG server (e.g. `http://localhost:7573`). When
-    /// set and reachable, kimün enables semantic search and Q&A.
-    /// Global (one server serves many vaults, each as its own collection);
-    /// `None` means the feature is off.
-    #[serde(default)]
-    pub kimun_server_url: Option<String>,
-    /// Bearer token for the RAG server, when it requires one.
-    #[serde(default)]
-    pub kimun_server_token: Option<String>,
 }
 
 fn default_update_check() -> bool {
@@ -145,8 +136,6 @@ impl WorkspaceConfig {
                 current_workspace: String::new(),
                 update_check: true,
                 mouse: true,
-                kimun_server_url: None,
-                kimun_server_token: None,
             },
             workspaces: BTreeMap::new(),
         }
@@ -476,5 +465,40 @@ mod validate_tests {
         wc.add_workspace("fresh".to_string(), PathBuf::from("/tmp/b"))
             .unwrap();
         assert_eq!(wc.global.current_workspace, "fresh");
+    }
+}
+
+#[cfg(test)]
+mod server_key_tests {
+    use crate::settings::AppSettings;
+
+    /// A `config.toml` written while Kimün still had a companion server keeps
+    /// its server keys. The app must still load it, and a save must not write
+    /// those keys back.
+    #[test]
+    fn config_with_server_url_still_loads() {
+        let text = r#"
+config_version = 8
+theme = "Gruvbox Dark"
+
+[global]
+current_workspace = "notes"
+kimun_server_url = "http://localhost:7573"
+kimun_server_token = "secret"
+
+[workspaces.notes]
+path = "/tmp/notes"
+created = "2025-01-01T00:00:00Z"
+"#;
+        let settings: AppSettings = toml::from_str(text).expect("an old config still loads");
+        let wc = settings.workspace_config.as_ref().expect("workspaces load");
+        assert_eq!(wc.global.current_workspace, "notes");
+        assert!(wc.workspaces.contains_key("notes"));
+
+        let saved = toml::to_string(&settings).expect("the config saves");
+        assert!(
+            !saved.contains("kimun_server"),
+            "a save must drop the server keys:\n{saved}"
+        );
     }
 }

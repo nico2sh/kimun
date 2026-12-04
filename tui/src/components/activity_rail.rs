@@ -21,12 +21,11 @@ use crate::settings::themes::Theme;
 pub const RAIL_WIDTH: u16 = 7;
 
 /// The full rail catalog in presentation order. CFG is last and pinned to the
-/// bottom of the strip by a spacer. SEM only appears when the server is
-/// reachable for search (the rail is rebuilt on any RAG-status change).
-const ITEMS: [(&str, DrawerView); 8] = [
+/// bottom of the strip by a spacer. ASK only appears when an AI provider is
+/// set up (the rail is rebuilt when that changes).
+const ITEMS: [(&str, DrawerView); 7] = [
     ("FIL", DrawerView::Files),
     ("FND", DrawerView::Find),
-    ("SEM", DrawerView::Semantic),
     ("ASK", DrawerView::Ask),
     ("TAG", DrawerView::Tags),
     ("LNK", DrawerView::Links),
@@ -40,8 +39,6 @@ fn glyph_for(icons: &crate::settings::icons::Icons, view: DrawerView) -> &'stati
     match view {
         DrawerView::Files => icons.rail_files,
         DrawerView::Find => icons.rail_find,
-        // No dedicated icon field yet; `~` reads as "similar" and is ASCII-safe.
-        DrawerView::Semantic => "~",
         // No dedicated icon field yet; `?` reads as "ask" and is ASCII-safe.
         DrawerView::Ask => "?",
         DrawerView::Tags => icons.rail_tags,
@@ -54,14 +51,14 @@ fn glyph_for(icons: &crate::settings::icons::Icons, view: DrawerView) -> &'stati
 /// Rows each rail cell occupies (glyph line + label line + gap).
 const CELL_ROWS: u16 = 3;
 
-/// Which feature-gated rail items are currently visible — a server-status
-/// snapshot passed into `ActivityRail::new`/`PanelSet::rebuild_rail`. The
-/// logic's [`Caps`](crate::logic::rag_caps::Caps), built from a `RagStatus`.
-pub use crate::logic::rag_caps::Caps as RailCaps;
+/// Which feature-gated rail items are currently visible, passed into
+/// `ActivityRail::new`/`PanelSet::rebuild_rail`. The logic's
+/// [`Caps`](crate::logic::view_registry::Caps).
+pub use crate::logic::view_registry::Caps as RailCaps;
 
 pub struct ActivityRail {
     /// The visible items, in presentation order: [`ITEMS`] minus the views
-    /// whose feature is off (SEM without a search-reachable server).
+    /// whose feature is off (ASK without an AI provider).
     items: Vec<(&'static str, DrawerView)>,
     /// The item the keyboard cursor sits on (the item `Enter` opens).
     cursor: usize,
@@ -82,9 +79,8 @@ impl ActivityRail {
     ) -> Self {
         let items = ITEMS
             .into_iter()
-            .filter(|(_, view)| caps.semantic || *view != DrawerView::Semantic)
-            // ASK appears only when the server can answer questions (an LLM is
-            // configured); the rail is rebuilt when that changes.
+            // ASK appears only when an AI provider is set up; the rail is
+            // rebuilt when that changes.
             .filter(|(_, view)| caps.ask || *view != DrawerView::Ask)
             .collect();
         Self {
@@ -109,7 +105,7 @@ impl ActivityRail {
 
     /// Move the keyboard cursor onto `view` (e.g. after a click or a leader
     /// path switched the drawer), so rail navigation continues from there.
-    /// A view the rail doesn't show (hidden SEM) leaves the cursor in place.
+    /// A view the rail doesn't show (hidden ASK) leaves the cursor in place.
     pub fn set_cursor(&mut self, view: DrawerView) {
         if let Some(i) = self.items.iter().position(|(_, v)| *v == view) {
             self.cursor = i;
@@ -286,24 +282,17 @@ mod tests {
         InputEvent::Key(KeyEvent::new(code, KeyModifiers::NONE))
     }
 
-    fn rail_with(semantic_visible: bool, ask_visible: bool) -> ActivityRail {
+    fn rail_with(ask_visible: bool) -> ActivityRail {
         let settings = crate::settings::AppSettings::default();
         ActivityRail::new(
             settings.key_bindings,
             crate::settings::icons::Icons::new(false),
-            RailCaps {
-                semantic: semantic_visible,
-                ask: ask_visible,
-            },
+            RailCaps { ask: ask_visible },
         )
     }
 
-    fn rail_with_semantic(semantic_visible: bool) -> ActivityRail {
-        rail_with(semantic_visible, false)
-    }
-
     fn test_rail() -> ActivityRail {
-        rail_with(true, true)
+        rail_with(true)
     }
 
     /// The drawer views the rail currently shows, in order.
@@ -313,14 +302,14 @@ mod tests {
 
     #[test]
     fn rail_hides_ask_without_llm() {
-        let rail = rail_with(true, false);
-        assert!(rail_views(&rail).contains(&DrawerView::Semantic));
+        let rail = rail_with(false);
+        assert!(rail_views(&rail).contains(&DrawerView::Find));
         assert!(!rail_views(&rail).contains(&DrawerView::Ask));
     }
 
     #[test]
     fn rail_shows_ask_with_llm() {
-        let rail = rail_with(true, true);
+        let rail = rail_with(true);
         assert!(rail_views(&rail).contains(&DrawerView::Ask));
     }
 
@@ -373,11 +362,11 @@ mod tests {
     }
 
     #[test]
-    fn semantic_hidden_when_no_server_configured() {
-        let mut rail = rail_with_semantic(false);
+    fn ask_hidden_without_an_ai_provider() {
+        let mut rail = rail_with(false);
         let (tx, _rx) = unbounded_channel();
 
-        // SEM is not on the rail: FND steps straight to TAG.
+        // ASK is not on the rail: FND steps straight to TAG.
         rail.handle_input(&key(KeyCode::Down), &tx);
         assert_eq!(rail.cursor_view(), DrawerView::Find);
         rail.handle_input(&key(KeyCode::Down), &tx);
@@ -391,7 +380,7 @@ mod tests {
 
         // Pointing the cursor at the hidden view is a no-op.
         rail.set_cursor(DrawerView::Tags);
-        rail.set_cursor(DrawerView::Semantic);
+        rail.set_cursor(DrawerView::Ask);
         assert_eq!(rail.cursor_view(), DrawerView::Tags);
     }
 

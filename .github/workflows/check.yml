@@ -156,8 +156,7 @@ jobs:
         if: matrix.lint
         run: cargo fmt --all -- --check
 
-      # `tui/src/ropetext` and `tui/src/server_client` were workspace crates,
-      # folded in because crates.io will not publish a crate that path-depends on
+      # `tui/src/ropetext` was a workspace crate, folded in because crates.io will not publish a crate that path-depends on
       # an unpublished one. What made them crates was not the manifest but the
       # boundary — nothing kimün-flavoured could reach inside, because a separate
       # crate cannot say `crate::settings::Theme`. A module can, so the compiler
@@ -169,13 +168,13 @@ jobs:
       # The rule is per module: each one may name only itself (`crate::clip::`
       # inside `tui/src/clip`, never `crate::agent::`). Two of them naming each
       # other would tie them together as much as a reach into the rest of kimün.
-      - name: Module boundary (ropetext, server_client, clip, agent stay extractable)
+      - name: Module boundary (ropetext, clip, agent stay extractable)
         if: matrix.lint
         run: |
           # Comment lines are dropped first: the module docs state the rule, and
           # stating it means writing `crate::`. Only real paths are checked.
           leaks=""
-          for m in ropetext server_client clip agent; do
+          for m in ropetext clip agent; do
             hits=$(grep -rn --include='*.rs' -E '\bcrate::' "tui/src/$m" \
                      | grep -vE '^[^:]+:[0-9]+: *//' \
                      | grep -vE "\\bcrate::$m::" || true)
@@ -200,7 +199,7 @@ jobs:
       - name: Shell scripts pass shellcheck
         if: matrix.lint
         run: |
-          shellcheck -s sh install.sh install-server.sh
+          shellcheck -s sh install.sh
           shellcheck -s bash release.sh .github/scripts/*.sh
 
       # The desktop app's launcher entry (assets/packaging). Nothing installs it
@@ -257,12 +256,6 @@ jobs:
       - name: Installer tests
         if: matrix.lint
         run: bash .github/scripts/test-install.sh
-
-      # install-server.sh: the same release manifest and API fallback, for the
-      # server's archive.
-      - name: Server installer tests
-        if: matrix.lint
-        run: bash .github/scripts/test-install-server.sh
 
       # sign-release.sh with a throwaway key: signs, verifies, breaks on tampering.
       - name: Release signing tests

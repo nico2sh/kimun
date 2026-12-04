@@ -245,7 +245,7 @@ The FIND **drawer view**: a query input over the list of notes matching the acti
 _Avoid_: backlinks panel (now only the default state), search panel / search sidebar (collide with Ctrl+K and the left-sidebar search box)
 
 **Preview pane**:
-The note-preview surface the **Query panel**, the **Sources view** and the SEM view show for their selected row, owning one expand state — **Collapsed** (list only), **Context** (half-height preview below the list), **Full** (preview takes the whole panel) — and the content scroll. The scroll is either *anchored* (the render places it on the first needle match each frame; SEM anchors on the matched section instead) or *user-owned* once a wheel/key tick moves it; a query edit re-arms the anchor. Context sticks across selection moves (re-anchoring on the new row); Full and a vanished selection collapse. The TUI shows the same expand control as the GUI. Composed by the panel (which keeps the result list and the engine's wheel-routing region), so the scroll/anchor state machine is testable without a vault.
+The note-preview surface the **Query panel** and the **Sources view** show for their selected row, owning one expand state — **Collapsed** (list only), **Context** (half-height preview below the list), **Full** (preview takes the whole panel) — and the content scroll. The scroll is either *anchored* (the render places it on the first needle match each frame) or *user-owned* once a wheel/key tick moves it; a query edit re-arms the anchor. Context sticks across selection moves (re-anchoring on the new row); Full and a vanished selection collapse. The TUI shows the same expand control as the GUI. Composed by the panel (which keeps the result list and the engine's wheel-routing region), so the scroll/anchor state machine is testable without a vault.
 _Avoid_: expand state (names one field), content view, preview widget.
 
 **Expand chevron**:
@@ -273,7 +273,7 @@ _Avoid_: link target (silent about labels), note target (a link is often not a n
 ### App shell
 
 **Screen**:
-The top-level surface the terminal shows — Start, Browse, Editor, Onboarding, Preferences — exactly one live at a time (`AppScreen`). It owns everything drawn and every input while it is up, and is swapped whole by the **App loop**, which calls `on_exit` on the old screen and `on_enter` on the new. A screen never constructs another: it sends an `OpenScreen` event and the loop builds the replacement, seeding it with the app-global facts (vault, update notice, server status).
+The top-level surface the terminal shows — Start, Browse, Editor, Onboarding, Preferences — exactly one live at a time (`AppScreen`). It owns everything drawn and every input while it is up, and is swapped whole by the **App loop**, which calls `on_exit` on the old screen and `on_enter` on the new. A screen never constructs another: it sends an `OpenScreen` event and the loop builds the replacement, seeding it with the app-global facts (vault, update notice).
 _Avoid_: view (collides with **drawer view**), page, window, mode.
 
 **App loop**:
@@ -281,7 +281,7 @@ The one module that runs the TUI: draw the **Screen**, wait for the next event, 
 _Avoid_: main loop / event loop (name the mechanism, not the module), run_app (the function, not the concept).
 
 **Input source**:
-The seam that supplies the **App loop** with terminal-originated events — key, mouse, paste, resize. Crossterm in the app; a scripted stream in tests, so a loop test drives real screens without a terminal. An input source ends only when the terminal is gone, and the loop treats its end as quit. Events raised by the app's own tasks (autosave, indexing, a server answer) are not input: they arrive on the app channel, which the loop drains first.
+The seam that supplies the **App loop** with terminal-originated events — key, mouse, paste, resize. Crossterm in the app; a scripted stream in tests, so a loop test drives real screens without a terminal. An input source ends only when the terminal is gone, and the loop treats its end as quit. Events raised by the app's own tasks (autosave, indexing, an Ask answer) are not input: they arrive on the app channel, which the loop drains first.
 _Avoid_: event stream (the crossterm type — one adapter), event handler (the superseded name of the module that merges both channels).
 
 **Terminal session**:
@@ -315,7 +315,7 @@ Left or right of the **editor region**, as a GUI **slot** reads: left when its c
 _Avoid_: sidebar (the pre-rail name for the file browser), drawer (TUI-only).
 
 **Drawer view**:
-What the TUI's **Drawer**, or a GUI **slot**, can show: FILES (the file browser, formerly the sidebar), FIND (the **Query panel**), SEM, TAGS, LINKS, OUTLINE, CFG, and in the GUI ASK (the **Ask workspace**; the TUI's ASK swaps its drawer and editor area instead). The rail and the drawer or slots stay in step through the view, not through panel identities.
+What the TUI's **Drawer**, or a GUI **slot**, can show: FILES (the file browser, formerly the sidebar), FIND (the **Query panel**), TAGS, LINKS, OUTLINE, CFG, and in the GUI ASK (the **Ask workspace**; the TUI's ASK swaps its drawer and editor area instead). The rail and the drawer or slots stay in step through the view, not through panel identities. The SEM view is gone. A saved layout that names it still loads, without that view.
 
 **Open-note marker**:
 The accent recoloring of a FILES-list row's type glyph that flags the note currently open in the editor. Lives only in the editor's FILES **drawer view** — Browse never has an open note. Driven by the sidebar's tracked open-note path, matched by `is_like`, and re-applied after every listing (re)load. Distinct from selection (the navigation cursor's row highlight): a row can be selected, open, both, or neither.
@@ -366,7 +366,7 @@ The single-slot owner of the active **Overlay**; saves the opener panel's focus 
 _Avoid_: dialog manager (the superseded name), overlay stack (it is single-slot).
 
 **Overlay data**:
-An async result addressed to the open **Overlay** — a dialog's validation verdict, its loaded directory list, a RAG answer, an operation error. One event family (`OverlayData`) routed *only* to the **OverlayHost**, never to a screen's owned handling; an overlay data event arriving with no (or the wrong) overlay open is stale by definition and dropped. This replaces the old convention of giving the active overlay first crack at every app event.
+An async result addressed to the open **Overlay** — a dialog's validation verdict, its loaded directory list, an Ask answer, an operation error. One event family (`OverlayData`) routed *only* to the **OverlayHost**, never to a screen's owned handling; an overlay data event arriving with no (or the wrong) overlay open is stale by definition and dropped. This replaces the old convention of giving the active overlay first crack at every app event.
 _Avoid_: dialog event (the RAG answer overlay is not a dialog), validation result (names one kind).
 
 ### GUI
@@ -427,7 +427,7 @@ What the user typed, terminal-neutrally: a character (`$`, `é`) or a named key 
 _Avoid_: key event (crossterm's type), keystroke.
 
 **Instant-apply preference**:
-A **GUI** Preferences setting that takes effect and is written to `config.toml` the moment it changes — theme, fonts, scale, editor backend, autosave, sorting. Heavy changes (switching a workspace, reindex, the server URL) are explicit actions with confirmation instead. The TUI keeps its explicit Save.
+A **GUI** Preferences setting that takes effect and is written to `config.toml` the moment it changes — theme, fonts, scale, editor backend, autosave, sorting. Heavy changes (switching a workspace, reindex) are explicit actions with confirmation instead. The TUI keeps its explicit Save.
 _Avoid_: auto-save (that is the note **autosave**), live setting.
 
 **Chord**:
@@ -471,19 +471,19 @@ _Avoid_: stagger, sequence.
 ### Ask
 
 **Ask workspace**:
-The question-answering surface. In the GUI it is a single **drawer view**, ASK: the **Thread**, with the **Sources view** and **Source reader** folded in as a part that expands in place under the selected **Turn**. Toggled from its own **Activity rail** entry like any other view, placed in a **slot** on the right by default, and kept in the saved layout like any other view; it never replaces the editor area, so the open note stays visible. **Zoom** gives it the full width for reading. The TUI keeps the older pair: selecting ASK swaps its **Drawer** to the Sources view and its editor area to the Thread. Not an **Overlay** (the superseded ask surface was) and not a separate screen. Ask answers with the **Agent** when an **AI provider** is set (a valid `llm.toml`); a broken `llm.toml` makes Ask unavailable with the file's error and does not fall back to the server; with no `llm.toml`, it answers with a **Kimün server** that is reachable and has an LLM configured (full capability); otherwise it is unavailable (`ask::availability::resolve` picks, and the choice is an **Ask engine**). The rail entry is only offered when one of the two can answer — a *semantic-only* or **unconfigured** server alone never shows it. Losing that capability mid-use never evicts the user: an open Ask workspace stays readable (its answers are already local) with asking disabled until capability returns; only the rail entry disappears. Likewise a GUI layout that places ASK shows it, read-only, while the server lacks the capability: an empty Thread with asking disabled.
+The question-answering surface. In the GUI it is a single **drawer view**, ASK: the **Thread**, with the **Sources view** and **Source reader** folded in as a part that expands in place under the selected **Turn**. Toggled from its own **Activity rail** entry like any other view, placed in a **slot** on the right by default, and kept in the saved layout like any other view; it never replaces the editor area, so the open note stays visible. **Zoom** gives it the full width for reading. The TUI keeps the older pair: selecting ASK swaps its **Drawer** to the Sources view and its editor area to the Thread. Not an **Overlay** (the superseded ask surface was) and not a separate screen. Ask answers with the **Agent** when an **AI provider** is set (a valid `llm.toml`). A broken `llm.toml` makes Ask unavailable with the file's error. With no `llm.toml`, Ask is unavailable and says to set up an AI provider. `ask::availability::resolve` decides, and its answer is the **Ask engine** or the reason there is none. The rail entry is only offered when the **Agent** can answer. Losing that capability mid-use never evicts the user. An open Ask workspace stays readable (its answers are already local) with asking disabled until capability returns. Only the rail entry disappears. Likewise a GUI layout that places ASK shows it, read-only, while Ask is unavailable: an empty Thread with asking disabled.
 _Avoid_: RAG screen (RAG names the technique, not the surface), ask overlay (the superseded modal), ask view (the pre-zoom name for the two-part drawer-plus-editor-area surface).
 
 **AI provider**:
 The per-machine `llm.toml` that names the model the **Agent** talks to: provider, model and key. It lives next to `config.toml` in the app's config folder, never in the **Vault**, so it is not synced with the notes. The Preferences section is named "AI provider" in the TUI and the GUI. Setting it is what turns the **Agent** on for **Ask**.
-_Avoid_: LLM settings, model config (the file holds the provider and the key, not only the model), server (that is the **Kimün server**, which has its own model).
+_Avoid_: LLM settings, model config (the file holds the provider and the key, not only the model), server (the removed **Kimün server**).
 
 **Agent**:
 The bounded tool loop in `tui/src/agent` (`agent::run::run`) that answers one **Turn** inside the app: the model searches the vault, reads notes and may propose a **Proposed action**, within a cap on tool rounds, calls per round and prompt size, using the core search and read operations directly. It records a **Trail** as it goes. Not the **Agent connector**, where an outside agent in another harness drives the vault through MCP.
 _Avoid_: bot, assistant (the **Trail** and the UI already say "the assistant" in user words), local server (the agent runs in the app, with no server).
 
 **Ask engine**:
-Whichever of the **Agent** or the **Kimün server** answers **Ask** right now (`AskEngine`, `tui/src/ask/engine.rs`). It is chosen when the vault opens and again on each server status, from the **AI provider** and the server's capability. Nothing to do with the editor: the vim and nvim "engines" belong to the **Editor backend**.
+The **Agent** that answers **Ask** (`AskEngine`, `tui/src/ask/engine.rs`). It is built from the **AI provider** when the vault opens and again on each route into Ask. Nothing to do with the editor: the vim and nvim "engines" belong to the **Editor backend**.
 _Avoid_: backend (collides with **Editor backend**), engine alone in Ask code or text (say "Ask engine"), provider (that is the **AI provider**).
 
 **Card**:
@@ -491,7 +491,7 @@ The retrieval card of one note: a small file in `.kimun/cards/<note path>.json` 
 _Avoid_: summary file, note metadata (too generic), proposal card (that is the UI card for an **Action group**).
 
 **Fused search**:
-Several rewrites of one question run together and merged into one ranking with reciprocal rank fusion, RRF (`NoteVault::search_fused`, 1 to 10 queries). The **Agent** and the MCP tools use it so that a differently worded note still ranks. Without the `embeddings` cargo feature, fused search merges text queries only. With it, the **Agent**'s search tool adds one embedding list per query variant through `NoteVault::search_fused_with`, when vectors are loaded; today only the evaluation runner loads them, so the Ask views never use them (`design/adr/0072`). Not semantic search through the server's embeddings.
+Several rewrites of one question run together and merged into one ranking with reciprocal rank fusion, RRF (`NoteVault::search_fused`, 1 to 10 queries). The **Agent** and the MCP tools use it so that a differently worded note still ranks. Without the `embeddings` cargo feature, fused search merges text queries only. With it, the **Agent**'s search tool adds one embedding list per query variant through `NoteVault::search_fused_with`, when vectors are loaded; today only the evaluation runner loads them, so the Ask views never use them (`design/adr/0072`). Not semantic search through the removed server's embeddings.
 _Avoid_: multi-search, hybrid search (without the `embeddings` feature, and in every Ask view today, the merge is text only, so the name would promise embeddings that are not there).
 
 **Synonyms file**:
@@ -503,7 +503,7 @@ The properties a note has without writing them: `date` for a journal entry (take
 _Avoid_: computed properties, system properties, built-in properties.
 
 **Thread**:
-The conversation the **Ask workspace** shows — the ordered sequence of **turns**, oldest first, with the question composer docked at the end. In the GUI the selected turn carries the **Sources view** under it, expanded on demand; keys typed there never act on the Thread. Follow-up questions continue the thread: prior completed turns travel with the new question as conversation history (a bounded recent window, citation markers stripped), so answers can refer back. One thread at a time, in memory only: it survives switching panels and server blips, and dies with the app or a workspace switch — starting a new conversation is an explicit action, never a side effect.
+The conversation the **Ask workspace** shows — the ordered sequence of **turns**, oldest first, with the question composer docked at the end. In the GUI the selected turn carries the **Sources view** under it, expanded on demand; keys typed there never act on the Thread. Follow-up questions continue the thread: prior completed turns travel with the new question as conversation history (a bounded recent window, citation markers stripped), so answers can refer back. One thread at a time, in memory only: it survives switching panels, and dies with the app or a workspace switch — starting a new conversation is an explicit action, never a side effect.
 _Avoid_: chat (imports chat-app expectations), session (collides with app lifetime), Q&A list (misses that turns are linked by history).
 
 **Turn**:
@@ -520,7 +520,7 @@ _Avoid_: context panel (context is what the LLM saw, this is its per-note presen
 
 **Trail**:
 The ordered record of what the assistant did to answer one **Turn**: each search it ran and each note it read, in plain words ("Searching journal entries from Nov 17 to Nov 23"). It shows live while the answer is being prepared and stays with the turn afterward, so a wrong reading of the question is visible in one line. Belongs to its own turn, like the sources.
-_Avoid_: log (a diagnostic for the server's operator), history (means prior turns sent to the LLM), steps (names one entry, not the record).
+_Avoid_: log (a diagnostic for a developer), history (means prior turns sent to the LLM), steps (names one entry, not the record).
 
 **Source reader**:
 The **Sources view**'s reveal of a source's full note — the retrieved section highlighted and scrolled into view — so evidence can be read *without leaving the answer*; the **Thread** stays put. It *is* the **Preview pane** (the same expand cycle and content surface the **Query panel** uses), anchored by the section's range rather than query needles. Entered from a source row or a **Citation**. Read-only: editing the note is the editor's job. Open-in-editor opens the note in the editor; in the GUI the ASK view stays where it is beside it, in the TUI the editor area leaves the Ask workspace.
@@ -531,23 +531,23 @@ A real vault note created from a **Turn**'s answer: question as title, answer as
 _Avoid_: exported answer (it is not an export format, it is a note), answer note (ambiguous with a note that merely contains an answer).
 
 **Proposed action**:
-A change to the **Vault** that a **Turn**'s answer asks for, shown in the **Thread** as a card the user confirms or dismisses. The **Kimün server**'s model only proposes it, because the server never reads or writes the vault. The app runs it after confirmation. It uses the same core operation as the matching **agent connector** tool. It counts as an **automated edit**, so it produces a **backup**. Ask runs it with backup and source protection forced on, whatever the vault setting says, so it never writes a new file into the sources folder of a wiki. Nothing runs before the user confirms. It travels in an **Action group**.
+A change to the **Vault** that a **Turn**'s answer asks for, shown in the **Thread** as a card the user confirms or dismisses. The model only proposes it, and the app runs it after confirmation. It uses the same core operation as the matching **agent connector** tool. It counts as an **automated edit**, so it produces a **backup**. Ask runs it with backup and source protection forced on, whatever the vault setting says, so it never writes a new file into the sources folder of a wiki. Nothing runs before the user confirms. It travels in an **Action group**.
 _Avoid_: tool call (the model fetching data inside the answer loop, which never changes the vault), command, suggestion (it has no action behind it).
 
 **Lint run**:
-One fresh `wiki check` that the client sends with a question, so that the model can explain the findings and propose fixes for five kinds of problems. The report holds the count of every rule, at most 10 findings for each rule and 50 in all. It travels in the request field `lint` and takes the place of the cached check summary of the **Vault context**. Each run starts fresh and has no "continue".
-_Avoid_: lint tool (the model gets no tool, the report travels in the request), vault context (that is the small summary that goes with every question).
+One fresh `wiki check` that the app hands to the **Agent** with a question, so that the model can explain the findings and propose fixes for five kinds of problems. The report holds the count of every rule, at most 10 findings for each rule and 50 in all. It goes in the `lint` field of the agent's input (`AskInput`) and takes the place of the cached check summary of the **Vault context**. Each run starts fresh and has no "continue".
+_Avoid_: lint tool (the model gets no tool, the report is part of the prompt), vault context (that is the small summary that goes with every question).
 
 **Ingest run**:
-A source that the client saves after one confirmation, then a follow-up turn in which the model proposes the wiki changes as one **Action group**. The user starts it with `ingest <URL or note>`. The source text travels in the request field `ingest`, at most 30,000 characters. The follow-up turn starts on its own after the first card ran. It gets 4 closing rounds, like a **Lint run**. In a vault without a wiki, the model proposes one summary note and no revise.
+A source that the app saves after one confirmation, then a follow-up turn in which the model proposes the wiki changes as one **Action group**. The user starts it with `ingest <URL or note>`. The source text goes in the `ingest` field of the agent's input (`AskInput`), at most 30,000 characters. The follow-up turn starts on its own after the first card ran. It gets 4 closing rounds, like a **Lint run**. In a vault without a wiki, the model proposes one summary note and no revise.
 _Avoid_: import (nothing is imported without a confirmation, and the model never edits a source).
 
 **Client-only action**:
-A step of the Ask card that the client builds and runs itself, such as saving a page as a source or copying a note into the sources folder. The model never proposes it, and the server never sees it. It exists because the fetch code lives in the terminal app.
-_Avoid_: proposed action (that kind comes from the model and runs through core), client action (too broad, since every confirmed card runs in the client).
+A step of the Ask card that the app builds and runs itself, such as saving a page as a source or copying a note into the sources folder (`ClientStep`). The model never proposes it and never sees it. It exists because the fetch code lives in the terminal app, not in core.
+_Avoid_: proposed action (that kind comes from the model and runs through core), client action (too broad, since every confirmed card runs in the app).
 
 **Action group**:
-The ordered list of **Proposed actions** that one **Turn**'s answer carries, shown as one card under the answer. It holds at most 15 items, and each item has a tick. Confirm runs the ticked items in order and stops at the first failure. The server drops the items over the limit and the items that touch the sources folder, and reports the count (`proposals_dropped`). The app adds each item that it cannot read, such as a kind from a newer server, to that count. The app asks for a group with the request field `allow_actions`, and the model fills it with the server tool `propose_action`.
+The ordered list of **Proposed actions** that one **Turn**'s answer carries, shown as one card under the answer. It holds at most 15 items, and each item has a tick. Confirm runs the ticked items in order and stops at the first failure. The **Agent** drops the items over the limit and the items that touch the sources folder, and reports the count (`proposals_dropped`). The app adds each item whose path does not parse to that count. The app asks for a group with the `allow_actions` field of the agent's input, and the model fills it with the agent's tool `propose_action`.
 _Avoid_: batch (it suggests all-or-nothing, but a group stops at the first failure and keeps what ran), plan.
 
 **Wiki declaration**:
@@ -557,7 +557,7 @@ _Avoid_: wiki configuration (the file is not app configuration, because it trave
 Both apps edit it in Preferences, Wiki, and set up the defaults with the leader leaf `set up wiki` (`+vault w`). Both act at once, outside the Save draft.
 
 **Wiki schema note**:
-A normal, visible note that holds the wiki conventions in prose for the AI. It says, for example, how to name pages and what a page starts with. The **Wiki declaration** names its path. The user edits it like any note, and an agent or the **Kimün server**'s model reads it as guidance.
+A normal, visible note that holds the wiki conventions in prose for the AI. It says, for example, how to name pages and what a page starts with. The **Wiki declaration** names its path. The user edits it like any note. The **Agent** and an outside agent read it as guidance.
 _Avoid_: CLAUDE.md (that is one agent's file name, the schema note serves every agent), instructions.
 
 **Wiki catalogue**:
@@ -601,8 +601,8 @@ One item of the `sources` list of a wiki page: a map with a `resource`, the path
 _Avoid_: source link (it is a path, not a note link), citation (that names the footnote in the text, or an Ask **Citation**).
 
 **Vault context**:
-The facts about a wiki that the app sends with a question to the **Kimün server**. They are the **Wiki declaration**, the text of the **Wiki schema note** (cut at 8,000 characters on a line boundary), and a summary of the findings of `wiki check`. It lets the model know which notes are wiki pages and sources, and which pages have known problems. It changes only what the model knows. The search still covers the whole **Vault**, so a journal entry or any other note stays in scope. The app builds it once for each **Thread**. A vault with no declaration sends none. It is not pushed with the notes, so it never causes re-embedding.
-_Avoid_: prompt (the server decides where the context goes).
+The facts about a wiki that the app sends with a question to the **Agent**. They are the **Wiki declaration**, the text of the **Wiki schema note** (cut at 8,000 characters on a line boundary), and a summary of the findings of `wiki check`. It lets the model know which notes are wiki pages and sources, and which pages have known problems. It changes only what the model knows. The search still covers the whole **Vault**, so a journal entry or any other note stays in scope. The app builds it once for each **Thread**. A vault with no declaration sends none. It is not part of the notes, so it never causes re-embedding.
+_Avoid_: prompt (the **Agent** decides where the context goes in its prompt).
 
 **Note role**:
 What a note is in a wiki: a wiki page, a source, or neither. It follows from the note's path and the **Wiki declaration**. The Sources view of the **Ask workspace** shows a small word for the first two. A note with neither role shows nothing.
@@ -720,7 +720,7 @@ The fixed run of spaces one indent puts at the start of a row — what Tab, `>>`
 _Avoid_: tab width, tab size (the drawing rule), hard tab (a setting kimün no longer has).
 
 **Agent connector**:
-The ways an outside agent reaches a **Vault**: the MCP server and the skills. The agent runs in a harness that Kimün does not control (Claude Code, Codex, OpenCode, Hermes), and its own model does the thinking. The connector gives that model tools and guidance. The model picks the date range for a time question and decides which note to read next. This is the job that the **Ask workspace** does with the **Kimün server**'s model, done by the agent instead. It works with no **Kimün server**. With a semantic-only or full server it also offers search by meaning. Writes through it are **automated edits**.
+The ways an outside agent reaches a **Vault**: the MCP server and the skills. The agent runs in a harness that Kimün does not control (Claude Code, Codex, OpenCode, Hermes), and its own model does the thinking. The connector gives that model tools and guidance. The model picks the date range for a time question and decides which note to read next. This is the job that the **Ask workspace** does with the **Agent**, done by the outside agent instead. Its search is word search (**Fused search**), with no search by meaning. Writes through it are **automated edits**.
 _Avoid_: MCP (one channel of it), plugin, integration, RAG connector (RAG names one technique, and the connector does word search too).
 
 **Automated edit**:
@@ -774,65 +774,16 @@ _Avoid_: latest build, nightly (a stable download is never a build of unreleased
 ### Kimün server
 
 **Kimün server**:
-The optional external service that gives a **Vault** semantic search and question-answering. Kimün works fully without it; when reachable it enables extra capabilities. Owns the vector store, an optional embedder, optional reranking models, an optional LLM configuration, and a web UI to configure them. Capabilities stack: with no embedder the server is **unconfigured** (nothing works but the web UI); with an embedder but no LLM it is *semantic-only* — answers searches but rejects question-answering; the LLM is what a query-and-answer needs on top (see adr on optional LLM and adr on optional embedder). Serves many vaults at once, one **collection** per vault. It never reads the vault's files — Kimün pushes to it (see adr on push-only sync).
-_Avoid_: RAG server (names one technique; the server is also plain search and a config surface), embeddings server (names one role), AI server, LLM server (the LLM is one of several roles).
-
-**Unconfigured**:
-The **Kimün server** state when no embedder is configured — the default on first run. The server boots and serves its web UI and health probe, but every data operation (indexing, search, question-answering) is rejected until an embedder is chosen; the vector store is not even opened, since its shape depends on the embedder. Distinct from *semantic-only* (embedder present, LLM absent) and from offline (unreachable). Clients detect it from the health probe and skip pushing and **reconciliation** entirely.
-_Avoid_: setup mode (implies a different runtime mode; it is the same server with a capability absent), broken/degraded (it is a deliberate, healthy state).
-
-**Stopped**:
-The **Kimün server** state in which a **Server install marker** shows that the install script put the server on this machine, the configured address points at this machine, and the server does not answer. A marker that records no service still counts, because it still proves the install. It tells the user that the server is installed and only needs to be started. Distinct from *unreachable*, where nothing shows that a server is installed here (a remote server, Docker, a Cargo install, or no marker), so the client can say only that nothing answers. The **Agent connector** reports *stopped* and names the start command. It never starts the server itself, because a start is a change to the user's machine that the user must choose.
-_Avoid_: down, crashed (nothing shows why it is not running), offline (the client's word for any unreachable server).
-
-**Collection**:
-The **Kimün server**'s per-vault namespace for embeddings, keyed by **Vault ID**. One vault ↔ one collection; the server holds many, each isolating its vault's vectors, hashes, and **reconciliation** from every other's.
-_Avoid_: index (collides with **NoteIndex**), namespace (the mechanism, not the thing).
+Removed (2026-12-03, see design/adr/0071). It was an optional external service for semantic search and question-answering. **Ask** now runs in the app through the **Agent**, and a `kimun_server_url` in `config.toml` is ignored.
 
 **Vault ID**:
-The stable identifier that ties a **Vault** to its **collection** on the **Kimün server**, generated once and kept in the vault under `.kimun/` so it survives renames and moves and is the same wherever the vault is opened (same rationale as **Saved search** and **Backup**).
-_Avoid_: collection name (that is the server-side view of it), workspace id (the **Workspace** is the config entry, not the vault).
-
-**Vault label**:
-A short name for a vault that the app registers with the **Kimün server**, so the server's web UI can show which **collection** is which. It is taken from the **Workspace**'s name. It is display only: the server identifies a vault by its **Vault ID**. It is never a disk path.
-_Avoid_: vault name (the **Workspace**'s name is where it comes from, and the word collides with the workspace itself), collection name (the collection is keyed by the **Vault ID**).
-
-**Query pipeline**:
-The **Kimün server**'s one door to everything done with a vault's content (`KimunRag`): every surface — the API handlers and the web UI — searches, answers, indexes, and deletes through it, so policy has a single home. It exists only on a configured server — an **unconfigured** server has no pipeline to route to, and rejects before reaching it. Retrieval side: the pool is ranked (reranked when a reranker is active, vector order otherwise), then the **context cut** sizes both surfaces — **search** returns one row per surviving note (a section-heavy note must not crowd out others), **answer** feeds the LLM the surviving chunks (sections, chunk-level); chunk dedup, reranking, the context cut, and the semantic-only rejection live inside (`can_answer` is the capability gate). Index side: the hash-diff against the **vector store**'s records, stale-chunk deletion, section sub-splitting to the embedding window, and embed batching — the pipeline owns the embedder; the store never embeds.
-_Avoid_: search pipeline (names one slice), RAG orchestrator, KimunRag as a prose term (the struct, not the concept).
-
-**Context cut**:
-The **query pipeline**'s one sizing rule for query results, applied to the ranked pool on both surfaces and both reranker paths: **search** shows the notes whose best chunk survives it, **answer** feeds the surviving chunks to the LLM. Selectable by strategy — *fixed* keeps a count (the classic top_k, the only strategy where per-request sizing applies); *score-range* keeps the chunks in the upper reaches of the pool's normalized score range; *largest-drop* cuts just past the biggest relative gap between consecutive note scores (each note's best chunk — a note's extra sections must not mask the elbow) found inside a configurable search window. For the adaptive strategies, flat scores mean no evidence of a relevance boundary, so nothing is cut.
-_Avoid_: truncation (implies always-fixed counts), threshold (one strategy's mechanism, not the concept), top_k strategy (top_k is fixed's knob, not the concept).
+The stable identifier of a **Vault**, generated once and kept in the vault under `.kimun/` so it survives renames and moves and is the same wherever the vault is opened (same rationale as **Saved search** and **Backup**). It once named the vault's collection on the removed **Kimün server**.
+_Avoid_: workspace id (the **Workspace** is the config entry, not the vault).
 
 **Note date**:
 A date that places a note in time: the date in a journal note's filename, or the value of any date-typed **property** on a note. A note can have several (a journal date, `due`, `created`), and each keeps the name of its source, so "written last week" and "due last week" stay different questions. Notes without either have no note date and never match a date filter.
 _Avoid_: journal date (only one source), modified time (a file fact, not a note date), created date (one property key, not the concept).
 
-**Vector store**:
-The **Kimün server**'s pure-storage seam (`VectorStore`): adapters (SQLite, Qdrant) store, delete, and search pre-embedded chunk rows per **collection** — never embed, split, or rank; that is **query pipeline** policy above the seam. Contract pinned by a conformance suite run against every adapter: collections appear lazily on first store, reads/deletes of a missing collection are empty/no-op (never an error — reconciliation may probe a never-pushed vault), query scores are similarities, best-first.
-_Avoid_: embeddings store (it stores vectors it did not make), db/backend (implementation, not the role), index (collides with **NoteIndex**).
-
-**Server client**:
-The component inside Kimün that owns every dealing with the **Kimün server** — connection and capability probing, the push of note changes, and **reconciliation**. The capability probe distinguishes three reachable states — **unconfigured**, *semantic-only*, and full — and the client gates each surface on it: no pushes or **reconciliation** against an unconfigured server. Lives outside core (`tui/src/server_client`, a former workspace crate) so core stays free of network concerns; core feeds it only through the **index observer**.
-_Avoid_: RAG client (see **Kimün server** on RAG), rag bridge, sync manager (too generic).
-
-**Server install marker**:
-A small file written by `install-server.sh` recording that the script installed the **Kimün server** on this machine, the folder holding its binary, and whether the script also set up a service. It is the only proof the app accepts that it may update the server. Absent for Docker, Cargo, remote, and pre-marker installs, and treated as stale when the binary or the service file it names is missing.
-_Avoid_: install channel (that term names how the apps got onto the machine, not the server)
-
-**Server update**:
-Replacing the **Kimün server**'s binary on this machine and restarting its service, started by the user from the app. Offered only when a **Server install marker** is valid, the marker records a service, and the configured server URL points at this machine. A remote server, or one without a marker or a service, only gets the update notice. Never installs a version that is not newer than the installed binary reports. After the restart the app waits until the new version answers steadily. If it does not, the app puts the old binary back and restarts it, and checks that the old server answers.
-_Avoid_: server self-update (the server does not update itself; the app does it), upgrade
-
 **Index observer**:
-The core seam that reports a note change — a path, its content hash, and whether it was upserted or deleted — the moment the **NoteIndex** records it. Generic and consumer-agnostic: core knows nothing of who listens, and the event never carries chunk text. The **Server client** is its first consumer, folding each observation into a dirty set it later drains.
+Removed (2026-12-03). It was the core seam that reported a note change to the removed **Kimün server** client. Core no longer has `IndexObserver` or `NoteChange`.
 _Avoid_: change feed (implies a pull/stream), sync hook (names one consumer), listener (too generic).
-
-**Reconciliation**:
-Bringing the **Kimün server**'s stored embeddings back in step with a **Vault** by comparing hash sets — the authoritative {note → hash} the **NoteIndex** holds against the server's — and pushing or deleting only the differences. The backbone of correctness: the live push path is only an optimization, so any update lost while offline is repaired at the next reconciliation. Blind to *how* content was embedded — hashes cover note content, not the embedder — so an embedder change is invisible to it; the **embedder fingerprint** covers that gap.
-_Avoid_: resync, full sync (it is a diff, not a wholesale resend), catch-up.
-
-**Embedder fingerprint**:
-The identity of the embedder (provider, model, dimension) recorded alongside the **Kimün server**'s stored vectors. Vectors are only comparable to queries embedded by the same model, and **reconciliation** cannot detect a model swap (note hashes don't change), so the server compares the configured embedder against the fingerprint before any data operation — eagerly at boot, deferred and retried if the store is unreachable then: on mismatch it wipes all **collections** and records the new fingerprint — the now-empty server makes every client's next reconciliation re-push everything (see adr on embedder fingerprint).
-_Avoid_: embedder version (models aren't versions of each other), schema (the store's column shape is a consequence, not the concept).

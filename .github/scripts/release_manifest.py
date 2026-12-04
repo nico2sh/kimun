@@ -6,18 +6,17 @@
 RELEASES_JSON is the GitHub releases list (`gh api --paginate --slurp .../releases`, a list of
 pages, or one plain list; `-` reads stdin). OUT is the file written.
 
-For each release series (the app, the server) it names the newest *stable* published release
+For each release series (today only the app) it names the newest *stable* published release
 and every file of it with its URL and sha256, so the installers and the updater read one small
 file instead of paging through the GitHub API (which lists only the newest 100 releases across
-all three tag series, and allows 60 unauthenticated calls an hour per address).
+all the tag series, and allows 60 unauthenticated calls an hour per address).
 
     {"schema": 1,
      "app":    {"version": "0.24.8", "published": "...", "page": "...",
-                "assets": {"kimun-0.24.8-linux-x64.tar.gz": {"url": "...", "sha256": "..."}, ...}},
-     "server": {...}}
+                "assets": {"kimun-0.24.8-linux-x64.tar.gz": {"url": "...", "sha256": "..."}, ...}}}
 
 The file is pretty-printed with two-space indentation and one key per line, and that layout is
-a contract: install.sh and install-server.sh read it with awk (no jq on a stock machine), by
+a contract: install.sh reads it with awk (no jq on a stock machine), by
 line shape. test_release_manifest.py pins it. Change the layout and those readers change too.
 
 Assets are keyed by their exact file name, the name every consumer already builds, so no naming
@@ -40,7 +39,7 @@ SCHEMA = 1
 CHECKSUMS = "checksums-sha256.txt"
 SIGNATURE = CHECKSUMS + ".minisig"
 # manifest key -> tag prefix. kimun_core has no assets and no installer, so it is not here.
-SERIES = {"app": "kimun-notes-v", "server": "kimun_server-v"}
+SERIES = {"app": "kimun-notes-v"}
 SHA256 = re.compile(r"^[0-9a-f]{64}$")
 PLAIN_VERSION = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 

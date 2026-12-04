@@ -48,8 +48,8 @@ class ReleaseNotes(unittest.TestCase):
         tags = ["kimun-notes-v0.24.6", "kimun-notes-v0.24.7"]
         self.assertTrue(rn.is_released("0.24.7", tags))
         self.assertFalse(rn.is_released("0.25.0", tags))
-        # The server's tags are another series.
-        self.assertFalse(rn.is_released("0.5.0", ["kimun_server-v0.5.0"]))
+        # The core's tags are another series.
+        self.assertFalse(rn.is_released("0.5.0", ["kimun_core-v0.5.0"]))
 
 
 if __name__ == "__main__":

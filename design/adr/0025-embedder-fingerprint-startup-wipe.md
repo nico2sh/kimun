@@ -4,7 +4,7 @@ Date: 2026-07-14
 
 ## Status
 
-Accepted
+Superseded by design/adr/0071. It was: Accepted
 
 ## Context
 
@@ -71,3 +71,7 @@ dependency on a remote store.
   (adr 0018, push-only sync).
 - A dimension-only match is not enough — two different models can share a
   dimension and still be incompatible, hence provider+model+dimension.
+
+## Amendment, 2026-12-03: superseded
+
+The Kimün server was removed, and its vector store with it. The optional embeddings cache of the app keeps its own model fingerprint and drops the cache when the model changes (design/adr/0072).

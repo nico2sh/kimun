@@ -43,3 +43,11 @@ The server already has a bounded tool loop and clients for five providers. ADR 0
 - If the user asks a question, the app spends tokens, and the caps bound each turn. At other times, it spends nothing. A spend ledger and budgets wait for the background card queue.
 - The user's notes go to the provider that the user picks. With a local OpenAI-compatible endpoint, nothing leaves the machine.
 - The server, its configuration rows, the sync code, and the semantic search views are deleted. Few servers exist, so no migration is planned.
+
+## Amendment, 2026-12-03: the server is removed
+
+The server is removed. The change took out these parts: the server crate (`server/`), its client (`tui/src/server_client`) and the background sync, the semantic search view in both apps, the Server section of Preferences in both apps, the `rag:` status in the footer, the `kimun server` command, the server update of ADR 0059, and the installer `install-server.sh` with its workflow `build-server.yml` and its release series `kimun_server-v*`. Ask uses only the agent loop and the provider in `llm.toml`. An existing `config.toml` with `kimun_server_url` or `kimun_server_token` still loads. The app ignores the keys and drops them the next time it saves the file. Old releases of the server stay on GitHub, and `kimun_server_client` 0.1.0 to 0.2.1 stay on crates.io.
+
+## Amendment, 2026-12-04: which records lost their subject
+
+The Status line says that ADRs 0020 and 0066 have no subject after the server goes. That is not correct. ADRs 0019, 0020 and 0066 were amended, not superseded. Parts of each still hold: core stays free of network code (0019), the Vault ID stays (0020), and the agent connector never changes the machine (0066). ADRs 0018, 0024, 0025, 0026, 0046 and 0059 are superseded.

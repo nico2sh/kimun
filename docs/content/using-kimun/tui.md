@@ -23,7 +23,7 @@ The terminal app has one screen. It has a strip of icons on the left (the rail),
 └───────────────────────────────────────────────────┘
 ```
 
-The rail lists the views: FIL (files), FND (find), TAG, LNK (links), OUT (outline), and CFG (settings). If you set an [AI provider](@/using-kimun/ai.md#ask-without-a-server), it also lists ASK. If you connect a [Kimün server](@/using-kimun/server.md), it lists SEM (search by meaning), and ASK when the server has a language model.
+The rail lists the views: FIL (files), FND (find), TAG, LNK (links), OUT (outline), and CFG (settings). If you set an [AI provider](@/using-kimun/ai.md#set-an-ai-provider), it also lists ASK.
 
 Click an icon in the rail to change what the drawer shows. Press `Ctrl+T` to hide or show the drawer. Press `Tab` to move focus between the panels.
 

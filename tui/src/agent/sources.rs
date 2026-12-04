@@ -1,7 +1,6 @@
 //! The numbered list of what the model was shown in one turn, so that an
-//! `[n]` in the answer points at one note passage. Ported from `Sources` in
-//! `server/src/agent.rs`: a passage keeps the number it got first, and
-//! numbers are never reassigned.
+//! `[n]` in the answer points at one note passage. A passage keeps the
+//! number it got first, and numbers are never reassigned.
 
 use kimun_core::nfs::VaultPath;
 

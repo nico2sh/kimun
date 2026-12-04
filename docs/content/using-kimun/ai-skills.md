@@ -31,7 +31,7 @@ With the `kimun-wiki` skill, you can ask:
 
 > "Check my wiki and fix what you can."
 
-The skill searches with several query variants at once, so it finds notes by meaning as well as by words. It needs no server.
+The skill searches with several query variants at once. Kimün also matches other forms of each word and the words of note cards. So the skill finds notes that use other words than your question.
 
 ## Install
 

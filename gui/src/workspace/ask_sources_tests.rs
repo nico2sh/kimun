@@ -1,9 +1,8 @@
 //! UI integration tests for the Sources view and the Source reader (M7c
 //! G10b), the part of the Ask view that expands in place under the
 //! selected turn (ADR-0053): a real `Workspace` on a real, indexed temp
-//! vault, the server's
-//! status fed as the sync reports it, the questions answered by a stub
-//! transport whose answers carry the sources each test needs. Nothing here
+//! vault, the questions answered by the in-app agent over a scripted model
+//! that reads the sections each test needs before it answers. Nothing here
 //! talks to a network.
 //!
 //! As in `ask_tests`, each test owns a current-thread tokio runtime driven
@@ -11,8 +10,7 @@
 //! the flushes and the reader's note reads run there.
 #![cfg(test)]
 
-use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{AppContext as _, Entity, Focusable as _, SharedString, TestAppContext, point, px};
@@ -23,10 +21,6 @@ use kimun_notes::logic::follow::FollowOutcome;
 use kimun_notes::logic::layout::{Panel, Side};
 use kimun_notes::logic::message::AppMessage;
 use kimun_notes::logic::nav::DrawerView;
-use kimun_notes::rag::RagStatus;
-use kimun_notes::server_client::{
-    AnswerResult, ChunkResult, ContextSize, QueryTransport, RagClient, RagError,
-};
 use kimun_notes::settings::gui::GuiSettings;
 use tokio::runtime::Runtime;
 
@@ -37,6 +31,7 @@ use super::ask::{
 use super::ask_sources::{
     NO_RESULTS, NO_SOURCES, READER_HEADER_ID, SOURCES_FILTER_ID, SourcesView, source_row_id,
 };
+use super::ask_tests::{Read, Stub, lose_ask, regain_ask, use_agent};
 use super::drawer_list::chevron_id;
 use super::files::row_id;
 use super::result_row::score_id;
@@ -46,15 +41,8 @@ use super::{rail_cell_id, slot_id};
 use crate::startup::FirstNote;
 use crate::test_vault::{TestVault, test_vault};
 
-/// The TUI's flash for a route into ASK the server can't serve.
-const NO_LLM: &str = "Ask needs an LLM-configured server; this one is semantic-search only";
-
-const ONLINE: RagStatus = RagStatus::Online {
-    llm_available: true,
-};
-const SEARCH_ONLY: RagStatus = RagStatus::Online {
-    llm_available: false,
-};
+/// The flash for a route into ASK with no AI provider.
+const NO_PROVIDER: &str = kimun_notes::ask::availability::ASK_NEEDS_PROVIDER;
 
 /// The Sources list's focus target (`DrawerList`'s rows element).
 const LIST_ROWS_ID: &str = "ask-sources-list-rows";
@@ -66,90 +54,39 @@ const NOTES: &[(&str, &str)] = &[
     ("c.md", "plain note\n"),
 ];
 
+/// `p` as the agent names a note: absolute, from the vault's root.
 fn path(p: &str) -> VaultPath {
-    VaultPath::new(p)
+    VaultPath::new(p).absolute()
 }
 
-fn chunk(p: &str, title: &str, content: &str, ordinal: usize) -> ChunkResult {
-    ChunkResult {
-        path: path(p).to_string(),
-        title: title.to_string(),
-        date: None,
-        content: content.to_string(),
-        hash: String::new(),
-        similarity_score: 0.5,
-        ordinal,
-    }
+/// The read of `p`'s section `title`, or of the whole note when `title` is
+/// empty: the passage the model is shown, and so a source of the answer.
+fn chunk(p: &str, title: &str) -> Read {
+    let section = (!title.is_empty()).then(|| title.to_string());
+    (p.to_string(), section)
 }
 
 /// `a.md`'s Details section and `b.md`'s Beta.
-fn a_and_b() -> Vec<ChunkResult> {
-    vec![
-        chunk("a.md", "Details", "alpha details here", 1),
-        chunk("b.md", "Beta", "beta body", 2),
-    ]
+fn a_and_b() -> Vec<Read> {
+    vec![chunk("a.md", "Details"), chunk("b.md", "Beta")]
 }
 
-// ---- A stub server -------------------------------------------------------------
-
-type Reply = (String, Vec<ChunkResult>);
-
-/// Answers each question with the next queued reply (else "See [1]." with
-/// [`a_and_b`]).
-#[derive(Default)]
-struct Stub {
-    replies: Mutex<VecDeque<Reply>>,
-}
-
-impl Stub {
-    fn with(replies: Vec<(&str, Vec<ChunkResult>)>) -> Arc<Self> {
-        Arc::new(Self {
-            replies: Mutex::new(
-                replies
-                    .into_iter()
-                    .map(|(answer, sources)| (answer.to_string(), sources))
-                    .collect(),
-            ),
-        })
-    }
-}
-
-#[async_trait::async_trait]
-impl QueryTransport for Stub {
-    async fn search(
-        &self,
-        _query: &str,
-        _context_size: Option<ContextSize>,
-    ) -> Result<Vec<ChunkResult>, RagError> {
-        Ok(Vec::new())
-    }
-
-    async fn ask(
-        &self,
-        _query: &str,
-        _history: &[(String, String)],
-        _context_size: Option<ContextSize>,
-    ) -> Result<AnswerResult, RagError> {
-        let (answer, sources) = self
-            .replies
-            .lock()
-            .unwrap()
-            .pop_front()
-            .unwrap_or_else(|| ("See [1].".to_string(), a_and_b()));
-        Ok(AnswerResult {
-            answer,
-            sources,
-            trail: vec![],
-            proposals: vec![],
-            proposals_dropped: 0,
-        })
-    }
+/// A model that answers each question with the next of `replies` (else
+/// "See [1]." with [`a_and_b`]), reading its sources first.
+fn stub(replies: Vec<(&str, Vec<Read>)>) -> Arc<Stub> {
+    Stub::scripted(
+        replies
+            .into_iter()
+            .map(|(answer, reads)| Ok((answer.to_string(), reads)))
+            .collect(),
+        ("See [1].".to_string(), a_and_b()),
+    )
 }
 
 // ---- Helpers -------------------------------------------------------------------
 
-/// A vault holding [`NOTES`], started on `a.md`, indexed; the server can
-/// answer, through `stub`.
+/// A vault holding [`NOTES`], started on `a.md`, indexed; the agent of a
+/// valid `llm.toml` answers, through `stub`.
 fn ready(cx: &mut TestAppContext, rt: &Runtime, stub: Arc<Stub>) -> (TestVault, Started) {
     ready_with(cx, rt, stub, &[])
 }
@@ -174,11 +111,7 @@ fn ready_with(
     drive(rt, cx, |cx| {
         started.text(cx) == A_TEXT && !started.indexing(cx)
     });
-    let client = Arc::new(RagClient::with_transport(stub));
-    started
-        .workspace
-        .update(cx, |w, _| w.ask_test_client = Some(client));
-    status(&started, ONLINE, cx);
+    use_agent(&started, &v, stub, cx);
     // Wide enough for the sources to sit beside the Thread (a narrow slot
     // drills into them instead: see `narrow_*` tests).
     cx.simulate_window_resize(
@@ -186,11 +119,6 @@ fn ready_with(
         gpui_kit::size(gpui_kit::px(5000.), gpui_kit::px(1000.)),
     );
     (v, started)
-}
-
-fn status(s: &Started, status: RagStatus, cx: &mut TestAppContext) {
-    send(s, AppMessage::RagStatus(status), cx);
-    cx.run_until_parked();
 }
 
 fn sources(s: &Started, cx: &TestAppContext) -> Entity<SourcesView> {
@@ -505,19 +433,19 @@ fn with_sources(
 
 // ---- The rail ------------------------------------------------------------------
 
-/// ASK's cell is on the rail while the server can answer; a click on it
+/// ASK's cell is on the rail while an AI provider is set up; a click on it
 /// shows the view in its slot (the composer has the keyboard); losing the
-/// server takes the cell away and leaves the view, its sources and the
+/// provider takes the cell away and leaves the view, its sources and the
 /// thread as they are.
 #[gpui_kit::test]
-fn the_ask_cell_follows_the_server_and_its_view_stays_on_loss(cx: &mut TestAppContext) {
+fn the_ask_cell_follows_the_provider_and_its_view_stays_on_loss(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let (_v, started) = ready(cx, &rt, Stub::with(Vec::new()));
+    let (_v, started) = ready(cx, &rt, stub(Vec::new()));
     assert!(drawn(&started, rail_cell_id(DrawerView::Ask), cx));
-    status(&started, SEARCH_ONLY, cx);
+    lose_ask(&started, cx);
     assert!(!drawn(&started, rail_cell_id(DrawerView::Ask), cx));
-    status(&started, ONLINE, cx);
+    regain_ask(&started, cx);
     click(&started, rail_cell_id(DrawerView::Ask), cx);
     drive(&rt, cx, |cx| thread_shown(&started, cx));
     assert!(drawn(&started, slot_id(DrawerView::Ask), cx));
@@ -529,7 +457,7 @@ fn the_ask_cell_follows_the_server_and_its_view_stays_on_loss(cx: &mut TestAppCo
     ask(&started, &rt, "why?", cx);
     assert_eq!(rows(&started, cx), ranked(&["a.md", "b.md"]));
 
-    status(&started, RagStatus::Offline, cx);
+    lose_ask(&started, cx);
     assert!(!drawn(&started, rail_cell_id(DrawerView::Ask), cx));
     assert!(drawn(&started, slot_id(DrawerView::Ask), cx));
     assert!(thread_shown(&started, cx));
@@ -545,9 +473,9 @@ fn the_ask_cell_follows_the_server_and_its_view_stays_on_loss(cx: &mut TestAppCo
 fn the_rows_follow_the_selected_turn(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let stub = Stub::with(vec![
+    let stub = stub(vec![
         ("one [1]", a_and_b()),
-        ("two [1]", vec![chunk("c.md", "", "plain note", 1)]),
+        ("two [1]", vec![chunk("c.md", "")]),
     ]);
     let (_v, started) = ready(cx, &rt, stub);
     ask(&started, &rt, "first", cx);
@@ -579,10 +507,10 @@ fn the_rows_follow_the_selected_turn(cx: &mut TestAppContext) {
 fn an_answer_refreshes_only_the_selected_turns_rows(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let stub = Stub::with(vec![
+    let stub = stub(vec![
         ("one [1]", a_and_b()),
-        ("two [1]", vec![chunk("b.md", "Beta", "beta body", 1)]),
-        ("one again [1]", vec![chunk("c.md", "", "plain note", 1)]),
+        ("two [1]", vec![chunk("b.md", "Beta")]),
+        ("one again [1]", vec![chunk("c.md", "")]),
     ]);
     let (_v, started) = ready(cx, &rt, stub);
     ask(&started, &rt, "first", cx);
@@ -614,7 +542,7 @@ fn an_answer_refreshes_only_the_selected_turns_rows(cx: &mut TestAppContext) {
 fn set_turn_keeps_and_refresh_replaces(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let (_v, started) = ready(cx, &rt, Stub::with(Vec::new()));
+    let (_v, started) = ready(cx, &rt, stub(Vec::new()));
     let ab = vec![
         source("a.md", "Details", "alpha details here", 1),
         source("b.md", "Beta", "beta body", 2),
@@ -651,7 +579,7 @@ fn set_turn_keeps_and_refresh_replaces(cx: &mut TestAppContext) {
 fn new_resets_the_sources(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let (_v, started) = ready(cx, &rt, Stub::with(Vec::new()));
+    let (_v, started) = ready(cx, &rt, stub(Vec::new()));
     ask(&started, &rt, "why?", cx);
     assert!(!rows(&started, cx).is_empty());
     click(&started, NEW_ID, cx);
@@ -668,9 +596,9 @@ fn new_resets_the_sources(cx: &mut TestAppContext) {
 fn sources_list_expands_in_place_under_the_selected_turn(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let stub = Stub::with(vec![
+    let stub = stub(vec![
         ("one [1]", a_and_b()),
-        ("two [1]", vec![chunk("c.md", "", "plain note", 1)]),
+        ("two [1]", vec![chunk("c.md", "")]),
     ]);
     let (_v, started) = ready(cx, &rt, stub);
     press(&started, "f6", cx);
@@ -744,7 +672,7 @@ fn filter_text(s: &Started, cx: &TestAppContext) -> String {
 fn keys_typed_in_the_sources_filter_never_reach_the_thread(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let (_v, started) = ready(cx, &rt, Stub::with(Vec::new()));
+    let (_v, started) = ready(cx, &rt, stub(Vec::new()));
     ask(&started, &rt, "first", cx);
     ask(&started, &rt, "second", cx);
     press(&started, "up", cx);
@@ -769,7 +697,7 @@ fn keys_typed_in_the_sources_filter_never_reach_the_thread(cx: &mut TestAppConte
 fn keys_on_the_sources_list_never_reach_the_thread(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let (_v, started) = ready(cx, &rt, Stub::with(Vec::new()));
+    let (_v, started) = ready(cx, &rt, stub(Vec::new()));
     ask(&started, &rt, "first", cx);
     ask(&started, &rt, "second", cx);
     press(&started, "up", cx);
@@ -814,17 +742,33 @@ fn keys_on_the_sources_list_never_reach_the_thread(cx: &mut TestAppContext) {
 fn enter_opens_the_reader_on_the_section(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let stub = Stub::with(vec![(
+    let stub = stub(vec![(
         "see [1]",
         vec![
-            chunk("a.md", "Details", "alpha details here", 1),
-            chunk("b.md", "Beta", "beta body", 2),
-            chunk("c.md", "Missing", "nothing like this", 3),
-            chunk("gone.md", "Gone", "gone", 4),
+            chunk("a.md", "Details"),
+            chunk("b.md", "Beta"),
+            chunk("c.md", "Missing"),
+            chunk("gone.md", "Gone"),
         ],
     )]);
-    let (_v, started) = ready(cx, &rt, stub);
+    let (v, started) = ready(cx, &rt, stub);
+    // The model reads c.md's section and gone.md; then the section and the
+    // note go, so the reader finds them changed.
+    rt.block_on(
+        v.vault
+            .save_note(&path("c.md"), "# Missing\nnothing like this\n"),
+    )
+    .unwrap();
+    rt.block_on(v.vault.create_note(&path("gone.md"), "# Gone\ngone\n"))
+        .unwrap();
     ask(&started, &rt, "why?", cx);
+    assert_eq!(
+        rows(&started, cx),
+        ranked(&["a.md", "b.md", "c.md", "gone.md"])
+    );
+    rt.block_on(v.vault.save_note(&path("c.md"), "plain note\n"))
+        .unwrap();
+    rt.block_on(v.vault.delete_note(&path("gone.md"))).unwrap();
     click(&started, source_row_id(1), cx);
     assert!(focused(&started, LIST_ROWS_ID, cx));
     press(&started, "enter", cx);
@@ -877,12 +821,9 @@ fn enter_opens_the_reader_on_the_section(cx: &mut TestAppContext) {
 fn the_reader_grows_and_reuses_a_read_note(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let stub = Stub::with(vec![(
+    let stub = stub(vec![(
         "see [1]",
-        vec![
-            chunk("a.md", "Details", "alpha details here", 1),
-            chunk("a.md", "Intro", "alpha intro", 2),
-        ],
+        vec![chunk("a.md", "Details"), chunk("a.md", "Intro")],
     )]);
     let (_v, started) = ready(cx, &rt, stub);
     ask(&started, &rt, "why?", cx);
@@ -939,12 +880,12 @@ const SHRINK: &str = "Collapse the preview (←)";
 fn sources_header_shows_collapse_chevron_in_full(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let stub = Stub::with(vec![(
+    let stub = stub(vec![(
         "see [1]",
         vec![
-            chunk("a.md", "Details", "alpha details here", 1),
-            chunk("b.md", "Beta", "beta body", 2),
-            chunk("c.md", "", "plain note", 3),
+            chunk("a.md", "Details"),
+            chunk("b.md", "Beta"),
+            chunk("c.md", ""),
         ],
     )]);
     let (_v, started) = ready(cx, &rt, stub);
@@ -1014,13 +955,13 @@ fn sources_header_shows_collapse_chevron_in_full(cx: &mut TestAppContext) {
     assert_eq!(reader_state(&started, cx), (false, false, true));
     press(&started, "left", cx);
 
-    // A source with no heading: its path is the title.
+    // A whole note's source: its title is the reader's title.
     press(&started, "down", cx);
     assert_eq!(selected_row(&started, cx), Some(2));
     assert_eq!(reader_state(&started, cx), (false, true, false));
     assert_eq!(
         label_of(&started, READER_HEADER_ID, cx),
-        Some(path("c.md").to_string())
+        Some("plain note".to_string())
     );
 }
 
@@ -1035,12 +976,12 @@ fn sources_header_shows_collapse_chevron_in_full(cx: &mut TestAppContext) {
 fn sources_row_chevron_grows_reader(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let stub = Stub::with(vec![(
+    let stub = stub(vec![(
         "see [1]",
         vec![
-            chunk("a.md", "Details", "alpha details here", 1),
-            chunk("b.md", "Beta", "beta body", 2),
-            chunk("c.md", "", "plain note", 3),
+            chunk("a.md", "Details"),
+            chunk("b.md", "Beta"),
+            chunk("c.md", ""),
         ],
     )]);
     let (_v, started) = ready(cx, &rt, stub);
@@ -1131,7 +1072,7 @@ fn sources_row_chevron_grows_reader(cx: &mut TestAppContext) {
 fn the_reader_header_needs_a_source(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let (_v, started) = ready(cx, &rt, Stub::with(Vec::new()));
+    let (_v, started) = ready(cx, &rt, stub(Vec::new()));
     ask(&started, &rt, "why?", cx);
     click(&started, source_row_id(1), cx);
     press(&started, "enter", cx);
@@ -1156,12 +1097,9 @@ fn the_reader_header_needs_a_source(cx: &mut TestAppContext) {
 fn a_list_notify_that_moves_nothing_leaves_the_reader_alone(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let stub = Stub::with(vec![(
+    let stub = stub(vec![(
         "see [1]",
-        vec![
-            chunk("a.md", "Details", "alpha details here", 1),
-            chunk("a.md", "Intro", "alpha intro", 2),
-        ],
+        vec![chunk("a.md", "Details"), chunk("a.md", "Intro")],
     )]);
     let (_v, started) = ready(cx, &rt, stub);
     ask(&started, &rt, "why?", cx);
@@ -1193,7 +1131,7 @@ fn a_list_notify_that_moves_nothing_leaves_the_reader_alone(cx: &mut TestAppCont
 fn the_filter_narrows_the_rows(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let (_v, started) = ready(cx, &rt, Stub::with(Vec::new()));
+    let (_v, started) = ready(cx, &rt, stub(Vec::new()));
     ask(&started, &rt, "why?", cx);
     click(&started, SOURCES_FILTER_ID, cx);
     type_in(&started, "beta", cx);
@@ -1213,23 +1151,20 @@ fn the_filter_narrows_the_rows(cx: &mut TestAppContext) {
 
 /// The Source reader opens from a source (a row and Enter) and from a
 /// citation: a click on `[n]` expands the sources (shut first), selects the
-/// source whose ordinal is `n` (not the `n`-th row; the server's
-/// out-of-order ordinals and the position fallback for `0` both resolve)
-/// and opens the reader on it. An unknown `[n]` is not a link. A citation in
+/// source whose ordinal is `n` and opens the reader on it. An unknown `[n]` is not a link. A citation in
 /// another turn selects that turn first.
 #[gpui_kit::test]
 fn source_reader_opens_from_a_source_and_from_a_citation(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
     let cited = vec![
-        chunk("a.md", "Details", "alpha details here", 3),
-        // No ordinal from the server: its position, 2.
-        chunk("b.md", "Beta", "beta body", 0),
-        chunk("c.md", "", "plain note", 1),
+        chunk("a.md", "Details"),
+        chunk("b.md", "Beta"),
+        chunk("c.md", ""),
     ];
-    let stub = Stub::with(vec![
-        ("[3]\n\n[9]\n\n[1]", cited.clone()),
-        ("other [1]", vec![chunk("b.md", "Beta", "beta body", 1)]),
+    let stub = stub(vec![
+        ("[1]\n\n[9]\n\n[3]", cited.clone()),
+        ("other [1]", vec![chunk("b.md", "Beta")]),
     ]);
     let (_v, started) = ready(cx, &rt, stub);
     ask(&started, &rt, "why?", cx);
@@ -1246,7 +1181,7 @@ fn source_reader_opens_from_a_source_and_from_a_citation(cx: &mut TestAppContext
     press(&started, "escape", cx);
     assert_eq!(reader_state(&started, cx), (true, false, false));
 
-    // From a citation, the sources shut first: [1] is the third row, read.
+    // From a citation, the sources shut first: [3] is the third row, read.
     press(&started, "escape", cx);
     press(&started, "escape", cx);
     press(&started, "s", cx);
@@ -1259,7 +1194,7 @@ fn source_reader_opens_from_a_source_and_from_a_citation(cx: &mut TestAppContext
     settle(&rt, cx, |cx| {
         reader_note(&started, cx) == Some(path("c.md"))
     });
-    // [3]: the first row, the reader on it.
+    // [1]: the first row, the reader on it.
     click_line_start(&started, turn, 0, cx);
     assert_eq!(selected_row(&started, cx), Some(0));
     assert_eq!(reader_state(&started, cx), (false, true, false));
@@ -1269,7 +1204,7 @@ fn source_reader_opens_from_a_source_and_from_a_citation(cx: &mut TestAppContext
     // [9]: no such source, nothing moves.
     click_line_start(&started, turn, 2, cx);
     assert_eq!(selected_row(&started, cx), Some(0));
-    // The ordinal fallback: [2] is b.md.
+    // [2] is b.md.
     let second = cx.read(|cx| {
         let view = started.workspace.read(cx).ask.clone().unwrap();
         view.read(cx).thread().turns()[0]
@@ -1278,7 +1213,7 @@ fn source_reader_opens_from_a_source_and_from_a_citation(cx: &mut TestAppContext
     });
     assert_eq!(second, Some(path("b.md")));
 
-    // From a newer turn, a click on the first turn's [1]: that turn and
+    // From a newer turn, a click on the first turn's [3]: that turn and
     // its third source.
     ask(&started, &rt, "again", cx);
     assert_eq!(rows(&started, cx), ranked(&["b.md"]));
@@ -1292,13 +1227,13 @@ fn source_reader_opens_from_a_source_and_from_a_citation(cx: &mut TestAppContext
 // ---- Leader ------------------------------------------------------------------------
 
 /// Leader `a o` reads the selected turn's top source with the sources list
-/// focused; with ASK hidden and no server to answer, it is blocked with
+/// focused; with ASK hidden and no AI provider, it is blocked with
 /// the TUI's message (palette and leader).
 #[gpui_kit::test]
 fn leader_a_o_reads_the_top_source(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let (_v, started) = ready(cx, &rt, Stub::with(Vec::new()));
+    let (_v, started) = ready(cx, &rt, stub(Vec::new()));
     ask(&started, &rt, "why?", cx);
     leader(&started, LeaderAction::AskSource, cx);
     assert!(focused(&started, LIST_ROWS_ID, cx));
@@ -1308,17 +1243,17 @@ fn leader_a_o_reads_the_top_source(cx: &mut TestAppContext) {
         reader_note(&started, cx) == Some(path("a.md"))
     });
 
-    // ASK hidden (its rail cell) and the server search-only.
+    // ASK hidden (its rail cell) and no AI provider.
     click(&started, rail_cell_id(DrawerView::Ask), cx);
     assert!(!thread_shown(&started, cx));
-    status(&started, SEARCH_ONLY, cx);
+    lose_ask(&started, cx);
     let block = cx.read(|cx| {
         let w = started.workspace.read(cx);
         w.route_block(&w.route_of(LeaderAction::AskSource), Panel::Editor, cx)
     });
-    assert_eq!(block, Some(NO_LLM));
+    assert_eq!(block, Some(NO_PROVIDER));
     leader(&started, LeaderAction::AskSource, cx);
-    assert_eq!(started.flash(cx).as_deref(), Some(NO_LLM));
+    assert_eq!(started.flash(cx).as_deref(), Some(NO_PROVIDER));
     assert!(!thread_shown(&started, cx));
 }
 
@@ -1328,7 +1263,7 @@ fn leader_a_o_reads_the_top_source(cx: &mut TestAppContext) {
 fn the_copy_chord_copies_the_source_path(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let (_v, started) = ready(cx, &rt, Stub::with(Vec::new()));
+    let (_v, started) = ready(cx, &rt, stub(Vec::new()));
     ask(&started, &rt, "why?", cx);
     click(&started, source_row_id(2), cx);
     press(&started, "ctrl-c", cx);
@@ -1346,7 +1281,7 @@ fn the_copy_chord_copies_the_source_path(cx: &mut TestAppContext) {
 fn each_door_opens_the_note_beside_ask(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let (_v, started) = ready(cx, &rt, Stub::with(Vec::new()));
+    let (_v, started) = ready(cx, &rt, stub(Vec::new()));
     ask(&started, &rt, "why?", cx);
     let stays = |cx: &mut TestAppContext| {
         assert!(thread_shown(&started, cx));
@@ -1434,7 +1369,7 @@ fn each_door_opens_the_note_beside_ask(cx: &mut TestAppContext) {
 fn another_view_in_asks_slot_hides_it_and_keeps_the_thread(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let (_v, started) = ready(cx, &rt, Stub::with(Vec::new()));
+    let (_v, started) = ready(cx, &rt, stub(Vec::new()));
     ask(&started, &rt, "why?", cx);
     click(&started, slot_id(DrawerView::Files), cx);
     press(&started, "alt-shift-right", cx);
@@ -1454,7 +1389,7 @@ fn another_view_in_asks_slot_hides_it_and_keeps_the_thread(cx: &mut TestAppConte
 fn ask_placement_is_persisted(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let (_v, started) = ready(cx, &rt, Stub::with(Vec::new()));
+    let (_v, started) = ready(cx, &rt, stub(Vec::new()));
     ask(&started, &rt, "why?", cx);
     let mut gui = GuiSettings::default();
     let live = cx.read(|cx| started.workspace.read(cx).layout.clone());
@@ -1473,12 +1408,9 @@ fn ask_placement_is_persisted(cx: &mut TestAppContext) {
 fn a_click_selects_a_source_and_a_double_click_opens_its_note(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let stub = Stub::with(vec![(
+    let stub = stub(vec![(
         "see [1]",
-        vec![
-            chunk("a.md", "Details", "alpha details here", 1),
-            chunk("b.md", "Beta", "beta body", 2),
-        ],
+        vec![chunk("a.md", "Details"), chunk("b.md", "Beta")],
     )]);
     let (_v, started) = ready(cx, &rt, stub);
     ask(&started, &rt, "why?", cx);
@@ -1534,12 +1466,9 @@ fn a_source_opens_its_note_by_key_and_menu(cx: &mut TestAppContext) {
 
     let rt = runtime();
     let _guard = rt.enter();
-    let stub = Stub::with(vec![(
+    let stub = stub(vec![(
         "see [1]",
-        vec![
-            chunk("a.md", "Details", "alpha details here", 1),
-            chunk("b.md", "Beta", "beta body", 2),
-        ],
+        vec![chunk("a.md", "Details"), chunk("b.md", "Beta")],
     )]);
     let (_v, started) = ready(cx, &rt, stub);
     ask(&started, &rt, "why?", cx);
@@ -1575,7 +1504,7 @@ fn a_source_opens_its_note_by_key_and_menu(cx: &mut TestAppContext) {
 fn toggling_asks_side_hides_and_restores_it(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let (_v, started) = ready(cx, &rt, Stub::with(Vec::new()));
+    let (_v, started) = ready(cx, &rt, stub(Vec::new()));
     ask(&started, &rt, "why?", cx);
     let toggle = |cx: &mut TestAppContext| {
         cx.update_window(started.handle, |_, window, cx| {
@@ -1601,7 +1530,7 @@ fn toggling_asks_side_hides_and_restores_it(cx: &mut TestAppContext) {
 fn the_ask_slot_header_says_ask_and_the_part_says_sources(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let (_v, started) = ready(cx, &rt, Stub::with(vec![("one [1]", a_and_b())]));
+    let (_v, started) = ready(cx, &rt, stub(vec![("one [1]", a_and_b())]));
     ask(&started, &rt, "first", cx);
     assert!(sources_open(&started, cx));
     let headers: Vec<String> = cx
@@ -1641,15 +1570,7 @@ fn reader_on_images(
     cx: &mut TestAppContext,
     rt: &Runtime,
 ) -> (TestVault, Started, Entity<super::search::SearchPreview>) {
-    let stub = Stub::with(vec![(
-        "see [1]",
-        vec![chunk(
-            "b.md",
-            "Details",
-            "# Details\ndetails text\n![d](pic.png)",
-            1,
-        )],
-    )]);
+    let stub = stub(vec![("see [1]", vec![chunk("b.md", "Details")])]);
     let (v, started) = ready_with(cx, rt, stub, &[("pic.png", png(10, 120))]);
     rt.block_on(v.vault.save_note(&path("b.md"), IMAGED))
         .expect("the note is saved");
@@ -1765,22 +1686,15 @@ fn another_section_during_a_reread_lands_at_its_own_place(cx: &mut TestAppContex
     let _guard = rt.enter();
     let filler: String = (0..150).map(|i| format!("line {i}\n")).collect();
     let note = format!("# Details\ndetails text\n![d](pic.png)\n{filler}# Far\nfar body\n{filler}");
-    let stub = Stub::with(vec![(
+    let stub = stub(vec![(
         "see [1]",
-        vec![
-            chunk(
-                "b.md",
-                "Details",
-                "# Details\ndetails text\n![d](pic.png)",
-                1,
-            ),
-            chunk("b.md", "Far", "# Far\nfar body", 2),
-        ],
+        vec![chunk("b.md", "Details"), chunk("b.md", "Far")],
     )]);
     let (v, started) = ready_with(cx, &rt, stub, &[("pic.png", png(10, 120))]);
     rt.block_on(v.vault.save_note(&path("b.md"), &note))
         .expect("the note is saved");
     ask(&started, &rt, "why?", cx);
+    assert_eq!(rows(&started, cx), ranked(&["b.md", "b.md"]));
     click(&started, source_row_id(1), cx);
     press(&started, "right", cx);
     let view = sources(&started, cx);
@@ -1805,7 +1719,8 @@ fn another_section_during_a_reread_lands_at_its_own_place(cx: &mut TestAppContex
     press(&started, "down", cx);
     settle(&rt, cx, |cx| {
         draw(cx);
-        reader_marked(&started, cx).first().map(String::as_str) == Some("# Far")
+        // The section's body, as the model read it.
+        reader_marked(&started, cx).first().map(String::as_str) == Some("far body")
             && !cx.read(|cx| reader.read(cx).is_pending())
     });
     draw(cx);
@@ -1825,7 +1740,7 @@ fn a_review_number_opens_the_sources_view_at_that_note(cx: &mut TestAppContext) 
     use kimun_notes::logic::message::AskData;
     let rt = runtime();
     let _guard = rt.enter();
-    let (_v, started) = ready(cx, &rt, Stub::with(Vec::new()));
+    let (_v, started) = ready(cx, &rt, stub(Vec::new()));
     press(&started, "f6", cx);
     drive(&rt, cx, |cx| {
         cx.read(|cx| started.workspace.read(cx).ask_shown())
@@ -1852,7 +1767,8 @@ fn a_review_number_opens_the_sources_view_at_that_note(cx: &mut TestAppContext) 
             t.source_for_citation(1).map(|s| s.path.clone()),
         )
     });
-    assert!(answer.ends_with("Pages to review: b.md [1]"), "{answer}");
+    let expected = format!("Pages to review: {} [1]", path("b.md"));
+    assert!(answer.ends_with(&expected), "{answer}");
     assert_eq!(source, Some(path("b.md")));
     assert!(!sources_open(&started, cx));
     // The number ends the last line: walk the click along it.
@@ -1878,7 +1794,7 @@ fn a_review_number_opens_the_sources_view_at_that_note(cx: &mut TestAppContext) 
 fn a_review_row_shows_no_score(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let (_v, started) = ready(cx, &rt, Stub::with(Vec::new()));
+    let (_v, started) = ready(cx, &rt, stub(Vec::new()));
     ask(&started, &rt, "why?", cx);
     let rows = vec![
         AskSource::review(path("b.md"), 1),

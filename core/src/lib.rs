@@ -95,9 +95,7 @@ pub use index::search_terms::{
     strip_order_directive, with_order_directive, OrderBy, OrderField, PropertyFilter, PropertyOp,
     PropertyTest, QueryTokenClass, QueryTokenSpan, SearchTerms, MAX_QUERY_LEN,
 };
-pub use index::{
-    IndexDiff, IndexObserver, NoteChange, NoteSuggestion, PropertySortValue, TagSuggestion,
-};
+pub use index::{NoteSuggestion, PropertySortValue, TagSuggestion};
 pub use nfs::pinned_notes::{PinOutcome, PinToggle, PINNED_NOTES_CAP};
 pub use nfs::retrieval_settings::{read_retrieval_settings, RetrievalSettings};
 pub use nfs::saved_searches::{saved_search_name_matches, SavedSearch};
@@ -205,8 +203,8 @@ pub struct NoteVault {
     /// Per-note in-process write locks; see [`NoteLocks`]. Shared across
     /// clones.
     note_locks: NoteLocks,
-    /// The vault id, read from disk once and then served from memory — every
-    /// RAG query surface asks for it. Shared across clones; the id is stable
+    /// The vault id, read from disk once and then served from memory. Shared
+    /// across clones; the id is stable
     /// for the life of the vault, so caching cannot go stale.
     vault_id: Arc<tokio::sync::OnceCell<nfs::vault_id::VaultId>>,
 }
@@ -279,32 +277,10 @@ impl NoteVault {
         &self.workspace_path
     }
 
-    /// Registers an [`IndexObserver`] that is notified of every note change the
-    /// index records (see [`NoteChange`]). Zero-or-one per vault; registering
-    /// again replaces the previous observer. The RAG client is its first
-    /// consumer.
-    pub fn set_index_observer(&self, observer: Arc<dyn IndexObserver>) {
-        self.index.set_observer(observer);
-    }
-
-    /// Removes the registered [`IndexObserver`], so no consumer keeps receiving
-    /// change events (e.g. when the RAG client for this vault is torn down).
-    pub fn clear_index_observer(&self) {
-        self.index.clear_observer();
-    }
-
-    /// Removes the registered [`IndexObserver`] only if it is exactly `observer`
-    /// (by identity). A consumer whose observer has since been replaced by a
-    /// newer one leaves that newer observer in place. Use this on teardown so a
-    /// superseded handle doesn't deregister its successor.
-    pub fn clear_index_observer_if(&self, observer: &Arc<dyn IndexObserver>) {
-        self.index.clear_observer_if(observer);
-    }
-
     /// This vault's stable [`VaultId`], read from `.kimun/vault-id` (or
     /// generated and persisted there) on first call and cached in memory after
-    /// that. Survives renames and moves, and keys the vault's collection on
-    /// the RAG server.
+    /// that. Survives renames and moves. It names the vault's embeddings
+    /// cache (`embeddings` feature).
     pub async fn vault_id(&self) -> Result<VaultId, VaultError> {
         let id = self
             .vault_id

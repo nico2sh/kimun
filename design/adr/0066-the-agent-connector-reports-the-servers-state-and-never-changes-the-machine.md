@@ -39,3 +39,7 @@ Several facts limit the choice. An agent app starts the MCP process, and a model
 - The new file work, such as the home folder rules for Windows and Unix and the writes of the fallback, lives in `kimun_core::system` (ADR 0044). The embedded skill text lives inside the `tui` crate, and a CI check keeps it equal to the `skills/` folder.
 - Windows has no install script. The hint there points to the Docker and WSL2 instructions.
 - Only the Linux and macOS install-script cases can be told apart as Stopped. A Docker, Cargo or remote server that does not answer is reported as unreachable.
+
+## Amendment, 2026-12-03: the server is removed
+
+The Kimün server was removed (design/adr/0071). The server state, the `semantic_search` hint, `vault_info` server fields and `kimun server use` and `kimun server status` are gone. Two parts still hold. The connector never starts, installs or changes anything on the machine. Skills install with `npx skills add nico2sh/kimun`, and `kimun skill install` is the fallback. `kimun mcp --print-config` also stays.

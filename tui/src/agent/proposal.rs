@@ -1,10 +1,8 @@
 //! A note action the model proposes during an agentic ask. The agent never
 //! runs it: the proposals go to the Ask view, which asks the user and applies
-//! them through core. Ported from `server/src/proposal.rs`. The wire form is
-//! the same, with two changes: the regroup key `summary` is `description`
-//! here, and `cite_source` and `add_log_entry` are kinds only the agent
-//! proposes. The server keeps its form until it is removed (plan decision 8
-//! of the OKF wiki plan).
+//! them through core. The views read them as `crate::ask`'s
+//! `ProposedAction`, where the regroup `description` is named `summary`;
+//! `cite_source` and `add_log_entry` have card kinds of their own there.
 
 use kimun_core::nfs::VaultPath;
 use serde::{Deserialize, Serialize};
@@ -221,37 +219,23 @@ mod tests {
         }
     }
 
-    /// The wire form of every kind the server knows, shared with the server
-    /// and tui/src/server_client/dto.rs, so a field renamed on one side only
-    /// fails a test.
-    const FIXTURE: &str = include_str!("../../../server/src/proposal_fixture.json");
-
-    /// The fixture as the agent writes it. The server keeps the old regroup
-    /// key `summary` (plan decision 8 of the OKF wiki plan), and the agent
-    /// names it `description`.
-    fn agent_fixture() -> serde_json::Value {
-        let mut value: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
-        fn rename(object: &mut serde_json::Value) {
-            let map = object.as_object_mut().unwrap();
-            let summary = map.remove("summary").expect("a regroup summary");
-            map.insert("description".into(), summary);
-        }
-        for p in value.as_array_mut().unwrap() {
-            if p["kind"] == "regroup" {
-                p["folders"]
-                    .as_array_mut()
-                    .unwrap()
-                    .iter_mut()
-                    .for_each(rename);
-                rename(&mut p["parent"]);
-            }
-        }
-        value
-    }
+    /// The wire form of the shared kinds, as the model sends them in a
+    /// `propose_action` call.
+    const FIXTURE: &str = r#"[
+  {"kind": "create_note", "path": "notes/idea.md", "text": "First line"},
+  {"kind": "append_note", "path": "notes/log.md", "text": "More text"},
+  {"kind": "rename_note", "from": "notes/old.md", "to": "notes/new.md"},
+  {"kind": "set_property", "path": "notes/idea.md", "key": "status", "value": "draft"},
+  {"kind": "remove_property", "path": "notes/idea.md", "key": "status"},
+  {"kind": "revise_note", "path": "notes/idea.md", "old": "First line", "new": "Second line"},
+  {"kind": "stamp_sources"},
+  {"kind": "add_to_list", "path": "notes/idea.md", "key": "sources", "item": "[[source]]"},
+  {"kind": "regroup", "folders": [{"folder": "wiki/bee-biology", "description": "Bee biology", "pages": ["wiki/drones.md", "wiki/queens.md"]}], "parent": {"group_page": "/wiki/bees/bees", "description": "All about bees"}}
+]"#;
 
     #[test]
-    fn the_shared_fixture_holds_every_server_kind_in_the_wire_form() {
-        let fixture = agent_fixture();
+    fn the_fixture_holds_every_shared_kind_in_the_wire_form() {
+        let fixture: serde_json::Value = serde_json::from_str(FIXTURE).unwrap();
         let parsed: Vec<Proposal> = serde_json::from_value(fixture.clone()).unwrap();
         let mut kinds = [false; 11];
         for p in &parsed {
@@ -271,7 +255,7 @@ mod tests {
             };
             kinds[n] = true;
         }
-        assert_eq!(kinds[..9], [true; 9], "the fixture holds every server kind");
+        assert_eq!(kinds[..9], [true; 9], "the fixture holds every shared kind");
         // What the agent sends is exactly the fixture, field names included.
         assert_eq!(serde_json::to_value(&parsed).unwrap(), fixture);
     }

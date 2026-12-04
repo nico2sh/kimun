@@ -1,6 +1,7 @@
 //! Vault ID: a stable identifier persisted in the vault under
 //! `.kimun/vault-id`, so it travels with the notes and survives renames and
-//! moves. It keys the vault's collection on the RAG server.
+//! moves. It names the vault's embeddings cache
+//! (`SectionVectors::cache_path`, `embeddings` feature).
 //! All filesystem access lives here per the project rule that fs ops belong
 //! in `nfs`.
 
@@ -65,7 +66,7 @@ pub async fn read_or_create_vault_id(workspace_path: &SystemPath) -> Result<Vaul
 /// everyone else re-reads that id under the same lock. A lock-free
 /// rename/create election was tried first and abandoned: any process that
 /// once observed corrupt content could re-run the election later and evict a
-/// freshly-healed valid id, splitting the vault across two server collections.
+/// freshly-healed valid id, so one vault would end up with two ids.
 /// A held lock has no such window, and lock staleness cannot
 /// occur because the OS drops it with the process.
 fn settle_vault_id(path: &Path) -> Result<VaultId, FSError> {

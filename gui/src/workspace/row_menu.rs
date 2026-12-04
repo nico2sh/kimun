@@ -1,6 +1,6 @@
 //! The **row menu**: the context menu a right-click on a list row that
 //! stands for a vault entry opens — a FILES row (a note, a folder, an
-//! attachment, a pinned note) and a FIND, LINKS or SEM row (a note).
+//! attachment, a pinned note) and a FIND or LINKS row (a note).
 //!
 //! The entries are a pure function of a small [`RowMenuContext`]
 //! ([`row_menu_entries`]): the kind of row ([`RowKind`]), whether the row is

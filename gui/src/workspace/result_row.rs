@@ -1,12 +1,12 @@
-//! The row FIND and SEM draw a search result with: one shape, so the two
-//! lists read alike and have one height ([`ROW_REMS`]).
+//! The row FIND draws a search result with: one shape and one height
+//! ([`ROW_REMS`]).
 //!
 //! Line 1 is the note's title, the similarity just after it when the
-//! result has one (SEM: `Coffee notes · 87%`; the title gives way first,
-//! and the line stays clear of the chevron's zone); line 2 the filename;
-//! line 3 one line of context (FIND's paragraph, or the note's card summary
-//! behind a muted "card" label when it has one; SEM's matched chunk), its
-//! whitespace run together and cut to [`CONTEXT_CHARS`].
+//! result has one (`Coffee notes · 87%`; the title gives way first, and the
+//! line stays clear of the chevron's zone); line 2 the filename; line 3 one
+//! line of context (FIND's paragraph, or the note's card summary behind a
+//! muted "card" label when it has one), its whitespace run together and cut
+//! to [`CONTEXT_CHARS`].
 
 use std::ops::Range;
 
@@ -92,7 +92,7 @@ pub(crate) fn context_highlights(line: &str, marks: &[String]) -> Vec<Range<usiz
         .collect()
 }
 
-/// The score as it follows a title (SEM, the Sources view): `· 87%`, dim
+/// The score as it follows a title (the Sources view): `· 87%`, dim
 /// and never cut short (`flex_none`), `id` its element id and the score
 /// its accessible name.
 pub(crate) fn score_beside_title(

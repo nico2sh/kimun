@@ -129,18 +129,18 @@ fn move_vault(v: &TestVault, to: &std::path::Path) {
     entry.resolved_path = None;
 }
 
-/// The section list has eleven sections and Wiki follows the AI provider,
-/// which follows Server; the section is listed and opens.
+/// The section list has ten sections and Wiki follows the AI provider,
+/// which follows Editor; the section is listed and opens.
 #[gpui_kit::test]
-fn the_section_list_has_eleven_sections_and_wiki_follows_the_ai_provider(cx: &mut TestAppContext) {
+fn the_section_list_has_ten_sections_and_wiki_follows_the_ai_provider(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
     let v = vault(&rt);
     let s = wiki_section(cx, &rt, &v);
-    assert_eq!(Section::ALL.len(), 11);
+    assert_eq!(Section::ALL.len(), 10);
     let ix = Section::ALL
         .iter()
-        .position(|s| *s == Section::Server)
+        .position(|s| *s == Section::Editor)
         .unwrap();
     assert_eq!(Section::ALL[ix + 1], Section::Llm);
     assert_eq!(Section::ALL[ix + 2], Section::Wiki);

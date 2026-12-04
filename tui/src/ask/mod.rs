@@ -9,9 +9,9 @@ pub mod jobs;
 pub mod lint;
 pub mod locate;
 pub mod markdown;
+pub mod proposed_action;
 pub mod role;
 pub mod save;
-pub mod server_request;
 pub mod session;
 pub mod vault_context;
 pub mod wiki_check;
@@ -19,7 +19,6 @@ pub mod wiki_check;
 use std::sync::Arc;
 
 use crate::agent::context::VaultContext;
-use crate::server_client::dto::ChunkResult;
 use kimun_core::NoteVault;
 use kimun_core::nfs::VaultPath;
 use kimun_core::note::BREADCRUMB_SEP;
@@ -27,7 +26,7 @@ use kimun_core::note::BREADCRUMB_SEP;
 pub use role::NoteRole;
 
 /// How many trailing `Done` turns feed the conversation history sent to the
-/// Ask engine (the in-app agent or the server).
+/// in-app agent.
 const HISTORY_WINDOW: usize = 5;
 
 /// Human-readable joiner for a chunk's nested heading segments, replacing core's
@@ -58,9 +57,7 @@ pub struct AskSource {
     pub score: f64,
     pub text: String,
     /// The 1-based `[n]` citation number this source answers to — the explicit
-    /// pairing every citation lookup keys on, never vec position. Normalized to
-    /// be non-zero at construction (see [`AskSource::from_chunk`]), so no
-    /// downstream lookup ever sees the wire's `0` "absent" sentinel.
+    /// pairing every citation lookup keys on, never vec position.
     pub ordinal: usize,
     /// The role of the note in a wiki vault, for the Sources view. `None` in
     /// a plain vault and for a note with no role.
@@ -94,41 +91,6 @@ impl AskSource {
         !self.is_review() && self.score > 0.0
     }
 
-    /// Build from a wire chunk at 0-based `position` in its list. The ordinal is
-    /// normalized ONCE, here: a server that sends it wins; a `0` (older server
-    /// that omits the field) falls back to `position + 1`, which reproduces the
-    /// old vec-order convention. Every consumer downstream sees a real ordinal.
-    ///
-    /// For a journal chunk the wire `title` arrives date-prefixed (e.g.
-    /// `2026-04-08Afternoon` — the date stem glued to the section heading with
-    /// no separator). We strip that prefix here, keeping `date` and `heading`
-    /// separate, mirroring the prompt builder's title handling
-    /// (`llmclients::build_prompt`) so both surfaces agree.
-    ///
-    /// A nested-section chunk's title is core's breadcrumb — the heading path
-    /// joined with the control-char [`BREADCRUMB_SEP`] (`"Chapter\x1fSection"`).
-    /// We split it and re-join with a readable `HEADING_JOINER` so the raw
-    /// separator never reaches a Sources row or the reader title; the innermost
-    /// segment (which drives section matching in `locate`) is recovered by
-    /// [`AskSource::match_heading`].
-    pub fn from_chunk(position: usize, c: ChunkResult) -> Self {
-        let stripped = strip_date_prefix(&c.title, c.date.as_deref());
-        let heading = readable_heading(&stripped);
-        Self {
-            path: VaultPath::new(&c.path),
-            heading,
-            date: c.date,
-            score: c.similarity_score,
-            text: c.content,
-            ordinal: if c.ordinal == 0 {
-                position + 1
-            } else {
-                c.ordinal
-            },
-            role: None,
-        }
-    }
-
     /// The innermost heading segment — the one that identifies the retrieved
     /// section within its note, for `locate::section_range`. `heading` is the
     /// full breadcrumb rejoined with `HEADING_JOINER` for display, so section
@@ -152,21 +114,6 @@ impl AskSource {
     }
 }
 
-/// Strip a leading journal `date` prefix from a wire `title`, mirroring the
-/// server prompt builder's logic (`llmclients::build_prompt`): trim, drop the
-/// date prefix if present, trim again. With no date, or a title that doesn't
-/// start with it, the (trimmed) title is returned unchanged.
-fn strip_date_prefix(title: &str, date: Option<&str>) -> String {
-    let trimmed = title.trim();
-    match date {
-        Some(date) => trimmed
-            .strip_prefix(date)
-            .map(|rest| rest.trim().to_string())
-            .unwrap_or_else(|| trimmed.to_string()),
-        None => trimmed.to_string(),
-    }
-}
-
 /// A turn's lifecycle.
 pub enum TurnStatus {
     Thinking,
@@ -187,7 +134,7 @@ pub struct Turn {
     /// check again with this mode.
     pub lint: jobs::LintMode,
     /// Set on the turn that starts an ingest: it has a first card, or it
-    /// failed. It makes no server call, so it cannot be regenerated.
+    /// failed. It makes no model call, so it cannot be regenerated.
     pub ingest_start: bool,
     /// The first card of an ingest is open or running. The follow-up starts
     /// when it finishes well.
@@ -208,7 +155,7 @@ pub struct PendingIngest {
 
 impl Turn {
     /// The usage line under the answer: `<input> in · <output> out tokens`,
-    /// or `None` for an answer that reports no usage (the server's).
+    /// or `None` for an answer that reports no usage.
     pub fn usage_line(&self) -> Option<String> {
         self.usage.as_ref().map(agent_output::usage_line)
     }
@@ -300,7 +247,7 @@ impl Thread {
 
     /// Append a `Thinking` turn titled `title` for the start of an ingest. The
     /// vault is asked what the first card is, and the answer settles the turn
-    /// ([`Thread::ingest_card`], [`Thread::ingest_now`] or `fail`). No server call.
+    /// ([`Thread::ingest_card`], [`Thread::ingest_now`] or `fail`). No model call.
     pub fn ask_ingest_start(&mut self, title: String) -> u64 {
         let id = self.ask_with(title, jobs::LintMode::Off);
         if let Some(turn) = self.turns.last_mut() {
@@ -661,7 +608,7 @@ mod tests {
     fn regenerate_is_refused_while_the_group_runs() {
         let mut t = Thread::default();
         let id = t.ask("q".into());
-        let create = crate::server_client::ProposedAction::CreateNote {
+        let create = crate::ask::proposed_action::ProposedAction::CreateNote {
             path: "n".into(),
             text: "t".into(),
         };
@@ -682,7 +629,6 @@ mod tests {
     }
 
     use super::*;
-    use crate::server_client::dto::ChunkResult;
 
     fn ask_source(path: &str, ordinal: usize) -> AskSource {
         AskSource {
@@ -743,112 +689,28 @@ mod tests {
     }
 
     #[test]
-    fn from_chunk_falls_back_to_position_when_ordinal_absent() {
-        let wire = ChunkResult {
-            path: "a.md".into(),
-            title: "t".into(),
-            date: None,
-            content: String::new(),
-            hash: String::new(),
-            similarity_score: 0.9,
-            ordinal: 0, // older server: field absent → 0
-        };
-        // 0-based position 4 → 1-based ordinal 5.
-        assert_eq!(AskSource::from_chunk(4, wire).ordinal, 5);
-    }
-
-    #[test]
-    fn from_chunk_honors_a_server_assigned_ordinal() {
-        let wire = ChunkResult {
-            path: "a.md".into(),
-            title: "t".into(),
-            date: None,
-            content: String::new(),
-            hash: String::new(),
-            similarity_score: 0.9,
-            ordinal: 7,
-        };
-        // Server ordinal wins over position.
-        assert_eq!(AskSource::from_chunk(0, wire).ordinal, 7);
-    }
-
-    #[test]
-    fn from_chunk_splits_a_date_prefixed_journal_title() {
-        // The server glues the date stem onto the section heading with no
-        // separator ("2026-04-08Afternoon"); date and heading must come apart.
-        let wire = ChunkResult {
-            path: "journal/2026-04-08.md".into(),
-            title: "2026-04-08Afternoon".into(),
-            date: Some("2026-04-08".into()),
-            content: String::new(),
-            hash: String::new(),
-            similarity_score: 0.9,
-            ordinal: 1,
-        };
-        let src = AskSource::from_chunk(0, wire);
-        assert_eq!(src.heading, "Afternoon");
-        assert_eq!(src.date.as_deref(), Some("2026-04-08"));
-        assert_eq!(src.display_heading(), "2026-04-08 · Afternoon");
-    }
-
-    #[test]
-    fn from_chunk_renders_a_nested_breadcrumb_title_readably() {
-        // A nested-section chunk's title is core's breadcrumb, joined with the
-        // control-char separator; it must render as "Chapter › Section" and the
-        // raw U+001F must never survive.
-        let wire = ChunkResult {
-            path: "notes/book.md".into(),
-            title: format!("Chapter{}Section", kimun_core::note::BREADCRUMB_SEP),
-            date: None,
-            content: String::new(),
-            hash: String::new(),
-            similarity_score: 0.5,
-            ordinal: 1,
-        };
-        let src = AskSource::from_chunk(0, wire);
-        assert_eq!(src.heading, "Chapter \u{203a} Section");
-        assert!(!src.heading.contains('\u{1f}'), "no control char leaks");
-        assert_eq!(src.display_heading(), "Chapter \u{203a} Section");
-        // Section matching keys on the innermost segment only.
-        assert_eq!(src.match_heading(), "Section");
-    }
-
-    #[test]
     fn nested_source_locates_via_the_innermost_heading() {
         use crate::ask::locate;
         // A note where the retrieved section sits under a nested heading. The
         // chunk text is absent verbatim, so resolution falls through to the
         // innermost-heading match — proving `match_heading` feeds `locate`.
-        let wire = ChunkResult {
-            path: "notes/book.md".into(),
-            title: format!("Chapter{}Section", kimun_core::note::BREADCRUMB_SEP),
+        let src = AskSource {
+            path: VaultPath::new("notes/book.md"),
+            heading: readable_heading(&format!(
+                "Chapter{}Section",
+                kimun_core::note::BREADCRUMB_SEP
+            )),
             date: None,
-            content: "normalized, not verbatim".into(),
-            hash: String::new(),
-            similarity_score: 0.5,
+            score: 0.0,
+            text: "normalized, not verbatim".into(),
             ordinal: 1,
+            role: None,
         };
-        let src = AskSource::from_chunk(0, wire);
+        assert_eq!(src.heading, "Chapter \u{203a} Section");
+        assert!(!src.heading.contains('\u{1f}'), "no control char leaks");
         let note = "# Chapter\nintro\n## Section\nthe real body\n";
         let r = locate::section_range(note, src.match_heading(), &src.text).unwrap();
         assert!(note[r].contains("the real body"));
-    }
-
-    #[test]
-    fn from_chunk_leaves_a_non_journal_title_unchanged() {
-        let wire = ChunkResult {
-            path: "notes/ideas.md".into(),
-            title: "Project Ideas".into(),
-            date: None,
-            content: String::new(),
-            hash: String::new(),
-            similarity_score: 0.5,
-            ordinal: 1,
-        };
-        let src = AskSource::from_chunk(0, wire);
-        assert_eq!(src.heading, "Project Ideas");
-        assert_eq!(src.date, None);
-        assert_eq!(src.display_heading(), "Project Ideas");
     }
 
     fn done(thread: &mut Thread, q: &str, a: &str) {
@@ -983,7 +845,7 @@ mod tests {
         assert!(t.selected_open_group().is_none());
         let id = t.ask("q".into());
         assert!(t.busy(), "a pending turn");
-        let create = crate::server_client::ProposedAction::CreateNote {
+        let create = crate::ask::proposed_action::ProposedAction::CreateNote {
             path: "n".into(),
             text: "t".into(),
         };
@@ -1029,7 +891,7 @@ mod tests {
     }
 
     #[test]
-    fn a_lint_answer_gets_a_pages_to_review_line_with_numbers_after_the_server_sources() {
+    fn a_lint_answer_gets_a_pages_to_review_line_with_numbers_after_the_sources() {
         for mode in [jobs::LintMode::Typed, jobs::LintMode::Command] {
             let mut t = Thread::default();
             let id = t.ask_with("lint".into(), mode);

@@ -7,12 +7,12 @@
 # pre-releases are tagged with a hyphenated version (…-beta.N) outside release-plz.
 git_release_type = "prod"
 
-# The repo publishes three release series from one tag namespace, and GitHub's
+# The repo publishes two release series from one tag namespace, and GitHub's
 # "Latest" badge is whichever release was published (or last updated) most
 # recently. Only the app should ever wear it: `git_release_latest = false` keeps
-# kimun_core and kimun_server out of the running. build.yml / build-server.yml
-# set `make_latest` on their asset-attach step for the same reason — updating a
-# release re-claims the badge unless told otherwise.
+# kimun_core out of the running. build.yml sets `make_latest` on its asset-attach
+# step for the same reason — updating a release re-claims the badge unless told
+# otherwise.
 [[package]]
 name = "kimun_core"
 git_tag_name = "kimun_core-v{{ version }}"
@@ -48,20 +48,6 @@ semver_check = false
 # attached. The tag exists from the start, so that workflow still triggers.
 git_release_draft = true
 
-# Server ships as GitHub release binaries only (build-server.yml triggers on the
-# tag); it is a binary, not a library, so no crates.io publish. `publish = false`
-# alone is not enough: release-plz would still consult crates.io for the latest
-# release, find nothing, and treat every run as an unreleased first version —
-# never bumping past it. `git_only` makes it read the kimun_server-v* tags instead.
-[[package]]
-name = "kimun_server"
-git_tag_name = "kimun_server-v{{ version }}"
-git_release_latest = false
-publish = false
-git_only = true
-# A draft until build-server.yml has attached the binaries: see kimun-notes above.
-git_release_draft = true
-
 # The native GUI frontend (ADR-0049) is not published anywhere yet: no crates.io
 # release, no binaries attached to a tag. `release = false` keeps release-plz from
 # proposing versions, changelog entries or tags for it until something ships.
@@ -69,9 +55,10 @@ git_release_draft = true
 name = "kimun-gui"
 release = false
 
-# `ropetext` and `kimun_server_client` used to be listed here. Both are now
-# modules inside kimun-notes (`tui/src/ropetext`, `tui/src/server_client`) and
-# have no manifest of their own. crates.io refuses to publish a crate that
+# `ropetext` and `kimun_server_client` used to be listed here. `ropetext` is now
+# a module inside kimun-notes (`tui/src/ropetext`) and has no manifest of its own.
+# `kimun_server_client` was folded in the same way and has since been removed
+# with the server. crates.io refuses to publish a crate that
 # path-depends on an unpublished one, and adding a version requirement does not
 # help — cargo strips the `path` and then demands the crate exist in the
 # registry. So a workspace member kimun-notes depends on has only two ends:

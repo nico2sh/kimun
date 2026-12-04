@@ -341,7 +341,7 @@ fn files_find_hidden_and_outline_right() -> GuiSettings {
          { weight = 0.2, views = [\"outline\"], shown = \"outline\" },\n]\n")
 }
 
-/// Every view the rail offers (no server) shown in a slot of its own.
+/// Every view the rail offers (no AI provider) shown in a slot of its own.
 fn every_view_shown() -> GuiSettings {
     gui("[gui.layout]\nsplit = \"horizontal\"\nchildren = [\n\
          { weight = 0.3, split = \"vertical\", children = [\n\

@@ -2,17 +2,42 @@
 //! uses for ids, titles, names, minimum sizes and availability. Toolkit-free.
 //! Sizes are in units (1 unit = 1 rem in the GUI).
 
+use crate::ask::availability::AgentState;
 use crate::logic::nav::DrawerView;
-use crate::logic::rag_caps::Caps;
 
-/// What a view needs from the server before it is offered.
+/// What a view needs before it is offered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Needs {
     Nothing,
-    /// Semantic search (`Caps::semantic`).
-    Semantic,
-    /// The ASK LLM (`Caps::ask`).
+    /// An AI provider for Ask (`Caps::ask`).
     Ask,
+}
+
+/// Which gated views are offered now. A UI rebuilds its rail when the value
+/// changes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Caps {
+    /// ASK appears when the in-app agent is set up (`llm.toml` loads).
+    pub ask: bool,
+}
+
+impl Caps {
+    /// The capabilities that what `llm.toml` says grants: only a ready agent
+    /// offers ASK.
+    pub fn from_agent(agent: AgentState) -> Self {
+        Self {
+            ask: agent == AgentState::Ready,
+        }
+    }
+}
+
+/// View ids that older versions wrote and this one no longer has. A saved
+/// layout that names one still loads: the view is skipped with a warning.
+const REMOVED_IDS: [&str; 1] = ["semantic"];
+
+/// Whether `id` names a view that an older version had and this one removed.
+pub fn is_removed(id: &str) -> bool {
+    REMOVED_IDS.contains(&id)
 }
 
 /// One built-in view.
@@ -54,16 +79,9 @@ const fn s(
     }
 }
 
-static TABLE: [ViewSpec; 8] = [
+static TABLE: [ViewSpec; 7] = [
     s("files", DrawerView::Files, "Files", "Files", Needs::Nothing),
     s("find", DrawerView::Find, "Find", "Find", Needs::Nothing),
-    s(
-        "semantic",
-        DrawerView::Semantic,
-        "Semantic search",
-        "Semantic search",
-        Needs::Semantic,
-    ),
     ViewSpec {
         id: "ask",
         view: DrawerView::Ask,
@@ -107,11 +125,10 @@ pub fn spec(view: DrawerView) -> &'static ViewSpec {
         .expect("every DrawerView has a spec")
 }
 
-/// Whether the server currently offers `spec`'s view.
+/// Whether `spec`'s view is offered with `caps`.
 pub fn available(spec: &ViewSpec, caps: Caps) -> bool {
     match spec.needs {
         Needs::Nothing => true,
-        Needs::Semantic => caps.semantic,
         Needs::Ask => caps.ask,
     }
 }
@@ -143,23 +160,29 @@ mod tests {
     #[test]
     fn ask_needs_ask_and_files_needs_nothing() {
         let none = Caps::default();
-        let sem = Caps {
-            semantic: true,
-            ask: false,
-        };
-        let ask = Caps {
-            semantic: false,
-            ask: true,
-        };
+        let ask = Caps { ask: true };
         assert!(available(spec(DrawerView::Files), none));
         assert!(!available(spec(DrawerView::Ask), none));
         assert!(available(spec(DrawerView::Ask), ask));
-        assert!(!available(spec(DrawerView::Semantic), none));
-        assert!(available(spec(DrawerView::Semantic), sem));
         assert_eq!(spec(DrawerView::Ask).needs, Needs::Ask);
         assert_eq!(spec(DrawerView::Files).needs, Needs::Nothing);
         assert!(spec(DrawerView::Ask).home_right);
         assert_eq!(all().iter().filter(|s| s.home_right).count(), 1);
+    }
+
+    #[test]
+    fn only_a_ready_agent_offers_ask() {
+        assert!(Caps::from_agent(AgentState::Ready).ask);
+        assert!(!Caps::from_agent(AgentState::Missing).ask);
+        assert!(!Caps::from_agent(AgentState::Broken("bad")).ask);
+    }
+
+    #[test]
+    fn the_removed_semantic_view_is_known_as_removed() {
+        assert!(is_removed("semantic"));
+        assert!(by_id("semantic").is_none());
+        assert!(!is_removed("files"));
+        assert!(!is_removed("nope"));
     }
 
     #[test]

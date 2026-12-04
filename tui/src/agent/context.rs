@@ -1,7 +1,5 @@
 //! What an ask adds to the question: the vault context (the wiki facts and
-//! the folder tree), a lint report and an ingest source. Ported from
-//! `server/src/vault_context.rs`, `server/src/lint.rs` and
-//! `server/src/ingest.rs`.
+//! the folder tree), a lint report and an ingest source.
 //!
 //! The caller builds these from the vault. The agent does not trust the
 //! sizes: `capped` applies every limit again, and `render` turns each one

@@ -1,6 +1,6 @@
 //! Note dates on [`NoteVault`]: the days a note carries, from its journal
 //! file name and from its date-typed frontmatter properties. One rule shared
-//! by dated search and the server push.
+//! by dated search, the MCP results and the agent tools.
 
 use chrono::NaiveDate;
 

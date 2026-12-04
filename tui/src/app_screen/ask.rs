@@ -13,7 +13,6 @@ use crate::ask::availability::{self, AgentState, LlmFile};
 use crate::logic::ask_flow::{AskFlow, Transition};
 use crate::logic::message::{AppTx, AskData};
 use crate::logic::nav::DrawerView;
-use crate::rag::RagStatus;
 use crate::settings::SharedSettings;
 
 /// Coordinates the Ask workspace's moving parts so the screen doesn't have to:
@@ -70,32 +69,23 @@ impl AskCoordinator {
     }
 
     /// Push who answers Ask ([`availability::resolve`]) into the resident
-    /// panel: the in-app agent when `llm.toml` sets one up, else a client
-    /// built from config when the server can answer questions, else nothing,
-    /// so the composer-enabled state follows engine presence (no
-    /// forever-`Thinking` turn; carry-forward #2). `set_ask_client` is the
-    /// single injection point, so this one call is enough. Returns what
-    /// `llm.toml` said, for the rail.
-    pub async fn refresh_capability(
-        &self,
-        panels: &mut PanelSet,
-        rag_status: RagStatus,
-    ) -> AgentState {
+    /// panel: the in-app agent when `llm.toml` sets one up, else nothing, so
+    /// the composer-enabled state follows engine presence (no
+    /// forever-`Thinking` turn). `set_ask_engine` is the single injection
+    /// point, so this one call is enough. Reads `llm.toml` as it is now, so
+    /// an edited file takes effect. Returns what `llm.toml` said, for the
+    /// rail.
+    pub fn refresh_capability(&self, panels: &mut PanelSet) -> AgentState {
         let llm_path = self
             .settings
             .read()
             .expect("settings lock poisoned")
             .llm_path
             .clone();
-        let llm = LlmFile::read(llm_path.as_ref());
-        let mut available = availability::resolve(&self.vault, &rag_status, None, &llm);
-        if available.wants_server_client(&rag_status) {
-            let server = availability::server_client(&self.settings, &self.vault, rag_status).await;
-            available = availability::resolve(&self.vault, &rag_status, server.as_ref(), &llm);
-        }
+        let available = availability::resolve(&self.vault, &LlmFile::read(llm_path.as_ref()));
         panels.set_ask_vault(self.vault.clone());
         panels.set_ask_unavailable(available.reason);
-        panels.set_ask_client(available.engine);
+        panels.set_ask_engine(available.engine);
         available.agent
     }
 

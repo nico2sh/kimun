@@ -8,7 +8,7 @@
 use chrono::{DateTime, FixedOffset, NaiveDate, TimeZone, Utc};
 
 use crate::nfs::wiki_declaration::{PROP_SOURCES, PROP_TITLE};
-use crate::nfs::VaultPath;
+use crate::nfs::{VaultPath, PATH_SEPARATOR};
 use crate::note::link_target::{percent_decode, percent_encode};
 use crate::note::properties::{NoteProperties, YamlNode};
 use crate::note::{FrontmatterFormat, PropertyEntry, PropertyValue};
@@ -246,7 +246,7 @@ fn retargeted_resource(
     moved: &impl Fn(&VaultPath) -> Option<VaultPath>,
 ) -> Option<String> {
     let resource = resource.trim();
-    if resource.is_empty() || resource.starts_with('/') || has_uri_scheme(resource) {
+    if resource.is_empty() || resource.starts_with(PATH_SEPARATOR) || has_uri_scheme(resource) {
         return None;
     }
     let target = resolve_resource(from, resource)?;
@@ -267,10 +267,10 @@ pub(crate) fn okf_link_path(target: &VaultPath, from_note: &VaultPath) -> String
 pub(crate) fn okf_folder_link(folder: &VaultPath, from_note: &VaultPath) -> String {
     let text = okf_link_path(folder, from_note);
     if text.is_empty() {
-        return "./".to_string();
+        return format!(".{PATH_SEPARATOR}");
     }
-    let text = text.trim_end_matches('/');
-    format!("{text}/")
+    let text = text.trim_end_matches(PATH_SEPARATOR);
+    format!("{text}{PATH_SEPARATOR}")
 }
 
 /// The `title` property when it is text. Otherwise the file name without its

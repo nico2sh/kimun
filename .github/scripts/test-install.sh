@@ -24,6 +24,23 @@ trap 'rm -rf "$work"' EXIT
 fail() { echo "FAIL: $*"; exit 1; }
 ok() { echo "ok: $*"; }
 
+# The key the installers pin: empty while signing is not live, else the committed one. Both
+# scripts must agree (both empty, or both the key in release-signing.pub).
+pinned() { # FILE -> the pinned key, or nothing
+  # shellcheck disable=SC2016  # the single quotes are on purpose: the text is a sed program
+  sed -n -e 's/^SIGNING_PUBKEY="\(.*\)"$/\1/p' -e 's/^\$signingPubKey = "\(.*\)"\r\{0,1\}$/\1/p' "$1"
+}
+pins="$(for f in install.sh install.ps1; do printf '[%s]\n' "$(pinned "$f")"; done | sort -u)"
+[ "$(printf '%s\n' "$pins" | wc -l)" = 1 ] || fail "install.sh and install.ps1 pin different keys: $pins"
+key="$(pinned install.sh)"
+if [ -z "$key" ]; then
+  ok "the installers pin no key yet: signature checking is off"
+else
+  [ -f release-signing.pub ] || fail "the installers pin a key but release-signing.pub is missing"
+  [ "$key" = "$(sed -n 2p release-signing.pub)" ] || fail "the installers pin a key that is not in release-signing.pub"
+  ok "the installers pin the key in release-signing.pub"
+fi
+
 # The tests use fake, unsigned releases, so they run an unpinned copy of the installer. The
 # signature tests (12) write their own key into a copy of it.
 bare="$work/install.sh"

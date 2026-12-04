@@ -1,13 +1,12 @@
-//! Where an Ask question goes: the in-app agent, when `llm.toml` sets up a
-//! model on this machine, or the Kimün server otherwise. Both frontends hold
-//! one [`AskEngine`] for the thread; [`super::jobs::answer`] matches on it.
+//! What answers an Ask question: the in-app agent, set up by `llm.toml` on
+//! this machine. Both frontends hold one [`AskEngine`] for the thread, and
+//! [`super::jobs::answer`] runs it.
 
 use std::sync::Arc;
 
 use kimun_core::NoteVault;
 
 use crate::agent::llm::{ChatClient, LlmClient, LlmSettings};
-use crate::server_client::RagClient;
 
 /// What answers Ask questions.
 #[derive(Clone)]
@@ -19,8 +18,6 @@ pub enum AskEngine {
         llm: Arc<dyn LlmClient>,
         model: String,
     },
-    /// The Kimün server.
-    Server(Arc<RagClient>),
 }
 
 impl AskEngine {
@@ -34,9 +31,15 @@ impl AskEngine {
         }
     }
 
-    /// Whether the in-app agent answers.
-    pub fn is_agent(&self) -> bool {
-        matches!(self, AskEngine::Agent { .. })
+    /// The agent engine for `vault` over a given model, as tests build it:
+    /// the scripted model of [`crate::agent::testing`], for one.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_llm(vault: Arc<NoteVault>, llm: Arc<dyn LlmClient>) -> Self {
+        AskEngine::Agent {
+            vault,
+            llm,
+            model: "test-model".to_string(),
+        }
     }
 }
 
@@ -46,7 +49,6 @@ impl std::fmt::Debug for AskEngine {
             AskEngine::Agent { model, .. } => {
                 f.debug_struct("Agent").field("model", model).finish()
             }
-            AskEngine::Server(_) => f.write_str("Server"),
         }
     }
 }

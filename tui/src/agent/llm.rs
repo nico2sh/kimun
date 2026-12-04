@@ -594,10 +594,12 @@ fn anthropic_chat_body(
             _ => msgs.push((role, blocks)),
         }
     }
-    // Prompt caching: a breakpoint on the last block of the last message
-    // caches the whole transcript so far, so the next round of the loop
-    // reads it from the cache. The tools carry their own breakpoint, so they
-    // stay cached when the messages change.
+    // Prompt caching. Anthropic builds the cache prefix as tools, then
+    // system, then messages, and takes at most 4 breakpoints. This body sets
+    // up to 3: the last tool, the system prompt and the last message block.
+    // The system breakpoint caches the tools and the vault context, so the
+    // next question reads them from the cache. The message breakpoint caches
+    // the transcript so far, so the next round of the loop reads it too.
     if let Some(block) = msgs.last_mut().and_then(|(_, blocks)| blocks.last_mut()) {
         block["cache_control"] = anthropic_cache_breakpoint();
     }
@@ -607,7 +609,11 @@ fn anthropic_chat_body(
         .collect();
     let mut body = json!({"model": model, "max_tokens": 4096, "messages": msgs});
     if !system.is_empty() {
-        body["system"] = json!(system);
+        body["system"] = json!([{
+            "type": "text",
+            "text": system,
+            "cache_control": anthropic_cache_breakpoint(),
+        }]);
     }
     if !tools.is_empty() {
         let mut specs: Vec<Value> = tools
@@ -808,12 +814,27 @@ fn anthropic_reply(response: AnthropicResponse, provider: &str) -> Result<ModelR
 /// A Gemini reply. Gemini gives calls no ids, so they get `call_0`, `call_1`,
 /// … in reply order.
 fn gemini_reply(response: GeminiResponse, provider: &str) -> Result<ModelReply, LlmError> {
+    if let Some(reason) = response
+        .prompt_feedback
+        .and_then(|f| f.block_reason)
+        .filter(|_| response.candidates.is_empty())
+    {
+        return Err(LlmError::Protocol(format!(
+            "{provider} blocked the question ({reason}). Ask it in other words."
+        )));
+    }
+    let finish = response
+        .candidates
+        .iter()
+        .find_map(|c| c.finish_reason.clone())
+        .filter(|r| r != "STOP");
     let mut texts = Vec::new();
     let mut calls = Vec::new();
     for part in response
         .candidates
         .into_iter()
-        .flat_map(|c| c.content.parts)
+        .filter_map(|c| c.content)
+        .flat_map(|c| c.parts)
     {
         texts.extend(part.text);
         if let Some(fc) = part.function_call {
@@ -831,7 +852,13 @@ fn gemini_reply(response: GeminiResponse, provider: &str) -> Result<ModelReply, 
             });
         }
     }
-    model_reply(joined_text(texts), calls, provider)
+    let text = joined_text(texts);
+    if let Some(reason) = finish.filter(|_| text.is_empty() && calls.is_empty()) {
+        return Err(LlmError::Protocol(format!(
+            "{provider} returned no answer (finish reason: {reason})."
+        )));
+    }
+    model_reply(text, calls, provider)
 }
 
 // ── Wire types ──────────────────────────────────────────────────────────────
@@ -840,6 +867,8 @@ fn gemini_reply(response: GeminiResponse, provider: &str) -> Result<ModelReply, 
 
 #[derive(Deserialize)]
 struct ChatResponse {
+    /// Absent on some error-shaped 200 replies; then there is no answer.
+    #[serde(default)]
     choices: Vec<ChatChoice>,
     #[serde(default)]
     usage: Option<ChatUsage>,
@@ -957,14 +986,28 @@ impl AnthropicResponse {
 
 #[derive(Deserialize)]
 struct GeminiResponse {
+    /// Absent when Gemini blocks the prompt; `prompt_feedback` says why.
+    #[serde(default)]
     candidates: Vec<GeminiCandidate>,
+    #[serde(rename = "promptFeedback", default)]
+    prompt_feedback: Option<GeminiPromptFeedback>,
     #[serde(rename = "usageMetadata", default)]
     usage_metadata: Option<GeminiUsage>,
 }
 
 #[derive(Deserialize)]
+struct GeminiPromptFeedback {
+    #[serde(rename = "blockReason", default)]
+    block_reason: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct GeminiCandidate {
-    content: GeminiCandidateContent,
+    /// Absent for some finish reasons, such as `SAFETY` or `RECITATION`.
+    #[serde(default)]
+    content: Option<GeminiCandidateContent>,
+    #[serde(rename = "finishReason", default)]
+    finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1356,7 +1399,7 @@ mod tests {
             }
         );
         let seen = captured.lock().unwrap().take().unwrap();
-        assert_eq!(seen.body["system"], "SYS");
+        assert_eq!(seen.body["system"][0]["text"], "SYS");
         assert_eq!(seen.body["tools"][0]["name"], "search");
     }
 
@@ -1806,7 +1849,10 @@ mod tests {
         let body = anthropic_chat_body("m", "SYSTEM", &msgs, &[spec("search", search_schema())]);
         assert_eq!(body["model"], "m");
         assert_eq!(body["max_tokens"], 4096);
-        assert_eq!(body["system"], "SYSTEM");
+        assert_eq!(
+            body["system"],
+            json!([{"type": "text", "text": "SYSTEM", "cache_control": {"type": "ephemeral"}}])
+        );
         assert_eq!(
             body["tools"],
             json!([{"name": "search", "description": "a tool", "input_schema": search_schema(),
@@ -1841,13 +1887,20 @@ mod tests {
     }
 
     #[test]
-    fn anthropic_chat_body_marks_two_cache_breakpoints() {
+    fn anthropic_chat_body_marks_the_cache_breakpoints() {
         let tools = [
             spec("search", search_schema()),
             spec("list_date_keys", json!({})),
         ];
         let body = anthropic_chat_body("m", "S", &transcript(), &tools);
         let breakpoint = json!({"type": "ephemeral"});
+        // The system prompt: it comes after the tools in the cache prefix, so
+        // this one caches the tools and the vault context for the next
+        // question.
+        assert_eq!(body["system"][0]["cache_control"], breakpoint);
+        // Anthropic accepts at most 4 breakpoints in one request.
+        let count = body.to_string().matches("\"cache_control\"").count();
+        assert_eq!(count, 3, "{body}");
         // The last tool definition, and no other.
         assert!(body["tools"][0].get("cache_control").is_none());
         assert_eq!(body["tools"][1]["cache_control"], breakpoint);
@@ -1872,6 +1925,7 @@ mod tests {
         // No tools: no tools key and still the message breakpoint.
         let body = anthropic_chat_body("m", "S", &user("q"), &[]);
         assert!(body.get("tools").is_none());
+        assert_eq!(body["system"][0]["cache_control"], breakpoint);
         assert_eq!(
             body["messages"][0]["content"][0]["cache_control"],
             breakpoint
@@ -2165,6 +2219,34 @@ mod tests {
         let blank: GeminiResponse =
             serde_json::from_value(json!({"candidates": [{"content": {"parts": []}}]})).unwrap();
         let err = gemini_reply(blank, "test").unwrap_err().to_string();
+        assert!(err.contains("no answer text"), "{err}");
+    }
+
+    #[test]
+    fn a_blocked_gemini_prompt_names_the_reason() {
+        let response: GeminiResponse = serde_json::from_value(json!({
+            "promptFeedback": {"blockReason": "SAFETY"}
+        }))
+        .unwrap();
+        let err = gemini_reply(response, "gemini").unwrap_err().to_string();
+        assert!(err.contains("blocked") && err.contains("SAFETY"), "{err}");
+    }
+
+    #[test]
+    fn a_gemini_candidate_without_content_names_the_finish_reason() {
+        let response: GeminiResponse = serde_json::from_value(json!({
+            "candidates": [{"finishReason": "RECITATION"}]
+        }))
+        .unwrap();
+        let err = gemini_reply(response, "gemini").unwrap_err().to_string();
+        assert!(err.contains("RECITATION"), "{err}");
+        assert!(!err.contains("decoding"), "{err}");
+    }
+
+    #[test]
+    fn a_chat_reply_without_choices_is_no_answer() {
+        let response: ChatResponse = serde_json::from_value(json!({})).unwrap();
+        let err = openai_reply(response, "openai").unwrap_err().to_string();
         assert!(err.contains("no answer text"), "{err}");
     }
 

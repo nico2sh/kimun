@@ -9,8 +9,8 @@
 //! presets, and the layout on screen stays.
 //!
 //! A preset is a starting point. `Apply layout preset: <name>` builds it
-//! as the startup restore builds the saved layout (a view the server does
-//! not offer yet keeps its place, SEM and ASK included) and copies it
+//! as the startup restore builds the saved layout (ASK keeps its place
+//! without an AI provider) and copies it
 //! into the live layout
 //! (`[gui.layout]`), recording `layout_preset = "<name>"`; from then on the
 //! live layout is dragged and rearranged on its own, and editing the file
@@ -227,7 +227,7 @@ impl Workspace {
 
     /// Copy the preset `name` into the live layout: built against the
     /// startup restore's caps (`shell_tree::RESTORE_CAPS`: every view,
-    /// whatever the server says now), it replaces the tree, the session-only state is
+    /// whatever `llm.toml` says now), it replaces the tree, the session-only state is
     /// dropped (the side toggles' memory, collapse and
     /// zoom), the editor gets the keyboard, and the layout and the preset's
     /// name are saved. A preset that does not build changes nothing; one
@@ -238,10 +238,10 @@ impl Workspace {
             self.flash_error(format!("No layout preset \"{name}\""), cx);
             return;
         };
-        // The startup restore's caps, not the server's of the moment
-        // (Ruling 18): a view the server does not offer yet (SEM before
-        // the first report) keeps its placement, and the rail offers it
-        // once the server does; ASK likewise.
+        // The startup restore's caps, not the ones of the moment (Ruling
+        // 18): ASK keeps its placement without an AI provider, and the rail
+        // offers it once one is set up. A view Kimün removed (SEM) is
+        // dropped with a notice.
         let (tree, warnings) = match spec::build(preset, shell_tree::RESTORE_CAPS) {
             Ok(built) => built,
             Err(errors) => {

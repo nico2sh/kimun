@@ -5,7 +5,7 @@
 //! occurrence wins on a duplicate); the `ContentChunk` core's own chunker
 //! computes for the note (matched by innermost heading), located by
 //! substring; and, only when that chunk's text can't be found verbatim in
-//! the note (e.g. it was normalized server-side), core's
+//! the note (e.g. it was normalized when the passage was cut), core's
 //! `note::scan::heading_section_range` — content analysis over raw note
 //! text belongs in core, not the TUI.
 
@@ -25,7 +25,7 @@ pub fn section_range(note_text: &str, heading: &str, chunk_text: &str) -> Option
         return Some(start..start + chunk_text.len());
     }
 
-    // Recompute the note's own chunks (core's chunker, not the server's) and
+    // Recompute the note's own chunks (core's chunker) and
     // find the one whose innermost heading matches.
     let (chunks, _links) = NoteDetails::chunks_and_links_of(&VaultPath::root(), note_text);
     let chunk = chunks.iter().find(|c| {
@@ -58,7 +58,7 @@ mod tests {
     #[test]
     fn section_range_falls_back_to_heading_match() {
         let note = "# intro\nreal text here\n";
-        // chunk text was normalized server-side and no longer matches verbatim
+        // chunk text was normalized and no longer matches verbatim
         let r = section_range(note, "INTRO", "normalized text").unwrap();
         assert!(note[r].contains("real text here"));
     }

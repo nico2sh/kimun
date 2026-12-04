@@ -449,15 +449,15 @@ pub fn is_inside_code_link_or_frontmatter(text: &str, byte_offset: usize) -> boo
 /// Locates the section belonging to the ATX heading whose text equals
 /// `heading`, for callers that only have a heading string to go on (no
 /// [`ContentChunk`] available) — e.g. the Ask workspace's source reader
-/// (`tui::ask::locate::section_range`), matching a server-returned section
-/// title against the note's raw text when the retrieved chunk text is no
-/// longer a verbatim substring.
+/// (`tui::ask::locate::section_range`), matching a source's section title
+/// against the note's raw text when the retrieved chunk text is no longer a
+/// verbatim substring.
 ///
 /// Comparison strips diacritics and folds ASCII case on *both* sides:
-/// `heading` may already be core-normalized (e.g. round-tripped through the
-/// server, which indexes diacritics-stripped section titles), while `text`
-/// is the note's raw source — so a note heading of "Café" matches a
-/// `heading` argument of "cafe".
+/// `heading` may already be core-normalized (the index stores
+/// diacritics-stripped section titles), while `text` is the note's raw
+/// source — so a note heading of "Café" matches a `heading` argument of
+/// "cafe".
 ///
 /// Returns the byte range from the matching heading line's start through to
 /// the start of the next heading line (any level), or the end of `text` if

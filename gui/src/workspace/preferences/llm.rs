@@ -1,12 +1,12 @@
-//! Preferences > **AI provider**: the provider Ask uses without a server,
+//! Preferences > **AI provider**: the provider Ask uses,
 //! kept in `llm.toml` next to the config file (the logic `LlmDraft`).
 //!
-//! It edits a draft like Server does: a provider dropdown, a model field and,
+//! It edits a draft like the other sections: a provider dropdown, a model field and,
 //! for `openai` only, a base URL field (an OpenAI-compatible server such as
 //! Ollama). The draft counts in the view's dirty check, and Save writes
 //! `llm.toml` first (off the UI thread, the file's key kept), then the
 //! settings. A changed provider reopens the workspace, so Ask reads the new
-//! file, as a changed server address does.
+//! file.
 //!
 //! The key is never shown or edited here: one line says where it comes from
 //! (`key: from file`, `key: from ANTHROPIC_API_KEY`, `key: not set`) and

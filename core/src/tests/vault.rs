@@ -16,217 +16,6 @@ async fn make_vault(dir: &std::path::Path) -> NoteVault {
         .unwrap()
 }
 
-// ---- index observer ----
-
-/// Test observer that records every change it is handed.
-#[derive(Debug, Default)]
-struct RecordingObserver {
-    changes: std::sync::Mutex<Vec<NoteChange>>,
-}
-
-impl IndexObserver for RecordingObserver {
-    fn on_change(&self, change: &NoteChange) {
-        self.changes.lock().unwrap().push(change.clone());
-    }
-}
-
-impl RecordingObserver {
-    fn recorded(&self) -> Vec<NoteChange> {
-        self.changes.lock().unwrap().clone()
-    }
-}
-
-#[tokio::test]
-async fn create_note_emits_upsert_with_content_hash() {
-    let dir = TempDir::new().unwrap();
-    let vault = make_vault(dir.path()).await;
-    let obs = std::sync::Arc::new(RecordingObserver::default());
-    vault.set_index_observer(obs.clone());
-
-    let (_, content) = vault
-        .create_note(&VaultPath::new("note.md"), "hello")
-        .await
-        .unwrap();
-
-    assert_eq!(
-        obs.recorded(),
-        vec![NoteChange::Upsert {
-            // Canonical (vault-absolute) index identity, regardless of the
-            // relative form passed to create_note.
-            path: VaultPath::new("/note.md"),
-            hash: content.hash,
-        }]
-    );
-}
-
-#[tokio::test]
-async fn delete_note_emits_delete() {
-    let dir = TempDir::new().unwrap();
-    let vault = make_vault(dir.path()).await;
-    vault
-        .create_note(&VaultPath::new("note.md"), "hello")
-        .await
-        .unwrap();
-
-    let obs = std::sync::Arc::new(RecordingObserver::default());
-    vault.set_index_observer(obs.clone());
-
-    vault.delete_note(&VaultPath::new("note.md")).await.unwrap();
-
-    assert_eq!(
-        obs.recorded(),
-        vec![NoteChange::Delete {
-            path: VaultPath::new("/note.md"),
-        }]
-    );
-}
-
-#[tokio::test]
-async fn rename_note_emits_delete_and_upsert() {
-    let dir = TempDir::new().unwrap();
-    let vault = make_vault(dir.path()).await;
-    let (_, content) = vault
-        .create_note(&VaultPath::new("old.md"), "hello")
-        .await
-        .unwrap();
-
-    let obs = std::sync::Arc::new(RecordingObserver::default());
-    vault.set_index_observer(obs.clone());
-
-    vault
-        .rename_note(&VaultPath::new("old.md"), &VaultPath::new("new.md"))
-        .await
-        .unwrap();
-
-    let changes = obs.recorded();
-    assert!(changes.contains(&NoteChange::Delete {
-        path: VaultPath::new("/old.md"),
-    }));
-    // A rename leaves content untouched, so the upsert carries the same hash.
-    assert!(changes.contains(&NoteChange::Upsert {
-        path: VaultPath::new("/new.md"),
-        hash: content.hash,
-    }));
-}
-
-#[tokio::test]
-async fn rename_directory_emits_moves_for_contained_notes() {
-    let dir = TempDir::new().unwrap();
-    let vault = make_vault(dir.path()).await;
-    let (_, direct) = vault
-        .create_note(&VaultPath::new("old_dir/direct.md"), "one")
-        .await
-        .unwrap();
-    let (_, nested) = vault
-        .create_note(&VaultPath::new("old_dir/sub/nested.md"), "two")
-        .await
-        .unwrap();
-
-    let obs = std::sync::Arc::new(RecordingObserver::default());
-    vault.set_index_observer(obs.clone());
-
-    vault
-        .rename_directory(&VaultPath::new("old_dir"), &VaultPath::new("new_dir"))
-        .await
-        .unwrap();
-
-    let changes = obs.recorded();
-    for (old, new, hash) in [
-        ("/old_dir/direct.md", "/new_dir/direct.md", direct.hash),
-        (
-            "/old_dir/sub/nested.md",
-            "/new_dir/sub/nested.md",
-            nested.hash,
-        ),
-    ] {
-        assert!(
-            changes.contains(&NoteChange::Delete {
-                path: VaultPath::new(old),
-            }),
-            "missing delete for {old}: {changes:?}"
-        );
-        assert!(
-            changes.contains(&NoteChange::Upsert {
-                path: VaultPath::new(new),
-                hash,
-            }),
-            "missing upsert for {new}: {changes:?}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn delete_directory_emits_delete_per_contained_note() {
-    let dir = TempDir::new().unwrap();
-    let vault = make_vault(dir.path()).await;
-    vault
-        .create_note(&VaultPath::new("gone/a.md"), "a")
-        .await
-        .unwrap();
-    vault
-        .create_note(&VaultPath::new("gone/sub/b.md"), "b")
-        .await
-        .unwrap();
-
-    let obs = std::sync::Arc::new(RecordingObserver::default());
-    vault.set_index_observer(obs.clone());
-
-    vault
-        .delete_directory(&VaultPath::new("gone"))
-        .await
-        .unwrap();
-
-    let changes = obs.recorded();
-    for path in ["/gone/a.md", "/gone/sub/b.md"] {
-        assert!(
-            changes.contains(&NoteChange::Delete {
-                path: VaultPath::new(path),
-            }),
-            "missing delete for {path}: {changes:?}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn clear_index_observer_if_only_clears_the_matching_observer() {
-    let dir = TempDir::new().unwrap();
-    let vault = make_vault(dir.path()).await;
-
-    let a: std::sync::Arc<dyn IndexObserver> = std::sync::Arc::new(RecordingObserver::default());
-    let b_inner = std::sync::Arc::new(RecordingObserver::default());
-    let b: std::sync::Arc<dyn IndexObserver> = b_inner.clone();
-
-    // B replaces A as the (zero-or-one) observer.
-    vault.set_index_observer(a.clone());
-    vault.set_index_observer(b.clone());
-
-    // A superseded handle deregistering itself must NOT wipe B.
-    vault.clear_index_observer_if(&a);
-
-    vault
-        .create_note(&VaultPath::new("note.md"), "hello")
-        .await
-        .unwrap();
-
-    assert_eq!(
-        b_inner.recorded().len(),
-        1,
-        "the surviving observer B must still receive events"
-    );
-
-    // Now B deregisters itself → no observer remains.
-    vault.clear_index_observer_if(&b);
-    vault
-        .create_note(&VaultPath::new("note2.md"), "world")
-        .await
-        .unwrap();
-    assert_eq!(
-        b_inner.recorded().len(),
-        1,
-        "after B clears itself it must receive no further events"
-    );
-}
-
 #[tokio::test]
 async fn create_then_sync_keeps_one_row_in_canonical_form() {
     let dir = TempDir::new().unwrap();
@@ -279,53 +68,6 @@ async fn vault_id_is_stable_across_reopen_and_persisted() {
     assert!(
         dir.path().join(".kimun").join("vault-id").exists(),
         "vault id must be persisted under .kimun/"
-    );
-}
-
-#[tokio::test]
-async fn writes_succeed_without_observer() {
-    let dir = TempDir::new().unwrap();
-    let vault = make_vault(dir.path()).await;
-    // No observer registered: every mutation path must remain a no-op emit.
-    vault
-        .create_note(&VaultPath::new("n.md"), "x")
-        .await
-        .unwrap();
-    vault.save_note(&VaultPath::new("n.md"), "y").await.unwrap();
-    vault.delete_note(&VaultPath::new("n.md")).await.unwrap();
-}
-
-#[tokio::test]
-async fn bulk_reindex_emits_upsert_per_note() {
-    let dir = TempDir::new().unwrap();
-    let vault = make_vault(dir.path()).await;
-    vault
-        .create_note(&VaultPath::new("a.md"), "aaa")
-        .await
-        .unwrap();
-    vault
-        .create_note(&VaultPath::new("b.md"), "bbb")
-        .await
-        .unwrap();
-
-    let obs = std::sync::Arc::new(RecordingObserver::default());
-    vault.set_index_observer(obs.clone());
-
-    // Full rebuild goes through the bulk apply path, not per-note save.
-    vault.recreate_index().await.unwrap();
-
-    let mut got: Vec<(String, bool)> = obs
-        .recorded()
-        .into_iter()
-        .map(|c| match c {
-            NoteChange::Upsert { path, .. } => (path.to_string(), true),
-            NoteChange::Delete { path } => (path.to_string(), false),
-        })
-        .collect();
-    got.sort();
-    assert_eq!(
-        got,
-        vec![("/a.md".to_string(), true), ("/b.md".to_string(), true)]
     );
 }
 
@@ -3175,6 +2917,76 @@ async fn wiki_frontmatter_is_the_card() {
 }
 
 #[tokio::test]
+async fn card_summary_is_a_wiki_pages_description_only() {
+    let dir = TempDir::new().unwrap();
+    let ws = crate::system::sys(dir.path());
+    let declaration =
+        WikiDeclaration::with_folders(&VaultPath::new("/sources"), &VaultPath::new("/wiki"));
+    crate::nfs::wiki_declaration::write_wiki_declaration(&ws, &declaration)
+        .await
+        .unwrap();
+    let vault = make_vault(dir.path()).await;
+    vault.validate_and_init().await.unwrap();
+    let page = VaultPath::new("/wiki/queues.md");
+    vault
+        .create_note(
+            &page,
+            "---\ndescription: How  queues   fill.\n---\n# Queues\n",
+        )
+        .await
+        .unwrap();
+    let free = VaultPath::new("/free.md");
+    vault
+        .create_note(&free, "---\ndescription: Imported gist.\n---\n# Free\n")
+        .await
+        .unwrap();
+    assert_eq!(
+        vault.card_summary(&page).await.as_deref(),
+        Some("How queues fill.")
+    );
+    assert_eq!(vault.card_summary(&free).await, None);
+}
+
+#[tokio::test]
+async fn card_summary_of_a_stale_card_is_none_even_with_a_description() {
+    let (dir, vault, _p) = vault_with_note("text").await;
+    let path = VaultPath::new("/d.md");
+    vault
+        .create_note(&path, "---\ndescription: Imported gist.\n---\n# D\n")
+        .await
+        .unwrap();
+    let file = card_file_on_disk(dir.path(), "d.md.json");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(
+        &file,
+        card_json("/d.md", "0000000000000000", "word", "2026-12-01T10:00:00Z"),
+    )
+    .unwrap();
+    assert!(matches!(
+        vault.card_status(&path).await.unwrap(),
+        CardStatus::Stale(_)
+    ));
+    assert_eq!(vault.card_summary(&path).await, None);
+}
+
+#[tokio::test]
+async fn card_summary_of_a_current_card_is_its_summary() {
+    let (_d, vault, path) = vault_with_note("we dropped messages when the queue filled").await;
+    assert_eq!(vault.card_summary(&path).await, None);
+    let hash = vault.note_source_hash(&path).await.unwrap();
+    vault
+        .write_card(&path, &hash, sample_card(), stamp())
+        .await
+        .unwrap();
+    let expected = sample_card()
+        .summary
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert_eq!(vault.card_summary(&path).await, Some(expected));
+}
+
+#[tokio::test]
 async fn orphan_card_is_ignored() {
     let (dir, vault, path) = vault_with_note("we dropped messages when the queue filled").await;
     let gone = card_file_on_disk(dir.path(), "gone.md.json");
@@ -3783,6 +3595,74 @@ async fn a_folder_scan_never_removes_cards() {
 
     full_scan_with_no_grace(&vault).await;
     assert!(!card_file_on_disk(dir.path(), "d/gone.md.json").exists());
+}
+
+#[tokio::test]
+async fn a_wiki_pages_stray_card_survives_a_full_scan() {
+    let dir = TempDir::new().unwrap();
+    let ws = crate::system::sys(dir.path());
+    let declaration =
+        WikiDeclaration::with_folders(&VaultPath::new("/sources"), &VaultPath::new("/wiki"));
+    crate::nfs::wiki_declaration::write_wiki_declaration(&ws, &declaration)
+        .await
+        .unwrap();
+    let vault = make_vault(dir.path()).await;
+    vault.validate_and_init().await.unwrap();
+    let page = VaultPath::new("/wiki/queues.md");
+    vault
+        .create_note(
+            &page,
+            "---\ndescription: How queues fill.\nkeywords: [backpressure, overflow]\n---\n# Queues\n",
+        )
+        .await
+        .unwrap();
+    let hash = vault.note_source_hash(&page).await.unwrap();
+    // A stray card file for the page, and an orphan whose source hash is
+    // the page's, so a reattach would pick the page if it were allowed.
+    let stray = card_file_on_disk(dir.path(), "wiki/queues.md.json");
+    std::fs::create_dir_all(stray.parent().unwrap()).unwrap();
+    std::fs::write(
+        &stray,
+        card_json(
+            "/wiki/queues.md",
+            &hash,
+            "strayword",
+            "2026-12-01T10:00:00Z",
+        ),
+    )
+    .unwrap();
+    write_orphan_card(dir.path(), "gone.md.json", "/gone.md", &hash);
+    // A second page with no card file, and an orphan with its hash.
+    let bare = VaultPath::new("/wiki/logs.md");
+    vault
+        .create_note(&bare, "---\ndescription: How logs rotate.\n---\n# Logs\n")
+        .await
+        .unwrap();
+    let bare_hash = vault.note_source_hash(&bare).await.unwrap();
+    write_orphan_card(dir.path(), "old.md.json", "/old.md", &bare_hash);
+
+    full_scan_with_no_grace(&vault).await;
+
+    assert!(
+        !card_file_on_disk(dir.path(), "wiki/logs.md.json").exists(),
+        "an orphan card was reattached to a wiki page"
+    );
+
+    let kept = std::fs::read_to_string(&stray).expect("the stray card file is kept");
+    assert!(kept.contains("strayword"), "{kept}");
+    assert!(
+        !kept.contains("orphanword"),
+        "the orphan moved onto the page: {kept}"
+    );
+    assert_eq!(
+        vault.index.card_row(&page).await.unwrap(),
+        Some((
+            "How queues fill.".to_string(),
+            "backpressure overflow".to_string()
+        ))
+    );
+    assert!(search_paths(&vault, "strayword").await.is_empty());
+    assert!(search_paths(&vault, "orphanword").await.is_empty());
 }
 
 #[cfg(unix)]

@@ -1,9 +1,8 @@
 //! UI integration tests for the Ask view (M7c G10a, ADR-0053: one view in a
 //! slot, the Thread with its sources folded in): a real `Workspace` on a
-//! real, indexed temp vault, the server's status fed as the sync reports it
-//! (`AppMessage::RagStatus`), and the questions answered by a stub
-//! transport (`RagClient::with_transport`) the Thread gets whenever the
-//! status says the server can answer. Nothing here talks to a network.
+//! real, indexed temp vault, and the questions answered by the in-app agent
+//! over a scripted model ([`Stub`]), the model of a valid `llm.toml`.
+//! Nothing here talks to a network.
 //!
 //! Each test owns a current-thread tokio runtime and drives it between
 //! GPUI's `run_until_parked` (`start_tests::drive`): the ask jobs, the
@@ -16,7 +15,13 @@ use std::sync::{Arc, Mutex};
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 use kimun_core::nfs::VaultPath;
+use kimun_notes::agent::llm::{
+    ChatMessage, LlmClient, LlmError, ModelReply, ModelToolCall, ToolSpec, Usage,
+};
+use kimun_notes::agent::prompt::FALLBACK_OPENING;
+use kimun_notes::agent::tools::{PROPOSE_TOOL, READ_TOOL};
 use kimun_notes::ask::actions::{GroupState, ItemState};
+use kimun_notes::ask::proposed_action::ProposedAction;
 use kimun_notes::ask::{TurnStatus, citations, save};
 use kimun_notes::keys::leader::LeaderAction;
 use kimun_notes::logic::layout::{Panel, Side};
@@ -24,11 +29,6 @@ use kimun_notes::logic::layout_tree::Leaf;
 use kimun_notes::logic::leader_route::LeaderRoute;
 use kimun_notes::logic::message::{AppMessage, AskData, FileOp};
 use kimun_notes::logic::nav::DrawerView;
-use kimun_notes::rag::RagStatus;
-use kimun_notes::server_client::{
-    AnswerOptions, AnswerResult, ChunkResult, ContextSize, ProposedAction, QueryTransport,
-    RagClient, RagError,
-};
 use tokio::runtime::Runtime;
 
 use super::ask::{
@@ -57,16 +57,6 @@ use kimun_core::system::SystemPath;
 /// The zoom chord with the default Linux/Windows keymap.
 const ZOOM: &str = "alt-m";
 
-/// The TUI's flash for a route into ASK the server can't serve.
-const NO_LLM: &str = "Ask needs an LLM-configured server; this one is semantic-search only";
-
-const ONLINE: RagStatus = RagStatus::Online {
-    llm_available: true,
-};
-const SEARCH_ONLY: RagStatus = RagStatus::Online {
-    llm_available: false,
-};
-
 /// The answer the stub gives when no reply is queued.
 const ANSWER: &str = "**Alpha** says hi [1].";
 
@@ -76,23 +66,55 @@ fn path(p: &str) -> VaultPath {
     VaultPath::new(p)
 }
 
-// ---- A stub server -------------------------------------------------------------
+// ---- A scripted model -----------------------------------------------------------
 
 type Asked = Vec<(String, Vec<(String, String)>)>;
 
-/// Answers each question with the next queued reply (else [`ANSWER`]),
-/// citing `a.md`; records what was asked.
-#[derive(Default)]
+/// What the model reads before it answers: a note, or one section of it.
+pub(super) type Read = (String, Option<String>);
+
+/// One answer of the model: its text and what it reads first, or a failure.
+pub(super) type Reply = Result<(String, Vec<Read>), String>;
+
+/// A model for the Thread's in-app agent. Each question (a run's first
+/// call) takes the next queued reply (else [`ANSWER`] after reading `a.md`):
+/// it reads the notes the reply names, proposes what is queued when it may,
+/// then answers. Records what was asked, whether it could propose, and
+/// whether a lint report came with the question.
 pub(super) struct Stub {
-    replies: Mutex<VecDeque<Result<String, String>>>,
+    replies: Mutex<VecDeque<Reply>>,
+    /// The reply when none is queued.
+    default: (String, Vec<Read>),
     asked: Mutex<Asked>,
-    /// The proposals (and the dropped count) of the next answers that may
-    /// propose, one entry for each.
-    proposals: Mutex<VecDeque<(Vec<ProposedAction>, usize)>>,
-    /// The `allow_actions` flag of each question.
+    /// The proposals of the next answers that may propose, one entry for
+    /// each.
+    proposals: Mutex<VecDeque<Vec<ProposedAction>>>,
+    /// The `propose_action` tool was offered, for each question.
     flags: Mutex<Vec<bool>>,
     /// Whether each question came with a lint report.
     lints: Mutex<Vec<bool>>,
+    /// The text of the answer under way: every later call of the run
+    /// answers with it.
+    current: Mutex<String>,
+}
+
+impl Default for Stub {
+    fn default() -> Self {
+        Self {
+            replies: Mutex::default(),
+            default: (ANSWER.to_string(), vec![read("a.md")]),
+            asked: Mutex::default(),
+            proposals: Mutex::default(),
+            flags: Mutex::default(),
+            lints: Mutex::default(),
+            current: Mutex::new(ANSWER.to_string()),
+        }
+    }
+}
+
+/// A read of the whole note `p`.
+pub(super) fn read(p: &str) -> Read {
+    (p.to_string(), None)
 }
 
 impl Stub {
@@ -101,21 +123,30 @@ impl Stub {
             replies: Mutex::new(
                 replies
                     .into_iter()
-                    .map(|r| r.map(str::to_string).map_err(str::to_string))
+                    .map(|r| {
+                        r.map(|text| (text.to_string(), vec![read("a.md")]))
+                            .map_err(str::to_string)
+                    })
                     .collect(),
             ),
-            asked: Mutex::default(),
             ..Self::default()
         })
     }
 
-    /// A stub whose answers each propose `proposals` and report `dropped`.
-    fn proposing(proposals: Vec<ProposedAction>, dropped: usize) -> Arc<Self> {
+    /// A model that answers from `replies`, else with `default`.
+    pub(super) fn scripted(replies: Vec<Reply>, default: (String, Vec<Read>)) -> Arc<Self> {
+        Arc::new(Self {
+            replies: Mutex::new(replies.into()),
+            current: Mutex::new(default.0.clone()),
+            default,
+            ..Self::default()
+        })
+    }
+
+    /// A model whose answers each propose `proposals`.
+    fn proposing(proposals: Vec<ProposedAction>) -> Arc<Self> {
         let stub = Self::default();
-        stub.proposals
-            .lock()
-            .unwrap()
-            .push_back((proposals, dropped));
+        stub.proposals.lock().unwrap().push_back(proposals);
         Arc::new(stub)
     }
 
@@ -132,76 +163,121 @@ impl Stub {
     }
 }
 
-#[async_trait::async_trait]
-impl QueryTransport for Stub {
-    async fn search(
-        &self,
-        _query: &str,
-        _context_size: Option<ContextSize>,
-    ) -> Result<Vec<ChunkResult>, RagError> {
-        Ok(Vec::new())
+/// `p` as the arguments of a `propose_action` call.
+fn proposal_args(p: &ProposedAction) -> serde_json::Value {
+    use serde_json::json;
+    match p {
+        ProposedAction::CreateNote { path, text } => {
+            json!({"kind": "create_note", "path": path, "text": text})
+        }
+        ProposedAction::AppendNote { path, text } => {
+            json!({"kind": "append_note", "path": path, "text": text})
+        }
+        ProposedAction::RenameNote { from, to } => {
+            json!({"kind": "rename_note", "from": from, "to": to})
+        }
+        ProposedAction::SetProperty { path, key, value } => {
+            json!({"kind": "set_property", "path": path, "key": key, "value": value})
+        }
+        ProposedAction::RemoveProperty { path, key } => {
+            json!({"kind": "remove_property", "path": path, "key": key})
+        }
+        ProposedAction::ReviseNote { path, old, new } => {
+            json!({"kind": "revise_note", "path": path, "old": old, "new": new})
+        }
+        ProposedAction::StampSources => json!({"kind": "stamp_sources"}),
+        ProposedAction::AddToList { path, key, item } => {
+            json!({"kind": "add_to_list", "path": path, "key": key, "item": item})
+        }
+        ProposedAction::Regroup { folders, parent } => json!({
+            "kind": "regroup",
+            "folders": folders
+                .iter()
+                .map(|f| json!({"folder": f.folder, "description": f.summary, "pages": f.pages}))
+                .collect::<Vec<_>>(),
+            "parent": parent
+                .as_ref()
+                .map(|p| json!({"group_page": p.group_page, "description": p.summary})),
+        }),
     }
+}
 
-    async fn ask(
+#[async_trait::async_trait]
+impl LlmClient for Stub {
+    async fn chat(
         &self,
-        query: &str,
-        history: &[(String, String)],
-        _context_size: Option<ContextSize>,
-    ) -> Result<AnswerResult, RagError> {
-        self.asked
+        system: &str,
+        messages: &[ChatMessage],
+        tools: &[ToolSpec],
+    ) -> Result<(ModelReply, Usage), LlmError> {
+        let question = match messages.last() {
+            Some(ChatMessage::User(text)) if !system.starts_with(FALLBACK_OPENING) => {
+                text.rsplit_once("Question: ").map(|(_, q)| q.to_string())
+            }
+            _ => None,
+        };
+        let Some(question) = question else {
+            // A later call of the run: the answer under way.
+            let text = self.current.lock().unwrap().clone();
+            return Ok((ModelReply::Text(text), Usage::default()));
+        };
+        let history = messages[..messages.len() - 1]
+            .chunks(2)
+            .filter_map(|pair| match pair {
+                [ChatMessage::User(q), ChatMessage::Assistant { text, .. }] => {
+                    Some((q.clone(), text.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        self.asked.lock().unwrap().push((question, history));
+        let may_propose = tools.iter().any(|t| t.name == PROPOSE_TOOL);
+        self.flags.lock().unwrap().push(may_propose);
+        self.lints
             .lock()
             .unwrap()
-            .push((query.to_string(), history.to_vec()));
+            .push(system.contains("Notes checked:"));
         let reply = self
             .replies
             .lock()
             .unwrap()
             .pop_front()
-            .unwrap_or_else(|| Ok(ANSWER.to_string()));
-        match reply {
-            Ok(answer) => Ok(AnswerResult {
-                answer,
-                sources: vec![ChunkResult {
-                    path: path("a.md").to_string(),
-                    title: "Alpha".to_string(),
-                    date: None,
-                    content: "alpha".to_string(),
-                    hash: String::new(),
-                    similarity_score: 0.9,
-                    ordinal: 1,
-                }],
-                trail: vec![],
-                proposals: vec![],
-                proposals_dropped: 0,
-            }),
-            Err(e) => Err(RagError::Protocol(e)),
+            .unwrap_or_else(|| Ok(self.default.clone()));
+        let (text, reads) = reply.map_err(LlmError::Protocol)?;
+        *self.current.lock().unwrap() = text.clone();
+        let mut calls: Vec<ModelToolCall> = reads
+            .iter()
+            .enumerate()
+            .map(|(i, (path, section))| {
+                let args = match section {
+                    Some(section) => serde_json::json!({"path": path, "section": section}),
+                    None => serde_json::json!({"path": path}),
+                };
+                ModelToolCall::new(format!("read{i}"), READ_TOOL, args)
+            })
+            .collect();
+        if may_propose && let Some(proposals) = self.proposals.lock().unwrap().pop_front() {
+            calls.extend(proposals.iter().enumerate().map(|(i, p)| {
+                ModelToolCall::new(format!("propose{i}"), PROPOSE_TOOL, proposal_args(p))
+            }));
         }
-    }
-
-    async fn ask_with_context(
-        &self,
-        query: &str,
-        history: &[(String, String)],
-        context_size: Option<ContextSize>,
-        options: AnswerOptions<'_>,
-    ) -> Result<AnswerResult, RagError> {
-        self.flags.lock().unwrap().push(options.allow_actions);
-        self.lints.lock().unwrap().push(options.lint.is_some());
-        let mut result = self.ask(query, history, context_size).await?;
-        if options.allow_actions
-            && let Some((proposals, dropped)) = self.proposals.lock().unwrap().pop_front()
-        {
-            result.proposals = proposals;
-            result.proposals_dropped = dropped;
+        if calls.is_empty() {
+            return Ok((ModelReply::Text(text), Usage::default()));
         }
-        Ok(result)
+        Ok((
+            ModelReply::Calls {
+                text: String::new(),
+                calls,
+            },
+            Usage::default(),
+        ))
     }
 }
 
 // ---- Helpers -------------------------------------------------------------------
 
 /// A vault holding [`NOTES`], started on `a.md`, indexed; the Thread asks
-/// `stub` once the server can answer, which it now can.
+/// `stub`, the model of a valid `llm.toml`.
 fn ready(cx: &mut TestAppContext, rt: &Runtime, stub: Arc<Stub>) -> (TestVault, Started) {
     ready_with(cx, rt, stub, false)
 }
@@ -226,12 +302,8 @@ pub(super) fn ready_with(
     drive(rt, cx, |cx| {
         started.text(cx) == "alpha" && !started.indexing(cx)
     });
-    let client = Arc::new(RagClient::with_transport(stub));
-    started
-        .workspace
-        .update(cx, |w, _| w.ask_test_client = Some(client));
-    status(&started, ONLINE, cx);
-    assert!(has_client(&started, cx));
+    use_agent(&started, &v, stub, cx);
+    assert!(has_engine(&started, cx));
     // Wide: the sources sit beside the Thread (narrow drills into them).
     cx.simulate_window_resize(
         started.handle,
@@ -240,9 +312,50 @@ pub(super) fn ready_with(
     (v, started)
 }
 
-fn status(s: &Started, status: RagStatus, cx: &mut TestAppContext) {
-    send(s, AppMessage::RagStatus(status), cx);
+/// Point the app at a valid `llm.toml` in a temp dir kept for the test, and
+/// make `stub` the model of its agent.
+pub(super) fn use_agent(s: &Started, v: &TestVault, stub: Arc<Stub>, cx: &mut TestAppContext) {
+    let dir = tempfile::TempDir::new().unwrap().keep();
+    let file = SystemPath::try_absolute(dir.join("llm.toml")).unwrap();
+    std::fs::write(file.as_path(), VALID_LLM).unwrap();
+    v.settings.write().unwrap().llm_path = Some(file);
+    let engine = kimun_notes::ask::engine::AskEngine::with_llm(v.vault.clone(), stub);
+    s.workspace.update(cx, |w, cx| {
+        w.ask_test_engine = Some(engine);
+        w.refresh_ask(cx);
+    });
     cx.run_until_parked();
+}
+
+/// Write `text` to the app's `llm.toml`, or remove it with `None`, and let
+/// the window read it again (as a route into Ask does).
+pub(super) fn set_llm(s: &Started, text: Option<&str>, cx: &mut TestAppContext) {
+    let file = cx.read(|cx| {
+        s.workspace
+            .read(cx)
+            .settings
+            .as_ref()
+            .and_then(|settings| settings.read().unwrap().llm_path.clone())
+            .expect("the app has an llm.toml path")
+    });
+    match text {
+        Some(text) => std::fs::write(file.as_path(), text).unwrap(),
+        None => {
+            let _ = std::fs::remove_file(file.as_path());
+        }
+    }
+    s.workspace.update(cx, |w, cx| w.refresh_ask(cx));
+    cx.run_until_parked();
+}
+
+/// The AI provider goes away: `llm.toml` is removed and read again.
+pub(super) fn lose_ask(s: &Started, cx: &mut TestAppContext) {
+    set_llm(s, None, cx);
+}
+
+/// The AI provider comes back: a valid `llm.toml`, read again.
+pub(super) fn regain_ask(s: &Started, cx: &mut TestAppContext) {
+    set_llm(s, Some(VALID_LLM), cx);
 }
 
 /// A valid `llm.toml`: a local OpenAI-compatible model, which needs no key.
@@ -288,9 +401,9 @@ pub(super) fn drawn(s: &Started, id: u64, cx: &TestAppContext) -> bool {
     cx.read(|cx| view.read(cx).has_drawn_answer(id))
 }
 
-fn has_client(s: &Started, cx: &TestAppContext) -> bool {
+fn has_engine(s: &Started, cx: &TestAppContext) -> bool {
     let view = view(s, cx);
-    cx.read(|cx| view.read(cx).has_client())
+    cx.read(|cx| view.read(cx).has_engine())
 }
 
 pub(super) fn shown(s: &Started, cx: &TestAppContext) -> bool {
@@ -608,7 +721,7 @@ fn the_answer_label_keeps_list_markers() {
 fn a_nested_list_item_indents_its_text(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let (_v, started) = ready(cx, &rt, Stub::with(vec![Ok("- one\n  - two")]));
+    let (_v, started) = ready(cx, &rt, Stub::with(vec![Ok("- one\n  - two\n\nSee [1].")]));
     ask(&started, &rt, "why?", cx);
     let turn = turn_ids(&started, cx)[0];
     let row = bounds(&started, answer_line_id(turn, 0), cx);
@@ -748,10 +861,10 @@ fn a_question_is_asked_and_its_answer_drawn(cx: &mut TestAppContext) {
     assert_eq!(selected(&started, cx).as_deref(), Some("and then?"));
 }
 
-/// A blank question asks nothing; without a server nothing is asked
+/// A blank question asks nothing; without an AI provider nothing is asked
 /// either, and no turn is left thinking.
 #[gpui_kit::test]
-fn a_blank_question_or_no_server_asks_nothing(cx: &mut TestAppContext) {
+fn a_blank_question_or_no_provider_asks_nothing(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
     let stub = Stub::with(Vec::new());
@@ -762,8 +875,8 @@ fn a_blank_question_or_no_server_asks_nothing(cx: &mut TestAppContext) {
     press(&started, "enter", cx);
     assert!(turns(&started, cx).is_empty());
 
-    status(&started, SEARCH_ONLY, cx);
-    assert!(!has_client(&started, cx));
+    lose_ask(&started, cx);
+    assert!(!has_engine(&started, cx));
     let view = view(&started, cx);
     cx.update_window(started.handle, |_, window, cx| {
         view.update(cx, |view, cx| {
@@ -872,9 +985,9 @@ fn a_failed_turn_has_a_retry_button(cx: &mut TestAppContext) {
     assert_eq!(stub.asked().len(), 2);
 }
 
-/// Retry follows the Regenerate rule: it is off without a server.
+/// Retry follows the Regenerate rule: it is off without an AI provider.
 #[gpui_kit::test]
-fn retry_is_disabled_without_a_server(cx: &mut TestAppContext) {
+fn retry_is_disabled_without_a_provider(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
     let stub = Stub::with(vec![Err("the model is asleep")]);
@@ -886,7 +999,7 @@ fn retry_is_disabled_without_a_server(cx: &mut TestAppContext) {
         assert_ne!(window.find(retry_id(id)).disabled(), Some(true));
     })
     .unwrap();
-    status(&started, SEARCH_ONLY, cx);
+    lose_ask(&started, cx);
     cx.update_window(started.handle, |_, window, cx| {
         window.render_frame(cx);
         assert_eq!(window.find(retry_id(id)).disabled(), Some(true));
@@ -935,8 +1048,8 @@ fn an_empty_thread_without_a_provider_says_how_to_get_one(cx: &mut TestAppContex
     let _guard = rt.enter();
     let (_v, s) = ready(cx, &rt, Stub::with(Vec::new()));
     open_view(&s, &rt, cx);
-    // No server to speak of: Ask needs an AI provider.
-    status(&s, RagStatus::Offline, cx);
+    // No AI provider: Ask needs one.
+    lose_ask(&s, cx);
     assert_eq!(label(&s, EMPTY_ID, cx).as_deref(), Some(NO_PROVIDER));
     assert!(NO_PROVIDER.contains("Preferences, AI provider"));
     assert!(!NO_PROVIDER.contains("server"));
@@ -944,14 +1057,6 @@ fn an_empty_thread_without_a_provider_says_how_to_get_one(cx: &mut TestAppContex
     assert_eq!(
         placeholder(&s, COMPOSER_ID, cx).as_deref(),
         Some(NO_PROVIDER)
-    );
-    // A reachable server without a model keeps the server wording.
-    status(&s, SEARCH_ONLY, cx);
-    let server_text = kimun_notes::ask::availability::ASK_SERVER_HAS_NO_LLM;
-    assert_eq!(label(&s, EMPTY_ID, cx).as_deref(), Some(server_text));
-    assert_eq!(
-        placeholder(&s, COMPOSER_ID, cx).as_deref(),
-        Some(server_text)
     );
 }
 
@@ -963,9 +1068,9 @@ fn an_empty_thread_with_a_broken_llm_toml_shows_its_error(cx: &mut TestAppContex
     let _guard = rt.enter();
     let (v, s) = ready(cx, &rt, Stub::with(Vec::new()));
     open_view(&s, &rt, cx);
-    let (_dir, llm) = use_llm_toml(&v, Some(BROKEN_LLM));
+    set_llm(&s, Some(BROKEN_LLM), cx);
+    let llm = v.settings.read().unwrap().llm_path.clone().unwrap();
     let broken = llm_error(&llm);
-    status(&s, ONLINE, cx);
     assert_eq!(label(&s, EMPTY_ID, cx).as_deref(), Some(broken));
     assert_eq!(placeholder(&s, COMPOSER_ID, cx).as_deref(), Some(broken));
 }
@@ -976,7 +1081,7 @@ fn an_empty_thread_with_a_broken_llm_toml_shows_its_error(cx: &mut TestAppContex
 fn regenerate_rewinds_and_asks_again(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let stub = Stub::with(vec![Ok("one"), Ok("two"), Ok("one again")]);
+    let stub = Stub::with(vec![Ok("one [1]"), Ok("two [1]"), Ok("one again [1]")]);
     let (_v, started) = ready(cx, &rt, stub.clone());
     ask(&started, &rt, "first", cx);
     ask(&started, &rt, "second", cx);
@@ -986,7 +1091,7 @@ fn regenerate_rewinds_and_asks_again(cx: &mut TestAppContext) {
     let first = turn_ids(&started, cx)[0];
     assert_eq!(
         label(&started, turn_answer_id(first), cx).as_deref(),
-        Some("one")
+        Some("one [1]")
     );
     click(&started, footer_regenerate_id(first), cx);
     assert_eq!(turns(&started, cx)[0].1, "…");
@@ -994,14 +1099,14 @@ fn regenerate_rewinds_and_asks_again(cx: &mut TestAppContext) {
     drive(&rt, cx, |cx| !pending(&started, cx));
     assert_eq!(
         label(&started, turn_answer_id(first), cx).as_deref(),
-        Some("one again"),
+        Some("one again [1]"),
         "the new answer is drawn"
     );
     assert_eq!(
         turns(&started, cx),
         [
-            ("first".to_string(), "one again".to_string()),
-            ("second".to_string(), "two".to_string())
+            ("first".to_string(), "one again [1]".to_string()),
+            ("second".to_string(), "two [1]".to_string())
         ]
     );
     assert_eq!(
@@ -1053,7 +1158,7 @@ fn selection_keys_move_the_selected_turn(cx: &mut TestAppContext) {
     assert!(shown(&started, cx), "ASK stays shown");
 }
 
-/// The server losing its LLM keeps the view readable but disables asking
+/// Losing the AI provider keeps the view readable but disables asking
 /// (the composer says so; Send, Regenerate and New are off, with the TUI's
 /// reason): the rail entry goes, the view stays in its slot with its
 /// turns, and its sources still expand; it coming back enables asking
@@ -1066,8 +1171,8 @@ fn ask_loses_capability_keeps_thread_readable_with_asking_disabled(cx: &mut Test
     let (_v, started) = ready(cx, &rt, stub.clone());
     ask(&started, &rt, "why?", cx);
     let id = turn_ids(&started, cx)[0];
-    status(&started, RagStatus::Offline, cx);
-    assert!(!has_client(&started, cx));
+    lose_ask(&started, cx);
+    assert!(!has_engine(&started, cx));
     assert!(shown(&started, cx), "the view stays");
     assert!(!drawn_el(&started, rail_cell_id(DrawerView::Ask), cx));
     assert!(drawn_el(&started, slot_id(DrawerView::Ask), cx));
@@ -1112,14 +1217,14 @@ fn ask_loses_capability_keeps_thread_readable_with_asking_disabled(cx: &mut Test
         }
     })
     .unwrap();
-    // The leader's steps that need the server say why, in the TUI's words.
+    // The leader's steps that need the agent say why, in the TUI's words.
     let block = |action: LeaderAction, cx: &mut TestAppContext| {
         cx.read(|cx| {
             let w = started.workspace.read(cx);
             w.route_block(&w.route_of(action), Panel::Editor, cx)
         })
     };
-    // The server went away: Ask needs an AI provider.
+    // The provider went away: Ask needs one.
     assert_eq!(block(LeaderAction::AskNew, cx), Some(NO_PROVIDER));
     assert_eq!(block(LeaderAction::AskRegenerate, cx), Some(NO_PROVIDER));
     assert_eq!(block(LeaderAction::AskFocus, cx), None, "already shown");
@@ -1133,8 +1238,8 @@ fn ask_loses_capability_keeps_thread_readable_with_asking_disabled(cx: &mut Test
     assert_eq!(started.flash(cx).as_deref(), Some(NO_PROVIDER));
     assert_eq!(stub.asked().len(), 1);
 
-    status(&started, ONLINE, cx);
-    assert!(has_client(&started, cx));
+    regain_ask(&started, cx);
+    assert!(has_engine(&started, cx));
     assert_eq!(
         placeholder(&started, COMPOSER_ID, cx).as_deref(),
         Some(COMPOSER_PLACEHOLDER)
@@ -1741,18 +1846,18 @@ fn send_is_enabled_again_for_the_question_after_a_send(cx: &mut TestAppContext) 
     assert_ne!(send_disabled(cx), Some(true), "typing enables it");
 }
 
-// ---- Doors while the server cannot answer ---------------------------------------
+// ---- Doors while nothing can answer ---------------------------------------
 
-/// With no LLM: the palette's `+ask` rows that need the server are blocked
+/// With no AI provider: the palette's `+ask` rows that need one are blocked
 /// with the TUI's message (the top source too, the Thread not showing),
 /// Copy and Save are not; F6 and leader `a a` flash the message and show
 /// nothing.
 #[gpui_kit::test]
-fn the_doors_say_why_while_the_server_cannot_answer(cx: &mut TestAppContext) {
+fn the_doors_say_why_while_nothing_can_answer(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
     let (_v, started) = ready(cx, &rt, Stub::with(Vec::new()));
-    status(&started, SEARCH_ONLY, cx);
+    lose_ask(&started, cx);
     let reasons = cx.read(|cx| {
         let entries = started
             .workspace
@@ -1776,19 +1881,19 @@ fn the_doors_say_why_while_the_server_cannot_answer(cx: &mut TestAppContext) {
     assert_eq!(
         reasons,
         [
-            Some(Some(NO_LLM)),
-            Some(Some(NO_LLM)),
-            Some(Some(NO_LLM)),
+            Some(Some(NO_PROVIDER)),
+            Some(Some(NO_PROVIDER)),
+            Some(Some(NO_PROVIDER)),
             Some(None),
             Some(None),
-            Some(Some(NO_LLM)),
+            Some(Some(NO_PROVIDER)),
         ]
     );
     press(&started, "f6", cx);
-    assert_eq!(started.flash(cx).as_deref(), Some(NO_LLM));
+    assert_eq!(started.flash(cx).as_deref(), Some(NO_PROVIDER));
     assert!(!shown(&started, cx));
     leader(&started, LeaderAction::AskFocus, cx);
-    assert_eq!(started.flash(cx).as_deref(), Some(NO_LLM));
+    assert_eq!(started.flash(cx).as_deref(), Some(NO_PROVIDER));
     assert!(!shown(&started, cx));
     assert!(open_note(&started, cx).is_some_and(|n| n.is_like(&path("a.md"))));
 }
@@ -1862,7 +1967,7 @@ fn finished(s: &Started, id: u64, cx: &TestAppContext) -> bool {
 fn an_answer_with_a_group_draws_a_card_with_rows_and_both_buttons(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let stub = Stub::proposing(vec![create("c1.md", "one"), create("c2.md", "two")], 0);
+    let stub = Stub::proposing(vec![create("c1.md", "one"), create("c2.md", "two")]);
     let (_v, s, id) = with_card(cx, &rt, stub);
     assert!(drawn_el(&s, card_id(id), cx));
     for index in 0..2 {
@@ -1878,7 +1983,7 @@ fn an_answer_with_a_group_draws_a_card_with_rows_and_both_buttons(cx: &mut TestA
 fn a_card_with_no_item_shows_the_hidden_count_and_only_dismiss(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let stub = Stub::proposing(vec![], 2);
+    let stub = Stub::proposing(vec![create("bad?name.md", "x"), create("bad*too.md", "y")]);
     let (_v, s, id) = with_card(cx, &rt, stub);
     let note = label(&s, card_hidden_id(id), cx).expect("hidden count is drawn");
     assert!(note.contains("2 proposed items are hidden"), "{note}");
@@ -1893,7 +1998,7 @@ fn a_card_with_no_item_shows_the_hidden_count_and_only_dismiss(cx: &mut TestAppC
 fn a_digit_toggles_its_row_and_c_confirms_only_ticked_rows(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let stub = Stub::proposing(vec![create("c1.md", "one"), create("c2.md", "two")], 0);
+    let stub = Stub::proposing(vec![create("c1.md", "one"), create("c2.md", "two")]);
     let (v, s, id) = with_card(cx, &rt, stub);
     assert_eq!(ticks(&s, id, cx), [true, true]);
     press(&s, "2", cx);
@@ -1916,7 +2021,7 @@ fn a_digit_toggles_its_row_and_c_confirms_only_ticked_rows(cx: &mut TestAppConte
 fn clicking_a_row_toggles_it_and_clicking_confirm_runs_the_group(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let stub = Stub::proposing(vec![create("c1.md", "one"), create("c2.md", "two")], 0);
+    let stub = Stub::proposing(vec![create("c1.md", "one"), create("c2.md", "two")]);
     let (_v, s, id) = with_card(cx, &rt, stub);
     click(&s, card_row_id(id, 0), cx);
     assert_eq!(ticks(&s, id, cx), [false, true]);
@@ -1932,7 +2037,7 @@ fn clicking_a_row_toggles_it_and_clicking_confirm_runs_the_group(cx: &mut TestAp
 fn clicking_a_regroup_row_shows_its_list(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let stub = Stub::proposing(vec![create("c1.md", "one"), create("c2.md", "two")], 0);
+    let stub = Stub::proposing(vec![create("c1.md", "one"), create("c2.md", "two")]);
     let (_v, s, id) = with_card(cx, &rt, stub);
     // Only an item with a list has a mark.
     assert!(!drawn_el(&s, card_mark_id(id, 0), cx));
@@ -1961,7 +2066,7 @@ fn clicking_a_regroup_row_shows_its_list(cx: &mut TestAppContext) {
 fn the_d_key_opens_and_closes_every_list(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let stub = Stub::proposing(vec![create("c1.md", "one"), create("c2.md", "two")], 0);
+    let stub = Stub::proposing(vec![create("c1.md", "one"), create("c2.md", "two")]);
     let (_v, s, id) = with_card(cx, &rt, stub);
     // No list: `d` does nothing.
     press(&s, "d", cx);
@@ -1985,7 +2090,7 @@ fn the_d_key_opens_and_closes_every_list(cx: &mut TestAppContext) {
 fn the_d_key_opens_the_list_after_a_confirm(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let stub = Stub::proposing(vec![create("c1.md", "one")], 0);
+    let stub = Stub::proposing(vec![create("c1.md", "one")]);
     let (_v, s, id) = with_card(cx, &rt, stub);
     let v = view(&s, cx);
     cx.update(|cx| {
@@ -2007,13 +2112,10 @@ fn the_d_key_opens_the_list_after_a_confirm(cx: &mut TestAppContext) {
 fn a_second_confirm_sends_no_second_job(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let stub = Stub::proposing(
-        vec![ProposedAction::AppendNote {
-            path: "a.md".to_string(),
-            text: "\nmore".to_string(),
-        }],
-        0,
-    );
+    let stub = Stub::proposing(vec![ProposedAction::AppendNote {
+        path: "a.md".to_string(),
+        text: "\nmore".to_string(),
+    }]);
     let (v, s, id) = with_card(cx, &rt, stub);
     press(&s, "c", cx);
     assert_eq!(group_state(&s, id, cx), Some(GroupState::Running));
@@ -2031,7 +2133,7 @@ fn a_second_confirm_sends_no_second_job(cx: &mut TestAppContext) {
 fn x_and_dismiss_close_the_card(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let stub = Stub::proposing(vec![create("c1.md", "one")], 0);
+    let stub = Stub::proposing(vec![create("c1.md", "one")]);
     let (_v, s, id) = with_card(cx, &rt, stub.clone());
     press(&s, "x", cx);
     assert_eq!(group_state(&s, id, cx), Some(GroupState::Dismissed));
@@ -2039,7 +2141,7 @@ fn x_and_dismiss_close_the_card(cx: &mut TestAppContext) {
     stub.proposals
         .lock()
         .unwrap()
-        .push_back((vec![create("c2.md", "two")], 0));
+        .push_back(vec![create("c2.md", "two")]);
     type_in_turn(&s, &rt, "again", cx);
     let second = turn_ids(&s, cx)[1];
     assert!(drawn_el(&s, card_id(second), cx));
@@ -2076,17 +2178,14 @@ fn card_keys_do_nothing_without_an_open_card(cx: &mut TestAppContext) {
 fn a_finished_run_shows_done_failed_and_not_run(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let stub = Stub::proposing(
-        vec![
-            create("c1.md", "one"),
-            ProposedAction::RenameNote {
-                from: "nothing-here.md".to_string(),
-                to: "elsewhere.md".to_string(),
-            },
-            create("c3.md", "three"),
-        ],
-        0,
-    );
+    let stub = Stub::proposing(vec![
+        create("c1.md", "one"),
+        ProposedAction::RenameNote {
+            from: "nothing-here.md".to_string(),
+            to: "elsewhere.md".to_string(),
+        },
+        create("c3.md", "three"),
+    ]);
     let (_v, s, id) = with_card(cx, &rt, stub);
     press(&s, "c", cx);
     drive(&rt, cx, |cx| finished(&s, id, cx));
@@ -2102,13 +2201,10 @@ fn a_finished_run_shows_done_failed_and_not_run(cx: &mut TestAppContext) {
 fn a_finished_run_reloads_the_open_note(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let stub = Stub::proposing(
-        vec![ProposedAction::AppendNote {
-            path: "a.md".to_string(),
-            text: "\nmore".to_string(),
-        }],
-        0,
-    );
+    let stub = Stub::proposing(vec![ProposedAction::AppendNote {
+        path: "a.md".to_string(),
+        text: "\nmore".to_string(),
+    }]);
     let (_v, s, id) = with_card(cx, &rt, stub);
     assert_eq!(s.text(cx), "alpha");
     press(&s, "c", cx);
@@ -2120,7 +2216,7 @@ fn a_finished_run_reloads_the_open_note(cx: &mut TestAppContext) {
 fn regenerate_is_blocked_while_a_group_runs(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let stub = Stub::proposing(vec![create("c1.md", "one")], 0);
+    let stub = Stub::proposing(vec![create("c1.md", "one")]);
     let (_v, s, id) = with_card(cx, &rt, stub.clone());
     press(&s, "c", cx);
     assert_eq!(group_state(&s, id, cx), Some(GroupState::Running));
@@ -2159,7 +2255,7 @@ pub(super) fn regenerate_button(
 fn new_is_refused_while_a_group_runs(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let stub = Stub::proposing(vec![create("c1.md", "one")], 0);
+    let stub = Stub::proposing(vec![create("c1.md", "one")]);
     let (_v, s, id) = with_card(cx, &rt, stub);
     press(&s, "c", cx);
     assert_eq!(group_state(&s, id, cx), Some(GroupState::Running));
@@ -2218,7 +2314,7 @@ fn lint_wiki_shows_only_in_a_wiki_vault(cx: &mut TestAppContext) {
     assert!(has_item(&wiki, LINT_ITEM, cx));
 }
 
-/// A click starts a Lint turn: it shows `Lint wiki` and the server gets a
+/// A click starts a Lint turn: it shows `Lint wiki` and the model gets a
 /// lint report.
 #[gpui_kit::test]
 fn clicking_lint_wiki_starts_a_lint_turn(cx: &mut TestAppContext) {
@@ -2459,7 +2555,7 @@ fn confirming_the_save_card_starts_the_follow_up_turn(cx: &mut TestAppContext) {
 }
 
 /// While Ask is busy the Lint and Ingest buttons say so in their tooltip,
-/// not the server's message; idle, the server's message is the reason.
+/// not why nothing can answer; idle, that is the reason.
 #[gpui_kit::test]
 fn lint_and_ingest_say_ask_is_busy_while_a_turn_runs(cx: &mut TestAppContext) {
     let rt = runtime();
@@ -2537,7 +2633,7 @@ fn dragging_over_an_answer_selects_its_lines_and_the_copy_chord_copies_them(
     use gpui_kit::{point, px};
     let rt = runtime();
     let _guard = rt.enter();
-    let stub = Stub::with(vec![Ok("First line of the answer.\n\nSecond line.")]);
+    let stub = Stub::with(vec![Ok("First line of the answer.\n\nSecond line [1].")]);
     let (_v, started) = ready(cx, &rt, stub);
     ask(&started, &rt, "why?", cx);
     let turn = turn_ids(&started, cx)[0];
@@ -2551,13 +2647,13 @@ fn dragging_over_an_answer_selects_its_lines_and_the_copy_chord_copies_them(
     );
     assert_eq!(
         selected_text(&started, cx),
-        "First line of the answer.\nSecond line."
+        "First line of the answer.\nSecond line [1]."
     );
     press(&started, super::start_tests::copy_key(), cx);
     let copied = cx.read_from_clipboard().and_then(|item| item.text());
     assert_eq!(
         copied.as_deref(),
-        Some("First line of the answer.\nSecond line.")
+        Some("First line of the answer.\nSecond line [1].")
     );
 
     // Part of one line: from its start to a few characters in.
@@ -2606,7 +2702,7 @@ fn the_answer_menu_copies_the_selection(cx: &mut TestAppContext) {
     use gpui_kit::{ClipboardItem, point, px};
     let rt = runtime();
     let _guard = rt.enter();
-    let stub = Stub::with(vec![Ok("First line of the answer.\n\nSecond line.")]);
+    let stub = Stub::with(vec![Ok("First line of the answer.\n\nSecond line [1].")]);
     let (_v, started) = ready(cx, &rt, stub);
     ask(&started, &rt, "why?", cx);
     let turn = turn_ids(&started, cx)[0];
@@ -2642,7 +2738,7 @@ fn the_answer_menu_copies_the_selection(cx: &mut TestAppContext) {
     let copied = cx.read_from_clipboard().and_then(|item| item.text());
     assert_eq!(
         copied.as_deref(),
-        Some("First line of the answer.\nSecond line.")
+        Some("First line of the answer.\nSecond line [1].")
     );
 }
 
@@ -2655,7 +2751,7 @@ fn the_answer_menu_copies_what_the_copy_chord_copies(cx: &mut TestAppContext) {
     use gpui_kit::{point, px};
     let rt = runtime();
     let _guard = rt.enter();
-    let stub = Stub::with(vec![Ok("```\n    let x = 1;\n```")]);
+    let stub = Stub::with(vec![Ok("```\n    let x = 1;\n```\n\nSee [1].")]);
     let (_v, started) = ready(cx, &rt, stub);
     ask(&started, &rt, "why?", cx);
     let turn = turn_ids(&started, cx)[0];
@@ -2817,7 +2913,7 @@ fn apply_label_counts_the_ticked_changes() {
 fn the_apply_button_follows_the_ticks(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let stub = Stub::proposing(vec![create("c1.md", "one"), create("c2.md", "two")], 0);
+    let stub = Stub::proposing(vec![create("c1.md", "one"), create("c2.md", "two")]);
     let (_v, s, id) = with_card(cx, &rt, stub);
     assert_eq!(
         label(&s, card_confirm_id(id), cx).as_deref(),
@@ -2839,13 +2935,10 @@ fn the_apply_button_follows_the_ticks(cx: &mut TestAppContext) {
 fn a_running_card_draws_both_buttons_off_and_says_applying(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let stub = Stub::proposing(
-        vec![ProposedAction::AppendNote {
-            path: "a.md".to_string(),
-            text: "\nmore".to_string(),
-        }],
-        0,
-    );
+    let stub = Stub::proposing(vec![ProposedAction::AppendNote {
+        path: "a.md".to_string(),
+        text: "\nmore".to_string(),
+    }]);
     let (_v, s, id) = with_card(cx, &rt, stub);
     press(&s, "c", cx);
     assert_eq!(group_state(&s, id, cx), Some(GroupState::Running));
@@ -2860,7 +2953,7 @@ fn a_running_card_draws_both_buttons_off_and_says_applying(cx: &mut TestAppConte
 fn digit_hints_show_only_with_the_keyboard_on_the_turns(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let stub = Stub::proposing(vec![create("c1.md", "one"), create("c2.md", "two")], 0);
+    let stub = Stub::proposing(vec![create("c1.md", "one"), create("c2.md", "two")]);
     let (_v, s, id) = with_card(cx, &rt, stub);
     assert!(drawn_el(&s, card_key_id(id, 0), cx));
     press(&s, "i", cx);
@@ -2884,11 +2977,10 @@ fn fake_llm() -> kimun_notes::agent::testing::ScriptedLlm {
     )
 }
 
-/// A vault with `llm.toml` set up and no server: ASK is in the rail from the
-/// start, a question goes to the agent, and its answer shows the muted usage
-/// line. A server status that cannot answer leaves the agent in place.
+/// A vault with `llm.toml` set up: ASK is in the rail from the start, a
+/// question goes to the agent, and its answer shows the muted usage line.
 #[gpui_kit::test]
-fn the_agent_answers_without_a_server_and_shows_its_usage(cx: &mut TestAppContext) {
+fn the_agent_answers_and_shows_its_usage(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
     let v = rt.block_on(test_vault(NOTES, &[]));
@@ -2901,19 +2993,17 @@ fn the_agent_answers_without_a_server_and_shows_its_usage(cx: &mut TestAppContex
     drive(&rt, cx, |cx| {
         started.text(cx) == "alpha" && !started.indexing(cx)
     });
-    assert!(cx.read(|cx| started.workspace.read(cx).rag_caps().ask));
-    assert!(has_client(&started, cx));
-    status(&started, SEARCH_ONLY, cx);
-    assert!(has_client(&started, cx), "the agent needs no server");
+    assert!(cx.read(|cx| started.workspace.read(cx).caps().ask));
+    assert!(has_engine(&started, cx));
     assert!(cx.read(|cx| started.workspace.read(cx).ask_unavailable().is_none()));
     // The agent from the file talks to a real provider: a scripted model
     // answers instead.
-    let agent = kimun_notes::ask::engine::AskEngine::Agent {
-        vault: v.vault.clone(),
-        llm: Arc::new(fake_llm()),
-        model: "test-model".into(),
-    };
-    view(&started, cx).update(cx, |view, cx| view.set_client(Some(agent), None, cx));
+    let agent =
+        kimun_notes::ask::engine::AskEngine::with_llm(v.vault.clone(), Arc::new(fake_llm()));
+    started.workspace.update(cx, |w, cx| {
+        w.ask_test_engine = Some(agent);
+        w.refresh_ask(cx);
+    });
 
     ask(&started, &rt, "alpha", cx);
     let id = turn_ids(&started, cx)[0];
@@ -2927,22 +3017,9 @@ fn the_agent_answers_without_a_server_and_shows_its_usage(cx: &mut TestAppContex
     );
 }
 
-/// A server answer reports no tokens, so it shows no usage line.
+/// A broken `llm.toml` keeps Ask off with the file's error as the reason.
 #[gpui_kit::test]
-fn a_server_answer_shows_no_usage_line(cx: &mut TestAppContext) {
-    let rt = runtime();
-    let _guard = rt.enter();
-    let (_v, started) = ready(cx, &rt, Stub::with(Vec::new()));
-    ask(&started, &rt, "why?", cx);
-    let id = turn_ids(&started, cx)[0];
-    assert!(drawn_el(&started, turn_answer_id(id), cx));
-    assert!(!drawn_el(&started, turn_usage_id(id), cx));
-}
-
-/// A broken `llm.toml` keeps Ask off with the file's error as the reason,
-/// even with a server that can answer: Ask never falls back to it.
-#[gpui_kit::test]
-fn a_broken_llm_toml_shows_its_error_and_never_asks_the_server(cx: &mut TestAppContext) {
+fn a_broken_llm_toml_shows_its_error(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
     let v = rt.block_on(test_vault(NOTES, &[]));
@@ -2956,16 +3033,13 @@ fn a_broken_llm_toml_shows_its_error_and_never_asks_the_server(cx: &mut TestAppC
     });
     let (_dir, llm) = use_llm_toml(&v, Some(BROKEN_LLM));
     let broken = llm_error(&llm);
-    started.workspace.update(cx, |w, _| {
-        w.ask_test_client = Some(Arc::new(RagClient::with_transport(Stub::with(Vec::new()))));
-    });
-    status(&started, ONLINE, cx);
-    assert!(!has_client(&started, cx), "the server is not asked");
+    started.workspace.update(cx, |w, cx| w.refresh_ask(cx));
+    assert!(!has_engine(&started, cx));
     let w = |cx: &TestAppContext| {
         cx.read(|cx| {
             let w = started.workspace.read(cx);
             (
-                w.rag_caps().ask,
+                w.caps().ask,
                 w.ask_unavailable(),
                 w.ask_block(kimun_notes::logic::leader_route::AskStep::Focus),
             )
@@ -2974,11 +3048,11 @@ fn a_broken_llm_toml_shows_its_error_and_never_asks_the_server(cx: &mut TestAppC
     assert_eq!(w(cx), (false, Some(broken), Some(broken)));
 }
 
-/// `llm.toml` is read again on each server status change: a file written
-/// while the app runs makes Ask available on the next status, with no
-/// server that can answer.
+/// `llm.toml` is read again when the window becomes active: a file written
+/// in a terminal (`kimun llm set`) while the user was in another window puts
+/// ASK in the rail when the user comes back, with no route into Ask.
 #[gpui_kit::test]
-fn an_edited_llm_toml_takes_effect_on_the_next_status_change(cx: &mut TestAppContext) {
+fn an_edited_llm_toml_takes_effect_when_the_window_is_active_again(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
     let v = rt.block_on(test_vault(NOTES, &[]));
@@ -2991,11 +3065,42 @@ fn an_edited_llm_toml_takes_effect_on_the_next_status_change(cx: &mut TestAppCon
     drive(&rt, cx, |cx| {
         started.text(cx) == "alpha" && !started.indexing(cx)
     });
-    assert!(!cx.read(|cx| started.workspace.read(cx).rag_caps().ask));
-    assert!(!has_client(&started, cx));
+    assert!(!cx.read(|cx| started.workspace.read(cx).caps().ask));
+    gpui_kit::VisualTestContext::from_window(started.handle, cx).deactivate_window();
     std::fs::write(llm.as_path(), VALID_LLM).unwrap();
-    status(&started, SEARCH_ONLY, cx);
-    assert!(cx.read(|cx| started.workspace.read(cx).rag_caps().ask));
-    assert!(has_client(&started, cx));
+    cx.update_window(started.handle, |_, window, _| window.activate_window())
+        .unwrap();
+    cx.run_until_parked();
+    assert!(cx.read(|cx| started.workspace.read(cx).caps().ask));
+    assert!(cx.read(|cx| started.workspace.read(cx).ask_unavailable().is_none()));
+    assert!(
+        !shown(&started, cx),
+        "the window activation opens no Ask view"
+    );
+}
+
+/// `llm.toml` is read again when the user goes to Ask: a file written while
+/// the app runs makes Ask available on F6.
+#[gpui_kit::test]
+fn an_edited_llm_toml_takes_effect_on_the_next_route_into_ask(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let v = rt.block_on(test_vault(NOTES, &[]));
+    let (_dir, llm) = use_llm_toml(&v, None);
+    let started = open_started(
+        cx,
+        vault_start(&v, FirstNote::Note(path("a.md"))),
+        v.settings.clone(),
+    );
+    drive(&rt, cx, |cx| {
+        started.text(cx) == "alpha" && !started.indexing(cx)
+    });
+    assert!(!cx.read(|cx| started.workspace.read(cx).caps().ask));
+    assert!(!has_engine(&started, cx));
+    std::fs::write(llm.as_path(), VALID_LLM).unwrap();
+    press(&started, "f6", cx);
+    drive(&rt, cx, |cx| shown(&started, cx));
+    assert!(cx.read(|cx| started.workspace.read(cx).caps().ask));
+    assert!(has_engine(&started, cx));
     assert!(cx.read(|cx| started.workspace.read(cx).ask_unavailable().is_none()));
 }

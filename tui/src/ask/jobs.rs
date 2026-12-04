@@ -1,6 +1,6 @@
 //! The Ask workspace's jobs, toolkit-free. The ask job sends one question
-//! (with its conversation history) to the Ask engine, the in-app agent or
-//! the server, and delivers one [`AskData::AnswerReady`]. The TUI's
+//! (with its conversation history) to the Ask engine, the in-app agent, and
+//! delivers one [`AskData::AnswerReady`]. The TUI's
 //! `ThreadPanel` spawns it for a new turn and for a regenerate; a GUI calls the
 //! same function on its own runtime. The ingest and lint turns use the same
 //! path, and the action job runs the ticked items of a turn's proposals.
@@ -15,7 +15,6 @@ use crate::agent::context::{IngestSource, LintReport, VaultContext};
 use crate::agent::llm::Usage;
 use crate::agent::run::AskInput;
 use crate::logic::message::{AppMessage, AppTx, AskData};
-use crate::server_client::AnswerOptions;
 
 use super::actions::{
     ActionGroup, ClientStep, ItemAction, ItemDone, agent_actor, prepare_regroups,
@@ -25,7 +24,7 @@ use super::engine::AskEngine;
 use super::ingest::{heading_or, read_source, retrieval_question};
 use super::lint::{self, LINT_LIMIT, LINT_QUESTION, LintError};
 use super::role::note_role;
-use super::{AskSource, ContextSlot, agent_output, server_request};
+use super::{AskSource, ContextSlot, agent_output};
 
 /// What one answer brings to its turn.
 #[derive(Debug)]
@@ -34,7 +33,7 @@ pub struct Answered {
     pub sources: Vec<AskSource>,
     /// The action group of the proposals, `None` when there is none.
     pub actions: Option<ActionGroup>,
-    /// The tokens of the turn. Only the in-app agent reports them.
+    /// The tokens of the turn, when the model reports them.
     pub usage: Option<Usage>,
 }
 
@@ -47,12 +46,8 @@ pub struct Answered {
 /// lint run. The proposals of the reply become the action group of the
 /// turn, `None` when there is none.
 ///
-/// The values are the agent's types. The server arm converts them through
-/// [`server_request`], which applies the limits; the agent caps them itself.
-/// The server's sources are normalised through [`AskSource::from_chunk`] (so
-/// a `0` wire ordinal becomes the 1-based position). The agent's sources
-/// carry the `[n]` the model saw, and the agent also gets the folder tree of
-/// the vault.
+/// The agent caps the values itself. Its sources carry the `[n]` the model
+/// saw, and the agent also gets the folder tree of the vault.
 pub async fn answer(
     engine: &AskEngine,
     question: &str,
@@ -69,35 +64,6 @@ pub async fn answer(
         source
     };
     match engine {
-        AskEngine::Server(client) => {
-            let context = context.map(server_request::vault_context);
-            let lint = lint.map(server_request::lint_report);
-            let ingest = ingest.map(server_request::ingest_source);
-            let options = AnswerOptions {
-                context: context.as_ref(),
-                allow_actions: true,
-                lint: lint.as_ref(),
-                ingest: ingest.as_ref(),
-            };
-            let a = client
-                .ask_with_context(question, history, None, options)
-                .await
-                .map_err(|e| e.to_string())?;
-            // Normalize the wire ordinal ONCE here (position → 1-based
-            // fallback for an older server); downstream sees real ordinals.
-            let sources = a
-                .sources
-                .into_iter()
-                .enumerate()
-                .map(|(i, c)| with_role(AskSource::from_chunk(i, c)))
-                .collect();
-            Ok(Answered {
-                text: a.answer,
-                sources,
-                actions: ActionGroup::from_proposals(a.proposals, a.proposals_dropped),
-                usage: None,
-            })
-        }
         AskEngine::Agent { vault, llm, model } => {
             let vault_context = with_folder_tree(context.cloned(), vault).await;
             let input = AskInput {
@@ -111,8 +77,8 @@ pub async fn answer(
                 ingest,
                 write_cards: None,
             };
-            // The views show no steps while a turn thinks (the server's
-            // steps are not shown either), so the trail goes to the log.
+            // The views show no steps while a turn thinks, so the trail goes
+            // to the log.
             let on_step = |step: &str| log::debug!("Ask step: {step}");
             let outcome = crate::agent::run::run(vault, llm.as_ref(), input, &on_step)
                 .await
@@ -475,128 +441,49 @@ pub fn spawn_run_actions(
 
 #[cfg(test)]
 mod tests {
-    use crate::agent::testing::ScriptedLlm;
-    use std::sync::Mutex;
-
-    use async_trait::async_trait;
+    use crate::agent::testing::{Script, ScriptedLlm};
 
     use super::*;
     use crate::ask::vault_context::CHECK_LIMIT;
     use crate::ask::{ContextSlot, NoteRole, Thread};
-    use crate::server_client::{
-        AnswerOptions, AnswerResult, ChunkResult, ContextSize, LintReport, QueryTransport,
-        RagClient, RagError, VaultContext,
-    };
     use crate::test_support::temp_vault;
     use kimun_core::nfs::VaultPath;
     use kimun_core::{NoteVault, VaultAction, WikiInitOptions};
 
-    fn chunk(name: &str, ordinal: usize) -> ChunkResult {
-        ChunkResult {
-            path: kimun_core::nfs::VaultPath::note_path_from(name).to_string(),
-            title: "Heading".to_string(),
-            date: None,
-            content: "text".to_string(),
-            hash: String::new(),
-            similarity_score: 0.5,
-            ordinal,
-        }
+    /// The agent engine of `vault` over `llm`.
+    fn agent(vault: &Arc<NoteVault>, llm: Arc<ScriptedLlm>) -> AskEngine {
+        AskEngine::with_llm(vault.clone(), llm)
     }
 
-    type Asked = Vec<(String, Vec<(String, String)>)>;
-
-    /// Answers every question with `reply` (or fails with `error`), recording
-    /// what was asked.
-    struct Stub {
-        reply: Option<(String, Vec<ChunkResult>)>,
-        asked: Mutex<Asked>,
+    /// A model that answers every call with `reply` and reports a usage.
+    fn fake_llm(reply: &str) -> Arc<ScriptedLlm> {
+        Arc::new(ScriptedLlm::always(
+            reply,
+            crate::agent::llm::Usage {
+                input: 100,
+                cached_input: 20,
+                output: 10,
+            },
+        ))
     }
 
-    #[async_trait]
-    impl QueryTransport for Stub {
-        async fn search(
-            &self,
-            _query: &str,
-            _context_size: Option<ContextSize>,
-        ) -> Result<Vec<ChunkResult>, RagError> {
-            Ok(Vec::new())
-        }
-        async fn ask(
-            &self,
-            query: &str,
-            history: &[(String, String)],
-            _context_size: Option<ContextSize>,
-        ) -> Result<AnswerResult, RagError> {
-            self.asked
-                .lock()
-                .unwrap()
-                .push((query.to_string(), history.to_vec()));
-            match &self.reply {
-                Some((answer, sources)) => Ok(AnswerResult {
-                    answer: answer.clone(),
-                    sources: sources.clone(),
-                    trail: vec![],
-                    proposals: vec![],
-                    proposals_dropped: 0,
-                }),
-                None => Err(RagError::Protocol("answer job failed".into())),
-            }
-        }
-    }
-
-    fn client(stub: Arc<Stub>) -> AskEngine {
-        AskEngine::Server(Arc::new(RagClient::with_transport(stub)))
-    }
-
-    /// Records the `allow_actions` argument of each call.
-    struct FlagStub {
-        flags: Mutex<Vec<bool>>,
-    }
-
-    #[async_trait]
-    impl QueryTransport for FlagStub {
-        async fn search(
-            &self,
-            _query: &str,
-            _context_size: Option<ContextSize>,
-        ) -> Result<Vec<ChunkResult>, RagError> {
-            Ok(Vec::new())
-        }
-        async fn ask(
-            &self,
-            _query: &str,
-            _history: &[(String, String)],
-            _context_size: Option<ContextSize>,
-        ) -> Result<AnswerResult, RagError> {
-            panic!("the job must call ask_with_context");
-        }
-        async fn ask_with_context(
-            &self,
-            _query: &str,
-            _history: &[(String, String)],
-            _context_size: Option<ContextSize>,
-            options: AnswerOptions<'_>,
-        ) -> Result<AnswerResult, RagError> {
-            self.flags.lock().unwrap().push(options.allow_actions);
-            Ok(AnswerResult {
-                answer: "ok".into(),
-                sources: vec![],
-                trail: vec![],
-                proposals: vec![],
-                proposals_dropped: 0,
-            })
+    /// Run `job` and return the result of its turn.
+    async fn run_job(job: impl FnOnce(AppTx) -> AskJob) -> AskData {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        ask(job(tx)).await;
+        match rx.recv().await {
+            Some(AppMessage::Ask(data)) => data,
+            other => panic!("expected an Ask message, got {other:?}"),
         }
     }
 
     #[tokio::test]
     async fn the_job_always_allows_actions() {
-        let stub = Arc::new(FlagStub {
-            flags: Mutex::new(Vec::new()),
-        });
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let client = AskEngine::Server(Arc::new(RagClient::with_transport(stub.clone())));
-        ask(AskJob {
-            engine: client,
+        let vault = temp_vault("ask_jobs").await;
+        let llm = fake_llm("ok");
+        let engine = agent(&vault, llm.clone());
+        run_job(|tx| AskJob {
+            engine,
             vault: None,
             slot: Arc::default(),
             question: "q".into(),
@@ -607,60 +494,55 @@ mod tests {
             tx,
         })
         .await;
-        assert!(rx.recv().await.is_some());
-        assert_eq!(*stub.flags.lock().unwrap(), vec![true]);
+        let tools = &llm.seen_chats()[0].tools;
+        assert!(
+            tools.contains(&crate::agent::tools::PROPOSE_TOOL),
+            "{tools:?}"
+        );
     }
 
     #[tokio::test]
-    async fn an_answer_lands_with_normalised_ordinals_and_its_turn_id() {
-        let stub = Arc::new(Stub {
-            // The first source omits its ordinal (an older server), the second
-            // carries one: 0 becomes the 1-based position, 7 stays.
-            reply: Some(("see [1] and [7]".into(), vec![chunk("a", 0), chunk("b", 7)])),
-            asked: Mutex::new(Vec::new()),
-        });
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    async fn an_answer_lands_with_its_turn_id_and_the_history_reaches_the_model() {
+        let vault = temp_vault("ask_jobs").await;
+        let llm = fake_llm("see [1]");
+        let engine = agent(&vault, llm.clone());
         let history = vec![("q0".to_string(), "a0".to_string())];
-        ask(AskJob {
-            engine: client(stub.clone()),
+        let data = run_job(|tx| AskJob {
+            engine,
             vault: None,
             slot: Arc::default(),
             question: "why?".into(),
-            history: history.clone(),
+            history,
             turn_id: 42,
             lint: LintMode::Off,
             ingest: None,
             tx,
         })
         .await;
-
-        let Some(AppMessage::Ask(AskData::AnswerReady {
+        let AskData::AnswerReady {
             turn_id, result, ..
-        })) = rx.recv().await
+        } = data
         else {
             panic!("expected AnswerReady");
         };
         assert_eq!(turn_id, 42);
-        let (answer, sources) = result.expect("ok");
-        assert_eq!(answer, "see [1] and [7]");
-        let ordinals: Vec<usize> = sources.iter().map(|s| s.ordinal).collect();
-        assert_eq!(ordinals, vec![1, 7]);
-        assert_eq!(sources[0].path.get_clean_name(), "a");
-        assert_eq!(
-            stub.asked.lock().unwrap().as_slice(),
-            &[("why?".to_string(), history)]
-        );
+        let (answer, _sources) = result.expect("ok");
+        // The vault is empty, so the answer says no note matched first.
+        assert!(answer.ends_with("see [1]"), "{answer}");
+        let prompt = &llm.prompts()[0];
+        assert!(prompt.contains("q0"), "{prompt}");
+        assert!(prompt.contains("Question: why?"), "{prompt}");
     }
 
     #[tokio::test]
     async fn a_failure_lands_as_its_message() {
-        let stub = Arc::new(Stub {
-            reply: None,
-            asked: Mutex::new(Vec::new()),
-        });
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        ask(AskJob {
-            engine: client(stub),
+        let vault = temp_vault("ask_jobs").await;
+        let llm = Arc::new(
+            ScriptedLlm::new(vec![Script::Fail("answer job failed".into())]).failing_asks(),
+        );
+        let engine = agent(&vault, llm);
+        let data = run_job(|tx| AskJob {
+            engine,
             vault: None,
             slot: Arc::default(),
             question: "why?".into(),
@@ -671,55 +553,15 @@ mod tests {
             tx,
         })
         .await;
-
-        let Some(AppMessage::Ask(AskData::AnswerReady {
+        let AskData::AnswerReady {
             turn_id, result, ..
-        })) = rx.recv().await
+        } = data
         else {
             panic!("expected AnswerReady");
         };
         assert_eq!(turn_id, 3);
-        assert_eq!(result.unwrap_err(), "answer job failed");
-    }
-    /// Answers every question and records the vault context it carried.
-    #[derive(Default)]
-    struct ContextStub {
-        contexts: Mutex<Vec<Option<VaultContext>>>,
-    }
-
-    #[async_trait]
-    impl QueryTransport for ContextStub {
-        async fn search(
-            &self,
-            _query: &str,
-            _context_size: Option<ContextSize>,
-        ) -> Result<Vec<ChunkResult>, RagError> {
-            Ok(Vec::new())
-        }
-        async fn ask(
-            &self,
-            _query: &str,
-            _history: &[(String, String)],
-            _context_size: Option<ContextSize>,
-        ) -> Result<AnswerResult, RagError> {
-            panic!("the job must call ask_with_context");
-        }
-        async fn ask_with_context(
-            &self,
-            _query: &str,
-            _history: &[(String, String)],
-            _context_size: Option<ContextSize>,
-            options: AnswerOptions<'_>,
-        ) -> Result<AnswerResult, RagError> {
-            self.contexts.lock().unwrap().push(options.context.cloned());
-            Ok(AnswerResult {
-                answer: "ok".into(),
-                sources: vec![],
-                trail: vec![],
-                proposals: vec![],
-                proposals_dropped: 0,
-            })
-        }
+        let err = result.unwrap_err();
+        assert!(err.contains("answer job failed"), "{err}");
     }
 
     async fn wiki_vault() -> Arc<NoteVault> {
@@ -735,12 +577,17 @@ mod tests {
             .unwrap();
     }
 
-    /// Run one ask job on `vault` with `slot` and wait for its answer.
-    async fn ask_once(stub: &Arc<ContextStub>, vault: &Arc<NoteVault>, slot: Arc<ContextSlot>) {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let client = AskEngine::Server(Arc::new(RagClient::with_transport(stub.clone())));
-        ask(AskJob {
-            engine: client,
+    /// The line the agent's system prompt holds when the vault context
+    /// carries wiki facts.
+    const WIKI_MARK: &str = "The user keeps a wiki in this vault.";
+
+    /// Run one ask job on `vault` with `slot`, wait for its answer, and
+    /// return the system prompt the model saw.
+    async fn ask_once(vault: &Arc<NoteVault>, slot: Arc<ContextSlot>) -> String {
+        let llm = fake_llm("ok");
+        let engine = agent(vault, llm.clone());
+        let data = run_job(|tx| AskJob {
+            engine,
             vault: Some(vault.clone()),
             slot,
             question: "why?".into(),
@@ -751,90 +598,73 @@ mod tests {
             tx,
         })
         .await;
-        assert!(matches!(
-            rx.recv().await,
-            Some(AppMessage::Ask(AskData::AnswerReady { .. }))
-        ));
-    }
-
-    fn schemas(stub: &ContextStub) -> Vec<Option<String>> {
-        stub.contexts
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|c| c.as_ref().and_then(|c| c.schema.clone()))
-            .collect()
+        assert!(matches!(data, AskData::AnswerReady { .. }));
+        llm.systems()[0].clone()
     }
 
     #[tokio::test]
     async fn the_first_question_builds_and_sends_the_context() {
         let vault = wiki_vault().await;
         write_schema(&vault, "Pages are short.").await;
-        let stub = Arc::new(ContextStub::default());
         let thread = Thread::default();
-        ask_once(&stub, &vault, thread.context_slot()).await;
-        let contexts = stub.contexts.lock().unwrap();
-        let context = contexts[0].as_ref().expect("a wiki sends its context");
-        assert_eq!(context.declaration.wiki, "/wiki");
-        assert_eq!(context.schema.as_deref(), Some("Pages are short."));
+        let system = ask_once(&vault, thread.context_slot()).await;
+        assert!(system.contains(WIKI_MARK), "{system}");
+        assert!(system.contains("Pages are short."), "{system}");
     }
 
     #[tokio::test]
     async fn a_second_question_reuses_the_stored_context() {
         let vault = wiki_vault().await;
         write_schema(&vault, "Old text.").await;
-        let stub = Arc::new(ContextStub::default());
         let thread = Thread::default();
-        ask_once(&stub, &vault, thread.context_slot()).await;
+        let first = ask_once(&vault, thread.context_slot()).await;
         write_schema(&vault, "New text.").await;
-        ask_once(&stub, &vault, thread.context_slot()).await;
-        let old = Some("Old text.".to_string());
-        assert_eq!(schemas(&stub), vec![old.clone(), old]);
+        let second = ask_once(&vault, thread.context_slot()).await;
+        for system in [first, second] {
+            assert!(system.contains("Old text."), "{system}");
+            assert!(!system.contains("New text."), "{system}");
+        }
     }
 
     #[tokio::test]
     async fn regenerate_reuses_the_stored_context() {
         let vault = wiki_vault().await;
         write_schema(&vault, "Old text.").await;
-        let stub = Arc::new(ContextStub::default());
         let mut thread = Thread::default();
         let id = thread.ask("why?".into());
-        ask_once(&stub, &vault, thread.context_slot()).await;
+        ask_once(&vault, thread.context_slot()).await;
         thread.complete(id, "ok".into(), vec![], None);
         write_schema(&vault, "New text.").await;
         assert!(thread.regenerate(id).is_some());
-        ask_once(&stub, &vault, thread.context_slot()).await;
-        let old = Some("Old text.".to_string());
-        assert_eq!(schemas(&stub), vec![old.clone(), old]);
+        let system = ask_once(&vault, thread.context_slot()).await;
+        assert!(system.contains("Old text."), "{system}");
     }
 
     #[tokio::test]
     async fn clearing_the_thread_builds_a_new_context() {
         let vault = wiki_vault().await;
         write_schema(&vault, "Old text.").await;
-        let stub = Arc::new(ContextStub::default());
         let mut thread = Thread::default();
-        ask_once(&stub, &vault, thread.context_slot()).await;
+        let first = ask_once(&vault, thread.context_slot()).await;
         write_schema(&vault, "New text.").await;
         thread.clear();
-        ask_once(&stub, &vault, thread.context_slot()).await;
-        assert_eq!(
-            schemas(&stub),
-            vec![Some("Old text.".to_string()), Some("New text.".to_string())]
-        );
+        let second = ask_once(&vault, thread.context_slot()).await;
+        assert!(first.contains("Old text."), "{first}");
+        assert!(second.contains("New text."), "{second}");
     }
 
     #[tokio::test]
     async fn a_plain_vault_sends_no_context() {
         let vault = temp_vault("ask_jobs").await;
-        let stub = Arc::new(ContextStub::default());
         let thread = Thread::default();
-        ask_once(&stub, &vault, thread.context_slot()).await;
+        let first = ask_once(&vault, thread.context_slot()).await;
         // The stored `None` holds for the thread, even after the vault
         // becomes a wiki.
         vault.wiki_init(WikiInitOptions::default()).await.unwrap();
-        ask_once(&stub, &vault, thread.context_slot()).await;
-        assert_eq!(*stub.contexts.lock().unwrap(), vec![None, None]);
+        let second = ask_once(&vault, thread.context_slot()).await;
+        for system in [first, second] {
+            assert!(!system.contains(WIKI_MARK), "{system}");
+        }
     }
 
     #[tokio::test]
@@ -846,65 +676,70 @@ mod tests {
         assert!(Arc::ptr_eq(&a, &b), "one build serves both questions");
     }
 
-    /// A reply with a wiki page, a source, a journal entry and another note.
-    fn mixed_reply() -> Arc<Stub> {
-        Arc::new(Stub {
-            reply: Some((
-                "ok".into(),
-                vec![
-                    chunk("/wiki/bees", 1),
-                    chunk("/wiki/sources/article", 2),
-                    chunk("/journal/2026-11-28", 3),
-                    chunk("/inbox/idea", 4),
-                ],
-            )),
-            asked: Mutex::new(Vec::new()),
-        })
+    fn roles(sources: &[AskSource]) -> Vec<(String, Option<NoteRole>)> {
+        sources
+            .iter()
+            .map(|s| (s.path.to_string(), s.role))
+            .collect()
     }
 
-    fn roles(sources: &[AskSource]) -> Vec<Option<NoteRole>> {
-        sources.iter().map(|s| s.role).collect()
+    /// A wiki vault with a wiki page, a source and another note that all
+    /// match the word `honey`.
+    async fn mixed_vault() -> (tempfile::TempDir, Arc<NoteVault>) {
+        let (dir, vault) = wiki_dir_vault().await;
+        for path in ["wiki/bees", "wiki/sources/article", "inbox/idea"] {
+            vault
+                .create_note(&np(path), "honey from the hive")
+                .await
+                .unwrap();
+        }
+        (dir, vault)
     }
 
     #[tokio::test]
     async fn answer_marks_the_roles_of_the_sources() {
-        let vault = wiki_vault().await;
+        let (_dir, vault) = mixed_vault().await;
         let context = crate::ask::vault_context::build(&vault, CHECK_LIMIT)
             .await
             .expect("a wiki has a context");
-        let sources = answer(
-            &client(mixed_reply()),
-            "why?",
-            &[],
-            Some(&context),
-            None,
-            None,
-        )
-        .await
-        .expect("ok")
-        .sources;
-        assert_eq!(
-            roles(&sources),
-            vec![Some(NoteRole::WikiPage), Some(NoteRole::Source), None, None]
-        );
-    }
-
-    #[tokio::test]
-    async fn a_plain_vault_marks_nothing() {
-        let sources = answer(&client(mixed_reply()), "why?", &[], None, None, None)
+        let engine = agent(&vault, fake_llm("ok"));
+        let sources = answer(&engine, "honey", &[], Some(&context), None, None)
             .await
             .expect("ok")
             .sources;
-        assert_eq!(roles(&sources), vec![None, None, None, None]);
+        let got = roles(&sources);
+        assert_eq!(got.len(), 3, "{got:?}");
+        for (path, role) in got {
+            let expected = if path.contains("sources") {
+                Some(NoteRole::Source)
+            } else if path.starts_with("/wiki") {
+                Some(NoteRole::WikiPage)
+            } else {
+                None
+            };
+            assert_eq!(role, expected, "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn without_a_context_answer_marks_nothing() {
+        let (_dir, vault) = mixed_vault().await;
+        let engine = agent(&vault, fake_llm("ok"));
+        let sources = answer(&engine, "honey", &[], None, None, None)
+            .await
+            .expect("ok")
+            .sources;
+        assert!(!sources.is_empty());
+        assert!(sources.iter().all(|s| s.role.is_none()), "{sources:?}");
     }
 
     #[tokio::test]
     async fn without_a_vault_no_context_is_sent() {
-        let stub = Arc::new(ContextStub::default());
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let client = AskEngine::Server(Arc::new(RagClient::with_transport(stub.clone())));
-        ask(AskJob {
-            engine: client,
+        let vault = wiki_vault().await;
+        let llm = fake_llm("ok");
+        let engine = agent(&vault, llm.clone());
+        run_job(|tx| AskJob {
+            engine,
             vault: None,
             slot: Arc::default(),
             question: "why?".into(),
@@ -915,8 +750,8 @@ mod tests {
             tx,
         })
         .await;
-        assert!(rx.recv().await.is_some());
-        assert_eq!(*stub.contexts.lock().unwrap(), vec![None]);
+        let system = &llm.systems()[0];
+        assert!(!system.contains(WIKI_MARK), "{system}");
     }
 
     /// A vault in a temp dir that the test keeps, with backups off so a backup
@@ -1266,62 +1101,6 @@ mod tests {
         assert!(path.to_bare_string().starts_with("/projects/"), "{path:?}");
     }
 
-    /// Answers with one create proposal and two dropped by the server.
-    struct WithProposal;
-
-    #[async_trait]
-    impl QueryTransport for WithProposal {
-        async fn search(
-            &self,
-            _: &str,
-            _: Option<ContextSize>,
-        ) -> Result<Vec<ChunkResult>, RagError> {
-            Ok(Vec::new())
-        }
-        async fn ask(
-            &self,
-            _: &str,
-            _: &[(String, String)],
-            _: Option<ContextSize>,
-        ) -> Result<AnswerResult, RagError> {
-            Ok(AnswerResult {
-                answer: "ok".into(),
-                sources: vec![],
-                trail: vec![],
-                proposals: vec![crate::server_client::ProposedAction::CreateNote {
-                    path: "idea".into(),
-                    text: "t".into(),
-                }],
-                proposals_dropped: 2,
-            })
-        }
-    }
-
-    #[tokio::test]
-    async fn an_answer_with_proposals_carries_its_group() {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let client = AskEngine::Server(Arc::new(RagClient::with_transport(Arc::new(WithProposal))));
-        ask(AskJob {
-            engine: client,
-            vault: None,
-            slot: Arc::default(),
-            question: "q".into(),
-            history: vec![],
-            turn_id: 9,
-            lint: LintMode::Off,
-            ingest: None,
-            tx,
-        })
-        .await;
-        let Some(AppMessage::Ask(AskData::AnswerReady { actions, .. })) = rx.recv().await else {
-            panic!("expected AnswerReady");
-        };
-        let group = actions.expect("a group");
-        assert_eq!(group.items.len(), 1);
-        assert_eq!(group.dropped, 2);
-        assert_eq!(group.generated_by, "kimun/server");
-    }
-
     #[tokio::test]
     async fn run_actions_stamps_generated_with_the_model() {
         let (_dir, vault) = wiki_dir_vault().await;
@@ -1381,63 +1160,16 @@ mod tests {
         );
     }
 
-    type LintCall = (String, Vec<(String, String)>, Option<LintReport>);
-
-    /// Records the query and the report of each call.
-    #[derive(Default)]
-    struct LintStub {
-        calls: Mutex<Vec<LintCall>>,
-    }
-
-    #[async_trait]
-    impl QueryTransport for LintStub {
-        async fn search(
-            &self,
-            _query: &str,
-            _context_size: Option<ContextSize>,
-        ) -> Result<Vec<ChunkResult>, RagError> {
-            Ok(Vec::new())
-        }
-        async fn ask(
-            &self,
-            _query: &str,
-            _history: &[(String, String)],
-            _context_size: Option<ContextSize>,
-        ) -> Result<AnswerResult, RagError> {
-            panic!("the job must call ask_with_context");
-        }
-        async fn ask_with_context(
-            &self,
-            query: &str,
-            history: &[(String, String)],
-            _context_size: Option<ContextSize>,
-            options: AnswerOptions<'_>,
-        ) -> Result<AnswerResult, RagError> {
-            self.calls.lock().unwrap().push((
-                query.to_string(),
-                history.to_vec(),
-                options.lint.cloned(),
-            ));
-            Ok(AnswerResult {
-                answer: "ok".into(),
-                sources: vec![],
-                trail: vec![],
-                proposals: vec![],
-                proposals_dropped: 0,
-            })
-        }
-    }
-
     /// Run a lint job and return the result of the turn.
     async fn lint_run(
-        stub: &Arc<LintStub>,
+        stub: &Arc<ScriptedLlm>,
         vault: &Arc<NoteVault>,
         question: &str,
         lint: LintMode,
     ) -> Result<(String, Vec<AskSource>), String> {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         ask(AskJob {
-            engine: AskEngine::Server(Arc::new(RagClient::with_transport(stub.clone()))),
+            engine: agent(vault, stub.clone()),
             vault: Some(vault.clone()),
             slot: Arc::default(),
             question: question.into(),
@@ -1461,53 +1193,57 @@ mod tests {
             .save_note(&VaultPath::new("/wiki/lonely.md"), "Nobody links here.")
             .await
             .unwrap();
-        let stub = Arc::new(LintStub::default());
+        let stub = fake_llm("ok");
         lint_run(&stub, &vault, "Lint wiki", LintMode::Command)
             .await
             .unwrap();
-        let calls = stub.calls.lock().unwrap();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].0, LINT_QUESTION);
-        assert_eq!(calls[0].1, vec![("old q".to_string(), "old a".to_string())]);
-        let report = calls[0].2.as_ref().expect("a report");
-        assert!(report.findings.iter().any(|f| f.path == "/wiki/lonely.md"));
+        let calls = stub.prompts();
+        assert!(!calls.is_empty());
+        assert!(calls[0].contains(LINT_QUESTION), "{}", calls[0]);
+        assert!(calls[0].contains("old q"), "{}", calls[0]);
+        assert!(
+            calls[0].contains("Notes checked:"),
+            "a report: {}",
+            calls[0]
+        );
+        assert!(calls[0].contains("/wiki/lonely.md"), "{}", calls[0]);
     }
 
     #[tokio::test]
-    async fn a_command_lint_turn_in_a_vault_without_a_wiki_fails_the_turn_and_never_calls_the_server()
+    async fn a_command_lint_turn_in_a_vault_without_a_wiki_fails_the_turn_and_never_calls_the_model()
      {
         let vault = temp_vault("ask_jobs").await;
-        let stub = Arc::new(LintStub::default());
+        let stub = fake_llm("ok");
         let err = lint_run(&stub, &vault, "Lint wiki", LintMode::Command)
             .await
             .unwrap_err();
         assert_eq!(err, "This vault has no wiki. Lint needs a wiki.");
-        assert!(stub.calls.lock().unwrap().is_empty());
+        assert!(stub.prompts().is_empty());
     }
 
     #[tokio::test]
     async fn a_typed_lint_in_a_vault_without_a_wiki_is_a_normal_question() {
         let vault = temp_vault("ask_jobs").await;
-        let stub = Arc::new(LintStub::default());
+        let stub = fake_llm("ok");
         lint_run(&stub, &vault, "lint", LintMode::Typed)
             .await
             .unwrap();
-        let calls = stub.calls.lock().unwrap();
+        let calls = stub.prompts();
         assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].0, "lint");
-        assert!(calls[0].2.is_none());
+        assert!(calls[0].contains("Question: lint"), "{}", calls[0]);
+        assert!(!calls[0].contains("Notes checked:"), "{}", calls[0]);
     }
 
     #[tokio::test]
     async fn a_typed_lint_in_a_wiki_vault_sends_the_report() {
         let vault = wiki_vault().await;
-        let stub = Arc::new(LintStub::default());
+        let stub = fake_llm("ok");
         lint_run(&stub, &vault, "lint", LintMode::Typed)
             .await
             .unwrap();
-        let calls = stub.calls.lock().unwrap();
-        assert_eq!(calls[0].0, LINT_QUESTION);
-        assert!(calls[0].2.is_some());
+        let calls = stub.prompts();
+        assert!(calls[0].contains(LINT_QUESTION), "{}", calls[0]);
+        assert!(calls[0].contains("Notes checked:"), "{}", calls[0]);
     }
 
     #[tokio::test]
@@ -1534,58 +1270,42 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_check_fails_the_turn_and_never_calls_the_server() {
+    async fn a_failed_check_fails_the_turn_and_never_calls_the_model() {
         let vault = wiki_vault().await;
         break_declaration(&vault);
-        let stub = Arc::new(LintStub::default());
+        let stub = fake_llm("ok");
         let e = lint_run(&stub, &vault, "Lint wiki", LintMode::Command)
             .await
             .unwrap_err();
         assert!(e.starts_with("The wiki check failed:"), "{e}");
-        assert!(stub.calls.lock().unwrap().is_empty());
+        assert!(stub.prompts().is_empty());
     }
 
     #[tokio::test]
     async fn a_typed_lint_with_a_broken_declaration_fails_the_turn() {
         let vault = wiki_vault().await;
         break_declaration(&vault);
-        let stub = Arc::new(LintStub::default());
+        let stub = fake_llm("ok");
         let e = lint_run(&stub, &vault, "lint", LintMode::Typed)
             .await
             .unwrap_err();
         assert!(e.starts_with("The wiki check failed:"), "{e}");
-        assert!(stub.calls.lock().unwrap().is_empty());
+        assert!(stub.prompts().is_empty());
     }
 
     #[tokio::test]
     async fn an_empty_report_is_still_sent() {
         let vault = wiki_vault().await;
-        let stub = Arc::new(LintStub::default());
+        let stub = fake_llm("ok");
         lint_run(&stub, &vault, "Lint wiki", LintMode::Command)
             .await
             .unwrap();
-        let calls = stub.calls.lock().unwrap();
-        let report = calls[0].2.as_ref().expect("an empty report is a report");
-        assert!(report.notes_checked <= 5);
-    }
-
-    fn fake_llm(reply: &str) -> Arc<ScriptedLlm> {
-        Arc::new(ScriptedLlm::always(
-            reply,
-            crate::agent::llm::Usage {
-                input: 100,
-                cached_input: 20,
-                output: 10,
-            },
-        ))
-    }
-
-    fn agent(vault: &Arc<NoteVault>, llm: Arc<ScriptedLlm>) -> AskEngine {
-        AskEngine::Agent {
-            vault: vault.clone(),
-            llm,
-            model: "test-model".into(),
-        }
+        let calls = stub.prompts();
+        assert!(
+            calls[0].contains("Notes checked:"),
+            "an empty report is a report: {}",
+            calls[0]
+        );
     }
 
     #[tokio::test]
@@ -1662,27 +1382,6 @@ mod tests {
         };
         assert!(result.is_ok());
         assert_eq!(usage.map(|u| u.output), Some(10));
-    }
-
-    #[tokio::test]
-    async fn a_server_turn_lands_without_usage() {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        ask(AskJob {
-            engine: client(mixed_reply()),
-            vault: None,
-            slot: Arc::default(),
-            question: "why?".into(),
-            history: vec![],
-            turn_id: 6,
-            lint: LintMode::Off,
-            ingest: None,
-            tx,
-        })
-        .await;
-        let Some(AppMessage::Ask(AskData::AnswerReady { usage, .. })) = rx.recv().await else {
-            panic!("expected AnswerReady");
-        };
-        assert!(usage.is_none());
     }
 
     /// Run one agent job on `vault` and return what the model was shown on

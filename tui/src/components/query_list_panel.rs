@@ -40,15 +40,15 @@ pub trait ListPanelSpec {
     /// When `true`, the filter is drawn as a bordered search box (like the note
     /// finder) with a right-aligned result/loading status, and the results area
     /// shows a dimmed "Searching…/No results" message. Suits server-backed views
-    /// (semantic search) where the query round-trips over the network and the
-    /// input deserves visual separation from the results. Default `false`: a
+    /// where the query round-trips over the network and the input deserves
+    /// visual separation from the results. Default `false`: a
     /// bare one-row filter for the compact local drawer views (TAGS/LINKS/
     /// OUTLINE), whose behavior is unchanged.
     const BORDERED_INPUT: bool = false;
 
     /// Whether the typed query ALSO fuzzy-filters the loaded rows locally
     /// (`true`, default). Set `false` for server-backed sources whose `load`
-    /// already applies the query (semantic search): the server returns ranked,
+    /// already applies the query: such a server returns ranked,
     /// conceptually-relevant notes that rarely contain the query words verbatim,
     /// so a local fuzzy pass over their titles would wrongly discard nearly all
     /// of them. `false` keeps the input (it drives the server reload) but shows
@@ -162,12 +162,6 @@ impl<S: ListPanelSpec> QueryListPanel<S> {
         if let Some(list) = &mut self.list {
             list.poll();
         }
-    }
-
-    /// Where the selected row sits on screen (see
-    /// [`SearchList::selected_row_rect`]), for a host's row controls.
-    pub(crate) fn selected_row_rect(&self) -> Option<Rect> {
-        self.list.as_ref().and_then(|l| l.selected_row_rect())
     }
 
     /// See [`SearchList::set_list_rect`]: a host clears it when the list

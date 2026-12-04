@@ -3,8 +3,8 @@
 //! When the vault is a wiki, the app sends the wiki facts with the question.
 //! The facts are the declaration, the schema note, the findings of
 //! `wiki check` and the catalogue. They are built as the agent's
-//! `VaultContext`; the server path converts them in `server_request`. This
-//! module has no GUI or terminal code. Core reads every file.
+//! `VaultContext`. This module has no GUI or terminal code. Core reads every
+//! file.
 
 use std::time::Duration;
 
@@ -177,7 +177,6 @@ pub async fn build(vault: &NoteVault, check_limit: Duration) -> Option<VaultCont
 mod tests {
     use super::*;
     use crate::agent::context::MAX_FINDINGS;
-    use crate::ask::server_request;
     use crate::test_support::temp_vault;
     use kimun_core::nfs::VaultPath;
     use kimun_core::{Severity, WikiInitOptions, WikiRule};
@@ -350,25 +349,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn findings_carry_no_message_text() {
-        let vault = wiki_vault().await;
-        vault
-            .create_note(&VaultPath::note_path_from("/wiki/bees"), "x")
-            .await
-            .unwrap();
-        let ctx = build(&vault, CHECK_LIMIT).await.unwrap();
-        let json = serde_json::to_value(server_request::vault_context(&ctx)).unwrap();
-        let findings = json["check"]["findings"].as_array().unwrap();
-        assert!(!findings.is_empty());
-        for f in findings {
-            let mut keys: Vec<_> = f.as_object().unwrap().keys().cloned().collect();
-            keys.sort();
-            assert_eq!(keys, ["path", "rule", "severity"]);
-        }
-        assert!(!json.to_string().contains("\"message\""));
-    }
-
-    #[tokio::test]
     async fn a_slow_check_leaves_the_summary_out() {
         let vault = wiki_vault().await;
         write_schema(&vault, "Pages are short.").await;
@@ -399,8 +379,6 @@ mod tests {
         assert_eq!(bees.description.as_deref(), Some("All about bees"));
         assert_eq!(bees.group, "/wiki");
         assert!(catalogue.groups.is_empty());
-        let json = serde_json::to_value(server_request::vault_context(&ctx)).unwrap();
-        assert!(json["catalogue"]["entries"].is_array());
     }
 
     #[tokio::test]
@@ -459,16 +437,6 @@ mod tests {
     async fn a_plain_vault_sends_no_catalogue() {
         let vault = temp_vault("vault_context").await;
         assert!(build(&vault, CHECK_LIMIT).await.is_none());
-        // With no catalogue the field is not in the JSON at all.
-        let vault = wiki_vault().await;
-        let mut ctx = build(&vault, CHECK_LIMIT).await.unwrap();
-        ctx.catalogue = None;
-        assert!(
-            serde_json::to_value(server_request::vault_context(&ctx))
-                .unwrap()
-                .get("catalogue")
-                .is_none()
-        );
     }
 
     #[tokio::test]

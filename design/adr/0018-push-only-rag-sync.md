@@ -4,7 +4,7 @@ Date: 2026-07-09
 
 ## Status
 
-Accepted
+Superseded by design/adr/0071. It was: Accepted
 
 ## Context
 
@@ -58,3 +58,7 @@ is just a reconciliation against an empty server.
   offline queue and hash-diff reconciliation (design/adr/0019) possible.
 - Correctness now rests on Kimün pushing every change; design/adr/0019 records why that
   does not require a durable outbox.
+
+## Amendment, 2026-12-03: superseded
+
+The Kimün server was removed. Ask now runs in the app (design/adr/0071), and nothing is pushed to another program.

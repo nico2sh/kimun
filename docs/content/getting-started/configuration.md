@@ -43,7 +43,7 @@ path = "~/Documents/Notes"
 
 ## AI provider
 
-Ask can use an AI provider without a server. Kimün keeps the provider in its own file, `llm.toml`, in the same folder as `config.toml`:
+Ask uses an AI provider. Kimün keeps the provider in its own file, `llm.toml`, in the same folder as `config.toml`:
 
 - Linux and macOS: `~/.config/kimun/llm.toml`
 - Windows: `%USERPROFILE%\kimun\llm.toml`
@@ -67,7 +67,7 @@ api_key = "<your key>"
 
 Ask sends your question and the notes it reads to this provider. A local server, such as Ollama, keeps everything on your computer. Ask also writes card files to `.kimun/cards/` in your vault. They sync with the vault and show up in git. To stop this, put `write_cards = false` in `.kimun/retrieval.toml` in your vault.
 
-See [Ask without a server](@/using-kimun/ai.md#ask-without-a-server) and [What Ask sends and writes](@/using-kimun/ai.md#what-ask-sends-and-writes).
+See [Set an AI provider](@/using-kimun/ai.md#set-an-ai-provider) and [What Ask sends and writes](@/using-kimun/ai.md#what-ask-sends-and-writes).
 
 ## Quick notes
 

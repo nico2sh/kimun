@@ -316,17 +316,41 @@ pub fn load_file_at(path: &SystemPath) -> Result<Option<LlmFileView>, ConfigErro
     }))
 }
 
-/// Writes `fields` to `llm.toml`. The key and the reasoning effort already in
-/// the file are kept.
+/// Writes `fields` to `llm.toml`. The reasoning effort already in the file is
+/// kept. The stored key belongs to one endpoint, the provider together with
+/// its base URL: if either changes, the key is dropped, so a key never goes to
+/// another vendor or host. A change of the model keeps it. The environment key
+/// is not stored, so this rule does not touch it.
 pub fn save_llm_fields(fields: &LlmFields) -> Result<(), ConfigError> {
     save_fields_at(&write_path()?, fields)
 }
 
-/// [`save_llm_fields`] for the file at `path`.
+/// Whether `old` and `new` name the same endpoint: the same provider and the
+/// same base URL, compared after trimming spaces and one trailing `/`. A
+/// missing base URL equals an empty one. The model plays no part.
+pub fn same_endpoint(old: &LlmFields, new: &LlmFields) -> bool {
+    fn normal(url: &Option<String>) -> &str {
+        let url = url.as_deref().unwrap_or("").trim();
+        url.strip_suffix('/').unwrap_or(url)
+    }
+    old.provider == new.provider && normal(&old.base_url) == normal(&new.base_url)
+}
+
+/// [`save_llm_fields`] for the file at `path`: the stored key stays only while
+/// [`same_endpoint`] holds for the file's provider and base URL.
 pub fn save_fields_at(path: &SystemPath, fields: &LlmFields) -> Result<(), ConfigError> {
     let old = read_raw(path)?;
     let (api_key, reasoning, embedding_model_path) = old.map_or((String::new(), None, None), |f| {
-        (f.api_key, f.reasoning, f.embedding_model_path)
+        let same = Provider::parse(&f.provider).is_some_and(|provider| {
+            let old_fields = LlmFields {
+                provider,
+                model: String::new(),
+                base_url: f.base_url.clone(),
+            };
+            same_endpoint(&old_fields, fields)
+        });
+        let api_key = if same { f.api_key } else { String::new() };
+        (api_key, f.reasoning, f.embedding_model_path)
     });
     write_raw(
         path,
@@ -396,7 +420,7 @@ mod tests {
             "provider = \"anthropic\"\nmodel = \"m\"\napi_key = \"k\"\nembedding_model_path = \"/models/m2v\"\n",
         );
         let fields = LlmFields {
-            provider: Provider::OpenAi,
+            provider: Provider::Anthropic,
             model: "other".into(),
             base_url: None,
         };
@@ -547,7 +571,7 @@ mod tests {
             "provider = \"openrouter\"\nmodel = \"a\"\napi_key = \"secret\"\nreasoning = \"high\"\n",
         );
         let fields = LlmFields {
-            provider: Provider::Anthropic,
+            provider: Provider::OpenRouter,
             model: "b".into(),
             base_url: None,
         };
@@ -557,6 +581,73 @@ mod tests {
         assert!(back.has_file_key);
         let raw = std::fs::read_to_string(path.as_path()).unwrap();
         assert!(raw.contains("secret") && raw.contains("high"), "{raw}");
+    }
+
+    #[test]
+    fn save_fields_with_a_new_provider_drops_the_old_key() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = write(
+            &dir,
+            "provider = \"anthropic\"\nmodel = \"a\"\napi_key = \"secret\"\nreasoning = \"high\"\n",
+        );
+        let fields = LlmFields {
+            provider: Provider::OpenAi,
+            model: "b".into(),
+            base_url: Some("http://localhost:11434/v1".into()),
+        };
+        save_fields_at(&path, &fields).unwrap();
+        let back = load_file_at(&path).unwrap().unwrap();
+        assert_eq!(back.fields, fields);
+        assert!(!back.has_file_key);
+        let raw = std::fs::read_to_string(path.as_path()).unwrap();
+        assert!(!raw.contains("secret"), "{raw}");
+        assert!(raw.contains("high"), "{raw}");
+    }
+
+    /// Saves a new endpoint over an openai file with the key `secret`.
+    fn save_over_openai_key(old_base: Option<&str>, new_base: Option<&str>, model: &str) -> String {
+        let dir = tempfile::TempDir::new().unwrap();
+        let base = old_base.map_or(String::new(), |u| format!("base_url = \"{u}\"\n"));
+        let path = write(
+            &dir,
+            &format!("provider = \"openai\"\nmodel = \"a\"\n{base}api_key = \"secret\"\n"),
+        );
+        let fields = LlmFields {
+            provider: Provider::OpenAi,
+            model: model.into(),
+            base_url: new_base.map(String::from),
+        };
+        save_fields_at(&path, &fields).unwrap();
+        std::fs::read_to_string(path.as_path()).unwrap()
+    }
+
+    #[test]
+    fn a_base_url_change_drops_the_stored_key() {
+        let raw = save_over_openai_key(None, Some("https://other.example/v1"), "a");
+        assert!(!raw.contains("secret"), "{raw}");
+    }
+
+    #[test]
+    fn removing_the_base_url_drops_the_stored_key() {
+        let raw = save_over_openai_key(Some("https://other.example/v1"), None, "a");
+        assert!(!raw.contains("secret"), "{raw}");
+    }
+
+    #[test]
+    fn a_trailing_slash_or_spaces_keep_the_key() {
+        let raw = save_over_openai_key(
+            Some("http://localhost:11434/v1"),
+            Some(" http://localhost:11434/v1/ "),
+            "a",
+        );
+        assert!(raw.contains("secret"), "{raw}");
+    }
+
+    #[test]
+    fn a_model_change_keeps_the_key() {
+        let url = Some("http://localhost:11434/v1");
+        let raw = save_over_openai_key(url, url, "b");
+        assert!(raw.contains("secret"), "{raw}");
     }
 
     #[test]

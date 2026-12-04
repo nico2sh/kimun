@@ -1,18 +1,17 @@
 //! `ThreadPanel` — the editor area's Ask-workspace content (see CONTEXT.md:
 //! **Ask workspace**, **Thread**). Owns the conversation `Thread`,
 //! the docked question composer, and the live `AskEngine` (the in-app agent
-//! when `llm.toml` sets up a model, or the Kimün server when it can answer
-//! questions).
+//! when `llm.toml` sets up a model).
 //!
 //! The panel is a permanent resident of `PanelSet`, like the note editor:
 //! its conversation survives the user switching the editor area to
 //! another view because the panel itself is never dropped or moved. Losing the
-//! client (server unreachable / no LLM) disables the composer without evicting
-//! the thread — the thread's answers are already local.
+//! engine (no AI provider) disables the composer without evicting the thread —
+//! the thread's answers are already local.
 //!
 //! Input runs through the inherent [`ThreadPanel::handle_input`], not the
 //! `Component` trait method: the panel derives everything it needs (enabled
-//! state, submission) from its own `client`, so the trait `render` (and its
+//! state, submission) from its own `engine`, so the trait `render` (and its
 //! default no-op input) is all the generic `dyn Component` dispatch needs.
 
 use std::ops::Range;
@@ -128,13 +127,12 @@ fn plain(key: &KeyEvent) -> bool {
 pub struct ThreadPanel {
     thread: Thread,
     composer: SingleLineInput,
-    /// The engine that answers (the in-app agent, or the Kimün server when
-    /// it can answer questions), else `None`. Its presence is the single
+    /// The engine that answers (the in-app agent), else `None`. Its presence is the single
     /// source of truth for whether the composer is enabled: losing the
     /// engine disables submission without
     /// evicting the thread (the answers are already local — CONTEXT.md:
     /// **Ask workspace**).
-    client: Option<AskEngine>,
+    engine: Option<AskEngine>,
     /// Why Ask is unavailable while there is no engine: the composer's
     /// title then. `None` falls back to [`ASK_NEEDS_PROVIDER`].
     ///
@@ -183,7 +181,7 @@ impl ThreadPanel {
         Self {
             thread: Thread::default(),
             composer: SingleLineInput::new(),
-            client: None,
+            engine: None,
             unavailable: None,
             vault: None,
             focus: ThreadFocus::Composer,
@@ -214,22 +212,21 @@ impl ThreadPanel {
     }
 
     /// Set (or clear) the Ask engine — the single injection point
-    /// `PanelSet::set_ask_client` drives. A present engine enables the
+    /// `PanelSet::set_ask_engine` drives. A present engine enables the
     /// composer; `None` disables it without touching the thread.
-    pub fn set_client(&mut self, client: Option<AskEngine>) {
-        self.client = client;
+    pub fn set_engine(&mut self, engine: Option<AskEngine>) {
+        self.engine = engine;
     }
 
     /// Set why Ask is unavailable (the composer's title while there is no
-    /// engine): an AI provider to set up, a server without a model, or the
-    /// `llm.toml` error. `PanelSet::set_ask_unavailable` drives it.
+    /// engine): an AI provider to set up, or the `llm.toml` error. `PanelSet::set_ask_unavailable` drives it.
     pub fn set_unavailable(&mut self, reason: Option<&'static str>) {
         self.unavailable = reason;
     }
 
     /// The composer's title: the prompt, or why nothing can answer.
     pub(crate) fn composer_title(&self) -> &'static str {
-        if self.client.is_some() {
+        if self.engine.is_some() {
             "Ask a question"
         } else {
             self.unavailable
@@ -250,8 +247,8 @@ impl ThreadPanel {
     }
 
     /// Whether an Ask engine is set — i.e. the composer can submit.
-    pub fn has_client(&self) -> bool {
-        self.client.is_some()
+    pub fn has_engine(&self) -> bool {
+        self.engine.is_some()
     }
 
     /// Move keyboard focus to the question composer (leader `a a` / the Ask
@@ -315,7 +312,7 @@ impl ThreadPanel {
     // ── Input ────────────────────────────────────────────────────────────
 
     /// Handle an input event. Submission/regeneration derive from the panel's
-    /// own `client`: with no client the composer is disabled and nothing is
+    /// own `engine`: with no engine the composer is disabled and nothing is
     /// ever spawned (no orphaned `Thinking` turn).
     pub fn handle_input(&mut self, event: &InputEvent, tx: &AppTx) -> EventState {
         match event {
@@ -615,13 +612,13 @@ impl ThreadPanel {
         }
     }
 
-    /// Enable the chips that can act right now: Send needs a server and a
+    /// Enable the chips that can act right now: Send needs an engine and a
     /// question; the turn actions and New need a turn.
     fn sync_actions(&mut self) {
         let has_turn = self.thread.selected().is_some();
         self.actions.set_enabled(
             0,
-            self.client.is_some() && !self.composer.value().trim().is_empty(),
+            self.engine.is_some() && !self.composer.value().trim().is_empty(),
         );
         for i in 1..=4 {
             self.actions.set_enabled(i, has_turn);
@@ -705,13 +702,13 @@ impl ThreadPanel {
     // ── Turn actions ─────────────────────────────────────────────────────
 
     /// Pre-spawn half of `submit`, factored out for testability: validates
-    /// that a client is present and the composer text is non-empty, pushes a
+    /// that an engine is present and the composer text is non-empty, pushes a
     /// `Thinking` turn, and returns what the spawn needs. `None` — and no
-    /// thread mutation — when there is no client or the composer is
-    /// (effectively) empty. Checking the client here (not just in `submit`) is
+    /// thread mutation — when there is no engine or the composer is
+    /// (effectively) empty. Checking the engine here (not just in `submit`) is
     /// what keeps a clientless submit from orphaning a forever-`Thinking` turn.
     fn begin_turn(&mut self) -> Option<PendingTurn> {
-        self.client.as_ref()?;
+        self.engine.as_ref()?;
         let question = self.composer.take_text();
         let question = question.trim().to_string();
         if question.is_empty() {
@@ -727,12 +724,12 @@ impl ThreadPanel {
     }
 
     /// Submit the composer's question. `begin_turn` already guarantees a
-    /// client is present (else it pushes no turn), so this spawns the ask job,
+    /// engine is present (else it pushes no turn), so this spawns the ask job,
     /// delivering `AppMessage::Ask(AskData::AnswerReady)` on completion.
     fn submit(&mut self, tx: &AppTx) {
         let typed = session::start_typed(
             &mut self.thread,
-            self.client.as_ref(),
+            self.engine.as_ref(),
             self.vault.as_ref(),
             self.composer.value(),
             tx,
@@ -756,19 +753,19 @@ impl ThreadPanel {
         let Some((question, history, turn_id)) = self.begin_turn() else {
             return;
         };
-        let Some(client) = self.client.clone() else {
+        let Some(engine) = self.engine.clone() else {
             return;
         };
-        self.spawn_ask(tx, &client, question, history, turn_id, LintMode::Off);
+        self.spawn_ask(tx, &engine, question, history, turn_id, LintMode::Off);
     }
 
     /// Start the lint turn of the leader menu: the turn shows `Lint wiki` and
-    /// the job runs the wiki check. Does nothing without a client, so no
+    /// the job runs the wiki check. Does nothing without an engine, so no
     /// orphaned `Thinking` turn. While Ask is busy it flashes the busy message.
     pub(crate) fn submit_lint(&mut self, tx: &AppTx) {
         match session::submit_lint(
             &mut self.thread,
-            self.client.as_ref(),
+            self.engine.as_ref(),
             self.vault.as_ref(),
             tx,
         ) {
@@ -777,7 +774,7 @@ impl ThreadPanel {
                 tx.send(AppMessage::FlashMessage(session::BUSY.to_string()))
                     .ok();
             }
-            session::LintStart::NoClient => {}
+            session::LintStart::NoEngine => {}
         }
     }
 
@@ -795,7 +792,7 @@ impl ThreadPanel {
         let start_is_selected = self.thread.selected().map(|t| t.id) == Some(turn_id);
         session::handle_ingest_start(
             &mut self.thread,
-            self.client.as_ref(),
+            self.engine.as_ref(),
             self.vault.as_ref(),
             turn_id,
             start,
@@ -812,7 +809,7 @@ impl ThreadPanel {
     pub(crate) fn continue_ingest(&mut self, turn_id: u64, tx: &AppTx) {
         if session::continue_ingest(
             &mut self.thread,
-            self.client.as_ref(),
+            self.engine.as_ref(),
             self.vault.as_ref(),
             turn_id,
             tx,
@@ -832,7 +829,7 @@ impl ThreadPanel {
     ) {
         if session::actions_done(
             &mut self.thread,
-            self.client.as_ref(),
+            self.engine.as_ref(),
             self.vault.as_ref(),
             turn_id,
             results,
@@ -843,15 +840,15 @@ impl ThreadPanel {
     }
 
     /// Rewind the selected turn back to `Thinking` and re-ask its question.
-    /// The server always re-retrieves context, so the completion carries fresh
+    /// The agent always re-retrieves context, so the completion carries fresh
     /// sources — the `[n]` markers in the new answer are numbered against that
     /// fresh context, and replacing the turn's sources keeps citations, reader
     /// targets, and saved-note wikilinks aligned. (`Thread::regenerate` leaves
     /// the old sources in place while the turn is `Thinking`, so the previous
     /// evidence stays visible during regeneration; only completion swaps them.)
-    /// No-op without a client, when the selected turn is currently in
+    /// No-op without an engine, when the selected turn is currently in
     /// flight, or while its action group runs (`Thread::regenerate` rejects
-    /// both cases). The client is checked
+    /// both cases). The engine is checked
     /// first, before any rewind, so a clientless regenerate leaves the turn
     /// `Done` rather than orphaning it as `Thinking`. A turn that cannot run
     /// again ([`crate::ask::Thread::can_regenerate`]) flashes why not.
@@ -866,7 +863,7 @@ impl ThreadPanel {
         }
         session::regenerate(
             &mut self.thread,
-            self.client.as_ref(),
+            self.engine.as_ref(),
             self.vault.as_ref(),
             id,
             tx,
@@ -882,7 +879,7 @@ impl ThreadPanel {
     fn spawn_ask(
         &self,
         tx: &AppTx,
-        client: &AskEngine,
+        engine: &AskEngine,
         question: String,
         history: Vec<(String, String)>,
         turn_id: u64,
@@ -890,7 +887,7 @@ impl ThreadPanel {
     ) {
         session::spawn_ask(
             &self.thread,
-            client,
+            engine,
             self.vault.as_ref(),
             tx,
             session::TurnRequest {
@@ -1032,7 +1029,7 @@ impl ThreadPanel {
     fn render_composer(&mut self, f: &mut Frame, rect: Rect, theme: &Theme, focused: bool) {
         self.composer_rect = rect;
 
-        let enabled = self.client.is_some();
+        let enabled = self.engine.is_some();
         let block = panel_block(self.composer_title(), theme, focused);
         let inner = block.inner(rect);
         f.render_widget(block, rect);
@@ -1142,7 +1139,7 @@ impl Component for ThreadPanel {
 
     // `handle_input` keeps the `Component` default (no-op): the real input
     // path is the inherent `ThreadPanel::handle_input` above, which needs a
-    // `client` the trait signature has no room for. See the module doc.
+    // `engine` the trait signature has no room for. See the module doc.
 }
 
 /// The styles one turn's rows are drawn with.
@@ -1469,20 +1466,14 @@ fn word_ranges(text: &str, range: Range<usize>) -> Vec<Range<usize>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::server_client::RagClient;
     use ratatui::crossterm::event::KeyModifiers;
 
-    /// A throwaway RAG client — never actually called (localhost:0), just
-    /// present so the composer is enabled.
-    fn test_client() -> AskEngine {
-        AskEngine::Server(Arc::new(RagClient::new(
-            "http://localhost:0".to_string(),
-            None,
-            "vault".to_string(),
-        )))
+    /// A throwaway engine, just present so the composer is enabled.
+    fn test_engine() -> AskEngine {
+        crate::test_support::placeholder_ask_engine()
     }
 
-    /// An offline panel (no client) with pending composer text.
+    /// An offline panel (no engine) with pending composer text.
     fn test_panel() -> ThreadPanel {
         let mut p = ThreadPanel::new();
         p.composer.set_value("q");
@@ -1491,7 +1482,7 @@ mod tests {
 
     fn test_panel_online() -> ThreadPanel {
         let mut p = ThreadPanel::new();
-        p.set_client(Some(test_client()));
+        p.set_engine(Some(test_engine()));
         p
     }
 
@@ -1502,21 +1493,21 @@ mod tests {
     }
 
     #[test]
-    fn new_thread_panel_starts_empty_without_client_and_composer_focus() {
+    fn new_thread_panel_starts_empty_without_engine_and_composer_focus() {
         let panel = ThreadPanel::new();
         assert!(panel.thread().is_empty());
-        assert!(!panel.has_client());
+        assert!(!panel.has_engine());
         assert_eq!(panel.focus, ThreadFocus::Composer);
     }
 
     #[test]
-    fn set_client_toggles_the_composer_enable_signal() {
+    fn set_engine_toggles_the_composer_enable_signal() {
         let mut panel = ThreadPanel::new();
-        assert!(!panel.has_client());
-        panel.set_client(Some(test_client()));
-        assert!(panel.has_client());
-        panel.set_client(None);
-        assert!(!panel.has_client());
+        assert!(!panel.has_engine());
+        panel.set_engine(Some(test_engine()));
+        assert!(panel.has_engine());
+        panel.set_engine(None);
+        assert!(!panel.has_engine());
     }
 
     #[test]
@@ -1527,7 +1518,7 @@ mod tests {
         assert!(!panel.composer_title().contains("server"));
         panel.set_unavailable(Some("invalid llm.toml: no API key"));
         assert_eq!(panel.composer_title(), "invalid llm.toml: no API key");
-        panel.set_client(Some(test_client()));
+        panel.set_engine(Some(test_engine()));
         assert_eq!(panel.composer_title(), "Ask a question");
     }
 
@@ -1539,15 +1530,15 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn enter_submits_only_with_a_client() {
-        let mut p = test_panel(); // "q" pending, no client
+    async fn enter_submits_only_with_an_engine() {
+        let mut p = test_panel(); // "q" pending, no engine
         let _ = p_handle_enter(&mut p);
-        assert!(p.thread().is_empty(), "no client → no turn");
+        assert!(p.thread().is_empty(), "no engine → no turn");
 
-        // A client enables submission; the composer text (untouched by the
+        // An engine enables submission; the composer text (untouched by the
         // clientless attempt) now pushes a Thinking turn. The spawned job runs
         // in the background — we only assert the synchronous half here.
-        p.set_client(Some(test_client()));
+        p.set_engine(Some(test_engine()));
         let _ = p_handle_enter(&mut p);
         assert_eq!(p.thread().turns().len(), 1);
         assert!(matches!(
@@ -1560,7 +1551,7 @@ mod tests {
         let mut p = test_panel_online();
         let id = p.thread_mut().ask("q".into());
         let mut group = crate::ask::actions::ActionGroup::from_proposals(
-            vec![crate::server_client::ProposedAction::CreateNote {
+            vec![crate::ask::proposed_action::ProposedAction::CreateNote {
                 path: "idea".into(),
                 text: "t".into(),
             }],
@@ -1630,20 +1621,20 @@ mod tests {
     }
 
     #[test]
-    fn begin_turn_is_none_without_a_client() {
-        let mut p = ThreadPanel::new(); // no client
+    fn begin_turn_is_none_without_an_engine() {
+        let mut p = ThreadPanel::new(); // no engine
         p.composer.set_value("hello");
         assert!(p.begin_turn().is_none());
         assert!(
             p.thread().is_empty(),
-            "no client → no orphaned Thinking turn"
+            "no engine → no orphaned Thinking turn"
         );
     }
 
     #[test]
     fn begin_turn_is_none_when_composer_empty() {
         let mut p = ThreadPanel::new();
-        p.set_client(Some(test_client()));
+        p.set_engine(Some(test_engine()));
         p.composer.set_value("   ");
         assert!(p.begin_turn().is_none());
         assert!(p.thread().is_empty());
@@ -1652,9 +1643,9 @@ mod tests {
     #[test]
     fn begin_turn_pushes_a_thinking_turn_and_selects_it() {
         let mut p = ThreadPanel::new();
-        p.set_client(Some(test_client()));
+        p.set_engine(Some(test_engine()));
         p.composer.set_value("hello");
-        let (question, history, turn_id) = p.begin_turn().expect("client + non-empty");
+        let (question, history, turn_id) = p.begin_turn().expect("engine + non-empty");
         assert_eq!(question, "hello");
         assert!(history.is_empty());
         assert_eq!(p.thread().turns().len(), 1);
@@ -1664,7 +1655,7 @@ mod tests {
     #[tokio::test]
     async fn typing_the_word_lint_starts_a_typed_lint_turn() {
         let mut p = ThreadPanel::new();
-        p.set_client(Some(test_client()));
+        p.set_engine(Some(test_engine()));
         p.composer.set_value(" Lint ");
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         p.submit(&tx);
@@ -1676,7 +1667,7 @@ mod tests {
     #[tokio::test]
     async fn a_typed_run_while_busy_flashes_and_keeps_the_text() {
         let mut p = ThreadPanel::new();
-        p.set_client(Some(test_client()));
+        p.set_engine(Some(test_engine()));
         p.thread_mut().ask("pending".into());
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         for text in ["lint", "ingest https://a.example/x"] {
@@ -1694,7 +1685,7 @@ mod tests {
     #[tokio::test]
     async fn typing_a_longer_sentence_with_lint_is_a_normal_question() {
         let mut p = ThreadPanel::new();
-        p.set_client(Some(test_client()));
+        p.set_engine(Some(test_engine()));
         p.composer.set_value("lint the wiki");
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         p.submit(&tx);
@@ -1702,12 +1693,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn submit_lint_starts_a_command_turn_and_does_nothing_without_a_client() {
+    async fn submit_lint_starts_a_command_turn_and_does_nothing_without_an_engine() {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let mut p = ThreadPanel::new();
         p.submit_lint(&tx);
         assert!(p.thread().is_empty());
-        p.set_client(Some(test_client()));
+        p.set_engine(Some(test_engine()));
         p.submit_lint(&tx);
         let turn = p.thread().selected().unwrap();
         assert_eq!(turn.question, "Lint wiki");
@@ -1717,7 +1708,7 @@ mod tests {
     #[tokio::test]
     async fn the_lint_chord_while_busy_flashes_and_starts_nothing() {
         let mut p = ThreadPanel::new();
-        p.set_client(Some(test_client()));
+        p.set_engine(Some(test_engine()));
         p.thread_mut().ask("pending".into());
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         p.submit_lint(&tx);
@@ -1754,9 +1745,9 @@ mod tests {
     }
 
     #[test]
-    fn regenerate_without_a_client_does_nothing() {
-        // Without a client, regenerate must not even rewind the turn — the
-        // client check comes before the rewind, so no orphaned Thinking turn.
+    fn regenerate_without_an_engine_does_nothing() {
+        // Without an engine, regenerate must not even rewind the turn — the
+        // engine check comes before the rewind, so no orphaned Thinking turn.
         let mut p = ThreadPanel::new();
         let id = p.thread_mut().ask("q".into());
         p.thread_mut().complete(id, "a".into(), vec![], None);
@@ -1767,7 +1758,7 @@ mod tests {
         p.handle_input(&InputEvent::Key(key), &tx);
         assert!(
             matches!(p.thread().selected().unwrap().status, TurnStatus::Done),
-            "no client → the completed turn stays Done"
+            "no engine → the completed turn stays Done"
         );
         assert_eq!(p.thread().selected().unwrap().id, id);
     }
@@ -2026,10 +2017,10 @@ mod tests {
             terminal.backend().buffer().clone()
         }
 
-        /// An agent answer shows one muted usage line under it; a server
-        /// answer (no usage) shows none.
+        /// An answer with usage shows one muted usage line under it; an
+        /// answer with no usage shows none.
         #[test]
-        fn an_agent_answer_shows_its_usage_line_and_a_server_answer_none() {
+        fn an_answer_shows_its_usage_line_and_one_without_usage_none() {
             let theme = Theme::default();
             let mut p = ThreadPanel::new();
             let id = p.thread_mut().ask("why?".into());
@@ -2118,7 +2109,7 @@ mod tests {
         fn render_does_not_panic_across_states_and_sizes() {
             let theme = Theme::default();
             let mut p = ThreadPanel::new();
-            p.set_client(Some(test_client())); // enabled composer render path
+            p.set_engine(Some(test_engine())); // enabled composer render path
             draw(&mut p, &theme, 40, 10, true); // empty thread
 
             let id = p
@@ -2142,7 +2133,7 @@ mod tests {
             p.thread_mut().fail(id2, "boom".into());
             draw(&mut p, &theme, 40, 10, true); // Error
 
-            p.set_client(None);
+            p.set_engine(None);
             draw(&mut p, &theme, 40, 10, false); // disabled, unfocused
 
             draw(&mut p, &theme, 3, 3, true); // degenerate tiny rect
@@ -2220,7 +2211,7 @@ mod tests {
         #[test]
         fn action_chips_act_from_any_focus() {
             let mut p = ThreadPanel::new();
-            p.set_client(Some(test_client()));
+            p.set_engine(Some(test_engine()));
             let id = p.thread_mut().ask("q".into());
             p.thread_mut().complete(id, "answer".into(), vec![], None);
             p.focus = ThreadFocus::Composer;
@@ -2240,7 +2231,7 @@ mod tests {
         #[test]
         fn turn_chips_are_inert_without_a_turn() {
             let mut p = ThreadPanel::new();
-            p.set_client(Some(test_client()));
+            p.set_engine(Some(test_engine()));
             assert!(click_text(&mut p, "[n] New").is_empty());
             assert!(click_text(&mut p, "[⏎] Send").is_empty(), "empty question");
         }
@@ -2251,7 +2242,7 @@ mod tests {
         fn completion_bottom_follows_to_show_the_answer_end() {
             let theme = Theme::default();
             let mut p = ThreadPanel::new();
-            p.set_client(Some(test_client()));
+            p.set_engine(Some(test_engine()));
             let id = p.thread_mut().ask("q".into());
             p.focus = ThreadFocus::Turns;
             // 10 answer lines. Rows: question(1) + 10 + trailing blank(1) = 12.
@@ -2279,7 +2270,7 @@ mod tests {
         #[test]
         fn completion_of_an_unselected_turn_leaves_scroll_untouched() {
             let mut p = ThreadPanel::new();
-            p.set_client(Some(test_client()));
+            p.set_engine(Some(test_engine()));
             let old = p.thread_mut().ask("old".into());
             p.thread_mut()
                 .complete(old, "old answer".into(), vec![], None);
@@ -2355,8 +2346,8 @@ mod tests {
 
         // ── Action group card ────────────────────────────────────────────
 
-        fn create(path: &str) -> crate::server_client::ProposedAction {
-            crate::server_client::ProposedAction::CreateNote {
+        fn create(path: &str) -> crate::ask::proposed_action::ProposedAction {
+            crate::ask::proposed_action::ProposedAction::CreateNote {
                 path: path.into(),
                 text: "t".into(),
             }
@@ -2366,7 +2357,7 @@ mod tests {
         /// of `n` create items (plus `dropped` hidden ones).
         fn card_panel(n: usize, dropped: usize) -> (ThreadPanel, u64) {
             let mut p = ThreadPanel::new();
-            p.set_client(Some(test_client()));
+            p.set_engine(Some(test_engine()));
             let id = p.thread_mut().ask("q".into());
             let items = (0..n).map(|i| create(&format!("note{i}"))).collect();
             let group = crate::ask::actions::ActionGroup::from_proposals(items, dropped);
@@ -2636,80 +2627,33 @@ mod tests {
 
 #[cfg(test)]
 mod ingest_tests {
-    use std::sync::Mutex;
-
-    use async_trait::async_trait;
     use kimun_core::WikiInitOptions;
 
     use super::*;
+    use crate::agent::testing::ScriptedLlm;
     use crate::ask::actions::{ClientStep, ItemAction, ItemDone};
     use crate::logic::message::AppMessage;
-    use crate::server_client::{
-        AnswerOptions, AnswerResult, ChunkResult, ContextSize, IngestSource, QueryTransport,
-        RagError,
-    };
 
-    type Call = (String, bool, Option<IngestSource>, Vec<(String, String)>);
+    type Stub = ScriptedLlm;
 
-    /// Records what each ask call sent.
-    #[derive(Default)]
-    struct Stub {
-        calls: Mutex<Vec<Call>>,
-    }
-
-    #[async_trait]
-    impl QueryTransport for Stub {
-        async fn search(
-            &self,
-            _q: &str,
-            _c: Option<ContextSize>,
-        ) -> Result<Vec<ChunkResult>, RagError> {
-            Ok(Vec::new())
-        }
-        async fn ask(
-            &self,
-            _q: &str,
-            _h: &[(String, String)],
-            _c: Option<ContextSize>,
-        ) -> Result<AnswerResult, RagError> {
-            panic!("the job must call ask_with_context");
-        }
-        async fn ask_with_context(
-            &self,
-            query: &str,
-            history: &[(String, String)],
-            _c: Option<ContextSize>,
-            options: AnswerOptions<'_>,
-        ) -> Result<AnswerResult, RagError> {
-            self.calls.lock().unwrap().push((
-                query.to_string(),
-                options.allow_actions,
-                options.ingest.cloned(),
-                history.to_vec(),
-            ));
-            Ok(AnswerResult {
-                answer: "Done.".into(),
-                sources: vec![],
-                trail: vec![],
-                proposals: vec![],
-                proposals_dropped: 0,
-            })
-        }
+    /// Whether the model's `n`th loop call offered the proposal tool.
+    fn may_propose(stub: &Stub, n: usize) -> bool {
+        stub.seen_chats()[n]
+            .tools
+            .contains(&crate::agent::tools::PROPOSE_TOOL)
     }
 
     type Rx = tokio::sync::mpsc::UnboundedReceiver<AppMessage>;
 
-    /// A panel with a stub client and a vault, a wiki when `wiki` is set.
+    /// A panel with a stub engine and a vault, a wiki when `wiki` is set.
     async fn panel(wiki: bool) -> (ThreadPanel, Arc<Stub>, Arc<NoteVault>, AppTx, Rx) {
         let vault = crate::test_support::temp_vault("ingest_panel").await;
         if wiki {
             vault.wiki_init(WikiInitOptions::default()).await.unwrap();
         }
-        let stub = Arc::new(Stub::default());
+        let stub = Arc::new(Stub::always("Done.", Default::default()));
         let mut p = ThreadPanel::new();
-        p.set_client(Some(AskEngine::Server(Arc::new(
-            crate::server_client::RagClient::with_transport(stub.clone()),
-        ))));
+        p.set_engine(Some(AskEngine::with_llm(vault.clone(), stub.clone())));
         p.set_vault(Some(vault.clone()));
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         (p, stub, vault, tx, rx)
@@ -2753,8 +2697,7 @@ mod ingest_tests {
     }
 
     #[tokio::test]
-    async fn typing_ingest_with_a_url_in_a_wiki_vault_makes_a_clip_source_card_and_no_server_call()
-    {
+    async fn typing_ingest_with_a_url_in_a_wiki_vault_makes_a_clip_source_card_and_no_model_call() {
         let (mut p, stub, _v, tx, mut rx) = panel(true).await;
         type_ingest(&mut p, &tx, &mut rx, "ingest https://a.example/x").await;
         let turn = &p.thread().turns()[0];
@@ -2770,7 +2713,7 @@ mod ingest_tests {
             }
         );
         assert_eq!(label, "Save https://a.example/x as a source");
-        assert!(stub.calls.lock().unwrap().is_empty());
+        assert!(stub.prompts().is_empty());
         assert!(p.composer.value().is_empty());
     }
 
@@ -2791,7 +2734,7 @@ mod ingest_tests {
                 .pending_ingest
                 .is_some_and(|i| !i.wiki)
         );
-        assert!(stub.calls.lock().unwrap().is_empty());
+        assert!(stub.prompts().is_empty());
     }
 
     #[tokio::test]
@@ -2808,14 +2751,14 @@ mod ingest_tests {
         assert_eq!(p.thread().turns()[0].question, "Ingest bees: wiki changes");
         assert!(matches!(p.thread().turns()[0].status, TurnStatus::Thinking));
         deliver(&mut p, &mut rx).await;
-        let calls = stub.calls.lock().unwrap();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(
-            calls[0].0,
-            "Ingest the source \"bees\": Bees sting. If you received no ingest source, say that the server cannot ingest."
+        let calls = stub.prompts();
+        assert!(!calls.is_empty());
+        assert!(
+            calls[0].contains("Question: Ingest the source \"bees\": Bees sting."),
+            "{}",
+            calls[0]
         );
-        assert!(calls[0].1, "the server may propose");
-        assert_eq!(calls[0].2.as_ref().unwrap().text, "Bees sting.");
+        assert!(may_propose(&stub, 0), "the agent may propose");
     }
 
     #[tokio::test]
@@ -2833,7 +2776,7 @@ mod ingest_tests {
                 note.to_bare_string()
             )
         );
-        assert!(stub.calls.lock().unwrap().is_empty());
+        assert!(stub.prompts().is_empty());
     }
 
     #[tokio::test]
@@ -2846,7 +2789,7 @@ mod ingest_tests {
         assert_eq!(p.thread().turns().len(), 1);
         assert_eq!(p.thread().turns()[0].question, "Ingest bees: summary note");
         deliver(&mut p, &mut rx).await;
-        assert_eq!(stub.calls.lock().unwrap().len(), 1);
+        assert!(!stub.prompts().is_empty(), "the follow-up asked the model");
     }
 
     #[tokio::test]
@@ -2858,8 +2801,8 @@ mod ingest_tests {
             panic!("expected an error");
         };
         assert!(e.starts_with("I cannot find that note: "), "{e}");
-        assert!(stub.calls.lock().unwrap().is_empty());
-        // Nothing to regenerate: the turn made no server call.
+        assert!(stub.prompts().is_empty());
+        // Nothing to regenerate: the turn made no model call.
         let (tx2, _rx2) = tokio::sync::mpsc::unbounded_channel();
         p.regenerate_selected(&tx2);
         assert!(matches!(p.thread().turns()[0].status, TurnStatus::Error(_)));
@@ -2903,12 +2846,15 @@ mod ingest_tests {
         assert_eq!(follow.question, "Ingest page: wiki changes");
         assert!(p.thread().turns()[0].pending_ingest.is_none());
         deliver(&mut p, &mut rx).await;
-        let calls = stub.calls.lock().unwrap();
-        assert_eq!(calls.len(), 1);
-        let source = calls[0].2.as_ref().expect("the source text");
-        assert_eq!(source.text, "Bees sting.");
-        assert!(calls[0].0.starts_with("Ingest the source"));
-        assert!(calls[0].1);
+        let calls = stub.prompts();
+        assert!(!calls.is_empty());
+        assert!(calls[0].contains("Bees sting."), "the source text");
+        assert!(
+            calls[0].contains("Question: Ingest the source"),
+            "{}",
+            calls[0]
+        );
+        assert!(may_propose(&stub, 0));
     }
 
     #[tokio::test]
@@ -2936,7 +2882,7 @@ mod ingest_tests {
         p.continue_ingest(id, &tx);
         assert_eq!(p.thread().turns().len(), 1);
         assert!(p.thread().turns()[0].pending_ingest.is_none());
-        assert!(stub.calls.lock().unwrap().is_empty());
+        assert!(stub.prompts().is_empty());
     }
 
     /// The start of an ingest for a turn that is not being read (or is gone)
@@ -3020,7 +2966,7 @@ mod ingest_tests {
         assert!(p.thread().turns()[0].pending_ingest.is_none());
         p.continue_ingest(id, &tx);
         assert_eq!(p.thread().turns().len(), 1);
-        assert!(stub.calls.lock().unwrap().is_empty());
+        assert!(stub.prompts().is_empty());
     }
 
     #[tokio::test]
@@ -3039,13 +2985,13 @@ mod ingest_tests {
         v.save_note(&saved, "New text.").await.unwrap();
         p.regenerate_selected(&tx);
         deliver(&mut p, &mut rx).await;
-        let calls = stub.calls.lock().unwrap();
-        assert_eq!(calls.len(), 2);
-        assert_eq!(calls[0].2.as_ref().unwrap().text, "Old text.");
-        assert_eq!(calls[1].2.as_ref().unwrap().text, "New text.");
-        assert!(calls[1].1);
+        let calls = stub.prompts();
+        assert!(calls.len() >= 2, "both jobs asked the model");
+        let last = calls.last().unwrap();
+        assert!(calls[0].contains("Old text."), "{}", calls[0]);
+        assert!(last.contains("New text."), "{last}");
+        assert!(may_propose(&stub, stub.seen_chats().len() - 1));
         // The start turn never regenerates.
-        drop(calls);
         p.thread_mut().select_index(0);
         p.regenerate_selected(&tx);
         assert!(matches!(p.thread().turns()[0].status, TurnStatus::Done));
@@ -3100,19 +3046,17 @@ mod ingest_tests {
     }
 
     #[tokio::test]
-    async fn an_ingest_with_no_vault_or_no_client_does_nothing() {
+    async fn an_ingest_with_no_vault_or_no_engine_does_nothing() {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let mut p = ThreadPanel::new();
-        p.set_client(Some(AskEngine::Server(Arc::new(
-            crate::server_client::RagClient::with_transport(Arc::new(Stub::default())),
-        ))));
+        p.set_engine(Some(crate::test_support::placeholder_ask_engine()));
         p.composer.set_value("ingest https://a.example/x");
         p.submit(&tx);
         assert!(p.thread().is_empty(), "no vault");
         let (mut p, _s, _v, tx, _rx) = panel(true).await;
-        p.set_client(None);
+        p.set_engine(None);
         p.composer.set_value("ingest https://a.example/x");
         p.submit(&tx);
-        assert!(p.thread().is_empty(), "no client");
+        assert!(p.thread().is_empty(), "no engine");
     }
 }

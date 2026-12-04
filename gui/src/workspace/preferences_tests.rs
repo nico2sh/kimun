@@ -35,9 +35,9 @@ use super::preferences::{
     DisplaySetting, FONT_DEFAULT_LABEL, FONT_FAMILY_ID, FONT_HELP, FONT_HELP_ID, FONT_LOADING_HELP,
     FONT_LOADING_HELP_ID, FONT_SIZE_ID, KEEP_EDITING_ID, MESSAGE_ID, PREFERENCES_ID,
     PreferencesView, RAIL_HELP, RAIL_HELP_ID, RAIL_ID, REDUCE_MOTION_HELP, REDUCE_MOTION_HELP_ID,
-    REDUCE_MOTION_ID, SAVE_ID, SECTIONS_ID, SERVER_ERROR_ID, SERVER_ID, Section, UPDATE_CHECK_HELP,
-    UPDATE_CHECK_HELP_ID, UPDATE_CHECK_ID, UPDATE_CHECK_LABEL, needs_reopen, section_id,
-    stepper_down_id, stepper_up_id, theme_row_id,
+    REDUCE_MOTION_ID, SAVE_ID, SECTIONS_ID, Section, UPDATE_CHECK_HELP, UPDATE_CHECK_HELP_ID,
+    UPDATE_CHECK_ID, UPDATE_CHECK_LABEL, needs_reopen, section_id, stepper_down_id, stepper_up_id,
+    theme_row_id,
 };
 use super::start_tests::{Started, drive, runtime};
 use super::{LayoutStore, Workspace};
@@ -279,20 +279,6 @@ impl Started {
         cx.read(|cx| crate::theme::current(cx).name.clone())
     }
 
-    /// Give the server field the keyboard and replace its text by typing.
-    fn pf_type_server(&self, text: &str, cx: &mut TestAppContext) {
-        self.pf_section(cx, Section::Server);
-        let input = self.pf_read(cx, |v| v.server_input().clone());
-        cx.update_window(self.handle, |_, window, cx| {
-            input.update(cx, |i, cx| i.set_value("", window, cx));
-            let handle = input.read(cx).focus_handle(cx);
-            window.focus(&handle, cx);
-        })
-        .unwrap();
-        cx.run_until_parked();
-        self.pf_typed(text, cx);
-    }
-
     /// Save, and wait until Preferences are gone and the window is calm.
     pub(super) fn pf_save(&self, rt: &Runtime, cx: &mut TestAppContext) {
         assert!(!self.pf_disabled(SAVE_ID, cx), "Save is enabled");
@@ -463,7 +449,7 @@ fn the_sections_walk_with_keys_and_clicks(cx: &mut TestAppContext) {
     let v = vault(&rt);
     let s = with_prefs(cx, &rt, &v);
     let mut seen = vec![s.pf_read(cx, |v| v.section())];
-    for _ in 0..11 {
+    for _ in 0..10 {
         s.pf_press("down", cx);
         seen.push(s.pf_read(cx, |v| v.section()));
     }
@@ -476,7 +462,6 @@ fn the_sections_walk_with_keys_and_clicks(cx: &mut TestAppContext) {
             Section::Sorting,
             Section::Indexing,
             Section::Editor,
-            Section::Server,
             Section::Llm,
             Section::Wiki,
             Section::RemoteImages,
@@ -564,13 +549,6 @@ fn each_section_edits_the_draft_only(cx: &mut TestAppContext) {
     assert_eq!(
         s.pf_model(cx, |m| m.editor_backend),
         EditorBackendSetting::Vim
-    );
-
-    // Server: the address.
-    s.pf_type_server("http://localhost:7573", cx);
-    assert_eq!(
-        s.pf_model(cx, |m| m.server_url.clone()).as_deref(),
-        Some("http://localhost:7573")
     );
 
     assert!(!s.pf_disabled(SAVE_ID, cx));
@@ -825,43 +803,41 @@ fn an_engine_change_reopens_on_the_new_engine(cx: &mut TestAppContext) {
     settle(&rt, cx);
 }
 
-/// A new server address is `PreferencesSaved`: the vault is entered again
-/// (the sync restarts); a theme-only save is not.
+/// A config written while Kimün had a companion server keeps its server
+/// keys. The window still starts on it, a save still writes it (the file
+/// parses), and the save drops the keys.
 #[gpui_kit::test]
-fn a_server_change_reopens_and_a_theme_change_does_not(cx: &mut TestAppContext) {
+fn a_config_with_the_old_server_address_still_starts_and_saves(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
     let v = vault(&rt);
-    let s = with_prefs(cx, &rt, &v);
-    let files = s.files_id(cx);
-    s.pf_pick_next_theme(cx);
-    s.pf_save(&rt, cx);
-    assert_eq!(s.files_id(cx), files, "a theme change: no reopen");
-
-    s.pf_route(cx);
-    s.pf_loaded(&rt, cx);
-    s.pf_type_server("http://127.0.0.1:9", cx);
-    s.pf_save(&rt, cx);
-    assert_ne!(s.files_id(cx), files, "a server change reopens");
-    drive(&rt, cx, |cx| s.text(cx) == "# A");
-    let url = |settings: &AppSettings| {
-        settings
-            .workspace_config
-            .as_ref()
-            .and_then(|wc| wc.global.kimun_server_url.clone())
-    };
-    assert_eq!(
-        url(&v.settings.read().unwrap()).as_deref(),
-        Some("http://127.0.0.1:9")
+    let path = config(&v);
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("[global]"), "{text}");
+    let old = text.replacen(
+        "[global]\n",
+        "[global]\nkimun_server_url = \"http://localhost:7573\"\nkimun_server_token = \"t\"\n",
+        1,
     );
-    assert_eq!(url(&on_disk(&v)).as_deref(), Some("http://127.0.0.1:9"));
-    s.pf_on_window(cx, |w, _, _| w.rag_sync.stop());
+    std::fs::write(&path, &old).unwrap();
+    // The window starts on the settings read from that file.
+    let mut loaded = on_disk(&v);
+    loaded.theme = Theme::default().name;
+    assert!(loaded.update_check());
+    *v.settings.write().unwrap() = loaded;
+    let s = with_prefs(cx, &rt, &v);
+    s.pf_section(cx, Section::Display);
+    s.pf_click(UPDATE_CHECK_ID, cx);
+    s.pf_save(&rt, cx);
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(!saved.contains("kimun_server"), "{saved}");
+    assert!(!on_disk(&v).update_check(), "the save went through");
     settle(&rt, cx);
 }
 
 /// The reopen rule itself.
 #[test]
-fn only_the_server_and_the_engine_need_a_reopen() {
+fn only_the_engine_needs_a_reopen() {
     let before = AppSettings::default();
     let mut after = before.clone();
     after.theme = "Other".into();
@@ -872,13 +848,6 @@ fn only_the_server_and_the_engine_need_a_reopen() {
     after.editor_backend = EditorBackendSetting::Nvim;
     assert!(!needs_reopen(&before, &after), "nvim runs the plain editor");
     after.editor_backend = EditorBackendSetting::Vim;
-    assert!(needs_reopen(&before, &after));
-    let mut after = before.clone();
-    after
-        .workspace_config
-        .get_or_insert_with(kimun_notes::settings::workspace_config::WorkspaceConfig::new_empty)
-        .global
-        .kimun_server_url = Some("http://h:1".into());
     assert!(needs_reopen(&before, &after));
 }
 
@@ -1725,41 +1694,6 @@ fn a_failed_write_keeps_the_view_open(cx: &mut TestAppContext) {
     settle(&rt, cx);
 }
 
-/// An address that is not http(s) is shown as wrong and cannot be saved,
-/// by the button or the chord.
-#[gpui_kit::test]
-fn an_invalid_address_cannot_be_saved(cx: &mut TestAppContext) {
-    let rt = runtime();
-    let _guard = rt.enter();
-    let v = vault(&rt);
-    let s = with_prefs(cx, &rt, &v);
-    s.pf_section(cx, Section::Display);
-    s.pf_click(UPDATE_CHECK_ID, cx);
-    s.pf_type_server("localhost:7573", cx);
-    assert!(s.pf_read(cx, |v| v.server_error().is_some()));
-    assert!(s.pf_shows(SERVER_ERROR_ID, cx));
-    assert!(
-        s.pf_disabled(SAVE_ID, cx),
-        "an invalid draft cannot be saved"
-    );
-    s.pf_press("ctrl-s", cx);
-    s.pf_press("enter", cx);
-    drive(&rt, cx, |_| true);
-    assert!(s.pf_is_open(cx));
-    assert!(v.settings.read().unwrap().update_check(), "nothing saved");
-    // Fixed: it saves (Enter in the field).
-    s.pf_type_server("http://localhost:7573", cx);
-    assert!(s.pf_read(cx, |v| v.server_error().is_none()));
-    assert!(s.pf_shows(SERVER_ID, cx));
-    s.pf_press("enter", cx);
-    drive(&rt, cx, |cx| {
-        !s.pf_is_open(cx) && !cx.read(|cx| s.workspace.read(cx).reopen_running())
-    });
-    assert!(!v.settings.read().unwrap().update_check());
-    s.pf_on_window(cx, |w, _, _| w.rag_sync.stop());
-    settle(&rt, cx);
-}
-
 /// Tab moves the keyboard from the section list to the next control.
 #[gpui_kit::test]
 fn tab_leaves_the_section_list(cx: &mut TestAppContext) {
@@ -1806,7 +1740,7 @@ impl Started {
     }
 }
 
-/// The section follows Server, shows where the key comes from and names the
+/// The section follows Editor, shows where the key comes from and names the
 /// command that sets it; the key itself is never there. The base URL field
 /// is there for openai only.
 #[gpui_kit::test]
@@ -1824,7 +1758,7 @@ fn the_ai_provider_section_names_the_key_command(cx: &mut TestAppContext) {
     .unwrap();
     let s = with_prefs(cx, &rt, &v);
     let ix = |sec| Section::ALL.iter().position(|x| *x == sec).unwrap();
-    assert_eq!(ix(Section::Llm), ix(Section::Server) + 1);
+    assert_eq!(ix(Section::Llm), ix(Section::Editor) + 1);
     s.pf_llm_at(&file, cx);
     s.pf_section(cx, Section::Llm);
     assert!(s.pf_shows(LLM_PROVIDER_ID, cx));

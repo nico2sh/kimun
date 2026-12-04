@@ -156,6 +156,6 @@ Press `Ctrl+D` to save a query under a name. Press `F3` to see your saved search
 %status=open ^%due              open notes, sorted by due date
 ```
 
-## Search by meaning
+## Ask
 
-This page covers search by exact words. To find notes by meaning, see [Semantic search](@/using-kimun/server.md). To ask questions about your notes, see [Ask without a server](@/using-kimun/ai.md#ask-without-a-server).
+This page covers search by words. To ask questions about your notes, see [Ask](@/using-kimun/ai.md#ask).

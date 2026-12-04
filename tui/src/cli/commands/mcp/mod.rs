@@ -136,27 +136,6 @@ fn breadcrumb_text(chunk: &ContentChunk) -> String {
         .replace(kimun_core::note::BREADCRUMB_SEP, " > ")
 }
 
-/// Whether the chunk is under the section `name`, ignoring case and
-/// surrounding spaces. A bare name matches one heading anywhere in the chunk's
-/// path. A path such as `A > B` matches a chunk whose path starts with those
-/// headings, so the subsections of `B` come with it.
-fn breadcrumb_has(chunk: &ContentChunk, name: &str) -> bool {
-    let headings: Vec<String> = chunk
-        .breadcrumb
-        .split(kimun_core::note::BREADCRUMB_SEP)
-        .map(|heading| heading.trim().to_lowercase())
-        .collect();
-    let name = name.trim().to_lowercase();
-    if headings.contains(&name) {
-        return true;
-    }
-    let wanted: Vec<String> = name
-        .split('>')
-        .map(|part| part.trim().to_string())
-        .collect();
-    wanted.len() > 1 && headings.starts_with(&wanted)
-}
-
 /// The chunks as text: each one after its heading path, blank line between.
 fn chunk_lines(chunks: &[&ContentChunk]) -> String {
     chunks
@@ -365,16 +344,31 @@ fn rename_err(
     }
 }
 
+/// `content` without one leading `source_hash: <16 hex digits>` line, the
+/// first line of a `show_note` reply, and the blank line after it. An agent
+/// that writes a note it read with `show_note` may send that line back.
+/// Written as is, it would push the frontmatter off line 1.
+fn without_source_hash(content: &str) -> &str {
+    let Some((first, rest)) = content.split_once('\n') else {
+        return content;
+    };
+    let is_hash = first
+        .trim_end_matches('\r')
+        .strip_prefix("source_hash: ")
+        .is_some_and(|hex| hex.len() == 16 && hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    if !is_hash {
+        return content;
+    }
+    rest.strip_prefix("\r\n")
+        .or_else(|| rest.strip_prefix('\n'))
+        .unwrap_or(rest)
+}
+
 #[tool_router]
 impl KimunHandler {
     pub fn new(vault: NoteVault) -> Self {
-        Self::from_shared(Arc::new(vault))
-    }
-
-    /// A handler over a vault that another task also uses.
-    pub fn from_shared(vault: Arc<NoteVault>) -> Self {
         Self {
-            vault,
+            vault: Arc::new(vault),
             fetch_policy: crate::clip::FetchPolicy::strict(),
             tool_router: Self::tool_router(),
             prompt_router: Self::prompt_router(),
@@ -517,7 +511,11 @@ impl KimunHandler {
         Parameters(p): Parameters<CreateNoteParams>,
     ) -> Result<CallToolResult, McpError> {
         let vault_path = Self::resolve_path(&p.path);
-        match self.vault.create_note(&vault_path, &p.content).await {
+        match self
+            .vault
+            .create_note(&vault_path, without_source_hash(&p.content))
+            .await
+        {
             Ok(_) => {
                 self.after_write(std::slice::from_ref(&vault_path)).await;
                 Ok(CallToolResult::success(vec![Content::text(format!(
@@ -537,7 +535,7 @@ impl KimunHandler {
         let vault_path = Self::resolve_path(&p.path);
         if let Err(e) = self
             .vault
-            .append_to_note(&vault_path, &p.content, None)
+            .append_to_note(&vault_path, without_source_hash(&p.content), None)
             .await
         {
             return vault_err(e);
@@ -550,7 +548,7 @@ impl KimunHandler {
     }
 
     #[tool(
-        description = "Replace a note's entire content with new markdown. The previous content is backed up first. Destructive. Never include a `source_hash:` line from show_note: it is metadata, not part of the note.",
+        description = "Replace a note's entire content with new markdown. The previous content is backed up first. Destructive. Never include a `source_hash:` line from show_note: it is metadata, not part of the note. A leading one is dropped.",
         annotations(destructive_hint = true)
     )]
     async fn overwrite_note(
@@ -558,12 +556,13 @@ impl KimunHandler {
         Parameters(p): Parameters<OverwriteNoteParams>,
     ) -> Result<CallToolResult, McpError> {
         let vault_path = Self::resolve_path(&p.path);
-        if p.content.is_empty() {
+        let content = without_source_hash(&p.content);
+        if content.is_empty() {
             return Ok(CallToolResult::error(vec![Content::text(
                 "Refusing to overwrite with empty content (this would wipe the note); pass content, or use delete_note to remove it",
             )]));
         }
-        match self.vault.save_note(&vault_path, &p.content).await {
+        match self.vault.save_note(&vault_path, content).await {
             Ok(_) => {
                 self.after_write(std::slice::from_ref(&vault_path)).await;
                 Ok(CallToolResult::success(vec![Content::text(format!(
@@ -899,9 +898,11 @@ impl KimunHandler {
                 .iter()
                 .map(|&i| crate::agent::tools::matched_label(i, queries.len()))
                 .collect();
-            // The agent's search and FIND read the same card description, so a
-            // wiki page shows its `description` property.
-            hit.card = crate::agent::tools::card_summary(&self.vault, &found.entry.path)
+            // The agent's search and FIND show the same card summary, from
+            // core: a current card file, or a wiki page's `description`.
+            hit.card = self
+                .vault
+                .card_summary(&found.entry.path)
                 .await
                 .map(|summary| results::cap_chars(&summary, 600));
             hits.push(results::render_hit(&hit));
@@ -989,7 +990,11 @@ impl KimunHandler {
             .absolute();
         if let Err(e) = self
             .vault
-            .append_to_note(&vault_path, &p.text, Some(format!("# {}\n\n", date_str)))
+            .append_to_note(
+                &vault_path,
+                without_source_hash(&p.text),
+                Some(format!("# {}\n\n", date_str)),
+            )
             .await
         {
             return vault_err(e);
@@ -1056,7 +1061,7 @@ impl KimunHandler {
                 let picked: Vec<&ContentChunk> = chunks
                     .iter()
                     .copied()
-                    .filter(|c| breadcrumb_has(c, name))
+                    .filter(|c| c.is_in_section(name))
                     .collect();
                 if picked.is_empty() {
                     let headings = heading_lines(&chunks)
@@ -1172,12 +1177,13 @@ impl KimunHandler {
         &self,
         Parameters(p): Parameters<QuickNoteParams>,
     ) -> Result<CallToolResult, McpError> {
-        if p.content.trim().is_empty() {
+        let content = without_source_hash(&p.content);
+        if content.trim().is_empty() {
             return Ok(CallToolResult::error(vec![Content::text(
                 "Content cannot be empty.",
             )]));
         }
-        match self.vault.quick_note(&p.content).await {
+        match self.vault.quick_note(content).await {
             Ok(details) => {
                 self.after_write(std::slice::from_ref(&details.path)).await;
                 Ok(CallToolResult::success(vec![Content::text(format!(
@@ -1335,9 +1341,8 @@ impl ServerHandler for KimunHandler {
 // ---------------------------------------------------------------------------
 
 pub async fn run(config_path: Option<PathBuf>) -> Result<()> {
-    use crate::cli::helpers::create_and_init_vault_with_settings;
-    let (vault, _settings, _) = create_and_init_vault_with_settings(config_path).await?;
-    let handler = KimunHandler::from_shared(Arc::new(vault));
+    let (vault, _) = crate::cli::helpers::create_and_init_vault(config_path).await?;
+    let handler = KimunHandler::new(vault);
     let service = handler.serve(stdio()).await.map_err(|e| eyre!("{e}"))?;
     let served = service.waiting().await;
     served.map_err(|e| eyre!("{e}"))?;
@@ -2157,7 +2162,18 @@ mod tests {
 
     #[tokio::test]
     async fn search_notes_with_queries_shows_a_wiki_page_description() {
-        let (handler, _dir) = make_handler().await;
+        let (handler, dir) = make_handler().await;
+        handler
+            .vault
+            .wiki_init(kimun_core::WikiInitOptions::default())
+            .await
+            .unwrap();
+        // The index learns the wiki layout when the vault opens.
+        drop(handler);
+        let vault = NoteVault::new(VaultConfig::new(crate::test_support::sys(dir.path())))
+            .await
+            .unwrap();
+        let handler = KimunHandler::new(vault);
         // A wiki page has no card file: its card is the `description` property.
         note_with(
             &handler,
@@ -2177,7 +2193,34 @@ mod tests {
             text.contains("  card: How zebrafish swim upstream."),
             "{text}"
         );
-        assert!(!text.contains("snippet:"), "{text}");
+        // The page's own hit shows its card, not a snippet. The generated
+        // index note lists the page too and keeps its snippet.
+        let page_hit = text
+            .split("\n/")
+            .find(|hit| hit.trim_start_matches('/').starts_with("wiki/zebrafish"))
+            .unwrap();
+        assert!(!page_hit.contains("snippet:"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn search_notes_with_queries_shows_no_card_for_a_plain_description() {
+        let (handler, _dir) = make_handler().await;
+        // Only a wiki page's `description` is a card. A plain note's is not.
+        note_with(
+            &handler,
+            "zebrafish",
+            "---\ndescription: How zebrafish swim upstream.\n---\n# Zebrafish\n\nthe zebrafish swims upstream",
+        )
+        .await;
+        let result = handler
+            .search_notes(Parameters(SearchNotesParams {
+                queries: Some(vec!["zebrafish".to_string()]),
+                ..Default::default()
+            }))
+            .await
+            .unwrap();
+        let text = plain_text(&result);
+        assert!(!text.contains("card:"), "{text}");
     }
 
     #[tokio::test]
@@ -2742,6 +2785,18 @@ mod tests {
         assert!(text.contains("text of alpha"), "{text}");
         assert!(text.contains("text of the child"), "{text}");
         assert!(!text.contains("text of beta"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn get_chunks_section_of_the_title_takes_every_subsection() {
+        let (handler, _dir) = sectioned_handler().await;
+        let text = plain_text(&chunks_of(&handler, "sectioned", Some("Title")).await);
+        assert!(text.contains("text of alpha"), "{text}");
+        assert!(text.contains("text of beta"), "{text}");
+        // The agent prints heading paths with `›`. Both tools take them.
+        let text = plain_text(&chunks_of(&handler, "sectioned", Some("Title \u{203a} Beta")).await);
+        assert!(text.contains("text of beta"), "{text}");
+        assert!(!text.contains("text of alpha"), "{text}");
     }
 
     #[tokio::test]
@@ -3604,5 +3659,63 @@ mod tests {
             .await
             .unwrap();
         assert!(is_success(&again), "{}", plain_text(&again));
+    }
+
+    const PAGE: &str = "---\ntype: concept\ndescription: A page.\n---\n\n# Page\n\nBody text.\n";
+
+    #[tokio::test]
+    async fn overwrite_note_drops_the_source_hash_line_of_show_note() {
+        let (handler, _dir) = make_handler().await;
+        note_with(&handler, "a/page", "# Old\n").await;
+        let hash = source_hash_of_note(&handler, "a/page").await;
+        let result = handler
+            .overwrite_note(Parameters(OverwriteNoteParams {
+                path: "a/page".to_string(),
+                content: format!("source_hash: {hash}\n\n{PAGE}"),
+            }))
+            .await
+            .unwrap();
+        assert!(is_success(&result), "{}", plain_text(&result));
+        let text = handler
+            .vault
+            .get_note_text(&VaultPath::note_path_from("a/page"))
+            .await
+            .unwrap();
+        assert_eq!(text, PAGE);
+    }
+
+    #[tokio::test]
+    async fn create_note_drops_a_leading_source_hash_line() {
+        let (handler, _dir) = make_handler().await;
+        let content = format!("source_hash: 0123456789abcdef\n\n{PAGE}");
+        note_with(&handler, "a/new", &content).await;
+        let text = handler
+            .vault
+            .get_note_text(&VaultPath::note_path_from("a/new"))
+            .await
+            .unwrap();
+        assert_eq!(text, PAGE);
+    }
+
+    #[test]
+    fn only_a_real_source_hash_line_is_dropped() {
+        assert_eq!(
+            without_source_hash("source_hash: 0123456789abcdef\n\nx"),
+            "x"
+        );
+        assert_eq!(
+            without_source_hash("source_hash: 0123456789abcdef\r\n\r\nx"),
+            "x"
+        );
+        assert_eq!(without_source_hash("source_hash: 0123456789abcdef\nx"), "x");
+        for kept in [
+            "source_hash: 0123\n\nx",
+            "source_hash: 0123456789abcdeg\n\nx",
+            "source_hash: 0123456789abcdef0\n\nx",
+            "x\nsource_hash: 0123456789abcdef\n",
+            "source_hash: 0123456789abcdef",
+        ] {
+            assert_eq!(without_source_hash(kept), kept);
+        }
     }
 }

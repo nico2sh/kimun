@@ -1,7 +1,6 @@
 //! The tools the planner model calls during an ask, run on the local index:
 //! `search`, `read`, `journal`, `related`, `list_date_keys`,
-//! `wiki_catalogue`, `propose_action` and `write_card`. Ported from
-//! `server/src/tools.rs`.
+//! `wiki_catalogue`, `propose_action` and `write_card`.
 //!
 //! A tool never fails the loop: a problem comes back as a [`ToolOutput`]
 //! whose text starts with `error:`, so the model can read it and change
@@ -27,9 +26,7 @@ mod specs;
 pub use args::{check_queries, parse_call};
 #[cfg(feature = "embeddings")]
 pub use runner::set_embeddings;
-pub use runner::{
-    Budget, ToolRunner, card_error_text, card_summary, fused_search, matched_label, weak_line,
-};
+pub use runner::{Budget, ToolRunner, card_error_text, fused_search, matched_label, weak_line};
 pub use specs::tool_specs;
 
 /// Longest tool result text, in characters. A longer result is cut and ends

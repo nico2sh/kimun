@@ -41,6 +41,33 @@ pub async fn temp_vault(prefix: &str) -> Arc<NoteVault> {
     Arc::new(NoteVault::new(VaultConfig::new(sys(&dir))).await.unwrap())
 }
 
+/// An Ask engine for a test that only needs one to be present, from a sync
+/// or an async test: the in-app agent over a scripted model and one shared
+/// empty vault. The vault is opened once on a runtime of its own thread, so
+/// no test runtime is nested.
+pub fn placeholder_ask_engine() -> crate::ask::engine::AskEngine {
+    static VAULT: std::sync::OnceLock<Arc<NoteVault>> = std::sync::OnceLock::new();
+    let vault = VAULT
+        .get_or_init(|| {
+            std::thread::spawn(|| {
+                let runtime = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(1)
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let vault = runtime.block_on(temp_vault("placeholder_engine"));
+                // Kept alive for the whole test process with the vault.
+                std::mem::forget(runtime);
+                vault
+            })
+            .join()
+            .unwrap()
+        })
+        .clone();
+    let llm = Arc::new(crate::agent::testing::ScriptedLlm::new(Vec::new()));
+    crate::ask::engine::AskEngine::with_llm(vault, llm)
+}
+
 /// Writes a `.kimun/synonyms.toml` that does not parse, so every search of
 /// `vault` fails.
 #[allow(dead_code)]

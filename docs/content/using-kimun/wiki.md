@@ -29,7 +29,7 @@ Kimün supports this method as a built-in feature. It gives you a frame for a kn
 - Skills: the `kimun-wiki` skill teaches an agent the routine. The agent learns to save a source, update pages, answer from the wiki, and check it.
 - Tools: an agent can save a web page as a source, stamp a source, list the pages, check the wiki, and rewrite the index notes. The same steps work from the command line.
 - Protection: Kimün refuses edits to the sources folder, so the sources stay as you saved them.
-- Retrieval: the pages are normal notes. You find them with search, search by meaning, and Ask. Ask knows which notes are pages and which are sources. It warns you about a page with a known problem.
+- Retrieval: the pages are normal notes. You find them with search and Ask. Search also matches other forms of a word and the words of note cards. Search by meaning is an optional build feature, see [Search by meaning](@/using-kimun/ai.md#search-by-meaning). Ask knows which notes are pages and which are sources. It warns you about a page with a known problem.
 
 The agent writes the pages and judges the facts. Kimün saves, protects, and checks. The agent keeps the pages tidy and linked, so the knowledge base is easy to search.
 
@@ -530,13 +530,13 @@ Ask has a `wiki_catalogue` tool. The model can call it to list the pages, or the
 
 The app collects these facts once for each thread. If you change a note or fix a finding during a thread, the thread does not see it. Start a new thread to see the change. If the check takes more than two seconds, the thread has no findings. It still has the roles and the schema.
 
-Ask can [propose changes](@/using-kimun/server.md#proposed-changes) to your notes in every vault. In a wiki, the model never creates a file in the sources folder. It never edits the text of a source, so your sources stay as they were. Two actions that you confirm write into that folder. The save on the first card of an [ingest](#ingest-a-source) adds a source. The lint fix for `unstamped` adds the stamp properties to the sources that have none, and does not change their text.
+Ask can [propose changes](@/using-kimun/ai.md#proposed-changes) to your notes in every vault. In a wiki, the model never creates a file in the sources folder. It never edits the text of a source, so your sources stay as they were. Two actions that you confirm write into that folder. The save on the first card of an [ingest](#ingest-a-source) adds a source. The lint fix for `unstamped` adds the stamp properties to the sources that have none, and does not change their text.
 
-A vault that is not a wiki does not change. Ask needs an [AI provider](@/using-kimun/ai.md#ask-without-a-server) or a [server](@/using-kimun/server.md) with a language model. A wiki needs neither of them for its other tools.
+A vault that is not a wiki does not change. Ask needs an [AI provider](@/using-kimun/ai.md#set-an-ai-provider). A wiki does not need one for its other tools.
 
 ### Lint your wiki
 
-Lint asks the model to explain the problems of your wiki and to fix some of them. It needs a wiki and Ask: an [AI provider](@/using-kimun/ai.md#ask-without-a-server), or a [server](@/using-kimun/server.md) with a language model (LLM). An older server cannot lint, so its answer can say that, or it can answer from the short summary that it gets with every question.
+Lint asks the model to explain the problems of your wiki and to fix some of them. It needs a wiki and Ask with an [AI provider](@/using-kimun/ai.md#set-an-ai-provider).
 
 To start a lint run, use one of these:
 
@@ -565,7 +565,7 @@ Eight kinds of problems get a fix card:
 - A description with more than 200 characters (`long_description`). The fix sets a shorter description.
 - A subfolder without a group page, or a group page without a description (`missing_group_page`). The fix creates the group page or sets its description.
 
-The card works like the one in Ask. Tick the changes that you want, then press `Confirm` (`Apply N changes` in the desktop app). See [proposed changes](@/using-kimun/server.md#proposed-changes). The model is told never to write `generated` to hide a stale page, and you confirm every change on the card.
+The card works like the one in Ask. Tick the changes that you want, then press `Confirm` (`Apply N changes` in the desktop app). See [proposed changes](@/using-kimun/ai.md#proposed-changes). The model is told never to write `generated` to hide a stale page, and you confirm every change on the card.
 
 Three kinds of problems are only explained: `stale_page`, `source_modified`, and `missing_source`. Each one needs your judgment about the content. A lint answer ends with a line such as `Pages to review: /wiki/old.md [7], /wiki/other.md [8]`. In the terminal app, a click on a number selects that note in the Sources view. Press `o` there to open the note. In the desktop app, a click on a number opens the Sources view at that note.
 
@@ -581,7 +581,7 @@ One confirmation runs every move. Links keep working. Kimün backs up each chang
 
 ### Ingest a source
 
-Ingest takes a web page or a note and asks the model to add it to your wiki. It needs Ask: an [AI provider](@/using-kimun/ai.md#ask-without-a-server), or a [server](@/using-kimun/server.md) with a language model (LLM). You confirm every change. A Kimün server still teaches the model the page properties of an older wiki format. For wiki work, use an AI provider.
+Ingest takes a web page or a note and asks the model to add it to your wiki. It needs Ask with an [AI provider](@/using-kimun/ai.md#set-an-ai-provider). You confirm every change.
 
 To start an ingest, use one of these:
 

@@ -637,12 +637,14 @@ impl Workspace {
     /// The window became active again. The app watches no files, so what
     /// changed on disk meanwhile (an image saved or rewritten from outside
     /// the app) is read now: every open note's editor lists the vault's
-    /// attachments again and asks again for the **Inline image**s on screen.
+    /// attachments again and asks again for the **Inline image**s on screen,
+    /// and `llm.toml` is read again for Ask (`kimun llm set` in a terminal).
     pub(super) fn window_activated(&mut self, cx: &mut Context<Self>) {
         for state in self.groups.values() {
             state.editor.update(cx, |view, cx| view.refresh_images(cx));
         }
         self.relist_shared_images(cx);
+        self.refresh_ask(cx);
     }
 
     /// The shared attachment list of the read-only views is listed again,

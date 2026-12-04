@@ -6,7 +6,7 @@
 //! do nothing.
 //!
 //! **Layout.** A section list on the left (Workspaces, Appearance, Display,
-//! Sorting, Indexing, Editor, Server, AI provider, Wiki: the TUI's order, and like the TUI
+//! Sorting, Indexing, Editor, AI provider, Wiki: the TUI's order, and like the TUI
 //! they open on Workspaces; Remote images and Keyboard at the end, which the
 //! TUI does not have),
 //! the selected section's controls on the right, a
@@ -23,7 +23,7 @@
 //! **Wiki** ([`wiki`]) acts at once too: its button applies the wiki
 //! declaration to the vault, outside the draft.
 //!
-//! **AI provider** ([`llm`]) edits a draft like Server, but of its own file,
+//! **AI provider** ([`llm`]) edits a draft like Editor, but of its own file,
 //! `llm.toml`: Save writes it first, then the settings.
 //!
 //! **Remote images** ([`remote_images`]) acts at once too: a removed host is
@@ -46,8 +46,7 @@
 //! families ([`mono_families`], read in the background
 //! when Display first shows) and keeps a saved family that is not installed.
 //!
-//! **Save** is disabled while the draft is clean or invalid (a server
-//! address that is not `http://` / `https://`). It writes the settings with
+//! **Save** is disabled while the draft is clean. It writes the settings with
 //! the draft applied through the window's one settings write (off the UI
 //! thread, `[gui]` kept, an unparsable config never replaced). Only once the
 //! file is written does the draft go into the shared settings and the view
@@ -68,7 +67,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::input::{Enter, Escape, Input, InputEvent, InputState};
+use gpui_kit::component::input::{Enter, Escape};
 use gpui_kit::component::radio::{Radio, RadioGroup};
 use gpui_kit::component::select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState};
 use gpui_kit::component::{ActiveTheme as _, IndexPath};
@@ -84,9 +83,8 @@ use kimun_notes::logic::input::{Key, KeyInput, Mods};
 use kimun_notes::logic::layout_tree::RailPosition;
 use kimun_notes::logic::message::AppMessage;
 use kimun_notes::logic::preferences::{
-    AUTOSAVE_MAX_SECS, AUTOSAVE_MIN_SECS, DEFAULT_SERVER_URL_HINT, LEADER_DELAY_MAX_MS,
-    LEADER_DELAY_MIN_MS, PreferencesModel, SortSlot, backend_label, configured_server_url,
-    same_font_family,
+    AUTOSAVE_MAX_SECS, AUTOSAVE_MIN_SECS, LEADER_DELAY_MAX_MS, LEADER_DELAY_MIN_MS,
+    PreferencesModel, SortSlot, backend_label, same_font_family,
 };
 use kimun_notes::settings::gui::{
     EDITOR_FONT_MAX_PX, EDITOR_FONT_MIN_PX, ReduceMotion, clamp_editor_font_size,
@@ -181,13 +179,6 @@ pub(crate) const AUTOSAVE_ID: &str = "preferences-autosave";
 pub(crate) const BACKENDS_ID: &str = "preferences-backends";
 /// The note that a configured nvim is kept.
 pub(crate) const BACKEND_KEPT_ID: &str = "preferences-backend-kept";
-pub(crate) const SERVER_ID: &str = "preferences-server";
-pub(crate) const SERVER_ERROR_ID: &str = "preferences-server-error";
-/// The button that opens the server's own settings page in the browser.
-pub(crate) const SERVER_OPEN_ID: &str = "preferences-server-open";
-/// The server's update: the line that names the release, and its button.
-pub(crate) const SERVER_UPDATE_TEXT_ID: &str = "preferences-server-update-text";
-pub(crate) const SERVER_UPDATE_ID: &str = "preferences-server-update";
 const THEME_LIST_ID: &str = "preferences-theme-list";
 
 /// Below this window width (in rems) the section list becomes a row of
@@ -207,7 +198,6 @@ pub(crate) enum Section {
     Sorting,
     Indexing,
     Editor,
-    Server,
     Llm,
     Wiki,
     RemoteImages,
@@ -215,14 +205,13 @@ pub(crate) enum Section {
 }
 
 impl Section {
-    pub(crate) const ALL: [Section; 11] = [
+    pub(crate) const ALL: [Section; 10] = [
         Section::Workspaces,
         Section::Appearance,
         Section::Display,
         Section::Sorting,
         Section::Indexing,
         Section::Editor,
-        Section::Server,
         Section::Llm,
         Section::Wiki,
         Section::RemoteImages,
@@ -238,7 +227,6 @@ impl Section {
             Section::Display => "Display",
             Section::Sorting => "Sorting",
             Section::Editor => "Editor",
-            Section::Server => "Server",
             Section::Llm => "AI provider",
             Section::RemoteImages => "Remote images",
             Section::Keyboard => "Keyboard",
@@ -254,7 +242,6 @@ impl Section {
             Section::Display => "display",
             Section::Sorting => "sorting",
             Section::Editor => "editor",
-            Section::Server => "server",
             Section::Llm => "ai-provider",
             Section::RemoteImages => "remote-images",
             Section::Keyboard => "keyboard",
@@ -281,8 +268,6 @@ pub(crate) fn theme_row_id(name: &str) -> SharedString {
 /// TUI does on every save). **Only** for what the window cannot change in
 /// place:
 ///
-/// - the server address: the server sync is per vault entry and restarts
-///   with it;
 /// - the editor engine (plain ↔ vim): a new engine starts empty, so the open
 ///   note is saved first and opened again, which is what the vault change
 ///   does. A configured nvim and plain are the same engine here.
@@ -290,8 +275,7 @@ pub(crate) fn theme_row_id(name: &str) -> SharedString {
 /// Every other setting applies in place, and nothing is reopened for it (no
 /// flush, no restore, the views stay).
 pub(crate) fn needs_reopen(before: &AppSettings, after: &AppSettings) -> bool {
-    configured_server_url(before) != configured_server_url(after)
-        || crate::uses_vim(before.editor_backend) != crate::uses_vim(after.editor_backend)
+    crate::uses_vim(before.editor_backend) != crate::uses_vim(after.editor_backend)
 }
 
 /// What the view asks of the window.
@@ -320,11 +304,6 @@ pub(crate) enum PreferencesEvent {
     RunSetup { theme: Theme },
     /// Display's `Check now`: check for an update now (the view stays).
     CheckForUpdates,
-    /// Server's `Open server settings`: open this address (the draft's, saved or
-    /// not) in the browser.
-    OpenServerSettings(String),
-    /// Server's `Update server`: update the server on this machine.
-    UpdateServer,
 }
 
 /// The "Discard your changes?" question, while it is asked.
@@ -451,10 +430,6 @@ pub(crate) struct PreferencesView {
     /// The entries the dropdown was last given. A new `Rc` each time they
     /// are rebuilt, so a test can tell a rebuild from a selection move.
     font_items: Rc<Vec<FontChoice>>,
-    server_input: Entity<InputState>,
-    server_error: Option<SharedString>,
-    /// What the window knows about an update of the server ([`super::server`]).
-    server_update: super::server::ServerUpdateRow,
     /// What the window knows about the installed terminal app
     /// ([`super::terminal_app`]): read-only text under the version.
     terminal_app: super::terminal_app::TerminalAppRow,
@@ -513,8 +488,6 @@ impl PreferencesView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let server_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder(DEFAULT_SERVER_URL_HINT));
         let font_items = Rc::new(font_choices(None, &[]));
         let font_family = cx.new(|cx| {
             FontSelect::new(
@@ -532,11 +505,6 @@ impl PreferencesView {
             .clone();
         let (llm, llm_subscriptions) = llm::LlmPane::new(llm_path, window, cx);
         let mut subscriptions = vec![
-            cx.subscribe(&server_input, |this, _, event: &InputEvent, cx| {
-                if matches!(event, InputEvent::Change) {
-                    this.server_changed(cx);
-                }
-            }),
             cx.subscribe(
                 &font_family,
                 |this, _, event: &SelectEvent<SearchableVec<FontChoice>>, cx| {
@@ -586,9 +554,6 @@ impl PreferencesView {
             font_inputs: None,
             font_draft: None,
             font_items,
-            server_input,
-            server_error: None,
-            server_update: super::server::ServerUpdateRow::default(),
             terminal_app: super::terminal_app::TerminalAppRow::default(),
             message: None,
             confirm: None,
@@ -622,7 +587,6 @@ impl PreferencesView {
         match model {
             Ok((model, llm)) => {
                 self.llm_loaded(llm, window, cx);
-                let url = model.server_url.clone().unwrap_or_default();
                 self.theme_scroll
                     .scroll_to_item(model.theme_idx, ScrollStrategy::Nearest);
                 self.model = Some(model);
@@ -632,9 +596,6 @@ impl PreferencesView {
                 self.ws.selected =
                     kimun_notes::logic::workspaces::initial_selection(&self.ws_rows()).unwrap_or(0);
                 self.dirty.set(None);
-                self.server_input
-                    .update(cx, |input, cx| input.set_value(url, window, cx));
-                self.server_error = None;
                 self.keyboard_loaded(cx);
                 self.sync_font_choices(window, cx);
             }
@@ -669,18 +630,6 @@ impl PreferencesView {
         self.message.as_deref()
     }
 
-    /// The window tells what it knows about an update of the server.
-    pub(crate) fn set_server_update(
-        &mut self,
-        row: super::server::ServerUpdateRow,
-        cx: &mut Context<Self>,
-    ) {
-        if self.server_update != row {
-            self.server_update = row;
-            cx.notify();
-        }
-    }
-
     /// The window tells what it knows about the installed terminal app.
     pub(crate) fn set_terminal_app(
         &mut self,
@@ -691,18 +640,6 @@ impl PreferencesView {
             self.terminal_app = row;
             cx.notify();
         }
-    }
-
-    /// The server field's problem.
-    #[cfg(test)]
-    pub(crate) fn server_error(&self) -> Option<&str> {
-        self.server_error.as_deref()
-    }
-
-    /// The server field.
-    #[cfg(test)]
-    pub(crate) fn server_input(&self) -> &Entity<InputState> {
-        &self.server_input
     }
 
     /// Whether the settings are being written.
@@ -803,17 +740,9 @@ impl PreferencesView {
         self.model.as_mut()
     }
 
-    /// Whether `Save` would save now: a changed, valid draft, no write under
-    /// way.
+    /// Whether `Save` would save now: a changed draft, no write under way.
     pub(crate) fn can_save(&self) -> bool {
-        !self.busy() && self.server_error.is_none() && self.is_dirty()
-    }
-
-    fn server_focused(&self, window: &Window, cx: &gpui_kit::App) -> bool {
-        self.server_input
-            .read(cx)
-            .focus_handle(cx)
-            .is_focused(window)
+        !self.busy() && self.is_dirty()
     }
 
     // ---- editing the draft ------------------------------------------------
@@ -1012,20 +941,6 @@ impl PreferencesView {
         cx.notify();
     }
 
-    /// The server field changed: the draft takes a valid address; an
-    /// invalid one is shown and blocks Save.
-    fn server_changed(&mut self, cx: &mut Context<Self>) {
-        let typed = self.server_input.read(cx).value().to_string();
-        let Some(model) = self.model_mut() else {
-            return;
-        };
-        self.server_error = model
-            .try_set_server_url(&typed)
-            .err()
-            .map(|e| e.to_string().into());
-        cx.notify();
-    }
-
     // ---- leaving ----------------------------------------------------------
 
     /// `Cancel`, Esc (and the window's close, `close_window`): close at once
@@ -1098,7 +1013,7 @@ impl PreferencesView {
         }
     }
 
-    /// `Save` (Ctrl+S, Enter in the server field): write the settings with
+    /// `Save` (Ctrl+S, Enter in an AI provider field): write the settings with
     /// the draft applied, off the UI thread; see the module docs.
     pub(crate) fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.keyboard.stop_listening();
@@ -1228,12 +1143,13 @@ impl PreferencesView {
             .any(|c| c.read(cx).field_focused(window, cx))
     }
 
-    /// Enter in the server field (the kit's action, seen first): Save.
+    /// Enter in a text field (the kit's action, seen first): Save in an AI
+    /// provider field, else the field's own action.
     fn on_field_enter(&mut self, _: &Enter, window: &mut Window, cx: &mut Context<Self>) {
         if self.chooser_field_focused(window, cx) {
             return;
         }
-        if self.server_focused(window, cx) || self.llm_field_focused(window, cx) {
+        if self.llm_field_focused(window, cx) {
             self.save(window, cx);
             cx.stop_propagation();
         } else if self.ws_field_focused(window, cx) {
@@ -1248,12 +1164,13 @@ impl PreferencesView {
         }
     }
 
-    /// Esc in the server field: Cancel, as everywhere in the view.
+    /// Esc in a text field: Cancel in an AI provider field, as everywhere in
+    /// the view, else the field's own action.
     fn on_field_escape(&mut self, _: &Escape, window: &mut Window, cx: &mut Context<Self>) {
         if self.chooser_field_focused(window, cx) {
             return;
         }
-        if self.server_focused(window, cx) || self.llm_field_focused(window, cx) {
+        if self.llm_field_focused(window, cx) {
             self.cancel(false, window, cx);
             cx.stop_propagation();
         } else if self.ws_field_focused(window, cx) {
@@ -1339,8 +1256,7 @@ impl PreferencesView {
             self.save(window, cx);
             return true;
         }
-        if self.server_focused(window, cx)
-            || self.ws_field_focused(window, cx)
+        if self.ws_field_focused(window, cx)
             || self.keyboard_field_focused(window, cx)
             || self.wiki_field_focused(window, cx)
         {
@@ -2263,126 +2179,6 @@ impl PreferencesView {
             .into_any_element()
     }
 
-    fn render_server(&self, cx: &mut Context<Self>) -> AnyElement {
-        let theme = theme::current(cx);
-        let t = &*theme;
-        let input = Input::new(&self.server_input)
-            .id(SERVER_ID)
-            .aria_label("kimün server address")
-            .disabled(self.saving.is_some())
-            .bg(theme::background(t))
-            .border_color(if self.server_error.is_some() {
-                theme::error(t)
-            } else {
-                theme::divider(t)
-            })
-            .text_color(theme::foreground(t));
-        div()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .child(label("kimün server address", t))
-            .child(input)
-            .when_some(self.server_error.clone(), |col, error| {
-                col.child(
-                    div()
-                        .id(SERVER_ERROR_ID)
-                        .test_support()
-                        .role(Role::Label)
-                        .aria_label(error.clone())
-                        .text_xs()
-                        .text_color(theme::error(t))
-                        .child(error),
-                )
-            })
-            .child(note(
-                format!(
-                    "URL with port, e.g. {DEFAULT_SERVER_URL_HINT}. Leave it empty to turn \
-                     the server features off."
-                ),
-                t,
-            ))
-            .child(note(
-                "Changing it reopens the workspace when you save, so the server sync \
-                 restarts; the open note is saved first.",
-                t,
-            ))
-            .child(self.render_server_open(cx))
-            .when(
-                self.server_update != super::server::ServerUpdateRow::None,
-                |col| col.child(self.render_server_update(t, cx)),
-            )
-            .into_any_element()
-    }
-
-    /// `Open server settings`: the server's own page, at the address in the field. Off while the
-    /// field is empty or wrong, because there is no address to open.
-    fn render_server_open(&self, cx: &mut Context<Self>) -> AnyElement {
-        let url = self.model.as_ref().and_then(|m| m.server_url.clone());
-        let enabled = url.is_some() && self.server_error.is_none();
-        div()
-            .mt_1()
-            .child(
-                Button::new(SERVER_OPEN_ID)
-                    .small()
-                    .outline()
-                    .label("Open server settings")
-                    .disabled(!enabled)
-                    .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
-                        if let Some(url) = url.clone() {
-                            cx.emit(PreferencesEvent::OpenServerSettings(url));
-                        }
-                    })),
-            )
-            .into_any_element()
-    }
-
-    /// The update the app can install on this machine: what is available, and the button.
-    fn render_server_update(&self, t: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        use super::server::ServerUpdateRow;
-        let (text, label, busy) = match &self.server_update {
-            ServerUpdateRow::Available(Some(v)) => (
-                format!("Kimün server {v} is available."),
-                "Update server",
-                false,
-            ),
-            ServerUpdateRow::Available(None) => (
-                "A newer Kimün server is available.".to_string(),
-                "Update server",
-                false,
-            ),
-            ServerUpdateRow::Updating => {
-                ("Updating the Kimün server…".to_string(), "Updating…", true)
-            }
-            ServerUpdateRow::None => return div().into_any_element(),
-        };
-        h_row()
-            .mt_1()
-            .gap_3()
-            .items_center()
-            .child(
-                div()
-                    .id(SERVER_UPDATE_TEXT_ID)
-                    .test_support()
-                    .role(Role::Label)
-                    .aria_label(text.clone())
-                    .text_sm()
-                    .text_color(theme::foreground(t))
-                    .child(text),
-            )
-            .child(
-                Button::new(SERVER_UPDATE_ID)
-                    .small()
-                    .outline()
-                    .label(label)
-                    .disabled(busy)
-                    .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
-                        cx.emit(PreferencesEvent::UpdateServer)
-                    })),
-            )
-            .into_any_element()
-    }
-
     /// The selected section's title and controls (or the question, or the
     /// wait for the draft).
     fn render_content(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
@@ -2423,7 +2219,6 @@ impl PreferencesView {
                     Section::Display => self.render_display(model, window, cx),
                     Section::Sorting => self.render_sorting(model, cx),
                     Section::Editor => self.render_editor(model, window, cx),
-                    Section::Server => self.render_server(cx),
                     Section::Llm => self.render_llm(cx),
                     Section::RemoteImages => self.render_remote_images(window, cx),
                     Section::Keyboard => self.render_keyboard(cx),
@@ -2650,7 +2445,6 @@ impl Workspace {
             self._preferences_events =
                 Some(cx.subscribe_in(&view, window, Self::on_preferences_event));
             self.preferences = Some(view);
-            self.push_server_row(cx);
             self.start_terminal_app_lookup(cx);
         }
         self.apply_focus(window, cx);
@@ -2734,8 +2528,6 @@ impl Workspace {
                 self.open_onboarding(window, cx);
             }
             PreferencesEvent::CheckForUpdates => self.check_updates_now(cx),
-            PreferencesEvent::OpenServerSettings(url) => self.open_server_settings(url, cx),
-            PreferencesEvent::UpdateServer => self.update_server(cx),
         }
     }
 
@@ -2814,7 +2606,7 @@ impl Workspace {
     ///   next frame;
     /// - editor font: the global is set at once ([`crate::editor_font::apply`]),
     ///   the Edit surface paints in it on the next frame;
-    /// - server address, editor engine: `reopen` ([`needs_reopen`]) sends
+    /// - editor engine: `reopen` ([`needs_reopen`]) sends
     ///   `PreferencesSaved`, so the vault is entered again (M8b). Nothing else
     ///   reopens.
     pub(crate) fn apply_saved_preferences(&mut self, reopen: bool, cx: &mut Context<Self>) {

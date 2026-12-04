@@ -1,19 +1,15 @@
 //! The note actions an answer proposes, and the user's choice over them. Pure
 //! state with no drawing code, so a GUI can share it. The group is built from
-//! the proposals of the server or the in-app agent, the user ticks items, and
+//! the proposals of the in-app agent, the user ticks items, and
 //! [`ActionGroup::begin`] hands the ticked ones to a job that applies them
 //! through core, as the actor that [`ActionGroup::generated_by`] names.
 
 use kimun_core::nfs::VaultPath;
 use kimun_core::{NoteVault, RegroupFolder, RegroupParent, RegroupPlan, VaultAction};
 
+use crate::ask::proposed_action::{ProposedAction, RegroupFolderWire, RegroupParentWire};
 use crate::logic::sort::truncate_cells;
-use crate::server_client::ProposedAction;
-use crate::server_client::dto::{RegroupFolderWire, RegroupParentWire};
 use crate::util::text::plural;
-
-/// The actor of the actions the Kimün server proposes.
-pub const SERVER_ACTOR: &str = "kimun/server";
 
 /// The actor of a group of client steps. A client step runs no vault action,
 /// so nothing stamps it.
@@ -24,10 +20,8 @@ pub fn agent_actor(model: &str) -> String {
     format!("kimun/{model}")
 }
 
-/// A proposal as the cards read it: the server's wire form, or a kind that
-/// only the in-app agent proposes. The server keeps its wire form until it
-/// is removed (plan decision 8 of the OKF wiki plan), so the new kinds live
-/// here and not in [`ProposedAction`].
+/// A proposal as the cards read it: a [`ProposedAction`], or a cite or a log
+/// entry, which only the wiki work proposes.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CardProposal {
     Wire(ProposedAction),
@@ -171,7 +165,7 @@ impl ActionItem {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActionGroup {
     pub items: Vec<ActionItem>,
-    /// Proposals not shown: the server dropped them, or their path did not parse.
+    /// Proposals not shown: the agent dropped them, or their path did not parse.
     pub dropped: usize,
     pub state: GroupState,
     /// The actor the confirmed actions run as. Core writes it into the
@@ -495,21 +489,22 @@ impl ActionGroup {
         self.is_open() && self.items.is_empty()
     }
 
-    /// Builds the group from the server proposals, run as [`SERVER_ACTOR`];
-    /// see [`Self::from_card_proposals`].
-    pub fn from_proposals(p: Vec<ProposedAction>, server_dropped: usize) -> Option<ActionGroup> {
+    /// Builds the group from `p` as a test makes it, run as the scripted
+    /// model's actor; see [`Self::from_card_proposals`].
+    #[cfg(test)]
+    pub fn from_proposals(p: Vec<ProposedAction>, dropped: usize) -> Option<ActionGroup> {
         let p = p.into_iter().map(CardProposal::Wire).collect();
-        Self::from_card_proposals(p, server_dropped, SERVER_ACTOR.to_string())
+        Self::from_card_proposals(p, dropped, agent_actor("test-model"))
     }
 
     /// Builds the group from the proposals, run as `generated_by`. A
     /// proposal whose path does not parse is dropped and counted. `dropped`
-    /// is `server_dropped` plus that count. Returns `None` only when no item
+    /// is `model_dropped` (what the agent dropped before) plus that count. Returns `None` only when no item
     /// is left and `dropped` is 0. With no item but `dropped > 0` the group
     /// has empty `items`, so the card can still say that N items were hidden.
     pub fn from_card_proposals(
         p: Vec<CardProposal>,
-        server_dropped: usize,
+        model_dropped: usize,
         generated_by: String,
     ) -> Option<ActionGroup> {
         let total = p.len();
@@ -526,7 +521,7 @@ impl ActionGroup {
                 expanded: false,
             })
             .collect();
-        let dropped = server_dropped + (total - items.len());
+        let dropped = model_dropped + (total - items.len());
         if items.is_empty() && dropped == 0 {
             return None;
         }
@@ -1336,8 +1331,8 @@ mod tests {
     }
 
     #[test]
-    fn a_server_group_runs_as_the_server_and_a_client_group_as_kimun() {
-        assert_eq!(group(1).generated_by, "kimun/server");
+    fn an_agent_group_runs_as_its_model_and_a_client_group_as_kimun() {
+        assert_eq!(group(1).generated_by, "kimun/test-model");
         let g = ActionGroup::client(
             ClientStep::ClipSource {
                 url: "https://a.example".into(),

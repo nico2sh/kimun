@@ -1,8 +1,8 @@
 //! The note reader under a list host's preview: a [`PreviewPane`] plus the
-//! async load of the note it shows, anchored on one matched section. SEM
-//! (semantic search) and the Ask Sources drawer share it, so the load
-//! lifecycle — stale drop by path, same-note section moves without a
-//! refetch, the loading and failed placeholders — lives once.
+//! async load of the note it shows, anchored on one matched section. The Ask
+//! Sources drawer uses it, and the load lifecycle (stale drop by path,
+//! same-note section moves without a refetch, the loading and failed
+//! placeholders) lives here.
 //!
 //! The load lands through the app channel: the host's `handle_data` hands
 //! the [`AppMessage`] payload back to [`NoteReader::deliver`].
@@ -182,10 +182,6 @@ impl NoteReader {
 
 #[cfg(test)]
 impl NoteReader {
-    pub(crate) fn has_note(&self) -> bool {
-        self.loaded.is_some()
-    }
-
     pub(crate) fn anchor(&self) -> Option<&NoteAnchor> {
         self.loaded.as_ref().map(|l| &l.anchor)
     }
@@ -265,7 +261,7 @@ mod tests {
     }
 
     fn deliver(path: VaultPath, text: Option<String>) -> AppMessage {
-        AppMessage::Semantic(crate::logic::message::SemanticData::PreviewNote { path, text })
+        AppMessage::Ask(crate::logic::message::AskData::ReaderNote { path, text })
     }
 
     fn anchor(path: &str, ordinal: usize, chunk: &str) -> NoteAnchor {

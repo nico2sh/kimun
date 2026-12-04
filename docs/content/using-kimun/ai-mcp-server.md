@@ -38,7 +38,7 @@ Then restart your AI app.
 
 ## Tools
 
-These tools work without a Kimün server:
+These are the tools:
 
 - `search_notes` searches by words, labels, properties, and links. It also filters by date, with `date_from`, `date_to`, and `date_key`.
 - `get_chunks` reads one section of a note. Give it a heading name in `section`, and it returns the text under that heading. An empty `section` lists the headings. `show_note` reads a whole note.
@@ -61,9 +61,9 @@ Tell the AI app dates as `YYYY-MM-DD`. The AI app works out phrases such as "las
 
 The tool `vault_info` ends with the wiki state. A vault that is not a wiki gives the line `wiki: not declared`. A wiki gives the line `wiki: declared` and then the folders, the log note, the schema note, and the required properties. If the declaration file has a mistake, the tool gives one line that names the mistake, and the rest of the reply stays the same. The AI app reads the schema note before it writes a page.
 
-## No server needed
+## No other program needed
 
-The MCP server does not use a Kimün server. `vault_info` does not check for one, and no tool asks you to start one. Search, cards and the wiki tools all run on the index on this computer.
+The MCP server needs no other program. Search, cards and the wiki tools all run on the index on this computer. Earlier versions could use a separate Kimün server for search by meaning. That server and its tool are gone.
 
 ## Guidance for the AI
 

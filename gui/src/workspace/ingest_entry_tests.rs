@@ -1,5 +1,5 @@
 //! UI integration tests for the Ingest chooser of the Ask view: a real
-//! `Workspace` on a real temp vault, the server a stub, the chooser driven
+//! `Workspace` on a real temp vault, the agent's model scripted, the chooser driven
 //! through the window's keys. Nothing here talks to a network: an ingest of
 //! a URL stops at its save card.
 #![cfg(test)]
@@ -114,7 +114,7 @@ fn a_url_in_the_chooser_starts_an_ingest_with_a_save_card(cx: &mut TestAppContex
         turns(&s, cx)
     );
     assert!(drawn(&s, id, cx), "the card's text is drawn above it");
-    // The start turn asked the vault, not the server: it cannot run again.
+    // The start turn asked the vault, not the model: it cannot run again.
     assert_eq!(
         regenerate_button(&s, id, cx),
         (

@@ -1,5 +1,5 @@
 //! The answer loop of an ask (design/adr/0065, design/adr/0071), on the
-//! local index. Ported from `server/src/agent.rs`.
+//! local index.
 //!
 //! The first search always runs on its own: one `search` call with the
 //! question as its only variant. The model then reads the question with
@@ -16,6 +16,7 @@ use kimun_core::{CardStamp, NoteVault, read_retrieval_settings};
 use serde_json::json;
 
 use super::catalogue::{CATALOGUE_TOOL, Catalogue};
+use super::citations;
 use super::context::{IngestSource, LintReport, VaultContext};
 use super::llm::{ChatMessage, LlmClient, LlmError, ModelReply, ModelToolCall, ToolSpec, Usage};
 use super::prompt::{
@@ -305,7 +306,7 @@ pub async fn run(
     // turn numbers its own, so the old markers go before the model sees them.
     let history: Vec<(String, String)> = history
         .iter()
-        .map(|(q, a)| (q.clone(), strip_citation_markers(a)))
+        .map(|(q, a)| (q.clone(), citations::strip(a)))
         .collect();
     let history = history.as_slice();
     let mut trail = Trail {
@@ -791,7 +792,7 @@ fn with_notice(text: String, needs_citation: bool, source_count: usize) -> Strin
         text
     } else if source_count == 0 {
         format!("{NO_MATCH_NOTICE}\n\n{text}")
-    } else if !cites_any(&text, source_count) {
+    } else if !citations::cites_any(&text, source_count) {
         format!("{NO_CITATION_NOTICE}\n\n{text}")
     } else {
         text
@@ -825,46 +826,6 @@ fn call_summary(names: &[String]) -> String {
         .map(|(name, count)| format!("{name}={count}"))
         .collect::<Vec<_>>()
         .join(", ")
-}
-
-/// True when `text` holds at least one `[n]` marker with `1 <= n <= count`.
-/// Other brackets (`[text](url)`, `[Not from your notes:]`) are not markers.
-fn cites_any(text: &str, count: usize) -> bool {
-    text.split('[').skip(1).any(|rest| {
-        rest.split_once(']').is_some_and(|(inside, _)| {
-            !inside.is_empty()
-                && inside.bytes().all(|b| b.is_ascii_digit())
-                && inside
-                    .parse::<usize>()
-                    .is_ok_and(|n| (1..=count).contains(&n))
-        })
-    })
-}
-
-/// `text` without its `[n]` citation markers (digits only inside the
-/// brackets), and without the space before each one. A bracket followed by
-/// `(` is a link, and other brackets are not markers: both stay.
-fn strip_citation_markers(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(open) = rest.find('[') {
-        out.push_str(&rest[..open]);
-        let after = &rest[open + 1..];
-        let digits = after.bytes().take_while(u8::is_ascii_digit).count();
-        let is_marker =
-            digits > 0 && after[digits..].starts_with(']') && !after[digits + 1..].starts_with('(');
-        if is_marker {
-            if out.ends_with(' ') {
-                out.pop();
-            }
-            rest = &after[digits + 1..];
-        } else {
-            out.push('[');
-            rest = after;
-        }
-    }
-    out.push_str(rest);
-    out
 }
 
 /// The earlier turns as chat messages. A turn whose answer is blank is left

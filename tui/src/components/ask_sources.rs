@@ -127,7 +127,7 @@ pub struct SourcesPanel {
     /// The **Source reader**: the shared preview surface plus the note load
     /// behind it, keyed by the anchored source (stale loads are dropped by
     /// path; another section of the same note moves the highlight without a
-    /// refetch). Shared with SEM.
+    /// refetch).
     reader: NoteReader,
     icons: Icons,
     /// Combos the engine intercepts: FollowLink (open). Registered on every
@@ -373,7 +373,7 @@ impl SourcesPanel {
         // box they move the cursor). Right stops at Full rather than wrapping;
         // Left at Collapsed is left to the engine so the host still gets it.
         // Alt+Right / Alt+Left do the same from either focus, so one key set
-        // works in FIND, semantic search and here.
+        // works in FIND and here.
         let plain_list = self.list.focus() == Focus::List && key.modifiers.is_empty();
         let dir = match key.code {
             KeyCode::Right if plain_list => Some(ExpandDir::Grow),
@@ -789,8 +789,8 @@ fn build_list(
         .build_with_rows(rows)
 }
 
-/// The similarity as a whole-percent integer (`score` is the server's
-/// normalized `0.0..=1.0` similarity — clamped defensively).
+/// The similarity as a whole-percent integer (`score` is a normalized
+/// `0.0..=1.0` similarity — clamped defensively).
 fn score_percent(score: f64) -> u32 {
     (score.clamp(0.0, 1.0) * 100.0).round() as u32
 }

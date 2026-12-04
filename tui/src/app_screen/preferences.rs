@@ -23,7 +23,6 @@ use crate::components::preferences::display_section::DisplaySection;
 use crate::components::preferences::editor_section::EditorSection;
 use crate::components::preferences::indexing_section::IndexingSection;
 use crate::components::preferences::llm_section::LlmSection;
-use crate::components::preferences::server_section::ServerSection;
 use crate::components::preferences::sorting_section::SortingSection;
 use crate::components::preferences::wiki_section::WikiSection;
 use crate::components::preferences::workspaces_section::{
@@ -79,7 +78,6 @@ enum PreferencesSection {
     Sorting,
     Indexing,
     Editor,
-    Server,
     Llm,
     Wiki,
 }
@@ -108,7 +106,6 @@ pub struct PreferencesScreen {
     pending_create_name: Option<String>,
     indexing_section: IndexingSection,
     editor_section: EditorSection,
-    server_section: ServerSection,
     /// The AI provider (`llm.toml`): its own file, so its draft sits beside
     /// the model and is saved with the settings (`do_save`).
     llm: LlmDraft,
@@ -164,7 +161,6 @@ impl PreferencesScreen {
             pending_create_name: None,
             indexing_section: IndexingSection::new(vault_available),
             editor_section: EditorSection::new(),
-            server_section: ServerSection::new(&model),
             llm_section: LlmSection::new(&llm),
             llm,
             wiki_section: WikiSection::new(),
@@ -329,9 +325,6 @@ impl PreferencesScreen {
             PreferencesSection::Editor => self
                 .model
                 .apply_editor(&mut self.settings.write().expect("settings lock poisoned")),
-            PreferencesSection::Server => self
-                .model
-                .apply_server(&mut self.settings.write().expect("settings lock poisoned")),
             // Workspaces, Indexing and Wiki act through their own flows and
             // have nothing to sync here; the AI provider's draft is not in
             // the settings.
@@ -417,8 +410,6 @@ impl PreferencesScreen {
             PreferencesSection::Sorting => self.sorting_section.handle_mouse(m),
             PreferencesSection::Indexing => self.indexing_section.handle_mouse(m),
             PreferencesSection::Editor => self.editor_section.handle_mouse(m),
-            // A click on the field just focuses it; typing edits it.
-            PreferencesSection::Server => None,
             PreferencesSection::Llm => self.llm_section.handle_mouse(m),
             PreferencesSection::Wiki => self.wiki_section.handle_mouse(m),
         };
@@ -526,14 +517,13 @@ fn button_line(inner: Rect) -> Rect {
 }
 
 /// The sections in sidebar order.
-const SECTIONS: [PreferencesSection; 9] = [
+const SECTIONS: [PreferencesSection; 8] = [
     PreferencesSection::Workspaces,
     PreferencesSection::Appearance,
     PreferencesSection::Display,
     PreferencesSection::Sorting,
     PreferencesSection::Indexing,
     PreferencesSection::Editor,
-    PreferencesSection::Server,
     PreferencesSection::Llm,
     PreferencesSection::Wiki,
 ];
@@ -747,8 +737,7 @@ impl AppScreen for PreferencesScreen {
                             PreferencesSection::Display => PreferencesSection::Sorting,
                             PreferencesSection::Sorting => PreferencesSection::Indexing,
                             PreferencesSection::Indexing => PreferencesSection::Editor,
-                            PreferencesSection::Editor => PreferencesSection::Server,
-                            PreferencesSection::Server => PreferencesSection::Llm,
+                            PreferencesSection::Editor => PreferencesSection::Llm,
                             PreferencesSection::Llm => PreferencesSection::Wiki,
                             PreferencesSection::Wiki => PreferencesSection::Workspaces,
                         };
@@ -763,8 +752,7 @@ impl AppScreen for PreferencesScreen {
                             PreferencesSection::Sorting => PreferencesSection::Display,
                             PreferencesSection::Indexing => PreferencesSection::Sorting,
                             PreferencesSection::Editor => PreferencesSection::Indexing,
-                            PreferencesSection::Server => PreferencesSection::Editor,
-                            PreferencesSection::Llm => PreferencesSection::Server,
+                            PreferencesSection::Llm => PreferencesSection::Editor,
                             PreferencesSection::Wiki => PreferencesSection::Llm,
                         };
                         self.goto(prev, tx);
@@ -896,15 +884,6 @@ impl AppScreen for PreferencesScreen {
                                 self.editor_section
                                     .handle_input(&app_event, &mut self.model, tx);
                             self.sync_section();
-                            r
-                        }
-                        PreferencesSection::Server => {
-                            let r =
-                                self.server_section
-                                    .handle_input(&app_event, &mut self.model, tx);
-                            if r.is_consumed() {
-                                self.sync_section();
-                            }
                             r
                         }
                         PreferencesSection::Llm => {
@@ -1043,9 +1022,8 @@ impl AppScreen for PreferencesScreen {
             PreferencesSection::Sorting => 3,
             PreferencesSection::Indexing => 4,
             PreferencesSection::Editor => 5,
-            PreferencesSection::Server => 6,
-            PreferencesSection::Llm => 7,
-            PreferencesSection::Wiki => 8,
+            PreferencesSection::Llm => 6,
+            PreferencesSection::Wiki => 7,
         };
         let items: Vec<ListItem> = [
             "Workspaces",
@@ -1054,7 +1032,6 @@ impl AppScreen for PreferencesScreen {
             "Sorting",
             "Indexing",
             "Editor",
-            "Server",
             "AI provider",
             "Wiki",
         ]
@@ -1106,10 +1083,6 @@ impl AppScreen for PreferencesScreen {
             PreferencesSection::Editor => {
                 self.editor_section
                     .render(f, cols[1], &theme, content_focused, &self.model)
-            }
-            PreferencesSection::Server => {
-                self.server_section
-                    .render(f, cols[1], &theme, content_focused)
             }
             PreferencesSection::Llm => {
                 self.llm_section
@@ -1404,11 +1377,11 @@ mod settings_screen_tests {
     }
 
     #[tokio::test]
-    async fn the_ai_provider_and_wiki_sections_follow_server_in_the_sidebar() {
+    async fn the_ai_provider_and_wiki_sections_follow_editor_in_the_sidebar() {
         let (tx, _rx) = unbounded_channel();
         let mut screen = make_screen();
         assert_eq!(SECTIONS.last(), Some(&PreferencesSection::Wiki));
-        screen.section = PreferencesSection::Server;
+        screen.section = PreferencesSection::Editor;
         screen.focus = PreferencesFocus::Sidebar;
         screen.handle_input(&key(KeyCode::Down), &tx);
         assert_eq!(screen.section, PreferencesSection::Llm);

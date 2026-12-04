@@ -13,7 +13,7 @@
 //! [`clear_of_zone`]. It is a pointer shortcut only: the keys stay as they
 //! are.
 //!
-//! A view with such a preview (FIND, SEM, the Sources view) takes its steps
+//! A view with such a preview (FIND, the Sources view) takes its steps
 //! from [`PreviewSteps`], keeps its rows' chevron in step with
 //! [`sync_chevron`] and draws its header with [`step_header`].
 

@@ -45,7 +45,7 @@ Kimün is in heavy development. A new version can break your configuration file 
 
 2. Start the desktop app from your application menu, or type `kimun` in a terminal.
 3. Follow the setup guide and choose a folder for your notes.
-4. Optional: set an AI provider to ask questions about your notes. See [Ask](https://nico2sh.github.io/kimun/using-kimun/ai/#ask-without-a-server). The optional Kimün server adds search by meaning. See [Semantic search](#semantic-search-and-ask-optional).
+4. Optional: set an AI provider to ask questions about your notes. See [Ask](#ask-optional).
 
 Then you can write:
 
@@ -76,7 +76,7 @@ The [documentation site](https://nico2sh.github.io/kimun/) has guides for both a
 - Themes: choose from 67 built-in themes, or make your own.
 - Command line: use `kimun` in scripts. For example, `kimun journal "Finished the deploy"` adds a line to today's journal.
 - Wiki: build a knowledge base that your AI assistant writes and keeps up to date, with the [Karpathy method](#a-wiki-that-your-ai-assistant-keeps) as a built-in feature.
-- AI (optional): an AI assistant can read and write your notes. It uses an [MCP server or a skill](https://nico2sh.github.io/kimun/using-kimun/ai/). Ask answers questions from your notes with an AI provider that you choose. The optional [Kimün server](server/README.md) adds search by meaning.
+- AI (optional): an AI assistant can read and write your notes. It uses an [MCP server or a skill](https://nico2sh.github.io/kimun/using-kimun/ai/). Ask answers questions from your notes with an AI provider that you choose.
 
 <div align="center">
   <img src="assets/screenshot.png" alt="The Kimün terminal app with the rail, the file list, and the editor" width="100%" />
@@ -134,25 +134,15 @@ Kimün gives you the frame for it:
 - Skills: the `kimun-wiki` skill teaches your assistant the routine. It saves a source, updates the pages, answers from the wiki, and checks it.
 - Tools: your assistant can save a web page as a source and check the wiki for stale pages, broken links, and missing facts.
 - Protection: Kimün refuses edits to the sources folder, so the sources stay as you saved them.
-- Retrieval: search, search by meaning, and Ask all work on the pages. Ask knows which notes are pages and which are sources, and it warns you about a page with a known problem.
+- Retrieval: search and Ask work on the pages. Search also matches other forms of a word and the words of note cards. Search by meaning is an optional build feature (`embeddings`), off in the released apps. Ask knows which notes are pages and which are sources, and it warns you about a page with a known problem.
 
 Your assistant writes and judges. Kimün saves, protects, and checks. Kimün makes no call to an AI model for the wiki. To set up the skills, see [AI assistants](#ai-assistants). The [wiki guide](https://nico2sh.github.io/kimun/using-kimun/wiki/) has the full steps.
 
 ---
 
-## Semantic search and Ask (optional)
+## Ask (optional)
 
-Ask needs no server: set an AI provider in Preferences, or run `kimun llm set`. The Kimün server adds search by meaning, and it can also answer questions. It can run fully on your computer. To install it and start it at login, run this command:
-
-```bash
-curl -fsSL https://kimun.2co.dev/install-server.sh | sh -s -- --service
-```
-
-Then open Preferences, go to Server, and enter `http://localhost:7573`. The first start downloads a model of a few hundred MB, so wait a minute. The [server README](server/README.md) has the Docker and Cargo installs, and the configuration.
-
-The script works on Linux and on macOS with Apple silicon. On Windows, run the server with Docker, or inside WSL2 with the same command. There is no Windows install script.
-
-To update the server, run the same command again. If you installed the server with `--service` on the same computer, the desktop app also offers an `Update now` button.
+Ask answers a question from your notes. It runs in the app. Set an AI provider in Preferences, or run `kimun llm set`. Nothing else needs to run. The [documentation](https://nico2sh.github.io/kimun/using-kimun/ai/#ask) has the steps.
 
 ---
 

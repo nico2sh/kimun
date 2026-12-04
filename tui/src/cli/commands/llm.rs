@@ -1,6 +1,6 @@
 // tui/src/cli/commands/llm.rs
 //
-// `kimun llm`: the Ask provider in `llm.toml`, next to `config.toml`. `show`
+// `kimun llm`: the AI provider in `llm.toml`, next to `config.toml`. `show`
 // prints it, `set` writes the provider and model, `key` writes the API key.
 // No command ever prints the key.
 
@@ -105,14 +105,18 @@ fn run_in(
                     "--base-url works with the openai provider only (an OpenAI-compatible server)."
                 ));
             }
-            config::save_fields_at(
-                path,
-                &LlmFields {
-                    provider,
-                    model: model.to_string(),
-                    base_url,
-                },
-            )?;
+            let new_fields = LlmFields {
+                provider,
+                model: model.to_string(),
+                base_url,
+            };
+            // A change of provider or base URL drops the stored key.
+            let dropped_key = config::load_file_at(path)
+                .ok()
+                .flatten()
+                .filter(|old| old.has_file_key && !config::same_endpoint(&old.fields, &new_fields))
+                .map(|old| old.fields.provider);
+            config::save_fields_at(path, &new_fields)?;
             let view = config::load_file_at(path)?.expect("just written");
             let source = view.key_source_with(env);
             let mut out = format!(
@@ -120,6 +124,16 @@ fn run_in(
                 provider.id(),
                 capitalize(&source.label())
             );
+            if let Some(old) = dropped_key {
+                out.push_str(&format!(
+                    "\nThe {} key was removed from the file, so it never goes to {}.",
+                    old.id(),
+                    view.fields
+                        .base_url
+                        .as_deref()
+                        .unwrap_or_else(|| provider.default_base_url())
+                ));
+            }
             if source == config::KeySource::NotSet
                 && !(provider == Provider::OpenAi && view.fields.base_url.is_some())
             {
@@ -286,7 +300,7 @@ mod tests {
     }
 
     #[test]
-    fn set_keeps_the_key_and_show_never_prints_it() {
+    fn set_with_a_new_provider_drops_the_old_key() {
         let dir = tempfile::TempDir::new().unwrap();
         let path = path_in(&dir);
         std::fs::write(
@@ -295,8 +309,51 @@ mod tests {
         )
         .unwrap();
         let a = go(set(Provider::Gemini, " g-model ", None), &path).unwrap();
+        assert!(a.contains("Key: not set"), "{a}");
+        assert!(a.contains("anthropic key was removed"), "{a}");
+        assert!(a.contains("kimun llm key"), "{a}");
         let b = go(LlmSubcommand::Show, &path).unwrap();
         assert!(b.contains("gemini") && b.contains("g-model"), "{b}");
+        assert!(b.contains("Key: not set"), "{b}");
+        let raw = std::fs::read_to_string(path.as_path()).unwrap();
+        assert!(!raw.contains("s3cr3t"), "{raw}");
+    }
+
+    #[test]
+    fn set_with_a_new_base_url_drops_the_key_and_names_the_endpoint() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = path_in(&dir);
+        std::fs::write(
+            path.as_path(),
+            "provider = \"openai\"\nmodel = \"a\"\napi_key = \"s3cr3t\"\n",
+        )
+        .unwrap();
+        let a = go(
+            set(Provider::OpenAi, "a", Some("https://other.example/v1")),
+            &path,
+        )
+        .unwrap();
+        assert!(a.contains("removed"), "{a}");
+        assert!(a.contains("https://other.example/v1"), "{a}");
+        let raw = std::fs::read_to_string(path.as_path()).unwrap();
+        assert!(!raw.contains("s3cr3t"), "{raw}");
+        let b = go(set(Provider::OpenAi, "a", None), &path).unwrap();
+        assert!(!b.contains("removed"), "no key left to remove: {b}");
+    }
+
+    #[test]
+    fn set_keeps_the_key_and_show_never_prints_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = path_in(&dir);
+        std::fs::write(
+            path.as_path(),
+            "provider = \"anthropic\"\nmodel = \"a\"\napi_key = \"s3cr3t\"\n",
+        )
+        .unwrap();
+        let a = go(set(Provider::Anthropic, " other-model ", None), &path).unwrap();
+        assert!(!a.contains("removed"), "{a}");
+        let b = go(LlmSubcommand::Show, &path).unwrap();
+        assert!(b.contains("anthropic") && b.contains("other-model"), "{b}");
         assert!(b.contains("Key: from file"), "{b}");
         for text in [a, b] {
             assert!(!text.contains("s3cr3t"), "{text}");

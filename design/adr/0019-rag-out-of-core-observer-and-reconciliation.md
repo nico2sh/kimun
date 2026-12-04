@@ -80,3 +80,11 @@ and no second persisted source of truth in the client.
   dropping the pull endpoints in design/adr/0018).
 - The observer being consumer-agnostic leaves room for other listeners later; if
   a second consumer appears, the seam is already the right shape.
+
+## Amendment, 2026-12-03: the server is removed
+
+The Kimün server and its client (`tui/src/server_client`) were removed (design/adr/0071). Decision 1 still holds in part. Core keeps the generic index observer, and core stays free of network code. The RAG client and the reconciliation loop of decision 2 are gone, because nothing syncs notes to a server now.
+
+## Amendment, 2026-12-04: the index observer is removed
+
+No crate registered an index observer after the server went away. So core no longer has the observer. `IndexObserver`, `NoteChange` and the `set_index_observer` calls are gone from the public API. Core stays free of network code. A new listener can bring a seam back when it needs one.
