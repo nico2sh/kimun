@@ -97,7 +97,9 @@ pub use index::search_terms::{
 };
 pub use index::{NoteSuggestion, PropertySortValue, TagSuggestion};
 pub use nfs::pinned_notes::{PinOutcome, PinToggle, PINNED_NOTES_CAP};
-pub use nfs::retrieval_settings::{read_retrieval_settings, RetrievalSettings};
+pub use nfs::retrieval_settings::{
+    read_retrieval_settings, read_retrieval_settings_blocking, write_write_cards, RetrievalSettings,
+};
 pub use nfs::saved_searches::{saved_search_name_matches, SavedSearch};
 pub use nfs::synonyms::{read_synonyms, Synonyms};
 pub use nfs::vault_id::VaultId;

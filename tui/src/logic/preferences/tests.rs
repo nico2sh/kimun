@@ -1,3 +1,4 @@
+#![cfg(test)]
 use std::path::PathBuf;
 
 use super::*;
@@ -1182,11 +1183,10 @@ mod llm {
             KeySource::Env("ANTHROPIC_API_KEY")
         );
         let line = draft.key_line_with(&env);
-        assert!(line.contains("key: from ANTHROPIC_API_KEY"), "{line}");
-        assert!(line.contains(LLM_KEY_COMMAND), "{line}");
-        assert!(draft.key_line_with(&no_env).contains("key: from file"));
+        assert_eq!(line, "key: from ANTHROPIC_API_KEY");
+        assert_eq!(draft.key_line_with(&no_env), "key: from file");
         let none = loaded(Provider::Gemini, false);
-        assert!(none.key_line_with(&no_env).contains("key: not set"));
+        assert_eq!(none.key_line_with(&no_env), "key: not set");
     }
 
     /// Writes an `llm.toml` at `path` for anthropic with the key `s3cr3t`.
@@ -1275,5 +1275,272 @@ mod llm {
         assert!(!draft.dirty());
         assert!(!draft.save_to(&path).unwrap());
         assert!(!path.as_path().exists());
+    }
+
+    /// `env` with only `name` set, to `k`.
+    fn env_with(name: &'static str) -> impl Fn(&str) -> Option<String> {
+        move |n: &str| (n == name).then(|| "k".to_string())
+    }
+
+    #[test]
+    fn a_key_without_a_model_is_not_dirty() {
+        let mut draft = LlmDraft::from_loaded(Ok(None));
+        draft.set_key_text("sk-new");
+        assert!(!draft.dirty(), "llm.toml needs a model");
+        assert_eq!(draft.key_hint(), Some(KEY_HINT_NEEDS_MODEL));
+        draft.set_model("m");
+        assert!(draft.dirty());
+        assert_eq!(draft.key_hint(), None);
+    }
+
+    #[test]
+    fn a_key_typed_then_cleared_is_not_dirty() {
+        let mut draft = loaded(Provider::Anthropic, true);
+        draft.set_key_text("sk-new");
+        assert!(draft.dirty());
+        draft.set_key_text("   ");
+        assert!(!draft.dirty());
+        draft.set_key_text("");
+        assert!(!draft.dirty());
+    }
+
+    #[test]
+    fn a_broken_file_with_a_typed_key_is_never_dirty() {
+        let mut draft = LlmDraft::from_loaded(Err(config::ConfigError::Invalid {
+            path: "llm.toml".into(),
+            message: "bad".into(),
+        }));
+        draft.set_model("m");
+        draft.set_key_text("sk-new");
+        assert!(!draft.dirty());
+        draft.remove_key();
+        assert!(!draft.dirty());
+    }
+
+    #[test]
+    fn the_typed_key_never_shows() {
+        let mut draft = loaded(Provider::Anthropic, false);
+        draft.set_key_text("sk-typed-123");
+        let env = env_with("ANTHROPIC_API_KEY");
+        for line in [draft.key_line_with(&env), draft.key_line_with(&no_env)] {
+            assert!(!line.contains("sk-typed-123"), "{line}");
+        }
+        let over = draft.override_line_with(&env).unwrap();
+        assert!(!over.contains("sk-typed-123"), "{over}");
+        assert!(!draft.key_placeholder().contains("sk-typed-123"));
+        let shown = format!("{draft:?}");
+        assert!(!shown.contains("sk-typed-123"), "{shown}");
+    }
+
+    #[test]
+    fn a_first_save_writes_provider_model_and_key_at_once() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = temp_path(&dir);
+        let mut draft = LlmDraft::load_from(Some(&path));
+        assert_eq!(draft.key_placeholder(), KEY_PLACEHOLDER_NEW);
+        draft.set_provider(Provider::Mistral);
+        draft.set_model("small");
+        draft.set_key_text(" sk-first ");
+        assert!(draft.save_to(&path).unwrap());
+        let back = config::load_file_at(&path).unwrap().unwrap();
+        assert_eq!(back.fields.provider, Provider::Mistral);
+        assert_eq!(back.fields.model, "small");
+        assert!(back.has_file_key);
+        let raw = std::fs::read_to_string(path.as_path()).unwrap();
+        assert!(raw.contains("api_key = \"sk-first\""), "{raw}");
+        assert!(!draft.dirty(), "saved, the key goes back to Keep");
+        assert_eq!(draft.key_source_with(&no_env), KeySource::File);
+        assert_eq!(draft.key_placeholder(), KEY_PLACEHOLDER_SAVED);
+        assert!(!draft.save_to(&path).unwrap(), "nothing left to write");
+    }
+
+    #[test]
+    fn a_typed_key_replaces_the_saved_one() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = temp_path(&dir);
+        anthropic_with_key(&path);
+        let mut draft = LlmDraft::load_from(Some(&path));
+        draft.set_key_text("sk-new");
+        assert!(draft.save_to(&path).unwrap(), "a key change alone writes");
+        let raw = std::fs::read_to_string(path.as_path()).unwrap();
+        assert!(raw.contains("sk-new") && !raw.contains("s3cr3t"), "{raw}");
+    }
+
+    #[test]
+    fn remove_key_marks_then_save_removes() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = temp_path(&dir);
+        anthropic_with_key(&path);
+        let mut draft = LlmDraft::load_from(Some(&path));
+        assert!(draft.has_saved_key());
+        assert_eq!(draft.key_placeholder(), KEY_PLACEHOLDER_SAVED);
+        draft.remove_key();
+        assert!(draft.removing_key());
+        assert_eq!(draft.key_line_with(&no_env), KEY_LINE_REMOVED);
+        assert!(draft.dirty());
+        draft.undo_remove_key();
+        assert!(!draft.removing_key());
+        assert!(!draft.dirty());
+        assert_eq!(draft.key_line_with(&no_env), "key: from file");
+        draft.remove_key();
+        assert!(draft.save_to(&path).unwrap());
+        let raw = std::fs::read_to_string(path.as_path()).unwrap();
+        assert!(!raw.contains("s3cr3t") && !raw.contains("api_key"), "{raw}");
+        assert!(!draft.removing_key());
+        assert!(!draft.has_saved_key());
+        assert_eq!(draft.key_source_with(&no_env), KeySource::NotSet);
+        assert!(!draft.dirty());
+    }
+
+    #[test]
+    fn removing_no_saved_key_is_not_dirty() {
+        let mut draft = loaded(Provider::Anthropic, false);
+        draft.remove_key();
+        assert!(!draft.dirty());
+    }
+
+    #[test]
+    fn a_typed_key_cancels_a_marked_removal() {
+        let mut draft = loaded(Provider::Anthropic, true);
+        draft.remove_key();
+        draft.set_key_text("");
+        assert!(draft.removing_key(), "an empty field keeps the mark");
+        draft.set_key_text("sk-new");
+        assert!(!draft.removing_key(), "the typed key wins");
+        assert!(draft.dirty());
+        draft.undo_remove_key();
+        assert!(draft.dirty(), "undo with no mark keeps the typed key");
+        draft.set_key_text("");
+        assert!(!draft.removing_key());
+        assert!(!draft.dirty(), "a cleared field keeps the saved key");
+    }
+
+    #[test]
+    fn the_override_line_shows_when_the_env_var_is_the_key() {
+        let draft = loaded(Provider::Anthropic, true);
+        assert_eq!(
+            draft
+                .override_line_with(&env_with("ANTHROPIC_API_KEY"))
+                .as_deref(),
+            Some("ANTHROPIC_API_KEY is set and overrides the key saved here.")
+        );
+        assert_eq!(draft.override_line_with(&no_env), None);
+        assert_eq!(
+            draft.override_line_with(&env_with("OPENAI_API_KEY")),
+            None,
+            "another provider's variable is not this key"
+        );
+    }
+
+    #[test]
+    fn a_base_url_on_another_host_hides_the_override_line() {
+        let mut draft = loaded(Provider::OpenAi, true);
+        let env = env_with("OPENAI_API_KEY");
+        assert_eq!(
+            draft.override_line_with(&env).as_deref(),
+            Some("OPENAI_API_KEY is set and overrides the key saved here.")
+        );
+        draft.set_base_url("https://api.openai.com/v1/");
+        assert!(draft.override_line_with(&env).is_some(), "own host");
+        draft.set_base_url("http://localhost:11434/v1");
+        assert_eq!(draft.override_line_with(&env), None);
+        assert_eq!(draft.key_source_with(&env), KeySource::NotSet);
+    }
+
+    #[test]
+    fn the_key_hint_names_a_local_server() {
+        let mut draft = loaded(Provider::OpenAi, false);
+        assert_eq!(draft.key_hint(), None);
+        draft.set_base_url("http://localhost:11434/v1");
+        assert_eq!(draft.key_hint(), Some(KEY_HINT_LOCAL_SERVER));
+        draft.set_base_url("https://api.openai.com/v1");
+        assert_eq!(draft.key_hint(), None, "the provider's own host");
+        draft.set_base_url("http://localhost:11434/v1");
+        draft.set_provider(Provider::Anthropic);
+        assert_eq!(draft.key_hint(), None, "only openai has a base URL");
+        draft.set_model("");
+        assert_eq!(draft.key_hint(), Some(KEY_HINT_NEEDS_MODEL));
+    }
+}
+
+// ── Retrieval cards (.kimun/retrieval.toml) ─────────────────────────────────
+
+mod retrieval {
+    use super::super::*;
+
+    fn workspace(dir: &tempfile::TempDir) -> SystemPath {
+        SystemPath::try_absolute(dir.path()).unwrap()
+    }
+
+    fn settings_file(dir: &tempfile::TempDir) -> PathBuf {
+        dir.path().join(".kimun").join("retrieval.toml")
+    }
+
+    #[test]
+    fn an_untouched_switch_writes_no_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut draft = RetrievalDraft::load_for(Some(&workspace(&dir)));
+        assert!(draft.enabled());
+        assert!(draft.write_cards(), "no file means on");
+        assert_eq!(draft.disabled_reason(), None);
+        assert!(!draft.dirty());
+        assert!(!draft.save().unwrap());
+        draft.set_write_cards(false);
+        draft.set_write_cards(true);
+        assert!(!draft.dirty(), "back to the value in effect");
+        assert!(!draft.save().unwrap());
+        assert!(!settings_file(&dir).exists());
+    }
+
+    #[test]
+    fn a_changed_switch_writes_and_becomes_the_value_in_effect() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let ws = workspace(&dir);
+        let mut draft = RetrievalDraft::load_for(Some(&ws));
+        draft.set_write_cards(false);
+        assert!(draft.dirty());
+        assert!(draft.save().unwrap());
+        assert!(!draft.dirty());
+        assert!(
+            !kimun_core::read_retrieval_settings_blocking(&ws)
+                .unwrap()
+                .write_cards
+        );
+        let mut again = RetrievalDraft::load_for(Some(&ws));
+        assert!(!again.write_cards());
+        again.set_write_cards(true);
+        assert!(again.save().unwrap());
+        assert!(
+            kimun_core::read_retrieval_settings_blocking(&ws)
+                .unwrap()
+                .write_cards
+        );
+    }
+
+    #[test]
+    fn no_workspace_disables_the_switch() {
+        let mut draft = RetrievalDraft::load_for(None);
+        assert!(!draft.enabled());
+        assert_eq!(draft.disabled_reason(), Some(WRITE_CARDS_NO_WORKSPACE));
+        draft.set_write_cards(false);
+        assert!(draft.write_cards(), "a disabled switch ignores edits");
+        assert!(!draft.dirty());
+        assert!(!draft.save().unwrap());
+    }
+
+    #[test]
+    fn a_broken_file_disables_the_switch_and_is_never_written() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = settings_file(&dir);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "write_cards = 3\n").unwrap();
+        let mut draft = RetrievalDraft::load_for(Some(&workspace(&dir)));
+        assert!(!draft.enabled());
+        let reason = draft.disabled_reason().unwrap();
+        assert!(reason.contains("retrieval.toml"), "{reason}");
+        draft.set_write_cards(false);
+        assert!(!draft.dirty());
+        assert!(!draft.save().unwrap());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "write_cards = 3\n");
     }
 }

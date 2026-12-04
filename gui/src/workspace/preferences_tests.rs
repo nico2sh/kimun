@@ -1727,8 +1727,25 @@ impl Started {
 
     /// Give the model field the keyboard and replace its text by typing.
     fn pf_type_llm_model(&self, text: &str, cx: &mut TestAppContext) {
-        self.pf_section(cx, Section::Llm);
         let input = self.pf_read(cx, |v| v.llm_model_input().clone());
+        self.pf_type_into(input, text, cx);
+    }
+
+    /// Give the key field the keyboard and replace its text by typing.
+    fn pf_type_llm_key(&self, text: &str, cx: &mut TestAppContext) {
+        let input = self.pf_read(cx, |v| v.llm_key_input().clone());
+        self.pf_type_into(input, text, cx);
+    }
+
+    /// Give `input` of the AI provider section the keyboard and replace its
+    /// text by typing.
+    fn pf_type_into(
+        &self,
+        input: Entity<gpui_kit::component::input::InputState>,
+        text: &str,
+        cx: &mut TestAppContext,
+    ) {
+        self.pf_section(cx, Section::Llm);
         cx.update_window(self.handle, |_, window, cx| {
             input.update(cx, |i, cx| i.set_value("", window, cx));
             let handle = input.read(cx).focus_handle(cx);
@@ -1740,11 +1757,10 @@ impl Started {
     }
 }
 
-/// The section follows Editor, shows where the key comes from and names the
-/// command that sets it; the key itself is never there. The base URL field
-/// is there for openai only.
+/// The section follows Editor and shows where the key comes from. The key
+/// itself is never there. The base URL field is there for openai only.
 #[gpui_kit::test]
-fn the_ai_provider_section_names_the_key_command(cx: &mut TestAppContext) {
+fn the_ai_provider_section_shows_where_the_key_comes_from(cx: &mut TestAppContext) {
     use super::preferences::llm::{LLM_BASE_URL_ID, LLM_KEY_ID, LLM_MODEL_ID, LLM_PROVIDER_ID};
     let rt = runtime();
     let _guard = rt.enter();
@@ -1769,7 +1785,6 @@ fn the_ai_provider_section_names_the_key_command(cx: &mut TestAppContext) {
     );
     let (label, _) = s.pf_named(LLM_KEY_ID, cx);
     let label = label.unwrap();
-    assert!(label.contains("kimun llm key"), "{label}");
     assert!(
         label.contains("key: from file") || label.contains("key: from ANTHROPIC_API_KEY"),
         "{label}"
@@ -1832,5 +1847,251 @@ fn an_untouched_ai_provider_leaves_the_draft_clean(cx: &mut TestAppContext) {
     assert!(s.pf_disabled(SAVE_ID, cx));
     s.pf_press("escape", cx);
     assert!(!s.pf_is_open(cx));
+    settle(&rt, cx);
+}
+
+/// The text in the key field.
+fn key_text(s: &Started, cx: &TestAppContext) -> String {
+    let input = s.pf_read(cx, |v| v.llm_key_input().clone());
+    cx.read(|cx| input.read(cx).value().to_string())
+}
+
+/// Wait until the AI provider section has read the card switch.
+fn until_cards_read(s: &Started, rt: &Runtime, cx: &mut TestAppContext) {
+    drive(rt, cx, |cx| s.pf_read(cx, |v| v.llm_retrieval().is_some()));
+}
+
+/// The key field is a password field named "API key". What the user types
+/// (or pastes) reaches the draft, but never the field's accessible name or
+/// value, nor the key line. A key typed before a model does not count yet:
+/// the hint asks for a model.
+#[gpui_kit::test]
+fn a_typed_key_never_reaches_the_accessibility_tree(cx: &mut TestAppContext) {
+    use super::preferences::llm::{LLM_KEY_HINT_ID, LLM_KEY_ID, LLM_KEY_INPUT_ID};
+    use kimun_notes::logic::preferences::{KEY_HINT_NEEDS_MODEL, KEY_LABEL};
+    let rt = runtime();
+    let _guard = rt.enter();
+    let v = vault(&rt);
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = dir.path().join("llm.toml");
+    let s = with_prefs(cx, &rt, &v);
+    s.pf_llm_at(&file, cx);
+    s.pf_type_llm_key("sk-typed-secret", cx);
+    assert_eq!(
+        key_text(&s, cx),
+        "sk-typed-secret",
+        "the field took the typed key"
+    );
+    let (label, role) = s.pf_named(LLM_KEY_INPUT_ID, cx);
+    assert_eq!(label.as_deref(), Some(KEY_LABEL));
+    assert_eq!(role, Some(gpui_kit::Role::PasswordInput));
+    let value = cx
+        .update_window(s.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.find(LLM_KEY_INPUT_ID).value().map(str::to_string)
+        })
+        .unwrap();
+    assert_eq!(value, None, "a masked field reports no value");
+    let (line, _) = s.pf_named(LLM_KEY_ID, cx);
+    assert!(!line.unwrap().contains("sk-typed-secret"));
+    // No model yet: the key alone is not saved, and the hint says why.
+    assert!(s.pf_disabled(SAVE_ID, cx));
+    let (hint, _) = s.pf_named(LLM_KEY_HINT_ID, cx);
+    assert_eq!(hint.as_deref(), Some(KEY_HINT_NEEDS_MODEL));
+    // A paste replaces it the same way.
+    s.pf_with_view(cx, |v, window, cx| {
+        let input = v.llm_key_input().clone();
+        input.update(cx, |i, cx| i.set_value("", window, cx));
+    });
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("sk-pasted".into()));
+    s.pf_press("ctrl-v", cx);
+    assert_eq!(key_text(&s, cx), "sk-pasted");
+    let (label, _) = s.pf_named(LLM_KEY_INPUT_ID, cx);
+    assert_eq!(label.as_deref(), Some(KEY_LABEL));
+    settle(&rt, cx);
+}
+
+/// A first-time user types a model and a key and presses Save once: both go
+/// into one write of `llm.toml`, and the save reopens the workspace.
+#[gpui_kit::test]
+fn a_typed_key_with_a_model_is_saved_to_llm_toml(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let v = vault(&rt);
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = dir.path().join("llm.toml");
+    let s = with_prefs(cx, &rt, &v);
+    let files = s.files_id(cx);
+    s.pf_llm_at(&file, cx);
+    s.pf_type_llm_model("m1", cx);
+    s.pf_type_llm_key("  sk-new  ", cx);
+    assert!(s.pf_read(cx, |v| v.is_dirty()));
+    s.pf_save(&rt, cx);
+    assert_ne!(s.files_id(cx), files, "a key change reopens");
+    let raw = std::fs::read_to_string(&file).unwrap();
+    assert!(raw.contains("model = \"m1\""), "{raw}");
+    assert!(raw.contains("api_key = \"sk-new\""), "trimmed: {raw}");
+    drive(&rt, cx, |cx| s.text(cx) == "# A");
+    settle(&rt, cx);
+}
+
+/// A save whose `llm.toml` write worked clears the key field, and the
+/// placeholder then says a key is saved. Here the settings write after it
+/// fails, so the view stays to show it.
+#[gpui_kit::test]
+fn a_saved_key_leaves_the_field(cx: &mut TestAppContext) {
+    use kimun_notes::logic::preferences::KEY_PLACEHOLDER_SAVED;
+    let rt = runtime();
+    let _guard = rt.enter();
+    let v = vault(&rt);
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = dir.path().join("llm.toml");
+    std::fs::write(&file, "provider = \"mistral\"\nmodel = \"m1\"\n").unwrap();
+    let s = with_prefs(cx, &rt, &v);
+    s.pf_llm_at(&file, cx);
+    s.pf_type_llm_key("sk-new", cx);
+    std::fs::write(config(&v), "this is [not toml").unwrap();
+    s.pf_click(SAVE_ID, cx);
+    drive(&rt, cx, |cx| s.pf_read(cx, |v| v.message().is_some()));
+    assert!(s.pf_is_open(cx), "the view stays");
+    let raw = std::fs::read_to_string(&file).unwrap();
+    assert!(raw.contains("api_key = \"sk-new\""), "{raw}");
+    let placeholder = s.pf_read(cx, |v| v.llm_draft().unwrap().key_placeholder());
+    assert_eq!(placeholder, KEY_PLACEHOLDER_SAVED);
+    assert_eq!(key_text(&s, cx), "", "the field is empty");
+    assert!(!s.pf_read(cx, |v| v.llm_draft().unwrap().dirty()));
+    settle(&rt, cx);
+}
+
+/// "Remove key" shows only with a saved key. It marks the key for removal
+/// (the key line says so, the button reads "Undo remove"), and Save takes
+/// the key out of `llm.toml`.
+#[gpui_kit::test]
+fn remove_key_marks_the_key_and_save_removes_it(cx: &mut TestAppContext) {
+    use super::preferences::llm::{LLM_KEY_ID, LLM_REMOVE_KEY_ID};
+    use kimun_notes::logic::preferences::{
+        KEY_LINE_REMOVED, REMOVE_KEY_LABEL, UNDO_REMOVE_KEY_LABEL,
+    };
+    let rt = runtime();
+    let _guard = rt.enter();
+    let v = vault(&rt);
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = dir.path().join("llm.toml");
+    let s = with_prefs(cx, &rt, &v);
+    s.pf_llm_at(&file, cx);
+    s.pf_section(cx, Section::Llm);
+    assert!(
+        !s.pf_shows(LLM_REMOVE_KEY_ID, cx),
+        "no key, nothing to remove"
+    );
+    std::fs::write(
+        &file,
+        "provider = \"mistral\"\nmodel = \"m1\"\napi_key = \"s3cr3t\"\n",
+    )
+    .unwrap();
+    s.pf_llm_at(&file, cx);
+    let (label, _) = s.pf_named(LLM_REMOVE_KEY_ID, cx);
+    assert_eq!(label.as_deref(), Some(REMOVE_KEY_LABEL));
+    s.pf_click(LLM_REMOVE_KEY_ID, cx);
+    let (label, _) = s.pf_named(LLM_REMOVE_KEY_ID, cx);
+    assert_eq!(label.as_deref(), Some(UNDO_REMOVE_KEY_LABEL));
+    let (line, _) = s.pf_named(LLM_KEY_ID, cx);
+    assert_eq!(line.as_deref(), Some(KEY_LINE_REMOVED));
+    // Undo takes the mark back, and the draft is clean again.
+    s.pf_click(LLM_REMOVE_KEY_ID, cx);
+    assert!(s.pf_disabled(SAVE_ID, cx));
+    s.pf_click(LLM_REMOVE_KEY_ID, cx);
+    s.pf_save(&rt, cx);
+    let raw = std::fs::read_to_string(&file).unwrap();
+    assert!(!raw.contains("s3cr3t"), "{raw}");
+    assert!(raw.contains("model = \"m1\""), "{raw}");
+    drive(&rt, cx, |cx| s.text(cx) == "# A");
+    settle(&rt, cx);
+}
+
+/// The card checkbox starts checked (no file). Clearing it makes the draft
+/// dirty, and Save writes `write_cards = false` into the vault's
+/// `.kimun/retrieval.toml` without reopening the workspace.
+#[gpui_kit::test]
+fn the_card_checkbox_writes_the_vaults_retrieval_toml(cx: &mut TestAppContext) {
+    use super::preferences::llm::{LLM_CARDS_HINT_ID, LLM_CARDS_ID, LLM_CARDS_REASON_ID};
+    use kimun_notes::logic::preferences::WRITE_CARDS_HINT;
+    let rt = runtime();
+    let _guard = rt.enter();
+    let v = vault(&rt);
+    let s = with_prefs(cx, &rt, &v);
+    let files = s.files_id(cx);
+    s.pf_section(cx, Section::Llm);
+    until_cards_read(&s, &rt, cx);
+    assert!(s.pf_read(cx, |v| v.llm_retrieval().unwrap().write_cards()));
+    assert!(!s.pf_disabled(LLM_CARDS_ID, cx));
+    assert!(!s.pf_shows(LLM_CARDS_REASON_ID, cx));
+    let (hint, _) = s.pf_named(LLM_CARDS_HINT_ID, cx);
+    assert_eq!(hint.as_deref(), Some(WRITE_CARDS_HINT));
+    assert!(s.pf_disabled(SAVE_ID, cx));
+    s.pf_click(LLM_CARDS_ID, cx);
+    assert!(!s.pf_read(cx, |v| v.llm_retrieval().unwrap().write_cards()));
+    assert!(s.pf_read(cx, |v| v.is_dirty()));
+    s.pf_save(&rt, cx);
+    let settings = kimun_core::read_retrieval_settings_blocking(&v.workspace).unwrap();
+    assert!(!settings.write_cards);
+    assert_eq!(s.files_id(cx), files, "the switch alone does not reopen");
+    settle(&rt, cx);
+}
+
+/// With no workspace open the checkbox is disabled and says why.
+#[gpui_kit::test]
+fn without_a_workspace_the_card_checkbox_is_disabled(cx: &mut TestAppContext) {
+    use super::preferences::llm::{LLM_CARDS_ID, LLM_CARDS_REASON_ID};
+    use kimun_notes::logic::preferences::WRITE_CARDS_NO_WORKSPACE;
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (s, _settings, _root, _dir) = super::preferences_workspaces_tests::no_workspace(cx);
+    s.pf_press("f4", cx);
+    s.pf_loaded(&rt, cx);
+    s.pf_section(cx, Section::Llm);
+    until_cards_read(&s, &rt, cx);
+    assert!(s.pf_disabled(LLM_CARDS_ID, cx));
+    let (reason, _) = s.pf_named(LLM_CARDS_REASON_ID, cx);
+    assert_eq!(reason.as_deref(), Some(WRITE_CARDS_NO_WORKSPACE));
+    s.pf_click(LLM_CARDS_ID, cx);
+    assert!(s.pf_disabled(SAVE_ID, cx), "a click changes nothing");
+    settle(&rt, cx);
+}
+
+/// When the window names another vault, the section reads that vault's
+/// switch. A read that lands for the old vault is dropped.
+#[gpui_kit::test]
+fn the_card_switch_follows_the_vault_the_window_names(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let v = vault(&rt);
+    let s = with_prefs(cx, &rt, &v);
+    s.pf_section(cx, Section::Llm);
+    until_cards_read(&s, &rt, cx);
+    let other = tempfile::TempDir::new().unwrap();
+    let other_path = kimun_core::system::SystemPath::try_absolute(other.path()).unwrap();
+    kimun_core::write_write_cards(&other_path, false).unwrap();
+    {
+        let mut settings = v.settings.write().unwrap();
+        let wc = settings.workspace_config.as_mut().unwrap();
+        wc.add_workspace("other".to_string(), other.path().to_path_buf())
+            .unwrap();
+        wc.global.current_workspace = "other".to_string();
+    }
+    // The next frame sees the new vault and reads it.
+    s.pf_shows(SAVE_ID, cx);
+    until_cards_read(&s, &rt, cx);
+    assert!(
+        !s.pf_read(cx, |v| v.llm_retrieval().unwrap().write_cards()),
+        "the other vault's switch"
+    );
+    // A late read of the old vault changes nothing.
+    let old = v.workspace.clone();
+    s.pf_with_view(cx, |view, _, cx| {
+        let draft = kimun_notes::logic::preferences::RetrievalDraft::load_for(Some(&old));
+        view.llm_retrieval_loaded((Some(old), draft), cx);
+    });
+    assert!(!s.pf_read(cx, |v| v.llm_retrieval().unwrap().write_cards()));
     settle(&rt, cx);
 }

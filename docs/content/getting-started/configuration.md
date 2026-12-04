@@ -50,7 +50,7 @@ Ask uses an AI provider. Kimün keeps the provider in its own file, `llm.toml`, 
 
 The file can hold your API key. On Linux and macOS, only your user can read it. Do not share it or sync it. The `--config` option does not change where this file is.
 
-Set the provider in Preferences, under **AI provider**, or with `kimun llm set`. Set the key with `kimun llm key`. Preferences never shows the key. An example file:
+Set the provider in Preferences, under **AI provider**, or with `kimun llm set`. Set the key in the **API key** field of Preferences, or with `kimun llm key`. Preferences never shows a stored key. An example file:
 
 ```toml
 provider = "anthropic"
@@ -63,9 +63,9 @@ api_key = "<your key>"
 | `provider` | `anthropic`, `openai`, `gemini`, `mistral` or `openrouter`. |
 | `model` | The name of the model, as the provider spells it. |
 | `base_url` | For `openai` only: the address of a server that works like OpenAI, such as Ollama. A local server needs no key. |
-| `api_key` | Your API key. An environment variable such as `ANTHROPIC_API_KEY` replaces it, but not when `base_url` is set. |
+| `api_key` | Your API key. An environment variable such as `ANTHROPIC_API_KEY` replaces it, but not when `base_url` points to another host. |
 
-Ask sends your question and the notes it reads to this provider. A local server, such as Ollama, keeps everything on your computer. Ask also writes card files to `.kimun/cards/` in your vault. They sync with the vault and show up in git. To stop this, put `write_cards = false` in `.kimun/retrieval.toml` in your vault.
+Ask sends your question and the notes it reads to this provider. A local server, such as Ollama, keeps everything on your computer. Ask also writes card files to `.kimun/cards/` in your vault. They sync with the vault and show up in git. To stop this, clear the checkbox **Write retrieval cards during Ask** in Preferences. The checkbox sets `write_cards = false` in `.kimun/retrieval.toml` in your vault. You can also edit that file yourself.
 
 See [Set an AI provider](@/using-kimun/ai.md#set-an-ai-provider) and [What Ask sends and writes](@/using-kimun/ai.md#what-ask-sends-and-writes).
 
