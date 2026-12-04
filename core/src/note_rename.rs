@@ -537,7 +537,7 @@ mod tests {
 
         assert_eq!(
             f.text("/wiki/bees/a.md").await,
-            "---\ntitle: A\nsources:\n  - resource: \"../sources/x.md\"\n    id: \"x\"\n  - resource: \"https://e.com\"\n# kept\ntags: [a]\n---\n# A\n"
+            "---\ntitle: A\nsources:\n  - resource: ../sources/x.md\n    id: x\n  - resource: https://e.com\n# kept\ntags: [a]\n---\n# A\n"
         );
     }
 

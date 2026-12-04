@@ -185,8 +185,9 @@ pub(crate) fn move_sources(text: &str, from: &VaultPath, to: &VaultPath) -> Opti
 /// target's new place. `moved` gives the new place of a target that moved,
 /// and `None` for a target that stays. A relative resource has no URI
 /// scheme and no leading `/`. A resource that already names the right place
-/// keeps its text. Other entry keys, the order and every other frontmatter
-/// key stay as written. `None` when nothing changes: no YAML block, a
+/// keeps its text. Only the changed resource texts are rewritten: other
+/// entry keys, their values, the comments between items and every other
+/// frontmatter key stay as written. `None` when nothing changes: no YAML block, a
 /// `sources` value that is not a list of maps, or no resource that needs a
 /// new text.
 pub(crate) fn retarget_sources(
@@ -202,10 +203,11 @@ pub(crate) fn retarget_sources(
     if !items.iter().all(|item| matches!(item, YamlNode::Map(_))) {
         return None;
     }
-    let mut changed = false;
-    let items = items
+    let mut edits: Vec<(usize, String)> = Vec::new();
+    let items: Vec<YamlNode> = items
         .into_iter()
-        .map(|item| {
+        .enumerate()
+        .map(|(index, item)| {
             let YamlNode::Map(entries) = item else {
                 return item;
             };
@@ -215,7 +217,7 @@ pub(crate) fn retarget_sources(
                     YamlNode::Scalar(resource) if key == "resource" => {
                         match retargeted_resource(resource, holder_from, holder_to, &moved) {
                             Some(new) => {
-                                changed = true;
+                                edits.push((index, new.clone()));
                                 (key, YamlNode::Scalar(new))
                             }
                             None => (key, value),
@@ -227,11 +229,14 @@ pub(crate) fn retarget_sources(
             YamlNode::Map(entries)
         })
         .collect();
-    if !changed {
+    if edits.is_empty() {
         return None;
     }
+    // In place, so every byte the move does not change stays. A list this
+    // edit cannot read in place is written again whole.
     properties
-        .set_node(PROP_SOURCES, &YamlNode::List(items))
+        .set_list_field_scalars(PROP_SOURCES, "resource", &edits)
+        .or_else(|_| properties.set_node(PROP_SOURCES, &YamlNode::List(items)))
         .ok()
 }
 
@@ -420,11 +425,14 @@ mod tests {
         let out = move_sources(text, &from, &vp("/wiki/bees/a.md")).unwrap();
         assert_eq!(
             out,
-            "---\nsources:\n  - id: \"x\"\n    resource: \"../x.md\"\n  - resource: \"a.md\"\n---\nbody"
+            "---\nsources:\n  - id: x\n    resource: ../x.md\n  - resource: a.md\n---\nbody"
         );
         // A rename in the same folder changes nothing but a resource that
         // names the page itself.
-        assert_eq!(move_sources(text, &from, &vp("/wiki/b.md")).unwrap(), "---\nsources:\n  - id: \"x\"\n    resource: \"x.md\"\n  - resource: \"b.md\"\n---\nbody");
+        assert_eq!(
+            move_sources(text, &from, &vp("/wiki/b.md")).unwrap(),
+            "---\nsources:\n  - id: x\n    resource: x.md\n  - resource: b.md\n---\nbody"
+        );
         let plain = "---\nsources:\n  - resource: x.md\n---\nbody";
         assert_eq!(move_sources(plain, &from, &vp("/wiki/b.md")), None);
     }
@@ -448,7 +456,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             out,
-            "---\nsources:\n  - resource: \"sources/old/a.md\"\n---\nbody"
+            "---\nsources:\n  - resource: sources/old/a.md\n---\nbody"
         );
     }
 
@@ -464,7 +472,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             out,
-            "---\nsources:\n  - resource: \"../sources/old/a.md\"\n---\nbody"
+            "---\nsources:\n  - resource: ../sources/old/a.md\n---\nbody"
         );
     }
 
@@ -481,7 +489,28 @@ mod tests {
         .unwrap();
         assert_eq!(
             out,
-            "---\nsources:\n  - resource: \"https://e.com/a.md\"\n  - resource: \"/wiki/sources/a.md\"\n  - resource: \"sources/b.md\"\n  - resource: \"sources/old/a.md\"\n---\nbody"
+            "---\nsources:\n  - resource: https://e.com/a.md\n  - resource: /wiki/sources/a.md\n  - resource: sources/b.md\n  - resource: sources/old/a.md\n---\nbody"
+        );
+    }
+
+    /// A retarget changes the bytes of the one resource that moved. A
+    /// number, a boolean, an alias, quoting and the comments between items
+    /// stay exactly as written.
+    #[test]
+    fn retarget_rewrites_one_resource_in_place() {
+        let text = "---\nsources:\n  - resource: sources/a.md # first\n    id: 12\n    primary: true\n    tag: &t ñandú\n  # the second one\n  - resource: 'sources/b.md'\n    id: b\n    tag: *t\n  - resource: \"sources/a.md\"\n---\nbody";
+        let page = vp("/wiki/p.md");
+        let out = retarget_sources(
+            text,
+            &page,
+            &page,
+            one_move("/wiki/sources/a.md", "/wiki/sources/old/a.md"),
+        )
+        .unwrap();
+        assert_eq!(
+            out,
+            text.replacen("resource: sources/a.md", "resource: sources/old/a.md", 1)
+                .replacen("\"sources/a.md\"", "\"sources/old/a.md\"", 1)
         );
     }
 

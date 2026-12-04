@@ -763,8 +763,8 @@ impl NoteVault {
         let _guard = vault.lock_note(&page).await;
         let text = nfs::to_lf(&vault.get_note_text(&page).await?);
         let properties = NoteProperties::new(&text, FrontmatterFormat::Yaml);
-        // Existing items stay exactly as read: maps keep every key, and an
-        // item that is not a map stays too. `wiki check` reports those.
+        // Existing items stay exactly as written: maps keep every key, and
+        // an item that is not a map stays too. `wiki check` reports those.
         let mut items = match properties.node(PROP_SOURCES) {
             None | Some(YamlNode::Null) => Vec::new(),
             Some(YamlNode::List(items)) => items,
@@ -795,16 +795,24 @@ impl NoteVault {
             id = format!("{base}-{n}");
             n += 1;
         }
-        items.push(YamlNode::Map(vec![
+        let item = YamlNode::Map(vec![
             (
                 "resource".to_string(),
                 YamlNode::Scalar(okf_link_path(&source, &page)),
             ),
             ("id".to_string(), YamlNode::Scalar(id)),
-        ]));
-        let updated = properties
-            .set_node(PROP_SOURCES, &YamlNode::List(items))
-            .map_err(|e| Self::frontmatter_error(&page, PROP_SOURCES, e))?;
+        ]);
+        // Added below the existing items, which keep every byte. With no
+        // block list to add to yet, the list is written whole.
+        let updated = match properties.push_list_item(PROP_SOURCES, &item) {
+            Ok(updated) => updated,
+            Err(_) => {
+                items.push(item);
+                properties
+                    .set_node(PROP_SOURCES, &YamlNode::List(items))
+                    .map_err(|e| Self::frontmatter_error(&page, PROP_SOURCES, e))?
+            }
+        };
         vault.save_note_unlocked(&page, updated).await?;
         Ok(true)
     }
