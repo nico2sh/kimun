@@ -1618,6 +1618,16 @@ mod tests {
                 .unwrap_or_else(|| panic!("no tool {name}"))
         };
         assert!(desc("search_notes").contains("queries"));
+        // The counts match the in-app search tool and the system prompt.
+        use crate::agent::tools::{MAX_QUERIES, SUGGESTED_MIN_QUERIES};
+        let counts = format!(
+            "{SUGGESTED_MIN_QUERIES} to {MAX_QUERIES} short variants of the question (1 to {MAX_QUERIES} allowed)"
+        );
+        assert!(
+            desc("search_notes").contains(&counts),
+            "{}",
+            desc("search_notes")
+        );
         assert!(desc("write_card").contains("show_note"));
         assert!(desc("show_note").contains("write_card"));
         assert!(!tools.iter().any(|t| t.name == "semantic_search"));

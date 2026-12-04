@@ -183,4 +183,5 @@ This adds to rule 19 of the card lifecycle amendment, as the move amendment abov
 
 1. `write_card` now refuses a note named `index` or `log` under the declared wiki folder and outside its sources folder. The error is `CardError::Invalid`. Before this, such a note could take a card file when card writing was on.
 2. A card file that someone places by hand next to such a note is still indexed. The refusal is in `write_card` only.
-3. Four checks read the wiki layout that the index reads when the vault opens. They are the card guard in `write_card`, the card summary, the scan, and the index card filter. So after `wiki init`, a new page can still take and index a card file until the vault is opened again.
+3. Five checks read the wiki layout that the index reads when the vault opens. They are the two guards in `write_card`, the card summary, the scan, and the index card filter. The two guards refuse a wiki page and a note with a reserved name. So after `wiki init`, a new page can still take and index a card file until the vault is opened again.
+4. The guard matches the names `index` and `log` only. A declared log note with another name, such as `changes.md`, is not a wiki page and still takes a card. That card goes stale each time the log changes. `wiki check` already flags a log with another name.

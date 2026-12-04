@@ -31,13 +31,13 @@ impl ImplicitProps {
         self.wiki.as_ref().is_some_and(|d| d.is_page(note_path))
     }
 
-    /// Whether the note is a generated `index` or `log` note under the
-    /// declared wiki folder, outside its sources folder. Such a note is not a wiki page and takes
-    /// no card.
+    /// Whether the note is an `index` or `log` note under the declared wiki
+    /// folder, outside its sources folder. Such a note is not a wiki page
+    /// and takes no card.
     pub(crate) fn is_wiki_reserved_note(&self, note_path: &VaultPath) -> bool {
         self.wiki
             .as_ref()
-            .is_some_and(|d| d.is_generated_note(note_path))
+            .is_some_and(|d| d.is_reserved_wiki_note(note_path))
     }
 
     /// The day of a journal entry: a `YYYY-MM-DD` note directly under the

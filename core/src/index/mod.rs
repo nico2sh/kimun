@@ -793,7 +793,8 @@ impl NoteIndex {
         self.implicit.is_wiki_page(&path.canonical())
     }
 
-    /// Whether the note at `path` is a generated wiki `index` or `log` note.
+    /// Whether the note at `path` is a wiki `index` or `log` note, which
+    /// takes no card.
     pub(crate) fn is_wiki_reserved_note(&self, path: &VaultPath) -> bool {
         self.implicit.is_wiki_reserved_note(&path.canonical())
     }

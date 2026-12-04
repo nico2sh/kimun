@@ -1,5 +1,7 @@
 //! Text helpers of the agent: cutting and flattening strings that go into a
-//! prompt, a tool result or a log line.
+//! prompt, a tool result or a log line, and [`plural`], which the CLI and
+//! Ask also use. They live here because the agent module may not reach
+//! into the rest of the crate.
 
 /// `n` followed by `one` when `n` is 1, else by `many`: `1 page`, `3 pages`.
 pub fn plural(n: usize, one: &str, many: &str) -> String {

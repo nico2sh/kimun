@@ -2946,7 +2946,12 @@ async fn write_card_refuses_a_wiki_index_or_log_note() {
             .write_card(&path, &hash, sample_card(), stamp())
             .await
             .unwrap_err();
-        assert!(matches!(err, CardError::Invalid(_)), "{p}: {err:?}");
+        // The message names the reason: the name is reserved. The note may
+        // be one the user wrote, so it does not call the note generated.
+        assert!(
+            matches!(&err, CardError::Invalid(m) if m.contains("reserves")),
+            "{p}: {err:?}"
+        );
     }
     let cards = dir.path().join(".kimun").join("cards");
     let written = std::fs::read_dir(&cards).map(|d| d.count()).unwrap_or(0);

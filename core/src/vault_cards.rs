@@ -32,7 +32,7 @@ impl NoteVault {
     /// The checks, in order: card writing must be on in
     /// `.kimun/retrieval.toml` ([`CardError::Disabled`]); the path must not
     /// be a wiki page, because a wiki page carries its card in its
-    /// frontmatter, and not a generated wiki `index` or `log` note
+    /// frontmatter, and not a wiki `index` or `log` note
     /// ([`CardError::Invalid`]). Other notes in the wiki folder,
     /// such as sources, take a card file; the note must exist
     /// ([`CardError::NoSuchNote`]); `source_hash` must be the note's current
@@ -64,7 +64,7 @@ impl NoteVault {
         }
         if self.index.is_wiki_reserved_note(path) {
             return Err(CardError::Invalid(format!(
-                "{path} is a generated wiki note. OKF decision 31 keeps cards off index and log notes."
+                "{path} has a name the wiki reserves for its index or log. OKF decision 31 keeps cards off these notes."
             )));
         }
         let _guard = self.lock_note(path).await;

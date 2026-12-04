@@ -117,11 +117,12 @@ impl WikiDeclaration {
             && !is_reserved_note(&path)
     }
 
-    /// Whether `path` is an `index` or `log` note that the wiki generates: a
-    /// note under the wiki folder, outside the sources folder, that
-    /// [`is_reserved_note`] matches. The index writer never writes into the
-    /// sources folder, so a source note with such a name is not generated.
-    pub(crate) fn is_generated_note(&self, path: &VaultPath) -> bool {
+    /// Whether `path` is a note with a reserved name (`index` or `log`, see
+    /// [`is_reserved_note`]) under the wiki folder and outside the sources
+    /// folder. OKF decision 31 reserves these names for the wiki's own
+    /// notes, whoever wrote the file. The index writer never writes into the
+    /// sources folder, so a source note with such a name is not reserved.
+    pub(crate) fn is_reserved_wiki_note(&self, path: &VaultPath) -> bool {
         let path = path.flatten().absolute();
         path.is_note()
             && self.wiki_path().is_ancestor_of(&path)
