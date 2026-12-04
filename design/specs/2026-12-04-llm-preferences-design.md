@@ -62,3 +62,11 @@ A retrieval card is a short summary of one note that Ask writes, with keywords a
 - An OS keychain for the key.
 - A way to delete existing cards.
 - A reveal toggle in the TUI.
+
+## Amendment, 2026-12-04: Undo remove and the terminal card switch
+
+These changes came from the code review of the built feature.
+
+1. Decision 17 asks for "Remove key" only. Both apps make it a toggle. After a press, the button reads "Undo remove", and a second press keeps the key. The user docs describe this.
+2. Decision 1 says that both apps get both controls. In the terminal app, a `llm.toml` that cannot be read hid the card checkbox. The section now shows the error and the checkbox below it, as the desktop app does.
+3. The masked field of the terminal app draws one `•` per character on every render path, in every build.

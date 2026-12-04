@@ -44,8 +44,8 @@ use gpui_kit::{
 use kimun_core::system::SystemPath;
 use kimun_notes::agent::llm::Provider;
 use kimun_notes::logic::preferences::{
-    self as prefs, BASE_URL_HINT, KEY_LABEL, KEY_PLACEHOLDER_NEW, LlmDraft, REMOVE_KEY_LABEL,
-    RetrievalDraft, UNDO_REMOVE_KEY_LABEL, WRITE_CARDS_HINT, WRITE_CARDS_LABEL,
+    BASE_URL_HINT, KEY_LABEL, KEY_PLACEHOLDER_NEW, LlmDraft, REMOVE_KEY_LABEL, RetrievalDraft,
+    UNDO_REMOVE_KEY_LABEL, WRITE_CARDS_HINT, WRITE_CARDS_LABEL,
 };
 
 use super::workspaces::button_row;

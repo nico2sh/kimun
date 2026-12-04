@@ -306,7 +306,9 @@ impl SingleLineInput {
         }
     }
 
-    /// Render a pre-styled line ([`FieldView::render_line`]).
+    /// Render a pre-styled line ([`FieldView::render_line`]). A masked input
+    /// ignores `line`, which holds the value, and draws its `•` text instead
+    /// over the whole `rect`.
     pub fn render_line(
         &mut self,
         f: &mut Frame,
@@ -315,9 +317,13 @@ impl SingleLineInput {
         base_style: Style,
         focused: bool,
     ) {
-        debug_assert!(!self.masked, "a masked input never draws a styled line");
-        self.view
-            .render_line(f, &self.field, rect, line, base_style, focused);
+        if self.masked {
+            self.view
+                .render_masked(f, &self.field, rect, base_style, 0, focused);
+        } else {
+            self.view
+                .render_line(f, &self.field, rect, line, base_style, focused);
+        }
     }
 }
 
@@ -553,6 +559,19 @@ mod tests {
             // The wide char is one `•`, so the caret sits after 5 columns.
             assert_eq!(row(&t, 10), "•••••     ");
             assert_eq!(caret, Some((5, 0)));
+        }
+
+        #[test]
+        fn masked_ignores_a_styled_line_and_draws_dots() {
+            let mut i = SingleLineInput::masked();
+            i.insert_str("sk-1");
+            let mut t = Terminal::new(TestBackend::new(10, 1)).unwrap();
+            t.draw(|f| {
+                let line = ratatui::text::Line::from("sk-1");
+                i.render_line(f, Rect::new(0, 0, 10, 1), line, Style::default(), true);
+            })
+            .unwrap();
+            assert_eq!(row(&t, 10), "••••      ");
         }
 
         #[test]

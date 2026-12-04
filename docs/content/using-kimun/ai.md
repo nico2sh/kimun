@@ -104,7 +104,7 @@ Ask talks to an AI provider directly. Set the provider in one of two ways:
 
 Then give Kimün your API key. An API key is the secret that the provider gives you. You can set it in two ways:
 
-- In Preferences, under **AI provider**, type the key in the **API key** field and press Save. In both apps, you can paste the key. It shows as dots.
+- In Preferences, under **AI provider**, type the key in the **API key** field and press Save. In both apps, you can paste the key. It shows as dots. In the desktop app, the button at the end of the field shows the key that you typed. It never shows a saved key.
 - In a terminal, run `kimun llm key` and type the key at the prompt. The key does not show while you type.
 
 A first-time user can choose the provider, type the model and type the key, then press Save once. A typed key needs a model first. Until you type a model, the key does not count as a change, and the field says `Type a model first.`
@@ -131,7 +131,7 @@ Kimün can use these providers:
 | Mistral | `mistral` | `MISTRAL_API_KEY` |
 | OpenRouter | `openrouter` | `OPENROUTER_API_KEY` |
 
-If the environment variable is set, Kimün uses it instead of the key in the file. If `llm.toml` sets a base URL, Kimün does not use the environment variable, because the requests go to another host. Kimün then uses only the key in the file.
+If the environment variable is set, Kimün uses it instead of the key in the file. If `llm.toml` sets a base URL for another host, Kimün does not use the environment variable, because the requests go to that host. Kimün then uses only the key in the file.
 
 To use a local model, choose `openai` and set a base URL. The base URL is the address of a local program that works like OpenAI, for example Ollama:
 
