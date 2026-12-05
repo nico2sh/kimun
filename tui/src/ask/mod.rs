@@ -706,9 +706,10 @@ impl Thread {
 
     /// Start the undo of the group of turn `id`: the group becomes
     /// `Undoing` and the record leaves the thread. `None` unless that group
-    /// is the last confirmed one and offers `Undo`.
+    /// is the last confirmed one and offers `Undo`, and while the thread is
+    /// [`Self::busy`].
     pub fn take_undo(&mut self, id: u64) -> Option<kimun_core::UndoRecord> {
-        if self.undo.as_ref().is_none_or(|(owner, _)| *owner != id) {
+        if self.busy() || self.undo.as_ref().is_none_or(|(owner, _)| *owner != id) {
             return None;
         }
         if !self.group_mut(id)?.begin_undo() {

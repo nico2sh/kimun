@@ -279,21 +279,28 @@ impl AskSession {
     /// **Group undo**). The job restores the notes the group changed, removes
     /// the ones it created, and skips any note edited since; it delivers
     /// `AskData::UndoDone`. Nothing happens without a vault, or when that group
-    /// does not offer `Undo`.
-    pub fn undo(&mut self, id: u64, tx: &AppTx) {
+    /// does not offer `Undo`. While a turn thinks or a group runs (the "Next
+    /// step" turn after a confirm), it starts nothing and gives
+    /// `Err(`[`BUSY`]`)`: the caller shows it, as for Clear.
+    pub fn undo(&mut self, id: u64, tx: &AppTx) -> Result<(), &'static str> {
+        if self.thread.busy() {
+            return Err(BUSY);
+        }
         let Some(vault) = self.vault.clone() else {
-            return;
+            return Ok(());
         };
         let Some(record) = self.thread.take_undo(id) else {
-            return;
+            return Ok(());
         };
         crate::ask::jobs::spawn_undo(vault, id, record, tx.clone());
+        Ok(())
     }
 
     /// Record the outcome of an undo on the group of turn `turn_id`, then tell
     /// the editor and the file list about each note: a restored note reloads
-    /// from disk and shows in its folder again, a removed one is gone. The vault
-    /// context is built again on the next question.
+    /// from disk and shows in its folder again, a removed one is gone, and an
+    /// undone move is a rename back. The vault context is built again on the
+    /// next question.
     fn undo_done(
         &mut self,
         turn_id: u64,
@@ -307,12 +314,30 @@ impl AskSession {
             return;
         };
         self.thread.context_slot().reset();
-        for path in report.restored {
-            tx.send(AppMessage::NoteReloadFromDisk(path.clone())).ok();
-            tx.send(AppMessage::FileOp(FileOp::Created(path))).ok();
+        // An undone move is one rename back, so an open note follows its
+        // file instead of being closed (and its buffer flushed to the
+        // removed path) and the other end listed as new.
+        let in_move = |path: &VaultPath| {
+            report
+                .renamed
+                .iter()
+                .any(|(from, to)| from.is_like(path) || to.is_like(path))
+        };
+        for (from, to) in &report.renamed {
+            tx.send(AppMessage::FileOp(FileOp::Renamed {
+                from: from.clone(),
+                to: to.clone(),
+            }))
+            .ok();
         }
-        for path in report.removed {
-            tx.send(AppMessage::FileOp(FileOp::Deleted(path))).ok();
+        for path in report.restored.iter().filter(|p| !in_move(p)) {
+            tx.send(AppMessage::NoteReloadFromDisk(path.clone())).ok();
+            tx.send(AppMessage::FileOp(FileOp::Created(path.clone())))
+                .ok();
+        }
+        for path in report.removed.iter().filter(|p| !in_move(p)) {
+            tx.send(AppMessage::FileOp(FileOp::Deleted(path.clone())))
+                .ok();
         }
     }
 
@@ -1761,7 +1786,7 @@ mod tests {
             assert!(!s.thread().can_undo(a), "b_first={b_first}");
             assert!(s.thread().can_undo(b), "b_first={b_first}");
 
-            s.undo(b, &tx);
+            s.undo(b, &tx).unwrap();
             let undone = loop {
                 if let Some(AppMessage::Ask(data @ AskData::UndoDone { .. })) = rx.recv().await {
                     break data;
@@ -1850,6 +1875,7 @@ mod tests {
             removed: vec![np("b")],
             skipped: vec![(np("c"), "It was edited after the group ran.".into())],
             partial: false,
+            renamed: vec![],
         };
         let undone = AskData::UndoDone {
             turn_id: id,
@@ -1873,6 +1899,79 @@ mod tests {
         assert!(matches!(&seen[0], AppMessage::NoteReloadFromDisk(p) if *p == np("a")));
         assert!(matches!(&seen[1], AppMessage::FileOp(FileOp::Created(p)) if *p == np("a")));
         assert!(matches!(&seen[2], AppMessage::FileOp(FileOp::Deleted(p)) if *p == np("b")));
+    }
+
+    #[tokio::test]
+    async fn undo_is_refused_while_a_turn_thinks() {
+        let (_stub, _engine, vault, tx, mut rx) = setup(false).await;
+        let (thread, id) = revise_group_thread();
+        let mut s = session(thread, None, Some(&vault));
+        let record = kimun_core::UndoRecord {
+            created: vec![np("b")],
+            ..Default::default()
+        };
+        let ran = vec![(0, Ok(ItemDone::default()))];
+        let _ = s.on_data(done(id, ran, Some(record)), &tx);
+        while rx.try_recv().is_ok() {}
+        // The "Next step" continuation, still thinking.
+        s.thread_mut().ask("next?".into());
+        assert_eq!(s.undo(id, &tx), Err(BUSY));
+        assert!(s.thread().can_undo(id), "the group still offers Undo");
+        assert!(
+            s.thread_mut().take_undo(id).is_none(),
+            "the thread refuses too"
+        );
+        assert!(rx.try_recv().is_err(), "no undo job started");
+    }
+
+    #[tokio::test]
+    async fn an_undone_rename_is_one_rename_notice() {
+        let (_stub, _engine, _vault, tx, mut rx) = setup(false).await;
+        let (thread, id) = revise_group_thread();
+        let mut s = session(thread, None, None);
+        let record = kimun_core::UndoRecord {
+            created: vec![np("b")],
+            ..Default::default()
+        };
+        let ran = vec![(0, Ok(ItemDone::default()))];
+        let _ = s.on_data(done(id, ran, Some(record)), &tx);
+        while rx.try_recv().is_ok() {}
+        assert!(s.thread_mut().take_undo(id).is_some());
+        let report = kimun_core::UndoReport {
+            restored: vec![np("a"), np("linker")],
+            removed: vec![np("b")],
+            renamed: vec![(np("b"), np("a"))],
+            ..Default::default()
+        };
+        let undone = AskData::UndoDone {
+            turn_id: id,
+            result: Ok(report),
+        };
+        let _ = s.on_data(undone, &tx);
+        let mut seen = Vec::new();
+        while let Ok(m) = rx.try_recv() {
+            seen.push(m);
+        }
+        let renamed: Vec<_> = seen
+            .iter()
+            .filter(|m| {
+                matches!(m, AppMessage::FileOp(FileOp::Renamed { from, to })
+                    if *from == np("b") && *to == np("a"))
+            })
+            .collect();
+        assert_eq!(renamed.len(), 1, "{seen:?}");
+        // No delete of the open note's path, and no create of the other end.
+        assert!(
+            !seen.iter().any(|m| matches!(
+                m,
+                AppMessage::FileOp(FileOp::Deleted(_)) | AppMessage::FileOp(FileOp::Created(_))
+            ) && !matches!(m, AppMessage::FileOp(FileOp::Created(p)) if *p == np("linker"))),
+            "{seen:?}"
+        );
+        assert!(
+            seen.iter()
+                .any(|m| matches!(m, AppMessage::NoteReloadFromDisk(p) if *p == np("linker")))
+        );
     }
 
     #[tokio::test]

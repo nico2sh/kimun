@@ -2209,7 +2209,8 @@ fn a_finished_card_offers_undo_and_clicking_it_undoes_the_group(cx: &mut TestApp
         "no Undo before a confirm"
     );
     press(&s, "c", cx);
-    drive(&rt, cx, |cx| finished(&s, id, cx));
+    // Undo waits for the continuation that follows the group.
+    drive(&rt, cx, |cx| finished(&s, id, cx) && !pending(&s, cx));
     assert!(drawn_el(&s, card_undo_id(id), cx));
     click(&s, card_undo_id(id), cx);
     drive(&rt, cx, |cx| {
@@ -2573,6 +2574,26 @@ fn new_is_refused_while_a_group_runs(cx: &mut TestAppContext) {
     // The continuation that follows the group keeps Ask busy until it answers.
     drive(&rt, cx, |cx| finished(&s, id, cx) && !pending(&s, cx));
     assert!(cx.read(|cx| view.read(cx).actions(cx).new));
+}
+
+/// Undo while a turn thinks (the continuation after a confirm, or a new
+/// question) is refused with the busy message, as New is.
+#[gpui_kit::test]
+fn undo_is_refused_while_a_turn_thinks(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::proposing(vec![create("c1.md", "one")]);
+    let (v, s, id) = with_card(cx, &rt, stub);
+    press(&s, "c", cx);
+    drive(&rt, cx, |cx| finished(&s, id, cx) && !pending(&s, cx));
+    press(&s, "i", cx);
+    type_in(&s, "next?", cx);
+    press(&s, "enter", cx);
+    assert!(pending(&s, cx), "the new turn thinks");
+    click(&s, card_undo_id(id), cx);
+    assert_eq!(group_state(&s, id, cx), Some(GroupState::Finished));
+    assert_eq!(s.flash(cx).as_deref(), Some(super::ask::BUSY));
+    assert!(rt.block_on(v.vault.exists(&path("c1.md"))));
 }
 
 #[gpui_kit::test]
@@ -3606,4 +3627,25 @@ fn a_dropped_path_starts_the_same_flow_as_the_typed_command(cx: &mut TestAppCont
         cx.run_until_parked();
     }
     assert_eq!(turn_ids(&s, cx).len(), 3);
+}
+
+/// An Ask delete of the open note (`FileOp::Deleted` from the shared Ask
+/// session) keeps the Ask thread and its turns: the thread belongs to the
+/// window, not to the note, as the terminal app now keeps it too.
+#[gpui_kit::test]
+fn deleting_the_open_note_keeps_the_ask_thread(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (v, started) = ready(cx, &rt, Stub::with(Vec::new()));
+    ask(&started, &rt, "why?", cx);
+    assert_eq!(open_note(&started, cx), Some(path("a.md")));
+    rt.block_on(v.vault.delete_note(&path("a.md"))).unwrap();
+    send(
+        &started,
+        AppMessage::FileOp(FileOp::Deleted(path("a.md"))),
+        cx,
+    );
+    cx.run_until_parked();
+    assert_eq!(turn_ids(&started, cx).len(), 1);
+    assert_eq!(selected(&started, cx).as_deref(), Some("why?"));
 }

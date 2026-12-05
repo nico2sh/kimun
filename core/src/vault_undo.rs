@@ -34,6 +34,20 @@ pub struct UndoRecord {
     /// Some action of the group could not be recorded (a stamp of the
     /// sources, a regroup). Undo leaves what it did in place.
     pub partial: bool,
+    /// Each note the group moved, so undo reverses the move as one: it puts
+    /// the old note back only when it can remove the new one.
+    pub renames: Vec<RenamedNote>,
+}
+
+/// One move a group made, for [`UndoRecord::renames`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RenamedNote {
+    /// Where the note was before the group.
+    pub from: VaultPath,
+    /// Where the note is after the group.
+    pub to: VaultPath,
+    /// The other notes whose links the move rewrote.
+    pub rewritten: Vec<VaultPath>,
 }
 
 impl UndoRecord {
@@ -56,6 +70,31 @@ impl UndoRecord {
             .map(|(_, h)| h.as_str())
     }
 
+    /// Adds the move of `from` to `to`, which rewrote the links of
+    /// `rewritten`. A move of a note the group already moved extends that
+    /// move, so undo puts the note back where it was before the group.
+    pub(crate) fn note_rename(
+        &mut self,
+        from: &VaultPath,
+        to: &VaultPath,
+        rewritten: Vec<VaultPath>,
+    ) {
+        if let Some(earlier) = self.renames.iter_mut().find(|r| r.to.is_like(from)) {
+            earlier.to = to.clone();
+            for note in rewritten {
+                if !earlier.rewritten.iter().any(|p| p.is_like(&note)) {
+                    earlier.rewritten.push(note);
+                }
+            }
+            return;
+        }
+        self.renames.push(RenamedNote {
+            from: from.clone(),
+            to: to.clone(),
+            rewritten,
+        });
+    }
+
     /// Sets the hash of `path`, or removes it when `hash` is `None`.
     fn set_hash(&mut self, path: &VaultPath, hash: Option<String>) {
         self.hashes.retain(|(p, _)| !p.is_like(path));
@@ -76,6 +115,9 @@ pub struct UndoReport {
     pub skipped: Vec<(VaultPath, String)>,
     /// The group held an action that undo cannot reverse.
     pub partial: bool,
+    /// Each move undo reversed, as the path it removed and the path it put
+    /// back. Both paths are also in `removed` and `restored`.
+    pub renamed: Vec<(VaultPath, VaultPath)>,
 }
 
 /// The hash a record keeps of a note's text.
@@ -91,6 +133,8 @@ struct StoredRecord {
     changed: Vec<StoredBackup>,
     created: Vec<VaultPath>,
     hashes: Vec<(VaultPath, String)>,
+    #[serde(default)]
+    renames: Vec<RenamedNote>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -234,17 +278,57 @@ impl NoteVault {
             partial: rec.partial,
             ..UndoReport::default()
         };
-        for backup in &rec.changed {
+        // A move is undone as one: when the note at its new path must stay
+        // (edited or gone since), the old note is not put back either, and
+        // the notes whose links it rewrote keep pointing at the new path.
+        let mut kept_moves: Vec<&RenamedNote> = Vec::new();
+        for rename in &rec.renames {
+            let Some(reason) = self.changed_since(rec, &rename.to).await else {
+                continue;
+            };
+            kept_moves.push(rename);
+            let (from, to) = (&rename.from, &rename.to);
+            report.skipped.push((
+                to.clone(),
+                format!("{reason} So its move from {from} is not undone."),
+            ));
+            report
+                .skipped
+                .push((from.clone(), format!("It was moved to {to}, which stays.")));
+            for note in &rename.rewritten {
+                if rec.changed.iter().any(|b| b.note.is_like(note)) {
+                    report.skipped.push((
+                        note.clone(),
+                        format!("Its links point to {to}, which stays."),
+                    ));
+                }
+            }
+        }
+        let kept = |path: &VaultPath| {
+            kept_moves.iter().any(|r| {
+                r.from.is_like(path)
+                    || r.to.is_like(path)
+                    || r.rewritten.iter().any(|p| p.is_like(path))
+            })
+        };
+        for backup in rec.changed.iter().filter(|b| !kept(&b.note)) {
             match self.restore_one(rec, backup).await {
                 Ok(()) => report.restored.push(backup.note.clone()),
                 Err(reason) => report.skipped.push((backup.note.clone(), reason)),
             }
         }
-        for path in &rec.created {
+        for path in rec.created.iter().filter(|p| !kept(p)) {
             match self.remove_one(rec, path).await {
                 Ok(true) => report.removed.push(path.clone()),
                 Ok(false) => {}
                 Err(reason) => report.skipped.push((path.clone(), reason)),
+            }
+        }
+        for rename in &rec.renames {
+            let removed = report.removed.iter().find(|p| p.is_like(&rename.to));
+            let restored = report.restored.iter().find(|p| p.is_like(&rename.from));
+            if let (Some(removed), Some(restored)) = (removed, restored) {
+                report.renamed.push((removed.clone(), restored.clone()));
             }
         }
         let touched: Vec<VaultPath> = report
@@ -287,6 +371,7 @@ impl NoteVault {
                 .collect(),
             created: rec.created.clone(),
             hashes: rec.hashes.clone(),
+            renames: rec.renames.clone(),
         };
         let body = serde_json::to_string_pretty(&stored)
             .map_err(|e| crate::error::FSError::SerializationError(e.to_string()))?;
@@ -331,6 +416,7 @@ impl NoteVault {
             created: stored.created,
             hashes: stored.hashes,
             partial: stored.partial,
+            renames: stored.renames,
         }))
     }
 

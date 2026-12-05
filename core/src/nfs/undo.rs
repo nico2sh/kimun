@@ -17,6 +17,20 @@ pub async fn restore_backup(workspace: &SystemPath, backup: &BackupRef) -> Resul
     restore(workspace, backup, false).await
 }
 
+/// The text `backup` holds, read as UTF-8 with lossy replacement. A
+/// backup file that is gone gives [`FSError::NoFileOrDirectoryFound`].
+pub(crate) async fn read_backup_text(backup: &BackupRef) -> Result<String, FSError> {
+    match tokio::fs::read(backup.file.as_path()).await {
+        Ok(body) => Ok(String::from_utf8_lossy(&body).into_owned()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            Err(FSError::NoFileOrDirectoryFound {
+                path: path_to_string(backup.file.as_path()),
+            })
+        }
+        Err(e) => Err(FSError::ReadFileError(e)),
+    }
+}
+
 /// [`restore_backup`] that first backs up the text the note holds now, when
 /// it exists, so the restore itself can be reversed by hand. The backup file
 /// is read before that new backup is written: a purged file's name is free,

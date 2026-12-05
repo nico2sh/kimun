@@ -43,11 +43,48 @@ pub fn card_lines(diff: &[DiffLine]) -> (&[DiffLine], Option<String>) {
     )
 }
 
+/// The most cells the table of [`line_diff`] may hold (about 32 MB). A
+/// changed middle larger than that is shown as removed, then added.
+const MAX_TABLE_CELLS: usize = 4_000_000;
+
 /// The line diff from `old` to `new`, found with a longest common subsequence
-/// of lines. The inputs are note-sized, so the quadratic table is fine.
+/// of lines. The lines both texts start and end with are trimmed first, so a
+/// small edit of a long note builds a small table. When the changed middle
+/// is still over `MAX_TABLE_CELLS`, it shows as all removed, then all
+/// added.
 pub fn line_diff(old: &str, new: &str) -> Vec<DiffLine> {
     let a: Vec<&str> = old.lines().collect();
     let b: Vec<&str> = new.lines().collect();
+    let prefix = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let suffix = a[prefix..]
+        .iter()
+        .rev()
+        .zip(b[prefix..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let (mid_a, mid_b) = (&a[prefix..a.len() - suffix], &b[prefix..b.len() - suffix]);
+    let mut out: Vec<DiffLine> = a[..prefix]
+        .iter()
+        .map(|l| DiffLine::Same(l.to_string()))
+        .collect();
+    let cells = (mid_a.len() + 1).saturating_mul(mid_b.len() + 1);
+    if cells > MAX_TABLE_CELLS {
+        out.extend(mid_a.iter().map(|l| DiffLine::Removed(l.to_string())));
+        out.extend(mid_b.iter().map(|l| DiffLine::Added(l.to_string())));
+    } else {
+        out.extend(lcs_diff(mid_a, mid_b));
+    }
+    out.extend(
+        a[a.len() - suffix..]
+            .iter()
+            .map(|l| DiffLine::Same(l.to_string())),
+    );
+    out
+}
+
+/// The diff of `a` to `b` from the full table of their longest common
+/// subsequence.
+fn lcs_diff(a: &[&str], b: &[&str]) -> Vec<DiffLine> {
     // `table[i][j]`: length of the common subsequence of a[i..] and b[j..].
     let mut table = vec![vec![0usize; b.len() + 1]; a.len() + 1];
     for i in (0..a.len()).rev() {
@@ -257,6 +294,42 @@ mod tests {
     use super::*;
     use crate::agent::proposal::Proposal;
     use kimun_core::nfs::VaultPath;
+
+    #[test]
+    fn a_revise_of_a_large_note_diffs_only_the_changed_lines() {
+        let old: String = (0..20_000).map(|n| format!("line {n}\n")).collect();
+        let new = old.replacen("line 10000\n", "changed\n", 1);
+        let started = std::time::Instant::now();
+        let d = line_diff(&old, &new);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(d.len(), 20_001);
+        assert_eq!(d[10_000], DiffLine::Removed("line 10000".into()));
+        assert_eq!(d[10_001], DiffLine::Added("changed".into()));
+        assert!(d[..10_000].iter().all(|l| matches!(l, DiffLine::Same(_))));
+    }
+
+    #[test]
+    fn a_diff_over_the_table_cap_shows_removed_then_added() {
+        // The shared `same` lines would match in a full diff. Over the cap,
+        // the middle is shown as removed, then added, with no table.
+        let old: String = (0..3_000).map(|n| format!("old {n}\nsame\n")).collect();
+        let new: String = (0..3_000).map(|n| format!("new {n}\nsame\n")).collect();
+        let d = line_diff(&format!("top\n{old}end\n"), &format!("top\n{new}end\n"));
+        assert_eq!(d.len(), 12_001, "the common last `same` line is kept");
+        assert_eq!(d[0], DiffLine::Same("top".into()));
+        let middle = &d[1..d.len() - 2];
+        let removed = middle
+            .iter()
+            .take_while(|l| matches!(l, DiffLine::Removed(_)))
+            .count();
+        assert_eq!(removed, 5_999);
+        assert!(
+            middle[removed..]
+                .iter()
+                .all(|l| matches!(l, DiffLine::Added(_)))
+        );
+        assert_eq!(d[d.len() - 1], DiffLine::Same("end".into()));
+    }
 
     fn s(l: &DiffLine) -> String {
         match l {

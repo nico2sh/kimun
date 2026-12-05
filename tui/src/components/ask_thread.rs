@@ -662,9 +662,12 @@ impl ThreadPanel {
         }
     }
 
-    /// Undo the group of turn `id`, the last confirmed one.
+    /// Undo the group of turn `id`, the last confirmed one. While Ask is
+    /// busy it flashes the busy message, as Clear does.
     fn undo_group(&mut self, id: u64, tx: &AppTx) {
-        self.session.undo(id, tx);
+        if let Err(busy) = self.session.undo(id, tx) {
+            tx.send(AppMessage::FlashMessage(busy.to_string())).ok();
+        }
     }
 
     fn handle_mouse(&mut self, mouse: &MouseEvent, tx: &AppTx) -> EventState {
@@ -1203,11 +1206,9 @@ impl Component for ThreadPanel {
 
     fn hint_shortcuts(&self) -> Vec<(String, String)> {
         match self.focus {
-            ThreadFocus::Composer => vec![
-                ("Enter".into(), "Ask".into()),
-                ("Shift/Alt+Enter".into(), "New line".into()),
-                ("Esc".into(), "Turns".into()),
-            ],
+            ThreadFocus::Composer => {
+                composer_hint(crate::keys::reachability::TerminalKeys::session_enhanced())
+            }
             ThreadFocus::Turns if self.session.thread().selected_pending_task().is_some() => vec![
                 ("j/k".into(), "Select".into()),
                 ("a".into(), task::APPROVE_LABEL.into()),
@@ -1775,10 +1776,41 @@ fn word_ranges(text: &str, range: Range<usize>) -> Vec<Range<usize>> {
     words
 }
 
+/// The footer hint of the composer. `enhanced` is whether this terminal
+/// reports keys as keys (`TerminalKeys::enhanced`). Without that, Shift+Enter
+/// arrives as a plain Enter and sends the question, so only Alt+Enter is
+/// offered for a new line.
+fn composer_hint(enhanced: bool) -> Vec<(String, String)> {
+    let new_line = if enhanced {
+        "Shift/Alt+Enter"
+    } else {
+        "Alt+Enter"
+    };
+    vec![
+        ("Enter".into(), "Ask".into()),
+        (new_line.into(), "New line".into()),
+        ("Esc".into(), "Turns".into()),
+    ]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use ratatui::crossterm::event::KeyModifiers;
+
+    #[test]
+    fn the_composer_hint_offers_shift_enter_only_with_enhanced_keys() {
+        let line = |enhanced| {
+            composer_hint(enhanced)
+                .into_iter()
+                .find(|(_, label)| label == "New line")
+                .map(|(key, _)| key)
+                .unwrap()
+        };
+        assert_eq!(line(true), "Shift/Alt+Enter");
+        // Without the kitty protocol, Shift+Enter arrives as Enter and sends.
+        assert_eq!(line(false), "Alt+Enter");
+    }
 
     /// A sender nobody reads: for a call that starts no job.
     fn no_tx() -> AppTx {
@@ -3137,9 +3169,19 @@ mod tests {
             );
 
             // The continuation turn that follows the confirm is selected:
-            // go back to the card to undo it.
+            // go back to the card to undo it. While it thinks, Undo is
+            // refused with the busy message.
             assert_eq!(p.thread().turns().len(), 2);
             p.thread_mut().select_index(0);
+            while rx.try_recv().is_ok() {}
+            press(&mut p, 'u', &tx);
+            assert_eq!(group_of(&p).state, GroupState::Finished);
+            assert!(matches!(
+                rx.try_recv(),
+                Ok(AppMessage::FlashMessage(m)) if m == session::BUSY
+            ));
+            let next = p.thread().turns()[1].id;
+            p.thread_mut().complete(next, "Done.".into(), vec![], None);
             press(&mut p, 'u', &tx);
             assert_eq!(group_of(&p).state, GroupState::Undoing);
             assert!(has(&mut p, "Undoing"));

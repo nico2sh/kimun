@@ -288,12 +288,14 @@ fn the_composer_grows_to_six_lines_then_scrolls() {
 
 #[test]
 fn the_hint_shows_the_newline_key() {
+    // No terminal session in a test: keys are not enhanced, so Shift+Enter
+    // would send and only Alt+Enter is offered.
     let p = ThreadPanel::new();
     let hints = p.hint_shortcuts();
     assert!(
         hints
             .iter()
-            .any(|(k, label)| k == "Shift/Alt+Enter" && label == "New line"),
+            .any(|(k, label)| k == "Alt+Enter" && label == "New line"),
         "{hints:?}"
     );
 }

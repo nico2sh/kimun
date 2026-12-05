@@ -571,16 +571,39 @@ impl EditorScreen {
         {
             RemovedOutcome::OpenNoteRemoved { saved, parent } => {
                 self.apply_save_outcome(saved);
-                tx.send(AppMessage::OpenScreen(ScreenEvent::OpenBrowse(
-                    self.vault.clone(),
-                    parent,
-                )))
-                .ok();
+                // The Ask thread lives in this screen: going to Browse would
+                // drop its turns and its Undo (an Ask delete of the open
+                // note, or an undo that removed it).
+                if self.panels.ask().thread().turns().is_empty() {
+                    tx.send(AppMessage::OpenScreen(ScreenEvent::OpenBrowse(
+                        self.vault.clone(),
+                        parent,
+                    )))
+                    .ok();
+                } else {
+                    self.close_removed_note(&parent, tx);
+                }
             }
             RemovedOutcome::NotOpen { parent } => {
                 self.refresh_sidebar_if_showing(&parent, tx);
             }
         }
+    }
+
+    /// The open note went away while Ask holds a conversation: stay in this
+    /// screen with an empty, clean editor so the thread survives. The
+    /// session already stopped the autosave tick.
+    fn close_removed_note(&mut self, parent: &VaultPath, tx: &AppTx) {
+        if let Some(editor) = self.panels.editor_mut() {
+            editor.set_text(String::new());
+            editor.mark_saved(String::new());
+        }
+        self.panels.sidebar_mut().set_open_note(None);
+        self.refresh_sidebar_if_showing(parent, tx);
+        tx.send(AppMessage::FlashMessage(
+            "The open note is gone. Ask stays open.".into(),
+        ))
+        .ok();
     }
 
     /// A note was renamed. Update its sidebar row in place; if it is the note
@@ -2657,6 +2680,43 @@ mod tests {
             .unwrap();
         screen.open_path(VaultPath::new("n.md"), None, &tx).await;
         (screen, vault, tx, rx, dir)
+    }
+
+    /// The open note removed while Ask has turns keeps the screen, so the
+    /// thread and its Undo survive; the editor is left empty and clean.
+    #[tokio::test]
+    async fn removing_the_open_note_keeps_an_ask_thread() {
+        let (mut screen, vault, tx, mut rx, _dir) = screen_on_note().await;
+        screen.panels.ask_mut().thread_mut().ask("why?".into());
+        while rx.try_recv().is_ok() {}
+        let note = VaultPath::new("n.md");
+        vault.delete_note(&note).await.unwrap();
+        screen.on_entry_op(note.clone(), &tx).await;
+        let mut browsed = false;
+        while let Ok(m) = rx.try_recv() {
+            browsed |= matches!(m, AppMessage::OpenScreen(ScreenEvent::OpenBrowse(..)));
+        }
+        assert!(!browsed, "the screen stays");
+        assert_eq!(screen.panels.ask().thread().turns().len(), 1);
+        let editor = screen.panels.editor().unwrap();
+        assert_eq!(editor.text().to_string(), "");
+        assert!(!editor.is_dirty());
+        assert!(!vault.exists(&note).await, "nothing recreates the note");
+    }
+
+    /// Without an Ask thread, the open note removed still goes to Browse.
+    #[tokio::test]
+    async fn removing_the_open_note_without_ask_turns_browses() {
+        let (mut screen, vault, tx, mut rx, _dir) = screen_on_note().await;
+        while rx.try_recv().is_ok() {}
+        let note = VaultPath::new("n.md");
+        vault.delete_note(&note).await.unwrap();
+        screen.on_entry_op(note, &tx).await;
+        let mut browsed = false;
+        while let Ok(m) = rx.try_recv() {
+            browsed |= matches!(m, AppMessage::OpenScreen(ScreenEvent::OpenBrowse(..)));
+        }
+        assert!(browsed);
     }
 
     async fn next_wiki_setup(

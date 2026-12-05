@@ -116,7 +116,7 @@ fn parse_proposal(args: &Value) -> Result<Proposal, String> {
             }
         }
     }
-    let proposal: Proposal = serde_json::from_value(args.clone()).map_err(|e| {
+    let mut proposal: Proposal = serde_json::from_value(args.clone()).map_err(|e| {
         // Serde does not name the field of a wrong type inside a tagged enum,
         // so a non-string argument is named here.
         match args.as_object().and_then(|m| {
@@ -129,6 +129,14 @@ fn parse_proposal(args: &Value) -> Result<Proposal, String> {
             _ => e.to_string(),
         }
     })?;
+    // An empty optional value is no value, so the required check below
+    // does not see it: the `source` of a create, the `date` of a journal
+    // entry. A required `source` (of a cite) stays refused.
+    match &mut proposal {
+        Proposal::CreateNote { source, .. } => drop_blank(source),
+        Proposal::JournalAppend { date, .. } => drop_blank(date),
+        _ => {}
+    }
     // `new` of a revise may be empty: an empty `new` deletes the text. A
     // missing `expected_hash` gets its own message from the runner, which
     // says where the hash comes from. An empty `zone` hint is no hint.
@@ -142,6 +150,13 @@ fn parse_proposal(args: &Value) -> Result<Proposal, String> {
         }
     }
     Ok(proposal)
+}
+
+/// Sets `value` to `None` when it holds only white space.
+fn drop_blank(value: &mut Option<String>) {
+    if value.as_deref().is_some_and(|v| v.trim().is_empty()) {
+        *value = None;
+    }
 }
 
 fn card_arg(args: &Value) -> Result<Card, String> {
@@ -228,4 +243,47 @@ pub fn check_queries(queries: &[String]) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn propose(args: Value) -> Result<Proposal, String> {
+        match parse_call(PROPOSE_TOOL, &args)? {
+            ToolCall::Propose(p) => Ok(p),
+            other => panic!("not a proposal: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_empty_source_or_date_counts_as_absent() {
+        let create = propose(json!({
+            "kind": "create_note", "path": "a", "text": "x", "source": " ",
+        }))
+        .unwrap();
+        assert!(
+            matches!(create, Proposal::CreateNote { source: None, .. }),
+            "{create:?}"
+        );
+        let journal = propose(json!({
+            "kind": "journal_append", "date": "", "text": "x",
+        }))
+        .unwrap();
+        assert!(
+            matches!(journal, Proposal::JournalAppend { date: None, .. }),
+            "{journal:?}"
+        );
+    }
+
+    #[test]
+    fn an_empty_required_source_is_still_refused() {
+        let err = propose(json!({
+            "kind": "cite_source", "path": "wiki/a", "source": "",
+        }))
+        .unwrap_err();
+        assert!(err.contains("argument `source` is required"), "{err}");
+    }
 }

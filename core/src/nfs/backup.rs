@@ -42,6 +42,11 @@ impl BackupLog {
             .collect()
     }
 
+    /// The backups written so far, oldest first, leaving the list as it is.
+    pub(crate) fn refs(&self) -> Vec<BackupRef> {
+        self.0.lock().expect("backup log poisoned").clone()
+    }
+
     /// Empties the list and gives what it held, oldest first.
     pub(crate) fn take(&self) -> Vec<BackupRef> {
         std::mem::take(&mut *self.0.lock().expect("backup log poisoned"))

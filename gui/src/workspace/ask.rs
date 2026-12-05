@@ -1477,9 +1477,12 @@ impl AskView {
         cx.notify();
     }
 
-    /// Undo the group of turn `id`, the last confirmed one.
+    /// Undo the group of turn `id`, the last confirmed one. While Ask is
+    /// busy it says so, as New does.
     fn undo_card(&mut self, id: u64, cx: &mut Context<Self>) {
-        self.session.undo(id, &self.tx);
+        if let Err(busy) = self.session.undo(id, &self.tx) {
+            cx.emit(AskEvent::Notice(busy.to_string()));
+        }
         cx.notify();
     }
 

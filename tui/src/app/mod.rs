@@ -133,6 +133,10 @@ pub async fn run_tui(config_path: Option<PathBuf>) -> Result<()> {
     // Resolved after `enter`: whether the kitty flags went out is half of the
     // answer, and only the live session knows it.
     let ctrl_h = ctrl_h::CtrlHPolicy::resolve(ctrl_h_setting, session.keyboard_enhanced());
+    crate::keys::reachability::TerminalKeys::set_session_enhanced(
+        crate::keys::reachability::TerminalKeys::detected(session.keyboard_enhanced(), false)
+            .enhanced,
+    );
     let mut events = EventHandler::new(ctrl_h);
     app.parked_flashes.extend(unreachable_binding_notice(
         &app,

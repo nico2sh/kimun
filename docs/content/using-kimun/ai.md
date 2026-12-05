@@ -58,7 +58,7 @@ With an answer selected, press `y` to copy it, `e` to save it as a new note, or 
 
 ### Write on more than one line
 
-`Enter` sends the question. To start a new line in the question, press `Shift+Enter`. Some terminals do not report `Shift+Enter`. In the terminal app, `Alt+Enter` also starts a new line. The question box grows to six lines. After six lines, it scrolls.
+`Enter` sends the question. To start a new line in the question, press `Shift+Enter`. Some terminals do not report `Shift+Enter`. In the terminal app, `Alt+Enter` also starts a new line. A terminal without the kitty keyboard protocol, such as GNOME Terminal, Terminal.app or tmux, sends the question on `Shift+Enter`, so use `Alt+Enter` there. The question box grows to six lines. After six lines, it scrolls.
 
 ### Paste text into a question
 

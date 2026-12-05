@@ -1704,7 +1704,11 @@ mod tests {
         // The follow-up reads the copy, like `ingest <path>`.
         loop {
             match rx.recv().await {
-                Some(AppMessage::Ask(AskData::AnswerReady { turn_id, .. })) if turn_id != id => {
+                Some(AppMessage::Ask(data @ AskData::AnswerReady { turn_id, .. }))
+                    if turn_id != id =>
+                {
+                    // Undo waits for the follow-up to answer.
+                    let _ = s.on_data(data, &tx);
                     break;
                 }
                 Some(_) => {}
@@ -1718,7 +1722,7 @@ mod tests {
 
         // The card recorded the copy: its undo removes the copy only.
         assert!(s.thread().can_undo(id));
-        s.undo(id, &tx);
+        s.undo(id, &tx).unwrap();
         loop {
             match rx.recv().await {
                 Some(AppMessage::Ask(AskData::UndoDone { result, .. })) => {
