@@ -1,9 +1,13 @@
 //! A note action the model proposes during an agentic ask. The agent never
 //! runs it: the proposals go to the Ask view, which asks the user and applies
 //! them through core. The action cards hold these proposals as they are.
+//!
+//! [`to_vault_action`] is the one parse of a proposal into core's
+//! [`VaultAction`]: the propose call checks a proposal with it
+//! ([`Proposal::problem`]), and the card builder converts with it.
 
-use kimun_core::Zone;
 use kimun_core::nfs::VaultPath;
+use kimun_core::{RegroupFolder, RegroupParent, RegroupPlan, VaultAction, Zone};
 use serde::{Deserialize, Serialize};
 
 /// Most proposals one answer carries. The rest are dropped.
@@ -20,8 +24,9 @@ pub enum Proposal {
     /// `checked_for_duplicates` is never sent by the model (serde skips it):
     /// the runner sets it when it queues the create: a search for the source
     /// ran earlier in the turn, or the check does not apply (no source, a
-    /// wiki page, an ingest or a lint run). `filter` drops a create with a
-    /// source that is not marked (spec Q9).
+    /// wiki page, an ingest or a lint run). The runner refuses a create from
+    /// a source with no search (spec Q9); `filter` only debug-checks the
+    /// mark.
     CreateNote {
         path: String,
         text: String,
@@ -85,7 +90,7 @@ pub enum Proposal {
         text: String,
     },
     /// Replaces the whole text of a note the model read. `expected_hash` is
-    /// the `hash:` line of that read; without one, `filter` drops the
+    /// the `hash:` line of that read; without one, the runner refuses the
     /// proposal.
     OverwriteNote {
         path: String,
@@ -268,6 +273,31 @@ impl Proposal {
             } if !source.trim().is_empty()
         )
     }
+
+    /// Why the propose call must refuse this proposal, as a reason the model
+    /// can act on in the same turn: a path that does not parse, an empty
+    /// `old` or text ([`to_vault_action`]), or a path the action changes
+    /// inside `sources_folder`, where nothing is ever edited. `None` when it
+    /// can be queued. An ingest only reads its note, so a source may be
+    /// ingested.
+    pub fn problem(&self, sources_folder: Option<&str>) -> Option<String> {
+        let parsed = match self {
+            Proposal::IngestNote { path } => parse_note_path(path).map(drop),
+            _ => to_vault_action(self.clone()).map(drop),
+        };
+        if let Err(reason) = parsed {
+            return Some(reason);
+        }
+        let folder = sources_folder?;
+        self.paths()
+            .into_iter()
+            .find(|path| inside(path, folder))
+            .map(|path| {
+                format!(
+                    "`{path}` is inside the sources folder, and sources are never edited: nothing was queued. Propose the change on a note outside it."
+                )
+            })
+    }
 }
 
 /// The zone a `zone` hint of a create or an append names: `wiki` or
@@ -289,6 +319,172 @@ fn inside(path: &str, folder: &str) -> bool {
         return false;
     }
     folder.is_ancestor_of(&VaultPath::new(path.trim()).flatten())
+}
+
+/// A note path from the model's raw string, or why it is not usable: empty,
+/// or not valid on every supported filesystem (checked before
+/// `note_path_from`, which would silently repair it). A missing note
+/// extension is added.
+pub fn parse_note_path(s: &str) -> Result<VaultPath, String> {
+    let bad = || format!("the path `{s}` does not parse: pass a vault path such as notes/idea.md");
+    // The same checks as a folder: a path that climbs out of its folder is
+    // not a note the model may name.
+    folder_path(s).map_err(|_| bad())?;
+    let p = VaultPath::note_path_from(s);
+    p.ensure_note().map(|()| p).map_err(|_| bad())
+}
+
+/// A folder path from the model's raw string: valid, not the root, and with
+/// no `..` in it. A note extension is not added.
+fn folder_path(s: &str) -> Result<VaultPath, String> {
+    let bad =
+        || format!("the folder `{s}` does not parse: pass a vault folder such as wiki/topics");
+    if s.trim().is_empty() || !VaultPath::is_valid(s) {
+        return Err(bad());
+    }
+    let p = VaultPath::new(s);
+    if p.is_root_or_empty() || p.flatten() != p {
+        return Err(bad());
+    }
+    Ok(p)
+}
+
+/// The plan of a regroup proposal, or why it has none: no folder, or a path
+/// that does not parse.
+fn regroup_plan(
+    folders: Vec<RegroupFolderWire>,
+    parent: Option<RegroupParentWire>,
+) -> Result<RegroupPlan, String> {
+    if folders.is_empty() {
+        return Err("the regroup has no folder: pass at least one folder with its pages".into());
+    }
+    let folders = folders
+        .into_iter()
+        .map(|f| {
+            Ok(RegroupFolder {
+                folder: folder_path(&f.folder)?,
+                description: f.description,
+                pages: f
+                    .pages
+                    .iter()
+                    .map(|p| parse_note_path(p))
+                    .collect::<Result<_, _>>()?,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    let parent = match parent {
+        Some(p) => Some(RegroupParent {
+            group_page: parse_note_path(&p.group_page)?,
+            description: p.description,
+        }),
+        None => None,
+    };
+    Ok(RegroupPlan { folders, parent })
+}
+
+/// The reason for a text that must not be empty.
+fn empty_text() -> String {
+    "the text is empty: pass the text to write".to_string()
+}
+
+/// The vault action a proposal asks for, or why it is none, as a short
+/// reason the model can act on: a path that does not parse, an empty `old`,
+/// an empty text, or a regroup with no folder. The propose call refuses a
+/// proposal this rejects ([`Proposal::problem`]), so the card builder, which
+/// converts with this same function, never meets one. An `ingest_note` is
+/// no vault action: the app runs it as its own step.
+pub fn to_vault_action(p: Proposal) -> Result<VaultAction, String> {
+    Ok(match p {
+        Proposal::CreateNote {
+            path, text, source, ..
+        } => VaultAction::CreateNote {
+            path: parse_note_path(&path)?,
+            text,
+            // A blank source names nothing.
+            source: source.filter(|s| !s.trim().is_empty()),
+        },
+        Proposal::AppendNote { path, text, .. } => VaultAction::AppendNote {
+            path: parse_note_path(&path)?,
+            text,
+        },
+        Proposal::RenameNote { from, to } => VaultAction::RenameNote {
+            from: parse_note_path(&from)?,
+            to: parse_note_path(&to)?,
+        },
+        Proposal::SetProperty { path, key, value } => VaultAction::SetProperty {
+            path: parse_note_path(&path)?,
+            key,
+            value,
+        },
+        Proposal::AddToList { path, key, item } => VaultAction::AddToList {
+            path: parse_note_path(&path)?,
+            key,
+            item,
+        },
+        Proposal::RemoveProperty { path, key } => VaultAction::RemoveProperty {
+            path: parse_note_path(&path)?,
+            key,
+        },
+        Proposal::ReviseNote { path, old, new } => {
+            // An empty `old` matches everywhere, so it is no edit to confirm.
+            if old.is_empty() {
+                return Err("`old` is empty: pass the text to replace".into());
+            }
+            VaultAction::ReviseNote {
+                path: parse_note_path(&path)?,
+                old,
+                new,
+            }
+        }
+        Proposal::StampSources => VaultAction::StampSources,
+        Proposal::Regroup { folders, parent } => {
+            VaultAction::Regroup(regroup_plan(folders, parent)?)
+        }
+        Proposal::CiteSource { path, source } => VaultAction::CiteSource {
+            page: parse_note_path(&path)?,
+            source: parse_note_path(&source)?,
+        },
+        // An empty entry is no change to confirm, and core refuses it.
+        Proposal::AddLogEntry { text } => {
+            if text.trim().is_empty() {
+                return Err(empty_text());
+            }
+            VaultAction::AddLogEntry { text }
+        }
+        // Core refuses an empty overwrite: it would wipe the note.
+        Proposal::OverwriteNote {
+            path,
+            text,
+            expected_hash,
+        } => {
+            if text.trim().is_empty() {
+                return Err(empty_text());
+            }
+            // Ask always pins the read: the runner refuses a proposal with
+            // no hash.
+            VaultAction::OverwriteNote {
+                path: parse_note_path(&path)?,
+                text,
+                expected_hash: Some(expected_hash),
+            }
+        }
+        Proposal::DeleteNote {
+            path,
+            expected_hash,
+        } => VaultAction::DeleteNote {
+            path: parse_note_path(&path)?,
+            expected_hash: Some(expected_hash),
+        },
+        Proposal::JournalAppend { date, text } => {
+            if text.trim().is_empty() {
+                return Err(empty_text());
+            }
+            VaultAction::JournalAppend { date, text }
+        }
+        Proposal::IngestNote { .. } => {
+            return Err("ingest_note is no vault action: the app runs it as its own step".into());
+        }
+    })
 }
 
 impl Proposal {
@@ -361,26 +557,30 @@ fn by_kind(proposals: Vec<Proposal>) -> Vec<Proposal> {
     sorted
 }
 
-/// Sorts the actions by kind (`by_kind`), drops the proposals that touch the
-/// sources folder, the overwrites and deletes with no hash of the text the
-/// model read, and the creates from a source with no duplicate check, then keeps at most [`MAX_PROPOSALS`], in order, so the cap
-/// cuts the log entries and the revises first. Returns the kept list and how many were dropped.
+/// Sorts the actions by kind (`by_kind`), then keeps at most
+/// [`MAX_PROPOSALS`], in order, so the cap cuts the log entries and the
+/// revises first. Returns the kept list and how many were dropped.
 ///
 /// An ingest stands alone. An ingest run takes one source at a time, so only
 /// the first `ingest_note` of an answer stays. Its card is the first step of
 /// a run whose follow-up turn proposes the wiki changes, so a group never
 /// mixes it with other changes: when the answer holds one, every other
 /// proposal is dropped. All of these count in the dropped total.
-pub fn filter(proposals: Vec<Proposal>, sources_folder: Option<&str>) -> (Vec<Proposal>, usize) {
+///
+/// A wrong proposal (a path that does not parse or lies in the sources
+/// folder, a missing hash, a create from a source with no search) never gets
+/// here: the propose call refuses it, so the model can fix the call
+/// ([`Proposal::problem`] and the runner's own checks). The hash and the
+/// duplicate mark are debug-checked as a backstop.
+pub fn filter(proposals: Vec<Proposal>) -> (Vec<Proposal>, usize) {
     let total = proposals.len();
-    let mut kept: Vec<Proposal> = by_kind(proposals)
-        .into_iter()
-        .filter(|p| !p.lacks_hash() && !p.lacks_duplicate_check())
-        .filter(|p| match sources_folder {
-            Some(folder) => !p.paths().into_iter().any(|path| inside(path, folder)),
-            None => true,
-        })
-        .collect();
+    debug_assert!(
+        proposals
+            .iter()
+            .all(|p| !p.lacks_hash() && !p.lacks_duplicate_check()),
+        "the propose call refuses a proposal with no hash or no duplicate check"
+    );
+    let mut kept = by_kind(proposals);
     // `by_kind` keeps the model's order inside a rank, so this is the first
     // ingest the model proposed.
     if let Some(first) = kept
@@ -491,11 +691,10 @@ mod tests {
     }
 
     /// The model cannot mark a create as checked for duplicates: serde
-    /// skips the field both ways. Without the runner's mark, the filter
-    /// drops a create from a source and counts it; a create with no source
-    /// stays.
+    /// skips the field both ways. Only a create from a source lacks the
+    /// runner's mark; a create with no source never does.
     #[test]
-    fn the_filter_drops_a_create_from_a_source_that_the_runner_did_not_mark() {
+    fn only_the_runner_marks_a_create_from_a_source_as_checked() {
         let p: Proposal = serde_json::from_str(
             r#"{"kind": "create_note", "path": "a", "text": "t", "source": "pasted", "checked_for_duplicates": true}"#,
         )
@@ -511,9 +710,8 @@ mod tests {
         {
             *checked_for_duplicates = true;
         }
-        let (kept, dropped) = filter(vec![p, marked.clone(), create("b")], None);
-        assert_eq!(dropped, 1);
-        assert_eq!(kept, vec![marked, create("b")]);
+        assert!(!marked.lacks_duplicate_check());
+        assert!(!create("b").lacks_duplicate_check());
     }
 
     /// One proposal of `kind`, parsed from its wire form.
@@ -560,45 +758,46 @@ mod tests {
     const HASH: &str = "0123456789abcdef";
 
     #[test]
-    fn an_overwrite_or_a_delete_without_a_hash_is_dropped_and_counted() {
+    fn an_overwrite_or_a_delete_lacks_a_hash_unless_it_has_sixteen_hex_digits() {
         let missing: Vec<Proposal> = serde_json::from_str(
             r#"[{"kind": "overwrite_note", "path": "a.md", "text": "t"},
                 {"kind": "delete_note", "path": "b.md"}]"#,
         )
         .unwrap();
-        let (kept, dropped) = filter(missing, None);
-        assert!(kept.is_empty(), "{kept:?}");
-        assert_eq!(dropped, 2);
-        // A hash that is not the 16 hex digits of a read is dropped too.
-        let (kept, dropped) = filter(
-            vec![
-                overwrite("a.md", "abc"),
-                delete("b.md", "not a hash at all"),
-            ],
-            None,
-        );
-        assert!(kept.is_empty());
-        assert_eq!(dropped, 2);
-        let (kept, dropped) = filter(vec![overwrite("a.md", HASH), delete("b.md", HASH)], None);
-        assert_eq!((kept.len(), dropped), (2, 0));
+        // A hash that is not the 16 hex digits of a read counts as missing.
+        let bad = [
+            overwrite("a.md", "abc"),
+            delete("b.md", "not a hash at all"),
+        ];
+        for p in missing.iter().chain(&bad) {
+            assert!(p.lacks_hash(), "{p:?}");
+        }
+        assert!(!overwrite("a.md", HASH).lacks_hash());
+        assert!(!delete("b.md", HASH).lacks_hash());
+    }
+
+    /// Whether the propose call refuses `p` for its place in the folder
+    /// `sources`, and only for that.
+    fn refused_in_sources(p: &Proposal, sources: &str) -> bool {
+        assert_eq!(p.problem(None), None, "{p:?} parses");
+        p.problem(Some(sources))
+            .is_some_and(|reason| reason.contains("inside the sources folder"))
     }
 
     #[test]
-    fn a_delete_or_an_overwrite_in_the_sources_folder_is_dropped() {
+    fn a_delete_or_an_overwrite_in_the_sources_folder_is_refused() {
         for p in [
             overwrite("sources/a.md", HASH),
             delete("sources/a.md", HASH),
         ] {
-            let (kept, dropped) = filter(vec![p.clone()], Some("sources"));
-            assert!(kept.is_empty(), "{p:?}");
-            assert_eq!(dropped, 1);
+            assert!(refused_in_sources(&p, "sources"), "{p:?}");
         }
     }
 
     #[test]
     fn a_create_stays_after_a_delete_of_the_same_path() {
         let d = delete("a.md", HASH);
-        let (kept, _) = filter(vec![d.clone(), create("a.md")], None);
+        let (kept, _) = filter(vec![d.clone(), create("a.md")]);
         assert_eq!(kept, vec![d, create("a.md")]);
     }
 
@@ -608,25 +807,94 @@ mod tests {
 
     #[test]
     fn an_ingest_stands_alone_and_the_rest_is_dropped_and_counted() {
-        let (kept, dropped) = filter(
-            vec![
-                append("b.md"),
-                ingest("notes/a.md"),
-                ingest("notes/c.md"),
-                create("wiki/a.md"),
-            ],
-            Some("wiki/sources"),
-        );
+        let (kept, dropped) = filter(vec![
+            append("b.md"),
+            ingest("notes/a.md"),
+            ingest("notes/c.md"),
+            create("wiki/a.md"),
+        ]);
         assert_eq!(kept, vec![ingest("notes/a.md")]);
         assert_eq!(dropped, 3);
     }
 
     /// An ingest reads its note: a note inside the sources folder is no
-    /// write there, so the sources filter keeps it.
+    /// write there, so the propose call takes it.
     #[test]
-    fn the_sources_filter_keeps_an_ingest_of_a_source() {
-        let (kept, dropped) = filter(vec![ingest("wiki/sources/a.md")], Some("wiki/sources"));
-        assert_eq!((kept, dropped), (vec![ingest("wiki/sources/a.md")], 0));
+    fn an_ingest_of_a_source_is_not_refused() {
+        assert_eq!(
+            ingest("wiki/sources/a.md").problem(Some("wiki/sources")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_path_that_does_not_parse_is_refused_with_a_reason() {
+        for p in [
+            create("bad?name"),
+            ingest("bad?name"),
+            Proposal::RenameNote {
+                from: "a.md".into(),
+                to: "a/../../b.md".into(),
+            },
+            cite("wiki/a.md", ""),
+            regroup("wiki/a", &["wiki/bad?.md"], None),
+        ] {
+            let reason = p.problem(None).unwrap_or_default();
+            assert!(reason.contains("does not parse"), "{p:?}: {reason}");
+        }
+        let reason = regroup("wiki/../a", &["wiki/x.md"], None)
+            .problem(None)
+            .unwrap_or_default();
+        assert!(
+            reason.contains("the folder `wiki/../a` does not parse"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn an_empty_old_an_empty_text_or_a_regroup_with_no_folder_is_refused() {
+        let empty_old = Proposal::ReviseNote {
+            path: "a.md".into(),
+            old: String::new(),
+            new: "b".into(),
+        };
+        assert_eq!(
+            empty_old.problem(None).as_deref(),
+            Some("`old` is empty: pass the text to replace")
+        );
+        for p in [
+            log_entry(" "),
+            Proposal::OverwriteNote {
+                path: "a.md".into(),
+                text: "\n".into(),
+                expected_hash: HASH.into(),
+            },
+            Proposal::JournalAppend {
+                date: None,
+                text: String::new(),
+            },
+        ] {
+            let reason = p.problem(None).unwrap_or_default();
+            assert!(reason.contains("the text is empty"), "{p:?}: {reason}");
+        }
+        let none = Proposal::Regroup {
+            folders: Vec::new(),
+            parent: None,
+        };
+        assert!(none.problem(None).is_some_and(|r| r.contains("no folder")));
+    }
+
+    #[test]
+    fn the_card_converts_with_the_same_parse() {
+        assert_eq!(
+            to_vault_action(create("notes/idea")),
+            Ok(VaultAction::CreateNote {
+                path: VaultPath::note_path_from("notes/idea"),
+                text: "t".into(),
+                source: None,
+            })
+        );
+        assert!(to_vault_action(ingest("notes/a.md")).is_err());
     }
 
     #[test]
@@ -649,8 +917,9 @@ mod tests {
                 },
             ]
         );
-        let (_, dropped) = filter(parsed, Some("sources"));
-        assert_eq!(dropped, 0);
+        for p in &parsed {
+            assert_eq!(p.problem(Some("sources")), None, "{p:?}");
+        }
     }
 
     #[test]
@@ -689,26 +958,26 @@ mod tests {
     fn a_create_moves_before_an_earlier_append_to_the_same_note() {
         // The model's first create call can be rejected, so its retry arrives
         // after the append. The append would fail on a note that does not exist.
-        let (kept, dropped) = filter(vec![append("test.md"), create("test.md")], None);
+        let (kept, dropped) = filter(vec![append("test.md"), create("test.md")]);
         assert_eq!(kept, vec![create("test.md"), append("test.md")]);
         assert_eq!(dropped, 0);
     }
 
     #[test]
     fn a_create_moves_before_the_first_earlier_action_on_its_note() {
-        let (kept, _) = filter(vec![set("a.md"), append("a.md"), create("a.md")], None);
+        let (kept, _) = filter(vec![set("a.md"), append("a.md"), create("a.md")]);
         assert_eq!(kept, vec![create("a.md"), set("a.md"), append("a.md")]);
     }
 
     #[test]
     fn the_match_ignores_case_a_leading_slash_and_the_extension() {
-        let (kept, _) = filter(vec![append("/Notes/A.md"), create("notes/a")], None);
+        let (kept, _) = filter(vec![append("/Notes/A.md"), create("notes/a")]);
         assert_eq!(kept, vec![create("notes/a"), append("/Notes/A.md")]);
     }
 
     #[test]
     fn a_create_moves_before_actions_on_other_notes() {
-        let (kept, _) = filter(vec![append("b.md"), create("a.md"), append("a.md")], None);
+        let (kept, _) = filter(vec![append("b.md"), create("a.md"), append("a.md")]);
         assert_eq!(kept, vec![create("a.md"), append("b.md"), append("a.md")]);
     }
 
@@ -719,7 +988,7 @@ mod tests {
             from: "a.md".into(),
             to: "b.md".into(),
         };
-        let (kept, _) = filter(vec![rename.clone(), create("a.md")], None);
+        let (kept, _) = filter(vec![rename.clone(), create("a.md")]);
         assert_eq!(kept, vec![rename, create("a.md")]);
     }
 
@@ -727,36 +996,33 @@ mod tests {
     fn the_order_is_fixed_before_the_cap_cuts_the_list() {
         let mut list: Vec<Proposal> = (0..MAX_PROPOSALS).map(|_| append("x.md")).collect();
         list.push(create("x.md"));
-        let (kept, dropped) = filter(list, None);
+        let (kept, dropped) = filter(list);
         assert_eq!(kept.len(), MAX_PROPOSALS);
         assert_eq!(kept[0], create("x.md"), "the create survives the cap");
         assert_eq!(dropped, 1);
         // A revise sorts last, so the cap cuts it and keeps the safe actions.
         let mut list = vec![revise("x.md")];
         list.extend((0..MAX_PROPOSALS).map(|_| append("x.md")));
-        let (kept, dropped) = filter(list, None);
+        let (kept, dropped) = filter(list);
         assert_eq!(kept.len(), MAX_PROPOSALS);
         assert!(!kept.contains(&revise("x.md")), "the revise is cut");
         assert_eq!(dropped, 1);
     }
 
-    /// The folder and the paths are flattened before they are compared:
-    /// `./sources/` is the sources folder, and `wiki/../sources/x.md` is
-    /// inside it.
+    /// The folder is flattened before the paths are compared: `./sources/`
+    /// is the sources folder. A path with `..` in it does not parse, so it is
+    /// refused before the folder check.
     #[test]
-    fn filter_flattens_the_folder_and_the_paths() {
-        let (kept, dropped) = filter(vec![create("wiki/../sources/x.md")], Some("sources"));
-        assert!(kept.is_empty());
-        assert_eq!(dropped, 1);
-        let (kept, dropped) = filter(vec![create("sources/x.md")], Some("./sources/"));
-        assert!(kept.is_empty());
-        assert_eq!(dropped, 1);
-        let (kept, _) = filter(vec![create("sources/../wiki/x.md")], Some("sources"));
-        assert_eq!(kept.len(), 1, "a path that leaves the folder stays");
+    fn the_sources_check_flattens_the_folder_and_a_path_with_dots_does_not_parse() {
+        assert!(refused_in_sources(&create("sources/x.md"), "./sources/"));
+        for path in ["wiki/../sources/x.md", "sources/../wiki/x.md"] {
+            let reason = create(path).problem(Some("sources")).unwrap_or_default();
+            assert!(reason.contains("does not parse"), "{path}: {reason}");
+        }
     }
 
     #[test]
-    fn filter_drops_a_path_inside_the_sources_folder() {
+    fn a_path_inside_the_sources_folder_is_refused() {
         let inside_all = vec![
             create("Sources/a.md"),
             Proposal::AppendNote {
@@ -783,39 +1049,31 @@ mod tests {
             },
         ];
         for p in inside_all {
-            let (kept, dropped) = filter(vec![p.clone()], Some("sources/"));
-            assert!(kept.is_empty(), "{p:?}");
-            assert_eq!(dropped, 1, "{p:?}");
+            assert!(refused_in_sources(&p, "sources/"), "{p:?}");
         }
     }
 
     #[test]
-    fn filter_keeps_a_sibling_folder_and_no_folder() {
-        let p = vec![create("sources-old/a.md"), create("sources.md")];
-        let (kept, dropped) = filter(p.clone(), Some("sources"));
-        assert_eq!((kept.len(), dropped), (2, 0));
-        let (kept, dropped) = filter(vec![create("sources/a.md")], None);
-        assert_eq!((kept.len(), dropped), (1, 0));
+    fn a_sibling_folder_or_no_folder_is_not_refused() {
+        for p in [create("sources-old/a.md"), create("sources.md")] {
+            assert_eq!(p.problem(Some("sources")), None, "{p:?}");
+        }
+        assert_eq!(create("sources/a.md").problem(None), None);
     }
 
     #[test]
     fn filter_keeps_at_most_fifteen() {
         let p: Vec<Proposal> = (0..20).map(|i| create(&format!("n{i}.md"))).collect();
-        let (kept, dropped) = filter(p, None);
+        let (kept, dropped) = filter(p);
         assert_eq!((kept.len(), dropped), (15, 5));
     }
 
     #[test]
     fn filter_keeps_the_order() {
-        let p = vec![
-            create("c.md"),
-            create("sources/x.md"),
-            create("a.md"),
-            create("b.md"),
-        ];
-        let (kept, dropped) = filter(p, Some("sources"));
-        assert_eq!(dropped, 1);
-        assert_eq!(kept, vec![create("c.md"), create("a.md"), create("b.md")]);
+        let p = vec![create("c.md"), create("a.md"), create("b.md")];
+        let (kept, dropped) = filter(p.clone());
+        assert_eq!(dropped, 0);
+        assert_eq!(kept, p);
     }
 
     fn revise(path: &str) -> Proposal {
@@ -827,15 +1085,13 @@ mod tests {
     }
 
     #[test]
-    fn filter_drops_a_revise_inside_the_sources_folder() {
-        let (kept, dropped) = filter(vec![revise("sources/a.md")], Some("sources/"));
-        assert!(kept.is_empty());
-        assert_eq!(dropped, 1);
+    fn a_revise_inside_the_sources_folder_is_refused() {
+        assert!(refused_in_sources(&revise("sources/a.md"), "sources/"));
     }
 
     #[test]
     fn a_create_moves_before_an_earlier_revise_of_the_same_page() {
-        let (kept, _) = filter(vec![revise("a.md"), create("a.md")], None);
+        let (kept, _) = filter(vec![revise("a.md"), create("a.md")]);
         assert_eq!(kept, vec![create("a.md"), revise("a.md")]);
     }
 
@@ -849,36 +1105,29 @@ mod tests {
 
     #[test]
     fn a_create_moves_before_an_earlier_add_to_list_of_the_same_page() {
-        let (kept, _) = filter(vec![add_to_list("a.md"), create("a.md")], None);
+        let (kept, _) = filter(vec![add_to_list("a.md"), create("a.md")]);
         assert_eq!(kept, vec![create("a.md"), add_to_list("a.md")]);
     }
 
     #[test]
-    fn filter_drops_an_add_to_list_inside_the_sources_folder() {
-        let (kept, dropped) = filter(vec![add_to_list("sources/a.md")], Some("sources/"));
-        assert!(kept.is_empty());
-        assert_eq!(dropped, 1);
+    fn an_add_to_list_inside_the_sources_folder_is_refused() {
+        assert!(refused_in_sources(&add_to_list("sources/a.md"), "sources/"));
     }
 
     #[test]
-    fn stamp_sources_has_no_paths_so_the_sources_filter_keeps_it() {
-        let (kept, dropped) = filter(vec![Proposal::StampSources], Some("sources/"));
-        assert_eq!(kept, vec![Proposal::StampSources]);
-        assert_eq!(dropped, 0);
+    fn stamp_sources_has_no_paths_so_the_sources_check_takes_it() {
+        assert_eq!(Proposal::StampSources.problem(Some("sources/")), None);
     }
 
     #[test]
     fn a_revise_moves_behind_an_append_an_add_and_a_set() {
-        let (kept, _) = filter(
-            vec![
-                revise("a.md"),
-                append("b.md"),
-                revise("c.md"),
-                add_to_list("d.md"),
-                set("e.md"),
-            ],
-            None,
-        );
+        let (kept, _) = filter(vec![
+            revise("a.md"),
+            append("b.md"),
+            revise("c.md"),
+            add_to_list("d.md"),
+            set("e.md"),
+        ]);
         assert_eq!(
             kept,
             vec![
@@ -893,15 +1142,12 @@ mod tests {
 
     #[test]
     fn actions_of_the_same_rank_keep_their_order() {
-        let (kept, _) = filter(
-            vec![
-                set("c.md"),
-                append("a.md"),
-                add_to_list("b.md"),
-                set("a.md"),
-            ],
-            None,
-        );
+        let (kept, _) = filter(vec![
+            set("c.md"),
+            append("a.md"),
+            add_to_list("b.md"),
+            set("a.md"),
+        ]);
         assert_eq!(
             kept,
             vec![
@@ -919,16 +1165,13 @@ mod tests {
             from: "a.md".into(),
             to: "b.md".into(),
         };
-        let (kept, _) = filter(
-            vec![
-                revise("x.md"),
-                create("y.md"),
-                rename.clone(),
-                revise("p.md"),
-                create("q.md"),
-            ],
-            None,
-        );
+        let (kept, _) = filter(vec![
+            revise("x.md"),
+            create("y.md"),
+            rename.clone(),
+            revise("p.md"),
+            create("q.md"),
+        ]);
         assert_eq!(
             kept,
             vec![
@@ -943,10 +1186,7 @@ mod tests {
 
     #[test]
     fn stamp_sources_sorts_with_the_middle_rank() {
-        let (kept, _) = filter(
-            vec![revise("a.md"), Proposal::StampSources, create("b.md")],
-            None,
-        );
+        let (kept, _) = filter(vec![revise("a.md"), Proposal::StampSources, create("b.md")]);
         assert_eq!(
             kept,
             vec![create("b.md"), Proposal::StampSources, revise("a.md")]
@@ -975,26 +1215,23 @@ mod tests {
             &["wiki/x.md", "wiki/y.md"],
             Some("wiki/a.md"),
         ));
-        let (kept, dropped) = filter(list, None);
+        let (kept, dropped) = filter(list);
         assert_eq!((kept.len(), dropped), (15, 0));
     }
 
     #[test]
-    fn a_regroup_into_the_sources_folder_is_dropped() {
+    fn a_regroup_into_the_sources_folder_is_refused() {
         for p in [
             regroup("sources/a", &["wiki/x.md"], None),
             regroup("wiki/a", &["sources/x.md"], None),
             regroup("wiki/a", &["wiki/x.md"], Some("sources/a.md")),
         ] {
-            let (kept, dropped) = filter(vec![p.clone()], Some("sources"));
-            assert!(kept.is_empty(), "{p:?}");
-            assert_eq!(dropped, 1);
+            assert!(refused_in_sources(&p, "sources"), "{p:?}");
         }
-        let (kept, _) = filter(
-            vec![regroup("wiki/a", &["wiki/x.md"], None)],
-            Some("sources"),
+        assert_eq!(
+            regroup("wiki/a", &["wiki/x.md"], None).problem(Some("sources")),
+            None
         );
-        assert_eq!(kept.len(), 1);
     }
 
     fn cite(path: &str, source: &str) -> Proposal {
@@ -1023,37 +1260,41 @@ mod tests {
             assert!(Proposal::KINDS.contains(&kind), "{kind}");
         }
         // The source sits in the sources folder: only the page counts.
-        let (kept, dropped) = filter(parsed, Some("wiki/sources"));
+        for p in &parsed {
+            assert_eq!(p.problem(Some("wiki/sources")), None, "{p:?}");
+        }
+        let (kept, dropped) = filter(parsed);
         assert_eq!(dropped, 0);
         assert_eq!(kept, vec![create("wiki/memory.md"), c, l]);
     }
 
     #[test]
     fn a_log_entry_runs_after_the_revises() {
-        let (kept, _) = filter(vec![log_entry("x"), revise("a.md"), append("b.md")], None);
+        let (kept, _) = filter(vec![log_entry("x"), revise("a.md"), append("b.md")]);
         assert_eq!(kept, vec![append("b.md"), revise("a.md"), log_entry("x")]);
     }
 
     #[test]
-    fn filter_drops_a_cite_source_whose_page_is_in_the_sources() {
-        let (kept, dropped) = filter(
-            vec![
-                cite("sources/a.md", "sources/b.md"),
-                cite("wiki/a.md", "sources/b.md"),
-            ],
-            Some("sources"),
+    fn a_cite_source_whose_page_is_in_the_sources_is_refused() {
+        assert!(refused_in_sources(
+            &cite("sources/a.md", "sources/b.md"),
+            "sources"
+        ));
+        assert_eq!(
+            cite("wiki/a.md", "sources/b.md").problem(Some("sources")),
+            None
         );
-        assert_eq!(dropped, 1);
-        assert_eq!(kept, vec![cite("wiki/a.md", "sources/b.md")]);
     }
 
     #[test]
     fn a_regroup_is_a_barrier_like_a_rename() {
         let r = regroup("wiki/a", &["wiki/x.md"], None);
-        let (kept, _) = filter(
-            vec![revise("a.md"), r.clone(), create("b.md"), append("c.md")],
-            None,
-        );
+        let (kept, _) = filter(vec![
+            revise("a.md"),
+            r.clone(),
+            create("b.md"),
+            append("c.md"),
+        ]);
         assert_eq!(
             kept,
             vec![revise("a.md"), r, create("b.md"), append("c.md")]

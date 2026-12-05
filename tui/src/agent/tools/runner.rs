@@ -294,6 +294,9 @@ pub struct ToolRunner<'a> {
     /// The vault has a wiki ([`Self::with_wiki`]): the kinds that need one
     /// are offered.
     wiki: bool,
+    /// The declared sources folder ([`Self::with_sources_folder`]): a
+    /// proposal that changes a note in it is refused.
+    sources_folder: Option<String>,
     stamp: CardStamp,
     /// The content hash of each note `read` served, by index path.
     read_hashes: HashMap<String, String>,
@@ -332,6 +335,7 @@ impl<'a> ToolRunner<'a> {
             write_cards,
             ingest_note: false,
             wiki: false,
+            sources_folder: None,
             stamp: CardStamp {
                 model: String::new(),
                 generated_by: "kimun".to_string(),
@@ -365,6 +369,13 @@ impl<'a> ToolRunner<'a> {
     /// list does not offer it.
     pub fn with_wiki(mut self, wiki: bool) -> Self {
         self.wiki = wiki;
+        self
+    }
+
+    /// The sources folder the wiki declares, if any. A proposal that changes
+    /// a note inside it is refused at call time: sources are never edited.
+    pub fn with_sources_folder(mut self, folder: Option<String>) -> Self {
+        self.sources_folder = folder;
         self
     }
 
@@ -523,6 +534,8 @@ impl<'a> ToolRunner<'a> {
     /// Why a proposal cannot be queued, as the error the model gets back so
     /// it can fix the call in the same turn. `None` when it can be queued.
     /// A kind that needs a wiki is refused in a vault without one.
+    /// A path that does not parse, an empty `old` or text, and a change
+    /// inside the sources folder are refused ([`Proposal::problem`]).
     /// An overwrite or a delete needs the hash line of a read; an overwrite
     /// also needs a raw read of the whole note this turn, because the
     /// normal read hides the properties and the link markup.
@@ -535,6 +548,15 @@ impl<'a> ToolRunner<'a> {
                 p.kind()
             ));
         }
+        if matches!(p, Proposal::IngestNote { .. }) && !self.ingest_note {
+            return Some(
+                "ingest_note is not available here: it is only for a question in a vault with a wiki"
+                    .to_string(),
+            );
+        }
+        if let Some(reason) = p.problem(self.sources_folder.as_deref()) {
+            return Some(reason);
+        }
         if p.lacks_hash() {
             return Some(
                 "expected_hash missing: read the note and pass the 16 hex digits of its hash line"
@@ -542,12 +564,6 @@ impl<'a> ToolRunner<'a> {
             );
         }
         if let Proposal::IngestNote { path } = p {
-            if !self.ingest_note {
-                return Some(
-                    "ingest_note is not available here: it is only for a question in a vault with a wiki"
-                        .to_string(),
-                );
-            }
             return self.find_note(path).await.err().map(|e| {
                 format!("{e}. Search for the note and pass its path as the results show it.")
             });

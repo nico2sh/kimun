@@ -58,7 +58,7 @@ The MCP write tools `create_note`, `append_note`, `overwrite_note`, `delete_note
 
 The MCP keeps its silent repair of paths. Ask keeps refusing bad paths. Only the data guards are shared.
 
-One exception needs the owner's confirmation: `create_note` into the wiki sources folder keeps a direct create. Core's create action refuses every path in the sources folder, but the wiki skill saves pasted text as a new source with `create_note`. The direct create still refuses a source that exists.
+One exception, which the owner confirmed on 2026-12-05: `create_note` into the wiki sources folder keeps a direct create. Core's create action refuses every path in the sources folder, but the wiki skill saves pasted text as a new source with `create_note`. The direct create still refuses a source that exists.
 
 Accepted changes for MCP users:
 

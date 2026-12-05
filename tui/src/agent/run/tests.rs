@@ -1159,25 +1159,89 @@ async fn proposals_over_the_cap_are_dropped() {
     assert_eq!(run.outcome.proposals_dropped, 1);
 }
 
-#[tokio::test]
-async fn a_proposal_in_the_sources_folder_is_dropped() {
+/// The model proposes `refused`, gets the error back, then retries with
+/// `good` in the next round: one card is queued and nothing is hidden.
+/// Returns the text of the first tool result.
+async fn refused_then_retried(refused: Value, good: Value, ctx: Option<&VaultContext>) -> String {
     let (_d, vault) = vault().await;
     let llm = ScriptedLlm::new(vec![
-        calls(vec![propose("p1", "/sources/a"), propose("p2", "/wiki/b")]),
+        calls(vec![call("p1", PROPOSE_TOOL, refused)]),
+        calls(vec![call("p2", PROPOSE_TOOL, good)]),
         text("done"),
     ]);
-    let ctx = wiki_context("schema");
     let run = ask_with(
         &vault,
         &llm,
         AskInput {
-            vault_context: Some(&ctx),
+            vault_context: ctx,
             ..with_actions(&[])
         },
     )
     .await;
-    assert_eq!(run.outcome.proposals.len(), 1);
-    assert_eq!(run.outcome.proposals_dropped, 1);
+    assert_eq!(llm.asks(), 0, "no fallback");
+    assert_eq!(
+        run.outcome.proposals.len(),
+        1,
+        "{:?}",
+        run.outcome.proposals
+    );
+    assert_eq!(run.outcome.proposals_dropped, 0);
+    let chats = llm.seen_chats();
+    let results = tool_results(&chats[1].messages);
+    assert!(results[0].1.starts_with("error:"), "{results:?}");
+    let second = tool_results(&chats[2].messages);
+    assert!(
+        second[1].1.contains("queued for confirmation"),
+        "{second:?}"
+    );
+    results[0].1.to_string()
+}
+
+#[tokio::test]
+async fn a_proposal_in_the_sources_folder_is_refused_and_the_model_can_retry() {
+    let ctx = wiki_context("schema");
+    let error = refused_then_retried(
+        json!({"kind": "create_note", "path": "/sources/a", "text": "body"}),
+        json!({"kind": "create_note", "path": "/wiki/b", "text": "body"}),
+        Some(&ctx),
+    )
+    .await;
+    assert!(error.contains("sources folder"), "{error}");
+}
+
+#[tokio::test]
+async fn a_proposal_whose_path_does_not_parse_is_refused_and_the_model_can_retry() {
+    let error = refused_then_retried(
+        json!({"kind": "append_note", "path": "notes/bad?.md", "text": "body"}),
+        json!({"kind": "append_note", "path": "notes/good.md", "text": "body"}),
+        None,
+    )
+    .await;
+    assert!(error.contains("does not parse"), "{error}");
+}
+
+#[tokio::test]
+async fn a_revise_with_an_empty_old_is_refused_and_the_model_can_retry() {
+    let error = refused_then_retried(
+        json!({"kind": "revise_note", "path": "ideas.md", "old": "", "new": "x"}),
+        json!({"kind": "revise_note", "path": "ideas.md", "old": "garden", "new": "yard"}),
+        None,
+    )
+    .await;
+    // The argument reader refuses a blank required string before the
+    // proposal check runs.
+    assert!(error.contains("argument `old` is required"), "{error}");
+}
+
+#[tokio::test]
+async fn an_empty_text_is_refused_and_the_model_can_retry() {
+    let error = refused_then_retried(
+        json!({"kind": "journal_append", "text": "  "}),
+        json!({"kind": "journal_append", "text": "standup moved"}),
+        None,
+    )
+    .await;
+    assert!(error.contains("argument `text` is required"), "{error}");
 }
 
 #[tokio::test]

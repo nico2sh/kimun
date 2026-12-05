@@ -267,8 +267,9 @@ impl AskEngine {
             .map(|p| with_origin(p, origin.as_deref()))
             .partition(|p| matches!(p, Proposal::IngestNote { .. }));
         let ingest_note = ingests.first().and_then(ingest_note_path);
-        // An ingest whose path does not parse counts in the hidden line, like
-        // any other proposal.
+        // The propose call refuses an ingest whose path does not parse. As a
+        // fallback, one that gets here counts in the hidden line, like any
+        // other proposal the card cannot convert.
         let unparsed = ingests.len() - usize::from(ingest_note.is_some());
         let actions = ActionGroup::from_agent_proposals(
             proposals,

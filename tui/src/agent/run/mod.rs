@@ -494,7 +494,11 @@ pub async fn run(
         specs.retain(|s| s.name != CATALOGUE_TOOL);
     }
     let closing_tools = closing_tools(&specs, !kind.is_question());
+    let sources_folder = vault_context
+        .map(|c| c.declared(WikiDeclarationKey::Sources))
+        .filter(|s| !s.is_empty());
     let mut runner = ToolRunner::new(vault, allow_actions, write_cards)
+        .with_sources_folder(sources_folder)
         .with_catalogue(catalogue.as_ref())
         .with_card_stamp(card_stamp(model))
         .with_ingest_note(ingest_note)
@@ -568,11 +572,8 @@ pub async fn run(
     // on the confirmed changes: none of them needs a citation.
     let needs_citation = kind.is_question() && !answered_from_catalogue && prior_results.is_empty();
     let text = with_notice(text, needs_citation, sources.len());
-    let sources_folder = vault_context
-        .map(|c| c.declared(WikiDeclarationKey::Sources))
-        .filter(|s| !s.is_empty());
     let queued_count = queued.len();
-    let (proposals, filtered) = proposal::filter(queued, sources_folder.as_deref());
+    let (proposals, filtered) = proposal::filter(queued);
     let proposals_dropped = filtered + refused;
     log::info!(
         "Ask answered: lint={}, ingest={}, allow_actions={allow_actions}, \

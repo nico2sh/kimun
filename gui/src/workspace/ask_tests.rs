@@ -2136,7 +2136,19 @@ fn a_confirmed_card_offers_no_switch(cx: &mut TestAppContext) {
 fn a_card_with_no_item_shows_the_hidden_count_and_only_dismiss(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let stub = Stub::proposing(vec![create("bad?name.md", "x"), create("bad*too.md", "y")]);
+    // A create from a source with no search for it is refused, and the
+    // model never retries: each refusal counts as hidden.
+    let from_source = |path: &str, source: &str| Proposal::CreateNote {
+        path: path.to_string(),
+        text: "x".to_string(),
+        zone: None,
+        source: Some(source.to_string()),
+        checked_for_duplicates: false,
+    };
+    let stub = Stub::proposing(vec![
+        from_source("a.md", "https://example.com/a"),
+        from_source("b.md", "https://example.com/b"),
+    ]);
     let (_v, s, id) = with_card(cx, &rt, stub);
     let note = label(&s, card_hidden_id(id), cx).expect("hidden count is drawn");
     assert!(note.contains("2 proposed items are hidden"), "{note}");

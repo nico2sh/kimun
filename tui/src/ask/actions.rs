@@ -5,13 +5,10 @@
 //! through core, as the actor that [`ActionGroup::generated_by`] names.
 
 use kimun_core::nfs::VaultPath;
-use kimun_core::{
-    ActionTarget, NoteVault, RegroupFolder, RegroupParent, RegroupPlan, UndoReport, VaultAction,
-    Zone,
-};
+use kimun_core::{ActionTarget, NoteVault, UndoReport, VaultAction, Zone};
 
 use super::diff::DiffLine;
-use crate::agent::proposal::{Proposal, RegroupFolderWire, RegroupParentWire, zone_hint};
+use crate::agent::proposal::{Proposal, parse_note_path, to_vault_action, zone_hint};
 use crate::agent::run::{ActionOutcome, ActionResult};
 use crate::agent::text::plural;
 use crate::logic::sort::truncate_cells;
@@ -300,7 +297,9 @@ impl ActionItem {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActionGroup {
     pub items: Vec<ActionItem>,
-    /// Proposals not shown: the agent dropped them, or their path did not parse.
+    /// Proposals not shown: the agent dropped them (over the cap, beside an
+    /// ingest, or a create refused for want of a search), or, as a fallback,
+    /// the card could not convert them.
     pub dropped: usize,
     pub state: GroupState,
     /// The actor the confirmed actions run as. Core writes it into the
@@ -313,126 +312,13 @@ pub struct ActionGroup {
     pub undo_note: Vec<String>,
 }
 
-/// A note path from the model's raw string. `None` when the raw string is not
-/// usable: empty, or not valid on every supported filesystem (checked before
-/// `note_path_from`, which would silently repair it). A missing note extension
-/// is added.
-fn path(s: &str) -> Option<VaultPath> {
-    // The same checks as a folder: a path that climbs out of its folder is
-    // not a note the model may name.
-    folder_path(s)?;
-    let p = VaultPath::note_path_from(s);
-    p.ensure_note().is_ok().then_some(p)
-}
-
-/// The vault action a proposal asks for. `None` when a path does not parse
-/// or the proposal is no change to confirm.
-fn to_vault_action(p: Proposal) -> Option<VaultAction> {
-    Some(match p {
-        Proposal::CreateNote {
-            path: p,
-            text,
-            source,
-            ..
-        } => VaultAction::CreateNote {
-            path: path(&p)?,
-            text,
-            // A blank source names nothing.
-            source: source.filter(|s| !s.trim().is_empty()),
-        },
-        Proposal::AppendNote { path: p, text, .. } => VaultAction::AppendNote {
-            path: path(&p)?,
-            text,
-        },
-        Proposal::RenameNote { from, to } => VaultAction::RenameNote {
-            from: path(&from)?,
-            to: path(&to)?,
-        },
-        Proposal::SetProperty {
-            path: p,
-            key,
-            value,
-        } => VaultAction::SetProperty {
-            path: path(&p)?,
-            key,
-            value,
-        },
-        Proposal::AddToList { path: p, key, item } => VaultAction::AddToList {
-            path: path(&p)?,
-            key,
-            item,
-        },
-        Proposal::RemoveProperty { path: p, key } => VaultAction::RemoveProperty {
-            path: path(&p)?,
-            key,
-        },
-        Proposal::ReviseNote { path: p, old, new } => {
-            // An empty `old` matches everywhere, so it is no edit to confirm.
-            if old.is_empty() {
-                return None;
-            }
-            VaultAction::ReviseNote {
-                path: path(&p)?,
-                old,
-                new,
-            }
-        }
-        Proposal::StampSources => VaultAction::StampSources,
-        Proposal::Regroup { folders, parent } => {
-            VaultAction::Regroup(regroup_plan(folders, parent)?)
-        }
-        Proposal::CiteSource { path: page, source } => VaultAction::CiteSource {
-            page: path(&page)?,
-            source: path(&source)?,
-        },
-        // An empty entry is no change to confirm, and core refuses it.
-        Proposal::AddLogEntry { text } => {
-            if text.trim().is_empty() {
-                return None;
-            }
-            VaultAction::AddLogEntry { text }
-        }
-        // Core refuses an empty overwrite: it would wipe the note.
-        Proposal::OverwriteNote {
-            path: p,
-            text,
-            expected_hash,
-        } => {
-            if text.trim().is_empty() {
-                return None;
-            }
-            // Ask always pins the read: the tool layer refuses a proposal
-            // with no hash.
-            VaultAction::OverwriteNote {
-                path: path(&p)?,
-                text,
-                expected_hash: Some(expected_hash),
-            }
-        }
-        Proposal::DeleteNote {
-            path: p,
-            expected_hash,
-        } => VaultAction::DeleteNote {
-            path: path(&p)?,
-            expected_hash: Some(expected_hash),
-        },
-        Proposal::JournalAppend { date, text } => {
-            if text.trim().is_empty() {
-                return None;
-            }
-            VaultAction::JournalAppend { date, text }
-        }
-        // No vault action: the ask job turns it into the first card of an
-        // ingest run (see [`ingest_note_path`]).
-        Proposal::IngestNote { .. } => return None,
-    })
-}
-
 /// The note of an `ingest_note` proposal, with the same path checks as every
-/// other proposal. `None` for any other kind, or a path that does not parse.
+/// other proposal ([`parse_note_path`]). `None` for any other kind, or a path
+/// that does not parse: the propose call refuses such a path, so that case
+/// is only a fallback.
 pub fn ingest_note_path(p: &Proposal) -> Option<VaultPath> {
     match p {
-        Proposal::IngestNote { path: p } => path(p),
+        Proposal::IngestNote { path } => parse_note_path(path).ok(),
         _ => None,
     }
 }
@@ -446,45 +332,6 @@ pub fn is_delete(action: &ItemAction) -> bool {
 /// The card line under a group that holds a delete the user has not ticked.
 pub const DELETE_TICK_HINT: &str =
     "A delete runs only if you tick it. Unticked deletes are skipped.";
-
-/// A folder path from the model's raw string: valid, not the root, and with no
-/// `..` in it. A note extension is not added.
-fn folder_path(s: &str) -> Option<VaultPath> {
-    if s.trim().is_empty() || !VaultPath::is_valid(s) {
-        return None;
-    }
-    let p = VaultPath::new(s);
-    (!p.is_root_or_empty() && p.flatten() == p).then_some(p)
-}
-
-/// The plan of a regroup proposal. `None` when it has no folder or any path
-/// does not parse.
-fn regroup_plan(
-    folders: Vec<RegroupFolderWire>,
-    parent: Option<RegroupParentWire>,
-) -> Option<RegroupPlan> {
-    if folders.is_empty() {
-        return None;
-    }
-    let folders = folders
-        .into_iter()
-        .map(|f| {
-            Some(RegroupFolder {
-                folder: folder_path(&f.folder)?,
-                description: f.description,
-                pages: f.pages.iter().map(|p| path(p)).collect::<Option<_>>()?,
-            })
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let parent = match parent {
-        Some(p) => Some(RegroupParent {
-            group_page: path(&p.group_page)?,
-            description: p.description,
-        }),
-        None => None,
-    };
-    Some(RegroupPlan { folders, parent })
-}
 
 /// The label of a regroup once core has counted what it does.
 fn regroup_label(preview: &kimun_core::RegroupPreview) -> String {
@@ -917,9 +764,12 @@ impl ActionGroup {
         Self::from_agent_proposals(p, dropped, agent_actor("test-model"))
     }
 
-    /// Builds the group from the proposals, run as `generated_by`. A
-    /// proposal whose path does not parse is dropped and counted. `dropped`
-    /// is `model_dropped` (what the agent dropped before) plus that count. Returns `None` only when no item
+    /// Builds the group from the proposals, run as `generated_by`, each
+    /// converted with [`to_vault_action`], the same parse the propose call
+    /// checks with. A proposal it rejects never passed that call, so the
+    /// case is a bug: as a fallback the proposal is logged, dropped and
+    /// counted. `dropped` is `model_dropped` (what the agent dropped before)
+    /// plus that count. Returns `None` only when no item
     /// is left and `dropped` is 0. With no item but `dropped > 0` the group
     /// has empty `items`, so the card can still say that N items were hidden.
     pub fn from_agent_proposals(
@@ -937,7 +787,15 @@ impl ActionGroup {
                     }
                     _ => None,
                 };
-                Some((to_vault_action(p)?, hint))
+                match to_vault_action(p) {
+                    Ok(action) => Some((action, hint)),
+                    Err(reason) => {
+                        log::warn!(
+                            "Ask card skipped a proposal the propose call let through: {reason}"
+                        );
+                        None
+                    }
+                }
             })
             .map(|(action, zone_hint)| ActionItem {
                 label: label(&action),
@@ -1250,6 +1108,7 @@ impl ActionGroup {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::proposal::{RegroupFolderWire, RegroupParentWire};
 
     fn create(path: &str) -> Proposal {
         Proposal::CreateNote {
