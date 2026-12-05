@@ -5,6 +5,7 @@ pub mod pinned_notes;
 pub mod retrieval_settings;
 pub mod saved_searches;
 pub(crate) mod synonyms;
+mod undo;
 pub mod vault_id;
 mod vault_path;
 pub mod wiki_declaration;
@@ -23,7 +24,12 @@ use super::{error::FSError, DirectoryDetails, NoteDetails};
 use crate::system::path_to_string;
 use crate::system::SystemPath;
 
-pub(crate) use backup::backup_note;
+pub use backup::BackupRef;
+pub(crate) use backup::{backup_note, BackupLog, BACKUP_RETENTION_DAYS};
+pub use undo::restore_backup;
+pub(crate) use undo::{
+    read_group_record, remove_group_record, restore_backup_saving_current, write_group_record,
+};
 pub use vault_path::{with_note_extension, VaultPath, PATH_SEPARATOR};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -687,8 +693,9 @@ impl LineEnding {
 
 /// Normalise any mixture of endings to LF — `\r\n` and a lone `\r` alike — so
 /// `LineEnding::apply` has one thing to convert from, and text editors (the
-/// frontmatter property edits) see one line break.
-pub(crate) fn to_lf(text: &str) -> String {
+/// frontmatter property edits) see one line break. Public so a frontend can
+/// normalise pasted text the same way (the Ask composer).
+pub fn to_lf(text: &str) -> String {
     if !text.contains('\r') {
         return text.to_string();
     }

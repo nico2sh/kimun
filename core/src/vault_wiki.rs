@@ -28,8 +28,8 @@ use crate::wiki::{
     OVERVIEW_SAMPLE_TITLES, SOURCE_URL,
 };
 use crate::wiki_okf::{
-    generated_node, has_uri_scheme, is_stale, okf_link_path, page_title, read_generated,
-    read_sources, resolve_resource, source_id, value_of, GeneratedAt,
+    generated_node_with_hash, has_uri_scheme, is_body_hash, is_stale, okf_link_path, page_title,
+    read_generated, read_sources, resolve_resource, source_id, value_of, GeneratedAt,
 };
 use crate::{
     Catalogue, CatalogueEntry, CatalogueGroup, CatalogueView, LinkResolution, NoteVault,
@@ -865,6 +865,31 @@ impl NoteVault {
         Ok(())
     }
 
+    /// True when the body of `path` differs from the hash its `generated`
+    /// stamp holds: someone edited the page after the last automated action.
+    /// A page with no `generated.hash`, or with one that is not valid, is
+    /// never hand-edited, so pages stamped before the hash stay unflagged.
+    pub async fn is_hand_edited(&self, path: &VaultPath) -> Result<bool, VaultError> {
+        let text = nfs::to_lf(&self.get_note_text(path).await?);
+        let props = NoteProperties::new(&text, FrontmatterFormat::Yaml);
+        let Some(node) = props.node(PROP_GENERATED) else {
+            return Ok(false);
+        };
+        let Some(hash) = read_generated(&node).ok().and_then(|g| g.hash) else {
+            return Ok(false);
+        };
+        Ok(is_body_hash(&hash) && hash != body_hash(&text))
+    }
+
+    /// Fails with [`VaultError::HandEditedPage`] when [`Self::is_hand_edited`]
+    /// is true. Guards whole-page rewrites; small revisions stay allowed.
+    pub async fn ensure_not_hand_edited(&self, path: &VaultPath) -> Result<(), VaultError> {
+        if self.is_hand_edited(path).await? {
+            return Err(VaultError::HandEditedPage { path: path.clone() });
+        }
+        Ok(())
+    }
+
     /// Sets the `generated` map of `path` to `by` and `at`, keeping the text
     /// of every other key. A note with no frontmatter gets a YAML block. A
     /// TOML block cannot hold a map, so that note is left alone with a
@@ -877,9 +902,10 @@ impl NoteVault {
     ) -> Result<(), VaultError> {
         let _guard = self.lock_note(path).await;
         let text = nfs::to_lf(&self.get_note_text(path).await?);
-        let updated = match NoteProperties::new(&text, FrontmatterFormat::Yaml)
-            .set_node(PROP_GENERATED, &generated_node(by, at))
-        {
+        let updated = match NoteProperties::new(&text, FrontmatterFormat::Yaml).set_node(
+            PROP_GENERATED,
+            &generated_node_with_hash(by, at, &body_hash(&text)),
+        ) {
             Ok(updated) => updated,
             Err(FrontmatterError::Refused(reason)) => {
                 log::warn!("Did not set generated on {path}: {reason}");
@@ -1106,6 +1132,13 @@ fn check_generated(
                 "generated.at is empty. Write a date or a time with an offset, such as {AT_EXAMPLE}."
             ),
         });
+    }
+    if let Some(hash) = &generated.hash {
+        if !is_body_hash(hash) {
+            invalid(format!(
+                "generated.hash \"{hash}\" is not a body hash. It is written by Kimün: 16 lower-case hex digits. Remove it, or let the next automated action rewrite it."
+            ));
+        }
     }
     generated.at
 }

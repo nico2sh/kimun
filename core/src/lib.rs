@@ -48,6 +48,7 @@ pub(crate) mod dates;
 pub mod embeddings;
 /// Error types returned across the crate's public API.
 pub mod error;
+mod extract;
 pub(crate) mod index;
 /// Vault-scoped filesystem layer: notes, attachments and backups inside one
 /// workspace, addressed by the [`VaultPath`] vault-internal path type. Paired
@@ -81,15 +82,19 @@ mod vault_results;
 mod vault_retrieval_settings;
 mod vault_saved_searches;
 mod vault_search;
+mod vault_undo;
 mod vault_wiki;
 mod vault_wiki_index;
 mod vault_wiki_moves;
+mod vault_zone;
 mod wiki;
+mod wiki_answer;
 mod wiki_okf;
 pub use card::{
     Card, CardError, CardFile, CardStamp, CardStatus, Entity, EntityKind, NoteType,
     CARD_PROMPT_VERSION,
 };
+pub use extract::{source_file_content_type, ExtractError};
 pub use index::file::IndexFile;
 pub use index::search_terms::{
     expand_bare_note_prefixes, query_has_unterminated_quote, query_token_spans, quote_query_term,
@@ -107,9 +112,11 @@ pub use nfs::wiki_declaration::{
     normalize_path_text, DeclarationChange, WikiDeclaration, WikiDeclarationKey,
     WIKI_DECLARATION_LABEL,
 };
-pub use nfs::EntryKind;
+pub use nfs::{restore_backup, BackupRef, EntryKind};
 pub use system::{image_extension, Host, ImageCache, SystemPath, IMAGE_CACHE_CAP};
-pub use vault_actions::VaultAction;
+pub use vault_actions::{
+    note_text_hash, with_source_properties, VaultAction, SOURCE_DATE_PROPERTY, SOURCE_PROPERTY,
+};
 pub use vault_browse::{NotesValidation, VaultBrowseOptions, VaultBrowseOptionsBuilder};
 pub use vault_config::{
     VaultConfig, DEFAULT_ASSETS_PATH, DEFAULT_INBOX_PATH, DEFAULT_JOURNAL_PATH,
@@ -122,13 +129,16 @@ pub use vault_results::{
     ResultType, SearchResult,
 };
 pub use vault_search::{DateFilter, DateSource};
+pub use vault_undo::{UndoRecord, UndoReport};
+pub use vault_zone::Zone;
 pub use wiki::{
     group_page_path, regroup_target, source_slug, split_parent_target, Catalogue, CatalogueEntry,
     CatalogueGroup, CatalogueView, RenameOutcome, SaveClipRequest, SaveSourceRequest, Severity,
     SkippedSource, StampReport, WikiFinding, WikiIndexReport, WikiInitEntry, WikiInitOptions,
     WikiInitReport, WikiReport, WikiRule, CATALOGUE_CAP, CATALOGUE_DESCRIPTION_CHARS,
-    OVERVIEW_SAMPLE_TITLES,
+    OVERVIEW_SAMPLE_TITLES, SOURCE_URL,
 };
+pub use wiki_answer::{AnswerCitation, WikiAnswer, ANSWER_PAGE_TYPE};
 
 use std::{
     collections::HashMap,
@@ -209,6 +219,9 @@ pub struct NoteVault {
     /// across clones; the id is stable
     /// for the life of the vault, so caching cannot go stale.
     vault_id: Arc<tokio::sync::OnceCell<nfs::vault_id::VaultId>>,
+    /// When set, every backup this handle (and its clones) writes is added
+    /// here. Only the handle `apply_action_recorded` builds sets it.
+    backup_log: Option<nfs::BackupLog>,
 }
 
 // SqlitePool doesn't implement PartialEq; two vaults are equivalent when they
@@ -270,6 +283,7 @@ impl NoteVault {
             protect_sources,
             note_locks: NoteLocks::default(),
             vault_id: Arc::new(tokio::sync::OnceCell::new()),
+            backup_log: None,
         };
         Ok(note_vault)
     }
@@ -552,12 +566,23 @@ impl NoteVault {
 
     /// Backs up the current content of `path` when this vault was opened with
     /// backups enabled (CLI/MCP), and is a no-op otherwise (TUI). Called before
-    /// any destructive write so the previous content stays recoverable.
-    async fn backup_if_enabled(&self, path: &VaultPath) -> Result<(), VaultError> {
+    /// any destructive write so the previous content stays recoverable. Gives
+    /// the reference to the backup copy; `None` when backups are off or the
+    /// note did not exist yet.
+    async fn backup_if_enabled(&self, path: &VaultPath) -> Result<Option<BackupRef>, VaultError> {
         if self.backup {
-            nfs::backup_note(self.workspace_path(), path).await?;
+            let backup = nfs::backup_note(self.workspace_path(), path).await?;
+            self.log_backup(backup.as_ref());
+            return Ok(backup);
         }
-        Ok(())
+        Ok(None)
+    }
+
+    /// Adds `backup` to the backup log of this handle, when it has one.
+    fn log_backup(&self, backup: Option<&BackupRef>) {
+        if let Some(log) = &self.backup_log {
+            log.push(backup);
+        }
     }
 
     /// Acquires the per-note write lock for `path`; see [`NoteLocks::lock_note`].

@@ -101,6 +101,7 @@ async fn create_in_the_sources_folder_is_refused() {
             &VaultAction::CreateNote {
                 path: p.clone(),
                 text: "x".into(),
+                source: None,
             },
             "kimun",
         )
@@ -124,6 +125,7 @@ async fn create_on_an_existing_note_fails_with_note_exists() {
             &VaultAction::CreateNote {
                 path: p,
                 text: "y".into(),
+                source: None,
             },
             "kimun",
         )
@@ -282,6 +284,7 @@ async fn create_refuses_frontmatter_that_does_not_parse_and_writes_nothing() {
             &VaultAction::CreateNote {
                 path: p.clone(),
                 text: "---\nsummary: Mites: how to count them.\n---\nBody\n".into(),
+                source: None,
             },
             "kimun",
         )
@@ -366,6 +369,7 @@ async fn create_accepts_quoted_frontmatter_and_a_note_without_frontmatter() {
                 path: VaultPath::new("quoted.md"),
                 text: "---\nsummary: \"Mites: how to count them.\"\nsources: []\n---\nBody\n"
                     .into(),
+                source: None,
             },
             "kimun",
         )
@@ -376,6 +380,7 @@ async fn create_accepts_quoted_frontmatter_and_a_note_without_frontmatter() {
             &VaultAction::CreateNote {
                 path: VaultPath::new("plain.md"),
                 text: "Just text: with a colon\n".into(),
+                source: None,
             },
             "kimun",
         )
@@ -915,4 +920,516 @@ async fn add_to_list_skips_a_text_value_equal_to_the_item() {
         .unwrap();
     assert_eq!(vault.get_note_text(&p).await.unwrap(), text);
     assert_eq!(backup_files(&d), before);
+}
+
+// ── overwrite, delete, journal append ──
+
+fn hash_of(text: &str) -> String {
+    crate::note_text_hash(text)
+}
+
+fn overwrite(path: &VaultPath, text: &str, expected_hash: &str) -> VaultAction {
+    VaultAction::OverwriteNote {
+        path: path.clone(),
+        text: text.into(),
+        expected_hash: expected_hash.into(),
+    }
+}
+
+fn delete(path: &VaultPath, expected_hash: &str) -> VaultAction {
+    VaultAction::DeleteNote {
+        path: path.clone(),
+        expected_hash: expected_hash.into(),
+    }
+}
+
+#[tokio::test]
+async fn overwrite_replaces_the_whole_note_and_makes_a_backup() {
+    let (dir, vault) = vault_with(false, false).await;
+    let p = VaultPath::new("n.md");
+    vault.create_note(&p, "old text\n").await.unwrap();
+    vault
+        .apply_action(
+            &overwrite(&p, "new text\n", &hash_of("old text\n")),
+            "kimun",
+        )
+        .await
+        .unwrap();
+    assert_eq!(vault.get_note_text(&p).await.unwrap(), "new text\n");
+    assert_eq!(backup_files(&dir), 1);
+}
+
+#[tokio::test]
+async fn overwrite_refuses_when_the_note_changed() {
+    let (_d, vault) = vault_with(false, false).await;
+    let p = VaultPath::new("n.md");
+    vault.create_note(&p, "as read\n").await.unwrap();
+    let read = hash_of("as read\n");
+    vault.save_note(&p, "edited since\n").await.unwrap();
+
+    let err = vault
+        .apply_action(&overwrite(&p, "new\n", &read), "kimun")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, VaultError::NoteChanged { .. }), "{err:?}");
+    assert!(err.user_message().is_some());
+    assert_eq!(vault.get_note_text(&p).await.unwrap(), "edited since\n");
+}
+
+#[tokio::test]
+async fn overwrite_refuses_empty_text() {
+    let (_d, vault) = vault_with(false, false).await;
+    let p = VaultPath::new("n.md");
+    vault.create_note(&p, "keep\n").await.unwrap();
+    for empty in ["", "  \n\n"] {
+        let err = vault
+            .apply_action(&overwrite(&p, empty, &hash_of("keep\n")), "kimun")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, VaultError::InvalidInput(_)), "{err:?}");
+    }
+    assert_eq!(vault.get_note_text(&p).await.unwrap(), "keep\n");
+}
+
+#[tokio::test]
+async fn overwrite_refuses_frontmatter_that_does_not_parse() {
+    let (_d, vault) = vault_with(false, false).await;
+    let p = VaultPath::new("n.md");
+    vault.create_note(&p, "keep\n").await.unwrap();
+    let err = vault
+        .apply_action(
+            &overwrite(&p, "---\nsummary: a: b\n---\nBody\n", &hash_of("keep\n")),
+            "kimun",
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, VaultError::InvalidProperty { .. }), "{err:?}");
+    assert_eq!(vault.get_note_text(&p).await.unwrap(), "keep\n");
+}
+
+#[tokio::test]
+async fn overwrite_in_the_sources_folder_is_refused() {
+    let (_d, vault) = vault_with(false, true).await;
+    let p = VaultPath::new("/sources/s.md");
+    vault.create_note(&p, "raw\n").await.unwrap();
+    let err = vault
+        .apply_action(&overwrite(&p, "new\n", &hash_of("raw\n")), "kimun")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, VaultError::SourceProtected { .. }), "{err:?}");
+    assert_eq!(vault.get_note_text(&p).await.unwrap(), "raw\n");
+}
+
+#[tokio::test]
+async fn overwrite_of_a_hand_edited_page_is_refused() {
+    let (_d, vault) = vault_with(false, true).await;
+    let p = VaultPath::new("/wiki/a.md");
+    vault
+        .create_note(&p, "---\ntype: Topic\n---\n# A\n")
+        .await
+        .unwrap();
+    // An Ask action stamps the page with the hash of its body.
+    vault
+        .apply_action(
+            &VaultAction::SetProperty {
+                path: p.clone(),
+                key: "status".into(),
+                value: "draft".into(),
+            },
+            "kimun",
+        )
+        .await
+        .unwrap();
+    let stamped = vault.get_note_text(&p).await.unwrap();
+    let edited = format!("{stamped}Added by hand.\n");
+    vault.save_note(&p, &edited).await.unwrap();
+
+    let err = vault
+        .apply_action(&overwrite(&p, "# A\nNew\n", &hash_of(&edited)), "kimun")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, VaultError::HandEditedPage { .. }), "{err:?}");
+    assert_eq!(vault.get_note_text(&p).await.unwrap(), edited);
+}
+
+#[tokio::test]
+async fn delete_refuses_when_the_note_changed() {
+    let (_d, vault) = vault_with(false, false).await;
+    let p = VaultPath::new("n.md");
+    vault.create_note(&p, "as read\n").await.unwrap();
+    let read = hash_of("as read\n");
+    vault.save_note(&p, "edited since\n").await.unwrap();
+
+    let err = vault
+        .apply_action(&delete(&p, &read), "kimun")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, VaultError::NoteChanged { .. }), "{err:?}");
+    assert!(vault.exists(&p).await);
+}
+
+#[tokio::test]
+async fn delete_makes_a_backup() {
+    let (dir, vault) = vault_with(false, false).await;
+    let p = VaultPath::new("n.md");
+    vault.create_note(&p, "bye\n").await.unwrap();
+    vault
+        .apply_action(&delete(&p, &hash_of("bye\n")), "kimun")
+        .await
+        .unwrap();
+    assert!(!vault.exists(&p).await);
+    assert_eq!(backup_files(&dir), 1);
+}
+
+#[tokio::test]
+async fn delete_in_the_sources_folder_is_refused() {
+    let (_d, vault) = vault_with(false, true).await;
+    let p = VaultPath::new("/sources/s.md");
+    vault.create_note(&p, "raw\n").await.unwrap();
+    let err = vault
+        .apply_action(&delete(&p, &hash_of("raw\n")), "kimun")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, VaultError::SourceProtected { .. }), "{err:?}");
+    assert!(vault.exists(&p).await);
+}
+
+#[tokio::test]
+async fn deleting_a_wiki_page_refreshes_the_wiki_index() {
+    let (_d, vault) = vault_with(false, true).await;
+    let page = VaultPath::new("/wiki/gone.md");
+    vault
+        .apply_action(
+            &VaultAction::CreateNote {
+                path: page.clone(),
+                text: "# Gone\n".into(),
+                source: None,
+            },
+            "kimun",
+        )
+        .await
+        .unwrap();
+    let index = VaultPath::new("/wiki/index.md");
+    assert!(vault.get_note_text(&index).await.unwrap().contains("gone"));
+
+    let text = vault.get_note_text(&page).await.unwrap();
+    vault
+        .apply_action(&delete(&page, &hash_of(&text)), "kimun")
+        .await
+        .unwrap();
+    assert!(!vault.get_note_text(&index).await.unwrap().contains("gone"));
+}
+
+fn today() -> String {
+    chrono::Utc::now().format("%Y-%m-%d").to_string()
+}
+
+#[tokio::test]
+async fn journal_append_creates_todays_entry_with_heading() {
+    let (_d, vault) = vault_with(false, false).await;
+    vault
+        .apply_action(
+            &VaultAction::JournalAppend {
+                date: None,
+                text: "Met Ana.".into(),
+            },
+            "kimun",
+        )
+        .await
+        .unwrap();
+    let entry = vault
+        .journal_path()
+        .append(&VaultPath::note_path_from(today()));
+    assert_eq!(
+        vault.get_note_text(&entry).await.unwrap(),
+        format!("# {}\n\n\nMet Ana.", today())
+    );
+}
+
+#[tokio::test]
+async fn journal_append_adds_to_an_existing_entry() {
+    let (_d, vault) = vault_with(false, false).await;
+    let entry = vault
+        .journal_path()
+        .append(&VaultPath::note_path_from("2026-11-30"));
+    vault
+        .create_note(&entry, "# 2026-11-30\n\nFirst.")
+        .await
+        .unwrap();
+    vault
+        .apply_action(
+            &VaultAction::JournalAppend {
+                date: Some("2026-11-30".into()),
+                text: "Second.".into(),
+            },
+            "kimun",
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        vault.get_note_text(&entry).await.unwrap(),
+        "# 2026-11-30\n\nFirst.\nSecond."
+    );
+}
+
+#[tokio::test]
+async fn journal_append_with_a_bad_date_writes_nothing() {
+    let (_d, vault) = vault_with(false, false).await;
+    for bad in ["yesterday", "2026-13-01", "30-11-2026"] {
+        let err = vault
+            .apply_action(
+                &VaultAction::JournalAppend {
+                    date: Some(bad.into()),
+                    text: "x".into(),
+                },
+                "kimun",
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, VaultError::InvalidInput(_)), "{bad}: {err:?}");
+        assert!(err.to_string().contains("YYYY-MM-DD"), "{err}");
+    }
+    assert!(vault.get_all_notes().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn overwrite_that_would_drop_the_properties_is_refused() {
+    let (_d, vault) = vault_with(false, false).await;
+    let p = VaultPath::new("n.md");
+    let old = "---\nstatus: draft\n---\nBody\n";
+    vault.create_note(&p, old).await.unwrap();
+    let err = vault
+        .apply_action(&overwrite(&p, "New body\n", &hash_of(old)), "kimun")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, VaultError::InvalidInput(_)), "{err:?}");
+    assert!(err.to_string().contains("remove its properties"), "{err}");
+    assert_eq!(vault.get_note_text(&p).await.unwrap(), old);
+
+    // New text that keeps a block goes through.
+    vault
+        .apply_action(
+            &overwrite(&p, "---\nstatus: done\n---\nNew body\n", &hash_of(old)),
+            "kimun",
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_note_without_properties_can_be_overwritten_with_or_without_them() {
+    let (_d, vault) = vault_with(false, false).await;
+    let p = VaultPath::new("n.md");
+    vault.create_note(&p, "plain\n").await.unwrap();
+    vault
+        .apply_action(
+            &overwrite(&p, "still plain\n", &hash_of("plain\n")),
+            "kimun",
+        )
+        .await
+        .unwrap();
+    let with = "---\nstatus: new\n---\nBody\n";
+    vault
+        .apply_action(&overwrite(&p, with, &hash_of("still plain\n")), "kimun")
+        .await
+        .unwrap();
+    assert_eq!(vault.get_note_text(&p).await.unwrap(), with);
+}
+
+#[tokio::test]
+async fn delete_of_a_hand_edited_page_is_refused() {
+    let (_d, vault) = vault_with(false, true).await;
+    let p = VaultPath::new("/wiki/a.md");
+    vault
+        .create_note(&p, "---\ntype: Topic\n---\n# A\n")
+        .await
+        .unwrap();
+    vault
+        .apply_action(
+            &VaultAction::SetProperty {
+                path: p.clone(),
+                key: "status".into(),
+                value: "draft".into(),
+            },
+            "kimun",
+        )
+        .await
+        .unwrap();
+    let stamped = vault.get_note_text(&p).await.unwrap();
+    let edited = format!("{stamped}Added by hand.\n");
+    vault.save_note(&p, &edited).await.unwrap();
+
+    let err = vault
+        .apply_action(&delete(&p, &hash_of(&edited)), "kimun")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, VaultError::HandEditedPage { .. }), "{err:?}");
+    assert!(vault.exists(&p).await);
+    // The user can still delete it by hand.
+    vault.delete_note(&p).await.unwrap();
+}
+
+// ── Where a note came from (spec Q7) ───────────────────────────────────────
+
+/// A create that names its source.
+fn create_from(path: &VaultPath, text: &str, source: &str) -> VaultAction {
+    VaultAction::CreateNote {
+        path: path.clone(),
+        text: text.into(),
+        source: Some(source.into()),
+    }
+}
+
+/// The local date of `now`, as the note records it.
+fn local_day(now: chrono::DateTime<chrono::Utc>) -> chrono::NaiveDate {
+    now.with_timezone(&chrono::Local).date_naive()
+}
+
+fn fixed_now() -> chrono::DateTime<chrono::Utc> {
+    "2026-03-04T12:00:00Z".parse().unwrap()
+}
+
+async fn property(vault: &NoteVault, path: &VaultPath, key: &str) -> Option<PropertyValue> {
+    vault.get_property(path, key).await.unwrap().flatten()
+}
+
+#[tokio::test]
+async fn created_from_a_source_records_source_and_date() {
+    let (_d, vault) = vault_with(false, false).await;
+    let now = fixed_now();
+    // No frontmatter: the note gets a new block, as any Ask property edit.
+    let plain = VaultPath::new("/inbox/bees.md");
+    vault
+        .apply_action_at(
+            &create_from(&plain, "# Bees\n\nThey dance.\n", "https://a.example/bees"),
+            "kimun",
+            now,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        property(&vault, &plain, crate::SOURCE_PROPERTY).await,
+        Some(PropertyValue::Text("https://a.example/bees".into()))
+    );
+    assert_eq!(
+        property(&vault, &plain, crate::SOURCE_DATE_PROPERTY).await,
+        Some(PropertyValue::Date(local_day(now)))
+    );
+    let text = vault.get_note_text(&plain).await.unwrap();
+    assert!(text.ends_with("# Bees\n\nThey dance.\n"), "{text}");
+
+    // A YAML block the model wrote is merged into, not doubled.
+    let yaml = VaultPath::new("/notes/wasps.md");
+    vault
+        .apply_action_at(
+            &create_from(&yaml, "---\ntags: [insects]\n---\n# Wasps\n", "pasted"),
+            "kimun",
+            now,
+        )
+        .await
+        .unwrap();
+    let text = vault.get_note_text(&yaml).await.unwrap();
+    assert_eq!(text.matches("---\n").count(), 2, "one block: {text}");
+    assert!(text.contains("tags: [insects]"), "{text}");
+    assert_eq!(
+        property(&vault, &yaml, crate::SOURCE_PROPERTY).await,
+        Some(PropertyValue::Text("pasted".into()))
+    );
+    assert_eq!(
+        property(&vault, &yaml, crate::SOURCE_DATE_PROPERTY).await,
+        Some(PropertyValue::Date(local_day(now)))
+    );
+
+    // A create without a source gets neither property.
+    let bare = VaultPath::new("/notes/bare.md");
+    vault
+        .apply_action_at(
+            &VaultAction::CreateNote {
+                path: bare.clone(),
+                text: "# Bare\n".into(),
+                source: None,
+            },
+            "kimun",
+            now,
+        )
+        .await
+        .unwrap();
+    assert_eq!(vault.get_note_text(&bare).await.unwrap(), "# Bare\n");
+}
+
+#[tokio::test]
+async fn a_source_the_model_wrote_is_not_overwritten() {
+    let (_d, vault) = vault_with(false, false).await;
+    let p = VaultPath::new("/notes/idea.md");
+    vault
+        .apply_action_at(
+            &create_from(
+                &p,
+                "---\nSource: \"https://own.example\"\n---\n# Idea\n",
+                "https://app.example",
+            ),
+            "kimun",
+            fixed_now(),
+        )
+        .await
+        .unwrap();
+    let text = vault.get_note_text(&p).await.unwrap();
+    assert!(!text.contains("app.example"), "{text}");
+    assert_eq!(
+        property(&vault, &p, crate::SOURCE_PROPERTY).await,
+        Some(PropertyValue::Text("https://own.example".into()))
+    );
+    // The date is still added: the model wrote none.
+    assert_eq!(
+        property(&vault, &p, crate::SOURCE_DATE_PROPERTY).await,
+        Some(PropertyValue::Date(local_day(fixed_now())))
+    );
+}
+
+#[tokio::test]
+async fn wiki_creates_do_not_get_source_properties() {
+    let (_d, vault) = vault_with(false, true).await;
+    let page = VaultPath::new("/wiki/bees.md");
+    vault
+        .apply_action_at(
+            &create_from(
+                &page,
+                "---\ntype: Topic\n---\n# Bees\n",
+                "https://a.example",
+            ),
+            "kimun",
+            fixed_now(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(property(&vault, &page, crate::SOURCE_PROPERTY).await, None);
+    assert_eq!(
+        property(&vault, &page, crate::SOURCE_DATE_PROPERTY).await,
+        None
+    );
+    // A note outside the wiki folder of the same vault gets them.
+    let note = VaultPath::new("/notes/bees.md");
+    vault
+        .apply_action_at(
+            &create_from(&note, "# Bees\n", "https://a.example"),
+            "kimun",
+            fixed_now(),
+        )
+        .await
+        .unwrap();
+    assert!(property(&vault, &note, crate::SOURCE_PROPERTY)
+        .await
+        .is_some());
+}
+
+#[test]
+fn with_source_properties_adds_only_the_missing_keys() {
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
+    let both = "---\nsource: a\nsource_date: 2020-01-01\n---\nbody\n";
+    assert_eq!(crate::with_source_properties(both, "b", day).unwrap(), both);
+    let toml = "+++\ntitle = \"x\"\n+++\nbody\n";
+    let merged = crate::with_source_properties(toml, "b", day).unwrap();
+    assert!(merged.starts_with("+++\n"), "{merged}");
+    assert!(merged.contains("source = \"b\""), "{merged}");
+    assert!(merged.contains("source_date = 2026-12-05"), "{merged}");
 }

@@ -132,6 +132,34 @@ async fn note_by_source_url_finds_a_source_and_a_plain_note() {
 }
 
 #[tokio::test]
+async fn note_by_text_property_finds_a_note_by_its_source() {
+    let (_dir, vault) = vault_with(false).await;
+    let note = VaultPath::note_path_from("/notes/bees");
+    vault
+        .create_note(
+            &note,
+            "---\nsource: \"https://a.com/bees\"\n---\n# Bees\n".to_string(),
+        )
+        .await
+        .unwrap();
+    let found = |value: &'static str| {
+        let vault = &vault;
+        async move { vault.note_by_text_property("source", value).await.unwrap() }
+    };
+    assert_eq!(found(" https://a.com/bees ").await, Some(note));
+    assert_eq!(found("https://a.com/bee").await, None);
+    assert_eq!(found("").await, None);
+    // Another key does not match.
+    assert_eq!(
+        vault
+            .note_by_source_url("https://a.com/bees")
+            .await
+            .unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
 async fn note_by_source_url_is_exact() {
     let (_dir, vault) = vault_with(false).await;
     let with_slash = save(&vault, "https://a.com/x/", "One").await;
@@ -228,4 +256,54 @@ async fn note_by_source_url_skips_an_indexed_note_whose_file_is_gone() {
         .await
         .unwrap();
     assert_eq!(vault.note_by_source_url(url).await.unwrap(), Some(live));
+}
+
+/// A text file from outside the vault becomes a plain note in the folder:
+/// named from the title, with `source` (the file name) and `source_date`,
+/// and the file's own frontmatter kept in one block.
+#[tokio::test]
+async fn a_file_note_records_the_file_name_and_the_date() {
+    let (_dir, vault) = vault_with(false).await;
+    let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 5).unwrap();
+    let path = vault
+        .save_file_note_on(day, &projects(), "Bee notes.txt", "Bee notes", "Bees.\n")
+        .await
+        .unwrap();
+    assert_eq!(path, VaultPath::new("/projects/bee-notes.md"));
+    assert_eq!(
+        vault
+            .get_property(&path, crate::SOURCE_PROPERTY)
+            .await
+            .unwrap()
+            .flatten(),
+        Some(PropertyValue::Text("Bee notes.txt".into()))
+    );
+    assert_eq!(
+        vault
+            .get_property(&path, crate::SOURCE_DATE_PROPERTY)
+            .await
+            .unwrap()
+            .flatten(),
+        Some(PropertyValue::Date(day))
+    );
+    let text = vault.get_note_text(&path).await.unwrap();
+    assert!(text.ends_with("Bees.\n"), "{text}");
+
+    // A Markdown file with its own frontmatter keeps one block.
+    let with_block = "---\ntags: bees\n---\n# Hive\n\nWax.\n";
+    let second = vault
+        .save_file_note_on(day, &projects(), "hive.md", "Hive", with_block)
+        .await
+        .unwrap();
+    let text = vault.get_note_text(&second).await.unwrap();
+    assert_eq!(text.matches("---\n").count(), 2, "{text}");
+    assert!(text.contains("tags: bees"), "{text}");
+    assert!(text.contains("source: hive.md"), "{text}");
+
+    // The same name again gets a free one.
+    let third = vault
+        .save_file_note_on(day, &projects(), "Bee notes.txt", "Bee notes", "Again.\n")
+        .await
+        .unwrap();
+    assert_ne!(third, path);
 }

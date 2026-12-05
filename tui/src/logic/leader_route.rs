@@ -91,6 +91,8 @@ pub enum AskStep {
     Source,
     Lint,
     Ingest,
+    /// Put `task: ` in the composer (Task mode).
+    Task,
 }
 
 /// An asynchronous leaf, run by [`jobs`].
@@ -266,6 +268,7 @@ pub fn route(action: LeaderAction, facts: &RouteFacts) -> LeaderRoute {
         A::AskSource => R::Ask(AskStep::Source),
         A::AskLint => R::Ask(AskStep::Lint),
         A::AskIngest => R::Ask(AskStep::Ingest),
+        A::AskTask => R::Ask(AskStep::Task),
 
         A::Palette => R::Overlay(OverlayOpen::CommandPalette),
         A::Help => R::Overlay(OverlayOpen::Cheatsheet),

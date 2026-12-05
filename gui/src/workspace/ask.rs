@@ -11,9 +11,10 @@
 //! (`Thinking…`) or failed (the message and a Retry button). The selected
 //! turn carries the selected state, and only its question line shows the
 //! selected fill. Each answered turn has a footer: Copy, Save as note,
-//! Regenerate and, with sources, an `N sources` toggle; each acts on
+//! Save to the wiki (in a vault with a wiki only), Regenerate and, with
+//! sources, an `N sources` toggle; each acts on
 //! its own turn (it selects it first). Under the turns sits the composer
-//! (one line, the TUI's) with Send. There is no actions row: New is the `+`
+//! (a textarea that grows to six lines, then scrolls) with Send. There is no actions row: New is the `+`
 //! button in the slot header, left of the `⋯` (drawn by the workspace,
 //! `view_menu::view_header_button`), and the slot menu starts with New
 //! conversation, Ingest… and, in a wiki vault, Lint wiki, then the shared
@@ -41,9 +42,17 @@
 //! selects the turn, expands its sources and opens the reader on that
 //! source (the TUI's `click_turns`, the reader entered from a citation).
 //!
-//! **Keys** (the TUI's). The composer: Enter sends; Escape gives the turn
-//! list the keyboard; with the composer empty, Up/Down move the selection;
-//! PageUp/PageDown scroll the turns. The turn list: Up/Down (k/j) move the
+//! **Pasted text** (spec Q17, the TUI's rules in `kimun_notes::ask::paste`).
+//! A paste keeps every line, its endings made LF. A paste of more than 500
+//! characters is a chip, an atomic inline token labelled `pasted 2,400
+//! characters`: Backspace or a click removes it, and its full text goes
+//! with the question as a pasted block. With a chip the typed text is
+//! always a question, never `ingest` or `lint`. The turn shows the chip,
+//! never the pasted text.
+//!
+//! **Keys** (the TUI's). The composer: Enter sends; Shift+Enter adds a line;
+//! Escape gives the turn list the keyboard; with the composer empty,
+//! Up/Down move the selection; PageUp/PageDown scroll the turns. The turn list: Up/Down (k/j) move the
 //! selection, PageUp/PageDown/Home/End scroll, i or / go back to the
 //! composer, s expands (or shuts) the sources and gives their list the
 //! keyboard, y copies, e saves as a note, r regenerates; Escape gives the
@@ -90,30 +99,35 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::component::input::{
-    Enter, Escape, Input, InputEvent, InputState, MoveDown, MovePageDown, MovePageUp, MoveUp,
+    Enter, Escape, InlineToken, InlineTokenClickEvent, InputContent, InputEvent, InputToken,
+    MoveDown, MovePageDown, MovePageUp, MoveUp, Paste, Textarea, TextareaState,
 };
 use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, ElementId, Entity,
-    EventEmitter, FocusHandle, Focusable, FontStyle, FontWeight, HighlightStyle,
-    InteractiveElement as _, InteractiveText, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, ParentElement as _, Render, Role, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, StrikethroughStyle, Styled as _, StyledText, Subscription,
-    Task, Window, div, point, px, rems,
+    AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, DragMoveEvent, ElementId,
+    Entity, EntityInputHandler as _, EventEmitter, ExternalPaths, FocusHandle, Focusable,
+    FontStyle, FontWeight, HighlightStyle, InteractiveElement as _, InteractiveText, IntoElement,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement as _, Render, Role,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, StrikethroughStyle, Styled as _,
+    StyledText, Subscription, Task, Window, div, point, px, rems,
 };
 use kimun_core::NoteVault;
 use kimun_core::nfs::VaultPath;
 use kimun_core::system::SystemPath;
+use kimun_notes::agent::context::Coverage;
 use kimun_notes::agent::llm::Usage;
-use kimun_notes::ask::actions::{ActionGroup, GroupState, hidden_note};
+use kimun_notes::ask::actions::{APP_ACTOR, ActionGroup, GroupState, agent_actor, hidden_note};
 use kimun_notes::ask::availability::{self, AgentState, AskAvailability, LlmFile};
+use kimun_notes::ask::diff::{DiffLine, card_lines};
 use kimun_notes::ask::engine::AskEngine;
 use kimun_notes::ask::ingest::{IngestArg, IngestStart};
 use kimun_notes::ask::lint::LintError;
+use kimun_notes::ask::save::SaveTarget;
 use kimun_notes::ask::session::{self, Typed};
-use kimun_notes::ask::{AskSource, Thread, Turn, TurnStatus, markdown, save};
+use kimun_notes::ask::task::{self, TASK_DRAFT, parse_task};
+use kimun_notes::ask::{AskSource, Thread, Turn, TurnStatus, markdown, paste, save};
 use kimun_notes::logic::clip_flow::read_declaration;
 use kimun_notes::logic::input::{Key, KeyInput, Mods};
 use kimun_notes::logic::layout_tree::{Focus, Leaf};
@@ -140,6 +154,10 @@ use footer::answer_menu;
 /// Said when an ingest is asked for while a turn or a group runs.
 pub(crate) const BUSY: &str = session::BUSY;
 
+/// The flash when several files are dropped on the view at once.
+pub(crate) const ONE_SOURCE: &str =
+    "Ask reads one source at a time, so it reads the first file only.";
+
 /// The wiki read ended without an answer (its task was dropped).
 const WIKI_READ_STOPPED: &str = "Kimün could not read the wiki declaration.";
 
@@ -161,6 +179,11 @@ pub(crate) fn turn_element_id(id: u64) -> SharedString {
     format!("ask-turn:{id}").into()
 }
 
+/// The element id of the composer chip whose token id is `token`.
+pub(crate) fn chip_element_id(token: &str) -> SharedString {
+    format!("ask-chip-{token}").into()
+}
+
 /// The element id of the question line of the turn `id`.
 pub(crate) fn turn_question_id(id: u64) -> SharedString {
     format!("ask-question-{id}").into()
@@ -174,6 +197,11 @@ pub(crate) fn footer_copy_id(id: u64) -> SharedString {
 /// The element id of the turn `id`'s footer `Save as note` button.
 pub(crate) fn footer_save_id(id: u64) -> SharedString {
     format!("ask-save-{id}").into()
+}
+
+/// The element id of the turn `id`'s footer `Save to the wiki` button.
+pub(crate) fn footer_save_wiki_id(id: u64) -> SharedString {
+    format!("ask-save-wiki-{id}").into()
 }
 
 /// The element id of the turn `id`'s footer `Regenerate` button.
@@ -216,9 +244,38 @@ pub(crate) fn card_detail_id(id: u64, index: usize, line: usize) -> SharedString
     format!("ask-card-detail:{id}:{index}:{line}").into()
 }
 
+/// The element id of line `line` of the diff under item `index` of the turn
+/// `id`'s card. The note on lines left out has the line number after the last.
+pub(crate) fn card_diff_id(id: u64, index: usize, line: usize) -> SharedString {
+    format!("ask-card-diff:{id}:{index}:{line}").into()
+}
+
+/// The element id of the Switch control of item `index` of the turn `id`'s
+/// card: it moves the item between the wiki and the user's notes.
+pub(crate) fn card_switch_id(id: u64, index: usize) -> SharedString {
+    format!("ask-card-switch:{id}:{index}").into()
+}
+
+/// The element id of the line that names the note made from the same
+/// source as item `index` of turn `id`.
+pub(crate) fn card_duplicate_id(id: u64, index: usize) -> SharedString {
+    format!("ask-card-duplicate:{id}:{index}").into()
+}
+
+/// The element id of the Append instead action under item `index` of turn
+/// `id`.
+pub(crate) fn card_append_id(id: u64, index: usize) -> SharedString {
+    format!("ask-card-append:{id}:{index}").into()
+}
+
 /// The element id of the turn `id`'s hidden-count line.
 pub(crate) fn card_hidden_id(id: u64) -> SharedString {
     format!("ask-card-hidden:{id}").into()
+}
+
+/// The element id of the turn `id`'s note on an unticked delete.
+pub(crate) fn card_delete_hint_id(id: u64) -> SharedString {
+    format!("ask-card-delete-hint:{id}").into()
 }
 
 /// The element id of the key hint of item `index` of the turn `id`'s card.
@@ -238,6 +295,19 @@ pub(crate) fn apply_label(ticked: usize) -> SharedString {
 }
 
 /// The element id of the turn `id`'s apply button.
+/// The estimate card of a task that waits for approval, and its buttons.
+pub(crate) fn task_estimate_id(id: u64) -> SharedString {
+    format!("ask-task-estimate-{id}").into()
+}
+
+pub(crate) fn task_approve_id(id: u64) -> SharedString {
+    format!("ask-task-approve-{id}").into()
+}
+
+pub(crate) fn task_cancel_id(id: u64) -> SharedString {
+    format!("ask-task-cancel-{id}").into()
+}
+
 pub(crate) fn card_confirm_id(id: u64) -> SharedString {
     format!("ask-card-confirm:{id}").into()
 }
@@ -245,6 +315,16 @@ pub(crate) fn card_confirm_id(id: u64) -> SharedString {
 /// The element id of the turn `id`'s `Dismiss` button.
 pub(crate) fn card_dismiss_id(id: u64) -> SharedString {
     format!("ask-card-dismiss:{id}").into()
+}
+
+/// The element id of the finished turn `id`'s `Undo` button.
+pub(crate) fn card_undo_id(id: u64) -> SharedString {
+    format!("ask-card-undo:{id}").into()
+}
+
+/// The element id of what the undo of turn `id`'s group did.
+pub(crate) fn card_undo_note_id(id: u64) -> SharedString {
+    format!("ask-card-undo-note:{id}").into()
 }
 
 /// The element id of the failed turn `id`'s Retry button.
@@ -256,6 +336,12 @@ pub(crate) fn retry_id(id: u64) -> SharedString {
 /// named by its text.
 pub(crate) fn turn_usage_id(id: u64) -> SharedString {
     format!("ask-turn-usage:{id}").into()
+}
+
+/// The element id of the coverage line under the turn `id`'s answer: how much
+/// of a long ingest source the model read. Named by its text.
+pub(crate) fn turn_coverage_id(id: u64) -> SharedString {
+    format!("ask-turn-coverage:{id}").into()
 }
 
 /// The element id of the turn `id`'s status line (pending or failed),
@@ -299,8 +385,12 @@ pub(crate) const COPY_ANSWER: &str = "Copy answer";
 
 /// The composer's accessible name.
 pub(crate) const COMPOSER_TITLE: &str = "Ask a question";
-/// The composer's placeholder while the agent can answer.
-pub(crate) const COMPOSER_PLACEHOLDER: &str = "Ask a question, or type ingest and a URL";
+/// The most lines the composer grows to before it scrolls.
+const COMPOSER_ROWS: usize = 6;
+/// The composer's placeholder while the agent can answer. It names the
+/// newline key (the TUI's hint row does too).
+pub(crate) const COMPOSER_PLACEHOLDER: &str =
+    "Ask a question, or type ingest and a URL, a note or a file path. Shift+Enter adds a line";
 /// What the empty thread and the composer's placeholder say when nothing
 /// can answer and no other reason is known: Ask needs an AI provider.
 pub(crate) const NO_PROVIDER: &str = availability::ASK_NEEDS_PROVIDER;
@@ -511,7 +601,15 @@ pub(crate) struct AskView {
     /// Why nothing can answer now (the TUI's words), `None` when the agent
     /// can: the disabled Send and Regenerate say it.
     unavailable: Option<&'static str>,
-    pub(crate) composer: Entity<InputState>,
+    /// The question box: several lines, Enter sends and Shift+Enter adds a
+    /// line. A long paste sits in it as a chip, an atomic inline token.
+    pub(crate) composer: Entity<TextareaState>,
+    /// The full text of each chip in the composer, by token id. An entry
+    /// whose chip was deleted stays until the next send, so an undo that
+    /// brings the chip back finds its text.
+    pasted: HashMap<SharedString, String>,
+    /// The number of the next chip's token id.
+    next_paste: u64,
     /// Whether the composer held non-blank text at its last change: the one
     /// thing of its text the Thread draws (Send's state).
     composer_has_text: bool,
@@ -545,6 +643,9 @@ pub(crate) struct AskView {
     /// a lint request's read). Emptied when the last one lands.
     _wiki_reads: Vec<Task<()>>,
     wiki_pending: usize,
+    /// The files dragged from the system while they are over the view, so
+    /// the release can ingest them (see [`Self::release_files`]).
+    files_over: Option<Vec<std::path::PathBuf>>,
     _composer_events: Subscription,
 }
 
@@ -557,7 +658,12 @@ impl AskView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let composer = cx.new(|cx| InputState::new(window, cx).placeholder(COMPOSER_PLACEHOLDER));
+        let composer = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder(COMPOSER_PLACEHOLDER)
+                .submit_on_enter(true)
+                .auto_grow(1, COMPOSER_ROWS)
+        });
         // Send's enabled state follows whether the text is blank, so only
         // that flipping redraws the Thread: a keystroke in a long
         // conversation must not rebuild every turn and answer line.
@@ -576,6 +682,8 @@ impl AskView {
             vault,
             unavailable: availability::ask_unavailable_message(AgentState::Missing),
             composer,
+            pasted: HashMap::new(),
+            next_paste: 0,
             composer_has_text: false,
             placeholder: COMPOSER_PLACEHOLDER,
             turns_focus: cx.focus_handle(),
@@ -590,6 +698,7 @@ impl AskView {
             wiki: false,
             _wiki_reads: Vec::new(),
             wiki_pending: 0,
+            files_over: None,
             _composer_events: composer_events,
         };
         view.read_wiki(false, cx);
@@ -692,6 +801,40 @@ impl AskView {
         }
         self.drop_cleared(cx);
         self.selection_moved(cx);
+    }
+
+    /// Files dropped on the view: the first one starts the same ingest as a
+    /// typed `ingest <path>` ([`Self::ingest`] with `IngestArg::File`, and
+    /// the shared `plan_start` reads it). Ask reads one source at a time, so
+    /// more files flash [`ONE_SOURCE`]. A file that is not text fails its
+    /// start turn with core's plain message.
+    pub(crate) fn drop_files(&mut self, paths: &[std::path::PathBuf], cx: &mut Context<Self>) {
+        // The platform hands over absolute paths.
+        let Some(file) = paths.first().and_then(|p| SystemPath::try_absolute(p).ok()) else {
+            return;
+        };
+        if paths.len() > 1 && !self.busy() {
+            cx.emit(AskEvent::Notice(ONE_SOURCE.to_string()));
+        }
+        self.ingest(IngestArg::File(file), cx);
+    }
+
+    /// Whether a system file drag's files are remembered (tests).
+    #[cfg(test)]
+    pub(crate) fn has_files_over(&self) -> bool {
+        self.files_over.is_some()
+    }
+
+    /// A mouse release: when the system's file drag was last over the view
+    /// and is still live, the files drop here. A drag that left the window
+    /// is no longer live, so its stale files are forgotten.
+    fn release_files(&mut self, cx: &mut Context<Self>) {
+        let Some(paths) = self.files_over.take() else {
+            return;
+        };
+        if cx.has_active_drag() {
+            self.drop_files(&paths, cx);
+        }
     }
 
     /// The vault answered the start turn `turn_id` (the shared
@@ -829,6 +972,87 @@ impl AskView {
         self.composer.read(cx).value().to_string()
     }
 
+    /// The chip of each pasted block in the composer, in order (tests).
+    #[cfg(test)]
+    pub(crate) fn composer_chips(&self, cx: &App) -> Vec<String> {
+        self.composer
+            .read(cx)
+            .tokens()
+            .iter()
+            .map(|span| span.token().label().to_string())
+            .collect()
+    }
+
+    /// The typed text of the composer and the full text of each chip, in
+    /// order (the shared [`paste::typed_text`]).
+    fn composer_question(&self, cx: &App) -> (String, Vec<String>) {
+        let content = self.composer.read(cx).content();
+        let ranges: Vec<_> = content.tokens().iter().map(|s| s.range()).collect();
+        let pasted = content
+            .tokens()
+            .iter()
+            .filter_map(|span| self.pasted.get(span.token().id()).cloned())
+            .collect();
+        (paste::typed_text(content.text(), &ranges), pasted)
+    }
+
+    /// Paste the clipboard's text into the composer: every line, the
+    /// endings made LF; a long text as a chip. `false` for a clipboard
+    /// with no text (an image, files), which the input handles itself.
+    fn paste_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+            return false;
+        };
+        let text = paste::normalize(&text);
+        if paste::is_block(&text) {
+            self.next_paste += 1;
+            let id = SharedString::from(format!("paste-{}", self.next_paste));
+            let token = InlineToken::new(id.clone(), paste::chip_label(&text));
+            let added = self.composer.update(cx, |composer, cx| {
+                composer.replace_with_token(token, window, cx).is_ok()
+            });
+            if added {
+                self.pasted.insert(id, text);
+                return true;
+            }
+        }
+        self.composer
+            .update(cx, |composer, cx| composer.insert(text, window, cx));
+        true
+    }
+
+    /// A click on a chip removes it, as a click on a picked facet does.
+    fn remove_chip(
+        &mut self,
+        event: &InlineTokenClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The text stays in `pasted` until the next send, as after a
+        // Backspace, so an undo that brings the chip back finds it.
+        let range = event.range();
+        self.composer.update(cx, |composer, cx| {
+            let text = composer.value();
+            let utf16 = |at: usize| text[..at].encode_utf16().count();
+            composer.replace_text_in_range(
+                Some(utf16(range.start)..utf16(range.end)),
+                "",
+                window,
+                cx,
+            );
+        });
+    }
+
+    /// Empty the composer and forget its chips. `set_value` emits no
+    /// `Change`, so the flag that gates Send's redraw is reset here.
+    fn clear_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer_has_text = false;
+        self.pasted.clear();
+        self.composer.update(cx, |composer, cx| {
+            composer.set_value(InputContent::new(""), window, cx)
+        });
+    }
+
     /// Which actions can run now.
     pub(crate) fn actions(&self, cx: &App) -> Actions {
         let selected = self.thread.selected();
@@ -904,9 +1128,38 @@ impl AskView {
     pub(crate) fn save_payload(&self) -> Option<(VaultPath, String)> {
         let turn = self.thread.selected()?;
         Some((
-            save::suggested_path(&turn.question),
+            save::suggested_path(&turn.title()),
             save::note_content(turn),
         ))
+    }
+
+    /// Whether the save control offers Save to the wiki: the thread's vault
+    /// has a wiki (spec Q25). Without one the footer is as before.
+    pub(crate) fn offers_wiki_save(&self) -> bool {
+        save::targets(self.thread.has_wiki()).contains(&SaveTarget::WikiPage)
+    }
+
+    /// Save the selected turn as a wiki page (Save to the wiki): core
+    /// creates it on tokio as an Ask action, stamped by the thread's actor,
+    /// and the app channel opens it with a flash. Nothing without a wiki.
+    pub(crate) fn save_to_wiki(&self) {
+        if !self.offers_wiki_save() {
+            return;
+        }
+        let Some(turn) = self.thread.selected() else {
+            return;
+        };
+        let actor = match &self.engine {
+            Some(engine) => agent_actor(&engine.model),
+            None => APP_ACTOR.to_string(),
+        };
+        save::save(
+            turn,
+            SaveTarget::WikiPage,
+            Some(self.vault.clone()),
+            actor,
+            &self.tx,
+        );
     }
 
     /// Send the composer's question (the TUI's `begin_turn`): nothing
@@ -916,44 +1169,61 @@ impl AskView {
         let Some(engine) = self.engine.clone() else {
             return;
         };
-        let question = self.composer_text(cx).trim().to_string();
-        if question.is_empty() {
+        let (question, pasted) = self.composer_question(cx);
+        let question = question.trim().to_string();
+        if question.is_empty() && pasted.is_empty() {
             return;
         }
         // The typed `lint` and `ingest <x>` start their runs (the shared
         // check of both apps). Busy, they say so and keep the typed text.
-        let typed = session::start_typed(
-            &mut self.thread,
-            Some(&engine),
-            Some(&self.vault),
-            &question,
-            &self.tx,
-        );
+        // A chip never takes part: with one, the typed text is a question,
+        // so "ingest this" reaches the model with the pasted text.
+        let typed = if pasted.is_empty() {
+            session::start_typed(
+                &mut self.thread,
+                Some(&engine),
+                Some(&self.vault),
+                &question,
+                &self.tx,
+            )
+        } else {
+            Typed::Question
+        };
         if matches!(typed, Typed::Busy) {
             cx.emit(AskEvent::Notice(BUSY.to_string()));
             return;
         }
+        if matches!(typed, Typed::TaskHint) {
+            // The typed text stays in the box.
+            cx.emit(AskEvent::Notice(task::TASK_HINT.to_string()));
+            return;
+        }
+        if matches!(typed, Typed::Task(true)) {
+            // The estimate waits for `a` or `x`: the turn list takes the
+            // keys. Nothing was sent.
+            self.clear_composer(window, cx);
+            self.drop_cleared(cx);
+            self.focus_turns(window, cx);
+            self.selection_moved(cx);
+            return;
+        }
         if !matches!(typed, Typed::Question) {
             if matches!(typed, Typed::Lint(true) | Typed::Ingest(true)) {
-                self.composer_has_text = false;
-                self.composer
-                    .update(cx, |composer, cx| composer.set_value("", window, cx));
+                self.clear_composer(window, cx);
                 self.drop_cleared(cx);
                 self.selection_moved(cx);
             }
             return;
         }
-        // `set_value` emits no `Change`, so the flag that gates Send's
-        // redraw is reset here; the notify below redraws now.
-        self.composer_has_text = false;
-        self.composer
-            .update(cx, |composer, cx| composer.set_value("", window, cx));
+        // The notify below redraws Send now.
+        self.clear_composer(window, cx);
         session::submit_question(
             &mut self.thread,
             &engine,
             Some(&self.vault),
             &self.tx,
             question,
+            pasted,
         );
         self.drop_cleared(cx);
         self.selection_moved(cx);
@@ -1029,6 +1299,7 @@ impl AskView {
     /// An answer landed for `turn_id` (the TUI's `handle_data`): the turn
     /// completes or fails; a stale id changes nothing. The selected turn's
     /// end comes into view.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn answer_ready(
         &mut self,
         turn_id: u64,
@@ -1036,6 +1307,7 @@ impl AskView {
         actions: Option<ActionGroup>,
         review: Vec<VaultPath>,
         usage: Option<Usage>,
+        coverage: Option<Coverage>,
         cx: &mut Context<Self>,
     ) {
         let selected = self.thread.selected().map(|t| t.id) == Some(turn_id);
@@ -1044,6 +1316,9 @@ impl AskView {
                 let done = self
                     .thread
                     .complete_with_review(turn_id, answer, sources, actions, &review, usage);
+                if done {
+                    self.thread.set_coverage(turn_id, coverage);
+                }
                 // Accepted only: a stale id does no work.
                 if done && let Some(turn) = self.turn(turn_id) {
                     let drawn = DrawnAnswer::of(turn);
@@ -1057,7 +1332,25 @@ impl AskView {
             if selected {
                 self.follow_selected();
             }
+            // A part of a long source with no card leaves nothing to
+            // decide: the next part starts at once.
+            self.continue_parts(turn_id);
             cx.notify();
+        }
+    }
+
+    /// Start the next part of a long source once the part of turn
+    /// `turn_id` is decided ([`session::continue_parts`]). The new part's
+    /// turn comes into view.
+    fn continue_parts(&mut self, turn_id: u64) {
+        if session::continue_parts(
+            &mut self.thread,
+            self.engine.as_ref(),
+            Some(&self.vault),
+            turn_id,
+            &self.tx,
+        ) {
+            self.follow_selected();
         }
     }
 
@@ -1068,6 +1361,7 @@ impl AskView {
         &mut self,
         turn_id: u64,
         results: Vec<(usize, Result<kimun_notes::ask::actions::ItemDone, String>)>,
+        record: Option<kimun_core::UndoRecord>,
         cx: &mut Context<Self>,
     ) {
         if session::actions_done(
@@ -1076,6 +1370,7 @@ impl AskView {
             Some(&self.vault),
             turn_id,
             results,
+            record,
             &self.tx,
         ) {
             self.follow_selected();
@@ -1084,16 +1379,46 @@ impl AskView {
     }
 
     /// A key on the open group of turn `id`: a digit ticks its item, `c`
-    /// confirms, `x` dismisses. True when taken. `d` is in `details_key`,
-    /// because it also works after a confirm.
+    /// confirms, `x` dismisses, `w` moves every item that can switch between
+    /// the wiki and the user's notes (as in the terminal app). True when
+    /// taken. `d` is in `details_key`, because it also works after a confirm.
     fn card_key(&mut self, key: Key, id: u64, cx: &mut Context<Self>) -> bool {
         match key {
             Key::Char(c @ '1'..='9') => self.toggle_card_item(id, c as usize - '1' as usize, cx),
             Key::Char('c') => self.confirm_card(id, cx),
             Key::Char('x') => self.dismiss_card(id, cx),
+            Key::Char('w') => {
+                let Some(group) = self
+                    .thread
+                    .group_mut(id)
+                    .filter(|g| g.switch_hint().is_some())
+                else {
+                    return false;
+                };
+                group.switch_all();
+                cx.notify();
+            }
             _ => return false,
         }
         true
+    }
+
+    /// Move item `index` of the group of turn `id` between the wiki and the
+    /// user's notes.
+    fn switch_card_zone(&mut self, id: u64, index: usize, cx: &mut Context<Self>) {
+        if let Some(group) = self.thread.group_mut(id) {
+            group.switch_zone(index);
+        }
+        cx.notify();
+    }
+
+    /// Turn item `index` of the group of turn `id` into an append to the
+    /// note made from the same source.
+    fn append_card_instead(&mut self, id: u64, index: usize, cx: &mut Context<Self>) {
+        if let Some(group) = self.thread.group_mut(id) {
+            group.append_instead(index);
+        }
+        cx.notify();
     }
 
     /// `d` on the selected turn opens or closes every list of its group,
@@ -1136,6 +1461,49 @@ impl AskView {
         cx.notify();
     }
 
+    /// Gives item `index` of the group of turn `id` a diff (tests: the diff
+    /// is built from the vault by a job the stub does not run).
+    #[cfg(test)]
+    pub(crate) fn set_card_diff(&mut self, id: u64, index: usize, diff: Vec<DiffLine>) {
+        if let Some(group) = self.thread.group_mut(id) {
+            group.items[index].diff = Some(diff);
+        }
+    }
+
+    /// Gives item `index` of the group of turn `id` a zone and a way to
+    /// switch (tests: the stub vault has no wiki).
+    #[cfg(test)]
+    pub(crate) fn set_card_zone(
+        &mut self,
+        id: u64,
+        index: usize,
+        zone: Option<kimun_core::Zone>,
+        switch: Option<kimun_notes::ask::actions::ZoneSwitch>,
+    ) {
+        if let Some(group) = self.thread.group_mut(id) {
+            group.items[index].zone = zone;
+            group.items[index].switch = switch;
+        }
+    }
+
+    /// Names a note made from the same source on item `index` of the group
+    /// of turn `id`, as `prepare_duplicates` would.
+    #[cfg(test)]
+    pub(crate) fn set_card_duplicate(&mut self, id: u64, index: usize, note: VaultPath) {
+        if let Some(group) = self.thread.group_mut(id) {
+            group.items[index].duplicate = Some(note);
+        }
+    }
+
+    /// Takes the diffs off every item of the group of turn `id` (tests: the
+    /// list tests want items with nothing to open).
+    #[cfg(test)]
+    pub(crate) fn clear_card_diffs(&mut self, id: u64) {
+        if let Some(group) = self.thread.group_mut(id) {
+            group.items.iter_mut().for_each(|item| item.diff = None);
+        }
+    }
+
     /// Gives item `index` of the group of turn `id` a list (tests: a regroup
     /// item gets its list from a preview of the vault).
     #[cfg(test)]
@@ -1146,13 +1514,114 @@ impl AskView {
     }
 
     /// Run the ticked items of the group of turn `id`.
+    /// Run task `id` with its higher limits: the user approved its
+    /// estimate ([`session::approve_task`]).
+    fn approve_task(&mut self, id: u64, cx: &mut Context<Self>) {
+        if session::approve_task(
+            &mut self.thread,
+            self.engine.as_ref(),
+            Some(&self.vault),
+            id,
+            &self.tx,
+        ) {
+            self.selection_moved(cx);
+        }
+        cx.notify();
+    }
+
+    /// Cancel task `id`: the estimate goes, one line stays.
+    fn cancel_task(&mut self, id: u64, cx: &mut Context<Self>) {
+        session::cancel_task(&mut self.thread, id);
+        cx.notify();
+    }
+
+    /// `a` approves and `x` cancels the selected task while it waits for
+    /// approval. True when taken.
+    fn task_key(&mut self, key: Key, cx: &mut Context<Self>) -> bool {
+        let Some(id) = self.thread.selected_pending_task() else {
+            return false;
+        };
+        match key {
+            Key::Char('a') => self.approve_task(id, cx),
+            Key::Char('x') => self.cancel_task(id, cx),
+            _ => return false,
+        }
+        true
+    }
+
+    /// Put `task: ` in front of the typed draft (leader `a t`, "start a
+    /// task"); a draft that starts with `task:` stays. With a pasted block
+    /// the text is a question whatever it says, so the draft is left alone.
+    /// Nothing is sent.
+    pub(crate) fn task_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.composer_chips_empty(cx) {
+            return;
+        }
+        let draft = self.composer_text(cx).trim_start().to_string();
+        let text = if parse_task(&draft).is_some() {
+            draft
+        } else {
+            format!("{TASK_DRAFT}{draft}")
+        };
+        self.composer_has_text = true;
+        self.composer.update(cx, |composer, cx| {
+            composer.set_value(InputContent::new(text), window, cx)
+        });
+        self.want = Want::Composer;
+        cx.notify();
+    }
+
+    /// Whether the composer holds no chip.
+    fn composer_chips_empty(&self, cx: &App) -> bool {
+        self.composer.read(cx).tokens().is_empty()
+    }
+
     fn confirm_card(&mut self, id: u64, cx: &mut Context<Self>) {
         session::confirm_group(&mut self.thread, Some(&self.vault), id, &self.tx);
         cx.notify();
     }
 
+    /// Dismiss the group of turn `id`. A dismissed part of a long source
+    /// is skipped, and the next part starts.
     fn dismiss_card(&mut self, id: u64, cx: &mut Context<Self>) {
         session::dismiss_group(&mut self.thread, id);
+        self.continue_parts(id);
+        cx.notify();
+    }
+
+    /// Undo the group of turn `id`, the last confirmed one.
+    fn undo_card(&mut self, id: u64, cx: &mut Context<Self>) {
+        session::undo_group(&mut self.thread, Some(&self.vault), id, &self.tx);
+        cx.notify();
+    }
+
+    /// `u` on the selected turn undoes its group when the card offers
+    /// `Undo`. True when taken.
+    fn undo_key(&mut self, key: Key, cx: &mut Context<Self>) -> bool {
+        if key != Key::Char('u') {
+            return false;
+        }
+        let Some(id) = self
+            .thread
+            .selected()
+            .map(|t| t.id)
+            .filter(|id| self.thread.can_undo(*id))
+        else {
+            return false;
+        };
+        self.undo_card(id, cx);
+        true
+    }
+
+    /// Record the outcome of the undo of turn `turn_id`'s group; the shared
+    /// glue sends the reload and file notices.
+    pub(crate) fn undo_done(
+        &mut self,
+        turn_id: u64,
+        result: Result<kimun_core::UndoReport, String>,
+        cx: &mut Context<Self>,
+    ) {
+        session::undo_done(&mut self.thread, turn_id, result, &self.tx);
         cx.notify();
     }
 
@@ -1269,12 +1738,18 @@ impl AskView {
         }
         // The card keys only exist while the selected turn has an open
         // group; otherwise they stay unhandled.
+        if self.task_key(key.key, cx) {
+            return true;
+        }
         if let Some((id, _)) = self.thread.selected_open_group()
             && self.card_key(key.key, id, cx)
         {
             return true;
         }
         if self.details_key(key.key, cx) {
+            return true;
+        }
+        if self.undo_key(key.key, cx) {
             return true;
         }
         match key.key {
@@ -1288,6 +1763,8 @@ impl AskView {
             Key::Char('s') => self.toggle_sources(window, cx),
             Key::Char('y') => cx.emit(AskEvent::Copy),
             Key::Char('e') => cx.emit(AskEvent::Save),
+            // Only in a vault with a wiki (spec Q25).
+            Key::Char('E') if self.offers_wiki_save() => self.save_to_wiki(),
             Key::Char('r') => self.regenerate(cx),
             Key::Esc => cx.emit(AskEvent::Dismiss),
             _ => return false,
@@ -1346,6 +1823,7 @@ impl AskView {
                     )
                     .into_any_element()
             }
+            TurnStatus::AwaitingApproval => self.render_estimate(turn, cx),
             TurnStatus::Done => self.render_answer(turn, cx),
         };
         // The tokens of an agent answer, one muted line under it.
@@ -1362,6 +1840,21 @@ impl AskView {
                     .text_color(theme::muted(t))
                     .child(line)
             });
+        // The cut of a long ingest source, one muted line.
+        let coverage = turn
+            .coverage
+            .clone()
+            .filter(|_| matches!(turn.status, TurnStatus::Done))
+            .map(|line| {
+                let line: SharedString = line.into();
+                div()
+                    .id(turn_coverage_id(id))
+                    .test_support()
+                    .aria_label(line.clone())
+                    .text_sm()
+                    .text_color(theme::muted(t))
+                    .child(line)
+            });
         let card = (matches!(turn.status, TurnStatus::Done))
             .then(|| turn.actions.as_ref())
             .flatten()
@@ -1371,7 +1864,7 @@ impl AskView {
             .id(turn_element_id(id))
             .test_support()
             .role(Role::ListItem)
-            .aria_label(SharedString::from(turn.question.clone()))
+            .aria_label(SharedString::from(turn.title()))
             .aria_selected(selected)
             .flex()
             .flex_col()
@@ -1396,12 +1889,70 @@ impl AskView {
                     .when(selected, |row| row.bg(theme::selected_background(t)))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(theme::foreground(t))
-                    .child(turn.question.clone()),
+                    .child(turn.title()),
             )
             .child(body)
             .children(usage)
+            .children(coverage)
             .children(card)
             .children(footer)
+            .into_any_element()
+    }
+
+    /// The estimate card of a task that waits for the user: a heading, the
+    /// estimate lines ([`task::estimate_lines`]) and the `Approve` and
+    /// `Cancel` buttons, drawn like the buttons of an action card.
+    fn render_estimate(&self, turn: &Turn, cx: &mut Context<Self>) -> AnyElement {
+        let theme = theme::current(cx);
+        let t = &*theme;
+        let id = turn.id;
+        let lines = task::estimate_lines(&turn.mode.limits());
+        let label: SharedString = lines.join(" ").into();
+        div()
+            .id(task_estimate_id(id))
+            .test_support()
+            .role(Role::Group)
+            .aria_label(label)
+            .flex()
+            .flex_col()
+            .flex_none()
+            .gap_1()
+            .mt_1()
+            .child(
+                div()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::muted(t))
+                    .child(task::ESTIMATE_TITLE),
+            )
+            .children(
+                lines
+                    .into_iter()
+                    .map(|line| div().text_sm().text_color(theme::muted(t)).child(line)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap_2()
+                    .child(
+                        Button::new(task_approve_id(id))
+                            .small()
+                            .primary()
+                            .label(task::APPROVE_LABEL)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.select_turn(id, cx);
+                                this.approve_task(id, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new(task_cancel_id(id))
+                            .small()
+                            .label(task::CANCEL_LABEL)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                                this.cancel_task(id, cx)
+                            })),
+                    ),
+            )
             .into_any_element()
     }
 
@@ -1426,7 +1977,7 @@ impl AskView {
         let open = group.is_open();
         // When one row has a mark, a row without one keeps an empty slot of
         // the same width, so every row text starts in one column.
-        let any_mark = group.items.iter().any(|item| !item.details.is_empty());
+        let any_mark = group.items.iter().any(|item| item.has_fold());
         let rows = group.items.iter().enumerate().map(|(index, item)| {
             // `selected` here also means the turn list has the keyboard.
             let key: Option<SharedString> = match group.key_hint(index) {
@@ -1463,7 +2014,7 @@ impl AskView {
             };
             // An item with a list shows `▸` (closed) or `▾` (open); a click on
             // the mark opens or closes the list, a click on the row ticks.
-            let mark = (!item.details.is_empty()).then(|| {
+            let mark = item.has_fold().then(|| {
                 let this = cx.entity().downgrade();
                 let (glyph, hover) = (if item.expanded { "▾" } else { "▸" }, theme::foreground(t));
                 div()
@@ -1489,6 +2040,74 @@ impl AskView {
             });
             let mark =
                 mark.or_else(|| any_mark.then(|| div().w_3().flex_none().into_any_element()));
+            // An open create or append in a wiki vault can move between the
+            // wiki and the user's notes: a small text action under the row.
+            let switch = item
+                .switch_text()
+                .filter(|_| open && !item.is_failed())
+                .map(|words| {
+                    let this = cx.entity().downgrade();
+                    let hover = theme::foreground(t);
+                    div()
+                        .id(card_switch_id(id, index))
+                        .test_support()
+                        .role(Role::Button)
+                        .aria_label(words)
+                        .pl_5()
+                        .text_sm()
+                        .cursor_pointer()
+                        .text_color(theme::muted(t))
+                        .hover(move |style| style.text_color(hover))
+                        .child(words)
+                        .on_click(move |_, _, cx| {
+                            this.update(cx, |view, cx| view.switch_card_zone(id, index, cx))
+                                .ok();
+                        })
+                });
+            // An open create with a note from the same source names that
+            // note and offers to append to it; left alone, the create runs.
+            let duplicate = item
+                .duplicate_text()
+                .zip(item.append_instead_text())
+                .filter(|_| open)
+                .map(|(line, words)| {
+                    let line: SharedString = line.into();
+                    let this = cx.entity().downgrade();
+                    let hover = theme::foreground(t);
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .id(card_duplicate_id(id, index))
+                                .test_support()
+                                .role(Role::Status)
+                                .aria_label(line.clone())
+                                .pl_5()
+                                .text_sm()
+                                .text_color(theme::muted(t))
+                                .child(line),
+                        )
+                        .child(
+                            div()
+                                .id(card_append_id(id, index))
+                                .test_support()
+                                .role(Role::Button)
+                                .aria_label(words)
+                                .pl_5()
+                                .text_sm()
+                                .cursor_pointer()
+                                .text_color(theme::muted(t))
+                                .hover(move |style| style.text_color(hover))
+                                .child(words)
+                                .on_click(move |_, _, cx| {
+                                    this.update(cx, |view, cx| {
+                                        view.append_card_instead(id, index, cx)
+                                    })
+                                    .ok();
+                                }),
+                        )
+                });
             let lines = item.expanded.then(|| {
                 item.details.iter().enumerate().map(|(line, text)| {
                     let text: SharedString = text.clone().into();
@@ -1501,6 +2120,46 @@ impl AskView {
                         .text_sm()
                         .text_color(theme::muted(t))
                         .child(text)
+                })
+            });
+            // The diff: `+` lines in the added colour, `-` lines in the error
+            // colour, the rest muted; long diffs end with a note.
+            let diff_lines = item.expanded.then(|| {
+                let diff = item.diff.as_deref().unwrap_or_default();
+                let (shown, more) = card_lines(diff);
+                let count = shown.len();
+                let rows = shown.iter().enumerate().map(move |(line, row)| {
+                    let color = match row {
+                        DiffLine::Added(_) => theme::available(t),
+                        DiffLine::Removed(_) => theme::error(t),
+                        DiffLine::Same(_) => theme::muted(t),
+                    };
+                    (line, row.marked(), color)
+                });
+                let note = more.map(|note| (count, note, theme::muted(t)));
+                rows.chain(note).map(|(line, text, color)| {
+                    // The marker (`+`, `-`, blank) has a column of its own, so
+                    // a long line wraps under its text, not under the marker.
+                    let (marker, body) = match text.split_at_checked(2) {
+                        Some((m, b)) if m.ends_with(' ') && !text.starts_with("..") => {
+                            (m.trim().to_string(), b.to_string())
+                        }
+                        _ => (String::new(), text.clone()),
+                    };
+                    let text: SharedString = text.into();
+                    div()
+                        .id(card_diff_id(id, index, line))
+                        .test_support()
+                        .role(Role::ListItem)
+                        .aria_label(text)
+                        .pl_5()
+                        .flex()
+                        .flex_row()
+                        .gap_1()
+                        .text_sm()
+                        .text_color(color)
+                        .child(div().w_2().flex_none().child(marker))
+                        .child(div().flex_1().min_w_0().child(body))
                 })
             });
             div()
@@ -1526,7 +2185,10 @@ impl AskView {
                         .flex()
                         .flex_col()
                         .child(body)
-                        .children(lines.into_iter().flatten()),
+                        .children(switch)
+                        .children(duplicate)
+                        .children(lines.into_iter().flatten())
+                        .children(diff_lines.into_iter().flatten()),
                 )
         });
         let hidden = (group.dropped > 0).then(|| {
@@ -1539,6 +2201,17 @@ impl AskView {
                 .text_sm()
                 .text_color(theme::muted(t))
                 .child(note)
+        });
+        // A delete starts unticked: say why its row will not run.
+        let delete_hint = group.delete_hint().map(|hint| {
+            div()
+                .id(card_delete_hint_id(id))
+                .test_support()
+                .role(Role::Status)
+                .aria_label(hint)
+                .text_sm()
+                .text_color(theme::muted(t))
+                .child(hint)
         });
         let ticked = group.items.iter().filter(|item| item.ticked).count();
         let running = group.state == GroupState::Running;
@@ -1575,8 +2248,37 @@ impl AskView {
                     )
                     .into_any_element(),
             ),
-            GroupState::Finished | GroupState::Dismissed => None,
+            GroupState::Finished if group.can_undo => Some(
+                Button::new(card_undo_id(id))
+                    .small()
+                    .label("Undo")
+                    .on_click(
+                        cx.listener(move |this, _: &ClickEvent, _, cx| this.undo_card(id, cx)),
+                    )
+                    .into_any_element(),
+            ),
+            GroupState::Undoing => Some(
+                Button::new(card_undo_id(id))
+                    .small()
+                    .disabled(true)
+                    .label("Undoing")
+                    .into_any_element(),
+            ),
+            GroupState::Finished | GroupState::Undone | GroupState::Dismissed => None,
         };
+        let undo_note = (!group.undo_note.is_empty()).then(|| {
+            let label: SharedString = group.undo_note.join(" ").into();
+            div()
+                .id(card_undo_note_id(id))
+                .test_support()
+                .role(Role::Status)
+                .aria_label(label)
+                .flex()
+                .flex_col()
+                .text_sm()
+                .text_color(theme::muted(t))
+                .children(group.undo_note.iter().map(|line| div().child(line.clone())))
+        });
         Some(
             div()
                 .id(card_id(id))
@@ -1596,6 +2298,8 @@ impl AskView {
                 )
                 .children(rows)
                 .children(hidden)
+                .children(delete_hint)
+                .children(undo_note)
                 .children(footer)
                 .into_any_element(),
         )
@@ -1835,10 +2539,25 @@ impl AskView {
                             }),
                         )
                         .child(
-                            Input::new(&self.composer)
-                                .id(COMPOSER_ID)
+                            Textarea::new(&self.composer)
+                                .accessibility_id(COMPOSER_ID)
                                 .aria_label(COMPOSER_TITLE)
                                 .disabled(!enabled)
+                                .token(|token, _, _| {
+                                    div()
+                                        .id(chip_element_id(token.token().id()))
+                                        .test_support()
+                                        .child(InputToken::new(token))
+                                })
+                                .on_token_click({
+                                    let view = cx.entity().downgrade();
+                                    move |event, window, cx| {
+                                        view.update(cx, |this, cx| {
+                                            this.remove_chip(event, window, cx)
+                                        })
+                                        .ok();
+                                    }
+                                })
                                 .bg(theme::background(t))
                                 .border_color(theme::divider(t))
                                 .text_color(theme::foreground(t)),
@@ -2049,11 +2768,51 @@ impl Render for AskView {
             .flex_1()
             .min_h_0()
             .min_w_0()
+            // A text or Markdown file dropped here is ingested. Not
+            // `on_drop`: GPUI checks the hover there, and a file drag from
+            // the system leaves the last input as it was, so after typing
+            // the drop never landed. The drag's moves say where the files
+            // are; either release listener (over the view or not, by GPUI's
+            // hover) then takes them.
+            .on_drag_move(
+                cx.listener(|this, e: &DragMoveEvent<ExternalPaths>, _, cx| {
+                    this.files_over = e
+                        .bounds
+                        .contains(&e.event.position)
+                        .then(|| e.drag(cx).paths().to_vec());
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| {
+                    this.release_files(cx);
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseUpEvent, _, cx| this.release_files(cx)),
+            )
+            // A system file drag sends no press: a press starts another
+            // gesture, so files from a drag that left the window go.
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _: &MouseDownEvent, _, _| this.files_over = None),
+            )
+            .on_mouse_down_out(cx.listener(|this, _: &MouseDownEvent, _, _| {
+                this.files_over = None;
+            }))
             // The composer's keys that mean something else here (only the
             // composer's: the sources filter under a turn has its own).
-            .capture_action(cx.listener(|this, _: &Enter, window, cx| {
-                if this.composer_focused(window, cx) {
+            // Enter sends; Shift+Enter goes on to the composer, which adds a
+            // line (the editor's two keys).
+            .capture_action(cx.listener(|this, action: &Enter, window, cx| {
+                if this.composer_focused(window, cx) && !action.shift {
                     this.send(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|this, _: &Paste, window, cx| {
+                if this.composer_focused(window, cx) && this.paste_clipboard(window, cx) {
                     cx.stop_propagation();
                 }
             }))
@@ -2110,6 +2869,9 @@ pub(crate) enum AskThen {
     /// Read the selected turn's top source, the sources part expanded and
     /// its list given the keyboard (leader `a o`).
     Source,
+    /// Put `task: ` in the composer and give it the keyboard (leader `a t`,
+    /// "start a task"). Nothing is sent.
+    Task,
 }
 
 impl Workspace {
@@ -2240,6 +3002,7 @@ impl Workspace {
             // blocked here: the declaration is read when the step runs.
             AskStep::Lint => self.ask_unavailable(),
             AskStep::Ingest => self.ask_unavailable(),
+            AskStep::Task => self.ask_unavailable(),
             AskStep::Focus | AskStep::Source if self.ask_shown() => None,
             AskStep::Focus | AskStep::Source | AskStep::New | AskStep::Regenerate => {
                 self.ask_unavailable()
@@ -2308,6 +3071,7 @@ impl Workspace {
                     view.update(cx, |view, cx| view.lint(cx));
                 }
             }
+            AskStep::Task => self.enter_ask(AskThen::Task, window, cx),
             AskStep::Ingest => {
                 // Refused up front, so nothing typed in the chooser is
                 // thrown away; the confirm still checks (a turn can start
@@ -2347,6 +3111,7 @@ impl Workspace {
                 }
             }
             AskThen::Regenerate => view.update(cx, |view, cx| view.regenerate(cx)),
+            AskThen::Task => view.update(cx, |view, cx| view.task_draft(window, cx)),
             AskThen::Source => {
                 // The TUI's `a o`: the part on the selected turn, its top
                 // source in the reader, its list with the keyboard.
@@ -2464,12 +3229,21 @@ impl Workspace {
                 actions,
                 review,
                 usage,
+                coverage,
             } => {
                 let Some(view) = self.ask.clone() else {
                     return;
                 };
                 view.update(cx, |view, cx| {
-                    view.answer_ready(turn_id, result, actions, review, usage, cx)
+                    view.answer_ready(
+                        turn_id,
+                        result,
+                        actions,
+                        review,
+                        usage,
+                        coverage.map(|c| *c),
+                        cx,
+                    )
                 });
                 let selected = view.read(cx).selected_id();
                 if self.ask_flow.answer_ready(turn_id, selected) {
@@ -2483,9 +3257,22 @@ impl Workspace {
             AskData::ReaderNote { .. } => {}
             // The run of a confirmed card: the shared glue settles it and
             // sends the reload and file notices itself.
-            AskData::ActionsDone { turn_id, results } => {
+            AskData::ActionsDone {
+                turn_id,
+                results,
+                record,
+            } => {
                 if let Some(view) = self.ask.clone() {
-                    view.update(cx, |view, cx| view.actions_done(turn_id, results, cx));
+                    view.update(cx, |view, cx| {
+                        view.actions_done(turn_id, results, record, cx)
+                    });
+                }
+            }
+            // The undo of the last confirmed card: the shared glue settles
+            // it and sends the notices.
+            AskData::UndoDone { turn_id, result } => {
+                if let Some(view) = self.ask.clone() {
+                    view.update(cx, |view, cx| view.undo_done(turn_id, result, cx));
                 }
             }
             // The vault's answer to an ingest start: the card, or the

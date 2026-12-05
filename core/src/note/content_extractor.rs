@@ -819,6 +819,11 @@ pub fn text_below_frontmatter(text: &str) -> &str {
     }
 }
 
+/// Whether `text` starts with a closed YAML/TOML frontmatter block.
+pub(crate) fn has_frontmatter_block(text: &str) -> bool {
+    frontmatter_end_byte(text) > 0
+}
+
 /// Where a closed YAML/TOML frontmatter block sits in a note.
 pub(in crate::note) struct FrontmatterBounds<'t> {
     /// The fence, `---` or `+++` (without `\r`).

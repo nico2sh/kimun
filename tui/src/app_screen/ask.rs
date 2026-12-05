@@ -100,6 +100,9 @@ impl AskCoordinator {
             AskData::AnswerReady { turn_id, .. } => {
                 let turn_id = *turn_id;
                 panels.ask_mut().handle_data(data);
+                // A part of a long source with no card leaves nothing to
+                // decide: the next part starts at once.
+                panels.ask_mut().continue_parts(turn_id, tx);
                 let selected = panels.ask().thread().selected().map(|t| t.id);
                 if self.flow.answer_ready(turn_id, selected) {
                     let sources = panels
@@ -113,10 +116,19 @@ impl AskCoordinator {
                     panels.ask_sources_mut().refresh(turn_id, sources, tx);
                 }
             }
-            AskData::ActionsDone { turn_id, results } => {
+            AskData::ActionsDone {
+                turn_id,
+                results,
+                record,
+            } => {
                 // The notices, the results and the ingest follow-up go in one
                 // order, which `session::actions_done` owns.
-                panels.ask_mut().actions_done(*turn_id, results.clone(), tx);
+                panels
+                    .ask_mut()
+                    .actions_done(*turn_id, results.clone(), record.clone(), tx);
+            }
+            AskData::UndoDone { turn_id, result } => {
+                panels.ask_mut().undo_done(*turn_id, result.clone(), tx);
             }
             AskData::IngestStart { .. } => {
                 if let AskData::IngestStart { turn_id, start } = data {

@@ -4001,7 +4001,11 @@ mod view_menu;
 pub(crate) use update::fake_backend_from_env as fake_update_backend_from_env;
 
 #[cfg(test)]
+mod ask_composer_tests;
+#[cfg(test)]
 mod ask_sources_tests;
+#[cfg(test)]
+mod ask_task_tests;
 #[cfg(test)]
 mod ask_tests;
 #[cfg(test)]

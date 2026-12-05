@@ -2,19 +2,28 @@
 //! them. Every action runs as an automated edit: backed up, and refused inside
 //! the wiki sources folder, whatever the vault's own configuration says.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, NaiveDate, Utc};
 
 use crate::error::VaultError;
-use crate::nfs::VaultPath;
-use crate::note::properties::NoteProperties;
-use crate::note::{rendered_span, FrontmatterFormat, PropertyInput, RenderedMatch};
-use crate::{NoteVault, RegroupPlan};
+use crate::nfs::{BackupLog, VaultPath};
+use crate::note::content_extractor::has_frontmatter_block;
+use crate::note::properties::{keys_match, NoteProperties};
+use crate::note::{rendered_span, FrontmatterFormat, PropertyInput, PropertyValue, RenderedMatch};
+use crate::{NoteVault, RegroupPlan, UndoRecord, Zone};
 
 /// One change to the vault that the user confirmed.
 #[derive(Debug, Clone, PartialEq)]
 pub enum VaultAction {
-    /// Create a new note. Fails when the note exists.
-    CreateNote { path: VaultPath, text: String },
+    /// Create a new note. Fails when the note exists. `source` says where
+    /// the text came from (a URL, the path of a note, or `pasted`): a note
+    /// outside the wiki gets it as [`SOURCE_PROPERTY`], with the day of the
+    /// run as [`SOURCE_DATE_PROPERTY`]; see [`with_source_properties`]. A
+    /// wiki page records its sources in its own `sources` list instead.
+    CreateNote {
+        path: VaultPath,
+        text: String,
+        source: Option<String>,
+    },
     /// Append text to a note, creating it when absent.
     AppendNote { path: VaultPath, text: String },
     /// Rename or move a note, rewriting the links to it.
@@ -58,13 +67,86 @@ pub enum VaultAction {
     /// Add one entry to the wiki log under today's heading; see
     /// [`NoteVault::wiki_add_log_entry`].
     AddLogEntry { text: String },
+    /// Replace the whole text of a note. `expected_hash` is
+    /// [`note_text_hash`] of the text the model read: a note that changed
+    /// since is refused with [`VaultError::NoteChanged`]. Empty text, text
+    /// whose frontmatter does not parse, text with no frontmatter block for
+    /// a note that has one (it would drop the properties), and a wiki page
+    /// edited by hand ([`VaultError::HandEditedPage`]) are refused too.
+    OverwriteNote {
+        path: VaultPath,
+        text: String,
+        expected_hash: String,
+    },
+    /// Delete a note, after a backup. `expected_hash` works as for
+    /// [`VaultAction::OverwriteNote`]. A wiki page edited by hand is
+    /// refused ([`VaultError::HandEditedPage`]).
+    DeleteNote {
+        path: VaultPath,
+        expected_hash: String,
+    },
+    /// Append text to the journal entry of `date` (`YYYY-MM-DD`), or of
+    /// today when `None`, creating it with a `# <date>` heading; see
+    /// [`NoteVault::journal_entry_path`]. A date that does not parse is
+    /// refused before any write.
+    JournalAppend { date: Option<String>, text: String },
+}
+
+/// The hash an overwrite or a delete expects: the hash of the note text the
+/// caller read, as 16 lowercase hex digits. It is the same value as
+/// [`NoteVault::note_source_hash`] gives for that text.
+pub fn note_text_hash(text: &str) -> String {
+    crate::card::source_hash_of(text)
+}
+
+/// The property of a note made from a source that names the source: a URL,
+/// the path of a note, or `pasted` (spec Q7).
+pub const SOURCE_PROPERTY: &str = "source";
+/// The property of a note made from a source that holds the day it was
+/// made, `YYYY-MM-DD`.
+pub const SOURCE_DATE_PROPERTY: &str = "source_date";
+
+/// `text` with [`SOURCE_PROPERTY`] set to `source` and
+/// [`SOURCE_DATE_PROPERTY`] set to `date`, each only when the frontmatter
+/// does not have that key yet (case ignored): a value the writer put there
+/// stays. An existing block keeps its format. A text with no block gets a
+/// new one in the format [`NoteVault`] gives any note that is not a wiki
+/// page (TOML), as an Ask property edit does. A block that does not parse
+/// is refused.
+pub fn with_source_properties(
+    text: &str,
+    source: &str,
+    date: NaiveDate,
+) -> Result<String, VaultError> {
+    let mut out = text.to_string();
+    for (key, value) in [
+        (SOURCE_PROPERTY, PropertyValue::Text(source.to_string())),
+        (SOURCE_DATE_PROPERTY, PropertyValue::Date(date)),
+    ] {
+        let props = NoteProperties::new(&out, FrontmatterFormat::Toml);
+        let has = props
+            .property_set()
+            .into_entries()
+            .iter()
+            .any(|(k, _)| keys_match(k, key));
+        if has {
+            continue;
+        }
+        out = props
+            .set(key, &value)
+            .map_err(|e| VaultError::InvalidProperty {
+                key: key.to_string(),
+                message: e.message().to_string(),
+            })?;
+    }
+    Ok(out)
 }
 
 impl VaultAction {
     /// The notes a successful run changed, for the index refresh, and
     /// whether each one gets a `generated` stamp when it is a wiki page. The
-    /// actions that refresh the index themselves (stamp and regroup) and the
-    /// log entry, which is not a page, give none.
+    /// actions that refresh the index themselves (stamp and regroup), the
+    /// log entry and the journal entry, which are not pages, give none.
     fn touched(&self) -> (Vec<VaultPath>, bool) {
         match self {
             VaultAction::CreateNote { path, .. }
@@ -72,13 +154,17 @@ impl VaultAction {
             | VaultAction::SetProperty { path, .. }
             | VaultAction::RemoveProperty { path, .. }
             | VaultAction::AddToList { path, .. }
+            | VaultAction::OverwriteNote { path, .. }
             | VaultAction::ReviseNote { path, .. } => (vec![path.clone()], true),
             VaultAction::CiteSource { page, .. } => (vec![page.clone()], true),
-            // A move does not change the content, so it keeps its stamp.
+            // A move does not change the content, so it keeps its stamp. A
+            // deleted page has nothing to stamp, but the index must drop it.
             VaultAction::RenameNote { from, to } => (vec![from.clone(), to.clone()], false),
+            VaultAction::DeleteNote { path, .. } => (vec![path.clone()], false),
             VaultAction::StampSources
             | VaultAction::Regroup(_)
-            | VaultAction::AddLogEntry { .. } => (Vec::new(), false),
+            | VaultAction::AddLogEntry { .. }
+            | VaultAction::JournalAppend { .. } => (Vec::new(), false),
         }
     }
 }
@@ -141,13 +227,59 @@ impl NoteVault {
             .await
     }
 
+    /// [`Self::apply_action_deferring_index`] that also adds what the action
+    /// did to `rec`, for [`Self::undo`]: the backup of each note it changed
+    /// (every backup it wrote, the notes a rename rewrote included), each
+    /// note it created, and the hash of each touched note after the write.
+    /// A failed action still adds what it wrote before it failed. A stamp of
+    /// the sources and a regroup are not recorded: they mark the record
+    /// partial and run as usual.
+    pub async fn apply_action_recorded(
+        &self,
+        action: &VaultAction,
+        actor: &str,
+        rec: &mut UndoRecord,
+    ) -> Result<Vec<VaultPath>, VaultError> {
+        if matches!(action, VaultAction::StampSources | VaultAction::Regroup(_)) {
+            rec.partial = true;
+            return self.apply_action_deferring_index(action, actor).await;
+        }
+        let mut targets = action.touched().0;
+        match action {
+            VaultAction::AddLogEntry { .. } => {
+                if let Ok(Some(declaration)) = self.wiki_declaration().await {
+                    targets.push(declaration.log_path());
+                }
+            }
+            VaultAction::JournalAppend { date, .. } => {
+                // A bad date fails the action below, before any write.
+                if let Ok((_, entry)) = self.journal_entry_path(date.as_deref()) {
+                    targets.push(entry);
+                }
+            }
+            _ => {}
+        }
+        let mut existed = Vec::with_capacity(targets.len());
+        for path in &targets {
+            existed.push(self.exists(path).await);
+        }
+        let log = BackupLog::default();
+        let mut recorder = self.clone();
+        recorder.backup_log = Some(log.clone());
+        let result = recorder
+            .apply_deferring_index_at(action, actor, Utc::now())
+            .await;
+        self.record_step(rec, &targets, &existed, log.take()).await;
+        result
+    }
+
     async fn apply_deferring_index_at(
         &self,
         action: &VaultAction,
         actor: &str,
         now: DateTime<Utc>,
     ) -> Result<Vec<VaultPath>, VaultError> {
-        if self.run_action(action, actor).await? {
+        if self.run_action(action, actor, now).await? {
             Ok(self.stamp_after_action(action, actor, now).await)
         } else {
             Ok(Vec::new())
@@ -207,11 +339,18 @@ impl NoteVault {
 
     /// The edit behind [`Self::apply_action`], without the stamp and the
     /// refresh. It gives false when the action left the vault as it was: an
-    /// item already in the list, or a source the page already cites.
-    async fn run_action(&self, action: &VaultAction, actor: &str) -> Result<bool, VaultError> {
+    /// item already in the list, or a source the page already cites. `now`
+    /// is the time of the run, the same as the `generated` stamp: a create
+    /// from a source records its local day.
+    async fn run_action(
+        &self,
+        action: &VaultAction,
+        actor: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, VaultError> {
         let vault = self.automated();
         match action {
-            VaultAction::CreateNote { path, text } => {
+            VaultAction::CreateNote { path, text, source } => {
                 vault.ensure_not_protected(path).await?;
                 // A model writes the text. An unquoted value with a colon
                 // breaks the whole YAML block, and the page would then read
@@ -220,7 +359,18 @@ impl NoteVault {
                     text,
                     "The frontmatter of the new note does not parse as YAML.",
                 )?;
-                vault.create_note(path, text).await?;
+                let text = match source.as_deref().map(str::trim) {
+                    // A wiki page cites its sources in `sources` instead.
+                    Some(source)
+                        if !source.is_empty()
+                            && !matches!(vault.zone_of(path).await, Ok(Zone::Wiki)) =>
+                    {
+                        let day = now.with_timezone(&chrono::Local).date_naive();
+                        with_source_properties(text, source, day)?
+                    }
+                    _ => text.clone(),
+                };
+                vault.create_note(path, &text).await?;
             }
             VaultAction::AppendNote { path, text } => {
                 // Stricter than append's own guard: a missing path in the
@@ -316,7 +466,72 @@ impl NoteVault {
             VaultAction::AddLogEntry { text } => {
                 vault.wiki_add_log_entry(text).await?;
             }
+            VaultAction::OverwriteNote {
+                path,
+                text,
+                expected_hash,
+            } => {
+                vault.ensure_not_protected(path).await?;
+                // As the MCP overwrite: an empty text would wipe the note.
+                if text.trim().is_empty() {
+                    return Err(VaultError::InvalidInput(format!(
+                        "Refusing to overwrite {path} with empty text. Propose a delete to remove it."
+                    )));
+                }
+                require_parsing_frontmatter(
+                    text,
+                    "The frontmatter of the new text does not parse as YAML.",
+                )?;
+                // The check and the write hold the note lock, so no other
+                // write of this app lands between them.
+                let _guard = vault.lock_note(path).await;
+                let old = vault.ensure_unchanged(path, expected_hash).await?;
+                vault.ensure_not_hand_edited(path).await?;
+                // A model that drops the block would wipe the note's
+                // properties in passing.
+                if has_frontmatter_block(&old) && !has_frontmatter_block(text) {
+                    return Err(VaultError::InvalidInput(format!(
+                        "Replacing all of {path} with text that has no properties block would remove its properties. Use revise_note or set_property instead."
+                    )));
+                }
+                vault.save_note_unlocked(path, text).await?;
+            }
+            VaultAction::DeleteNote {
+                path,
+                expected_hash,
+            } => {
+                vault.ensure_not_protected(path).await?;
+                // `delete_note` takes the note lock itself, so the check
+                // runs just before it, outside the lock.
+                vault.ensure_unchanged(path, expected_hash).await?;
+                // The user's page: only the user deletes it, in the editor.
+                vault.ensure_not_hand_edited(path).await?;
+                vault.delete_note(path).await?;
+            }
+            VaultAction::JournalAppend { date, text } => {
+                let (date, entry) = vault.journal_entry_path(date.as_deref())?;
+                vault.ensure_not_protected(&entry).await?;
+                vault
+                    .append_to_note(&entry, text, Some(format!("# {date}\n\n")))
+                    .await?;
+            }
         }
         Ok(true)
+    }
+
+    /// Refuses with [`VaultError::NoteChanged`] when the text of `path` no
+    /// longer has the hash `expected` (see [`note_text_hash`]). Gives the
+    /// text otherwise.
+    async fn ensure_unchanged(
+        &self,
+        path: &VaultPath,
+        expected: &str,
+    ) -> Result<String, VaultError> {
+        let text = self.get_note_text(path).await?;
+        if note_text_hash(&text).eq_ignore_ascii_case(expected.trim()) {
+            Ok(text)
+        } else {
+            Err(VaultError::NoteChanged { path: path.clone() })
+        }
     }
 }

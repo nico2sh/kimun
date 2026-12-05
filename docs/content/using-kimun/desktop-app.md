@@ -204,7 +204,9 @@ Ask can change your notes, lint your wiki, and ingest a source. These actions ne
 
 Each answer has a row of buttons under it: `Copy`, `Save as note`, `Regenerate`, and a button with the number of sources, such as `22 sources`. The buttons act on the answer above them. `Copy` copies the answer. `Save as note` saves it as a note. `Regenerate` asks the question again and replaces the answer. The sources button opens or closes the Sources view of that answer.
 
-To use the same items with the mouse, right-click an answer. The menu has `Copy selection`, `Copy answer`, `Save as note`, and `Regenerate`. If no text is selected, `Copy selection` is off.
+In a vault with a wiki, the row also has `Save to the wiki`, after `Save as note`. It saves the answer as a wiki page and opens it. See [Save an answer to the wiki](@/using-kimun/ai.md#save-an-answer-to-the-wiki).
+
+To use the same items with the mouse, right-click an answer. The menu has `Copy selection`, `Copy answer`, `Save as note`, and `Regenerate`. In a vault with a wiki, it also has `Save to the wiki`. If no text is selected, `Copy selection` is off.
 
 If an answer fails, a `Retry` button shows under the message. A list in an answer shows bullets, and a long item wraps under its own text.
 
@@ -228,17 +230,18 @@ If the conversation is empty and Ask can answer, Ask tells you what it does. It 
 
 ### Proposed changes
 
-When Ask proposes changes, a card titled `Proposed changes` shows under the answer. Each change has a row with a checkbox and the same text as in the terminal app. The card also has the buttons `Apply N changes` and `Dismiss`. N is the number of ticked rows. Ask can show up to 15 changes. A line below the rows tells you how many changes are hidden. It shows only when Ask proposed more than 15 changes or a change that cannot be used. The apply button is off while no row is ticked. A card with nothing to apply shows only `Dismiss`. Nothing runs before you press `Apply N changes`. For the list of changes and how they run, see [proposed changes](@/using-kimun/ai.md#proposed-changes).
+When Ask proposes changes, a card titled `Proposed changes` shows under the answer. Each change has a row with a checkbox and the same text as in the terminal app. The card also has the buttons `Apply N changes` and `Dismiss`. N is the number of ticked rows. Ask can show up to 15 changes. A line below the rows tells you how many changes are hidden. It shows only when Ask proposed more than 15 changes or a change that cannot be used. The apply button is off while no row is ticked. A card with nothing to apply shows only `Dismiss`. A delete row starts with its checkbox empty, and a line below the rows says that a delete runs only if you tick it. Nothing runs before you press `Apply N changes`. For the list of changes and how they run, see [proposed changes](@/using-kimun/ai.md#proposed-changes).
 
-While the changes run, both buttons are off and the first one says `Applying…`. After a run, each row shows `done`, `done (already saved)`, `failed` with the reason, or `not run`.
+While the changes run, both buttons are off and the first one says `Applying…`. After a run, each row shows `done`, `done (already saved)`, `failed` with the reason, or `not run`. The card of the last changes you applied then has an `Undo` button. Click it, or press `u` when that answer is selected, to take the changes back. While the undo runs, the button says `Undoing` and is off. For what undo takes back and what it leaves alone, see [undo the last changes](@/using-kimun/ai.md#undo-the-last-changes).
 
 After you ask, the keyboard stays in the question box. Press `Esc` to move it to the answers, and select the answer you want. The digits then show beside the rows, and these keys work:
 
 - `1` to `9` tick or untick the change with that number.
 - `c` runs the ticked changes.
 - `x` dismisses the card.
+- `w` moves every new note or added text that can move between the wiki and your notes.
 
-You can also click a row to tick or untick it, and click a button to press it. Rows 10 to 15 have no key, so click them.
+You can also click a row to tick or untick it, and click a button to press it. Each row says where the change lands, such as `in the wiki`. In a vault with a wiki, a new note or added text has `Move to your notes` or `Move to the wiki` under its row. Click it to move that change before you apply it. When a new note comes from a source that a note of yours already has, its row names that note and has `Append instead` under it. Click it to add the text to the note you have instead of making a new note. Rows 10 to 15 have no key, so click them.
 
 ### Lint and ingest
 
@@ -249,7 +252,11 @@ You can also click a row to tick or untick it, and click a button to press it. R
 
 The leader chords `a l` and `a i` do the same as the menu items, and so do the palette rows. In a vault without a wiki, `a l` shows the message `This vault has no wiki. Lint needs a wiki.` While Ask is busy, `a l` and `a i` show `Ask is busy. Try again when the answer is done.` and start nothing.
 
-`Ingest…` opens a chooser with one input. Paste or type a URL, then press `Enter` to ingest it. Or type part of a note name, then press `Enter` on the highlighted note. Press `Esc` to close the chooser. The first card and the follow-up turn work as in the terminal app. See [lint your wiki](@/using-kimun/wiki.md#lint-your-wiki) and [ingest a source](@/using-kimun/wiki.md#ingest-a-source).
+`Ingest…` opens a chooser with one input. Paste or type a URL, then press `Enter` to ingest it. Or type part of a note name, then press `Enter` on the highlighted note. Press `Esc` to close the chooser. To ingest a text or Markdown file from your computer, drop it on the Ask view, or type `ingest` and its path in the question box. If you drop several files, Ask reads the first one and shows `Ask reads one source at a time, so it reads the first file only.` A PDF, an image or another file that is not text gives the message `Ask reads text and Markdown files only. Add the text to a note, or paste it into the message.` The first card and the follow-up turn work as in the terminal app. See [lint your wiki](@/using-kimun/wiki.md#lint-your-wiki) and [ingest a source](@/using-kimun/wiki.md#ingest-a-source).
+
+### Tasks
+
+A message that starts with `task:` starts a task: a bigger job with higher limits. The leader chord `a t` and the palette row `start a task` put `task: ` in the question box. Ask first shows an estimate card with the buttons `Approve` and `Cancel`, and sends nothing before you press `Approve` (or `a` when the turn list has the keyboard). `Cancel` (or `x`) leaves the line `Task cancelled.`. See [Run a bigger job as a task](@/using-kimun/ai.md#run-a-bigger-job-as-a-task).
 
 After a lint, the pages to review show as numbered markers. Click a number to open the Sources view at that note.
 

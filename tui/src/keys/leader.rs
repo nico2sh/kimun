@@ -77,6 +77,8 @@ pub enum LeaderAction {
     AskSource,
     AskLint,
     AskIngest,
+    /// Put `task: ` in the Ask composer (Task mode).
+    AskTask,
     // +text (t) — markdown formatting. Deliberately leader-only: `Ctrl+I` is
     // Tab's byte outside the kitty keyboard protocol, so no Ctrl chord can be
     // the route that works on every terminal. See `settings::default_keybindings`.
@@ -169,6 +171,7 @@ impl LeaderAction {
             LeaderAction::AskSource => "ask.source",
             LeaderAction::AskLint => "ask.lint",
             LeaderAction::AskIngest => "ask.ingest",
+            LeaderAction::AskTask => "ask.task",
             LeaderAction::TextBold => "text.bold",
             LeaderAction::TextItalic => "text.italic",
             LeaderAction::TextStrikethrough => "text.strike",
@@ -182,7 +185,7 @@ impl LeaderAction {
     }
 
     /// Every action, for id lookup and docs.
-    pub const ALL: [LeaderAction; 72] = [
+    pub const ALL: [LeaderAction; 73] = [
         LeaderAction::OpenDrawer(DrawerView::Files),
         LeaderAction::OpenDrawer(DrawerView::Find),
         LeaderAction::OpenDrawer(DrawerView::Tags),
@@ -247,6 +250,7 @@ impl LeaderAction {
         LeaderAction::AskSource,
         LeaderAction::AskLint,
         LeaderAction::AskIngest,
+        LeaderAction::AskTask,
         LeaderAction::TextBold,
         LeaderAction::TextItalic,
         LeaderAction::TextStrikethrough,
@@ -330,6 +334,7 @@ impl LeaderAction {
             LeaderAction::AskSource => "open top source",
             LeaderAction::AskLint => "lint wiki",
             LeaderAction::AskIngest => "ingest",
+            LeaderAction::AskTask => "start a task",
             LeaderAction::TextBold => "bold",
             LeaderAction::TextItalic => "italic",
             LeaderAction::TextStrikethrough => "strikethrough",
@@ -594,6 +599,7 @@ pub fn leader_tree() -> LeaderNode {
                         ('o', leaf("open top source", A::AskSource)),
                         ('l', leaf("lint wiki", A::AskLint)),
                         ('i', leaf("ingest", A::AskIngest)),
+                        ('t', leaf("start a task", A::AskTask)),
                     ],
                 },
             ),

@@ -46,7 +46,7 @@ use kimun_core::system::SystemPath;
 use kimun_core::{IndexFile, NoteVault, VaultConfig};
 use kimun_notes::agent::config::load_llm_settings;
 use kimun_notes::agent::llm::ChatClient;
-use kimun_notes::agent::run::{AgentOutcome, AskInput, first_search_query, run};
+use kimun_notes::agent::run::{AgentOutcome, AskInput, Limits, first_search_query, run};
 use kimun_notes::agent::tools::fused_search;
 use kimun_notes::ask::agent_input::agent_context;
 use kimun_notes::ask::citations;
@@ -271,6 +271,7 @@ async fn run_agent(vault: &NoteVault, llm: &ChatClient, model: &str, q: &Questio
     let context = agent_context(vault, CHECK_LIMIT).await;
     let input = AskInput {
         question: &q.text,
+        pasted: &[],
         history: &[],
         today: chrono::Local::now().date_naive(),
         model,
@@ -280,6 +281,8 @@ async fn run_agent(vault: &NoteVault, llm: &ChatClient, model: &str, q: &Questio
         ingest: None,
         // The run must not write cards into the vault under test.
         write_cards: Some(false),
+        prior_results: &[],
+        limits: Limits::CHAT,
     };
     let outcome = match run(vault, llm, input, &|_| {}).await {
         Ok(o) => o,
@@ -463,6 +466,7 @@ mod tests {
             proposals: Vec::new(),
             proposals_dropped: 0,
             usage: Default::default(),
+            limits_hit: Vec::new(),
         };
         assert_eq!(notes_read(&outcome), s(&["x/y.md", "x/z.md"]));
     }

@@ -5,7 +5,7 @@
 use kimun_core::nfs::VaultPath;
 
 use crate::agent::llm::ChatMessage;
-use crate::agent::tools::{MAX_TOOL_ROUNDS, ToolOutput};
+use crate::agent::tools::ToolOutput;
 
 use super::{BUDGET_TEXT, CLOSING_ROUNDS, MALFORMED_LIMIT, call_summary};
 
@@ -44,6 +44,10 @@ pub(super) struct LoopState {
     first_answer: Option<String>,
     /// Whether a `wiki_catalogue` call returned its list.
     read_catalogue: bool,
+    /// The tool rounds of the turn ([`super::Limits::rounds`]).
+    max_rounds: usize,
+    /// The prompt reached its size limit, in any kind of run.
+    reached_prompt_cap: bool,
     /// The names of the tools the model called, for the log.
     called: Vec<String>,
     /// The variants of each `search` call, in order.
@@ -53,7 +57,7 @@ pub(super) struct LoopState {
 }
 
 impl LoopState {
-    pub(super) fn new(closing: bool, expects_proposals: bool) -> Self {
+    pub(super) fn new(closing: bool, expects_proposals: bool, max_rounds: usize) -> Self {
         Self {
             closing,
             expects_proposals,
@@ -64,6 +68,8 @@ impl LoopState {
             asked_again: false,
             first_answer: None,
             read_catalogue: false,
+            max_rounds,
+            reached_prompt_cap: false,
             called: Vec::new(),
             searches: Vec::new(),
             reads: Vec::new(),
@@ -74,7 +80,7 @@ impl LoopState {
 
     /// The read rounds are spent, or the prompt cap closed reading.
     pub(super) fn past_cap(&self, rounds: u8) -> bool {
-        rounds >= MAX_TOOL_ROUNDS || self.prompt_capped
+        usize::from(rounds) >= self.max_rounds || self.prompt_capped
     }
 
     /// The caps are reached and no closing tool is left: the next request
@@ -103,11 +109,17 @@ impl LoopState {
     /// `propose_action`, so the fixes it found can still be queued; any other
     /// run must answer.
     pub(super) fn close_for_prompt_cap(&mut self, messages: &mut Vec<ChatMessage>) {
+        self.reached_prompt_cap = true;
         if self.closing {
             self.prompt_capped = true;
         } else {
             self.force_answer(messages);
         }
+    }
+
+    /// The prompt reached its size limit this turn.
+    pub(super) fn reached_prompt_cap(&self) -> bool {
+        self.reached_prompt_cap
     }
 
     /// The tools this request offers.

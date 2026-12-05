@@ -3,26 +3,31 @@ pub mod agent_input;
 pub mod agent_output;
 pub mod availability;
 pub mod citations;
+pub mod diff;
 pub mod engine;
 pub mod ingest;
 pub mod jobs;
 pub mod lint;
 pub mod locate;
 pub mod markdown;
+pub mod paste;
 pub mod role;
 pub mod save;
 pub mod session;
+pub mod task;
 pub mod vault_context;
 pub mod wiki_check;
 
 use std::sync::Arc;
 
-use crate::agent::context::VaultContext;
+use crate::agent::context::{Coverage, SourcePart, VaultContext};
+use crate::agent::run::{ActionResult, MAX_CONTINUATIONS};
 use kimun_core::NoteVault;
 use kimun_core::nfs::VaultPath;
 use kimun_core::note::BREADCRUMB_SEP;
 
 pub use role::NoteRole;
+pub use task::TurnMode;
 
 /// How many trailing `Done` turns feed the conversation history sent to the
 /// in-app agent.
@@ -107,12 +112,20 @@ pub enum TurnStatus {
     Thinking,
     Done,
     Error(String),
+    /// A task shows its estimate and waits for the user's Approve or
+    /// Cancel (CONTEXT.md: **Task mode**). Nothing was sent.
+    AwaitingApproval,
 }
 
 /// One question/answer exchange (CONTEXT.md: **Turn**). Always knows its own sources.
 pub struct Turn {
     pub id: u64,
+    /// The typed question, without the pasted blocks.
     pub question: String,
+    /// The full text of each pasted block that went with the question, in
+    /// order (spec Q17). The model reads them after the question as data;
+    /// the turn shows only their chips ([`Turn::title`]).
+    pub pasted: Vec<String>,
     pub answer: String,
     pub sources: Vec<AskSource>,
     pub status: TurnStatus,
@@ -132,6 +145,36 @@ pub struct Turn {
     /// The tokens of the answer, for the usage line under it. Only an answer
     /// of the in-app agent has them.
     pub usage: Option<crate::agent::llm::Usage>,
+    /// The cut of a long ingest source, or the part of it that the turn
+    /// read, for the line under the answer. `None` when the model read the
+    /// whole source, or for any other turn.
+    pub coverage: Option<String>,
+    /// The part of a long source that this ingest follow-up reads, `None`
+    /// for a source read in one piece and for any other turn. The first
+    /// part learns it from its answer; a later part gets it when it starts.
+    /// A regenerate reads the same part again.
+    pub ingest_part: Option<SourcePart>,
+    /// How many continuations led to this turn since the user's message: 0
+    /// for a turn the user started, 1 for the first continuation, and so on
+    /// up to [`MAX_CONTINUATIONS`].
+    pub continuations: u8,
+    /// What a continuation turn asks again, `None` for any other turn.
+    pub continuation: Option<Continuation>,
+    /// A chat turn, or a task with the higher limits. The continuations of
+    /// a task are tasks too: the user approved the job, and each change
+    /// still needs its own confirm.
+    pub mode: TurnMode,
+}
+
+/// What a continuation turn sends: the user's question and pasted blocks
+/// again, with the results of the group the user confirmed. A continuation
+/// turn shows [`session::CONTINUATION_TITLE`], not the question, the way an
+/// ingest follow-up shows its own title. A regenerate sends the same again.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Continuation {
+    pub question: String,
+    pub pasted: Vec<String>,
+    pub results: Vec<ActionResult>,
 }
 
 /// What a turn with a first card remembers for the follow-up.
@@ -141,7 +184,29 @@ pub struct PendingIngest {
     pub wiki: bool,
 }
 
+/// The follow-up of `group` when it is the first card of an ingest run: a
+/// group whose first item is a client step. Only an ingest builds client
+/// steps (CONTEXT.md: **Client-only action**). Saving a page or a file as a
+/// plain note is the start of an ingest in a vault with no wiki.
+fn ingest_follow_up(group: &actions::ActionGroup) -> Option<PendingIngest> {
+    match &group.items.first()?.action {
+        actions::ItemAction::Client(step) => Some(PendingIngest {
+            wiki: !matches!(
+                step,
+                actions::ClientStep::ClipNote { .. } | actions::ClientStep::SaveFileNote { .. }
+            ),
+        }),
+        actions::ItemAction::Vault(_) => None,
+    }
+}
+
 impl Turn {
+    /// What the turn shows: the typed question, then a chip for each pasted
+    /// block ([`paste::title`]). The pasted text never shows.
+    pub fn title(&self) -> String {
+        paste::title(&self.question, &self.pasted)
+    }
+
     /// The usage line under the answer: `<input> in · <output> out tokens`,
     /// or `None` for an answer that reports no usage.
     pub fn usage_line(&self) -> Option<String> {
@@ -181,6 +246,14 @@ impl ContextSlot {
         .clone()
     }
 
+    /// Whether the stored context names a wiki. False until the first
+    /// question of the thread built it, and for a vault with no wiki
+    /// declaration. It never waits.
+    pub fn has_wiki(&self) -> bool {
+        let cell = self.built.lock().expect("context slot poisoned").clone();
+        cell.get().is_some_and(Option::is_some)
+    }
+
     /// Forgets the stored context, so the next question builds it again. A
     /// regroup moves pages, so the catalogue the thread sent is out of date.
     pub fn reset(&self) {
@@ -197,6 +270,12 @@ pub struct Thread {
     selected: usize,
     /// The vault context of this thread. Clearing the thread replaces it.
     context: Arc<ContextSlot>,
+    /// The record of the last confirmed group and the turn it belongs to:
+    /// the only group the thread can undo.
+    undo: Option<(u64, kimun_core::UndoRecord)>,
+    /// The turn of the last group confirmed in this thread. Only its record
+    /// is kept, whatever order the running groups finish in.
+    last_confirmed: Option<u64>,
 }
 
 impl Thread {
@@ -215,10 +294,21 @@ impl Thread {
 
     /// Append a `Thinking` turn for `question` that runs in `lint` mode.
     pub fn ask_with(&mut self, question: String, lint: jobs::LintMode) -> u64 {
+        self.ask_pasted(question, Vec::new(), lint)
+    }
+
+    /// Append a `Thinking` turn for `question` with its pasted blocks.
+    pub fn ask_pasted(
+        &mut self,
+        question: String,
+        pasted: Vec<String>,
+        lint: jobs::LintMode,
+    ) -> u64 {
         let id = self.bump();
         self.turns.push(Turn {
             id,
             question,
+            pasted,
             answer: String::new(),
             sources: vec![],
             status: TurnStatus::Thinking,
@@ -228,9 +318,66 @@ impl Thread {
             pending_ingest: None,
             ingest_path: None,
             usage: None,
+            coverage: None,
+            ingest_part: None,
+            continuations: 0,
+            continuation: None,
+            mode: TurnMode::Chat,
         });
         self.selected = self.turns.len() - 1;
         id
+    }
+
+    /// Append a task turn for `task` that shows its estimate and waits for
+    /// the user ([`TurnStatus::AwaitingApproval`]), select it, and return
+    /// its id. Nothing is sent before [`Thread::approve_task`].
+    pub fn ask_task(&mut self, task: String) -> u64 {
+        let id = self.ask_with(task, jobs::LintMode::Off);
+        if let Some(turn) = self.turns.last_mut() {
+            turn.mode = TurnMode::Task;
+            turn.status = TurnStatus::AwaitingApproval;
+        }
+        id
+    }
+
+    /// The user approved the estimate of task `id`: the turn waits for its
+    /// answer. `false`, changing nothing, unless the turn waits for approval.
+    pub fn approve_task(&mut self, id: u64) -> bool {
+        let Some(turn) = self.awaiting_turn_mut(id) else {
+            return false;
+        };
+        turn.status = TurnStatus::Thinking;
+        true
+    }
+
+    /// The user cancelled task `id`: the estimate goes, and the turn keeps
+    /// one line, [`task::TASK_CANCELLED`]. `false`, changing nothing, unless
+    /// the turn waits for approval.
+    pub fn cancel_task(&mut self, id: u64) -> bool {
+        let Some(turn) = self.awaiting_turn_mut(id) else {
+            return false;
+        };
+        turn.answer = task::TASK_CANCELLED.to_string();
+        turn.sources.clear();
+        turn.actions = None;
+        turn.usage = None;
+        turn.coverage = None;
+        turn.status = TurnStatus::Done;
+        true
+    }
+
+    /// The id of the selected turn when it is a task that waits for
+    /// approval.
+    pub fn selected_pending_task(&self) -> Option<u64> {
+        self.selected()
+            .filter(|t| matches!(t.status, TurnStatus::AwaitingApproval))
+            .map(|t| t.id)
+    }
+
+    fn awaiting_turn_mut(&mut self, id: u64) -> Option<&mut Turn> {
+        self.turns
+            .iter_mut()
+            .find(|t| t.id == id && matches!(t.status, TurnStatus::AwaitingApproval))
     }
 
     /// Append a `Thinking` turn titled `title` for the start of an ingest. The
@@ -281,6 +428,46 @@ impl Thread {
             turn.ingest_path = Some(path);
         }
         id
+    }
+
+    /// Append the `Thinking` follow-up turn that reads `part` of the long
+    /// source at `path`.
+    pub fn ask_ingest_part(&mut self, title: String, path: VaultPath, part: SourcePart) -> u64 {
+        let id = self.ask_ingest(title, path);
+        if let Some(turn) = self.turns.last_mut() {
+            turn.ingest_part = Some(part);
+        }
+        id
+    }
+
+    /// Append the `Thinking` continuation turn of turn `parent`, whose
+    /// confirmed group gave `results`: it asks the question of `parent`
+    /// again (the first question of the chain) with the results, in the same
+    /// lint mode. `None`, adding nothing, for an unknown turn or when
+    /// `parent` is the last of [`MAX_CONTINUATIONS`] continuations.
+    pub fn ask_continuation(&mut self, parent: u64, results: Vec<ActionResult>) -> Option<u64> {
+        let turn = self.turns.iter().find(|t| t.id == parent)?;
+        if turn.continuations >= MAX_CONTINUATIONS {
+            return None;
+        }
+        let (question, pasted) = match &turn.continuation {
+            Some(c) => (c.question.clone(), c.pasted.clone()),
+            None => (turn.question.clone(), turn.pasted.clone()),
+        };
+        let lint = turn.lint;
+        let mode = turn.mode;
+        let continuations = turn.continuations + 1;
+        let id = self.ask_with(session::CONTINUATION_TITLE.to_string(), lint);
+        if let Some(turn) = self.turns.last_mut() {
+            turn.mode = mode;
+            turn.continuations = continuations;
+            turn.continuation = Some(Continuation {
+                question,
+                pasted,
+                results,
+            });
+        }
+        Some(id)
     }
 
     /// Take the follow-up of turn `id` when its first card has finished: the
@@ -359,10 +546,22 @@ impl Thread {
         }
         turn.answer = answer;
         turn.sources = sources;
+        // A card of client steps is the first card of an ingest run (an
+        // answer that proposed `ingest_note`): its follow-up waits for it.
+        turn.pending_ingest = actions.as_ref().and_then(ingest_follow_up);
         turn.actions = actions;
         turn.usage = usage;
         turn.status = TurnStatus::Done;
         true
+    }
+
+    /// Record the coverage of turn `id`: the line under the answer, and the
+    /// part of a long ingest source it read. A stale id changes nothing.
+    pub fn set_coverage(&mut self, id: u64, coverage: Option<Coverage>) {
+        if let Some(turn) = self.turns.iter_mut().find(|t| t.id == id) {
+            turn.ingest_part = coverage.as_ref().and_then(|c| c.part);
+            turn.coverage = coverage.map(|c| c.line);
+        }
     }
 
     /// Record the outcome of the action group of turn `id`. Returns `false`
@@ -382,6 +581,68 @@ impl Thread {
         };
         group.finish(results);
         true
+    }
+
+    /// Keep `record` as the record of the last confirmed group, the one of
+    /// turn `id`, and offer `Undo` on its card, in place of any earlier
+    /// card. Nothing happens when the turn is gone, its group did not
+    /// finish, or another group was confirmed after it (that group's record
+    /// is the one to keep, even when this one finishes later).
+    pub fn set_undo_record(&mut self, id: u64, record: kimun_core::UndoRecord) {
+        if self.last_confirmed.is_some_and(|last| last != id) {
+            return;
+        }
+        if self
+            .group_mut(id)
+            .is_none_or(|g| g.state != actions::GroupState::Finished)
+        {
+            return;
+        }
+        self.forget_undo();
+        if let Some(group) = self.group_mut(id) {
+            group.can_undo = true;
+        }
+        self.undo = Some((id, record));
+    }
+
+    /// Note that the group of turn `id` was confirmed: it is now the only
+    /// group whose record the thread keeps, and the `Undo` of any earlier
+    /// card goes.
+    pub fn group_confirmed(&mut self, id: u64) {
+        self.forget_undo();
+        self.last_confirmed = Some(id);
+    }
+
+    /// Drop the record of the last confirmed group and the `Undo` of its
+    /// card: a new group was confirmed.
+    pub fn forget_undo(&mut self) {
+        if let Some((id, _)) = self.undo.take()
+            && let Some(group) = self.group_mut(id)
+        {
+            group.can_undo = false;
+        }
+    }
+
+    /// Start the undo of the group of turn `id`: the group becomes
+    /// `Undoing` and the record leaves the thread. `None` unless that group
+    /// is the last confirmed one and offers `Undo`.
+    pub fn take_undo(&mut self, id: u64) -> Option<kimun_core::UndoRecord> {
+        if self.undo.as_ref().is_none_or(|(owner, _)| *owner != id) {
+            return None;
+        }
+        if !self.group_mut(id)?.begin_undo() {
+            return None;
+        }
+        self.undo.take().map(|(_, record)| record)
+    }
+
+    /// Whether the group of turn `id` offers `Undo` now.
+    pub fn can_undo(&self, id: u64) -> bool {
+        self.turns
+            .iter()
+            .find(|t| t.id == id)
+            .and_then(|t| t.actions.as_ref())
+            .is_some_and(|g| g.can_undo)
     }
 
     /// The action group of turn `id`, when it has one.
@@ -440,6 +701,9 @@ impl Thread {
         if matches!(turn.status, TurnStatus::Thinking) || running {
             return Err(session::BUSY);
         }
+        if matches!(turn.status, TurnStatus::AwaitingApproval) {
+            return Err(task::TASK_WAITS);
+        }
         if turn.ingest_start {
             return Err(session::NO_REGENERATE_START);
         }
@@ -450,10 +714,21 @@ impl Thread {
     /// the caller starts the job in the same mode.
     pub fn regenerate_run(&mut self, id: u64) -> Option<(String, jobs::LintMode)> {
         self.can_regenerate(id).ok()?;
+        // The card goes, and its `Undo` with it.
+        if self.undo.as_ref().is_some_and(|(owner, _)| *owner == id) {
+            self.undo = None;
+        }
         let turn = self.turns.iter_mut().find(|t| t.id == id)?;
-        turn.status = TurnStatus::Thinking;
+        // A task asks for approval again: the estimate shows, and nothing
+        // is sent before Approve.
+        turn.status = match turn.mode {
+            TurnMode::Chat => TurnStatus::Thinking,
+            TurnMode::Task => TurnStatus::AwaitingApproval,
+        };
         turn.actions = None;
         turn.usage = None;
+        // `ingest_part` stays: a regenerate reads the same part again.
+        turn.coverage = None;
         Some((turn.question.clone(), turn.lint))
     }
 
@@ -479,7 +754,14 @@ impl Thread {
             .collect();
         done.reverse();
         done.into_iter()
-            .map(|t| (t.question.clone(), citations::strip(&t.answer)))
+            // The title, not the pasted text, and a plain note that the
+            // pasted text is gone, so the model asks for it again.
+            .map(|t| {
+                (
+                    paste::history_question(&t.question, &t.pasted),
+                    citations::strip(&t.answer),
+                )
+            })
             .collect()
     }
 
@@ -519,6 +801,12 @@ impl Thread {
         self.turns.clear();
         self.selected = 0;
         self.context = Arc::default();
+    }
+
+    /// Whether this thread's vault has a wiki, as its vault context says.
+    /// The save control offers a wiki page only then (spec Q25).
+    pub fn has_wiki(&self) -> bool {
+        self.context.has_wiki()
     }
 
     /// The vault context slot of this thread. An ask job holds it while it
@@ -590,6 +878,9 @@ mod tests {
         let create = crate::agent::proposal::Proposal::CreateNote {
             path: "n".into(),
             text: "t".into(),
+            zone: None,
+            source: None,
+            checked_for_duplicates: false,
         };
         let group = actions::ActionGroup::from_proposals(vec![create], 0);
         assert!(t.complete(id, "a".into(), vec![], group));
@@ -624,6 +915,7 @@ mod tests {
         Turn {
             id: 0,
             question: "q".into(),
+            pasted: Vec::new(),
             answer: String::new(),
             sources,
             status: TurnStatus::Done,
@@ -633,6 +925,11 @@ mod tests {
             pending_ingest: None,
             ingest_path: None,
             usage: None,
+            coverage: None,
+            ingest_part: None,
+            continuations: 0,
+            continuation: None,
+            mode: Default::default(),
         }
     }
 
@@ -824,6 +1121,9 @@ mod tests {
         let create = crate::agent::proposal::Proposal::CreateNote {
             path: "n".into(),
             text: "t".into(),
+            zone: None,
+            source: None,
+            checked_for_duplicates: false,
         };
         let group = actions::ActionGroup::from_proposals(vec![create], 0);
         assert!(t.complete(id, "a".into(), vec![], group));

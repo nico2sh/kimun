@@ -1,6 +1,6 @@
 //! The footer under each answered turn, and the menu a right press on an
-//! answer opens: the turn's own commands (Copy, Save as note, Regenerate,
-//! its sources). Each acts on its own turn, not on the selected one: the
+//! answer opens: the turn's own commands (Copy, Save as note, Save to the
+//! wiki in a vault with a wiki, Regenerate, its sources). Each acts on its own turn, not on the selected one: the
 //! handler selects the turn first, and the commands (which act on the
 //! selected turn) follow.
 
@@ -17,7 +17,7 @@ use kimun_notes::ask::Turn;
 
 use super::{
     AskEvent, AskView, COPY_ANSWER, COPY_SELECTION, footer_copy_id, footer_regenerate_id,
-    footer_save_id, has_sources, sources_label, sources_toggle_id,
+    footer_save_id, footer_save_wiki_id, has_sources, sources_label, sources_toggle_id,
 };
 use crate::workspace::chrome::stop_press;
 
@@ -25,11 +25,13 @@ use crate::workspace::chrome::stop_press;
 const SOURCES_TIP: &str = "Sources (s)";
 const COPY_LABEL: &str = "Copy";
 const SAVE_LABEL: &str = "Save as note";
+pub(crate) const SAVE_WIKI_LABEL: &str = "Save to the wiki";
 const REGENERATE_LABEL: &str = "Regenerate";
 
 impl AskView {
-    /// The footer of a done turn: Copy, Save as note, Regenerate and, with
-    /// sources, the `N sources` toggle. Each button selects its turn first.
+    /// The footer of a done turn: Copy, Save as note, Save to the wiki (in
+    /// a vault with a wiki), Regenerate and, with sources, the `N sources`
+    /// toggle. Each button selects its turn first.
     pub(super) fn render_footer(&self, turn: &Turn, cx: &mut Context<Self>) -> AnyElement {
         let id = turn.id;
         let again = self.regenerate_check(id);
@@ -63,6 +65,18 @@ impl AskView {
                         cx.emit(AskEvent::Save);
                     })),
             )
+            .when(self.offers_wiki_save(), |row| {
+                row.child(
+                    Button::new(footer_save_wiki_id(id))
+                        .ghost()
+                        .small()
+                        .label(SAVE_WIKI_LABEL)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                            this.select_turn(id, cx);
+                            this.save_to_wiki();
+                        })),
+                )
+            })
             .child(
                 Button::new(footer_regenerate_id(id))
                     .ghost()
@@ -113,6 +127,9 @@ pub(super) fn answer_menu(
         let can_regenerate = view
             .read_with(cx, |this, _| this.regenerate_check(id).is_ok())
             .unwrap_or(false);
+        let wiki = view
+            .read_with(cx, |this, _| this.offers_wiki_save())
+            .unwrap_or(false);
         let on_turn = |event: fn(&mut AskView, &mut Context<AskView>)| {
             let view = view.clone();
             move |_: &ClickEvent, _: &mut Window, cx: &mut gpui_kit::App| {
@@ -132,6 +149,12 @@ pub(super) fn answer_menu(
         )
         .item(PopupMenuItem::new(COPY_ANSWER).on_click(on_turn(|_, cx| cx.emit(AskEvent::Copy))))
         .item(PopupMenuItem::new(SAVE_LABEL).on_click(on_turn(|_, cx| cx.emit(AskEvent::Save))))
+        .when(wiki, |menu| {
+            menu.item(
+                PopupMenuItem::new(SAVE_WIKI_LABEL)
+                    .on_click(on_turn(|this, _| this.save_to_wiki())),
+            )
+        })
         .item(
             PopupMenuItem::new(REGENERATE_LABEL)
                 .disabled(!can_regenerate)

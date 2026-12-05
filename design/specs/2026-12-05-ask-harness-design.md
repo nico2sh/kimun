@@ -33,11 +33,11 @@ The numbers are the questions of the interview.
 
 ### Sources
 
-- Q3. The first sources are a web page, a file (PDF or text), and pasted text. Images and audio come later.
+- Q3. The first sources are a web page, a text or Markdown file, and pasted text. PDFs, images, and audio come later.
 - Q11. A pasted text is not a special source type. It is part of a normal request, such as "create a note summarizing this: <text>".
 - Q16. A note made from pasted text records `source: pasted` and the date. It skips the inbox and the ingest steps unless the user asks for them. In a wiki vault, the user can say "ingest this" to run the full ingest.
 - Q17. The composer accepts several lines. A long paste shows as a short chip such as "pasted 2,400 characters". This reverses the non-goal in `design/specs/2026-12-01-ask-view-layout-design.md`.
-- Q18. Core reads the text layer of a PDF and plain text files, by path or by drop. A scanned PDF gets a clear "no text found" message. OCR comes later.
+- Q18. Core reads plain text and Markdown files, by path or by drop. A PDF, an image, or another binary file gets a clear message that Ask reads text and Markdown only. PDF support was removed from this effort on 2026-12-05. It can return in a later ADR.
 - Q7. A note made from a source records where it came from (URL or file name) and the date, in note properties. This works in every vault.
 - Q9. Before Ask creates a note from a source, it searches for an existing note on the same source or topic. If it finds one, it asks the user to append, merge, or create anyway.
 - Q10. Ask splits a long source and processes it in parts. It reports what it covered and what it skipped. When it did not read all of a source, it never says that it did.
@@ -68,7 +68,7 @@ Each gap has a likelihood, an impact, a cost, and a verdict. The cost figures ar
 1. Delete, overwrite, and journal writes are missing. Common. The user must leave Ask. One feature, about 300 lines. Fix.
 2. No diff view. Common. The user approves a change that the card only half shows. UI in both frontends, about 400 lines. Fix.
 3. No undo for a group. Occasional. A bad group costs manual recovery. Core record plus both UIs, about 400 lines. Fix.
-4. Sources are limited to web pages and notes. Common. Ask refuses a normal request. Core extraction plus Ask input, about 300 lines. Fix.
+4. Sources are limited to web pages and notes. Common. Ask refuses a text file and pasted text. A core file reader plus Ask input, about 150 lines. Fix. PDF is out of scope.
 5. The composer has one line. Common once paste works. Long pastes are unusable. UI in both frontends, about 200 lines. Fix, together with gap 4.
 6. A plain vault gets only a summary note from ingest. Common. The result is thin. One feature, about 250 lines. Fix.
 7. The model cannot chain steps. Common for multi-step requests. The user repeats the request. Agent loop, shared by all Ask features, about 400 lines. Fix with care, before gap 8.
@@ -89,4 +89,23 @@ The checks ran on 2026-12-05. They only read code.
 
 ## Out of scope
 
-Background jobs, image and audio sources, OCR, semantic search, saved conversations, and auto-apply without confirmation.
+Background jobs, PDF, image and audio sources, OCR, semantic search, saved conversations, and auto-apply without confirmation.
+
+## Amendment, 2026-12-05: pasted block and commands
+
+With a pasted block in the composer (a paste of more than 500 characters, shown as a chip), the typed text is always sent as a question. A typed `ingest <arg>` or `lint` does not run. Without a block, command parsing is unchanged.
+
+Why: Q16 lets the user say "ingest this" about pasted text. That request must reach the model together with the pasted block. If the typed text were parsed as a command, `ingest this` would become an ingest of a note named "this" and fail, and the pasted text would not take part.
+
+The pasted blocks follow the limits of an ingest source: the model gets at most 30,000 characters of them in all (the blocks in order, the block that crosses the limit cut, the rest dropped), the prompt says so with the source's cut line, and the answer shows the coverage line ("Read the first 30,000 of 40,000 characters"). The turn title keeps the full count of each chip. The conversation history sends an earlier turn's title, not its pasted text, with one fixed sentence that says the pasted text is not available any more and that the model must ask the user to paste it again.
+
+## Amendment, 2026-12-05: a long source in parts
+
+Q10 is built as follows. `split_source` cuts a source of more than 30,000 characters into parts of at most 30,000 characters: at the last paragraph end that fits, else at the last sentence or line end, else at a character. A paragraph, sentence or line end counts only in the second half of a part, so the blank line after a saved source's heading never makes a tiny first part. `\r\n` counts as a line break. Only the whitespace at a cut is dropped. A source of at most 30,000 characters is one part and reads exactly as before. The saved source stays one note; the follow-up reads that note, frontmatter included, so the first part counts Kimün's properties.
+
+- Each part is its own follow-up turn (`Ingest <name>: part 2 of 3` from the second part on) with its own card. The line under the answer is `Part 2 of 3`.
+- The next part starts once the user decided on the card of the part before: after a confirmed group ran (whatever its outcome), after a dismiss, or at once when the answer brought no card. A dismissed part is the user's choice about that part, so the next part still starts.
+- A question typed after a part, or a clear, stops the parts that remain: a part continues only while its turn is the last turn of the thread. A failed part stops them too; a regenerate of that part goes on from there.
+- The prompt of a part names it (`This is part 2 of 3 of the source.`), and from the second part on says the earlier parts were processed, so the model links to and extends the notes that exist. The same sentence serves a wiki and a plain vault.
+- The results of a confirmed part are not passed to the next part as `prior_results`. A wiki's catalogue is rebuilt after a confirmed group and lists the new pages, and the history holds the earlier part's answer. In a vault with no wiki, a part does not know what an earlier part created; the docs tell the user to check the card for a note that already exists.
+- At most five parts run. With more, the line reads `Part 2 of 7. Read parts 1 to 5 of 7. Skipped 61,000 characters.`, with the real count of characters after part 5, unrounded, in the number style of the Task 1 line.

@@ -16,28 +16,64 @@ use kimun_core::{
 use super::*;
 use crate::agent::catalogue::{self, Catalogue};
 use crate::agent::llm::{CUT_CALL_ERROR, ModelToolCall};
-use crate::agent::proposal::Proposal;
+use crate::agent::proposal::{Proposal, zone_hint};
+use crate::agent::run::Limits;
 use crate::agent::sources::{AgentSource, Sources};
 use crate::agent::text::{collapse_whitespace, first_chars};
 
 /// What one turn may still spend: tool rounds, `read` calls and characters
-/// of tool output.
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+/// of tool output, within the turn's [`Limits`] ([`Limits::CHAT`] unless
+/// [`ToolRunner::with_limits`] says otherwise).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Budget {
+    limits: Limits,
     rounds: u8,
     reads: u8,
     tool_chars: usize,
+    /// A `read` was refused because the reads were spent.
+    refused_read: bool,
+    /// A call was refused because the tool output was spent.
+    refused_output: bool,
+}
+
+impl Default for Budget {
+    fn default() -> Self {
+        Self::new(Limits::CHAT)
+    }
 }
 
 impl Budget {
-    /// Counts one tool round. `false` when the turn has used all
-    /// [`MAX_TOOL_ROUNDS`], and then nothing is counted.
+    /// An unspent budget within `limits`.
+    pub fn new(limits: Limits) -> Self {
+        Self {
+            limits,
+            rounds: 0,
+            reads: 0,
+            tool_chars: 0,
+            refused_read: false,
+            refused_output: false,
+        }
+    }
+
+    /// Counts one tool round. `false` when the turn has used all its
+    /// rounds ([`MAX_TOOL_ROUNDS`] for a chat turn), and then nothing is
+    /// counted.
     pub fn start_round(&mut self) -> bool {
-        if self.rounds >= MAX_TOOL_ROUNDS {
+        if usize::from(self.rounds) >= self.limits.rounds {
             return false;
         }
         self.rounds += 1;
         true
+    }
+
+    /// Whether a `read` was refused because the reads were spent.
+    pub fn refused_read(&self) -> bool {
+        self.refused_read
+    }
+
+    /// Whether a call was refused because the tool output was spent.
+    pub fn refused_output(&self) -> bool {
+        self.refused_output
     }
 
     pub fn rounds(&self) -> u8 {
@@ -53,14 +89,27 @@ impl Budget {
     }
 
     /// The budget text for a call, or `None` when the call may run.
-    fn refusal(&self, call: &ToolCall) -> Option<&'static str> {
+    fn refusal(&self, call: &ToolCall) -> Option<String> {
         match call {
             // Queuing a proposal or saving a card shows the model nothing new.
             ToolCall::Propose(_) | ToolCall::WriteCard { .. } => None,
-            _ if self.tool_chars >= MAX_TOOL_CHARS => Some(OUTPUT_SPENT),
-            ToolCall::Read { .. } if self.reads >= MAX_READS => Some(READS_SPENT),
+            _ if self.tool_chars >= self.limits.tool_chars => Some(OUTPUT_SPENT.to_string()),
+            ToolCall::Read { .. } if usize::from(self.reads) >= self.limits.reads => {
+                Some(reads_spent(self.limits.reads))
+            }
             _ => None,
         }
+    }
+
+    /// [`Self::refusal`], noting which limit refused the call.
+    fn refuse(&mut self, call: &ToolCall) -> Option<String> {
+        let text = self.refusal(call)?;
+        if text == OUTPUT_SPENT {
+            self.refused_output = true;
+        } else {
+            self.refused_read = true;
+        }
+        Some(text)
     }
 
     fn charge(&mut self, call: &ToolCall, out: &ToolOutput) {
@@ -197,6 +246,38 @@ pub fn matched_label(m: &MatchedBy) -> String {
     }
 }
 
+// ── The duplicate check (spec Q9) ──────────────────────────────────────────
+
+/// The error a create from a source gets when no search for that source ran
+/// earlier in the turn. The model can search and propose it again.
+pub const DUPLICATE_CHECK_ERROR: &str = "Search for this source first: no search for it ran in \
+     this turn. Search for its title or its address, then propose the note again. If a note \
+     from this source exists, propose append_note or revise_note on it instead, or ask the user.";
+
+/// The shortest query that counts when the title or the source contains it.
+const MIN_CHECK_QUERY: usize = 3;
+
+/// The words of `text`, lowercase, joined by one space: `Bee-Facts` and
+/// `https://a.com/bees` become `bee facts` and `https a com bees`, so a
+/// query and a title compare whatever their punctuation.
+fn plain_words(text: &str) -> String {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The first heading of a note text, without its `#` marks.
+fn first_heading(text: &str) -> Option<&str> {
+    text_below_frontmatter(text)
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with('#'))
+        .map(|l| l.trim_start_matches('#').trim())
+        .filter(|t| !t.is_empty())
+}
+
 // ── The runner ─────────────────────────────────────────────────────────────
 
 /// Runs the tool calls of one turn against one vault, and keeps the turn's
@@ -208,6 +289,11 @@ pub struct ToolRunner<'a> {
     catalogue: Option<&'a Catalogue>,
     allow_actions: bool,
     write_cards: bool,
+    /// `ingest_note` is offered this turn ([`Self::with_ingest_note`]).
+    ingest_note: bool,
+    /// The vault has a wiki ([`Self::with_wiki`]): the kinds that need one
+    /// are offered.
+    wiki: bool,
     stamp: CardStamp,
     /// The content hash of each note `read` served, by index path.
     read_hashes: HashMap<String, String>,
@@ -215,6 +301,21 @@ pub struct ToolRunner<'a> {
     reads_served: HashSet<(String, Option<String>)>,
     /// The notes served whole and uncut, so every section of them is read.
     read_whole: HashSet<String>,
+    /// The notes served by a raw read, whole and uncut: the only notes an
+    /// overwrite may name this turn.
+    read_raw: HashSet<String>,
+    /// A create from a source needs a search for it first
+    /// ([`Self::with_duplicate_check`]).
+    duplicate_check: bool,
+    /// The queries of every search this turn, as [`plain_words`].
+    searched: Vec<String>,
+    /// The creates refused for want of a search, by their `source` value,
+    /// each with the number of search queries run before the refusal. A
+    /// refusal is cleared when any proposal is queued after a search that
+    /// ran after it (the model searched, then retried the create, or
+    /// proposed an append or a revise on the note it found). What is left
+    /// counts as dropped.
+    refused_creates: Vec<(String, usize)>,
     proposals: Vec<Proposal>,
 }
 
@@ -229,6 +330,8 @@ impl<'a> ToolRunner<'a> {
             catalogue: None,
             allow_actions,
             write_cards,
+            ingest_note: false,
+            wiki: false,
             stamp: CardStamp {
                 model: String::new(),
                 generated_by: "kimun".to_string(),
@@ -236,6 +339,10 @@ impl<'a> ToolRunner<'a> {
             read_hashes: HashMap::new(),
             reads_served: HashSet::new(),
             read_whole: HashSet::new(),
+            read_raw: HashSet::new(),
+            duplicate_check: false,
+            searched: Vec::new(),
+            refused_creates: Vec::new(),
             proposals: Vec::new(),
         }
     }
@@ -246,9 +353,46 @@ impl<'a> ToolRunner<'a> {
         self
     }
 
+    /// Whether the model may propose `ingest_note` this turn: a question in
+    /// a vault with a wiki. Without it the kind is refused at call time.
+    pub fn with_ingest_note(mut self, ingest_note: bool) -> Self {
+        self.ingest_note = ingest_note;
+        self
+    }
+
+    /// Whether the vault has a wiki. Without one, a kind of
+    /// [`Proposal::WIKI_ONLY_KINDS`] is refused at call time, as the tool
+    /// list does not offer it.
+    pub fn with_wiki(mut self, wiki: bool) -> Self {
+        self.wiki = wiki;
+        self
+    }
+
+    /// Whether a create from a source (a `create_note` with `source`) must
+    /// follow a search for that source in the same turn: on for a question
+    /// that may propose actions, off for an ingest or a lint run. A create
+    /// in the wiki is never checked.
+    pub fn with_duplicate_check(mut self, on: bool) -> Self {
+        self.duplicate_check = on;
+        self
+    }
+
+    /// How many sources the duplicate check refused a create for, with no
+    /// proposal queued after a later search: they count in
+    /// `proposals_dropped`.
+    pub fn duplicate_refusals(&self) -> usize {
+        self.refused_creates.len()
+    }
+
     /// Who the cards this turn writes are stamped with.
     pub fn with_card_stamp(mut self, stamp: CardStamp) -> Self {
         self.stamp = stamp;
+        self
+    }
+
+    /// The limits of this turn ([`Limits::CHAT`] by default).
+    pub fn with_limits(mut self, limits: Limits) -> Self {
+        self.budget = Budget::new(limits);
         self
     }
 
@@ -304,19 +448,40 @@ impl<'a> ToolRunner<'a> {
                     "Wrote a card",
                 );
             }
-            ToolCall::Read { path, section } => {
+            // A raw read shows what a normal read hides, so an earlier
+            // normal read does not stand in for it.
+            ToolCall::Read {
+                path,
+                section,
+                raw: false,
+            } => {
                 if let Some(out) = self.already_read(path, section.as_deref()) {
                     return out;
                 }
             }
+            ToolCall::Propose(p) => {
+                if let Some(message) = self.proposal_problem(p).await {
+                    return ToolOutput::error(message, "Proposed an action");
+                }
+                if let Some(source) = self.unchecked_create(p).await {
+                    let key = source.trim().to_string();
+                    if !self.refused_creates.iter().any(|(k, _)| *k == key) {
+                        self.refused_creates.push((key, self.searched.len()));
+                    }
+                    return ToolOutput::error(DUPLICATE_CHECK_ERROR, "Proposed an action");
+                }
+            }
             _ => {}
         }
-        if let Some(text) = self.budget.refusal(call) {
+        if let Some(text) = self.budget.refuse(call) {
             return ToolOutput::plain(text, "Tool budget reached");
         }
         let mut out = match call {
             ToolCall::Search { queries, limit } => self.search(queries, *limit).await,
-            ToolCall::Read { path, section } => self.read(path, section.as_deref()).await,
+            ToolCall::Read {
+                path, raw: true, ..
+            } => self.read_raw_note(path).await,
+            ToolCall::Read { path, section, .. } => self.read(path, section.as_deref()).await,
             ToolCall::Journal { from, to, query } => {
                 self.journal(*from, *to, query.as_deref()).await
             }
@@ -326,17 +491,147 @@ impl<'a> ToolRunner<'a> {
                 self.wiki_catalogue(group.as_deref(), *offset)
             }
             ToolCall::Propose(p) => {
-                self.proposals.push(p.clone());
+                let mut p = self.with_found_path(p).await;
+                // It passed the duplicate check, or the check does not apply.
+                if let Proposal::CreateNote {
+                    checked_for_duplicates,
+                    ..
+                } = &mut p
+                {
+                    *checked_for_duplicates = true;
+                }
+                // A proposal after a search that followed a refusal is the
+                // model's recovery from it: that refusal lost nothing.
+                let searched = self.searched.len();
+                self.refused_creates.retain(|(_, seen)| *seen == searched);
+                self.proposals.push(p);
                 ToolOutput::plain(QUEUED_RESULT, "Proposed an action")
             }
             ToolCall::WriteCard { path, card } => self.write_card(path, card.clone()).await,
         };
         if let ToolCall::Search { queries, .. } = call {
             out.search = Some(queries.clone());
+            if !out.is_error() {
+                self.searched.extend(queries.iter().map(|q| plain_words(q)));
+            }
         }
         out.text = cap_text(out.text);
         self.budget.charge(call, &out);
         out
+    }
+
+    /// Why a proposal cannot be queued, as the error the model gets back so
+    /// it can fix the call in the same turn. `None` when it can be queued.
+    /// A kind that needs a wiki is refused in a vault without one.
+    /// An overwrite or a delete needs the hash line of a read; an overwrite
+    /// also needs a raw read of the whole note this turn, because the
+    /// normal read hides the properties and the link markup.
+    /// An ingest names a note that must exist, and is offered only for a
+    /// question in a vault with a wiki.
+    async fn proposal_problem(&self, p: &Proposal) -> Option<String> {
+        if !self.wiki && p.needs_wiki() {
+            return Some(format!(
+                "{} needs a wiki, and this vault has none: nothing was queued. Use the kinds the tool lists.",
+                p.kind()
+            ));
+        }
+        if p.lacks_hash() {
+            return Some(
+                "expected_hash missing: read the note and pass the 16 hex digits of its hash line"
+                    .to_string(),
+            );
+        }
+        if let Proposal::IngestNote { path } = p {
+            if !self.ingest_note {
+                return Some(
+                    "ingest_note is not available here: it is only for a question in a vault with a wiki"
+                        .to_string(),
+                );
+            }
+            return self.find_note(path).await.err().map(|e| {
+                format!("{e}. Search for the note and pass its path as the results show it.")
+            });
+        }
+        let Proposal::OverwriteNote { path, .. } = p else {
+            return None;
+        };
+        let read_raw = match self.find_note(path).await {
+            Ok((found, _)) => self.read_raw.contains(&found.to_string()),
+            Err(e) => return Some(e),
+        };
+        (!read_raw).then(|| {
+            format!(
+                "{path} was not read with raw: true in this answer. Read the note with raw: true first, then propose the overwrite. For a small change, use revise_note."
+            )
+        })
+    }
+
+    /// The `source` of `p` when it is a create from a source that the duplicate
+    /// check refuses: the check is on, the create is outside the wiki, and no
+    /// search this turn names the source or the title. `None` otherwise.
+    ///
+    /// The rule: a search counts when one of its queries contains the
+    /// `source` value (unless it is `pasted`), the file name of the new note
+    /// or its first heading, or when one of those contains the query (of at
+    /// least [`MIN_CHECK_QUERY`] characters), all compared as
+    /// [`plain_words`].
+    async fn unchecked_create(&self, p: &Proposal) -> Option<String> {
+        let Proposal::CreateNote {
+            path,
+            text,
+            zone,
+            source: Some(source),
+            ..
+        } = p
+        else {
+            return None;
+        };
+        if !self.duplicate_check || source.trim().is_empty() {
+            return None;
+        }
+        if self.wiki {
+            // A `zone_of` error reads as "not in the wiki", so the check
+            // applies.
+            let in_wiki = match zone_hint(zone.as_deref()) {
+                Some(hint) => hint == kimun_core::Zone::Wiki,
+                None => matches!(
+                    self.vault.zone_of(&note_path(path)).await,
+                    Ok(kimun_core::Zone::Wiki)
+                ),
+            };
+            if in_wiki {
+                return None;
+            }
+        }
+        let mut wanted = vec![plain_words(&note_path(path).get_clean_name())];
+        if !source.trim().eq_ignore_ascii_case("pasted") {
+            wanted.push(plain_words(source));
+        }
+        wanted.extend(first_heading(text).map(plain_words));
+        wanted.retain(|w| !w.is_empty());
+        let checked = self.searched.iter().any(|query| {
+            wanted.iter().any(|w| {
+                query.contains(w.as_str())
+                    || (query.chars().count() >= MIN_CHECK_QUERY && w.contains(query.as_str()))
+            })
+        });
+        (!checked).then(|| source.clone())
+    }
+
+    /// `p` as it is queued. An ingest whose path found another note (a
+    /// name, as `read` accepts) names the note the index found, so the app
+    /// copies the note the model meant. Any other proposal stays as the
+    /// model wrote it.
+    async fn with_found_path(&self, p: &Proposal) -> Proposal {
+        let Proposal::IngestNote { path } = p else {
+            return p.clone();
+        };
+        match self.find_note(path).await {
+            Ok((found, _)) if !note_path(path).is_like(&found) => Proposal::IngestNote {
+                path: found.to_string(),
+            },
+            _ => p.clone(),
+        }
     }
 
     /// The `already read above` result when this read was served before.
@@ -552,7 +847,14 @@ impl<'a> ToolRunner<'a> {
             };
         }
         let length = note.raw_text.chars().count();
-        let head = match section {
+        // The hash of the whole text, for an overwrite or a delete, and the
+        // hand-edit mark of a wiki page, which neither may touch.
+        let mut stamp = format!("hash: {}\n", kimun_core::note_text_hash(&note.raw_text));
+        if self.vault.is_hand_edited(&found).await.unwrap_or(false) {
+            stamp.push_str("hand_edited: true\n");
+        }
+        stamp.push('\n');
+        let sections = match section {
             None if length > TOOL_RESULT_CAP => {
                 let headings = heading_list(&chunks);
                 if headings.is_empty() {
@@ -570,6 +872,7 @@ impl<'a> ToolRunner<'a> {
             }
             _ => String::new(),
         };
+        let head = format!("{stamp}{sections}");
         let passages = chosen
             .into_iter()
             .map(|c| {
@@ -602,6 +905,46 @@ impl<'a> ToolRunner<'a> {
         ToolOutput {
             text,
             sources,
+            trail,
+            search: None,
+            reads: vec![found],
+        }
+    }
+
+    /// The whole file of a note as written, frontmatter and link markup
+    /// included, after its hash line (and the hand-edit line). It adds no
+    /// numbered source: it is for an overwrite, not for citing. A note too
+    /// long for one tool result is an error, never a cut text, so an
+    /// overwrite is always written from the whole note.
+    async fn read_raw_note(&mut self, path: &str) -> ToolOutput {
+        let trail = format!("Reading {path}");
+        let (found, _) = match self.find_note(path).await {
+            Ok(found) => found,
+            Err(e) => return ToolOutput::error(e, trail),
+        };
+        let text = match self.vault.get_note_text(&found).await {
+            Ok(text) => text,
+            Err(e) => return ToolOutput::error(vault_message(&e), trail),
+        };
+        let mut out = format!("hash: {}\n", kimun_core::note_text_hash(&text));
+        if self.vault.is_hand_edited(&found).await.unwrap_or(false) {
+            out.push_str("hand_edited: true\n");
+        }
+        out.push('\n');
+        out.push_str(&text);
+        let length = out.chars().count();
+        if length > TOOL_RESULT_CAP {
+            return ToolOutput::error(
+                format!(
+                    "`{found}` is too long to read raw ({length} characters), so it cannot be overwritten. Use revise_note instead."
+                ),
+                trail,
+            );
+        }
+        self.read_raw.insert(found.to_string());
+        ToolOutput {
+            text: out.trim_end().to_string(),
+            sources: Vec::new(),
             trail,
             search: None,
             reads: vec![found],
@@ -918,6 +1261,160 @@ mod tests {
         assert!(out.text.contains("unknown tool"), "{}", out.text);
     }
 
+    /// A read result without its leading `hash:` line and the blank line
+    /// after it.
+    fn after_hash(text: &str) -> &str {
+        let (first, rest) = text.split_once("\n\n").unwrap();
+        assert!(first.starts_with("hash: "), "{text}");
+        rest
+    }
+
+    #[tokio::test]
+    async fn read_starts_with_the_hash_of_the_whole_text() {
+        let (_d, vault) = vault().await;
+        let text = "# A\nqueues fill up\n";
+        note(&vault, "a.md", text).await;
+        let mut runner = ToolRunner::new(&vault, false, true);
+        let out = runner.run(&call(READ_TOOL, json!({"path": "a"}))).await;
+        assert!(!out.is_error(), "{}", out.text);
+        let first = out.text.lines().next().unwrap();
+        assert_eq!(first, format!("hash: {}", kimun_core::note_text_hash(text)));
+        assert_eq!(first.len(), "hash: ".len() + 16);
+        assert!(!out.text.contains("hand_edited"), "{}", out.text);
+    }
+
+    #[tokio::test]
+    async fn a_raw_read_returns_the_whole_file_with_its_hash() {
+        let (_d, vault) = vault().await;
+        let text = "---\nstatus: draft\n---\n# A\nsee [[b]] and *this*\n";
+        note(&vault, "a.md", text).await;
+        let mut runner = ToolRunner::new(&vault, false, true);
+        // A normal read first: the raw read is not refused as read before.
+        runner.run(&call(READ_TOOL, json!({"path": "a"}))).await;
+        let out = runner
+            .run(&call(READ_TOOL, json!({"path": "a", "raw": true})))
+            .await;
+        assert!(!out.is_error(), "{}", out.text);
+        assert_eq!(
+            out.text,
+            format!("hash: {}\n\n{text}", kimun_core::note_text_hash(text)).trim_end()
+        );
+        assert!(out.sources.is_empty(), "a raw read adds no [n]");
+    }
+
+    #[tokio::test]
+    async fn a_raw_read_takes_no_section_and_refuses_a_long_note() {
+        let (_d, vault) = vault().await;
+        let filler = "word ".repeat(TOOL_RESULT_CAP / 4);
+        note(&vault, "long.md", &format!("# Long\n{filler}\n")).await;
+        let mut runner = ToolRunner::new(&vault, false, true);
+        let out = runner
+            .run(&call(
+                READ_TOOL,
+                json!({"path": "long", "raw": true, "section": "Long"}),
+            ))
+            .await;
+        assert!(out.is_error(), "{}", out.text);
+        let out = runner
+            .run(&call(READ_TOOL, json!({"path": "long", "raw": true})))
+            .await;
+        assert!(out.is_error(), "{}", out.text);
+        assert!(out.text.contains("revise_note"), "{}", out.text);
+    }
+
+    fn propose_call(args: Value) -> ModelToolCall {
+        call(PROPOSE_TOOL, args)
+    }
+
+    #[tokio::test]
+    async fn an_overwrite_is_refused_until_the_note_was_read_raw_and_whole() {
+        let (_d, vault) = vault().await;
+        let text = "# A\nold\n";
+        note(&vault, "a.md", text).await;
+        let hash = kimun_core::note_text_hash(text);
+        let args = json!({"kind": "overwrite_note", "path": "a", "text": "# A\nnew\n", "expected_hash": hash});
+        let mut runner = ToolRunner::new(&vault, true, true);
+        runner.run(&call(READ_TOOL, json!({"path": "a"}))).await;
+        let out = runner.run(&propose_call(args.clone())).await;
+        assert!(out.is_error(), "{}", out.text);
+        assert!(out.text.contains("raw: true"), "{}", out.text);
+        assert!(runner.proposals().is_empty());
+
+        runner
+            .run(&call(READ_TOOL, json!({"path": "/A.md", "raw": true})))
+            .await;
+        let out = runner.run(&propose_call(args)).await;
+        assert_eq!(out.text, QUEUED_RESULT);
+        assert_eq!(runner.proposals().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn an_overwrite_or_a_delete_without_a_hash_is_an_error_not_queued() {
+        let (_d, vault) = vault().await;
+        note(&vault, "a.md", "# A\nold\n").await;
+        let mut runner = ToolRunner::new(&vault, true, true);
+        runner
+            .run(&call(READ_TOOL, json!({"path": "a", "raw": true})))
+            .await;
+        for args in [
+            json!({"kind": "overwrite_note", "path": "a", "text": "# A\nnew\n"}),
+            json!({"kind": "delete_note", "path": "a"}),
+            json!({"kind": "delete_note", "path": "a", "expected_hash": "abc"}),
+        ] {
+            let out = runner.run(&propose_call(args.clone())).await;
+            assert!(out.is_error(), "{args}: {}", out.text);
+            assert!(out.text.contains("expected_hash missing"), "{}", out.text);
+        }
+        assert!(runner.proposals().is_empty());
+        // A delete with a hash needs no raw read.
+        let mut fresh = ToolRunner::new(&vault, true, true);
+        let hash = kimun_core::note_text_hash("# A\nold\n");
+        let out = fresh
+            .run(&propose_call(
+                json!({"kind": "delete_note", "path": "a", "expected_hash": hash}),
+            ))
+            .await;
+        assert_eq!(out.text, QUEUED_RESULT);
+    }
+
+    #[tokio::test]
+    async fn read_marks_a_wiki_page_edited_by_hand() {
+        let (d, vault) = vault().await;
+        vault.validate_and_init().await.unwrap();
+        vault
+            .wiki_init(kimun_core::WikiInitOptions::default())
+            .await
+            .unwrap();
+        drop(vault);
+        let root = SystemPath::try_absolute(d.path()).unwrap();
+        let vault = NoteVault::new(VaultConfig::new(root)).await.unwrap();
+        let page = VaultPath::new("wiki/w.md");
+        note(&vault, "wiki/w.md", "---\ntype: Topic\n---\n# W\nbees\n").await;
+        // An Ask action stamps the page with the hash of its body.
+        vault
+            .apply_action(
+                &kimun_core::VaultAction::SetProperty {
+                    path: page.clone(),
+                    key: "status".into(),
+                    value: "draft".into(),
+                },
+                "kimun",
+            )
+            .await
+            .unwrap();
+        let stamped = vault.get_note_text(&page).await.unwrap();
+        vault
+            .save_note(&page, format!("{stamped}Added by hand.\n"))
+            .await
+            .unwrap();
+        let mut runner = ToolRunner::new(&vault, false, true);
+        let out = runner
+            .run(&call(READ_TOOL, json!({"path": "wiki/w"})))
+            .await;
+        let second = out.text.lines().nth(1).unwrap();
+        assert_eq!(second, "hand_edited: true", "{}", out.text);
+    }
+
     #[test]
     fn a_failed_card_file_write_says_the_card_was_not_written() {
         let err = CardError::Io(kimun_core::error::FSError::ReadFileError(
@@ -1193,12 +1690,26 @@ mod tests {
         };
         assert_eq!(budget.refusal(&search), None);
         budget.charge(&search, &ToolOutput::plain("x".repeat(MAX_TOOL_CHARS), ""));
-        assert_eq!(budget.refusal(&search), Some(OUTPUT_SPENT));
-        assert_eq!(budget.refusal(&ToolCall::ListDateKeys), Some(OUTPUT_SPENT));
+        assert_eq!(budget.refusal(&search).as_deref(), Some(OUTPUT_SPENT));
+        assert_eq!(
+            budget.refusal(&ToolCall::ListDateKeys).as_deref(),
+            Some(OUTPUT_SPENT)
+        );
         assert_eq!(
             budget.refusal(&ToolCall::Propose(Proposal::StampSources)),
             None
         );
+    }
+
+    #[test]
+    fn the_read_refusal_names_the_turns_limit() {
+        assert_eq!(reads_spent(usize::from(MAX_READS)), READS_SPENT);
+        assert!(reads_spent(40).contains("(40 per turn)"));
+        let mut budget = Budget::new(Limits::TASK);
+        for _ in 0..Limits::TASK.rounds {
+            assert!(budget.start_round());
+        }
+        assert!(!budget.start_round());
     }
 
     #[test]
@@ -1262,7 +1773,7 @@ mod tests {
             out.text
         );
         assert!(
-            out.text.starts_with("[1] /a.md — \"A › Two\""),
+            after_hash(&out.text).starts_with("[1] /a.md — \"A › Two\""),
             "{}",
             out.text
         );
@@ -1419,7 +1930,7 @@ mod tests {
         let first_passage = out.text.find("[1] ").expect("a passage");
         assert!(headings_at < first_passage, "{}", &out.text[..400]);
         assert!(
-            out.text.starts_with("This note is long"),
+            after_hash(&out.text).starts_with("This note is long"),
             "{}",
             &out.text[..200]
         );
@@ -1432,7 +1943,7 @@ mod tests {
             .await;
         assert!(!part.text.starts_with(ALREADY_READ), "{}", part.text);
         assert!(
-            part.text.starts_with("[3] /guide.md — \"Guide › Usage\""),
+            after_hash(&part.text).starts_with("[3] /guide.md — \"Guide › Usage\""),
             "{}",
             &part.text[..80]
         );
@@ -1572,6 +2083,28 @@ mod tests {
         let out = on.run(&call(PROPOSE_TOOL, args)).await;
         assert_eq!(out.text, QUEUED_RESULT);
         assert_eq!(on.proposals().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_zone_hint_is_kept_and_an_empty_or_unknown_one_is_not_an_error() {
+        let (_d, vault) = vault().await;
+        let mut runner = ToolRunner::new(&vault, true, true);
+        for zone in ["wiki", "general", "", "attic"] {
+            let path = format!("x-{zone}.md");
+            let args = json!({"kind": "create_note", "path": path, "text": "hi", "zone": zone});
+            let out = runner.run(&call(PROPOSE_TOOL, args)).await;
+            assert_eq!(out.text, QUEUED_RESULT, "{zone}");
+        }
+        let zones: Vec<Option<String>> = runner
+            .proposals()
+            .iter()
+            .map(|p| match p {
+                Proposal::CreateNote { zone, .. } => zone.clone(),
+                other => panic!("{other:?}"),
+            })
+            .collect();
+        assert_eq!(zones[0].as_deref(), Some("wiki"));
+        assert_eq!(zones[1].as_deref(), Some("general"));
     }
 
     #[tokio::test]

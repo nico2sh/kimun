@@ -84,7 +84,7 @@ fn clean_slug(text: &str) -> String {
 }
 
 /// The property that holds the address a note was clipped from.
-pub(crate) const SOURCE_URL: &str = "source_url";
+pub const SOURCE_URL: &str = "source_url";
 
 /// The title for a clip: the page title when it has letters, else the host of
 /// the address, else `default`.
@@ -607,6 +607,8 @@ Each time you create or change a page, set `generated` on it:
 ```
 {EXAMPLE_GENERATED}
 ```
+
+A page you did not write last is the user's page. Revise it in small steps.
 
 - `by` names who made the change. An agent writes `<producer>/<version>`, such as `claude-code/opus-5.5`. A person writes `human:<id>`, such as `human:ana`.
 - `at` is the time of the change in ISO 8601, with an offset such as `Z` or `+02:00`. If you do not know the exact time with its offset, write the date alone, for example `at: 2026-12-03`.

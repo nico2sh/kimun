@@ -207,7 +207,8 @@ impl NoteVault {
         let rewrites = self.folder_source_rewrites(from, to, &changing).await;
         if self.backup {
             for (old, _, _) in &rewrites {
-                nfs::backup_note(self.workspace_path(), old).await?;
+                let backup = nfs::backup_note(self.workspace_path(), old).await?;
+                self.log_backup(backup.as_ref());
             }
         }
         Ok(SourceRewrites { guards, rewrites })

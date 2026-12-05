@@ -74,6 +74,7 @@ fn with_note(action: LeaderAction, note: &VaultPath) -> LeaderRoute {
         A::AskSource => R::Ask(AskStep::Source),
         A::AskLint => R::Ask(AskStep::Lint),
         A::AskIngest => R::Ask(AskStep::Ingest),
+        A::AskTask => R::Ask(AskStep::Task),
         A::TextBold => R::Text(TextAction::Bold),
         A::TextItalic => R::Text(TextAction::Italic),
         A::TextStrikethrough => R::Text(TextAction::Strikethrough),

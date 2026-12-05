@@ -2181,7 +2181,9 @@ impl EditorScreen {
                 self.with_ask_panel(tx, |panel, tx| panel.copy_selected(tx));
             }
             AskStep::Save => {
-                self.with_ask_panel(tx, |panel, tx| panel.save_selected(tx));
+                self.with_ask_panel(tx, |panel, tx| {
+                    panel.save_selected(crate::ask::save::SaveTarget::Note, tx)
+                });
             }
             AskStep::Regenerate => {
                 self.with_ask_panel(tx, |panel, tx| panel.regenerate_selected(tx));
@@ -2201,6 +2203,17 @@ impl EditorScreen {
                 }
                 self.open_ask_workspace(tx);
                 self.panels.ask_mut().ingest_draft();
+            }
+            AskStep::Task => {
+                // `task: ` in the question box, as `a i` leaves `ingest `.
+                // Nothing is sent.
+                self.refresh_ask();
+                if let Some(msg) = availability::ask_unavailable_message(self.ask_agent) {
+                    tx.send(AppMessage::FlashMessage(msg.into())).ok();
+                    return;
+                }
+                self.open_ask_workspace(tx);
+                self.panels.ask_mut().task_draft();
             }
             AskStep::Source => {
                 self.ensure_ask_workspace(tx);
@@ -4440,6 +4453,7 @@ mod tests {
                     actions: None,
                     review: Vec::new(),
                     usage: None,
+                    coverage: None,
                 }),
                 &tx,
             )
@@ -4484,6 +4498,7 @@ mod tests {
                 AppMessage::Ask(crate::logic::message::AskData::ActionsDone {
                     turn_id: id,
                     results: vec![(0, result)],
+                    record: None,
                 }),
                 tx,
             )
@@ -4763,6 +4778,7 @@ mod tests {
                 actions: None,
                 review: Vec::new(),
                 usage: None,
+                coverage: None,
             },
             &tx,
         );

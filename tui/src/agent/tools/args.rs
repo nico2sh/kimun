@@ -129,10 +129,14 @@ fn parse_proposal(args: &Value) -> Result<Proposal, String> {
             _ => e.to_string(),
         }
     })?;
-    // `new` of a revise may be empty: an empty `new` deletes the text.
+    // `new` of a revise may be empty: an empty `new` deletes the text. A
+    // missing `expected_hash` gets its own message from the runner, which
+    // says where the hash comes from. An empty `zone` hint is no hint.
     if let Ok(Value::Object(fields)) = serde_json::to_value(&proposal) {
         for (name, value) in fields {
-            if name != "new" && value.as_str().is_some_and(|s| s.trim().is_empty()) {
+            if !matches!(name.as_str(), "new" | "expected_hash" | "zone")
+                && value.as_str().is_some_and(|s| s.trim().is_empty())
+            {
                 return Err(format!("argument `{name}` is required"));
             }
         }
@@ -167,10 +171,22 @@ pub fn parse_call(name: &str, args: &Value) -> Result<ToolCall, String> {
                 .unwrap_or(DEFAULT_SEARCH_LIMIT)
                 .max(1),
         }),
-        READ_TOOL => Ok(ToolCall::Read {
-            path: required_str(args, "path")?,
-            section: optional_str(args, "section")?,
-        }),
+        READ_TOOL => {
+            let section = optional_str(args, "section")?;
+            let raw = match args.get("raw") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return Err("argument `raw` must be true or false".to_string()),
+            };
+            if raw && section.is_some() {
+                return Err("raw: true reads the whole note: leave out section".to_string());
+            }
+            Ok(ToolCall::Read {
+                path: required_str(args, "path")?,
+                section,
+                raw,
+            })
+        }
         JOURNAL_TOOL => {
             let from = date_arg(args, "from")?;
             let to = date_arg(args, "to")?;

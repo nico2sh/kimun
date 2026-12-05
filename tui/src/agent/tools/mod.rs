@@ -52,8 +52,16 @@ pub const WRITE_CARD_TOOL: &str = "write_card";
 const ERROR_PREFIX: &str = "error: ";
 /// The result of a queued proposal.
 pub const QUEUED_RESULT: &str = "queued for confirmation. You cannot see the outcome in this turn.";
-/// The result of a `read` over [`MAX_READS`].
+/// The result of a `read` over [`MAX_READS`] in a chat turn.
 pub const READS_SPENT: &str = "Budget reached: no more reads in this turn (8 per turn). Answer with what you have, or search for passages instead.";
+
+/// The result of a `read` over the turn's `limit` of reads. For a chat turn
+/// it is [`READS_SPENT`].
+pub fn reads_spent(limit: usize) -> String {
+    format!(
+        "Budget reached: no more reads in this turn ({limit} per turn). Answer with what you have, or search for passages instead."
+    )
+}
 /// The result of any call once [`MAX_TOOL_CHARS`] is gathered.
 pub const OUTPUT_SPENT: &str =
     "Budget reached: no more tool output in this turn. Answer with what you have.";
@@ -119,6 +127,8 @@ pub enum ToolCall {
     Read {
         path: String,
         section: Option<String>,
+        /// The whole file as written, for an overwrite; never with a section.
+        raw: bool,
     },
     Journal {
         from: NaiveDate,

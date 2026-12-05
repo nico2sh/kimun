@@ -247,6 +247,7 @@ async fn action_on_a_wiki_page_stamps_generated() {
                 path: VaultPath::new(PAGE),
                 text: "---\ntype: Topic\ngenerated:\n  by: model\n  at: 2020-01-01\n---\n# A\n"
                     .into(),
+                source: None,
             },
             ACTOR,
         )
@@ -353,6 +354,7 @@ async fn action_on_a_plain_note_stamps_nothing() {
             &VaultAction::CreateNote {
                 path: VaultPath::new("/notes/plain.md"),
                 text: "plain\n".into(),
+                source: None,
             },
             ACTOR,
         )
@@ -382,6 +384,7 @@ async fn action_on_a_wiki_page_refreshes_the_index() {
             &VaultAction::CreateNote {
                 path: VaultPath::new("/wiki/bees.md"),
                 text: "---\ntype: Topic\ndescription: All about bees.\n---\n# Bees\n".into(),
+                source: None,
             },
             ACTOR,
         )
@@ -591,6 +594,7 @@ async fn deferring_apply_returns_the_touched_paths_and_writes_no_index() {
             &VaultAction::CreateNote {
                 path: VaultPath::new("/wiki/bees.md"),
                 text: "---\ntype: Topic\ndescription: All about bees.\n---\n# Bees\n".into(),
+                source: None,
             },
             ACTOR,
         )
@@ -625,4 +629,137 @@ async fn deferring_apply_returns_the_touched_paths_and_writes_no_index() {
         .await
         .unwrap();
     assert!(again.is_empty(), "{again:?}");
+}
+
+async fn stamp(vault: &NoteVault, path: &str) {
+    let now = Utc.with_ymd_and_hms(2026, 12, 3, 10, 0, 0).unwrap();
+    vault
+        .set_generated(&VaultPath::new(path), ACTOR, now)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn set_generated_writes_the_body_hash() {
+    let (_d, vault) = vault().await;
+    add(&vault, PAGE, "---\ntype: Topic\n---\n# A\n\nBody.\n").await;
+    stamp(&vault, PAGE).await;
+    let page = text(&vault, PAGE).await;
+    let g = generated_of(&page);
+    assert_eq!(
+        g.hash.as_deref(),
+        Some(crate::wiki::body_hash(&page).as_str())
+    );
+    assert_eq!(g.hash.as_deref().map(str::len), Some(16));
+}
+
+#[tokio::test]
+async fn is_hand_edited_is_false_right_after_an_action() {
+    let (_d, vault) = vault().await;
+    add(&vault, PAGE, "---\ntype: Topic\n---\n# A\n").await;
+    stamp(&vault, PAGE).await;
+    assert!(!vault.is_hand_edited(&VaultPath::new(PAGE)).await.unwrap());
+
+    // A bare page with no frontmatter before the stamp.
+    add(&vault, "/wiki/bare.md", "# Bare\n").await;
+    stamp(&vault, "/wiki/bare.md").await;
+    assert!(!vault
+        .is_hand_edited(&VaultPath::new("/wiki/bare.md"))
+        .await
+        .unwrap());
+}
+
+#[tokio::test]
+async fn is_hand_edited_is_true_after_a_body_edit() {
+    let (_d, vault) = vault().await;
+    add(&vault, PAGE, "---\ntype: Topic\n---\n# A\n").await;
+    stamp(&vault, PAGE).await;
+    let page = text(&vault, PAGE).await;
+    vault
+        .save_note(&VaultPath::new(PAGE), format!("{page}Added by hand.\n"))
+        .await
+        .unwrap();
+    assert!(vault.is_hand_edited(&VaultPath::new(PAGE)).await.unwrap());
+}
+
+#[tokio::test]
+async fn is_hand_edited_is_false_for_a_page_without_a_hash() {
+    let (_d, vault) = vault().await;
+    add(
+        &vault,
+        PAGE,
+        "---\ntype: Topic\ngenerated:\n  by: model\n  at: 2020-01-01\n---\n# A\n",
+    )
+    .await;
+    assert!(!vault.is_hand_edited(&VaultPath::new(PAGE)).await.unwrap());
+    // No generated at all.
+    add(&vault, "/wiki/plain.md", "# P\n").await;
+    assert!(!vault
+        .is_hand_edited(&VaultPath::new("/wiki/plain.md"))
+        .await
+        .unwrap());
+}
+
+async fn hand_edit(vault: &NoteVault, path: &str) {
+    let page = text(vault, path).await;
+    vault
+        .save_note(&VaultPath::new(path), format!("{page}Added by hand.\n"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn ensure_not_hand_edited_refuses_a_hand_edited_page() {
+    let (_d, vault) = vault().await;
+    add(&vault, PAGE, "---\ntype: Topic\n---\n# A\n").await;
+    stamp(&vault, PAGE).await;
+    hand_edit(&vault, PAGE).await;
+    let err = vault
+        .ensure_not_hand_edited(&VaultPath::new(PAGE))
+        .await
+        .unwrap_err();
+    assert!(matches!(err, VaultError::HandEditedPage { .. }), "{err:?}");
+    assert!(err.to_string().contains("edited by hand"));
+}
+
+#[tokio::test]
+async fn ensure_not_hand_edited_allows_a_page_right_after_an_action() {
+    let (_d, vault) = vault().await;
+    add(&vault, PAGE, "---\ntype: Topic\n---\n# A\n").await;
+    stamp(&vault, PAGE).await;
+    vault
+        .ensure_not_hand_edited(&VaultPath::new(PAGE))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn ensure_not_hand_edited_allows_a_page_without_a_hash() {
+    let (_d, vault) = vault().await;
+    add(&vault, PAGE, "---\ntype: Topic\n---\n# A\n").await;
+    hand_edit(&vault, PAGE).await;
+    vault
+        .ensure_not_hand_edited(&VaultPath::new(PAGE))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn revise_of_a_hand_edited_page_is_allowed() {
+    let (_d, vault) = vault().await;
+    add(&vault, PAGE, "---\ntype: Topic\n---\n# A\n").await;
+    stamp(&vault, PAGE).await;
+    hand_edit(&vault, PAGE).await;
+    vault
+        .apply_action(
+            &VaultAction::ReviseNote {
+                path: VaultPath::new(PAGE),
+                old: "Added by hand.".into(),
+                new: "Revised.".into(),
+            },
+            ACTOR,
+        )
+        .await
+        .unwrap();
+    assert!(text(&vault, PAGE).await.contains("Revised."));
 }

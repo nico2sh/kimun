@@ -17,7 +17,9 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use crate::agent::run::Limits;
 use crate::ask::engine::AskEngine;
+use crate::ask::task::{self, TASK_DRAFT, parse_task};
 use kimun_core::NoteVault;
 #[cfg(test)]
 use kimun_core::nfs::VaultPath;
@@ -33,31 +35,35 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 #[cfg(test)]
 use crate::ask::AskSource;
+use crate::ask::actions::{APP_ACTOR, agent_actor};
 use crate::ask::actions::{ActionGroup, GroupState};
+use crate::ask::diff::DiffLine;
 use crate::ask::ingest::IngestStart;
 use crate::ask::jobs::LintMode;
+use crate::ask::save::SaveTarget;
 use crate::ask::session::Typed;
 use crate::ask::{Thread, Turn, TurnStatus, citations, save, session};
 use crate::components::Component;
+use crate::components::ask_composer::{AskComposer, ComposerOutcome};
 use crate::components::event_state::EventState;
 use crate::components::events::InputEvent;
 use crate::components::hint_row::HintRow;
 use crate::components::panel::panel_block;
-use crate::components::single_line_input::{InputOutcome, SingleLineInput};
-use crate::logic::message::{AppMessage, AppTx, AskData, FileOp};
+use crate::logic::message::{AppMessage, AppTx, AskData};
 use crate::settings::icons::Icons;
 use crate::settings::themes::Theme;
 
-/// Height (in rows) of the docked composer box, borders included.
-const COMPOSER_HEIGHT: u16 = 3;
+/// Rows the docked composer box adds to its text lines: its borders.
+const COMPOSER_BORDERS: u16 = 2;
 
 /// Rows a PageUp/PageDown leaves visible from the previous view (shared
 /// convention with `AttachmentView`).
 const PAGE_OVERLAP: u16 = 2;
 
 /// The synchronous half of a turn kickoff (see `ThreadPanel::begin_turn`):
-/// the question, the history to send with it, and the new turn's id.
-type PendingTurn = (String, Vec<(String, String)>, u64);
+/// the question, its pasted blocks, the history to send with it, and the new
+/// turn's id.
+type PendingTurn = (String, Vec<String>, Vec<(String, String)>, u64);
 
 /// Which part of the Ask workspace has keyboard focus within the editor
 /// area: the question composer, or the turn list above it.
@@ -95,6 +101,27 @@ enum RowSlot {
         confirm: Range<u16>,
         dismiss: Range<u16>,
     },
+    /// The line holding the `Undo` chip of a finished group, at
+    /// [`UNDO_COLS`].
+    CardUndo { turn_id: u64 },
+    /// The line holding the `Approve` and `Cancel` chips of a task's
+    /// estimate, at [`APPROVE_COLS`] and [`CANCEL_COLS`].
+    TaskChips { turn_id: u64 },
+    /// The Switch control under item `index` of an open group: a click on
+    /// `cols` moves the item between the wiki and the user's notes.
+    CardSwitch {
+        turn_id: u64,
+        index: usize,
+        cols: Range<u16>,
+    },
+    /// The Append instead control under item `index` of an open group: a
+    /// click on `cols` turns the create into an append to the note made
+    /// from the same source.
+    CardAppend {
+        turn_id: u64,
+        index: usize,
+        cols: Range<u16>,
+    },
 }
 
 impl RowSlot {
@@ -103,7 +130,11 @@ impl RowSlot {
             RowSlot::Turn(id) => *id,
             RowSlot::Answer { turn_id, .. }
             | RowSlot::CardItem { turn_id, .. }
-            | RowSlot::CardChips { turn_id, .. } => *turn_id,
+            | RowSlot::CardChips { turn_id, .. }
+            | RowSlot::CardSwitch { turn_id, .. }
+            | RowSlot::CardAppend { turn_id, .. }
+            | RowSlot::CardUndo { turn_id }
+            | RowSlot::TaskChips { turn_id } => *turn_id,
         }
     }
 }
@@ -112,8 +143,13 @@ impl RowSlot {
 enum CardHit {
     Answer(Range<usize>, Vec<usize>),
     Item(usize),
+    Switch(usize),
+    AppendInstead(usize),
     Confirm,
     Dismiss,
+    Undo,
+    Approve,
+    CancelTask,
 }
 
 /// A key press with no Ctrl or Alt held (Shift only changes the character).
@@ -126,7 +162,7 @@ fn plain(key: &KeyEvent) -> bool {
 /// the docked question composer. See the module doc for lifetime notes.
 pub struct ThreadPanel {
     thread: Thread,
-    composer: SingleLineInput,
+    composer: AskComposer,
     /// The Ask engine that answers (the in-app agent), else `None`. Its presence is the single
     /// source of truth for whether the composer is enabled: losing the
     /// Ask engine disables submission without
@@ -169,6 +205,9 @@ pub struct ThreadPanel {
     composer_rect: Rect,
     /// The action chips between the turns and the composer.
     actions: HintRow,
+    /// Whether `actions` holds the `Save to the wiki` chip: the thread's
+    /// vault has a wiki.
+    actions_wiki: bool,
     /// Row → data mapping from the last render, scoped to `turns_rect`.
     row_map: Vec<RowSlot>,
     /// Glyph set (question-prompt chevron, …) resolved from `use_nerd_fonts`.
@@ -180,7 +219,7 @@ impl ThreadPanel {
     pub fn new() -> Self {
         Self {
             thread: Thread::default(),
-            composer: SingleLineInput::new(),
+            composer: AskComposer::new(),
             engine: None,
             unavailable: None,
             vault: None,
@@ -192,14 +231,8 @@ impl ThreadPanel {
             citation_target: None,
             turns_rect: Rect::default(),
             composer_rect: Rect::default(),
-            actions: HintRow::new(&[
-                (KeyCode::Enter, "⏎", "Send"),
-                (KeyCode::Char('y'), "y", "Copy"),
-                (KeyCode::Char('e'), "e", "Save as note"),
-                (KeyCode::Char('r'), "r", "Regenerate"),
-                (KeyCode::Char('n'), "n", "New"),
-            ])
-            .with_indent(1),
+            actions: action_chips(false),
+            actions_wiki: false,
             row_map: Vec::new(),
             icons: Icons::new(false),
         }
@@ -272,6 +305,7 @@ impl ThreadPanel {
     /// kept after the word, so nothing typed is lost.
     pub(crate) fn ingest_draft(&mut self) {
         let draft = self.composer.value().trim_start().to_string();
+        // The pasted blocks stay, after the typed text.
         let first = draft.split_whitespace().next().unwrap_or("");
         let text = if draft.is_empty() {
             "ingest ".to_string()
@@ -284,16 +318,37 @@ impl ThreadPanel {
         self.focus = ThreadFocus::Composer;
     }
 
+    /// Put `task: ` in front of the draft and give the composer the keys
+    /// (the leaf `a t`, "start a task"). A draft that already starts with
+    /// `task:` stays as it is; any other draft is kept after it. Nothing is
+    /// sent.
+    pub(crate) fn task_draft(&mut self) {
+        let draft = self.composer.value().trim_start().to_string();
+        let text = if parse_task(&draft).is_some() {
+            draft
+        } else {
+            format!("{TASK_DRAFT}{draft}")
+        };
+        self.composer.set_value(&text);
+        self.focus = ThreadFocus::Composer;
+    }
+
     /// Whether the composer has the keys of the panel.
     #[cfg(test)]
     pub(crate) fn composer_focused(&self) -> bool {
         self.focus == ThreadFocus::Composer
     }
 
-    /// The text in the composer.
+    /// The typed text in the composer, without its pasted blocks.
     #[cfg(test)]
-    pub(crate) fn composer_value(&self) -> &str {
+    pub(crate) fn composer_value(&self) -> String {
         self.composer.value()
+    }
+
+    /// The chips of the composer's pasted blocks.
+    #[cfg(test)]
+    pub(crate) fn composer_chips(&self) -> Vec<String> {
+        self.composer.chip_labels()
     }
 
     pub fn thread(&self) -> &Thread {
@@ -323,16 +378,13 @@ impl ThreadPanel {
         }
     }
 
-    /// A bracketed paste goes into the composer when it has focus. The
-    /// composer is one line: it takes the first non-empty line of the paste,
-    /// trimmed, and drops the rest.
+    /// A bracketed paste goes into the composer when it has focus, every
+    /// line of it: a long one as a chip (see [`AskComposer::insert_paste`]).
     fn handle_paste(&mut self, text: &str) -> EventState {
         if self.focus != ThreadFocus::Composer {
             return EventState::NotConsumed;
         }
-        if let Some(line) = text.lines().map(str::trim).find(|l| !l.is_empty()) {
-            self.composer.insert_str(line);
-        }
+        self.composer.insert_paste(text);
         EventState::Consumed
     }
 
@@ -345,6 +397,7 @@ impl ThreadPanel {
             actions,
             review,
             usage,
+            coverage,
         } = data
         {
             // Bottom-follow only when the turn that just completed is the one
@@ -356,6 +409,9 @@ impl ThreadPanel {
                     let done = self
                         .thread
                         .complete_with_review(turn_id, answer, sources, actions, &review, usage);
+                    if done {
+                        self.thread.set_coverage(turn_id, coverage.map(|c| *c));
+                    }
                     if done && completed_is_selected {
                         // The answer landed: bring its (now full) content into
                         // view so a long answer doesn't complete off-screen.
@@ -406,12 +462,12 @@ impl ThreadPanel {
             return EventState::Consumed;
         }
         match self.composer.handle_key(key) {
-            InputOutcome::Submit => {
+            ComposerOutcome::Submit => {
                 self.submit(tx);
                 EventState::Consumed
             }
-            InputOutcome::NotConsumed => EventState::NotConsumed,
-            _ => EventState::Consumed,
+            ComposerOutcome::NotConsumed => EventState::NotConsumed,
+            ComposerOutcome::Changed | ComposerOutcome::Consumed => EventState::Consumed,
         }
     }
 
@@ -458,11 +514,26 @@ impl ThreadPanel {
                 EventState::Consumed
             }
             KeyCode::Char('e') => {
-                self.save_selected(tx);
+                self.save_selected(SaveTarget::Note, tx);
+                EventState::Consumed
+            }
+            // `E` exists only in a vault with a wiki (spec Q25).
+            KeyCode::Char('E') if self.thread.has_wiki() => {
+                self.save_selected(SaveTarget::WikiPage, tx);
                 EventState::Consumed
             }
             KeyCode::Char('r') => {
                 self.regenerate_selected(tx);
+                EventState::Consumed
+            }
+            // A task's estimate takes `a` (Approve) and `x` (Cancel) while it
+            // waits; it has no card, so `x` is free.
+            KeyCode::Char('a') if plain(key) && self.thread.selected_pending_task().is_some() => {
+                self.approve_selected(tx);
+                EventState::Consumed
+            }
+            KeyCode::Char('x') if plain(key) && self.thread.selected_pending_task().is_some() => {
+                self.cancel_selected();
                 EventState::Consumed
             }
             // The action group card keys only exist while the selected turn
@@ -476,7 +547,21 @@ impl ThreadPanel {
                 EventState::Consumed
             }
             KeyCode::Char('x') if plain(key) && self.selected_group_open() => {
-                self.dismiss_selected();
+                self.dismiss_selected(tx);
+                EventState::Consumed
+            }
+            // `w` moves every create and append that can switch between the
+            // wiki and the user's notes, as `d` opens every list.
+            KeyCode::Char('w') if plain(key) && self.selected_switch_hint().is_some() => {
+                if let Some(id) = self.thread.selected().map(|t| t.id)
+                    && let Some(group) = self.thread.group_mut(id)
+                {
+                    group.switch_all();
+                }
+                EventState::Consumed
+            }
+            KeyCode::Char('u') if plain(key) && self.selected_group_can_undo() => {
+                self.undo_selected(tx);
                 EventState::Consumed
             }
             // `d` opens or closes the list of every item that has one.
@@ -492,6 +577,15 @@ impl ThreadPanel {
     /// True when the selected turn holds an `Open` action group.
     fn selected_group_open(&self) -> bool {
         self.thread.selected_open_group().is_some()
+    }
+
+    /// The hint of `w` for the selected turn's open group, `None` when no
+    /// item can move between the wiki and the user's notes.
+    fn selected_switch_hint(&self) -> Option<&'static str> {
+        self.thread
+            .selected()
+            .and_then(|t| t.actions.as_ref())
+            .and_then(ActionGroup::switch_hint)
     }
 
     /// Whether the selected turn's action group has an item to confirm.
@@ -533,14 +627,31 @@ impl ThreadPanel {
         session::toggle_item(&mut self.thread, id, index);
     }
 
-    fn dismiss_selected(&mut self) {
+    fn dismiss_selected(&mut self, tx: &AppTx) {
         if let Some(id) = self.thread.selected().map(|t| t.id) {
-            self.dismiss_group(id);
+            self.dismiss_group(id, tx);
         }
     }
 
-    fn dismiss_group(&mut self, id: u64) {
+    /// Dismiss the group of turn `id`. A dismissed part of a long source
+    /// is skipped, and the next part starts.
+    fn dismiss_group(&mut self, id: u64, tx: &AppTx) {
         session::dismiss_group(&mut self.thread, id);
+        self.continue_parts(id, tx);
+    }
+
+    /// Start the next part of a long source once the part of turn
+    /// `turn_id` is decided ([`session::continue_parts`]).
+    pub(crate) fn continue_parts(&mut self, turn_id: u64, tx: &AppTx) {
+        if session::continue_parts(
+            &mut self.thread,
+            self.engine.as_ref(),
+            self.vault.as_ref(),
+            turn_id,
+            tx,
+        ) {
+            self.follow_bottom();
+        }
     }
 
     fn confirm_selected(&mut self, tx: &AppTx) {
@@ -553,6 +664,50 @@ impl ThreadPanel {
     /// group stays open; `begin` itself refuses a second start.
     fn confirm_group(&mut self, id: u64, tx: &AppTx) {
         session::confirm_group(&mut self.thread, self.vault.as_ref(), id, tx);
+    }
+
+    fn approve_selected(&mut self, tx: &AppTx) {
+        if let Some(id) = self.thread.selected_pending_task() {
+            self.approve_task(id, tx);
+        }
+    }
+
+    /// Run task `id` with its higher limits: the user approved its
+    /// estimate ([`session::approve_task`]).
+    fn approve_task(&mut self, id: u64, tx: &AppTx) {
+        if session::approve_task(
+            &mut self.thread,
+            self.engine.as_ref(),
+            self.vault.as_ref(),
+            id,
+            tx,
+        ) {
+            self.follow_bottom();
+        }
+    }
+
+    fn cancel_selected(&mut self) {
+        if let Some(id) = self.thread.selected_pending_task() {
+            session::cancel_task(&mut self.thread, id);
+        }
+    }
+
+    /// True when the selected turn's group offers `Undo`.
+    fn selected_group_can_undo(&self) -> bool {
+        self.thread
+            .selected()
+            .is_some_and(|t| self.thread.can_undo(t.id))
+    }
+
+    fn undo_selected(&mut self, tx: &AppTx) {
+        if let Some(id) = self.thread.selected().map(|t| t.id) {
+            self.undo_group(id, tx);
+        }
+    }
+
+    /// Undo the group of turn `id`, the last confirmed one.
+    fn undo_group(&mut self, id: u64, tx: &AppTx) {
+        session::undo_group(&mut self.thread, self.vault.as_ref(), id, tx);
     }
 
     fn handle_mouse(&mut self, mouse: &MouseEvent, tx: &AppTx) -> EventState {
@@ -596,7 +751,10 @@ impl ThreadPanel {
         match code {
             KeyCode::Enter => self.submit(tx),
             KeyCode::Char('y') => self.copy_selected(tx),
-            KeyCode::Char('e') => self.save_selected(tx),
+            KeyCode::Char('e') => self.save_selected(SaveTarget::Note, tx),
+            KeyCode::Char('E') if self.thread.has_wiki() => {
+                self.save_selected(SaveTarget::WikiPage, tx)
+            }
             KeyCode::Char('r') => self.regenerate_selected(tx),
             // Starting over also resets the Sources drawer, which this panel
             // does not own — the leader action does both.
@@ -612,13 +770,18 @@ impl ThreadPanel {
 
     /// Enable the chips that can act right now: Send needs an Ask engine and a
     /// question; the turn actions and New need a turn.
+    /// The `Save to the wiki` chip shows only in a vault with a wiki.
     fn sync_actions(&mut self) {
+        let wiki = self.thread.has_wiki();
+        if wiki != self.actions_wiki {
+            self.actions = action_chips(wiki);
+            self.actions_wiki = wiki;
+        }
         let has_turn = self.thread.selected().is_some();
-        self.actions.set_enabled(
-            0,
-            self.engine.is_some() && !self.composer.value().trim().is_empty(),
-        );
-        for i in 1..=4 {
+        self.actions
+            .set_enabled(0, self.engine.is_some() && !self.composer.is_blank());
+        // Copy, the save chips, Regenerate and New.
+        for i in 1..save::targets(wiki).len() + 4 {
             self.actions.set_enabled(i, has_turn);
         }
     }
@@ -655,6 +818,36 @@ impl ThreadPanel {
                 };
                 (*turn_id, chip)
             }
+            RowSlot::CardUndo { turn_id } => {
+                (*turn_id, UNDO_COLS.contains(&col).then_some(CardHit::Undo))
+            }
+            RowSlot::TaskChips { turn_id } => {
+                let chip = if APPROVE_COLS.contains(&col) {
+                    Some(CardHit::Approve)
+                } else if CANCEL_COLS.contains(&col) {
+                    Some(CardHit::CancelTask)
+                } else {
+                    None
+                };
+                (*turn_id, chip)
+            }
+            RowSlot::CardSwitch {
+                turn_id,
+                index,
+                cols,
+            } => (
+                *turn_id,
+                cols.contains(&col).then_some(CardHit::Switch(*index)),
+            ),
+            RowSlot::CardAppend {
+                turn_id,
+                index,
+                cols,
+            } => (
+                *turn_id,
+                cols.contains(&col)
+                    .then_some(CardHit::AppendInstead(*index)),
+            ),
         });
         let Some((turn_id, card_hit)) = hit else {
             return;
@@ -662,8 +855,23 @@ impl ThreadPanel {
         self.select_turn(turn_id);
         match card_hit {
             Some(CardHit::Item(index)) => self.toggle_item_of(turn_id, index),
+            Some(CardHit::Switch(index)) => {
+                if let Some(group) = self.thread.group_mut(turn_id) {
+                    group.switch_zone(index);
+                }
+            }
+            Some(CardHit::AppendInstead(index)) => {
+                if let Some(group) = self.thread.group_mut(turn_id) {
+                    group.append_instead(index);
+                }
+            }
             Some(CardHit::Confirm) => self.confirm_group(turn_id, tx),
-            Some(CardHit::Dismiss) => self.dismiss_group(turn_id),
+            Some(CardHit::Dismiss) => self.dismiss_group(turn_id, tx),
+            Some(CardHit::Undo) => self.undo_group(turn_id, tx),
+            Some(CardHit::Approve) => self.approve_task(turn_id, tx),
+            Some(CardHit::CancelTask) => {
+                session::cancel_task(&mut self.thread, turn_id);
+            }
             Some(CardHit::Answer(range, col_map)) => self.click_answer(range, col_map, col),
             None => {}
         }
@@ -707,35 +915,42 @@ impl ThreadPanel {
     /// what keeps a clientless submit from orphaning a forever-`Thinking` turn.
     fn begin_turn(&mut self) -> Option<PendingTurn> {
         self.engine.as_ref()?;
-        let question = self.composer.take_text();
+        let (question, pasted) = self.composer.take();
         let question = question.trim().to_string();
-        if question.is_empty() {
+        if question.is_empty() && pasted.is_empty() {
             return None;
         }
         // Read history before `ask()` pushes the new turn — `Thread::history`
         // already excludes the in-flight turn either way, so this ordering
         // isn't load-bearing, but it matches the eventual spawn's intent.
-        let (history, turn_id) = session::begin_question(&mut self.thread, &question);
+        let (history, turn_id) =
+            session::begin_question(&mut self.thread, &question, pasted.clone());
         // The new turn is selected; bring it (and its incoming answer) into view.
         self.follow_bottom();
-        Some((question, history, turn_id))
+        Some((question, pasted, history, turn_id))
     }
 
     /// Submit the composer's question. `begin_turn` already guarantees an
     /// Ask engine is present (else it pushes no turn), so this spawns the ask job,
     /// delivering `AppMessage::Ask(AskData::AnswerReady)` on completion.
     fn submit(&mut self, tx: &AppTx) {
-        let typed = session::start_typed(
-            &mut self.thread,
-            self.engine.as_ref(),
-            self.vault.as_ref(),
-            self.composer.value(),
-            tx,
-        );
+        // A pasted block never takes part in command parsing: with one, the
+        // typed text is a question, so "ingest this" reaches the model.
+        let typed = if self.composer.has_chips() {
+            Typed::Question
+        } else {
+            session::start_typed(
+                &mut self.thread,
+                self.engine.as_ref(),
+                self.vault.as_ref(),
+                &self.composer.value(),
+                tx,
+            )
+        };
         match typed {
             Typed::Ingest(started) | Typed::Lint(started) => {
                 if started {
-                    self.composer.take_text();
+                    self.composer.clear();
                     self.follow_bottom();
                 }
                 return;
@@ -746,15 +961,43 @@ impl ThreadPanel {
                     .ok();
                 return;
             }
+            Typed::Task(started) => {
+                // The estimate waits for `a` or `x`: the turn list takes
+                // the keys.
+                if started {
+                    self.composer.clear();
+                    self.focus = ThreadFocus::Turns;
+                    self.follow_bottom();
+                }
+                return;
+            }
+            Typed::TaskHint => {
+                // The typed text stays in the box.
+                tx.send(AppMessage::FlashMessage(task::TASK_HINT.to_string()))
+                    .ok();
+                return;
+            }
             Typed::Question => {}
         }
-        let Some((question, history, turn_id)) = self.begin_turn() else {
+        let Some((question, pasted, history, turn_id)) = self.begin_turn() else {
             return;
         };
         let Some(engine) = self.engine.clone() else {
             return;
         };
-        self.spawn_ask(tx, &engine, question, history, turn_id, LintMode::Off);
+        self.spawn_ask(
+            tx,
+            &engine,
+            session::TurnRequest {
+                question,
+                pasted,
+                history,
+                turn_id,
+                lint: LintMode::Off,
+                results: None,
+                limits: Limits::CHAT,
+            },
+        );
     }
 
     /// Start the lint turn of the leader menu: the turn shows `Lint wiki` and
@@ -823,6 +1066,7 @@ impl ThreadPanel {
         &mut self,
         turn_id: u64,
         results: Vec<(usize, Result<crate::ask::actions::ItemDone, String>)>,
+        record: Option<kimun_core::UndoRecord>,
         tx: &AppTx,
     ) {
         if session::actions_done(
@@ -831,10 +1075,22 @@ impl ThreadPanel {
             self.vault.as_ref(),
             turn_id,
             results,
+            record,
             tx,
         ) {
             self.follow_bottom();
         }
+    }
+
+    /// Record the outcome of the undo of turn `turn_id`'s group and send the
+    /// notices of the notes it put back or removed.
+    pub(crate) fn undo_done(
+        &mut self,
+        turn_id: u64,
+        result: Result<kimun_core::UndoReport, String>,
+        tx: &AppTx,
+    ) {
+        session::undo_done(&mut self.thread, turn_id, result, tx);
     }
 
     /// Rewind the selected turn back to `Thinking` and re-ask its question.
@@ -874,27 +1130,8 @@ impl ThreadPanel {
     /// `regenerate_selected` — both re-retrieve, so both take the fresh
     /// sources from the response. The job gets the vault and the context slot
     /// of the thread, so the thread sends the same vault context each time.
-    fn spawn_ask(
-        &self,
-        tx: &AppTx,
-        engine: &AskEngine,
-        question: String,
-        history: Vec<(String, String)>,
-        turn_id: u64,
-        lint: LintMode,
-    ) {
-        session::spawn_ask(
-            &self.thread,
-            engine,
-            self.vault.as_ref(),
-            tx,
-            session::TurnRequest {
-                question,
-                history,
-                turn_id,
-                lint,
-            },
-        );
+    fn spawn_ask(&self, tx: &AppTx, engine: &AskEngine, request: session::TurnRequest) {
+        session::spawn_ask(&self.thread, engine, self.vault.as_ref(), tx, request);
     }
 
     /// Copy the selected turn's answer (citation markers stripped) to the OS
@@ -907,20 +1144,31 @@ impl ThreadPanel {
         crate::logic::clipboard::yank(save::copy_text(turn), "answer copied", tx);
     }
 
-    /// Open the create-note dialog pre-filled with the selected turn saved as
-    /// a note (**Saved answer**). The dialog owns validation and
-    /// the actual create call — this only supplies the path/content. Leader `a s`.
-    pub(crate) fn save_selected(&self, tx: &AppTx) {
+    /// The save keys of the hint: `e`, and `E` in a vault with a wiki.
+    fn save_hints(&self) -> Vec<(String, String)> {
+        save::targets(self.thread.has_wiki())
+            .iter()
+            .map(|target| {
+                let (key, label) = save_chip(*target);
+                (key.to_string(), label.to_string())
+            })
+            .collect()
+    }
+
+    /// Save the selected turn (**Saved answer**) to `target`: the note
+    /// target opens the create-note dialog pre-filled (the dialog owns
+    /// validation and the create; leader `a s`), the wiki target creates a
+    /// wiki page at once and opens it (`E`, in a vault with a wiki). The
+    /// page is stamped by the actor of the thread's Ask actions.
+    pub(crate) fn save_selected(&self, target: SaveTarget, tx: &AppTx) {
         let Some(turn) = self.thread.selected() else {
             return;
         };
-        let path = save::suggested_path(&turn.question);
-        let content = save::note_content(turn);
-        tx.send(AppMessage::FileOp(FileOp::ShowCreateWithContent {
-            path,
-            content,
-        }))
-        .ok();
+        let actor = match &self.engine {
+            Some(engine) => agent_actor(&engine.model),
+            None => APP_ACTOR.to_string(),
+        };
+        save::save(turn, target, self.vault.clone(), actor, tx);
     }
 
     // ── Render ───────────────────────────────────────────────────────────
@@ -941,6 +1189,7 @@ impl ThreadPanel {
             dim: Style::default().fg(theme.gray.to_ratatui()),
             err: Style::default().fg(theme.red.to_ratatui()),
             action: theme.action(),
+            added: Style::default().fg(theme.green.to_ratatui()),
             md: &md,
         };
         let prompt = self.icons.question_prompt;
@@ -999,6 +1248,30 @@ impl ThreadPanel {
             let row_rect = Rect::new(rect.x, rect.y + lines.len() as u16, rect.width, 1);
             match &slot {
                 RowSlot::CardItem { .. } => crate::components::clickable::register(row_rect),
+                RowSlot::CardUndo { .. } => crate::components::clickable::register(Rect::new(
+                    rect.x + UNDO_COLS.start,
+                    row_rect.y,
+                    UNDO_COLS.end - UNDO_COLS.start,
+                    1,
+                )),
+                RowSlot::CardSwitch { cols, .. } | RowSlot::CardAppend { cols, .. } => {
+                    crate::components::clickable::register(Rect::new(
+                        rect.x + cols.start,
+                        row_rect.y,
+                        cols.end - cols.start,
+                        1,
+                    ))
+                }
+                RowSlot::TaskChips { .. } => {
+                    for c in [APPROVE_COLS, CANCEL_COLS] {
+                        crate::components::clickable::register(Rect::new(
+                            rect.x + c.start,
+                            row_rect.y,
+                            c.end - c.start,
+                            1,
+                        ));
+                    }
+                }
                 RowSlot::CardChips {
                     confirm, dismiss, ..
                 } => {
@@ -1039,7 +1312,9 @@ impl ThreadPanel {
                 .fg(theme.gray.to_ratatui())
                 .add_modifier(Modifier::DIM)
         };
-        self.composer.render(f, inner, style, 0, focused && enabled);
+        let chip = Style::default().fg(theme.accent.to_ratatui());
+        self.composer
+            .render(f, inner, style, chip, focused && enabled);
     }
 }
 
@@ -1051,12 +1326,17 @@ impl Default for ThreadPanel {
 
 impl Component for ThreadPanel {
     fn render(&mut self, f: &mut Frame, rect: Rect, theme: &Theme, focused: bool) {
+        // The composer grows with its text, up to `MAX_ROWS` lines.
+        let composer_height = self
+            .composer
+            .rows(rect.width.saturating_sub(COMPOSER_BORDERS))
+            + COMPOSER_BORDERS;
         let chunks = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
                 Constraint::Min(0),
                 Constraint::Length(1),
-                Constraint::Length(COMPOSER_HEIGHT),
+                Constraint::Length(composer_height),
             ])
             .split(rect);
         self.render_turns(
@@ -1084,7 +1364,14 @@ impl Component for ThreadPanel {
         match self.focus {
             ThreadFocus::Composer => vec![
                 ("Enter".into(), "Ask".into()),
+                ("Shift/Alt+Enter".into(), "New line".into()),
                 ("Esc".into(), "Turns".into()),
+            ],
+            ThreadFocus::Turns if self.thread.selected_pending_task().is_some() => vec![
+                ("j/k".into(), "Select".into()),
+                ("a".into(), task::APPROVE_LABEL.into()),
+                ("x".into(), task::CANCEL_LABEL.into()),
+                ("i//".into(), "Compose".into()),
             ],
             ThreadFocus::Turns
                 if self.selected_group_open() && !self.selected_group_has_items() =>
@@ -1093,9 +1380,11 @@ impl Component for ThreadPanel {
                     ("j/k".into(), "Select".into()),
                     ("x".into(), "Dismiss".into()),
                     ("y".into(), "Copy".into()),
-                    ("e".into(), "Save as note".into()),
-                    ("r".into(), "Regenerate".into()),
                 ]
+                .into_iter()
+                .chain(self.save_hints())
+                .chain([("r".into(), "Regenerate".into())])
+                .collect()
             }
             ThreadFocus::Turns if self.selected_group_open() => {
                 let mut hints = vec![
@@ -1103,16 +1392,17 @@ impl Component for ThreadPanel {
                     ("1-9".into(), "Toggle".into()),
                     ("c".into(), "Confirm".into()),
                 ];
-                // `d` only does something when an item has a list.
+                // `d` only does something when an item has a list or a diff.
                 if self.selected_group_has_details() {
                     hints.push(("d".into(), "Details".into()));
                 }
-                hints.extend([
-                    ("x".into(), "Dismiss".into()),
-                    ("y".into(), "Copy".into()),
-                    ("e".into(), "Save as note".into()),
-                    ("r".into(), "Regenerate".into()),
-                ]);
+                // `w` only shows when a create or an append can switch.
+                if let Some(hint) = self.selected_switch_hint() {
+                    hints.push(("w".into(), hint.into()));
+                }
+                hints.extend([("x".into(), "Dismiss".into()), ("y".into(), "Copy".into())]);
+                hints.extend(self.save_hints());
+                hints.push(("r".into(), "Regenerate".into()));
                 hints
             }
             ThreadFocus::Turns => {
@@ -1125,11 +1415,12 @@ impl Component for ThreadPanel {
                 if self.selected_group_has_details() {
                     hints.push(("d".into(), "Details".into()));
                 }
-                hints.extend([
-                    ("y".into(), "Copy".into()),
-                    ("e".into(), "Save as note".into()),
-                    ("r".into(), "Regenerate".into()),
-                ]);
+                if self.selected_group_can_undo() {
+                    hints.push(("u".into(), "Undo".into()));
+                }
+                hints.push(("y".into(), "Copy".into()));
+                hints.extend(self.save_hints());
+                hints.push(("r".into(), "Regenerate".into()));
                 hints
             }
         }
@@ -1140,6 +1431,33 @@ impl Component for ThreadPanel {
     // `engine` the trait signature has no room for. See the module doc.
 }
 
+/// The key and the label of the save control for `target`.
+fn save_chip(target: SaveTarget) -> (&'static str, &'static str) {
+    match target {
+        SaveTarget::Note => ("e", "Save as note"),
+        SaveTarget::WikiPage => ("E", "Save to the wiki"),
+    }
+}
+
+/// The action chips between the turns and the composer: Send, Copy, a
+/// save chip for each target ([`save::targets`]), Regenerate and New.
+fn action_chips(wiki: bool) -> HintRow {
+    let mut chips = vec![
+        (KeyCode::Enter, "⏎", "Send"),
+        (KeyCode::Char('y'), "y", "Copy"),
+    ];
+    for target in save::targets(wiki) {
+        let (key, label) = save_chip(*target);
+        let code = KeyCode::Char(key.chars().next().unwrap_or('e'));
+        chips.push((code, key, label));
+    }
+    chips.extend([
+        (KeyCode::Char('r'), "r", "Regenerate"),
+        (KeyCode::Char('n'), "n", "New"),
+    ]);
+    HintRow::new(&chips).with_indent(1)
+}
+
 /// The styles one turn's rows are drawn with.
 #[derive(Clone, Copy)]
 struct TurnStyles<'a> {
@@ -1148,6 +1466,7 @@ struct TurnStyles<'a> {
     dim: Style,
     err: Style,
     action: Style,
+    added: Style,
     md: &'a crate::components::markdown_lines::MdStyles,
 }
 
@@ -1168,6 +1487,7 @@ fn render_turn(
         dim,
         err,
         action,
+        added,
         md,
     } = *styles;
     // A theme-dimmed rule parts each turn from the one above (never before the
@@ -1175,7 +1495,7 @@ fn render_turn(
     if !is_first {
         out.push((RowSlot::Turn(turn.id), separator_line(width, sep_style)));
     }
-    let question = format!("{prompt} {}", turn.question);
+    let question = format!("{prompt} {}", turn.title());
     for qline in wrap_text(&question, width) {
         out.push((
             RowSlot::Turn(turn.id),
@@ -1202,22 +1522,75 @@ fn render_turn(
                 Line::from(Span::styled("  [r] retry", dim)),
             ));
         }
+        TurnStatus::AwaitingApproval => {
+            render_estimate(turn.id, &turn.mode.limits(), width, [dim, action], out);
+        }
         TurnStatus::Done => {
             render_answer(turn, width, md, out);
             if let Some(line) = turn.usage_line() {
                 out.push((RowSlot::Turn(turn.id), Line::from(Span::styled(line, dim))));
             }
+            if let Some(line) = &turn.coverage {
+                out.push((
+                    RowSlot::Turn(turn.id),
+                    Line::from(Span::styled(line.clone(), dim)),
+                ));
+            }
             if let Some(group) = &turn.actions {
-                render_card(turn.id, group, width, dim, err, action, out);
+                render_card(turn.id, group, width, [dim, err, action, added], out);
             }
         }
     }
     out.push((RowSlot::Turn(turn.id), Line::default()));
 }
 
+/// Columns of the two chips on a task estimate's last line:
+/// `  Approve  Cancel`.
+const APPROVE_COLS: Range<u16> = 2..9;
+const CANCEL_COLS: Range<u16> = 11..17;
+
+/// Render the estimate of a task that waits for the user: a heading, the
+/// estimate lines ([`task::estimate_lines`]) and the `Approve` and `Cancel`
+/// chips, drawn like the chips of an action card.
+fn render_estimate(
+    turn_id: u64,
+    limits: &Limits,
+    width: u16,
+    [dim, action]: [Style; 2],
+    out: &mut Vec<(RowSlot, Line<'static>)>,
+) {
+    out.push((RowSlot::Turn(turn_id), Line::default()));
+    out.push((
+        RowSlot::Turn(turn_id),
+        Line::from(Span::styled(
+            task::ESTIMATE_TITLE,
+            dim.add_modifier(Modifier::BOLD),
+        )),
+    ));
+    for line in task::estimate_lines(limits) {
+        for r in wrap_text(&line, width) {
+            out.push((
+                RowSlot::Turn(turn_id),
+                Line::from(Span::styled(line[r].to_string(), dim)),
+            ));
+        }
+    }
+    out.push((
+        RowSlot::TaskChips { turn_id },
+        Line::from(vec![
+            Span::raw("  "),
+            Span::styled(task::APPROVE_LABEL, action),
+            Span::raw("  "),
+            Span::styled(task::CANCEL_LABEL, action),
+        ]),
+    ));
+}
+
 /// Columns of the two chips on the card's last line: `  Confirm  Dismiss`.
 const CONFIRM_COLS: Range<u16> = 2..9;
 const DISMISS_COLS: Range<u16> = 11..18;
+/// Columns of the `Undo` chip on a finished card's last line: `  Undo`.
+const UNDO_COLS: Range<u16> = 2..6;
 
 /// Render the action group card under a turn's answer: a heading, one line per
 /// item, a note for hidden proposals, and the chips (or `Running`). A
@@ -1226,9 +1599,7 @@ fn render_card(
     turn_id: u64,
     group: &ActionGroup,
     width: u16,
-    dim: Style,
-    err: Style,
-    action: Style,
+    [dim, err, action, added]: [Style; 4],
     out: &mut Vec<(RowSlot, Line<'static>)>,
 ) {
     if group.state == GroupState::Dismissed {
@@ -1251,10 +1622,10 @@ fn render_card(
         let mark = if item.ticked { "[x]" } else { "[ ]" };
         let style = if item.is_failed() { err } else { dim };
         // An item with a list shows `▸` (closed) or `▾` (open) before its box.
-        let fold = match (item.details.is_empty(), item.expanded) {
-            (true, _) => "",
-            (false, false) => "▸ ",
-            (false, true) => "▾ ",
+        let fold = match (item.has_fold(), item.expanded) {
+            (false, _) => "",
+            (true, false) => "▸ ",
+            (true, true) => "▾ ",
         };
         let text = format!("{key}{fold}{mark} {}", item.row_text());
         let slot = |_: &()| {
@@ -1271,6 +1642,57 @@ fn render_card(
                 Line::from(Span::styled(text[r].to_string(), style)),
             ));
         }
+        // An open create or append in a wiki vault can move between the
+        // wiki and the user's notes: the control sits under the row text.
+        if open
+            && !item.is_failed()
+            && let Some(words) = item.switch_text()
+        {
+            let indent = key.chars().count() + fold.chars().count() + "[x] ".len();
+            let start = indent as u16;
+            let end = start + words.chars().count() as u16;
+            out.push((
+                RowSlot::CardSwitch {
+                    turn_id,
+                    index,
+                    cols: start..end,
+                },
+                Line::from(vec![
+                    Span::raw(" ".repeat(indent)),
+                    Span::styled(words, action),
+                ]),
+            ));
+        }
+        // An open create with a note from the same source names that note
+        // and offers to append to it; left alone, the create runs.
+        if open
+            && let (Some(line), Some(words)) = (item.duplicate_text(), item.append_instead_text())
+        {
+            let indent = key.chars().count() + fold.chars().count() + "[x] ".len();
+            let room = width.saturating_sub(indent as u16);
+            for r in wrap_text(&line, room) {
+                out.push((
+                    RowSlot::Turn(turn_id),
+                    Line::from(Span::styled(
+                        format!("{}{}", " ".repeat(indent), &line[r]),
+                        dim,
+                    )),
+                ));
+            }
+            let start = indent as u16;
+            let end = start + words.chars().count() as u16;
+            out.push((
+                RowSlot::CardAppend {
+                    turn_id,
+                    index,
+                    cols: start..end,
+                },
+                Line::from(vec![
+                    Span::raw(" ".repeat(indent)),
+                    Span::styled(words, action),
+                ]),
+            ));
+        }
         if item.expanded {
             // Two cells deeper than the row text, which starts after the box.
             let pad = " ".repeat(key.chars().count() + fold.chars().count() + "[x] ".len() + 2);
@@ -1284,6 +1706,30 @@ fn render_card(
                     ));
                 }
             }
+            if let Some(diff) = &item.diff {
+                let (shown, more) = crate::ask::diff::card_lines(diff);
+                let room = width.saturating_sub(pad.len() as u16);
+                for line in shown {
+                    let style = match line {
+                        DiffLine::Added(_) => added,
+                        DiffLine::Removed(_) => err,
+                        DiffLine::Same(_) => dim,
+                    };
+                    let text = line.marked();
+                    for r in wrap_text(&text, room) {
+                        out.push((
+                            RowSlot::Turn(turn_id),
+                            Line::from(Span::styled(format!("{pad}{}", &text[r]), style)),
+                        ));
+                    }
+                }
+                if let Some(note) = more {
+                    out.push((
+                        RowSlot::Turn(turn_id),
+                        Line::from(Span::styled(format!("{pad}{note}"), dim)),
+                    ));
+                }
+            }
         }
     }
     if group.dropped > 0 {
@@ -1292,6 +1738,15 @@ fn render_card(
             out.push((
                 RowSlot::Turn(turn_id),
                 Line::from(Span::styled(note[r].to_string(), dim)),
+            ));
+        }
+    }
+    // A delete starts unticked: say why its row will not run.
+    if let Some(hint) = group.delete_hint() {
+        for r in wrap_text(hint, width) {
+            out.push((
+                RowSlot::Turn(turn_id),
+                Line::from(Span::styled(hint[r].to_string(), dim)),
             ));
         }
     }
@@ -1323,7 +1778,25 @@ fn render_card(
             RowSlot::Turn(turn_id),
             Line::from(Span::styled("  Running", dim)),
         )),
-        GroupState::Finished | GroupState::Dismissed => {}
+        GroupState::Undoing => out.push((
+            RowSlot::Turn(turn_id),
+            Line::from(Span::styled("  Undoing", dim)),
+        )),
+        GroupState::Finished | GroupState::Undone | GroupState::Dismissed => {}
+    }
+    for note in &group.undo_note {
+        for r in wrap_text(note, width) {
+            out.push((
+                RowSlot::Turn(turn_id),
+                Line::from(Span::styled(note[r].to_string(), dim)),
+            ));
+        }
+    }
+    if group.can_undo {
+        out.push((
+            RowSlot::CardUndo { turn_id },
+            Line::from(vec![Span::raw("  "), Span::styled("Undo", action)]),
+        ));
     }
 }
 
@@ -1552,6 +2025,9 @@ mod tests {
             vec![crate::agent::proposal::Proposal::CreateNote {
                 path: "idea".into(),
                 text: "t".into(),
+                zone: None,
+                source: None,
+                checked_for_duplicates: false,
             }],
             0,
         )
@@ -1563,6 +2039,7 @@ mod tests {
             actions: Some(group),
             review: Vec::new(),
             usage: None,
+            coverage: None,
         });
         (p, id)
     }
@@ -1600,6 +2077,7 @@ mod tests {
             actions: None,
             review: Vec::new(),
             usage: None,
+            coverage: None,
         });
         assert!(matches!(
             p.thread().selected().unwrap().status,
@@ -1611,6 +2089,7 @@ mod tests {
             actions: None,
             review: Vec::new(),
             usage: None,
+            coverage: None,
         });
         assert!(matches!(
             p.thread().selected().unwrap().status,
@@ -1643,7 +2122,8 @@ mod tests {
         let mut p = ThreadPanel::new();
         p.set_engine(Some(test_engine()));
         p.composer.set_value("hello");
-        let (question, history, turn_id) = p.begin_turn().expect("engine + non-empty");
+        let (question, pasted, history, turn_id) = p.begin_turn().expect("engine + non-empty");
+        assert!(pasted.is_empty());
         assert_eq!(question, "hello");
         assert!(history.is_empty());
         assert_eq!(p.thread().turns().len(), 1);
@@ -1773,13 +2253,6 @@ mod tests {
         let state = paste(&mut p, "https://example.com/page");
         assert_eq!(state, EventState::Consumed);
         assert_eq!(p.composer_value(), "ingest https://example.com/page");
-    }
-
-    #[test]
-    fn a_multi_line_paste_inserts_only_the_first_non_empty_line_trimmed() {
-        let mut p = ThreadPanel::new();
-        paste(&mut p, "\n   \n  https://example.com/a  \nsecond line\n");
-        assert_eq!(p.composer_value(), "https://example.com/a");
     }
 
     #[test]
@@ -1916,6 +2389,7 @@ mod tests {
             actions: None,
             review: vec![kimun_core::nfs::VaultPath::new("/wiki/a.md")],
             usage: None,
+            coverage: None,
         });
         let turn = p.thread().selected().unwrap();
         let answer = turn.answer.clone();
@@ -1953,6 +2427,7 @@ mod tests {
             dim: Style::default(),
             err: Style::default(),
             action: Style::default(),
+            added: Style::default(),
             md: &md,
         };
 
@@ -2031,6 +2506,7 @@ mod tests {
                     cached_input: 200,
                     output: 50,
                 }),
+                coverage: None,
             });
             let buf = draw_buffer(&mut p, &theme);
             let (ax, ay) = crate::test_support::find_text(&buf, "Because.").expect("the answer");
@@ -2047,10 +2523,36 @@ mod tests {
                 actions: None,
                 review: Vec::new(),
                 usage: None,
+                coverage: None,
             });
             let buf = draw_buffer(&mut p, &theme);
             assert!(crate::test_support::find_text(&buf, "Because.").is_some());
             assert!(crate::test_support::find_text(&buf, "tokens").is_none());
+        }
+
+        /// A cut source shows one muted coverage line under the answer.
+        #[test]
+        fn an_answer_shows_the_coverage_line_of_a_cut_source() {
+            let theme = Theme::default();
+            let mut p = ThreadPanel::new();
+            let id = p.thread_mut().ask("ingest".into());
+            p.handle_data(AskData::AnswerReady {
+                turn_id: id,
+                result: Ok(("Done.".into(), vec![])),
+                actions: None,
+                review: Vec::new(),
+                usage: None,
+                coverage: Some(Box::new(
+                    "Read the first 30,000 of 82,000 characters".into(),
+                )),
+            });
+            let buf = draw_buffer(&mut p, &theme);
+            let (ax, ay) = crate::test_support::find_text(&buf, "Done.").expect("the answer");
+            let (x, y) =
+                crate::test_support::find_text(&buf, "Read the first 30,000 of 82,000 characters")
+                    .expect("coverage");
+            assert_eq!((x, y), (ax, ay + 1), "right under the answer");
+            assert_eq!(buf[(x, y)].fg, theme.gray.to_ratatui(), "muted");
         }
 
         /// A regenerate forgets the usage of the answer it replaces.
@@ -2064,6 +2566,7 @@ mod tests {
                 actions: None,
                 review: Vec::new(),
                 usage: Some(crate::agent::llm::Usage::default()),
+                coverage: None,
             });
             assert!(p.thread().turns()[0].usage_line().is_some());
             assert!(p.thread_mut().regenerate(id).is_some());
@@ -2252,6 +2755,7 @@ mod tests {
                 actions: None,
                 review: Vec::new(),
                 usage: None,
+                coverage: None,
             });
             // Terminal height 8 − actions(1) − composer(3) = 4 turn rows. Rows
             // total 12 (question 1 + 10 answer + trailing blank 1) → end pins
@@ -2287,6 +2791,7 @@ mod tests {
                 actions: None,
                 review: Vec::new(),
                 usage: None,
+                coverage: None,
             });
             assert_eq!(p.scroll, 4, "unselected completion must not move scroll");
             assert!(!p.follow_selection, "follow flags untouched");
@@ -2300,6 +2805,7 @@ mod tests {
                 actions: None,
                 review: Vec::new(),
                 usage: None,
+                coverage: None,
             });
             assert!(
                 p.bottom_follow_pending,
@@ -2346,6 +2852,9 @@ mod tests {
             crate::agent::proposal::Proposal::CreateNote {
                 path: path.into(),
                 text: "t".into(),
+                zone: None,
+                source: None,
+                checked_for_duplicates: false,
             }
         }
 
@@ -2391,6 +2900,47 @@ mod tests {
             assert!(has(&mut p, "[x] Create note1"));
             assert!(has(&mut p, "Confirm"));
             assert!(has(&mut p, "Dismiss"));
+        }
+
+        #[test]
+        fn an_expanded_item_shows_its_diff_and_a_collapsed_one_only_its_label() {
+            let (mut p, id) = card_panel(1, 0);
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            p.thread_mut().group_mut(id).unwrap().items[0].diff = Some(vec![
+                DiffLine::Same("keep".into()),
+                DiffLine::Removed("old line".into()),
+                DiffLine::Added("new line".into()),
+            ]);
+            assert!(has(&mut p, "[x] Create note0"));
+            assert!(!has(&mut p, "new line"));
+            press(&mut p, 'd', &tx);
+            assert!(has(&mut p, "[x] Create note0"));
+            assert!(has(&mut p, "- old line"));
+            assert!(has(&mut p, "+ new line"));
+            assert!(has(&mut p, "  keep"));
+            press(&mut p, 'd', &tx);
+            assert!(has(&mut p, "[x] Create note0"));
+            assert!(!has(&mut p, "new line"));
+        }
+
+        #[test]
+        fn a_long_diff_draws_forty_lines_and_a_note() {
+            let (p, id) = card_panel(1, 0);
+            let mut group = p.thread().turns()[0].actions.clone().unwrap();
+            let _ = id;
+            let plain = Style::default();
+            group.items[0].expanded = true;
+            group.items[0].diff = Some(
+                (0..47)
+                    .map(|i| DiffLine::Added(format!("row{i}")))
+                    .collect(),
+            );
+            let mut out = Vec::new();
+            render_card(1, &group, 80, [plain; 4], &mut out);
+            let text: Vec<String> = out.iter().map(|(_, l)| l.to_string()).collect();
+            assert_eq!(text.iter().filter(|l| l.contains("+ row")).count(), 40);
+            assert!(text.iter().any(|l| l.contains("... 7 more lines")));
+            assert!(!text.iter().any(|l| l.contains("row40")));
         }
 
         #[test]
@@ -2450,6 +3000,151 @@ mod tests {
             assert!(group_of(&p).items[0].ticked, "a list line is not a toggle");
             click_text(&mut p, "Create note0");
             assert!(!group_of(&p).items[0].ticked, "the row still ticks");
+        }
+
+        /// Gives item 0 the wiki zone with a way to the inbox, and item 1
+        /// the user's notes with no way to switch, as `prepare_zones` would
+        /// in a wiki vault for a create and a revise.
+        fn zoned_card_panel() -> (ThreadPanel, u64) {
+            use crate::ask::actions::ZoneSwitch;
+            use kimun_core::Zone;
+            let (mut p, id) = card_panel(2, 0);
+            let g = p.thread_mut().group_mut(id).unwrap();
+            g.items[0].zone = Some(Zone::Wiki);
+            g.items[0].switch = Some(ZoneSwitch {
+                path: VaultPath::note_path_from("/inbox/note0"),
+                zone: Zone::General,
+            });
+            g.items[1].zone = Some(Zone::General);
+            (p, id)
+        }
+
+        #[test]
+        fn each_item_names_its_zone_and_a_switch_control_moves_it() {
+            let (mut p, _) = zoned_card_panel();
+            assert!(has(&mut p, "[x] Create note0: \"t\"  in the wiki"));
+            assert!(has(&mut p, "[x] Create note1: \"t\"  in your notes"));
+            assert!(has(&mut p, "Move to your notes"));
+            assert!(!has(&mut p, "Move to the wiki"), "item 1 cannot switch");
+            click_text(&mut p, "Move to your notes");
+            assert!(has(&mut p, "[x] Create /inbox/note0: \"t\"  in your notes"));
+            assert!(has(&mut p, "Move to the wiki"));
+            assert!(group_of(&p).items[0].ticked, "a switch does not tick");
+        }
+
+        /// A create with a note from the same source names it, and the
+        /// Append instead control turns the create into an append to it.
+        #[test]
+        fn a_note_from_the_same_source_is_named_and_append_instead_turns_the_create() {
+            use kimun_core::Zone;
+            let (mut p, id) = card_panel(1, 0);
+            let g = p.thread_mut().group_mut(id).unwrap();
+            g.items[0].zone = Some(Zone::General);
+            g.items[0].duplicate = Some(VaultPath::note_path_from("notes/bees-old"));
+            assert!(has(
+                &mut p,
+                "A note from this source exists: notes/bees-old"
+            ));
+            assert!(has(&mut p, "Append instead"));
+            click_text(&mut p, "Append instead");
+            assert!(has(
+                &mut p,
+                "[x] Append to notes/bees-old: \"t\"  in your notes"
+            ));
+            assert!(!has(&mut p, "Append instead"));
+            assert!(!has(&mut p, "A note from this source exists"));
+        }
+
+        #[test]
+        fn the_w_key_switches_and_shows_in_the_hint_only_when_an_item_can() {
+            let (mut p, id) = zoned_card_panel();
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let w_hint = |p: &ThreadPanel| {
+                p.hint_shortcuts()
+                    .into_iter()
+                    .find(|(k, _)| k == "w")
+                    .map(|(_, label)| label)
+            };
+            assert_eq!(w_hint(&p).as_deref(), Some("Move to your notes"));
+            assert_eq!(press(&mut p, 'w', &tx), EventState::Consumed);
+            assert!(has(&mut p, "Create /inbox/note0: \"t\"  in your notes"));
+            assert_eq!(w_hint(&p).as_deref(), Some("Move to the wiki"));
+            press(&mut p, 'w', &tx);
+            assert!(has(&mut p, "Create note0: \"t\"  in the wiki"));
+            // A card where nothing can switch: no hint, and `w` is not used.
+            p.thread_mut().group_mut(id).unwrap().items[0].switch = None;
+            assert_eq!(w_hint(&p), None);
+            assert_eq!(press(&mut p, 'w', &tx), EventState::NotConsumed);
+        }
+
+        /// A panel on `vault` with one answered turn, its thread context built
+        /// from the vault as the first question builds it.
+        async fn answered_panel_on(vault: Arc<NoteVault>) -> ThreadPanel {
+            let mut p = ThreadPanel::new();
+            p.set_engine(Some(test_engine()));
+            p.thread_mut().context_slot().get_or_build(&vault).await;
+            p.set_vault(Some(vault));
+            let id = p.thread_mut().ask("How do bees talk?".into());
+            p.thread_mut()
+                .complete(id, "Bees dance. See [[garden]].".into(), vec![], None);
+            p.focus = ThreadFocus::Turns;
+            p
+        }
+
+        fn save_keys(p: &ThreadPanel) -> Vec<(String, String)> {
+            p.hint_shortcuts()
+                .into_iter()
+                .filter(|(_, label)| label.starts_with("Save"))
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn save_to_the_wiki_shows_only_in_a_wiki_vault_and_creates_the_page() {
+            let vault = crate::test_support::temp_vault("thread_save_wiki").await;
+            vault.validate_and_init().await.unwrap();
+            vault
+                .wiki_init(kimun_core::WikiInitOptions::default())
+                .await
+                .unwrap();
+            let mut p = answered_panel_on(vault.clone()).await;
+            assert!(has(&mut p, "[e] Save as note"));
+            assert!(has(&mut p, "[E] Save to the wiki"));
+            assert_eq!(
+                save_keys(&p),
+                vec![
+                    ("e".to_string(), "Save as note".to_string()),
+                    ("E".to_string(), "Save to the wiki".to_string()),
+                ]
+            );
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            assert_eq!(press(&mut p, 'E', &tx), EventState::Consumed);
+            let mut opened = None;
+            while let Some(msg) = rx.recv().await {
+                if let AppMessage::OpenPath { path, .. } = msg {
+                    opened = Some(path);
+                    break;
+                }
+            }
+            let page = opened.expect("the page opens");
+            assert_eq!(page, VaultPath::new("/wiki/how-do-bees-talk.md"));
+            let text = vault.get_note_text(&page).await.unwrap();
+            assert!(!text.contains("[["), "{text}");
+            assert!(text.contains("type: Answer"), "{text}");
+        }
+
+        #[tokio::test]
+        async fn without_a_wiki_the_save_control_is_unchanged() {
+            let vault = crate::test_support::temp_vault("thread_save_plain").await;
+            vault.validate_and_init().await.unwrap();
+            let mut p = answered_panel_on(vault).await;
+            assert!(has(&mut p, "[e] Save as note"));
+            assert!(!has(&mut p, "Save to the wiki"));
+            assert_eq!(
+                save_keys(&p),
+                vec![("e".to_string(), "Save as note".to_string())]
+            );
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            assert_eq!(press(&mut p, 'E', &tx), EventState::NotConsumed);
         }
 
         #[test]
@@ -2517,7 +3212,10 @@ mod tests {
                 .await
                 .expect("the job reports back")
                 .expect("channel open");
-            let AppMessage::Ask(AskData::ActionsDone { turn_id, results }) = msg else {
+            let AppMessage::Ask(AskData::ActionsDone {
+                turn_id, results, ..
+            }) = msg
+            else {
                 panic!("expected ActionsDone");
             };
             assert_eq!(turn_id, id);
@@ -2526,6 +3224,107 @@ mod tests {
             p.thread_mut().finish_actions(turn_id, results);
             assert_eq!(group_of(&p).items[0].state, ItemState::NotRun);
             assert_eq!(group_of(&p).items[1].state, ItemState::Done);
+        }
+
+        #[tokio::test]
+        async fn a_finished_card_offers_undo_and_u_undoes_it() {
+            use crate::ask::actions::GroupState;
+            let (mut p, id) = card_panel(1, 0);
+            let vault = crate::test_support::temp_vault("card_undo").await;
+            p.set_vault(Some(vault.clone()));
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            press(&mut p, 'c', &tx);
+            async fn recv(rx: &mut tokio::sync::mpsc::UnboundedReceiver<AppMessage>) -> AppMessage {
+                tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+                    .await
+                    .expect("the job reports back")
+                    .expect("channel open")
+            }
+            let AppMessage::Ask(AskData::ActionsDone {
+                turn_id,
+                results,
+                record,
+            }) = recv(&mut rx).await
+            else {
+                panic!("expected ActionsDone");
+            };
+            assert!(record.is_some(), "the create is recorded");
+            p.actions_done(turn_id, results, record, &tx);
+            assert_eq!(group_of(&p).state, GroupState::Finished);
+            assert!(has(&mut p, "Undo"), "the finished card offers Undo");
+            assert!(
+                p.row_map
+                    .iter()
+                    .any(|slot| matches!(slot, RowSlot::CardUndo { turn_id } if *turn_id == id)),
+                "the Undo chip is a card row"
+            );
+
+            // The continuation turn that follows the confirm is selected:
+            // go back to the card to undo it.
+            assert_eq!(p.thread().turns().len(), 2);
+            p.thread_mut().select_index(0);
+            press(&mut p, 'u', &tx);
+            assert_eq!(group_of(&p).state, GroupState::Undoing);
+            assert!(has(&mut p, "Undoing"));
+            let undone = loop {
+                if let AppMessage::Ask(AskData::UndoDone { turn_id, result }) = recv(&mut rx).await
+                {
+                    break (turn_id, result);
+                }
+            };
+            assert_eq!(undone.0, id);
+            p.undo_done(undone.0, undone.1, &tx);
+            assert_eq!(group_of(&p).state, GroupState::Undone);
+            assert!(has(&mut p, "Undone: 0 notes restored, 1 removed"));
+            assert!(!vault.exists(&VaultPath::note_path_from("note0")).await);
+        }
+
+        /// After a confirm, Ask asks the model again with the results: the
+        /// continuation shows right after the card's turn, under its own
+        /// title, with the model's text.
+        #[tokio::test]
+        async fn a_confirmed_card_is_followed_by_its_continuation() {
+            use crate::ask::actions::GroupState;
+            let (mut p, id) = card_panel(1, 0);
+            let vault = crate::test_support::temp_vault("card_continuation").await;
+            let llm = Arc::new(crate::agent::testing::ScriptedLlm::always(
+                "The note is there now.",
+                Default::default(),
+            ));
+            p.set_engine(Some(AskEngine::with_llm(vault.clone(), llm.clone())));
+            p.set_vault(Some(vault.clone()));
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            press(&mut p, 'c', &tx);
+            async fn recv(rx: &mut tokio::sync::mpsc::UnboundedReceiver<AppMessage>) -> AppMessage {
+                tokio::time::timeout(std::time::Duration::from_secs(10), rx.recv())
+                    .await
+                    .expect("the job reports back")
+                    .expect("channel open")
+            }
+            let AppMessage::Ask(AskData::ActionsDone {
+                turn_id,
+                results,
+                record,
+            }) = recv(&mut rx).await
+            else {
+                panic!("expected ActionsDone");
+            };
+            p.actions_done(turn_id, results, record, &tx);
+            assert_eq!(group_of(&p).state, GroupState::Finished);
+            let turns = p.thread().turns();
+            assert_eq!(turns.len(), 2);
+            assert_eq!(turns[0].id, id);
+            assert_eq!(turns[1].question, session::CONTINUATION_TITLE);
+            loop {
+                if let AppMessage::Ask(data @ AskData::AnswerReady { .. }) = recv(&mut rx).await {
+                    p.handle_data(data);
+                    break;
+                }
+            }
+            assert!(has(&mut p, session::CONTINUATION_TITLE));
+            assert!(has(&mut p, "The note is there now."));
+            let asked = llm.prompts().last().cloned().unwrap();
+            assert!(asked.contains("Done: Create note0"), "{asked}");
         }
 
         #[test]
@@ -2537,6 +3336,90 @@ mod tests {
             assert_eq!(group_of(&p).state, GroupState::Dismissed);
             assert!(!has(&mut p, "Confirm"));
             assert!(!has(&mut p, "Dismiss"));
+        }
+
+        /// A panel whose composer sent `task: build an overview`.
+        fn task_panel() -> ThreadPanel {
+            let mut p = ThreadPanel::new();
+            p.set_engine(Some(test_engine()));
+            p.prefill_composer("task: build an overview");
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+            p.handle_input(&InputEvent::Key(enter), &tx);
+            p
+        }
+
+        /// A typed task draws its estimate card with the Approve and Cancel
+        /// chips, gives the turn list the keys, and sends nothing.
+        #[test]
+        fn a_task_shows_its_estimate_card() {
+            let mut p = task_panel();
+            assert_eq!(p.composer_value(), "", "the composer is cleared");
+            assert!(!p.composer_focused(), "the turn list takes a and x");
+            // The first draw follows the new turn to its end, the chips.
+            assert!(has(&mut p, "Approve  Cancel"));
+            assert_eq!(p.thread().turns()[0].question, "build an overview");
+            assert!(has(&mut p, crate::ask::task::ESTIMATE_TITLE));
+            assert!(
+                p.hint_shortcuts()
+                    .contains(&("a".to_string(), "Approve".to_string()))
+            );
+            let mut out = Vec::new();
+            render_estimate(1, &Limits::TASK, 400, [Style::default(); 2], &mut out);
+            let text: Vec<String> = out.iter().map(|(_, l)| l.to_string()).collect();
+            assert!(
+                text.iter()
+                    .any(|l| l.contains("up to about 4,500,000 tokens")),
+                "{text:?}"
+            );
+            for line in crate::ask::task::estimate_lines(&Limits::TASK) {
+                assert!(text.contains(&line), "{line} in {text:?}");
+            }
+            assert!(matches!(out.last(), Some((RowSlot::TaskChips { .. }, _))));
+        }
+
+        /// `x` cancels the estimate and leaves one line; a click on Cancel
+        /// does the same.
+        #[test]
+        fn x_and_a_click_on_cancel_cancel_the_task() {
+            let mut p = task_panel();
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            press(&mut p, 'x', &tx);
+            assert!(has(&mut p, crate::ask::task::TASK_CANCELLED));
+            assert!(!has(&mut p, crate::ask::task::ESTIMATE_TITLE));
+            assert!(!has(&mut p, "Approve"));
+
+            let mut p = task_panel();
+            click_text(&mut p, "Cancel");
+            assert_eq!(
+                p.thread().turns()[0].answer,
+                crate::ask::task::TASK_CANCELLED
+            );
+        }
+
+        /// `a` approves: the turn thinks, and the estimate goes.
+        #[tokio::test]
+        async fn a_approves_the_task() {
+            let mut p = task_panel();
+            let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+            assert_eq!(press(&mut p, 'a', &tx), EventState::Consumed);
+            assert!(matches!(p.thread().turns()[0].status, TurnStatus::Thinking));
+            assert!(!has(&mut p, crate::ask::task::ESTIMATE_TITLE));
+            assert!(has(&mut p, "thinking"));
+        }
+
+        /// The leaf `a t` puts `task: ` in front of the draft, once.
+        #[test]
+        fn the_task_draft_fills_the_composer() {
+            let mut p = ThreadPanel::new();
+            p.task_draft();
+            assert_eq!(p.composer_value(), "task: ");
+            assert!(p.composer_focused());
+            p.prefill_composer("tidy my inbox");
+            p.task_draft();
+            assert_eq!(p.composer_value(), "task: tidy my inbox");
+            p.task_draft();
+            assert_eq!(p.composer_value(), "task: tidy my inbox");
         }
 
         #[test]
@@ -2617,6 +3500,23 @@ mod tests {
             assert!(has(&mut p, "not run"));
             assert!(!has(&mut p, "Confirm"));
             assert!(!has(&mut p, "Dismiss"));
+        }
+
+        #[test]
+        fn an_unticked_delete_shows_an_empty_box_and_a_plain_hint() {
+            let mut p = ThreadPanel::new();
+            let id = p.thread_mut().ask("q".into());
+            let delete = crate::agent::proposal::Proposal::DeleteNote {
+                path: "old".into(),
+                expected_hash: "0123456789abcdef".into(),
+            };
+            let group =
+                crate::ask::actions::ActionGroup::from_proposals(vec![create("a"), delete], 0)
+                    .unwrap();
+            p.thread_mut()
+                .complete(id, "answer".into(), vec![], Some(group));
+            assert!(has(&mut p, "[ ] Delete old"));
+            assert!(has(&mut p, crate::ask::actions::DELETE_TICK_HINT));
         }
     }
 }
@@ -2767,10 +3667,7 @@ mod ingest_tests {
         assert_eq!(step, ClientStep::CopyToSources { from: note.clone() });
         assert_eq!(
             label,
-            format!(
-                "Copy {} into the sources folder as a source",
-                note.to_bare_string()
-            )
+            format!("Add {} to the wiki as a source", note.to_bare_string())
         );
         assert!(stub.prompts().is_empty());
     }
@@ -2958,7 +3855,7 @@ mod ingest_tests {
     #[tokio::test]
     async fn dismissing_the_first_card_starts_no_follow_up() {
         let (mut p, stub, _v, tx, _rx, _saved, id) = after_card("x").await;
-        p.dismiss_group(id);
+        p.dismiss_group(id, &tx);
         assert!(p.thread().turns()[0].pending_ingest.is_none());
         p.continue_ingest(id, &tx);
         assert_eq!(p.thread().turns().len(), 1);
@@ -3055,4 +3952,85 @@ mod ingest_tests {
         p.submit(&tx);
         assert!(p.thread().is_empty(), "no engine");
     }
+
+    /// A long note is read in parts. `x` on a part's card skips it and
+    /// starts the next part; a part whose answer has no card starts the
+    /// next at once (the app calls `continue_parts` after each answer).
+    #[tokio::test]
+    async fn a_long_source_is_read_in_parts_and_x_skips_a_part() {
+        let (mut p, stub, v, tx, mut rx) = panel(false).await;
+        let text = (1..=82)
+            .map(|i| format!("Paragraph {i:02}. {}", "b".repeat(984)))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        v.create_note(&VaultPath::note_path_from("long"), &text)
+            .await
+            .unwrap();
+        type_ingest(&mut p, &tx, &mut rx, "ingest long").await;
+        // Part 1 lands with a card.
+        let Some(AppMessage::Ask(AskData::AnswerReady {
+            turn_id,
+            result,
+            review,
+            usage,
+            coverage,
+            ..
+        })) = rx.recv().await
+        else {
+            panic!("expected AnswerReady");
+        };
+        let card = crate::ask::actions::ActionGroup::from_proposals(
+            vec![crate::agent::proposal::Proposal::CreateNote {
+                path: "summary".into(),
+                text: "# Summary".into(),
+                zone: None,
+                source: None,
+                checked_for_duplicates: false,
+            }],
+            0,
+        );
+        p.handle_data(AskData::AnswerReady {
+            turn_id,
+            result,
+            actions: card,
+            review,
+            usage,
+            coverage,
+        });
+        p.continue_parts(turn_id, &tx);
+        assert_eq!(p.thread().turns().len(), 1, "part 2 waits for the card");
+        assert_eq!(
+            p.thread().turns()[0].coverage.as_deref(),
+            Some("Part 1 of 3")
+        );
+        p.focus = ThreadFocus::Turns;
+        let key = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE);
+        p.handle_input(&InputEvent::Key(key), &tx);
+        assert_eq!(p.thread().turns().len(), 2, "x started part 2");
+        assert_eq!(p.thread().turns()[1].question, "Ingest long: part 2 of 3");
+        // Part 2 has no card: part 3 starts once it lands.
+        deliver(&mut p, &mut rx).await;
+        let second = p.thread().turns()[1].id;
+        p.continue_parts(second, &tx);
+        deliver(&mut p, &mut rx).await;
+        let lines: Vec<_> = p
+            .thread()
+            .turns()
+            .iter()
+            .map(|t| t.coverage.clone())
+            .collect();
+        assert_eq!(
+            lines,
+            ["Part 1 of 3", "Part 2 of 3", "Part 3 of 3"].map(|l| Some(l.to_string()))
+        );
+        assert!(
+            stub.prompts()
+                .iter()
+                .any(|p| p.contains("This is part 3 of 3") && p.contains("Paragraph 61."))
+        );
+    }
 }
+
+/// The multi-line composer and its paste chip (spec Q17).
+#[cfg(test)]
+mod composer_tests;

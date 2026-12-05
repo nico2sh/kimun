@@ -49,11 +49,26 @@ pub enum VaultError {
         /// The note in which the text was not found.
         path: VaultPath,
     },
+    /// A whole-page rewrite was refused: the body was edited by hand after
+    /// the last automated action.
+    #[error("{path} was edited by hand. Revise it in small steps instead of rewriting it.")]
+    HandEditedPage {
+        /// The page that was edited by hand.
+        path: VaultPath,
+    },
     /// A text replacement matched more than once but was asked to replace a
     /// single occurrence.
     #[error("Text to replace is not unique in note: {path}; replace every occurrence to proceed")]
     ReplaceTextNotUnique {
         /// The note in which the text matched multiple times.
+        path: VaultPath,
+    },
+    /// An overwrite or a delete carried the hash of the text the caller
+    /// read, and the note no longer has that text: it changed since. Nothing
+    /// was written.
+    #[error("{path} changed after it was read. Read it again before you change it.")]
+    NoteChanged {
+        /// The note that changed.
         path: VaultPath,
     },
     /// A task toggle found no task on the line the caller saw: the note
@@ -203,6 +218,8 @@ impl VaultError {
             // These error Displays are already clear, single-path messages.
             VaultError::ReplaceTextNotFound { .. }
             | VaultError::ReplaceTextNotUnique { .. }
+            | VaultError::HandEditedPage { .. }
+            | VaultError::NoteChanged { .. }
             | VaultError::TaskChanged { .. }
             | VaultError::InvalidRegex { .. }
             | VaultError::InvalidDateFilter { .. }

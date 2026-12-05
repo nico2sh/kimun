@@ -37,3 +37,15 @@ The owner wants Ask to work on the whole vault, not only to answer. Ask must cre
 - A hand-edit marker on wiki pages is needed. No such marker exists, because `generated` holds only `by` and `at`. Core must store a hash of the page next to `generated` each time it writes the page. A revise or regenerate action compares that hash first, and a page that fails the comparison counts as the user's page.
 - The overwrite and delete actions carry a hash of the text as the model saw it. They refuse to run when the note changed since then. The existing actions need no such guard.
 - The word "batch" stays out of the glossary. `CONTEXT.md` rejects it for Action group, because a group stops at the first failure. The undo applies to a confirmed Action group.
+
+## Amendment, 2026-12-05: overwrite is ticked
+
+Decision 1 says that delete and overwrite need their own explicit confirmation inside a group. The spec (Q2), the plan, the amendment of ADR 0067 and the code give that only to delete. A delete item starts unticked, so the user must tick it. An overwrite item starts ticked, like the other kinds.
+
+The reason: a card with one item, "rewrite this note", would otherwise do nothing when the user confirms it. Other guards protect an overwrite. The card shows its diff. The action carries the hash of the text as the model saw it and refuses to run when the note changed. The model must read the note raw before it can propose an overwrite. The action also refuses new text that would drop the frontmatter of the note. The run makes a backup first, and the group undo restores the note.
+
+One write happens without a card: the opt-in retrieval card that the agent loop writes (`write_card`, from an earlier effort). It writes card files in `.kimun/cards/`, never notes, and only when the vault turns the switch on in `.kimun/retrieval.toml`. A task mode turn can write more of them than a chat turn.
+
+## Amendment, 2026-12-05: the group record is not saved yet
+
+The consequences say that core stores a record for each confirmed group in the vault's hidden folder. Core has the functions to save and load that record (`.kimun/last-group.json`), but the app does not write it yet. The record holds the host path of each backup, and `.kimun/` travels with the vault, so a synced vault would carry the paths of one machine. No app reads the record back after a restart either. The app keeps the record of the last group in memory only, so the undo works until the app closes. Undo after a restart stays an open decision.

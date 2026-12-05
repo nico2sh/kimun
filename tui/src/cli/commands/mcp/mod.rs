@@ -967,27 +967,13 @@ impl KimunHandler {
         &self,
         Parameters(p): Parameters<JournalParams>,
     ) -> Result<CallToolResult, McpError> {
-        // Validate and resolve the date
-        let date_str = match p.date.as_deref() {
-            None => chrono::Utc::now().format("%Y-%m-%d").to_string(),
-            Some(d) => {
-                if chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").is_err() {
-                    return Ok(CallToolResult::error(vec![Content::text(format!(
-                        "Invalid date '{}' — expected YYYY-MM-DD",
-                        d
-                    ))]));
-                }
-                d.to_string()
-            }
+        // Both today and a specific date resolve to journal/<date> (core's
+        // rule, shared with Ask's journal append); append under the per-note
+        // lock so concurrent journal writes can't lose an entry.
+        let (date_str, vault_path) = match self.vault.journal_entry_path(p.date.as_deref()) {
+            Ok(found) => found,
+            Err(e) => return Ok(CallToolResult::error(vec![Content::text(e.to_string())])),
         };
-
-        // Both today and a specific date resolve to journal/<date>; append under
-        // the per-note lock so concurrent journal writes can't lose an entry.
-        let vault_path = self
-            .vault
-            .journal_path()
-            .append(&VaultPath::note_path_from(&date_str))
-            .absolute();
         if let Err(e) = self
             .vault
             .append_to_note(

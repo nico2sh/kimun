@@ -315,7 +315,7 @@ fn drawn(s: &Started, id: impl Into<gpui_kit::ElementId>, cx: &mut TestAppContex
 fn focused(s: &Started, id: &'static str, cx: &mut TestAppContext) -> bool {
     cx.update_window(s.handle, |_, window, cx| {
         window.render_frame(cx);
-        window.find(id).focused() == Some(true)
+        super::ask_tests::find_el(window, id).expect(id).focused() == Some(true)
     })
     .unwrap()
 }
@@ -1753,6 +1753,7 @@ fn a_review_number_opens_the_sources_view_at_that_note(cx: &mut TestAppContext) 
             actions: None,
             review: vec![path("b.md")],
             usage: None,
+            coverage: None,
         }),
         cx,
     );
