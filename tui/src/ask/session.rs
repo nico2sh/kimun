@@ -779,7 +779,7 @@ pub fn regenerate(
 
 /// The messages that tell the editor and the file list about the confirmed
 /// actions that succeeded, mapped from what core reports each one changed
-/// ([`ItemDone::effect`]); see [`effect_notices`]. A client step that saved
+/// ([`ItemDone::effect`]); see `effect_notices`. A client step that saved
 /// a note reports it `FileOp::Created`. Mirrors `ActionGroup::finish`:
 /// nothing unless the group is `Running`, and nothing from the first failure
 /// on.

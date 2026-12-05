@@ -6,7 +6,8 @@
 
 use kimun_core::nfs::VaultPath;
 use kimun_core::{
-    NoteVault, RegroupFolder, RegroupParent, RegroupPlan, UndoReport, VaultAction, Zone,
+    ActionTarget, NoteVault, RegroupFolder, RegroupParent, RegroupPlan, UndoReport, VaultAction,
+    Zone,
 };
 
 use super::diff::DiffLine;
@@ -272,7 +273,7 @@ impl ActionItem {
         let ItemAction::Vault(action) = &mut self.action else {
             return false;
         };
-        let Some(path) = written_path_mut(action).filter(|p| same_note(p, from)) else {
+        let Some(path) = action.target_note_mut().filter(|p| same_note(p, from)) else {
             return false;
         };
         *path = to.path.clone();
@@ -518,58 +519,25 @@ pub async fn prepare_regroups(group: &mut ActionGroup, vault: &NoteVault) {
     }
 }
 
-/// The path an action writes, for its zone: the note it changes, or where a
-/// rename goes. `None` for an action that names no note (a stamp, a regroup,
-/// a log entry). A journal append writes today's or the dated entry.
-fn target_path(action: &VaultAction, vault: &NoteVault) -> Option<VaultPath> {
-    match action {
-        VaultAction::JournalAppend { date, .. } => vault
-            .journal_entry_path(date.as_deref())
-            .ok()
-            .map(|(_, entry)| entry),
-        other => written_path(other).cloned(),
+/// The path whose zone the card shows: the note the action names (core's
+/// [`ActionTarget::note`]), or the journal entry it writes. The log shows
+/// no zone, and a stamp or a regroup names no note.
+fn zone_path(action: &VaultAction, vault: &NoteVault) -> Option<VaultPath> {
+    match action.target() {
+        ActionTarget::Journal(date) => vault.journal_entry_path(date).ok().map(|(_, entry)| entry),
+        ActionTarget::WikiLog | ActionTarget::FoundAtRun => None,
+        named @ (ActionTarget::Note(_) | ActionTarget::Move { .. } | ActionTarget::Delete(_)) => {
+            named.note().cloned()
+        }
     }
 }
 
-/// The note path an action names and writes: the note it changes, the page
-/// of a cite, or where a rename goes. `None` for a journal append (its entry
-/// comes from the date), a stamp, a regroup and a log entry.
-fn written_path(action: &VaultAction) -> Option<&VaultPath> {
+/// The note path an item's action names and writes ([`ActionTarget::note`]).
+/// `None` for a client step.
+fn written_note(action: &ItemAction) -> Option<&VaultPath> {
     match action {
-        VaultAction::CreateNote { path, .. }
-        | VaultAction::AppendNote { path, .. }
-        | VaultAction::SetProperty { path, .. }
-        | VaultAction::AddToList { path, .. }
-        | VaultAction::RemoveProperty { path, .. }
-        | VaultAction::ReviseNote { path, .. }
-        | VaultAction::OverwriteNote { path, .. }
-        | VaultAction::DeleteNote { path, .. } => Some(path),
-        VaultAction::RenameNote { to, .. } => Some(to),
-        VaultAction::CiteSource { page, .. } => Some(page),
-        VaultAction::JournalAppend { .. }
-        | VaultAction::StampSources
-        | VaultAction::Regroup(_)
-        | VaultAction::AddLogEntry { .. } => None,
-    }
-}
-
-/// [`written_path`], to change it.
-fn written_path_mut(action: &mut VaultAction) -> Option<&mut VaultPath> {
-    match action {
-        VaultAction::CreateNote { path, .. }
-        | VaultAction::AppendNote { path, .. }
-        | VaultAction::SetProperty { path, .. }
-        | VaultAction::AddToList { path, .. }
-        | VaultAction::RemoveProperty { path, .. }
-        | VaultAction::ReviseNote { path, .. }
-        | VaultAction::OverwriteNote { path, .. }
-        | VaultAction::DeleteNote { path, .. } => Some(path),
-        VaultAction::RenameNote { to, .. } => Some(to),
-        VaultAction::CiteSource { page, .. } => Some(page),
-        VaultAction::JournalAppend { .. }
-        | VaultAction::StampSources
-        | VaultAction::Regroup(_)
-        | VaultAction::AddLogEntry { .. } => None,
+        ItemAction::Vault(action) => action.target().note(),
+        ItemAction::Client(_) => None,
     }
 }
 
@@ -645,7 +613,7 @@ pub async fn prepare_zones(group: &mut ActionGroup, vault: &NoteVault) {
         let ItemAction::Vault(action) = &item.action else {
             continue;
         };
-        let Some(target) = target_path(action, vault) else {
+        let Some(target) = zone_path(action, vault) else {
             continue;
         };
         let zone = match vault.zone_of(&target).await {
@@ -1053,10 +1021,7 @@ impl ActionGroup {
         let (Some(to), Some(zone)) = (item.switch.clone(), item.zone) else {
             return false;
         };
-        let ItemAction::Vault(action) = &item.action else {
-            return false;
-        };
-        let Some(from) = written_path(action).cloned() else {
+        let Some(from) = written_note(&item.action).cloned() else {
             return false;
         };
         self.move_note(index, &to, Some(&ZoneSwitch { path: from, zone }));
@@ -1105,10 +1070,11 @@ impl ActionGroup {
     /// destination. Each create and append on it gets `back` as its Switch.
     /// One path for the Switch control, `w` and a model hint.
     fn move_note(&mut self, index: usize, to: &ZoneSwitch, back: Option<&ZoneSwitch>) {
-        let Some(from) = self.items.get(index).and_then(|item| match &item.action {
-            ItemAction::Vault(action) => written_path(action).cloned(),
-            ItemAction::Client(_) => None,
-        }) else {
+        let Some(from) = self
+            .items
+            .get(index)
+            .and_then(|item| written_note(&item.action).cloned())
+        else {
             return;
         };
         for item in &mut self.items {
@@ -1122,11 +1088,9 @@ impl ActionGroup {
         let mut landed: Vec<VaultPath> = Vec::new();
         for index in 0..self.items.len() {
             let item = &self.items[index];
-            let here = match &item.action {
-                ItemAction::Vault(action) => written_path(action).cloned(),
-                ItemAction::Client(_) => None,
+            let Some(here) = written_note(&item.action).cloned() else {
+                continue;
             };
-            let Some(here) = here else { continue };
             if landed.iter().any(|p| same_note(p, &here)) {
                 continue;
             }
@@ -2451,5 +2415,124 @@ mod tests {
         g.finish(vec![(0, Ok(done))]);
         assert_eq!(g.items[0].state, ItemState::DoneAlready);
         assert_eq!(g.items[0].saved, Some(note("sources/a")));
+    }
+
+    /// One proposal of `kind` on the notes of
+    /// [`every_kind_has_a_tool_spec_a_card_label_and_a_diff`].
+    fn proposal_of_kind(kind: &str) -> Proposal {
+        let s = |v: &str| v.to_string();
+        match kind {
+            "create_note" => create("/notes/new"),
+            "append_note" => Proposal::AppendNote {
+                path: s("/notes/a"),
+                text: s("More."),
+                zone: None,
+            },
+            "rename_note" => Proposal::RenameNote {
+                from: s("/notes/a"),
+                to: s("/notes/b"),
+            },
+            "set_property" => Proposal::SetProperty {
+                path: s("/notes/a"),
+                key: s("k"),
+                value: s("v"),
+            },
+            "remove_property" => Proposal::RemoveProperty {
+                path: s("/notes/a"),
+                key: s("k"),
+            },
+            "revise_note" => Proposal::ReviseNote {
+                path: s("/notes/a"),
+                old: s("Alpha."),
+                new: s("Beta."),
+            },
+            "stamp_sources" => Proposal::StampSources,
+            "add_to_list" => Proposal::AddToList {
+                path: s("/notes/a"),
+                key: s("k"),
+                item: s("i"),
+            },
+            "regroup" => regroup(&["/wiki/hive.md"]),
+            "cite_source" => Proposal::CiteSource {
+                path: s("/wiki/hive"),
+                source: s("/wiki/sources/s"),
+            },
+            "add_log_entry" => Proposal::AddLogEntry { text: s("Did it.") },
+            "overwrite_note" => Proposal::OverwriteNote {
+                path: s("/notes/a"),
+                text: s("# A\n\nAll new.\n"),
+                expected_hash: s("0123456789abcdef"),
+            },
+            "delete_note" => Proposal::DeleteNote {
+                path: s("/notes/a"),
+                expected_hash: s("0123456789abcdef"),
+            },
+            "journal_append" => Proposal::JournalAppend {
+                date: None,
+                text: s("Met Ana."),
+            },
+            "ingest_note" => Proposal::IngestNote {
+                path: s("/notes/a"),
+            },
+            other => panic!("no proposal for {other}: add one"),
+        }
+    }
+
+    /// Every kind the model may propose has its words in the tool, and
+    /// becomes a card item with a label and an answer from the diff table.
+    /// An ingest becomes no vault item: its card is the client step of an
+    /// ingest run.
+    #[tokio::test]
+    async fn every_kind_has_a_tool_spec_a_card_label_and_a_diff() {
+        let vault = wiki_vault().await;
+        vault
+            .create_note(&note("/notes/a"), "# A\n\nAlpha.\n")
+            .await
+            .unwrap();
+        let specs = crate::agent::tools::tool_specs(true, false, true, true);
+        let propose = specs
+            .iter()
+            .find(|s| s.name == crate::agent::tools::PROPOSE_TOOL)
+            .unwrap();
+        let offered = &propose.schema["properties"]["kind"]["enum"];
+        for kind in Proposal::KINDS {
+            assert!(
+                offered.as_array().unwrap().iter().any(|k| k == kind),
+                "{kind} not offered"
+            );
+            assert!(propose.description.contains(kind), "{kind} not described");
+            let proposal = proposal_of_kind(kind);
+            assert_eq!(proposal.kind(), kind);
+            if kind == "ingest_note" {
+                assert!(ingest_note_path(&proposal).is_some());
+                let g = ActionGroup::from_proposals(vec![proposal], 0).unwrap();
+                assert!(g.items.is_empty());
+                continue;
+            }
+            let mut g = ActionGroup::from_proposals(vec![proposal], 0).unwrap();
+            assert_eq!(g.items.len(), 1, "{kind}");
+            assert!(!g.items[0].label.is_empty(), "{kind}");
+            super::super::diff::prepare_diffs(&mut g, &vault).await;
+            let ItemAction::Vault(action) = &g.items[0].action else {
+                panic!("{kind} is a vault action")
+            };
+            let shows_diff = match action {
+                VaultAction::CreateNote { .. }
+                | VaultAction::AppendNote { .. }
+                | VaultAction::RenameNote { .. }
+                | VaultAction::SetProperty { .. }
+                | VaultAction::RemoveProperty { .. }
+                | VaultAction::ReviseNote { .. }
+                | VaultAction::AddToList { .. }
+                | VaultAction::OverwriteNote { .. }
+                | VaultAction::DeleteNote { .. }
+                | VaultAction::JournalAppend { .. } => true,
+                VaultAction::StampSources
+                | VaultAction::Regroup(_)
+                | VaultAction::CiteSource { .. }
+                | VaultAction::AddLogEntry { .. } => false,
+            };
+            assert_eq!(g.items[0].diff.is_some(), shows_diff, "{kind}");
+        }
     }
 }

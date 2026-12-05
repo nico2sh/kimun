@@ -580,8 +580,9 @@ impl KimunHandler {
         Parameters(p): Parameters<OverwriteNoteParams>,
     ) -> Result<CallToolResult, McpError> {
         let vault_path = Self::resolve_path(&p.path);
-        // No hash: MCP has no read step to pin (ADR 0067). Core still
-        // refuses empty text and every other unsafe overwrite.
+        // No hash: MCP has no read step to pin (ADR 0073, amendment "MCP
+        // writes use the core action path"). Core still refuses empty text
+        // and every other unsafe overwrite.
         let action = VaultAction::OverwriteNote {
             path: vault_path.clone(),
             text: without_source_hash(&p.content).to_string(),
@@ -622,9 +623,11 @@ impl KimunHandler {
             };
         }
 
+        // Core restamps a wiki page, so the tool's own edit does not read as
+        // a hand edit, and leaves a page edited by hand before it flagged.
         match self
             .vault
-            .replace_in_note(&vault_path, &p.old, &p.new, all, regex)
+            .replace_in_note_stamped(&vault_path, &p.old, &p.new, all, regex, "mcp")
             .await
         {
             Ok(n) => {
@@ -1692,6 +1695,159 @@ mod tests {
             result_text(&result)
         );
         assert_eq!(text_of(&handler, "n").await, old);
+    }
+
+    async fn replace(
+        handler: &KimunHandler,
+        path: &str,
+        old: &str,
+        new: &str,
+        preview: bool,
+    ) -> CallToolResult {
+        handler
+            .replace_in_note(Parameters(ReplaceInNoteParams {
+                path: path.to_string(),
+                old: old.to_string(),
+                new: new.to_string(),
+                replace_all: None,
+                regex: None,
+                preview: Some(preview),
+            }))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_page_edited_with_replace_in_note_is_not_hand_edited() {
+        let (handler, _dir) = make_unguarded_wiki_handler().await;
+        note_with(
+            &handler,
+            "/wiki/a",
+            "---\ntype: Topic\n---\n# A\n\nOld line.\n",
+        )
+        .await;
+        let stamped = text_of(&handler, "/wiki/a").await;
+        let result = replace(&handler, "/wiki/a", "Old line.", "New line.", false).await;
+        assert!(is_success(&result), "{}", result_text(&result));
+        let text = text_of(&handler, "/wiki/a").await;
+        assert!(text.contains("New line."), "{text}");
+        assert!(text.contains(r#"by: "mcp""#), "{text}");
+        assert_ne!(text, stamped.replace("Old line.", "New line."), "restamped");
+        handler
+            .vault
+            .ensure_not_hand_edited(&VaultPath::note_path_from("/wiki/a"))
+            .await
+            .expect("the tool's own edit is not a hand edit");
+        let result = overwrite(
+            &handler,
+            "/wiki/a",
+            "---\ntype: Topic\n---\n# A\n\nAll new.\n",
+        )
+        .await;
+        assert!(is_success(&result), "{}", result_text(&result));
+    }
+
+    #[tokio::test]
+    async fn replace_in_note_does_not_stamp_a_note_outside_the_wiki_or_a_preview() {
+        let (handler, _dir) = make_unguarded_wiki_handler().await;
+        note_with(&handler, "/notes/plain", "# Plain\n\nOld line.\n").await;
+        let result = replace(&handler, "/notes/plain", "Old line.", "New line.", false).await;
+        assert!(is_success(&result), "{}", result_text(&result));
+        assert_eq!(
+            text_of(&handler, "/notes/plain").await,
+            "# Plain\n\nNew line.\n"
+        );
+
+        note_with(
+            &handler,
+            "/wiki/b",
+            "---\ntype: Topic\n---\n# B\n\nOld line.\n",
+        )
+        .await;
+        let before = text_of(&handler, "/wiki/b").await;
+        let result = replace(&handler, "/wiki/b", "Old line.", "New line.", true).await;
+        assert!(is_success(&result), "{}", result_text(&result));
+        assert_eq!(text_of(&handler, "/wiki/b").await, before);
+    }
+
+    #[tokio::test]
+    async fn a_page_changed_outside_the_tools_is_still_refused_after_a_replace() {
+        let (handler, _dir) = make_unguarded_wiki_handler().await;
+        note_with(
+            &handler,
+            "/wiki/a",
+            "---\ntype: Topic\n---\n# A\n\nOld line.\n",
+        )
+        .await;
+        replace(&handler, "/wiki/a", "Old line.", "New line.", false).await;
+        let page = VaultPath::note_path_from("/wiki/a");
+        let edited = format!("{}Added by hand.\n", text_of(&handler, "/wiki/a").await);
+        handler.vault.save_note(&page, &edited).await.unwrap();
+        let result = overwrite(&handler, "/wiki/a", "---\ntype: Topic\n---\n# A\n").await;
+        assert!(!is_success(&result));
+        assert!(
+            result_text(&result).contains("edited by hand"),
+            "{}",
+            result_text(&result)
+        );
+        assert_eq!(text_of(&handler, "/wiki/a").await, edited);
+    }
+
+    #[tokio::test]
+    async fn replace_in_note_does_not_bless_a_hand_edit_made_before_it() {
+        let (handler, _dir) = make_unguarded_wiki_handler().await;
+        note_with(
+            &handler,
+            "/wiki/a",
+            "---\ntype: Topic\n---\n# A\n\nOld line.\n",
+        )
+        .await;
+        let page = VaultPath::note_path_from("/wiki/a");
+        let edited = format!("{}Added by hand.\n", text_of(&handler, "/wiki/a").await);
+        handler.vault.save_note(&page, &edited).await.unwrap();
+
+        let result = replace(&handler, "/wiki/a", "Old line.", "New line.", false).await;
+        assert!(is_success(&result), "{}", result_text(&result));
+        assert!(handler.vault.is_hand_edited(&page).await.unwrap());
+        let replaced = text_of(&handler, "/wiki/a").await;
+        assert_eq!(
+            replaced,
+            edited.replace("Old line.", "New line."),
+            "no restamp"
+        );
+
+        for result in [
+            overwrite(&handler, "/wiki/a", "---\ntype: Topic\n---\n# A\n").await,
+            delete(&handler, "/wiki/a").await,
+        ] {
+            assert!(!is_success(&result));
+            assert!(
+                result_text(&result).contains("edited by hand"),
+                "{}",
+                result_text(&result)
+            );
+        }
+        assert_eq!(text_of(&handler, "/wiki/a").await, replaced);
+    }
+
+    #[tokio::test]
+    async fn replace_in_note_stamps_a_page_with_no_hash() {
+        // An older page: `generated` without a hash is never hand-edited.
+        let (handler, _dir) = make_unguarded_wiki_handler().await;
+        let page = VaultPath::note_path_from("/wiki/old");
+        handler
+            .vault
+            .create_note(
+                &page,
+                "---\ntype: Topic\ngenerated: { by: x, at: 2026-01-01 }\n---\n# Old\n\nOld line.\n",
+            )
+            .await
+            .unwrap();
+        let result = replace(&handler, "/wiki/old", "Old line.", "New line.", false).await;
+        assert!(is_success(&result), "{}", result_text(&result));
+        let text = text_of(&handler, "/wiki/old").await;
+        assert!(text.contains(r#"by: "mcp""#), "{text}");
+        assert!(!handler.vault.is_hand_edited(&page).await.unwrap());
     }
 
     #[tokio::test]

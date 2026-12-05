@@ -61,6 +61,19 @@ Tell the AI app dates as `YYYY-MM-DD`. The AI app works out phrases such as "las
 
 The tool `vault_info` ends with the wiki state. A vault that is not a wiki gives the line `wiki: not declared`. A wiki gives the line `wiki: declared` and then the folders, the log note, the schema note, and the required properties. If the declaration file has a mistake, the tool gives one line that names the mistake, and the rest of the reply stays the same. The AI app reads the schema note before it writes a page.
 
+## Safe writes
+
+Your AI app can ask you before it changes or deletes anything. Kimün also saves a backup of the old text first. See [Backups](@/using-kimun/cli.md#backups).
+
+The tools `create_note`, `append_note`, `overwrite_note`, `delete_note`, `rename_note`, `move_note` and `journal` follow the same rules as the changes that Ask makes:
+
+- They always save a backup first, even when backups are off for the vault.
+- They refuse to change a source in the [wiki](@/using-kimun/wiki.md) sources folder. `create_note` can still save a new source.
+- `overwrite_note` and `delete_note` refuse a wiki page changed outside these tools. Change it in the editor, or in small steps with `replace_in_note`.
+- `overwrite_note` refuses text that removes the properties block of a note. `overwrite_note`, `create_note`, and `append_note` on a new or empty note refuse properties that do not parse.
+- `overwrite_note` on a note that does not exist fails with "not found". Use `create_note` for a new note.
+- A wiki page that these tools or `replace_in_note` write gets a `generated` stamp by `mcp`. `replace_in_note` keeps the old stamp on a page changed outside these tools, so that page stays protected.
+
 ## No other program needed
 
 The MCP server needs no other program. Search, cards and the wiki tools all run on the index on this computer. Earlier versions could use a separate Kimün server for search by meaning. That server and its tool are gone.
@@ -72,15 +85,5 @@ The MCP server sends your AI app a short method for answering questions about yo
 ## Prompts
 
 The server also offers ready-made requests for a journal review, a weekly review, and sorting your inbox.
-
-Your AI app can ask you before it changes or deletes anything. Kimün also saves a backup of the old text first. See [Backups](@/using-kimun/cli.md#backups).
-
-The tools `create_note`, `append_note`, `overwrite_note`, `delete_note`, `rename_note`, `move_note` and `journal` follow the same rules as the changes that Ask makes:
-
-- They always save a backup first, even when backups are off for the vault.
-- They refuse to change a source in the [wiki](@/using-kimun/wiki.md) sources folder. `create_note` can still save a new source.
-- `overwrite_note` and `delete_note` refuse a wiki page changed outside these tools. Change it in the editor, or in small steps with `replace_in_note`.
-- `overwrite_note` refuses text that removes the properties block of a note, or text whose properties do not parse.
-- A wiki page that these tools write gets a `generated` stamp by `mcp`.
 
 You can keep the desktop or terminal app open while the AI works.

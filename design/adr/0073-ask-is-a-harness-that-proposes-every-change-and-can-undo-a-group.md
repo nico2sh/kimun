@@ -49,3 +49,19 @@ One write happens without a card: the opt-in retrieval card that the agent loop 
 ## Amendment, 2026-12-05: the group record is not saved yet
 
 The consequences say that core stores a record for each confirmed group in the vault's hidden folder. Core has the functions to save and load that record (`.kimun/last-group.json`), but the app does not write it yet. The record holds the host path of each backup, and `.kimun/` travels with the vault, so a synced vault would carry the paths of one machine. No app reads the record back after a restart either. The app keeps the record of the last group in memory only, so the undo works until the app closes. Undo after a restart stays an open decision.
+
+## Amendment, 2026-12-05: MCP writes use the core action path
+
+The MCP write tools `create_note`, `append_note`, `overwrite_note`, `delete_note`, `rename_note`, `move_note` and `journal` now build a `VaultAction` and apply it through core as actor `mcp`. Every data guard now lives once, in core: a protected source, a page edited by hand, an overwrite that drops the frontmatter block, frontmatter that does not parse, the backup, and the `generated` stamp (`by: mcp`). After a `replace_in_note` on a wiki page, the MCP server also sets that stamp through core, so the tool's own edit does not count as an edit by hand. A page that was already edited by hand before the replace keeps its old stamp, so it stays protected.
+
+`expected_hash` is optional in core. Ask still requires it: its tool layer refuses an overwrite or a delete without one. The MCP server sends none, and core then skips only the check that the note did not change. Decision 4 of ADR 0067 holds: the MCP stays free of approvals and hashes.
+
+The MCP keeps its silent repair of paths. Ask keeps refusing bad paths. Only the data guards are shared.
+
+One exception needs the owner's confirmation: `create_note` into the wiki sources folder keeps a direct create. Core's create action refuses every path in the sources folder, but the wiki skill saves pasted text as a new source with `create_note`. The direct create still refuses a source that exists.
+
+Accepted changes for MCP users:
+
+- An overwrite or a delete of a missing note says the note was not found. Before, an overwrite created the note.
+- `create_note`, and `append_note` on a new or empty note, refuse frontmatter that does not parse.
+- An append to a new path in the sources folder, and a move or rename into it, are refused.

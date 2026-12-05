@@ -1533,3 +1533,180 @@ fn with_source_properties_adds_only_the_missing_keys() {
     assert!(merged.contains("source = \"b\""), "{merged}");
     assert!(merged.contains("source_date = 2026-12-05"), "{merged}");
 }
+
+#[tokio::test]
+async fn replace_in_note_stamped_stamps_only_a_wiki_page_not_edited_by_hand() {
+    let (_d, vault) = vault_with(false, true).await;
+    let page = VaultPath::new("/wiki/a.md");
+    let note = VaultPath::new("/notes/n.md");
+    vault
+        .create_note(&page, "---\ntype: Topic\n---\n# A\nold\n")
+        .await
+        .unwrap();
+    vault.create_note(&note, "# N\nold\n").await.unwrap();
+    let replace = |path: VaultPath, new: &'static str| {
+        let vault = vault.clone();
+        async move {
+            vault
+                .replace_in_note_stamped(&path, "old", new, false, false, "mcp")
+                .await
+                .unwrap()
+        }
+    };
+    replace(page.clone(), "new").await;
+    replace(note.clone(), "new").await;
+    let text = vault.get_note_text(&page).await.unwrap();
+    assert!(text.contains(r#"by: "mcp""#), "{text}");
+    assert!(!vault.is_hand_edited(&page).await.unwrap());
+    assert_eq!(vault.get_note_text(&note).await.unwrap(), "# N\nnew\n");
+
+    // A hand edit before the replace stays flagged.
+    let edited = format!("{text}by hand old\n");
+    vault.save_note(&page, &edited).await.unwrap();
+    replace(page.clone(), "x").await;
+    assert_eq!(
+        vault.get_note_text(&page).await.unwrap(),
+        edited.replace("old", "x")
+    );
+    assert!(vault.is_hand_edited(&page).await.unwrap());
+}
+
+/// The action of kind `kind`, one example each, or `None` past the last
+/// kind. The match below has no wildcard: a new kind does not compile until
+/// it gets an index and a case.
+fn action_of_kind(kind: usize) -> Option<VaultAction> {
+    let p = |s: &str| VaultPath::note_path_from(s);
+    let action = match kind {
+        0 => VaultAction::CreateNote {
+            path: p("/notes/c"),
+            text: "t".into(),
+            source: None,
+        },
+        1 => VaultAction::AppendNote {
+            path: p("/notes/a"),
+            text: "t".into(),
+        },
+        2 => VaultAction::RenameNote {
+            from: p("/notes/old"),
+            to: p("/notes/new"),
+        },
+        3 => VaultAction::SetProperty {
+            path: p("/notes/s"),
+            key: "k".into(),
+            value: "v".into(),
+        },
+        4 => VaultAction::RemoveProperty {
+            path: p("/notes/s"),
+            key: "k".into(),
+        },
+        5 => VaultAction::ReviseNote {
+            path: p("/notes/r"),
+            old: "a".into(),
+            new: "b".into(),
+        },
+        6 => VaultAction::AddToList {
+            path: p("/notes/l"),
+            key: "k".into(),
+            item: "i".into(),
+        },
+        7 => VaultAction::StampSources,
+        8 => VaultAction::Regroup(crate::RegroupPlan {
+            folders: Vec::new(),
+            parent: None,
+        }),
+        9 => VaultAction::CiteSource {
+            page: p("/wiki/page"),
+            source: p("/sources/src"),
+        },
+        10 => VaultAction::AddLogEntry { text: "t".into() },
+        11 => VaultAction::OverwriteNote {
+            path: p("/notes/o"),
+            text: "t".into(),
+            expected_hash: None,
+        },
+        12 => VaultAction::DeleteNote {
+            path: p("/notes/gone"),
+            expected_hash: None,
+        },
+        13 => VaultAction::JournalAppend {
+            date: Some("2026-01-02".into()),
+            text: "t".into(),
+        },
+        _ => return None,
+    };
+    let index = match &action {
+        VaultAction::CreateNote { .. } => 0,
+        VaultAction::AppendNote { .. } => 1,
+        VaultAction::RenameNote { .. } => 2,
+        VaultAction::SetProperty { .. } => 3,
+        VaultAction::RemoveProperty { .. } => 4,
+        VaultAction::ReviseNote { .. } => 5,
+        VaultAction::AddToList { .. } => 6,
+        VaultAction::StampSources => 7,
+        VaultAction::Regroup(_) => 8,
+        VaultAction::CiteSource { .. } => 9,
+        VaultAction::AddLogEntry { .. } => 10,
+        VaultAction::OverwriteNote { .. } => 11,
+        VaultAction::DeleteNote { .. } => 12,
+        VaultAction::JournalAppend { .. } => 13,
+    };
+    assert_eq!(index, kind);
+    Some(action)
+}
+
+#[test]
+fn every_action_kind_names_its_target_and_the_touched_notes_agree() {
+    use crate::ActionTarget;
+    let p = |s: &str| VaultPath::note_path_from(s);
+    let mut kinds = 0;
+    while let Some(mut action) = action_of_kind(kinds) {
+        kinds += 1;
+        let (touched, stamp) = action.touched();
+        match action.target() {
+            ActionTarget::Note(note) => {
+                assert_eq!(touched, vec![note.clone()], "{action:?}");
+                assert!(stamp, "{action:?}");
+            }
+            ActionTarget::Move { from, to } => {
+                assert_eq!(touched, vec![from.clone(), to.clone()], "{action:?}");
+                assert!(!stamp, "{action:?}");
+            }
+            ActionTarget::Delete(note) => {
+                assert_eq!(touched, vec![note.clone()], "{action:?}");
+                assert!(!stamp, "{action:?}");
+            }
+            ActionTarget::Journal(_) | ActionTarget::WikiLog | ActionTarget::FoundAtRun => {
+                assert!(touched.is_empty(), "{action:?}");
+            }
+        }
+        // The mutable access changes the note the action names.
+        let named = action.target().note().cloned();
+        assert_eq!(action.target_note_mut().map(|n| n.clone()), named);
+        if let Some(note) = action.target_note_mut() {
+            *note = p("/moved/here");
+            assert_eq!(
+                action.target().note(),
+                Some(&p("/moved/here")),
+                "{action:?}"
+            );
+        }
+    }
+    assert_eq!(kinds, 14, "a case for every kind");
+
+    let at = |kind| action_of_kind(kind).unwrap();
+    assert_eq!(at(13).target(), ActionTarget::Journal(Some("2026-01-02")));
+    assert_eq!(
+        at(2).target().note(),
+        Some(&p("/notes/new")),
+        "where it goes"
+    );
+    assert_eq!(at(10).target(), ActionTarget::WikiLog);
+    assert_eq!(at(7).target(), ActionTarget::FoundAtRun);
+    assert_eq!(at(8).target(), ActionTarget::FoundAtRun);
+    assert_eq!(
+        at(9).target(),
+        ActionTarget::Note(&p("/wiki/page")),
+        "a cite writes its page, not the source"
+    );
+    assert_eq!(at(12).target().note(), Some(&p("/notes/gone")));
+}

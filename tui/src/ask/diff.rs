@@ -133,7 +133,14 @@ fn vault_free_diff(action: &VaultAction, zone: Option<Zone>) -> Option<Vec<DiffL
             vec![DiffLine::Added(format!("{key}: + {item}"))]
         }
         VaultAction::RemoveProperty { key, .. } => vec![DiffLine::Removed(key.clone())],
-        _ => return None,
+        VaultAction::RenameNote { .. }
+        | VaultAction::ReviseNote { .. }
+        | VaultAction::OverwriteNote { .. }
+        | VaultAction::DeleteNote { .. }
+        | VaultAction::StampSources
+        | VaultAction::Regroup(_)
+        | VaultAction::CiteSource { .. }
+        | VaultAction::AddLogEntry { .. } => return None,
     })
 }
 
@@ -151,19 +158,28 @@ pub fn moved_diff(
     zone: Option<Zone>,
     old: Option<Vec<DiffLine>>,
 ) -> Option<Vec<DiffLine>> {
-    if let Some(diff) = vault_free_diff(action, zone) {
-        return Some(diff);
-    }
-    match (action, old) {
-        (VaultAction::RenameNote { from, to }, Some(old)) => {
+    match action {
+        VaultAction::CreateNote { .. }
+        | VaultAction::AppendNote { .. }
+        | VaultAction::JournalAppend { .. }
+        | VaultAction::SetProperty { .. }
+        | VaultAction::AddToList { .. }
+        | VaultAction::RemoveProperty { .. } => vault_free_diff(action, zone),
+        VaultAction::RenameNote { from, to } => old.map(|old| {
             let mut lines = vec![
                 DiffLine::Removed(from.to_bare_string()),
                 DiffLine::Added(to.to_bare_string()),
             ];
             lines.extend(old.into_iter().skip(2));
-            Some(lines)
-        }
-        (_, old) => old,
+            lines
+        }),
+        VaultAction::ReviseNote { .. }
+        | VaultAction::OverwriteNote { .. }
+        | VaultAction::DeleteNote { .. }
+        | VaultAction::StampSources
+        | VaultAction::Regroup(_)
+        | VaultAction::CiteSource { .. }
+        | VaultAction::AddLogEntry { .. } => old,
     }
 }
 
@@ -174,10 +190,13 @@ async fn action_diff(
     zone: Option<Zone>,
     vault: &NoteVault,
 ) -> Option<Vec<DiffLine>> {
-    if let Some(diff) = vault_free_diff(action, zone) {
-        return Some(diff);
-    }
     Some(match action {
+        VaultAction::CreateNote { .. }
+        | VaultAction::AppendNote { .. }
+        | VaultAction::JournalAppend { .. }
+        | VaultAction::SetProperty { .. }
+        | VaultAction::AddToList { .. }
+        | VaultAction::RemoveProperty { .. } => return vault_free_diff(action, zone),
         VaultAction::OverwriteNote { path, text, .. } => match vault.get_note_text(path).await {
             Ok(old) => changed_span(line_diff(&old, text)),
             // Core refuses an overwrite of a missing note; show the new text.
@@ -213,7 +232,12 @@ async fn action_diff(
             }
             lines
         }
-        _ => return None,
+        // These cards show no diff: a stamp, a regroup (its card lists the
+        // moves), a cite and a log entry.
+        VaultAction::StampSources
+        | VaultAction::Regroup(_)
+        | VaultAction::CiteSource { .. }
+        | VaultAction::AddLogEntry { .. } => return None,
     })
 }
 

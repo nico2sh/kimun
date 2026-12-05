@@ -117,7 +117,8 @@ pub use nfs::wiki_declaration::{
 pub use nfs::{restore_backup, BackupRef, EntryKind};
 pub use system::{image_extension, Host, ImageCache, SystemPath, IMAGE_CACHE_CAP};
 pub use vault_actions::{
-    note_text_hash, with_source_properties, VaultAction, SOURCE_DATE_PROPERTY, SOURCE_PROPERTY,
+    note_text_hash, with_source_properties, ActionTarget, VaultAction, SOURCE_DATE_PROPERTY,
+    SOURCE_PROPERTY,
 };
 pub use vault_browse::{NotesValidation, VaultBrowseOptions, VaultBrowseOptionsBuilder};
 pub use vault_config::{

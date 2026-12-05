@@ -240,7 +240,19 @@ impl Proposal {
                 let hash = expected_hash.trim();
                 hash.len() != 16 || !hash.bytes().all(|b| b.is_ascii_hexdigit())
             }
-            _ => false,
+            Proposal::CreateNote { .. }
+            | Proposal::AppendNote { .. }
+            | Proposal::RenameNote { .. }
+            | Proposal::SetProperty { .. }
+            | Proposal::RemoveProperty { .. }
+            | Proposal::ReviseNote { .. }
+            | Proposal::StampSources
+            | Proposal::AddToList { .. }
+            | Proposal::Regroup { .. }
+            | Proposal::CiteSource { .. }
+            | Proposal::AddLogEntry { .. }
+            | Proposal::JournalAppend { .. }
+            | Proposal::IngestNote { .. } => false,
         }
     }
 
@@ -308,10 +320,23 @@ impl Proposal {
     /// which path the later actions mean. A delete is one too: a create at
     /// the deleted path must stay after it.
     fn is_barrier(&self) -> bool {
-        matches!(
-            self,
-            Proposal::RenameNote { .. } | Proposal::Regroup { .. } | Proposal::DeleteNote { .. }
-        )
+        match self {
+            Proposal::RenameNote { .. }
+            | Proposal::Regroup { .. }
+            | Proposal::DeleteNote { .. } => true,
+            Proposal::CreateNote { .. }
+            | Proposal::AppendNote { .. }
+            | Proposal::SetProperty { .. }
+            | Proposal::RemoveProperty { .. }
+            | Proposal::ReviseNote { .. }
+            | Proposal::StampSources
+            | Proposal::AddToList { .. }
+            | Proposal::CiteSource { .. }
+            | Proposal::AddLogEntry { .. }
+            | Proposal::OverwriteNote { .. }
+            | Proposal::JournalAppend { .. }
+            | Proposal::IngestNote { .. } => false,
+        }
     }
 }
 

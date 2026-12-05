@@ -146,12 +146,51 @@ pub fn with_source_properties(
     Ok(out)
 }
 
+/// The notes an action writes, as the action tells them before it runs; see
+/// [`VaultAction::target`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActionTarget<'a> {
+    /// The note the action creates or changes in place: a create, an
+    /// append, a property edit, a revise, an overwrite, and the page of a
+    /// cite (the source it cites does not change).
+    Note(&'a VaultPath),
+    /// A rename: the note leaves `from` for `to`, and the notes that link to
+    /// it are rewritten in passing.
+    Move {
+        from: &'a VaultPath,
+        to: &'a VaultPath,
+    },
+    /// The note a delete removes.
+    Delete(&'a VaultPath),
+    /// The journal entry of the day (`YYYY-MM-DD`), today when `None`; see
+    /// [`NoteVault::journal_entry_path`].
+    Journal(Option<&'a str>),
+    /// The wiki log; see [`crate::WikiDeclaration::log_path`].
+    WikiLog,
+    /// Notes the action finds only when it runs: a stamp of the sources and
+    /// a regroup.
+    FoundAtRun,
+}
+
+impl<'a> ActionTarget<'a> {
+    /// The note path the action names and writes: the note it creates,
+    /// changes or deletes, the page of a cite, or where a rename goes.
+    /// `None` for a journal entry (its path comes from the date), the log
+    /// and the notes found at run time.
+    pub fn note(&self) -> Option<&'a VaultPath> {
+        match *self {
+            ActionTarget::Note(path) | ActionTarget::Delete(path) => Some(path),
+            ActionTarget::Move { to, .. } => Some(to),
+            ActionTarget::Journal(_) | ActionTarget::WikiLog | ActionTarget::FoundAtRun => None,
+        }
+    }
+}
+
 impl VaultAction {
-    /// The notes a successful run changed, for the index refresh, and
-    /// whether each one gets a `generated` stamp when it is a wiki page. The
-    /// actions that refresh the index themselves (stamp and regroup), the
-    /// log entry and the journal entry, which are not pages, give none.
-    fn touched(&self) -> (Vec<VaultPath>, bool) {
+    /// The notes this action writes or creates, before it runs. The one
+    /// table of them: the touched paths, the undo targets and every
+    /// frontend's view of the written note follow from it.
+    pub fn target(&self) -> ActionTarget<'_> {
         match self {
             VaultAction::CreateNote { path, .. }
             | VaultAction::AppendNote { path, .. }
@@ -159,16 +198,52 @@ impl VaultAction {
             | VaultAction::RemoveProperty { path, .. }
             | VaultAction::AddToList { path, .. }
             | VaultAction::OverwriteNote { path, .. }
-            | VaultAction::ReviseNote { path, .. } => (vec![path.clone()], true),
-            VaultAction::CiteSource { page, .. } => (vec![page.clone()], true),
+            | VaultAction::ReviseNote { path, .. } => ActionTarget::Note(path),
+            VaultAction::CiteSource { page, .. } => ActionTarget::Note(page),
+            VaultAction::RenameNote { from, to } => ActionTarget::Move { from, to },
+            VaultAction::DeleteNote { path, .. } => ActionTarget::Delete(path),
+            VaultAction::JournalAppend { date, .. } => ActionTarget::Journal(date.as_deref()),
+            VaultAction::AddLogEntry { .. } => ActionTarget::WikiLog,
+            VaultAction::StampSources | VaultAction::Regroup(_) => ActionTarget::FoundAtRun,
+        }
+    }
+
+    /// The note of [`ActionTarget::note`], to point the action at another
+    /// path before it runs. A test checks that both give the same note for
+    /// every kind.
+    pub fn target_note_mut(&mut self) -> Option<&mut VaultPath> {
+        match self {
+            VaultAction::CreateNote { path, .. }
+            | VaultAction::AppendNote { path, .. }
+            | VaultAction::SetProperty { path, .. }
+            | VaultAction::RemoveProperty { path, .. }
+            | VaultAction::AddToList { path, .. }
+            | VaultAction::OverwriteNote { path, .. }
+            | VaultAction::ReviseNote { path, .. }
+            | VaultAction::DeleteNote { path, .. } => Some(path),
+            VaultAction::CiteSource { page, .. } => Some(page),
+            VaultAction::RenameNote { to, .. } => Some(to),
+            VaultAction::JournalAppend { .. }
+            | VaultAction::AddLogEntry { .. }
+            | VaultAction::StampSources
+            | VaultAction::Regroup(_) => None,
+        }
+    }
+
+    /// The notes a successful run changed, for the index refresh, and
+    /// whether each one gets a `generated` stamp when it is a wiki page. The
+    /// actions that refresh the index themselves (stamp and regroup), the
+    /// log entry and the journal entry, which are not pages, give none.
+    pub(crate) fn touched(&self) -> (Vec<VaultPath>, bool) {
+        match self.target() {
+            ActionTarget::Note(path) => (vec![path.clone()], true),
             // A move does not change the content, so it keeps its stamp. A
             // deleted page has nothing to stamp, but the index must drop it.
-            VaultAction::RenameNote { from, to } => (vec![from.clone(), to.clone()], false),
-            VaultAction::DeleteNote { path, .. } => (vec![path.clone()], false),
-            VaultAction::StampSources
-            | VaultAction::Regroup(_)
-            | VaultAction::AddLogEntry { .. }
-            | VaultAction::JournalAppend { .. } => (Vec::new(), false),
+            ActionTarget::Move { from, to } => (vec![from.clone(), to.clone()], false),
+            ActionTarget::Delete(path) => (vec![path.clone()], false),
+            ActionTarget::Journal(_) | ActionTarget::WikiLog | ActionTarget::FoundAtRun => {
+                (Vec::new(), false)
+            }
         }
     }
 }
@@ -258,19 +333,23 @@ impl NoteVault {
                 .await;
         }
         let mut targets = action.touched().0;
-        match action {
-            VaultAction::AddLogEntry { .. } => {
+        match action.target() {
+            ActionTarget::WikiLog => {
                 if let Ok(Some(declaration)) = self.wiki_declaration().await {
                     targets.push(declaration.log_path());
                 }
             }
-            VaultAction::JournalAppend { date, .. } => {
+            ActionTarget::Journal(date) => {
                 // A bad date fails the action below, before any write.
-                if let Ok((_, entry)) = self.journal_entry_path(date.as_deref()) {
+                if let Ok((_, entry)) = self.journal_entry_path(date) {
                     targets.push(entry);
                 }
             }
-            _ => {}
+            // `touched` holds them, or the action is not recorded.
+            ActionTarget::Note(_)
+            | ActionTarget::Move { .. }
+            | ActionTarget::Delete(_)
+            | ActionTarget::FoundAtRun => {}
         }
         let mut existed = Vec::with_capacity(targets.len());
         for path in &targets {
@@ -330,24 +409,62 @@ impl NoteVault {
         if touched.is_empty() {
             return touched;
         }
-        let vault = self.automated();
         if stamp {
-            let declaration = match vault.wiki_declaration().await {
-                Ok(declaration) => declaration,
-                Err(e) => {
-                    log::warn!("Could not read the wiki declaration to stamp a page: {e}");
-                    None
-                }
-            };
-            if let Some(declaration) = declaration {
-                for path in touched.iter().filter(|p| declaration.is_page(p)) {
-                    if let Err(e) = vault.set_generated(path, actor, now).await {
-                        log::warn!("Could not set generated on {path}: {e}");
-                    }
-                }
-            }
+            self.stamp_pages(&touched, actor, now).await;
         }
         touched
+    }
+
+    /// [`Self::replace_in_note`] for an automated writer (the MCP text
+    /// replace) that then stamps a wiki page with `actor`, as
+    /// [`Self::apply_action`] does, so the writer's own edit does not read
+    /// as a hand edit. A page that was already edited by hand before the
+    /// replace (see [`Self::is_hand_edited`]) is replaced but not stamped:
+    /// the stamp would bless the hand edit, so it stays flagged. A page
+    /// with no hash in its stamp counts as not hand-edited and is stamped.
+    /// Any other note is never stamped. A failed stamp is logged and never
+    /// fails the replace.
+    pub async fn replace_in_note_stamped(
+        &self,
+        path: &VaultPath,
+        pattern: &str,
+        replacement: &str,
+        all: bool,
+        regex: bool,
+        actor: &str,
+    ) -> Result<usize, VaultError> {
+        // A page whose state cannot be read is not stamped: when in doubt,
+        // keep a hand edit flagged.
+        let was_hand_edited = self.is_hand_edited(path).await.unwrap_or(true);
+        let count = self
+            .replace_in_note(path, pattern, replacement, all, regex)
+            .await?;
+        if !was_hand_edited {
+            self.stamp_pages(std::slice::from_ref(path), actor, Utc::now())
+                .await;
+        }
+        Ok(count)
+    }
+
+    /// Stamps each of `paths` that is a wiki page; see
+    /// [`Self::apply_action`].
+    async fn stamp_pages(&self, paths: &[VaultPath], actor: &str, now: DateTime<Utc>) {
+        let vault = self.automated();
+        let declaration = match vault.wiki_declaration().await {
+            Ok(declaration) => declaration,
+            Err(e) => {
+                log::warn!("Could not read the wiki declaration to stamp a page: {e}");
+                None
+            }
+        };
+        let Some(declaration) = declaration else {
+            return;
+        };
+        for path in paths.iter().filter(|p| declaration.is_page(p)) {
+            if let Err(e) = vault.set_generated(path, actor, now).await {
+                log::warn!("Could not set generated on {path}: {e}");
+            }
+        }
     }
 
     async fn refresh_after_action(&self, touched: &[VaultPath]) {

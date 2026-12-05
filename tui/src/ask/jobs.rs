@@ -7,7 +7,7 @@
 
 use std::sync::Arc;
 
-use kimun_core::{NoteVault, SaveSourceRequest, UndoRecord, WikiDeclaration};
+use kimun_core::{ActionTarget, NoteVault, SaveSourceRequest, UndoRecord, WikiDeclaration};
 
 use crate::clip::{ClipDestination, ClipResult, FetchPolicy, clip_for_app};
 
@@ -518,14 +518,15 @@ async fn run_item(
                 .await
                 .map_err(|e| e.to_string())?;
             touched.extend(applied.touched);
-            let names_its_note = matches!(
-                a,
-                kimun_core::VaultAction::AddLogEntry { .. }
-                    | kimun_core::VaultAction::JournalAppend { .. }
-            );
-            let saved = names_its_note
-                .then(|| applied.effect.written().cloned())
-                .flatten();
+            let saved = match a.target() {
+                ActionTarget::Journal(_) | ActionTarget::WikiLog => {
+                    applied.effect.written().cloned()
+                }
+                ActionTarget::Note(_)
+                | ActionTarget::Move { .. }
+                | ActionTarget::Delete(_)
+                | ActionTarget::FoundAtRun => None,
+            };
             Ok(ItemDone {
                 saved,
                 already: false,

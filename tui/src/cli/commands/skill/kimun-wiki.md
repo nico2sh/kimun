@@ -48,7 +48,7 @@ Reviews at growing intervals keep a memory longer.[^wozniak-supermemo] See also 
 - `type` is required on every page. It is free text that says what the page is about, such as `Concept`, `Person`, `Project` or `Topic`.
 - `title` is the name of the page. Without it, tools show the file name.
 - `description` is one sentence that says what the page covers. The index notes and the catalogue show it. Keep it under 200 characters.
-- `generated` says who changed the page last, and when. Write it each time you create or change a page with `replace_in_note` or the command line. `by` is `<producer>/<version>`, such as `claude-code/opus-5.5`. `at` is the current time in ISO 8601 with an offset, such as `2026-12-03T10:00:00Z`. If you do not know the exact time with its offset, write the date alone, for example `at: 2026-12-03`.
+- `generated` says who changed the page last, and when. The MCP tools write it for you, with `by: mcp`. With the command line, write it each time you create or change a page. There `by` is `<producer>/<version>`, such as `claude-code/opus-5.5`. `at` is the current time in ISO 8601 with an offset, such as `2026-12-03T10:00:00Z`. If you do not know the exact time with its offset, write the date alone, for example `at: 2026-12-03`.
 - `sources` is a list of entries. Each entry has a `resource`, the path of a source note relative to the page, and an `id`. Use the file name of the source without its extension as the `id`. If another entry of the page has that id, add `-2`, then `-3`. From a page in a subfolder, the path starts with `../`.
 - Cite a source in the text with a footnote whose label is the id, such as `[^wozniak-supermemo]`. At the end of the page, define the footnote with the name of the source.
 - `keywords`, `questions` and `entities` are optional. They help search find the page.
@@ -58,12 +58,12 @@ Reviews at growing intervals keep a memory longer.[^wozniak-supermemo] See also 
 
 The required properties of this wiki are in `vault_info`. A page needs each of them. A group page and a parent page need no `sources`.
 
-`create_note`, `append_note` and `overwrite_note` write `generated` on a wiki page for you, with `by: mcp`. Kimün has no tool that writes `sources`, and `set_property` cannot write a list of entries or a map. Write `sources` as text:
+`create_note`, `append_note`, `overwrite_note` and `replace_in_note` write `generated` on a wiki page for you, so the stamp reads `by: mcp`. Kimün has no tool that writes `sources`, and `set_property` cannot write a list of entries or a map. Write `sources` as text:
 
 - For a new page, put it in the text of `create_note`.
-- For a page that exists, change the lines with `replace_in_note`. This is the way to edit an existing page. After such an edit, also replace the old `generated:` line with a new one.
+- For a page that exists, change the lines with `replace_in_note`. This is the way to edit an existing page.
 
-After you edit a page with `replace_in_note`, Kimün may refuse to overwrite or delete it, because the page now looks edited by hand. Then do not rewrite it: revise it in small steps with `replace_in_note`.
+If someone changed a page outside these tools, for example by hand in the editor, Kimün refuses to overwrite or delete it. Then do not rewrite it: revise it in small steps with `replace_in_note`. On such a page, `replace_in_note` keeps the old stamp, so the page stays protected.
 
 To add a `sources` entry to a page that exists, replace the `id:` line of the last entry. Copy that line exactly as it is written in the page, quotes included. Kimün writes its values in quotes each time it rewrites a `sources` list, so the line may read `id: "wozniak-supermemo"`. The text to replace must match the line character for character. The new text is that same line, then a new `- resource:` line and a new `id:` line. Keep the indentation: two spaces before `- resource:`, and four spaces before `id:`. For the page in the example, replace this text:
 
