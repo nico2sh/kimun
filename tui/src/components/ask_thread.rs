@@ -3731,6 +3731,7 @@ mod ingest_tests {
             Ok(ItemDone {
                 saved: Some(saved),
                 already: false,
+                ..Default::default()
             }),
         );
         p.continue_ingest(id, &tx);
@@ -3759,6 +3760,7 @@ mod ingest_tests {
             Ok(ItemDone {
                 saved: Some(saved),
                 already: true,
+                ..Default::default()
             }),
         );
         p.continue_ingest(id, &tx);
@@ -3817,6 +3819,7 @@ mod ingest_tests {
                 Ok(ItemDone {
                     saved: Some(saved),
                     already: false,
+                    ..Default::default()
                 }),
             )],
         );
@@ -3833,6 +3836,7 @@ mod ingest_tests {
             Ok(ItemDone {
                 saved: Some(saved),
                 already: false,
+                ..Default::default()
             }),
         );
         p.continue_ingest(id, &tx);
@@ -3871,6 +3875,7 @@ mod ingest_tests {
             Ok(ItemDone {
                 saved: Some(saved.clone()),
                 already: false,
+                ..Default::default()
             }),
         );
         p.continue_ingest(id, &tx);
@@ -3899,6 +3904,7 @@ mod ingest_tests {
             Ok(ItemDone {
                 saved: Some(saved),
                 already: false,
+                ..Default::default()
             }),
         );
         p.continue_ingest(id, &tx);

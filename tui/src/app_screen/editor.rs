@@ -4511,6 +4511,7 @@ mod tests {
         let done = crate::ask::actions::ItemDone {
             saved: Some(saved),
             already: false,
+            ..Default::default()
         };
         actions_done(&mut screen, &tx, id, Ok(done.clone())).await;
         let turns = screen.panels.ask().thread().turns();
@@ -4547,6 +4548,7 @@ mod tests {
             Ok(ItemDone {
                 saved: Some(saved),
                 already: false,
+                ..Default::default()
             }),
         )
         .await;

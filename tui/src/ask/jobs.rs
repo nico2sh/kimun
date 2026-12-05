@@ -408,7 +408,7 @@ async fn lint_report(
 /// Run the ticked items of turn `turn_id` in order and stop at the first
 /// failure. Delivers one `AskData::ActionsDone` with a result for each item that
 /// ran; the items after a failure are absent. A vault action goes through
-/// `NoteVault::apply_action_deferring_index` as `generated_by`, which forces a
+/// `NoteVault::apply_action_recorded` as `generated_by`, which forces a
 /// backup and source protection and stamps the wiki pages it changes. The
 /// group refreshes the wiki index once at its end. A client step goes
 /// through the clip module or core's `save_source`.
@@ -499,9 +499,10 @@ pub fn spawn_undo(vault: Arc<NoteVault>, turn_id: u64, record: UndoRecord, tx: A
 
 /// Runs one item. A vault action adds the paths it touched to `touched`, and
 /// the group refreshes the wiki index once from them. It adds what it did to
-/// `record`, for the undo. A log entry and a journal append report the
-/// note they changed in `ItemDone::saved`, because the action names no path
-/// and the notices need one.
+/// `record`, for the undo. A vault action gives core's effect in
+/// `ItemDone::effect`. A log entry and a journal append also name the note
+/// they wrote in `ItemDone::saved`, taken from the effect, because the
+/// action names no path.
 async fn run_item(
     vault: &NoteVault,
     action: &ItemAction,
@@ -512,28 +513,23 @@ async fn run_item(
 ) -> Result<ItemDone, String> {
     match action {
         ItemAction::Vault(a) => {
-            touched.extend(
-                vault
-                    .apply_action_recorded(a, generated_by, record)
-                    .await
-                    .map_err(|e| e.to_string())?,
+            let applied = vault
+                .apply_action_recorded(a, generated_by, record)
+                .await
+                .map_err(|e| e.to_string())?;
+            touched.extend(applied.touched);
+            let names_its_note = matches!(
+                a,
+                kimun_core::VaultAction::AddLogEntry { .. }
+                    | kimun_core::VaultAction::JournalAppend { .. }
             );
-            let saved = match a {
-                kimun_core::VaultAction::AddLogEntry { .. } => vault
-                    .wiki_declaration()
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(|d| d.log_path()),
-                kimun_core::VaultAction::JournalAppend { date, .. } => vault
-                    .journal_entry_path(date.as_deref())
-                    .ok()
-                    .map(|(_, entry)| entry),
-                _ => None,
-            };
+            let saved = names_its_note
+                .then(|| applied.effect.written().cloned())
+                .flatten();
             Ok(ItemDone {
                 saved,
                 already: false,
+                effect: applied.effect,
             })
         }
         ItemAction::Client(ClientStep::ClipSource { url }) => {
@@ -558,6 +554,7 @@ async fn run_item(
                 return Ok(ItemDone {
                     saved: Some(path),
                     already: true,
+                    ..Default::default()
                 });
             }
             let text = vault.get_note_text(from).await.map_err(|e| e.to_string())?;
@@ -573,6 +570,7 @@ async fn run_item(
             Ok(ItemDone {
                 saved: Some(saved),
                 already: false,
+                ..Default::default()
             })
         }
         // A file is saved again on each ingest: two files can share a name,
@@ -591,6 +589,7 @@ async fn run_item(
             Ok(ItemDone {
                 saved: Some(saved),
                 already: false,
+                ..Default::default()
             })
         }
         ItemAction::Client(ClientStep::SaveFileNote { name, text, folder }) => {
@@ -602,6 +601,7 @@ async fn run_item(
             Ok(ItemDone {
                 saved: Some(saved),
                 already: false,
+                ..Default::default()
             })
         }
     }
@@ -624,10 +624,12 @@ async fn clip(
         Ok(ClipResult::Saved(o)) => Ok(ItemDone {
             saved: Some(o.path),
             already: false,
+            ..Default::default()
         }),
         Ok(ClipResult::AlreadyClipped(path)) => Ok(ItemDone {
             saved: Some(path),
             already: true,
+            ..Default::default()
         }),
         Err(e) => Err(e.to_string()),
     }
@@ -1624,6 +1626,28 @@ mod tests {
                 .await
                 .unwrap()
                 .contains("* Ingested wozniak.")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_journal_append_reports_the_entry_it_wrote() {
+        let (_dir, vault) = wiki_dir_vault().await;
+        let items = vec![(
+            0,
+            ItemAction::Vault(VaultAction::JournalAppend {
+                date: Some("2026-01-02".into()),
+                text: "Walked.".into(),
+            }),
+        )];
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        run_actions(vault.clone(), 1, items, "kimun/m".into(), tx).await;
+        let (_, mut results) = done(&mut rx).await;
+        let done = results.remove(0).1.unwrap();
+        let (_, entry) = vault.journal_entry_path(Some("2026-01-02")).unwrap();
+        assert_eq!(done.saved, Some(entry.clone()));
+        assert_eq!(
+            done.effect.changes,
+            vec![kimun_core::NoteChange::Written(entry)]
         );
     }
 

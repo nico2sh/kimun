@@ -932,15 +932,115 @@ fn overwrite(path: &VaultPath, text: &str, expected_hash: &str) -> VaultAction {
     VaultAction::OverwriteNote {
         path: path.clone(),
         text: text.into(),
-        expected_hash: expected_hash.into(),
+        expected_hash: Some(expected_hash.into()),
     }
 }
 
 fn delete(path: &VaultPath, expected_hash: &str) -> VaultAction {
     VaultAction::DeleteNote {
         path: path.clone(),
-        expected_hash: expected_hash.into(),
+        expected_hash: Some(expected_hash.into()),
     }
+}
+
+/// An overwrite with no hash, as the MCP server sends it.
+fn overwrite_hashless(path: &VaultPath, text: &str) -> VaultAction {
+    VaultAction::OverwriteNote {
+        path: path.clone(),
+        text: text.into(),
+        expected_hash: None,
+    }
+}
+
+/// A delete with no hash, as the MCP server sends it.
+fn delete_hashless(path: &VaultPath) -> VaultAction {
+    VaultAction::DeleteNote {
+        path: path.clone(),
+        expected_hash: None,
+    }
+}
+
+#[tokio::test]
+async fn overwrite_without_a_hash_skips_only_the_stale_check() {
+    let (dir, vault) = vault_with(false, true).await;
+    let p = VaultPath::new("n.md");
+    vault.create_note(&p, "as read\n").await.unwrap();
+    vault.save_note(&p, "edited since\n").await.unwrap();
+
+    // A wrong hash still refuses.
+    let err = vault
+        .apply_action(&overwrite(&p, "new\n", &hash_of("as read\n")), "kimun")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, VaultError::NoteChanged { .. }), "{err:?}");
+
+    // No hash: the stale check is skipped, the backup is not.
+    vault
+        .apply_action(&overwrite_hashless(&p, "new\n"), "mcp")
+        .await
+        .unwrap();
+    assert_eq!(vault.get_note_text(&p).await.unwrap(), "new\n");
+    assert_eq!(backup_files(&dir), 1);
+
+    // Every other guard still runs.
+    let with_block = VaultPath::new("b.md");
+    let old = "---\nstatus: draft\n---\nBody\n";
+    vault.create_note(&with_block, old).await.unwrap();
+    for (path, text) in [
+        (&p, "  \n"),
+        (&p, "---\nsummary: a: b\n---\nBody\n"),
+        (&with_block, "No block\n"),
+    ] {
+        let err = vault
+            .apply_action(&overwrite_hashless(path, text), "mcp")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                VaultError::InvalidInput(_) | VaultError::InvalidProperty { .. }
+            ),
+            "{text:?}: {err:?}"
+        );
+    }
+    assert_eq!(vault.get_note_text(&with_block).await.unwrap(), old);
+    let source = VaultPath::new("/sources/s.md");
+    vault.create_note(&source, "raw\n").await.unwrap();
+    let err = vault
+        .apply_action(&overwrite_hashless(&source, "new\n"), "mcp")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, VaultError::SourceProtected { .. }), "{err:?}");
+}
+
+#[tokio::test]
+async fn delete_without_a_hash_skips_only_the_stale_check() {
+    let (dir, vault) = vault_with(false, true).await;
+    let p = VaultPath::new("n.md");
+    vault.create_note(&p, "as read\n").await.unwrap();
+    vault.save_note(&p, "edited since\n").await.unwrap();
+
+    let err = vault
+        .apply_action(&delete(&p, &hash_of("as read\n")), "kimun")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, VaultError::NoteChanged { .. }), "{err:?}");
+
+    vault
+        .apply_action(&delete_hashless(&p), "mcp")
+        .await
+        .unwrap();
+    assert!(!vault.exists(&p).await);
+    assert_eq!(backup_files(&dir), 1);
+
+    let source = VaultPath::new("/sources/s.md");
+    vault.create_note(&source, "raw\n").await.unwrap();
+    let err = vault
+        .apply_action(&delete_hashless(&source), "mcp")
+        .await
+        .unwrap_err();
+    assert!(matches!(err, VaultError::SourceProtected { .. }), "{err:?}");
+    assert!(vault.exists(&source).await);
 }
 
 #[tokio::test]

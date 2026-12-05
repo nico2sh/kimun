@@ -41,6 +41,7 @@
 //! });
 //! ```
 
+mod action_effect;
 pub(crate) mod card;
 pub(crate) mod dates;
 /// Optional section embeddings for the fused search (feature `embeddings`).
@@ -90,6 +91,7 @@ mod vault_zone;
 mod wiki;
 mod wiki_answer;
 mod wiki_okf;
+pub use action_effect::{ActionEffect, AppliedAction, NoteChange};
 pub use card::{
     Card, CardError, CardFile, CardStamp, CardStatus, Entity, EntityKind, NoteType,
     CARD_PROMPT_VERSION,
@@ -220,7 +222,8 @@ pub struct NoteVault {
     /// for the life of the vault, so caching cannot go stale.
     vault_id: Arc<tokio::sync::OnceCell<nfs::vault_id::VaultId>>,
     /// When set, every backup this handle (and its clones) writes is added
-    /// here. Only the handle `apply_action_recorded` builds sets it.
+    /// here. Only the handle `apply_action_*` builds for one action sets
+    /// it.
     backup_log: Option<nfs::BackupLog>,
 }
 

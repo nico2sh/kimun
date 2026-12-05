@@ -8,7 +8,7 @@
 use std::sync::Arc;
 
 use kimun_core::nfs::VaultPath;
-use kimun_core::{NoteVault, VaultAction, group_page_path, regroup_target, split_parent_target};
+use kimun_core::{ActionEffect, NoteChange, NoteVault};
 
 use crate::agent::context::SourcePart;
 use crate::agent::run::{ActionOutcome, ActionResult, Limits};
@@ -778,12 +778,11 @@ pub fn regenerate(
 }
 
 /// The messages that tell the editor and the file list about the confirmed
-/// actions that succeeded, the same messages the sibling flows send: a
-/// property write and an append reload the note from disk, a create and an
-/// append report `FileOp::Created` (an append can create its note, and on an
-/// existing note `Created` only refreshes a listing), a rename reports
-/// `FileOp::Renamed`. Mirrors `ActionGroup::finish`: nothing unless the group
-/// is `Running`, and nothing from the first failure on.
+/// actions that succeeded, mapped from what core reports each one changed
+/// ([`ItemDone::effect`]); see [`effect_notices`]. A client step that saved
+/// a note reports it `FileOp::Created`. Mirrors `ActionGroup::finish`:
+/// nothing unless the group is `Running`, and nothing from the first failure
+/// on.
 pub fn action_notices(
     group: &ActionGroup,
     results: &[(usize, Result<ItemDone, String>)],
@@ -799,95 +798,51 @@ pub fn action_notices(
         let Some(item) = group.items.get(*index) else {
             continue;
         };
-        let action = match &item.action {
-            ItemAction::Vault(a) => a,
+        match &item.action {
+            ItemAction::Vault(_) => effect_notices(&done.effect, &mut notices),
             // A client step saved a note: the file list shows it.
             ItemAction::Client(_) => {
                 if let Some(path) = &done.saved {
                     notices.push(AppMessage::FileOp(FileOp::Created(path.clone())));
                 }
-                continue;
             }
-        };
-        match action {
-            VaultAction::CreateNote { path, .. } => {
+        }
+    }
+    notices
+}
+
+/// The messages the sibling flows send for each change core reports: a
+/// note rewritten in place reloads from disk (an open editor must not keep,
+/// and later save, the old text), a new note is `FileOp::Created`, and a note
+/// written that may be new (an append, a log or journal entry, a group page)
+/// gets both, since on an existing note `Created` only refreshes a listing.
+/// A move is `FileOp::Renamed`, so an open note follows its file. A change
+/// never names the vault root, whose `Created` would make the Files drawer
+/// jump to it.
+fn effect_notices(effect: &ActionEffect, notices: &mut Vec<AppMessage>) {
+    for change in &effect.changes {
+        match change {
+            NoteChange::Created(path) => {
                 notices.push(AppMessage::FileOp(FileOp::Created(path.clone())));
             }
-            VaultAction::AppendNote { path, .. } => {
+            NoteChange::Changed(path) => {
+                notices.push(AppMessage::NoteReloadFromDisk(path.clone()));
+            }
+            NoteChange::Written(path) => {
                 notices.push(AppMessage::NoteReloadFromDisk(path.clone()));
                 notices.push(AppMessage::FileOp(FileOp::Created(path.clone())));
             }
-            VaultAction::RenameNote { from, to } => {
+            NoteChange::Renamed { from, to } => {
                 notices.push(AppMessage::FileOp(FileOp::Renamed {
                     from: from.clone(),
                     to: to.clone(),
                 }));
             }
-            VaultAction::SetProperty { path, .. }
-            | VaultAction::AddToList { path, .. }
-            | VaultAction::RemoveProperty { path, .. }
-            | VaultAction::ReviseNote { path, .. }
-            | VaultAction::OverwriteNote { path, .. }
-            | VaultAction::CiteSource { page: path, .. } => {
-                notices.push(AppMessage::NoteReloadFromDisk(path.clone()));
-            }
-            VaultAction::DeleteNote { path, .. } => {
+            NoteChange::Deleted(path) => {
                 notices.push(AppMessage::FileOp(FileOp::Deleted(path.clone())));
-            }
-            // Like a log entry: the job names the journal entry in `saved`,
-            // and the append can create it.
-            VaultAction::JournalAppend { .. } => {
-                if let Some(entry) = &done.saved {
-                    notices.push(AppMessage::NoteReloadFromDisk(entry.clone()));
-                    notices.push(AppMessage::FileOp(FileOp::Created(entry.clone())));
-                }
-            }
-            // A log entry is an append to the log note, which the job names
-            // in `saved`. It can create the log, so the file list hears of it.
-            VaultAction::AddLogEntry { .. } => {
-                if let Some(log) = &done.saved {
-                    notices.push(AppMessage::NoteReloadFromDisk(log.clone()));
-                    notices.push(AppMessage::FileOp(FileOp::Created(log.clone())));
-                }
-            }
-            // A stamp rewrites only the frontmatter of sources: no file is
-            // added or moved, so the file list needs no notice. A `Created` of
-            // the vault root would make the Files drawer jump to the root.
-            VaultAction::StampSources => {}
-            // Each page that moved goes into its folder under the same name,
-            // and a split moves its old group page up one folder: a move is a
-            // rename, as for `RenameNote`, so an open note follows its file.
-            // The regroup writes each group page in place or creates it: a
-            // reload shows the new text of an open one, and a `Created`
-            // refreshes the listing of its folder (a folder the moves emptied
-            // is gone).
-            VaultAction::Regroup(plan) => {
-                for folder in &plan.folders {
-                    for from in &folder.pages {
-                        let to = regroup_target(&folder.folder, from);
-                        if !from.is_like(&to) {
-                            notices.push(AppMessage::FileOp(FileOp::Renamed {
-                                from: from.clone(),
-                                to,
-                            }));
-                        }
-                    }
-                    let group_page = group_page_path(&folder.folder);
-                    notices.push(AppMessage::NoteReloadFromDisk(group_page.clone()));
-                    notices.push(AppMessage::FileOp(FileOp::Created(group_page)));
-                }
-                if let Some(parent) = &plan.parent {
-                    let to = split_parent_target(&parent.group_page);
-                    notices.push(AppMessage::FileOp(FileOp::Renamed {
-                        from: parent.group_page.clone(),
-                        to: to.clone(),
-                    }));
-                    notices.push(AppMessage::NoteReloadFromDisk(to));
-                }
             }
         }
     }
-    notices
 }
 
 #[cfg(test)]
@@ -1026,6 +981,7 @@ mod tests {
         let done = ItemDone {
             saved: Some(saved),
             already: false,
+            ..Default::default()
         };
         thread.finish_actions(id, vec![(0, Ok(done))]);
         assert!(continue_ingest(
@@ -1279,6 +1235,7 @@ mod tests {
         let done = ItemDone {
             saved: Some(saved),
             already: false,
+            ..Default::default()
         };
         thread.finish_actions(id, vec![(0, Ok(done))]);
         assert!(matches!(
@@ -1346,6 +1303,7 @@ mod tests {
         let done = ItemDone {
             saved: Some(saved),
             already: false,
+            ..Default::default()
         };
         thread.finish_actions(id, vec![(0, Ok(done))]);
         assert!(!continue_ingest(&mut thread, None, Some(&vault), id, &tx));
@@ -1399,12 +1357,24 @@ mod tests {
         VaultPath::note_path_from(s)
     }
 
+    /// A vault item that ran and changed what `changes` says, as core
+    /// reports it.
+    fn did(changes: Vec<NoteChange>) -> Result<ItemDone, String> {
+        Ok(ItemDone {
+            effect: ActionEffect { changes },
+            ..Default::default()
+        })
+    }
+
     #[test]
     fn a_successful_append_reloads_its_note_and_reports_it_created() {
         let group = running_all(vec![append("a")]);
         let a = np("a");
         assert_eq!(
-            words(action_notices(&group, &[(0, Ok(ItemDone::default()))])),
+            words(action_notices(
+                &group,
+                &[(0, did(vec![NoteChange::Written(a.clone())]))]
+            )),
             vec![format!("reload {a}"), format!("created {a}")]
         );
     }
@@ -1433,8 +1403,19 @@ mod tests {
                 key: "k".into(),
             },
         ]);
-        let results: Vec<_> = (0..4).map(|i| (i, Ok(ItemDone::default()))).collect();
         let (c, old, new, s, r) = (np("c"), np("old"), np("new"), np("s"), np("r"));
+        let results = vec![
+            (0, did(vec![NoteChange::Created(c.clone())])),
+            (
+                1,
+                did(vec![NoteChange::Renamed {
+                    from: old.clone(),
+                    to: new.clone(),
+                }]),
+            ),
+            (2, did(vec![NoteChange::Changed(s.clone())])),
+            (3, did(vec![NoteChange::Changed(r.clone())])),
+        ];
         assert_eq!(
             words(action_notices(&group, &results)),
             vec![
@@ -1456,14 +1437,19 @@ mod tests {
             },
             Proposal::StampSources,
         ]);
-        let bees = np("wiki/bees");
+        let (bees, source) = (np("wiki/bees"), np("wiki/sources/s"));
         assert_eq!(
             words(action_notices(
                 &group,
-                &[(0, Ok(ItemDone::default())), (1, Ok(ItemDone::default()))]
+                &[
+                    (0, did(vec![NoteChange::Changed(bees.clone())])),
+                    // Core reports each source a stamp wrote as changed.
+                    (1, did(vec![NoteChange::Changed(source.clone())])),
+                ]
             )),
-            vec![format!("reload {bees}")],
-            "a stamp sends no notice: a Created of the root would jump the Files drawer"
+            vec![format!("reload {bees}"), format!("reload {source}")],
+            "a stamp reloads each source it wrote and never sends a Created of the root, \
+             which would jump the Files drawer"
         );
         // A failed stamp refreshes nothing.
         assert!(words(action_notices(&group, &[(1, Err("boom".into()))])).is_empty());
@@ -1484,7 +1470,19 @@ mod tests {
                 description: "s".into(),
             }),
         }]);
-        let got = words(action_notices(&group, &[(0, Ok(ItemDone::default()))]));
+        let effect = did(vec![
+            NoteChange::Renamed {
+                from: np("/wiki/hive"),
+                to: np("/wiki/bees/hive"),
+            },
+            NoteChange::Written(np("/wiki/bees/bees")),
+            NoteChange::Renamed {
+                from: np("/wiki/old/old"),
+                to: np("/wiki/old"),
+            },
+            NoteChange::Changed(np("/wiki/old")),
+        ]);
+        let got = words(action_notices(&group, &[(0, effect)]));
         assert_eq!(
             got,
             vec![
@@ -1493,6 +1491,40 @@ mod tests {
                 format!("created {}", np("/wiki/bees/bees")),
                 format!("renamed {} {}", np("/wiki/old/old"), np("/wiki/old")),
                 format!("reload {}", np("/wiki/old")),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_rename_reloads_the_notes_whose_links_it_rewrote() {
+        let vault = crate::test_support::temp_vault("ask_rename_links").await;
+        vault.create_note(&np("old"), "old\n").await.unwrap();
+        vault
+            .create_note(&np("linker"), "See [[old]].\n")
+            .await
+            .unwrap();
+        let mut group = ActionGroup::from_proposals(
+            vec![Proposal::RenameNote {
+                from: "old".into(),
+                to: "new".into(),
+            }],
+            0,
+        )
+        .unwrap();
+        let items = group.begin().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        crate::ask::jobs::run_actions(vault.clone(), 1, items, "kimun".into(), tx).await;
+        let Some(AppMessage::Ask(AskData::ActionsDone { results, .. })) = rx.recv().await else {
+            panic!("expected ActionsDone");
+        };
+        let got = words(action_notices(&group, &results));
+        assert_eq!(
+            got,
+            vec![
+                format!("renamed {} {}", np("old"), np("new")),
+                // The path as the index holds it; the editor matches it
+                // with `is_like`.
+                format!("reload {}", np("/linker")),
             ]
         );
     }
@@ -1560,6 +1592,7 @@ mod tests {
         let done = ItemDone {
             saved: Some(saved.clone()),
             already: false,
+            ..Default::default()
         };
         assert_eq!(
             words(action_notices(&group, &[(0, Ok(done))])),
@@ -1572,13 +1605,22 @@ mod tests {
     #[test]
     fn a_group_that_is_not_running_sends_nothing() {
         let group = ActionGroup::from_proposals(vec![append("a")], 0).unwrap();
-        assert!(action_notices(&group, &[(0, Ok(ItemDone::default()))]).is_empty());
+        let appended = did(vec![NoteChange::Written(np("a"))]);
+        assert!(action_notices(&group, &[(0, appended)]).is_empty());
     }
 
     #[test]
     fn notices_for_create_rename_revise_and_add() {
         let np = VaultPath::note_path_from;
-        let ok = [(0, Ok(ItemDone::default()))];
+        let created = [(0, did(vec![NoteChange::Created(np("a"))]))];
+        let renamed = [(
+            0,
+            did(vec![NoteChange::Renamed {
+                from: np("a"),
+                to: np("b"),
+            }]),
+        )];
+        let changed = [(0, did(vec![NoteChange::Changed(np("a"))]))];
         let group = running(Proposal::CreateNote {
             path: "a".into(),
             text: "t".into(),
@@ -1587,7 +1629,7 @@ mod tests {
             checked_for_duplicates: false,
         });
         assert_eq!(
-            words(action_notices(&group, &ok)),
+            words(action_notices(&group, &created)),
             [format!("created {}", np("a"))]
         );
         let group = running(Proposal::RenameNote {
@@ -1595,7 +1637,7 @@ mod tests {
             to: "b".into(),
         });
         assert_eq!(
-            words(action_notices(&group, &ok)),
+            words(action_notices(&group, &renamed)),
             [format!("renamed {} {}", np("a"), np("b"))]
         );
         let group = running(Proposal::ReviseNote {
@@ -1604,7 +1646,7 @@ mod tests {
             new: "y".into(),
         });
         assert_eq!(
-            words(action_notices(&group, &ok)),
+            words(action_notices(&group, &changed)),
             [format!("reload {}", np("a"))]
         );
         let group = running(Proposal::AddToList {
@@ -1613,7 +1655,7 @@ mod tests {
             item: "[[s]]".into(),
         });
         assert_eq!(
-            words(action_notices(&group, &ok)),
+            words(action_notices(&group, &changed)),
             [format!("reload {}", np("a"))]
         );
         assert!(action_notices(&group, &[(0, Err("boom".into()))]).is_empty());
@@ -1640,12 +1682,18 @@ mod tests {
         let logged = ItemDone {
             saved: Some(log.clone()),
             already: false,
+            effect: ActionEffect {
+                changes: vec![NoteChange::Written(log.clone())],
+            },
         };
         let memory = np("wiki/memory");
         assert_eq!(
             words(action_notices(
                 &group,
-                &[(0, Ok(ItemDone::default())), (1, Ok(logged))]
+                &[
+                    (0, did(vec![NoteChange::Changed(memory.clone())])),
+                    (1, Ok(logged))
+                ]
             )),
             vec![
                 format!("reload {memory}"),
@@ -1676,7 +1724,7 @@ mod tests {
     async fn actions_done_sends_the_reload_notice_and_finishes_the_group() {
         let (_stub, engine, vault, tx, mut rx) = setup(false).await;
         let (mut thread, id) = revise_group_thread();
-        let results = vec![(0, Ok(ItemDone::default()))];
+        let results = vec![(0, did(vec![NoteChange::Changed(np("a"))]))];
         let started = actions_done(
             &mut thread,
             Some(&engine),
@@ -1711,6 +1759,7 @@ mod tests {
         let done = ItemDone {
             saved: Some(saved.clone()),
             already: false,
+            ..Default::default()
         };
         let started = actions_done(
             &mut thread,

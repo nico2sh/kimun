@@ -9,7 +9,7 @@ use crate::nfs::{BackupLog, VaultPath};
 use crate::note::content_extractor::has_frontmatter_block;
 use crate::note::properties::{keys_match, NoteProperties};
 use crate::note::{rendered_span, FrontmatterFormat, PropertyInput, PropertyValue, RenderedMatch};
-use crate::{NoteVault, RegroupPlan, UndoRecord, Zone};
+use crate::{ActionEffect, AppliedAction, NoteChange, NoteVault, RegroupPlan, UndoRecord, Zone};
 
 /// One change to the vault that the user confirmed.
 #[derive(Debug, Clone, PartialEq)]
@@ -67,23 +67,27 @@ pub enum VaultAction {
     /// Add one entry to the wiki log under today's heading; see
     /// [`NoteVault::wiki_add_log_entry`].
     AddLogEntry { text: String },
-    /// Replace the whole text of a note. `expected_hash` is
-    /// [`note_text_hash`] of the text the model read: a note that changed
-    /// since is refused with [`VaultError::NoteChanged`]. Empty text, text
-    /// whose frontmatter does not parse, text with no frontmatter block for
-    /// a note that has one (it would drop the properties), and a wiki page
-    /// edited by hand ([`VaultError::HandEditedPage`]) are refused too.
+    /// Replace the whole text of a note. `expected_hash`, when given, is
+    /// [`note_text_hash`] of the text the caller read: a note that changed
+    /// since is refused with [`VaultError::NoteChanged`]. Ask always gives
+    /// it; the MCP server, which has no read step to pin, gives `None`, and
+    /// then only that check is skipped. Empty text, text whose frontmatter
+    /// does not parse, text with no frontmatter block for a note that has
+    /// one (it would drop the properties), a protected source, and a wiki
+    /// page edited by hand ([`VaultError::HandEditedPage`]) are refused
+    /// either way.
     OverwriteNote {
         path: VaultPath,
         text: String,
-        expected_hash: String,
+        expected_hash: Option<String>,
     },
     /// Delete a note, after a backup. `expected_hash` works as for
-    /// [`VaultAction::OverwriteNote`]. A wiki page edited by hand is
-    /// refused ([`VaultError::HandEditedPage`]).
+    /// [`VaultAction::OverwriteNote`], `None` included. A protected source
+    /// and a wiki page edited by hand ([`VaultError::HandEditedPage`]) are
+    /// refused either way.
     DeleteNote {
         path: VaultPath,
-        expected_hash: String,
+        expected_hash: Option<String>,
     },
     /// Append text to the journal entry of `date` (`YYYY-MM-DD`), or of
     /// today when `None`, creating it with a `# <date>` heading; see
@@ -209,8 +213,10 @@ impl NoteVault {
         actor: &str,
         now: DateTime<Utc>,
     ) -> Result<(), VaultError> {
-        let touched = self.apply_deferring_index_at(action, actor, now).await?;
-        self.refresh_after_action(&touched).await;
+        let applied = self
+            .apply_logged(action, actor, now, BackupLog::default())
+            .await?;
+        self.refresh_after_action(&applied.touched).await;
         Ok(())
     }
 
@@ -223,8 +229,10 @@ impl NoteVault {
         action: &VaultAction,
         actor: &str,
     ) -> Result<Vec<VaultPath>, VaultError> {
-        self.apply_deferring_index_at(action, actor, Utc::now())
-            .await
+        let applied = self
+            .apply_logged(action, actor, Utc::now(), BackupLog::default())
+            .await?;
+        Ok(applied.touched)
     }
 
     /// [`Self::apply_action_deferring_index`] that also adds what the action
@@ -234,15 +242,20 @@ impl NoteVault {
     /// A failed action still adds what it wrote before it failed. A stamp of
     /// the sources and a regroup are not recorded: they mark the record
     /// partial and run as usual.
+    ///
+    /// It gives the touched paths and what the action changed (its
+    /// [`ActionEffect`], which is separate from `rec`).
     pub async fn apply_action_recorded(
         &self,
         action: &VaultAction,
         actor: &str,
         rec: &mut UndoRecord,
-    ) -> Result<Vec<VaultPath>, VaultError> {
+    ) -> Result<AppliedAction, VaultError> {
         if matches!(action, VaultAction::StampSources | VaultAction::Regroup(_)) {
             rec.partial = true;
-            return self.apply_action_deferring_index(action, actor).await;
+            return self
+                .apply_logged(action, actor, Utc::now(), BackupLog::default())
+                .await;
         }
         let mut targets = action.touched().0;
         match action {
@@ -264,26 +277,45 @@ impl NoteVault {
             existed.push(self.exists(path).await);
         }
         let log = BackupLog::default();
-        let mut recorder = self.clone();
-        recorder.backup_log = Some(log.clone());
-        let result = recorder
-            .apply_deferring_index_at(action, actor, Utc::now())
+        let result = self
+            .apply_logged(action, actor, Utc::now(), log.clone())
             .await;
         self.record_step(rec, &targets, &existed, log.take()).await;
         result
     }
 
-    async fn apply_deferring_index_at(
+    /// The one path every `apply_action*` takes: runs `action` and stamps on
+    /// a handle that adds each backup to `log`, then gives the touched paths
+    /// and the effect. The effect is what the edit reported, then each
+    /// other note it backed up: a backup comes before every rewrite or
+    /// delete of an existing note, so these are the notes a rename rewrote
+    /// the links of, and any other note the action wrote in passing. Such a
+    /// note that is gone now was deleted.
+    async fn apply_logged(
         &self,
         action: &VaultAction,
         actor: &str,
         now: DateTime<Utc>,
-    ) -> Result<Vec<VaultPath>, VaultError> {
-        if self.run_action(action, actor, now).await? {
-            Ok(self.stamp_after_action(action, actor, now).await)
-        } else {
-            Ok(Vec::new())
+        log: BackupLog,
+    ) -> Result<AppliedAction, VaultError> {
+        let mut logged = self.clone();
+        logged.backup_log = Some(log.clone());
+        let Some(mut effect) = logged.run_action(action, actor, now).await? else {
+            return Ok(AppliedAction::default());
+        };
+        let touched = logged.stamp_after_action(action, actor, now).await;
+        for note in log.notes() {
+            if effect.names(&note) {
+                continue;
+            }
+            let change = if self.exists(&note).await {
+                NoteChange::Changed(note)
+            } else {
+                NoteChange::Deleted(note)
+            };
+            effect.push(change);
         }
+        Ok(AppliedAction { touched, effect })
     }
 
     /// Stamps after a successful `action` and gives the touched paths; see
@@ -338,18 +370,20 @@ impl NoteVault {
     }
 
     /// The edit behind [`Self::apply_action`], without the stamp and the
-    /// refresh. It gives false when the action left the vault as it was: an
-    /// item already in the list, or a source the page already cites. `now`
-    /// is the time of the run, the same as the `generated` stamp: a create
-    /// from a source records its local day.
+    /// refresh. It gives what the edit changed, or `None` when the action
+    /// left the vault as it was: an item already in the list, or a source
+    /// the page already cites. The notes an edit rewrites in passing (the
+    /// links a rename rewrites) come from the backups instead; see
+    /// [`Self::apply_logged`]. `now` is the time of the run, the same as the
+    /// `generated` stamp: a create from a source records its local day.
     async fn run_action(
         &self,
         action: &VaultAction,
         actor: &str,
         now: DateTime<Utc>,
-    ) -> Result<bool, VaultError> {
+    ) -> Result<Option<ActionEffect>, VaultError> {
         let vault = self.automated();
-        match action {
+        let change = match action {
             VaultAction::CreateNote { path, text, source } => {
                 vault.ensure_not_protected(path).await?;
                 // A model writes the text. An unquoted value with a colon
@@ -371,6 +405,7 @@ impl NoteVault {
                     _ => text.clone(),
                 };
                 vault.create_note(path, &text).await?;
+                NoteChange::Created(path.clone())
             }
             VaultAction::AppendNote { path, text } => {
                 // Stricter than append's own guard: a missing path in the
@@ -390,12 +425,17 @@ impl NoteVault {
                     )?;
                 }
                 vault.append_to_note(path, text, None).await?;
+                NoteChange::Written(path.clone())
             }
             VaultAction::RenameNote { from, to } => {
                 // `rename_note` guards only `from`; a move into the sources
                 // folder would create a new source.
                 vault.ensure_not_protected(to).await?;
                 vault.rename_note(from, to).await?;
+                NoteChange::Renamed {
+                    from: from.clone(),
+                    to: to.clone(),
+                }
             }
             VaultAction::SetProperty { path, key, value } => {
                 let input = PropertyInput::new(vec![value.clone()]);
@@ -403,10 +443,14 @@ impl NoteVault {
                 vault
                     .set_property_from_input(path, key, &input, format)
                     .await?;
+                NoteChange::Changed(path.clone())
             }
             VaultAction::AddToList { path, key, item } => {
                 let format = self.new_block_format(path).await;
-                return vault.add_to_list_property(path, key, item, format).await;
+                if !vault.add_to_list_property(path, key, item, format).await? {
+                    return Ok(None);
+                }
+                NoteChange::Changed(path.clone())
             }
             VaultAction::RemoveProperty { path, key } => {
                 if !vault.remove_property(path, key).await? {
@@ -415,6 +459,7 @@ impl NoteVault {
                         message: format!("{path} has no property '{key}'"),
                     });
                 }
+                NoteChange::Changed(path.clone())
             }
             VaultAction::ReviseNote { path, old, new } => {
                 vault.ensure_not_protected(path).await?;
@@ -453,18 +498,32 @@ impl NoteVault {
                     )?;
                 }
                 vault.replace_in_note(path, old, new, false, false).await?;
+                NoteChange::Changed(path.clone())
             }
             VaultAction::StampSources => {
-                vault.wiki_stamp().await?;
+                let report = vault.wiki_stamp().await?;
+                let changes = report.stamped.into_iter().map(NoteChange::Changed);
+                return Ok(Some(ActionEffect {
+                    changes: changes.collect(),
+                }));
             }
             VaultAction::Regroup(plan) => {
-                vault.regroup(plan, actor).await?;
+                return vault.regroup_at(plan, actor, now).await.map(Some);
             }
             VaultAction::CiteSource { page, source } => {
-                return vault.cite_source(page, source).await;
+                if !vault.cite_source(page, source).await? {
+                    return Ok(None);
+                }
+                NoteChange::Changed(page.clone())
             }
             VaultAction::AddLogEntry { text } => {
                 vault.wiki_add_log_entry(text).await?;
+                // The entry went in, so the declaration read; a read that
+                // fails now leaves the log to the backups.
+                match vault.wiki_declaration().await {
+                    Ok(Some(declaration)) => NoteChange::Written(declaration.log_path()),
+                    _ => return Ok(Some(ActionEffect::default())),
+                }
             }
             VaultAction::OverwriteNote {
                 path,
@@ -472,10 +531,10 @@ impl NoteVault {
                 expected_hash,
             } => {
                 vault.ensure_not_protected(path).await?;
-                // As the MCP overwrite: an empty text would wipe the note.
+                // An empty text would wipe the note.
                 if text.trim().is_empty() {
                     return Err(VaultError::InvalidInput(format!(
-                        "Refusing to overwrite {path} with empty text. Propose a delete to remove it."
+                        "Refusing to overwrite {path} with empty text: it would wipe the note. Delete the note to remove it."
                     )));
                 }
                 require_parsing_frontmatter(
@@ -485,16 +544,19 @@ impl NoteVault {
                 // The check and the write hold the note lock, so no other
                 // write of this app lands between them.
                 let _guard = vault.lock_note(path).await;
-                let old = vault.ensure_unchanged(path, expected_hash).await?;
+                let old = vault
+                    .text_if_unchanged(path, expected_hash.as_deref())
+                    .await?;
                 vault.ensure_not_hand_edited(path).await?;
                 // A model that drops the block would wipe the note's
                 // properties in passing.
                 if has_frontmatter_block(&old) && !has_frontmatter_block(text) {
                     return Err(VaultError::InvalidInput(format!(
-                        "Replacing all of {path} with text that has no properties block would remove its properties. Use revise_note or set_property instead."
+                        "Replacing all of {path} with text that has no properties block would remove its properties. Keep the properties block in the new text, or edit the note in place instead."
                     )));
                 }
                 vault.save_note_unlocked(path, text).await?;
+                NoteChange::Changed(path.clone())
             }
             VaultAction::DeleteNote {
                 path,
@@ -503,10 +565,13 @@ impl NoteVault {
                 vault.ensure_not_protected(path).await?;
                 // `delete_note` takes the note lock itself, so the check
                 // runs just before it, outside the lock.
-                vault.ensure_unchanged(path, expected_hash).await?;
+                vault
+                    .text_if_unchanged(path, expected_hash.as_deref())
+                    .await?;
                 // The user's page: only the user deletes it, in the editor.
                 vault.ensure_not_hand_edited(path).await?;
                 vault.delete_note(path).await?;
+                NoteChange::Deleted(path.clone())
             }
             VaultAction::JournalAppend { date, text } => {
                 let (date, entry) = vault.journal_entry_path(date.as_deref())?;
@@ -514,24 +579,28 @@ impl NoteVault {
                 vault
                     .append_to_note(&entry, text, Some(format!("# {date}\n\n")))
                     .await?;
+                NoteChange::Written(entry)
             }
-        }
-        Ok(true)
+        };
+        Ok(Some(ActionEffect {
+            changes: vec![change],
+        }))
     }
 
-    /// Refuses with [`VaultError::NoteChanged`] when the text of `path` no
-    /// longer has the hash `expected` (see [`note_text_hash`]). Gives the
-    /// text otherwise.
-    async fn ensure_unchanged(
+    /// The text of `path`. With an `expected` hash (see [`note_text_hash`]),
+    /// refuses with [`VaultError::NoteChanged`] when the text no longer has
+    /// it. With `None`, gives the text unchecked.
+    async fn text_if_unchanged(
         &self,
         path: &VaultPath,
-        expected: &str,
+        expected: Option<&str>,
     ) -> Result<String, VaultError> {
         let text = self.get_note_text(path).await?;
-        if note_text_hash(&text).eq_ignore_ascii_case(expected.trim()) {
-            Ok(text)
-        } else {
-            Err(VaultError::NoteChanged { path: path.clone() })
+        match expected {
+            Some(expected) if !note_text_hash(&text).eq_ignore_ascii_case(expected.trim()) => {
+                Err(VaultError::NoteChanged { path: path.clone() })
+            }
+            _ => Ok(text),
         }
     }
 }

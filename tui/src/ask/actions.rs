@@ -142,6 +142,9 @@ pub struct ItemDone {
     pub saved: Option<VaultPath>,
     /// The page was already saved: nothing was fetched.
     pub already: bool,
+    /// What a vault action changed, as core reports it. Empty for a client
+    /// step.
+    pub effect: kimun_core::ActionEffect,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -397,10 +400,12 @@ fn to_vault_action(p: Proposal) -> Option<VaultAction> {
             if text.trim().is_empty() {
                 return None;
             }
+            // Ask always pins the read: the tool layer refuses a proposal
+            // with no hash.
             VaultAction::OverwriteNote {
                 path: path(&p)?,
                 text,
-                expected_hash,
+                expected_hash: Some(expected_hash),
             }
         }
         Proposal::DeleteNote {
@@ -408,7 +413,7 @@ fn to_vault_action(p: Proposal) -> Option<VaultAction> {
             expected_hash,
         } => VaultAction::DeleteNote {
             path: path(&p)?,
-            expected_hash,
+            expected_hash: Some(expected_hash),
         },
         Proposal::JournalAppend { date, text } => {
             if text.trim().is_empty() {
@@ -2441,6 +2446,7 @@ mod tests {
         let done = ItemDone {
             saved: Some(note("sources/a")),
             already: true,
+            ..Default::default()
         };
         g.finish(vec![(0, Ok(done))]);
         assert_eq!(g.items[0].state, ItemState::DoneAlready);

@@ -14,7 +14,7 @@ use color_eyre::eyre::{Result, eyre};
 use kimun_core::note::{
     ContentChunk, FrontmatterFormat, NoteMetadata, PropertyInput, PropertyKind,
 };
-use kimun_core::{NoteVault, nfs::VaultPath};
+use kimun_core::{NoteVault, VaultAction, Zone, error::VaultError, nfs::VaultPath};
 use rmcp::{
     ErrorData as McpError, RoleServer, ServerHandler, ServiceExt,
     handler::server::{
@@ -404,6 +404,20 @@ impl KimunHandler {
         }
     }
 
+    /// Runs `action` through core's apply as actor `mcp`, so the MCP write
+    /// tools share Ask's data guards (protected sources, hand-edited pages,
+    /// frontmatter checks), its backups and its `generated` stamp. Then
+    /// refreshes the wiki index once for the paths the action touched. The
+    /// caller maps the error, as a rename keeps its own message.
+    async fn apply(&self, action: VaultAction) -> Result<(), VaultError> {
+        let touched = self
+            .vault
+            .apply_action_deferring_index(&action, "mcp")
+            .await?;
+        self.after_write(&touched).await;
+        Ok(())
+    }
+
     #[tool(
         description = "Set up a wiki in this vault: the declaration file, the sources folder (inside the wiki folder), the wiki folder, and the schema and log notes. Call it first, before the other wiki tools. Anything that already exists is kept, so a second call changes nothing. Optional: sources and wiki name the two folders (defaults: /wiki/sources and /wiki).",
         annotations(destructive_hint = false)
@@ -511,18 +525,29 @@ impl KimunHandler {
         Parameters(p): Parameters<CreateNoteParams>,
     ) -> Result<CallToolResult, McpError> {
         let vault_path = Self::resolve_path(&p.path);
-        match self
-            .vault
-            .create_note(&vault_path, without_source_hash(&p.content))
-            .await
-        {
-            Ok(_) => {
+        let content = without_source_hash(&p.content);
+        // Saving pasted text as a new source is how the wiki skill ingests
+        // it, and core's apply refuses every path in the sources folder.
+        // The plain create still refuses a source that exists.
+        let created = if matches!(self.vault.zone_of(&vault_path).await, Ok(Zone::Sources)) {
+            let created = self.vault.create_note(&vault_path, content).await;
+            if created.is_ok() {
                 self.after_write(std::slice::from_ref(&vault_path)).await;
-                Ok(CallToolResult::success(vec![Content::text(format!(
-                    "Note created: {}",
-                    vault_path
-                ))]))
             }
+            created.map(|_| ())
+        } else {
+            self.apply(VaultAction::CreateNote {
+                path: vault_path.clone(),
+                text: content.to_string(),
+                source: None,
+            })
+            .await
+        };
+        match created {
+            Ok(()) => Ok(CallToolResult::success(vec![Content::text(format!(
+                "Note created: {}",
+                vault_path
+            ))])),
             Err(e) => vault_err(e),
         }
     }
@@ -533,14 +558,13 @@ impl KimunHandler {
         Parameters(p): Parameters<AppendNoteParams>,
     ) -> Result<CallToolResult, McpError> {
         let vault_path = Self::resolve_path(&p.path);
-        if let Err(e) = self
-            .vault
-            .append_to_note(&vault_path, without_source_hash(&p.content), None)
-            .await
-        {
+        let action = VaultAction::AppendNote {
+            path: vault_path.clone(),
+            text: without_source_hash(&p.content).to_string(),
+        };
+        if let Err(e) = self.apply(action).await {
             return vault_err(e);
         }
-        self.after_write(std::slice::from_ref(&vault_path)).await;
         Ok(CallToolResult::success(vec![Content::text(format!(
             "Note saved: {}",
             vault_path
@@ -556,20 +580,18 @@ impl KimunHandler {
         Parameters(p): Parameters<OverwriteNoteParams>,
     ) -> Result<CallToolResult, McpError> {
         let vault_path = Self::resolve_path(&p.path);
-        let content = without_source_hash(&p.content);
-        if content.is_empty() {
-            return Ok(CallToolResult::error(vec![Content::text(
-                "Refusing to overwrite with empty content (this would wipe the note); pass content, or use delete_note to remove it",
-            )]));
-        }
-        match self.vault.save_note(&vault_path, content).await {
-            Ok(_) => {
-                self.after_write(std::slice::from_ref(&vault_path)).await;
-                Ok(CallToolResult::success(vec![Content::text(format!(
-                    "Note saved: {}",
-                    vault_path
-                ))]))
-            }
+        // No hash: MCP has no read step to pin (ADR 0067). Core still
+        // refuses empty text and every other unsafe overwrite.
+        let action = VaultAction::OverwriteNote {
+            path: vault_path.clone(),
+            text: without_source_hash(&p.content).to_string(),
+            expected_hash: None,
+        };
+        match self.apply(action).await {
+            Ok(()) => Ok(CallToolResult::success(vec![Content::text(format!(
+                "Note saved: {}",
+                vault_path
+            ))])),
             Err(e) => vault_err(e),
         }
     }
@@ -625,14 +647,15 @@ impl KimunHandler {
         Parameters(p): Parameters<DeleteNoteParams>,
     ) -> Result<CallToolResult, McpError> {
         let vault_path = Self::resolve_path(&p.path);
-        match self.vault.delete_note(&vault_path).await {
-            Ok(()) => {
-                self.after_write(std::slice::from_ref(&vault_path)).await;
-                Ok(CallToolResult::success(vec![Content::text(format!(
-                    "Note deleted: {}",
-                    vault_path
-                ))]))
-            }
+        let action = VaultAction::DeleteNote {
+            path: vault_path.clone(),
+            expected_hash: None,
+        };
+        match self.apply(action).await {
+            Ok(()) => Ok(CallToolResult::success(vec![Content::text(format!(
+                "Note deleted: {}",
+                vault_path
+            ))])),
             Err(e) => vault_err(e),
         }
     }
@@ -968,25 +991,19 @@ impl KimunHandler {
         Parameters(p): Parameters<JournalParams>,
     ) -> Result<CallToolResult, McpError> {
         // Both today and a specific date resolve to journal/<date> (core's
-        // rule, shared with Ask's journal append); append under the per-note
-        // lock so concurrent journal writes can't lose an entry.
-        let (date_str, vault_path) = match self.vault.journal_entry_path(p.date.as_deref()) {
-            Ok(found) => found,
+        // rule, shared with Ask's journal append). The path is resolved here
+        // for the reply, and a bad date keeps its own message.
+        let vault_path = match self.vault.journal_entry_path(p.date.as_deref()) {
+            Ok((_, path)) => path,
             Err(e) => return Ok(CallToolResult::error(vec![Content::text(e.to_string())])),
         };
-        if let Err(e) = self
-            .vault
-            .append_to_note(
-                &vault_path,
-                without_source_hash(&p.text),
-                Some(format!("# {}\n\n", date_str)),
-            )
-            .await
-        {
+        let action = VaultAction::JournalAppend {
+            date: p.date.clone(),
+            text: without_source_hash(&p.text).to_string(),
+        };
+        if let Err(e) = self.apply(action).await {
             return vault_err(e);
         }
-        self.after_write(std::slice::from_ref(&vault_path)).await;
-
         Ok(CallToolResult::success(vec![Content::text(format!(
             "Note saved: {}",
             vault_path
@@ -1122,14 +1139,15 @@ impl KimunHandler {
             .append(&VaultPath::note_path_from(&p.new_name))
             .absolute();
 
-        match self.vault.rename_note(&from, &to).await {
-            Ok(()) => {
-                self.after_write(&[from.clone(), to.clone()]).await;
-                Ok(CallToolResult::success(vec![Content::text(format!(
-                    "Note renamed: {} → {}",
-                    from, to
-                ))]))
-            }
+        let action = VaultAction::RenameNote {
+            from: from.clone(),
+            to: to.clone(),
+        };
+        match self.apply(action).await {
+            Ok(()) => Ok(CallToolResult::success(vec![Content::text(format!(
+                "Note renamed: {} → {}",
+                from, to
+            ))])),
             Err(e) => rename_err(e, &from, &to),
         }
     }
@@ -1144,14 +1162,15 @@ impl KimunHandler {
         let from = Self::resolve_path(&p.path);
         let to = Self::resolve_path(&p.new_path);
 
-        match self.vault.rename_note(&from, &to).await {
-            Ok(()) => {
-                self.after_write(&[from.clone(), to.clone()]).await;
-                Ok(CallToolResult::success(vec![Content::text(format!(
-                    "Note moved: {} → {}",
-                    from, to
-                ))]))
-            }
+        let action = VaultAction::RenameNote {
+            from: from.clone(),
+            to: to.clone(),
+        };
+        match self.apply(action).await {
+            Ok(()) => Ok(CallToolResult::success(vec![Content::text(format!(
+                "Note moved: {} → {}",
+                from, to
+            ))])),
             Err(e) => rename_err(e, &from, &to),
         }
     }
@@ -1556,6 +1575,240 @@ mod tests {
             .unwrap();
         assert!(!is_success(&result));
         assert!(result_text(&result).contains("Note not found or destination already exists"));
+    }
+
+    // ---- writes go through core's apply, as actor `mcp` ----
+
+    /// A handler over a declared wiki with backups and source protection
+    /// both off in the vault's own configuration: the MCP write tools turn
+    /// them on for themselves.
+    async fn make_unguarded_wiki_handler() -> (KimunHandler, TempDir) {
+        let dir = TempDir::new().unwrap();
+        let vault = NoteVault::new(
+            VaultConfig::new(crate::test_support::sys(dir.path()))
+                .with_backup(false)
+                .with_protected_sources(false),
+        )
+        .await
+        .unwrap();
+        vault.validate_and_init().await.unwrap();
+        vault
+            .wiki_init(kimun_core::WikiInitOptions::default())
+            .await
+            .unwrap();
+        (KimunHandler::new(vault), dir)
+    }
+
+    fn backup_count(dir: &TempDir) -> usize {
+        let mut count = 0;
+        let mut stack = vec![dir.path().join(".kimun").join("backups")];
+        while let Some(d) = stack.pop() {
+            let Ok(read) = std::fs::read_dir(&d) else {
+                continue;
+            };
+            for e in read.flatten() {
+                if e.path().is_dir() {
+                    stack.push(e.path());
+                } else {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    async fn text_of(handler: &KimunHandler, path: &str) -> String {
+        handler
+            .vault
+            .get_note_text(&VaultPath::note_path_from(path))
+            .await
+            .unwrap()
+    }
+
+    async fn overwrite(handler: &KimunHandler, path: &str, content: &str) -> CallToolResult {
+        handler
+            .overwrite_note(Parameters(OverwriteNoteParams {
+                path: path.to_string(),
+                content: content.to_string(),
+            }))
+            .await
+            .expect("a refusal is a tool error, not a protocol error")
+    }
+
+    async fn delete(handler: &KimunHandler, path: &str) -> CallToolResult {
+        handler
+            .delete_note(Parameters(DeleteNoteParams {
+                path: path.to_string(),
+            }))
+            .await
+            .expect("a refusal is a tool error, not a protocol error")
+    }
+
+    #[tokio::test]
+    async fn overwrite_of_a_hand_edited_wiki_page_is_refused() {
+        let (handler, _dir) = make_unguarded_wiki_handler().await;
+        let page = VaultPath::note_path_from("/wiki/a");
+        handler
+            .vault
+            .create_note(&page, "---\ntype: Topic\n---\n# A\n")
+            .await
+            .unwrap();
+        // An automated write stamps the page with the hash of its body.
+        handler
+            .vault
+            .apply_action(
+                &kimun_core::VaultAction::SetProperty {
+                    path: page.clone(),
+                    key: "status".into(),
+                    value: "draft".into(),
+                },
+                "kimun",
+            )
+            .await
+            .unwrap();
+        let edited = format!("{}Added by hand.\n", text_of(&handler, "/wiki/a").await);
+        handler.vault.save_note(&page, &edited).await.unwrap();
+
+        let result = overwrite(&handler, "/wiki/a", "---\ntype: Topic\n---\n# A\nNew\n").await;
+        assert!(!is_success(&result));
+        assert!(
+            result_text(&result).contains("edited by hand"),
+            "{}",
+            result_text(&result)
+        );
+        assert_eq!(text_of(&handler, "/wiki/a").await, edited);
+    }
+
+    #[tokio::test]
+    async fn overwrite_that_drops_the_properties_block_is_refused() {
+        let (handler, _dir) = make_unguarded_wiki_handler().await;
+        let old = "---\nstatus: draft\n---\nBody\n";
+        note_with(&handler, "n", old).await;
+        let result = overwrite(&handler, "n", "New body\n").await;
+        assert!(!is_success(&result));
+        assert!(
+            result_text(&result).contains("remove its properties"),
+            "{}",
+            result_text(&result)
+        );
+        assert_eq!(text_of(&handler, "n").await, old);
+    }
+
+    #[tokio::test]
+    async fn overwrite_with_whitespace_only_content_is_refused() {
+        let (handler, _dir) = make_unguarded_wiki_handler().await;
+        note_with(&handler, "n", "keep\n").await;
+        let result = overwrite(&handler, "n", "  \n\t\n").await;
+        assert!(!is_success(&result));
+        assert!(
+            result_text(&result).contains("Refusing to overwrite"),
+            "{}",
+            result_text(&result)
+        );
+        assert_eq!(text_of(&handler, "n").await, "keep\n");
+    }
+
+    #[tokio::test]
+    async fn delete_of_a_protected_source_is_refused_and_a_normal_delete_backs_up() {
+        let (handler, dir) = make_unguarded_wiki_handler().await;
+        note_with(&handler, "/wiki/sources/s", "# S\n\nraw\n").await;
+        let result = delete(&handler, "/wiki/sources/s").await;
+        assert!(!is_success(&result));
+        assert!(
+            result_text(&result).contains(".kimun/wiki.toml"),
+            "{}",
+            result_text(&result)
+        );
+        assert!(
+            handler
+                .vault
+                .exists(&VaultPath::note_path_from("/wiki/sources/s"))
+                .await
+        );
+
+        note_with(&handler, "n", "bye\n").await;
+        let result = delete(&handler, "n").await;
+        assert!(is_success(&result), "{}", result_text(&result));
+        assert!(result_text(&result).contains("Note deleted: "));
+        assert_eq!(backup_count(&dir), 1);
+    }
+
+    #[tokio::test]
+    async fn overwrite_and_delete_need_no_hash_even_after_an_outside_edit() {
+        let (handler, dir) = make_unguarded_wiki_handler().await;
+        note_with(&handler, "n", "as read\n").await;
+        handler
+            .vault
+            .save_note(&VaultPath::note_path_from("n"), "edited since\n")
+            .await
+            .unwrap();
+        let result = overwrite(&handler, "n", "new\n").await;
+        assert!(is_success(&result), "{}", result_text(&result));
+        assert!(result_text(&result).contains("Note saved: "));
+        assert_eq!(text_of(&handler, "n").await, "new\n");
+        let result = delete(&handler, "n").await;
+        assert!(is_success(&result), "{}", result_text(&result));
+        assert_eq!(backup_count(&dir), 2, "the overwrite and the delete");
+    }
+
+    #[tokio::test]
+    async fn overwrite_and_delete_of_a_missing_note_say_not_found() {
+        let (handler, _dir) = make_unguarded_wiki_handler().await;
+        for result in [
+            overwrite(&handler, "ghost", "text\n").await,
+            delete(&handler, "ghost").await,
+        ] {
+            assert!(!is_success(&result));
+            assert!(
+                result_text(&result).contains("not found"),
+                "{}",
+                result_text(&result)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn create_note_still_saves_a_new_source() {
+        // The wiki skill saves pasted text as a source with create_note.
+        let (handler, _dir) = make_protected_handler().await;
+        let result = handler
+            .create_note(Parameters(CreateNoteParams {
+                path: "/wiki/sources/pasted".to_string(),
+                content: "# Pasted\n\nraw text".to_string(),
+            }))
+            .await
+            .unwrap();
+        assert!(is_success(&result), "{}", result_text(&result));
+        assert!(result_text(&result).contains("Note created: "));
+        assert_eq!(
+            text_of(&handler, "/wiki/sources/pasted").await,
+            "# Pasted\n\nraw text"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wiki_page_written_by_mcp_gets_the_generated_stamp() {
+        let (handler, _dir) = make_unguarded_wiki_handler().await;
+        let result = handler
+            .create_note(Parameters(CreateNoteParams {
+                path: "/wiki/topic".to_string(),
+                content: "---\ntype: Topic\n---\n# Topic\n".to_string(),
+            }))
+            .await
+            .unwrap();
+        assert!(is_success(&result), "{}", result_text(&result));
+        let text = text_of(&handler, "/wiki/topic").await;
+        assert!(text.contains("generated:"), "{text}");
+        assert!(text.contains(r#"by: "mcp""#), "{text}");
+        // A note outside the wiki gets no stamp.
+        handler
+            .create_note(Parameters(CreateNoteParams {
+                path: "/notes/plain".to_string(),
+                content: "# Plain\n".to_string(),
+            }))
+            .await
+            .unwrap();
+        assert_eq!(text_of(&handler, "/notes/plain").await, "# Plain\n");
     }
 
     async fn set_prop(

@@ -17,7 +17,9 @@ use crate::note_rename::NoteRename;
 use crate::vault_wiki_index::{entry as index_entry, one_line};
 use crate::wiki::{cut_text, group_page_path, is_group_page, regroup_target, split_parent_target};
 use crate::wiki_okf::{generated_node, okf_link_path, page_title};
-use crate::{LinkResolution, NoteVault, ResultType, VaultBrowseOptionsBuilder};
+use crate::{
+    ActionEffect, LinkResolution, NoteChange, NoteVault, ResultType, VaultBrowseOptionsBuilder,
+};
 
 /// One folder of a regroup: a direct child of the wiki folder, the
 /// description of its group page, and the pages that move into it.
@@ -196,23 +198,32 @@ impl NoteVault {
     /// stays), the plan's `description`, and a `generated` map by `actor`
     /// at the current time. It links each page with a Markdown link.
     pub async fn regroup(&self, plan: &RegroupPlan, actor: &str) -> Result<(), VaultError> {
-        self.regroup_at(plan, actor, Utc::now()).await
+        self.regroup_at(plan, actor, Utc::now()).await.map(|_| ())
     }
 
     /// [`Self::regroup`] with `generated.at` set to `now`, so a test can run
-    /// a plan twice and compare the texts.
+    /// a plan twice and compare the texts. It gives what it did, in order:
+    /// each page it moved and the old group page of a split as a rename,
+    /// each group page it wrote, and the parent page it wrote. The notes the
+    /// moves rewrote the links of are not in it; see
+    /// [`Self::apply_action_recorded`].
     pub(crate) async fn regroup_at(
         &self,
         plan: &RegroupPlan,
         actor: &str,
         now: DateTime<Utc>,
-    ) -> Result<(), VaultError> {
+    ) -> Result<ActionEffect, VaultError> {
         let vault = self.automated();
         let checked = vault.check_regroup(plan).await?;
         let generated = generated_node(actor, now);
+        let mut effect = ActionEffect::default();
 
         for m in &checked.moves {
             vault.rename_note(&m.from, &m.to).await?;
+            effect.push(NoteChange::Renamed {
+                from: m.from.clone(),
+                to: m.to.clone(),
+            });
         }
         for group in &checked.groups {
             vault
@@ -224,10 +235,15 @@ impl NoteVault {
                     &generated,
                 )
                 .await?;
+            effect.push(NoteChange::Written(group.group_page.clone()));
         }
         if let Some(parent) = &checked.parent {
             if let Some(from) = &parent.from {
                 vault.rename_note(from, &parent.to).await?;
+                effect.push(NoteChange::Renamed {
+                    from: from.clone(),
+                    to: parent.to.clone(),
+                });
             }
             let group_pages: Vec<VaultPath> = checked
                 .groups
@@ -244,6 +260,8 @@ impl NoteVault {
                     &generated,
                 )
                 .await?;
+            // In place: the move above, or an earlier run, put it there.
+            effect.push(NoteChange::Changed(parent.to.clone()));
         }
         // Before the folders go: the index rewrite deletes the `index.md` of
         // each folder with no page left, so it does not keep the folder.
@@ -251,7 +269,7 @@ impl NoteVault {
         for folder in &checked.vacated {
             vault.remove_if_empty(folder).await?;
         }
-        Ok(())
+        Ok(effect)
     }
 
     /// Checks the whole plan against the vault and resolves its paths.

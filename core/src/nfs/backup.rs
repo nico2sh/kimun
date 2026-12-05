@@ -16,7 +16,8 @@ pub struct BackupRef {
 /// Collects the reference of every backup written through the vault handles
 /// that carry it (see `NoteVault::apply_action_recorded`), so a group of Ask
 /// actions knows the pre-image of each note it changed, including the notes a
-/// rename rewrote. Clones share one list.
+/// rename rewrote, and each action's effect lists those notes. Clones share
+/// one list.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct BackupLog(std::sync::Arc<std::sync::Mutex<Vec<BackupRef>>>);
 
@@ -29,6 +30,16 @@ impl BackupLog {
                 .expect("backup log poisoned")
                 .push(backup.clone());
         }
+    }
+
+    /// The notes backed up so far, oldest first, leaving the list as it is.
+    pub(crate) fn notes(&self) -> Vec<VaultPath> {
+        self.0
+            .lock()
+            .expect("backup log poisoned")
+            .iter()
+            .map(|b| b.note.clone())
+            .collect()
     }
 
     /// Empties the list and gives what it held, oldest first.

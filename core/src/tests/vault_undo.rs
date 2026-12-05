@@ -325,7 +325,7 @@ async fn undo_of_an_overwrite_puts_the_old_text_back() {
         &[VaultAction::OverwriteNote {
             path: a.clone(),
             text: "new text\n".into(),
-            expected_hash: crate::note_text_hash("old text\n"),
+            expected_hash: Some(crate::note_text_hash("old text\n")),
         }],
     )
     .await;
@@ -350,7 +350,7 @@ async fn undo_of_a_delete_brings_the_note_back_from_its_backup() {
         &vault,
         &[VaultAction::DeleteNote {
             path: a.clone(),
-            expected_hash: crate::note_text_hash("keep me\n"),
+            expected_hash: Some(crate::note_text_hash("keep me\n")),
         }],
     )
     .await;

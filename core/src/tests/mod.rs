@@ -1,5 +1,6 @@
 //! Tests of the vault API in `lib.rs`, grouped by what they cover.
 
+mod action_effect;
 mod clip_note;
 mod crlf_index;
 mod extract;
