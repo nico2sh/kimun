@@ -550,6 +550,22 @@ _Avoid_: proposed action (that kind comes from the model and runs through core),
 The ordered list of **Proposed actions** that one **Turn**'s answer carries, shown as one card under the answer. It holds at most 15 items, and each item has a tick. Confirm runs the ticked items in order and stops at the first failure. The **Agent** drops the items over the limit and the items that touch the sources folder, and reports the count (`proposals_dropped`). The app adds each item whose path does not parse to that count. The app asks for a group with the `allow_actions` field of the agent's input, and the model fills it with the agent's tool `propose_action`.
 _Avoid_: batch (it suggests all-or-nothing, but a group stops at the first failure and keeps what ran), plan.
 
+**Zone**:
+The part of the **Vault** that a change lands in: sources, wiki, or the general vault. Sources are read-only. The wiki belongs to the AI. The rest belongs to the user. Every **Proposed action** names the zone of its target. Ask writes to the wiki only for an ingest, a lint, or an answer that the user files there, and everything else goes to the general vault. When the zone is unclear, Ask picks one and the user can switch it before confirming.
+_Avoid_: area, scope (collides with the scope of a search), section.
+
+**Hand-edited page**:
+A wiki page that the user changed after the AI wrote it. Ask treats it as the user's page. It proposes small revisions to it and never regenerates the page as a whole.
+_Avoid_: dirty page, modified page.
+
+**Group undo**:
+The one action that reverses the last confirmed **Action group**. It restores each note that the group changed, removes each note that the group created, and skips any note that the user edited after the group ran. It lists the skipped notes.
+_Avoid_: rollback, revert (the user sees "undo"), batch undo (**Action group** is the term, not batch).
+
+**Task mode**:
+A kind of **Turn** for a long job, such as tidying many notes. It has higher limits than a chat turn. It shows an estimated cost, and the user approves it before it starts. Every change inside it still needs the confirm step.
+_Avoid_: agent mode, background job (Ask runs only when the user sends a message).
+
 **Wiki declaration**:
 The optional file `.kimun/wiki.toml` that marks a **Vault** as an LLM-kept wiki. It names the folder of sources and the folder of wiki pages. It lists the properties that a wiki page requires. It gives the path of the **Wiki schema note**. It holds machine rules only and has a strict format. A vault with no declaration behaves as it does without the feature. It is hidden like the other per-vault files in `.kimun/`, so it never appears as a note.
 _Avoid_: wiki configuration (the file is not app configuration, because it travels with the notes), schema (that names the prose note).

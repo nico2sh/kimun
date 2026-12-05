@@ -135,3 +135,7 @@ A large wiki needs its pages moved into subfolders (ADR 0068, amendment of 2026-
 3. **One confirmation.** Confirm runs every move through the rename of core, with its link rewrites and backups. It creates a group page for each new folder. In a split, the old group page moves to the top of the wiki with a new summary, and the empty folder is removed. The refusal inside the sources folder still applies.
 4. **The catalogue tool.** The app sends the catalogue with the vault context, once for each thread. The server offers it only through a `wiki_catalogue` tool and never puts it in the prompt. The first search of Ask does not change.
 5. **The ingest prompt.** It no longer asks the model to add a page to an index. It asks for a `summary` that names what the page covers.
+
+## Amendment, 2026-12-05: delete, overwrite, and pasted text
+
+ADR 0073 replaces decision 4. Ask can now propose overwrite, replace, delete, and journal append. All of them need the confirm step, and a delete needs its own confirmation. Pasted text is no longer dropped as a source. It is part of a normal request, such as "create a note summarizing this". See `design/adr/0073-ask-is-a-harness-that-proposes-every-change-and-can-undo-a-group.md`.
