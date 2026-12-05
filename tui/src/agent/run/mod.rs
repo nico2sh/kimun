@@ -17,13 +17,13 @@ use serde_json::json;
 
 use super::catalogue::{CATALOGUE_TOOL, Catalogue};
 use super::citations;
-use super::context::{IngestSource, LintReport, VaultContext, group_thousands};
+use super::context::{VaultContext, group_thousands};
 use super::llm::{
     CUT_CALL_ERROR, ChatMessage, LlmClient, LlmError, ModelReply, ModelToolCall, ToolSpec, Usage,
 };
 use super::prompt::{
-    FirstSearch, PromptParts, fallback_message, fallback_system, first_message, results_block,
-    system_prompt_for, task_note,
+    AskKind, FirstSearch, PromptParts, fallback_message, fallback_system, first_message,
+    results_block, system_prompt_for, task_note,
 };
 use super::proposal::{self, Proposal};
 use super::sources::AgentSource;
@@ -236,10 +236,9 @@ pub struct AskInput<'a> {
     pub vault_context: Option<&'a VaultContext>,
     /// The model may call `propose_action`.
     pub allow_actions: bool,
-    /// The result of a lint run. Capped again here.
-    pub lint: Option<&'a LintReport>,
-    /// The source of an ingest run. Capped again here.
-    pub ingest: Option<&'a IngestSource>,
+    /// A question, or a lint or ingest run with its report or source. The
+    /// report and the source are capped again here.
+    pub kind: AskKind<'a>,
     /// `None` reads the switch in `.kimun/retrieval.toml`; `Some(false)`
     /// offers no `write_card` whatever the file says (an evaluation run must
     /// not write into the vault under test).
@@ -445,8 +444,7 @@ pub async fn run(
         model,
         vault_context,
         allow_actions,
-        lint,
-        ingest,
+        kind,
         write_cards: write_cards_override,
         prior_results,
         limits,
@@ -465,9 +463,14 @@ pub async fn run(
     let mut usage = Usage::default();
 
     // Cap again: the sizes of the input are not trusted.
-    let lint = lint.map(|l| l.clone().capped());
-    let ingest = ingest.map(|i| i.clone().capped());
-    let (vault_context, catalogue) = prompt_context(vault_context, lint.is_some());
+    let (mut capped_lint, mut capped_ingest) = (None, None);
+    let kind = match kind {
+        AskKind::Question => AskKind::Question,
+        AskKind::Lint(l) => AskKind::Lint(capped_lint.insert(l.clone().capped())),
+        AskKind::Ingest(i) => AskKind::Ingest(capped_ingest.insert(i.clone().capped())),
+    };
+    let linting = matches!(kind, AskKind::Lint(_));
+    let (vault_context, catalogue) = prompt_context(vault_context, linting);
     // An empty context adds no block.
     let vault_context = vault_context.as_ref().filter(|c| !c.is_empty());
     let write_cards = write_cards_override != Some(false) && write_cards_on(vault).await;
@@ -476,8 +479,7 @@ pub async fn run(
         vault_context,
         allow_actions,
         write_cards,
-        lint: lint.as_ref(),
-        ingest: ingest.as_ref(),
+        kind,
     };
     let mut system = system_prompt_for(&parts, limits.reads);
     // A chat turn's prompt stays as it was; a task hears of its budget.
@@ -491,7 +493,7 @@ pub async fn run(
     if catalogue.is_none() {
         specs.retain(|s| s.name != CATALOGUE_TOOL);
     }
-    let closing_tools = closing_tools(&specs, lint.is_some() || ingest.is_some());
+    let closing_tools = closing_tools(&specs, !kind.is_question());
     let mut runner = ToolRunner::new(vault, allow_actions, write_cards)
         .with_catalogue(catalogue.as_ref())
         .with_card_stamp(card_stamp(model))
@@ -500,7 +502,11 @@ pub async fn run(
         .with_duplicate_check(parts.checks_duplicates())
         .with_limits(limits);
     let expects_proposals = allow_actions
-        && (ingest.is_some() || lint.as_ref().is_some_and(|l| !l.findings.is_empty()));
+        && match kind {
+            AskKind::Question => false,
+            AskKind::Lint(l) => !l.findings.is_empty(),
+            AskKind::Ingest(_) => true,
+        };
     let mut state = LoopState::new(!closing_tools.is_empty(), expects_proposals, limits.rounds);
 
     // The first search: the question's plain terms as the only variant.
@@ -560,8 +566,7 @@ pub async fn run(
     // A lint or ingest answer comes from the report or the source, an answer
     // from the catalogue names pages without [n], and a continuation reports
     // on the confirmed changes: none of them needs a citation.
-    let needs_citation =
-        lint.is_none() && ingest.is_none() && !answered_from_catalogue && prior_results.is_empty();
+    let needs_citation = kind.is_question() && !answered_from_catalogue && prior_results.is_empty();
     let text = with_notice(text, needs_citation, sources.len());
     let sources_folder = vault_context
         .map(|c| c.declared(WikiDeclarationKey::Sources))
@@ -575,8 +580,8 @@ pub async fn run(
          proposals_queued={queued_count}, proposals_kept={}, \
          proposals_dropped={proposals_dropped}, passages={}, tokens_in={}, \
          tokens_cached={}, tokens_out={}",
-        lint.is_some(),
-        ingest.is_some(),
+        linting,
+        matches!(kind, AskKind::Ingest(_)),
         state.closing_rounds(),
         state.call_summary(),
         proposals.len(),

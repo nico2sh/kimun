@@ -1,8 +1,8 @@
 //! The one grammar of citation markers (`[n]`, CONTEXT.md: **Citation**).
 //! The agent reads it to tell whether an answer cites a source and to strip
-//! old markers from the history. The Ask views read it through
-//! `crate::ask::citations` to scan, strip (copy, history) and convert markers
-//! to wikilinks (saved answers). No other module may parse `[n]`.
+//! old markers from the history. The Ask views use it to scan, strip (copy,
+//! history) and convert markers to wikilinks (saved answers). No other module
+//! may parse `[n]`.
 //!
 //! A marker is `[digits]` with a number of 1 or more. A marker next to
 //! another bracket (`[[1]]`, a wikilink) or followed by `(` (`[1](url)`, a

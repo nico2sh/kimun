@@ -394,6 +394,27 @@ fn ingest_block(ingest: &IngestSource, wiki: Option<&VaultContext>, tools: Secti
     )
 }
 
+/// What one ask carries besides the question: nothing more, the report of
+/// a lint run, or the source of an ingest run. The prompt and the run loop
+/// follow it.
+#[derive(Clone, Copy, Default)]
+pub enum AskKind<'a> {
+    /// A question, a task, or the continuation of one.
+    #[default]
+    Question,
+    /// A lint run, or its continuation, with the check report.
+    Lint(&'a LintReport),
+    /// An ingest follow-up with the part of the source it reads.
+    Ingest(&'a IngestSource),
+}
+
+impl AskKind<'_> {
+    /// Whether this is a question: no lint or ingest run.
+    pub fn is_question(&self) -> bool {
+        matches!(self, AskKind::Question)
+    }
+}
+
 /// What the prompts of one ask depend on, besides the question. The lint
 /// report, the ingest source and the context are already capped, and an empty
 /// context is `None`.
@@ -405,8 +426,7 @@ pub struct PromptParts<'a> {
     pub allow_actions: bool,
     /// `write_card` is offered this turn.
     pub write_cards: bool,
-    pub lint: Option<&'a LintReport>,
-    pub ingest: Option<&'a IngestSource>,
+    pub kind: AskKind<'a>,
 }
 
 impl PromptParts<'_> {
@@ -421,22 +441,23 @@ impl PromptParts<'_> {
     /// or an ingest run) that may propose actions, in a vault with a wiki.
     /// The tool list, the runner and the prompt all follow this one rule.
     pub fn offers_ingest_note(&self) -> bool {
-        self.allow_actions && self.lint.is_none() && self.ingest.is_none() && self.has_wiki()
+        self.allow_actions && self.kind.is_question() && self.has_wiki()
     }
 
     /// Whether a create from a source must follow a search for it (spec
     /// Q9): a question (not a lint or an ingest run) that may propose
     /// actions, in any vault. The runner and the prompt follow this rule.
     pub fn checks_duplicates(&self) -> bool {
-        self.allow_actions && self.lint.is_none() && self.ingest.is_none()
+        self.allow_actions && self.kind.is_question()
     }
 }
 
-/// The lint, ingest and context sections of a prompt, built once for the loop
-/// prompt and for the fallback. Only the glue between them differs.
+/// The lint or ingest section and the context section of a prompt, built
+/// once for the loop prompt and for the fallback. Only the glue between them
+/// differs.
 struct PromptSections {
-    lint: Option<String>,
-    ingest: Option<String>,
+    /// The lint or the ingest section, `None` for a question.
+    run: Option<String>,
     context: Option<String>,
 }
 
@@ -444,8 +465,11 @@ impl PromptSections {
     fn new(parts: &PromptParts<'_>, tools: SectionTools) -> Self {
         let wiki = parts.vault_context.filter(|c| c.has_wiki());
         Self {
-            lint: parts.lint.map(|l| lint_block(l, tools)),
-            ingest: parts.ingest.map(|i| ingest_block(i, wiki, tools)),
+            run: match parts.kind {
+                AskKind::Question => None,
+                AskKind::Lint(l) => Some(lint_block(l, tools)),
+                AskKind::Ingest(i) => Some(ingest_block(i, wiki, tools)),
+            },
             context: parts.vault_context.map(VaultContext::render),
         }
     }
@@ -453,7 +477,7 @@ impl PromptSections {
     /// The sections after the rules of the system prompt: each starts on a
     /// new line.
     fn after_the_rules(&self) -> String {
-        [&self.lint, &self.ingest, &self.context]
+        [&self.run, &self.context]
             .into_iter()
             .flatten()
             .map(|section| format!("\n{section}"))
@@ -464,10 +488,7 @@ impl PromptSections {
     /// with a line break.
     fn before_the_question(&self) -> String {
         let mut block = String::new();
-        for section in [&self.lint, &self.ingest, &self.context]
-            .into_iter()
-            .flatten()
-        {
+        for section in [&self.run, &self.context].into_iter().flatten() {
             block.push_str(section);
             if !section.ends_with('\n') {
                 block.push('\n');
@@ -881,7 +902,7 @@ mod tests {
             &system_prompt(&PromptParts {
                 vault_context: Some(&wiki),
                 allow_actions: true,
-                lint: Some(&lint),
+                kind: AskKind::Lint(&lint),
                 ..Default::default()
             }),
         );
@@ -889,7 +910,7 @@ mod tests {
             "lint_read_only",
             &system_prompt(&PromptParts {
                 vault_context: Some(&wiki),
-                lint: Some(&lint),
+                kind: AskKind::Lint(&lint),
                 ..Default::default()
             }),
         );
@@ -897,7 +918,7 @@ mod tests {
             "lint_no_findings",
             &system_prompt(&PromptParts {
                 allow_actions: true,
-                lint: Some(&no_findings),
+                kind: AskKind::Lint(&no_findings),
                 ..Default::default()
             }),
         );
@@ -906,7 +927,7 @@ mod tests {
             &system_prompt(&PromptParts {
                 vault_context: Some(&wiki),
                 allow_actions: true,
-                ingest: Some(&source),
+                kind: AskKind::Ingest(&source),
                 ..Default::default()
             }),
         );
@@ -914,14 +935,14 @@ mod tests {
             "ingest_plain_actions",
             &system_prompt(&PromptParts {
                 allow_actions: true,
-                ingest: Some(&source),
+                kind: AskKind::Ingest(&source),
                 ..Default::default()
             }),
         );
         assert_snapshot(
             "ingest_no_actions",
             &system_prompt(&PromptParts {
-                ingest: Some(&source),
+                kind: AskKind::Ingest(&source),
                 ..Default::default()
             }),
         );
@@ -1176,11 +1197,11 @@ mod tests {
                 ..question
             },
             PromptParts {
-                ingest: Some(&source),
+                kind: AskKind::Ingest(&source),
                 ..question
             },
             PromptParts {
-                lint: Some(&lint),
+                kind: AskKind::Lint(&lint),
                 ..question
             },
         ] {
@@ -1261,7 +1282,7 @@ mod tests {
         let lint = lint_report();
         system_prompt(&PromptParts {
             allow_actions,
-            lint: Some(&lint),
+            kind: AskKind::Lint(&lint),
             ..Default::default()
         })
     }
@@ -1271,7 +1292,7 @@ mod tests {
         system_prompt(&PromptParts {
             vault_context: ctx,
             allow_actions,
-            ingest: Some(&source),
+            kind: AskKind::Ingest(&source),
             ..Default::default()
         })
     }
@@ -1415,7 +1436,7 @@ mod tests {
         let system = system_prompt(&PromptParts {
             vault_context: Some(&ctx),
             allow_actions: true,
-            ingest: Some(&ingest_source()),
+            kind: AskKind::Ingest(&ingest_source()),
             ..Default::default()
         });
         assert!(system.contains("This vault has no wiki"), "{system}");
@@ -1429,7 +1450,7 @@ mod tests {
         let parts = PromptParts {
             vault_context: Some(&ctx),
             allow_actions: true,
-            lint: Some(&lint),
+            kind: AskKind::Lint(&lint),
             ..Default::default()
         };
         let sources = vec![AgentSource {

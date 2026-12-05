@@ -36,7 +36,7 @@
 
 use std::ops::Range;
 
-use crate::ask::citations;
+use crate::agent::citations;
 use crate::logic::editor::markdown::{
     ElementKind, MOD_BOLD, MOD_ITALIC, MOD_STRIKE, ParsedBuffer, ParsedLine,
 };

@@ -2,7 +2,7 @@
 
 use super::*;
 use crate::agent::catalogue::Catalogue;
-use crate::agent::context::{CheckSummary, RuleCount};
+use crate::agent::context::{CheckSummary, IngestSource, LintReport, RuleCount};
 use crate::agent::testing::{CANNED_ASK, Script, ScriptedLlm};
 use crate::agent::tools::{READ_TOOL, WRITE_CARD_TOOL};
 use kimun_core::nfs::VaultPath;
@@ -108,8 +108,7 @@ fn input<'a>(history: &'a [(String, String)]) -> AskInput<'a> {
         model: "test-model",
         vault_context: None,
         allow_actions: false,
-        lint: None,
-        ingest: None,
+        kind: AskKind::Question,
         write_cards: None,
         prior_results: &[],
         limits: Limits::CHAT,
@@ -1289,7 +1288,7 @@ async fn a_prompt_cap_mid_loop_keeps_propose_action_in_a_lint_run() {
 fn lint_input<'a>(report: &'a LintReport, allow_actions: bool) -> AskInput<'a> {
     AskInput {
         allow_actions,
-        lint: Some(report),
+        kind: AskKind::Lint(report),
         ..input(&[])
     }
 }
@@ -1301,7 +1300,7 @@ fn ingest_input<'a>(
 ) -> AskInput<'a> {
     AskInput {
         allow_actions,
-        ingest: Some(source),
+        kind: AskKind::Ingest(source),
         write_cards: None,
         prior_results: &[],
         vault_context: ctx,

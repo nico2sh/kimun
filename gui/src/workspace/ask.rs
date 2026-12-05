@@ -66,7 +66,7 @@
 //! selected turn's open group shows a digit beside each of its first nine
 //! rows and `1` to `9` tick a row, `c` applies, `x` dismisses; a click does
 //! the same (rows 10 to 15 have no digit, so they take a click).
-//! The run is the shared `ask::session`'s: after it each row shows its state
+//! The run is the shared `AskSession`'s: after it each row shows its state
 //! word, open notes reload and the file tree updates. Regenerate waits while
 //! the group runs.
 //!
@@ -116,16 +116,14 @@ use gpui_kit::{
 use kimun_core::NoteVault;
 use kimun_core::nfs::VaultPath;
 use kimun_core::system::SystemPath;
-use kimun_notes::agent::context::Coverage;
-use kimun_notes::agent::llm::Usage;
 use kimun_notes::ask::actions::{APP_ACTOR, ActionGroup, GroupState, agent_actor, hidden_note};
 use kimun_notes::ask::availability::{self, AgentState, AskAvailability, LlmFile};
 use kimun_notes::ask::diff::{DiffLine, card_lines};
 use kimun_notes::ask::engine::AskEngine;
-use kimun_notes::ask::ingest::{IngestArg, IngestStart};
+use kimun_notes::ask::ingest::IngestArg;
 use kimun_notes::ask::lint::LintError;
 use kimun_notes::ask::save::SaveTarget;
-use kimun_notes::ask::session::{self, Typed};
+use kimun_notes::ask::session::{self, AskSession, Effects, Typed};
 use kimun_notes::ask::task::{self, TASK_DRAFT, parse_task};
 use kimun_notes::ask::{AskSource, Thread, Turn, TurnStatus, markdown, paste, save};
 use kimun_notes::logic::clip_flow::read_declaration;
@@ -591,12 +589,12 @@ pub(crate) enum Want {
 
 /// The Ask view. See the module docs.
 pub(crate) struct AskView {
-    thread: Thread,
-    /// The Ask engine while one can answer (the in-app agent); `None`
-    /// disables the composer, never the thread.
-    engine: Option<AskEngine>,
-    /// The vault the questions are about. The ask job builds the vault
-    /// context of the thread from it.
+    /// The conversation and its flows (the shared `AskSession`): the
+    /// thread, the Ask engine while one can answer (the in-app agent;
+    /// `None` disables the composer, never the thread), and the vault.
+    session: AskSession,
+    /// The vault the questions are about (the session's too): the view
+    /// reads its wiki declaration and saves answers to it.
     vault: Arc<NoteVault>,
     /// Why nothing can answer now (the TUI's words), `None` when the agent
     /// can: the disabled Send and Regenerate say it.
@@ -677,8 +675,7 @@ impl AskView {
             }
         });
         let mut view = Self {
-            thread: Thread::default(),
-            engine: None,
+            session: AskSession::new(None, Some(vault.clone())),
             vault,
             unavailable: availability::ask_unavailable_message(AgentState::Missing),
             composer,
@@ -765,24 +762,21 @@ impl AskView {
         self.read_wiki(true, cx);
     }
 
-    /// Start the Lint turn (the shared `session::submit_lint`).
-    fn submit_lint(&mut self, cx: &mut Context<Self>) {
-        if self.busy()
-            || session::submit_lint(
-                &mut self.thread,
-                self.engine.as_ref(),
-                Some(&self.vault),
-                &self.tx,
-            ) != session::LintStart::Started
-        {
-            return;
+    /// Start the Lint turn (the shared `AskSession::submit_lint`). Ask may
+    /// have turned busy while the wiki was read: it says so, as the TUI does.
+    pub(crate) fn submit_lint(&mut self, cx: &mut Context<Self>) {
+        match self.session.submit_lint(&self.tx) {
+            session::LintStart::Started => {
+                self.drop_cleared(cx);
+                self.selection_moved(cx);
+            }
+            session::LintStart::Busy => cx.emit(AskEvent::Notice(BUSY.to_string())),
+            session::LintStart::NoEngine => {}
         }
-        self.drop_cleared(cx);
-        self.selection_moved(cx);
     }
 
     /// Start `ingest <arg>` (the chooser's pick, the shared
-    /// `session::submit_ingest_start`): the turn shows at once, and the vault
+    /// `AskSession::submit_ingest_start`): the turn shows at once, and the vault
     /// says how it begins (`AskData::IngestStart`). Busy or without an Ask engine
     /// it says so instead.
     pub(crate) fn ingest(&mut self, arg: IngestArg, cx: &mut Context<Self>) {
@@ -790,13 +784,7 @@ impl AskView {
             cx.emit(AskEvent::Notice(BUSY.to_string()));
             return;
         }
-        if !session::submit_ingest_start(
-            &mut self.thread,
-            self.engine.as_ref(),
-            Some(&self.vault),
-            arg,
-            &self.tx,
-        ) {
+        if !self.session.submit_ingest_start(arg, &self.tx) {
             return;
         }
         self.drop_cleared(cx);
@@ -837,43 +825,15 @@ impl AskView {
         }
     }
 
-    /// The vault answered the start turn `turn_id` (the shared
-    /// `session::handle_ingest_start`): a card, or the follow-up at once.
-    pub(crate) fn ingest_started(
-        &mut self,
-        turn_id: u64,
-        start: Result<IngestStart, String>,
-        cx: &mut Context<Self>,
-    ) {
-        session::handle_ingest_start(
-            &mut self.thread,
-            self.engine.as_ref(),
-            Some(&self.vault),
-            turn_id,
-            start,
-            &self.tx,
-        );
-        // A first card settles the turn with its text: draw it, as a landed
-        // answer is drawn.
-        if let Some(turn) = self.turn(turn_id)
-            && matches!(turn.status, TurnStatus::Done)
-        {
-            let drawn = DrawnAnswer::of(turn);
-            self.answers.insert(turn_id, drawn);
-        }
-        self.follow_selected();
-        cx.notify();
-    }
-
     /// Whether a turn waits for its answer or an action group runs.
     fn busy(&self) -> bool {
-        self.thread.busy()
+        self.session.thread().busy()
     }
 
     /// A Lint turn without a job (tests: the answer is sent by hand).
     #[cfg(test)]
     pub(crate) fn begin_lint_turn(&mut self) -> u64 {
-        self.thread.ask_lint()
+        self.session.thread_mut().ask_lint()
     }
 
     /// Fold `sources` (the workspace's, over the vault) in: drawn beside
@@ -895,7 +855,7 @@ impl AskView {
     pub(crate) fn sources_drawn(&self) -> bool {
         self.sources_open
             && self.sources.is_some()
-            && self.thread.selected().is_some_and(has_sources)
+            && self.session.thread().selected().is_some_and(has_sources)
     }
 
     /// Expand the sources part, its list to get the keyboard when the view
@@ -918,7 +878,7 @@ impl AskView {
         if self.sources_open {
             self.sources_open = false;
             self.focus_turns(window, cx);
-        } else if self.thread.selected().is_some_and(has_sources) {
+        } else if self.session.thread().selected().is_some_and(has_sources) {
             self.open_sources(cx);
             let handle = self.focus_handle(cx);
             window.focus(&handle, cx);
@@ -927,7 +887,7 @@ impl AskView {
 
     #[cfg(test)]
     pub(crate) fn thread(&self) -> &Thread {
-        &self.thread
+        self.session.thread()
     }
 
     /// Whether the turn `id`'s answer is drawn (tests).
@@ -938,7 +898,7 @@ impl AskView {
 
     #[cfg(test)]
     pub(crate) fn has_engine(&self) -> bool {
-        self.engine.is_some()
+        self.session.engine().is_some()
     }
 
     /// The Ask capability changed: `engine` answers from now on (`None`:
@@ -950,7 +910,7 @@ impl AskView {
         unavailable: Option<&'static str>,
         cx: &mut Context<Self>,
     ) {
-        self.engine = engine;
+        self.session.set_engine(engine);
         self.unavailable = unavailable;
         cx.notify();
     }
@@ -1055,9 +1015,9 @@ impl AskView {
 
     /// Which actions can run now.
     pub(crate) fn actions(&self, cx: &App) -> Actions {
-        let selected = self.thread.selected();
+        let selected = self.session.thread().selected();
         let has_turn = selected.is_some();
-        let has_engine = self.engine.is_some();
+        let has_engine = self.session.engine().is_some();
         let busy = self.busy();
         Actions {
             send: has_engine && !self.composer_text(cx).trim().is_empty(),
@@ -1073,7 +1033,10 @@ impl AskView {
     /// and the thread's rule for that turn. The one home of that rule for
     /// the footer, the answer menu and Retry.
     pub(crate) fn regenerate_check(&self, id: u64) -> Result<(), &'static str> {
-        match (self.engine.is_some(), self.thread.can_regenerate(id)) {
+        match (
+            self.session.engine().is_some(),
+            self.session.thread().can_regenerate(id),
+        ) {
             (true, Ok(())) => Ok(()),
             (_, again) => Err(self.unavailable.or(again.err()).unwrap_or(NO_PROVIDER)),
         }
@@ -1099,19 +1062,24 @@ impl AskView {
 
     /// The selected turn's id.
     pub(crate) fn selected_id(&self) -> Option<u64> {
-        self.thread.selected().map(|turn| turn.id)
+        self.session.thread().selected().map(|turn| turn.id)
     }
 
     /// The selected turn's id and sources.
     pub(crate) fn selected_sources(&self) -> Option<(u64, Vec<AskSource>)> {
-        self.thread
+        self.session
+            .thread()
             .selected()
             .map(|turn| (turn.id, turn.sources.clone()))
     }
 
     /// The turn `id`, if it is in the thread.
     fn turn(&self, id: u64) -> Option<&Turn> {
-        self.thread.turns().iter().find(|turn| turn.id == id)
+        self.session
+            .thread()
+            .turns()
+            .iter()
+            .find(|turn| turn.id == id)
     }
 
     /// The sources of the turn `id`, if it is in the thread.
@@ -1121,12 +1089,12 @@ impl AskView {
 
     /// The selected turn's answer as Copy puts it on the clipboard.
     pub(crate) fn copy_text(&self) -> Option<String> {
-        self.thread.selected().map(save::copy_text)
+        self.session.thread().selected().map(save::copy_text)
     }
 
     /// The selected turn as a note: the path offered and its content.
     pub(crate) fn save_payload(&self) -> Option<(VaultPath, String)> {
-        let turn = self.thread.selected()?;
+        let turn = self.session.thread().selected()?;
         Some((
             save::suggested_path(&turn.title()),
             save::note_content(turn),
@@ -1136,7 +1104,7 @@ impl AskView {
     /// Whether the save control offers Save to the wiki: the thread's vault
     /// has a wiki (spec Q25). Without one the footer is as before.
     pub(crate) fn offers_wiki_save(&self) -> bool {
-        save::targets(self.thread.has_wiki()).contains(&SaveTarget::WikiPage)
+        save::targets(self.session.thread().has_wiki()).contains(&SaveTarget::WikiPage)
     }
 
     /// Save the selected turn as a wiki page (Save to the wiki): core
@@ -1146,10 +1114,10 @@ impl AskView {
         if !self.offers_wiki_save() {
             return;
         }
-        let Some(turn) = self.thread.selected() else {
+        let Some(turn) = self.session.thread().selected() else {
             return;
         };
-        let actor = match &self.engine {
+        let actor = match self.session.engine() {
             Some(engine) => agent_actor(&engine.model),
             None => APP_ACTOR.to_string(),
         };
@@ -1162,13 +1130,13 @@ impl AskView {
         );
     }
 
-    /// Send the composer's question (the TUI's `begin_turn`): nothing
+    /// Send the composer's question (the TUI's `submit`): nothing
     /// without an Ask engine or with a blank question; else a pending turn,
     /// selected and followed, and the ask job on tokio.
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(engine) = self.engine.clone() else {
+        if self.session.engine().is_none() {
             return;
-        };
+        }
         let (question, pasted) = self.composer_question(cx);
         let question = question.trim().to_string();
         if question.is_empty() && pasted.is_empty() {
@@ -1179,13 +1147,7 @@ impl AskView {
         // A chip never takes part: with one, the typed text is a question,
         // so "ingest this" reaches the model with the pasted text.
         let typed = if pasted.is_empty() {
-            session::start_typed(
-                &mut self.thread,
-                Some(&engine),
-                Some(&self.vault),
-                &question,
-                &self.tx,
-            )
+            self.session.start_typed(&question, &self.tx)
         } else {
             Typed::Question
         };
@@ -1217,38 +1179,26 @@ impl AskView {
         }
         // The notify below redraws Send now.
         self.clear_composer(window, cx);
-        session::submit_question(
-            &mut self.thread,
-            &engine,
-            Some(&self.vault),
-            &self.tx,
-            question,
-            pasted,
-        );
+        self.session.submit_question(question, pasted, &self.tx);
         self.drop_cleared(cx);
         self.selection_moved(cx);
     }
 
     /// Rewind the selected turn and ask its question again (the TUI's
-    /// `regenerate_selected`, the shared `session::regenerate`): refused,
+    /// `regenerate_selected`, the shared `AskSession::regenerate`): refused,
     /// and the turn left as it is, without an Ask engine, while the turn is
     /// pending, and while its action group runs.
     pub(crate) fn regenerate(&mut self, cx: &mut Context<Self>) {
-        let Some(id) = self.thread.selected().map(|t| t.id) else {
+        let Some(id) = self.selected_id() else {
             return;
         };
-        if let Err(why) = self.thread.can_regenerate(id) {
-            cx.emit(AskEvent::Notice(why.to_string()));
-            return;
-        }
-        if !session::regenerate(
-            &mut self.thread,
-            self.engine.as_ref(),
-            Some(&self.vault),
-            id,
-            &self.tx,
-        ) {
-            return;
+        match self.session.regenerate(id, &self.tx) {
+            Err(why) => {
+                cx.emit(AskEvent::Notice(why.to_string()));
+                return;
+            }
+            Ok(false) => return,
+            Ok(true) => {}
         }
         self.answers.remove(&id);
         self.selection_moved(cx);
@@ -1259,12 +1209,12 @@ impl AskView {
     /// there was one (an empty thread keeps nothing, and an older kept
     /// thread stays).
     pub(crate) fn clear(&mut self, cx: &mut Context<Self>) -> bool {
-        let had_turns = !self.thread.turns().is_empty();
+        let had_turns = !self.session.thread().turns().is_empty();
         if had_turns {
             // New must stay refused while Ask is busy: `take` gives a fresh
             // thread that restarts turn ids (unlike `Thread::clear`), so an
             // in-flight answer could land on the wrong turn.
-            let thread = std::mem::take(&mut self.thread);
+            let thread = std::mem::take(self.session.thread_mut());
             let answers = std::mem::take(&mut self.answers);
             self.cleared = Some((thread, answers));
         }
@@ -1288,94 +1238,36 @@ impl AskView {
         let Some((thread, answers)) = self.cleared.take() else {
             return false;
         };
-        self.thread = thread;
+        *self.session.thread_mut() = thread;
         self.answers = answers;
         self.sources_open = false;
-        self.thread.select_last();
+        self.session.thread_mut().select_last();
         self.selection_moved(cx);
         true
     }
 
-    /// An answer landed for `turn_id` (the TUI's `handle_data`): the turn
-    /// completes or fails; a stale id changes nothing. The selected turn's
-    /// end comes into view.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn answer_ready(
-        &mut self,
-        turn_id: u64,
-        result: Result<(String, Vec<AskSource>), String>,
-        actions: Option<ActionGroup>,
-        review: Vec<VaultPath>,
-        usage: Option<Usage>,
-        coverage: Option<Coverage>,
-        cx: &mut Context<Self>,
-    ) {
-        let selected = self.thread.selected().map(|t| t.id) == Some(turn_id);
-        let landed = match result {
-            Ok((answer, sources)) => {
-                let done = self
-                    .thread
-                    .complete_with_review(turn_id, answer, sources, actions, &review, usage);
-                if done {
-                    self.thread.set_coverage(turn_id, coverage);
-                }
-                // Accepted only: a stale id does no work.
-                if done && let Some(turn) = self.turn(turn_id) {
-                    let drawn = DrawnAnswer::of(turn);
-                    self.answers.insert(turn_id, drawn);
-                }
-                done
-            }
-            Err(e) => self.thread.fail(turn_id, e),
-        };
-        if landed {
-            if selected {
-                self.follow_selected();
-            }
-            // A part of a long source with no card leaves nothing to
-            // decide: the next part starts at once.
-            self.continue_parts(turn_id);
-            cx.notify();
+    /// A job's result (the TUI's `handle_data`): the session settles it
+    /// in its own order ([`AskSession::on_data`]). A turn whose answer or
+    /// first card landed is drawn; the selected turn's end, or a new turn,
+    /// comes into view.
+    pub(crate) fn on_data(&mut self, data: AskData, cx: &mut Context<Self>) {
+        let effects = self.session.on_data(data, &self.tx);
+        if let Some(turn) = effects.settled.and_then(|id| self.turn(id))
+            && matches!(turn.status, TurnStatus::Done)
+        {
+            let drawn = DrawnAnswer::of(turn);
+            self.answers.insert(turn.id, drawn);
         }
-    }
-
-    /// Start the next part of a long source once the part of turn
-    /// `turn_id` is decided ([`session::continue_parts`]). The new part's
-    /// turn comes into view.
-    fn continue_parts(&mut self, turn_id: u64) {
-        if session::continue_parts(
-            &mut self.thread,
-            self.engine.as_ref(),
-            Some(&self.vault),
-            turn_id,
-            &self.tx,
-        ) {
-            self.follow_selected();
-        }
-    }
-
-    /// The run of the turn `turn_id`'s group ended: the shared glue records
-    /// the results, sends the notices of the changed notes, and starts an
-    /// ingest follow-up. A follow-up turn comes into view.
-    pub(crate) fn actions_done(
-        &mut self,
-        turn_id: u64,
-        results: Vec<(usize, Result<kimun_notes::ask::actions::ItemDone, String>)>,
-        record: Option<kimun_core::UndoRecord>,
-        cx: &mut Context<Self>,
-    ) {
-        if session::actions_done(
-            &mut self.thread,
-            self.engine.as_ref(),
-            Some(&self.vault),
-            turn_id,
-            results,
-            record,
-            &self.tx,
-        ) {
-            self.follow_selected();
-        }
+        self.follow(effects);
         cx.notify();
+    }
+
+    /// Follow what a session call changed: the selected turn's new content,
+    /// or a new turn, comes into view.
+    fn follow(&self, effects: Effects) {
+        if effects.follow || effects.started {
+            self.follow_selected();
+        }
     }
 
     /// A key on the open group of turn `id`: a digit ticks its item, `c`
@@ -1389,7 +1281,8 @@ impl AskView {
             Key::Char('x') => self.dismiss_card(id, cx),
             Key::Char('w') => {
                 let Some(group) = self
-                    .thread
+                    .session
+                    .thread_mut()
                     .group_mut(id)
                     .filter(|g| g.switch_hint().is_some())
                 else {
@@ -1406,7 +1299,7 @@ impl AskView {
     /// Move item `index` of the group of turn `id` between the wiki and the
     /// user's notes.
     fn switch_card_zone(&mut self, id: u64, index: usize, cx: &mut Context<Self>) {
-        if let Some(group) = self.thread.group_mut(id) {
+        if let Some(group) = self.session.thread_mut().group_mut(id) {
             group.switch_zone(index);
         }
         cx.notify();
@@ -1415,7 +1308,7 @@ impl AskView {
     /// Turn item `index` of the group of turn `id` into an append to the
     /// note made from the same source.
     fn append_card_instead(&mut self, id: u64, index: usize, cx: &mut Context<Self>) {
-        if let Some(group) = self.thread.group_mut(id) {
+        if let Some(group) = self.session.thread_mut().group_mut(id) {
             group.append_instead(index);
         }
         cx.notify();
@@ -1428,7 +1321,8 @@ impl AskView {
             return false;
         }
         let Some(id) = self
-            .thread
+            .session
+            .thread()
             .selected()
             .filter(|t| t.actions.as_ref().is_some_and(|g| g.can_toggle_details()))
             .map(|t| t.id)
@@ -1441,13 +1335,13 @@ impl AskView {
 
     /// Tick or untick item `index` of the group of turn `id`.
     fn toggle_card_item(&mut self, id: u64, index: usize, cx: &mut Context<Self>) {
-        session::toggle_item(&mut self.thread, id, index);
+        self.session.toggle_item(id, index);
         cx.notify();
     }
 
     /// Open or close the list of item `index` of the group of turn `id`.
     fn toggle_card_details(&mut self, id: u64, index: usize, cx: &mut Context<Self>) {
-        if let Some(group) = self.thread.group_mut(id) {
+        if let Some(group) = self.session.thread_mut().group_mut(id) {
             group.toggle_details(index);
         }
         cx.notify();
@@ -1455,7 +1349,7 @@ impl AskView {
 
     /// Open every list of the group of turn `id`, or close them all.
     fn toggle_card_all_details(&mut self, id: u64, cx: &mut Context<Self>) {
-        if let Some(group) = self.thread.group_mut(id) {
+        if let Some(group) = self.session.thread_mut().group_mut(id) {
             group.toggle_all_details();
         }
         cx.notify();
@@ -1465,7 +1359,7 @@ impl AskView {
     /// is built from the vault by a job the stub does not run).
     #[cfg(test)]
     pub(crate) fn set_card_diff(&mut self, id: u64, index: usize, diff: Vec<DiffLine>) {
-        if let Some(group) = self.thread.group_mut(id) {
+        if let Some(group) = self.session.thread_mut().group_mut(id) {
             group.items[index].diff = Some(diff);
         }
     }
@@ -1480,7 +1374,7 @@ impl AskView {
         zone: Option<kimun_core::Zone>,
         switch: Option<kimun_notes::ask::actions::ZoneSwitch>,
     ) {
-        if let Some(group) = self.thread.group_mut(id) {
+        if let Some(group) = self.session.thread_mut().group_mut(id) {
             group.items[index].zone = zone;
             group.items[index].switch = switch;
         }
@@ -1490,7 +1384,7 @@ impl AskView {
     /// of turn `id`, as `prepare_duplicates` would.
     #[cfg(test)]
     pub(crate) fn set_card_duplicate(&mut self, id: u64, index: usize, note: VaultPath) {
-        if let Some(group) = self.thread.group_mut(id) {
+        if let Some(group) = self.session.thread_mut().group_mut(id) {
             group.items[index].duplicate = Some(note);
         }
     }
@@ -1499,7 +1393,7 @@ impl AskView {
     /// list tests want items with nothing to open).
     #[cfg(test)]
     pub(crate) fn clear_card_diffs(&mut self, id: u64) {
-        if let Some(group) = self.thread.group_mut(id) {
+        if let Some(group) = self.session.thread_mut().group_mut(id) {
             group.items.iter_mut().for_each(|item| item.diff = None);
         }
     }
@@ -1508,22 +1402,16 @@ impl AskView {
     /// item gets its list from a preview of the vault).
     #[cfg(test)]
     pub(crate) fn set_card_details(&mut self, id: u64, index: usize, lines: Vec<String>) {
-        if let Some(group) = self.thread.group_mut(id) {
+        if let Some(group) = self.session.thread_mut().group_mut(id) {
             group.items[index].details = lines;
         }
     }
 
     /// Run the ticked items of the group of turn `id`.
     /// Run task `id` with its higher limits: the user approved its
-    /// estimate ([`session::approve_task`]).
+    /// estimate ([`AskSession::approve_task`]).
     fn approve_task(&mut self, id: u64, cx: &mut Context<Self>) {
-        if session::approve_task(
-            &mut self.thread,
-            self.engine.as_ref(),
-            Some(&self.vault),
-            id,
-            &self.tx,
-        ) {
+        if self.session.approve_task(id, &self.tx) {
             self.selection_moved(cx);
         }
         cx.notify();
@@ -1531,14 +1419,14 @@ impl AskView {
 
     /// Cancel task `id`: the estimate goes, one line stays.
     fn cancel_task(&mut self, id: u64, cx: &mut Context<Self>) {
-        session::cancel_task(&mut self.thread, id);
+        self.session.cancel_task(id);
         cx.notify();
     }
 
     /// `a` approves and `x` cancels the selected task while it waits for
     /// approval. True when taken.
     fn task_key(&mut self, key: Key, cx: &mut Context<Self>) -> bool {
-        let Some(id) = self.thread.selected_pending_task() else {
+        let Some(id) = self.session.thread().selected_pending_task() else {
             return false;
         };
         match key {
@@ -1577,21 +1465,21 @@ impl AskView {
     }
 
     fn confirm_card(&mut self, id: u64, cx: &mut Context<Self>) {
-        session::confirm_group(&mut self.thread, Some(&self.vault), id, &self.tx);
+        self.session.confirm(id, &self.tx);
         cx.notify();
     }
 
     /// Dismiss the group of turn `id`. A dismissed part of a long source
     /// is skipped, and the next part starts.
     fn dismiss_card(&mut self, id: u64, cx: &mut Context<Self>) {
-        session::dismiss_group(&mut self.thread, id);
-        self.continue_parts(id);
+        let effects = self.session.dismiss(id, &self.tx);
+        self.follow(effects);
         cx.notify();
     }
 
     /// Undo the group of turn `id`, the last confirmed one.
     fn undo_card(&mut self, id: u64, cx: &mut Context<Self>) {
-        session::undo_group(&mut self.thread, Some(&self.vault), id, &self.tx);
+        self.session.undo(id, &self.tx);
         cx.notify();
     }
 
@@ -1602,10 +1490,11 @@ impl AskView {
             return false;
         }
         let Some(id) = self
-            .thread
+            .session
+            .thread()
             .selected()
             .map(|t| t.id)
-            .filter(|id| self.thread.can_undo(*id))
+            .filter(|id| self.session.thread().can_undo(*id))
         else {
             return false;
         };
@@ -1613,33 +1502,27 @@ impl AskView {
         true
     }
 
-    /// Record the outcome of the undo of turn `turn_id`'s group; the shared
-    /// glue sends the reload and file notices.
-    pub(crate) fn undo_done(
-        &mut self,
-        turn_id: u64,
-        result: Result<kimun_core::UndoReport, String>,
-        cx: &mut Context<Self>,
-    ) {
-        session::undo_done(&mut self.thread, turn_id, result, &self.tx);
-        cx.notify();
-    }
-
     /// Move the selection one turn older (`up`) or newer, keeping it in
     /// view; the Sources view follows.
     fn select_step(&mut self, up: bool, cx: &mut Context<Self>) {
         if up {
-            self.thread.select_prev();
+            self.session.thread_mut().select_prev();
         } else {
-            self.thread.select_next();
+            self.session.thread_mut().select_next();
         }
         self.selection_moved(cx);
     }
 
     /// Select the turn `id` (a click on it); the Sources view follows.
     pub(super) fn select_turn(&mut self, id: u64, cx: &mut Context<Self>) {
-        if let Some(ix) = self.thread.turns().iter().position(|t| t.id == id) {
-            self.thread.select_index(ix);
+        if let Some(ix) = self
+            .session
+            .thread()
+            .turns()
+            .iter()
+            .position(|t| t.id == id)
+        {
+            self.session.thread_mut().select_index(ix);
             cx.emit(AskEvent::Input(None));
             cx.notify();
         }
@@ -1650,12 +1533,19 @@ impl AskView {
     /// answers to `n` (by ordinal), the sources part expands and the
     /// workspace opens the reader on it. An unknown `[n]` is no link.
     fn click_citation(&mut self, id: u64, n: usize, cx: &mut Context<Self>) {
-        let Some(ix) = self.thread.turns().iter().position(|t| t.id == id) else {
+        let Some(ix) = self
+            .session
+            .thread()
+            .turns()
+            .iter()
+            .position(|t| t.id == id)
+        else {
             return;
         };
-        self.thread.select_index(ix);
+        self.session.thread_mut().select_index(ix);
         let known = self
-            .thread
+            .session
+            .thread()
             .selected()
             .is_some_and(|turn| turn.source_for_citation(n).is_some());
         if known {
@@ -1677,8 +1567,8 @@ impl AskView {
     /// Bring the selected turn into view: the newest turn by its end (new
     /// content landed there), an older one by its start.
     fn follow_selected(&self) {
-        let turns = self.thread.turns();
-        let Some(selected) = self.thread.selected() else {
+        let turns = self.session.thread().turns();
+        let Some(selected) = self.session.thread().selected() else {
             return;
         };
         match turns.iter().position(|t| t.id == selected.id) {
@@ -1741,7 +1631,7 @@ impl AskView {
         if self.task_key(key.key, cx) {
             return true;
         }
-        if let Some((id, _)) = self.thread.selected_open_group()
+        if let Some((id, _)) = self.session.thread().selected_open_group()
             && self.card_key(key.key, id, cx)
         {
             return true;
@@ -2520,7 +2410,7 @@ impl AskView {
     fn render_composer(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme::current(cx);
         let t = &*theme;
-        let enabled = self.engine.is_some();
+        let enabled = self.session.engine().is_some();
         let send = self.actions(cx).send;
         div().flex().flex_col().gap_1().child(
             div()
@@ -2604,7 +2494,9 @@ impl Focusable for AskView {
             (Want::Sources, Some(sources)) if self.sources_drawn() => {
                 sources.read(cx).focus_handle(cx)
             }
-            (Want::Composer, _) if self.engine.is_some() => self.composer.read(cx).focus_handle(cx),
+            (Want::Composer, _) if self.session.engine().is_some() => {
+                self.composer.read(cx).focus_handle(cx)
+            }
             _ => self.turns_focus.clone(),
         }
     }
@@ -2616,7 +2508,7 @@ impl AskView {
     fn render_empty(&self, cx: &mut Context<Self>) -> AnyElement {
         let theme = theme::current(cx);
         let t = &*theme;
-        let has_engine = self.engine.is_some();
+        let has_engine = self.session.engine().is_some();
         let text = if has_engine {
             EMPTY_INTRO
         } else {
@@ -2673,12 +2565,13 @@ impl AskView {
         let keys_live = self.turns_focus.is_focused(window);
         let theme = theme::current(cx);
         let t = &*theme;
-        let selected = self.thread.selected().map(|turn| turn.id);
-        let mut turns: Vec<AnyElement> = Vec::with_capacity(self.thread.turns().len() + 1);
-        if self.thread.turns().is_empty() {
+        let selected = self.session.thread().selected().map(|turn| turn.id);
+        let mut turns: Vec<AnyElement> =
+            Vec::with_capacity(self.session.thread().turns().len() + 1);
+        if self.session.thread().turns().is_empty() {
             turns.push(self.render_empty(cx));
         }
-        for turn in self.thread.turns() {
+        for turn in self.session.thread().turns() {
             let is_selected = Some(turn.id) == selected;
             turns.push(self.render_turn(turn, is_selected, keys_live, cx));
         }
@@ -2740,7 +2633,7 @@ impl AskView {
 impl Render for AskView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.rehome_focus_when_drilled(window, cx);
-        let text = if self.engine.is_none() {
+        let text = if self.session.engine().is_none() {
             self.unavailable_text()
         } else {
             COMPOSER_PLACEHOLDER
@@ -3218,70 +3111,28 @@ impl Workspace {
         }));
     }
 
-    /// An Ask result from the app channel: an answer goes to the thread,
-    /// shown or not; when it is the selected turn's, the sources part
-    /// lists its new sources (`AskFlow::answer_ready`).
+    /// An Ask result from the app channel: the view's session settles it,
+    /// shown or not; when it is the selected turn's answer, the sources
+    /// part lists its new sources (`AskFlow::answer_ready`). The GUI's
+    /// reader reads its note itself (the preview's task): nothing sends a
+    /// `ReaderNote` here.
     pub(super) fn ask_data(&mut self, data: AskData, cx: &mut Context<Self>) {
-        match data {
-            AskData::AnswerReady {
-                turn_id,
-                result,
-                actions,
-                review,
-                usage,
-                coverage,
-            } => {
-                let Some(view) = self.ask.clone() else {
-                    return;
-                };
-                view.update(cx, |view, cx| {
-                    view.answer_ready(
-                        turn_id,
-                        result,
-                        actions,
-                        review,
-                        usage,
-                        coverage.map(|c| *c),
-                        cx,
-                    )
-                });
-                let selected = view.read(cx).selected_id();
-                if self.ask_flow.answer_ready(turn_id, selected) {
-                    self.with_window(cx, move |workspace, window, cx| {
-                        workspace.refresh_sources(turn_id, window, cx)
-                    });
-                }
-            }
-            // The GUI's reader reads its note itself (the preview's task);
-            // nothing sends this here.
-            AskData::ReaderNote { .. } => {}
-            // The run of a confirmed card: the shared glue settles it and
-            // sends the reload and file notices itself.
-            AskData::ActionsDone {
-                turn_id,
-                results,
-                record,
-            } => {
-                if let Some(view) = self.ask.clone() {
-                    view.update(cx, |view, cx| {
-                        view.actions_done(turn_id, results, record, cx)
-                    });
-                }
-            }
-            // The undo of the last confirmed card: the shared glue settles
-            // it and sends the notices.
-            AskData::UndoDone { turn_id, result } => {
-                if let Some(view) = self.ask.clone() {
-                    view.update(cx, |view, cx| view.undo_done(turn_id, result, cx));
-                }
-            }
-            // The vault's answer to an ingest start: the card, or the
-            // follow-up at once.
-            AskData::IngestStart { turn_id, start } => {
-                if let Some(view) = self.ask.clone() {
-                    view.update(cx, |view, cx| view.ingest_started(turn_id, start, cx));
-                }
-            }
+        let Some(view) = self.ask.clone() else {
+            return;
+        };
+        let answered = match &data {
+            AskData::AnswerReady { turn_id, .. } => Some(*turn_id),
+            _ => None,
+        };
+        view.update(cx, |view, cx| view.on_data(data, cx));
+        let Some(turn_id) = answered else {
+            return;
+        };
+        let selected = view.read(cx).selected_id();
+        if self.ask_flow.answer_ready(turn_id, selected) {
+            self.with_window(cx, move |workspace, window, cx| {
+                workspace.refresh_sources(turn_id, window, cx)
+            });
         }
     }
 

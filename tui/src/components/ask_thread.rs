@@ -1,7 +1,7 @@
 //! `ThreadPanel` — the editor area's Ask-workspace content (see CONTEXT.md:
-//! **Ask workspace**, **Thread**). Owns the conversation `Thread`,
-//! the docked question composer, and the live `AskEngine` (the in-app agent
-//! when `llm.toml` sets up a model).
+//! **Ask workspace**, **Thread**). Owns the conversation (an `AskSession`:
+//! the `Thread` and its flows, with the live `AskEngine`, the in-app agent
+//! when `llm.toml` sets up a model) and the docked question composer.
 //!
 //! The panel is a permanent resident of `PanelSet`, like the note editor:
 //! its conversation survives the user switching the editor area to
@@ -11,7 +11,7 @@
 //!
 //! Input runs through the inherent [`ThreadPanel::handle_input`], not the
 //! `Component` trait method: the panel derives everything it needs (enabled
-//! state, submission) from its own `engine`, so the trait `render` (and its
+//! state, submission) from its own session's engine, so the trait `render` (and its
 //! default no-op input) is all the generic `dyn Component` dispatch needs.
 
 use std::ops::Range;
@@ -33,16 +33,19 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use crate::agent::citations;
 #[cfg(test)]
 use crate::ask::AskSource;
+#[cfg(test)]
+use crate::ask::TurnKind;
 use crate::ask::actions::{APP_ACTOR, agent_actor};
 use crate::ask::actions::{ActionGroup, GroupState};
 use crate::ask::diff::DiffLine;
-use crate::ask::ingest::IngestStart;
-use crate::ask::jobs::LintMode;
+#[cfg(test)]
+use crate::ask::lint::LintMode;
 use crate::ask::save::SaveTarget;
-use crate::ask::session::Typed;
-use crate::ask::{Thread, Turn, TurnStatus, citations, save, session};
+use crate::ask::session::{AskSession, Effects, Typed};
+use crate::ask::{Thread, Turn, TurnStatus, save, session};
 use crate::components::Component;
 use crate::components::ask_composer::{AskComposer, ComposerOutcome};
 use crate::components::event_state::EventState;
@@ -59,11 +62,6 @@ const COMPOSER_BORDERS: u16 = 2;
 /// Rows a PageUp/PageDown leaves visible from the previous view (shared
 /// convention with `AttachmentView`).
 const PAGE_OVERLAP: u16 = 2;
-
-/// The synchronous half of a turn kickoff (see `ThreadPanel::begin_turn`):
-/// the question, its pasted blocks, the history to send with it, and the new
-/// turn's id.
-type PendingTurn = (String, Vec<String>, Vec<(String, String)>, u64);
 
 /// Which part of the Ask workspace has keyboard focus within the editor
 /// area: the question composer, or the turn list above it.
@@ -161,23 +159,19 @@ fn plain(key: &KeyEvent) -> bool {
 /// The Ask workspace's editor-area content: the conversation `Thread` plus
 /// the docked question composer. See the module doc for lifetime notes.
 pub struct ThreadPanel {
-    thread: Thread,
+    /// The conversation and its flows: the thread, the Ask engine that
+    /// answers (the in-app agent), and the vault the questions are about
+    /// (`None` until the screen sets it). The Ask engine's presence is the
+    /// single source of truth for whether the composer is enabled: losing
+    /// it disables submission without evicting the thread (the answers are
+    /// already local — CONTEXT.md: **Ask workspace**).
+    session: AskSession,
     composer: AskComposer,
-    /// The Ask engine that answers (the in-app agent), else `None`. Its presence is the single
-    /// source of truth for whether the composer is enabled: losing the
-    /// Ask engine disables submission without
-    /// evicting the thread (the answers are already local — CONTEXT.md:
-    /// **Ask workspace**).
-    engine: Option<AskEngine>,
     /// Why Ask is unavailable while there is no Ask engine: the composer's
     /// title then. `None` falls back to [`ASK_NEEDS_PROVIDER`].
     ///
     /// [`ASK_NEEDS_PROVIDER`]: crate::ask::availability::ASK_NEEDS_PROVIDER
     unavailable: Option<&'static str>,
-    /// The vault the questions are about. The ask job builds the vault
-    /// context of the thread from it. `None` until the screen sets it, and a
-    /// question without it goes without a context.
-    vault: Option<Arc<NoteVault>>,
     focus: ThreadFocus,
     /// Topmost visible row of the flattened turn-lines list. While
     /// `follow_selection` is set the render keeps the selected turn in view;
@@ -218,11 +212,9 @@ pub struct ThreadPanel {
 impl ThreadPanel {
     pub fn new() -> Self {
         Self {
-            thread: Thread::default(),
+            session: AskSession::default(),
             composer: AskComposer::new(),
-            engine: None,
             unavailable: None,
-            vault: None,
             focus: ThreadFocus::Composer,
             scroll: 0,
             follow_selection: true,
@@ -248,7 +240,7 @@ impl ThreadPanel {
     /// `PanelSet::set_ask_engine` drives. A present Ask engine enables the
     /// composer; `None` disables it without touching the thread.
     pub fn set_engine(&mut self, engine: Option<AskEngine>) {
-        self.engine = engine;
+        self.session.set_engine(engine);
     }
 
     /// Set why Ask is unavailable (the composer's title while there is no
@@ -260,7 +252,7 @@ impl ThreadPanel {
 
     /// The composer's title: the prompt, or why nothing can answer.
     pub(crate) fn composer_title(&self) -> &'static str {
-        if self.engine.is_some() {
+        if self.session.engine().is_some() {
             "Ask a question"
         } else {
             self.unavailable
@@ -271,18 +263,18 @@ impl ThreadPanel {
     /// Set the vault the questions are about. `PanelSet::set_ask_vault`
     /// drives it.
     pub fn set_vault(&mut self, vault: Option<Arc<NoteVault>>) {
-        self.vault = vault;
+        self.session.set_vault(vault);
     }
 
     /// Whether the vault of the questions is set.
     #[cfg(test)]
     pub fn has_vault(&self) -> bool {
-        self.vault.is_some()
+        self.session.vault().is_some()
     }
 
     /// Whether an Ask engine is set — i.e. the composer can submit.
     pub fn has_engine(&self) -> bool {
-        self.engine.is_some()
+        self.session.engine().is_some()
     }
 
     /// Move keyboard focus to the question composer (leader `a a` / the Ask
@@ -352,11 +344,11 @@ impl ThreadPanel {
     }
 
     pub fn thread(&self) -> &Thread {
-        &self.thread
+        self.session.thread()
     }
 
     pub fn thread_mut(&mut self) -> &mut Thread {
-        &mut self.thread
+        self.session.thread_mut()
     }
 
     /// The source row a citation click asked to be focused, if any — cleared
@@ -388,44 +380,21 @@ impl ThreadPanel {
         EventState::Consumed
     }
 
-    pub fn handle_data(&mut self, data: AskData) {
-        // `ActionsDone` is not handled here: it goes through
-        // `session::actions_done`, which sends the notices first.
-        if let AskData::AnswerReady {
-            turn_id,
-            result,
-            actions,
-            review,
-            usage,
-            coverage,
-        } = data
-        {
-            // Bottom-follow only when the turn that just completed is the one
-            // being read: regenerating an older turn while reading another must
-            // not yank the scroll to the completed (unselected) turn's end.
-            let completed_is_selected = self.thread.selected().map(|t| t.id) == Some(turn_id);
-            match result {
-                Ok((answer, sources)) => {
-                    let done = self
-                        .thread
-                        .complete_with_review(turn_id, answer, sources, actions, &review, usage);
-                    if done {
-                        self.thread.set_coverage(turn_id, coverage.map(|c| *c));
-                    }
-                    if done && completed_is_selected {
-                        // The answer landed: bring its (now full) content into
-                        // view so a long answer doesn't complete off-screen.
-                        self.follow_bottom();
-                    }
-                }
-                Err(e) => {
-                    if self.thread.fail(turn_id, e) && completed_is_selected {
-                        self.follow_bottom();
-                    }
-                }
-            }
+    /// Settle a job's result on the session ([`AskSession::on_data`]) and
+    /// follow what it changed. `ReaderNote` is addressed to the source
+    /// reader, not here.
+    pub fn handle_data(&mut self, data: AskData, tx: &AppTx) {
+        let effects = self.session.on_data(data, tx);
+        self.follow(effects);
+    }
+
+    /// Follow what a session call changed: an answer that landed on the
+    /// selected turn, or a new turn, comes into view. Regenerating an older
+    /// turn while reading another does not move the scroll.
+    fn follow(&mut self, effects: Effects) {
+        if effects.follow || effects.started {
+            self.follow_bottom();
         }
-        // `ReaderNote` is addressed to the source reader, not here.
     }
 
     /// Arm bottom-follow: the next render scrolls the selected turn's end into
@@ -477,13 +446,13 @@ impl ThreadPanel {
         let page = self.turns_height.saturating_sub(PAGE_OVERLAP).max(1) as i32;
         match key.code {
             KeyCode::Up | KeyCode::Char('k') => {
-                self.thread.select_prev();
+                self.session.thread_mut().select_prev();
                 // A selection move re-arms keep-in-view over any manual scroll.
                 self.follow_selection = true;
                 EventState::Consumed
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                self.thread.select_next();
+                self.session.thread_mut().select_next();
                 self.follow_selection = true;
                 EventState::Consumed
             }
@@ -518,7 +487,7 @@ impl ThreadPanel {
                 EventState::Consumed
             }
             // `E` exists only in a vault with a wiki (spec Q25).
-            KeyCode::Char('E') if self.thread.has_wiki() => {
+            KeyCode::Char('E') if self.session.thread().has_wiki() => {
                 self.save_selected(SaveTarget::WikiPage, tx);
                 EventState::Consumed
             }
@@ -528,11 +497,15 @@ impl ThreadPanel {
             }
             // A task's estimate takes `a` (Approve) and `x` (Cancel) while it
             // waits; it has no card, so `x` is free.
-            KeyCode::Char('a') if plain(key) && self.thread.selected_pending_task().is_some() => {
+            KeyCode::Char('a')
+                if plain(key) && self.session.thread().selected_pending_task().is_some() =>
+            {
                 self.approve_selected(tx);
                 EventState::Consumed
             }
-            KeyCode::Char('x') if plain(key) && self.thread.selected_pending_task().is_some() => {
+            KeyCode::Char('x')
+                if plain(key) && self.session.thread().selected_pending_task().is_some() =>
+            {
                 self.cancel_selected();
                 EventState::Consumed
             }
@@ -553,8 +526,8 @@ impl ThreadPanel {
             // `w` moves every create and append that can switch between the
             // wiki and the user's notes, as `d` opens every list.
             KeyCode::Char('w') if plain(key) && self.selected_switch_hint().is_some() => {
-                if let Some(id) = self.thread.selected().map(|t| t.id)
-                    && let Some(group) = self.thread.group_mut(id)
+                if let Some(id) = self.session.thread().selected().map(|t| t.id)
+                    && let Some(group) = self.session.thread_mut().group_mut(id)
                 {
                     group.switch_all();
                 }
@@ -576,13 +549,14 @@ impl ThreadPanel {
 
     /// True when the selected turn holds an `Open` action group.
     fn selected_group_open(&self) -> bool {
-        self.thread.selected_open_group().is_some()
+        self.session.thread().selected_open_group().is_some()
     }
 
     /// The hint of `w` for the selected turn's open group, `None` when no
     /// item can move between the wiki and the user's notes.
     fn selected_switch_hint(&self) -> Option<&'static str> {
-        self.thread
+        self.session
+            .thread()
             .selected()
             .and_then(|t| t.actions.as_ref())
             .and_then(ActionGroup::switch_hint)
@@ -590,7 +564,8 @@ impl ThreadPanel {
 
     /// Whether the selected turn's action group has an item to confirm.
     fn selected_group_has_items(&self) -> bool {
-        self.thread
+        self.session
+            .thread()
             .selected()
             .and_then(|t| t.actions.as_ref())
             .is_some_and(|g| !g.items.is_empty())
@@ -599,14 +574,15 @@ impl ThreadPanel {
     /// Whether the selected turn's action group is on screen and has an item
     /// with a list.
     fn selected_group_has_details(&self) -> bool {
-        self.thread
+        self.session
+            .thread()
             .selected()
             .and_then(|t| t.actions.as_ref())
             .is_some_and(|g| g.can_toggle_details())
     }
 
     fn toggle_item(&mut self, index: usize) {
-        let Some(id) = self.thread.selected().map(|t| t.id) else {
+        let Some(id) = self.session.thread().selected().map(|t| t.id) else {
             return;
         };
         self.toggle_item_of(id, index);
@@ -615,20 +591,20 @@ impl ThreadPanel {
     /// Opens the list of every item with one in the selected turn's group, or
     /// closes them all when they are all open.
     fn toggle_details_selected(&mut self) {
-        let Some(id) = self.thread.selected().map(|t| t.id) else {
+        let Some(id) = self.session.thread().selected().map(|t| t.id) else {
             return;
         };
-        if let Some(group) = self.thread.group_mut(id) {
+        if let Some(group) = self.session.thread_mut().group_mut(id) {
             group.toggle_all_details();
         }
     }
 
     fn toggle_item_of(&mut self, id: u64, index: usize) {
-        session::toggle_item(&mut self.thread, id, index);
+        self.session.toggle_item(id, index);
     }
 
     fn dismiss_selected(&mut self, tx: &AppTx) {
-        if let Some(id) = self.thread.selected().map(|t| t.id) {
+        if let Some(id) = self.session.thread().selected().map(|t| t.id) {
             self.dismiss_group(id, tx);
         }
     }
@@ -636,26 +612,12 @@ impl ThreadPanel {
     /// Dismiss the group of turn `id`. A dismissed part of a long source
     /// is skipped, and the next part starts.
     fn dismiss_group(&mut self, id: u64, tx: &AppTx) {
-        session::dismiss_group(&mut self.thread, id);
-        self.continue_parts(id, tx);
-    }
-
-    /// Start the next part of a long source once the part of turn
-    /// `turn_id` is decided ([`session::continue_parts`]).
-    pub(crate) fn continue_parts(&mut self, turn_id: u64, tx: &AppTx) {
-        if session::continue_parts(
-            &mut self.thread,
-            self.engine.as_ref(),
-            self.vault.as_ref(),
-            turn_id,
-            tx,
-        ) {
-            self.follow_bottom();
-        }
+        let effects = self.session.dismiss(id, tx);
+        self.follow(effects);
     }
 
     fn confirm_selected(&mut self, tx: &AppTx) {
-        if let Some(id) = self.thread.selected().map(|t| t.id) {
+        if let Some(id) = self.session.thread().selected().map(|t| t.id) {
             self.confirm_group(id, tx);
         }
     }
@@ -663,51 +625,46 @@ impl ThreadPanel {
     /// Start the job for the ticked items of turn `id`. Without a vault the
     /// group stays open; `begin` itself refuses a second start.
     fn confirm_group(&mut self, id: u64, tx: &AppTx) {
-        session::confirm_group(&mut self.thread, self.vault.as_ref(), id, tx);
+        self.session.confirm(id, tx);
     }
 
     fn approve_selected(&mut self, tx: &AppTx) {
-        if let Some(id) = self.thread.selected_pending_task() {
+        if let Some(id) = self.session.thread().selected_pending_task() {
             self.approve_task(id, tx);
         }
     }
 
     /// Run task `id` with its higher limits: the user approved its
-    /// estimate ([`session::approve_task`]).
+    /// estimate ([`AskSession::approve_task`]).
     fn approve_task(&mut self, id: u64, tx: &AppTx) {
-        if session::approve_task(
-            &mut self.thread,
-            self.engine.as_ref(),
-            self.vault.as_ref(),
-            id,
-            tx,
-        ) {
+        if self.session.approve_task(id, tx) {
             self.follow_bottom();
         }
     }
 
     fn cancel_selected(&mut self) {
-        if let Some(id) = self.thread.selected_pending_task() {
-            session::cancel_task(&mut self.thread, id);
+        if let Some(id) = self.session.thread().selected_pending_task() {
+            self.session.cancel_task(id);
         }
     }
 
     /// True when the selected turn's group offers `Undo`.
     fn selected_group_can_undo(&self) -> bool {
-        self.thread
+        self.session
+            .thread()
             .selected()
-            .is_some_and(|t| self.thread.can_undo(t.id))
+            .is_some_and(|t| self.session.thread().can_undo(t.id))
     }
 
     fn undo_selected(&mut self, tx: &AppTx) {
-        if let Some(id) = self.thread.selected().map(|t| t.id) {
+        if let Some(id) = self.session.thread().selected().map(|t| t.id) {
             self.undo_group(id, tx);
         }
     }
 
     /// Undo the group of turn `id`, the last confirmed one.
     fn undo_group(&mut self, id: u64, tx: &AppTx) {
-        session::undo_group(&mut self.thread, self.vault.as_ref(), id, tx);
+        self.session.undo(id, tx);
     }
 
     fn handle_mouse(&mut self, mouse: &MouseEvent, tx: &AppTx) -> EventState {
@@ -752,7 +709,7 @@ impl ThreadPanel {
             KeyCode::Enter => self.submit(tx),
             KeyCode::Char('y') => self.copy_selected(tx),
             KeyCode::Char('e') => self.save_selected(SaveTarget::Note, tx),
-            KeyCode::Char('E') if self.thread.has_wiki() => {
+            KeyCode::Char('E') if self.session.thread().has_wiki() => {
                 self.save_selected(SaveTarget::WikiPage, tx)
             }
             KeyCode::Char('r') => self.regenerate_selected(tx),
@@ -772,14 +729,16 @@ impl ThreadPanel {
     /// question; the turn actions and New need a turn.
     /// The `Save to the wiki` chip shows only in a vault with a wiki.
     fn sync_actions(&mut self) {
-        let wiki = self.thread.has_wiki();
+        let wiki = self.session.thread().has_wiki();
         if wiki != self.actions_wiki {
             self.actions = action_chips(wiki);
             self.actions_wiki = wiki;
         }
-        let has_turn = self.thread.selected().is_some();
-        self.actions
-            .set_enabled(0, self.engine.is_some() && !self.composer.is_blank());
+        let has_turn = self.session.thread().selected().is_some();
+        self.actions.set_enabled(
+            0,
+            self.session.engine().is_some() && !self.composer.is_blank(),
+        );
         // Copy, the save chips, Regenerate and New.
         for i in 1..save::targets(wiki).len() + 4 {
             self.actions.set_enabled(i, has_turn);
@@ -856,12 +815,12 @@ impl ThreadPanel {
         match card_hit {
             Some(CardHit::Item(index)) => self.toggle_item_of(turn_id, index),
             Some(CardHit::Switch(index)) => {
-                if let Some(group) = self.thread.group_mut(turn_id) {
+                if let Some(group) = self.session.thread_mut().group_mut(turn_id) {
                     group.switch_zone(index);
                 }
             }
             Some(CardHit::AppendInstead(index)) => {
-                if let Some(group) = self.thread.group_mut(turn_id) {
+                if let Some(group) = self.session.thread_mut().group_mut(turn_id) {
                     group.append_instead(index);
                 }
             }
@@ -870,7 +829,7 @@ impl ThreadPanel {
             Some(CardHit::Undo) => self.undo_group(turn_id, tx),
             Some(CardHit::Approve) => self.approve_task(turn_id, tx),
             Some(CardHit::CancelTask) => {
-                session::cancel_task(&mut self.thread, turn_id);
+                self.session.cancel_task(turn_id);
             }
             Some(CardHit::Answer(range, col_map)) => self.click_answer(range, col_map, col),
             None => {}
@@ -880,7 +839,7 @@ impl ThreadPanel {
     /// Resolve a click on an answer line to a citation, marking
     /// `citation_target` when it is in range of the turn's sources.
     fn click_answer(&mut self, range: Range<usize>, col_map: Vec<usize>, col: u16) {
-        let Some(turn) = self.thread.selected() else {
+        let Some(turn) = self.session.thread().selected() else {
             return;
         };
         let Some(citation_idx) = citation_at_column(&turn.answer[range], &col_map, col) else {
@@ -896,56 +855,34 @@ impl ThreadPanel {
     /// Move the thread's selection to turn `id`. No-op when `id` is already
     /// selected or unknown.
     fn select_turn(&mut self, id: u64) {
-        if self.thread.selected().map(|t| t.id) == Some(id) {
+        if self.session.thread().selected().map(|t| t.id) == Some(id) {
             return;
         }
-        let Some(target_idx) = self.thread.turns().iter().position(|t| t.id == id) else {
+        let Some(target_idx) = self
+            .session
+            .thread()
+            .turns()
+            .iter()
+            .position(|t| t.id == id)
+        else {
             return;
         };
-        self.thread.select_index(target_idx);
+        self.session.thread_mut().select_index(target_idx);
     }
 
     // ── Turn actions ─────────────────────────────────────────────────────
 
-    /// Pre-spawn half of `submit`, factored out for testability: validates
-    /// that an Ask engine is present and the composer text is non-empty, pushes a
-    /// `Thinking` turn, and returns what the spawn needs. `None` — and no
-    /// thread mutation — when there is no Ask engine or the composer is
-    /// (effectively) empty. Checking the Ask engine here (not just in `submit`) is
-    /// what keeps a clientless submit from orphaning a forever-`Thinking` turn.
-    fn begin_turn(&mut self) -> Option<PendingTurn> {
-        self.engine.as_ref()?;
-        let (question, pasted) = self.composer.take();
-        let question = question.trim().to_string();
-        if question.is_empty() && pasted.is_empty() {
-            return None;
-        }
-        // Read history before `ask()` pushes the new turn — `Thread::history`
-        // already excludes the in-flight turn either way, so this ordering
-        // isn't load-bearing, but it matches the eventual spawn's intent.
-        let (history, turn_id) =
-            session::begin_question(&mut self.thread, &question, pasted.clone());
-        // The new turn is selected; bring it (and its incoming answer) into view.
-        self.follow_bottom();
-        Some((question, pasted, history, turn_id))
-    }
-
-    /// Submit the composer's question. `begin_turn` already guarantees an
-    /// Ask engine is present (else it pushes no turn), so this spawns the ask job,
-    /// delivering `AppMessage::Ask(AskData::AnswerReady)` on completion.
+    /// Submit the composer's text: a typed run (`lint`, `ingest`, `task:`),
+    /// or a question, whose ask job delivers `AskData::AnswerReady`. A
+    /// question needs an Ask engine and some text: without either nothing
+    /// is added, so no turn is left `Thinking` for ever.
     fn submit(&mut self, tx: &AppTx) {
         // A pasted block never takes part in command parsing: with one, the
         // typed text is a question, so "ingest this" reaches the model.
         let typed = if self.composer.has_chips() {
             Typed::Question
         } else {
-            session::start_typed(
-                &mut self.thread,
-                self.engine.as_ref(),
-                self.vault.as_ref(),
-                &self.composer.value(),
-                tx,
-            )
+            self.session.start_typed(&self.composer.value(), tx)
         };
         match typed {
             Typed::Ingest(started) | Typed::Lint(started) => {
@@ -979,37 +916,24 @@ impl ThreadPanel {
             }
             Typed::Question => {}
         }
-        let Some((question, pasted, history, turn_id)) = self.begin_turn() else {
+        if self.session.engine().is_none() {
             return;
-        };
-        let Some(engine) = self.engine.clone() else {
+        }
+        let (question, pasted) = self.composer.take();
+        let question = question.trim().to_string();
+        if question.is_empty() && pasted.is_empty() {
             return;
-        };
-        self.spawn_ask(
-            tx,
-            &engine,
-            session::TurnRequest {
-                question,
-                pasted,
-                history,
-                turn_id,
-                lint: LintMode::Off,
-                results: None,
-                limits: Limits::CHAT,
-            },
-        );
+        }
+        self.session.submit_question(question, pasted, tx);
+        // The new turn is selected; bring it (and its incoming answer) into view.
+        self.follow_bottom();
     }
 
     /// Start the lint turn of the leader menu: the turn shows `Lint wiki` and
     /// the job runs the wiki check. Does nothing without an Ask engine, so no
     /// orphaned `Thinking` turn. While Ask is busy it flashes the busy message.
     pub(crate) fn submit_lint(&mut self, tx: &AppTx) {
-        match session::submit_lint(
-            &mut self.thread,
-            self.engine.as_ref(),
-            self.vault.as_ref(),
-            tx,
-        ) {
+        match self.session.submit_lint(tx) {
             session::LintStart::Started => self.follow_bottom(),
             session::LintStart::Busy => {
                 tx.send(AppMessage::FlashMessage(session::BUSY.to_string()))
@@ -1019,78 +943,13 @@ impl ThreadPanel {
         }
     }
 
-    /// Settle the start turn `turn_id` with what the vault found: the first
-    /// card, the follow-up at once, or the error as the turn's message.
-    pub(crate) fn handle_ingest_start(
-        &mut self,
-        turn_id: u64,
-        start: Result<IngestStart, String>,
-        tx: &AppTx,
-    ) {
-        // Bottom-follow only when the turn is the one being read, as for an
-        // answer: a start for another turn (or one that is gone) must not
-        // move the scroll.
-        let start_is_selected = self.thread.selected().map(|t| t.id) == Some(turn_id);
-        session::handle_ingest_start(
-            &mut self.thread,
-            self.engine.as_ref(),
-            self.vault.as_ref(),
-            turn_id,
-            start,
-            tx,
-        );
-        if start_is_selected {
-            self.follow_bottom();
-        }
-    }
-
     /// After the first card ran: when it finished well, start the follow-up
     /// with the note it saved. A failed or dismissed card starts nothing.
     #[cfg(test)]
     pub(crate) fn continue_ingest(&mut self, turn_id: u64, tx: &AppTx) {
-        if session::continue_ingest(
-            &mut self.thread,
-            self.engine.as_ref(),
-            self.vault.as_ref(),
-            turn_id,
-            tx,
-        ) {
+        if self.session.continue_ingest(turn_id, tx) {
             self.follow_bottom();
         }
-    }
-
-    /// Record the results of the action run of turn `turn_id`, send the
-    /// notices of the changed notes, and start the ingest follow-up when the
-    /// first card finished well.
-    pub(crate) fn actions_done(
-        &mut self,
-        turn_id: u64,
-        results: Vec<(usize, Result<crate::ask::actions::ItemDone, String>)>,
-        record: Option<kimun_core::UndoRecord>,
-        tx: &AppTx,
-    ) {
-        if session::actions_done(
-            &mut self.thread,
-            self.engine.as_ref(),
-            self.vault.as_ref(),
-            turn_id,
-            results,
-            record,
-            tx,
-        ) {
-            self.follow_bottom();
-        }
-    }
-
-    /// Record the outcome of the undo of turn `turn_id`'s group and send the
-    /// notices of the notes it put back or removed.
-    pub(crate) fn undo_done(
-        &mut self,
-        turn_id: u64,
-        result: Result<kimun_core::UndoReport, String>,
-        tx: &AppTx,
-    ) {
-        session::undo_done(&mut self.thread, turn_id, result, tx);
     }
 
     /// Rewind the selected turn back to `Thinking` and re-ask its question.
@@ -1108,37 +967,19 @@ impl ThreadPanel {
     /// again ([`crate::ask::Thread::can_regenerate`]) flashes why not.
     /// Leader `a r`.
     pub(crate) fn regenerate_selected(&mut self, tx: &AppTx) {
-        let Some(id) = self.thread.selected().map(|t| t.id) else {
+        let Some(id) = self.session.thread().selected().map(|t| t.id) else {
             return;
         };
-        if let Err(why) = self.thread.can_regenerate(id) {
+        if let Err(why) = self.session.regenerate(id, tx) {
             tx.send(AppMessage::FlashMessage(why.to_string())).ok();
-            return;
         }
-        session::regenerate(
-            &mut self.thread,
-            self.engine.as_ref(),
-            self.vault.as_ref(),
-            id,
-            tx,
-        );
-    }
-
-    /// Spawn the ask job ([`crate::ask::jobs::ask`]) for `turn_id`: it calls
-    /// the Ask engine with the question and history and delivers an
-    /// `AskData::AnswerReady` on completion. Shared verbatim by `submit` and
-    /// `regenerate_selected` — both re-retrieve, so both take the fresh
-    /// sources from the response. The job gets the vault and the context slot
-    /// of the thread, so the thread sends the same vault context each time.
-    fn spawn_ask(&self, tx: &AppTx, engine: &AskEngine, request: session::TurnRequest) {
-        session::spawn_ask(&self.thread, engine, self.vault.as_ref(), tx, request);
     }
 
     /// Copy the selected turn's answer (citation markers stripped) to the OS
     /// clipboard, reusing the shared [`crate::logic::clipboard::yank`] seam.
     /// Leader `a y`.
     pub(crate) fn copy_selected(&self, tx: &AppTx) {
-        let Some(turn) = self.thread.selected() else {
+        let Some(turn) = self.session.thread().selected() else {
             return;
         };
         crate::logic::clipboard::yank(save::copy_text(turn), "answer copied", tx);
@@ -1146,7 +987,7 @@ impl ThreadPanel {
 
     /// The save keys of the hint: `e`, and `E` in a vault with a wiki.
     fn save_hints(&self) -> Vec<(String, String)> {
-        save::targets(self.thread.has_wiki())
+        save::targets(self.session.thread().has_wiki())
             .iter()
             .map(|target| {
                 let (key, label) = save_chip(*target);
@@ -1161,14 +1002,14 @@ impl ThreadPanel {
     /// wiki page at once and opens it (`E`, in a vault with a wiki). The
     /// page is stamped by the actor of the thread's Ask actions.
     pub(crate) fn save_selected(&self, target: SaveTarget, tx: &AppTx) {
-        let Some(turn) = self.thread.selected() else {
+        let Some(turn) = self.session.thread().selected() else {
             return;
         };
-        let actor = match &self.engine {
+        let actor = match self.session.engine() {
             Some(engine) => agent_actor(&engine.model),
             None => APP_ACTOR.to_string(),
         };
-        save::save(turn, target, self.vault.clone(), actor, tx);
+        save::save(turn, target, self.session.vault().cloned(), actor, tx);
     }
 
     // ── Render ───────────────────────────────────────────────────────────
@@ -1196,7 +1037,7 @@ impl ThreadPanel {
 
         let mut rows: Vec<(RowSlot, Line<'static>)> = Vec::new();
         let mut turn_start_row: Vec<(u64, u16)> = Vec::new();
-        for (i, turn) in self.thread.turns().iter().enumerate() {
+        for (i, turn) in self.session.thread().turns().iter().enumerate() {
             turn_start_row.push((turn.id, rows.len() as u16));
             render_turn(turn, rect.width, i == 0, prompt, &styles, &mut rows);
         }
@@ -1208,7 +1049,7 @@ impl ThreadPanel {
         // end to view (new content just landed); otherwise keep its start in
         // view. A manual scroll clears `follow_selection`, leaving the offset
         // alone but for the clamp below.
-        if let Some(sel) = self.thread.selected()
+        if let Some(sel) = self.session.thread().selected()
             && let Some(&(_, start)) = turn_start_row.iter().find(|(id, _)| *id == sel.id)
         {
             // End row of the selected turn: one before the next turn's start,
@@ -1235,7 +1076,7 @@ impl ThreadPanel {
         self.bottom_follow_pending = false;
         self.scroll = self.scroll.min(total.saturating_sub(height));
 
-        let selected_id = self.thread.selected().map(|t| t.id);
+        let selected_id = self.session.thread().selected().map(|t| t.id);
         self.row_map.clear();
         let mut lines: Vec<Line<'static>> = Vec::new();
         for (slot, line) in rows
@@ -1300,7 +1141,7 @@ impl ThreadPanel {
     fn render_composer(&mut self, f: &mut Frame, rect: Rect, theme: &Theme, focused: bool) {
         self.composer_rect = rect;
 
-        let enabled = self.engine.is_some();
+        let enabled = self.session.engine().is_some();
         let block = panel_block(self.composer_title(), theme, focused);
         let inner = block.inner(rect);
         f.render_widget(block, rect);
@@ -1367,7 +1208,7 @@ impl Component for ThreadPanel {
                 ("Shift/Alt+Enter".into(), "New line".into()),
                 ("Esc".into(), "Turns".into()),
             ],
-            ThreadFocus::Turns if self.thread.selected_pending_task().is_some() => vec![
+            ThreadFocus::Turns if self.session.thread().selected_pending_task().is_some() => vec![
                 ("j/k".into(), "Select".into()),
                 ("a".into(), task::APPROVE_LABEL.into()),
                 ("x".into(), task::CANCEL_LABEL.into()),
@@ -1939,6 +1780,11 @@ mod tests {
     use super::*;
     use ratatui::crossterm::event::KeyModifiers;
 
+    /// A sender nobody reads: for a call that starts no job.
+    fn no_tx() -> AppTx {
+        tokio::sync::mpsc::unbounded_channel().0
+    }
+
     /// A throwaway Ask engine, just present so the composer is enabled.
     fn test_engine() -> AskEngine {
         crate::test_support::placeholder_ask_engine()
@@ -2033,14 +1879,17 @@ mod tests {
         )
         .unwrap();
         group.begin();
-        p.handle_data(AskData::AnswerReady {
-            turn_id: id,
-            result: Ok(("a".into(), vec![])),
-            actions: Some(group),
-            review: Vec::new(),
-            usage: None,
-            coverage: None,
-        });
+        p.handle_data(
+            AskData::AnswerReady {
+                turn_id: id,
+                result: Ok(("a".into(), vec![])),
+                actions: Some(group),
+                review: Vec::new(),
+                usage: None,
+                coverage: None,
+            },
+            &no_tx(),
+        );
         (p, id)
     }
 
@@ -2071,26 +1920,32 @@ mod tests {
     fn answer_ready_completes_matching_turn_only() {
         let mut p = test_panel_online();
         let id = p.thread_mut().ask("q".into());
-        p.handle_data(AskData::AnswerReady {
-            turn_id: 999,
-            result: Ok(("x".into(), vec![])),
-            actions: None,
-            review: Vec::new(),
-            usage: None,
-            coverage: None,
-        });
+        p.handle_data(
+            AskData::AnswerReady {
+                turn_id: 999,
+                result: Ok(("x".into(), vec![])),
+                actions: None,
+                review: Vec::new(),
+                usage: None,
+                coverage: None,
+            },
+            &no_tx(),
+        );
         assert!(matches!(
             p.thread().selected().unwrap().status,
             TurnStatus::Thinking
         ));
-        p.handle_data(AskData::AnswerReady {
-            turn_id: id,
-            result: Ok(("a".into(), vec![])),
-            actions: None,
-            review: Vec::new(),
-            usage: None,
-            coverage: None,
-        });
+        p.handle_data(
+            AskData::AnswerReady {
+                turn_id: id,
+                result: Ok(("a".into(), vec![])),
+                actions: None,
+                review: Vec::new(),
+                usage: None,
+                coverage: None,
+            },
+            &no_tx(),
+        );
         assert!(matches!(
             p.thread().selected().unwrap().status,
             TurnStatus::Done
@@ -2098,10 +1953,10 @@ mod tests {
     }
 
     #[test]
-    fn begin_turn_is_none_without_an_engine() {
+    fn submit_adds_no_turn_without_an_engine() {
         let mut p = ThreadPanel::new(); // no Ask engine
         p.composer.set_value("hello");
-        assert!(p.begin_turn().is_none());
+        p.submit(&no_tx());
         assert!(
             p.thread().is_empty(),
             "no engine → no orphaned Thinking turn"
@@ -2109,25 +1964,25 @@ mod tests {
     }
 
     #[test]
-    fn begin_turn_is_none_when_composer_empty() {
+    fn submit_adds_no_turn_when_composer_empty() {
         let mut p = ThreadPanel::new();
         p.set_engine(Some(test_engine()));
         p.composer.set_value("   ");
-        assert!(p.begin_turn().is_none());
+        p.submit(&no_tx());
         assert!(p.thread().is_empty());
     }
 
-    #[test]
-    fn begin_turn_pushes_a_thinking_turn_and_selects_it() {
+    #[tokio::test]
+    async fn submit_pushes_a_thinking_turn_and_selects_it() {
         let mut p = ThreadPanel::new();
         p.set_engine(Some(test_engine()));
         p.composer.set_value("hello");
-        let (question, pasted, history, turn_id) = p.begin_turn().expect("engine + non-empty");
-        assert!(pasted.is_empty());
-        assert_eq!(question, "hello");
-        assert!(history.is_empty());
+        p.submit(&no_tx());
         assert_eq!(p.thread().turns().len(), 1);
-        assert_eq!(p.thread().selected().unwrap().id, turn_id);
+        let turn = p.thread().selected().unwrap();
+        assert_eq!(turn.question, "hello");
+        assert!(matches!(turn.status, TurnStatus::Thinking));
+        assert!(p.composer.is_blank(), "the question left the box");
     }
 
     #[tokio::test]
@@ -2139,7 +1994,7 @@ mod tests {
         p.submit(&tx);
         let turn = p.thread().selected().unwrap();
         assert_eq!(turn.question, "Lint");
-        assert_eq!(turn.lint, LintMode::Typed);
+        assert_eq!(turn.kind, TurnKind::Lint(LintMode::Typed));
     }
 
     #[tokio::test]
@@ -2167,7 +2022,7 @@ mod tests {
         p.composer.set_value("lint the wiki");
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         p.submit(&tx);
-        assert_eq!(p.thread().selected().unwrap().lint, LintMode::Off);
+        assert_eq!(p.thread().selected().unwrap().kind, TurnKind::Question);
     }
 
     #[tokio::test]
@@ -2180,7 +2035,7 @@ mod tests {
         p.submit_lint(&tx);
         let turn = p.thread().selected().unwrap();
         assert_eq!(turn.question, "Lint wiki");
-        assert_eq!(turn.lint, LintMode::Command);
+        assert_eq!(turn.kind, TurnKind::Lint(LintMode::Command));
     }
 
     #[tokio::test]
@@ -2383,20 +2238,23 @@ mod tests {
     fn clicking_a_review_number_focuses_its_source_row() {
         let mut p = ThreadPanel::new();
         let id = p.thread_mut().ask_lint();
-        p.handle_data(AskData::AnswerReady {
-            turn_id: id,
-            result: Ok(("Stale.".into(), vec![])),
-            actions: None,
-            review: vec![kimun_core::nfs::VaultPath::new("/wiki/a.md")],
-            usage: None,
-            coverage: None,
-        });
+        p.handle_data(
+            AskData::AnswerReady {
+                turn_id: id,
+                result: Ok(("Stale.".into(), vec![])),
+                actions: None,
+                review: vec![kimun_core::nfs::VaultPath::new("/wiki/a.md")],
+                usage: None,
+                coverage: None,
+            },
+            &no_tx(),
+        );
         let turn = p.thread().selected().unwrap();
         let answer = turn.answer.clone();
         assert_eq!(answer, "Stale.\n\nPages to review: /wiki/a.md [1]");
         assert_eq!(turn.sources.len(), 1);
         // The marker is a real citation: scan finds it and it resolves.
-        let spans = crate::ask::citations::scan(&answer);
+        let spans = citations::scan(&answer);
         assert_eq!(spans.len(), 1);
         assert_eq!(
             turn.source_for_citation(spans[0].index).unwrap().path,
@@ -2496,18 +2354,21 @@ mod tests {
             let theme = Theme::default();
             let mut p = ThreadPanel::new();
             let id = p.thread_mut().ask("why?".into());
-            p.handle_data(AskData::AnswerReady {
-                turn_id: id,
-                result: Ok(("Because.".into(), vec![])),
-                actions: None,
-                review: Vec::new(),
-                usage: Some(crate::agent::llm::Usage {
-                    input: 1000,
-                    cached_input: 200,
-                    output: 50,
-                }),
-                coverage: None,
-            });
+            p.handle_data(
+                AskData::AnswerReady {
+                    turn_id: id,
+                    result: Ok(("Because.".into(), vec![])),
+                    actions: None,
+                    review: Vec::new(),
+                    usage: Some(crate::agent::llm::Usage {
+                        input: 1000,
+                        cached_input: 200,
+                        output: 50,
+                    }),
+                    coverage: None,
+                },
+                &no_tx(),
+            );
             let buf = draw_buffer(&mut p, &theme);
             let (ax, ay) = crate::test_support::find_text(&buf, "Because.").expect("the answer");
             let (x, y) =
@@ -2517,14 +2378,17 @@ mod tests {
 
             let mut p = ThreadPanel::new();
             let id = p.thread_mut().ask("why?".into());
-            p.handle_data(AskData::AnswerReady {
-                turn_id: id,
-                result: Ok(("Because.".into(), vec![])),
-                actions: None,
-                review: Vec::new(),
-                usage: None,
-                coverage: None,
-            });
+            p.handle_data(
+                AskData::AnswerReady {
+                    turn_id: id,
+                    result: Ok(("Because.".into(), vec![])),
+                    actions: None,
+                    review: Vec::new(),
+                    usage: None,
+                    coverage: None,
+                },
+                &no_tx(),
+            );
             let buf = draw_buffer(&mut p, &theme);
             assert!(crate::test_support::find_text(&buf, "Because.").is_some());
             assert!(crate::test_support::find_text(&buf, "tokens").is_none());
@@ -2536,16 +2400,19 @@ mod tests {
             let theme = Theme::default();
             let mut p = ThreadPanel::new();
             let id = p.thread_mut().ask("ingest".into());
-            p.handle_data(AskData::AnswerReady {
-                turn_id: id,
-                result: Ok(("Done.".into(), vec![])),
-                actions: None,
-                review: Vec::new(),
-                usage: None,
-                coverage: Some(Box::new(
-                    "Read the first 30,000 of 82,000 characters".into(),
-                )),
-            });
+            p.handle_data(
+                AskData::AnswerReady {
+                    turn_id: id,
+                    result: Ok(("Done.".into(), vec![])),
+                    actions: None,
+                    review: Vec::new(),
+                    usage: None,
+                    coverage: Some(Box::new(
+                        "Read the first 30,000 of 82,000 characters".into(),
+                    )),
+                },
+                &no_tx(),
+            );
             let buf = draw_buffer(&mut p, &theme);
             let (ax, ay) = crate::test_support::find_text(&buf, "Done.").expect("the answer");
             let (x, y) =
@@ -2560,14 +2427,17 @@ mod tests {
         fn a_regenerate_clears_the_usage() {
             let mut p = ThreadPanel::new();
             let id = p.thread_mut().ask("why?".into());
-            p.handle_data(AskData::AnswerReady {
-                turn_id: id,
-                result: Ok(("Because.".into(), vec![])),
-                actions: None,
-                review: Vec::new(),
-                usage: Some(crate::agent::llm::Usage::default()),
-                coverage: None,
-            });
+            p.handle_data(
+                AskData::AnswerReady {
+                    turn_id: id,
+                    result: Ok(("Because.".into(), vec![])),
+                    actions: None,
+                    review: Vec::new(),
+                    usage: Some(crate::agent::llm::Usage::default()),
+                    coverage: None,
+                },
+                &no_tx(),
+            );
             assert!(p.thread().turns()[0].usage_line().is_some());
             assert!(p.thread_mut().regenerate(id).is_some());
             assert!(p.thread().turns()[0].usage_line().is_none());
@@ -2749,14 +2619,17 @@ mod tests {
                 .map(|i| format!("line{i}"))
                 .collect::<Vec<_>>()
                 .join("\n");
-            p.handle_data(AskData::AnswerReady {
-                turn_id: id,
-                result: Ok((answer, vec![])),
-                actions: None,
-                review: Vec::new(),
-                usage: None,
-                coverage: None,
-            });
+            p.handle_data(
+                AskData::AnswerReady {
+                    turn_id: id,
+                    result: Ok((answer, vec![])),
+                    actions: None,
+                    review: Vec::new(),
+                    usage: None,
+                    coverage: None,
+                },
+                &no_tx(),
+            );
             // Terminal height 8 − actions(1) − composer(3) = 4 turn rows. Rows
             // total 12 (question 1 + 10 answer + trailing blank 1) → end pins
             // at 12 − 4 = 8.
@@ -2785,28 +2658,34 @@ mod tests {
             p.bottom_follow_pending = false;
 
             // The OLDER (unselected) turn completes a regeneration.
-            p.handle_data(AskData::AnswerReady {
-                turn_id: old,
-                result: Ok(("regenerated".into(), vec![])),
-                actions: None,
-                review: Vec::new(),
-                usage: None,
-                coverage: None,
-            });
+            p.handle_data(
+                AskData::AnswerReady {
+                    turn_id: old,
+                    result: Ok(("regenerated".into(), vec![])),
+                    actions: None,
+                    review: Vec::new(),
+                    usage: None,
+                    coverage: None,
+                },
+                &no_tx(),
+            );
             assert_eq!(p.scroll, 4, "unselected completion must not move scroll");
             assert!(!p.follow_selection, "follow flags untouched");
             assert!(!p.bottom_follow_pending, "bottom-follow not armed");
 
             // Completing the SELECTED turn does arm bottom-follow, as before.
             let newer = p.thread_mut().ask("newer".into());
-            p.handle_data(AskData::AnswerReady {
-                turn_id: newer,
-                result: Ok(("visible".into(), vec![])),
-                actions: None,
-                review: Vec::new(),
-                usage: None,
-                coverage: None,
-            });
+            p.handle_data(
+                AskData::AnswerReady {
+                    turn_id: newer,
+                    result: Ok(("visible".into(), vec![])),
+                    actions: None,
+                    review: Vec::new(),
+                    usage: None,
+                    coverage: None,
+                },
+                &no_tx(),
+            );
             assert!(
                 p.bottom_follow_pending,
                 "selected completion follows bottom"
@@ -3240,16 +3119,14 @@ mod tests {
                     .expect("the job reports back")
                     .expect("channel open")
             }
-            let AppMessage::Ask(AskData::ActionsDone {
-                turn_id,
-                results,
-                record,
-            }) = recv(&mut rx).await
-            else {
+            let AppMessage::Ask(done @ AskData::ActionsDone { .. }) = recv(&mut rx).await else {
                 panic!("expected ActionsDone");
             };
-            assert!(record.is_some(), "the create is recorded");
-            p.actions_done(turn_id, results, record, &tx);
+            assert!(
+                matches!(&done, AskData::ActionsDone { record, .. } if record.is_some()),
+                "the create is recorded"
+            );
+            p.handle_data(done, &tx);
             assert_eq!(group_of(&p).state, GroupState::Finished);
             assert!(has(&mut p, "Undo"), "the finished card offers Undo");
             assert!(
@@ -3267,13 +3144,12 @@ mod tests {
             assert_eq!(group_of(&p).state, GroupState::Undoing);
             assert!(has(&mut p, "Undoing"));
             let undone = loop {
-                if let AppMessage::Ask(AskData::UndoDone { turn_id, result }) = recv(&mut rx).await
-                {
-                    break (turn_id, result);
+                if let AppMessage::Ask(data @ AskData::UndoDone { .. }) = recv(&mut rx).await {
+                    break data;
                 }
             };
-            assert_eq!(undone.0, id);
-            p.undo_done(undone.0, undone.1, &tx);
+            assert!(matches!(undone, AskData::UndoDone { turn_id, .. } if turn_id == id));
+            p.handle_data(undone, &tx);
             assert_eq!(group_of(&p).state, GroupState::Undone);
             assert!(has(&mut p, "Undone: 0 notes restored, 1 removed"));
             assert!(!vault.exists(&VaultPath::note_path_from("note0")).await);
@@ -3301,15 +3177,10 @@ mod tests {
                     .expect("the job reports back")
                     .expect("channel open")
             }
-            let AppMessage::Ask(AskData::ActionsDone {
-                turn_id,
-                results,
-                record,
-            }) = recv(&mut rx).await
-            else {
+            let AppMessage::Ask(done @ AskData::ActionsDone { .. }) = recv(&mut rx).await else {
                 panic!("expected ActionsDone");
             };
-            p.actions_done(turn_id, results, record, &tx);
+            p.handle_data(done, &tx);
             assert_eq!(group_of(&p).state, GroupState::Finished);
             let turns = p.thread().turns();
             assert_eq!(turns.len(), 2);
@@ -3317,7 +3188,7 @@ mod tests {
             assert_eq!(turns[1].question, session::CONTINUATION_TITLE);
             loop {
                 if let AppMessage::Ask(data @ AskData::AnswerReady { .. }) = recv(&mut rx).await {
-                    p.handle_data(data);
+                    p.handle_data(data, &tx);
                     break;
                 }
             }
@@ -3562,15 +3433,15 @@ mod ingest_tests {
         let Some(AppMessage::Ask(AskData::IngestStart { turn_id, start })) = rx.recv().await else {
             panic!("expected IngestStart");
         };
-        p.handle_ingest_start(turn_id, start, tx);
+        p.handle_data(AskData::IngestStart { turn_id, start }, tx);
     }
 
     /// Deliver the next answer of a job to the panel.
-    async fn deliver(p: &mut ThreadPanel, rx: &mut Rx) {
+    async fn deliver(p: &mut ThreadPanel, tx: &AppTx, rx: &mut Rx) {
         let Some(AppMessage::Ask(data @ AskData::AnswerReady { .. })) = rx.recv().await else {
             panic!("expected AnswerReady");
         };
-        p.handle_data(data);
+        p.handle_data(data, tx);
     }
 
     fn first_item(p: &ThreadPanel) -> (ClientStep, String) {
@@ -3646,7 +3517,7 @@ mod ingest_tests {
         assert_eq!(p.thread().turns().len(), 1, "no card, one turn");
         assert_eq!(p.thread().turns()[0].question, "Ingest bees: wiki changes");
         assert!(matches!(p.thread().turns()[0].status, TurnStatus::Thinking));
-        deliver(&mut p, &mut rx).await;
+        deliver(&mut p, &tx, &mut rx).await;
         let calls = stub.prompts();
         assert!(!calls.is_empty());
         assert!(
@@ -3681,7 +3552,7 @@ mod ingest_tests {
         type_ingest(&mut p, &tx, &mut rx, "ingest notes/bees").await;
         assert_eq!(p.thread().turns().len(), 1);
         assert_eq!(p.thread().turns()[0].question, "Ingest bees: summary note");
-        deliver(&mut p, &mut rx).await;
+        deliver(&mut p, &tx, &mut rx).await;
         assert!(!stub.prompts().is_empty(), "the follow-up asked the model");
     }
 
@@ -3739,7 +3610,7 @@ mod ingest_tests {
         let follow = p.thread().selected().unwrap();
         assert_eq!(follow.question, "Ingest page: wiki changes");
         assert!(p.thread().turns()[0].pending_ingest.is_none());
-        deliver(&mut p, &mut rx).await;
+        deliver(&mut p, &tx, &mut rx).await;
         let calls = stub.prompts();
         assert!(!calls.is_empty());
         assert!(calls[0].contains("Bees sting."), "the source text");
@@ -3793,13 +3664,17 @@ mod ingest_tests {
         p.scroll = 4;
         p.follow_selection = false;
         p.bottom_follow_pending = false;
-        p.handle_ingest_start(start, Err("no such note".into()), &tx);
-        p.handle_ingest_start(9999, Err("gone".into()), &tx);
+        let failed = |turn_id| AskData::IngestStart {
+            turn_id,
+            start: Err("no such note".into()),
+        };
+        p.handle_data(failed(start), &tx);
+        p.handle_data(failed(9999), &tx);
         assert_eq!(p.scroll, 4, "an unselected start must not move scroll");
         assert!(!p.follow_selection && !p.bottom_follow_pending);
         // The selected turn does follow the bottom.
         let selected = p.thread_mut().ask_ingest_start("Ingest y".into());
-        p.handle_ingest_start(selected, Err("no such note".into()), &tx);
+        p.handle_data(failed(selected), &tx);
         assert!(p.bottom_follow_pending, "the selected start follows bottom");
     }
 
@@ -3879,10 +3754,10 @@ mod ingest_tests {
             }),
         );
         p.continue_ingest(id, &tx);
-        deliver(&mut p, &mut rx).await;
+        deliver(&mut p, &tx, &mut rx).await;
         v.save_note(&saved, "New text.").await.unwrap();
         p.regenerate_selected(&tx);
-        deliver(&mut p, &mut rx).await;
+        deliver(&mut p, &tx, &mut rx).await;
         let calls = stub.prompts();
         assert!(calls.len() >= 2, "both jobs asked the model");
         let last = calls.last().unwrap();
@@ -3908,7 +3783,7 @@ mod ingest_tests {
             }),
         );
         p.continue_ingest(id, &tx);
-        deliver(&mut p, &mut rx).await;
+        deliver(&mut p, &tx, &mut rx).await;
         p.thread_mut().ask("next question".into());
         let history = p.thread().history();
         assert_eq!(history.len(), 2);
@@ -3931,7 +3806,7 @@ mod ingest_tests {
         p.submit(&tx);
         let turn = p.thread().selected().unwrap();
         assert_eq!(turn.question, "ingest");
-        assert!(!turn.ingest_start);
+        assert_ne!(turn.kind, TurnKind::IngestStart);
     }
 
     #[tokio::test]
@@ -3941,7 +3816,7 @@ mod ingest_tests {
         p.submit(&tx);
         let turn = p.thread().selected().unwrap();
         assert_eq!(turn.question, "ingest the news");
-        assert!(!turn.ingest_start);
+        assert_ne!(turn.kind, TurnKind::IngestStart);
     }
 
     #[tokio::test]
@@ -3961,7 +3836,7 @@ mod ingest_tests {
 
     /// A long note is read in parts. `x` on a part's card skips it and
     /// starts the next part; a part whose answer has no card starts the
-    /// next at once (the app calls `continue_parts` after each answer).
+    /// next at once (the session does this when the answer lands).
     #[tokio::test]
     async fn a_long_source_is_read_in_parts_and_x_skips_a_part() {
         let (mut p, stub, v, tx, mut rx) = panel(false).await;
@@ -3995,15 +3870,17 @@ mod ingest_tests {
             }],
             0,
         );
-        p.handle_data(AskData::AnswerReady {
-            turn_id,
-            result,
-            actions: card,
-            review,
-            usage,
-            coverage,
-        });
-        p.continue_parts(turn_id, &tx);
+        p.handle_data(
+            AskData::AnswerReady {
+                turn_id,
+                result,
+                actions: card,
+                review,
+                usage,
+                coverage,
+            },
+            &tx,
+        );
         assert_eq!(p.thread().turns().len(), 1, "part 2 waits for the card");
         assert_eq!(
             p.thread().turns()[0].coverage.as_deref(),
@@ -4015,10 +3892,9 @@ mod ingest_tests {
         assert_eq!(p.thread().turns().len(), 2, "x started part 2");
         assert_eq!(p.thread().turns()[1].question, "Ingest long: part 2 of 3");
         // Part 2 has no card: part 3 starts once it lands.
-        deliver(&mut p, &mut rx).await;
-        let second = p.thread().turns()[1].id;
-        p.continue_parts(second, &tx);
-        deliver(&mut p, &mut rx).await;
+        deliver(&mut p, &tx, &mut rx).await;
+        assert_eq!(p.thread().turns().len(), 3, "part 3 started");
+        deliver(&mut p, &tx, &mut rx).await;
         let lines: Vec<_> = p
             .thread()
             .turns()

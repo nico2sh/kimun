@@ -96,48 +96,31 @@ impl AskCoordinator {
     /// its sources are refreshed (rule 3).
     pub fn handle_data(&mut self, panels: &mut PanelSet, data: AskData, tx: &AppTx) {
         self.flow.sync_showing(panels.is_showing_ask());
-        match &data {
-            AskData::AnswerReady { turn_id, .. } => {
-                let turn_id = *turn_id;
-                panels.ask_mut().handle_data(data);
-                // A part of a long source with no card leaves nothing to
-                // decide: the next part starts at once.
-                panels.ask_mut().continue_parts(turn_id, tx);
-                let selected = panels.ask().thread().selected().map(|t| t.id);
-                if self.flow.answer_ready(turn_id, selected) {
-                    let sources = panels
-                        .ask()
-                        .thread()
-                        .turns()
-                        .iter()
-                        .find(|t| t.id == turn_id)
-                        .map(|t| t.sources.clone())
-                        .unwrap_or_default();
-                    panels.ask_sources_mut().refresh(turn_id, sources, tx);
-                }
-            }
-            AskData::ActionsDone {
-                turn_id,
-                results,
-                record,
-            } => {
-                // The notices, the results and the ingest follow-up go in one
-                // order, which `session::actions_done` owns.
-                panels
-                    .ask_mut()
-                    .actions_done(*turn_id, results.clone(), record.clone(), tx);
-            }
-            AskData::UndoDone { turn_id, result } => {
-                panels.ask_mut().undo_done(*turn_id, result.clone(), tx);
-            }
-            AskData::IngestStart { .. } => {
-                if let AskData::IngestStart { turn_id, start } = data {
-                    panels.ask_mut().handle_ingest_start(turn_id, start, tx);
-                }
-            }
-            AskData::ReaderNote { .. } => {
-                panels.ask_sources_mut().handle_data(data);
-            }
+        if let AskData::ReaderNote { .. } = data {
+            panels.ask_sources_mut().handle_data(data);
+            return;
+        }
+        let answered = match &data {
+            AskData::AnswerReady { turn_id, .. } => Some(*turn_id),
+            _ => None,
+        };
+        // The session settles every result in its own order (the notices
+        // before the results, the next part after a decision).
+        panels.ask_mut().handle_data(data, tx);
+        let Some(turn_id) = answered else {
+            return;
+        };
+        let selected = panels.ask().thread().selected().map(|t| t.id);
+        if self.flow.answer_ready(turn_id, selected) {
+            let sources = panels
+                .ask()
+                .thread()
+                .turns()
+                .iter()
+                .find(|t| t.id == turn_id)
+                .map(|t| t.sources.clone())
+                .unwrap_or_default();
+            panels.ask_sources_mut().refresh(turn_id, sources, tx);
         }
     }
 

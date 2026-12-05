@@ -10,7 +10,8 @@ use kimun_core::nfs::VaultPath;
 use kimun_core::nfs::filename::note_name_from_title;
 use kimun_core::{AnswerCitation, NoteVault, WikiAnswer};
 
-use super::{Turn, citations};
+use super::Turn;
+use crate::agent::citations;
 use crate::logic::message::{AppMessage, AppTx, AppTxExt, FileOp};
 
 /// Where the save control puts an answer.
@@ -216,15 +217,11 @@ mod tests {
             sources,
             status: TurnStatus::Done,
             actions: None,
-            lint: crate::ask::jobs::LintMode::Off,
-            ingest_start: false,
+            kind: crate::ask::TurnKind::Question,
             pending_ingest: None,
-            ingest_path: None,
             usage: None,
             coverage: None,
-            ingest_part: None,
             continuations: 0,
-            continuation: None,
             mode: Default::default(),
         }
     }

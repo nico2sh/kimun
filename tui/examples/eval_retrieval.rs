@@ -44,13 +44,14 @@ use color_eyre::eyre::{Context, Result, bail, eyre as anyhow};
 use kimun_core::nfs::VaultPath;
 use kimun_core::system::SystemPath;
 use kimun_core::{IndexFile, NoteVault, VaultConfig};
+use kimun_notes::agent::citations;
 use kimun_notes::agent::config::load_llm_settings;
 use kimun_notes::agent::llm::ChatClient;
+use kimun_notes::agent::prompt::AskKind;
 use kimun_notes::agent::run::{AgentOutcome, AskInput, Limits, first_search_query, run};
 use kimun_notes::agent::tools::fused_search;
-use kimun_notes::ask::agent_input::agent_context;
-use kimun_notes::ask::citations;
 use kimun_notes::ask::vault_context::CHECK_LIMIT;
+use kimun_notes::ask::vault_context::agent_context;
 use serde::{Deserialize, Serialize};
 
 /// Notes `local` reports as read: the top of the ranked search.
@@ -277,8 +278,7 @@ async fn run_agent(vault: &NoteVault, llm: &ChatClient, model: &str, q: &Questio
         model,
         vault_context: context.as_ref(),
         allow_actions: false,
-        lint: None,
-        ingest: None,
+        kind: AskKind::Question,
         // The run must not write cards into the vault under test.
         write_cards: Some(false),
         prior_results: &[],

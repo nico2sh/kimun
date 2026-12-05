@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 use kimun_core::nfs::VaultPath;
+use kimun_notes::agent::citations;
 use kimun_notes::agent::llm::{
     ChatMessage, LlmClient, LlmError, ModelReply, ModelToolCall, ToolSpec, Usage,
 };
@@ -23,7 +24,7 @@ use kimun_notes::agent::proposal::Proposal;
 use kimun_notes::agent::tools::{PROPOSE_TOOL, READ_TOOL};
 use kimun_notes::ask::actions::{GroupState, ItemState};
 use kimun_notes::ask::diff::DiffLine;
-use kimun_notes::ask::{TurnStatus, citations, save};
+use kimun_notes::ask::{TurnStatus, save};
 use kimun_notes::keys::leader::LeaderAction;
 use kimun_notes::logic::layout::{Panel, Side};
 use kimun_notes::logic::layout_tree::Leaf;
@@ -2673,6 +2674,24 @@ fn the_lint_leaf_while_a_turn_runs_says_busy(cx: &mut TestAppContext) {
     drive(&rt, cx, |cx| !pending(&started, cx));
 }
 
+/// Ask can turn busy while the lint reads the wiki declaration: the start
+/// that follows the read says busy too, as the TUI does, and adds no turn.
+#[gpui_kit::test]
+fn a_lint_start_that_finds_ask_busy_says_busy(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, started) = ready_with(cx, &rt, Stub::with(Vec::new()), true);
+    open_view(&started, &rt, cx);
+    type_in(&started, "why?", cx);
+    press(&started, "enter", cx);
+    assert!(pending(&started, cx));
+    let view = view(&started, cx);
+    cx.update(|cx| view.update(cx, |view, cx| view.submit_lint(cx)));
+    assert_eq!(started.flash(cx).as_deref(), Some(super::ask::BUSY));
+    assert_eq!(turns(&started, cx).len(), 1, "no lint turn");
+    drive(&rt, cx, |cx| !pending(&started, cx));
+}
+
 /// The leader leaf `a l` runs the same code as the button.
 #[gpui_kit::test]
 fn the_lint_leaf_starts_a_lint_turn(cx: &mut TestAppContext) {
@@ -3413,15 +3432,17 @@ fn an_answer_shows_the_coverage_line_of_a_cut_source(cx: &mut TestAppContext) {
     view.update(cx, |view, cx| view.regenerate(cx));
     assert!(pending(&started, cx));
     view.update(cx, |view, cx| {
-        view.answer_ready(
-            id,
-            Ok(("Done.".to_string(), Vec::new())),
-            None,
-            Vec::new(),
-            None,
-            Some("Read the first 30,000 of 82,000 characters".into()),
-            cx,
-        )
+        let data = AskData::AnswerReady {
+            turn_id: id,
+            result: Ok(("Done.".to_string(), Vec::new())),
+            actions: None,
+            review: Vec::new(),
+            usage: None,
+            coverage: Some(Box::new(
+                "Read the first 30,000 of 82,000 characters".into(),
+            )),
+        };
+        view.on_data(data, cx)
     });
     cx.run_until_parked();
     assert_eq!(

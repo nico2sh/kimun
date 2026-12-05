@@ -4323,7 +4323,10 @@ mod tests {
         screen.perform_ask_step(AskStep::Lint, &tx);
         let turn = screen.panels.ask().thread().selected().expect("a turn");
         assert_eq!(turn.question, "Lint wiki");
-        assert_eq!(turn.lint, crate::ask::jobs::LintMode::Command);
+        assert_eq!(
+            turn.kind,
+            crate::ask::TurnKind::Lint(crate::ask::lint::LintMode::Command)
+        );
     }
 
     /// The `+ask` ingest leaf opens the Ask workspace and puts the word in

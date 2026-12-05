@@ -80,11 +80,11 @@ fn long_text(n: usize) -> String {
 }
 
 /// Deliver the next answer of a job to the panel.
-async fn deliver(p: &mut ThreadPanel, rx: &mut Rx) {
+async fn deliver(p: &mut ThreadPanel, tx: &AppTx, rx: &mut Rx) {
     let Some(AppMessage::Ask(data @ AskData::AnswerReady { .. })) = rx.recv().await else {
         panic!("expected AnswerReady");
     };
-    p.handle_data(data);
+    p.handle_data(data, tx);
 }
 
 #[test]
@@ -177,7 +177,7 @@ async fn enter_sends_and_shift_enter_adds_a_line() {
     assert_eq!(p.thread().turns().len(), 1);
     assert_eq!(p.thread().turns()[0].question, "a\nb\nc");
     assert_eq!(p.composer_value(), "");
-    deliver(&mut p, &mut rx).await;
+    deliver(&mut p, &tx, &mut rx).await;
     let message = user_message(&stub, 0);
     assert!(message.ends_with("Question: a\nb\nc"), "{message}");
 }
@@ -205,7 +205,7 @@ async fn a_long_paste_shows_a_chip_and_sends_the_full_text() {
         "the full text, LF endings"
     );
     assert!(p.composer_chips().is_empty(), "the composer is emptied");
-    deliver(&mut p, &mut rx).await;
+    deliver(&mut p, &tx, &mut rx).await;
     let message = user_message(&stub, 0);
     assert!(
         message.contains(&format!(
@@ -222,7 +222,7 @@ async fn the_pasted_text_never_shows_in_the_thread_title() {
     typed(&mut p, &tx, "why");
     paste(&mut p, &tx, &long_text(700));
     key(&mut p, &tx, KeyCode::Enter, KeyModifiers::NONE);
-    deliver(&mut p, &mut rx).await;
+    deliver(&mut p, &tx, &mut rx).await;
     assert_eq!(p.thread().turns()[0].title(), "why [pasted 700 characters]");
     let rows = screen(&mut p, 60, 14);
     assert!(
@@ -242,7 +242,7 @@ async fn a_chip_never_takes_part_in_command_parsing() {
     paste(&mut p, &tx, &long_text(600));
     key(&mut p, &tx, KeyCode::Enter, KeyModifiers::NONE);
     let turn = &p.thread().turns()[0];
-    assert!(!turn.ingest_start, "not an ingest");
+    assert_ne!(turn.kind, TurnKind::IngestStart, "not an ingest");
     assert_eq!(turn.question, "ingest");
     assert_eq!(turn.pasted.len(), 1);
     // With a block, even `ingest <url>` is a question with the block.
@@ -251,13 +251,13 @@ async fn a_chip_never_takes_part_in_command_parsing() {
     paste(&mut p, &tx, &long_text(600));
     key(&mut p, &tx, KeyCode::Enter, KeyModifiers::NONE);
     let turn = &p.thread().turns()[0];
-    assert!(!turn.ingest_start);
+    assert_ne!(turn.kind, TurnKind::IngestStart);
     assert_eq!(turn.question, "ingest https://a.example/x");
     // Without a block a typed ingest still parses.
     let (mut p, _stub, _v, tx, _rx) = panel().await;
     typed(&mut p, &tx, "ingest https://a.example/x");
     key(&mut p, &tx, KeyCode::Enter, KeyModifiers::NONE);
-    assert!(p.thread().turns()[0].ingest_start);
+    assert_eq!(p.thread().turns()[0].kind, TurnKind::IngestStart);
 }
 
 #[test]
@@ -305,9 +305,9 @@ async fn regenerate_sends_the_pasted_blocks_again_and_the_history_has_the_chip()
     typed(&mut p, &tx, "why");
     paste(&mut p, &tx, &text);
     key(&mut p, &tx, KeyCode::Enter, KeyModifiers::NONE);
-    deliver(&mut p, &mut rx).await;
+    deliver(&mut p, &tx, &mut rx).await;
     p.regenerate_selected(&tx);
-    deliver(&mut p, &mut rx).await;
+    deliver(&mut p, &tx, &mut rx).await;
     let last = stub.seen_chats().len() - 1;
     let message = user_message(&stub, last);
     assert!(
@@ -318,7 +318,7 @@ async fn regenerate_sends_the_pasted_blocks_again_and_the_history_has_the_chip()
     // that its pasted text is gone, never the pasted text itself.
     typed(&mut p, &tx, "and?");
     key(&mut p, &tx, KeyCode::Enter, KeyModifiers::NONE);
-    deliver(&mut p, &mut rx).await;
+    deliver(&mut p, &tx, &mut rx).await;
     let chat = stub.seen_chats().pop().expect("a call");
     let texts: Vec<String> = chat
         .messages
@@ -348,7 +348,7 @@ async fn a_very_long_paste_is_cut_at_the_cap_and_regenerate_sends_the_same_cut()
     let text = "z".repeat(40_000);
     paste(&mut p, &tx, &text);
     key(&mut p, &tx, KeyCode::Enter, KeyModifiers::NONE);
-    deliver(&mut p, &mut rx).await;
+    deliver(&mut p, &tx, &mut rx).await;
     let turn = &p.thread().turns()[0];
     assert_eq!(turn.title(), "[pasted 40,000 characters]", "the full count");
     assert_eq!(
@@ -363,7 +363,7 @@ async fn a_very_long_paste_is_cut_at_the_cap_and_regenerate_sends_the_same_cut()
     assert!(first.contains(&cut), "exactly the cap");
     assert!(first.contains("Only the first 30000 characters of the pasted text are shown."));
     p.regenerate_selected(&tx);
-    deliver(&mut p, &mut rx).await;
+    deliver(&mut p, &tx, &mut rx).await;
     let last = stub.seen_chats().len() - 1;
     let again = user_message(&stub, last);
     assert_eq!(

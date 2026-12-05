@@ -1,408 +1,50 @@
-//! The Ask workspace's jobs, toolkit-free. The ask job sends one question
-//! (with its conversation history) to the Ask engine, the in-app agent, and
-//! delivers one [`AskData::AnswerReady`]. The TUI's
-//! `ThreadPanel` spawns it for a new turn and for a regenerate; a GUI calls the
-//! same function on its own runtime. The ingest and lint turns use the same
-//! path, and the action job runs the ticked items of a turn's proposals.
+//! The Ask workspace's jobs, toolkit-free. The ask job hands one turn to the
+//! Ask engine ([`AskEngine::answer`]) and delivers its
+//! [`AskData::AnswerReady`]. Both frontends spawn it through
+//! [`super::session::AskSession`], for a new turn and for a regenerate.
+//! The ingest and lint turns use the same path, and the action job runs the
+//! ticked items of a turn's proposals.
 
 use std::sync::Arc;
 
-use kimun_core::{ActionTarget, NoteVault, SaveSourceRequest, UndoRecord, WikiDeclaration};
+use kimun_core::{ActionTarget, NoteVault, SaveSourceRequest, UndoRecord};
 
 use crate::clip::{ClipDestination, ClipResult, FetchPolicy, clip_for_app};
 
-use crate::agent::context::{Coverage, IngestSource, LintReport, VaultContext};
-use crate::agent::llm::Usage;
-use crate::agent::proposal::Proposal;
-use crate::agent::run::{ActionResult, AskInput, Limits};
 use crate::logic::message::{AppMessage, AppTx, AskData};
 
-use super::actions::{
-    ActionGroup, ClientStep, ItemAction, ItemDone, agent_actor, ingest_note_path,
-    prepare_duplicates, prepare_regroups, prepare_zones,
-};
-use super::agent_input::with_folder_tree;
+use super::actions::{ClientStep, ItemAction, ItemDone};
 use super::engine::AskEngine;
-use super::ingest::{
-    IngestArg, IngestStart, heading_or, plan_start, read_source, retrieval_question, split_source,
-};
-use super::lint::{self, LINT_LIMIT, LINT_QUESTION, LintError};
-use super::role::note_role;
-use super::{AskSource, ContextSlot, agent_output};
-
-/// What one answer brings to its turn.
-#[derive(Debug)]
-pub struct Answered {
-    pub text: String,
-    pub sources: Vec<AskSource>,
-    /// The action group of the proposals, `None` when there is none.
-    pub actions: Option<ActionGroup>,
-    /// The tokens of the turn, when the model reports them.
-    pub usage: Option<Usage>,
-    /// The note of an `ingest_note` proposal: [`ask`] turns it into the
-    /// first card of an ingest run. The agent's filter leaves at most one,
-    /// and none next to other proposals.
-    pub ingest_note: Option<kimun_core::nfs::VaultPath>,
-}
-
-/// Ask `engine` the `question` with `history` and map the reply: the answer
-/// text plus its freshly retrieved sources. The request carries the vault
-/// context when there is one. With a context, each source gets the role of
-/// its note from the declaration. A failure is the error's display text.
-/// The model may propose note actions: the GUI and the TUI both show the
-/// action cards, so every ask allows them. `lint` is the check report of a
-/// lint run. The proposals of the reply become the action group of the
-/// turn, `None` when there is none.
-///
-/// The agent caps the values itself. Its sources carry the `[n]` the model
-/// saw, and the agent also gets the folder tree of the vault.
-/// `prior_results` are the results of the last confirmed group, for a
-/// continuation turn, and empty for any other turn. `limits` are the turn's
-/// limits: [`Limits::CHAT`], or [`Limits::TASK`] for an approved task.
-#[allow(clippy::too_many_arguments)]
-pub async fn answer(
-    engine: &AskEngine,
-    question: &str,
-    pasted: &[String],
-    history: &[(String, String)],
-    context: Option<&VaultContext>,
-    lint: Option<&LintReport>,
-    ingest: Option<&IngestSource>,
-    prior_results: &[ActionResult],
-    limits: Limits,
-) -> Result<Answered, String> {
-    let declaration = context.and_then(wiki_declaration);
-    let with_role = |mut source: AskSource| {
-        source.role = declaration
-            .as_ref()
-            .and_then(|d| note_role(d, &source.path));
-        source
-    };
-    let AskEngine { vault, llm, model } = engine;
-    let vault_context = with_folder_tree(context.cloned(), vault).await;
-    let input = AskInput {
-        question,
-        pasted,
-        history,
-        today: chrono::Local::now().date_naive(),
-        model,
-        vault_context: vault_context.as_ref(),
-        allow_actions: true,
-        lint,
-        ingest,
-        write_cards: None,
-        prior_results,
-        limits,
-    };
-    // The views show no steps while a turn thinks, so the trail goes
-    // to the log.
-    let on_step = |step: &str| log::debug!("Ask step: {step}");
-    let outcome = crate::agent::run::run(vault, llm.as_ref(), input, &on_step)
-        .await
-        .map_err(|e| e.to_string())?;
-    // A note the follow-up of an ingest creates is made from that source.
-    let origin = match ingest {
-        Some(source) => Some(ingest_origin(vault, source).await),
-        None => None,
-    };
-    let (ingests, proposals): (Vec<Proposal>, Vec<Proposal>) = outcome
-        .proposals
-        .into_iter()
-        .map(|p| with_origin(p, origin.as_deref()))
-        .partition(|p| matches!(p, Proposal::IngestNote { .. }));
-    let ingest_note = ingests.first().and_then(ingest_note_path);
-    // An ingest whose path does not parse counts in the hidden line, like
-    // any other proposal.
-    let unparsed = ingests.len() - usize::from(ingest_note.is_some());
-    let actions = ActionGroup::from_agent_proposals(
-        proposals,
-        outcome.proposals_dropped + unparsed,
-        agent_actor(model),
-    );
-    Ok(Answered {
-        text: outcome.text,
-        sources: outcome
-            .sources
-            .into_iter()
-            .map(|s| with_role(agent_output::ask_source(s)))
-            .collect(),
-        actions,
-        usage: Some(outcome.usage),
-        ingest_note,
-    })
-}
-
-/// Where the source of an ingest came from, for the notes its follow-up
-/// creates (spec Q7): the address a saved page keeps in its `source_url`,
-/// or else the path of the source note.
-async fn ingest_origin(vault: &NoteVault, source: &IngestSource) -> String {
-    let path = kimun_core::nfs::VaultPath::new(&source.path);
-    match vault.get_property(&path, kimun_core::SOURCE_URL).await {
-        Ok(Some(Some(kimun_core::note::PropertyValue::Text(url)))) if !url.trim().is_empty() => url,
-        _ => source.path.clone(),
-    }
-}
-
-/// `p` with `origin` as its source when it creates a note and names no
-/// source of its own. A source the model gave stays.
-fn with_origin(p: Proposal, origin: Option<&str>) -> Proposal {
-    match (p, origin) {
-        (
-            Proposal::CreateNote {
-                path,
-                text,
-                zone,
-                source: None,
-                checked_for_duplicates,
-            },
-            Some(origin),
-        ) => Proposal::CreateNote {
-            path,
-            text,
-            zone,
-            source: Some(origin.to_string()),
-            checked_for_duplicates,
-        },
-        (p, _) => p,
-    }
-}
-
-/// The wiki declaration of `context`, for the roles of the sources. A
-/// context with no wiki facts gives `None`, so no note gets a role.
-fn wiki_declaration(context: &VaultContext) -> Option<WikiDeclaration> {
-    context.has_wiki().then(|| context.declaration.clone())
-}
-
-/// How a run relates to the wiki lint report.
-///
-/// - `Off`: a normal question.
-/// - `Typed`: the user typed the word `lint`. In a wiki vault the job runs
-///   the check and sends the report. In any other vault it is a normal
-///   question with the typed text.
-/// - `Command`: the user chose the lint command. The job runs the check, and
-///   a vault without a wiki fails the turn.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum LintMode {
-    Off,
-    Typed,
-    Command,
-}
+use super::ingest::heading_or;
+use super::{ContextSlot, TurnSpec};
 
 /// Everything one ask job needs, so the call sites name each value.
 pub struct AskJob {
     pub engine: AskEngine,
     pub vault: Option<Arc<NoteVault>>,
     pub slot: Arc<ContextSlot>,
-    pub question: String,
-    /// The full text of each block pasted with the question, in order
-    /// ([`crate::ask::Turn::pasted`]).
-    pub pasted: Vec<String>,
-    pub history: Vec<(String, String)>,
-    pub turn_id: u64,
-    pub lint: LintMode,
-    /// The source of an ingest turn: one part from
-    /// [`super::ingest::split_source`], which carries its coverage.
-    pub ingest: Option<IngestSource>,
-    /// The results of the last confirmed group, for a continuation turn
-    /// (CONTEXT.md: **Action group**). `None` for any other turn.
-    pub results: Option<Vec<ActionResult>>,
-    /// The limits of the turn: [`Limits::TASK`] for an approved task (and
-    /// its continuations), [`Limits::CHAT`] for any other turn.
-    pub limits: Limits,
+    /// What the turn sends ([`crate::ask::Turn::spec`]).
+    pub spec: TurnSpec,
     pub tx: AppTx,
 }
 
-/// The ask job for turn `turn_id`: [`answer`], then deliver
-/// `AppMessage::Ask(AskData::AnswerReady { turn_id, result })` on `tx`. Both a
-/// new turn and a regenerate run it — both re-retrieve, so both take the fresh
-/// sources from the response. Spawn it (`tokio::spawn(ask(..))`); a closed
-/// channel drops the result. One exception: when the answer asks to ingest
-/// a note that is a source already, the job sends
-/// `AskData::IngestStart` for the turn instead, as `ingest <path>` does.
-///
-/// The job reads the vault context from `slot`, the slot of the thread. The
-/// first job of a thread builds it from `vault`. Without a vault the question
-/// goes without a context.
+/// The ask job for the turn of `job.spec`: the engine answers it
+/// ([`AskEngine::answer`]), and the job delivers the result on `tx`, as
+/// `AppMessage::Ask(AskData::AnswerReady { .. })` (or the
+/// `AskData::IngestStart` of an answer that starts an ingest at once). Both
+/// a new turn and a regenerate run it: both re-retrieve, so both take the
+/// fresh sources from the response. Spawn it (`tokio::spawn(ask(..))`); a
+/// closed channel drops the result.
 pub async fn ask(job: AskJob) {
     let AskJob {
         engine,
         vault,
         slot,
-        question,
-        pasted,
-        history,
-        turn_id,
-        lint,
-        ingest,
-        results,
-        limits,
+        spec,
         tx,
     } = job;
-    // A lint run sends the fixed question with the report. The turn keeps the
-    // question the user sees, and so does the history.
-    let (report, review) = match lint_report(lint, vault.as_deref()).await {
-        Ok(Some(run)) => (Some(run.report), run.review),
-        Ok(None) => (None, Vec::new()),
-        Err(e) => {
-            let _ = tx.send(AppMessage::Ask(AskData::AnswerReady {
-                turn_id,
-                result: Err(e.to_string()),
-                actions: None,
-                review: Vec::new(),
-                usage: None,
-                coverage: None,
-            }));
-            return;
-        }
-    };
-    let question = if report.is_some() {
-        LINT_QUESTION.to_string()
-    } else {
-        question
-    };
-    // The ingest job split the source once and marked the part; the user
-    // sees which part the model read.
-    let coverage = ingest
-        .as_ref()
-        .and_then(IngestSource::coverage)
-        .or_else(|| crate::agent::context::pasted_coverage_line(&pasted).map(Coverage::from))
-        .map(Box::new);
-    let context = match &vault {
-        Some(vault) => slot.get_or_build(vault).await,
-        None => None,
-    };
-    let (mut result, mut actions, usage, ingest_note) = match answer(
-        &engine,
-        &question,
-        &pasted,
-        &history,
-        context.as_deref(),
-        report.as_ref(),
-        ingest.as_ref(),
-        results.as_deref().unwrap_or_default(),
-        limits,
-    )
-    .await
-    {
-        Ok(a) => (Ok((a.text, a.sources)), a.actions, a.usage, a.ingest_note),
-        Err(e) => (Err(e), None, None, None),
-    };
-    // "Add this note to the wiki": the same start as `ingest <path>`. A note
-    // outside the sources folder gives the copy card, and the thread starts
-    // the follow-up once it ran. A note that is a source already needs no
-    // card: the turn becomes the follow-up at once, through the same
-    // `AskData::IngestStart` that `ingest <path>` sends. So the turn reads
-    // the source as an ingest turn: its group ends the run (no
-    // continuation), and a long source goes on with its next part.
-    if let (Some(path), Some(vault_ref)) = (ingest_note, vault.as_deref()) {
-        match plan_start(vault_ref, IngestArg::Note(path)).await {
-            Ok(IngestStart::Card { mut group, .. }) => {
-                // The hidden line keeps what the agent dropped next to it.
-                group.dropped = actions.map_or(0, |g| g.dropped);
-                actions = Some(group);
-            }
-            Ok(start @ IngestStart::Now { .. }) => {
-                let _ = tx.send(AppMessage::Ask(AskData::IngestStart {
-                    turn_id,
-                    start: Ok(start),
-                }));
-                return;
-            }
-            Err(e) => {
-                result = Err(e);
-                actions = None;
-            }
-        }
-    }
-    // A regroup card shows what core would do, so the preview runs before the
-    // card shows. The zones come first: a model hint may move a path.
-    if let (Some(group), Some(vault)) = (actions.as_mut(), vault.as_deref()) {
-        prepare_zones(group, vault).await;
-        prepare_duplicates(group, vault).await;
-        prepare_regroups(group, vault).await;
-        super::diff::prepare_diffs(group, vault).await;
-    }
-    let _ = tx.send(AppMessage::Ask(AskData::AnswerReady {
-        turn_id,
-        result,
-        actions,
-        review,
-        usage,
-        coverage,
-    }));
-}
-
-/// The ask job of an ingest follow-up turn. It reads the note at `path` from
-/// disk, so a regenerate sees what the note holds now, and splits it into
-/// parts ([`split_source`]) once. The Ask engine gets the part at `part`
-/// (from 0; a source of one part is that part) and a retrieval question made
-/// from it. A note that cannot be read, or that has no such part any more,
-/// fails the turn.
-pub async fn ask_ingest(job: AskJob, path: kimun_core::nfs::VaultPath, part: usize) {
-    let Some(vault) = job.vault.clone() else {
-        let _ = job.tx.send(AppMessage::Ask(AskData::AnswerReady {
-            turn_id: job.turn_id,
-            result: Err("There is no vault to read the source from.".to_string()),
-            actions: None,
-            review: Vec::new(),
-            usage: None,
-            coverage: None,
-        }));
-        return;
-    };
-    let source = read_source(&vault, &path).await.and_then(|source| {
-        split_source(&source)
-            .into_iter()
-            .nth(part)
-            .ok_or_else(|| PART_GONE.to_string())
-    });
-    match source {
-        Ok(source) => {
-            ask(AskJob {
-                question: retrieval_question(&source),
-                pasted: Vec::new(),
-                ingest: Some(source),
-                lint: LintMode::Off,
-                ..job
-            })
-            .await
-        }
-        Err(e) => {
-            let _ = job.tx.send(AppMessage::Ask(AskData::AnswerReady {
-                turn_id: job.turn_id,
-                result: Err(e),
-                actions: None,
-                review: Vec::new(),
-                usage: None,
-                coverage: None,
-            }));
-        }
-    }
-}
-
-/// The message of a part turn whose part is gone: the source is shorter
-/// than when the part started.
-pub const PART_GONE: &str = "This part of the source is gone, because the source is shorter now.";
-
-/// The report a run of `mode` sends. `Ok(None)` means a normal question.
-async fn lint_report(
-    mode: LintMode,
-    vault: Option<&NoteVault>,
-) -> Result<Option<lint::LintRun>, LintError> {
-    match (mode, vault) {
-        (LintMode::Off, _) => Ok(None),
-        (LintMode::Command, None) => Err(LintError::NoWiki),
-        (LintMode::Typed, None) => Ok(None),
-        (LintMode::Typed, Some(vault)) => {
-            // A vault without a declaration is not a wiki: the word is a
-            // normal question. A broken declaration fails in the check.
-            if matches!(vault.wiki_declaration().await, Ok(None)) {
-                return Ok(None);
-            }
-            lint::build_report(vault, LINT_LIMIT).await.map(Some)
-        }
-        (LintMode::Command, Some(vault)) => lint::build_report(vault, LINT_LIMIT).await.map(Some),
-    }
+    let data = engine.answer(spec, vault.as_deref(), &slot).await;
+    let _ = tx.send(AppMessage::Ask(data));
 }
 
 /// Run the ticked items of turn `turn_id` in order and stop at the first
@@ -653,8 +295,15 @@ mod tests {
     use crate::agent::testing::{Script, ScriptedLlm};
 
     use super::*;
+    use crate::agent::context::IngestSource;
+    use crate::agent::proposal::Proposal;
+    use crate::agent::run::Limits;
+    use crate::ask::actions::{ActionGroup, prepare_zones};
+    use crate::ask::ingest::{IngestStart, split_source};
+    use crate::ask::lint::{self, LINT_QUESTION, LintMode};
+    use crate::ask::session::AskSession;
     use crate::ask::vault_context::CHECK_LIMIT;
-    use crate::ask::{ContextSlot, NoteRole, Thread};
+    use crate::ask::{AskSource, NoteRole, Thread, TurnKind};
     use crate::test_support::temp_vault;
     use kimun_core::nfs::VaultPath;
     use kimun_core::{NoteVault, VaultAction, WikiInitOptions};
@@ -676,6 +325,40 @@ mod tests {
         ))
     }
 
+    /// What one answer brought to its turn, as a test reads it.
+    struct Answered {
+        text: String,
+        sources: Vec<AskSource>,
+        actions: Option<ActionGroup>,
+        usage: Option<crate::agent::llm::Usage>,
+    }
+
+    /// The answer `engine` gives to `question`, with a fresh context slot
+    /// built from `vault` (no context without one). Fails the test when the
+    /// answer fails.
+    async fn answered(engine: &AskEngine, question: &str, vault: Option<&NoteVault>) -> Answered {
+        match engine
+            .answer(spec(question, 1), vault, &ContextSlot::default())
+            .await
+        {
+            AskData::AnswerReady {
+                result,
+                actions,
+                usage,
+                ..
+            } => {
+                let (text, sources) = result.expect("an answer");
+                Answered {
+                    text,
+                    sources,
+                    actions,
+                    usage,
+                }
+            }
+            other => panic!("expected an answer, got {other:?}"),
+        }
+    }
+
     /// Run `job` and return the result of its turn.
     async fn run_job(job: impl FnOnce(AppTx) -> AskJob) -> AskData {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -695,14 +378,7 @@ mod tests {
             engine,
             vault: None,
             slot: Arc::default(),
-            question: "q".into(),
-            pasted: Vec::new(),
-            history: vec![],
-            turn_id: 1,
-            lint: LintMode::Off,
-            ingest: None,
-            results: None,
-            limits: Limits::CHAT,
+            spec: spec("q", 1),
             tx,
         })
         .await;
@@ -723,14 +399,10 @@ mod tests {
             engine,
             vault: None,
             slot: Arc::default(),
-            question: "why?".into(),
-            pasted: Vec::new(),
-            history,
-            turn_id: 42,
-            lint: LintMode::Off,
-            ingest: None,
-            results: None,
-            limits: Limits::CHAT,
+            spec: TurnSpec {
+                history,
+                ..spec("why?", 42)
+            },
             tx,
         })
         .await;
@@ -760,14 +432,7 @@ mod tests {
             engine,
             vault: None,
             slot: Arc::default(),
-            question: "why?".into(),
-            pasted: Vec::new(),
-            history: Vec::new(),
-            turn_id: 3,
-            lint: LintMode::Off,
-            ingest: None,
-            results: None,
-            limits: Limits::CHAT,
+            spec: spec("why?", 3),
             tx,
         })
         .await;
@@ -808,14 +473,7 @@ mod tests {
             engine,
             vault: Some(vault.clone()),
             slot,
-            question: "why?".into(),
-            pasted: Vec::new(),
-            history: Vec::new(),
-            turn_id: 1,
-            lint: LintMode::Off,
-            ingest: None,
-            results: None,
-            limits: Limits::CHAT,
+            spec: spec("why?", 1),
             tx,
         })
         .await;
@@ -920,24 +578,14 @@ mod tests {
     #[tokio::test]
     async fn answer_marks_the_roles_of_the_sources() {
         let (_dir, vault) = mixed_vault().await;
-        let context = crate::ask::vault_context::build(&vault, CHECK_LIMIT)
-            .await
-            .expect("a wiki has a context");
+        assert!(
+            crate::ask::vault_context::build(&vault, CHECK_LIMIT)
+                .await
+                .is_some(),
+            "a wiki has a context"
+        );
         let engine = agent(&vault, fake_llm("ok"));
-        let sources = answer(
-            &engine,
-            "honey",
-            &[],
-            &[],
-            Some(&context),
-            None,
-            None,
-            &[],
-            Limits::CHAT,
-        )
-        .await
-        .expect("ok")
-        .sources;
+        let sources = answered(&engine, "honey", Some(&vault)).await.sources;
         let got = roles(&sources);
         assert_eq!(got.len(), 3, "{got:?}");
         for (path, role) in got {
@@ -956,20 +604,7 @@ mod tests {
     async fn without_a_context_answer_marks_nothing() {
         let (_dir, vault) = mixed_vault().await;
         let engine = agent(&vault, fake_llm("ok"));
-        let sources = answer(
-            &engine,
-            "honey",
-            &[],
-            &[],
-            None,
-            None,
-            None,
-            &[],
-            Limits::CHAT,
-        )
-        .await
-        .expect("ok")
-        .sources;
+        let sources = answered(&engine, "honey", None).await.sources;
         assert!(!sources.is_empty());
         assert!(sources.iter().all(|s| s.role.is_none()), "{sources:?}");
     }
@@ -983,14 +618,7 @@ mod tests {
             engine,
             vault: None,
             slot: Arc::default(),
-            question: "why?".into(),
-            pasted: Vec::new(),
-            history: Vec::new(),
-            turn_id: 1,
-            lint: LintMode::Off,
-            ingest: None,
-            results: None,
-            limits: Limits::CHAT,
+            spec: spec("why?", 1),
             tx,
         })
         .await;
@@ -1009,6 +637,27 @@ mod tests {
         .unwrap();
         vault.validate_and_init().await.unwrap();
         (dir, Arc::new(vault))
+    }
+
+    /// The spec of question `question` for turn `turn_id`, with no pasted
+    /// blocks and no history, in a chat turn.
+    fn spec(question: &str, turn_id: u64) -> TurnSpec {
+        TurnSpec {
+            kind: TurnKind::Question,
+            question: question.into(),
+            pasted: Vec::new(),
+            history: Vec::new(),
+            limits: Limits::CHAT,
+            turn_id,
+        }
+    }
+
+    /// The note an ingest follow-up turn reads, `None` for any other turn.
+    fn ingest_path(turn: &crate::ask::Turn) -> Option<VaultPath> {
+        match &turn.kind {
+            TurnKind::Ingest { path, .. } => Some(path.clone()),
+            _ => None,
+        }
     }
 
     fn np(s: &str) -> VaultPath {
@@ -1508,19 +1157,7 @@ mod tests {
                 crate::agent::llm::Usage::default(),
             ),
         ]));
-        let answered = answer(
-            &agent(&vault, llm),
-            "memory",
-            &[],
-            &[],
-            None,
-            None,
-            None,
-            &[],
-            Limits::CHAT,
-        )
-        .await
-        .expect("ok");
+        let answered = answered(&agent(&vault, llm), "memory", None).await;
         let mut group = answered.actions.expect("a group");
         assert_eq!(group.generated_by, "kimun/test-model");
         let items = group.begin().unwrap();
@@ -1562,14 +1199,7 @@ mod tests {
             engine: agent(&vault, llm),
             vault: Some(vault.clone()),
             slot: Arc::default(),
-            question: "note on bees".into(),
-            pasted: Vec::new(),
-            history: Vec::new(),
-            turn_id: 1,
-            lint: LintMode::Off,
-            ingest: None,
-            results: None,
-            limits: Limits::CHAT,
+            spec: spec("note on bees", 1),
             tx,
         })
         .await;
@@ -1664,14 +1294,11 @@ mod tests {
             engine: agent(vault, stub.clone()),
             vault: Some(vault.clone()),
             slot: Arc::default(),
-            question: question.into(),
-            pasted: Vec::new(),
-            history: vec![("old q".into(), "old a".into())],
-            turn_id: 1,
-            lint,
-            ingest: None,
-            results: None,
-            limits: Limits::CHAT,
+            spec: TurnSpec {
+                kind: TurnKind::Lint(lint),
+                history: vec![("old q".into(), "old a".into())],
+                ..spec(question, 1)
+            },
             tx,
         })
         .await;
@@ -1814,23 +1441,14 @@ mod tests {
             .create_note(&np("garden/plan"), "tomatoes along the fence")
             .await
             .unwrap();
-        let context = crate::ask::vault_context::build(&vault, CHECK_LIMIT)
-            .await
-            .expect("a wiki has a context");
+        assert!(
+            crate::ask::vault_context::build(&vault, CHECK_LIMIT)
+                .await
+                .is_some(),
+            "a wiki has a context"
+        );
         let llm = fake_llm("Bees make honey [1].");
-        let answered = answer(
-            &agent(&vault, llm.clone()),
-            "honey bees",
-            &[],
-            &[],
-            Some(&context),
-            None,
-            None,
-            &[],
-            Limits::CHAT,
-        )
-        .await
-        .expect("ok");
+        let answered = answered(&agent(&vault, llm.clone()), "honey bees", Some(&vault)).await;
         assert_eq!(answered.text, "Bees make honey [1].");
         let first = answered
             .sources
@@ -1866,14 +1484,7 @@ mod tests {
             engine: agent(&vault, fake_llm("ok")),
             vault: Some(vault.clone()),
             slot: Arc::default(),
-            question: "why?".into(),
-            pasted: Vec::new(),
-            history: vec![],
-            turn_id: 5,
-            lint: LintMode::Off,
-            ingest: None,
-            results: None,
-            limits: Limits::CHAT,
+            spec: spec("why?", 5),
             tx,
         })
         .await;
@@ -1887,40 +1498,21 @@ mod tests {
 
     /// Run one agent job on `vault` and return what the model was shown on
     /// its first call.
-    async fn agent_first_prompt(
-        vault: &Arc<NoteVault>,
-        job: impl FnOnce(AskJob) -> AskJob,
-    ) -> String {
+    async fn agent_first_prompt(vault: &Arc<NoteVault>, kind: TurnKind) -> String {
         let llm = fake_llm("ok");
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         let base = AskJob {
             engine: agent(vault, llm.clone()),
             vault: Some(vault.clone()),
             slot: Arc::default(),
-            question: "q".into(),
-            pasted: Vec::new(),
-            history: vec![],
-            turn_id: 1,
-            lint: LintMode::Off,
-            ingest: None,
-            results: None,
-            limits: Limits::CHAT,
+            spec: spec("q", 1),
             tx,
         };
-        let job = job(base);
-        if let Some(path) = job.ingest.as_ref().map(|s| VaultPath::new(&s.path)) {
-            ask_ingest(
-                AskJob {
-                    ingest: None,
-                    ..job
-                },
-                path,
-                0,
-            )
-            .await;
-        } else {
-            ask(job).await;
-        }
+        ask(AskJob {
+            spec: TurnSpec { kind, ..base.spec },
+            ..base
+        })
+        .await;
         let Some(AppMessage::Ask(AskData::AnswerReady { result, .. })) = rx.recv().await else {
             panic!("expected AnswerReady");
         };
@@ -1935,11 +1527,7 @@ mod tests {
             .save_note(&VaultPath::new("/wiki/lonely.md"), "Nobody links here.")
             .await
             .unwrap();
-        let prompt = agent_first_prompt(&vault, |job| AskJob {
-            lint: LintMode::Command,
-            ..job
-        })
-        .await;
+        let prompt = agent_first_prompt(&vault, TurnKind::Lint(LintMode::Command)).await;
         assert!(prompt.contains("Notes checked:"), "{prompt}");
         assert!(prompt.contains("/wiki/lonely.md"), "{prompt}");
     }
@@ -1952,15 +1540,12 @@ mod tests {
             .create_note(&from, "# My Idea\n\nplant more clover")
             .await
             .unwrap();
-        // The job reads the note itself; the source here only names the path.
-        let prompt = agent_first_prompt(&vault, |job| AskJob {
-            ingest: Some(IngestSource {
-                path: from.to_string(),
-                ..IngestSource::default()
-            }),
-            ..job
-        })
-        .await;
+        // The job reads the note itself.
+        let kind = TurnKind::Ingest {
+            path: from.clone(),
+            part: None,
+        };
+        let prompt = agent_first_prompt(&vault, kind).await;
         assert!(prompt.contains("Source title: My Idea"), "{prompt}");
         assert!(prompt.contains("plant more clover"), "{prompt}");
         // A wiki follow-up gives the path and the id, for cite_source and the
@@ -2034,14 +1619,7 @@ mod tests {
             engine: agent(vault, llm),
             vault: Some(vault.clone()),
             slot: Arc::default(),
-            question: question.into(),
-            pasted: Vec::new(),
-            history: vec![],
-            turn_id: 1,
-            lint: LintMode::Off,
-            ingest: None,
-            results: None,
-            limits: Limits::CHAT,
+            spec: spec(question, 1),
             tx,
         })
         .await;
@@ -2065,39 +1643,21 @@ mod tests {
     /// copy.
     #[tokio::test]
     async fn add_this_note_to_the_wiki_proposes_an_ingest_card() {
-        use crate::ask::session;
         let vault = wiki_vault().await;
         let note = np("notes/bees");
         let original = "# Bees\n\nBees make honey.\n";
         vault.create_note(&note, original).await.unwrap();
         let llm = proposing(vec![ingest_note("notes/bees.md")]);
-        let engine = agent(&vault, llm.clone());
-        let mut thread = Thread::default();
+        let mut s = AskSession::new(Some(agent(&vault, llm.clone())), Some(vault.clone()));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let id = session::submit_question(
-            &mut thread,
-            &engine,
-            Some(&vault),
-            &tx,
+        let id = s.submit_question(
             "add this note to the wiki: notes/bees".into(),
             Vec::new(),
+            &tx,
         );
-        let Some(AppMessage::Ask(AskData::AnswerReady {
-            turn_id,
-            result,
-            actions,
-            review,
-            usage,
-            coverage,
-        })) = rx.recv().await
-        else {
-            panic!("expected AnswerReady");
-        };
-        let (answer, sources) = result.expect("an answer");
-        assert!(thread.complete_with_review(turn_id, answer, sources, actions, &review, usage));
-        thread.set_coverage(turn_id, coverage.map(|c| *c));
+        assert_eq!(settle_answer(&mut s, &tx, &mut rx).await, id);
 
-        let turn = &thread.turns()[0];
+        let turn = &s.thread().turns()[0];
         assert!(
             turn.pending_ingest.is_some_and(|p| p.wiki),
             "a follow-up waits"
@@ -2118,36 +1678,29 @@ mod tests {
             item.row_text()
         );
 
-        session::confirm_group(&mut thread, Some(&vault), id, &tx);
-        let Some(AppMessage::Ask(AskData::ActionsDone {
-            turn_id,
-            results,
-            record,
-        })) = rx.recv().await
-        else {
+        s.confirm(id, &tx);
+        let Some(AppMessage::Ask(done @ AskData::ActionsDone { .. })) = rx.recv().await else {
             panic!("expected ActionsDone");
+        };
+        let AskData::ActionsDone { results, .. } = &done else {
+            unreachable!()
         };
         let saved = results[0].1.as_ref().unwrap().saved.clone().unwrap();
         assert!(
             saved.to_bare_string().starts_with("/wiki/sources/"),
             "{saved}"
         );
-        let started = session::actions_done(
-            &mut thread,
-            Some(&engine),
-            Some(&vault),
-            turn_id,
-            results,
-            record,
-            &tx,
-        );
+        let started = s.on_data(done, &tx).started;
         assert!(started, "the follow-up starts on its own");
-        assert_eq!(thread.turns().len(), 2);
+        assert_eq!(s.thread().turns().len(), 2);
         assert_eq!(
-            thread.selected().unwrap().question,
+            s.thread().selected().unwrap().question,
             crate::ask::ingest::follow_up_title(&saved, true, false)
         );
-        assert_eq!(thread.selected().unwrap().ingest_path, Some(saved.clone()));
+        assert_eq!(
+            ingest_path(s.thread().selected().unwrap()),
+            Some(saved.clone())
+        );
         // The follow-up reads the copy, like `ingest <path>`.
         loop {
             match rx.recv().await {
@@ -2164,8 +1717,8 @@ mod tests {
         assert_eq!(vault.get_note_text(&note).await.unwrap(), original);
 
         // The card recorded the copy: its undo removes the copy only.
-        assert!(thread.can_undo(id));
-        session::undo_group(&mut thread, Some(&vault), id, &tx);
+        assert!(s.thread().can_undo(id));
+        s.undo(id, &tx);
         loop {
             match rx.recv().await {
                 Some(AppMessage::Ask(AskData::UndoDone { result, .. })) => {
@@ -2199,14 +1752,7 @@ mod tests {
             engine: agent(&vault, llm.clone()),
             vault: Some(vault.clone()),
             slot: Arc::default(),
-            question: "add wasps to the wiki".into(),
-            pasted: Vec::new(),
-            history: vec![],
-            turn_id: 1,
-            lint: LintMode::Off,
-            ingest: None,
-            results: None,
-            limits: Limits::CHAT,
+            spec: spec("add wasps to the wiki", 1),
             tx,
         })
         .await;
@@ -2543,17 +2089,16 @@ mod tests {
             engine: agent(&vault, llm.clone()),
             vault: Some(vault.clone()),
             slot: Arc::default(),
-            question: String::new(),
-            pasted: Vec::new(),
-            history: vec![],
-            turn_id: 1,
-            lint: LintMode::Off,
-            ingest: None,
-            results: None,
-            limits: Limits::CHAT,
+            spec: TurnSpec {
+                kind: TurnKind::Ingest {
+                    path: page.clone(),
+                    part: None,
+                },
+                ..spec("", 1)
+            },
             tx: tx.clone(),
         };
-        ask_ingest(job, page.clone(), 0).await;
+        ask(job).await;
         let Some(AppMessage::Ask(AskData::AnswerReady {
             actions: Some(mut group),
             ..
@@ -2619,14 +2164,10 @@ mod tests {
                 engine: agent(&vault, llm.clone()),
                 vault: Some(vault.clone()),
                 slot: Arc::default(),
-                question: "create a note summarizing this".into(),
-                pasted: vec!["Bees make wax and honey.".into()],
-                history: vec![],
-                turn_id: 1,
-                lint: LintMode::Off,
-                ingest: None,
-                results: None,
-                limits: Limits::CHAT,
+                spec: TurnSpec {
+                    pasted: vec!["Bees make wax and honey.".into()],
+                    ..spec("create a note summarizing this", 1)
+                },
                 tx: tx.clone(),
             })
             .await;
@@ -2694,17 +2235,16 @@ mod tests {
             engine: agent(&vault, llm),
             vault: Some(vault.clone()),
             slot: Arc::default(),
-            question: String::new(),
-            pasted: Vec::new(),
-            history: vec![],
-            turn_id: 1,
-            lint: LintMode::Off,
-            ingest: None,
-            results: None,
-            limits: Limits::CHAT,
+            spec: TurnSpec {
+                kind: TurnKind::Ingest {
+                    path: from.clone(),
+                    part: None,
+                },
+                ..spec("", 1)
+            },
             tx,
         };
-        ask_ingest(job, from.clone(), 0).await;
+        ask(job).await;
         let Some(AppMessage::Ask(AskData::AnswerReady {
             actions: Some(group),
             ..
@@ -2748,25 +2288,22 @@ mod tests {
         llm: Arc<ScriptedLlm>,
         typed: &str,
     ) -> TypedIngest {
-        use crate::ask::session;
-        let engine = agent(vault, llm);
-        let mut thread = Thread::default();
+        use crate::ask::session::Typed;
+        let mut s = AskSession::new(Some(agent(vault, llm)), Some(vault.clone()));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        assert_eq!(
-            session::start_typed(&mut thread, Some(&engine), Some(vault), typed, &tx),
-            session::Typed::Ingest(true)
-        );
-        let Some(AppMessage::Ask(AskData::IngestStart { turn_id, start })) = rx.recv().await else {
+        assert_eq!(s.start_typed(typed, &tx), Typed::Ingest(true));
+        let Some(AppMessage::Ask(start @ AskData::IngestStart { .. })) = rx.recv().await else {
             panic!("expected IngestStart");
         };
-        session::handle_ingest_start(&mut thread, Some(&engine), Some(vault), turn_id, start, &tx);
-        let Some(item) = thread.turns()[0]
+        let _ = s.on_data(start, &tx);
+        let turn_id = s.thread().turns()[0].id;
+        let Some(item) = s.thread().turns()[0]
             .actions
             .as_ref()
             .map(|g| g.items[0].clone())
         else {
             return TypedIngest {
-                thread,
+                thread: std::mem::take(s.thread_mut()),
                 step: None,
                 label: None,
                 saved: None,
@@ -2776,25 +2313,15 @@ mod tests {
         let ItemAction::Client(step) = item.action else {
             panic!("a client step: {:?}", item.action);
         };
-        session::confirm_group(&mut thread, Some(vault), turn_id, &tx);
-        let Some(AppMessage::Ask(AskData::ActionsDone {
-            turn_id,
-            results,
-            record,
-        })) = rx.recv().await
-        else {
+        s.confirm(turn_id, &tx);
+        let Some(AppMessage::Ask(done @ AskData::ActionsDone { .. })) = rx.recv().await else {
             panic!("expected ActionsDone");
         };
+        let AskData::ActionsDone { results, .. } = &done else {
+            unreachable!()
+        };
         let saved = results[0].1.as_ref().expect("the card ran").saved.clone();
-        assert!(session::actions_done(
-            &mut thread,
-            Some(&engine),
-            Some(vault),
-            turn_id,
-            results,
-            record,
-            &tx
-        ));
+        assert!(s.on_data(done, &tx).started);
         let coverage = loop {
             match rx.recv().await {
                 Some(AppMessage::Ask(AskData::AnswerReady {
@@ -2807,7 +2334,7 @@ mod tests {
             }
         };
         TypedIngest {
-            thread,
+            thread: std::mem::take(s.thread_mut()),
             step: Some(step),
             label: Some(item.label),
             saved,
@@ -3029,6 +2556,7 @@ mod tests {
     // ---- Continuations: the results of a confirmed group go back to the model.
 
     use crate::ask::actions::{GroupState, ItemState};
+    use crate::ask::session::CONTINUATION_TITLE;
 
     type Rx = tokio::sync::mpsc::UnboundedReceiver<AppMessage>;
 
@@ -3078,30 +2606,20 @@ mod tests {
         }
     }
 
-    /// Wait for the next answer and settle its turn in `thread`. Returns the
-    /// id of the turn.
-    async fn settle_answer(thread: &mut Thread, rx: &mut Rx) -> u64 {
+    /// Wait for the next answer and settle it in `s`, the way both
+    /// frontends do. An ingest start on the way is settled too. Returns the
+    /// id of the answered turn.
+    async fn settle_answer(s: &mut AskSession, tx: &AppTx, rx: &mut Rx) -> u64 {
         loop {
             match rx.recv().await {
-                Some(AppMessage::Ask(AskData::AnswerReady {
-                    turn_id,
-                    result,
-                    actions,
-                    review,
-                    usage,
-                    coverage,
-                })) => {
-                    match result {
-                        Ok((answer, sources)) => {
-                            thread.complete_with_review(
-                                turn_id, answer, sources, actions, &review, usage,
-                            );
-                        }
-                        Err(e) => {
-                            thread.fail(turn_id, e);
-                        }
-                    }
-                    thread.set_coverage(turn_id, coverage.map(|c| *c));
+                Some(AppMessage::Ask(data @ AskData::IngestStart { .. })) => {
+                    let _ = s.on_data(data, tx);
+                }
+                Some(AppMessage::Ask(data @ AskData::AnswerReady { .. })) => {
+                    let AskData::AnswerReady { turn_id, .. } = data else {
+                        unreachable!()
+                    };
+                    let _ = s.on_data(data, tx);
                     return turn_id;
                 }
                 Some(_) => {}
@@ -3112,32 +2630,13 @@ mod tests {
 
     /// Confirm the group of turn `id`, wait for its run, and settle it the
     /// way both frontends do. Returns whether a turn was added.
-    async fn confirm_and_settle(
-        thread: &mut Thread,
-        engine: &AskEngine,
-        vault: &Arc<NoteVault>,
-        id: u64,
-        tx: &AppTx,
-        rx: &mut Rx,
-    ) -> bool {
-        crate::ask::session::confirm_group(thread, Some(vault), id, tx);
+    async fn confirm_and_settle(s: &mut AskSession, id: u64, tx: &AppTx, rx: &mut Rx) -> bool {
+        s.confirm(id, tx);
         loop {
             match rx.recv().await {
-                Some(AppMessage::Ask(AskData::ActionsDone {
-                    turn_id,
-                    results,
-                    record,
-                })) => {
-                    assert_eq!(turn_id, id);
-                    return crate::ask::session::actions_done(
-                        thread,
-                        Some(engine),
-                        Some(vault),
-                        turn_id,
-                        results,
-                        record,
-                        tx,
-                    );
+                Some(AppMessage::Ask(data @ AskData::ActionsDone { .. })) => {
+                    assert!(matches!(data, AskData::ActionsDone { turn_id, .. } if turn_id == id));
+                    return s.on_data(data, tx).started;
                 }
                 Some(_) => {}
                 None => panic!("no run"),
@@ -3163,7 +2662,6 @@ mod tests {
     /// to the new note as a new card. The continuation keeps the question.
     #[tokio::test]
     async fn a_continuation_turn_gets_the_results_of_the_last_group() {
-        use crate::ask::session;
         let vault = temp_vault("continuation").await;
         let bees = np("notes/bees");
         vault.create_note(&bees, "# Bees\n").await.unwrap();
@@ -3173,29 +2671,24 @@ mod tests {
             "Now the link to it.",
         ));
         let llm = Arc::new(ScriptedLlm::new(script));
-        let engine = agent(&vault, llm.clone());
-        let mut thread = Thread::default();
+        let mut s = AskSession::new(Some(agent(&vault, llm.clone())), Some(vault.clone()));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let id = session::submit_question(
-            &mut thread,
-            &engine,
-            Some(&vault),
-            &tx,
-            "make a hive note".into(),
-            Vec::new(),
-        );
-        settle_answer(&mut thread, &mut rx).await;
+        let id = s.submit_question("make a hive note".into(), Vec::new(), &tx);
+        settle_answer(&mut s, &tx, &mut rx).await;
         let first_chats = llm.chats();
 
-        assert!(confirm_and_settle(&mut thread, &engine, &vault, id, &tx, &mut rx).await);
+        assert!(confirm_and_settle(&mut s, id, &tx, &mut rx).await);
         assert!(vault.exists(&np("notes/hive")).await);
-        assert_eq!(thread.turns().len(), 2, "one continuation turn");
-        let next = &thread.turns()[1];
-        assert_eq!(next.question, session::CONTINUATION_TITLE);
+        assert_eq!(s.thread().turns().len(), 2, "one continuation turn");
+        let next = &s.thread().turns()[1];
+        assert_eq!(next.question, CONTINUATION_TITLE);
         assert_eq!(next.continuations, 1);
-        assert!(thread.can_undo(id), "the confirmed group keeps its Undo");
+        assert!(
+            s.thread().can_undo(id),
+            "the confirmed group keeps its Undo"
+        );
         let next_id = next.id;
-        assert_eq!(settle_answer(&mut thread, &mut rx).await, next_id);
+        assert_eq!(settle_answer(&mut s, &tx, &mut rx).await, next_id);
 
         let message = last_user(&llm);
         assert!(llm.chats() > first_chats);
@@ -3210,7 +2703,7 @@ mod tests {
             )),
             "{message}"
         );
-        let turn = &thread.turns()[1];
+        let turn = &s.thread().turns()[1];
         assert_eq!(turn.answer, "Now the link to it.");
         let group = turn.actions.as_ref().expect("a new card");
         assert_eq!(group.state, GroupState::Open);
@@ -3225,9 +2718,9 @@ mod tests {
 
         // Only the last confirmed group can be undone: confirming the new
         // card takes the Undo from the first one.
-        confirm_and_settle(&mut thread, &engine, &vault, next_id, &tx, &mut rx).await;
-        assert!(!thread.can_undo(id), "the first card lost its Undo");
-        assert!(thread.can_undo(next_id), "the new card offers Undo");
+        confirm_and_settle(&mut s, next_id, &tx, &mut rx).await;
+        assert!(!s.thread().can_undo(id), "the first card lost its Undo");
+        assert!(s.thread().can_undo(next_id), "the new card offers Undo");
         assert!(
             vault
                 .get_note_text(&bees)
@@ -3241,14 +2734,12 @@ mod tests {
     /// and the unticked ones as not run.
     #[tokio::test]
     async fn a_failed_item_is_reported_to_the_model() {
-        use crate::ask::session;
         let vault = temp_vault("continuation").await;
         vault.create_note(&np("taken"), "x").await.unwrap();
         let llm = Arc::new(ScriptedLlm::new(Vec::new()));
-        let engine = agent(&vault, llm.clone());
-        let mut thread = Thread::default();
+        let mut s = AskSession::new(Some(agent(&vault, llm.clone())), Some(vault.clone()));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let id = thread.ask("make three notes".into());
+        let id = s.thread_mut().ask("make three notes".into());
         let group = ActionGroup::from_proposals(
             vec![
                 create_p("taken", "t"),
@@ -3257,17 +2748,21 @@ mod tests {
             ],
             0,
         );
-        assert!(thread.complete(id, "Here they are.".into(), vec![], group));
-        session::toggle_item(&mut thread, id, 2);
+        assert!(
+            s.thread_mut()
+                .complete(id, "Here they are.".into(), vec![], group)
+        );
+        s.toggle_item(id, 2);
 
-        assert!(confirm_and_settle(&mut thread, &engine, &vault, id, &tx, &mut rx).await);
-        settle_answer(&mut thread, &mut rx).await;
+        assert!(confirm_and_settle(&mut s, id, &tx, &mut rx).await);
+        settle_answer(&mut s, &tx, &mut rx).await;
         let message = last_user(&llm);
         let failed = message
             .lines()
             .find(|l| l.starts_with("Failed: Create taken"))
             .unwrap_or_else(|| panic!("{message}"));
-        let ItemState::Failed(reason) = &thread.turns()[0].actions.as_ref().unwrap().items[0].state
+        let ItemState::Failed(reason) =
+            &s.thread().turns()[0].actions.as_ref().unwrap().items[0].state
         else {
             panic!("the first item failed");
         };
@@ -3281,27 +2776,18 @@ mod tests {
     /// until the user confirms it, and no further turn starts on its own.
     #[tokio::test]
     async fn a_continuation_never_applies_anything_without_confirm() {
-        use crate::ask::session;
         let vault = temp_vault("continuation").await;
         let mut script = run_script(vec![create_p("one", "1")], "First.");
         script.extend(run_script(vec![create_p("two", "2")], "Second."));
         let llm = Arc::new(ScriptedLlm::new(script));
-        let engine = agent(&vault, llm.clone());
-        let mut thread = Thread::default();
+        let mut s = AskSession::new(Some(agent(&vault, llm.clone())), Some(vault.clone()));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let id = session::submit_question(
-            &mut thread,
-            &engine,
-            Some(&vault),
-            &tx,
-            "make notes".into(),
-            Vec::new(),
-        );
-        settle_answer(&mut thread, &mut rx).await;
-        confirm_and_settle(&mut thread, &engine, &vault, id, &tx, &mut rx).await;
-        settle_answer(&mut thread, &mut rx).await;
+        let id = s.submit_question("make notes".into(), Vec::new(), &tx);
+        settle_answer(&mut s, &tx, &mut rx).await;
+        confirm_and_settle(&mut s, id, &tx, &mut rx).await;
+        settle_answer(&mut s, &tx, &mut rx).await;
 
-        let group = thread.turns()[1].actions.as_ref().expect("a card");
+        let group = s.thread().turns()[1].actions.as_ref().expect("a card");
         assert_eq!(group.state, GroupState::Open);
         assert!(!vault.exists(&np("two")).await, "nothing written");
         // Give any stray job time to report, then check none did.
@@ -3310,7 +2796,7 @@ mod tests {
             rx.try_recv().is_err(),
             "no run and no answer without a confirm"
         );
-        assert_eq!(thread.turns().len(), 2);
+        assert_eq!(s.thread().turns().len(), 2);
         assert!(!vault.exists(&np("two")).await);
     }
 
@@ -3320,7 +2806,6 @@ mod tests {
     #[tokio::test]
     async fn at_most_three_continuations_per_user_message() {
         use crate::agent::run::MAX_CONTINUATIONS;
-        use crate::ask::session;
         let vault = temp_vault("continuation").await;
         let mut script = Vec::new();
         for n in 0..5 {
@@ -3330,81 +2815,61 @@ mod tests {
             ));
         }
         let llm = Arc::new(ScriptedLlm::new(script));
-        let engine = agent(&vault, llm.clone());
-        let mut thread = Thread::default();
+        let mut s = AskSession::new(Some(agent(&vault, llm.clone())), Some(vault.clone()));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let mut id = session::submit_question(
-            &mut thread,
-            &engine,
-            Some(&vault),
-            &tx,
-            "make many notes".into(),
-            Vec::new(),
-        );
-        settle_answer(&mut thread, &mut rx).await;
+        let mut id = s.submit_question("make many notes".into(), Vec::new(), &tx);
+        settle_answer(&mut s, &tx, &mut rx).await;
         for n in 1..=MAX_CONTINUATIONS {
             assert!(
-                confirm_and_settle(&mut thread, &engine, &vault, id, &tx, &mut rx).await,
+                confirm_and_settle(&mut s, id, &tx, &mut rx).await,
                 "continuation {n} starts"
             );
-            id = settle_answer(&mut thread, &mut rx).await;
-            assert_eq!(thread.turns().last().unwrap().continuations, n);
+            id = settle_answer(&mut s, &tx, &mut rx).await;
+            assert_eq!(s.thread().turns().last().unwrap().continuations, n);
         }
-        assert_eq!(thread.turns().len(), 1 + usize::from(MAX_CONTINUATIONS));
+        assert_eq!(s.thread().turns().len(), 1 + usize::from(MAX_CONTINUATIONS));
         assert!(
-            !confirm_and_settle(&mut thread, &engine, &vault, id, &tx, &mut rx).await,
+            !confirm_and_settle(&mut s, id, &tx, &mut rx).await,
             "no fourth continuation"
         );
         assert!(vault.exists(&np("n3")).await, "the last group still ran");
-        assert_eq!(thread.turns().len(), 1 + usize::from(MAX_CONTINUATIONS));
-        assert_eq!(thread.turns().last().unwrap().answer, "Step 3.");
+        assert_eq!(s.thread().turns().len(), 1 + usize::from(MAX_CONTINUATIONS));
+        assert_eq!(s.thread().turns().last().unwrap().answer, "Step 3.");
 
-        let fresh = session::submit_question(
-            &mut thread,
-            &engine,
-            Some(&vault),
-            &tx,
-            "one more".into(),
-            Vec::new(),
-        );
-        settle_answer(&mut thread, &mut rx).await;
-        assert_eq!(thread.turns().last().unwrap().continuations, 0);
-        assert!(confirm_and_settle(&mut thread, &engine, &vault, fresh, &tx, &mut rx).await);
+        let fresh = s.submit_question("one more".into(), Vec::new(), &tx);
+        settle_answer(&mut s, &tx, &mut rx).await;
+        assert_eq!(s.thread().turns().last().unwrap().continuations, 0);
+        assert!(confirm_and_settle(&mut s, fresh, &tx, &mut rx).await);
     }
 
     /// A group with nothing ticked does not run, and a run with no result
     /// starts no continuation.
     #[tokio::test]
     async fn nothing_ran_starts_no_continuation() {
-        use crate::ask::session;
         let vault = temp_vault("continuation").await;
         let llm = Arc::new(ScriptedLlm::new(Vec::new()));
-        let engine = agent(&vault, llm.clone());
-        let mut thread = Thread::default();
+        let mut s = AskSession::new(Some(agent(&vault, llm.clone())), Some(vault.clone()));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let id = thread.ask("make a note".into());
+        let id = s.thread_mut().ask("make a note".into());
         let group = ActionGroup::from_proposals(vec![create_p("one", "1")], 0);
-        assert!(thread.complete(id, "Here.".into(), vec![], group));
-        session::toggle_item(&mut thread, id, 0);
-        session::confirm_group(&mut thread, Some(&vault), id, &tx);
+        assert!(s.thread_mut().complete(id, "Here.".into(), vec![], group));
+        s.toggle_item(id, 0);
+        s.confirm(id, &tx);
         assert_eq!(
-            thread.turns()[0].actions.as_ref().unwrap().state,
+            s.thread().turns()[0].actions.as_ref().unwrap().state,
             GroupState::Open,
             "an unticked card does not run"
         );
         // A run that reports no result: nothing ran.
-        session::toggle_item(&mut thread, id, 0);
-        thread.group_mut(id).unwrap().begin().unwrap();
-        assert!(!session::actions_done(
-            &mut thread,
-            Some(&engine),
-            Some(&vault),
-            id,
-            Vec::new(),
-            None,
-            &tx,
-        ));
-        assert_eq!(thread.turns().len(), 1);
+        s.toggle_item(id, 0);
+        s.thread_mut().group_mut(id).unwrap().begin().unwrap();
+        let nothing = AskData::ActionsDone {
+            turn_id: id,
+            results: Vec::new(),
+            record: None,
+        };
+        assert!(!s.on_data(nothing, &tx).started);
+        assert_eq!(s.thread().turns().len(), 1);
         assert_eq!(llm.chats(), 0);
         assert!(rx.try_recv().is_err());
     }
@@ -3414,48 +2879,32 @@ mod tests {
     /// question carries no results.
     #[tokio::test]
     async fn a_late_continuation_answer_lands_on_its_own_turn() {
-        use crate::ask::session;
         let vault = temp_vault("continuation").await;
         let llm = Arc::new(ScriptedLlm::new(run_script(
             vec![create_p("one", "1")],
             "First.",
         )));
-        let engine = agent(&vault, llm.clone());
-        let mut thread = Thread::default();
+        let mut s = AskSession::new(Some(agent(&vault, llm.clone())), Some(vault.clone()));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let id = session::submit_question(
-            &mut thread,
-            &engine,
-            Some(&vault),
-            &tx,
-            "make a note".into(),
-            Vec::new(),
-        );
-        settle_answer(&mut thread, &mut rx).await;
-        assert!(confirm_and_settle(&mut thread, &engine, &vault, id, &tx, &mut rx).await);
-        let next = thread.turns()[1].id;
+        let id = s.submit_question("make a note".into(), Vec::new(), &tx);
+        settle_answer(&mut s, &tx, &mut rx).await;
+        assert!(confirm_and_settle(&mut s, id, &tx, &mut rx).await);
+        let next = s.thread().turns()[1].id;
         // The continuation has not answered yet: the user asks again.
-        let fresh = session::submit_question(
-            &mut thread,
-            &engine,
-            Some(&vault),
-            &tx,
-            "second question".into(),
-            Vec::new(),
-        );
+        let fresh = s.submit_question("second question".into(), Vec::new(), &tx);
         let mut landed = vec![
-            settle_answer(&mut thread, &mut rx).await,
-            settle_answer(&mut thread, &mut rx).await,
+            settle_answer(&mut s, &tx, &mut rx).await,
+            settle_answer(&mut s, &tx, &mut rx).await,
         ];
         landed.sort_unstable();
         assert_eq!(landed, vec![next, fresh]);
-        let turns = thread.turns();
+        let turns = s.thread().turns();
         assert_eq!(turns.len(), 3);
-        assert_eq!(turns[1].question, session::CONTINUATION_TITLE);
+        assert_eq!(turns[1].question, CONTINUATION_TITLE);
         assert_eq!(turns[1].continuations, 1);
         assert_eq!(turns[2].question, "second question");
         assert_eq!(turns[2].continuations, 0);
-        assert!(turns[2].continuation.is_none());
+        assert_eq!(turns[2].kind, crate::ask::TurnKind::Question);
         for turn in &turns[1..] {
             assert!(matches!(turn.status, crate::ask::TurnStatus::Done));
         }
@@ -3475,48 +2924,41 @@ mod tests {
     /// try again, and leaves the confirmed group as it was, Undo included.
     #[tokio::test]
     async fn a_failed_continuation_leaves_the_confirmed_group_alone() {
-        use crate::ask::session;
         let vault = temp_vault("continuation").await;
         let mut script = run_script(vec![create_p("one", "1")], "First.");
         script.push(Script::Fail("the provider stopped".into()));
         let llm = Arc::new(ScriptedLlm::new(script).failing_asks());
-        let engine = agent(&vault, llm.clone());
-        let mut thread = Thread::default();
+        let mut s = AskSession::new(Some(agent(&vault, llm.clone())), Some(vault.clone()));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let id = session::submit_question(
-            &mut thread,
-            &engine,
-            Some(&vault),
-            &tx,
-            "make a note".into(),
-            Vec::new(),
-        );
-        settle_answer(&mut thread, &mut rx).await;
-        assert!(confirm_and_settle(&mut thread, &engine, &vault, id, &tx, &mut rx).await);
-        settle_answer(&mut thread, &mut rx).await;
+        let id = s.submit_question("make a note".into(), Vec::new(), &tx);
+        settle_answer(&mut s, &tx, &mut rx).await;
+        assert!(confirm_and_settle(&mut s, id, &tx, &mut rx).await);
+        settle_answer(&mut s, &tx, &mut rx).await;
         let chats = llm.chats();
 
-        let next = &thread.turns()[1];
+        let next = &s.thread().turns()[1];
         assert!(
             matches!(&next.status, crate::ask::TurnStatus::Error(e) if e.contains("the provider stopped")),
             "the error shows in the continuation turn"
         );
-        let group = thread.turns()[0].actions.as_ref().unwrap();
+        let group = s.thread().turns()[0].actions.as_ref().unwrap();
         assert_eq!(group.state, GroupState::Finished);
         assert_eq!(group.items[0].state, ItemState::Done);
-        assert!(thread.can_undo(id), "the confirmed group keeps its Undo");
+        assert!(
+            s.thread().can_undo(id),
+            "the confirmed group keeps its Undo"
+        );
         assert!(vault.exists(&np("one")).await);
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(rx.try_recv().is_err(), "no retry");
         assert_eq!(llm.chats(), chats);
-        assert_eq!(thread.turns().len(), 2);
+        assert_eq!(s.thread().turns().len(), 2);
     }
 
     /// The first card of an ingest starts the ingest follow-up, not a
     /// continuation, and the follow-up's own group starts none either.
     #[tokio::test]
     async fn an_ingest_card_starts_its_follow_up_and_no_continuation() {
-        use crate::ask::session;
         let vault = wiki_vault().await;
         vault
             .create_note(&np("notes/bees"), "# Bees\n\nBees make honey.\n")
@@ -3533,32 +2975,31 @@ mod tests {
             "The wiki page.",
         ));
         let llm = Arc::new(ScriptedLlm::new(script));
-        let engine = agent(&vault, llm.clone());
-        let mut thread = Thread::default();
+        let mut s = AskSession::new(Some(agent(&vault, llm.clone())), Some(vault.clone()));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let id = session::submit_question(
-            &mut thread,
-            &engine,
-            Some(&vault),
-            &tx,
+        let id = s.submit_question(
             "add this note to the wiki: notes/bees".into(),
             Vec::new(),
+            &tx,
         );
-        settle_answer(&mut thread, &mut rx).await;
-        assert!(confirm_and_settle(&mut thread, &engine, &vault, id, &tx, &mut rx).await);
-        let follow = thread.turns()[1].id;
+        settle_answer(&mut s, &tx, &mut rx).await;
+        assert!(confirm_and_settle(&mut s, id, &tx, &mut rx).await);
+        let follow = s.thread().turns()[1].id;
         assert!(
-            thread.turns()[1].ingest_path.is_some(),
+            matches!(s.thread().turns()[1].kind, TurnKind::Ingest { .. }),
             "the ingest follow-up"
         );
-        assert_eq!(thread.turns()[1].continuations, 0);
-        settle_answer(&mut thread, &mut rx).await;
-        assert!(thread.turns()[1].actions.is_some(), "the follow-up card");
+        assert_eq!(s.thread().turns()[1].continuations, 0);
+        settle_answer(&mut s, &tx, &mut rx).await;
         assert!(
-            !confirm_and_settle(&mut thread, &engine, &vault, follow, &tx, &mut rx).await,
+            s.thread().turns()[1].actions.is_some(),
+            "the follow-up card"
+        );
+        assert!(
+            !confirm_and_settle(&mut s, follow, &tx, &mut rx).await,
             "the follow-up's group starts no continuation"
         );
-        assert_eq!(thread.turns().len(), 2);
+        assert_eq!(s.thread().turns().len(), 2);
     }
 
     /// A source of 82 numbered paragraphs, about 82,000 characters: three
@@ -3602,17 +3043,20 @@ mod tests {
                 engine: agent(&vault, llm.clone()),
                 vault: Some(vault.clone()),
                 slot: Arc::default(),
-                question: String::new(),
-                pasted: Vec::new(),
-                history: vec![],
-                turn_id: 7,
-                lint: LintMode::Off,
-                ingest: None,
-                results: None,
-                limits: Limits::CHAT,
+                spec: TurnSpec {
+                    kind: TurnKind::Ingest {
+                        path: source.clone(),
+                        part: Some(SourcePart {
+                            number: index + 1,
+                            parts: 3,
+                            skipped_chars: 0,
+                        }),
+                    },
+                    ..spec("", 7)
+                },
                 tx,
             };
-            ask_ingest(job, source.clone(), index).await;
+            ask(job).await;
             let Some(AppMessage::Ask(AskData::AnswerReady { coverage, .. })) = rx.recv().await
             else {
                 panic!("expected AnswerReady");
@@ -3639,7 +3083,6 @@ mod tests {
     /// only once the user confirmed or dismissed the card of the one before.
     #[tokio::test]
     async fn the_next_part_starts_after_the_previous_group_is_decided() {
-        use crate::ask::session;
         let vault = wiki_vault().await;
         let source = np("wiki/sources/long");
         vault
@@ -3647,37 +3090,27 @@ mod tests {
             .await
             .unwrap();
         let llm = Arc::new(ScriptedLlm::new(part_script(&["one", "two", "three"])));
-        let engine = agent(&vault, llm.clone());
-        let mut thread = Thread::default();
+        let mut s = AskSession::new(Some(agent(&vault, llm.clone())), Some(vault.clone()));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        assert!(session::submit_ingest(
-            &mut thread,
-            Some(&engine),
-            Some(&vault),
-            source.clone(),
-            true,
-            false,
-            &tx
-        ));
-        let first = settle_answer(&mut thread, &mut rx).await;
-        assert_eq!(thread.turns()[0].coverage.as_deref(), Some("Part 1 of 3"));
+        assert!(s.submit_ingest(source.clone(), true, false, &tx));
+        let first = settle_answer(&mut s, &tx, &mut rx).await;
+        assert_eq!(
+            s.thread().turns()[0].coverage.as_deref(),
+            Some("Part 1 of 3")
+        );
         // The card is open: the next part waits for the user.
-        assert!(!session::continue_parts(
-            &mut thread,
-            Some(&engine),
-            Some(&vault),
-            first,
-            &tx
-        ));
-        assert_eq!(thread.turns().len(), 1);
+        assert_eq!(s.thread().turns().len(), 1);
 
         // Confirm starts part 2.
-        assert!(confirm_and_settle(&mut thread, &engine, &vault, first, &tx, &mut rx).await);
+        assert!(confirm_and_settle(&mut s, first, &tx, &mut rx).await);
         assert!(vault.exists(&np("wiki/one")).await);
-        assert_eq!(thread.turns().len(), 2);
-        assert_eq!(thread.turns()[1].question, "Ingest long: part 2 of 3");
-        let second = settle_answer(&mut thread, &mut rx).await;
-        assert_eq!(thread.turns()[1].coverage.as_deref(), Some("Part 2 of 3"));
+        assert_eq!(s.thread().turns().len(), 2);
+        assert_eq!(s.thread().turns()[1].question, "Ingest long: part 2 of 3");
+        let second = settle_answer(&mut s, &tx, &mut rx).await;
+        assert_eq!(
+            s.thread().turns()[1].coverage.as_deref(),
+            Some("Part 2 of 3")
+        );
         let prompt = llm.prompts().last().unwrap().clone();
         assert!(prompt.contains("Paragraph 31."), "part 2's text");
         assert!(!prompt.contains("Paragraph 30."), "not part 1's text");
@@ -3689,30 +3122,25 @@ mod tests {
         );
 
         // Dismissing the card skips that part's changes, and part 3 starts.
-        session::dismiss_group(&mut thread, second);
-        assert!(session::continue_parts(
-            &mut thread,
-            Some(&engine),
-            Some(&vault),
-            second,
-            &tx
-        ));
+        assert!(s.dismiss(second, &tx).started);
         assert!(!vault.exists(&np("wiki/two")).await);
-        settle_answer(&mut thread, &mut rx).await;
-        assert_eq!(thread.turns()[2].coverage.as_deref(), Some("Part 3 of 3"));
-        let third = thread.turns()[2].id;
+        settle_answer(&mut s, &tx, &mut rx).await;
+        assert_eq!(
+            s.thread().turns()[2].coverage.as_deref(),
+            Some("Part 3 of 3")
+        );
+        let third = s.thread().turns()[2].id;
         assert!(llm.prompts().last().unwrap().contains("Paragraph 61."));
 
         // The last part ends the run.
-        assert!(!confirm_and_settle(&mut thread, &engine, &vault, third, &tx, &mut rx).await);
-        assert_eq!(thread.turns().len(), 3);
+        assert!(!confirm_and_settle(&mut s, third, &tx, &mut rx).await);
+        assert_eq!(s.thread().turns().len(), 3);
     }
 
     /// A part whose answer has no card leaves nothing to decide: the next
     /// part starts at once.
     #[tokio::test]
     async fn a_part_with_no_card_starts_the_next_part_at_once() {
-        use crate::ask::session;
         let vault = wiki_vault().await;
         let source = np("wiki/sources/long");
         vault
@@ -3720,43 +3148,23 @@ mod tests {
             .await
             .unwrap();
         let llm = fake_llm("Nothing to add from this part.");
-        let engine = agent(&vault, llm.clone());
-        let mut thread = Thread::default();
+        let mut s = AskSession::new(Some(agent(&vault, llm.clone())), Some(vault.clone()));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        session::submit_ingest(
-            &mut thread,
-            Some(&engine),
-            Some(&vault),
-            source,
-            true,
-            false,
-            &tx,
-        );
-        let first = settle_answer(&mut thread, &mut rx).await;
-        assert!(thread.turns()[0].actions.is_none());
-        assert!(session::continue_parts(
-            &mut thread,
-            Some(&engine),
-            Some(&vault),
-            first,
-            &tx
-        ));
-        assert_eq!(thread.turns().len(), 2);
-        // A second call starts nothing more: part 2 is the last turn now.
-        assert!(!session::continue_parts(
-            &mut thread,
-            Some(&engine),
-            Some(&vault),
-            first,
-            &tx
-        ));
+        s.submit_ingest(source, true, false, &tx);
+        let first = settle_answer(&mut s, &tx, &mut rx).await;
+        assert!(s.thread().turns()[0].actions.is_none());
+        // The answer itself started part 2.
+        assert_eq!(s.thread().turns().len(), 2);
+        assert_eq!(s.thread().turns()[1].question, "Ingest long: part 2 of 3");
+        // Nothing more starts from part 1: part 2 is the last turn now.
+        assert!(!s.dismiss(first, &tx).started);
+        assert_eq!(s.thread().turns().len(), 2);
     }
 
     /// A question the user types while a part's card is open stops the
     /// parts that remain, and so does Clear.
     #[tokio::test]
     async fn a_new_question_stops_the_remaining_parts() {
-        use crate::ask::session;
         let vault = wiki_vault().await;
         let source = np("wiki/sources/long");
         vault
@@ -3766,57 +3174,25 @@ mod tests {
         let mut script = part_script(&["one"]);
         script.extend(run_script(Vec::new(), "Bees are insects."));
         let llm = Arc::new(ScriptedLlm::new(script));
-        let engine = agent(&vault, llm.clone());
-        let mut thread = Thread::default();
+        let mut s = AskSession::new(Some(agent(&vault, llm.clone())), Some(vault.clone()));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        session::submit_ingest(
-            &mut thread,
-            Some(&engine),
-            Some(&vault),
-            source.clone(),
-            true,
-            false,
-            &tx,
-        );
-        let first = settle_answer(&mut thread, &mut rx).await;
-        session::submit_question(
-            &mut thread,
-            &engine,
-            Some(&vault),
-            &tx,
-            "what are bees?".into(),
-            Vec::new(),
-        );
-        settle_answer(&mut thread, &mut rx).await;
+        s.submit_ingest(source.clone(), true, false, &tx);
+        let first = settle_answer(&mut s, &tx, &mut rx).await;
+        s.submit_question("what are bees?".into(), Vec::new(), &tx);
+        settle_answer(&mut s, &tx, &mut rx).await;
         // The card still runs when confirmed, but part 2 never starts.
-        assert!(!confirm_and_settle(&mut thread, &engine, &vault, first, &tx, &mut rx).await);
+        assert!(!confirm_and_settle(&mut s, first, &tx, &mut rx).await);
         assert!(vault.exists(&np("wiki/one")).await);
-        assert_eq!(thread.turns().len(), 2);
+        assert_eq!(s.thread().turns().len(), 2);
 
         // Clear: the turn is gone, so a late decision starts nothing.
         let llm = Arc::new(ScriptedLlm::new(part_script(&["one"])));
-        let engine = agent(&vault, llm);
-        let mut thread = Thread::default();
-        session::submit_ingest(
-            &mut thread,
-            Some(&engine),
-            Some(&vault),
-            source,
-            true,
-            false,
-            &tx,
-        );
-        let first = settle_answer(&mut thread, &mut rx).await;
-        thread.clear();
-        session::dismiss_group(&mut thread, first);
-        assert!(!session::continue_parts(
-            &mut thread,
-            Some(&engine),
-            Some(&vault),
-            first,
-            &tx
-        ));
-        assert!(thread.turns().is_empty());
+        let mut s = AskSession::new(Some(agent(&vault, llm)), Some(vault.clone()));
+        s.submit_ingest(source, true, false, &tx);
+        let first = settle_answer(&mut s, &tx, &mut rx).await;
+        s.thread_mut().clear();
+        assert!(!s.dismiss(first, &tx).started);
+        assert!(s.thread().turns().is_empty());
     }
 
     /// The model run of an in-words "add X to the wiki": it proposes
@@ -3842,46 +3218,21 @@ mod tests {
     }
 
     /// Ask the in-words question `question` and settle it the way both
-    /// frontends do: an `IngestStart` goes to `handle_ingest_start`, and the
-    /// first answer settles its turn. Returns the id of the answered turn.
+    /// frontends do (see [`settle_answer`]). Returns the id of the answered
+    /// turn, and fails the test when the answer failed.
     async fn settle_in_words_ingest(
-        thread: &mut Thread,
-        engine: &AskEngine,
-        vault: &Arc<NoteVault>,
+        s: &mut AskSession,
         question: &str,
         tx: &AppTx,
         rx: &mut Rx,
     ) -> u64 {
-        use crate::ask::session;
-        session::submit_question(thread, engine, Some(vault), tx, question.into(), Vec::new());
-        loop {
-            match rx.recv().await {
-                Some(AppMessage::Ask(AskData::IngestStart { turn_id, start })) => {
-                    session::handle_ingest_start(
-                        thread,
-                        Some(engine),
-                        Some(vault),
-                        turn_id,
-                        start,
-                        tx,
-                    );
-                }
-                Some(AppMessage::Ask(AskData::AnswerReady {
-                    turn_id,
-                    result,
-                    actions,
-                    review,
-                    usage,
-                    coverage,
-                })) => {
-                    let (answer, sources) = result.expect("an answer");
-                    thread.complete_with_review(turn_id, answer, sources, actions, &review, usage);
-                    thread.set_coverage(turn_id, coverage.map(|c| *c));
-                    return turn_id;
-                }
-                Some(_) => {}
-                None => panic!("no answer"),
-            }
+        s.submit_question(question.into(), Vec::new(), tx);
+        let id = settle_answer(s, tx, rx).await;
+        let turn = s.thread().turns().iter().find(|t| t.id == id);
+        match turn.map(|t| &t.status) {
+            Some(crate::ask::TurnStatus::Done) => id,
+            Some(crate::ask::TurnStatus::Error(e)) => panic!("the in-words ingest failed: {e}"),
+            _ => panic!("the in-words ingest has no answer"),
         }
     }
 
@@ -3900,27 +3251,21 @@ mod tests {
         let mut script = in_words_script("wiki/sources/wasps.md");
         script.extend(part_script(&["wasps"]));
         let llm = Arc::new(ScriptedLlm::new(script));
-        let engine = agent(&vault, llm.clone());
-        let mut thread = Thread::default();
+        let mut s = AskSession::new(Some(agent(&vault, llm.clone())), Some(vault.clone()));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let id = settle_in_words_ingest(
-            &mut thread,
-            &engine,
-            &vault,
-            "add wasps to the wiki",
-            &tx,
-            &mut rx,
-        )
-        .await;
-        assert_eq!(thread.turns().len(), 1);
-        assert_eq!(thread.turns()[0].ingest_path, Some(source.clone()));
+        let id = settle_in_words_ingest(&mut s, "add wasps to the wiki", &tx, &mut rx).await;
+        assert_eq!(s.thread().turns().len(), 1);
+        assert_eq!(ingest_path(&s.thread().turns()[0]), Some(source.clone()));
         assert!(llm.prompts().last().unwrap().contains("Wasps sting."));
-        assert!(thread.turns()[0].actions.is_some(), "the card of the run");
+        assert!(
+            s.thread().turns()[0].actions.is_some(),
+            "the card of the run"
+        );
 
-        let added = confirm_and_settle(&mut thread, &engine, &vault, id, &tx, &mut rx).await;
+        let added = confirm_and_settle(&mut s, id, &tx, &mut rx).await;
         assert!(vault.exists(&np("wiki/wasps")).await);
         assert!(!added, "no continuation after the run's own group");
-        assert_eq!(thread.turns().len(), 1);
+        assert_eq!(s.thread().turns().len(), 1);
     }
 
     /// The same for a long source: part 2 starts after the group of part 1
@@ -3936,26 +3281,20 @@ mod tests {
         let mut script = in_words_script("wiki/sources/long.md");
         script.extend(part_script(&["one", "two"]));
         let llm = Arc::new(ScriptedLlm::new(script));
-        let engine = agent(&vault, llm.clone());
-        let mut thread = Thread::default();
+        let mut s = AskSession::new(Some(agent(&vault, llm.clone())), Some(vault.clone()));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let id = settle_in_words_ingest(
-            &mut thread,
-            &engine,
-            &vault,
-            "add long to the wiki",
-            &tx,
-            &mut rx,
-        )
-        .await;
-        assert_eq!(thread.turns()[0].coverage.as_deref(), Some("Part 1 of 3"));
-        assert_eq!(thread.turns()[0].ingest_path, Some(source.clone()));
+        let id = settle_in_words_ingest(&mut s, "add long to the wiki", &tx, &mut rx).await;
+        assert_eq!(
+            s.thread().turns()[0].coverage.as_deref(),
+            Some("Part 1 of 3")
+        );
+        assert_eq!(ingest_path(&s.thread().turns()[0]), Some(source.clone()));
 
-        assert!(confirm_and_settle(&mut thread, &engine, &vault, id, &tx, &mut rx).await);
-        assert_eq!(thread.turns().len(), 2);
-        assert_eq!(thread.turns()[1].question, "Ingest long: part 2 of 3");
-        assert_eq!(thread.turns()[1].ingest_path, Some(source));
-        settle_answer(&mut thread, &mut rx).await;
+        assert!(confirm_and_settle(&mut s, id, &tx, &mut rx).await);
+        assert_eq!(s.thread().turns().len(), 2);
+        assert_eq!(s.thread().turns()[1].question, "Ingest long: part 2 of 3");
+        assert_eq!(ingest_path(&s.thread().turns()[1]), Some(source));
+        settle_answer(&mut s, &tx, &mut rx).await;
         assert!(llm.prompts().last().unwrap().contains("Paragraph 31."));
     }
 
@@ -3963,37 +3302,22 @@ mod tests {
     /// results again, not its title.
     #[tokio::test]
     async fn regenerating_a_continuation_sends_its_results_again() {
-        use crate::ask::session;
         let vault = temp_vault("continuation").await;
         let script = run_script(vec![create_p("one", "1")], "First.");
         let llm = Arc::new(ScriptedLlm::new(script));
-        let engine = agent(&vault, llm.clone());
-        let mut thread = Thread::default();
+        let mut s = AskSession::new(Some(agent(&vault, llm.clone())), Some(vault.clone()));
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let id = session::submit_question(
-            &mut thread,
-            &engine,
-            Some(&vault),
-            &tx,
-            "make a note".into(),
-            Vec::new(),
-        );
-        settle_answer(&mut thread, &mut rx).await;
-        confirm_and_settle(&mut thread, &engine, &vault, id, &tx, &mut rx).await;
-        let next = settle_answer(&mut thread, &mut rx).await;
-        assert!(session::regenerate(
-            &mut thread,
-            Some(&engine),
-            Some(&vault),
-            next,
-            &tx
-        ));
-        assert_eq!(settle_answer(&mut thread, &mut rx).await, next);
+        let id = s.submit_question("make a note".into(), Vec::new(), &tx);
+        settle_answer(&mut s, &tx, &mut rx).await;
+        confirm_and_settle(&mut s, id, &tx, &mut rx).await;
+        let next = settle_answer(&mut s, &tx, &mut rx).await;
+        assert!(s.regenerate(next, &tx) == Ok(true));
+        assert_eq!(settle_answer(&mut s, &tx, &mut rx).await, next);
         let message = last_user(&llm);
         assert!(message.contains("Question: make a note"), "{message}");
         assert!(message.contains("Done: Create one"), "{message}");
-        assert_eq!(thread.turns().len(), 2);
-        assert_eq!(thread.turns()[1].question, session::CONTINUATION_TITLE);
+        assert_eq!(s.thread().turns().len(), 2);
+        assert_eq!(s.thread().turns()[1].question, CONTINUATION_TITLE);
     }
 
     // ---- Duplicate check before a create from a source (spec Q9).
@@ -4344,7 +3668,7 @@ mod tests {
 
     use crate::agent::prompt::TASK_NOTE_START;
     use crate::ask::TurnStatus;
-    use crate::ask::session::{self, Typed};
+    use crate::ask::session::Typed;
     use crate::ask::task::{TASK_CANCELLED, TASK_WAITS, TurnMode};
 
     /// `n` model rounds that each ask for one search, then the answer.
@@ -4371,15 +3695,9 @@ mod tests {
         script
     }
 
-    /// Type `text` in the composer and send it, as both apps do.
-    fn type_text(
-        thread: &mut Thread,
-        engine: &AskEngine,
-        vault: &Arc<NoteVault>,
-        text: &str,
-        tx: &AppTx,
-    ) -> Typed {
-        session::start_typed(thread, Some(engine), Some(vault), text, tx)
+    /// A session about `vault` that `engine` answers.
+    fn task_session(engine: AskEngine, vault: &Arc<NoteVault>) -> AskSession {
+        AskSession::new(Some(engine), Some(vault.clone()))
     }
 
     /// A typed `task:` shows the estimate and sends nothing: no model call,
@@ -4388,24 +3706,17 @@ mod tests {
     async fn task_mode_does_not_start_before_approve() {
         let vault = temp_vault("task").await;
         let llm = Arc::new(ScriptedLlm::new(Vec::new()));
-        let engine = agent(&vault, llm.clone());
-        let mut thread = Thread::default();
+        let mut s = task_session(agent(&vault, llm.clone()), &vault);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
 
-        let typed = type_text(
-            &mut thread,
-            &engine,
-            &vault,
-            "Task: build an overview of my bee notes",
-            &tx,
-        );
+        let typed = s.start_typed("Task: build an overview of my bee notes", &tx);
         assert_eq!(typed, Typed::Task(true));
-        let turn = &thread.turns()[0];
+        let turn = &s.thread().turns()[0];
         assert_eq!(turn.question, "build an overview of my bee notes");
         assert_eq!(turn.mode, TurnMode::Task);
         assert!(matches!(turn.status, TurnStatus::AwaitingApproval));
-        assert!(!thread.busy(), "a waiting estimate is not a run");
-        assert_eq!(thread.selected_pending_task(), Some(turn.id));
+        assert!(!s.thread().busy(), "a waiting estimate is not a run");
+        assert_eq!(s.thread().selected_pending_task(), Some(turn.id));
         let id = turn.id;
         tokio::task::yield_now().await;
         assert!(rx.try_recv().is_err(), "no job was spawned");
@@ -4414,32 +3725,23 @@ mod tests {
             (0, 0),
             "nothing went to the provider"
         );
-        assert_eq!(thread.can_regenerate(id), Err(TASK_WAITS));
-        assert!(thread.history().is_empty(), "a waiting task is no history");
+        assert_eq!(s.thread().can_regenerate(id), Err(TASK_WAITS));
+        assert!(
+            s.thread().history().is_empty(),
+            "a waiting task is no history"
+        );
 
-        assert!(session::approve_task(
-            &mut thread,
-            Some(&engine),
-            Some(&vault),
-            id,
-            &tx
-        ));
-        assert!(matches!(thread.turns()[0].status, TurnStatus::Thinking));
-        assert_eq!(settle_answer(&mut thread, &mut rx).await, id);
+        assert!(s.approve_task(id, &tx));
+        assert!(matches!(s.thread().turns()[0].status, TurnStatus::Thinking));
+        assert_eq!(settle_answer(&mut s, &tx, &mut rx).await, id);
         assert!(llm.chats() > 0);
         assert!(
             last_user(&llm).contains("Question: build an overview of my bee notes"),
             "the task text goes without its prefix"
         );
-        assert!(matches!(thread.turns()[0].status, TurnStatus::Done));
+        assert!(matches!(s.thread().turns()[0].status, TurnStatus::Done));
         // A second approve of the same turn does nothing.
-        assert!(!session::approve_task(
-            &mut thread,
-            Some(&engine),
-            Some(&vault),
-            id,
-            &tx
-        ));
+        assert!(!s.approve_task(id, &tx));
     }
 
     /// `task:` alone is no task: the caller shows a hint and keeps the text.
@@ -4447,33 +3749,26 @@ mod tests {
     #[tokio::test]
     async fn an_empty_task_shows_the_hint_and_starts_nothing() {
         let vault = temp_vault("task").await;
-        let engine = agent(&vault, Arc::new(ScriptedLlm::new(Vec::new())));
-        let mut thread = Thread::default();
+        let mut s = task_session(
+            agent(&vault, Arc::new(ScriptedLlm::new(Vec::new()))),
+            &vault,
+        );
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        assert_eq!(s.start_typed("task:", &tx), Typed::TaskHint);
+        assert_eq!(s.start_typed(" TASK:   ", &tx), Typed::TaskHint);
+        assert!(s.thread().is_empty());
         assert_eq!(
-            type_text(&mut thread, &engine, &vault, "task:", &tx),
-            Typed::TaskHint
-        );
-        assert_eq!(
-            type_text(&mut thread, &engine, &vault, " TASK:   ", &tx),
-            Typed::TaskHint
-        );
-        assert!(thread.is_empty());
-        assert_eq!(
-            session::start_typed(&mut thread, None, Some(&vault), "task: x", &tx),
+            AskSession::new(None, Some(vault.clone())).start_typed("task: x", &tx),
             Typed::Task(false)
         );
-        assert!(thread.is_empty());
+        assert!(s.thread().is_empty());
         // Text with `task:` later on is a plain question.
         assert_eq!(
-            type_text(&mut thread, &engine, &vault, "what is a task: really?", &tx),
+            s.start_typed("what is a task: really?", &tx),
             Typed::Question
         );
-        assert_eq!(
-            type_text(&mut thread, &engine, &vault, "tasks are fun", &tx),
-            Typed::Question
-        );
-        assert!(thread.is_empty());
+        assert_eq!(s.start_typed("tasks are fun", &tx), Typed::Question);
+        assert!(s.thread().is_empty());
     }
 
     /// Cancel takes the estimate away and leaves one line; nothing was sent,
@@ -4483,32 +3778,25 @@ mod tests {
     async fn cancel_removes_the_pending_estimate() {
         let vault = temp_vault("task").await;
         let llm = Arc::new(ScriptedLlm::new(Vec::new()));
-        let engine = agent(&vault, llm.clone());
-        let mut thread = Thread::default();
+        let mut s = task_session(agent(&vault, llm.clone()), &vault);
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        type_text(&mut thread, &engine, &vault, "task: tidy my inbox", &tx);
-        let id = thread.turns()[0].id;
+        s.start_typed("task: tidy my inbox", &tx);
+        let id = s.thread().turns()[0].id;
 
-        assert!(session::cancel_task(&mut thread, id));
-        let turn = &thread.turns()[0];
+        assert!(s.cancel_task(id));
+        let turn = &s.thread().turns()[0];
         assert!(matches!(turn.status, TurnStatus::Done));
         assert_eq!(turn.answer, TASK_CANCELLED);
         assert!(turn.actions.is_none());
-        assert_eq!(thread.selected_pending_task(), None);
-        assert!(!session::cancel_task(&mut thread, id), "only once");
-        assert!(!session::approve_task(
-            &mut thread,
-            Some(&engine),
-            Some(&vault),
-            id,
-            &tx
-        ));
+        assert_eq!(s.thread().selected_pending_task(), None);
+        assert!(!s.cancel_task(id), "only once");
+        assert!(!s.approve_task(id, &tx));
         assert_eq!((llm.chats(), llm.asks()), (0, 0));
 
-        type_text(&mut thread, &engine, &vault, "task: tidy it again", &tx);
-        assert!(thread.selected_pending_task().is_some());
-        thread.clear();
-        assert!(thread.is_empty(), "Clear removes the waiting task");
+        s.start_typed("task: tidy it again", &tx);
+        assert!(s.thread().selected_pending_task().is_some());
+        s.thread_mut().clear();
+        assert!(s.thread().is_empty(), "Clear removes the waiting task");
     }
 
     /// After Approve the task runs with the task limits: more tool rounds
@@ -4518,13 +3806,12 @@ mod tests {
         let vault = temp_vault("task").await;
         let rounds = Limits::CHAT.rounds + 2;
         let llm = Arc::new(ScriptedLlm::new(search_rounds(rounds, "overview done")));
-        let engine = agent(&vault, llm.clone());
-        let mut thread = Thread::default();
+        let mut s = task_session(agent(&vault, llm.clone()), &vault);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        type_text(&mut thread, &engine, &vault, "task: build an overview", &tx);
-        let id = thread.turns()[0].id;
-        session::approve_task(&mut thread, Some(&engine), Some(&vault), id, &tx);
-        settle_answer(&mut thread, &mut rx).await;
+        s.start_typed("task: build an overview", &tx);
+        let id = s.thread().turns()[0].id;
+        s.approve_task(id, &tx);
+        settle_answer(&mut s, &tx, &mut rx).await;
 
         let chats = llm.seen_chats();
         assert_eq!(chats.len(), rounds + 1);
@@ -4533,7 +3820,7 @@ mod tests {
             "every round of the task offers the tools"
         );
         assert!(chats.iter().all(|c| c.system.contains(TASK_NOTE_START)));
-        assert!(thread.turns()[0].answer.contains("overview done"));
+        assert!(s.thread().turns()[0].answer.contains("overview done"));
     }
 
     /// A chat question in a thread with a task keeps the chat limits and the
@@ -4542,40 +3829,26 @@ mod tests {
     async fn chat_turns_keep_chat_limits_in_the_same_thread() {
         let vault = temp_vault("task").await;
         let task_llm = Arc::new(ScriptedLlm::new(Vec::new()));
-        let task_engine = agent(&vault, task_llm.clone());
-        let mut thread = Thread::default();
+        let mut s = task_session(agent(&vault, task_llm.clone()), &vault);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        type_text(
-            &mut thread,
-            &task_engine,
-            &vault,
-            "task: build an overview",
-            &tx,
-        );
-        let task_id = thread.turns()[0].id;
-        session::approve_task(&mut thread, Some(&task_engine), Some(&vault), task_id, &tx);
-        settle_answer(&mut thread, &mut rx).await;
+        s.start_typed("task: build an overview", &tx);
+        let task_id = s.thread().turns()[0].id;
+        s.approve_task(task_id, &tx);
+        settle_answer(&mut s, &tx, &mut rx).await;
 
         let chat_llm = Arc::new(ScriptedLlm::new(search_rounds(
             Limits::CHAT.rounds + 2,
             "x",
         )));
-        let chat_engine = agent(&vault, chat_llm.clone());
-        let chat_id = session::submit_question(
-            &mut thread,
-            &chat_engine,
-            Some(&vault),
-            &tx,
-            "what do bees eat".into(),
-            Vec::new(),
-        );
-        assert_eq!(settle_answer(&mut thread, &mut rx).await, chat_id);
-        assert_eq!(thread.turns()[1].mode, TurnMode::Chat);
+        s.set_engine(Some(agent(&vault, chat_llm.clone())));
+        let chat_id = s.submit_question("what do bees eat".into(), Vec::new(), &tx);
+        assert_eq!(settle_answer(&mut s, &tx, &mut rx).await, chat_id);
+        assert_eq!(s.thread().turns()[1].mode, TurnMode::Chat);
         let chats = chat_llm.seen_chats();
         assert_eq!(chats.len(), Limits::CHAT.rounds + 1, "the chat limit holds");
         assert!(chats.last().unwrap().tools.is_empty());
         assert!(chats.iter().all(|c| !c.system.contains(TASK_NOTE_START)));
-        assert!(!thread.turns()[1].answer.contains("This task stopped"));
+        assert!(!s.thread().turns()[1].answer.contains("This task stopped"));
     }
 
     /// The continuation of a task is a task too: it keeps the task limits
@@ -4589,35 +3862,28 @@ mod tests {
             "Next one.",
         ));
         let llm = Arc::new(ScriptedLlm::new(script));
-        let engine = agent(&vault, llm.clone());
-        let mut thread = Thread::default();
+        let mut s = task_session(agent(&vault, llm.clone()), &vault);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        type_text(
-            &mut thread,
-            &engine,
-            &vault,
-            "task: make the bee notes",
-            &tx,
-        );
-        let id = thread.turns()[0].id;
-        session::approve_task(&mut thread, Some(&engine), Some(&vault), id, &tx);
-        settle_answer(&mut thread, &mut rx).await;
+        s.start_typed("task: make the bee notes", &tx);
+        let id = s.thread().turns()[0].id;
+        s.approve_task(id, &tx);
+        settle_answer(&mut s, &tx, &mut rx).await;
         assert!(
             !vault.exists(&np("notes/hive")).await,
             "nothing ran before the confirm"
         );
 
-        assert!(confirm_and_settle(&mut thread, &engine, &vault, id, &tx, &mut rx).await);
-        let next = &thread.turns()[1];
+        assert!(confirm_and_settle(&mut s, id, &tx, &mut rx).await);
+        let next = &s.thread().turns()[1];
         assert_eq!(next.mode, TurnMode::Task);
         assert!(
             matches!(next.status, TurnStatus::Thinking),
             "no second approval"
         );
-        settle_answer(&mut thread, &mut rx).await;
+        settle_answer(&mut s, &tx, &mut rx).await;
         let systems = llm.systems();
         assert!(systems.last().unwrap().contains(TASK_NOTE_START));
-        let group = thread.turns()[1].actions.as_ref().expect("a card");
+        let group = s.thread().turns()[1].actions.as_ref().expect("a card");
         assert_eq!(group.state, GroupState::Open);
         assert!(!vault.exists(&np("notes/comb")).await);
     }
@@ -4628,38 +3894,25 @@ mod tests {
     async fn regenerating_a_task_asks_for_approval_again() {
         let vault = temp_vault("task").await;
         let llm = Arc::new(ScriptedLlm::new(Vec::new()));
-        let engine = agent(&vault, llm.clone());
-        let mut thread = Thread::default();
+        let mut s = task_session(agent(&vault, llm.clone()), &vault);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        type_text(&mut thread, &engine, &vault, "task: build an overview", &tx);
-        let id = thread.turns()[0].id;
-        session::approve_task(&mut thread, Some(&engine), Some(&vault), id, &tx);
-        settle_answer(&mut thread, &mut rx).await;
+        s.start_typed("task: build an overview", &tx);
+        let id = s.thread().turns()[0].id;
+        s.approve_task(id, &tx);
+        settle_answer(&mut s, &tx, &mut rx).await;
         let calls = llm.chats();
 
-        assert!(session::regenerate(
-            &mut thread,
-            Some(&engine),
-            Some(&vault),
-            id,
-            &tx
-        ));
+        assert!(s.regenerate(id, &tx) == Ok(true));
         assert!(matches!(
-            thread.turns()[0].status,
+            s.thread().turns()[0].status,
             TurnStatus::AwaitingApproval
         ));
         tokio::task::yield_now().await;
         assert!(rx.try_recv().is_err());
         assert_eq!(llm.chats(), calls, "nothing was sent");
 
-        assert!(session::approve_task(
-            &mut thread,
-            Some(&engine),
-            Some(&vault),
-            id,
-            &tx
-        ));
-        settle_answer(&mut thread, &mut rx).await;
+        assert!(s.approve_task(id, &tx));
+        settle_answer(&mut s, &tx, &mut rx).await;
         assert!(llm.chats() > calls);
         assert!(llm.systems().last().unwrap().contains(TASK_NOTE_START));
     }
@@ -4670,27 +3923,20 @@ mod tests {
     #[tokio::test]
     async fn a_running_task_follows_the_busy_rules_of_a_chat_run() {
         let vault = temp_vault("task").await;
-        let engine = agent(&vault, Arc::new(ScriptedLlm::new(Vec::new())));
-        let mut thread = Thread::default();
+        let mut s = task_session(
+            agent(&vault, Arc::new(ScriptedLlm::new(Vec::new()))),
+            &vault,
+        );
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        type_text(&mut thread, &engine, &vault, "task: build an overview", &tx);
-        let id = thread.turns()[0].id;
-        session::approve_task(&mut thread, Some(&engine), Some(&vault), id, &tx);
-        assert!(thread.busy());
-        assert_eq!(
-            type_text(&mut thread, &engine, &vault, "lint", &tx),
-            Typed::Busy
-        );
-        assert_eq!(
-            type_text(&mut thread, &engine, &vault, "what do bees eat", &tx),
-            Typed::Question
-        );
-        assert_eq!(
-            type_text(&mut thread, &engine, &vault, "task: another one", &tx),
-            Typed::Task(true)
-        );
+        s.start_typed("task: build an overview", &tx);
+        let id = s.thread().turns()[0].id;
+        s.approve_task(id, &tx);
+        assert!(s.thread().busy());
+        assert_eq!(s.start_typed("lint", &tx), Typed::Busy);
+        assert_eq!(s.start_typed("what do bees eat", &tx), Typed::Question);
+        assert_eq!(s.start_typed("task: another one", &tx), Typed::Task(true));
         assert!(matches!(
-            thread.turns()[1].status,
+            s.thread().turns()[1].status,
             TurnStatus::AwaitingApproval
         ));
     }

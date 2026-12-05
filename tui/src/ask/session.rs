@@ -1,9 +1,11 @@
-//! The glue between the Ask jobs and a turn, shared by both frontends: it
-//! ticks, dismisses and confirms an action group, starts a lint run, and runs
-//! an ingest from its first card to its follow-up. The functions take the
-//! thread state, the Ask engine, the vault and the app channel, and know no keys
-//! and no drawing. A frontend keeps its own input handling and scroll
-//! follow, and calls these.
+//! [`AskSession`]: one Ask conversation and its flows, shared by both
+//! frontends. It owns the thread, the Ask engine and the vault, and it runs
+//! every flow of a turn: a question, a typed run (lint, ingest, task), the
+//! jobs' results ([`AskSession::on_data`]), and the card's confirm, dismiss
+//! and undo. Each call returns what the frontend must show ([`Effects`], or a
+//! small result), and the session never calls back into a view. A frontend
+//! keeps its keys, drawing, scroll and focus, and renders from
+//! [`AskSession::thread`].
 
 use std::sync::Arc;
 
@@ -11,195 +13,36 @@ use kimun_core::nfs::VaultPath;
 use kimun_core::{ActionEffect, NoteChange, NoteVault};
 
 use crate::agent::context::SourcePart;
-use crate::agent::run::{ActionOutcome, ActionResult, Limits};
+use crate::agent::run::ActionOutcome;
 use crate::ask::actions::{ActionGroup, GroupState, ItemAction, ItemDone};
 use crate::ask::engine::AskEngine;
 use crate::ask::ingest::{
     IngestArg, IngestStart, card_answer, follow_up_title, parse_ingest, plan_start, start_title,
 };
-use crate::ask::jobs::{AskJob, LintMode};
-use crate::ask::lint::{LINT_TITLE, is_lint_word};
+use crate::ask::jobs::AskJob;
+use crate::ask::lint::LintMode;
+use crate::ask::lint::is_lint_word;
 use crate::ask::task::{TurnMode, parse_task};
-use crate::ask::{Thread, TurnStatus};
+use crate::ask::{Thread, TurnKind, TurnSpec, TurnStatus};
 use crate::logic::message::{AppMessage, AppTx, AskData, FileOp};
 
-/// Tick or untick item `index` of the group of turn `id`.
-pub fn toggle_item(thread: &mut Thread, id: u64, index: usize) {
-    if let Some(group) = thread.group_mut(id) {
-        group.toggle(index);
-    }
+/// What a call changed that the frontend shows: the frontend maps it to its
+/// scroll and redraw.
+#[must_use]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Effects {
+    /// The turn the call settled: its answer or error landed, or its
+    /// ingest start brought its first card, its error or its follow-up.
+    /// The frontend redraws it.
+    pub settled: Option<u64>,
+    /// The settled turn is the selected one: bring its end into view.
+    pub follow: bool,
+    /// A new turn started and is selected (the next part of a long source,
+    /// an ingest follow-up, a continuation): bring it into view.
+    pub started: bool,
 }
 
-/// Dismiss the group of turn `id`, and forget the ingest follow-up it held.
-/// A group that is not open (it runs or it ran) keeps its follow-up.
-pub fn dismiss_group(thread: &mut Thread, id: u64) {
-    if thread.group_mut(id).is_some_and(|g| g.dismiss()) {
-        thread.clear_pending_ingest(id);
-    }
-}
-
-/// Start the job for the ticked items of turn `id`. Without a vault the group
-/// stays open; `begin` itself refuses a second start.
-pub fn confirm_group(thread: &mut Thread, vault: Option<&Arc<NoteVault>>, id: u64, tx: &AppTx) {
-    let Some(vault) = vault else {
-        return;
-    };
-    let Some(group) = thread.group_mut(id) else {
-        return;
-    };
-    let Some(items) = group.begin() else {
-        return;
-    };
-    let generated_by = group.generated_by.clone();
-    // Only the last confirmed group can be undone: this one replaces it.
-    thread.group_confirmed(id);
-    crate::ask::jobs::spawn_run_actions(vault.clone(), id, items, generated_by, tx.clone());
-}
-
-/// Undo the group of turn `id`, the last confirmed group (CONTEXT.md:
-/// **Group undo**). The job restores the notes the group changed, removes
-/// the ones it created, and skips any note edited since; it delivers
-/// `AskData::UndoDone`. Nothing happens without a vault, or when that group
-/// does not offer `Undo`.
-pub fn undo_group(thread: &mut Thread, vault: Option<&Arc<NoteVault>>, id: u64, tx: &AppTx) {
-    let Some(vault) = vault else {
-        return;
-    };
-    let Some(record) = thread.take_undo(id) else {
-        return;
-    };
-    crate::ask::jobs::spawn_undo(vault.clone(), id, record, tx.clone());
-}
-
-/// Record the outcome of an undo on the group of turn `turn_id`, then tell
-/// the editor and the file list about each note: a restored note reloads
-/// from disk and shows in its folder again, a removed one is gone. The vault
-/// context is built again on the next question.
-pub fn undo_done(
-    thread: &mut Thread,
-    turn_id: u64,
-    result: Result<kimun_core::UndoReport, String>,
-    tx: &AppTx,
-) {
-    if let Some(group) = thread.group_mut(turn_id) {
-        group.finish_undo(&result);
-    }
-    let Ok(report) = result else {
-        return;
-    };
-    thread.context_slot().reset();
-    for path in report.restored {
-        tx.send(AppMessage::NoteReloadFromDisk(path.clone())).ok();
-        tx.send(AppMessage::FileOp(FileOp::Created(path))).ok();
-    }
-    for path in report.removed {
-        tx.send(AppMessage::FileOp(FileOp::Deleted(path))).ok();
-    }
-}
-
-/// What one turn asks: the text, the history that goes with it, the turn it
-/// belongs to, and the lint mode.
-pub struct TurnRequest {
-    pub question: String,
-    /// The full text of each pasted block, in order (see [`Turn::pasted`]).
-    ///
-    /// [`Turn::pasted`]: crate::ask::Turn::pasted
-    pub pasted: Vec<String>,
-    pub history: Vec<(String, String)>,
-    pub turn_id: u64,
-    pub lint: LintMode,
-    /// The results of the last confirmed group, for a continuation turn
-    /// ([`continue_with_results`]). `None` for any other turn.
-    pub results: Option<Vec<ActionResult>>,
-    /// The limits of the turn: [`Limits::TASK`] for an approved task and its
-    /// continuations ([`TurnMode::limits`]), [`Limits::CHAT`] otherwise.
-    pub limits: Limits,
-}
-
-/// The job of a turn: the Ask engine, the vault and context slot of the thread,
-/// and the request values. The job always allows actions: both apps show the cards.
-pub fn ask_job(
-    thread: &Thread,
-    engine: &AskEngine,
-    vault: Option<&Arc<NoteVault>>,
-    tx: &AppTx,
-    request: TurnRequest,
-) -> AskJob {
-    AskJob {
-        engine: engine.clone(),
-        vault: vault.cloned(),
-        slot: thread.context_slot(),
-        question: request.question,
-        pasted: request.pasted,
-        history: request.history,
-        turn_id: request.turn_id,
-        lint: request.lint,
-        ingest: None,
-        results: request.results,
-        limits: request.limits,
-        tx: tx.clone(),
-    }
-}
-
-/// Spawn the ask job for a turn. It delivers `AskData::AnswerReady` on `tx`.
-/// A new turn and a regenerate both come here, so both take fresh sources.
-pub fn spawn_ask(
-    thread: &Thread,
-    engine: &AskEngine,
-    vault: Option<&Arc<NoteVault>>,
-    tx: &AppTx,
-    request: TurnRequest,
-) {
-    tokio::spawn(crate::ask::jobs::ask(ask_job(
-        thread, engine, vault, tx, request,
-    )));
-}
-
-/// Add the turn of a plain question and take the history that goes with it.
-/// The history is read before the turn is added. Returns the history and the
-/// id of the new turn, which is selected.
-pub fn begin_question(
-    thread: &mut Thread,
-    question: &str,
-    pasted: Vec<String>,
-) -> (Vec<(String, String)>, u64) {
-    let history = thread.history();
-    let turn_id = thread.ask_pasted(question.to_string(), pasted, LintMode::Off);
-    (history, turn_id)
-}
-
-/// Send a plain question: add its turn (see [`begin_question`]) and spawn the
-/// ask job. Returns the id of the new turn. Both apps use this path for
-/// [`Typed::Question`]: the question is `ask_with(.., LintMode::Off)`, which is
-/// also what `Thread::ask` does.
-pub fn submit_question(
-    thread: &mut Thread,
-    engine: &AskEngine,
-    vault: Option<&Arc<NoteVault>>,
-    tx: &AppTx,
-    question: String,
-    pasted: Vec<String>,
-) -> u64 {
-    let (history, turn_id) = begin_question(thread, &question, pasted.clone());
-    spawn_ask(
-        thread,
-        engine,
-        vault,
-        tx,
-        TurnRequest {
-            question,
-            pasted,
-            history,
-            turn_id,
-            lint: LintMode::Off,
-            results: None,
-            limits: Limits::CHAT,
-        },
-    );
-    turn_id
-}
-
-/// What [`submit_lint`] did.
+/// What [`AskSession::submit_lint`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LintStart {
     /// The lint turn began.
@@ -210,44 +53,8 @@ pub enum LintStart {
     NoEngine,
 }
 
-/// Start the lint run: a turn that shows `Lint wiki`, and the job that runs
-/// the wiki check. While the thread is busy it starts nothing and returns
-/// [`LintStart::Busy`]. Without an Ask engine it does nothing, so no turn is left
-/// `Thinking` for ever.
-pub fn submit_lint(
-    thread: &mut Thread,
-    engine: Option<&AskEngine>,
-    vault: Option<&Arc<NoteVault>>,
-    tx: &AppTx,
-) -> LintStart {
-    if thread.busy() {
-        return LintStart::Busy;
-    }
-    let Some(engine) = engine else {
-        return LintStart::NoEngine;
-    };
-    let history = thread.history();
-    let turn_id = thread.ask_lint();
-    spawn_ask(
-        thread,
-        engine,
-        vault,
-        tx,
-        TurnRequest {
-            question: LINT_TITLE.to_string(),
-            pasted: Vec::new(),
-            history,
-            turn_id,
-            lint: LintMode::Command,
-            results: None,
-            limits: Limits::CHAT,
-        },
-    );
-    LintStart::Started
-}
-
 /// The title of a continuation turn: Ask asks the model again with the
-/// results of the group the user confirmed ([`continue_with_results`]).
+/// results of the group the user confirmed.
 pub const CONTINUATION_TITLE: &str = "Next step after your changes";
 
 /// What a frontend says when a typed run is refused because Ask is busy.
@@ -286,263 +93,13 @@ pub enum Typed {
 }
 
 /// Whether the typed text starts a Lint or an Ingest run, not a question.
-pub fn is_typed_run(text: &str) -> bool {
+fn is_typed_run(text: &str) -> bool {
     is_lint_word(text) || parse_ingest(text).is_some()
-}
-
-/// Check the typed text. A message that starts with `task:` begins a task
-/// ([`begin_task`]): its estimate shows, and nothing runs before Approve, so
-/// it is allowed while Ask is busy, like a plain question. The word `lint`
-/// alone starts a typed Lint run (a turn that shows the typed text,
-/// `LintMode::Typed`). `ingest <url or note>` starts an ingest. Anything else
-/// is left to the caller as a question. On a started run the caller clears
-/// its box and follows the new turn. While the thread is busy (see
-/// [`Thread::busy`]) a typed run is refused with [`Typed::Busy`]; a plain
-/// question is still allowed.
-pub fn start_typed(
-    thread: &mut Thread,
-    engine: Option<&AskEngine>,
-    vault: Option<&Arc<NoteVault>>,
-    text: &str,
-    tx: &AppTx,
-) -> Typed {
-    if let Some(task) = parse_task(text) {
-        if task.is_empty() {
-            return Typed::TaskHint;
-        }
-        if engine.is_none() {
-            return Typed::Task(false);
-        }
-        begin_task(thread, task);
-        return Typed::Task(true);
-    }
-    if thread.busy() && is_typed_run(text) {
-        return Typed::Busy;
-    }
-    if let Some(arg) = parse_ingest(text) {
-        return Typed::Ingest(submit_ingest_start(thread, engine, vault, arg, tx));
-    }
-    if !is_lint_word(text) {
-        return Typed::Question;
-    }
-    let Some(engine) = engine else {
-        return Typed::Lint(false);
-    };
-    let question = text.trim().to_string();
-    let history = thread.history();
-    let turn_id = thread.ask_with(question.clone(), LintMode::Typed);
-    spawn_ask(
-        thread,
-        engine,
-        vault,
-        tx,
-        TurnRequest {
-            question,
-            pasted: Vec::new(),
-            history,
-            turn_id,
-            lint: LintMode::Typed,
-            results: None,
-            limits: Limits::CHAT,
-        },
-    );
-    Typed::Lint(true)
-}
-
-/// Add the turn of task `task` (CONTEXT.md: **Task mode**): it shows the
-/// estimate and waits. Nothing goes to the AI provider before
-/// [`approve_task`]. Returns the id of the new turn, which is selected.
-pub fn begin_task(thread: &mut Thread, task: &str) -> u64 {
-    thread.ask_task(task.to_string())
-}
-
-/// The user approved the estimate of task `id`: run it with
-/// [`Limits::TASK`], as an ordinary turn with higher limits. Every change
-/// it proposes is a card with its own Confirm. A task that came back from a
-/// regenerate of a continuation sends its results again. Returns `false`,
-/// and leaves the turn waiting, without an Ask engine or when the turn does
-/// not wait for approval.
-pub fn approve_task(
-    thread: &mut Thread,
-    engine: Option<&AskEngine>,
-    vault: Option<&Arc<NoteVault>>,
-    id: u64,
-    tx: &AppTx,
-) -> bool {
-    let Some(engine) = engine else {
-        return false;
-    };
-    if !thread.approve_task(id) {
-        return false;
-    }
-    let history = thread.history();
-    let request = match continuation_request(thread, id, history.clone()) {
-        Some(request) => request,
-        None => {
-            let Some(turn) = thread.turns().iter().find(|t| t.id == id) else {
-                return false;
-            };
-            TurnRequest {
-                question: turn.question.clone(),
-                pasted: turn.pasted.clone(),
-                history,
-                turn_id: id,
-                lint: turn.lint,
-                results: None,
-                limits: turn.mode.limits(),
-            }
-        }
-    };
-    spawn_ask(thread, engine, vault, tx, request);
-    true
-}
-
-/// The user cancelled task `id`: the estimate goes and the turn keeps the
-/// line [`crate::ask::task::TASK_CANCELLED`]. Nothing was sent. `false`
-/// unless the turn waited for approval.
-pub fn cancel_task(thread: &mut Thread, id: u64) -> bool {
-    thread.cancel_task(id)
-}
-
-/// Start `ingest <arg>`: a turn that asks the vault how the ingest begins.
-/// The answer comes back as `AskData::IngestStart`, and goes to
-/// [`handle_ingest_start`]. With no Ask engine or no vault nothing happens and
-/// this returns `false`.
-pub fn submit_ingest_start(
-    thread: &mut Thread,
-    engine: Option<&AskEngine>,
-    vault: Option<&Arc<NoteVault>>,
-    arg: IngestArg,
-    tx: &AppTx,
-) -> bool {
-    if engine.is_none() {
-        return false;
-    }
-    let Some(vault) = vault.cloned() else {
-        return false;
-    };
-    let turn_id = thread.ask_ingest_start(start_title(&arg));
-    let tx = tx.clone();
-    tokio::spawn(async move {
-        let start = plan_start(&vault, arg).await;
-        let _ = tx.send(AppMessage::Ask(AskData::IngestStart { turn_id, start }));
-    });
-    true
-}
-
-/// Settle the start turn `turn_id` with what the vault found: the first card,
-/// the follow-up at once, or the error as the turn's message.
-pub fn handle_ingest_start(
-    thread: &mut Thread,
-    engine: Option<&AskEngine>,
-    vault: Option<&Arc<NoteVault>>,
-    turn_id: u64,
-    start: Result<IngestStart, String>,
-    tx: &AppTx,
-) {
-    match start {
-        Ok(IngestStart::Card { group, wiki }) => {
-            thread.ingest_card(turn_id, card_answer(wiki).to_string(), group, wiki);
-        }
-        Ok(IngestStart::Now { .. }) if engine.is_none() => {
-            thread.fail(turn_id, NO_CLIENT.to_string());
-        }
-        Ok(IngestStart::Now { path, wiki }) => {
-            let title = follow_up_title(&path, wiki, false);
-            let history = thread.history();
-            if thread.ingest_now(turn_id, title, path.clone()) {
-                spawn_ingest(thread, engine, vault, tx, turn_id, history, path);
-            }
-        }
-        Err(e) => {
-            thread.fail(turn_id, e);
-        }
-    }
-}
-
-/// After the first card ran: when it finished well, start the follow-up with
-/// the note it saved. A failed or dismissed card starts nothing. Returns
-/// `true` when a follow-up turn was added. Without an Ask engine the follow-up
-/// stays for a later call.
-pub fn continue_ingest(
-    thread: &mut Thread,
-    engine: Option<&AskEngine>,
-    vault: Option<&Arc<NoteVault>>,
-    turn_id: u64,
-    tx: &AppTx,
-) -> bool {
-    if engine.is_none() {
-        return false;
-    }
-    let Some((pending, path, already)) = thread.take_pending_ingest(turn_id) else {
-        return false;
-    };
-    submit_ingest(thread, engine, vault, path, pending.wiki, already, tx)
-}
-
-/// Start the follow-up turn of an ingest: it reads `path` and asks the model
-/// for the changes. With no Ask engine nothing happens and this returns `false`.
-pub fn submit_ingest(
-    thread: &mut Thread,
-    engine: Option<&AskEngine>,
-    vault: Option<&Arc<NoteVault>>,
-    path: VaultPath,
-    wiki: bool,
-    already: bool,
-    tx: &AppTx,
-) -> bool {
-    if engine.is_none() {
-        return false;
-    }
-    let history = thread.history();
-    let turn_id = thread.ask_ingest(follow_up_title(&path, wiki, already), path.clone());
-    spawn_ingest(thread, engine, vault, tx, turn_id, history, path);
-    true
-}
-
-/// Spawn the job of an ingest follow-up turn. A new turn and a regenerate both
-/// come here, so both read the note again.
-pub fn spawn_ingest(
-    thread: &Thread,
-    engine: Option<&AskEngine>,
-    vault: Option<&Arc<NoteVault>>,
-    tx: &AppTx,
-    turn_id: u64,
-    history: Vec<(String, String)>,
-    path: VaultPath,
-) {
-    let Some(engine) = engine else {
-        return;
-    };
-    // The part this turn reads, from 0. The first part learns its place
-    // from its answer, so it reads 0.
-    let part = thread
-        .turns()
-        .iter()
-        .find(|t| t.id == turn_id)
-        .and_then(|t| t.ingest_part)
-        .map_or(0, |p| p.number - 1);
-    let job = ask_job(
-        thread,
-        engine,
-        vault,
-        tx,
-        TurnRequest {
-            question: String::new(),
-            pasted: Vec::new(),
-            history,
-            turn_id,
-            lint: LintMode::Off,
-            results: None,
-            limits: Limits::CHAT,
-        },
-    );
-    tokio::spawn(crate::ask::jobs::ask_ingest(job, path, part));
 }
 
 /// The title of the follow-up turn that reads part `part` of the source at
 /// `source`: `Ingest <name>: part 2 of 3`.
-pub fn part_title(source: &VaultPath, part: &SourcePart) -> String {
+fn part_title(source: &VaultPath, part: &SourcePart) -> String {
     format!(
         "Ingest {}: part {} of {}",
         source.get_clean_name(),
@@ -551,230 +108,598 @@ pub fn part_title(source: &VaultPath, part: &SourcePart) -> String {
     )
 }
 
-/// Start the next part of a long source after the user decided on the
-/// part of turn `turn_id` (spec Q10): the next part runs as a new
-/// follow-up turn with its own card. Returns `true` when a turn was added.
-///
-/// The user decides by confirming the card (any outcome of the run), by
-/// dismissing it, or there is nothing to decide because the answer brought
-/// no card. A confirm with every item unticked decides nothing: the group
-/// does not run (`ActionGroup::begin` gives `None`), the card stays open,
-/// and the user dismisses it to go on. So a frontend
-/// calls this after an answer lands and after a dismiss, and
-/// [`actions_done`] calls it after a confirmed group ran.
-///
-/// Nothing starts without an Ask engine, while the card is open or runs,
-/// for a turn that failed or still thinks, after the last part that is read,
-/// and when the turn is no longer the last of the thread: a question typed
-/// after it, or Clear, stops the parts that remain. A failed part stops them
-/// too; a regenerate of that part goes on from there.
-pub fn continue_parts(
-    thread: &mut Thread,
-    engine: Option<&AskEngine>,
-    vault: Option<&Arc<NoteVault>>,
-    turn_id: u64,
-    tx: &AppTx,
-) -> bool {
-    if engine.is_none() {
-        return false;
-    }
-    let Some(turn) = thread.turns().last().filter(|t| t.id == turn_id) else {
-        return false;
-    };
-    let (Some(path), Some(part)) = (turn.ingest_path.clone(), turn.ingest_part) else {
-        return false;
-    };
-    if !part.has_next() || !matches!(turn.status, TurnStatus::Done) {
-        return false;
-    }
-    let decided = turn
-        .actions
-        .as_ref()
-        .is_none_or(|g| !matches!(g.state, GroupState::Open | GroupState::Running));
-    if !decided {
-        return false;
-    }
-    let next = SourcePart {
-        number: part.number + 1,
-        ..part
-    };
-    let history = thread.history();
-    let id = thread.ask_ingest_part(part_title(&path, &next), path.clone(), next);
-    spawn_ingest(thread, engine, vault, tx, id, history, path);
-    true
+/// One Ask conversation: the thread, the Ask engine that answers (`None`
+/// when no AI provider is set up: the thread stays readable and nothing is
+/// asked), and the vault the questions are about (`None` until the frontend
+/// sets it). Each jobs' message goes back on the `tx` the call is given.
+#[derive(Default)]
+pub struct AskSession {
+    thread: Thread,
+    engine: Option<AskEngine>,
+    vault: Option<Arc<NoteVault>>,
 }
 
-/// Settle a finished action run for turn `turn_id`, in the one order that is
-/// safe: read the notices while the group is still `Running`, record the
-/// results, send the notices on `tx` (a reload of each changed note, and the
-/// file messages), then start the follow-up of a first ingest card that
-/// finished well. Sending the notices here means a frontend cannot get the
-/// order wrong: after the results are recorded the notices would be empty and
-/// a stale editor buffer could overwrite the confirmed change. Returns `true`
-/// when a follow-up turn was added. A turn that is gone does nothing.
-pub fn actions_done(
-    thread: &mut Thread,
-    engine: Option<&AskEngine>,
-    vault: Option<&Arc<NoteVault>>,
-    turn_id: u64,
-    results: Vec<(usize, Result<ItemDone, String>)>,
-    record: Option<kimun_core::UndoRecord>,
-    tx: &AppTx,
-) -> bool {
-    let notices = thread
-        .group_mut(turn_id)
-        .map(|g| action_notices(g, &results))
-        .unwrap_or_default();
-    // An item that ran may have changed the vault: a rename, a new page, a property fix or a regroup.
-    // The thread's vault context (with its wiki catalogue) is then stale, so the next question builds
-    // it again. A group stops at its first failure, so any result means an item ran.
-    if !results.is_empty() {
-        thread.context_slot().reset();
-    }
-    thread.finish_actions(turn_id, results);
-    if let Some(record) = record {
-        thread.set_undo_record(turn_id, record);
-    }
-    for notice in notices {
-        tx.send(notice).ok();
-    }
-    continue_ingest(thread, engine, vault, turn_id, tx)
-        || continue_parts(thread, engine, vault, turn_id, tx)
-        || continue_with_results(thread, engine, vault, turn_id, tx)
-}
-
-/// After a confirmed group ran: start a continuation turn that asks the
-/// question again with the result of each item (CONTEXT.md: **Action
-/// group**), so the model can propose the next step. Every proposal of the
-/// continuation is a new card with its own Confirm: nothing here writes.
-/// Returns `true` when a turn was added.
-///
-/// Nothing starts without an Ask engine, when no item ran, after
-/// [`MAX_CONTINUATIONS`] continuations of one user message, and for any
-/// group of an ingest run: the first card (client steps) starts the ingest
-/// follow-up instead, and the follow-up's own group ends the run.
-///
-/// [`MAX_CONTINUATIONS`]: crate::agent::run::MAX_CONTINUATIONS
-pub fn continue_with_results(
-    thread: &mut Thread,
-    engine: Option<&AskEngine>,
-    vault: Option<&Arc<NoteVault>>,
-    turn_id: u64,
-    tx: &AppTx,
-) -> bool {
-    let Some(engine) = engine else {
-        return false;
-    };
-    let Some(turn) = thread.turns().iter().find(|t| t.id == turn_id) else {
-        return false;
-    };
-    if turn.ingest_start || turn.ingest_path.is_some() {
-        return false;
-    }
-    let Some(group) = turn.actions.as_ref() else {
-        return false;
-    };
-    let client = group
-        .items
-        .iter()
-        .any(|i| matches!(i.action, ItemAction::Client(_)));
-    if group.state != GroupState::Finished || client {
-        return false;
-    }
-    let results = group.results();
-    if results.iter().all(|r| r.outcome == ActionOutcome::NotRun) {
-        return false;
-    }
-    let history = thread.history();
-    let Some(id) = thread.ask_continuation(turn_id, results) else {
-        return false;
-    };
-    let Some(request) = continuation_request(thread, id, history) else {
-        return false;
-    };
-    spawn_ask(thread, engine, vault, tx, request);
-    true
-}
-
-/// The request of continuation turn `id`: its question, pasted blocks and
-/// results, with `history`. `None` for a turn that is no continuation.
-fn continuation_request(
-    thread: &Thread,
-    id: u64,
-    history: Vec<(String, String)>,
-) -> Option<TurnRequest> {
-    let turn = thread.turns().iter().find(|t| t.id == id)?;
-    let continuation = turn.continuation.clone()?;
-    Some(TurnRequest {
-        question: continuation.question,
-        pasted: continuation.pasted,
-        history,
-        turn_id: id,
-        lint: turn.lint,
-        results: Some(continuation.results),
-        limits: turn.mode.limits(),
-    })
-}
-
-/// Run the selected turn `id` again: an ingest follow-up reads its note again,
-/// any other turn asks its question again. Both re-retrieve, so the answer
-/// brings fresh sources. Returns `false`, and leaves the turn alone, without an
-/// Ask engine, for an ingest turn without a vault, and when the turn cannot run
-/// again (it is in flight, its group runs, or it only starts an ingest).
-pub fn regenerate(
-    thread: &mut Thread,
-    engine: Option<&AskEngine>,
-    vault: Option<&Arc<NoteVault>>,
-    id: u64,
-    tx: &AppTx,
-) -> bool {
-    let Some(engine) = engine else {
-        return false;
-    };
-    let turn = thread.turns().iter().find(|t| t.id == id);
-    let ingest_path = turn.and_then(|t| t.ingest_path.clone());
-    // The pasted blocks go again with the question.
-    let pasted = turn.map(|t| t.pasted.clone()).unwrap_or_default();
-    if ingest_path.is_some() && vault.is_none() {
-        return false;
-    }
-    let Some((question, lint)) = thread.regenerate_run(id) else {
-        return false;
-    };
-    // A task asks for approval again: its estimate shows, and the run
-    // starts on Approve ([`approve_task`]).
-    if thread
-        .turns()
-        .iter()
-        .any(|t| t.id == id && t.mode == TurnMode::Task)
-    {
-        return true;
-    }
-    let history = thread.history();
-    // A continuation sends its question and results again.
-    if let Some(request) = continuation_request(thread, id, history.clone()) {
-        spawn_ask(thread, engine, vault, tx, request);
-        return true;
-    }
-    match ingest_path {
-        Some(path) => spawn_ingest(thread, Some(engine), vault, tx, id, history, path),
-        None => spawn_ask(
-            thread,
+impl AskSession {
+    /// An empty conversation about `vault`, answered by `engine`.
+    pub fn new(engine: Option<AskEngine>, vault: Option<Arc<NoteVault>>) -> Self {
+        Self {
+            thread: Thread::default(),
             engine,
             vault,
-            tx,
-            TurnRequest {
-                question,
-                pasted,
-                history,
-                turn_id: id,
-                lint,
-                results: None,
-                limits: Limits::CHAT,
-            },
-        ),
+        }
     }
-    true
+
+    pub fn thread(&self) -> &Thread {
+        &self.thread
+    }
+
+    /// The thread, for the frontend's view state: the selection, and the
+    /// card's own controls (details, zone switch).
+    pub fn thread_mut(&mut self) -> &mut Thread {
+        &mut self.thread
+    }
+
+    pub fn engine(&self) -> Option<&AskEngine> {
+        self.engine.as_ref()
+    }
+
+    /// Set (or clear) the Ask engine. `None` stops new asks; the thread
+    /// stays.
+    pub fn set_engine(&mut self, engine: Option<AskEngine>) {
+        self.engine = engine;
+    }
+
+    pub fn vault(&self) -> Option<&Arc<NoteVault>> {
+        self.vault.as_ref()
+    }
+
+    pub fn set_vault(&mut self, vault: Option<Arc<NoteVault>>) {
+        self.vault = vault;
+    }
+
+    // ── The jobs' results ────────────────────────────────────────────────
+
+    /// Settle a job's result on the thread, in the one order that is safe,
+    /// so no frontend has to remember it:
+    ///
+    /// - `AnswerReady`: the turn completes or fails (a stale id changes
+    ///   nothing). Then a part of a long source with no card leaves nothing
+    ///   to decide, so the next part starts at once.
+    /// - `ActionsDone`: the notices go out before the results are recorded,
+    ///   then the follow-up starts: the ingest follow-up, the next part, or a
+    ///   continuation.
+    /// - `UndoDone`: the outcome is recorded and the notices go out.
+    /// - `IngestStart`: the start turn gets its first card, the follow-up at
+    ///   once, or the error.
+    ///
+    /// `ReaderNote` is for the source reader: it changes nothing here.
+    pub fn on_data(&mut self, data: AskData, tx: &AppTx) -> Effects {
+        match data {
+            AskData::AnswerReady {
+                turn_id,
+                result,
+                actions,
+                review,
+                usage,
+                coverage,
+            } => {
+                let selected = self.selected_id() == Some(turn_id);
+                let landed = match result {
+                    Ok((answer, sources)) => {
+                        let done = self.thread.complete_with_review(
+                            turn_id, answer, sources, actions, &review, usage,
+                        );
+                        if done {
+                            self.thread.set_coverage(turn_id, coverage.map(|c| *c));
+                        }
+                        done
+                    }
+                    Err(e) => self.thread.fail(turn_id, e),
+                };
+                if !landed {
+                    return Effects::default();
+                }
+                Effects {
+                    settled: Some(turn_id),
+                    follow: selected,
+                    started: self.continue_parts(turn_id, tx),
+                }
+            }
+            AskData::ActionsDone {
+                turn_id,
+                results,
+                record,
+            } => Effects {
+                started: self.actions_done(turn_id, results, record, tx),
+                ..Effects::default()
+            },
+            AskData::UndoDone { turn_id, result } => {
+                self.undo_done(turn_id, result, tx);
+                Effects::default()
+            }
+            AskData::IngestStart { turn_id, start } => {
+                let selected = self.selected_id() == Some(turn_id);
+                self.handle_ingest_start(turn_id, start, tx);
+                Effects {
+                    settled: Some(turn_id),
+                    follow: selected,
+                    started: false,
+                }
+            }
+            AskData::ReaderNote { .. } => Effects::default(),
+        }
+    }
+
+    fn selected_id(&self) -> Option<u64> {
+        self.thread.selected().map(|t| t.id)
+    }
+
+    // ── The card ─────────────────────────────────────────────────────────
+
+    /// Tick or untick item `index` of the group of turn `id`.
+    pub fn toggle_item(&mut self, id: u64, index: usize) {
+        if let Some(group) = self.thread.group_mut(id) {
+            group.toggle(index);
+        }
+    }
+
+    /// Dismiss the group of turn `id`, and forget the ingest follow-up it
+    /// held. A group that is not open (it runs or it ran) keeps its
+    /// follow-up. A dismissed part of a long source is decided, so the next
+    /// part starts.
+    pub fn dismiss(&mut self, id: u64, tx: &AppTx) -> Effects {
+        if self.thread.group_mut(id).is_some_and(|g| g.dismiss()) {
+            self.thread.clear_pending_ingest(id);
+        }
+        Effects {
+            started: self.continue_parts(id, tx),
+            ..Effects::default()
+        }
+    }
+
+    /// Start the job for the ticked items of turn `id`. Without a vault the
+    /// group stays open; `begin` itself refuses a second start.
+    pub fn confirm(&mut self, id: u64, tx: &AppTx) {
+        let Some(vault) = self.vault.clone() else {
+            return;
+        };
+        let Some(group) = self.thread.group_mut(id) else {
+            return;
+        };
+        let Some(items) = group.begin() else {
+            return;
+        };
+        let generated_by = group.generated_by.clone();
+        // Only the last confirmed group can be undone: this one replaces it.
+        self.thread.group_confirmed(id);
+        crate::ask::jobs::spawn_run_actions(vault, id, items, generated_by, tx.clone());
+    }
+
+    /// Undo the group of turn `id`, the last confirmed group (CONTEXT.md:
+    /// **Group undo**). The job restores the notes the group changed, removes
+    /// the ones it created, and skips any note edited since; it delivers
+    /// `AskData::UndoDone`. Nothing happens without a vault, or when that group
+    /// does not offer `Undo`.
+    pub fn undo(&mut self, id: u64, tx: &AppTx) {
+        let Some(vault) = self.vault.clone() else {
+            return;
+        };
+        let Some(record) = self.thread.take_undo(id) else {
+            return;
+        };
+        crate::ask::jobs::spawn_undo(vault, id, record, tx.clone());
+    }
+
+    /// Record the outcome of an undo on the group of turn `turn_id`, then tell
+    /// the editor and the file list about each note: a restored note reloads
+    /// from disk and shows in its folder again, a removed one is gone. The vault
+    /// context is built again on the next question.
+    fn undo_done(
+        &mut self,
+        turn_id: u64,
+        result: Result<kimun_core::UndoReport, String>,
+        tx: &AppTx,
+    ) {
+        if let Some(group) = self.thread.group_mut(turn_id) {
+            group.finish_undo(&result);
+        }
+        let Ok(report) = result else {
+            return;
+        };
+        self.thread.context_slot().reset();
+        for path in report.restored {
+            tx.send(AppMessage::NoteReloadFromDisk(path.clone())).ok();
+            tx.send(AppMessage::FileOp(FileOp::Created(path))).ok();
+        }
+        for path in report.removed {
+            tx.send(AppMessage::FileOp(FileOp::Deleted(path))).ok();
+        }
+    }
+
+    // ── Asking ───────────────────────────────────────────────────────────
+
+    /// Spawn the ask job for a turn, with the Ask engine, the vault and context
+    /// slot of the thread, and `spec`. It delivers `AskData::AnswerReady` on
+    /// `tx`. A new turn and a regenerate both come here, so both take fresh
+    /// sources, and an ingest follow-up reads its note again.
+    fn spawn_ask(&self, engine: &AskEngine, tx: &AppTx, spec: TurnSpec) {
+        tokio::spawn(crate::ask::jobs::ask(AskJob {
+            engine: engine.clone(),
+            vault: self.vault.clone(),
+            slot: self.thread.context_slot(),
+            spec,
+            tx: tx.clone(),
+        }));
+    }
+
+    /// Spawn the job of turn `id` with `history`, with the request the turn
+    /// builds ([`Thread::turn_spec`]). `false`, spawning nothing, without an
+    /// Ask engine, for an unknown turn and for the turn that starts an
+    /// ingest.
+    fn spawn_turn(&self, tx: &AppTx, id: u64, history: Vec<(String, String)>) -> bool {
+        let Some(engine) = &self.engine else {
+            return false;
+        };
+        let Some(spec) = self.thread.turn_spec(id, history) else {
+            return false;
+        };
+        self.spawn_ask(engine, tx, spec);
+        true
+    }
+
+    /// Send a plain question: add its turn, selected, and spawn the ask job.
+    /// The history is read before the turn is added. Returns the id of the
+    /// new turn. Both apps use this path for [`Typed::Question`]: the
+    /// question is `ask_pasted`, which is also what `Thread::ask` does.
+    /// Without an Ask engine the turn is added and nothing is asked, so a
+    /// frontend checks for one first.
+    pub fn submit_question(&mut self, question: String, pasted: Vec<String>, tx: &AppTx) -> u64 {
+        let history = self.thread.history();
+        let turn_id = self.thread.ask_pasted(question, pasted);
+        self.spawn_turn(tx, turn_id, history);
+        turn_id
+    }
+
+    /// Start the lint run: a turn that shows `Lint wiki`, and the job that runs
+    /// the wiki check. While the thread is busy it starts nothing and returns
+    /// [`LintStart::Busy`]. Without an Ask engine it does nothing, so no turn is left
+    /// `Thinking` for ever.
+    pub fn submit_lint(&mut self, tx: &AppTx) -> LintStart {
+        if self.thread.busy() {
+            return LintStart::Busy;
+        }
+        if self.engine.is_none() {
+            return LintStart::NoEngine;
+        }
+        let history = self.thread.history();
+        let turn_id = self.thread.ask_lint();
+        self.spawn_turn(tx, turn_id, history);
+        LintStart::Started
+    }
+
+    /// Check the typed text. A message that starts with `task:` begins a task:
+    /// its estimate shows, and nothing runs before
+    /// [`AskSession::approve_task`], so it is allowed while Ask is busy, like
+    /// a plain question. The word `lint` alone starts a typed Lint run (a
+    /// turn that shows the typed text, `LintMode::Typed`). `ingest <url or
+    /// note>` starts an ingest. Anything else is left to the caller as a
+    /// question. On a started run the caller clears its box and follows the
+    /// new turn. While the thread is busy (see [`Thread::busy`]) a typed run
+    /// is refused with [`Typed::Busy`]; a plain question is still allowed.
+    pub fn start_typed(&mut self, text: &str, tx: &AppTx) -> Typed {
+        if let Some(task) = parse_task(text) {
+            if task.is_empty() {
+                return Typed::TaskHint;
+            }
+            if self.engine.is_none() {
+                return Typed::Task(false);
+            }
+            // CONTEXT.md: **Task mode**. The turn shows the estimate and
+            // waits: nothing goes to the AI provider before Approve.
+            self.thread.ask_task(task.to_string());
+            return Typed::Task(true);
+        }
+        if self.thread.busy() && is_typed_run(text) {
+            return Typed::Busy;
+        }
+        if let Some(arg) = parse_ingest(text) {
+            return Typed::Ingest(self.submit_ingest_start(arg, tx));
+        }
+        if !is_lint_word(text) {
+            return Typed::Question;
+        }
+        if self.engine.is_none() {
+            return Typed::Lint(false);
+        }
+        let question = text.trim().to_string();
+        let history = self.thread.history();
+        let turn_id = self.thread.ask_with(question, LintMode::Typed);
+        self.spawn_turn(tx, turn_id, history);
+        Typed::Lint(true)
+    }
+
+    /// The user approved the estimate of task `id`: run it with
+    /// [`Limits::TASK`](crate::agent::run::Limits::TASK), as an ordinary turn
+    /// with higher limits. Every change it proposes is a card with its own
+    /// Confirm. A task that came back from a
+    /// regenerate of a continuation sends its results again. Returns `false`,
+    /// and leaves the turn waiting, without an Ask engine or when the turn does
+    /// not wait for approval.
+    pub fn approve_task(&mut self, id: u64, tx: &AppTx) -> bool {
+        if self.engine.is_none() {
+            return false;
+        }
+        if !self.thread.approve_task(id) {
+            return false;
+        }
+        let history = self.thread.history();
+        self.spawn_turn(tx, id, history)
+    }
+
+    /// The user cancelled task `id`: the estimate goes and the turn keeps the
+    /// line [`crate::ask::task::TASK_CANCELLED`]. Nothing was sent. `false`
+    /// unless the turn waited for approval.
+    pub fn cancel_task(&mut self, id: u64) -> bool {
+        self.thread.cancel_task(id)
+    }
+
+    /// Run the turn `id` again with the request of its kind
+    /// ([`Thread::turn_spec`]): an ingest follow-up reads its note again, a
+    /// continuation sends its question and results again, any other turn asks
+    /// its question again. All re-retrieve, so the answer brings fresh sources.
+    /// A task asks for approval again: its estimate shows.
+    ///
+    /// `Err` with the reason to show when the turn cannot run again
+    /// ([`Thread::can_regenerate`]: it is in flight, its group runs, or it
+    /// only starts an ingest). `Ok(false)`, the turn left alone, without an
+    /// Ask engine or for an ingest turn without a vault. `Ok(true)` when the
+    /// turn is asked again.
+    pub fn regenerate(&mut self, id: u64, tx: &AppTx) -> Result<bool, &'static str> {
+        self.thread.can_regenerate(id)?;
+        if self.engine.is_none() {
+            return Ok(false);
+        }
+        let ingest = self
+            .thread
+            .turns()
+            .iter()
+            .any(|t| t.id == id && matches!(t.kind, TurnKind::Ingest { .. }));
+        if ingest && self.vault.is_none() {
+            return Ok(false);
+        }
+        if !self.thread.regenerate_run(id) {
+            return Ok(false);
+        }
+        // A task asks for approval again: its estimate shows, and the run
+        // starts on Approve.
+        if self
+            .thread
+            .turns()
+            .iter()
+            .any(|t| t.id == id && t.mode == TurnMode::Task)
+        {
+            return Ok(true);
+        }
+        let history = self.thread.history();
+        Ok(self.spawn_turn(tx, id, history))
+    }
+
+    // ── Ingest ───────────────────────────────────────────────────────────
+
+    /// Start `ingest <arg>`: a turn that asks the vault how the ingest begins.
+    /// The answer comes back as `AskData::IngestStart`, for
+    /// [`AskSession::on_data`]. With no Ask engine or no vault nothing
+    /// happens and this returns `false`.
+    pub fn submit_ingest_start(&mut self, arg: IngestArg, tx: &AppTx) -> bool {
+        if self.engine.is_none() {
+            return false;
+        }
+        let Some(vault) = self.vault.clone() else {
+            return false;
+        };
+        let turn_id = self.thread.ask_ingest_start(start_title(&arg));
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let start = plan_start(&vault, arg).await;
+            let _ = tx.send(AppMessage::Ask(AskData::IngestStart { turn_id, start }));
+        });
+        true
+    }
+
+    /// Settle the start turn `turn_id` with what the vault found: the first card,
+    /// the follow-up at once, or the error as the turn's message.
+    fn handle_ingest_start(
+        &mut self,
+        turn_id: u64,
+        start: Result<IngestStart, String>,
+        tx: &AppTx,
+    ) {
+        match start {
+            Ok(IngestStart::Card { group, wiki }) => {
+                self.thread
+                    .ingest_card(turn_id, card_answer(wiki).to_string(), group, wiki);
+            }
+            Ok(IngestStart::Now { .. }) if self.engine.is_none() => {
+                self.thread.fail(turn_id, NO_CLIENT.to_string());
+            }
+            Ok(IngestStart::Now { path, wiki }) => {
+                let title = follow_up_title(&path, wiki, false);
+                let history = self.thread.history();
+                if self.thread.ingest_now(turn_id, title, path) {
+                    self.spawn_turn(tx, turn_id, history);
+                }
+            }
+            Err(e) => {
+                self.thread.fail(turn_id, e);
+            }
+        }
+    }
+
+    /// After the first card ran: when it finished well, start the follow-up with
+    /// the note it saved. A failed or dismissed card starts nothing. Returns
+    /// `true` when a follow-up turn was added. Without an Ask engine the follow-up
+    /// stays for a later call.
+    pub(crate) fn continue_ingest(&mut self, turn_id: u64, tx: &AppTx) -> bool {
+        if self.engine.is_none() {
+            return false;
+        }
+        let Some((pending, path, already)) = self.thread.take_pending_ingest(turn_id) else {
+            return false;
+        };
+        self.submit_ingest(path, pending.wiki, already, tx)
+    }
+
+    /// Start the follow-up turn of an ingest: it reads `path` and asks the model
+    /// for the changes. With no Ask engine nothing happens and this returns `false`.
+    pub(crate) fn submit_ingest(
+        &mut self,
+        path: VaultPath,
+        wiki: bool,
+        already: bool,
+        tx: &AppTx,
+    ) -> bool {
+        if self.engine.is_none() {
+            return false;
+        }
+        let history = self.thread.history();
+        let turn_id = self
+            .thread
+            .ask_ingest(follow_up_title(&path, wiki, already), path);
+        self.spawn_turn(tx, turn_id, history)
+    }
+
+    /// Start the next part of a long source after the user decided on the
+    /// part of turn `turn_id` (spec Q10): the next part runs as a new
+    /// follow-up turn with its own card. Returns `true` when a turn was added.
+    ///
+    /// The user decides by confirming the card (any outcome of the run), by
+    /// dismissing it, or there is nothing to decide because the answer brought
+    /// no card. A confirm with every item unticked decides nothing: the group
+    /// does not run (`ActionGroup::begin` gives `None`), the card stays open,
+    /// and the user dismisses it to go on. So this runs after an answer
+    /// lands, after a dismiss, and after a confirmed group ran.
+    ///
+    /// Nothing starts without an Ask engine, while the card is open or runs,
+    /// for a turn that failed or still thinks, after the last part that is read,
+    /// and when the turn is no longer the last of the thread: a question typed
+    /// after it, or Clear, stops the parts that remain. A failed part stops them
+    /// too; a regenerate of that part goes on from there.
+    fn continue_parts(&mut self, turn_id: u64, tx: &AppTx) -> bool {
+        if self.engine.is_none() {
+            return false;
+        }
+        let Some(turn) = self.thread.turns().last().filter(|t| t.id == turn_id) else {
+            return false;
+        };
+        let TurnKind::Ingest {
+            path,
+            part: Some(part),
+        } = &turn.kind
+        else {
+            return false;
+        };
+        let (path, part) = (path.clone(), *part);
+        if !part.has_next() || !matches!(turn.status, TurnStatus::Done) {
+            return false;
+        }
+        let decided = turn
+            .actions
+            .as_ref()
+            .is_none_or(|g| !matches!(g.state, GroupState::Open | GroupState::Running));
+        if !decided {
+            return false;
+        }
+        let next = SourcePart {
+            number: part.number + 1,
+            ..part
+        };
+        let history = self.thread.history();
+        let id = self
+            .thread
+            .ask_ingest_part(part_title(&path, &next), path, next);
+        self.spawn_turn(tx, id, history)
+    }
+
+    /// Settle a finished action run for turn `turn_id`, in the one order that is
+    /// safe: read the notices while the group is still `Running`, record the
+    /// results, send the notices on `tx` (a reload of each changed note, and the
+    /// file messages), then start the follow-up of a first ingest card that
+    /// finished well. Sending the notices here means a frontend cannot get the
+    /// order wrong: after the results are recorded the notices would be empty and
+    /// a stale editor buffer could overwrite the confirmed change. Returns `true`
+    /// when a follow-up turn was added. A turn that is gone does nothing.
+    fn actions_done(
+        &mut self,
+        turn_id: u64,
+        results: Vec<(usize, Result<ItemDone, String>)>,
+        record: Option<kimun_core::UndoRecord>,
+        tx: &AppTx,
+    ) -> bool {
+        let notices = self
+            .thread
+            .group_mut(turn_id)
+            .map(|g| action_notices(g, &results))
+            .unwrap_or_default();
+        // An item that ran may have changed the vault: a rename, a new page, a property fix or a regroup.
+        // The thread's vault context (with its wiki catalogue) is then stale, so the next question builds
+        // it again. A group stops at its first failure, so any result means an item ran.
+        if !results.is_empty() {
+            self.thread.context_slot().reset();
+        }
+        self.thread.finish_actions(turn_id, results);
+        if let Some(record) = record {
+            self.thread.set_undo_record(turn_id, record);
+        }
+        for notice in notices {
+            tx.send(notice).ok();
+        }
+        self.continue_ingest(turn_id, tx)
+            || self.continue_parts(turn_id, tx)
+            || self.continue_with_results(turn_id, tx)
+    }
+
+    /// After a confirmed group ran: start a continuation turn that asks the
+    /// question again with the result of each item (CONTEXT.md: **Action
+    /// group**), so the model can propose the next step. Every proposal of the
+    /// continuation is a new card with its own Confirm: nothing here writes.
+    /// Returns `true` when a turn was added.
+    ///
+    /// Nothing starts without an Ask engine, when no item ran, after
+    /// [`MAX_CONTINUATIONS`] continuations of one user message, and for any
+    /// group of an ingest run: the first card (client steps) starts the ingest
+    /// follow-up instead, and the follow-up's own group ends the run.
+    ///
+    /// [`MAX_CONTINUATIONS`]: crate::agent::run::MAX_CONTINUATIONS
+    fn continue_with_results(&mut self, turn_id: u64, tx: &AppTx) -> bool {
+        if self.engine.is_none() {
+            return false;
+        }
+        let Some(turn) = self.thread.turns().iter().find(|t| t.id == turn_id) else {
+            return false;
+        };
+        if turn.kind.is_ingest() {
+            return false;
+        }
+        let Some(group) = turn.actions.as_ref() else {
+            return false;
+        };
+        let client = group
+            .items
+            .iter()
+            .any(|i| matches!(i.action, ItemAction::Client(_)));
+        if group.state != GroupState::Finished || client {
+            return false;
+        }
+        let results = group.results();
+        if results.iter().all(|r| r.outcome == ActionOutcome::NotRun) {
+            return false;
+        }
+        let history = self.thread.history();
+        let Some(id) = self.thread.ask_continuation(turn_id, results) else {
+            return false;
+        };
+        self.spawn_turn(tx, id, history)
+    }
 }
 
 /// The messages that tell the editor and the file list about the confirmed
@@ -783,7 +708,7 @@ pub fn regenerate(
 /// a note reports it `FileOp::Created`. Mirrors `ActionGroup::finish`:
 /// nothing unless the group is `Running`, and nothing from the first failure
 /// on.
-pub fn action_notices(
+fn action_notices(
     group: &ActionGroup,
     results: &[(usize, Result<ItemDone, String>)],
 ) -> Vec<AppMessage> {
@@ -857,8 +782,8 @@ mod tests {
     use crate::agent::testing::ScriptedLlm;
     use crate::ask::actions::{ActionGroup, ClientStep, ItemAction, ItemDone, ItemState};
     use crate::ask::ingest::IngestArg;
-    use crate::ask::jobs::LintMode;
-    use crate::ask::{Thread, TurnStatus};
+    use crate::ask::lint::LintMode;
+    use crate::ask::{Thread, TurnKind, TurnStatus};
     use crate::logic::message::{AppMessage, AppTx, AskData, FileOp};
 
     type Stub = ScriptedLlm;
@@ -874,6 +799,17 @@ mod tests {
         let engine = AskEngine::with_llm(vault.clone(), stub.clone());
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         (stub, engine, vault, tx, rx)
+    }
+
+    /// A session over `thread`, answered by `engine`, about `vault`.
+    fn session(
+        thread: Thread,
+        engine: Option<&AskEngine>,
+        vault: Option<&Arc<NoteVault>>,
+    ) -> AskSession {
+        let mut s = AskSession::new(engine.cloned(), vault.cloned());
+        *s.thread_mut() = thread;
+        s
     }
 
     /// A thread with one finished turn that holds a group of two appends.
@@ -903,8 +839,9 @@ mod tests {
     #[tokio::test]
     async fn confirm_sends_one_job_and_refuses_a_second() {
         let (_stub, _client, vault, tx, mut rx) = setup(false).await;
-        let (mut thread, id) = thread_with_group();
-        confirm_group(&mut thread, Some(&vault), id, &tx);
+        let (thread, id) = thread_with_group();
+        let mut s = session(thread, None, Some(&vault));
+        s.confirm(id, &tx);
         let Some(AppMessage::Ask(AskData::ActionsDone {
             turn_id, results, ..
         })) = rx.recv().await
@@ -914,11 +851,11 @@ mod tests {
         assert_eq!(turn_id, id);
         assert_eq!(results.len(), 2);
         assert_eq!(
-            thread.group_mut(id).unwrap().state,
+            s.thread_mut().group_mut(id).unwrap().state,
             crate::ask::actions::GroupState::Running
         );
-        assert!(thread.group_mut(id).unwrap().begin().is_none());
-        confirm_group(&mut thread, Some(&vault), id, &tx);
+        assert!(s.thread_mut().group_mut(id).unwrap().begin().is_none());
+        s.confirm(id, &tx);
         // Once every sender is gone the channel ends: a second job would
         // have delivered a message first.
         drop(tx);
@@ -928,20 +865,23 @@ mod tests {
     #[tokio::test]
     async fn confirm_without_a_vault_leaves_the_group_open() {
         let (_stub, _client, _vault, tx, _rx) = setup(false).await;
-        let (mut thread, id) = thread_with_group();
-        confirm_group(&mut thread, None, id, &tx);
+        let (thread, id) = thread_with_group();
+        let mut s = session(thread, None, None);
+        s.confirm(id, &tx);
         assert_eq!(
-            thread.group_mut(id).unwrap().state,
+            s.thread_mut().group_mut(id).unwrap().state,
             crate::ask::actions::GroupState::Open
         );
     }
 
     #[test]
     fn dismiss_closes_the_group() {
-        let (mut thread, id) = thread_with_group();
-        dismiss_group(&mut thread, id);
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (thread, id) = thread_with_group();
+        let mut s = session(thread, None, None);
+        assert_eq!(s.dismiss(id, &tx), Effects::default());
         assert_eq!(
-            thread.group_mut(id).unwrap().state,
+            s.thread_mut().group_mut(id).unwrap().state,
             crate::ask::actions::GroupState::Dismissed
         );
     }
@@ -949,21 +889,15 @@ mod tests {
     #[tokio::test]
     async fn dismissing_a_clip_card_forgets_the_follow_up() {
         let (_stub, engine, vault, tx, mut rx) = setup(true).await;
-        let mut thread = Thread::default();
+        let mut s = AskSession::new(Some(engine), Some(vault));
         let arg = IngestArg::Url("https://a.example/x".into());
-        start(&mut thread, &engine, &vault, &tx, &mut rx, arg).await;
-        let id = thread.turns()[0].id;
-        assert!(thread.turns()[0].pending_ingest.is_some());
-        dismiss_group(&mut thread, id);
-        assert!(thread.turns()[0].pending_ingest.is_none());
-        assert!(!continue_ingest(
-            &mut thread,
-            Some(&engine),
-            Some(&vault),
-            id,
-            &tx
-        ));
-        assert_eq!(thread.turns().len(), 1);
+        start(&mut s, &tx, &mut rx, arg).await;
+        let id = s.thread().turns()[0].id;
+        assert!(s.thread().turns()[0].pending_ingest.is_some());
+        let _ = s.dismiss(id, &tx);
+        assert!(s.thread().turns()[0].pending_ingest.is_none());
+        assert!(!s.continue_ingest(id, &tx));
+        assert_eq!(s.thread().turns().len(), 1);
     }
 
     #[tokio::test]
@@ -971,134 +905,106 @@ mod tests {
         let (_stub, engine, vault, tx, mut rx) = setup(true).await;
         let saved = VaultPath::note_path_from("sources/page");
         vault.create_note(&saved, "Bees sting.").await.unwrap();
-        let mut thread = Thread::default();
+        let mut s = AskSession::new(Some(engine), Some(vault));
         let arg = IngestArg::Url("https://a.example/x".into());
-        start(&mut thread, &engine, &vault, &tx, &mut rx, arg).await;
-        let id = thread.turns()[0].id;
-        thread.group_mut(id).unwrap().begin().unwrap();
-        dismiss_group(&mut thread, id);
-        assert!(thread.turns()[0].pending_ingest.is_some());
+        start(&mut s, &tx, &mut rx, arg).await;
+        let id = s.thread().turns()[0].id;
+        s.thread_mut().group_mut(id).unwrap().begin().unwrap();
+        let _ = s.dismiss(id, &tx);
+        assert!(s.thread().turns()[0].pending_ingest.is_some());
         let done = ItemDone {
             saved: Some(saved),
             already: false,
             ..Default::default()
         };
-        thread.finish_actions(id, vec![(0, Ok(done))]);
-        assert!(continue_ingest(
-            &mut thread,
-            Some(&engine),
-            Some(&vault),
-            id,
-            &tx
-        ));
+        s.thread_mut().finish_actions(id, vec![(0, Ok(done))]);
+        assert!(s.continue_ingest(id, &tx));
     }
 
     #[tokio::test]
     async fn confirm_with_nothing_ticked_runs_nothing_and_keeps_the_follow_up() {
         let (_stub, engine, vault, tx, mut rx) = setup(true).await;
-        let mut thread = Thread::default();
+        let mut s = AskSession::new(Some(engine), Some(vault));
         let arg = IngestArg::Url("https://a.example/x".into());
-        start(&mut thread, &engine, &vault, &tx, &mut rx, arg).await;
-        let id = thread.turns()[0].id;
-        toggle_item(&mut thread, id, 0);
-        confirm_group(&mut thread, Some(&vault), id, &tx);
+        start(&mut s, &tx, &mut rx, arg).await;
+        let id = s.thread().turns()[0].id;
+        s.toggle_item(id, 0);
+        s.confirm(id, &tx);
         assert_eq!(
-            thread.group_mut(id).unwrap().state,
+            s.thread_mut().group_mut(id).unwrap().state,
             crate::ask::actions::GroupState::Open
         );
-        assert!(thread.turns()[0].pending_ingest.is_some());
+        assert!(s.thread().turns()[0].pending_ingest.is_some());
     }
 
     #[test]
     fn tick_toggles_an_item_by_turn_id() {
-        let (mut thread, id) = thread_with_group();
-        assert!(thread.group_mut(id).unwrap().items[1].ticked);
-        toggle_item(&mut thread, id, 1);
-        assert!(!thread.group_mut(id).unwrap().items[1].ticked);
-        toggle_item(&mut thread, id, 1);
-        assert!(thread.group_mut(id).unwrap().items[1].ticked);
-        toggle_item(&mut thread, 9999, 0);
+        let (thread, id) = thread_with_group();
+        let mut s = session(thread, None, None);
+        assert!(s.thread_mut().group_mut(id).unwrap().items[1].ticked);
+        s.toggle_item(id, 1);
+        assert!(!s.thread_mut().group_mut(id).unwrap().items[1].ticked);
+        s.toggle_item(id, 1);
+        assert!(s.thread_mut().group_mut(id).unwrap().items[1].ticked);
+        s.toggle_item(9999, 0);
     }
 
     #[tokio::test]
     async fn lint_without_an_engine_does_nothing() {
         let (_stub, engine, _vault, tx, _rx) = setup(false).await;
-        let mut thread = Thread::default();
-        assert_eq!(
-            submit_lint(&mut thread, None, None, &tx),
-            LintStart::NoEngine
-        );
-        assert!(thread.is_empty());
-        assert_eq!(
-            submit_lint(&mut thread, Some(&engine), None, &tx),
-            LintStart::Started
-        );
-        let turn = thread.selected().unwrap();
+        let mut s = AskSession::default();
+        assert_eq!(s.submit_lint(&tx), LintStart::NoEngine);
+        assert!(s.thread().is_empty());
+        s.set_engine(Some(engine));
+        assert_eq!(s.submit_lint(&tx), LintStart::Started);
+        let turn = s.thread().selected().unwrap();
         assert_eq!(turn.question, "Lint wiki");
-        assert_eq!(turn.lint, LintMode::Command);
+        assert_eq!(turn.kind, TurnKind::Lint(LintMode::Command));
     }
 
     #[tokio::test]
     async fn typed_lint_starts_a_typed_lint_turn() {
         let (_stub, engine, vault, tx, _rx) = setup(true).await;
-        let mut thread = Thread::default();
-        let typed = start_typed(&mut thread, Some(&engine), Some(&vault), " Lint ", &tx);
+        let mut s = AskSession::new(Some(engine), Some(vault));
+        let typed = s.start_typed(" Lint ", &tx);
         assert_eq!(typed, Typed::Lint(true));
-        let turn = thread.selected().unwrap();
+        let turn = s.thread().selected().unwrap();
         assert_eq!(turn.question, "Lint");
-        assert_eq!(turn.lint, LintMode::Typed);
-        let mut empty = Thread::default();
-        assert_eq!(
-            start_typed(&mut empty, None, None, "lint", &tx),
-            Typed::Lint(false)
-        );
-        assert!(empty.is_empty());
+        assert_eq!(turn.kind, TurnKind::Lint(LintMode::Typed));
+        let mut empty = AskSession::default();
+        assert_eq!(empty.start_typed("lint", &tx), Typed::Lint(false));
+        assert!(empty.thread().is_empty());
     }
 
     #[tokio::test]
     async fn typed_ingest_starts_an_ingest_start_turn() {
         let (_stub, engine, vault, tx, mut rx) = setup(true).await;
-        let mut thread = Thread::default();
-        let typed = start_typed(
-            &mut thread,
-            Some(&engine),
-            Some(&vault),
-            "ingest https://a.example/x",
-            &tx,
-        );
+        let mut s = AskSession::new(Some(engine), Some(vault.clone()));
+        let typed = s.start_typed("ingest https://a.example/x", &tx);
         assert_eq!(typed, Typed::Ingest(true));
-        assert_eq!(thread.turns().len(), 1);
+        assert_eq!(s.thread().turns().len(), 1);
         assert!(matches!(
             rx.recv().await,
             Some(AppMessage::Ask(AskData::IngestStart { .. }))
         ));
-        let mut none = Thread::default();
-        assert_eq!(
-            start_typed(&mut none, None, Some(&vault), "ingest b", &tx),
-            Typed::Ingest(false)
-        );
-        assert!(none.is_empty());
+        let mut none = AskSession::new(None, Some(vault));
+        assert_eq!(none.start_typed("ingest b", &tx), Typed::Ingest(false));
+        assert!(none.thread().is_empty());
     }
 
     #[tokio::test]
     async fn a_quoted_note_name_of_several_words_starts_an_ingest() {
         let (_stub, engine, vault, tx, _rx) = setup(true).await;
-        let mut thread = Thread::default();
-        let typed = start_typed(
-            &mut thread,
-            Some(&engine),
-            Some(&vault),
-            "ingest \"Bee health\"",
-            &tx,
-        );
+        let mut s = AskSession::new(Some(engine), Some(vault));
+        let typed = s.start_typed("ingest \"Bee health\"", &tx);
         assert_eq!(typed, Typed::Ingest(true));
-        assert_eq!(thread.turns().len(), 1);
+        assert_eq!(s.thread().turns().len(), 1);
     }
 
     #[tokio::test]
     async fn other_text_is_left_as_a_question() {
         let (_stub, engine, vault, tx, _rx) = setup(true).await;
-        let mut thread = Thread::default();
+        let mut s = AskSession::new(Some(engine), Some(vault));
         for text in [
             "lint the wiki",
             "what is ingest",
@@ -1107,30 +1013,20 @@ mod tests {
             "",
             "why?",
         ] {
-            assert_eq!(
-                start_typed(&mut thread, Some(&engine), Some(&vault), text, &tx),
-                Typed::Question,
-                "{text}"
-            );
+            assert_eq!(s.start_typed(text, &tx), Typed::Question, "{text}");
         }
-        assert!(thread.is_empty());
+        assert!(s.thread().is_empty());
     }
 
     #[tokio::test]
     async fn submit_question_sends_one_job() {
         let (_stub, engine, vault, tx, mut rx) = setup(false).await;
-        let mut thread = Thread::default();
-        let id = submit_question(
-            &mut thread,
-            &engine,
-            Some(&vault),
-            &tx,
-            "why?".into(),
-            Vec::new(),
-        );
-        assert_eq!(thread.selected().unwrap().id, id);
-        assert_eq!(thread.selected().unwrap().question, "why?");
-        assert_eq!(thread.selected().unwrap().lint, LintMode::Off);
+        let mut s = AskSession::new(Some(engine), Some(vault));
+        let id = s.submit_question("why?".into(), Vec::new(), &tx);
+        let turn = s.thread().selected().unwrap();
+        assert_eq!(turn.id, id);
+        assert_eq!(turn.question, "why?");
+        assert_eq!(turn.kind, TurnKind::Question);
         assert!(matches!(
             rx.recv().await,
             Some(AppMessage::Ask(AskData::AnswerReady { turn_id, .. })) if turn_id == id
@@ -1141,50 +1037,32 @@ mod tests {
     #[tokio::test]
     async fn a_typed_run_is_refused_while_busy_and_a_question_is_not() {
         let (_stub, engine, vault, tx, _rx) = setup(true).await;
-        let mut thread = Thread::default();
-        thread.ask("pending".into());
+        let mut s = AskSession::new(Some(engine), Some(vault));
+        s.thread_mut().ask("pending".into());
         for text in ["lint", "ingest https://a.example/x", "ingest note"] {
-            assert_eq!(
-                start_typed(&mut thread, Some(&engine), Some(&vault), text, &tx),
-                Typed::Busy,
-                "{text}"
-            );
+            assert_eq!(s.start_typed(text, &tx), Typed::Busy, "{text}");
         }
-        assert_eq!(thread.turns().len(), 1, "no second run started");
-        assert_eq!(
-            start_typed(&mut thread, Some(&engine), Some(&vault), "why?", &tx),
-            Typed::Question
-        );
+        assert_eq!(s.thread().turns().len(), 1, "no second run started");
+        assert_eq!(s.start_typed("why?", &tx), Typed::Question);
     }
 
-    async fn start(
-        thread: &mut Thread,
-        engine: &AskEngine,
-        vault: &Arc<NoteVault>,
-        tx: &AppTx,
-        rx: &mut Rx,
-        arg: IngestArg,
-    ) {
-        assert!(submit_ingest_start(
-            thread,
-            Some(engine),
-            Some(vault),
-            arg,
-            tx
-        ));
-        let Some(AppMessage::Ask(AskData::IngestStart { turn_id, start })) = rx.recv().await else {
+    /// Start `ingest <arg>` and settle its start turn with what the vault
+    /// found.
+    async fn start(s: &mut AskSession, tx: &AppTx, rx: &mut Rx, arg: IngestArg) {
+        assert!(s.submit_ingest_start(arg, tx));
+        let Some(AppMessage::Ask(data @ AskData::IngestStart { .. })) = rx.recv().await else {
             panic!("expected IngestStart");
         };
-        handle_ingest_start(thread, Some(engine), Some(vault), turn_id, start, tx);
+        let _ = s.on_data(data, tx);
     }
 
     #[tokio::test]
     async fn an_ingest_start_with_a_url_in_a_wiki_vault_makes_the_clip_card_and_no_model_call() {
         let (stub, engine, vault, tx, mut rx) = setup(true).await;
-        let mut thread = Thread::default();
+        let mut s = AskSession::new(Some(engine), Some(vault));
         let arg = IngestArg::Url("https://a.example/x".into());
-        start(&mut thread, &engine, &vault, &tx, &mut rx, arg).await;
-        let turn = &thread.turns()[0];
+        start(&mut s, &tx, &mut rx, arg).await;
+        let turn = &s.thread().turns()[0];
         assert!(matches!(turn.status, TurnStatus::Done));
         assert!(turn.pending_ingest.is_some_and(|i| i.wiki));
         let item = &turn.actions.as_ref().unwrap().items[0];
@@ -1201,25 +1079,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_ingest_start_settles_its_turn_and_follows_it_only_when_selected() {
+        let (_stub, engine, vault, tx, _rx) = setup(true).await;
+        let mut s = AskSession::new(Some(engine), Some(vault));
+        let start = s.thread_mut().ask_ingest_start("Ingest x".into());
+        let other = s.thread_mut().ask("other".into());
+        s.thread_mut().complete(other, "a".into(), vec![], None);
+        let data = |turn_id| AskData::IngestStart {
+            turn_id,
+            start: Err("no such note".into()),
+        };
+        let effects = s.on_data(data(start), &tx);
+        assert_eq!(effects.settled, Some(start));
+        assert!(!effects.follow, "another turn is selected");
+        let selected = s.thread_mut().ask_ingest_start("Ingest y".into());
+        assert!(s.on_data(data(selected), &tx).follow);
+    }
+
+    #[tokio::test]
     async fn an_ingest_start_without_an_engine_or_vault_starts_nothing() {
         let (_stub, engine, vault, tx, _rx) = setup(false).await;
-        let mut thread = Thread::default();
         let arg = || IngestArg::Url("https://a.example/x".into());
-        assert!(!submit_ingest_start(
-            &mut thread,
-            None,
-            Some(&vault),
-            arg(),
-            &tx
-        ));
-        assert!(!submit_ingest_start(
-            &mut thread,
-            Some(&engine),
-            None,
-            arg(),
-            &tx
-        ));
-        assert!(thread.is_empty());
+        let mut s = AskSession::new(None, Some(vault));
+        assert!(!s.submit_ingest_start(arg(), &tx));
+        assert!(s.thread().is_empty());
+        let mut s = AskSession::new(Some(engine), None);
+        assert!(!s.submit_ingest_start(arg(), &tx));
+        assert!(s.thread().is_empty());
     }
 
     #[tokio::test]
@@ -1227,31 +1113,25 @@ mod tests {
         let (stub, engine, vault, tx, mut rx) = setup(true).await;
         let saved = VaultPath::note_path_from("sources/page");
         vault.create_note(&saved, "Bees sting.").await.unwrap();
-        let mut thread = Thread::default();
+        let mut s = AskSession::new(Some(engine), Some(vault));
         let arg = IngestArg::Url("https://a.example/x".into());
-        start(&mut thread, &engine, &vault, &tx, &mut rx, arg).await;
-        let id = thread.turns()[0].id;
-        thread.group_mut(id).unwrap().begin().unwrap();
+        start(&mut s, &tx, &mut rx, arg).await;
+        let id = s.thread().turns()[0].id;
+        s.thread_mut().group_mut(id).unwrap().begin().unwrap();
         let done = ItemDone {
             saved: Some(saved),
             already: false,
             ..Default::default()
         };
-        thread.finish_actions(id, vec![(0, Ok(done))]);
+        s.thread_mut().finish_actions(id, vec![(0, Ok(done))]);
         assert!(matches!(
-            thread.group_mut(id).unwrap().items[0].state,
+            s.thread_mut().group_mut(id).unwrap().items[0].state,
             ItemState::Done
         ));
-        assert!(continue_ingest(
-            &mut thread,
-            Some(&engine),
-            Some(&vault),
-            id,
-            &tx
-        ));
-        assert_eq!(thread.turns().len(), 2);
+        assert!(s.continue_ingest(id, &tx));
+        assert_eq!(s.thread().turns().len(), 2);
         assert_eq!(
-            thread.selected().unwrap().question,
+            s.thread().selected().unwrap().question,
             "Ingest page: wiki changes"
         );
         let Some(AppMessage::Ask(AskData::AnswerReady { .. })) = rx.recv().await else {
@@ -1261,33 +1141,27 @@ mod tests {
         assert!(!calls.is_empty(), "one follow-up job asked the model");
         assert!(calls[0].contains("Bees sting."), "{}", calls[0]);
         // The follow-up is taken once.
-        assert!(!continue_ingest(
-            &mut thread,
-            Some(&engine),
-            Some(&vault),
-            id,
-            &tx
-        ));
+        assert!(!s.continue_ingest(id, &tx));
     }
 
     #[tokio::test]
     async fn an_ingest_that_starts_at_once_without_an_engine_fails_its_turn() {
         let (_stub, _client, vault, tx, _rx) = setup(true).await;
-        let mut thread = Thread::default();
-        let id = thread.ask_ingest_start("Ingest page".into());
+        let mut s = AskSession::new(None, Some(vault));
+        let id = s.thread_mut().ask_ingest_start("Ingest page".into());
         let start = Ok(IngestStart::Now {
             path: VaultPath::note_path_from("sources/page"),
             wiki: true,
         });
-        handle_ingest_start(&mut thread, None, Some(&vault), id, start, &tx);
+        let _ = s.on_data(AskData::IngestStart { turn_id: id, start }, &tx);
         assert!(
             matches!(
-                &thread.turns()[0].status,
+                &s.thread().turns()[0].status,
                 crate::ask::TurnStatus::Error(e) if e == NO_CLIENT
             ),
             "the turn fails with a plain message"
         );
-        assert!(!thread.busy(), "the turn does not wait forever");
+        assert!(!s.thread().busy(), "the turn does not wait forever");
     }
 
     #[tokio::test]
@@ -1295,29 +1169,53 @@ mod tests {
         let (_stub, engine, vault, tx, mut rx) = setup(true).await;
         let saved = VaultPath::note_path_from("sources/page");
         vault.create_note(&saved, "Bees sting.").await.unwrap();
-        let mut thread = Thread::default();
+        let mut s = AskSession::new(Some(engine.clone()), Some(vault));
         let arg = IngestArg::Url("https://a.example/x".into());
-        start(&mut thread, &engine, &vault, &tx, &mut rx, arg).await;
-        let id = thread.turns()[0].id;
-        thread.group_mut(id).unwrap().begin().unwrap();
+        start(&mut s, &tx, &mut rx, arg).await;
+        let id = s.thread().turns()[0].id;
+        s.thread_mut().group_mut(id).unwrap().begin().unwrap();
         let done = ItemDone {
             saved: Some(saved),
             already: false,
             ..Default::default()
         };
-        thread.finish_actions(id, vec![(0, Ok(done))]);
-        assert!(!continue_ingest(&mut thread, None, Some(&vault), id, &tx));
+        s.thread_mut().finish_actions(id, vec![(0, Ok(done))]);
+        s.set_engine(None);
+        assert!(!s.continue_ingest(id, &tx));
         assert!(
-            thread.turns()[0].pending_ingest.is_some(),
+            s.thread().turns()[0].pending_ingest.is_some(),
             "the follow-up is not lost"
         );
-        assert!(continue_ingest(
-            &mut thread,
-            Some(&engine),
-            Some(&vault),
-            id,
-            &tx
-        ));
+        s.set_engine(Some(engine));
+        assert!(s.continue_ingest(id, &tx));
+    }
+
+    /// An answer that lands settles its turn and follows it when it is the
+    /// selected one; a stale answer changes nothing.
+    #[tokio::test]
+    async fn an_answer_settles_its_turn_and_a_stale_one_changes_nothing() {
+        let (_stub, engine, vault, tx, _rx) = setup(false).await;
+        let mut s = AskSession::new(Some(engine), Some(vault));
+        let first = s.thread_mut().ask("a?".into());
+        let second = s.thread_mut().ask("b?".into());
+        let reply = |turn_id, result| AskData::AnswerReady {
+            turn_id,
+            result,
+            actions: None,
+            review: Vec::new(),
+            usage: None,
+            coverage: None,
+        };
+        let answer = |turn_id| reply(turn_id, Ok(("ok".into(), Vec::new())));
+        let effects = s.on_data(answer(first), &tx);
+        assert_eq!(effects.settled, Some(first));
+        assert!(!effects.follow, "the second turn is selected");
+        let effects = s.on_data(reply(second, Err("boom".into())), &tx);
+        assert_eq!(effects.settled, Some(second));
+        assert!(effects.follow);
+        assert!(matches!(s.thread().turns()[1].status, TurnStatus::Error(_)));
+        assert_eq!(s.on_data(answer(second), &tx), Effects::default(), "stale");
+        assert_eq!(s.on_data(answer(9999), &tx), Effects::default(), "gone");
     }
 
     fn words(notices: Vec<AppMessage>) -> Vec<String> {
@@ -1562,7 +1460,8 @@ mod tests {
             thread.complete(id, "a".into(), vec![], Some(group));
             let slot = thread.context_slot();
             let before = slot.get_or_build(&vault).await.unwrap();
-            actions_done(&mut thread, None, None, id, results, None, &tx);
+            let mut s = session(thread, None, None);
+            let _ = s.on_data(done(id, results, None), &tx);
             let after = slot.get_or_build(&vault).await.unwrap();
             assert_eq!(!Arc::ptr_eq(&before, &after), resets, "{name}");
         }
@@ -1720,23 +1619,32 @@ mod tests {
         (thread, id)
     }
 
+    /// The message of a finished action run of turn `turn_id`.
+    fn done(
+        turn_id: u64,
+        results: Vec<(usize, Result<ItemDone, String>)>,
+        record: Option<kimun_core::UndoRecord>,
+    ) -> AskData {
+        AskData::ActionsDone {
+            turn_id,
+            results,
+            record,
+        }
+    }
+
     #[tokio::test]
     async fn actions_done_sends_the_reload_notice_and_finishes_the_group() {
         let (_stub, engine, vault, tx, mut rx) = setup(false).await;
-        let (mut thread, id) = revise_group_thread();
+        let (thread, id) = revise_group_thread();
+        let mut s = session(thread, Some(&engine), Some(&vault));
         let results = vec![(0, did(vec![NoteChange::Changed(np("a"))]))];
-        let started = actions_done(
-            &mut thread,
-            Some(&engine),
-            Some(&vault),
-            id,
-            results,
-            None,
-            &tx,
+        let effects = s.on_data(done(id, results, None), &tx);
+        assert!(
+            effects.started,
+            "a continuation follows the confirmed group"
         );
-        assert!(started, "a continuation follows the confirmed group");
         assert_eq!(
-            thread.group_mut(id).unwrap().state,
+            s.thread_mut().group_mut(id).unwrap().state,
             crate::ask::actions::GroupState::Finished
         );
         let Some(AppMessage::NoteReloadFromDisk(p)) = rx.try_recv().ok() else {
@@ -1751,27 +1659,18 @@ mod tests {
         let (stub, engine, vault, tx, mut rx) = setup(true).await;
         let saved = VaultPath::note_path_from("sources/page");
         vault.create_note(&saved, "Bees sting.").await.unwrap();
-        let mut thread = Thread::default();
+        let mut s = AskSession::new(Some(engine), Some(vault));
         let arg = IngestArg::Url("https://a.example/x".into());
-        start(&mut thread, &engine, &vault, &tx, &mut rx, arg).await;
-        let id = thread.turns()[0].id;
-        thread.group_mut(id).unwrap().begin().unwrap();
-        let done = ItemDone {
+        start(&mut s, &tx, &mut rx, arg).await;
+        let id = s.thread().turns()[0].id;
+        s.thread_mut().group_mut(id).unwrap().begin().unwrap();
+        let item = ItemDone {
             saved: Some(saved.clone()),
             already: false,
             ..Default::default()
         };
-        let started = actions_done(
-            &mut thread,
-            Some(&engine),
-            Some(&vault),
-            id,
-            vec![(0, Ok(done))],
-            None,
-            &tx,
-        );
-        assert!(started);
-        assert_eq!(thread.turns().len(), 2);
+        assert!(s.on_data(done(id, vec![(0, Ok(item))], None), &tx).started);
+        assert_eq!(s.thread().turns().len(), 2);
         // The file notice comes before the follow-up answer.
         let Some(AppMessage::FileOp(FileOp::Created(p))) = rx.recv().await else {
             panic!("expected the created notice");
@@ -1799,28 +1698,22 @@ mod tests {
     #[tokio::test]
     async fn confirming_a_new_group_hides_the_undo_of_the_last_one() {
         let (_stub, _engine, vault, tx, _rx) = setup(false).await;
-        let (mut thread, first, second) = two_groups();
-        thread.group_mut(first).unwrap().begin().unwrap();
+        let (thread, first, second) = two_groups();
+        let mut s = session(thread, None, Some(&vault));
+        s.thread_mut().group_mut(first).unwrap().begin().unwrap();
         let record = kimun_core::UndoRecord {
             created: vec![np("a")],
             ..Default::default()
         };
-        actions_done(
-            &mut thread,
-            None,
-            None,
-            first,
-            vec![(0, Ok(ItemDone::default()))],
-            Some(record),
-            &tx,
-        );
-        assert!(thread.can_undo(first));
+        let ran = vec![(0, Ok(ItemDone::default()))];
+        let _ = s.on_data(done(first, ran, Some(record)), &tx);
+        assert!(s.thread().can_undo(first));
 
-        confirm_group(&mut thread, Some(&vault), second, &tx);
-        assert!(!thread.can_undo(first), "only the last confirmed group");
-        assert!(thread.take_undo(first).is_none());
+        s.confirm(second, &tx);
+        assert!(!s.thread().can_undo(first), "only the last confirmed group");
+        assert!(s.thread_mut().take_undo(first).is_none());
         assert_eq!(
-            thread.group_mut(first).unwrap().state,
+            s.thread_mut().group_mut(first).unwrap().state,
             GroupState::Finished,
             "the old card stays finished"
         );
@@ -1830,23 +1723,26 @@ mod tests {
     async fn two_running_groups_leave_only_the_last_confirmed_one_undoable() {
         for b_first in [false, true] {
             let (_stub, _engine, vault, tx, mut rx) = setup(false).await;
-            let mut thread = Thread::default();
+            let mut s = AskSession::new(None, Some(vault.clone()));
             let mut ids = Vec::new();
             for path in ["ga", "gb"] {
-                let id = thread.ask("q".into());
+                let id = s.thread_mut().ask("q".into());
                 let group = ActionGroup::from_proposals(vec![append(path)], 0).unwrap();
-                assert!(thread.complete(id, "ok".into(), vec![], Some(group)));
+                assert!(
+                    s.thread_mut()
+                        .complete(id, "ok".into(), vec![], Some(group))
+                );
                 ids.push(id);
             }
             let (a, b) = (ids[0], ids[1]);
-            confirm_group(&mut thread, Some(&vault), a, &tx);
-            confirm_group(&mut thread, Some(&vault), b, &tx);
-            assert!(thread.group_mut(a).unwrap().is_running());
-            assert!(thread.group_mut(b).unwrap().is_running());
+            s.confirm(a, &tx);
+            s.confirm(b, &tx);
+            assert!(s.thread_mut().group_mut(a).unwrap().is_running());
+            assert!(s.thread_mut().group_mut(b).unwrap().is_running());
 
             // Both jobs report; feed them in the order under test.
-            let mut done = std::collections::HashMap::new();
-            while done.len() < 2 {
+            let mut reports = std::collections::HashMap::new();
+            while reports.len() < 2 {
                 if let Some(AppMessage::Ask(AskData::ActionsDone {
                     turn_id,
                     results,
@@ -1854,28 +1750,29 @@ mod tests {
                 })) = rx.recv().await
                 {
                     assert!(record.is_some());
-                    done.insert(turn_id, (results, record));
+                    reports.insert(turn_id, (results, record));
                 }
             }
             let order = if b_first { [b, a] } else { [a, b] };
             for id in order {
-                let (results, record) = done.remove(&id).unwrap();
-                actions_done(&mut thread, None, None, id, results, record, &tx);
+                let (results, record) = reports.remove(&id).unwrap();
+                let _ = s.on_data(done(id, results, record), &tx);
             }
-            assert!(!thread.can_undo(a), "b_first={b_first}");
-            assert!(thread.can_undo(b), "b_first={b_first}");
+            assert!(!s.thread().can_undo(a), "b_first={b_first}");
+            assert!(s.thread().can_undo(b), "b_first={b_first}");
 
-            undo_group(&mut thread, Some(&vault), b, &tx);
-            let (turn_id, result) = loop {
-                if let Some(AppMessage::Ask(AskData::UndoDone { turn_id, result })) =
-                    rx.recv().await
-                {
-                    break (turn_id, result);
+            s.undo(b, &tx);
+            let undone = loop {
+                if let Some(AppMessage::Ask(data @ AskData::UndoDone { .. })) = rx.recv().await {
+                    break data;
                 }
             };
-            assert_eq!(turn_id, b);
-            undo_done(&mut thread, b, result, &tx);
-            assert_eq!(thread.group_mut(b).unwrap().state, GroupState::Undone);
+            assert!(matches!(undone, AskData::UndoDone { turn_id, .. } if turn_id == b));
+            let _ = s.on_data(undone, &tx);
+            assert_eq!(
+                s.thread_mut().group_mut(b).unwrap().state,
+                GroupState::Undone
+            );
             assert!(!vault.exists(&np("gb")).await, "b's note is removed");
             assert!(vault.exists(&np("ga")).await, "a's change stays");
         }
@@ -1892,30 +1789,27 @@ mod tests {
         let note = np("notes/bees");
         vault.create_note(&note, "# Bees\n").await.unwrap();
         for copied_before in [false, true] {
-            let (mut thread, first, _) = two_groups();
-            thread.group_mut(first).unwrap().begin().unwrap();
+            let (thread, first, _) = two_groups();
+            let mut s = session(thread, None, Some(&vault));
+            s.thread_mut().group_mut(first).unwrap().begin().unwrap();
             let record = kimun_core::UndoRecord {
                 created: vec![np("a")],
                 ..Default::default()
             };
-            actions_done(
-                &mut thread,
-                None,
-                None,
-                first,
-                vec![(0, Ok(ItemDone::default()))],
-                Some(record),
-                &tx,
-            );
-            assert!(thread.can_undo(first));
+            let ran = vec![(0, Ok(ItemDone::default()))];
+            let _ = s.on_data(done(first, ran, Some(record)), &tx);
+            assert!(s.thread().can_undo(first));
 
-            let card = thread.ask("add bees to the wiki".into());
+            let card = s.thread_mut().ask("add bees to the wiki".into());
             let step = ClientStep::CopyToSources { from: note.clone() };
             let group = ActionGroup::client(step, "Add notes/bees to the wiki as a source".into());
-            assert!(thread.complete(card, "ok".into(), vec![], Some(group)));
-            confirm_group(&mut thread, Some(&vault), card, &tx);
             assert!(
-                !thread.can_undo(first),
+                s.thread_mut()
+                    .complete(card, "ok".into(), vec![], Some(group))
+            );
+            s.confirm(card, &tx);
+            assert!(
+                !s.thread().can_undo(first),
                 "the card is the last confirmed group"
             );
             let (results, record) = loop {
@@ -1927,41 +1821,42 @@ mod tests {
                 }
             };
             assert_eq!(record.is_none(), copied_before, "{record:?}");
-            actions_done(&mut thread, None, Some(&vault), card, results, record, &tx);
-            assert_eq!(thread.can_undo(card), !copied_before);
-            assert!(!thread.can_undo(first));
+            let _ = s.on_data(done(card, results, record), &tx);
+            assert_eq!(s.thread().can_undo(card), !copied_before);
+            assert!(!s.thread().can_undo(first));
         }
     }
 
     #[tokio::test]
     async fn undo_done_records_the_report_and_tells_the_file_list() {
         let (_stub, _engine, _vault, tx, mut rx) = setup(false).await;
-        let (mut thread, id) = revise_group_thread();
+        let (thread, id) = revise_group_thread();
+        let mut s = session(thread, None, None);
         let record = kimun_core::UndoRecord {
             created: vec![np("b")],
             ..Default::default()
         };
-        actions_done(
-            &mut thread,
-            None,
-            None,
-            id,
-            vec![(0, Ok(ItemDone::default()))],
-            Some(record),
-            &tx,
-        );
+        let ran = vec![(0, Ok(ItemDone::default()))];
+        let _ = s.on_data(done(id, ran, Some(record)), &tx);
         while rx.try_recv().is_ok() {}
-        assert!(thread.take_undo(id).is_some());
-        assert_eq!(thread.group_mut(id).unwrap().state, GroupState::Undoing);
-        assert!(thread.busy(), "an undo keeps Ask busy");
+        assert!(s.thread_mut().take_undo(id).is_some());
+        assert_eq!(
+            s.thread_mut().group_mut(id).unwrap().state,
+            GroupState::Undoing
+        );
+        assert!(s.thread().busy(), "an undo keeps Ask busy");
         let report = kimun_core::UndoReport {
             restored: vec![np("a")],
             removed: vec![np("b")],
             skipped: vec![(np("c"), "It was edited after the group ran.".into())],
             partial: false,
         };
-        undo_done(&mut thread, id, Ok(report), &tx);
-        let group = thread.group_mut(id).unwrap();
+        let undone = AskData::UndoDone {
+            turn_id: id,
+            result: Ok(report),
+        };
+        assert_eq!(s.on_data(undone, &tx), Effects::default());
+        let group = s.thread_mut().group_mut(id).unwrap();
         assert_eq!(group.state, GroupState::Undone);
         assert_eq!(
             group.undo_note,
@@ -1983,34 +1878,24 @@ mod tests {
     #[tokio::test]
     async fn actions_done_of_a_removed_turn_does_nothing() {
         let (_stub, engine, vault, tx, mut rx) = setup(false).await;
-        let (mut thread, _id) = revise_group_thread();
+        let (thread, _id) = revise_group_thread();
+        let mut s = session(thread, Some(&engine), Some(&vault));
         let results = vec![(0, Ok(ItemDone::default()))];
-        assert!(!actions_done(
-            &mut thread,
-            Some(&engine),
-            Some(&vault),
-            9999,
-            results,
-            None,
-            &tx
-        ));
+        assert_eq!(
+            s.on_data(done(9999, results, None), &tx),
+            Effects::default()
+        );
         assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]
     async fn regenerate_of_a_normal_turn_asks_the_question_again() {
         let (stub, engine, vault, tx, mut rx) = setup(false).await;
-        let mut thread = Thread::default();
-        let id = thread.ask("why?".into());
-        assert!(thread.complete(id, "a".into(), vec![], None));
-        assert!(regenerate(
-            &mut thread,
-            Some(&engine),
-            Some(&vault),
-            id,
-            &tx
-        ));
-        assert!(matches!(thread.turns()[0].status, TurnStatus::Thinking));
+        let mut s = AskSession::new(Some(engine), Some(vault));
+        let id = s.thread_mut().ask("why?".into());
+        assert!(s.thread_mut().complete(id, "a".into(), vec![], None));
+        assert_eq!(s.regenerate(id, &tx), Ok(true));
+        assert!(matches!(s.thread().turns()[0].status, TurnStatus::Thinking));
         let Some(AppMessage::Ask(AskData::AnswerReady { .. })) = rx.recv().await else {
             panic!("expected AnswerReady");
         };
@@ -2020,31 +1905,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn regenerate_says_why_a_turn_cannot_run_again() {
+        let (_stub, engine, vault, tx, _rx) = setup(false).await;
+        let mut s = AskSession::new(Some(engine), Some(vault));
+        let id = s.thread_mut().ask("why?".into());
+        assert_eq!(s.regenerate(id, &tx), Err(BUSY), "still thinking");
+        let start = s.thread_mut().ask_ingest_start("Ingest x".into());
+        s.thread_mut().fail(start, "no such note".into());
+        assert_eq!(s.regenerate(start, &tx), Err(NO_REGENERATE_START));
+    }
+
+    #[tokio::test]
     async fn regenerate_of_an_ingest_follow_up_reads_the_note_again() {
         let (stub, engine, vault, tx, mut rx) = setup(true).await;
         let saved = VaultPath::note_path_from("sources/page");
         vault.create_note(&saved, "Bees sting.").await.unwrap();
-        let mut thread = Thread::default();
-        assert!(submit_ingest(
-            &mut thread,
-            Some(&engine),
-            Some(&vault),
-            saved,
-            true,
-            false,
-            &tx
-        ));
+        let mut s = AskSession::new(Some(engine), Some(vault));
+        assert!(s.submit_ingest(saved, true, false, &tx));
         let Some(AppMessage::Ask(AskData::AnswerReady { turn_id, .. })) = rx.recv().await else {
             panic!("expected AnswerReady");
         };
-        assert!(thread.complete(turn_id, "a".into(), vec![], None));
-        assert!(regenerate(
-            &mut thread,
-            Some(&engine),
-            Some(&vault),
-            turn_id,
-            &tx
-        ));
+        assert!(s.thread_mut().complete(turn_id, "a".into(), vec![], None));
+        assert_eq!(s.regenerate(turn_id, &tx), Ok(true));
         let Some(AppMessage::Ask(AskData::AnswerReady { .. })) = rx.recv().await else {
             panic!("expected AnswerReady");
         };
@@ -2057,21 +1939,15 @@ mod tests {
     #[tokio::test]
     async fn regenerate_of_an_ingest_without_a_vault_is_refused() {
         let (_stub, engine, vault, tx, _rx) = setup(true).await;
-        let mut thread = Thread::default();
+        let mut s = AskSession::new(Some(engine.clone()), Some(vault));
         let path = VaultPath::note_path_from("sources/page");
-        assert!(submit_ingest(
-            &mut thread,
-            Some(&engine),
-            Some(&vault),
-            path,
-            true,
-            false,
-            &tx
-        ));
-        let id = thread.turns()[0].id;
-        assert!(thread.complete(id, "a".into(), vec![], None));
-        assert!(!regenerate(&mut thread, Some(&engine), None, id, &tx));
-        assert!(matches!(thread.turns()[0].status, TurnStatus::Done));
-        assert!(!regenerate(&mut thread, None, Some(&vault), id, &tx));
+        assert!(s.submit_ingest(path, true, false, &tx));
+        let id = s.thread().turns()[0].id;
+        assert!(s.thread_mut().complete(id, "a".into(), vec![], None));
+        s.set_vault(None);
+        assert_eq!(s.regenerate(id, &tx), Ok(false));
+        assert!(matches!(s.thread().turns()[0].status, TurnStatus::Done));
+        s.set_engine(None);
+        assert_eq!(s.regenerate(id, &tx), Ok(false));
     }
 }

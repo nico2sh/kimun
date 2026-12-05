@@ -9,6 +9,7 @@ use std::sync::Arc;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{AppContext as _, ClipboardItem, TestAppContext};
 use kimun_notes::agent::prompt::PASTED_NOTE_RULE;
+use kimun_notes::ask::TurnKind;
 use tokio::runtime::Runtime;
 
 use super::ask::{COMPOSER_ID, chip_element_id, turn_element_id};
@@ -236,7 +237,7 @@ fn a_chip_never_takes_part_in_command_parsing(cx: &mut TestAppContext) {
     let view = view(&s, cx);
     let (start, question) = cx.read(|cx| {
         let turn = &view.read(cx).thread().turns()[0];
-        (turn.ingest_start, turn.question.clone())
+        (turn.kind == TurnKind::IngestStart, turn.question.clone())
     });
     assert!(!start, "a question, not an ingest");
     assert_eq!(question, "ingest");

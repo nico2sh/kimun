@@ -1,8 +1,5 @@
 pub mod actions;
-pub mod agent_input;
-pub mod agent_output;
 pub mod availability;
-pub mod citations;
 pub mod diff;
 pub mod engine;
 pub mod ingest;
@@ -20,8 +17,10 @@ pub mod wiki_check;
 
 use std::sync::Arc;
 
+use crate::agent::citations;
 use crate::agent::context::{Coverage, SourcePart, VaultContext};
-use crate::agent::run::{ActionResult, MAX_CONTINUATIONS};
+use crate::agent::llm::Usage;
+use crate::agent::run::{ActionResult, Limits, MAX_CONTINUATIONS};
 use kimun_core::NoteVault;
 use kimun_core::nfs::VaultPath;
 use kimun_core::note::BREADCRUMB_SEP;
@@ -131,17 +130,11 @@ pub struct Turn {
     pub status: TurnStatus,
     /// The note actions the model proposed, awaiting or past the user's choice.
     pub actions: Option<actions::ActionGroup>,
-    /// How the turn relates to the wiki lint report. A regenerate runs the
-    /// check again with this mode.
-    pub lint: jobs::LintMode,
-    /// Set on the turn that starts an ingest: it has a first card, or it
-    /// failed. It makes no model call, so it cannot be regenerated.
-    pub ingest_start: bool,
+    /// What the turn asks. A regenerate replays it ([`Turn::spec`]).
+    pub kind: TurnKind,
     /// The first card of an ingest is open or running. The follow-up starts
     /// when it finishes well.
     pub pending_ingest: Option<PendingIngest>,
-    /// The note an ingest follow-up reads. A regenerate reads it again.
-    pub ingest_path: Option<VaultPath>,
     /// The tokens of the answer, for the usage line under it. Only an answer
     /// of the in-app agent has them.
     pub usage: Option<crate::agent::llm::Usage>,
@@ -149,32 +142,91 @@ pub struct Turn {
     /// read, for the line under the answer. `None` when the model read the
     /// whole source, or for any other turn.
     pub coverage: Option<String>,
-    /// The part of a long source that this ingest follow-up reads, `None`
-    /// for a source read in one piece and for any other turn. The first
-    /// part learns it from its answer; a later part gets it when it starts.
-    /// A regenerate reads the same part again.
-    pub ingest_part: Option<SourcePart>,
     /// How many continuations led to this turn since the user's message: 0
     /// for a turn the user started, 1 for the first continuation, and so on
     /// up to [`MAX_CONTINUATIONS`].
     pub continuations: u8,
-    /// What a continuation turn asks again, `None` for any other turn.
-    pub continuation: Option<Continuation>,
     /// A chat turn, or a task with the higher limits. The continuations of
     /// a task are tasks too: the user approved the job, and each change
     /// still needs its own confirm.
     pub mode: TurnMode,
 }
 
+/// What a turn asks. A regenerate replays it: the turn sends the same
+/// request again ([`Turn::spec`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum TurnKind {
+    /// A question the user typed, or a task.
+    Question,
+    /// A lint run. A regenerate runs the check again with this mode.
+    Lint(lint::LintMode),
+    /// The turn that starts an ingest: it has a first card, or it failed.
+    /// It makes no model call, so it cannot be regenerated.
+    IngestStart,
+    /// An ingest follow-up that reads the note at `path`. A regenerate reads
+    /// it again. A turn that [`Thread::ingest_now`] converted regenerates as
+    /// this ingest read with chat limits, as its first run did.
+    Ingest {
+        path: VaultPath,
+        /// The part of a long source that the turn reads, `None` for a
+        /// source read in one piece. The first part learns it from its
+        /// answer; a later part gets it when it starts. A regenerate reads
+        /// the same part again.
+        part: Option<SourcePart>,
+    },
+    /// A continuation: it asks the question of the chain again with the
+    /// results of the group the user confirmed.
+    Continuation(Continuation),
+}
+
+impl TurnKind {
+    /// The lint mode the turn runs in: a lint run, and a continuation of
+    /// one. `None` for any other turn.
+    pub fn lint_mode(&self) -> Option<lint::LintMode> {
+        match self {
+            TurnKind::Lint(mode) => Some(*mode),
+            TurnKind::Continuation(c) => c.lint,
+            TurnKind::Question | TurnKind::IngestStart | TurnKind::Ingest { .. } => None,
+        }
+    }
+
+    /// Whether the turn belongs to an ingest run: its start or a follow-up.
+    pub fn is_ingest(&self) -> bool {
+        matches!(self, TurnKind::IngestStart | TurnKind::Ingest { .. })
+    }
+}
+
 /// What a continuation turn sends: the user's question and pasted blocks
-/// again, with the results of the group the user confirmed. A continuation
-/// turn shows [`session::CONTINUATION_TITLE`], not the question, the way an
-/// ingest follow-up shows its own title. A regenerate sends the same again.
+/// again, with the results of the group the user confirmed, in the lint mode
+/// of the turn it continues. A continuation turn shows
+/// [`session::CONTINUATION_TITLE`], not the question, the way an ingest
+/// follow-up shows its own title. A regenerate sends the same again.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Continuation {
     pub question: String,
     pub pasted: Vec<String>,
     pub results: Vec<ActionResult>,
+    /// The lint mode of the chain, `None` for the continuation of a question.
+    pub lint: Option<lint::LintMode>,
+}
+
+/// What one turn sends to the model: the kind, the text, the history that
+/// goes with it, the limits and the turn it belongs to. [`Turn::spec`] builds
+/// it, for a new turn and for a regenerate alike.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TurnSpec {
+    pub kind: TurnKind,
+    /// The question the model reads: the typed question, the question of the
+    /// chain for a continuation, and empty for an ingest follow-up (the
+    /// engine asks with the source).
+    pub question: String,
+    /// The full text of each pasted block, in order (see [`Turn::pasted`]).
+    pub pasted: Vec<String>,
+    pub history: Vec<(String, String)>,
+    /// The limits of the turn: [`Limits::TASK`] for an approved task and its
+    /// continuations ([`TurnMode::limits`]), [`Limits::CHAT`] otherwise.
+    pub limits: Limits,
+    pub turn_id: u64,
 }
 
 /// What a turn with a first card remembers for the follow-up.
@@ -210,7 +262,7 @@ impl Turn {
     /// The usage line under the answer: `<input> in · <output> out tokens`,
     /// or `None` for an answer that reports no usage.
     pub fn usage_line(&self) -> Option<String> {
-        self.usage.as_ref().map(agent_output::usage_line)
+        self.usage.as_ref().map(usage_line)
     }
 
     /// Resolve a `[n]` citation to the source it addresses — matched by the
@@ -221,6 +273,41 @@ impl Turn {
     pub fn source_for_citation(&self, n: usize) -> Option<&AskSource> {
         self.sources.iter().find(|s| s.ordinal == n)
     }
+
+    /// The request this turn sends with `history`, the one place a request
+    /// is built from a turn: a new turn, an approved task and a regenerate
+    /// all come here. `None` for the turn that starts an ingest, which asks
+    /// no model. An ingest follow-up always runs with [`Limits::CHAT`].
+    pub fn spec(&self, history: Vec<(String, String)>) -> Option<TurnSpec> {
+        let (question, pasted, limits) = match &self.kind {
+            TurnKind::IngestStart => return None,
+            TurnKind::Ingest { .. } => (String::new(), Vec::new(), Limits::CHAT),
+            TurnKind::Continuation(c) => (c.question.clone(), c.pasted.clone(), self.mode.limits()),
+            TurnKind::Question | TurnKind::Lint(_) => (
+                self.question.clone(),
+                self.pasted.clone(),
+                self.mode.limits(),
+            ),
+        };
+        Some(TurnSpec {
+            kind: self.kind.clone(),
+            question,
+            pasted,
+            history,
+            limits,
+            turn_id: self.id,
+        })
+    }
+}
+
+/// The usage line under an agent answer: `<input> in · <output> out tokens`.
+/// The input counts the cached part too.
+fn usage_line(usage: &Usage) -> String {
+    format!(
+        "{} in · {} out tokens",
+        usage.input + usage.cached_input,
+        usage.output
+    )
 }
 
 /// The vault context of one thread. The first question builds it, and every
@@ -283,27 +370,28 @@ impl Thread {
     /// Only tests start a plain turn this way.
     #[cfg(test)]
     pub fn ask(&mut self, question: String) -> u64 {
-        self.ask_with(question, jobs::LintMode::Off)
+        self.ask_pasted(question, Vec::new())
     }
 
     /// Append a `Thinking` turn for the lint run of the leader menu: the user
     /// sees [`lint::LINT_TITLE`], and the turn runs in `Command` mode.
     pub fn ask_lint(&mut self) -> u64 {
-        self.ask_with(lint::LINT_TITLE.to_string(), jobs::LintMode::Command)
+        self.ask_with(lint::LINT_TITLE.to_string(), lint::LintMode::Command)
     }
 
-    /// Append a `Thinking` turn for `question` that runs in `lint` mode.
-    pub fn ask_with(&mut self, question: String, lint: jobs::LintMode) -> u64 {
-        self.ask_pasted(question, Vec::new(), lint)
+    /// Append a `Thinking` lint turn for `question` that runs in `lint` mode.
+    pub fn ask_with(&mut self, question: String, lint: lint::LintMode) -> u64 {
+        self.push(question, Vec::new(), TurnKind::Lint(lint))
     }
 
     /// Append a `Thinking` turn for `question` with its pasted blocks.
-    pub fn ask_pasted(
-        &mut self,
-        question: String,
-        pasted: Vec<String>,
-        lint: jobs::LintMode,
-    ) -> u64 {
+    pub fn ask_pasted(&mut self, question: String, pasted: Vec<String>) -> u64 {
+        self.push(question, pasted, TurnKind::Question)
+    }
+
+    /// Append a `Thinking` chat turn of `kind` that shows `question`, select
+    /// it, and return its id.
+    fn push(&mut self, question: String, pasted: Vec<String>, kind: TurnKind) -> u64 {
         let id = self.bump();
         self.turns.push(Turn {
             id,
@@ -313,26 +401,28 @@ impl Thread {
             sources: vec![],
             status: TurnStatus::Thinking,
             actions: None,
-            lint,
-            ingest_start: false,
+            kind,
             pending_ingest: None,
-            ingest_path: None,
             usage: None,
             coverage: None,
-            ingest_part: None,
             continuations: 0,
-            continuation: None,
             mode: TurnMode::Chat,
         });
         self.selected = self.turns.len() - 1;
         id
     }
 
+    /// The request of turn `id` with `history` ([`Turn::spec`]). `None` for
+    /// an unknown turn and for the turn that starts an ingest.
+    pub fn turn_spec(&self, id: u64, history: Vec<(String, String)>) -> Option<TurnSpec> {
+        self.turns.iter().find(|t| t.id == id)?.spec(history)
+    }
+
     /// Append a task turn for `task` that shows its estimate and waits for
     /// the user ([`TurnStatus::AwaitingApproval`]), select it, and return
     /// its id. Nothing is sent before [`Thread::approve_task`].
     pub fn ask_task(&mut self, task: String) -> u64 {
-        let id = self.ask_with(task, jobs::LintMode::Off);
+        let id = self.ask_pasted(task, Vec::new());
         if let Some(turn) = self.turns.last_mut() {
             turn.mode = TurnMode::Task;
             turn.status = TurnStatus::AwaitingApproval;
@@ -384,11 +474,7 @@ impl Thread {
     /// vault is asked what the first card is, and the answer settles the turn
     /// ([`Thread::ingest_card`], [`Thread::ingest_now`] or `fail`). No model call.
     pub fn ask_ingest_start(&mut self, title: String) -> u64 {
-        let id = self.ask_with(title, jobs::LintMode::Off);
-        if let Some(turn) = self.turns.last_mut() {
-            turn.ingest_start = true;
-        }
-        id
+        self.push(title, Vec::new(), TurnKind::IngestStart)
     }
 
     /// Settle the start turn `id` with its first card: a finished turn with a
@@ -416,28 +502,20 @@ impl Thread {
             return false;
         };
         turn.question = title;
-        turn.ingest_start = false;
-        turn.ingest_path = Some(path);
+        turn.kind = TurnKind::Ingest { path, part: None };
         true
     }
 
     /// Append the `Thinking` follow-up turn of an ingest that reads `path`.
     pub fn ask_ingest(&mut self, title: String, path: VaultPath) -> u64 {
-        let id = self.ask_with(title, jobs::LintMode::Off);
-        if let Some(turn) = self.turns.last_mut() {
-            turn.ingest_path = Some(path);
-        }
-        id
+        self.push(title, Vec::new(), TurnKind::Ingest { path, part: None })
     }
 
     /// Append the `Thinking` follow-up turn that reads `part` of the long
     /// source at `path`.
     pub fn ask_ingest_part(&mut self, title: String, path: VaultPath, part: SourcePart) -> u64 {
-        let id = self.ask_ingest(title, path);
-        if let Some(turn) = self.turns.last_mut() {
-            turn.ingest_part = Some(part);
-        }
-        id
+        let part = Some(part);
+        self.push(title, Vec::new(), TurnKind::Ingest { path, part })
     }
 
     /// Append the `Thinking` continuation turn of turn `parent`, whose
@@ -450,22 +528,23 @@ impl Thread {
         if turn.continuations >= MAX_CONTINUATIONS {
             return None;
         }
-        let (question, pasted) = match &turn.continuation {
-            Some(c) => (c.question.clone(), c.pasted.clone()),
-            None => (turn.question.clone(), turn.pasted.clone()),
+        let (question, pasted) = match &turn.kind {
+            TurnKind::Continuation(c) => (c.question.clone(), c.pasted.clone()),
+            _ => (turn.question.clone(), turn.pasted.clone()),
         };
-        let lint = turn.lint;
+        let lint = turn.kind.lint_mode();
         let mode = turn.mode;
         let continuations = turn.continuations + 1;
-        let id = self.ask_with(session::CONTINUATION_TITLE.to_string(), lint);
+        let kind = TurnKind::Continuation(Continuation {
+            question,
+            pasted,
+            results,
+            lint,
+        });
+        let id = self.push(session::CONTINUATION_TITLE.to_string(), Vec::new(), kind);
         if let Some(turn) = self.turns.last_mut() {
             turn.mode = mode;
             turn.continuations = continuations;
-            turn.continuation = Some(Continuation {
-                question,
-                pasted,
-                results,
-            });
         }
         Some(id)
     }
@@ -527,7 +606,7 @@ impl Thread {
         let Some(turn) = self.thinking_turn_mut(id) else {
             return false;
         };
-        if turn.lint != jobs::LintMode::Off && !review.is_empty() {
+        if turn.kind.lint_mode().is_some() && !review.is_empty() {
             let mut next = sources.iter().map(|s| s.ordinal).max().unwrap_or(0) + 1;
             let mut entries = Vec::with_capacity(review.len());
             for path in review {
@@ -559,7 +638,9 @@ impl Thread {
     /// part of a long ingest source it read. A stale id changes nothing.
     pub fn set_coverage(&mut self, id: u64, coverage: Option<Coverage>) {
         if let Some(turn) = self.turns.iter_mut().find(|t| t.id == id) {
-            turn.ingest_part = coverage.as_ref().and_then(|c| c.part);
+            if let TurnKind::Ingest { part, .. } = &mut turn.kind {
+                *part = coverage.as_ref().and_then(|c| c.part);
+            }
             turn.coverage = coverage.map(|c| c.line);
         }
     }
@@ -677,21 +758,22 @@ impl Thread {
         group.is_open().then_some((turn.id, group))
     }
 
-    /// Rewind a `Done`/`Error` turn back to `Thinking`, keeping its sources, and
-    /// return its question so the caller can re-issue the request. Refused
-    /// while the turn's action group runs: the job still writes, its result
-    /// would find no group, and the new answer could propose the same change.
-    /// Only tests call this; production uses [`Thread::regenerate_run`].
+    /// [`Thread::regenerate_run`] that returns the question of the turn.
+    /// Only tests call this.
     #[cfg(test)]
     pub fn regenerate(&mut self, id: u64) -> Option<String> {
-        self.regenerate_run(id).map(|(question, _)| question)
+        if !self.regenerate_run(id) {
+            return None;
+        }
+        let turn = self.turns.iter().find(|t| t.id == id)?;
+        Some(turn.question.clone())
     }
 
     /// Whether turn `id` can run again, or the plain message that says why
     /// not: it waits for its answer or its action group runs
     /// ([`session::BUSY`]), or it only starts an ingest
-    /// ([`session::NO_REGENERATE_START`]). Both frontends ask this before a
-    /// regenerate, and [`Thread::regenerate_run`] applies it. An unknown turn
+    /// ([`session::NO_REGENERATE_START`]). [`session::AskSession::regenerate`]
+    /// asks this first, and [`Thread::regenerate_run`] applies it. An unknown turn
     /// is refused as busy: a frontend asks only for its selected turn.
     pub fn can_regenerate(&self, id: u64) -> Result<(), &'static str> {
         let Some(turn) = self.turns.iter().find(|t| t.id == id) else {
@@ -704,21 +786,29 @@ impl Thread {
         if matches!(turn.status, TurnStatus::AwaitingApproval) {
             return Err(task::TASK_WAITS);
         }
-        if turn.ingest_start {
+        if turn.kind == TurnKind::IngestStart {
             return Err(session::NO_REGENERATE_START);
         }
         Ok(())
     }
 
-    /// `Thread::regenerate` (test-only) that also returns the lint mode of the turn, so
-    /// the caller starts the job in the same mode.
-    pub fn regenerate_run(&mut self, id: u64) -> Option<(String, jobs::LintMode)> {
-        self.can_regenerate(id).ok()?;
+    /// Rewind a `Done`/`Error` turn back to `Thinking`, keeping its sources
+    /// and its kind, so [`Thread::turn_spec`] builds the same request again.
+    /// `false`, changing nothing, when [`Thread::can_regenerate`] refuses:
+    /// for example while the turn's action group runs, because the job still
+    /// writes, its result would find no group, and the new answer could
+    /// propose the same change.
+    pub fn regenerate_run(&mut self, id: u64) -> bool {
+        if self.can_regenerate(id).is_err() {
+            return false;
+        }
         // The card goes, and its `Undo` with it.
         if self.undo.as_ref().is_some_and(|(owner, _)| *owner == id) {
             self.undo = None;
         }
-        let turn = self.turns.iter_mut().find(|t| t.id == id)?;
+        let Some(turn) = self.turns.iter_mut().find(|t| t.id == id) else {
+            return false;
+        };
         // A task asks for approval again: the estimate shows, and nothing
         // is sent before Approve.
         turn.status = match turn.mode {
@@ -727,9 +817,9 @@ impl Thread {
         };
         turn.actions = None;
         turn.usage = None;
-        // `ingest_part` stays: a regenerate reads the same part again.
+        // The kind stays: a regenerate reads the same part again.
         turn.coverage = None;
-        Some((turn.question.clone(), turn.lint))
+        true
     }
 
     /// The last `HISTORY_WINDOW` `Done` turns before the newest in-flight
@@ -841,6 +931,16 @@ impl Thread {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn the_usage_line_counts_cached_input() {
+        let usage = Usage {
+            input: 1000,
+            cached_input: 200,
+            output: 50,
+        };
+        assert_eq!(usage_line(&usage), "1200 in · 50 out tokens");
+    }
+
+    #[test]
     fn regenerate_clears_the_group() {
         let mut t = Thread::default();
         let id = t.ask("q".into());
@@ -920,15 +1020,11 @@ mod tests {
             sources,
             status: TurnStatus::Done,
             actions: None,
-            lint: jobs::LintMode::Off,
-            ingest_start: false,
+            kind: TurnKind::Question,
             pending_ingest: None,
-            ingest_path: None,
             usage: None,
             coverage: None,
-            ingest_part: None,
             continuations: 0,
-            continuation: None,
             mode: Default::default(),
         }
     }
@@ -1188,7 +1284,7 @@ mod tests {
 
     #[test]
     fn a_lint_answer_gets_a_pages_to_review_line_with_numbers_after_the_sources() {
-        for mode in [jobs::LintMode::Typed, jobs::LintMode::Command] {
+        for mode in [lint::LintMode::Typed, lint::LintMode::Command] {
             let mut t = Thread::default();
             let id = t.ask_with("lint".into(), mode);
             let sources = vec![review_src("/wiki/x.md", 1), review_src("/wiki/y.md", 2)];
@@ -1263,23 +1359,119 @@ mod tests {
         let turn = t.selected().unwrap();
         assert_eq!(turn.id, id);
         assert_eq!(turn.question, "Lint wiki");
-        assert_eq!(turn.lint, jobs::LintMode::Command);
+        assert_eq!(turn.kind, TurnKind::Lint(lint::LintMode::Command));
         assert!(matches!(turn.status, TurnStatus::Thinking));
         let plain = t.ask("q".into());
         assert_eq!(t.selected().unwrap().id, plain);
-        assert_eq!(t.selected().unwrap().lint, jobs::LintMode::Off);
+        assert_eq!(t.selected().unwrap().kind, TurnKind::Question);
     }
 
     #[test]
     fn regenerate_keeps_the_lint_mode() {
         let mut t = Thread::default();
-        let id = t.ask_with("lint".into(), jobs::LintMode::Typed);
+        let id = t.ask_with("lint".into(), lint::LintMode::Typed);
         t.complete(id, "a".into(), vec![], None);
+        assert_eq!(t.regenerate(id).as_deref(), Some("lint"));
+        let turn = t.selected().unwrap();
+        assert_eq!(turn.kind, TurnKind::Lint(lint::LintMode::Typed));
+    }
+
+    /// A regenerate replays the kind: for every kind of turn that asks the
+    /// model, the request after the regenerate is the request the turn sent
+    /// first. The turn that starts an ingest asks no model, so it has none.
+    #[test]
+    fn a_regenerate_rebuilds_the_spec_of_each_kind() {
+        let path = VaultPath::note_path_from("sources/long");
+        let part = SourcePart {
+            number: 2,
+            parts: 3,
+            skipped_chars: 0,
+        };
+        let mut t = Thread::default();
+        let question = t.ask_pasted("q".into(), vec!["pasted".into()]);
+        let lint = t.ask_with("lint".into(), lint::LintMode::Typed);
+        let menu_lint = t.ask_lint();
+        let ingest = t.ask_ingest("Ingest long".into(), path.clone());
+        let ingest_part = t.ask_ingest_part("Ingest long: part 2".into(), path.clone(), part);
+        let results = vec![ActionResult {
+            label: "Create n".into(),
+            outcome: crate::agent::run::ActionOutcome::Done,
+        }];
+        let continuation = t.ask_continuation(question, results.clone()).unwrap();
+        let lint_continuation = t.ask_continuation(lint, results).unwrap();
+        let task = t.ask_task("a big job".into());
+        assert!(t.approve_task(task));
+        let history = vec![("h".to_string(), "a".to_string())];
+        for id in [
+            question,
+            lint,
+            menu_lint,
+            ingest,
+            ingest_part,
+            continuation,
+            lint_continuation,
+            task,
+        ] {
+            let first = t.turn_spec(id, history.clone()).expect("a spec");
+            assert!(t.complete(id, "a".into(), vec![], None));
+            assert!(t.regenerate_run(id), "turn {id} runs again");
+            assert_eq!(t.turn_spec(id, history.clone()), Some(first));
+        }
+        let spec = |t: &Thread, id| t.turn_spec(id, Vec::new()).unwrap();
+        assert_eq!(spec(&t, question).question, "q");
+        assert_eq!(spec(&t, question).pasted, vec!["pasted".to_string()]);
+        assert_eq!(spec(&t, lint).kind, TurnKind::Lint(lint::LintMode::Typed));
         assert_eq!(
-            t.regenerate_run(id),
-            Some(("lint".to_string(), jobs::LintMode::Typed))
+            spec(&t, ingest_part).kind,
+            TurnKind::Ingest {
+                path,
+                part: Some(part)
+            }
         );
-        assert_eq!(t.selected().unwrap().lint, jobs::LintMode::Typed);
+        assert_eq!(spec(&t, continuation).question, "q");
+        assert_eq!(spec(&t, task).limits, crate::agent::run::Limits::TASK);
+        assert_eq!(spec(&t, question).limits, crate::agent::run::Limits::CHAT);
+        assert_eq!(
+            spec(&t, lint_continuation).kind.lint_mode(),
+            Some(lint::LintMode::Typed),
+            "a continuation of a lint turn runs the check again"
+        );
+        let TurnKind::Continuation(c) = spec(&t, lint_continuation).kind else {
+            panic!("a continuation");
+        };
+        assert_eq!(c.lint, Some(lint::LintMode::Typed));
+
+        let start = t.ask_ingest_start("Ingest x".into());
+        assert_eq!(t.turn_spec(start, Vec::new()), None, "it asks no model");
+        assert!(t.fail(start, "no such note".into()));
+        assert!(!t.regenerate_run(start));
+    }
+
+    /// A turn that `ingest_now` turned into an ingest follow-up regenerates
+    /// as an ingest read with chat limits, as its first run did: a task reads
+    /// the source again, and so does a continuation (not the continuation).
+    #[test]
+    fn a_turn_converted_by_ingest_now_regenerates_as_an_ingest() {
+        let path = VaultPath::note_path_from("sources/page");
+        let ingest = TurnKind::Ingest {
+            path: path.clone(),
+            part: None,
+        };
+        let mut t = Thread::default();
+        let task = t.ask_task("add the page to the wiki".into());
+        assert!(t.approve_task(task));
+        let parent = t.ask("q".into());
+        assert!(t.complete(parent, "a".into(), vec![], None));
+        let continuation = t.ask_continuation(parent, Vec::new()).unwrap();
+        for id in [task, continuation] {
+            assert!(t.ingest_now(id, "Ingest page".into(), path.clone()));
+            let first = t.turn_spec(id, Vec::new()).unwrap();
+            assert_eq!(first.kind, ingest);
+            assert_eq!(first.limits, Limits::CHAT);
+            assert!(t.complete(id, "a".into(), vec![], None));
+            assert!(t.regenerate_run(id));
+            assert_eq!(t.turn_spec(id, Vec::new()), Some(first));
+        }
     }
 
     #[test]
@@ -1287,7 +1479,7 @@ mod tests {
         let mut t = Thread::default();
         let a = t.ask_lint();
         t.complete(a, "Found 2 orphans.".into(), vec![], None);
-        let b = t.ask_with("lint".into(), jobs::LintMode::Typed);
+        let b = t.ask_with("lint".into(), lint::LintMode::Typed);
         t.complete(b, "Clean.".into(), vec![], None);
         t.ask("next".into());
         let history = t.history();
