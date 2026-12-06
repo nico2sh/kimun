@@ -890,6 +890,19 @@ impl AskView {
         self.session.thread()
     }
 
+    /// The turn list's scroll offset, in px (tests).
+    #[cfg(test)]
+    pub(crate) fn scroll_y(&self) -> f32 {
+        f32::from(self.scroll.offset().y)
+    }
+
+    /// Scroll the turn list to `y` px from the top (tests).
+    #[cfg(test)]
+    pub(crate) fn set_scroll_y(&mut self, y: f32) {
+        let x = self.scroll.offset().x;
+        self.scroll.set_offset(point(x, px(-y)));
+    }
+
     /// Whether the turn `id`'s answer is drawn (tests).
     #[cfg(test)]
     pub(crate) fn has_drawn_answer(&self, id: u64) -> bool {
@@ -2599,6 +2612,13 @@ impl AskView {
                         .gap_4()
                         .px_3()
                         .py_3()
+                        // A click anywhere on the list, its empty area
+                        // included, makes it the part that gets the keyboard
+                        // next (`Back to Ask` reads it).
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _: &MouseDownEvent, _, _| this.want = Want::Turns),
+                        )
                         .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                             if let Some(key) = input::key_down_input(event)
                                 && this.turns_key(key, window, cx)

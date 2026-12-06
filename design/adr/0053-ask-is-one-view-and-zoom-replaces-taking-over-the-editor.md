@@ -133,3 +133,15 @@ tab shows, or when the vault closes. A tab switch that the open itself
 makes does not remove it. The `ToggleZoom` chord keeps its meaning: it
 zooms the focused leaf. A keyboard user moves focus to ASK and presses the
 chord.
+
+### As built, 2026-12-06
+
+The button shows whenever the keyboard goes to the editor region and that
+ends a zoom on ASK. So `FocusEditor` and the leader's focus-editor route
+also show it, though they open nothing. The rule lives in one place,
+`Workspace::end_zoom_for_editor`. Every zoom end that gives the editor the
+keyboard calls it: a note or attachment open, a picker or search result,
+an open in a new tab, and `FocusEditor`. A rule for opens only needs a
+second path for these commands, and the user sees the same layout after
+both. One exception is on purpose: an empty new tab (`NewTab`) ends the
+zoom with no button, because it opens nothing.

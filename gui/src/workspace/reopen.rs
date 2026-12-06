@@ -416,6 +416,8 @@ impl Workspace {
         // A group's drag: its group is about to go.
         self.end_group_drag(window, cx);
         self.file_status = None;
+        // `Back to Ask` is for this session's vault only.
+        self.zoom_return = None;
         // The old workspace's git state is not the next one's.
         self.status.git = None;
         self.cancel_leader(cx);

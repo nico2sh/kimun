@@ -131,8 +131,9 @@ fn toggle_zoom_covers_everything_right_of_the_rail_and_keeps_footer(cx: &mut Tes
 
 /// Zoom changes nothing in the layout: after leaving it every placement,
 /// weight, side memory and drawn size is what it was,
-/// and what collapsed in a narrow window collapses again (while zoomed
-/// nothing is collapsed).
+/// and what collapsed in a narrow window collapses again (while zoomed the
+/// arrangement behind the zoom keeps what collapsed, because a zoom motion
+/// draws it).
 #[gpui_kit::test]
 fn zoom_restores_every_placement_exactly(cx: &mut TestAppContext) {
     let layout = gui("[gui.layout]\nsplit = \"horizontal\"\nchildren = [\n\
@@ -173,7 +174,8 @@ fn zoom_restores_every_placement_exactly(cx: &mut TestAppContext) {
     })
     .unwrap();
 
-    // Narrow: the left column collapses; zoomed, nothing is collapsed.
+    // Narrow: the left column collapses; zoomed, the arrangement behind
+    // keeps it collapsed.
     cx.simulate_window_resize(
         shell.handle,
         gpui_kit::size(gpui_kit::px(500.), gpui_kit::px(HEIGHT)),
@@ -184,7 +186,8 @@ fn zoom_restores_every_placement_exactly(cx: &mut TestAppContext) {
         assert_eq!(shell.focused(cx), Panel::Editor);
         window.press(ZOOM, cx);
         window.render_frame(cx);
-        assert!(shell.workspace.read(cx).collapsed.is_empty());
+        assert_eq!(shell.workspace.read(cx).collapsed, before.2);
+        assert_eq!(shell.zoomed(cx), Some(Leaf::Editor));
         window.press(ZOOM, cx);
         assert_eq!(snapshot(window, cx), before);
     })

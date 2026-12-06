@@ -490,7 +490,7 @@ impl Workspace {
         };
         let (_, group) = self.layout.region_mut().new_tab();
         // Another tab shows: a zoom ends with the one it showed.
-        self.layout.zoom(None);
+        self.end_zoom_for_editor();
         self.insert_group(group, state, cx);
         self.focus_group(group, cx);
         self.open_attachment_in(group, path, cx);

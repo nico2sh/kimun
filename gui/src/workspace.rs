@@ -446,6 +446,12 @@ pub(crate) struct Workspace {
     /// ([`Self::fit`]): not drawn, not focusable. Session only, refitted
     /// every frame; the tree is never changed by it.
     collapsed: HashSet<Leaf>,
+    /// Set when an open in the editor ended a zoom on ASK: the footer then
+    /// shows `Back to Ask` ([`zoom_return`]). Session only.
+    zoom_return: Option<zoom_return::ZoomReturn>,
+    /// The bounds a zoom rectangle moves between, as last painted
+    /// ([`zoom_motion`]).
+    zoom_bounds: Rc<std::cell::RefCell<zoom_motion::ZoomBounds>>,
     /// The title bar's height in px as last drawn (0 without one): what
     /// the tree's height is fitted against.
     title_bar_height: Rc<std::cell::Cell<f64>>,
@@ -825,6 +831,8 @@ impl Workspace {
             last_slot: None,
             side_memory: [Vec::new(), Vec::new()],
             collapsed: HashSet::new(),
+            zoom_return: None,
+            zoom_bounds: Default::default(),
             title_bar_height: Default::default(),
             divider_cells: Default::default(),
             motion: Default::default(),
@@ -3456,7 +3464,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let zoomed = self.layout.zoomed() == Some(Leaf::Editor);
+        // As drawn: while a zoom moves, the frame stage keeps the groups.
+        let zoomed = self.zoom_as_drawn() == Some(Leaf::Editor);
         let region = self.layout.region();
         let several = !zoomed && region.groups(region.shown()).len() > 1;
         let active = self.layout.active_group();
@@ -3530,10 +3539,18 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let zoom = self.layout.zoomed().map(|_| status_row::ZoomSegment {
+        let zoom = self.zoom_as_drawn().map(|_| status_row::ZoomSegment {
             hint: self.chord_labels.zoom_hint.clone(),
             on_restore: cx.listener(|this, _: &ClickEvent, window, cx| this.leave_zoom(window, cx)),
         });
+        let back_to_ask = self
+            .zoom_return
+            .as_ref()
+            .filter(|_| zoom.is_none())
+            .map(|_| status_row::BackToAskSegment {
+                on_click: cx
+                    .listener(|this, _: &ClickEvent, window, cx| this.back_to_ask(window, cx)),
+            });
         // No title bar (system decorations, fullscreen): the footer carries
         // the workspace chip, so the name is always on screen.
         let t = theme::current(cx);
@@ -3558,6 +3575,7 @@ impl Workspace {
                 rail,
                 workspace: chip,
                 zoom,
+                back_to_ask,
             },
         )
         .into_any_element()
@@ -4003,6 +4021,8 @@ mod tree_view;
 mod update;
 mod view_chooser;
 mod view_menu;
+mod zoom_motion;
+mod zoom_return;
 #[cfg(feature = "fake-update")]
 pub(crate) use update::fake_backend_from_env as fake_update_backend_from_env;
 
@@ -4164,5 +4184,9 @@ mod update_tests;
 mod view_menu_tests;
 #[cfg(test)]
 mod views_tests;
+#[cfg(test)]
+mod zoom_motion_tests;
+#[cfg(test)]
+mod zoom_return_tests;
 #[cfg(test)]
 mod zoom_tests;

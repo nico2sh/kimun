@@ -201,3 +201,23 @@ motion:
    motion from what is on screen (decision 7). A change of the arrangement
    during an exit runs its own motion under the layer, and the leaf shrinks
    to its cell as that cell is drawn on each frame.
+
+### As built, 2026-12-06
+
+The rectangle uses a presence key, `MotionKey::Zoom`, and not the value
+tween (`ValueSpec`). The value tween is keyed by layout cells only, and the
+function that the spec named for it does not exist. A presence key is the
+recipe in the module doc of `gui/src/workspace/motion.rs`. It gives the
+reveal order, the reverse from the value on screen and reduced motion with
+no change to the presence store. The frame value moves the rectangle, and
+the content value fades the wide content.
+
+The zoom snaps alone through `Motion::forget` on its key, in two cases:
+another tab shows, or the zoomed leaf is no longer drawn in the
+arrangement. The other snaps (first frame, window size, divider drag, rail
+move, reduced motion) still apply to every key. A zoom fits the arrangement
+behind it on every frame, so a slot that collapsed during a zoom is known
+at the exit.
+
+The fallback was not taken: the exit draws the arrangement with the current
+layout pass.

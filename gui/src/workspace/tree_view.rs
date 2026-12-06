@@ -37,10 +37,17 @@
 //!
 //! **Zoom** (ADR-0053). While a leaf is zoomed only it is drawn, filling
 //! the whole area with the Footer under it (the editor region's own), and
-//! only it counts as visible: no fit, nothing collapsed, no divider. Zoom
-//! ends when its leaf is no longer drawn or the keyboard goes to another
-//! leaf ([`Workspace::settle_zoom`]); the tree never changes, so leaving
-//! zoom draws the arrangement as it was.
+//! only it counts as visible: no divider, and the keyboard stays on it.
+//! The arrangement behind it is still fitted on every frame. Zoom ends
+//! when its leaf is no longer drawn or the keyboard goes to another leaf
+//! ([`Workspace::settle_zoom`]). The tree never changes, so leaving zoom
+//! draws the arrangement as it was.
+//!
+//! Zoom moves (ADR-0060, amendment of 2026-12-06). While a zoom enters or
+//! leaves, the arrangement is drawn at its true sizes under a layer, and
+//! the zoomed leaf's cell in it is blank. The layer draws the view at a
+//! rectangle that moves between the cell and the area. See
+//! [`super::zoom_motion`].
 //!
 //! [shape]: kimun_notes::logic::layout_tree::LayoutTree::shape
 //! [`resize_after_visible`]: kimun_notes::logic::layout_tree::LayoutTree::resize_after_visible
@@ -55,7 +62,7 @@ pub(crate) const NOTHING_TO_RESIZE: &str = "Nothing to resize here";
 pub(crate) const AT_MINIMUM_SIZE: &str = "Already at the minimum size";
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use gpui_kit::base::{
@@ -83,6 +90,7 @@ use super::group_header::{GROUP_ID, group_element};
 use super::motion::{CellKey, FocusTarget, MotionKey, Siblings};
 use super::motion_box::{Clip, MotionBox as _};
 use super::view_menu::{SlotMenuEntry, SlotMenuItem};
+use super::zoom_motion::ZoomDraw;
 use super::{Workspace, route, slot_content_id, slot_gone_id, slot_id};
 use crate::shell_layout::{EDITOR_MIN_REMS, RAIL_REMS, SLOT_MIN_REMS};
 use crate::theme;
@@ -270,24 +278,25 @@ struct SlotSnapshot {
     size: (f64, f64),
 }
 
-/// What a slot is drawn with while it opens or closes (ADR-0060).
+/// What a slot is drawn with while it opens or closes (ADR-0060), or while
+/// a zoom moves it.
 #[derive(Clone, Copy)]
-struct SlotPaint {
+pub(super) struct SlotPaint {
     /// The size its content has at rest, in px (width, height).
-    pinned: (f64, f64),
+    pub(super) pinned: (f64, f64),
     /// How visible its content is, from 0 to 1.
-    content: f32,
+    pub(super) content: f32,
     /// The view it showed moved to another slot: a blank frame with ids of
     /// its own closes, and the view is drawn once, where it went.
-    gone: bool,
+    pub(super) gone: bool,
     /// Its content keeps `pinned` while its frame moves: the slot is opening
     /// or leaving itself. At rest the content fills its cell, whatever
     /// pixel the layout math gave: a fixed width from that math can be a
     /// pixel off the cell's, and the frame then cuts the border.
-    pin: bool,
+    pub(super) pin: bool,
     /// The model no longer shows it: it is drawn from what it last showed
     /// and takes no input.
-    leaving: bool,
+    pub(super) leaving: bool,
 }
 
 /// The two cells a divider sits between, as last drawn.
@@ -499,12 +508,15 @@ impl Workspace {
         div()
             .id("layout-tree")
             .test_support()
+            .relative()
             .flex()
             .flex_1()
             .min_w_0()
             .min_h_0()
             .when(horizontal, |frame| frame.w_full())
             .when(!horizontal, |frame| frame.h_full())
+            // The area a zoom rectangle moves to.
+            .child(self.zoom_probe(None))
     }
 
     /// Which leaves the window has room for (ADR-0052 §6, Ruling 12):
@@ -595,18 +607,19 @@ impl Workspace {
     }
 
     /// Fit the tree to the window for this frame: remember what collapsed
-    /// (session only), and move the keyboard off a leaf that did. While
-    /// zoomed the zoomed leaf alone fills the area, so nothing collapses
-    /// ([`Self::settle_zoom`] first ends a zoom that no longer holds).
+    /// (session only), and move the keyboard off a leaf that did. A zoom
+    /// fits the arrangement behind it too, because a zoom motion draws it.
+    /// While zoomed, the keyboard stays where it is: the zoomed leaf fills
+    /// the area ([`Self::settle_zoom`] first ends a zoom that no longer
+    /// holds).
     pub(super) fn refit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let unzoomed = self.settle_zoom();
-        self.collapsed = if self.layout.zoomed().is_some() {
-            HashSet::new()
-        } else {
-            self.fit(window).collapsed.into_iter().collect()
-        };
+        self.settle_zoom_return();
+        self.collapsed = self.fit(window).collapsed.into_iter().collect();
+        let zoomed = self.layout.zoomed().is_some();
         if let Focus::Leaf(leaf) = self.layout.focused()
-            && (self.collapsed.contains(&leaf) || (unzoomed && !self.leaf_visible(leaf)))
+            && ((!zoomed && self.collapsed.contains(&leaf))
+                || (unzoomed && !self.leaf_visible(leaf)))
         {
             self.fix_focus();
             cx.defer_in(window, |this, window, cx| this.apply_focus(window, cx));
@@ -618,26 +631,40 @@ impl Workspace {
     /// leaf the keyboard (the rail click, opening a view or a note: the
     /// user asked to see something else; the rail itself does not count).
     /// Closing the zoomed leaf already ended it in the model. Whether it
-    /// ended now.
+    /// ended now. If the editor took the keyboard from a zoom that is still
+    /// drawn, the zoom ends through [`Self::end_zoom_for_editor`].
     fn settle_zoom(&mut self) -> bool {
         let Some(zoomed) = self.layout.zoomed() else {
             return false;
         };
-        let elsewhere = matches!(self.layout.focused(), Focus::Leaf(leaf) if leaf != zoomed);
-        if self.leaf_drawn(zoomed) && !elsewhere {
+        let focused = self.layout.focused();
+        let elsewhere = matches!(focused, Focus::Leaf(leaf) if leaf != zoomed);
+        let drawn = self.leaf_drawn(zoomed);
+        if drawn && !elsewhere {
             return false;
         }
-        self.layout.zoom(None);
+        if drawn && focused == Focus::Leaf(Leaf::Editor) {
+            self.end_zoom_for_editor();
+        } else {
+            self.layout.zoom(None);
+        }
         true
     }
 
     /// Whether `leaf` is on screen: while zoomed only the zoomed leaf;
-    /// otherwise drawn and not collapsed.
+    /// otherwise as in the arrangement ([`Self::arrangement_visible`]).
     pub(super) fn leaf_visible(&self, leaf: Leaf) -> bool {
         match self.layout.zoomed() {
             Some(zoomed) => leaf == zoomed && self.leaf_drawn(leaf),
-            None => self.leaf_drawn(leaf) && !self.collapsed.contains(&leaf),
+            None => self.arrangement_visible(leaf),
         }
+    }
+
+    /// Whether `leaf` is on screen in the arrangement, zoom aside: drawn
+    /// and not collapsed. A zoom lies over the arrangement, and a zoom
+    /// motion draws it.
+    pub(super) fn arrangement_visible(&self, leaf: Leaf) -> bool {
+        self.leaf_drawn(leaf) && !self.collapsed.contains(&leaf)
     }
 
     /// The minimum (width, height) of what is present in `shape`, in px,
@@ -686,7 +713,8 @@ impl Workspace {
         // Measured afresh as this tree is laid out.
         self.divider_cells.borrow_mut().clear();
         let rem = f64::from(window.rem_size());
-        if let Some(zoomed) = self.layout.zoomed() {
+        let draw = self.zoom_draw();
+        if let ZoomDraw::Rest(zoomed) = draw {
             return self.render_zoomed(zoomed, window, rem, cx);
         }
         let shape = self.layout.shape();
@@ -707,7 +735,28 @@ impl Workspace {
                 self.render_editor(self.drawn_tree_area(window), window, cx)
                     .into_any_element()
             });
-        self.tree_frame().child(tree).into_any_element()
+        let ZoomDraw::Moving {
+            leaf,
+            frame,
+            content,
+        } = draw
+        else {
+            return self.tree_frame().child(tree).into_any_element();
+        };
+        // A zoom moves (ADR-0060, amendment of 2026-12-06): the arrangement
+        // fades under the layer and takes no pointer input.
+        let under = div()
+            .flex()
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .faded(1.0 - frame)
+            .child(tree)
+            .covered_while(true);
+        self.tree_frame()
+            .child(under)
+            .children(self.render_zoom_layer(leaf, frame, content, window, rem, cx))
+            .into_any_element()
     }
 
     /// The zoomed `leaf` filling the tree's area: the editor region is the
@@ -900,16 +949,40 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        match shape {
-            TreeShape::Leaf(Leaf::Editor) => {
-                Some(self.render_editor(size, window, cx).into_any_element())
+        let draw = self.zoom_draw();
+        if let (TreeShape::Leaf(leaf), ZoomDraw::Moving { leaf: zoomed, .. }) = (shape, draw)
+            && *leaf == zoomed
+        {
+            // The zoom's layer draws the view: its cell is blank.
+            return Some(self.render_zoom_blank(zoomed, cx));
+        }
+        // A leaf records its cell for a zoom rectangle, except the zoomed
+        // leaf at rest, which fills the area.
+        let probed = |leaf: Leaf, element: AnyElement| -> AnyElement {
+            if matches!(draw, ZoomDraw::Rest(_)) {
+                return element;
             }
+            div()
+                .relative()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .child(element)
+                .child(self.zoom_probe(Some(leaf)))
+                .into_any_element()
+        };
+        match shape {
+            TreeShape::Leaf(Leaf::Editor) => Some(probed(
+                Leaf::Editor,
+                self.render_editor(size, window, cx).into_any_element(),
+            )),
             TreeShape::Leaf(Leaf::Slot(slot)) => {
                 let leaf = Leaf::Slot(*slot);
                 if !self.leaf_present(leaf) {
                     return None;
                 }
-                let leaving = !self.leaf_visible(leaf);
+                let leaving = !self.leaf_in_frame(leaf);
                 let presence = self.motion.borrow().presence(MotionKey::Slot(*slot));
                 let content = presence.content;
                 let (view, pinned) = if leaving {
@@ -943,7 +1016,10 @@ impl Workspace {
                     leaving,
                     gone: leaving && self.view_moved(*slot, view),
                 };
-                Some(self.render_slot(*slot, view, small, paint, rem, cx))
+                Some(probed(
+                    leaf,
+                    self.render_slot(*slot, view, small, paint, rem, cx),
+                ))
             }
             TreeShape::Split { axis, children } => {
                 let axis = *axis;
@@ -1636,21 +1712,21 @@ impl Workspace {
     /// Whether anything in `shape` is visible (drawn and not collapsed).
     fn shape_visible(&self, shape: &TreeShape) -> bool {
         match shape {
-            TreeShape::Leaf(leaf) => self.leaf_visible(*leaf),
+            TreeShape::Leaf(leaf) => self.leaf_in_frame(*leaf),
             TreeShape::Split { children, .. } => {
                 children.iter().any(|(_, c)| self.shape_visible(c))
             }
         }
     }
 
-    /// Whether `leaf` is drawn this frame: visible in the layout model, or a
-    /// slot whose frame is still closing (ADR-0060). Only the layout pass
-    /// asks this: focus, fit and resize read the model through
-    /// [`Self::leaf_visible`].
+    /// Whether `leaf` is drawn this frame: in this frame's layout pass
+    /// ([`Self::leaf_in_frame`]), or a slot whose frame is still closing
+    /// (ADR-0060). Only the layout pass asks this: focus, fit and resize
+    /// read the model through [`Self::leaf_visible`].
     pub(super) fn leaf_present(&self, leaf: Leaf) -> bool {
         match leaf {
-            Leaf::Editor => self.leaf_visible(leaf),
-            Leaf::Slot(slot) => self.leaf_visible(leaf) || self.slot_leaving(slot),
+            Leaf::Editor => self.leaf_in_frame(leaf),
+            Leaf::Slot(slot) => self.leaf_in_frame(leaf) || self.slot_leaving(slot),
         }
     }
 
@@ -1662,7 +1738,7 @@ impl Workspace {
         motion
             .recall::<SlotSnapshot>(MotionKey::Slot(slot))
             .is_some()
-            && !self.leaf_visible(Leaf::Slot(slot))
+            && !self.leaf_in_frame(Leaf::Slot(slot))
             && motion.presence(MotionKey::Slot(slot)).frame > 0.0
     }
 
@@ -1774,7 +1850,7 @@ impl Workspace {
     /// at rest and is as visible as its content presence. A
     /// leaving slot is drawn from what it last showed and takes no input: no
     /// focus, no click, no drop zones.
-    fn render_slot(
+    pub(super) fn render_slot(
         &self,
         slot: SlotId,
         view: DrawerView,
@@ -1793,7 +1869,7 @@ impl Workspace {
         } = paint;
         if !leaving {
             let context = SlotContext {
-                zoomed: self.layout.zoomed() == Some(Leaf::Slot(slot)),
+                zoomed: self.zoom_as_drawn() == Some(Leaf::Slot(slot)),
                 width: view_width(pinned.0),
                 rem,
             };
