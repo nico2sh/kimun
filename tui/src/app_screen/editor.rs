@@ -592,12 +592,10 @@ impl EditorScreen {
 
     /// The open note went away while Ask holds a conversation: stay in this
     /// screen with an empty, clean editor so the thread survives. The
-    /// session already stopped the autosave tick.
+    /// session names no note then, so nothing typed there is saved to the
+    /// removed path.
     fn close_removed_note(&mut self, parent: &VaultPath, tx: &AppTx) {
-        if let Some(editor) = self.panels.editor_mut() {
-            editor.set_text(String::new());
-            editor.mark_saved(String::new());
-        }
+        self.session.close_note(self.panels.editor_mut());
         self.panels.sidebar_mut().set_open_note(None);
         self.refresh_sidebar_if_showing(parent, tx);
         tx.send(AppMessage::FlashMessage(
@@ -2702,6 +2700,8 @@ mod tests {
         assert_eq!(editor.text().to_string(), "");
         assert!(!editor.is_dirty());
         assert!(!vault.exists(&note).await, "nothing recreates the note");
+        // The empty editor names no note, so no save can bring it back.
+        assert!(screen.session.path().is_root_or_empty());
     }
 
     /// Without an Ask thread, the open note removed still goes to Browse.

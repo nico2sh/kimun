@@ -279,22 +279,28 @@ impl NoteVault {
             ..UndoReport::default()
         };
         // A move is undone as one: when the note at its new path must stay
-        // (edited or gone since), the old note is not put back either, and
-        // the notes whose links it rewrote keep pointing at the new path.
+        // (edited or gone since), or a note now holds its old path, the old
+        // note is not put back and the new one is not removed. The notes
+        // whose links it rewrote keep pointing at the new path.
         let mut kept_moves: Vec<&RenamedNote> = Vec::new();
         for rename in &rec.renames {
-            let Some(reason) = self.changed_since(rec, &rename.to).await else {
-                continue;
+            let (from, to) = (&rename.from, &rename.to);
+            let (to_reason, from_reason) = match self.changed_since(rec, to).await {
+                Some(reason) => (
+                    format!("{reason} So its move from {from} is not undone."),
+                    format!("It was moved to {to}, which stays."),
+                ),
+                None => match self.changed_since(rec, from).await {
+                    Some(reason) => (
+                        format!("A note was made at {from}, where it was before the move, so the move is not undone."),
+                        format!("{reason} So {to} is not moved back here."),
+                    ),
+                    None => continue,
+                },
             };
             kept_moves.push(rename);
-            let (from, to) = (&rename.from, &rename.to);
-            report.skipped.push((
-                to.clone(),
-                format!("{reason} So its move from {from} is not undone."),
-            ));
-            report
-                .skipped
-                .push((from.clone(), format!("It was moved to {to}, which stays.")));
+            report.skipped.push((to.clone(), to_reason));
+            report.skipped.push((from.clone(), from_reason));
             for note in &rename.rewritten {
                 if rec.changed.iter().any(|b| b.note.is_like(note)) {
                     report.skipped.push((

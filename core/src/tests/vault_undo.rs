@@ -311,6 +311,40 @@ async fn undo_of_a_rename_whose_new_note_was_deleted_does_not_bring_the_old_one_
 }
 
 #[tokio::test]
+async fn undo_of_a_rename_whose_old_path_is_taken_leaves_the_rename_in_place() {
+    let (_d, vault) = vault(false).await;
+    let from = p("a");
+    let to = p("b");
+    vault.create_note(&from, "body\n").await.unwrap();
+    let rec = run(
+        &vault,
+        &[VaultAction::RenameNote {
+            from: from.clone(),
+            to: to.clone(),
+        }],
+    )
+    .await;
+    vault.create_note(&from, "a new note\n").await.unwrap();
+
+    let report = vault.undo(&rec).await.unwrap();
+    assert_eq!(text(&vault, &to).await, "body\n", "the moved note stays");
+    assert_eq!(text(&vault, &from).await, "a new note\n");
+    assert!(report.removed.is_empty(), "{report:?}");
+    assert!(report.renamed.is_empty(), "{report:?}");
+    let reason = report
+        .skipped
+        .iter()
+        .find(|(p, _)| p.is_like(&to))
+        .map(|(_, r)| r.clone())
+        .unwrap_or_else(|| panic!("b not skipped: {report:?}"));
+    assert!(reason.contains("made at"), "{reason}");
+    assert!(
+        report.skipped.iter().any(|(p, _)| p.is_like(&from)),
+        "{report:?}"
+    );
+}
+
+#[tokio::test]
 async fn undo_restores_a_renamed_note_whose_folder_was_removed() {
     let (dir, vault) = vault(false).await;
     let from = p("f/a");

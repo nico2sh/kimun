@@ -3630,8 +3630,8 @@ fn a_dropped_path_starts_the_same_flow_as_the_typed_command(cx: &mut TestAppCont
 }
 
 /// An Ask delete of the open note (`FileOp::Deleted` from the shared Ask
-/// session) keeps the Ask thread and its turns: the thread belongs to the
-/// window, not to the note, as the terminal app now keeps it too.
+/// session) empties the note's group and keeps the Ask thread and its
+/// turns, as the terminal app does.
 #[gpui_kit::test]
 fn deleting_the_open_note_keeps_the_ask_thread(cx: &mut TestAppContext) {
     let rt = runtime();
@@ -3648,4 +3648,19 @@ fn deleting_the_open_note_keeps_the_ask_thread(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(turn_ids(&started, cx).len(), 1);
     assert_eq!(selected(&started, cx).as_deref(), Some("why?"));
+    // The group lets the note go, so nothing saves to the removed path.
+    assert_eq!(open_note(&started, cx), None);
+    let session_path = cx.read(|cx| {
+        started
+            .workspace
+            .read(cx)
+            .active_state()
+            .notes
+            .as_ref()
+            .map(|h| h.session.path().clone())
+    });
+    assert!(
+        session_path.as_ref().is_none_or(|p| p.is_root_or_empty()),
+        "{session_path:?}"
+    );
 }
