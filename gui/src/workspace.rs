@@ -452,6 +452,9 @@ pub(crate) struct Workspace {
     /// The bounds a zoom rectangle moves between, as last painted
     /// ([`zoom_motion`]).
     zoom_bounds: Rc<std::cell::RefCell<zoom_motion::ZoomBounds>>,
+    /// The zoom key's state from one frame to the next, and this frame's
+    /// draw ([`zoom_frame`]).
+    zoom_frame: std::cell::RefCell<zoom_frame::ZoomFrame>,
     /// The title bar's height in px as last drawn (0 without one): what
     /// the tree's height is fitted against.
     title_bar_height: Rc<std::cell::Cell<f64>>,
@@ -833,6 +836,7 @@ impl Workspace {
             collapsed: HashSet::new(),
             zoom_return: None,
             zoom_bounds: Default::default(),
+            zoom_frame: Default::default(),
             title_bar_height: Default::default(),
             divider_cells: Default::default(),
             motion: Default::default(),
@@ -4021,6 +4025,7 @@ mod tree_view;
 mod update;
 mod view_chooser;
 mod view_menu;
+mod zoom_frame;
 mod zoom_motion;
 mod zoom_return;
 #[cfg(feature = "fake-update")]

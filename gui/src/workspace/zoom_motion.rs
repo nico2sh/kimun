@@ -21,6 +21,10 @@
 //! the tree's area. The drawing code records them, one frame behind, as
 //! the divider cells are.
 //!
+//! This module draws. The rules (when the zoom snaps, which leaf moves,
+//! where the rectangle starts) are in [`super::zoom_frame`], which gives
+//! each frame one [`ZoomDraw`].
+//!
 //! [`MotionKey::Zoom`]: super::motion::MotionKey::Zoom
 
 use std::collections::HashMap;
@@ -34,29 +38,13 @@ use gpui_kit::{
 use kimun_notes::logic::layout_tree::Leaf;
 
 use super::Workspace;
-use super::motion::{MotionKey, ZoomSnapshot};
 use super::motion_box::MotionBox as _;
 use super::tree_view::{LEAF_MARGIN, SlotPaint};
+use super::zoom_frame::{self, RectStart, ZoomDraw};
 use crate::theme;
 
 /// The layer that draws the zoomed view while a zoom moves.
 pub(crate) const ZOOM_LAYER_ID: &str = "zoom-layer";
-
-/// How the zoom is drawn this frame.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub(super) enum ZoomDraw {
-    /// No zoom, and no zoom motion.
-    Idle,
-    /// The zoomed leaf alone, as before the motion existed.
-    Rest(Leaf),
-    /// A zoom enters or leaves: `frame` and `content` from
-    /// `MotionKey::Zoom`.
-    Moving {
-        leaf: Leaf,
-        frame: f32,
-        content: f32,
-    },
-}
 
 /// What the drawing code last painted, for the zoom rectangle: each leaf's
 /// cell in the arrangement, and the tree's area.
@@ -74,48 +62,11 @@ struct ZoomRect {
     area: Bounds<Pixels>,
 }
 
-/// `from` moved `t` of the way to `to`.
-fn lerp(from: Bounds<Pixels>, to: Bounds<Pixels>, t: f32) -> Bounds<Pixels> {
-    let mix = |a: Pixels, b: Pixels| a + (b - a) * t;
-    Bounds {
-        origin: gpui_kit::point(
-            mix(from.origin.x, to.origin.x),
-            mix(from.origin.y, to.origin.y),
-        ),
-        size: gpui_kit::size(
-            mix(from.size.width, to.size.width),
-            mix(from.size.height, to.size.height),
-        ),
-    }
-}
-
 impl Workspace {
-    /// How the zoom is drawn this frame, from the model and the zoom key.
-    /// An exit moves only while its leaf is still drawn in the arrangement:
-    /// otherwise the key snapped (`Workspace::motion_frame`).
+    /// How the zoom is drawn this frame, as `Workspace::motion_frame`
+    /// stored it (`ZoomFrame::after_sample`).
     pub(super) fn zoom_draw(&self) -> ZoomDraw {
-        let motion = self.motion.borrow();
-        let p = motion.presence(MotionKey::Zoom);
-        match self.layout.zoomed() {
-            Some(leaf) if p.frame >= 1.0 && p.content >= 1.0 => ZoomDraw::Rest(leaf),
-            Some(leaf) => ZoomDraw::Moving {
-                leaf,
-                frame: p.frame,
-                content: p.content,
-            },
-            None => match motion.recall::<ZoomSnapshot>(MotionKey::Zoom) {
-                Some(ZoomSnapshot { leaf })
-                    if (p.frame > 0.0 || p.content > 0.0) && self.arrangement_visible(leaf) =>
-                {
-                    ZoomDraw::Moving {
-                        leaf,
-                        frame: p.frame,
-                        content: p.content,
-                    }
-                }
-                _ => ZoomDraw::Idle,
-            },
-        }
+        self.zoom_frame.borrow().draw()
     }
 
     /// The leaf the drawing code treats as zoomed: the zoom's leaf while
@@ -189,15 +140,21 @@ impl Workspace {
             .into_any_element()
     }
 
-    /// The zoom rectangle for `leaf` at `frame`, `leaf`'s cell and the
+    /// The zoom rectangle of a motion on `leaf`, `leaf`'s cell and the
     /// tree's area, the last two as last painted. A leaf with no cell yet
     /// starts from the area. `None` before the tree was painted once.
-    fn zoom_rect(&self, leaf: Leaf, frame: f32) -> Option<ZoomRect> {
+    fn zoom_rect(
+        &self,
+        leaf: Leaf,
+        frame: f32,
+        entering: bool,
+        start: RectStart,
+    ) -> Option<ZoomRect> {
         let bounds = self.zoom_bounds.borrow();
         let area = bounds.area?;
         let cell = bounds.cells.get(&leaf).copied().unwrap_or(area);
         Some(ZoomRect {
-            rect: lerp(cell, area, frame),
+            rect: zoom_frame::zoom_rect(frame, entering, start, cell, area),
             cell,
             area,
         })
@@ -206,17 +163,26 @@ impl Workspace {
     /// The layer over the arrangement while a zoom moves: the view at the
     /// rectangle. With content at 0 the view keeps its cell size, pinned
     /// and clipped. Above 0 it has its wide layout at that opacity, and a
-    /// zoomed slot has the footer under it.
+    /// zoomed slot has the footer under it. `None` with no zoom motion.
+    /// Everything comes from this frame's stored draw.
     pub(super) fn render_zoom_layer(
         &self,
-        leaf: Leaf,
-        frame: f32,
-        content: f32,
         window: &mut Window,
         rem: f64,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let ZoomRect { rect, cell, area } = self.zoom_rect(leaf, frame)?;
+        let ZoomDraw::Moving {
+            leaf,
+            frame,
+            content,
+            entering,
+            start,
+        } = self.zoom_draw()
+        else {
+            return None;
+        };
+        let ZoomRect { rect, cell, area } = self.zoom_rect(leaf, frame, entering, start)?;
+        self.zoom_frame.borrow_mut().drew(rect);
         let wide = content > 0.0;
         let size_of = |b: Bounds<Pixels>| (f64::from(b.size.width), f64::from(b.size.height));
         let pinned = if wide { size_of(area) } else { size_of(cell) };

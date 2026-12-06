@@ -484,45 +484,20 @@ fn a_narrow_window_shows_no_motion_for_a_collapsed_slot(cx: &mut TestAppContext)
 
 #[test]
 fn the_frame_facts_name_what_changed() {
-    use kimun_notes::logic::layout_tree::LayoutTree;
-    use kimun_notes::logic::nav::DrawerView;
-    let mut tree = LayoutTree::default_layout(DrawerView::Files);
-    let one = tree.region().shown();
-    let (two, _) = tree.region_mut().new_tab();
     let a = size(px(1000.), px(480.));
     let b = size(px(900.), px(480.));
     let left = RailPosition::Left;
     let mut motion = Motion::default();
-    let first = motion.frame_facts(a, false, left, one);
-    assert!(first.snap.first_frame && !first.snap.viewport_changed && !first.tab_changed);
-    let rest = motion.frame_facts(a, false, left, one);
-    assert_eq!(rest.snap, SnapFacts::default());
-    assert!(!rest.tab_changed);
+    let first = motion.frame_facts(a, false, left);
+    assert!(first.first_frame && !first.viewport_changed);
+    assert_eq!(motion.frame_facts(a, false, left), SnapFacts::default());
+    assert!(motion.frame_facts(b, false, left).viewport_changed);
+    assert!(motion.frame_facts(b, true, left).divider_drag);
     assert!(
-        motion
-            .frame_facts(b, false, left, one)
-            .snap
-            .viewport_changed
-    );
-    assert!(motion.frame_facts(b, true, left, one).snap.divider_drag);
-    assert!(
-        motion.frame_facts(b, false, left, two).tab_changed,
-        "another tab shows"
-    );
-    assert!(!motion.frame_facts(b, false, left, two).tab_changed);
-    assert!(
-        motion
-            .frame_facts(b, false, RailPosition::Right, two)
-            .snap
-            .rail_moved,
+        motion.frame_facts(b, false, RailPosition::Right).rail_moved,
         "a changed rail position is a fact"
     );
-    assert!(
-        !motion
-            .frame_facts(b, false, RailPosition::Right, two)
-            .snap
-            .rail_moved
-    );
+    assert!(!motion.frame_facts(b, false, RailPosition::Right).rail_moved);
 }
 
 #[gpui_kit::test]

@@ -33,7 +33,8 @@
 //!    the pixel.
 //! 5. If it must be drawn after the model dropped it, `Motion::remember` a
 //!    snapshot type of its own where it draws, and `Motion::recall` it
-//!    when it leaves. The store does not change.
+//!    when it leaves. The store does not change. The zoom keeps its leaf
+//!    in `ZoomFrame` (`super::zoom_frame`), not in a snapshot.
 //!
 //! Five more things a new widget can need:
 //!
@@ -87,6 +88,7 @@ use kimun_notes::logic::editor_region::TabId;
 use kimun_notes::logic::layout_tree::{Leaf, RailPosition, SlotId, TreeShape};
 
 use super::Workspace;
+use super::zoom_frame::ZoomFrame;
 mod focus;
 mod weights;
 
@@ -111,24 +113,9 @@ pub(super) enum MotionKey {
     /// The zoom: present while the layout model zooms a leaf. Its frame
     /// moves the zoomed leaf's rectangle between its cell and the area
     /// beside the rail. Its content fades the wide content in (ADR-0060,
-    /// amendment of 2026-12-06). The leaf is remembered as a
-    /// [`ZoomSnapshot`], so an exit knows what it moves.
+    /// amendment of 2026-12-06). `super::zoom_frame` owns its life: its
+    /// spec, its snaps and the leaf an exit moves.
     Zoom,
-}
-
-/// What the zoom key remembers while a leaf is zoomed: the leaf, which an
-/// exit moves back to its cell after the model dropped the zoom.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct ZoomSnapshot {
-    pub leaf: Leaf,
-}
-
-/// What this frame knows: the facts that snap every key, and whether
-/// another tab shows (which snaps the zoom alone).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(super) struct FrameFacts {
-    pub snap: SnapFacts,
-    pub tab_changed: bool,
 }
 
 impl MotionKey {
@@ -269,11 +256,10 @@ pub(super) struct Motion {
     leaves: u64,
     /// How many entries were made so far: what [`Entry::born`] counts.
     births: u64,
-    /// What the last frame had, to tell what changed: the window size, the
-    /// rail's edge and the shown tab.
+    /// What the last frame had, to tell what changed: the window size and
+    /// the rail's edge.
     last_viewport: Option<Size<Pixels>>,
     last_rail: Option<RailPosition>,
-    last_tab: Option<TabId>,
 }
 
 impl Motion {
@@ -290,27 +276,22 @@ impl Motion {
     }
 
     /// What this frame knows, given the window size, whether a divider is
-    /// being dragged, the rail's edge and the shown tab. Remembers what
-    /// changes for the next frame.
+    /// being dragged and the rail's edge. Remembers what changes for the
+    /// next frame.
     pub(super) fn frame_facts(
         &mut self,
         viewport: Size<Pixels>,
         divider_drag: bool,
         rail: RailPosition,
-        tab: TabId,
-    ) -> FrameFacts {
-        let facts = FrameFacts {
-            snap: SnapFacts {
-                first_frame: self.last_viewport.is_none(),
-                viewport_changed: self.last_viewport.is_some_and(|last| last != viewport),
-                divider_drag,
-                rail_moved: self.last_rail.is_some_and(|last| last != rail),
-            },
-            tab_changed: self.last_tab.is_some_and(|last| last != tab),
+    ) -> SnapFacts {
+        let facts = SnapFacts {
+            first_frame: self.last_viewport.is_none(),
+            viewport_changed: self.last_viewport.is_some_and(|last| last != viewport),
+            divider_drag,
+            rail_moved: self.last_rail.is_some_and(|last| last != rail),
         };
         self.last_viewport = Some(viewport);
         self.last_rail = Some(rail);
-        self.last_tab = Some(tab);
         facts
     }
 
@@ -526,28 +507,20 @@ impl Workspace {
             self.weight_specs(|key| motion.holds_cell(key))
         };
         let mut motion = self.motion.borrow_mut();
-        let facts = motion.frame_facts(
-            window.viewport_size(),
-            self.resizing,
-            self.rail,
-            self.layout.region().shown(),
-        );
-        motion.begin_frame(facts.snap);
-        // The zoom snaps alone when another tab shows, or when its leaf is
-        // no longer drawn in the arrangement: an exit has no cell to shrink
-        // into. Forgotten, the key adopts its target at once
-        // (`Enter::AtRest`).
-        let zoom_leaf = self.layout.zoomed().or_else(|| {
-            motion
-                .recall::<ZoomSnapshot>(MotionKey::Zoom)
-                .map(|snapshot| snapshot.leaf)
-        });
-        if facts.tab_changed || zoom_leaf.is_some_and(|leaf| !self.arrangement_visible(leaf)) {
-            motion.forget(|key| *key == MotionKey::Zoom);
-        }
-        motion.sample_all(&specs, window, cx);
-        if let Some(leaf) = self.layout.zoomed() {
-            motion.remember(MotionKey::Zoom, ZoomSnapshot { leaf });
+        let facts = motion.frame_facts(window.viewport_size(), self.resizing, self.rail);
+        motion.begin_frame(facts);
+        // The zoom can snap alone (`ZoomFrame::before_sample`). Forgotten,
+        // its key adopts its target at once (`Enter::AtRest`).
+        // The zoom frame is borrowed only for these lines.
+        {
+            let mut zoom = self.zoom_frame.borrow_mut();
+            let model = self.layout.zoomed();
+            let visible = |leaf| self.arrangement_visible(leaf);
+            if zoom.before_sample(model, self.layout.region().shown(), visible) {
+                motion.forget(|key| *key == MotionKey::Zoom);
+            }
+            motion.sample_all(&specs, window, cx);
+            zoom.after_sample(model, motion.presence(MotionKey::Zoom), visible);
         }
         motion.sample_weights(&weights, window, cx);
     }
@@ -651,12 +624,7 @@ impl Workspace {
             enter: Enter::AfterParent(MotionKey::TabStrip),
         }));
         // The zoom before the slots: it lies over them.
-        specs.push(Spec {
-            key: MotionKey::Zoom,
-            present: self.layout.zoomed().is_some(),
-            speed: Speed::Standard,
-            enter: Enter::AtRest,
-        });
+        specs.push(ZoomFrame::spec(self.layout.zoomed()));
         // A slot follows the arrangement, zoom aside: a zoom lies over the
         // other slots and does not close them.
         specs.extend(self.layout.slots().into_iter().map(|slot| Spec {

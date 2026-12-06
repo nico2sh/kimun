@@ -90,7 +90,7 @@ use super::group_header::{GROUP_ID, group_element};
 use super::motion::{CellKey, FocusTarget, MotionKey, Siblings};
 use super::motion_box::{Clip, MotionBox as _};
 use super::view_menu::{SlotMenuEntry, SlotMenuItem};
-use super::zoom_motion::ZoomDraw;
+use super::zoom_frame::ZoomDraw;
 use super::{Workspace, route, slot_content_id, slot_gone_id, slot_id};
 use crate::shell_layout::{EDITOR_MIN_REMS, RAIL_REMS, SLOT_MIN_REMS};
 use crate::theme;
@@ -735,12 +735,7 @@ impl Workspace {
                 self.render_editor(self.drawn_tree_area(window), window, cx)
                     .into_any_element()
             });
-        let ZoomDraw::Moving {
-            leaf,
-            frame,
-            content,
-        } = draw
-        else {
+        let ZoomDraw::Moving { frame, .. } = draw else {
             return self.tree_frame().child(tree).into_any_element();
         };
         // A zoom moves (ADR-0060, amendment of 2026-12-06): the arrangement
@@ -755,7 +750,7 @@ impl Workspace {
             .covered_while(true);
         self.tree_frame()
             .child(under)
-            .children(self.render_zoom_layer(leaf, frame, content, window, rem, cx))
+            .children(self.render_zoom_layer(window, rem, cx))
             .into_any_element()
     }
 

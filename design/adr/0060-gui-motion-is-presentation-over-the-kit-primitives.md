@@ -221,3 +221,17 @@ at the exit.
 
 The fallback was not taken: the exit draws the arrangement with the current
 layout pass.
+
+### As built, 2026-12-06: one zoom module
+
+`gui/src/workspace/zoom_frame.rs` owns the life of the zoom key. It
+builds the key's spec, decides when the key snaps alone, and keeps the
+leaf that an exit moves. The presence store keeps no zoom policy: the zoom
+snapshot and the shown tab left it. `Workspace::motion_frame` asks the
+module once before the store samples and once after, and stores one
+`ZoomDraw` for the frame. The drawing code reads that value.
+
+A leaf change in the middle of a zoom motion now starts from the
+rectangle on screen, as item 4 asks. Before, the rectangle jumped for one
+frame to the new leaf's cell rule. The view in the rectangle changes to
+the new leaf at once, because a crossfade draws two views (decision 9).

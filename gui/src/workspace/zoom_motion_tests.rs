@@ -604,3 +604,47 @@ fn an_exit_runs_with_a_slot_that_opens(cx: &mut TestAppContext) {
         near(files.right() + gpui_kit::px(1.), editor.left()) || files.right() <= editor.left()
     );
 }
+
+/// A zoom on another leaf in the middle of an exit starts from the
+/// rectangle on screen, not from the new leaf's cell. The view in it
+/// changes at once, and it is drawn once (ADR-0060, amendment item 4).
+#[gpui_kit::test]
+fn a_leaf_change_mid_exit_starts_from_the_rectangle_on_screen(cx: &mut TestAppContext) {
+    let shell = four_sides(cx);
+    ws_update(cx, &shell, |w, window, cx| {
+        focus_side(Side::Left)(w, window, cx);
+    });
+    settle(cx, &shell);
+    ws_update(cx, &shell, |w, window, cx| w.toggle_zoom(window, cx));
+    settle(cx, &shell);
+    ws_update(cx, &shell, |w, window, cx| w.leave_zoom(window, cx));
+    frame(cx, &shell);
+    // An exit fades the content first: at 150 ms the rectangle shrinks.
+    wait(cx, 150);
+    frame(cx, &shell);
+    let before = bounds(cx, &shell, ZOOM_LAYER_ID).expect("the exit moves");
+    let (frame_value, _) = zoom_presence(cx, &shell);
+    assert!(
+        frame_value > 0.0 && frame_value < 1.0,
+        "in the frame stage: {frame_value}"
+    );
+    ws_update(cx, &shell, |w, window, cx| {
+        w.focus_panel(Panel::Editor, window, cx);
+        w.toggle_zoom(window, cx);
+    });
+    frame(cx, &shell);
+    assert_eq!(
+        cx.read(|cx| shell.workspace.read(cx).layout.zoomed()),
+        Some(Leaf::Editor)
+    );
+    let after = bounds(cx, &shell, ZOOM_LAYER_ID).expect("the enter moves");
+    assert!(same(after, before), "{after:?} after {before:?}");
+    assert_eq!(count(cx, &shell, "editor-panel"), 1, "the editor once");
+    settle(cx, &shell);
+    assert!(bounds(cx, &shell, ZOOM_LAYER_ID).is_none());
+    assert_eq!(zoom_presence(cx, &shell), (1.0, 1.0));
+    assert_eq!(
+        cx.read(|cx| shell.workspace.read(cx).layout.zoomed()),
+        Some(Leaf::Editor)
+    );
+}
