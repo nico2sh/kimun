@@ -600,7 +600,8 @@ impl NoteSession {
     /// it is clean, or an open is pending (the buffer may not match
     /// [`Self::path`] then).
     pub fn prepare_save<B: NoteBuffer>(&self, buf: Option<&B>) -> Option<SaveRequest> {
-        if self.pending_open.is_some() {
+        // No note open (see [`Self::close_note`]): there is nowhere to save.
+        if self.pending_open.is_some() || self.path.is_root_or_empty() {
             return None;
         }
         let buf = buf.filter(|b| b.is_dirty())?;
@@ -720,6 +721,20 @@ impl NoteSession {
         };
         let result = req.run().await;
         self.apply_flush(result, buf)
+    }
+
+    /// Close the open note without saving, after it was removed: the tick
+    /// stops, a background save is aborted, the buffer is emptied and clean,
+    /// and the session names no note (the vault root), so no later save can
+    /// write the removed path. The next open names a note again.
+    pub fn close_note<B: NoteBuffer>(&mut self, buf: Option<&mut B>) {
+        self.autosave.stop();
+        self.autosave_task.abort();
+        self.path = VaultPath::root();
+        if let Some(buf) = buf {
+            buf.set_text(String::new());
+            buf.mark_saved(String::new());
+        }
     }
 
     /// The session is ending (quit, screen switch): stop the tick, flush.

@@ -5,9 +5,11 @@
 //! through core, as the actor that [`ActionGroup::generated_by`] names.
 
 use kimun_core::nfs::VaultPath;
-use kimun_core::{NoteVault, RegroupFolder, RegroupParent, RegroupPlan, VaultAction};
+use kimun_core::{ActionTarget, NoteVault, UndoReport, VaultAction, Zone};
 
-use crate::agent::proposal::{Proposal, RegroupFolderWire, RegroupParentWire};
+use super::diff::DiffLine;
+use crate::agent::proposal::{Proposal, parse_note_path, to_vault_action, zone_hint};
+use crate::agent::run::{ActionOutcome, ActionResult};
 use crate::agent::text::plural;
 use crate::logic::sort::truncate_cells;
 
@@ -54,6 +56,32 @@ pub fn hidden_note(dropped: usize) -> String {
     }
 }
 
+/// The card lines after an undo: what came back, then one line for each
+/// note left alone with the reason, then a line when the group held an
+/// action that undo cannot reverse.
+pub fn undo_lines(report: &UndoReport) -> Vec<String> {
+    let mut lines = vec![format!(
+        "Undone: {} restored, {} removed",
+        plural(report.restored.len(), "note", "notes"),
+        report.removed.len()
+    )];
+    if !report.skipped.is_empty() {
+        lines.push(format!(
+            "{} left alone:",
+            plural(report.skipped.len(), "note was", "notes were")
+        ));
+        for (path, reason) in &report.skipped {
+            lines.push(format!("  {path}: {reason}"));
+        }
+    }
+    if report.partial {
+        lines.push(
+            "A stamp of the sources or a regroup in this group cannot be undone.".to_string(),
+        );
+    }
+    lines
+}
+
 /// The text a card row shows for an item: its label, and the state word after
 /// two spaces once there is one.
 fn row_text_of(label: &str, state: &ItemState) -> String {
@@ -65,8 +93,9 @@ fn row_text_of(label: &str, state: &ItemState) -> String {
     }
 }
 
-/// A step that only the frontend can run: it fetches a page or copies a note
-/// through the clip module and core, and no vault action stands for it.
+/// A step that only the frontend can run: it fetches a page, copies a note,
+/// or saves the text of a file through the clip module and core, and no
+/// vault action stands for it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClientStep {
     /// Save the page at `url` as a wiki source.
@@ -75,6 +104,15 @@ pub enum ClientStep {
     ClipNote { url: String, folder: VaultPath },
     /// Copy the note `from` into the sources folder.
     CopyToSources { from: VaultPath },
+    /// Save `text`, read from the file `name` outside the vault, as a wiki
+    /// source. `name` is the file name only, never its folder.
+    SaveFileSource { name: String, text: String },
+    /// Save `text`, read from the file `name`, as a plain note in `folder`.
+    SaveFileNote {
+        name: String,
+        text: String,
+        folder: VaultPath,
+    },
 }
 
 /// What one card item runs: a core action or a client step.
@@ -102,6 +140,9 @@ pub struct ItemDone {
     pub saved: Option<VaultPath>,
     /// The page was already saved: nothing was fetched.
     pub already: bool,
+    /// What a vault action changed, as core reports it. Empty for a client
+    /// step.
+    pub effect: kimun_core::ActionEffect,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -118,7 +159,57 @@ pub struct ActionItem {
     pub details: Vec<String>,
     /// Whether the card shows the details now.
     pub expanded: bool,
+    /// What the action changes, line by line. Filled by
+    /// [`super::diff::prepare_diffs`]; `None` for a client step or a regroup.
+    pub diff: Option<Vec<DiffLine>>,
+    /// The zone of the path the action writes. Filled by [`prepare_zones`];
+    /// `None` for a client step, a regroup, a stamp or a log entry, and when
+    /// the wiki declaration could not be read.
+    pub zone: Option<Zone>,
+    /// Where the Switch control moves the item. Only a create or an append
+    /// in a vault with a wiki, outside the sources folder, has one.
+    pub switch: Option<ZoneSwitch>,
+    /// The zone the model asked for on a create or an append.
+    /// [`prepare_zones`] moves the path there.
+    pub zone_hint: Option<Zone>,
+    /// A note made from the same source as this create, found by
+    /// [`prepare_duplicates`]. The card names it and offers
+    /// [`APPEND_INSTEAD`]; left alone, the create runs as proposed.
+    pub duplicate: Option<VaultPath>,
 }
+
+/// The other place a create or an append can write to, with its zone:
+/// the wiki folder, or the inbox of the user's notes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ZoneSwitch {
+    pub path: VaultPath,
+    pub zone: Zone,
+}
+
+/// The zone words a card row shows after its label: `in sources`, `in the
+/// wiki`, `in your notes`.
+pub fn zone_text(zone: Zone) -> String {
+    let article = if zone == Zone::Wiki { "the " } else { "" };
+    format!("in {article}{}", zone.label())
+}
+
+/// The words of the Switch control that moves an item into `zone`.
+fn switch_text_to(zone: Zone) -> &'static str {
+    match zone {
+        Zone::Wiki => "Move to the wiki",
+        _ => "Move to your notes",
+    }
+}
+
+/// The words of the control that turns a create into an append to the note
+/// made from the same source ([`ActionGroup::append_instead`]).
+pub const APPEND_INSTEAD: &str = "Append instead";
+
+/// The card hint for a group whose switchable items go both ways.
+pub const SWAP_HINT: &str = "Swap wiki and notes";
+
+/// The text a refused sources item shows: core never writes there.
+const SOURCES_REFUSED: &str = "the sources folder is read-only";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupState {
@@ -126,12 +217,75 @@ pub enum GroupState {
     Running,
     Finished,
     Dismissed,
+    /// The undo of the finished group runs.
+    Undoing,
+    /// The group was undone; `ActionGroup::undo_note` says what came back.
+    Undone,
 }
 
 impl ActionItem {
-    /// The card row text: the label, then the state word once the item has one.
+    /// Whether the card can open something under the row: a list or a diff.
+    pub fn has_fold(&self) -> bool {
+        !self.details.is_empty() || self.diff.as_ref().is_some_and(|d| !d.is_empty())
+    }
+
+    /// The card row text: the label, the zone words when the item has a
+    /// zone, then the state word once the item has one.
     pub fn row_text(&self) -> String {
-        row_text_of(&self.label, &self.state)
+        match self.zone {
+            Some(zone) => row_text_of(&format!("{}  {}", self.label, zone_text(zone)), &self.state),
+            None => row_text_of(&self.label, &self.state),
+        }
+    }
+
+    /// The card line that names the note made from the same source, `None`
+    /// when the item has none.
+    pub fn duplicate_text(&self) -> Option<String> {
+        self.duplicate
+            .as_ref()
+            .map(|path| format!("A note from this source exists: {}", path.to_bare_string()))
+    }
+
+    /// The words of the item's Append instead control, `None` when it has
+    /// no note from the same source or it failed.
+    pub fn append_instead_text(&self) -> Option<&'static str> {
+        (self.duplicate.is_some() && !self.is_failed()).then_some(APPEND_INSTEAD)
+    }
+
+    /// The words of the item's Switch control, `None` when it cannot switch.
+    pub fn switch_text(&self) -> Option<&'static str> {
+        self.switch.as_ref().map(|s| switch_text_to(s.zone))
+    }
+
+    /// Points the item at `to` when it writes the note `from`: its path (or
+    /// the destination of a rename), zone, label and diff change. A create
+    /// or an append gets `back` as its Switch; any other kind has none.
+    /// Returns whether the item wrote `from`.
+    fn follow_move(
+        &mut self,
+        from: &VaultPath,
+        to: &ZoneSwitch,
+        back: Option<&ZoneSwitch>,
+    ) -> bool {
+        let ItemAction::Vault(action) = &mut self.action else {
+            return false;
+        };
+        let Some(path) = action.target_note_mut().filter(|p| same_note(p, from)) else {
+            return false;
+        };
+        *path = to.path.clone();
+        self.zone = Some(to.zone);
+        self.switch = if matches!(
+            action,
+            VaultAction::CreateNote { .. } | VaultAction::AppendNote { .. }
+        ) {
+            back.cloned()
+        } else {
+            None
+        };
+        self.label = label(action);
+        self.diff = super::diff::moved_diff(action, self.zone, self.diff.take());
+        true
     }
 
     /// Whether the row shows in the error style: the item failed.
@@ -143,127 +297,41 @@ impl ActionItem {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActionGroup {
     pub items: Vec<ActionItem>,
-    /// Proposals not shown: the agent dropped them, or their path did not parse.
+    /// Proposals not shown: the agent dropped them (over the cap, beside an
+    /// ingest, or a create refused for want of a search), or, as a fallback,
+    /// the card could not convert them.
     pub dropped: usize,
     pub state: GroupState,
     /// The actor the confirmed actions run as. Core writes it into the
     /// `generated` stamp of each wiki page they change.
     pub generated_by: String,
+    /// Whether the card offers `Undo`: the group finished, it is the last
+    /// confirmed group, and the thread holds its record.
+    pub can_undo: bool,
+    /// What the undo did, line by line ([`undo_lines`]). Empty before.
+    pub undo_note: Vec<String>,
 }
 
-/// A note path from the model's raw string. `None` when the raw string is not
-/// usable: empty, or not valid on every supported filesystem (checked before
-/// `note_path_from`, which would silently repair it). A missing note extension
-/// is added.
-fn path(s: &str) -> Option<VaultPath> {
-    // The same checks as a folder: a path that climbs out of its folder is
-    // not a note the model may name.
-    folder_path(s)?;
-    let p = VaultPath::note_path_from(s);
-    p.ensure_note().is_ok().then_some(p)
-}
-
-/// The vault action a proposal asks for. `None` when a path does not parse
-/// or the proposal is no change to confirm.
-fn to_vault_action(p: Proposal) -> Option<VaultAction> {
-    Some(match p {
-        Proposal::CreateNote { path: p, text } => VaultAction::CreateNote {
-            path: path(&p)?,
-            text,
-        },
-        Proposal::AppendNote { path: p, text } => VaultAction::AppendNote {
-            path: path(&p)?,
-            text,
-        },
-        Proposal::RenameNote { from, to } => VaultAction::RenameNote {
-            from: path(&from)?,
-            to: path(&to)?,
-        },
-        Proposal::SetProperty {
-            path: p,
-            key,
-            value,
-        } => VaultAction::SetProperty {
-            path: path(&p)?,
-            key,
-            value,
-        },
-        Proposal::AddToList { path: p, key, item } => VaultAction::AddToList {
-            path: path(&p)?,
-            key,
-            item,
-        },
-        Proposal::RemoveProperty { path: p, key } => VaultAction::RemoveProperty {
-            path: path(&p)?,
-            key,
-        },
-        Proposal::ReviseNote { path: p, old, new } => {
-            // An empty `old` matches everywhere, so it is no edit to confirm.
-            if old.is_empty() {
-                return None;
-            }
-            VaultAction::ReviseNote {
-                path: path(&p)?,
-                old,
-                new,
-            }
-        }
-        Proposal::StampSources => VaultAction::StampSources,
-        Proposal::Regroup { folders, parent } => {
-            VaultAction::Regroup(regroup_plan(folders, parent)?)
-        }
-        Proposal::CiteSource { path: page, source } => VaultAction::CiteSource {
-            page: path(&page)?,
-            source: path(&source)?,
-        },
-        // An empty entry is no change to confirm, and core refuses it.
-        Proposal::AddLogEntry { text } => {
-            if text.trim().is_empty() {
-                return None;
-            }
-            VaultAction::AddLogEntry { text }
-        }
-    })
-}
-
-/// A folder path from the model's raw string: valid, not the root, and with no
-/// `..` in it. A note extension is not added.
-fn folder_path(s: &str) -> Option<VaultPath> {
-    if s.trim().is_empty() || !VaultPath::is_valid(s) {
-        return None;
+/// The note of an `ingest_note` proposal, with the same path checks as every
+/// other proposal ([`parse_note_path`]). `None` for any other kind, or a path
+/// that does not parse: the propose call refuses such a path, so that case
+/// is only a fallback.
+pub fn ingest_note_path(p: &Proposal) -> Option<VaultPath> {
+    match p {
+        Proposal::IngestNote { path } => parse_note_path(path).ok(),
+        _ => None,
     }
-    let p = VaultPath::new(s);
-    (!p.is_root_or_empty() && p.flatten() == p).then_some(p)
 }
 
-/// The plan of a regroup proposal. `None` when it has no folder or any path
-/// does not parse.
-fn regroup_plan(
-    folders: Vec<RegroupFolderWire>,
-    parent: Option<RegroupParentWire>,
-) -> Option<RegroupPlan> {
-    if folders.is_empty() {
-        return None;
-    }
-    let folders = folders
-        .into_iter()
-        .map(|f| {
-            Some(RegroupFolder {
-                folder: folder_path(&f.folder)?,
-                description: f.description,
-                pages: f.pages.iter().map(|p| path(p)).collect::<Option<_>>()?,
-            })
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let parent = match parent {
-        Some(p) => Some(RegroupParent {
-            group_page: path(&p.group_page)?,
-            description: p.description,
-        }),
-        None => None,
-    };
-    Some(RegroupPlan { folders, parent })
+/// Whether `action` deletes a note. A delete needs its own tick: its item
+/// starts unticked, even inside a group the user confirms (spec Q2).
+pub fn is_delete(action: &ItemAction) -> bool {
+    matches!(action, ItemAction::Vault(VaultAction::DeleteNote { .. }))
 }
+
+/// The card line under a group that holds a delete the user has not ticked.
+pub const DELETE_TICK_HINT: &str =
+    "A delete runs only if you tick it. Unticked deletes are skipped.";
 
 /// The label of a regroup once core has counted what it does.
 fn regroup_label(preview: &kimun_core::RegroupPreview) -> String {
@@ -294,6 +362,179 @@ pub async fn prepare_regroups(group: &mut ActionGroup, vault: &NoteVault) {
                 item.state = ItemState::Failed(e.to_string());
                 item.ticked = false;
             }
+        }
+    }
+}
+
+/// The path whose zone the card shows: the note the action names (core's
+/// [`ActionTarget::note`]), or the journal entry it writes. The log shows
+/// no zone, and a stamp or a regroup names no note.
+fn zone_path(action: &VaultAction, vault: &NoteVault) -> Option<VaultPath> {
+    match action.target() {
+        ActionTarget::Journal(date) => vault.journal_entry_path(date).ok().map(|(_, entry)| entry),
+        ActionTarget::WikiLog | ActionTarget::FoundAtRun => None,
+        named @ (ActionTarget::Note(_) | ActionTarget::Move { .. } | ActionTarget::Delete(_)) => {
+            named.note().cloned()
+        }
+    }
+}
+
+/// The note path an item's action names and writes ([`ActionTarget::note`]).
+/// `None` for a client step.
+fn written_note(action: &ItemAction) -> Option<&VaultPath> {
+    match action {
+        ItemAction::Vault(action) => action.target().note(),
+        ItemAction::Client(_) => None,
+    }
+}
+
+/// Whether two paths name the same note: by component after `.` and `..`
+/// are resolved, ignoring case and a leading separator.
+fn same_note(a: &VaultPath, b: &VaultPath) -> bool {
+    a.flatten().is_like(&b.flatten())
+}
+
+/// Where a note at `path` goes when it moves to `zone`: the same file name in
+/// the wiki folder, or in the inbox for the user's notes.
+pub fn moved_path(path: &VaultPath, zone: Zone, wiki: &VaultPath, inbox: &VaultPath) -> VaultPath {
+    let folder = if zone == Zone::Wiki { wiki } else { inbox };
+    folder.append(&path.tail(1))
+}
+
+/// Names, on each create from a source outside the wiki, a note of the
+/// user's made from the same source: one whose `source` property, or else
+/// `source_url` (a saved clip), is the create's source. A create from pasted
+/// text has no such note, and a note in the sources folder or the wiki is
+/// never offered. Runs after [`prepare_zones`]; a lookup that fails is
+/// logged and the item keeps no note, so the create runs as proposed.
+pub async fn prepare_duplicates(group: &mut ActionGroup, vault: &NoteVault) {
+    for item in &mut group.items {
+        let ItemAction::Vault(VaultAction::CreateNote {
+            source: Some(source),
+            ..
+        }) = &item.action
+        else {
+            continue;
+        };
+        if source.trim().eq_ignore_ascii_case("pasted")
+            || matches!(item.zone, Some(Zone::Wiki | Zone::Sources))
+        {
+            continue;
+        }
+        for key in [kimun_core::SOURCE_PROPERTY, kimun_core::SOURCE_URL] {
+            let found = match vault.note_by_text_property(key, source).await {
+                Ok(found) => found,
+                Err(e) => {
+                    log::warn!("Ask cannot look for a note from {source}: {e}");
+                    None
+                }
+            };
+            let Some(found) = found else { continue };
+            if matches!(vault.zone_of(&found).await, Ok(Zone::General)) {
+                item.duplicate = Some(found);
+                break;
+            }
+        }
+    }
+}
+
+/// Fills the zone of each vault item, and the Switch of each create and
+/// append in a vault with a wiki. A create whose model hint names the other
+/// zone moves there first, and every item on the same note moves with it,
+/// as with [`ActionGroup::switch_zone`]. An append is never moved by its own hint:
+/// its path names a note that may exist. A target in the sources folder
+/// fails at once and is unticked, because core refuses every write there.
+/// When the wiki declaration cannot be read, no item gets a zone and the
+/// error goes to the log: the card shows no zone words, and core's own
+/// checks still guard the run.
+pub async fn prepare_zones(group: &mut ActionGroup, vault: &NoteVault) {
+    let wiki = match vault.wiki_declaration().await {
+        Ok(declaration) => declaration.map(|d| d.wiki_path()),
+        Err(e) => {
+            log::warn!("Ask cannot read the wiki declaration for the card zones: {e}");
+            return;
+        }
+    };
+    let inbox = vault.inbox_path().clone();
+    for item in &mut group.items {
+        let ItemAction::Vault(action) = &item.action else {
+            continue;
+        };
+        let Some(target) = zone_path(action, vault) else {
+            continue;
+        };
+        let zone = match vault.zone_of(&target).await {
+            Ok(zone) => zone,
+            Err(e) => {
+                log::warn!("Ask cannot tell the zone of {target}: {e}");
+                continue;
+            }
+        };
+        item.zone = Some(zone);
+        if zone == Zone::Sources {
+            item.state = ItemState::Failed(SOURCES_REFUSED.to_string());
+            item.ticked = false;
+            continue;
+        }
+        let switchable = matches!(
+            action,
+            VaultAction::CreateNote { .. } | VaultAction::AppendNote { .. }
+        );
+        let Some(wiki) = wiki.as_ref().filter(|_| switchable) else {
+            continue;
+        };
+        item.switch = other_place(vault, &target, zone, wiki, &inbox).await;
+    }
+    // The hints, once every item has its zone. A create moved here takes the
+    // items on its note along.
+    let Some(wiki) = wiki.as_ref() else {
+        return;
+    };
+    for index in 0..group.items.len() {
+        let item = &group.items[index];
+        let Some(place) = item
+            .switch
+            .clone()
+            .filter(|place| item.zone_hint == Some(place.zone))
+        else {
+            continue;
+        };
+        if !matches!(
+            item.action,
+            ItemAction::Vault(VaultAction::CreateNote { .. })
+        ) {
+            continue;
+        }
+        // The way back goes to the inbox or the wiki folder, not to the
+        // path the model wrote, like every other switch.
+        let back = other_place(vault, &place.path, place.zone, wiki, &inbox).await;
+        group.move_note(index, &place, back.as_ref());
+    }
+}
+
+/// The other place of a create or an append at `target` in `zone`: the wiki
+/// folder for the user's notes, the inbox for the wiki. `None` when the move
+/// would not land in the other zone: a wiki at the vault root, for one, has
+/// no place outside it.
+async fn other_place(
+    vault: &NoteVault,
+    target: &VaultPath,
+    zone: Zone,
+    wiki: &VaultPath,
+    inbox: &VaultPath,
+) -> Option<ZoneSwitch> {
+    let other = if zone == Zone::Wiki {
+        Zone::General
+    } else {
+        Zone::Wiki
+    };
+    let path = moved_path(target, other, wiki, inbox);
+    match vault.zone_of(&path).await {
+        Ok(landed) if landed == other => Some(ZoneSwitch { path, zone: landed }),
+        Ok(_) => None,
+        Err(e) => {
+            log::warn!("Ask cannot tell the zone of {path}: {e}");
+            None
         }
     }
 }
@@ -386,7 +627,7 @@ fn one_line(value: &str) -> String {
 
 fn label(action: &VaultAction) -> String {
     match action {
-        VaultAction::CreateNote { path, text } => {
+        VaultAction::CreateNote { path, text, .. } => {
             format!("Create {}: {}", path.to_bare_string(), preview(text))
         }
         VaultAction::AppendNote { path, text } => {
@@ -440,6 +681,18 @@ fn label(action: &VaultAction) -> String {
             )
         }
         VaultAction::AddLogEntry { text } => format!("Add to the log: {}", one_line(text)),
+        VaultAction::OverwriteNote { path, text, .. } => {
+            format!(
+                "Replace all of {} with: {}",
+                path.to_bare_string(),
+                preview(text)
+            )
+        }
+        VaultAction::DeleteNote { path, .. } => format!("Delete {}", path.to_bare_string()),
+        VaultAction::JournalAppend { date, text } => match date {
+            Some(date) => format!("Add to the journal of {date}: {}", preview(text)),
+            None => format!("Add to today's journal: {}", preview(text)),
+        },
     }
 }
 
@@ -449,15 +702,53 @@ impl ActionGroup {
         self.state == GroupState::Open
     }
 
-    /// Whether the group's job is running.
+    /// Whether the group's job, or its undo, is running.
     pub fn is_running(&self) -> bool {
-        self.state == GroupState::Running
+        matches!(self.state, GroupState::Running | GroupState::Undoing)
+    }
+
+    /// Starts the undo: the group becomes `Undoing` and the `Undo` chip goes.
+    /// Returns `false`, changing nothing, unless the group finished and
+    /// offers `Undo`, so a double press undoes once.
+    pub fn begin_undo(&mut self) -> bool {
+        if self.state != GroupState::Finished || !self.can_undo {
+            return false;
+        }
+        self.state = GroupState::Undoing;
+        self.can_undo = false;
+        true
+    }
+
+    /// Records the outcome of the undo. A report makes the group `Undone`. A
+    /// failure puts it back to `Finished`, with the message, and no `Undo`:
+    /// the record is spent. Ignored unless the group is `Undoing`.
+    pub fn finish_undo(&mut self, result: &Result<UndoReport, String>) {
+        if self.state != GroupState::Undoing {
+            return;
+        }
+        match result {
+            Ok(report) => {
+                self.state = GroupState::Undone;
+                self.undo_note = undo_lines(report);
+            }
+            Err(e) => {
+                self.state = GroupState::Finished;
+                self.undo_note = vec![format!("Undo failed: {e}")];
+            }
+        }
     }
 
     /// The number key of row `index` (0-based): shown only while the group is
     /// open and for the first nine rows.
     pub fn key_hint(&self, index: usize) -> Option<usize> {
         (self.is_open() && index < 9).then_some(index + 1)
+    }
+
+    /// [`DELETE_TICK_HINT`] while the group is open and holds a delete the
+    /// user has not ticked, so the card says why that row will not run.
+    pub fn delete_hint(&self) -> Option<&'static str> {
+        (self.is_open() && self.items.iter().any(|i| !i.ticked && is_delete(&i.action)))
+            .then_some(DELETE_TICK_HINT)
     }
 
     /// Whether the card offers only `Dismiss`: it is open and no item is left to
@@ -473,9 +764,12 @@ impl ActionGroup {
         Self::from_agent_proposals(p, dropped, agent_actor("test-model"))
     }
 
-    /// Builds the group from the proposals, run as `generated_by`. A
-    /// proposal whose path does not parse is dropped and counted. `dropped`
-    /// is `model_dropped` (what the agent dropped before) plus that count. Returns `None` only when no item
+    /// Builds the group from the proposals, run as `generated_by`, each
+    /// converted with [`to_vault_action`], the same parse the propose call
+    /// checks with. A proposal it rejects never passed that call, so the
+    /// case is a bug: as a fallback the proposal is logged, dropped and
+    /// counted. `dropped` is `model_dropped` (what the agent dropped before)
+    /// plus that count. Returns `None` only when no item
     /// is left and `dropped` is 0. With no item but `dropped > 0` the group
     /// has empty `items`, so the card can still say that N items were hidden.
     pub fn from_agent_proposals(
@@ -486,15 +780,37 @@ impl ActionGroup {
         let total = p.len();
         let items: Vec<ActionItem> = p
             .into_iter()
-            .filter_map(to_vault_action)
-            .map(|action| ActionItem {
+            .filter_map(|p| {
+                let hint = match &p {
+                    Proposal::CreateNote { zone, .. } | Proposal::AppendNote { zone, .. } => {
+                        zone_hint(zone.as_deref())
+                    }
+                    _ => None,
+                };
+                match to_vault_action(p) {
+                    Ok(action) => Some((action, hint)),
+                    Err(reason) => {
+                        log::warn!(
+                            "Ask card skipped a proposal the propose call let through: {reason}"
+                        );
+                        None
+                    }
+                }
+            })
+            .map(|(action, zone_hint)| ActionItem {
                 label: label(&action),
+                // A delete needs its own tick: it starts unticked.
+                ticked: !matches!(action, VaultAction::DeleteNote { .. }),
                 action: ItemAction::Vault(action),
-                ticked: true,
                 state: ItemState::Pending,
                 saved: None,
                 details: Vec::new(),
                 expanded: false,
+                diff: None,
+                zone: None,
+                switch: None,
+                zone_hint,
+                duplicate: None,
             })
             .collect();
         let dropped = model_dropped + (total - items.len());
@@ -506,6 +822,8 @@ impl ActionGroup {
             dropped,
             state: GroupState::Open,
             generated_by,
+            can_undo: false,
+            undo_note: Vec::new(),
         })
     }
 
@@ -520,10 +838,17 @@ impl ActionGroup {
                 saved: None,
                 details: Vec::new(),
                 expanded: false,
+                diff: None,
+                zone: None,
+                switch: None,
+                zone_hint: None,
+                duplicate: None,
             }],
             dropped: 0,
             state: GroupState::Open,
             generated_by: APP_ACTOR.to_string(),
+            can_undo: false,
+            undo_note: Vec::new(),
         }
     }
 
@@ -541,13 +866,127 @@ impl ActionGroup {
         }
     }
 
-    /// Whether an item has a list to show.
+    /// Moves item `index` between the wiki and the user's notes. Returns
+    /// `false`, changing nothing, unless the group is open and the item can
+    /// switch and did not fail.
+    pub fn switch_zone(&mut self, index: usize) -> bool {
+        if self.state != GroupState::Open {
+            return false;
+        }
+        let Some(item) = self.items.get(index).filter(|i| !i.is_failed()) else {
+            return false;
+        };
+        let (Some(to), Some(zone)) = (item.switch.clone(), item.zone) else {
+            return false;
+        };
+        let Some(from) = written_note(&item.action).cloned() else {
+            return false;
+        };
+        self.move_note(index, &to, Some(&ZoneSwitch { path: from, zone }));
+        true
+    }
+
+    /// Turns item `index`, a create with a note from the same source, into
+    /// an append of its text (below any properties block) to that note.
+    /// Every item of the group that writes the new note follows it to the
+    /// old one, as with a switch. Returns `false`, changing nothing, unless
+    /// the group is open and the item has such a note and did not fail.
+    pub fn append_instead(&mut self, index: usize) -> bool {
+        if self.state != GroupState::Open {
+            return false;
+        }
+        let Some(item) = self.items.get(index).filter(|i| !i.is_failed()) else {
+            return false;
+        };
+        let (Some(to), ItemAction::Vault(VaultAction::CreateNote { text, .. })) =
+            (item.duplicate.clone(), &item.action)
+        else {
+            return false;
+        };
+        let text = kimun_core::note::text_below_frontmatter(text).to_string();
+        let zone = item.zone.unwrap_or(Zone::General);
+        self.move_note(index, &ZoneSwitch { path: to, zone }, None);
+        let item = &mut self.items[index];
+        let ItemAction::Vault(VaultAction::CreateNote { path, .. }) = &item.action else {
+            return false;
+        };
+        let action = VaultAction::AppendNote {
+            path: path.clone(),
+            text,
+        };
+        item.label = label(&action);
+        item.diff = super::diff::moved_diff(&action, item.zone, None);
+        item.action = ItemAction::Vault(action);
+        item.duplicate = None;
+        item.switch = None;
+        true
+    }
+
+    /// Moves the note that item `index` writes to `to`: every item of the
+    /// group that writes the same note follows, so a create keeps its
+    /// appends, properties and cites, and a rename into that note keeps its
+    /// destination. Each create and append on it gets `back` as its Switch.
+    /// One path for the Switch control, `w` and a model hint.
+    fn move_note(&mut self, index: usize, to: &ZoneSwitch, back: Option<&ZoneSwitch>) {
+        let Some(from) = self
+            .items
+            .get(index)
+            .and_then(|item| written_note(&item.action).cloned())
+        else {
+            return;
+        };
+        for item in &mut self.items {
+            item.follow_move(&from, to, back);
+        }
+    }
+
+    /// Moves every note that can switch, as `w` does on the card. A note
+    /// that several items write moves once.
+    pub fn switch_all(&mut self) {
+        let mut landed: Vec<VaultPath> = Vec::new();
+        for index in 0..self.items.len() {
+            let item = &self.items[index];
+            let Some(here) = written_note(&item.action).cloned() else {
+                continue;
+            };
+            if landed.iter().any(|p| same_note(p, &here)) {
+                continue;
+            }
+            let to = item.switch.as_ref().map(|s| s.path.clone());
+            if self.switch_zone(index)
+                && let Some(to) = to
+            {
+                landed.push(to);
+            }
+        }
+    }
+
+    /// The card hint of `w` while the group is open and an item can switch:
+    /// the way every such item goes, or [`SWAP_HINT`] when they go both ways.
+    pub fn switch_hint(&self) -> Option<&'static str> {
+        if !self.is_open() {
+            return None;
+        }
+        let mut ways = self
+            .items
+            .iter()
+            .filter(|i| !i.is_failed())
+            .filter_map(ActionItem::switch_text);
+        let first = ways.next()?;
+        Some(if ways.all(|w| w == first) {
+            first
+        } else {
+            SWAP_HINT
+        })
+    }
+
+    /// Whether an item has a list or a diff to show.
     pub fn has_details(&self) -> bool {
-        self.items.iter().any(|i| !i.details.is_empty())
+        self.items.iter().any(ActionItem::has_fold)
     }
 
     /// Whether `d` can open or close the lists: the card is on screen (not
-    /// dismissed) and an item has a list. It also holds after a confirm, when
+    /// dismissed) and an item has a list or a diff. It also holds after a confirm, when
     /// a long list may be open.
     pub fn can_toggle_details(&self) -> bool {
         self.state != GroupState::Dismissed && self.has_details()
@@ -559,9 +998,9 @@ impl ActionGroup {
         let all_open = self
             .items
             .iter()
-            .filter(|i| !i.details.is_empty())
+            .filter(|i| i.has_fold())
             .all(|i| i.expanded);
-        for item in self.items.iter_mut().filter(|i| !i.details.is_empty()) {
+        for item in self.items.iter_mut().filter(|i| i.has_fold()) {
             item.expanded = !all_open;
         }
     }
@@ -570,7 +1009,7 @@ impl ActionGroup {
     /// with no details or an index out of range.
     pub fn toggle_details(&mut self, index: usize) {
         if let Some(item) = self.items.get_mut(index)
-            && !item.details.is_empty()
+            && item.has_fold()
         {
             item.expanded = !item.expanded;
         }
@@ -603,6 +1042,26 @@ impl ActionGroup {
                 .map(|(n, i)| (n, i.action.clone()))
                 .collect(),
         )
+    }
+
+    /// What happened to each item, for the continuation turn after a
+    /// confirmed group (`AskInput::prior_results`): the card label and the
+    /// outcome. An item the user unticked did not run, whatever it showed
+    /// before the confirm.
+    pub fn results(&self) -> Vec<ActionResult> {
+        self.items
+            .iter()
+            .map(|item| ActionResult {
+                label: item.label.clone(),
+                outcome: match &item.state {
+                    _ if !item.ticked => ActionOutcome::NotRun,
+                    ItemState::Done => ActionOutcome::Done,
+                    ItemState::DoneAlready => ActionOutcome::DoneAlready,
+                    ItemState::Failed(message) => ActionOutcome::Failed(message.clone()),
+                    ItemState::Pending | ItemState::NotRun => ActionOutcome::NotRun,
+                },
+            })
+            .collect()
     }
 
     /// Records the results, in order. The first failure marks every later
@@ -649,11 +1108,15 @@ impl ActionGroup {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::proposal::{RegroupFolderWire, RegroupParentWire};
 
     fn create(path: &str) -> Proposal {
         Proposal::CreateNote {
             path: path.into(),
             text: "t".into(),
+            zone: None,
+            source: None,
+            checked_for_duplicates: false,
         }
     }
 
@@ -712,6 +1175,370 @@ mod tests {
             "the moves, then the summary of the new group page"
         );
         assert!(!g.items[0].is_failed());
+    }
+
+    /// A vault with the default wiki: pages in `/wiki`, sources in
+    /// `/wiki/sources`.
+    async fn wiki_vault() -> std::sync::Arc<NoteVault> {
+        let vault = crate::test_support::temp_vault("ask_zone").await;
+        vault
+            .wiki_init(kimun_core::WikiInitOptions::default())
+            .await
+            .unwrap();
+        vault
+    }
+
+    fn create_in(path: &str, zone: Option<&str>) -> Proposal {
+        Proposal::CreateNote {
+            path: path.into(),
+            text: "t".into(),
+            zone: zone.map(str::to_string),
+            source: None,
+            checked_for_duplicates: false,
+        }
+    }
+
+    fn written_path(item: &ActionItem) -> VaultPath {
+        match &item.action {
+            ItemAction::Vault(
+                VaultAction::CreateNote { path, .. } | VaultAction::AppendNote { path, .. },
+            ) => path.clone(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn item_names_the_zone_of_its_target() {
+        let vault = wiki_vault().await;
+        let mut g = ActionGroup::from_proposals(
+            vec![
+                create_in("/wiki/bees", None),
+                create_in("/ideas/hives", None),
+                create_in("/wiki/sources/raw", None),
+                Proposal::RenameNote {
+                    from: "/ideas/a".into(),
+                    to: "/wiki/a".into(),
+                },
+                Proposal::AddLogEntry { text: "x".into() },
+            ],
+            0,
+        )
+        .unwrap();
+        prepare_zones(&mut g, &vault).await;
+        let zones: Vec<Option<Zone>> = g.items.iter().map(|i| i.zone).collect();
+        assert_eq!(
+            zones,
+            [
+                Some(Zone::Wiki),
+                Some(Zone::General),
+                Some(Zone::Sources),
+                Some(Zone::Wiki),
+                None
+            ],
+            "a rename names the zone of where it goes; a log entry has none"
+        );
+        assert!(g.items[0].row_text().ends_with("  in the wiki"));
+        assert!(g.items[1].row_text().ends_with("  in your notes"));
+        // A target in the sources folder can never run: it shows as refused.
+        assert!(g.items[2].is_failed());
+        assert!(!g.items[2].ticked);
+        assert!(
+            g.items[2].row_text().contains("in sources"),
+            "{}",
+            g.items[2].row_text()
+        );
+        assert_eq!(g.items[4].row_text(), "Add to the log: x");
+    }
+
+    #[tokio::test]
+    async fn a_broken_wiki_declaration_leaves_every_item_without_a_zone() {
+        let vault = wiki_vault().await;
+        let file = vault
+            .workspace_path()
+            .clone()
+            .into_path_buf()
+            .join(".kimun/wiki.toml");
+        std::fs::write(file, "not [valid").unwrap();
+        let mut g = ActionGroup::from_proposals(
+            vec![
+                create_in("/wiki/bees", Some("general")),
+                create_in("/ideas/x", None),
+            ],
+            0,
+        )
+        .unwrap();
+        prepare_zones(&mut g, &vault).await;
+        for item in &g.items {
+            assert_eq!(item.zone, None, "never General on an error");
+            assert!(item.switch.is_none());
+            assert!(!item.row_text().contains(" in "), "{}", item.row_text());
+        }
+        assert_eq!(
+            written_path(&g.items[0]),
+            VaultPath::note_path_from("/wiki/bees")
+        );
+    }
+
+    #[tokio::test]
+    async fn without_a_wiki_every_item_is_in_your_notes_and_none_can_switch() {
+        let vault = crate::test_support::temp_vault("ask_zone").await;
+        let mut g =
+            ActionGroup::from_proposals(vec![create_in("/wiki/bees", Some("wiki"))], 0).unwrap();
+        prepare_zones(&mut g, &vault).await;
+        assert_eq!(g.items[0].zone, Some(Zone::General));
+        assert!(g.items[0].switch.is_none());
+        assert_eq!(
+            written_path(&g.items[0]),
+            VaultPath::note_path_from("/wiki/bees"),
+            "the hint does nothing without a wiki"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_create_hint_for_the_wiki_moves_the_path_into_the_wiki_folder() {
+        let vault = wiki_vault().await;
+        let mut g = ActionGroup::from_proposals(
+            vec![
+                create_in("/ideas/bees", Some("wiki")),
+                create_in("/ideas/wasps", Some("attic")),
+                create_in("/wiki/ants", Some("wiki")),
+                create_in("/wiki/moths", Some("general")),
+            ],
+            0,
+        )
+        .unwrap();
+        prepare_zones(&mut g, &vault).await;
+        let paths: Vec<VaultPath> = g.items.iter().map(written_path).collect();
+        let inbox = vault.inbox_path().clone();
+        assert_eq!(
+            paths,
+            [
+                VaultPath::note_path_from("/wiki/bees"),
+                VaultPath::note_path_from("/ideas/wasps"),
+                VaultPath::note_path_from("/wiki/ants"),
+                inbox.append(&VaultPath::note_path_from("moths")),
+            ],
+            "wiki moves in, an unknown hint is ignored, a path already there stays, general moves to the inbox"
+        );
+        assert_eq!(g.items[0].zone, Some(Zone::Wiki));
+        assert_eq!(
+            g.items[0].label,
+            format!("Create {}: \"t\"", paths[0].to_bare_string())
+        );
+        assert_eq!(
+            g.items[0].switch.as_ref().map(|s| s.path.clone()),
+            Some(inbox.append(&VaultPath::note_path_from("bees"))),
+            "the way back is the inbox, like any switch out of the wiki"
+        );
+        assert_eq!(g.items[3].zone, Some(Zone::General));
+    }
+
+    #[tokio::test]
+    async fn switching_the_zone_of_a_create_rewrites_its_path() {
+        let vault = wiki_vault().await;
+        let mut g = ActionGroup::from_proposals(
+            vec![
+                create_in("/wiki/bees", None),
+                Proposal::AppendNote {
+                    path: "/ideas/hives".into(),
+                    text: "t".into(),
+                    zone: None,
+                },
+                Proposal::SetProperty {
+                    path: "/wiki/bees".into(),
+                    key: "k".into(),
+                    value: "v".into(),
+                },
+            ],
+            0,
+        )
+        .unwrap();
+        prepare_zones(&mut g, &vault).await;
+        let inbox_bees = vault
+            .inbox_path()
+            .append(&VaultPath::note_path_from("bees"));
+        assert_eq!(g.items[0].switch_text(), Some("Move to your notes"));
+        assert!(g.switch_zone(0));
+        assert_eq!(written_path(&g.items[0]), inbox_bees);
+        assert_eq!(g.items[0].zone, Some(Zone::General));
+        assert_eq!(
+            g.items[0].label,
+            format!("Create {}: \"t\"", inbox_bees.to_bare_string())
+        );
+        assert_eq!(g.items[0].switch_text(), Some("Move to the wiki"));
+        // And back.
+        assert!(g.switch_zone(0));
+        assert_eq!(
+            written_path(&g.items[0]),
+            VaultPath::note_path_from("/wiki/bees")
+        );
+        assert_eq!(g.items[0].zone, Some(Zone::Wiki));
+        // An append switches the other way.
+        assert!(g.switch_zone(1));
+        assert_eq!(
+            written_path(&g.items[1]),
+            VaultPath::note_path_from("/wiki/hives")
+        );
+        // Only a create or an append can switch.
+        assert!(g.items[2].switch.is_none());
+        assert!(!g.switch_zone(2));
+        // Not once the group left the open state.
+        g.begin().unwrap();
+        assert!(!g.switch_zone(0));
+    }
+
+    fn append_to(path: &str, text: &str, zone: Option<&str>) -> Proposal {
+        Proposal::AppendNote {
+            path: path.into(),
+            text: text.into(),
+            zone: zone.map(str::to_string),
+        }
+    }
+
+    #[tokio::test]
+    async fn switching_a_create_takes_its_append_along_and_the_run_makes_one_note() {
+        let vault = wiki_vault().await;
+        let proposals = || {
+            vec![
+                Proposal::CreateNote {
+                    path: "/wiki/x".into(),
+                    text: "first".into(),
+                    zone: None,
+                    source: None,
+                    checked_for_duplicates: false,
+                },
+                append_to("/wiki/x", "second", None),
+            ]
+        };
+        let inbox_x = vault.inbox_path().append(&VaultPath::note_path_from("x"));
+        // `w` moves the note once, not there and back.
+        let mut g = ActionGroup::from_proposals(proposals(), 0).unwrap();
+        prepare_zones(&mut g, &vault).await;
+        g.switch_all();
+        assert_eq!(written_path(&g.items[0]), inbox_x);
+        assert_eq!(written_path(&g.items[1]), inbox_x);
+        // The Switch control on the create alone moves both.
+        let mut g = ActionGroup::from_proposals(proposals(), 0).unwrap();
+        prepare_zones(&mut g, &vault).await;
+        assert!(g.switch_zone(0));
+        for item in &g.items {
+            assert_eq!(written_path(item), inbox_x);
+            assert_eq!(item.zone, Some(Zone::General));
+            assert_eq!(item.switch_text(), Some("Move to the wiki"));
+        }
+        assert!(g.items[1].label.contains(&inbox_x.to_bare_string()));
+        let items = g.begin().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        crate::ask::jobs::run_actions(vault.clone(), 1, items, g.generated_by.clone(), tx).await;
+        let Some(crate::logic::message::AppMessage::Ask(
+            crate::logic::message::AskData::ActionsDone { results, .. },
+        )) = rx.recv().await
+        else {
+            panic!("expected ActionsDone");
+        };
+        assert!(results.iter().all(|(_, r)| r.is_ok()), "{results:?}");
+        let text = vault.get_note_text(&inbox_x).await.unwrap();
+        assert!(text.contains("first") && text.contains("second"), "{text}");
+        assert!(
+            vault
+                .get_note_text(&VaultPath::note_path_from("/wiki/x"))
+                .await
+                .is_err(),
+            "no second note in the wiki"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_wiki_hint_on_a_create_takes_every_item_on_that_note_along() {
+        let vault = wiki_vault().await;
+        let mut g = ActionGroup::from_proposals(
+            vec![
+                create_in("/ideas/x", Some("wiki")),
+                Proposal::AddToList {
+                    path: "/ideas/x".into(),
+                    key: "tags".into(),
+                    item: "bees".into(),
+                },
+                Proposal::RenameNote {
+                    from: "/ideas/old".into(),
+                    to: "/ideas/x".into(),
+                },
+                create_in("/ideas/other", None),
+            ],
+            0,
+        )
+        .unwrap();
+        prepare_zones(&mut g, &vault).await;
+        let wiki_x = VaultPath::note_path_from("/wiki/x");
+        assert_eq!(written_path(&g.items[0]), wiki_x);
+        let ItemAction::Vault(VaultAction::AddToList { path, .. }) = &g.items[1].action else {
+            panic!()
+        };
+        assert_eq!(path, &wiki_x);
+        let ItemAction::Vault(VaultAction::RenameNote { from, to }) = &g.items[2].action else {
+            panic!()
+        };
+        assert_eq!(
+            (from, to),
+            (&VaultPath::note_path_from("/ideas/old"), &wiki_x),
+            "a rename into the note moves its destination"
+        );
+        for item in &g.items[..3] {
+            assert_eq!(item.zone, Some(Zone::Wiki), "{}", item.label);
+        }
+        assert!(
+            g.items[1].switch.is_none(),
+            "only a create or an append can switch"
+        );
+        assert!(g.items[1].label.ends_with(&wiki_x.to_bare_string()));
+        assert_eq!(
+            written_path(&g.items[3]),
+            VaultPath::note_path_from("/ideas/other"),
+            "another note stays"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_hint_never_moves_an_append_on_its_own() {
+        let vault = wiki_vault().await;
+        let mut g =
+            ActionGroup::from_proposals(vec![append_to("/ideas/journal", "more", Some("wiki"))], 0)
+                .unwrap();
+        prepare_zones(&mut g, &vault).await;
+        assert_eq!(
+            written_path(&g.items[0]),
+            VaultPath::note_path_from("/ideas/journal")
+        );
+        assert_eq!(g.items[0].zone, Some(Zone::General));
+        assert_eq!(
+            g.items[0].switch_text(),
+            Some("Move to the wiki"),
+            "the user can still move it"
+        );
+    }
+
+    #[tokio::test]
+    async fn switch_hint_names_the_way_every_switchable_item_goes() {
+        let vault = wiki_vault().await;
+        let mut g = ActionGroup::from_proposals(
+            vec![create_in("/wiki/a", None), create_in("/wiki/b", None)],
+            0,
+        )
+        .unwrap();
+        assert_eq!(g.switch_hint(), None, "nothing to switch before the zones");
+        prepare_zones(&mut g, &vault).await;
+        assert_eq!(g.switch_hint(), Some("Move to your notes"));
+        g.switch_zone(0);
+        assert_eq!(g.switch_hint(), Some("Swap wiki and notes"));
+        g.switch_all();
+        assert_eq!(
+            written_path(&g.items[0]),
+            VaultPath::note_path_from("/wiki/a")
+        );
+        assert_eq!(
+            written_path(&g.items[1]),
+            vault.inbox_path().append(&VaultPath::note_path_from("b"))
+        );
     }
 
     #[tokio::test]
@@ -863,6 +1690,7 @@ mod tests {
         let VaultAction::AppendNote { path, .. } = only(Proposal::AppendNote {
             path: "projects/todo".into(),
             text: "t".into(),
+            zone: None,
         }) else {
             panic!()
         };
@@ -929,6 +1757,9 @@ mod tests {
         let l = label_of(Proposal::CreateNote {
             path: "notes/idea".into(),
             text: "Buy milk".into(),
+            zone: None,
+            source: None,
+            checked_for_duplicates: false,
         });
         assert_eq!(l, format!("Create {}: \"Buy milk\"", bare("notes/idea")));
     }
@@ -939,6 +1770,7 @@ mod tests {
         let l = label_of(Proposal::AppendNote {
             path: "log".into(),
             text: text.clone(),
+            zone: None,
         });
         let head = format!("Append to {}: \"", bare("log"));
         assert!(l.starts_with(&head), "{l}");
@@ -956,6 +1788,9 @@ mod tests {
         let l = label_of(Proposal::CreateNote {
             path: "n".into(),
             text: "\nFirst line\nSecond line".into(),
+            zone: None,
+            source: None,
+            checked_for_duplicates: false,
         });
         assert!(!l.contains('\n'), "{l}");
         assert_eq!(
@@ -970,6 +1805,7 @@ mod tests {
         let l = label_of(Proposal::AppendNote {
             path: "n".into(),
             text,
+            zone: None,
         });
         assert!(l.ends_with("\" (80 characters)"), "{l}");
         assert!(l.contains('…'), "{l}");
@@ -1071,6 +1907,80 @@ mod tests {
         assert_eq!(run.iter().map(|(i, _)| *i).collect::<Vec<_>>(), vec![0, 2]);
         assert_eq!(g.state, GroupState::Running);
         assert!(g.begin().is_none());
+    }
+
+    const HASH: &str = "0123456789abcdef";
+
+    #[test]
+    fn a_delete_starts_unticked_and_begin_skips_it_until_it_is_ticked() {
+        let delete = Proposal::DeleteNote {
+            path: "old".into(),
+            expected_hash: HASH.into(),
+        };
+        let mut g = ActionGroup::from_proposals(vec![create("a"), delete.clone()], 0).unwrap();
+        assert!(g.items[0].ticked);
+        assert!(!g.items[1].ticked, "a delete needs its own tick");
+        assert_eq!(g.items[1].label, "Delete old");
+        assert_eq!(g.delete_hint(), Some(DELETE_TICK_HINT));
+        let run = g.clone().begin().unwrap();
+        assert_eq!(run.len(), 1, "the unticked delete is skipped");
+        assert_eq!(run[0].0, 0);
+
+        g.toggle(1);
+        assert_eq!(g.delete_hint(), None);
+        let run = g.begin().unwrap();
+        assert_eq!(run.len(), 2);
+        assert!(is_delete(&run[1].1));
+
+        // A group of one unticked delete has nothing to confirm yet.
+        let mut alone = ActionGroup::from_proposals(vec![delete], 0).unwrap();
+        assert!(alone.begin().is_none());
+        assert!(alone.is_open());
+    }
+
+    #[test]
+    fn overwrite_and_journal_items_read_in_plain_words() {
+        let g = ActionGroup::from_proposals(
+            vec![
+                Proposal::OverwriteNote {
+                    path: "n".into(),
+                    text: "New text".into(),
+                    expected_hash: HASH.into(),
+                },
+                Proposal::JournalAppend {
+                    date: None,
+                    text: "Met Ana".into(),
+                },
+                Proposal::JournalAppend {
+                    date: Some("2026-12-01".into()),
+                    text: "Ran".into(),
+                },
+                // Empty texts are no change to confirm.
+                Proposal::OverwriteNote {
+                    path: "n".into(),
+                    text: " ".into(),
+                    expected_hash: HASH.into(),
+                },
+                Proposal::JournalAppend {
+                    date: None,
+                    text: String::new(),
+                },
+            ],
+            0,
+        )
+        .unwrap();
+        let labels: Vec<&str> = g.items.iter().map(|i| i.label.as_str()).collect();
+        assert_eq!(
+            labels,
+            [
+                "Replace all of n with: \"New text\"",
+                "Add to today's journal: \"Met Ana\"",
+                "Add to the journal of 2026-12-01: \"Ran\"",
+            ]
+        );
+        assert!(g.items.iter().all(|i| i.ticked));
+        assert_eq!(g.dropped, 2);
+        assert_eq!(g.delete_hint(), None);
     }
 
     #[test]
@@ -1359,9 +2269,129 @@ mod tests {
         let done = ItemDone {
             saved: Some(note("sources/a")),
             already: true,
+            ..Default::default()
         };
         g.finish(vec![(0, Ok(done))]);
         assert_eq!(g.items[0].state, ItemState::DoneAlready);
         assert_eq!(g.items[0].saved, Some(note("sources/a")));
+    }
+
+    /// One proposal of `kind` on the notes of
+    /// [`every_kind_has_a_tool_spec_a_card_label_and_a_diff`].
+    fn proposal_of_kind(kind: &str) -> Proposal {
+        let s = |v: &str| v.to_string();
+        match kind {
+            "create_note" => create("/notes/new"),
+            "append_note" => Proposal::AppendNote {
+                path: s("/notes/a"),
+                text: s("More."),
+                zone: None,
+            },
+            "rename_note" => Proposal::RenameNote {
+                from: s("/notes/a"),
+                to: s("/notes/b"),
+            },
+            "set_property" => Proposal::SetProperty {
+                path: s("/notes/a"),
+                key: s("k"),
+                value: s("v"),
+            },
+            "remove_property" => Proposal::RemoveProperty {
+                path: s("/notes/a"),
+                key: s("k"),
+            },
+            "revise_note" => Proposal::ReviseNote {
+                path: s("/notes/a"),
+                old: s("Alpha."),
+                new: s("Beta."),
+            },
+            "stamp_sources" => Proposal::StampSources,
+            "add_to_list" => Proposal::AddToList {
+                path: s("/notes/a"),
+                key: s("k"),
+                item: s("i"),
+            },
+            "regroup" => regroup(&["/wiki/hive.md"]),
+            "cite_source" => Proposal::CiteSource {
+                path: s("/wiki/hive"),
+                source: s("/wiki/sources/s"),
+            },
+            "add_log_entry" => Proposal::AddLogEntry { text: s("Did it.") },
+            "overwrite_note" => Proposal::OverwriteNote {
+                path: s("/notes/a"),
+                text: s("# A\n\nAll new.\n"),
+                expected_hash: s("0123456789abcdef"),
+            },
+            "delete_note" => Proposal::DeleteNote {
+                path: s("/notes/a"),
+                expected_hash: s("0123456789abcdef"),
+            },
+            "journal_append" => Proposal::JournalAppend {
+                date: None,
+                text: s("Met Ana."),
+            },
+            "ingest_note" => Proposal::IngestNote {
+                path: s("/notes/a"),
+            },
+            other => panic!("no proposal for {other}: add one"),
+        }
+    }
+
+    /// Every kind the model may propose has its words in the tool, and
+    /// becomes a card item with a label and an answer from the diff table.
+    /// An ingest becomes no vault item: its card is the client step of an
+    /// ingest run.
+    #[tokio::test]
+    async fn every_kind_has_a_tool_spec_a_card_label_and_a_diff() {
+        let vault = wiki_vault().await;
+        vault
+            .create_note(&note("/notes/a"), "# A\n\nAlpha.\n")
+            .await
+            .unwrap();
+        let specs = crate::agent::tools::tool_specs(true, false, true, true);
+        let propose = specs
+            .iter()
+            .find(|s| s.name == crate::agent::tools::PROPOSE_TOOL)
+            .unwrap();
+        let offered = &propose.schema["properties"]["kind"]["enum"];
+        for kind in Proposal::KINDS {
+            assert!(
+                offered.as_array().unwrap().iter().any(|k| k == kind),
+                "{kind} not offered"
+            );
+            assert!(propose.description.contains(kind), "{kind} not described");
+            let proposal = proposal_of_kind(kind);
+            assert_eq!(proposal.kind(), kind);
+            if kind == "ingest_note" {
+                assert!(ingest_note_path(&proposal).is_some());
+                let g = ActionGroup::from_proposals(vec![proposal], 0).unwrap();
+                assert!(g.items.is_empty());
+                continue;
+            }
+            let mut g = ActionGroup::from_proposals(vec![proposal], 0).unwrap();
+            assert_eq!(g.items.len(), 1, "{kind}");
+            assert!(!g.items[0].label.is_empty(), "{kind}");
+            super::super::diff::prepare_diffs(&mut g, &vault).await;
+            let ItemAction::Vault(action) = &g.items[0].action else {
+                panic!("{kind} is a vault action")
+            };
+            let shows_diff = match action {
+                VaultAction::CreateNote { .. }
+                | VaultAction::AppendNote { .. }
+                | VaultAction::RenameNote { .. }
+                | VaultAction::SetProperty { .. }
+                | VaultAction::RemoveProperty { .. }
+                | VaultAction::ReviseNote { .. }
+                | VaultAction::AddToList { .. }
+                | VaultAction::OverwriteNote { .. }
+                | VaultAction::DeleteNote { .. }
+                | VaultAction::JournalAppend { .. } => true,
+                VaultAction::StampSources
+                | VaultAction::Regroup(_)
+                | VaultAction::CiteSource { .. }
+                | VaultAction::AddLogEntry { .. } => false,
+            };
+            assert_eq!(g.items[0].diff.is_some(), shows_diff, "{kind}");
+        }
     }
 }

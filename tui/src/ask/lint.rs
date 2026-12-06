@@ -16,6 +16,19 @@ pub use crate::agent::context::{LintReport, RuleCount};
 
 /// How long the wiki check may run before the lint turn fails.
 pub const LINT_LIMIT: Duration = Duration::from_secs(30);
+/// How a lint run relates to the wiki lint report.
+///
+/// - `Typed`: the user typed the word `lint`. In a wiki vault the job runs
+///   the check and sends the report. In any other vault it is a normal
+///   question with the typed text.
+/// - `Command`: the user chose the lint command. The job runs the check, and
+///   a vault without a wiki fails the turn.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LintMode {
+    Typed,
+    Command,
+}
+
 /// The question the user sees for a lint turn started from the leader menu.
 pub const LINT_TITLE: &str = "Lint wiki";
 /// The question text the in-app agent gets for a lint turn, with the lint

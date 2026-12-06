@@ -96,6 +96,7 @@ impl NoteVault {
             &self.note_locks,
         )
         .citing_pages(citing)
+        .backup_log(self.backup_log.clone())
         .rename(from, to)
         .await;
         match renamed {

@@ -4,9 +4,59 @@ use std::path::Path;
 use super::{resolve_path_on_disk, VaultPath};
 use crate::error::FSError;
 
+/// Where one backup went: the note it holds the old text of, and the backup
+/// file itself (the dated, possibly suffixed copy). Handed back by
+/// `backup_note` so a later restore finds that exact copy, not "the latest".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BackupRef {
+    pub note: VaultPath,
+    pub file: SystemPath,
+}
+
+/// Collects the reference of every backup written through the vault handles
+/// that carry it (see `NoteVault::apply_action_recorded`), so a group of Ask
+/// actions knows the pre-image of each note it changed, including the notes a
+/// rename rewrote, and each action's effect lists those notes. Clones share
+/// one list.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct BackupLog(std::sync::Arc<std::sync::Mutex<Vec<BackupRef>>>);
+
+impl BackupLog {
+    /// Adds `backup` to the list; `None` (nothing was backed up) adds nothing.
+    pub(crate) fn push(&self, backup: Option<&BackupRef>) {
+        if let Some(backup) = backup {
+            self.0
+                .lock()
+                .expect("backup log poisoned")
+                .push(backup.clone());
+        }
+    }
+
+    /// The notes backed up so far, oldest first, leaving the list as it is.
+    pub(crate) fn notes(&self) -> Vec<VaultPath> {
+        self.0
+            .lock()
+            .expect("backup log poisoned")
+            .iter()
+            .map(|b| b.note.clone())
+            .collect()
+    }
+
+    /// The backups written so far, oldest first, leaving the list as it is.
+    pub(crate) fn refs(&self) -> Vec<BackupRef> {
+        self.0.lock().expect("backup log poisoned").clone()
+    }
+
+    /// Empties the list and gives what it held, oldest first.
+    pub(crate) fn take(&self) -> Vec<BackupRef> {
+        std::mem::take(&mut *self.0.lock().expect("backup log poisoned"))
+    }
+}
+
 /// How long automated-edit backups are retained before the lazy purge reclaims
-/// them. Counted in whole days against the UTC backup date.
-const BACKUP_RETENTION_DAYS: i64 = 30;
+/// them. Counted in whole days against the UTC backup date. The stored record
+/// of the last Ask group follows the same rule.
+pub(crate) const BACKUP_RETENTION_DAYS: i64 = 30;
 
 /// The last `(backups_root, date)` purged in this process. The sweep is
 /// de-duplicated against this so it runs at most once per vault per UTC day
@@ -84,20 +134,20 @@ async fn reserve_backup_dest(base: &Path) -> Result<std::path::PathBuf, FSError>
 /// note's on-disk path mirrored under the (UTC) date. The destination is claimed
 /// atomically (see [`reserve_backup_dest`]); a repeat edit on the same day gets a
 /// time-suffixed sibling, and concurrent writers never overwrite each other's
-/// pre-image. Returns `Ok(())` without writing when the source note does not
-/// exist (nothing to back up). `.kimun` is hidden, so the indexer's walker skips
+/// pre-image. Returns the reference to the copy it wrote, or `Ok(None)` without
+/// writing when the source note does not exist (nothing to back up). `.kimun` is hidden, so the indexer's walker skips
 /// it and backups never appear in search.
 pub(crate) async fn backup_note(
     workspace_path: &SystemPath,
     path: &VaultPath,
-) -> Result<(), FSError> {
+) -> Result<Option<BackupRef>, FSError> {
     let src = resolve_path_on_disk(workspace_path, path).await;
     // Fail closed: only skip the backup when the source is genuinely absent.
     // A probe error (FS unhealthy) must abort the edit, not silently proceed
     // without a pre-image.
     match tokio::fs::try_exists(&src).await {
         Ok(true) => {}
-        Ok(false) => return Ok(()),
+        Ok(false) => return Ok(None),
         Err(e) => return Err(FSError::ReadFileError(e)),
     }
 
@@ -118,5 +168,11 @@ pub(crate) async fn backup_note(
     // memory, and the reserved name can't be clobbered by a concurrent backup.
     let dest = reserve_backup_dest(&base).await?;
     tokio::fs::copy(&src, &dest).await?;
-    Ok(())
+    Ok(Some(BackupRef {
+        note: path.clone(),
+        file: SystemPath::try_absolute(&dest).map_err(|e| FSError::InvalidPath {
+            path: dest.to_string_lossy().into_owned(),
+            message: e.to_string(),
+        })?,
+    }))
 }

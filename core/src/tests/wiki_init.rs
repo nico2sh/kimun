@@ -345,6 +345,8 @@ Each time you create or change a page, set `generated` on it:
 generated: { by: claude-code/opus-5.5, at: 2026-12-03T10:00:00Z }
 ```
 
+A page you did not write last is the user's page. Revise it in small steps.
+
 - `by` names who made the change. An agent writes `<producer>/<version>`, such as `claude-code/opus-5.5`. A person writes `human:<id>`, such as `human:ana`.
 - `at` is the time of the change in ISO 8601, with an offset such as `Z` or `+02:00`. If you do not know the exact time with its offset, write the date alone, for example `at: 2026-12-03`.
 

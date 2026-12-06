@@ -17,18 +17,19 @@ use serde_json::json;
 
 use super::catalogue::{CATALOGUE_TOOL, Catalogue};
 use super::citations;
-use super::context::{IngestSource, LintReport, VaultContext};
+use super::context::{VaultContext, group_thousands};
 use super::llm::{
     CUT_CALL_ERROR, ChatMessage, LlmClient, LlmError, ModelReply, ModelToolCall, ToolSpec, Usage,
 };
 use super::prompt::{
-    FirstSearch, PromptParts, fallback_message, fallback_system, first_message, system_prompt,
+    AskKind, FirstSearch, PromptParts, fallback_message, fallback_system, first_message,
+    results_block, system_prompt_for, task_note,
 };
 use super::proposal::{self, Proposal};
 use super::sources::AgentSource;
 use super::text::first_line;
 use super::tools::{
-    PROPOSE_TOOL, SEARCH_TOOL, ToolCall, ToolOutput, ToolRunner, parse_call, tool_specs,
+    Budget, PROPOSE_TOOL, SEARCH_TOOL, ToolCall, ToolOutput, ToolRunner, parse_call, tool_specs,
 };
 
 mod state;
@@ -46,6 +47,133 @@ pub const MAX_CALLS_PER_ROUND: usize = 4;
 /// The estimated prompt size, in tokens, at which the loop stops offering
 /// tools and asks for the answer.
 pub const MAX_PROMPT_TOKENS: usize = 90_000;
+
+/// Continuations one user message can start: after a confirmed group runs,
+/// Ask asks the model again with the results ([`AskInput::prior_results`]).
+/// After this many, no further continuation starts on its own and the
+/// answer is whatever the model said last. A turn limit, like the ones above.
+pub const MAX_CONTINUATIONS: u8 = 3;
+
+/// The limits of one turn: tool rounds, `read` calls, characters of tool
+/// output, and the estimated prompt size at which the loop asks for the
+/// answer. A chat turn has [`Limits::CHAT`]. A task (CONTEXT.md: **Task
+/// mode**) has [`Limits::TASK`], once the user approved its estimate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Limits {
+    pub rounds: usize,
+    pub reads: usize,
+    pub tool_chars: usize,
+    pub prompt_tokens: usize,
+}
+
+impl Limits {
+    /// The limits of a chat turn: the constants Ask has always had.
+    pub const CHAT: Limits = Limits {
+        rounds: MAX_TOOL_ROUNDS as usize,
+        reads: super::tools::MAX_READS as usize,
+        tool_chars: super::tools::MAX_TOOL_CHARS,
+        prompt_tokens: MAX_PROMPT_TOKENS,
+    };
+
+    /// The limits of a task the user approved.
+    pub const TASK: Limits = Limits {
+        rounds: 24,
+        reads: 40,
+        tool_chars: 960_000,
+        prompt_tokens: 180_000,
+    };
+
+    /// Whether these limits are raised over [`Limits::CHAT`]: such a turn
+    /// hears of its budget in the system prompt and says when a limit
+    /// stopped it.
+    pub fn raised(&self) -> bool {
+        *self != Limits::CHAT
+    }
+}
+
+/// A limit the turn reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LimitHit {
+    /// The tool rounds were spent.
+    Rounds,
+    /// A `read` was refused: the reads were spent.
+    Reads,
+    /// A call was refused: the tool output was spent.
+    ToolChars,
+    /// The prompt grew to the size limit.
+    PromptTokens,
+}
+
+impl LimitHit {
+    /// The limit in plain words, with its number from `limits`.
+    fn words(self, limits: &Limits) -> String {
+        match self {
+            LimitHit::Rounds => format!("{} tool rounds", limits.rounds),
+            LimitHit::Reads => format!("{} read calls", limits.reads),
+            LimitHit::ToolChars => format!(
+                "{} characters of tool results",
+                group_thousands(limits.tool_chars)
+            ),
+            LimitHit::PromptTokens => format!(
+                "{} tokens in one request",
+                group_thousands(limits.prompt_tokens)
+            ),
+        }
+    }
+}
+
+/// `n` with the noun: `1 search`, `2 searches`.
+fn count(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
+/// What a task says after its answer when a limit stopped it: which limit,
+/// what it did so far, and how to go on. Empty when no limit was reached.
+pub fn task_stop_notice(
+    hits: &[LimitHit],
+    limits: &Limits,
+    searches: usize,
+    reads: usize,
+) -> String {
+    if hits.is_empty() {
+        return String::new();
+    }
+    let names: Vec<String> = hits.iter().map(|h| h.words(limits)).collect();
+    let which = match names.as_slice() {
+        [one] => format!("its limit of {one}"),
+        [rest @ .., last] => format!("its limits of {} and {last}", rest.join(", ")),
+        [] => unreachable!("hits is not empty"),
+    };
+    format!(
+        "This task stopped at {which}. So far it ran {} and read {}. To go on, start another task with what is left to do.",
+        count(searches, "search", "searches"),
+        count(reads, "note", "notes"),
+    )
+}
+
+/// The result of one item of a confirmed Action group, as the next round of
+/// the model reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActionResult {
+    /// The short label the card shows: the kind and the vault path of the
+    /// note, never a path on the computer. It can hold note text, so the
+    /// prompt gives it as data.
+    pub label: String,
+    pub outcome: ActionOutcome,
+}
+
+/// What happened to one item of a confirmed group.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActionOutcome {
+    Done,
+    /// The item found its work already done.
+    DoneAlready,
+    /// The item ran and failed, with the message.
+    Failed(String),
+    /// The item did not run: an earlier item failed (a group stops at its
+    /// first failure), or the user unticked it.
+    NotRun,
+}
 
 /// What the loop tells the model when a cap is reached.
 pub const BUDGET_TEXT: &str = "Budget reached. Answer with what you have.";
@@ -96,6 +224,9 @@ const ERROR_LOG_CHARS: usize = 200;
 #[derive(Clone, Copy)]
 pub struct AskInput<'a> {
     pub question: &'a str,
+    /// The full text of each block pasted with the question, in order. The
+    /// user message gives them after the question, as data.
+    pub pasted: &'a [String],
     /// The earlier turns as `(question, answer)`, oldest first.
     pub history: &'a [(String, String)],
     pub today: NaiveDate,
@@ -105,14 +236,20 @@ pub struct AskInput<'a> {
     pub vault_context: Option<&'a VaultContext>,
     /// The model may call `propose_action`.
     pub allow_actions: bool,
-    /// The result of a lint run. Capped again here.
-    pub lint: Option<&'a LintReport>,
-    /// The source of an ingest run. Capped again here.
-    pub ingest: Option<&'a IngestSource>,
+    /// A question, or a lint or ingest run with its report or source. The
+    /// report and the source are capped again here.
+    pub kind: AskKind<'a>,
     /// `None` reads the switch in `.kimun/retrieval.toml`; `Some(false)`
     /// offers no `write_card` whatever the file says (an evaluation run must
     /// not write into the vault under test).
     pub write_cards: Option<bool>,
+    /// The results of the last confirmed group, for a continuation turn.
+    /// The user message gives them after the question, as data. Empty for
+    /// any other turn.
+    pub prior_results: &'a [ActionResult],
+    /// The limits of the turn: [`Limits::CHAT`], or [`Limits::TASK`] for a
+    /// task the user approved.
+    pub limits: Limits,
 }
 
 /// The result of [`run`].
@@ -137,6 +274,9 @@ pub struct AgentOutcome {
     pub proposals_dropped: usize,
     /// The tokens of every model call of the turn, summed.
     pub usage: Usage,
+    /// The limits the turn reached, in the order of [`LimitHit`]. A task
+    /// names them after its answer ([`task_stop_notice`]).
+    pub limits_hit: Vec<LimitHit>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -261,10 +401,13 @@ pub fn first_search_query(question: &str) -> Option<String> {
 /// Answers the question with the bounded tool loop.
 ///
 /// The first search runs before the model is asked anything. The model then
-/// gets at most [`MAX_TOOL_ROUNDS`] tool rounds, and one last request with no
-/// tools and [`BUDGET_TEXT`]. Before each request the prompt size is
-/// estimated; at or over [`MAX_PROMPT_TOKENS`] the request also goes with no
-/// tools and [`BUDGET_TEXT`]. A lint or ingest run with `allow_actions` keeps
+/// gets at most the turn's [`Limits::rounds`] tool rounds
+/// ([`MAX_TOOL_ROUNDS`] for a chat turn), and one last request with no tools
+/// and [`BUDGET_TEXT`]. Before each request the prompt size is estimated; at
+/// or over [`Limits::prompt_tokens`] ([`MAX_PROMPT_TOKENS`] for a chat turn)
+/// the request also goes with no tools and [`BUDGET_TEXT`]. A task
+/// ([`Limits::raised`]) gets a note on its budget in the system prompt, and
+/// [`task_stop_notice`] after its answer when a limit stopped it. A lint or ingest run with `allow_actions` keeps
 /// `propose_action` as the only tool for up to `CLOSING_ROUNDS` more rounds,
 /// after the read rounds or at the prompt cap, so that its fixes can still be
 /// queued.
@@ -281,8 +424,8 @@ pub fn first_search_query(question: &str) -> Option<String> {
 /// An answer gets [`NO_MATCH_NOTICE`] when no passage was gathered and
 /// [`NO_CITATION_NOTICE`] when it cites none of them. An answer after a
 /// `wiki_catalogue` call that returned its list gets neither, because the
-/// list comes from the notes but has no `[n]` numbers. Lint and ingest runs
-/// skip both notices.
+/// list comes from the notes but has no `[n]` numbers. Lint and ingest runs,
+/// and a continuation (with `prior_results`), skip both notices.
 ///
 /// `write_card` is offered when `.kimun/retrieval.toml` allows it (read once
 /// per turn), and `wiki_catalogue` only when the context has a catalogue.
@@ -295,14 +438,16 @@ pub async fn run(
 ) -> Result<AgentOutcome, AgentError> {
     let AskInput {
         question,
+        pasted,
         history,
         today,
         model,
         vault_context,
         allow_actions,
-        lint,
-        ingest,
+        kind,
         write_cards: write_cards_override,
+        prior_results,
+        limits,
     } = input;
     // The `[n]` of an earlier answer pointed at that turn's sources. This
     // turn numbers its own, so the old markers go before the model sees them.
@@ -318,9 +463,14 @@ pub async fn run(
     let mut usage = Usage::default();
 
     // Cap again: the sizes of the input are not trusted.
-    let lint = lint.map(|l| l.clone().capped());
-    let ingest = ingest.map(|i| i.clone().capped());
-    let (vault_context, catalogue) = prompt_context(vault_context, lint.is_some());
+    let (mut capped_lint, mut capped_ingest) = (None, None);
+    let kind = match kind {
+        AskKind::Question => AskKind::Question,
+        AskKind::Lint(l) => AskKind::Lint(capped_lint.insert(l.clone().capped())),
+        AskKind::Ingest(i) => AskKind::Ingest(capped_ingest.insert(i.clone().capped())),
+    };
+    let linting = matches!(kind, AskKind::Lint(_));
+    let (vault_context, catalogue) = prompt_context(vault_context, linting);
     // An empty context adds no block.
     let vault_context = vault_context.as_ref().filter(|c| !c.is_empty());
     let write_cards = write_cards_override != Some(false) && write_cards_on(vault).await;
@@ -329,22 +479,39 @@ pub async fn run(
         vault_context,
         allow_actions,
         write_cards,
-        lint: lint.as_ref(),
-        ingest: ingest.as_ref(),
+        kind,
     };
-    let system = system_prompt(&parts);
+    let mut system = system_prompt_for(&parts, limits.reads);
+    // A chat turn's prompt stays as it was; a task hears of its budget.
+    if limits.raised() {
+        system.push_str(&task_note(&limits));
+    }
+    let ingest_note = parts.offers_ingest_note();
+    let wiki = parts.has_wiki();
 
-    let mut specs = tool_specs(allow_actions, write_cards);
+    let mut specs = tool_specs(allow_actions, write_cards, ingest_note, wiki);
     if catalogue.is_none() {
         specs.retain(|s| s.name != CATALOGUE_TOOL);
     }
-    let closing_tools = closing_tools(&specs, lint.is_some() || ingest.is_some());
+    let closing_tools = closing_tools(&specs, !kind.is_question());
+    let sources_folder = vault_context
+        .map(|c| c.declared(WikiDeclarationKey::Sources))
+        .filter(|s| !s.is_empty());
     let mut runner = ToolRunner::new(vault, allow_actions, write_cards)
+        .with_sources_folder(sources_folder)
         .with_catalogue(catalogue.as_ref())
-        .with_card_stamp(card_stamp(model));
+        .with_card_stamp(card_stamp(model))
+        .with_ingest_note(ingest_note)
+        .with_wiki(wiki)
+        .with_duplicate_check(parts.checks_duplicates())
+        .with_limits(limits);
     let expects_proposals = allow_actions
-        && (ingest.is_some() || lint.as_ref().is_some_and(|l| !l.findings.is_empty()));
-    let mut state = LoopState::new(!closing_tools.is_empty(), expects_proposals);
+        && match kind {
+            AskKind::Question => false,
+            AskKind::Lint(l) => !l.findings.is_empty(),
+            AskKind::Ingest(_) => true,
+        };
+    let mut state = LoopState::new(!closing_tools.is_empty(), expects_proposals, limits.rounds);
 
     // The first search: the question's plain terms as the only variant.
     let first_query = first_search_query(question);
@@ -359,11 +526,10 @@ pub async fn run(
         _ => FirstSearch::NotRun,
     };
     let mut messages = history_messages(history);
-    messages.push(ChatMessage::User(first_message(
-        question,
-        history,
-        today,
-        first_results,
+    messages.push(ChatMessage::User(format!(
+        "{}{}",
+        first_message(question, pasted, history, today, first_results),
+        results_block(prior_results)
     )));
 
     let answer = ToolLoop {
@@ -376,42 +542,47 @@ pub async fn run(
         trail: &mut trail,
         usage: &mut usage,
         messages,
+        prompt_tokens: limits.prompt_tokens,
     }
     .answer()
     .await?;
 
     let tool_rounds = runner.budget().rounds();
+    let limits_hit = limits_hit(runner.budget(), &state, &limits);
+    // A create the duplicate check refused, and the model never proposed
+    // again after a search, counts as dropped.
+    let refused = runner.duplicate_refusals();
     let (mut sources, queued) = runner.finish();
     // The fallback never sees the catalogue.
     let answered_from_catalogue = state.read_catalogue() && answer.is_ok();
     let request = SinglePass {
         question,
+        pasted,
         history,
         today,
         parts: &parts,
         first_count,
+        prior_results,
     };
     let (text, queued) = request
         .settle(answer, queued, llm, &mut sources, &mut usage, &mut trail)
         .await?;
-    // A lint or ingest answer comes from the report or the source, and an
-    // answer from the catalogue names pages without [n]: none of them needs a
-    // citation.
-    let needs_citation = lint.is_none() && ingest.is_none() && !answered_from_catalogue;
+    // A lint or ingest answer comes from the report or the source, an answer
+    // from the catalogue names pages without [n], and a continuation reports
+    // on the confirmed changes: none of them needs a citation.
+    let needs_citation = kind.is_question() && !answered_from_catalogue && prior_results.is_empty();
     let text = with_notice(text, needs_citation, sources.len());
-    let sources_folder = vault_context
-        .map(|c| c.declared(WikiDeclarationKey::Sources))
-        .filter(|s| !s.is_empty());
     let queued_count = queued.len();
-    let (proposals, proposals_dropped) = proposal::filter(queued, sources_folder.as_deref());
+    let (proposals, filtered) = proposal::filter(queued);
+    let proposals_dropped = filtered + refused;
     log::info!(
         "Ask answered: lint={}, ingest={}, allow_actions={allow_actions}, \
          tool_rounds={tool_rounds}, closing_rounds={}, tool_calls=[{}], \
          proposals_queued={queued_count}, proposals_kept={}, \
          proposals_dropped={proposals_dropped}, passages={}, tokens_in={}, \
          tokens_cached={}, tokens_out={}",
-        lint.is_some(),
-        ingest.is_some(),
+        linting,
+        matches!(kind, AskKind::Ingest(_)),
         state.closing_rounds(),
         state.call_summary(),
         proposals.len(),
@@ -421,6 +592,16 @@ pub async fn run(
         usage.output,
     );
     let (searches, reads) = state.into_lists();
+    // A task says which limit stopped it; a chat turn's answer stays as it was.
+    let text = if limits.raised() && !limits_hit.is_empty() {
+        format!(
+            "{}\n\n{}",
+            text.trim_end(),
+            task_stop_notice(&limits_hit, &limits, searches.len(), reads.len())
+        )
+    } else {
+        text
+    };
     Ok(AgentOutcome {
         text,
         sources,
@@ -430,7 +611,27 @@ pub async fn run(
         proposals,
         proposals_dropped,
         usage,
+        limits_hit,
     })
+}
+
+/// The limits the turn reached: the rounds spent, a read or a call refused
+/// for the budget, the prompt at its size limit.
+fn limits_hit(budget: &Budget, state: &LoopState, limits: &Limits) -> Vec<LimitHit> {
+    let mut hits = Vec::new();
+    if usize::from(budget.rounds()) >= limits.rounds {
+        hits.push(LimitHit::Rounds);
+    }
+    if budget.refused_read() {
+        hits.push(LimitHit::Reads);
+    }
+    if budget.refused_output() {
+        hits.push(LimitHit::ToolChars);
+    }
+    if state.reached_prompt_cap() {
+        hits.push(LimitHit::PromptTokens);
+    }
+    hits
 }
 
 /// The vault context as the prompt gets it, capped, and the catalogue apart.
@@ -520,6 +721,8 @@ struct ToolLoop<'a, 'v, 't> {
     trail: &'a mut Trail<'t>,
     usage: &'a mut Usage,
     messages: Vec<ChatMessage>,
+    /// The estimated prompt size at which the loop asks for the answer.
+    prompt_tokens: usize,
 }
 
 impl<'a> ToolLoop<'a, '_, '_> {
@@ -546,7 +749,7 @@ impl<'a> ToolLoop<'a, '_, '_> {
                     self.system,
                     self.tools(self.state.offer(rounds)),
                     &self.messages,
-                ) >= MAX_PROMPT_TOKENS
+                ) >= self.prompt_tokens
             {
                 self.trail.push(PROMPT_CAP_STEP);
                 self.state.close_for_prompt_cap(&mut self.messages);
@@ -707,6 +910,8 @@ impl<'a> ToolLoop<'a, '_, '_> {
 /// the passages gathered.
 struct SinglePass<'a> {
     question: &'a str,
+    pasted: &'a [String],
+    prior_results: &'a [ActionResult],
     history: &'a [(String, String)],
     today: NaiveDate,
     parts: &'a PromptParts<'a>,
@@ -761,12 +966,17 @@ impl SinglePass<'_> {
         let system = fallback_system(!self.history.is_empty());
         let ask = |sources: &[AgentSource]| {
             let mut messages = history_messages(self.history);
-            messages.push(ChatMessage::User(fallback_message(
-                self.question,
-                self.history,
-                self.today,
-                self.parts,
-                sources,
+            messages.push(ChatMessage::User(format!(
+                "{}{}",
+                fallback_message(
+                    self.question,
+                    self.pasted,
+                    self.history,
+                    self.today,
+                    self.parts,
+                    sources,
+                ),
+                results_block(self.prior_results)
             )));
             messages
         };

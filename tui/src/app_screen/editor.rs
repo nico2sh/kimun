@@ -571,16 +571,37 @@ impl EditorScreen {
         {
             RemovedOutcome::OpenNoteRemoved { saved, parent } => {
                 self.apply_save_outcome(saved);
-                tx.send(AppMessage::OpenScreen(ScreenEvent::OpenBrowse(
-                    self.vault.clone(),
-                    parent,
-                )))
-                .ok();
+                // The Ask thread lives in this screen: going to Browse would
+                // drop its turns and its Undo (an Ask delete of the open
+                // note, or an undo that removed it).
+                if self.panels.ask().thread().turns().is_empty() {
+                    tx.send(AppMessage::OpenScreen(ScreenEvent::OpenBrowse(
+                        self.vault.clone(),
+                        parent,
+                    )))
+                    .ok();
+                } else {
+                    self.close_removed_note(&parent, tx);
+                }
             }
             RemovedOutcome::NotOpen { parent } => {
                 self.refresh_sidebar_if_showing(&parent, tx);
             }
         }
+    }
+
+    /// The open note went away while Ask holds a conversation: stay in this
+    /// screen with an empty, clean editor so the thread survives. The
+    /// session names no note then, so nothing typed there is saved to the
+    /// removed path.
+    fn close_removed_note(&mut self, parent: &VaultPath, tx: &AppTx) {
+        self.session.close_note(self.panels.editor_mut());
+        self.panels.sidebar_mut().set_open_note(None);
+        self.refresh_sidebar_if_showing(parent, tx);
+        tx.send(AppMessage::FlashMessage(
+            "The open note is gone. Ask stays open.".into(),
+        ))
+        .ok();
     }
 
     /// A note was renamed. Update its sidebar row in place; if it is the note
@@ -2181,7 +2202,9 @@ impl EditorScreen {
                 self.with_ask_panel(tx, |panel, tx| panel.copy_selected(tx));
             }
             AskStep::Save => {
-                self.with_ask_panel(tx, |panel, tx| panel.save_selected(tx));
+                self.with_ask_panel(tx, |panel, tx| {
+                    panel.save_selected(crate::ask::save::SaveTarget::Note, tx)
+                });
             }
             AskStep::Regenerate => {
                 self.with_ask_panel(tx, |panel, tx| panel.regenerate_selected(tx));
@@ -2201,6 +2224,17 @@ impl EditorScreen {
                 }
                 self.open_ask_workspace(tx);
                 self.panels.ask_mut().ingest_draft();
+            }
+            AskStep::Task => {
+                // `task: ` in the question box, as `a i` leaves `ingest `.
+                // Nothing is sent.
+                self.refresh_ask();
+                if let Some(msg) = availability::ask_unavailable_message(self.ask_agent) {
+                    tx.send(AppMessage::FlashMessage(msg.into())).ok();
+                    return;
+                }
+                self.open_ask_workspace(tx);
+                self.panels.ask_mut().task_draft();
             }
             AskStep::Source => {
                 self.ensure_ask_workspace(tx);
@@ -2644,6 +2678,45 @@ mod tests {
             .unwrap();
         screen.open_path(VaultPath::new("n.md"), None, &tx).await;
         (screen, vault, tx, rx, dir)
+    }
+
+    /// The open note removed while Ask has turns keeps the screen, so the
+    /// thread and its Undo survive; the editor is left empty and clean.
+    #[tokio::test]
+    async fn removing_the_open_note_keeps_an_ask_thread() {
+        let (mut screen, vault, tx, mut rx, _dir) = screen_on_note().await;
+        screen.panels.ask_mut().thread_mut().ask("why?".into());
+        while rx.try_recv().is_ok() {}
+        let note = VaultPath::new("n.md");
+        vault.delete_note(&note).await.unwrap();
+        screen.on_entry_op(note.clone(), &tx).await;
+        let mut browsed = false;
+        while let Ok(m) = rx.try_recv() {
+            browsed |= matches!(m, AppMessage::OpenScreen(ScreenEvent::OpenBrowse(..)));
+        }
+        assert!(!browsed, "the screen stays");
+        assert_eq!(screen.panels.ask().thread().turns().len(), 1);
+        let editor = screen.panels.editor().unwrap();
+        assert_eq!(editor.text().to_string(), "");
+        assert!(!editor.is_dirty());
+        assert!(!vault.exists(&note).await, "nothing recreates the note");
+        // The empty editor names no note, so no save can bring it back.
+        assert!(screen.session.path().is_root_or_empty());
+    }
+
+    /// Without an Ask thread, the open note removed still goes to Browse.
+    #[tokio::test]
+    async fn removing_the_open_note_without_ask_turns_browses() {
+        let (mut screen, vault, tx, mut rx, _dir) = screen_on_note().await;
+        while rx.try_recv().is_ok() {}
+        let note = VaultPath::new("n.md");
+        vault.delete_note(&note).await.unwrap();
+        screen.on_entry_op(note, &tx).await;
+        let mut browsed = false;
+        while let Ok(m) = rx.try_recv() {
+            browsed |= matches!(m, AppMessage::OpenScreen(ScreenEvent::OpenBrowse(..)));
+        }
+        assert!(browsed);
     }
 
     async fn next_wiki_setup(
@@ -4310,7 +4383,10 @@ mod tests {
         screen.perform_ask_step(AskStep::Lint, &tx);
         let turn = screen.panels.ask().thread().selected().expect("a turn");
         assert_eq!(turn.question, "Lint wiki");
-        assert_eq!(turn.lint, crate::ask::jobs::LintMode::Command);
+        assert_eq!(
+            turn.kind,
+            crate::ask::TurnKind::Lint(crate::ask::lint::LintMode::Command)
+        );
     }
 
     /// The `+ask` ingest leaf opens the Ask workspace and puts the word in
@@ -4440,6 +4516,7 @@ mod tests {
                     actions: None,
                     review: Vec::new(),
                     usage: None,
+                    coverage: None,
                 }),
                 &tx,
             )
@@ -4484,6 +4561,7 @@ mod tests {
                 AppMessage::Ask(crate::logic::message::AskData::ActionsDone {
                     turn_id: id,
                     results: vec![(0, result)],
+                    record: None,
                 }),
                 tx,
             )
@@ -4496,6 +4574,7 @@ mod tests {
         let done = crate::ask::actions::ItemDone {
             saved: Some(saved),
             already: false,
+            ..Default::default()
         };
         actions_done(&mut screen, &tx, id, Ok(done.clone())).await;
         let turns = screen.panels.ask().thread().turns();
@@ -4532,6 +4611,7 @@ mod tests {
             Ok(ItemDone {
                 saved: Some(saved),
                 already: false,
+                ..Default::default()
             }),
         )
         .await;
@@ -4763,6 +4843,7 @@ mod tests {
                 actions: None,
                 review: Vec::new(),
                 usage: None,
+                coverage: None,
             },
             &tx,
         );

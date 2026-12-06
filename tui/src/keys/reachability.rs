@@ -79,6 +79,25 @@ impl TerminalKeys {
     }
 }
 
+/// Whether this session's terminal reports keys as keys; see
+/// [`TerminalKeys::set_session_enhanced`].
+static SESSION_ENHANCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+impl TerminalKeys {
+    /// Keeps `enhanced` (of [`Self::detected`]) for the session, so a key
+    /// hint can offer only the keys this terminal delivers. Set once, when
+    /// the terminal session starts. Until then it is `false`, as
+    /// [`Self::LEGACY`].
+    pub fn set_session_enhanced(enhanced: bool) {
+        SESSION_ENHANCED.store(enhanced, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// What [`Self::set_session_enhanced`] kept.
+    pub fn session_enhanced() -> bool {
+        SESSION_ENHANCED.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 /// What becomes of a chord on the way in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reach {

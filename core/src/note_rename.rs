@@ -61,6 +61,8 @@ pub(crate) struct NoteRename<'a> {
     /// cite it. Each one joins the victims, and its `sources` entries are
     /// rewritten to follow the note.
     citing: Option<Vec<VaultPath>>,
+    /// Where each backup `prepare` writes is added, when set.
+    backup_log: Option<nfs::BackupLog>,
 }
 
 impl<'a> NoteRename<'a> {
@@ -76,7 +78,14 @@ impl<'a> NoteRename<'a> {
             backup,
             locks,
             citing: None,
+            backup_log: None,
         }
+    }
+
+    /// Adds each backup the rename writes to `log`, when it is set.
+    pub(crate) fn backup_log(mut self, log: Option<nfs::BackupLog>) -> Self {
+        self.backup_log = log;
+        self
     }
 
     /// Marks the rename as the move of a wiki source. `pages` are the wiki
@@ -311,7 +320,10 @@ impl<'a> Scouted<'a> {
         // so the backup gate is applied explicitly here.
         if base.backup {
             for path in updates.iter().map(|(p, _)| p).chain(std::iter::once(&from)) {
-                nfs::backup_note(base.workspace_path, path).await?;
+                let backup = nfs::backup_note(base.workspace_path, path).await?;
+                if let Some(log) = &base.backup_log {
+                    log.push(backup.as_ref());
+                }
             }
         }
 

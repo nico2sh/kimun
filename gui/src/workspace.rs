@@ -1265,6 +1265,12 @@ impl Workspace {
                 });
             }
             AppMessage::FileOp(op) => {
+                // A delete reported from outside the file-op flow (an Ask
+                // action, an Ask undo): every group holding the note lets
+                // it go, so no save writes the removed path again.
+                if let FileOp::Deleted(path) = &op {
+                    self.note_deleted(path, cx);
+                }
                 self.file_op_closes_modals(&op, cx);
                 self.files_file_op(&op, cx);
                 self.attachment_file_op(&op, cx);
@@ -4001,7 +4007,11 @@ mod view_menu;
 pub(crate) use update::fake_backend_from_env as fake_update_backend_from_env;
 
 #[cfg(test)]
+mod ask_composer_tests;
+#[cfg(test)]
 mod ask_sources_tests;
+#[cfg(test)]
+mod ask_task_tests;
 #[cfg(test)]
 mod ask_tests;
 #[cfg(test)]

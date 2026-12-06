@@ -1,7 +1,9 @@
 //! Tests of the vault API in `lib.rs`, grouped by what they cover.
 
+mod action_effect;
 mod clip_note;
 mod crlf_index;
+mod extract;
 mod label_api;
 mod link_resolution;
 mod modify_backup;
@@ -11,7 +13,10 @@ mod suggest_api;
 mod vault;
 mod vault_actions;
 mod vault_config;
+mod vault_undo;
+mod vault_zone;
 mod wiki_actions;
+mod wiki_answer;
 mod wiki_catalogue;
 mod wiki_check;
 mod wiki_configure;

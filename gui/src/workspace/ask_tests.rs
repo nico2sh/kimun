@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 use kimun_core::nfs::VaultPath;
+use kimun_notes::agent::citations;
 use kimun_notes::agent::llm::{
     ChatMessage, LlmClient, LlmError, ModelReply, ModelToolCall, ToolSpec, Usage,
 };
@@ -22,7 +23,8 @@ use kimun_notes::agent::prompt::FALLBACK_OPENING;
 use kimun_notes::agent::proposal::Proposal;
 use kimun_notes::agent::tools::{PROPOSE_TOOL, READ_TOOL};
 use kimun_notes::ask::actions::{GroupState, ItemState};
-use kimun_notes::ask::{TurnStatus, citations, save};
+use kimun_notes::ask::diff::DiffLine;
+use kimun_notes::ask::{TurnStatus, save};
 use kimun_notes::keys::leader::LeaderAction;
 use kimun_notes::logic::layout::{Panel, Side};
 use kimun_notes::logic::layout_tree::Leaf;
@@ -36,9 +38,11 @@ use super::ask::{
     COMPOSER_TITLE, COPIED, COPY_ANSWER, COPY_SELECTION, EMPTY_ID, EMPTY_INGEST_ID, EMPTY_INTRO,
     EMPTY_LINT_ID, LineKind, ListMarker, NEW_ID, NO_PROVIDER, RunStyle, SEND_ID, SOURCES_PART_ID,
     THINKING, TURNS_ID, answer_item_id, answer_label, answer_line_id, answer_lines, apply_label,
-    card_confirm_id, card_detail_id, card_dismiss_id, card_hidden_id, card_id, card_key_id,
-    card_mark_id, card_row_id, footer_copy_id, footer_regenerate_id, footer_save_id, retry_id,
-    sources_toggle_id, turn_answer_id, turn_element_id, turn_question_id, turn_status_id,
+    card_append_id, card_confirm_id, card_delete_hint_id, card_detail_id, card_diff_id,
+    card_dismiss_id, card_duplicate_id, card_hidden_id, card_id, card_key_id, card_mark_id,
+    card_row_id, card_switch_id, card_undo_id, card_undo_note_id, footer_copy_id,
+    footer_regenerate_id, footer_save_id, footer_save_wiki_id, retry_id, sources_toggle_id,
+    turn_answer_id, turn_coverage_id, turn_element_id, turn_question_id, turn_status_id,
     turn_usage_id,
 };
 use super::ask_sources::READER_ID;
@@ -388,6 +392,7 @@ pub(super) fn turns(s: &Started, cx: &TestAppContext) -> Vec<(String, String)> {
                 let state = match &t.status {
                     TurnStatus::Done => t.answer.clone(),
                     TurnStatus::Error(e) => format!("error: {e}"),
+                    TurnStatus::AwaitingApproval => "estimate".to_string(),
                     _ => "…".to_string(),
                 };
                 (t.question.clone(), state)
@@ -503,8 +508,25 @@ fn pick(s: &Started, label: &str, cx: &mut TestAppContext) {
     cx.run_until_parked();
 }
 
+/// The element `id` of the last frame. The composer is a textarea, whose
+/// frame takes the id of its state, not [`COMPOSER_ID`] (the kit's
+/// `Textarea` sets only an accessibility id): it is found by its accessible
+/// name.
+pub(super) fn find_el(
+    window: &gpui_kit::Window,
+    id: impl Into<gpui_kit::SharedString>,
+) -> Option<gpui_kit::test::ElementSnapshot> {
+    use gpui_kit::test::TestQueryExt as _;
+    let id = id.into();
+    if id == COMPOSER_ID {
+        window.try_find_by_label(COMPOSER_TITLE)
+    } else {
+        window.try_find(id)
+    }
+}
+
 /// The accessible name of the element `id` in a fresh frame, if drawn.
-fn label(
+pub(super) fn label(
     s: &Started,
     id: impl Into<gpui_kit::SharedString>,
     cx: &mut TestAppContext,
@@ -512,8 +534,7 @@ fn label(
     let id = id.into();
     cx.update_window(s.handle, |_, window, cx| {
         window.render_frame(cx);
-        window
-            .try_find(id)
+        find_el(window, id)
             .filter(|e| e.visible())
             .and_then(|e| e.label().map(str::to_string))
     })
@@ -529,9 +550,7 @@ fn placeholder(
     let id = id.into();
     cx.update_window(s.handle, |_, window, cx| {
         window.render_frame(cx);
-        window
-            .try_find(id)
-            .and_then(|e| e.placeholder().map(str::to_string))
+        find_el(window, id).and_then(|e| e.placeholder().map(str::to_string))
     })
     .unwrap()
 }
@@ -539,7 +558,7 @@ fn placeholder(
 fn focused(s: &Started, id: &'static str, cx: &mut TestAppContext) -> bool {
     cx.update_window(s.handle, |_, window, cx| {
         window.render_frame(cx);
-        window.find(id).focused() == Some(true)
+        find_el(window, id).expect(id).focused() == Some(true)
     })
     .unwrap()
 }
@@ -873,6 +892,7 @@ fn a_stale_answer_is_dropped(cx: &mut TestAppContext) {
             actions: None,
             review: Vec::new(),
             usage: None,
+            coverage: None,
         })
     };
     send(&started, stale(id + 99), cx);
@@ -1752,6 +1772,48 @@ fn save_as_note_creates_the_note_under_ask(cx: &mut TestAppContext) {
     assert_eq!(disk(&rt, &v, &suggested), content, "the first is untouched");
 }
 
+/// In a vault with a wiki, the footer adds Save to the wiki: it makes a
+/// wiki page in the wiki folder at once (no dialog), opens it with ASK
+/// staying, and the page holds the wiki properties and no wikilink.
+#[gpui_kit::test]
+fn save_to_the_wiki_makes_a_wiki_page_and_opens_it(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (v, started) = ready_with(cx, &rt, Stub::with(Vec::new()), true);
+    ask(&started, &rt, "why?", cx);
+    let id = last_turn(&started, cx);
+    assert_eq!(
+        label(&started, footer_save_wiki_id(id), cx).as_deref(),
+        Some("Save to the wiki")
+    );
+    assert!(label(&started, footer_save_id(id), cx).is_some());
+    click(&started, footer_save_wiki_id(id), cx);
+    let page = VaultPath::new("/wiki/why.md");
+    drive(&rt, cx, |cx| {
+        open_note(&started, cx).is_some_and(|n| n.is_like(&page))
+    });
+    assert_eq!(started.shown_modal(cx), None, "no dialog");
+    let text = disk(&rt, &v, &page);
+    assert!(text.contains("type: Answer"), "{text}");
+    assert!(text.contains("description: Alpha says hi."), "{text}");
+    assert!(text.contains("generated:"), "{text}");
+    assert!(!text.contains("[["), "{text}");
+    assert!(shown(&started, cx), "ASK stays beside the new page");
+}
+
+/// Without a wiki the footer is as before: Save as note, no Save to the
+/// wiki.
+#[gpui_kit::test]
+fn save_to_the_wiki_is_not_offered_without_a_wiki(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, started) = ready(cx, &rt, Stub::with(Vec::new()));
+    ask(&started, &rt, "why?", cx);
+    let id = last_turn(&started, cx);
+    assert!(label(&started, footer_save_id(id), cx).is_some());
+    assert_eq!(label(&started, footer_save_wiki_id(id), cx), None);
+}
+
 /// A saved answer that meets an open dialog is not "not found": the flash
 /// says the answer was not saved and what to do.
 #[gpui_kit::test]
@@ -1870,6 +1932,9 @@ fn create(p: &str, text: &str) -> Proposal {
     Proposal::CreateNote {
         path: p.to_string(),
         text: text.to_string(),
+        zone: None,
+        source: None,
+        checked_for_duplicates: false,
     }
 }
 
@@ -1946,10 +2011,144 @@ fn an_answer_with_a_group_draws_a_card_with_rows_and_both_buttons(cx: &mut TestA
 }
 
 #[gpui_kit::test]
+fn an_unticked_delete_row_comes_with_a_plain_hint(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let delete = Proposal::DeleteNote {
+        path: "old.md".into(),
+        expected_hash: "0123456789abcdef".into(),
+    };
+    let stub = Stub::proposing(vec![create("c1.md", "one"), delete]);
+    let (_v, s, id) = with_card(cx, &rt, stub);
+    let row = label(&s, card_row_id(id, 1), cx).expect("the delete row is drawn");
+    // A vault with no wiki: every target is in the user's notes.
+    assert_eq!(row, "Delete old  in your notes");
+    let hint = label(&s, card_delete_hint_id(id), cx).expect("the hint is drawn");
+    assert!(hint.contains("only if you tick it"), "{hint}");
+    // The ticked create can still be confirmed.
+    assert!(drawn_el(&s, card_confirm_id(id), cx));
+    assert!(!drawn_el(&s, card_hidden_id(id), cx));
+}
+
+/// Gives item 0 of the card of turn `id` the wiki zone with a way to the
+/// inbox, as `prepare_zones` would in a vault with a wiki.
+fn zone_item_in_the_wiki(s: &Started, id: u64, cx: &mut TestAppContext) {
+    use kimun_core::Zone;
+    use kimun_notes::ask::actions::ZoneSwitch;
+    let v = view(s, cx);
+    cx.update(|cx| {
+        v.update(cx, |view, cx| {
+            view.set_card_zone(
+                id,
+                0,
+                Some(Zone::Wiki),
+                Some(ZoneSwitch {
+                    path: VaultPath::note_path_from("/inbox/c1"),
+                    zone: Zone::General,
+                }),
+            );
+            cx.notify();
+        })
+    });
+}
+
+#[gpui_kit::test]
+fn a_card_row_names_its_zone_and_the_switch_moves_it(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::proposing(vec![create("c1.md", "one"), create("c2.md", "two")]);
+    let (_v, s, id) = with_card(cx, &rt, stub);
+    zone_item_in_the_wiki(&s, id, cx);
+    let row = label(&s, card_row_id(id, 0), cx).expect("the row is drawn");
+    assert!(row.ends_with("  in the wiki"), "{row}");
+    assert_eq!(
+        label(&s, card_switch_id(id, 0), cx).as_deref(),
+        Some("Move to your notes")
+    );
+    assert!(
+        !drawn_el(&s, card_switch_id(id, 1), cx),
+        "no wiki: the second item cannot switch"
+    );
+    click(&s, card_switch_id(id, 0), cx);
+    let row = label(&s, card_row_id(id, 0), cx).expect("the row is drawn");
+    assert!(row.starts_with("Create /inbox/c1"), "{row}");
+    assert!(row.ends_with("  in your notes"), "{row}");
+    assert_eq!(
+        label(&s, card_switch_id(id, 0), cx).as_deref(),
+        Some("Move to the wiki")
+    );
+    // `w` moves it back.
+    press(&s, "w", cx);
+    let row = label(&s, card_row_id(id, 0), cx).expect("the row is drawn");
+    assert!(row.ends_with("  in the wiki"), "{row}");
+}
+
+/// A create with a note from the same source names that note, and Append
+/// instead turns the row into an append to it.
+#[gpui_kit::test]
+fn a_note_from_the_same_source_is_named_and_append_instead_turns_the_row(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::proposing(vec![create("c1.md", "one")]);
+    let (_v, s, id) = with_card(cx, &rt, stub);
+    assert!(
+        !drawn_el(&s, card_append_id(id, 0), cx),
+        "no match, no action"
+    );
+    let v = view(&s, cx);
+    cx.update(|cx| {
+        v.update(cx, |view, cx| {
+            view.set_card_duplicate(id, 0, VaultPath::note_path_from("notes/bees-old"));
+            cx.notify();
+        })
+    });
+    assert_eq!(
+        label(&s, card_duplicate_id(id, 0), cx).as_deref(),
+        Some("A note from this source exists: notes/bees-old")
+    );
+    assert_eq!(
+        label(&s, card_append_id(id, 0), cx).as_deref(),
+        Some("Append instead")
+    );
+    click(&s, card_append_id(id, 0), cx);
+    let row = label(&s, card_row_id(id, 0), cx).expect("the row is drawn");
+    assert!(row.starts_with("Append to notes/bees-old"), "{row}");
+    assert!(!drawn_el(&s, card_append_id(id, 0), cx));
+    assert!(!drawn_el(&s, card_duplicate_id(id, 0), cx));
+}
+
+#[gpui_kit::test]
+fn a_confirmed_card_offers_no_switch(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::proposing(vec![create("c1.md", "one")]);
+    let (_v, s, id) = with_card(cx, &rt, stub);
+    zone_item_in_the_wiki(&s, id, cx);
+    assert!(drawn_el(&s, card_switch_id(id, 0), cx));
+    press(&s, "c", cx);
+    drive(&rt, cx, |cx| finished(&s, id, cx));
+    assert!(!drawn_el(&s, card_switch_id(id, 0), cx));
+    let row = label(&s, card_row_id(id, 0), cx).expect("the row is drawn");
+    assert!(row.contains("in the wiki"), "the zone stays: {row}");
+}
+
+#[gpui_kit::test]
 fn a_card_with_no_item_shows_the_hidden_count_and_only_dismiss(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let stub = Stub::proposing(vec![create("bad?name.md", "x"), create("bad*too.md", "y")]);
+    // A create from a source with no search for it is refused, and the
+    // model never retries: each refusal counts as hidden.
+    let from_source = |path: &str, source: &str| Proposal::CreateNote {
+        path: path.to_string(),
+        text: "x".to_string(),
+        zone: None,
+        source: Some(source.to_string()),
+        checked_for_duplicates: false,
+    };
+    let stub = Stub::proposing(vec![
+        from_source("a.md", "https://example.com/a"),
+        from_source("b.md", "https://example.com/b"),
+    ]);
     let (_v, s, id) = with_card(cx, &rt, stub);
     let note = label(&s, card_hidden_id(id), cx).expect("hidden count is drawn");
     assert!(note.contains("2 proposed items are hidden"), "{note}");
@@ -2000,14 +2199,74 @@ fn clicking_a_row_toggles_it_and_clicking_confirm_runs_the_group(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
+fn a_finished_card_offers_undo_and_clicking_it_undoes_the_group(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::proposing(vec![create("c1.md", "one")]);
+    let (v, s, id) = with_card(cx, &rt, stub);
+    assert!(
+        !drawn_el(&s, card_undo_id(id), cx),
+        "no Undo before a confirm"
+    );
+    press(&s, "c", cx);
+    // Undo waits for the continuation that follows the group.
+    drive(&rt, cx, |cx| finished(&s, id, cx) && !pending(&s, cx));
+    assert!(drawn_el(&s, card_undo_id(id), cx));
+    click(&s, card_undo_id(id), cx);
+    drive(&rt, cx, |cx| {
+        group_state(&s, id, cx) == Some(GroupState::Undone)
+    });
+    assert!(!drawn_el(&s, card_undo_id(id), cx), "an undo runs once");
+    let note = label(&s, card_undo_note_id(id), cx).expect("the undo says what it did");
+    assert!(note.contains("1 removed"), "{note}");
+    assert!(!rt.block_on(v.vault.exists(&path("c1.md"))));
+}
+
+/// After a confirm, Ask asks the model again with the results: the
+/// continuation shows right under the card's turn, with its own title, and
+/// the card keeps its Undo.
+#[gpui_kit::test]
+fn a_confirmed_card_is_followed_by_its_continuation(cx: &mut TestAppContext) {
+    use kimun_notes::ask::session::CONTINUATION_TITLE;
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::proposing(vec![create("c1.md", "one")]);
+    let (_v, s, id) = with_card(cx, &rt, stub.clone());
+    press(&s, "c", cx);
+    drive(&rt, cx, |cx| {
+        turn_ids(&s, cx).len() == 2 && !pending(&s, cx)
+    });
+    assert!(finished(&s, id, cx));
+    let next = turn_ids(&s, cx)[1];
+    assert_eq!(turns(&s, cx)[1].0, CONTINUATION_TITLE);
+    assert!(
+        drawn_el(&s, turn_question_id(next), cx),
+        "the title is drawn"
+    );
+    assert!(
+        bounds(&s, turn_question_id(next), cx).origin.y > bounds(&s, card_id(id), cx).origin.y,
+        "the continuation comes after the card"
+    );
+    assert!(
+        drawn_el(&s, card_undo_id(id), cx),
+        "the card keeps its Undo"
+    );
+    let asked = stub.asked();
+    assert_eq!(asked.len(), 2);
+    assert!(asked[1].0.contains("Done: Create c1"), "{:?}", asked[1].0);
+}
+
+#[gpui_kit::test]
 fn clicking_a_regroup_row_shows_its_list(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
     let stub = Stub::proposing(vec![create("c1.md", "one"), create("c2.md", "two")]);
     let (_v, s, id) = with_card(cx, &rt, stub);
+    // A create item has a diff to open; take it off so only the list counts.
+    let v = view(&s, cx);
+    cx.update(|cx| v.update(cx, |view, _| view.clear_card_diffs(id)));
     // Only an item with a list has a mark.
     assert!(!drawn_el(&s, card_mark_id(id, 0), cx));
-    let v = view(&s, cx);
     cx.update(|cx| {
         v.update(cx, |view, _| {
             view.set_card_details(id, 0, vec!["/wiki/hive to /wiki/bees".into()])
@@ -2034,10 +2293,11 @@ fn the_d_key_opens_and_closes_every_list(cx: &mut TestAppContext) {
     let _guard = rt.enter();
     let stub = Stub::proposing(vec![create("c1.md", "one"), create("c2.md", "two")]);
     let (_v, s, id) = with_card(cx, &rt, stub);
+    let v = view(&s, cx);
+    cx.update(|cx| v.update(cx, |view, _| view.clear_card_diffs(id)));
     // No list: `d` does nothing.
     press(&s, "d", cx);
     assert!(!drawn_el(&s, card_detail_id(id, 0, 0), cx));
-    let v = view(&s, cx);
     cx.update(|cx| {
         v.update(cx, |view, _| {
             view.set_card_details(id, 0, vec!["/wiki/hive to /wiki/bees".into()]);
@@ -2053,6 +2313,81 @@ fn the_d_key_opens_and_closes_every_list(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn an_expanded_item_draws_its_diff_and_a_collapsed_one_only_its_label(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::proposing(vec![create("c1.md", "one")]);
+    let (_v, s, id) = with_card(cx, &rt, stub);
+    let v = view(&s, cx);
+    cx.update(|cx| {
+        v.update(cx, |view, _| {
+            view.set_card_diff(
+                id,
+                0,
+                vec![
+                    DiffLine::Same("keep".into()),
+                    DiffLine::Removed("old line".into()),
+                    DiffLine::Added("new line".into()),
+                ],
+            )
+        })
+    });
+    // Collapsed: the row and its mark, no diff lines.
+    assert!(drawn_el(&s, card_row_id(id, 0), cx));
+    assert!(drawn_el(&s, card_mark_id(id, 0), cx));
+    assert!(!drawn_el(&s, card_diff_id(id, 0, 0), cx));
+    click(&s, card_mark_id(id, 0), cx);
+    assert!(drawn_el(&s, card_row_id(id, 0), cx));
+    assert_eq!(
+        label(&s, card_diff_id(id, 0, 0), cx).as_deref(),
+        Some("  keep")
+    );
+    assert_eq!(
+        label(&s, card_diff_id(id, 0, 1), cx).as_deref(),
+        Some("- old line")
+    );
+    assert_eq!(
+        label(&s, card_diff_id(id, 0, 2), cx).as_deref(),
+        Some("+ new line")
+    );
+    click(&s, card_mark_id(id, 0), cx);
+    assert!(drawn_el(&s, card_row_id(id, 0), cx));
+    assert!(!drawn_el(&s, card_diff_id(id, 0, 1), cx));
+}
+
+#[gpui_kit::test]
+fn a_long_diff_draws_forty_lines_and_a_note(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::proposing(vec![create("c1.md", "one")]);
+    let (_v, s, id) = with_card(cx, &rt, stub);
+    let v = view(&s, cx);
+    cx.update(|cx| {
+        v.update(cx, |view, _| {
+            view.set_card_diff(
+                id,
+                0,
+                (0..45).map(|i| DiffLine::Added(format!("r{i}"))).collect(),
+            )
+        })
+    });
+    click(&s, card_mark_id(id, 0), cx);
+    // The window is short, so ask for the element itself, drawn or not clipped.
+    let found = |line: usize, cx: &mut TestAppContext| {
+        cx.update_window(s.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window
+                .try_find(card_diff_id(id, 0, line))
+                .and_then(|e| e.label().map(str::to_string))
+        })
+        .unwrap()
+    };
+    assert_eq!(found(39, cx).as_deref(), Some("+ r39"));
+    assert_eq!(found(40, cx).as_deref(), Some("... 5 more lines"));
+    assert_eq!(found(41, cx), None);
+}
+
+#[gpui_kit::test]
 fn the_d_key_opens_the_list_after_a_confirm(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
@@ -2065,7 +2400,9 @@ fn the_d_key_opens_the_list_after_a_confirm(cx: &mut TestAppContext) {
         })
     });
     press(&s, "c", cx);
-    drive(&rt, cx, |cx| finished(&s, id, cx));
+    drive(&rt, cx, |cx| finished(&s, id, cx) && !pending(&s, cx));
+    // The continuation that follows the confirm is selected: go back.
+    cx.update(|cx| v.update(cx, |view, cx| view.select_turn(id, cx)));
     assert!(!drawn_el(&s, card_detail_id(id, 0, 0), cx));
     // The confirmed card still shows its list on `d`, as in the terminal app.
     press(&s, "d", cx);
@@ -2081,6 +2418,7 @@ fn a_second_confirm_sends_no_second_job(cx: &mut TestAppContext) {
     let stub = Stub::proposing(vec![Proposal::AppendNote {
         path: "a.md".to_string(),
         text: "\nmore".to_string(),
+        zone: None,
     }]);
     let (v, s, id) = with_card(cx, &rt, stub);
     press(&s, "c", cx);
@@ -2170,6 +2508,7 @@ fn a_finished_run_reloads_the_open_note(cx: &mut TestAppContext) {
     let stub = Stub::proposing(vec![Proposal::AppendNote {
         path: "a.md".to_string(),
         text: "\nmore".to_string(),
+        zone: None,
     }]);
     let (_v, s, id) = with_card(cx, &rt, stub);
     assert_eq!(s.text(cx), "alpha");
@@ -2232,8 +2571,29 @@ fn new_is_refused_while_a_group_runs(cx: &mut TestAppContext) {
     leader(&s, LeaderAction::AskNew, cx);
     assert_eq!(turn_ids(&s, cx), vec![id], "the thread is kept");
     assert_eq!(s.flash(cx).as_deref(), Some(super::ask::BUSY));
-    drive(&rt, cx, |cx| finished(&s, id, cx));
+    // The continuation that follows the group keeps Ask busy until it answers.
+    drive(&rt, cx, |cx| finished(&s, id, cx) && !pending(&s, cx));
     assert!(cx.read(|cx| view.read(cx).actions(cx).new));
+}
+
+/// Undo while a turn thinks (the continuation after a confirm, or a new
+/// question) is refused with the busy message, as New is.
+#[gpui_kit::test]
+fn undo_is_refused_while_a_turn_thinks(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::proposing(vec![create("c1.md", "one")]);
+    let (v, s, id) = with_card(cx, &rt, stub);
+    press(&s, "c", cx);
+    drive(&rt, cx, |cx| finished(&s, id, cx) && !pending(&s, cx));
+    press(&s, "i", cx);
+    type_in(&s, "next?", cx);
+    press(&s, "enter", cx);
+    assert!(pending(&s, cx), "the new turn thinks");
+    click(&s, card_undo_id(id), cx);
+    assert_eq!(group_state(&s, id, cx), Some(GroupState::Finished));
+    assert_eq!(s.flash(cx).as_deref(), Some(super::ask::BUSY));
+    assert!(rt.block_on(v.vault.exists(&path("c1.md"))));
 }
 
 #[gpui_kit::test]
@@ -2344,6 +2704,24 @@ fn the_lint_leaf_while_a_turn_runs_says_busy(cx: &mut TestAppContext) {
     assert!(pending(&started, cx));
     leader(&started, LeaderAction::AskLint, cx);
     assert_eq!(started.flash(cx).as_deref(), Some(super::ask::BUSY));
+    drive(&rt, cx, |cx| !pending(&started, cx));
+}
+
+/// Ask can turn busy while the lint reads the wiki declaration: the start
+/// that follows the read says busy too, as the TUI does, and adds no turn.
+#[gpui_kit::test]
+fn a_lint_start_that_finds_ask_busy_says_busy(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, started) = ready_with(cx, &rt, Stub::with(Vec::new()), true);
+    open_view(&started, &rt, cx);
+    type_in(&started, "why?", cx);
+    press(&started, "enter", cx);
+    assert!(pending(&started, cx));
+    let view = view(&started, cx);
+    cx.update(|cx| view.update(cx, |view, cx| view.submit_lint(cx)));
+    assert_eq!(started.flash(cx).as_deref(), Some(super::ask::BUSY));
+    assert_eq!(turns(&started, cx).len(), 1, "no lint turn");
     drive(&rt, cx, |cx| !pending(&started, cx));
 }
 
@@ -2904,6 +3282,7 @@ fn a_running_card_draws_both_buttons_off_and_says_applying(cx: &mut TestAppConte
     let stub = Stub::proposing(vec![Proposal::AppendNote {
         path: "a.md".to_string(),
         text: "\nmore".to_string(),
+        zone: None,
     }]);
     let (_v, s, id) = with_card(cx, &rt, stub);
     press(&s, "c", cx);
@@ -3069,4 +3448,219 @@ fn an_edited_llm_toml_takes_effect_on_the_next_route_into_ask(cx: &mut TestAppCo
     assert!(cx.read(|cx| started.workspace.read(cx).caps().ask));
     assert!(has_engine(&started, cx));
     assert!(cx.read(|cx| started.workspace.read(cx).ask_unavailable().is_none()));
+}
+
+/// The cut of a long ingest source shows as one muted line under the answer.
+/// The runtime is not driven after the regenerate, so the answer below is the
+/// one that lands.
+#[gpui_kit::test]
+fn an_answer_shows_the_coverage_line_of_a_cut_source(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, started) = ready(cx, &rt, Stub::with(Vec::new()));
+    ask(&started, &rt, "why?", cx);
+    let id = turn_ids(&started, cx)[0];
+    assert_eq!(label(&started, turn_coverage_id(id), cx), None);
+    let view = view(&started, cx);
+    view.update(cx, |view, cx| view.regenerate(cx));
+    assert!(pending(&started, cx));
+    view.update(cx, |view, cx| {
+        let data = AskData::AnswerReady {
+            turn_id: id,
+            result: Ok(("Done.".to_string(), Vec::new())),
+            actions: None,
+            review: Vec::new(),
+            usage: None,
+            coverage: Some(Box::new(
+                "Read the first 30,000 of 82,000 characters".into(),
+            )),
+        };
+        view.on_data(data, cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        label(&started, turn_coverage_id(id), cx).as_deref(),
+        Some("Read the first 30,000 of 82,000 characters")
+    );
+}
+
+/// A long source is read in parts, each in its own turn with its own line
+/// under the answer. Dismissing a part's card starts the next part, and a
+/// part whose answer has no card starts the next one at once.
+#[gpui_kit::test]
+fn a_long_source_is_read_in_parts_each_with_its_line(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    // Only the first answer (part 1) proposes a card.
+    let stub = Stub::proposing(vec![create("c1.md", "one")]);
+    let (v, s) = ready(cx, &rt, stub.clone());
+    let text = (1..=82)
+        .map(|i| format!("Paragraph {i:02}. {}", "b".repeat(984)))
+        .collect::<Vec<_>>()
+        .join("\n\n");
+    rt.block_on(v.vault.create_note(&path("long.md"), &text))
+        .unwrap();
+    ask(&s, &rt, "ingest long", cx);
+    let first = turn_ids(&s, cx)[0];
+    assert_eq!(turn_ids(&s, cx).len(), 1, "part 2 waits for the card");
+    assert_eq!(
+        label(&s, turn_coverage_id(first), cx).as_deref(),
+        Some("Part 1 of 3")
+    );
+    click(&s, card_dismiss_id(first), cx);
+    drive(&rt, cx, |cx| {
+        turn_ids(&s, cx).len() == 3 && !pending(&s, cx)
+    });
+    let ids = turn_ids(&s, cx);
+    assert_eq!(turns(&s, cx)[1].0, "Ingest long: part 2 of 3");
+    for (n, id) in ids.iter().enumerate().skip(1) {
+        assert_eq!(
+            label(&s, turn_coverage_id(*id), cx),
+            Some(format!("Part {} of 3", n + 1))
+        );
+    }
+    assert_eq!(stub.asked().len(), 3, "one model run per part");
+}
+
+/// Each turn's question and the label of its card's first item.
+fn card_labels(s: &Started, cx: &TestAppContext) -> Vec<(String, Option<String>)> {
+    let view = view(s, cx);
+    cx.read(|cx| {
+        view.read(cx)
+            .thread()
+            .turns()
+            .iter()
+            .map(|t| {
+                let label = t.actions.as_ref().map(|g| g.items[0].label.clone());
+                (t.question.clone(), label)
+            })
+            .collect()
+    })
+}
+
+/// Drop `paths` on the middle of the Ask view, as the platform does: the
+/// drag enters, moves, and is released. The platform sends no plain mouse
+/// move, so the last input stays the keyboard when the test typed before.
+fn drop_on_ask(s: &Started, paths: Vec<std::path::PathBuf>, cx: &mut TestAppContext) {
+    use gpui_kit::{ExternalPaths, FileDropEvent};
+    let position = bounds(s, ASK_ID, cx).center();
+    let mut visual = gpui_kit::VisualTestContext::from_window(s.handle, cx);
+    visual.simulate_event(FileDropEvent::Entered {
+        position,
+        paths: ExternalPaths(paths.into()),
+    });
+    visual.simulate_event(FileDropEvent::Pending { position });
+    visual.simulate_event(FileDropEvent::Submit { position });
+    cx.run_until_parked();
+}
+
+/// A file dropped on the Ask view starts the same ingest as `ingest <path>`
+/// typed in the composer: the same start turn and the same card. Of
+/// several files only the first is read, and a flash says so. A PDF fails
+/// its start turn with the plain message, as typed.
+#[gpui_kit::test]
+fn a_dropped_path_starts_the_same_flow_as_the_typed_command(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let stub = Stub::with(Vec::new());
+    let (_v, s) = ready_with(cx, &rt, stub.clone(), true);
+    open_view(&s, &rt, cx);
+    let dir = tempfile::TempDir::new().unwrap();
+    let file = dir.path().join("bees.txt");
+    std::fs::write(&file, "Bees dance.\n").unwrap();
+    let other = dir.path().join("wasps.txt");
+    std::fs::write(&other, "Wasps sting.\n").unwrap();
+
+    type_in(&s, &format!("ingest {}", file.display()), cx);
+    press(&s, "enter", cx);
+    drive(&rt, cx, |cx| {
+        turn_ids(&s, cx).len() == 1 && !pending(&s, cx)
+    });
+    drop_on_ask(&s, vec![file.clone(), other], cx);
+    drive(&rt, cx, |cx| {
+        turn_ids(&s, cx).len() == 2 && !pending(&s, cx)
+    });
+    let labels = card_labels(&s, cx);
+    let expected = (
+        "Ingest bees.txt".to_string(),
+        Some("Save bees.txt as a source".to_string()),
+    );
+    assert_eq!(labels, vec![expected.clone(), expected]);
+    assert_eq!(s.flash(cx).as_deref(), Some(super::ask::ONE_SOURCE));
+    assert!(stub.asked().is_empty(), "the card comes first");
+
+    let pdf = dir.path().join("paper.pdf");
+    std::fs::write(&pdf, "%PDF-1.7\n").unwrap();
+    drop_on_ask(&s, vec![pdf], cx);
+    drive(&rt, cx, |cx| {
+        turn_ids(&s, cx).len() == 3 && !pending(&s, cx)
+    });
+    assert_eq!(
+        turns(&s, cx)[2].1,
+        "error: Ask reads text and Markdown files only. Add the text to a note, or paste it into the message."
+    );
+
+    // A drag that leaves the window drops nothing, also on a later click.
+    // The next press, over the view or outside it, forgets its files, so a
+    // later in-app drag cannot drop them either (a system file drag sends
+    // no press).
+    let ask_center = bounds(&s, ASK_ID, cx).center();
+    let outside = gpui_kit::point(gpui_kit::px(10.), ask_center.y);
+    for press_at in [ask_center, outside] {
+        use gpui_kit::{ExternalPaths, FileDropEvent, Modifiers, MouseButton};
+        let files_over = |cx: &mut TestAppContext| {
+            let view = view(&s, cx);
+            cx.read(|cx| view.read(cx).has_files_over())
+        };
+        let mut visual = gpui_kit::VisualTestContext::from_window(s.handle, cx);
+        visual.simulate_event(FileDropEvent::Entered {
+            position: ask_center,
+            paths: ExternalPaths(vec![file.clone()].into()),
+        });
+        visual.simulate_event(FileDropEvent::Exited);
+        assert!(files_over(cx), "the drag was over the view");
+        let mut visual = gpui_kit::VisualTestContext::from_window(s.handle, cx);
+        visual.simulate_mouse_down(press_at, MouseButton::Left, Modifiers::default());
+        assert!(!files_over(cx), "a press forgets the files");
+        let mut visual = gpui_kit::VisualTestContext::from_window(s.handle, cx);
+        visual.simulate_mouse_up(press_at, MouseButton::Left, Modifiers::default());
+        cx.run_until_parked();
+    }
+    assert_eq!(turn_ids(&s, cx).len(), 3);
+}
+
+/// An Ask delete of the open note (`FileOp::Deleted` from the shared Ask
+/// session) empties the note's group and keeps the Ask thread and its
+/// turns, as the terminal app does.
+#[gpui_kit::test]
+fn deleting_the_open_note_keeps_the_ask_thread(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (v, started) = ready(cx, &rt, Stub::with(Vec::new()));
+    ask(&started, &rt, "why?", cx);
+    assert_eq!(open_note(&started, cx), Some(path("a.md")));
+    rt.block_on(v.vault.delete_note(&path("a.md"))).unwrap();
+    send(
+        &started,
+        AppMessage::FileOp(FileOp::Deleted(path("a.md"))),
+        cx,
+    );
+    cx.run_until_parked();
+    assert_eq!(turn_ids(&started, cx).len(), 1);
+    assert_eq!(selected(&started, cx).as_deref(), Some("why?"));
+    // The group lets the note go, so nothing saves to the removed path.
+    assert_eq!(open_note(&started, cx), None);
+    let session_path = cx.read(|cx| {
+        started
+            .workspace
+            .read(cx)
+            .active_state()
+            .notes
+            .as_ref()
+            .map(|h| h.session.path().clone())
+    });
+    assert!(
+        session_path.as_ref().is_none_or(|p| p.is_root_or_empty()),
+        "{session_path:?}"
+    );
 }

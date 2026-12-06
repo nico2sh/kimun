@@ -28,8 +28,8 @@ use crate::wiki::{
     OVERVIEW_SAMPLE_TITLES, SOURCE_URL,
 };
 use crate::wiki_okf::{
-    generated_node, has_uri_scheme, is_stale, okf_link_path, page_title, read_generated,
-    read_sources, resolve_resource, source_id, value_of, GeneratedAt,
+    generated_node_with_hash, has_uri_scheme, is_body_hash, is_stale, okf_link_path, page_title,
+    read_generated, read_sources, resolve_resource, source_id, value_of, GeneratedAt,
 };
 use crate::{
     Catalogue, CatalogueEntry, CatalogueGroup, CatalogueView, LinkResolution, NoteVault,
@@ -865,6 +865,24 @@ impl NoteVault {
         Ok(())
     }
 
+    /// True when the body of `path` differs from the hash its `generated`
+    /// stamp holds: someone edited the page after the last automated action.
+    /// A page with no `generated.hash`, or with one that is not valid, is
+    /// never hand-edited, so pages stamped before the hash stay unflagged.
+    pub async fn is_hand_edited(&self, path: &VaultPath) -> Result<bool, VaultError> {
+        let text = self.get_note_text(path).await?;
+        Ok(stamp_state(&text) == StampState::HandEdited)
+    }
+
+    /// Fails with [`VaultError::HandEditedPage`] when [`Self::is_hand_edited`]
+    /// is true. Guards whole-page rewrites; small revisions stay allowed.
+    pub async fn ensure_not_hand_edited(&self, path: &VaultPath) -> Result<(), VaultError> {
+        if self.is_hand_edited(path).await? {
+            return Err(VaultError::HandEditedPage { path: path.clone() });
+        }
+        Ok(())
+    }
+
     /// Sets the `generated` map of `path` to `by` and `at`, keeping the text
     /// of every other key. A note with no frontmatter gets a YAML block. A
     /// TOML block cannot hold a map, so that note is left alone with a
@@ -877,9 +895,10 @@ impl NoteVault {
     ) -> Result<(), VaultError> {
         let _guard = self.lock_note(path).await;
         let text = nfs::to_lf(&self.get_note_text(path).await?);
-        let updated = match NoteProperties::new(&text, FrontmatterFormat::Yaml)
-            .set_node(PROP_GENERATED, &generated_node(by, at))
-        {
+        let updated = match NoteProperties::new(&text, FrontmatterFormat::Yaml).set_node(
+            PROP_GENERATED,
+            &generated_node_with_hash(by, at, &body_hash(&text)),
+        ) {
             Ok(updated) => updated,
             Err(FrontmatterError::Refused(reason)) => {
                 log::warn!("Did not set generated on {path}: {reason}");
@@ -1107,6 +1126,13 @@ fn check_generated(
             ),
         });
     }
+    if let Some(hash) = &generated.hash {
+        if !is_body_hash(hash) {
+            invalid(format!(
+                "generated.hash \"{hash}\" is not a body hash. It is written by Kimün: 16 lower-case hex digits. Remove it, or let the next automated action rewrite it."
+            ));
+        }
+    }
     generated.at
 }
 
@@ -1151,5 +1177,36 @@ fn check_declaration(d: &WikiDeclaration, findings: &mut Vec<WikiFinding>) {
                 "OKF reserves the name log.md for the log. Rename the log note to log.md in Kimün, and Kimün updates {WIKI_DECLARATION_LABEL}. If you rename the file outside Kimün, change \"log\" in {WIKI_DECLARATION_LABEL} by hand."
             ),
         ));
+    }
+}
+
+/// What the `generated` stamp of a page text says about its body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StampState {
+    /// No `generated.hash`, or one that is not valid.
+    NoHash,
+    /// The hash matches the body: no hand edit since the last stamp.
+    Matches,
+    /// The hash differs from the body: someone edited the page by hand.
+    HandEdited,
+}
+
+/// The [`StampState`] of `text`; see [`NoteVault::is_hand_edited`].
+pub(crate) fn stamp_state(text: &str) -> StampState {
+    let text = nfs::to_lf(text);
+    let props = NoteProperties::new(&text, FrontmatterFormat::Yaml);
+    let hash = props
+        .node(PROP_GENERATED)
+        .and_then(|node| read_generated(&node).ok())
+        .and_then(|g| g.hash);
+    match hash {
+        Some(hash) if is_body_hash(&hash) => {
+            if hash == body_hash(&text) {
+                StampState::Matches
+            } else {
+                StampState::HandEdited
+            }
+        }
+        _ => StampState::NoHash,
     }
 }

@@ -1370,6 +1370,7 @@ mod tests {
             actions: None,
             review: Vec::new(),
             usage: None,
+            coverage: None,
         });
         assert!(p.reader.is_loading());
     }

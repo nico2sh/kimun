@@ -152,3 +152,7 @@ The desktop app draws a list line in an answer with a bullet and a hanging inden
 - The plan must make sure that the Zoom item works for the editor groups too, or it leaves the editor out.
 - Pick the icon for New conversation from the icons that the app already uses.
 - The user guide pages for Ask in `docs/` describe the actions row. They change with this work.
+
+## Amendment, 2026-12-05: the composer takes several lines
+
+"A multi-line composer" is no longer out of scope. Ask must accept long pasted text, such as "create a note summarizing this: <text>". The composer accepts several lines, and a long paste shows as a short chip such as "pasted 2,400 characters". See `design/specs/2026-12-05-ask-harness-design.md`, Q17.

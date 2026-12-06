@@ -71,6 +71,31 @@ impl NoteVault {
         Ok((details, content, created))
     }
 
+    /// The journal entry of `date`, a `YYYY-MM-DD` text, or of today (UTC)
+    /// when `None`. Gives the date text, which the entry's heading uses, and
+    /// the entry's path. A date that does not parse is
+    /// [`VaultError::InvalidInput`], so a caller can refuse it before any
+    /// write. The date text is kept as given.
+    pub fn journal_entry_path(
+        &self,
+        date: Option<&str>,
+    ) -> Result<(String, VaultPath), VaultError> {
+        let date = match date {
+            None => return Ok(self.get_todays_journal()),
+            Some(d) => d,
+        };
+        if NaiveDate::parse_from_str(date, "%Y-%m-%d").is_err() {
+            return Err(VaultError::InvalidInput(format!(
+                "Invalid date '{date}' — expected YYYY-MM-DD"
+            )));
+        }
+        let path = self
+            .journal_path
+            .append(&VaultPath::note_path_from(date))
+            .absolute();
+        Ok((date.to_string(), path))
+    }
+
     pub(crate) fn get_todays_journal(&self) -> (String, VaultPath) {
         let today_string = crate::dates::format_iso_date(Utc::now().date_naive());
 

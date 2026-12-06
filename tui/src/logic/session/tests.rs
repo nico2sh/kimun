@@ -730,6 +730,28 @@ async fn removing_the_open_note_stops_the_tick() {
     assert!(!f.session.is_ticking());
 }
 
+/// After the open note is removed, closing it leaves an empty editor that
+/// names no note: typing in it is never saved to the removed path.
+#[tokio::test]
+async fn a_closed_note_is_never_saved_to_its_old_path() {
+    let mut f = on_note("session-close").await;
+    f.vault.delete_note(&VaultPath::new("n.md")).await.unwrap();
+    f.session
+        .on_removed(&VaultPath::new("n.md"), Some(&mut f.ed))
+        .await;
+    f.session.close_note(Some(&mut f.ed));
+    assert!(f.session.path().is_root_or_empty());
+    assert_eq!(f.ed.get_text(), "");
+    assert!(!f.session.is_ticking());
+    type_x(&mut f.ed);
+    assert!(!f.session.spawn_autosave(Some(&f.ed), &f.tx));
+    assert_eq!(
+        f.session.save_now(Some(&mut f.ed)).await,
+        SaveOutcome::Clean
+    );
+    assert!(!f.vault.exists(&VaultPath::new("n.md")).await);
+}
+
 /// An index row's `from` is absolute while the open path is relative.
 #[tokio::test]
 async fn an_absolute_from_matches_the_relative_open_path() {

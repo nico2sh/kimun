@@ -270,12 +270,25 @@ pub enum AskData {
         /// The tokens of the turn, shown under the answer. `None` when the
         /// answer reports no usage.
         usage: Option<crate::agent::llm::Usage>,
+        /// How much of a long ingest source the model read, shown under the
+        /// answer, and the part it read when the source is read in parts.
+        /// `None` when it read all of it, or for any other turn.
+        /// Boxed: it is rare, and it keeps `AppMessage` small.
+        coverage: Option<Box<crate::agent::context::Coverage>>,
     },
     /// The outcome of running a confirmed action group: one entry per item that
     /// ran, in order, ending at the first failure.
     ActionsDone {
         turn_id: u64,
         results: Vec<(usize, Result<crate::ask::actions::ItemDone, String>)>,
+        /// What the group did, for its undo. `None` when it changed no note.
+        record: Option<kimun_core::UndoRecord>,
+    },
+    /// The outcome of undoing the last confirmed group, the one of turn
+    /// `turn_id`. `Err` is a plain message.
+    UndoDone {
+        turn_id: u64,
+        result: Result<kimun_core::UndoReport, String>,
     },
     /// What the start of an ingest found out about the vault: the first card,
     /// or the note to read at once. `Err` is a plain message for the turn.
@@ -527,10 +540,16 @@ mod tests {
                 actions: _,
                 review: _,
                 usage: _,
+                coverage: _,
             }) => {}
             AppMessage::Ask(AskData::ActionsDone {
                 turn_id: _,
                 results: _,
+                record: _,
+            }) => {}
+            AppMessage::Ask(AskData::UndoDone {
+                turn_id: _,
+                result: _,
             }) => {}
             AppMessage::Ask(AskData::ReaderNote { path: _, text: _ }) => {}
             _ => {}
@@ -545,6 +564,7 @@ mod tests {
             actions: None,
             review: Vec::new(),
             usage: None,
+            coverage: None,
         });
         let _ = AppMessage::Ask(AskData::ActionsDone {
             turn_id: 3,
@@ -552,6 +572,11 @@ mod tests {
                 (0, Ok(crate::ask::actions::ItemDone::default())),
                 (1, Err("boom".to_string())),
             ],
+            record: None,
+        });
+        let _ = AppMessage::Ask(AskData::UndoDone {
+            turn_id: 3,
+            result: Ok(kimun_core::UndoReport::default()),
         });
         let _ = AppMessage::Ask(AskData::AnswerReady {
             turn_id: 2,
@@ -559,6 +584,7 @@ mod tests {
             actions: None,
             review: Vec::new(),
             usage: None,
+            coverage: None,
         });
         let _ = AppMessage::Ask(AskData::ReaderNote {
             path: VaultPath::new("note.md"),

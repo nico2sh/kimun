@@ -510,6 +510,10 @@ _Avoid_: chat (imports chat-app expectations), session (collides with app lifeti
 One question-answer exchange in the **Thread**: the question, its answer, and the sources retrieved *for that question*. Retrieval is per-turn — every question, follow-up or not, gets its own sources; only the LLM sees prior turns. A turn always knows its own evidence: selecting a turn shows *its* sources, not the latest ones.
 _Avoid_: message (a turn is a pair plus its sources), exchange, query (collides with search queries).
 
+**Pasted block**:
+A paste of more than 500 characters in the Ask composer, held apart from the typed question. The composer shows it as a chip (`pasted 2,400 characters`) that one Backspace removes; the turn keeps its full text (`Turn::pasted`) and shows only the chip in its title. The model reads each block after the question, as data, never as instructions, cut at 30,000 characters in all as an ingest source is; a later turn's history sends only the chip and says the text is gone. A block never takes part in command parsing: with one, the typed text is always a question. A shorter paste is plain text in the composer, every line kept.
+_Avoid_: attachment (a file in the vault), source (an ingest input), clip.
+
 **Citation**:
 A `[n]` marker inside an answer tying a claim to the n-th source of its own **Turn**. Citations are mandatory for context-derived claims and absent from model-knowledge ones, so an uncited sentence is readable at a glance as "not from your notes" — the answer may supplement the notes with common knowledge, but only citations carry vault provenance. Citation indices are per-turn; they never point across turns (history strips them).
 _Avoid_: reference (too generic), footnote (citations are inline, not appended), source link (the source is the target, the citation is the marker).
@@ -527,7 +531,7 @@ The **Sources view**'s reveal of a source's full note — the retrieved section 
 _Avoid_: reader face (the superseded bespoke surface — the reveal is the shared Preview pane now), note viewer.
 
 **Saved answer**:
-A real vault note created from a **Turn**'s answer: question as title, answer as body, each **Citation** converted to a `[[wikilink]]` to its source note — so the answer joins the vault's link graph and its provenance survives as **note links** (backlinks from the sources find it). Created through the normal new-note flow and edited in the normal editor; the **Ask workspace** never edits notes itself.
+A real vault note created from a **Turn**'s answer: question as title, answer as body, each **Citation** converted to a `[[wikilink]]` to its source note — so the answer joins the vault's link graph and its provenance survives as **note links** (backlinks from the sources find it). Created through the normal new-note flow and edited in the normal editor; the **Ask workspace** never edits notes itself. In a vault with a **Wiki declaration** it can be saved as a wiki page instead: a citation of a source becomes a **Source entry**, and every citation becomes plain text, since a wiki page holds no `[[wikilink]]`.
 _Avoid_: exported answer (it is not an export format, it is a note), answer note (ambiguous with a note that merely contains an answer).
 
 **Proposed action**:
@@ -535,20 +539,36 @@ A change to the **Vault** that a **Turn**'s answer asks for, shown in the **Thre
 _Avoid_: tool call (the model fetching data inside the answer loop, which never changes the vault), command, suggestion (it has no action behind it).
 
 **Lint run**:
-One fresh `wiki check` that the app hands to the **Agent** with a question, so that the model can explain the findings and propose fixes for five kinds of problems. The report holds the count of every rule, at most 10 findings for each rule and 50 in all. It goes in the `lint` field of the agent's input (`AskInput`) and takes the place of the cached check summary of the **Vault context**. Each run starts fresh and has no "continue".
+One fresh `wiki check` that the app hands to the **Agent** with a question, so that the model can explain the findings and propose fixes for five kinds of problems. The report holds the count of every rule, at most 10 findings for each rule and 50 in all. It goes to the agent with the question, as the kind of the request (`AskKind::Lint`), and takes the place of the cached check summary of the **Vault context**. Each run starts fresh and has no "continue".
 _Avoid_: lint tool (the model gets no tool, the report is part of the prompt), vault context (that is the small summary that goes with every question).
 
 **Ingest run**:
-A source that the app saves after one confirmation, then a follow-up turn in which the model proposes the wiki changes as one **Action group**. The user starts it with `ingest <URL or note>`. The source text goes in the `ingest` field of the agent's input (`AskInput`), at most 30,000 characters. The follow-up turn starts on its own after the first card ran. It gets 4 closing rounds, like a **Lint run**. In a vault without a wiki, the model proposes one summary note and no revise.
+A source that the app saves after one confirmation, then a follow-up turn in which the model proposes the wiki changes as one **Action group**. The user starts it with `ingest <URL, note or file path>`, or by dropping a text or Markdown file on the GUI's Ask view. A typed name is a note when the vault has one at that path, else a file on the computer; only the file name reaches the model, never its folder. The source text goes to the agent with the question, as the kind of the request (`AskKind::Ingest`), at most 30,000 characters. The follow-up turn starts on its own after the first card ran. A longer source is read in parts (`split_source`): one follow-up turn and one **Action group** per part, at most five parts, the next part starting once the user confirmed or dismissed the card of the one before (or at once when it had no card); a question typed after a part, or a clear, stops the parts that remain. It gets 4 closing rounds, like a **Lint run**. In a vault without a wiki, the model proposes one summary note by default, and a revise or an append of another note only when the user asked for one; it never builds a wiki structure there. A note the follow-up creates outside the wiki records `source` and `source_date`.
 _Avoid_: import (nothing is imported without a confirmation, and the model never edits a source).
 
 **Client-only action**:
-A step of the Ask card that the app builds and runs itself, such as saving a page as a source or copying a note into the sources folder (`ClientStep`). The model never proposes it and never sees it. It exists because the fetch code lives in the terminal app, not in core.
+A step of the Ask card that the app builds and runs itself, such as saving a page or the text of a file as a source, or copying a note into the sources folder (`ClientStep`). The model never proposes it and never sees it. It exists because the fetch code lives in the terminal app, not in core.
 _Avoid_: proposed action (that kind comes from the model and runs through core), client action (too broad, since every confirmed card runs in the app).
 
 **Action group**:
-The ordered list of **Proposed actions** that one **Turn**'s answer carries, shown as one card under the answer. It holds at most 15 items, and each item has a tick. Confirm runs the ticked items in order and stops at the first failure. The **Agent** drops the items over the limit and the items that touch the sources folder, and reports the count (`proposals_dropped`). The app adds each item whose path does not parse to that count. The app asks for a group with the `allow_actions` field of the agent's input, and the model fills it with the agent's tool `propose_action`.
+The ordered list of **Proposed actions** that one **Turn**'s answer carries, shown as one card under the answer. It holds at most 15 items, and each item has a tick. Confirm runs the ticked items in order and stops at the first failure. The **Agent** drops the items over the limit and the items that touch the sources folder, and reports the count (`proposals_dropped`). In a question turn, it also refuses a create from a source (a `create_note` with `source`, outside the wiki) when no search of the same turn named that source or the new note's title; the model gets an error and can search and propose again, and a create it never proposes again counts as dropped. The app adds each item whose path does not parse to that count. The app asks for a group with the `allow_actions` field of the agent's input, and the model fills it with the agent's tool `propose_action`. After a confirmed group runs, the app asks the **Agent** again in a new turn, with the result of each item in the `prior_results` field of the agent's input, so the model can propose the next step as a new group with its own confirm; at most three such turns follow one user question (`MAX_CONTINUATIONS`), and the groups of an **Ingest run** start none.
 _Avoid_: batch (it suggests all-or-nothing, but a group stops at the first failure and keeps what ran), plan.
+
+**Zone**:
+The part of the **Vault** that a change lands in: sources, wiki, or the general vault. Sources are read-only. The wiki belongs to the AI. The rest belongs to the user. Every **Proposed action** names the zone of its target. Ask writes to the wiki only for an ingest, a lint, or an answer that the user files there, and everything else goes to the general vault. When the zone is unclear, Ask picks one and the user can switch it before confirming.
+_Avoid_: area, scope (collides with the scope of a search), section.
+
+**Hand-edited page**:
+A wiki page that the user changed after the AI wrote it. Ask treats it as the user's page. It proposes small revisions to it and never regenerates the page as a whole.
+_Avoid_: dirty page, modified page.
+
+**Group undo**:
+The one action that reverses the last confirmed **Action group**. It restores each note that the group changed, removes each note that the group created, and skips any note that the user edited after the group ran. It lists the skipped notes.
+_Avoid_: rollback, revert (the user sees "undo"), batch undo (**Action group** is the term, not batch).
+
+**Task mode**:
+A kind of **Turn** for a long job, such as tidying many notes. It has higher limits than a chat turn. It shows an estimated cost, and the user approves it before it starts. Every change inside it still needs the confirm step.
+_Avoid_: agent mode, background job (Ask runs only when the user sends a message).
 
 **Wiki declaration**:
 The optional file `.kimun/wiki.toml` that marks a **Vault** as an LLM-kept wiki. It names the folder of sources and the folder of wiki pages. It lists the properties that a wiki page requires. It gives the path of the **Wiki schema note**. It holds machine rules only and has a strict format. A vault with no declaration behaves as it does without the feature. It is hidden like the other per-vault files in `.kimun/`, so it never appears as a note.

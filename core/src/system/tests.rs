@@ -814,3 +814,42 @@ fn arrival_time_ignores_a_modified_time_set_far_back() {
         .unwrap_or_default();
     assert!(age < std::time::Duration::from_secs(60), "age was {age:?}");
 }
+
+/// `~` expands to the home that the caller names, so a test can give a
+/// fake one without touching the process environment.
+#[test]
+fn resolve_with_home_expands_tilde_to_the_given_home() {
+    let home = SystemPath::try_absolute(host_path("/fake/home")).unwrap();
+    let base = SystemPath::try_absolute(host_path("/irrelevant")).unwrap();
+    let resolved = SystemPath::resolve_with_home("~/docs/a.txt", &base, Some(&home));
+    assert_same(&resolved, host_path("/fake/home/docs/a.txt"));
+    // Without a home, `~` stays as written and resolves against the base.
+    let kept = SystemPath::resolve_with_home("~/a.txt", &base, None);
+    assert_same(&kept, host_path("/irrelevant/~/a.txt"));
+    // A relative path still resolves against the base.
+    let relative = SystemPath::resolve_with_home("./b.txt", &base, Some(&home));
+    assert_same(&relative, host_path("/irrelevant/b.txt"));
+}
+
+#[test]
+fn looks_like_host_path_reads_the_written_form() {
+    for text in ["~/a.txt", "~", "./a.txt", "../a.txt"] {
+        assert!(looks_like_host_path(text), "{text}");
+    }
+    assert!(looks_like_host_path(
+        &host_path("/home/a.txt").to_string_lossy()
+    ));
+    for text in ["a.txt", "notes/idea", "Bee health", "~name/a", ""] {
+        assert!(!looks_like_host_path(text), "{text}");
+    }
+    // A Windows drive or share prefix counts on every host: it is never a
+    // note name.
+    for text in [r"C:\docs\a.txt", "c:/docs/a.txt", r"\\server\share\a.txt"] {
+        assert!(looks_like_host_path(text), "{text}");
+    }
+    if cfg!(windows) {
+        assert!(looks_like_host_path(r".\a.txt"));
+        assert!(looks_like_host_path(r"..\a.txt"));
+        assert!(looks_like_host_path(r"~\a.txt"));
+    }
+}

@@ -26,6 +26,8 @@ pub struct ChatSeen {
     pub system: String,
     pub messages: Vec<ChatMessage>,
     pub tools: Vec<&'static str>,
+    /// The tools as offered, with their descriptions and schemas.
+    pub specs: Vec<ToolSpec>,
 }
 
 /// A scripted model. A loop call plays the script in order; once it runs out
@@ -155,6 +157,7 @@ impl LlmClient for ScriptedLlm {
             system: system.to_string(),
             messages: messages.to_vec(),
             tools: tools.iter().map(|t| t.name).collect(),
+            specs: tools.to_vec(),
         };
         self.systems.lock().unwrap().push(system.to_string());
         let users = messages.iter().filter_map(|m| match m {

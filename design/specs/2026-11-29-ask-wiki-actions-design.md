@@ -151,3 +151,7 @@ Plan: `design/plans/2026-12-01-ask-actions-cleanup-plan.md`.
 ## Amendment, 2026-12-01: pasted text as a source is dropped
 
 The later item "paste text as a source" is dropped from both apps. A note already does the job: paste the text into a new note and run `ingest <that note>`. In a wiki, the first card copies the note into the sources folder as a stamped source, with the title from its first heading, and a second ingest of the same note saves nothing. In a vault without a wiki, Ask reads the note as it is. A note made directly inside the sources folder also works, but it has no content hash, so the next lint reports it as `unstamped` until the stamp fix runs. The cost of a paste feature (a new ingest kind, a paste path in the terminal app, a paste mode in the desktop chooser) is not worth one saved step.
+
+## Amendment, 2026-12-05: the out-of-scope lines are replaced
+
+`design/adr/0073-ask-is-a-harness-that-proposes-every-change-and-can-undo-a-group.md` replaces these lines. Overwrite, delete, and a diff view are now in scope, and the confirm step stays. Decision 1 (no auto-apply) still holds. Decision 11 (no undo button) is replaced by an undo for the last confirmed Action group. Pasted text is a normal part of a request, such as "create a note summarizing this", and the amendment of 2026-12-01 is reversed. The full design is in `design/specs/2026-12-05-ask-harness-design.md`.

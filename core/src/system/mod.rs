@@ -207,14 +207,22 @@ impl SystemPath {
     /// form is what later `starts_with` comparisons and the index's stored
     /// paths must agree with.
     pub fn resolve<P: AsRef<Path>>(path: P, base: &SystemPath) -> Self {
+        Self::resolve_with_home(path, base, home().ok().as_ref())
+    }
+
+    /// [`SystemPath::resolve`] with `home` as the home directory, so a
+    /// caller can name it (a test gives a fake one). With `None`, `~` stays
+    /// as written.
+    pub fn resolve_with_home<P: AsRef<Path>>(
+        path: P,
+        base: &SystemPath,
+        home: Option<&SystemPath>,
+    ) -> Self {
         let path = path.as_ref();
         let text = path.to_string_lossy();
-        let expanded = match home_relative(&text) {
-            Some(rest) => match home() {
-                Ok(home) => home.0.join(rest),
-                Err(_) => path.to_path_buf(),
-            },
-            None => path.to_path_buf(),
+        let expanded = match (home_relative(&text), home) {
+            (Some(rest), Some(home)) => home.0.join(rest),
+            _ => path.to_path_buf(),
         };
         let absolute = if expanded.is_relative() {
             base.0.join(expanded)
@@ -364,6 +372,49 @@ pub fn home_relative(text: &str) -> Option<&str> {
     }
 }
 
+/// Whether typed `text` is written as a path on this computer, not as a
+/// note name: absolute, or starting with `~`, `./` or `../` (with this
+/// system's separators), or a Windows drive (`C:\`, `C:/`) or share (`\\`)
+/// prefix. The Windows prefixes count on every host, because no note name
+/// starts with one. A bare name such as `notes.txt` is not: the caller
+/// checks whether such a file exists.
+pub fn looks_like_host_path(text: &str) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    let path = Path::new(text);
+    if path.is_absolute() || path.has_root() || home_relative(text).is_some() {
+        return true;
+    }
+    let after_dots = |prefix: &str| {
+        text.strip_prefix(prefix)
+            .and_then(|rest| rest.chars().next())
+            .is_some_and(std::path::is_separator)
+    };
+    if after_dots("..") || after_dots(".") {
+        return true;
+    }
+    has_windows_prefix(text)
+}
+
+/// Whether `text` starts with a Windows drive (`C:\`, `C:/`) or share
+/// (`\\`) prefix, on any host. In such a path a backslash is a separator,
+/// never an escape.
+pub fn has_windows_prefix(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let drive = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && matches!(bytes[2], b'\\' | b'/');
+    drive || text.starts_with(r"\\")
+}
+
+/// The directory the app was started from, absolute.
+pub fn working_dir() -> Result<SystemPath, SystemError> {
+    let cwd = std::env::current_dir().map_err(|e| SystemError::io("resolve", Path::new("."), e))?;
+    SystemPath::try_absolute(cwd)
+}
+
 /// The user's home directory (`HOME`, then `USERPROFILE`).
 pub fn home() -> Result<SystemPath, SystemError> {
     home_from([std::env::var_os("HOME"), std::env::var_os("USERPROFILE")])
@@ -429,11 +480,7 @@ pub fn app_dir() -> Result<SystemPath, SystemError> {
 pub fn browse_root() -> Result<SystemPath, SystemError> {
     match home() {
         Ok(home) => Ok(home),
-        Err(_) => {
-            let cwd = std::env::current_dir()
-                .map_err(|e| SystemError::io("resolve", Path::new("."), e))?;
-            SystemPath::try_absolute(cwd)
-        }
+        Err(_) => working_dir(),
     }
 }
 
@@ -839,6 +886,58 @@ fn temp_name_for(path: &Path) -> PathBuf {
 /// truncated file. Missing parent directories are created.
 pub fn replace_atomically(path: &Path, contents: &[u8]) -> Result<(), SystemError> {
     replace_atomically_with(path, contents, false)
+}
+
+/// What [`read_host_file_capped`] found.
+pub(crate) enum HostRead {
+    /// The whole file, at most the cap.
+    Bytes(Vec<u8>),
+    /// The path is a directory, a device or a pipe, not a regular file.
+    NotAFile,
+    /// More than the cap. The count is the size the file reported, or the
+    /// bytes read when it grew while being read.
+    TooLarge(u64),
+}
+
+/// Reads a regular file outside any vault, never more than `max` bytes.
+///
+/// The reported size is a cheap first guard. The read is bounded on its own
+/// because the reported size is 0 for devices and pipes and can be stale for
+/// a file that is growing.
+pub(crate) async fn read_host_file_capped(
+    file: &SystemPath,
+    max: u64,
+) -> Result<HostRead, SystemError> {
+    use tokio::io::AsyncReadExt;
+    let path = file.as_path();
+    // Windows refuses to open a directory at all, so it is checked first.
+    // The open below checks again, for a path that changed in between.
+    if tokio::fs::metadata(path).await.is_ok_and(|m| !m.is_file()) {
+        return Ok(HostRead::NotAFile);
+    }
+    let handle = tokio::fs::File::open(path)
+        .await
+        .map_err(|e| SystemError::io("read", path, e))?;
+    let meta = handle
+        .metadata()
+        .await
+        .map_err(|e| SystemError::io("read", path, e))?;
+    if !meta.is_file() {
+        return Ok(HostRead::NotAFile);
+    }
+    if meta.len() > max {
+        return Ok(HostRead::TooLarge(meta.len()));
+    }
+    let mut data = Vec::new();
+    handle
+        .take(max + 1)
+        .read_to_end(&mut data)
+        .await
+        .map_err(|e| SystemError::io("read", path, e))?;
+    if data.len() as u64 > max {
+        return Ok(HostRead::TooLarge(data.len() as u64));
+    }
+    Ok(HostRead::Bytes(data))
 }
 
 /// Like [`replace_atomically`] for a file that holds a secret (an API key).

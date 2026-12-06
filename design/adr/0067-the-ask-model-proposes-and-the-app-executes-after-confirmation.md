@@ -135,3 +135,11 @@ A large wiki needs its pages moved into subfolders (ADR 0068, amendment of 2026-
 3. **One confirmation.** Confirm runs every move through the rename of core, with its link rewrites and backups. It creates a group page for each new folder. In a split, the old group page moves to the top of the wiki with a new summary, and the empty folder is removed. The refusal inside the sources folder still applies.
 4. **The catalogue tool.** The app sends the catalogue with the vault context, once for each thread. The server offers it only through a `wiki_catalogue` tool and never puts it in the prompt. The first search of Ask does not change.
 5. **The ingest prompt.** It no longer asks the model to add a page to an index. It asks for a `summary` that names what the page covers.
+
+## Amendment, 2026-12-05: delete, overwrite, and pasted text
+
+ADR 0073 replaces decision 4. Ask can now propose overwrite, replace, delete, and journal append. All of them need the confirm step, and a delete needs its own confirmation. Pasted text is no longer dropped as a source. It is part of a normal request, such as "create a note summarizing this". See `design/adr/0073-ask-is-a-harness-that-proposes-every-change-and-can-undo-a-group.md`.
+
+## Amendment, 2026-12-05: a wrong proposal is refused where the model can fix it
+
+Decision 6 says that the app drops an action that is wrong. This did not change in intent, but it changed in place. The app now checks a proposal once, at the moment the model proposes it. A path that does not parse, a path inside the sources folder, and the other checks that name a wrong call come back to the model as an error, so the model can fix the call in the same turn. Before, the app dropped these proposals after the turn, and the user saw only a count of hidden items. After the turn, the app still sorts the actions by kind, keeps one ingest, and cuts the list at the cap. Core still applies every rule again when it runs an action.

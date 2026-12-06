@@ -43,6 +43,14 @@ pub(crate) struct Generated {
     pub at: Option<GeneratedAt>,
     /// The `at` text as written, kept for messages when it does not parse.
     pub at_text: Option<String>,
+    /// The body hash written with the stamp, as written. `None` for a page
+    /// stamped before the hash existed.
+    pub hash: Option<String>,
+}
+
+/// True when `text` is a body hash: 16 lower-case hex digits.
+pub(crate) fn is_body_hash(text: &str) -> bool {
+    text.len() == 16 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn scalar_of(node: &YamlNode) -> Option<String> {
@@ -67,6 +75,7 @@ pub(crate) fn read_generated(node: &YamlNode) -> Result<Generated, String> {
         by: field(entries, "by").and_then(scalar_of),
         at: at_text.as_deref().and_then(parse_generated_at),
         at_text,
+        hash: field(entries, "hash").and_then(scalar_of),
     })
 }
 
@@ -119,6 +128,15 @@ pub(crate) fn generated_node(by: &str, at: DateTime<Utc>) -> YamlNode {
             YamlNode::Scalar(at.format("%Y-%m-%dT%H:%M:%SZ").to_string()),
         ),
     ])
+}
+
+/// [`generated_node`] plus `hash`, the hash of the page body.
+pub(crate) fn generated_node_with_hash(by: &str, at: DateTime<Utc>, hash: &str) -> YamlNode {
+    let YamlNode::Map(mut entries) = generated_node(by, at) else {
+        unreachable!("generated_node returns a map");
+    };
+    entries.push(("hash".to_string(), YamlNode::Scalar(hash.to_string())));
+    YamlNode::Map(entries)
 }
 
 /// True when `resource` starts with an RFC 3986 scheme: a letter, then

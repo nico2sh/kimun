@@ -256,6 +256,26 @@ async fn generated_at_that_does_not_parse_is_an_invalid_property() {
 }
 
 #[tokio::test]
+async fn generated_hash_that_is_malformed_is_an_invalid_property() {
+    let (_d, vault) = vault_with(true).await;
+    let text = page(NO_SOURCES, "2026-01-01", "Body").replace(
+        "at: \"2026-01-01\" }",
+        "at: \"2026-01-01\", hash: \"nope\" }",
+    );
+    add(&vault, "/wiki/a.md", &text).await;
+    let good = page(NO_SOURCES, "2026-01-01", "Body").replace(
+        "at: \"2026-01-01\" }",
+        "at: \"2026-01-01\", hash: \"0123456789abcdef\" }",
+    );
+    add(&vault, "/wiki/b.md", &good).await;
+    let report = vault.wiki_check().await.unwrap();
+    let invalid = of_rule(&report, WikiRule::InvalidProperty);
+    assert_eq!(invalid.len(), 1, "{:?}", report.findings);
+    assert_eq!(invalid[0].path, VaultPath::new("/wiki/a.md"));
+    assert!(invalid[0].message.contains("generated.hash"));
+}
+
+#[tokio::test]
 async fn generated_that_is_not_a_map_is_an_invalid_property() {
     let (_d, vault) = vault_with(true).await;
     let text = page(NO_SOURCES, "2026-01-01", "Body").replace(
