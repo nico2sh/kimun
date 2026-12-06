@@ -99,3 +99,37 @@ placeable slots (ADR-0052), the pair has no fixed home to swap into.
   keyboard; ASK stays where it is (which ends a zoom on ASK).
 - **TUI.** The TUI keeps ADR-0030's pair (ASK swaps its drawer and editor
   area); this ADR changes only the GUI. ADR-0030 stays superseded by this one.
+
+## Amendment, 2026-12-06: Ask stays a slot view, and a zoom that an open ends has a way back
+
+A review on 2026-12-06 asked whether Ask belongs in the editor region as a
+tab. Ask stays a slot view, for three reasons:
+
+1. Every rail entry is a view that goes into a slot. An Ask in the editor
+   region brings back the mode switch that this ADR removed.
+2. A tab is a lasting workspace of notes that the app restores (ADR-0058).
+   The Thread lives in memory, one at a time, so a restored Ask tab comes
+   back empty. `Save as note` keeps an answer, so saved threads are not
+   planned.
+3. Most use is a quick lookup while writing. A check of a source or of a
+   proposed change needs the note beside Ask.
+
+If threads become saved documents, review this decision again.
+
+An open in the editor still ends a zoom on ASK. The open means that the
+user wants to edit, and the layout behind the zoom shows the note beside
+Ask. The Source reader's Full mode reads the whole note without leaving
+zoom.
+
+After an open in the editor ends a zoom on ASK, the footer shows a
+`Back to Ask` button in the place of the zoom restore button. The open can
+come from ASK, from a picker or from a search result. A click zooms ASK
+again and gives the keyboard to the part of ASK that had it when the zoom
+ended. The selected turn, the scroll and the Source reader stay as they
+were. A focus change does not remove the button, and a new thread does not
+remove it. The button goes away when a zoom starts, when a slot opens,
+closes or moves, when ASK is hidden or moves to another slot, when another
+tab shows, or when the vault closes. A tab switch that the open itself
+makes does not remove it. The `ToggleZoom` chord keeps its meaning: it
+zooms the focused leaf. A keyboard user moves focus to ASK and presses the
+chord.

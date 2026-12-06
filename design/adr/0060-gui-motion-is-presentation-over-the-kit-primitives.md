@@ -173,3 +173,31 @@ frame only while a value moves. It draws the end state under
   later list-row presence tool must reuse the same speeds and reveal order.
 - The kit's motion API is at 0.9.x. Pinning one module to it limits the cost
   of a change, and the cost remains.
+
+## Amendment, 2026-12-06: zoom moves
+
+Decision 8 no longer lists zoom. A zoom that starts or ends is drawn as a
+motion:
+
+1. The zoomed leaf's rectangle tweens between its cell in the arrangement
+   and the area that the rail leaves. It uses the standard speed and the
+   one curve, and it is drawn in a layer over the arrangement.
+2. While the motion runs, the arrangement is drawn under the layer at its
+   true sizes. It fades out on enter and fades in on exit, and it takes no
+   pointer input. The zoomed leaf's cell in it is a blank frame with ids of
+   its own, as decision 9 does for a moved view, so the view is drawn once.
+   At rest, zoom draws as before: the zoomed leaf alone.
+3. The content keeps the reveal order of decision 5. During the frame
+   stage, the view is laid out at its cell size, pinned and clipped. The
+   content stage then fades in the wide layout. On exit, the wide content
+   fades first, and the frame then shrinks with the cell-size layout. The
+   editor follows the same rule, and it is pinned only while a zoom moves.
+   A view that picks its layout by zoom reads the zoom as drawn, not the
+   model. The footer that a zoomed slot draws under it belongs to the
+   content stage.
+4. A zoom still snaps when another tab shows, when the window size changed,
+   on the first frame, under reduced motion, and when the zoomed leaf is no
+   longer drawn in the arrangement. A change during the motion starts a new
+   motion from what is on screen (decision 7). A change of the arrangement
+   during an exit runs its own motion under the layer, and the leaf shrinks
+   to its cell as that cell is drawn on each frame.
