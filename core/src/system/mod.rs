@@ -910,6 +910,11 @@ pub(crate) async fn read_host_file_capped(
 ) -> Result<HostRead, SystemError> {
     use tokio::io::AsyncReadExt;
     let path = file.as_path();
+    // Windows refuses to open a directory at all, so it is checked first.
+    // The open below checks again, for a path that changed in between.
+    if tokio::fs::metadata(path).await.is_ok_and(|m| !m.is_file()) {
+        return Ok(HostRead::NotAFile);
+    }
     let handle = tokio::fs::File::open(path)
         .await
         .map_err(|e| SystemError::io("read", path, e))?;
