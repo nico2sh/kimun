@@ -132,7 +132,7 @@ pub use vault_results::{
     ResultType, SearchResult,
 };
 pub use vault_search::{DateFilter, DateSource};
-pub use vault_undo::{UndoRecord, UndoReport};
+pub use vault_undo::{RenamedNote, UndoRecord, UndoReport};
 pub use vault_zone::Zone;
 pub use wiki::{
     group_page_path, regroup_target, source_slug, split_parent_target, Catalogue, CatalogueEntry,

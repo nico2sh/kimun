@@ -1025,7 +1025,10 @@ mod tests {
             home: Some(home.clone()),
         };
         let named = resolve_typed(&v, "~/bees.txt", &dirs).await.unwrap();
-        assert_eq!(named, Named::File(home.join("bees.txt")));
+        // Resolving canonicalizes: `/private/var` on macOS, the long name
+        // and `\\?\` on Windows.
+        let bees = SystemPath::canonical(home.join("bees.txt").as_path()).unwrap();
+        assert_eq!(named, Named::File(bees));
         let start = plan_start_from(&v, IngestArg::Typed("~/bees.txt".into()), &dirs)
             .await
             .unwrap();
@@ -1053,7 +1056,7 @@ mod tests {
         };
         assert_eq!(
             resolve_typed(&v, "list.txt", &dirs).await.unwrap(),
-            Named::File(cwd.join("list.txt"))
+            Named::File(SystemPath::canonical(cwd.join("list.txt").as_path()).unwrap())
         );
         // A typo that is neither a note nor a file says so.
         let e = resolve_typed(&v, "lst.txt", &dirs).await.unwrap_err();

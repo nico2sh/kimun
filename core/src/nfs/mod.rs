@@ -28,7 +28,8 @@ pub use backup::BackupRef;
 pub(crate) use backup::{backup_note, BackupLog, BACKUP_RETENTION_DAYS};
 pub use undo::restore_backup;
 pub(crate) use undo::{
-    read_group_record, remove_group_record, restore_backup_saving_current, write_group_record,
+    read_backup_text, read_group_record, remove_group_record, restore_backup_saving_current,
+    write_group_record,
 };
 pub use vault_path::{with_note_extension, VaultPath, PATH_SEPARATOR};
 

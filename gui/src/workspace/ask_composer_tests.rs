@@ -103,7 +103,7 @@ fn exactly_500_characters_is_inline_and_501_is_a_chip(cx: &mut TestAppContext) {
     paste(&s, &"a".repeat(500), cx);
     assert_eq!(composer_text(&s, cx), "a".repeat(500));
     assert!(chips(&s, cx).is_empty());
-    press(&s, "ctrl-a", cx);
+    press(&s, super::start_tests::select_all_key(), cx);
     press(&s, "backspace", cx);
     paste(&s, &"a".repeat(501), cx);
     assert_eq!(chips(&s, cx), ["pasted 501 characters"]);

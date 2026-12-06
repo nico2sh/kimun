@@ -762,4 +762,154 @@ async fn revise_of_a_hand_edited_page_is_allowed() {
         .await
         .unwrap();
     assert!(text(&vault, PAGE).await.contains("Revised."));
+    // The revise must not bless the hand edit: the page stays flagged.
+    assert!(vault.is_hand_edited(&VaultPath::new(PAGE)).await.unwrap());
+}
+
+fn overwrite(path: &str, text: &str) -> VaultAction {
+    VaultAction::OverwriteNote {
+        path: VaultPath::new(path),
+        text: text.into(),
+        expected_hash: None,
+    }
+}
+
+#[tokio::test]
+async fn revise_then_overwrite_of_a_hand_edited_page_in_one_group_is_refused() {
+    let (_d, vault) = vault().await;
+    add(&vault, PAGE, "---\ntype: Topic\n---\n# A\n").await;
+    stamp(&vault, PAGE).await;
+    hand_edit(&vault, PAGE).await;
+    let mut rec = crate::UndoRecord::default();
+    vault
+        .apply_action_recorded(
+            &VaultAction::ReviseNote {
+                path: VaultPath::new(PAGE),
+                old: "# A".into(),
+                new: "# B".into(),
+            },
+            ACTOR,
+            &mut rec,
+        )
+        .await
+        .unwrap();
+    let err = vault
+        .apply_action_recorded(
+            &overwrite(PAGE, "---\ntype: Topic\n---\nAll new.\n"),
+            ACTOR,
+            &mut rec,
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, VaultError::HandEditedPage { .. }), "{err:?}");
+    assert!(text(&vault, PAGE).await.contains("Added by hand."));
+}
+
+#[tokio::test]
+async fn each_small_action_keeps_a_hand_edit_flagged() {
+    let actions = [
+        VaultAction::AppendNote {
+            path: VaultPath::new(PAGE),
+            text: "More.".into(),
+        },
+        VaultAction::SetProperty {
+            path: VaultPath::new(PAGE),
+            key: "status".into(),
+            value: "draft".into(),
+        },
+        VaultAction::AddToList {
+            path: VaultPath::new(PAGE),
+            key: "tags".into(),
+            item: "x".into(),
+        },
+    ];
+    for action in actions {
+        let (_d, vault) = vault().await;
+        add(&vault, PAGE, "---\ntype: Topic\n---\n# A\n").await;
+        stamp(&vault, PAGE).await;
+        hand_edit(&vault, PAGE).await;
+        vault.apply_action(&action, ACTOR).await.unwrap();
+        assert!(
+            vault.is_hand_edited(&VaultPath::new(PAGE)).await.unwrap(),
+            "{action:?} blessed the hand edit"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_action_still_stamps_a_page_that_was_not_hand_edited() {
+    let (_d, vault) = vault().await;
+    add(&vault, PAGE, "---\ntype: Topic\n---\n# A\n").await;
+    stamp(&vault, PAGE).await;
+    vault
+        .apply_action(
+            &VaultAction::ReviseNote {
+                path: VaultPath::new(PAGE),
+                old: "# A".into(),
+                new: "# B".into(),
+            },
+            ACTOR,
+        )
+        .await
+        .unwrap();
+    assert!(!vault.is_hand_edited(&VaultPath::new(PAGE)).await.unwrap());
+    // And a create of a new page is stamped.
+    vault
+        .apply_action(
+            &VaultAction::CreateNote {
+                path: VaultPath::new("/wiki/new.md"),
+                text: "---\ntype: Topic\n---\n# N\n".into(),
+                source: None,
+            },
+            ACTOR,
+        )
+        .await
+        .unwrap();
+    assert!(generated_of(&text(&vault, "/wiki/new.md").await)
+        .hash
+        .is_some());
+}
+
+const LINKER: &str = "/wiki/linker.md";
+
+fn rename_page() -> VaultAction {
+    VaultAction::RenameNote {
+        from: VaultPath::new(PAGE),
+        to: VaultPath::new("/wiki/bees/c.md"),
+    }
+}
+
+#[tokio::test]
+async fn a_rename_keeps_linking_pages_not_hand_edited() {
+    let (_d, vault) = vault().await;
+    add(&vault, PAGE, "---\ntype: Topic\n---\n# A\n").await;
+    add(&vault, LINKER, "---\ntype: Topic\n---\nSee [[a]].\n").await;
+    stamp(&vault, PAGE).await;
+    stamp(&vault, LINKER).await;
+    vault.apply_action(&rename_page(), ACTOR).await.unwrap();
+    let linker = text(&vault, LINKER).await;
+    assert!(!linker.contains("[[a]]"), "the link moved: {linker}");
+    assert!(!vault.is_hand_edited(&VaultPath::new(LINKER)).await.unwrap());
+    assert!(!vault
+        .is_hand_edited(&VaultPath::new("/wiki/bees/c.md"))
+        .await
+        .unwrap());
+}
+
+#[tokio::test]
+async fn a_rename_keeps_a_hand_edited_linking_page_flagged() {
+    let (_d, vault) = vault().await;
+    add(&vault, PAGE, "---\ntype: Topic\n---\n# A\n").await;
+    add(&vault, LINKER, "---\ntype: Topic\n---\nSee [[a]].\n").await;
+    stamp(&vault, PAGE).await;
+    stamp(&vault, LINKER).await;
+    hand_edit(&vault, LINKER).await;
+    hand_edit(&vault, PAGE).await;
+    vault.apply_action(&rename_page(), ACTOR).await.unwrap();
+    assert!(!text(&vault, LINKER).await.contains("[[a]]"));
+    assert!(vault.is_hand_edited(&VaultPath::new(LINKER)).await.unwrap());
+    assert!(vault
+        .is_hand_edited(&VaultPath::new("/wiki/bees/c.md"))
+        .await
+        .unwrap());
 }

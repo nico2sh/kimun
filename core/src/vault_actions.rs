@@ -5,10 +5,11 @@
 use chrono::{DateTime, NaiveDate, Utc};
 
 use crate::error::VaultError;
-use crate::nfs::{BackupLog, VaultPath};
+use crate::nfs::{self, BackupLog, BackupRef, VaultPath};
 use crate::note::content_extractor::has_frontmatter_block;
 use crate::note::properties::{keys_match, NoteProperties};
 use crate::note::{rendered_span, FrontmatterFormat, PropertyInput, PropertyValue, RenderedMatch};
+use crate::vault_wiki::{stamp_state, StampState};
 use crate::{ActionEffect, AppliedAction, NoteChange, NoteVault, RegroupPlan, UndoRecord, Zone};
 
 /// One change to the vault that the user confirmed.
@@ -237,8 +238,9 @@ impl VaultAction {
     pub(crate) fn touched(&self) -> (Vec<VaultPath>, bool) {
         match self.target() {
             ActionTarget::Note(path) => (vec![path.clone()], true),
-            // A move does not change the content, so it keeps its stamp. A
-            // deleted page has nothing to stamp, but the index must drop it.
+            // A move gets its own stamp, after the links it rewrote; see
+            // `stamp_after_action`. A deleted page has nothing to stamp, but
+            // the index must drop it.
             ActionTarget::Move { from, to } => (vec![from.clone(), to.clone()], false),
             ActionTarget::Delete(path) => (vec![path.clone()], false),
             ActionTarget::Journal(_) | ActionTarget::WikiLog | ActionTarget::FoundAtRun => {
@@ -359,7 +361,21 @@ impl NoteVault {
         let result = self
             .apply_logged(action, actor, Utc::now(), log.clone())
             .await;
-        self.record_step(rec, &targets, &existed, log.take()).await;
+        let backups = log.take();
+        if let (Ok(_), ActionTarget::Move { from, to }) = (&result, action.target()) {
+            let mut rewritten: Vec<VaultPath> = Vec::new();
+            for backup in &backups {
+                let note = &backup.note;
+                if !note.is_like(from)
+                    && !note.is_like(to)
+                    && !rewritten.iter().any(|p| p.is_like(note))
+                {
+                    rewritten.push(note.clone());
+                }
+            }
+            rec.note_rename(from, to, rewritten);
+        }
+        self.record_step(rec, &targets, &existed, backups).await;
         result
     }
 
@@ -379,10 +395,17 @@ impl NoteVault {
     ) -> Result<AppliedAction, VaultError> {
         let mut logged = self.clone();
         logged.backup_log = Some(log.clone());
+        // Read before the edit: a stamp after it must not bless a hand edit
+        // made before it.
+        let may_stamp = self.may_stamp_before(action).await;
         let Some(mut effect) = logged.run_action(action, actor, now).await? else {
             return Ok(AppliedAction::default());
         };
-        let touched = logged.stamp_after_action(action, actor, now).await;
+        // Only the backups of the edit itself, before the stamps add theirs.
+        let rewritten = log.refs();
+        let touched = logged
+            .stamp_after_action(action, actor, now, may_stamp, &rewritten)
+            .await;
         for note in log.notes() {
             if effect.names(&note) {
                 continue;
@@ -397,20 +420,73 @@ impl NoteVault {
         Ok(AppliedAction { touched, effect })
     }
 
+    /// Whether the stamp after `action` may go on its page, read before the
+    /// action runs. A page edited by hand before the action (see
+    /// [`Self::is_hand_edited`]) is not stamped: the stamp would bless the
+    /// hand edit, so it stays flagged. A page whose state cannot be read is
+    /// not stamped either, and a note that does not exist yet is. For a
+    /// move, the moved page is stamped again only when its stamp matched its
+    /// body: a page with no hash stays without one.
+    async fn may_stamp_before(&self, action: &VaultAction) -> bool {
+        match action.target() {
+            ActionTarget::Note(path) => match self.is_hand_edited(path).await {
+                Ok(hand_edited) => !hand_edited,
+                Err(e) => e.is_not_found(),
+            },
+            ActionTarget::Move { from, .. } => self
+                .get_note_text(from)
+                .await
+                .is_ok_and(|text| stamp_state(&text) == StampState::Matches),
+            ActionTarget::Delete(_)
+            | ActionTarget::Journal(_)
+            | ActionTarget::WikiLog
+            | ActionTarget::FoundAtRun => false,
+        }
+    }
+
     /// Stamps after a successful `action` and gives the touched paths; see
-    /// [`Self::apply_action`].
+    /// [`Self::apply_action`]. `may_stamp` is [`Self::may_stamp_before`].
+    ///
+    /// A move rewrites the links of the notes that point to the moved page
+    /// (and the relative links of the page itself), and the body hash covers
+    /// links. So after a move, the moved page and each rewritten wiki page
+    /// whose stamp matched its body before the move (its `rewritten` backup)
+    /// are stamped again, so they do not read as hand-edited. A page that
+    /// was hand-edited before the move stays flagged.
     async fn stamp_after_action(
         &self,
         action: &VaultAction,
         actor: &str,
         now: DateTime<Utc>,
+        may_stamp: bool,
+        rewritten: &[BackupRef],
     ) -> Vec<VaultPath> {
         let (touched, stamp) = action.touched();
         if touched.is_empty() {
             return touched;
         }
-        if stamp {
+        if stamp && may_stamp {
             self.stamp_pages(&touched, actor, now).await;
+        }
+        if let ActionTarget::Move { from, to } = action.target() {
+            let mut again: Vec<VaultPath> = Vec::new();
+            if may_stamp {
+                again.push(to.clone());
+            }
+            for backup in rewritten {
+                let note = &backup.note;
+                if note.is_like(from) || note.is_like(to) || again.iter().any(|p| p.is_like(note)) {
+                    continue;
+                }
+                match nfs::read_backup_text(backup).await {
+                    Ok(text) if stamp_state(&text) == StampState::Matches => {
+                        again.push(note.clone());
+                    }
+                    Ok(_) => {}
+                    Err(e) => log::warn!("Could not read the backup of {note} to stamp it: {e}"),
+                }
+            }
+            self.stamp_pages(&again, actor, now).await;
         }
         touched
     }

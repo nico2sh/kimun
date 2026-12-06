@@ -1831,6 +1831,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn append_note_does_not_bless_a_hand_edit_made_before_it() {
+        let (handler, _dir) = make_unguarded_wiki_handler().await;
+        note_with(&handler, "/wiki/a", "---\ntype: Topic\n---\n# A\n").await;
+        let page = VaultPath::note_path_from("/wiki/a");
+        let edited = format!("{}Added by hand.\n", text_of(&handler, "/wiki/a").await);
+        handler.vault.save_note(&page, &edited).await.unwrap();
+
+        let result = handler
+            .append_note(Parameters(AppendNoteParams {
+                path: "/wiki/a".to_string(),
+                content: "Appended.".to_string(),
+            }))
+            .await
+            .unwrap();
+        assert!(is_success(&result), "{}", result_text(&result));
+        assert!(handler.vault.is_hand_edited(&page).await.unwrap());
+
+        let result = overwrite(&handler, "/wiki/a", "---\ntype: Topic\n---\n# A\n").await;
+        assert!(!is_success(&result));
+        assert!(
+            result_text(&result).contains("edited by hand"),
+            "{}",
+            result_text(&result)
+        );
+        assert!(
+            text_of(&handler, "/wiki/a")
+                .await
+                .contains("Added by hand.")
+        );
+    }
+
+    #[tokio::test]
     async fn replace_in_note_stamps_a_page_with_no_hash() {
         // An older page: `generated` without a hash is never hand-edited.
         let (handler, _dir) = make_unguarded_wiki_handler().await;

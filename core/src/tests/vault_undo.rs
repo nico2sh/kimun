@@ -225,6 +225,126 @@ async fn undo_of_a_rename_puts_the_note_and_its_links_back() {
 }
 
 #[tokio::test]
+async fn undo_of_a_rename_reports_the_pair() {
+    let (_d, vault) = vault(false).await;
+    let from = p("a");
+    let to = p("b");
+    vault.create_note(&from, "body\n").await.unwrap();
+    let rec = run(
+        &vault,
+        &[VaultAction::RenameNote {
+            from: from.clone(),
+            to: to.clone(),
+        }],
+    )
+    .await;
+    let report = vault.undo(&rec).await.unwrap();
+    assert_eq!(report.renamed.len(), 1, "{report:?}");
+    assert!(report.renamed[0].0.is_like(&to));
+    assert!(report.renamed[0].1.is_like(&from));
+}
+
+#[tokio::test]
+async fn undo_of_a_rename_whose_new_note_was_edited_leaves_the_rename_in_place() {
+    let (_d, vault) = vault(false).await;
+    let from = p("a");
+    let to = p("b");
+    let linker = p("linker");
+    vault.create_note(&from, "body\n").await.unwrap();
+    vault.create_note(&linker, "see [[a]]\n").await.unwrap();
+    let rec = run(
+        &vault,
+        &[VaultAction::RenameNote {
+            from: from.clone(),
+            to: to.clone(),
+        }],
+    )
+    .await;
+    let linked = text(&vault, &linker).await;
+    vault.save_note(&to, "body\nedited\n").await.unwrap();
+
+    let report = vault.undo(&rec).await.unwrap();
+    assert!(!vault.exists(&from).await, "the old note is not put back");
+    assert_eq!(text(&vault, &to).await, "body\nedited\n");
+    assert_eq!(text(&vault, &linker).await, linked, "links still reach b");
+    assert!(report.restored.is_empty(), "{report:?}");
+    assert!(report.removed.is_empty(), "{report:?}");
+    assert!(report.renamed.is_empty(), "{report:?}");
+    let reason_of = |path: &VaultPath| {
+        report
+            .skipped
+            .iter()
+            .find(|(p, _)| p.is_like(path))
+            .map(|(_, r)| r.clone())
+            .unwrap_or_else(|| panic!("{path} not skipped: {report:?}"))
+    };
+    assert!(reason_of(&to).contains("edited"), "{}", reason_of(&to));
+    assert!(reason_of(&from).contains("b"), "{}", reason_of(&from));
+    reason_of(&linker);
+}
+
+#[tokio::test]
+async fn undo_of_a_rename_whose_new_note_was_deleted_does_not_bring_the_old_one_back() {
+    let (_d, vault) = vault(false).await;
+    let from = p("a");
+    let to = p("b");
+    vault.create_note(&from, "body\n").await.unwrap();
+    let rec = run(
+        &vault,
+        &[VaultAction::RenameNote {
+            from: from.clone(),
+            to: to.clone(),
+        }],
+    )
+    .await;
+    vault.delete_note(&to).await.unwrap();
+    let report = vault.undo(&rec).await.unwrap();
+    assert!(!vault.exists(&from).await);
+    assert!(
+        report.skipped.iter().any(|(p, _)| p.is_like(&from)),
+        "{report:?}"
+    );
+    assert!(
+        report.skipped.iter().any(|(p, _)| p.is_like(&to)),
+        "{report:?}"
+    );
+}
+
+#[tokio::test]
+async fn undo_of_a_rename_whose_old_path_is_taken_leaves_the_rename_in_place() {
+    let (_d, vault) = vault(false).await;
+    let from = p("a");
+    let to = p("b");
+    vault.create_note(&from, "body\n").await.unwrap();
+    let rec = run(
+        &vault,
+        &[VaultAction::RenameNote {
+            from: from.clone(),
+            to: to.clone(),
+        }],
+    )
+    .await;
+    vault.create_note(&from, "a new note\n").await.unwrap();
+
+    let report = vault.undo(&rec).await.unwrap();
+    assert_eq!(text(&vault, &to).await, "body\n", "the moved note stays");
+    assert_eq!(text(&vault, &from).await, "a new note\n");
+    assert!(report.removed.is_empty(), "{report:?}");
+    assert!(report.renamed.is_empty(), "{report:?}");
+    let reason = report
+        .skipped
+        .iter()
+        .find(|(p, _)| p.is_like(&to))
+        .map(|(_, r)| r.clone())
+        .unwrap_or_else(|| panic!("b not skipped: {report:?}"));
+    assert!(reason.contains("made at"), "{reason}");
+    assert!(
+        report.skipped.iter().any(|(p, _)| p.is_like(&from)),
+        "{report:?}"
+    );
+}
+
+#[tokio::test]
 async fn undo_restores_a_renamed_note_whose_folder_was_removed() {
     let (dir, vault) = vault(false).await;
     let from = p("f/a");
