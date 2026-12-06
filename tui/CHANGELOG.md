@@ -7,6 +7,135 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.0](https://github.com/nico2sh/kimun/compare/kimun-notes-v0.25.6...kimun-notes-v0.26.0) - 2026-12-06
+
+### Added
+
+- improve ask harness
+- *(preferences)* set the API key and the card switch in Preferences
+- OKF support in wiki
+- *(gui)* ingest a source from Ask
+- *(gui)* the Action group card in Ask
+- the add_to_list proposal from the server to the TUI card
+- *(tui)* follow a link from the properties dialog
+- *(tui)* the links of a property row
+- *(tui)* links to the notes that lint only explains
+- *(tui)* the Ask ingest flow
+- *(tui)* client-only actions and the ingest source text
+- *(tui)* the ingest wire type and the revise and stamp actions
+- *(server)* revise_note and stamp_sources proposals
+- *(tui)* the lint wiki leaf and palette entry
+- *(tui)* the Ask lint turn
+- *(tui)* the lint report builder and the lint wire type
+- *(tui)* the Ask action group card
+- *(tui)* run a confirmed Ask action group through core
+- *(tui)* the Ask action group state and DTOs
+- web clip capture
+- wiki options in tui
+- ask tie in for wiki
+- wiki clip warns about thin pages, titles Markdown and text pages, hints on refused requests
+- get_chunks takes a section to read one part of a long note
+- wiki preferences
+- the Wiki section keeps unapplied edits when you leave it
+- Wiki section in Preferences and a Set up wiki palette row
+- wiki docs page and the kimun-wiki skill
+- automatic writes protection
+
+### Fixed
+
+- *(ask)* keep a rename whose old path is taken, close a removed note
+- *(test)* Windows and macOS portability of ingest, extract and composer tests
+- *(ask)* review fixes for the Ask harness
+- *(agent)* no "no card" label on notes that take no card file
+- *(tui)* mask the API key with * instead of •
+- *(preferences)* say when a workspace change drops an unsaved card change
+- *(preferences)* copy fixes for the key field and the reopen note
+- *(preferences)* a missing workspace folder disables the card switch
+- *(tui)* the debug log never holds typed or pasted text
+- *(preferences)* mask the key on every render path and note review changes
+- *(preferences)* the card switch stays usable with a broken llm.toml
+- *(ask)* a base URL of the provider's own host keeps the env key
+- *(find)* the open-quote warning fits beside the sort chip
+- *(search)* the search browser chip says Relevance for free text
+- *(ask)* flatten paths before the sources-folder filter
+- *(ask)* detect a reply cut at the length limit
+- *(ask)* never send the environment key to a custom base URL
+- *(find)* keep the index's relevance order for free-text queries
+- *(tui)* a regroup refused at preview keeps its failure
+- guardrails for the classification
+- cleanups
+- *(ask)* refuse New while busy, and let a i keep focus and the draft
+- *(ask)* say why a turn cannot regenerate, and draw the first ingest card
+- *(tui)* a card with nothing ticked does not run
+- *(tui)* an ingest without a client fails or keeps its follow-up
+- *(tui)* ingest accepts a quoted note name of several words
+- *(ask)* lint chord refuses while busy, LF prompt snapshots, docs and kind test
+- *(ask)* typed lint and ingest start their runs in the desktop app
+- *(tui)* Ctrl+Enter follows in the properties dialog; follow key keeps the delete confirmation
+- *(tui)* ingest follow-up and notice edge cases
+- *(server)* safer ingest and lint prompts
+- *(tui)* a revise card shows the change, a review row its note
+- *(tui)* a second ingest of a note reuses its source
+- *(tui)* a paste reaches the Ask question box
+- *(tui)* refuse an Ask regenerate while its actions run
+- *(tui)* show what an Ask proposal card will write
+- *(tui)* keep the Ask answer when a proposal does not parse
+- *(tui)* tell the editor and the file list about confirmed Ask actions
+- the frontend decides whether Ask may propose actions
+- *(tui)* Ask action paths become note paths
+- a late web clip no longer closes the open dialog, and its result stays readable
+- MCP get_chunks accepts the heading paths it lists
+- Ask keeps stale pages in the wiki summary and shows finding severity
+- doc style
+- consistency on normalization and other fixes
+- wiki check --format paths lists the notes with findings
+- stop the terminal app probe test from failing at random
+- wiki declarations
+- wiki stamp gap
+
+### Other
+
+- proposal checks once
+- turnkind for defining turns
+- cault action with target for all actions
+- common effect for vault operations
+- Last fixes
+- Dices on the llm config
+- structural follow-up after the server removal
+- *(preferences)* cover a failed card write, the key placeholder and broken files
+- fix two stale notes on the default title sort
+- [**breaking**] remove the Kimün server
+- Cards lifecycle
+- renaming cites or links changes the references and other fixes
+- move directories from the wiki carry update the wiki definition
+- rename and move notes changes source links
+- OKF work, links with % encoding
+- bugfixes
+- better wiki query
+- Updated to gpui-kit 0.12, added scrollbars and copy text in answers
+- readme and AI disclaimer
+- stop tracking the corrupt-config backup
+- publish the design records in design/
+- *(tui)* no link to a test-only method in the regenerate_run doc
+- *(tui)* remove Ask code that only tests reached
+- *(ask)* lint and vault context share the wiki check code
+- *(ask)* shared question, busy and card helpers; the TUI refuses a typed run while busy
+- *(tui)* one options struct for an Ask request
+- *(tui)* share the actions-done and regenerate glue
+- *(tui)* share the Ask card, lint and ingest glue
+- *(tui)* an add_to_list reloads the page after the run
+- *(tui)* pin the lint failure paths and the lint request field
+- *(tui)* Ask jobs take one job struct
+- the [+] menu has three choices, and clip results are explained
+- Fix dialogs for broken wiki.toml
+- discoverability, better clipboard placement
+- link to Karpathy's article
+- wiki
+- consistency in leader keys, preferences in tui with arrow keys
+- update page2md to 0.2.1
+- implement use of page2md
+- use page2md
+
 ## [0.25.6](https://github.com/nico2sh/kimun/compare/kimun-notes-v0.25.5...kimun-notes-v0.25.6) - 2026-11-26
 
 ### Added
