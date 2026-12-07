@@ -69,7 +69,7 @@ pub mod scan {
     };
     pub use super::footnotes::{
         footnote_definition_span, footnote_label_key, footnote_marker_spans, FootnoteDefinition,
-        FootnoteMarker, FootnoteSpan, Footnotes,
+        FootnoteIndex, FootnoteMarker, FootnoteSpan, Footnotes,
     };
 
     /// A label token detected in note text, with byte-offset range and the

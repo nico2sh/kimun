@@ -949,7 +949,9 @@ impl TextEditorComponent {
 
     /// What a peek on the marker labelled `label` shows. `None` on nvim.
     pub fn footnote_peek_content(&self, label: &str) -> Option<PeekContent> {
-        self.backend.as_editor().map(|ed| ed.footnote_peek(label))
+        self.backend
+            .as_editor()
+            .and_then(|ed| ed.footnote_peek(label))
     }
 
     /// Jump from a definition labelled `label` back to a marker. False on

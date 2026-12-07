@@ -231,9 +231,6 @@ pub struct EditorView {
     /// **footnote peek**, which leaves the keyboard to the editor below it
     /// ([`Self::new_peek_body`]).
     takes_focus: bool,
-    /// The defined footnote keys handed in by the owner
-    /// ([`Self::set_footnote_keys`]), as last set.
-    footnote_keys: Option<std::collections::BTreeSet<String>>,
     /// The columns the last measure laid the text out at. Prepaint of a
     /// text-sized editor draws at these columns.
     pub(crate) measured_cols: Option<u16>,
@@ -314,23 +311,26 @@ impl EditorView {
         view
     }
 
-    /// Color footnote markers by `keys`, the defined keys of the whole note,
-    /// instead of by this editor's own text: a facet view chunk shows part
-    /// of a note, and its markers' definitions can sit outside it. `None`
-    /// goes back to the editor's own text.
-    pub(crate) fn set_footnote_keys(
+    /// Color and number footnote markers by `source`, the footnote model
+    /// of the whole note, instead of by this editor's own text: a facet
+    /// view chunk shows part of a note, and its markers' definitions and
+    /// first uses can sit outside it. `None` goes back to the editor's own
+    /// text.
+    pub(crate) fn set_footnote_source(
         &mut self,
-        keys: Option<std::collections::BTreeSet<String>>,
+        source: Option<std::sync::Arc<kimun_core::note::scan::Footnotes>>,
         cx: &mut Context<Self>,
     ) {
-        if self.footnote_keys == keys {
-            return;
+        // The row cache is keyed by the runs, and a new number or color
+        // changes the runs: no cache clear here.
+        if self
+            .editor
+            .session_mut()
+            .display
+            .set_footnote_source(source)
+        {
+            cx.notify();
         }
-        self.footnote_keys = keys.clone();
-        self.editor.session_mut().display.set_footnote_keys(keys);
-        // The rows drawn before colored their markers by the old keys.
-        self.row_cache = ShapedRows::default();
-        cx.notify();
     }
 
     /// Where the last press in this editor landed, in window coordinates.
@@ -503,7 +503,6 @@ impl EditorView {
             measured_stamp: None,
             clicks_ro: ReadOnlyClicks::default(),
             takes_focus: true,
-            footnote_keys: None,
             _focus_out: None,
             painted: None,
             fonts: None,

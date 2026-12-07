@@ -52,6 +52,9 @@ fn warmed_view(
         let layout = Layout::compute(&job.text, job.width, Metrics::default(), &hints);
         view.install_full_layout(job.generation, layout);
     }
+    // The redraw that follows the install in the app: it takes the full
+    // rebuild the install leaves pending, so a timed update does not.
+    view.update(&snap_for(lines, cursor, 1), rect);
     view
 }
 
@@ -181,6 +184,60 @@ fn bench_full_view_update_5000_lines_incremental(c: &mut Criterion) {
                 v.note_damage(2500..2501, 0);
                 v.update(
                     &snap_for(black_box(&edited), (2500, edited[2500].len()), 2),
+                    rect,
+                );
+                black_box(v);
+            },
+            BatchSize::SmallInput,
+        );
+    });
+}
+
+/// 5000 rows of short paragraphs split by blank rows. Every tenth row holds
+/// a marker `[^nK]`, and every tenth row at another offset holds its
+/// definition, with K from 0 to 399. One fence in every fifty rows holds a
+/// marker that does not count.
+fn make_footnote_buffer() -> Vec<String> {
+    (0..5000)
+        .map(|i| {
+            let k = (i / 10) % 400;
+            match (i % 2, i % 10, i % 50) {
+                (_, _, 20) | (_, _, 24) => "```".to_string(),
+                (_, _, 22) => "code [^n0] in a fence".to_string(),
+                (1, _, _) => String::new(),
+                (_, 2, _) => format!("paragraph {i} cites [^n{k}] in its text"),
+                (_, 6, _) => format!("[^n{k}]: the definition of note {k}"),
+                _ => format!("paragraph number {i} with some sample text"),
+            }
+        })
+        .collect()
+}
+
+/// One typed character in a paragraph near the middle of a note with 400
+/// footnotes, through the public `update` path: the parse, the footnote
+/// model and the stamps.
+fn bench_footnote_insert_5000_lines(c: &mut Criterion) {
+    use ratatui::layout::Rect;
+
+    let lines = make_footnote_buffer();
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        width: 80,
+        height: 40,
+    };
+    let row = 2504;
+    let warmed = warmed_view(&lines, (row, 0), rect);
+    let mut edited = lines.clone();
+    edited[row].push('x');
+
+    c.bench_function("footnote_insert_5000_lines", |b| {
+        b.iter_batched(
+            || warmed.clone(),
+            |mut v| {
+                v.note_damage(row..row + 1, 0);
+                v.update(
+                    &snap_for(black_box(&edited), (row, edited[row].len()), 2),
                     rect,
                 );
                 black_box(v);
@@ -534,6 +591,7 @@ criterion_group!(
     bench_incremental_fallback_5000_lines,
     bench_wrap_5000_lines,
     bench_full_view_update_5000_lines_incremental,
+    bench_footnote_insert_5000_lines,
     bench_full_view_update_5000_lines_first_parse,
     bench_full_view_update_5000_lines_backspace,
     bench_full_view_update_heavy_lists_typing,

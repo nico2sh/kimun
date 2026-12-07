@@ -113,9 +113,9 @@ To read all the results as one document, click `Open as collection` in the tool 
 
 ### Footnotes
 
-A footnote has two parts. The marker `[^label]` sits in the text. The definition `[^label]: text` sits on its own line. The editor shows a marker as its label in the link color, without `[^` and `]`. A definition line shows its label the same way. If no definition has the label of a marker, the marker shows in red.
+A footnote has two parts. The marker `[^label]` sits in the text. The definition `[^label]: text` sits on its own line. The editor shows each marker as a small raised number, such as ¹, in the link color. The numbers follow the order in which the labels first appear as markers. A second marker with the same label shows the same number. The definition line shows the number of its label before the text. A definition that no marker uses shows its label. If no definition has the label of a marker, the marker shows in red. To see and edit the label as you typed it, move the cursor onto the marker or onto the definition label.
 
-To read a footnote without leaving your place, open the peek on its marker. The peek is a small box under the marker that shows the definition. Open it as you follow a link: double-click the marker, hold `Ctrl` (`Cmd` on macOS) and click it, or put the cursor on it and press `Ctrl+Enter` (`Cmd+Enter` on macOS).
+To read a footnote without leaving your place, open the peek on its marker. The peek is a small box under the marker that shows the definition. Its first line shows the number and the label, such as `¹ woz`. Open it as you follow a link: double-click the marker, hold `Ctrl` (`Cmd` on macOS) and click it, or put the cursor on it and press `Ctrl+Enter` (`Cmd+Enter` on macOS).
 
 While the peek is open, these keys work:
 
@@ -129,7 +129,7 @@ To go back from a definition, follow its label. The cursor moves to the marker y
 
 Right-click a marker to open the link menu with Peek footnote, Go to definition, and Copy label. On a definition label, the menu has Go to reference and Copy label. Copy label copies the marker, such as `[^label]`.
 
-In a [facet view](@/using-kimun/facet-view.md), one click on a marker opens the peek. The peek shows the definition from the whole note, also when the picks hide it. Go to definition opens the note at the definition. A click on a definition label opens the note at the first marker with that label.
+In a [facet view](@/using-kimun/facet-view.md), one click on a marker opens the peek. A marker shows the number that it has in the whole note. The peek shows the definition from the whole note, also when the picks hide it. Go to definition opens the note at the definition. A click on a definition label opens the note at the first marker with that label.
 
 ### Images
 

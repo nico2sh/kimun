@@ -300,6 +300,20 @@ mod tests {
     }
 
     #[test]
+    fn superscript_digits_sit_one_per_cell() {
+        // `¹⁰` draws on two slots of `[^x]`: one grid cell each, so the
+        // cells after the number stay where the logic layer puts them.
+        let l = layout_row(&[plain("a"), Run::new("¹⁰", Role::Sigil, 0), plain("b")]);
+        assert_eq!(l.spans, vec![(0, 1), (1, 2), (3, 1)]);
+        assert!(l.pieces.iter().all(|p| p.grid), "{:?}", l.pieces);
+        let b = l.pieces.iter().find(|p| p.text.contains('b')).unwrap();
+        assert_eq!(b.col, 3);
+        let l = layout_row(&[plain("a¹²")]);
+        let got: Vec<_> = l.pieces.iter().map(|p| (p.col, p.cells, p.grid)).collect();
+        assert_eq!(got, vec![(0, 3, true)]);
+    }
+
+    #[test]
     fn wide_clusters_get_their_own_piece_at_their_cell() {
         let l = layout_row(&[plain("a理b")]);
         assert_eq!(l.spans, vec![(0, 4)]);

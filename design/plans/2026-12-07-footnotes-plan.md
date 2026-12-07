@@ -588,3 +588,209 @@ List the hand check steps for the user. Do them on a real wiki page in both apps
 - a facet view peek
 
 The user runs this check. The release note is the user's.
+
+---
+
+## Amendment, 2026-12-07: markers show a superscript number
+
+**Goal:** A footnote marker draws as a superscript number, such as `hand¹`, in both apps. A definition line and the peek show the same number.
+
+**Architecture:** The display gives each label key a number in the pass that already collects the defined keys. It stamps each row's markers and definition labels with their number, in a new `ParsedLine` field. The number draws on some characters of the hidden span, one digit on each character. So the wrap mask, cursor columns, click mapping and overlays count the width of the number with no new code. A far row whose drawn width changes forces a full rebuild of the masks and the layout.
+
+**Spec:** the section "Amendment, 2026-12-07: markers show a superscript number" in `design/specs/2026-12-07-footnotes-design.md`. ADR: the amendment of the same name in `design/adr/0075-footnotes-render-in-the-editor-with-a-peek.md`. Glossary: Footnote in `CONTEXT.md`.
+
+The Global Constraints above apply. Tasks 1 to 9 are built, reviewed and committed (`716c67b9`, `90bfbe4e`). The branch is `footnotes`. The user makes every commit.
+
+### Planner decisions
+
+These decisions fill the gaps that the spec amendment leaves. Each one is recorded again in the spec amendment of the same date.
+
+- How a number draws. The image placeholder path injects text that the wrap mask does not count. The wrap counts only the source characters that are visible (`RowHints::visible`). A number drawn the same way gets a wrong wrap. Instead, the number takes the place of some characters of the span. Each digit draws on one source character that is ASCII graphic. That character and the digit are both one cell wide. These characters are called slots. The slots are the first such characters of the span, in order. `[`, `^` and `]` always qualify, so a number of up to three digits always fits. An ASCII label gives more slots.
+- A number with more digits than the span has slots does not draw. The span keeps the label look of Tasks 1 to 9. This needs a note with at least 1000 labels.
+- A numbered definition with no whitespace after `[^label]:` takes one more slot, which draws a space. If whitespace follows already, no slot draws a space. An empty definition, `[^x]:` alone, draws only the number.
+- The stamp does not change `content_vis`. The splice check of the incremental parse compares `content_vis` with a fresh parse (`display.rs`, the heuristic path). A changed `content_vis` fails that check after every edit near a marker.
+- The desktop app needs no new code for a digit that the editor font lacks. `row_paint::layout_row` marks a one-cell cluster as a grid piece. `shape_row` shapes a grid piece with the advance forced to one cell, also in a fallback face. Task 13 pins this with a test.
+- The peek heading draws in the sigil color of each app (`Role::Sigil`), the number and the label alike.
+- The numbers in the peek come from the core model, as the peek definition does. The editor numbers come from the editor parse. The two differ only for a marker in an HTML block. The defined keys differ in the same case (see the `footnote_keys` doc comment in `display.rs`).
+
+### Review Focus for this amendment
+
+- A marker added above other markers. Every number after it goes up by one, also on rows far from the edit, with no further edit. Test in Task 12.
+- The tenth label. Its number has two digits, so each row that holds it gets one cell wider. The wrap and the click mapping must match, also on far rows. Tests in Task 11 and Task 12.
+- A definition that no marker uses. It keeps the label look. When a marker for it is typed, the definition turns to a number on the next frame. Test in Task 12.
+- The cursor moves onto a marker and off it. The raw text shows on the marker and the number comes back after it. Click mapping on a row with numbers lands on the right character. Test in Task 11.
+- A facet chunk that shows the third marker of a note but not the first two. It shows `³`, as the editor does. Test in Task 13.
+
+### File Structure for this amendment
+
+- `core/src/note/footnotes.rs` (modify): `FootnoteIndex`, `Footnotes::index`, `Footnotes::number`.
+- `tui/src/logic/editor/footnote.rs` (modify): `superscript_number`, the peek heading.
+- `tui/src/logic/editor/markdown/mod.rs` (modify): `FootnoteNumber`, the stamp field and its methods on `ParsedLine`.
+- `tui/src/logic/editor/markdown/reveal.rs`, `runs.rs` (modify): visibility through the stamp, digits in place of slots.
+- `tui/src/logic/editor/display.rs`, `editor.rs` (modify): the numbering pass, the override, far-row rebuilds.
+- `tui/src/components/text_editor/footnote_peek.rs`, `gui/src/workspace/footnote_peek.rs` (modify): the heading row.
+- `gui/src/workspace/facet/chunks.rs`, the chunk wrapper of `set_footnote_keys` (modify): pass the whole-note index.
+- `gui/src/row_paint.rs` (modify): one test.
+- `docs/content/using-kimun/tui.md`, `docs/content/using-kimun/desktop-app.md` (modify): the marker look.
+
+## Task 10: Footnote numbers in core
+
+**Files:**
+- Modify: `core/src/note/footnotes.rs`, and its export through `kimun_core::note::scan`
+- Test: `core/src/note/footnotes.rs` tests
+
+**Interfaces:**
+- Consumes: `Footnotes`, `footnote_label_key`.
+- Produces:
+  - `pub struct FootnoteIndex { pub defined: BTreeSet<String>, pub numbers: BTreeMap<String, usize> }`, with `Debug, Clone, Default, PartialEq, Eq`. Keys are label keys. Numbers start at 1.
+  - `Footnotes::index(&self) -> FootnoteIndex`. `defined` equals `defined_keys()`.
+  - `Footnotes::number(&self, key: &str) -> Option<usize>`. It keys `key` with `footnote_label_key` first, as `definition` does.
+
+Rules: each distinct key of `markers()` gets the next number, in document order (line, then column). A definition never makes a number. Markers in code and front matter are not in `markers()`, so they count for nothing.
+
+- [ ] **Step 1: Write the failing tests**
+  - `numbers_follow_the_first_marker_of_each_label`. `"b [^b] a [^a] b [^B]\n\n[^a]: x\n[^b]: y"` gives `b` → 1, `a` → 2.
+  - `a_broken_marker_gets_a_number`. `"x [^gone]"` gives `gone` → 1, and `defined` is empty.
+  - `a_definition_with_no_marker_has_no_number`. `"[^x]: alone"` gives `number("x") == None`.
+  - `markers_in_code_and_front_matter_get_no_number`. Front matter `refs: "[^f]"`, then `` `[^c]` `` and `[^t]` in the body. Only `t` → 1.
+  - `number_matches_any_case_and_spacing`. With `[^Woz  Mem]` in the text, `number("woz mem") == Some(1)`.
+- [ ] **Step 2: Run the tests and see them fail**
+
+Run: `rtk proxy cargo test -p kimun_core footnotes`. Expected: compile errors.
+
+- [ ] **Step 3: Implement `FootnoteIndex`, `index` and `number`**
+- [ ] **Step 4: Run the tests and see them pass**
+
+Run the same command. Expected: all pass. Then run the gates.
+
+## Task 11: The stamp draws digits in the markdown layer
+
+This task works on one `ParsedLine` at a time. Task 12 decides the numbers.
+
+**Files:**
+- Modify: `tui/src/logic/editor/footnote.rs`, `tui/src/logic/editor/markdown/mod.rs`, `reveal.rs`, `runs.rs`
+- Test: the tests of the same files
+
+**Interfaces:**
+- Consumes: `ElementKind::FootnoteMarker`, `ElementKind::FootnoteDefinition`.
+- Produces:
+  - `pub fn superscript_number(n: usize) -> String` in `footnote.rs`. Digits map to `⁰¹²³⁴⁵⁶⁷⁸⁹`.
+  - `pub struct FootnoteNumber { pub start_char: usize, pub end_char: usize, pub glyphs: Vec<(usize, char)> }` in `markdown/mod.rs`, with `Debug, Clone, PartialEq, Eq`. The range is the element range. `glyphs` holds each slot position and the character it draws, in position order.
+  - `ParsedLine::set_footnote_numbers(&mut self, line: &str, numbers: &[(usize, usize)]) -> bool`. Each pair is an element start and its number. It replaces the stamp. If the stamp changed, it returns true. A pair whose start is no footnote element, or whose number does not fit the slots, gives no stamp.
+  - `ParsedLine::footnote_numbers(&self) -> &[FootnoteNumber]`.
+  - `ParsedLine::shows_content(&self, pos: usize) -> bool`. Inside a stamped range it is true only on a slot. Elsewhere it is `content_vis[pos]`.
+  - `ParsedLine::glyph_at(&self, pos: usize) -> Option<char>`. The stamped character on a slot, else `None`.
+
+Rules:
+- `set_footnote_numbers` chooses slots as the planner decisions say: the first ASCII graphic characters of the element range, one per digit. A `FootnoteDefinition` followed by a character that is not whitespace takes one more slot, with `' '`.
+- Every place that reads `content_vis[pos]` for the drawn state reads `shows_content(pos)` in its place. That is `visible_positions_raw`, `rendered_cursor_col_with`, `rendered_col_with_reveal`, the click mapping in `reveal.rs`, and `render_runs`. The expanded-element, reveal-whole and force-raw rules stay as they are, so the raw text shows under the caret.
+- `render_runs` emits `glyph_at(pos)` in place of the source cluster on a slot. The digit keeps the role of its element. So a marker is the link color, and the `BrokenFootnote` overlay turns it red.
+- The stamp is never part of the incremental parse check. A fresh parse has no stamp.
+
+- [ ] **Step 1: Write the failing tests**
+  - `superscript_number_maps_each_digit`. `superscript_number(1) == "¹"`, `superscript_number(10) == "¹⁰"`, `superscript_number(907) == "⁹⁰⁷"`.
+  - `a_stamped_marker_draws_its_number`. `"by hand[^woz]."`, stamp `[(7, 1)]`, caret on another row. The joined run text is `"by hand¹."`. The `¹` run has the `FootnoteMarker` role.
+  - `a_two_digit_number_takes_two_cells`. The same line with number 12 draws `"by hand¹²."`. `visible_positions_with` has exactly two true positions in `7..13`.
+  - `the_caret_on_a_stamped_marker_shows_the_raw_text`. Caret at column 9. The runs draw `[^woz]`.
+  - `a_click_after_a_number_lands_on_the_next_character`. Map the rendered column of `.` back. It gives the char index of `.`, 13.
+  - `a_numbered_definition_draws_number_space_text`. `"[^woz]: Steve"` stamped 1 draws `"¹ Steve"`. `"[^woz]:Steve"` stamped 1 also draws `"¹ Steve"`.
+  - `a_number_too_long_for_its_slots_keeps_the_label`. `"[^é]"` has three slots: `[`, `^` and `]`. Stamped 1234, it gets no stamp and draws `"é"`. The call returns false.
+  - `set_footnote_numbers_reports_a_change`. The same stamp twice returns true, then false.
+- [ ] **Step 2: Run the tests and see them fail**
+
+Run: `rtk proxy cargo test -p kimun-notes --lib markdown`. Expected: compile errors.
+
+- [ ] **Step 3: Implement the stamp, the two lookups, and the reads through `shows_content`**
+- [ ] **Step 4: Run the tests and see them pass**
+
+Run the whole `--lib` suite. Expected: all pass, the old footnote tests too. Then run the gates.
+
+## Task 12: The display numbers every row
+
+**Files:**
+- Modify: `tui/src/logic/editor/display.rs`, `tui/src/logic/editor/editor.rs`
+- Test: `tui/src/logic/editor/display.rs` tests
+
+**Interfaces:**
+- Consumes: `FootnoteIndex` (Task 10), `ParsedLine::set_footnote_numbers` (Task 11).
+- Produces:
+  - `EditorDisplay::set_footnote_index(&mut self, index: Option<FootnoteIndex>)`. It replaces `set_footnote_keys`. `Some` replaces the display's own keys and numbers. `None` returns to them.
+  - `EditorDisplay::footnote_index_overridden(&self) -> bool`. It replaces `footnote_keys_overridden`.
+  - `EditorDisplay::footnote_number(&self, key: &str) -> Option<usize>`.
+  - `footnote_defined` keeps its signature and reads the index.
+
+Rules:
+- Rename `rebuild_footnote_keys` to `rebuild_footnote_index`. It keeps its two call sites, after each parse or splice in `update_sized` and in `install_full_parse`. In the same walk over the rows, it gives each new marker key the next number. The order is row, then element start. It skips the front matter rows, as now.
+- After the index, it stamps every row that has a footnote element. It clears the stamp of every row that had one. If an override is set, the numbers come from the override.
+- A stamp that changed on a row outside the parsed range of this update sets `last_text_change = TextChangeKind::Full`. That rebuilds every mask and the layout, as a front matter change does now. A digit can change with no change of width, such as `³` to `⁴`. That needs no full rebuild, but a full rebuild is also correct. The desktop row cache hashes the runs, so the row redraws either way.
+- `set_footnote_index` stamps again. If a stamp changed, it does the same full rebuild.
+- While the parse state is the placeholder, no row is stamped. The rows keep the label look until the real parse lands.
+- `editor.rs` (`follow_target_at`) reads `footnote_index_overridden` in place of `footnote_keys_overridden`.
+
+- [ ] **Step 1: Write the failing tests**
+
+Model them on the Task 3 tests, which call `update_sized` and read `frame()` runs.
+- `markers_are_numbered_in_order_of_first_use`. `"a[^x] b[^y] c[^x]\n\n[^x]: 1\n[^y]: 2"` draws row 0 as `a¹ b² c¹`, row 2 as `¹ 1`, and row 3 as `² 2`.
+- `a_marker_typed_above_renumbers_a_far_row`. Text: `"top\n"`, then 40 filler rows, then `"end[^b]"`. The caret is on row 0. Type `[^a]` on row 0 through the incremental path. The last row now draws `end²`.
+- `the_tenth_label_rewraps_a_far_row`. Row 0 holds the markers `[^a]` to `[^h]`. Then come 40 filler rows. The last row is `[^i]` and text, so that it draws exactly the width with `⁹`. Type `[^z]` at the start of row 0. The last row now draws `¹⁰` and takes two visual lines.
+- `a_definition_gains_its_number_when_a_marker_appears`. `"x\n\n[^d]: def"` draws `d def`. Type `[^d]` on row 0. Row 2 draws `¹ def`.
+- `the_facet_override_numbers_a_chunk`. Text `"see [^c]"`, override numbers `c` → 3. The row draws `see ³`.
+- `no_row_is_numbered_before_the_full_parse_lands`. With the placeholder parse, a marker draws its label. After `install_full_parse`, it draws its number with no edit.
+- Update the Task 3 test `the_facet_override_decides_definedness` to `set_footnote_index`.
+- Some tests from Tasks 3 to 8 find a marker by its drawn label. Examples are the run that holds `x` and the screen cell of `woz`. Those markers now draw a number. Change each such test to find the number, and keep what it asserts. Do not delete a test to make the suite pass.
+- [ ] **Step 2: Run the tests and see them fail**
+
+Run: `rtk proxy cargo test -p kimun-notes --lib display`. Expected: compile errors.
+
+- [ ] **Step 3: Implement the numbering pass, the stamps, the override and the full rebuild**
+- [ ] **Step 4: Run the tests and see them pass**
+
+Run the `--lib` suite. Then run the desktop suite, because it calls the renamed methods. Expected: all pass. Then run the gates.
+
+## Task 13: The peek heading, the facet numbers, the desktop cells and the docs
+
+**Files:**
+- Modify: `tui/src/logic/editor/footnote.rs`, `tui/src/components/text_editor/footnote_peek.rs`, `gui/src/workspace/footnote_peek.rs`, `gui/src/workspace/facet/chunks.rs`, the chunk wrapper of `set_footnote_keys`, `gui/src/row_paint.rs`, `docs/content/using-kimun/tui.md`, `docs/content/using-kimun/desktop-app.md`
+- Test: `footnote.rs` tests, `tui/src/components/text_editor/footnote_peek.rs` tests, `gui/src/workspace/footnote_peek_tests.rs`, the facet tests, `gui/src/row_paint.rs` tests
+
+**Interfaces:**
+- Consumes: `Footnotes::number`, `Footnotes::index` (Task 10), `superscript_number` (Task 11), `set_footnote_index` (Task 12).
+- Produces:
+  - `PeekContent::Definition` and `PeekContent::Missing` each get `number: Option<usize>`. `PeekContent::of` fills it from `Footnotes::number`.
+  - `PeekContent::heading(&self) -> String`. With a number it is the superscript number, a space and the label as written, such as `¹ woz`. With no number it is the label alone.
+  - The chunk wrapper is renamed `set_footnote_index(Option<FootnoteIndex>, cx)`. If the index is unchanged, it does nothing, as now.
+
+Rules:
+- Both peeks draw the heading as their first inner row, in the sigil color. The definition or the missing message follows it, then the "Go to definition" row. The heading counts toward the 10 rows, so the definition gets at most 8 rows. In the desktop app, the definition height becomes `PEEK_MAX_ROWS - 2` lines. Update the module doc comment that says the row count.
+- The heading is not part of a scroll. Page Up and Page Down scroll the definition only.
+- `sync_footnote_keys` in `chunks.rs` becomes `sync_footnote_index`. It hands each chunk `Footnotes::of(&member.text).index()`.
+
+- [ ] **Step 1: Write the failing tests**
+  - `peek_heading_shows_the_number_and_the_label`. In `footnote.rs`: `PeekContent::for_label("a [^x] [^Woz]\n\n[^woz]: W", "Woz").heading() == "² Woz"`. A missing label in `"[^gone]"` gives `"¹ gone"`.
+  - In the terminal peek tests: `the_peek_shows_the_heading_above_the_definition`. The first inner row reads `¹ woz`. Update `the_peek_is_never_taller_than_ten_rows` so the definition shows 8 rows.
+  - In `footnote_peek_tests.rs`: `the_desktop_peek_shows_the_heading`, and update the height test the same way.
+  - In the facet tests: `a_chunk_shows_the_whole_note_number`. The third label of a note sits in a chunk without the first two. Its runs draw `³`.
+  - In `row_paint.rs`: `superscript_digits_sit_one_per_cell`. `layout_row` on one run `"a¹²"` gives a single piece at col 0, 3 cells wide, with `grid == true`.
+  - Update the old tests that build `PeekContent` by hand (`woz()` in `footnote_peek_tests.rs`, `link_menu_tests.rs`) with the new field.
+- [ ] **Step 2: Run the tests and see them fail**
+
+Run: `rtk proxy cargo test -p kimun-notes --lib footnote` and `rtk proxy cargo test -p kimun-gui --bin kimun-gui footnote`. Expected: compile errors.
+
+- [ ] **Step 3: Implement the heading in both peeks and the facet index**
+- [ ] **Step 4: Update the docs**
+
+In the Footnotes section of each page, say that a marker shows a superscript number. Say that the numbers follow the order of first use. Say that the definition shows the same number, and that the peek shows the number and the label. Follow the simple-english style.
+
+- [ ] **Step 5: Run the tests and the docs build and see them pass**
+
+Run both whole suites. Run `cd docs && zola build -o /tmp/claude-zola --force`. Expected: all pass, and the build succeeds. Then run the gates.
+
+- [ ] **Step 6: Prepare the hand check for the user**
+
+List these steps for the user, in both apps:
+- A note with three markers and two definitions. Look at the numbers on the markers and the definitions.
+- Add a marker above the others and look at a far row.
+- Move the cursor across a marker.
+- Open a peek and read its heading.
+- In the desktop app, use an editor font with no superscript digits. Look at the cell alignment.
+- Open a facet view that hides the first marker.

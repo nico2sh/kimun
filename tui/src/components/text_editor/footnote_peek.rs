@@ -22,6 +22,7 @@ use crate::logic::editor::footnote::{
     GO_TO_DEFINITION, PEEK_MAX_COLS, PEEK_MAX_ROWS, PeekContent, missing_message,
 };
 use crate::logic::editor::markdown::raw_display_width;
+use crate::logic::editor::markdown::runs::Role;
 use crate::settings::themes::Theme;
 
 use super::view::{PainterState, paint_frame};
@@ -154,24 +155,28 @@ impl FootnotePeek {
         }
         let max_width = PEEK_MAX_COLS.min(screen.width);
         let inner_max = max_width - BORDERS;
+        let heading = self.content.heading();
         let (content_width, missing) = match &self.content {
             PeekContent::Definition { text, .. } => {
                 let widest = text.lines().map(raw_display_width).max().unwrap_or(0);
                 (widest.max(raw_display_width(GO_TO_DEFINITION)), None)
             }
-            PeekContent::Missing { label } => {
+            PeekContent::Missing { label, .. } => {
                 let message = missing_message(label);
                 (raw_display_width(&message), Some(message))
             }
         };
+        let content_width = content_width.max(raw_display_width(&heading));
         let inner_width = (content_width.min(inner_max as usize) as u16).max(1);
         let max_inner_rows = PEEK_MAX_ROWS.min(screen.height - BORDERS);
+        // The heading row above the body, when the screen has room for it.
+        let heading_rows = u16::from(max_inner_rows >= 3);
 
-        // The body's rows: laid out at the inner width, capped so the action
-        // row fits under it.
+        // The body's rows: laid out at the inner width, capped so the
+        // heading and the action row fit around it.
         let body_rows = match self.body.as_mut() {
             Some(body) => {
-                let cap = max_inner_rows.saturating_sub(1).max(1);
+                let cap = max_inner_rows.saturating_sub(1 + heading_rows).max(1);
                 body.prepare_frame(inner_width, cap);
                 let lines = body.session().display.scroll_extent().lines;
                 (lines.min(cap as usize) as u16).max(1)
@@ -179,13 +184,27 @@ impl FootnotePeek {
             None => 1,
         };
         let action_rows = u16::from(self.body.is_some());
-        let inner_height = (body_rows + action_rows).min(max_inner_rows);
+        let inner_height = (heading_rows + body_rows + action_rows).min(max_inner_rows);
         let width = inner_width + BORDERS;
         let height = inner_height + BORDERS;
 
         let area = anchored_rect(anchor, width, height, screen);
         let inner = draw_box(f, area, theme, None);
         self.rect = area;
+        if heading_rows > 0 {
+            // Muted, like a sigil: the label is a fact about the marker, not
+            // part of the definition.
+            let style = super::markdown_style::role_style(Role::Sigil, theme);
+            f.render_widget(
+                Paragraph::new(Line::styled(heading, style)),
+                Rect { height: 1, ..inner },
+            );
+        }
+        let inner = Rect {
+            y: inner.y + heading_rows,
+            height: inner.height.saturating_sub(heading_rows),
+            ..inner
+        };
 
         match (self.body.as_mut(), missing) {
             (Some(body), _) => {
@@ -332,8 +351,26 @@ mod tests {
         let rect = peek_rect(&e);
         assert!(rect.width <= 60, "{rect:?}");
         assert_eq!(rect.y, 1, "the peek sits below the marker row");
-        assert!(row_text(&t, rect.y + 1).contains("def text"));
+        assert!(row_text(&t, rect.y + 2).contains("def text"));
         assert!(screen_text(&t).contains("Go to definition"));
+    }
+
+    #[test]
+    fn the_peek_shows_the_heading_above_the_definition() {
+        let mut e = editor(false);
+        let mut t = term(80, 20);
+        open_at(&mut e, &mut t, "a [^woz] b\n\n[^woz]: def text", (0, 3));
+        let rect = peek_rect(&e);
+        let heading = row_text(&t, rect.y + 1);
+        assert!(heading.contains("¹ woz"), "{heading}");
+        assert!(row_text(&t, rect.y + 2).contains("def text"));
+        // The broken marker's peek has the same first line.
+        let mut e = editor(false);
+        let mut t = term(80, 20);
+        open_at(&mut e, &mut t, "a [^x] b", (0, 3));
+        let rect = peek_rect(&e);
+        assert!(row_text(&t, rect.y + 1).contains("¹ x"));
+        assert!(row_text(&t, rect.y + 2).contains("No definition for `[^x]`"));
     }
 
     #[test]
@@ -367,18 +404,23 @@ mod tests {
         let mut t = term(80, 30);
         open_at(&mut e, &mut t, &long_definition(), (0, 3));
         let rect = peek_rect(&e);
-        assert!(rect.height <= 12, "10 inner rows at most: {rect:?}");
-        let first = row_text(&t, rect.y + 1);
+        assert_eq!(rect.height, 12, "10 inner rows: {rect:?}");
+        // The heading, then 8 rows of the definition, then the action row.
+        let heading = row_text(&t, rect.y + 1);
+        let first = row_text(&t, rect.y + 2);
         assert!(first.contains("first"));
+        assert!(row_text(&t, rect.y + 9).contains("more 6"));
+        assert!(row_text(&t, rect.y + 10).contains("Go to definition"));
 
         assert_eq!(key(&mut e, KeyCode::PageDown), EventState::Consumed);
         draw(&mut e, &mut t);
         assert!(e.footnote_peek_open());
-        assert!(!row_text(&t, rect.y + 1).contains("first"));
+        assert!(!row_text(&t, rect.y + 2).contains("first"));
+        assert_eq!(row_text(&t, rect.y + 1), heading, "the heading stays");
 
         assert_eq!(key(&mut e, KeyCode::PageUp), EventState::Consumed);
         draw(&mut e, &mut t);
-        assert_eq!(row_text(&t, rect.y + 1), first);
+        assert_eq!(row_text(&t, rect.y + 2), first);
         assert_eq!(e.cursor_pos(), (0, 3), "the editor cursor never moved");
     }
 
@@ -389,12 +431,12 @@ mod tests {
         open_at(&mut e, &mut t, &long_definition(), (0, 3));
         let rect = peek_rect(&e);
         let bottom = row_text(&t, rect.y + rect.height - 1);
-        assert!(bottom.contains("▼ 22 more"), "{bottom}");
+        assert!(bottom.contains("▼ 23 more"), "{bottom}");
         assert!(!row_text(&t, rect.y).contains("more"));
 
         key(&mut e, KeyCode::PageDown);
         draw(&mut e, &mut t);
-        assert!(row_text(&t, rect.y).contains("▲ 9 more"));
+        assert!(row_text(&t, rect.y).contains("▲ 8 more"));
     }
 
     #[test]
@@ -405,6 +447,8 @@ mod tests {
         assert!(e.ta().jump_to(0, 3));
         key(&mut e, KeyCode::Char('i'));
         assert_eq!(e.backend.modal_is_insert(), Some(true));
+        // A frame first, as the app draws one before any key.
+        draw(&mut e, &mut t);
         let content = e.footnote_peek_content("woz").unwrap();
         e.open_footnote_peek(content, (0, 2));
         draw(&mut e, &mut t);
@@ -463,7 +507,8 @@ mod tests {
             (0, 3),
         );
         let rect = peek_rect(&e);
-        let body_row = rect.y + 1;
+        // Under the heading row.
+        let body_row = rect.y + 2;
         let col = row_text(&t, body_row)
             .chars()
             .enumerate()

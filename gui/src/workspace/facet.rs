@@ -535,13 +535,13 @@ impl FacetView {
         }
     }
 
-    /// The whole text of `note`, when the view shows it.
-    fn whole_text_of(&self, note: &VaultPath) -> Option<&str> {
+    /// The footnote model of the whole `note`, when the view shows it.
+    fn footnotes_of(&self, note: &VaultPath) -> Option<Arc<Footnotes>> {
         self.members
             .list
             .iter()
             .find(|member| &member.path == note)
-            .map(|member| member.text.as_str())
+            .map(Member::footnotes)
     }
 
     /// The peek on the marker `target`, pressed at `at` (window
@@ -558,7 +558,7 @@ impl FacetView {
         let FollowTarget::FootnoteMarker { label, .. } = target else {
             return None;
         };
-        let content = PeekContent::for_label(self.whole_text_of(note)?, label);
+        let content = PeekContent::of(&*self.footnotes_of(note)?, label);
         let (anchor, cells) = self
             .chunks
             .iter()
@@ -592,7 +592,7 @@ impl FacetView {
         note: &VaultPath,
         target: &FollowTarget,
     ) -> Option<usize> {
-        let footnotes = Footnotes::of(self.whole_text_of(note)?);
+        let footnotes = self.footnotes_of(note)?;
         match target {
             FollowTarget::FootnoteMarker { label, .. } => {
                 footnotes.definition(label).map(|def| def.text_start.0)

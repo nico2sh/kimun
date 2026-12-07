@@ -515,7 +515,14 @@ impl ParsedBuffer {
                 }
             }
 
-            detect_footnotes(line, line_in_code_block[row], &mut cv, &mut els);
+            let mut footnote_spans = Vec::new();
+            detect_footnotes(
+                line,
+                line_in_code_block[row],
+                &mut cv,
+                &mut els,
+                &mut footnote_spans,
+            );
             detect_wikilinks(line, &mut cv, &mut els);
             let image_placeholders = detect_image_placeholders(line, &mut cv, &mut els);
 
@@ -603,6 +610,8 @@ impl ParsedBuffer {
                 list_sigil_end: list_sigil_end[row],
                 image_placeholders,
                 blockquote_depth,
+                footnote_numbers: Vec::new(),
+                footnote_spans,
             });
         }
 
@@ -729,6 +738,8 @@ impl ParsedBuffer {
                 list_sigil_end: None,
                 image_placeholders: Vec::new(),
                 blockquote_depth: None,
+                footnote_numbers: Vec::new(),
+                footnote_spans: Vec::new(),
             });
         }
         let kinds = vec![LineConstructKind::Plain; lines.len()];

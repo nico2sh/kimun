@@ -153,7 +153,6 @@ pub fn render_runs(
     };
 
     let elements = &parsed.elements;
-    let content_vis = &parsed.content_vis;
     let content_char_count = content.chars().count();
 
     let expanded: Option<usize> = cursor_col.and_then(|c| parsed.elem_at(c));
@@ -260,7 +259,7 @@ pub fn render_runs(
             }
         }
 
-        let is_content = pos < content_vis.len() && content_vis[pos];
+        let is_content = parsed.shows_content(pos);
         let in_heading_sigil = heading_sigil_end.is_some_and(|end| pos < end);
         let in_list_sigil = list_sigil_end.is_some_and(|end| pos < end);
         // Only reveal the raw `> ` markers when there is no gutter, i.e.
@@ -339,6 +338,11 @@ pub fn render_runs(
                 string_display_width(&LIST_BULLET.to_string()),
                 "bullet must measure like the marker it replaces"
             );
+        } else if !this_is_expanded && let Some(glyph) = parsed.glyph_at(pos) {
+            // A footnote number's digit, drawn on a one-cell ASCII slot of
+            // the hidden `[^label]`: wrap and cursor math are untouched.
+            seg_str.push(glyph);
+            visual_col += cluster_display_width(cluster);
         } else {
             seg_str.push_str(cluster);
             visual_col += cluster_display_width(cluster);
@@ -883,5 +887,147 @@ mod tests {
         let out = box_runs(vec![r("abcdef")], 3);
         assert_eq!(out.len(), 1);
         assert!(out[0].code_box);
+    }
+
+    // ── footnote numbers (Task 11) ──────────────────────────────────────
+
+    use crate::logic::editor::markdown::StampChange;
+
+    /// `line` parsed and stamped with `numbers` (element start, number).
+    fn stamped(line: &str, numbers: &[(usize, usize)]) -> ParsedLine {
+        let mut parsed = ParsedLine::parse(line);
+        parsed.set_footnote_numbers(line, numbers);
+        parsed
+    }
+
+    fn stamped_runs(line: &str, numbers: &[(usize, usize)], cursor: Option<usize>) -> Vec<Run> {
+        let parsed = stamped(line, numbers);
+        render_runs(line, line, &parsed, VisualSlice::first(), cursor, 80)
+    }
+
+    #[test]
+    fn a_stamped_marker_draws_its_number() {
+        let rs = stamped_runs("by hand[^woz].", &[(7, 1)], None);
+        assert_eq!(joined(&rs), "by hand¹.");
+        assert!(
+            rs.iter()
+                .any(|r| r.role == Role::Element(ElementKind::FootnoteMarker) && r.text == "¹"),
+            "{rs:?}"
+        );
+    }
+
+    #[test]
+    fn a_two_digit_number_takes_two_cells() {
+        let line = "by hand[^woz].";
+        let rs = stamped_runs(line, &[(7, 12)], None);
+        assert_eq!(joined(&rs), "by hand¹².");
+        let parsed = stamped(line, &[(7, 12)]);
+        let visible = crate::logic::editor::markdown::reveal::visible_positions_with(
+            line, &parsed, None, false,
+        );
+        assert_eq!(visible[7..13].iter().filter(|v| **v).count(), 2);
+    }
+
+    #[test]
+    fn the_caret_on_a_stamped_marker_shows_the_raw_text() {
+        let rs = stamped_runs("by hand[^woz].", &[(7, 1)], Some(9));
+        assert_eq!(joined(&rs), "by hand[^woz].");
+    }
+
+    #[test]
+    fn a_click_after_a_number_lands_on_the_next_character() {
+        let line = "by hand[^woz].";
+        let parsed = stamped(line, &[(7, 1)]);
+        // `by hand¹.`: the `.` is drawn at cell 8.
+        let col = crate::logic::editor::markdown::reveal::rendered_col_to_logical_with(
+            line,
+            &parsed,
+            VisualSlice::first(),
+            8,
+            None,
+        );
+        assert_eq!(col, 13);
+        let back = crate::logic::editor::markdown::reveal::rendered_col_with_reveal(
+            line,
+            &parsed,
+            VisualSlice::first(),
+            13,
+            None,
+        );
+        assert_eq!(back, 8);
+    }
+
+    #[test]
+    fn a_click_on_any_digit_lands_at_the_marker_start() {
+        use crate::logic::editor::markdown::reveal::rendered_col_to_logical_with;
+        let line = "a[^woz]b";
+        let parsed = stamped(line, &[(1, 12)]);
+        // `a¹²b`: both digits map to the `[`, and `b` to itself.
+        let at =
+            |cell| rendered_col_to_logical_with(line, &parsed, VisualSlice::first(), cell, None);
+        assert_eq!(at(1), 1);
+        assert_eq!(at(2), 1, "the second digit is not inside the marker");
+        assert_eq!(at(3), 7);
+    }
+
+    #[test]
+    fn a_numbered_definition_draws_number_space_text() {
+        assert_eq!(
+            joined(&stamped_runs("[^woz]: Steve", &[(0, 1)], None)),
+            "¹ Steve"
+        );
+        assert_eq!(
+            joined(&stamped_runs("[^woz]:Steve", &[(0, 1)], None)),
+            "¹ Steve"
+        );
+        assert_eq!(joined(&stamped_runs("[^woz]:", &[(0, 1)], None)), "¹");
+    }
+
+    #[test]
+    fn a_number_too_long_for_its_slots_keeps_the_label() {
+        let line = "[^é]";
+        let mut parsed = ParsedLine::parse(line);
+        assert_eq!(
+            parsed.set_footnote_numbers(line, &[(0, 1234)]),
+            StampChange::None
+        );
+        assert!(parsed.footnote_numbers().is_empty());
+        let rs = render_runs(line, line, &parsed, VisualSlice::first(), None, 80);
+        assert_eq!(joined(&rs), "é");
+    }
+
+    #[test]
+    fn set_footnote_numbers_reports_a_change() {
+        let line = "a [^x]";
+        let mut parsed = ParsedLine::parse(line);
+        assert_eq!(
+            parsed.set_footnote_numbers(line, &[(2, 1)]),
+            StampChange::Slots
+        );
+        assert_eq!(
+            parsed.set_footnote_numbers(line, &[(2, 1)]),
+            StampChange::None
+        );
+        assert_eq!(
+            parsed.set_footnote_numbers(line, &[(2, 4)]),
+            StampChange::Glyphs
+        );
+        assert_eq!(
+            parsed.set_footnote_numbers(line, &[(2, 12)]),
+            StampChange::Slots
+        );
+        assert_eq!(parsed.set_footnote_numbers(line, &[]), StampChange::Slots);
+    }
+
+    #[test]
+    fn a_pair_that_starts_no_footnote_gives_no_stamp() {
+        let line = "a [^x] b";
+        let mut parsed = ParsedLine::parse(line);
+        assert_eq!(
+            parsed.set_footnote_numbers(line, &[(0, 1)]),
+            StampChange::None
+        );
+        assert_eq!(parsed.glyph_at(2), None);
+        assert!(parsed.shows_content(4), "the label shows");
     }
 }

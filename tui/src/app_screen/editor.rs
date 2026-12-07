@@ -5244,9 +5244,9 @@ mod tests {
             .unwrap()
             .set_text("a [^woz] b\n\n[^woz]: def".to_string());
         lay_out(&mut screen);
-        // `a woz b`: the press lands on the `w` of the label.
+        // `a ¹ b`: the press lands on the number.
         let (col, row) = buffer_origin(&screen);
-        let (col, row) = (col + 3, row);
+        let (col, row) = (col + 2, row);
         screen.handle_input(&press_at(col, row), &tx);
         screen.handle_input(&press_at(col, row), &tx);
         let editor = screen.panels.editor_mut().unwrap();
@@ -5280,7 +5280,7 @@ mod tests {
     }
 
     /// Open the footnote peek on the marker of `text`'s first row with a
-    /// double-click on its label.
+    /// double-click on its number. The row starts `a ¹`.
     fn open_peek_on_screen(screen: &mut EditorScreen, text: &str, tx: &AppTx) {
         screen
             .panels
@@ -5289,8 +5289,8 @@ mod tests {
             .set_text(text.to_string());
         lay_out(screen);
         let (col, row) = buffer_origin(screen);
-        screen.handle_input(&press_at(col + 3, row), tx);
-        screen.handle_input(&press_at(col + 3, row), tx);
+        screen.handle_input(&press_at(col + 2, row), tx);
+        screen.handle_input(&press_at(col + 2, row), tx);
         assert!(screen.panels.editor_mut().unwrap().footnote_peek_open());
     }
 

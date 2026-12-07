@@ -79,7 +79,6 @@ pub fn rendered_col_with_reveal(
     }
 
     let elements = &parsed.elements;
-    let content_vis = &parsed.content_vis;
     let logical_char_count = logical_line.chars().count();
 
     // Reveal follows the caret, never the column being measured.
@@ -127,7 +126,7 @@ pub fn rendered_col_with_reveal(
             }
         }
 
-        let is_content = pos < content_vis.len() && content_vis[pos];
+        let is_content = parsed.shows_content(pos);
         let in_heading_sigil = heading_sigil_end.is_some_and(|s_end| pos < s_end);
         let in_list_sigil = list_sigil_end.is_some_and(|s_end| pos < s_end);
         let in_blockquote_sigil = blockquote_sigil_end.is_some_and(|s_end| pos < s_end);
@@ -212,7 +211,6 @@ fn visible_positions_raw(
         return vec![true; total];
     }
 
-    let content_vis = &parsed.content_vis;
     let expanded: Option<usize> = cursor_col.and_then(|c| parsed.elem_at(c));
     let heading_sigil_end: Option<usize> = parsed.heading_sigil_end();
     let list_sigil_end = parsed.list_sigil_end();
@@ -226,7 +224,7 @@ fn visible_positions_raw(
 
     (0..total)
         .map(|pos| {
-            let is_content = pos < content_vis.len() && content_vis[pos];
+            let is_content = parsed.shows_content(pos);
             let in_heading_sigil = heading_sigil_end.is_some_and(|end| pos < end);
             let in_list_sigil = list_sigil_end.is_some_and(|end| pos < end);
             let in_blockquote_sigil = blockquote_sigil_end.is_some_and(|end| pos < end);
@@ -289,7 +287,6 @@ pub fn rendered_col_to_logical_with(
         return visual_start_col + rendered_col;
     }
 
-    let content_vis = &parsed.content_vis;
     let logical_char_count = logical_line.chars().count();
     // Ungated on the visual row, as in `render_runs`: the inverse mapping
     // has to land inside a sigil region that outran the pane, not past it.
@@ -341,7 +338,7 @@ pub fn rendered_col_to_logical_with(
                 rendered_count += img.placeholder_width;
             }
         }
-        let is_content = pos < content_vis.len() && content_vis[pos];
+        let is_content = parsed.shows_content(pos);
         let in_heading_sigil = heading_sigil_end.is_some_and(|end| pos < end);
         let in_list_sigil = list_sigil_end.is_some_and(|end| pos < end);
         let in_blockquote_sigil = blockquote_sigil_end.is_some_and(|end| pos < end);
@@ -364,7 +361,13 @@ pub fn rendered_col_to_logical_with(
         // which lands the caret inside the markup that was concealed.
         if drawn {
             if rendered_count >= rendered_col {
-                return pos;
+                // A digit of a footnote number: every digit lands at the
+                // marker start, so a typed key never splits the marker.
+                let number_shown = !in_expanded_elem && !reveals_whole_row;
+                return number_shown
+                    .then(|| parsed.stamp_start_at_slot(pos))
+                    .flatten()
+                    .unwrap_or(pos);
             }
             rendered_count += cluster_width_at(cluster, rendered_count);
         }

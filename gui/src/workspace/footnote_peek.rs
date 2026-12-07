@@ -9,8 +9,9 @@
 //! ([`OpenFootnotePeek`]), as it holds the Link menu. It is drawn as a
 //! deferred box attached to the marker's cell: below it, or above it near
 //! the window's bottom edge. It is 60 editor cells wide and at most
-//! [`PEEK_MAX_ROWS`] lines high, the "Go to definition" row included. A
-//! longer definition scrolls inside it.
+//! [`PEEK_MAX_ROWS`] lines high: a heading with the footnote number and
+//! label, the definition, and the "Go to definition" row. A longer
+//! definition scrolls inside it, under the heading.
 //!
 //! **The keyboard stays with the editor.** The peek never takes focus, and
 //! a press in its body does not either. The workspace root routes the keys
@@ -50,6 +51,9 @@ use crate::{input, keymap, theme};
 
 /// The peek's element id, for tests.
 pub(crate) const FOOTNOTE_PEEK_ID: &str = "footnote-peek";
+
+/// The first row: the footnote number and the label.
+pub(crate) const FOOTNOTE_PEEK_HEADING_ID: &str = "footnote-peek-heading";
 
 /// The scrolling container of the definition.
 pub(crate) const FOOTNOTE_PEEK_BODY_ID: &str = "footnote-peek-body";
@@ -137,9 +141,10 @@ impl FootnotePeekView {
     }
 
     /// The tallest the definition gets: [`PEEK_MAX_ROWS`] lines less the
-    /// "Go to definition" row, plus the editor pane's padding.
+    /// heading and the "Go to definition" row, plus the editor pane's
+    /// padding.
     fn body_max_height(&self, window: &Window) -> Pixels {
-        let lines = f32::from(PEEK_MAX_ROWS - 1);
+        let lines = f32::from(PEEK_MAX_ROWS - 2);
         px(self.cells.height() * lines) + rems(PANE_PAD_Y_REMS * 2.).to_pixels(window.rem_size())
     }
 }
@@ -148,7 +153,23 @@ impl Render for FootnotePeekView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme::current(cx);
         let t = &*theme;
-        let peek = div().flex().flex_col().w_full().overflow_hidden();
+        // The heading draws in the sigil color: the label is a fact about
+        // the marker, not part of the definition.
+        let heading = self.content.heading();
+        let peek = div().flex().flex_col().w_full().overflow_hidden().child(
+            div()
+                .id(FOOTNOTE_PEEK_HEADING_ID)
+                .test_support()
+                .aria_label(heading.clone())
+                .px_2()
+                .py_1()
+                .text_sm()
+                .text_color(theme::sigil_color(t))
+                // One line: a long label cuts at the edge, as in the
+                // terminal, so the peek keeps its height.
+                .truncate()
+                .child(heading),
+        );
         match (&self.content, &self.body) {
             (PeekContent::Definition { .. }, Some(body)) => {
                 let hover = theme::hover_background(t);
@@ -378,7 +399,9 @@ impl Workspace {
                 let Some(cells) = view.painted.as_ref().map(|p| p.cells) else {
                     return false;
                 };
-                let content = view.editor.footnote_peek(&label);
+                let Some(content) = view.editor.footnote_peek(&label) else {
+                    return false;
+                };
                 let revision = view.editor.content_revision();
                 let caret = view.editor.cursor();
                 self.open_footnote_peek(

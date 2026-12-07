@@ -637,6 +637,12 @@ fn bg_of(c: &ThemeColor, theme: &Theme) -> Option<Rgba> {
 }
 
 /// The style a [`Role`] paints with (mirror of the TUI's `role_style`).
+/// The color of a markdown sigil (`Role::Sigil`). The footnote peek heading
+/// draws in it too.
+pub(crate) fn sigil_color(theme: &Theme) -> Rgba {
+    fg_of(&theme.gray, theme)
+}
+
 fn role_style(role: Role, theme: &Theme) -> CellStyle {
     let mut s = CellStyle {
         fg: foreground(theme),
@@ -649,7 +655,7 @@ fn role_style(role: Role, theme: &Theme) -> CellStyle {
     match role {
         Role::Plain | Role::CodeText | Role::CodeBoxPad => {}
         Role::Sigil | Role::Revealed | Role::Rule | Role::ElementSigil(_) => {
-            s.fg = fg_of(&theme.gray, theme);
+            s.fg = sigil_color(theme);
         }
         Role::BlockquoteBar => s.fg = fg_of(&theme.blockquote_bar, theme),
         Role::FrontmatterTitle | Role::FrontmatterText => {

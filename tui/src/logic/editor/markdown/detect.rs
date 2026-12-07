@@ -58,6 +58,7 @@ pub(crate) fn detect_footnotes(
     in_code_block: bool,
     content_vis: &mut [bool],
     elements: &mut Vec<Element>,
+    spans: &mut Vec<(kimun_core::note::scan::FootnoteSpan, bool)>,
 ) {
     use kimun_core::note::scan::{FootnoteSpan, footnote_definition_span, footnote_marker_spans};
 
@@ -93,6 +94,7 @@ pub(crate) fn detect_footnotes(
             end_char: span.end,
             kind: ElementKind::FootnoteDefinition,
         });
+        spans.push((span, true));
     }
 
     for span in footnote_marker_spans(line) {
@@ -110,6 +112,7 @@ pub(crate) fn detect_footnotes(
             end_char: span.end,
             kind: ElementKind::FootnoteMarker,
         });
+        spans.push((span, false));
     }
 }
 
@@ -163,4 +166,28 @@ pub(super) fn detect_image_placeholders(
     }
     out.sort_by_key(|p| p.start_char);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::logic::editor::markdown::ParsedLine;
+
+    #[test]
+    fn the_parse_records_each_tagged_span_with_its_key() {
+        let parsed = ParsedLine::parse("a [^Woz] b");
+        let spans: Vec<_> = parsed
+            .footnote_spans()
+            .iter()
+            .map(|(span, definition)| (span.start, span.key.as_str(), *definition))
+            .collect();
+        assert_eq!(spans, [(2, "woz", false)]);
+        assert!(ParsedLine::parse("`[^x]`").footnote_spans().is_empty());
+        let parsed = ParsedLine::parse("[^a]: see [^b]");
+        let spans: Vec<_> = parsed
+            .footnote_spans()
+            .iter()
+            .map(|(span, definition)| (span.key.as_str(), *definition))
+            .collect();
+        assert_eq!(spans, [("a", true), ("b", false)], "in start order");
+    }
 }

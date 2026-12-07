@@ -135,3 +135,53 @@ The plan is `design/plans/2026-12-07-footnotes-plan.md`. The user approved the f
 - A one-word definition, `[^woz]: Wozniak`, is a link reference definition for pulldown-cmark. The parser shows the definition text anyway, and the marker stays a footnote, not a link.
 - A marker and a definition label draw in the link color without an underline.
 - "Copy label" copies the marker syntax `[^label]`.
+
+## Amendment, 2026-12-07: markers show a superscript number
+
+The user approved this change on 2026-12-07, after a hand check in the desktop app. A marker drawn as its bare label ran into the word before it, for example `by handwoz.`, and only the color set it apart. ADR-0075 has a matching amendment.
+
+Three looks were considered:
+
+- Muted brackets in both apps, `by hand[woz].` It keeps the label and costs little, but it is not superscript.
+- A small raised label in the desktop app only. The editor is a grid of equal cells in both apps, so the small letters sit in full-width cells with gaps. The terminal app cannot raise text, so the two apps look different.
+- A superscript number in both apps, `by hand¹.` Unicode has superscript forms of all ten digits, but not of every letter. The user picked this one.
+
+The rules change as follows.
+
+- Rule 1 changes. A marker draws as a superscript number in the link color, without an underline. The whole `[^label]` is hidden off the cursor, and the number takes its place. `see [^wozniak-supermemo] for more` reads as `see ¹ for more` when it is the first label in the note. A number of two or more digits uses one superscript digit for each digit, such as `¹²`.
+- New rule 1a. Each distinct label key gets a number, in the order of its first marker in the note, from 1. A broken marker gets a number too. Markers in code and in the front matter count for nothing (rule 7). When the text changes, the numbers can change. Only the display changes, never the note text.
+- Rule 2 changes. A definition line draws its `[^label]:` start as the number of its label in the same superscript, then a space, then the definition text. `[^woz]: Steve Wozniak` reads as `¹ Steve Wozniak`. A definition that no marker uses has no number. It keeps the old look: the label in the link color, with `[^`, `]` and `:` hidden.
+- Rule 3 changes. A broken marker draws its number in the error color.
+- Rule 4 stays. With the cursor on a marker or a definition label, the raw text shows with the sigils muted.
+- Rule 14 changes. The peek shows a first line with the number and the label, such as `¹ woz`, above the definition. Rule 13 counts this line toward the limit of 10 lines. A broken marker's peek shows the same first line above "No definition for `[^label]`".
+- Rule 25 changes. A facet view chunk numbers its markers and definition labels from the whole note, so a marker shows the same number in the facet view and in the editor.
+- The non-goal "Numbered markers" is removed.
+- The numbers come from the pass that already collects the defined labels when a parse lands. It adds one map from label key to number for each parse, and no work on each frame. The number draws in place of the hidden marker through the same mechanism as the image placeholders, so wrap, cursor and click mapping count the width of the number and not the width of the label.
+
+The planner decides how the GUI draws a superscript digit that the editor font does not have, so that it still takes one cell.
+
+## Amendment, 2026-12-07: planner decisions for the superscript numbers
+
+The plan `design/plans/2026-12-07-footnotes-plan.md` (its amendment of the same date) fills these gaps in the amendment above.
+
+- The number does not use the image placeholder path. That path draws text that the wrap does not count. Each digit draws in place of one hidden character of `[^label]` that is ASCII graphic. So the wrap, the cursor and the clicks count the right width.
+- `[`, `^` and `]` always qualify, so a number of up to three digits always fits. If a number has more digits than the span has such characters, the span keeps the label look.
+- A numbered definition with no space after `[^label]:` draws the space in place of one more hidden character.
+- The desktop app draws a superscript digit in one cell, also from a fallback font. The existing grid code forces each one-cell character to the cell advance.
+- The peek heading draws in the muted sigil color, in both apps.
+- The peek number comes from the whole-note model in core, as the peek definition does. The marker number comes from the editor parse. They differ only for a marker in an HTML block.
+
+## Amendment, 2026-12-07: one footnote model per revision
+
+An architecture review of 2026-12-07 found two sources of footnote facts. The drawn number and the red mark came from the editor parse. The follow and the peek came from a second scan in core. Inside an HTML block, the two scans disagreed. So a marker drew red while its peek showed a definition, or drew one number while its peek showed another. The plan is `design/plans/2026-12-07-footnote-model-plan.md`.
+
+The user decided on 2026-12-07 that the editor parse is the one rule for what is a footnote. The Architecture section changes as follows.
+
+- Core still owns the footnote model, its label key, its pairing and its numbers. Core no longer applies rule 7 itself. Its builder takes the spans that count from the caller.
+- The editor parse applies rule 7: a span in a code block row, an inline code span or the front matter rows does not count. The front matter rows come from core's `frontmatter_lines`.
+- One model per revision gives the drawn number, the red mark, the follow, the peek and the jumps.
+- A facet chunk receives the model of its whole note.
+
+Two behaviors change. A marker in an HTML block now follows and peeks, as it already drew. While a large note waits for its first full parse, a follow on a marker does nothing, and the marker does not draw yet.
+
+On 2026-12-07, a core scan of the whole note cost 2.6 ms at 5000 rows. At 1 MB it cost 13 to 15 ms. The editor parse budget for one keystroke is under 1 ms. This cost is why the rule moved to the editor parse.

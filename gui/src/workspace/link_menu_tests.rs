@@ -1130,6 +1130,8 @@ mod in_workspace {
         use super::*;
 
         const NOTE: &str = "see [^woz] and more\n\n[^woz]: Wozniak\n";
+        /// Nine labels on row 0, so the marker on row 1 is the tenth.
+        const TENTH: &str = "[^1] [^2] [^3] [^4] [^5] [^6] [^7] [^8] [^9]\nsee [^woz] and more\n\n[^woz]: Wozniak\n";
 
         fn start_on_footnote(cx: &mut TestAppContext, rt: &Runtime) -> (TestVault, Started) {
             start_on_note(cx, rt, NOTE)
@@ -1207,7 +1209,7 @@ mod in_workspace {
             let _guard = rt.enter();
             let (_v, s) = start_on_footnote(cx, &rt);
             let at = caret(&s, cx);
-            right_click_on(&s, "woz", cx);
+            right_click_on(&s, "¹", cx);
             assert!(link_menu_open(&s, cx));
             assert!(!note_menu_open(&s, cx));
             assert!(drawn(&s, "link-menu-peek-footnote", cx));
@@ -1245,10 +1247,11 @@ mod in_workspace {
         fn peek_footnote_from_the_link_menu_opens_the_peek(cx: &mut TestAppContext) {
             let rt = runtime();
             let _guard = rt.enter();
-            let (_v, s) = start_on_footnote(cx, &rt);
+            // The tenth label draws two digits, `see ¹⁰ and more` on row 1.
+            let (_v, s) = start_on_note(cx, &rt, TENTH);
             let editor = active_editor(&s, cx);
-            // The middle of the marker, not its first cell.
-            let marker = cell_of(&s, &editor, "oz", cx).unwrap();
+            // The second digit of the marker, not its first cell.
+            let marker = cell_of(&s, &editor, "⁰", cx).unwrap();
             right_click_at(&s, marker, cx);
             pick(&s, "link-menu-peek-footnote", cx);
             assert!(!link_menu_open(&s, cx));
@@ -1256,8 +1259,9 @@ mod in_workspace {
                 peek_content(&s, cx),
                 Some(PeekContent::Definition {
                     label: "woz".into(),
+                    number: Some(10),
                     text: "Wozniak".into(),
-                    line: 2,
+                    line: 3,
                     col: 8,
                 })
             );
@@ -1271,9 +1275,9 @@ mod in_workspace {
                 "the editor keeps the keyboard"
             );
             // It hangs from the marker's first cell, as after a follow:
-            // the row shows the marker as its label, `see woz`, so the
-            // marker starts at cell 4.
-            let start = cell_at(&s, 4, 0, cx);
+            // the row shows the marker as `see ¹⁰`, so the marker starts
+            // at cell 4.
+            let start = cell_at(&s, 4, 1, cx);
             let peek = cx
                 .update_window(s.handle, |_, window, cx| {
                     window.render_frame(cx);
@@ -1315,7 +1319,7 @@ mod in_workspace {
             let _guard = rt.enter();
             let (_v, s) = start_on_footnote(cx, &rt);
             cx.write_to_clipboard(ClipboardItem::new_string("before".into()));
-            right_click_on(&s, "woz", cx);
+            right_click_on(&s, "¹", cx);
             pick(&s, "link-menu-copy-label", cx);
             let copied = cx.read_from_clipboard().and_then(|item| item.text());
             assert_eq!(copied.as_deref(), Some("[^woz]"));

@@ -22,10 +22,7 @@ use crate::logic::editor::{markdown_edits, plain_keys, typing_run};
 use crate::logic::input::{Button, Key, KeyInput, Mods, PointerInput, PointerKind};
 use crate::logic::message::{AppMessage, AppTx};
 use crate::logic::text_action::TextAction;
-use kimun_core::note::scan::{
-    Footnotes, footnote_definition_span, footnote_label_key, footnote_marker_spans,
-};
-use std::cell::RefCell;
+use kimun_core::note::scan::{Footnotes, footnote_label_key};
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
@@ -47,10 +44,6 @@ pub struct Editor {
     /// edits: after a line is inserted above, it can name another marker
     /// with the same label, and the jump back lands there.
     footnote_trail: Option<(String, (usize, usize))>,
-    /// The whole-note footnote model, keyed by the content revision it was
-    /// read from. The status bar and the hint bar ask for the follow target
-    /// on every frame, so a frame with no edit reuses it.
-    footnotes: RefCell<Option<(NonZeroU64, Arc<Footnotes>)>>,
     /// Whether the last key was handled while vim was in Insert. A change either
     /// way ends the open **undo group**: leaving Insert closes vim's session,
     /// entering it starts a fresh one.
@@ -126,7 +119,6 @@ impl Editor {
             drag_origin: None,
             selection: None,
             footnote_trail: None,
-            footnotes: RefCell::new(None),
             last_insert_session: false,
             requests: Vec::new(),
             find: None,
@@ -345,19 +337,16 @@ impl Editor {
         follow_target_in_line(&line, col)
     }
 
-    /// The footnote marker or definition start at (`row`, `col`), read from
-    /// the whole note so code and the frontmatter hold none.
+    /// The footnote marker or definition start at (`row`, `col`), from the
+    /// display's model of the current text: the spans its parse tagged, so
+    /// code and the frontmatter hold none. `None` while that model is of an
+    /// older text or the parse is a placeholder.
     fn footnote_target_at(&self, row: usize, col: usize) -> Option<FollowTarget> {
+        let display = &self.session.display;
+        let revision = self.content_revision();
+        let footnotes = display.footnotes(revision)?;
+        let facts = display.footnote_facts_at(revision)?;
         let line = self.buf.ta.row(row)?;
-        // The line scanners first: only a column inside a span on this row
-        // pays for the whole-note model.
-        let covers = |s: &kimun_core::note::scan::FootnoteSpan| (s.start..s.end).contains(&col);
-        let on_span = footnote_marker_spans(&line).iter().any(covers)
-            || footnote_definition_span(&line).is_some_and(|s| covers(&s));
-        if !on_span {
-            return None;
-        }
-        let footnotes = self.footnotes();
         let label_of = |span: &kimun_core::note::scan::FootnoteSpan| -> String {
             line.chars()
                 .skip(span.label.start)
@@ -365,17 +354,11 @@ impl Editor {
                 .collect()
         };
         if let Some(m) = footnotes.marker_at(row, col) {
-            let display = &self.session.display;
-            let defined = if display.footnote_keys_overridden() {
-                display.footnote_defined(&m.span.key)
-            } else {
-                footnotes.definition(&m.span.key).is_some()
-            };
             return Some(FollowTarget::FootnoteMarker {
                 label: label_of(&m.span),
                 row,
                 col: m.span.start,
-                defined,
+                defined: facts.is_defined(&m.span.key),
             });
         }
         let d = footnotes.definition_at(row, col)?;
@@ -387,24 +370,20 @@ impl Editor {
     }
 
     /// What a **footnote peek** on the marker labelled `label` shows: the
-    /// definition from the whole note, or a missing note.
-    pub fn footnote_peek(&self, label: &str) -> PeekContent {
-        PeekContent::of(&self.footnotes(), label)
+    /// definition from the whole note, or a missing note. `None` while the
+    /// display's own model is of an older text, also when a source is set:
+    /// the peek waits for the display to catch up with the text.
+    pub fn footnote_peek(&self, label: &str) -> Option<PeekContent> {
+        let facts = self
+            .session
+            .display
+            .footnote_facts_at(self.content_revision())?;
+        Some(PeekContent::of(facts, label))
     }
 
-    /// The whole-note footnote model of the current text, read once per
-    /// content revision.
-    fn footnotes(&self) -> Arc<Footnotes> {
-        let revision = self.content_revision();
-        let mut cache = self.footnotes.borrow_mut();
-        if let Some((rev, model)) = cache.as_ref()
-            && *rev == revision
-        {
-            return Arc::clone(model);
-        }
-        let model = Arc::new(Footnotes::of(&self.buf.ta.text().to_string()));
-        *cache = Some((revision, Arc::clone(&model)));
-        model
+    /// The display's footnote model of the current text, if it has one.
+    fn footnotes(&self) -> Option<Arc<Footnotes>> {
+        self.session.display.footnotes(self.content_revision())
     }
 
     /// Jump to the definition of `label`, from the marker at `from`. Records
@@ -412,7 +391,9 @@ impl Editor {
     /// where the definition text starts and scrolls it into view. False,
     /// with nothing changed, when the note has no definition for `label`.
     pub fn jump_to_footnote_definition(&mut self, label: &str, from: (usize, usize)) -> bool {
-        let footnotes = self.footnotes();
+        let Some(footnotes) = self.footnotes() else {
+            return false;
+        };
         let Some(def) = footnotes.definition(label) else {
             return false;
         };
@@ -426,7 +407,9 @@ impl Editor {
     /// else the first marker with that label. The cursor goes to the marker
     /// start. False, with nothing changed, when no marker uses the label.
     pub fn jump_to_footnote_reference(&mut self, label: &str) -> bool {
-        let footnotes = self.footnotes();
+        let Some(footnotes) = self.footnotes() else {
+            return false;
+        };
         let key = footnote_label_key(label);
         let from_trail = self
             .footnote_trail
@@ -1948,6 +1931,197 @@ mod tests {
         out
     }
 
+    /// Each drawn footnote number of the last frame: its screen row and
+    /// column, its digits, and whether it carries the broken mark. A number
+    /// is a follow-target run of superscript digits.
+    fn drawn_numbers(ed: &Editor, width: u16) -> Vec<(usize, usize, String, bool)> {
+        use crate::logic::editor::overlay::OverlayKind;
+        const DIGITS: &str = "⁰¹²³⁴⁵⁶⁷⁸⁹";
+        let frame = ed.session.display.frame(width, true);
+        let mut out = Vec::new();
+        for (row, frame_row) in frame.rows.iter().enumerate() {
+            let mut col = 0;
+            for run in &frame_row.runs {
+                let digits: String = run.text.chars().filter(|c| DIGITS.contains(*c)).collect();
+                if run.overlays.contains(OverlayKind::FollowTarget) && !digits.is_empty() {
+                    let broken = run.overlays.contains(OverlayKind::BrokenFootnote);
+                    out.push((row, col, digits, broken));
+                }
+                col += unicode_width::UnicodeWidthStr::width(run.text.as_str());
+            }
+        }
+        out
+    }
+
+    /// Every drawn marker number of `ed` agrees with the follow and the
+    /// peek. Returns how many drawn markers it checked.
+    fn assert_numbers_agree(ed: &Editor, text: &str) -> usize {
+        use crate::logic::editor::footnote::superscript_number;
+        let mut markers = 0;
+        for (row, col, digits, broken) in drawn_numbers(ed, 60) {
+            match ed.follow_target_at_screen(row as u16, col as u16) {
+                Some(FollowTarget::FootnoteMarker { label, defined, .. }) => {
+                    markers += 1;
+                    let peek = ed.footnote_peek(&label).expect("the model is current");
+                    let number = match &peek {
+                        PeekContent::Definition { number, .. }
+                        | PeekContent::Missing { number, .. } => *number,
+                    };
+                    assert_eq!(
+                        Some(digits.as_str()),
+                        number.map(superscript_number).as_deref(),
+                        "{text:?} {label}"
+                    );
+                    let missing = matches!(peek, PeekContent::Missing { .. });
+                    assert_eq!(missing, broken, "{text:?} {label}: peek against red");
+                    assert_eq!(missing, !defined, "{text:?} {label}: peek against follow");
+                }
+                Some(FollowTarget::FootnoteDefinition { .. }) => {}
+                other => panic!("{text:?}: a drawn number at ({row}, {col}) follows {other:?}"),
+            }
+        }
+        markers
+    }
+
+    /// `text` in a fresh editor, drawn, with the cursor on the last row so
+    /// no footnote row shows raw.
+    fn drawn_editor(text: &str) -> Editor {
+        let mut ed = Editor::new(false);
+        ed.set_text(format!("{text}\n\nend"));
+        let last = ed.get_text().lines().count() - 1;
+        assert!(ed.buf.ta.jump_to(last, 0));
+        ed.prepare_frame(60, 30);
+        ed
+    }
+
+    #[test]
+    fn drawn_numbers_and_red_marks_agree_with_the_peek_and_the_follow() {
+        let cases = [
+            ("a [^x] b [^y]\n\n[^x]: d", 2),
+            ("a [^Woz] b [^woz]\n\n[^WOZ]: d", 2),
+            ("a [^woz]\n\n[^woz]: Wozniak", 1),
+            ("a `[^c]` b [^d]\n\n[^d]: e", 1),
+            ("<div>\n[^h]\n</div>\n\n[^h]: d", 1),
+            ("---\nk: [^f]\n---\nbody [^g]\n\n[^g]: d", 1),
+        ];
+        for (text, markers) in cases {
+            let ed = drawn_editor(text);
+            assert_eq!(assert_numbers_agree(&ed, text), markers, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn agreement_holds_after_a_definition_is_added_and_removed() {
+        let mut ed = drawn_editor("a [^x] b");
+        assert_eq!(assert_numbers_agree(&ed, "no definition"), 1);
+        assert!(drawn_numbers(&ed, 60)[0].3, "red with no definition");
+        for c in "\n\n[^x]: d".chars() {
+            let key = if c == '\n' {
+                KeyInput::plain(Key::Enter)
+            } else {
+                typed(c)
+            };
+            ed.handle_key(key, &tx());
+        }
+        // The cursor stays on the definition row, far from the marker.
+        ed.prepare_frame(60, 30);
+        assert_eq!(assert_numbers_agree(&ed, "added"), 1);
+        assert!(!drawn_numbers(&ed, 60)[0].3, "not red once defined");
+        for _ in 0.."[^x]: d".len() {
+            ed.handle_key(KeyInput::plain(Key::Backspace), &tx());
+        }
+        assert_eq!(ed.get_text(), "a [^x] b\n\n\n\nend");
+        ed.prepare_frame(60, 30);
+        assert_eq!(assert_numbers_agree(&ed, "removed"), 1);
+        assert!(drawn_numbers(&ed, 60)[0].3, "red again");
+    }
+
+    #[test]
+    fn a_follow_before_the_update_finds_no_stale_target() {
+        let mut ed = Editor::new(false);
+        ed.set_text("[^x] y\n\n[^x]: d".into());
+        ed.prepare_frame(60, 30);
+        assert!(matches!(
+            ed.follow_target_at_cursor(),
+            Some(FollowTarget::FootnoteMarker { col: 0, .. })
+        ));
+        for c in "ab ".chars() {
+            ed.handle_key(typed(c), &tx());
+        }
+        // The marker now starts at column 3, under the cursor. The display
+        // has not run `update` for this text: its model is of the old one.
+        assert_eq!(ed.cursor(), (0, 3));
+        assert!(
+            !matches!(
+                ed.follow_target_at_cursor(),
+                Some(FollowTarget::FootnoteMarker { .. })
+            ),
+            "{:?}",
+            ed.follow_target_at_cursor()
+        );
+        assert!(ed.footnote_peek("x").is_none());
+        ed.prepare_frame(60, 30);
+        assert!(matches!(
+            ed.follow_target_at_cursor(),
+            Some(FollowTarget::FootnoteMarker { col: 3, .. })
+        ));
+    }
+
+    #[test]
+    fn nothing_is_followable_before_the_full_parse_lands() {
+        let mut text = String::from("a [^x] b\n\n[^x]: d");
+        for i in 0..1000 {
+            text.push_str(&format!("\np {i}"));
+        }
+        let mut ed = Editor::new(false);
+        ed.set_text(text.clone());
+        assert!(ed.buf.ta.jump_to(0, 3));
+        // The display alone: the session would spawn the full parse on a
+        // runtime, and the test decides when it lands.
+        let snapshot = ed.view_snapshot();
+        ed.session.display.update_sized(&snapshot, 60, 30);
+        let generation = ed
+            .session
+            .display
+            .take_pending_full_parse()
+            .expect("a large note parses in the background");
+        assert!(!matches!(
+            ed.follow_target_at_cursor(),
+            Some(FollowTarget::FootnoteMarker { .. })
+        ));
+        ed.session.display.install_full_parse(
+            generation,
+            crate::logic::editor::markdown::ParsedBuffer::parse(&crate::ropetext::Text::from(
+                text.as_str(),
+            )),
+        );
+        assert!(matches!(
+            ed.follow_target_at_cursor(),
+            Some(FollowTarget::FootnoteMarker { defined: true, .. })
+        ));
+    }
+
+    #[test]
+    fn a_find_match_in_a_footnote_label_shows_the_raw_marker() {
+        // A marker draws its number, so its label has no cells. The bar puts
+        // the cursor on the current match, which reveals the marker: the
+        // label shows, and the match paints on it.
+        use crate::logic::editor::overlay::OverlayKind;
+        let mut ed = Editor::new(false);
+        ed.set_text("by hand[^woz].\n\n[^woz]: Wozniak".into());
+        ed.open_find();
+        find_keys(&mut ed, "woz");
+        ed.prepare_frame(40, 10);
+        let drawn = drawn_rows(&ed, 40);
+        assert_eq!(drawn[0], "by hand[^woz].", "{drawn:?}");
+        let lit: usize = marked_cells(&ed, 0, OverlayKind::CurrentMatch)
+            .iter()
+            .chain(marked_cells(&ed, 0, OverlayKind::Selection).iter())
+            .map(|(_, n)| n)
+            .sum();
+        assert!(lit >= 3, "the match paints on the label");
+    }
+
     #[test]
     fn an_empty_replacement_previews_the_removal_point_not_the_old_match_columns() {
         // Regression (GUI manual gate): `ee` -> "" on "Three" showed "Thr",
@@ -2736,10 +2910,17 @@ mod tests {
         editor.buf.ta.cursor()
     }
 
+    /// Load `text` and draw one frame, as the app does: the display's
+    /// footnote model is of the drawn text.
+    fn load(editor: &mut Editor, text: &str) {
+        editor.set_text(text.to_string());
+        editor.prepare_frame(60, 30);
+    }
+
     #[test]
     fn the_cursor_on_a_marker_follows_a_footnote() {
         let mut editor = make_editor();
-        editor.set_text("a [^Woz] b\n\n[^woz]: def".to_string());
+        load(&mut editor, "a [^Woz] b\n\n[^woz]: def");
         place_at(&mut editor, 0, 4);
         assert_eq!(
             editor.follow_target_at_cursor(),
@@ -2755,7 +2936,7 @@ mod tests {
     #[test]
     fn a_broken_marker_follows_as_undefined() {
         let mut editor = make_editor();
-        editor.set_text("a [^x] b".to_string());
+        load(&mut editor, "a [^x] b");
         place_at(&mut editor, 0, 3);
         assert!(matches!(
             editor.follow_target_at_cursor(),
@@ -2766,7 +2947,7 @@ mod tests {
     #[test]
     fn the_cursor_on_a_definition_label_follows_back() {
         let mut editor = make_editor();
-        editor.set_text("a [^Woz] b\n\n[^woz]: def".to_string());
+        load(&mut editor, "a [^Woz] b\n\n[^woz]: def");
         place_at(&mut editor, 2, 3);
         assert_eq!(
             editor.follow_target_at_cursor(),
@@ -2781,7 +2962,7 @@ mod tests {
     #[test]
     fn a_marker_in_inline_code_follows_nothing() {
         let mut editor = make_editor();
-        editor.set_text("a `[^x]` b\n\n[^x]: def".to_string());
+        load(&mut editor, "a `[^x]` b\n\n[^x]: def");
         place_at(&mut editor, 0, 4);
         assert_eq!(editor.follow_target_at_cursor(), None);
     }
@@ -2789,7 +2970,7 @@ mod tests {
     #[test]
     fn jump_to_definition_then_back_returns_to_the_marker_the_user_came_from() {
         let mut editor = make_editor();
-        editor.set_text("[^a] x [^a]\n\n[^a]: def".to_string());
+        load(&mut editor, "[^a] x [^a]\n\n[^a]: def");
         assert!(editor.jump_to_footnote_definition("a", (0, 7)));
         assert_eq!(cursor(&editor), (2, 6));
         assert!(editor.jump_to_footnote_reference("a"));
@@ -2799,7 +2980,7 @@ mod tests {
     #[test]
     fn jump_back_without_a_trail_goes_to_the_first_marker() {
         let mut editor = make_editor();
-        editor.set_text("[^a] x [^a]\n\n[^a]: def".to_string());
+        load(&mut editor, "[^a] x [^a]\n\n[^a]: def");
         place_at(&mut editor, 2, 2);
         assert!(editor.jump_to_footnote_reference("A"));
         assert_eq!(cursor(&editor), (0, 0));
@@ -2808,7 +2989,7 @@ mod tests {
     #[test]
     fn jump_back_after_the_marker_is_gone_falls_back_to_the_first_marker() {
         let mut editor = make_editor();
-        editor.set_text("[^a] x [^a]\n\n[^a]: def".to_string());
+        load(&mut editor, "[^a] x [^a]\n\n[^a]: def");
         assert!(editor.jump_to_footnote_definition("a", (0, 7)));
         // An edit in place, not a load: the trail stays, its marker goes.
         let ta = editor.buffer_mut();
@@ -2817,6 +2998,7 @@ mod tests {
             assert!(ta.delete_next_char());
         }
         editor.after_edit();
+        editor.prepare_frame(60, 30);
         assert!(editor.jump_to_footnote_reference("a"));
         assert_eq!(cursor(&editor), (0, 0));
     }
@@ -2824,9 +3006,9 @@ mod tests {
     #[test]
     fn loading_another_note_forgets_the_trail() {
         let mut editor = make_editor();
-        editor.set_text("[^1] x [^1]\n\n[^1]: a".to_string());
+        load(&mut editor, "[^1] x [^1]\n\n[^1]: a");
         assert!(editor.jump_to_footnote_definition("1", (0, 7)));
-        editor.set_text("[^1] y [^1]\n\n[^1]: b".to_string());
+        load(&mut editor, "[^1] y [^1]\n\n[^1]: b");
         assert!(editor.jump_to_footnote_reference("1"));
         assert_eq!(cursor(&editor), (0, 0));
     }
@@ -2834,42 +3016,45 @@ mod tests {
     #[test]
     fn a_definition_that_starts_on_the_next_line_jumps_to_its_text() {
         let mut editor = make_editor();
-        editor.set_text("[^x] y\n\n[^x]:\n    next".to_string());
+        load(&mut editor, "[^x] y\n\n[^x]:\n    next");
         assert!(editor.jump_to_footnote_definition("x", (0, 0)));
         assert_eq!(cursor(&editor), (3, 4));
         assert!(matches!(
             editor.footnote_peek("x"),
-            PeekContent::Definition {
+            Some(PeekContent::Definition {
                 line: 3,
                 col: 4,
                 ..
-            }
+            })
         ));
     }
 
     #[test]
-    fn the_footnote_model_is_read_once_per_revision() {
+    fn the_footnote_model_is_built_once_per_revision() {
         let mut editor = make_editor();
-        editor.set_text("[^x] y\n\n[^x]: def".to_string());
-        let first = editor.footnotes();
-        assert!(Arc::ptr_eq(&first, &editor.footnotes()));
-        editor.set_text("[^x] z\n\n[^x]: def".to_string());
-        assert!(!Arc::ptr_eq(&first, &editor.footnotes()));
+        load(&mut editor, "[^x] y\n\n[^x]: def");
+        let first = editor.footnotes().expect("drawn");
+        editor.prepare_frame(60, 30);
+        assert!(
+            Arc::ptr_eq(&first, &editor.footnotes().unwrap()),
+            "a redraw keeps it"
+        );
+        load(&mut editor, "[^x] z\n\n[^x]: def");
+        assert!(!Arc::ptr_eq(&first, &editor.footnotes().unwrap()));
     }
 
     #[test]
     fn the_cursor_beside_a_marker_follows_no_footnote() {
         let mut editor = make_editor();
-        editor.set_text("a [^x] b\n\n[^x]: def".to_string());
+        load(&mut editor, "a [^x] b\n\n[^x]: def");
         place_at(&mut editor, 0, 7);
         assert_eq!(editor.follow_target_at_cursor(), None);
-        assert!(editor.footnotes.borrow().is_none(), "no whole-note read");
     }
 
     #[test]
     fn forget_footnote_trail_drops_the_remembered_marker() {
         let mut editor = make_editor();
-        editor.set_text("[^a] x [^a]\n\n[^a]: def".to_string());
+        load(&mut editor, "[^a] x [^a]\n\n[^a]: def");
         assert!(editor.jump_to_footnote_definition("a", (0, 7)));
         editor.forget_footnote_trail();
         assert!(editor.jump_to_footnote_reference("a"));
@@ -2879,7 +3064,7 @@ mod tests {
     #[test]
     fn jump_back_from_an_unused_definition_does_nothing() {
         let mut editor = make_editor();
-        editor.set_text("text\n\n[^a]: def".to_string());
+        load(&mut editor, "text\n\n[^a]: def");
         place_at(&mut editor, 2, 1);
         assert!(!editor.jump_to_footnote_reference("a"));
         assert_eq!(cursor(&editor), (2, 1));
@@ -2888,7 +3073,7 @@ mod tests {
     #[test]
     fn jump_to_a_missing_definition_does_nothing() {
         let mut editor = make_editor();
-        editor.set_text("[^a] x".to_string());
+        load(&mut editor, "[^a] x");
         place_at(&mut editor, 0, 5);
         assert!(!editor.jump_to_footnote_definition("a", (0, 0)));
         assert_eq!(cursor(&editor), (0, 5));

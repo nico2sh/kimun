@@ -3307,6 +3307,7 @@ mod footnotes {
     fn woz() -> PeekContent {
         PeekContent::Definition {
             label: "woz".into(),
+            number: Some(1),
             text: "Wozniak".into(),
             line: 8,
             col: 8,
@@ -3325,13 +3326,108 @@ mod footnotes {
         );
         let chunk = super::chunk(&view, 0, cx);
         let defined = cx.update(|_, cx| {
-            let display = &chunk.read(cx).editor.session().display;
+            let editor = &chunk.read(cx).editor;
+            let display = &editor.session().display;
+            let revision = editor.content_revision();
             (
-                display.footnote_keys_overridden(),
-                display.footnote_defined("woz"),
+                display.footnotes(revision).map(|f| f.is_defined("woz")),
+                display
+                    .footnote_facts_at(revision)
+                    .map(|f| f.is_defined("woz")),
             )
         });
-        assert_eq!(defined, (true, true), "the whole note defines it");
+        assert_eq!(
+            defined,
+            (Some(false), Some(true)),
+            "the chunk text lacks it, the whole note defines it"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_chunk_shows_the_whole_note_number(cx: &mut TestAppContext) {
+        // The `#x` pick shows only the third block: its marker keeps the
+        // number 3 from the whole note.
+        let note = "# A\n\none [^a]\n\ntwo [^b]\n\nthree #x [^c]\n\n\
+                    [^a]: A\n\n[^b]: B\n\n[^c]: C\n";
+        let (view, cx, _events, _sub) = open(cx, note, vec![tag("x")]);
+        let chunk = super::chunk(&view, 0, cx);
+        let (third, first) = cx.update(|window, cx| {
+            window.render_frame(cx);
+            (needle_in(&chunk, "³", cx), needle_in(&chunk, "¹", cx))
+        });
+        assert!(third.is_some(), "the marker draws its whole-note number");
+        assert!(first.is_none(), "not the chunk-local number");
+    }
+
+    /// A note where the `#x` block holds marker `c` with number `n`: `n - 1`
+    /// other labels come first, in blocks the pick hides.
+    fn numbered_note(n: usize) -> String {
+        let before: String = (1..n).map(|i| format!("p{i} [^o{i}]\n\n")).collect();
+        format!("# A\n\n{before}three #x [^c]\n\n[^c]: C\n")
+    }
+
+    /// Whether `chunk` draws `needle` in a fresh frame.
+    fn draws(
+        chunk: &Entity<EditorView>,
+        needle: &str,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) -> bool {
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            needle_in(chunk, needle, cx).is_some()
+        })
+    }
+
+    #[gpui_kit::test]
+    fn a_chunk_redraws_its_number_when_its_note_source_changes(cx: &mut TestAppContext) {
+        let (view, cx, _events, _sub) = open(cx, &numbered_note(3), vec![tag("x")]);
+        let chunk = super::chunk(&view, 0, cx);
+        assert!(draws(&chunk, "³", cx));
+        let five = std::sync::Arc::new(kimun_notes::logic::editor::footnote::note_footnotes(
+            &numbered_note(5),
+        ));
+        chunk.update(cx, |chunk, cx| chunk.set_footnote_source(Some(five), cx));
+        assert!(
+            draws(&chunk, "⁵", cx),
+            "the new number, with no cache clear by hand"
+        );
+        assert!(!draws(&chunk, "³", cx));
+    }
+
+    #[gpui_kit::test]
+    fn a_reloaded_note_numbers_from_its_new_text(cx: &mut TestAppContext) {
+        let (view, cx, _events, _sub) = open(cx, &numbered_note(3), vec![tag("x")]);
+        assert!(draws(&super::chunk(&view, 0, cx), "³", cx));
+        // A marker added above: the note changed on disk.
+        view.update(cx, |view, cx| view.set_text(numbered_note(4), cx));
+        cx.run_until_parked();
+        let chunk = super::chunk(&view, 0, cx);
+        assert!(draws(&chunk, "⁴", cx), "numbered from the new text");
+    }
+
+    #[gpui_kit::test]
+    fn each_note_builds_its_model_once_per_text(cx: &mut TestAppContext) {
+        let note = "# A\n\none #x [^a]\n\ntwo [^b]\n\nthree #x [^c]\n\n[^c]: C\n";
+        let (view, cx, _events, _sub) = open(cx, note, vec![tag("x")]);
+        let sources = view.read_with(cx, |view, cx| {
+            view.chunks()
+                .iter()
+                .map(|chunk| {
+                    chunk
+                        .read(cx)
+                        .editor
+                        .session()
+                        .display
+                        .footnote_source()
+                        .cloned()
+                })
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(sources.len(), 2, "two pieces of one note");
+        let (Some(first), Some(second)) = (&sources[0], &sources[1]) else {
+            panic!("each piece has its note model: {sources:?}");
+        };
+        assert!(std::sync::Arc::ptr_eq(first, second));
     }
 
     #[gpui_kit::test]
@@ -3342,7 +3438,7 @@ mod footnotes {
         let chunk = super::chunk(&view, 0, cx);
         let at = cx.update(|window, cx| {
             window.render_frame(cx);
-            needle_in(&chunk, "woz", cx).expect("the marker is drawn")
+            needle_in(&chunk, "¹", cx).expect("the marker is drawn")
         });
         press(cx, at, false);
         let peeks = peeks(&events);
@@ -3456,11 +3552,14 @@ mod footnotes {
         })
     }
 
-    /// Click the marker in the first piece at the first cell of `needle`:
-    /// the peek opens. A second open presses another cell, because a press
-    /// on the cell just followed is the second half of a double click.
-    fn open_peek(s: &Started, group: GroupId, needle: &str, cx: &mut TestAppContext) {
-        let at = piece_cell(s, group, 0, needle, cx);
+    /// Click the marker, the first `¹` in the first piece: the peek opens.
+    /// A click on `alpha` comes first, because a press on the cell just
+    /// followed is the second half of a double click, and a press on
+    /// another cell ends that.
+    fn open_peek(s: &Started, group: GroupId, cx: &mut TestAppContext) {
+        let plain = piece_cell(s, group, 0, "alpha", cx);
+        click_at(s, plain, MouseButton::Left, cx);
+        let at = piece_cell(s, group, 0, "¹", cx);
         click_at(s, at, MouseButton::Left, cx);
         assert!(peek_open(s, cx));
     }
@@ -3495,7 +3594,7 @@ mod footnotes {
         let rt = runtime();
         let _guard = rt.enter();
         let (_v, s, group) = in_a_facet(cx, &rt, NOTE, vec![tag("x")]);
-        open_peek(&s, group, "woz", cx);
+        open_peek(&s, group, cx);
         assert_eq!(peek_content(&s, cx), Some(woz()), "from the whole note");
         cx.update_window(s.handle, |_, window, cx| {
             window.click(GO_TO_DEFINITION_ID, cx)
@@ -3513,7 +3612,7 @@ mod footnotes {
         let rt = runtime();
         let _guard = rt.enter();
         let (_v, s, group) = in_a_facet(cx, &rt, NOTE, vec![tag("x")]);
-        open_peek(&s, group, "woz", cx);
+        open_peek(&s, group, cx);
         key(&s, "ctrl-enter", cx);
         assert!(!peek_open(&s, cx));
         assert_eq!(editor_on_a(&s, &rt, cx).0, 8);
@@ -3524,12 +3623,12 @@ mod footnotes {
         let rt = runtime();
         let _guard = rt.enter();
         let (_v, s, group) = in_a_facet(cx, &rt, NOTE, vec![tag("x")]);
-        open_peek(&s, group, "woz", cx);
+        open_peek(&s, group, cx);
         key(&s, "escape", cx);
         assert!(!peek_open(&s, cx), "Esc closes it");
         assert!(facet(&s, group, cx).is_some(), "and leaves the view");
         // A wheel step on the view.
-        open_peek(&s, group, "oz", cx);
+        open_peek(&s, group, cx);
         let on_view = piece_cell(&s, group, 0, "alpha", cx);
         cx.update_window(s.handle, |_, window, cx| {
             window.dispatch_event(
@@ -3546,7 +3645,7 @@ mod footnotes {
         cx.run_until_parked();
         assert!(!peek_open(&s, cx), "a scroll of the view closes it");
         // A change of the picks.
-        open_peek(&s, group, "z", cx);
+        open_peek(&s, group, cx);
         let view = view_of(&s, group, cx);
         view.update(cx, |view, cx| view.toggle(tag("x"), cx));
         cx.run_until_parked();
@@ -3563,7 +3662,7 @@ mod footnotes {
         }
         let note: &'static str = Box::leak(note.into_boxed_str());
         let (_v, s, group) = in_a_facet(cx, &rt, note, vec![tag("x")]);
-        let at = piece_cell(&s, group, 0, "long", cx);
+        let at = piece_cell(&s, group, 0, "¹", cx);
         click_at(&s, at, MouseButton::Left, cx);
         assert!(peek_open(&s, cx));
         assert!(drawn(&s, FOOTNOTE_PEEK_BODY_ID, cx));
@@ -3587,7 +3686,7 @@ mod footnotes {
         let rt = runtime();
         let _guard = rt.enter();
         let (_v, s, group) = in_a_facet(cx, &rt, NOTE, vec![tag("x")]);
-        open_peek(&s, group, "woz", cx);
+        open_peek(&s, group, cx);
         assert!(!drawn(&s, MORE_LIST_ID, cx));
         key(&s, "/", cx);
         assert!(!peek_open(&s, cx), "the key closes it");
@@ -3601,7 +3700,7 @@ mod footnotes {
         let rt = runtime();
         let _guard = rt.enter();
         let (_v, s, group) = in_a_facet(cx, &rt, NOTE, vec![]);
-        let marker = piece_cell(&s, group, 0, "woz", cx);
+        let marker = piece_cell(&s, group, 0, "¹", cx);
         click_at(&s, marker, MouseButton::Right, cx);
         assert!(drawn(&s, "link-menu-peek-footnote", cx));
         assert!(drawn(&s, "link-menu-go-to-definition", cx));
@@ -3617,7 +3716,7 @@ mod footnotes {
         key(&s, "escape", cx);
         // On the definition label: Go to reference opens the note at the
         // first marker.
-        let label = piece_cell(&s, group, 0, "woz Wozniak", cx);
+        let label = piece_cell(&s, group, 0, "¹ Wozniak", cx);
         click_at(&s, label, MouseButton::Right, cx);
         assert!(drawn(&s, "link-menu-go-to-reference", cx));
         cx.update_window(s.handle, |_, window, cx| {
@@ -3636,7 +3735,7 @@ mod footnotes {
         let _guard = rt.enter();
         // The definition text starts on the next, indented line.
         let (_v, s, group) = in_a_facet(cx, &rt, "alpha [^w]\n\n[^w]:\n    Wozniak\n", vec![]);
-        let marker = piece_cell(&s, group, 0, "w", cx);
+        let marker = piece_cell(&s, group, 0, "¹", cx);
         click_at(&s, marker, MouseButton::Left, cx);
         let Some(PeekContent::Definition { line, .. }) = peek_content(&s, cx) else {
             panic!("the peek shows the definition");
@@ -3661,7 +3760,7 @@ mod footnotes {
         let rt = runtime();
         let _guard = rt.enter();
         let (_v, s, group) = in_a_facet(cx, &rt, NOTE, vec![tag("x")]);
-        open_peek(&s, group, "woz", cx);
+        open_peek(&s, group, cx);
         let view = view_of(&s, group, cx);
         let changed = NOTE.replace("Wozniak", "Steve Wozniak");
         view.update(cx, |view, cx| view.set_text(changed, cx));
@@ -3686,7 +3785,7 @@ mod footnotes {
         let group = active(&s, cx);
         open_facet(&s, &rt, group, "a.md", vec![], cx);
         let before = tabs(&s, cx);
-        open_peek(&s, group, "woz", cx);
+        open_peek(&s, group, cx);
         let body = cx
             .read(|cx| {
                 s.workspace

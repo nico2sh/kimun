@@ -129,7 +129,7 @@ Off the cursor's row there is no reveal and no fallback: the row draws its style
 _Avoid_: raw mode, edit mode (it is not a mode — it follows the cursor)
 
 **Footnote**:
-A note written apart from the text it explains, in two parts. The **footnote marker** `[^label]` sits in the text. The **footnote definition** `[^label]: text` sits on its own line, usually at the end of the note, and can continue on indented lines. The label pairs them. One definition can serve many markers. A marker with no definition is a broken footnote. When a label has two definitions, the first one counts. In the editor the marker shows its label with the brackets hidden, and follows **Reveal**. A wiki page cites a **source entry** with a footnote whose label is the entry's `id`.
+A note written apart from the text it explains, in two parts. The **footnote marker** `[^label]` sits in the text. The **footnote definition** `[^label]: text` sits on its own line, usually at the end of the note, and can continue on indented lines. The label pairs them. One definition can serve many markers. A marker with no definition is a broken footnote. When a label has two definitions, the first one counts. In the editor the marker shows a superscript number, given to each label in the order of its first marker in the note, and follows **Reveal**. The definition shows the same number before its text. A wiki page cites a **source entry** with a footnote whose label is the entry's `id`.
 _Avoid_: citation (an Ask **Citation**, or the wiki sense of a cited source), reference (too generic), note (a note is a file).
 
 **Footnote peek**:

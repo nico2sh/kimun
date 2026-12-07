@@ -16,8 +16,13 @@
 //! reveal never crosses a note boundary. For one member, gap `g` lies
 //! before chunk `g`, and the last gap follows the last chunk.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::Arc;
+
+use kimun_core::note::scan::Footnotes;
+use kimun_notes::logic::editor::footnote::note_footnotes;
 
 use kimun_core::nfs::VaultPath;
 use kimun_core::note::{
@@ -43,6 +48,9 @@ pub(crate) struct Member {
     pub(crate) facets: NoteFacets,
     /// Block ranges shown: the picks' selection, plus revealed blocks.
     pub(crate) shown: Vec<Range<usize>>,
+    /// The footnote model of `text`, built on first use. [`Self::set_text`]
+    /// drops it, so it is never the model of an older text.
+    footnotes: OnceCell<Arc<Footnotes>>,
 }
 
 impl Member {
@@ -55,13 +63,24 @@ impl Member {
             text,
             facets,
             shown: Vec::new(),
+            footnotes: OnceCell::new(),
         }
+    }
+
+    /// The footnote model of the whole note, built once per text: every
+    /// piece of the note and the peek read the same one.
+    pub(crate) fn footnotes(&self) -> Arc<Footnotes> {
+        Arc::clone(
+            self.footnotes
+                .get_or_init(|| Arc::new(note_footnotes(&self.text))),
+        )
     }
 
     /// New text: facets re-derived, nothing shown until selected.
     pub(crate) fn set_text(&mut self, text: String) {
         self.facets = note_facets(&text, &self.path);
         self.text = text;
+        self.footnotes = OnceCell::new();
         self.shown.clear();
     }
 

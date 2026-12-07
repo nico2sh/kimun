@@ -31,3 +31,15 @@ An earlier design, which is not in the repository, put footnotes in a reading mo
 - The editor gets its first anchored read-only box in each app. Later features that show content in place can reuse it.
 - The nvim backend draws its own text, so it gets no footnote styling and no peek.
 - The desktop peek never takes focus, so the editor keeps the keys. As a result, the reader cannot select or copy text in the peek. To copy a definition, the reader jumps to it.
+
+## Amendment, 2026-12-07: markers show a superscript number
+
+Decision 1 changes. A footnote marker draws as a superscript number in the link color, such as `hand¹`, in both apps. Each label key gets a number in the order of its first marker in the note. A definition line shows the same number before its text. The peek shows the number and the label on its first line, so the label stays one follow away.
+
+The bare label ran into the word before it, and only the color set it apart. Both editors draw on a grid of equal cells, and the terminal app cannot raise or shrink text. Unicode has superscript forms of every digit but not of every letter. So a number is the only superscript that both apps can draw the same way. The cost: a number changes when a marker is added higher up, and the label is no longer visible in the text. The spec amendment of the same date gives the rules.
+
+## Amendment, 2026-12-07: one footnote model per revision
+
+The first consequence changes in one point. The editor still draws footnotes from a core footnote model over the whole note. But core builds that model from the spans that the editor parse tags, and no longer finds code itself. So the editor parse is the one rule for what is a footnote, and the drawn text, the follow and the peek cannot disagree. A core scan of the whole note on every keystroke cost 2.6 ms at 5000 rows. At 1 MB it cost 13 to 15 ms. The editor's budget for one keystroke is 1 ms. The spec amendment of the same date gives the details.
+
+Behavior changes for the user in three points. A marker in an HTML block now follows and peeks, as it already draws. A large note can wait for its first full parse, and until then a follow on a marker does nothing. The third point is for the desktop app only. A follow within one frame after an edit can do nothing, because GPUI can deliver the key and the follow before the next prepaint. The display then has no model of the new text yet. The next follow works, and no data is lost. The terminal app draws before each input event, so it does not have this case.

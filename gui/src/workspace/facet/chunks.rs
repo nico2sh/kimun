@@ -4,12 +4,8 @@
 //! does not draw. Each editor measures its own height (module
 //! `editor_view::measure`), so nothing here sizes a chunk.
 
-use std::collections::{BTreeSet, HashMap};
-
 use gpui_kit::{AppContext as _, Context};
-use kimun_core::nfs::VaultPath;
 use kimun_core::note::Reveal;
-use kimun_core::note::scan::Footnotes;
 
 use super::members::chunk_plan;
 use super::{FacetEvent, FacetView};
@@ -81,9 +77,9 @@ impl FacetView {
                 }
             }
         }
-        // Markers color by their whole note: a definition can sit in a
-        // piece the picks hide.
-        self.sync_footnote_keys(cx);
+        // Markers color and number by their whole note: a definition or a
+        // first use can sit in a piece the picks hide.
+        self.sync_footnote_source(cx);
         // A new chunk, or one now from another note, draws its images from
         // its own note.
         self.sync_image_sources(cx);
@@ -95,19 +91,16 @@ impl FacetView {
         cx.notify();
     }
 
-    /// Hand each chunk the defined footnote keys of its whole note. A chunk
-    /// whose keys are unchanged does nothing.
-    fn sync_footnote_keys(&mut self, cx: &mut Context<Self>) {
-        let mut keys: HashMap<VaultPath, BTreeSet<String>> = HashMap::new();
+    /// Hand each chunk the footnote model of its whole note, which the
+    /// member builds once per text. A chunk whose model is unchanged does
+    /// nothing.
+    fn sync_footnote_source(&mut self, cx: &mut Context<Self>) {
         for (i, chunk) in self.chunks.iter().enumerate() {
             let Some(member) = self.members.member_of(i) else {
                 continue;
             };
-            let defined = keys
-                .entry(member.path.clone())
-                .or_insert_with(|| Footnotes::of(&member.text).defined_keys())
-                .clone();
-            chunk.update(cx, |chunk, cx| chunk.set_footnote_keys(Some(defined), cx));
+            let model = member.footnotes();
+            chunk.update(cx, |chunk, cx| chunk.set_footnote_source(Some(model), cx));
         }
     }
 

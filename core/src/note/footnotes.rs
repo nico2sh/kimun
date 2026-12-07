@@ -4,14 +4,12 @@
 //! One syntax serves every caller. The line scanners
 //! ([`footnote_marker_spans`], [`footnote_definition_span`]) read a single
 //! line, so the editor parser can run them on the slice it re-parses. The
-//! whole-note model ([`Footnotes`]) runs the same scanners over a note, drops
-//! what sits in the front matter or in code, and pairs each marker with its
-//! definition by [`footnote_label_key`].
+//! whole-note model ([`Footnotes`]) is built from the spans the editor parse
+//! tagged ([`Footnotes::from_spans`]): the parse decides what is code. It
+//! pairs each marker with its definition by [`footnote_label_key`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
-
-use super::content_extractor::{code_char_ranges, frontmatter_end_byte};
 
 /// The key that pairs a marker with its definition, as CommonMark matches
 /// labels: trimmed, each whitespace run collapsed to one space, lowercase.
@@ -159,24 +157,16 @@ pub struct FootnoteDefinition {
     pub text: String,
 }
 
-/// The footnotes of a whole note: every marker and every definition outside
-/// the front matter and code, in document order.
-///
-/// Code zones come from a CommonMark parse without footnotes. So a later
-/// paragraph of a definition, indented after a blank line, is an indented
-/// code block, and a marker in it is not listed. The editor draws that line
-/// as code too.
-///
-/// ```
-/// use kimun_core::note::scan::Footnotes;
-/// let f = Footnotes::of("see [^Woz]\n\n[^woz]: Wozniak, 1990");
-/// assert_eq!(f.definition("woz").unwrap().text, "Wozniak, 1990");
-/// assert_eq!(f.first_marker("woz").unwrap().line, 0);
-/// ```
+/// The footnotes of a whole note: every marker and every definition that
+/// the caller found, in document order. The editor parse finds them, so a
+/// marker in code or in the front matter is never one (see
+/// [`Footnotes::from_spans`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Footnotes {
     markers: Vec<FootnoteMarker>,
     definitions: Vec<FootnoteDefinition>,
+    /// The defined keys and the numbers, made once by the builder.
+    index: FootnoteIndex,
 }
 
 /// A continuation line: indented by 4 or more spaces or by a tab. Returns
@@ -186,60 +176,61 @@ fn continuation(line: &str) -> Option<&str> {
         .or_else(|| line.strip_prefix("    "))
 }
 
-/// The byte offset of char column `col` in `line`.
-fn byte_of(line: &str, col: usize) -> usize {
-    line.char_indices().nth(col).map_or(line.len(), |(b, _)| b)
-}
-
 impl Footnotes {
-    /// Reads the markers and definitions of `text`.
-    pub fn of(text: &str) -> Self {
-        let frontmatter_end = frontmatter_end_byte(text);
-        let code = code_char_ranges(text);
-        // A start byte inside `s..e` is in the zone. The bound is inclusive at
-        // `s`, unlike `ExclusionZones::in_any`, because a span that starts on
-        // the zone's first byte (the opening backtick) is in it.
-        let excluded = |byte: usize| {
-            byte < frontmatter_end || code.iter().any(|(s, e)| (*s..*e).contains(&byte))
-        };
-
-        // Lines split on `\n` with a trailing `\r` dropped, as
-        // `frontmatter_lines` counts them, each with its start byte.
-        let mut lines = Vec::new();
-        let mut start = 0;
-        for raw in text.split('\n') {
-            lines.push((start, raw.strip_suffix('\r').unwrap_or(raw)));
-            start += raw.len() + 1;
-        }
-
+    /// The model of a note from the footnote spans that a parse found:
+    /// each item is a line number, a span on that line, and whether the
+    /// span is a definition, in document order. `line` gives the text of a
+    /// line, for the continuation lines of a definition. It must return
+    /// `None` past the end: a blank `Some` there keeps the continuation
+    /// scan going forever.
+    ///
+    /// The builder tests no code or front matter: the caller passes only
+    /// the spans that count.
+    ///
+    /// ```
+    /// use kimun_core::note::scan::{Footnotes, footnote_definition_span, footnote_marker_spans};
+    /// let lines = ["see [^Woz]", "", "[^woz]: Wozniak"];
+    /// let mut spans = Vec::new();
+    /// for (n, line) in lines.iter().enumerate() {
+    ///     spans.extend(footnote_marker_spans(line).into_iter().map(|s| (n, s, false)));
+    ///     spans.extend(footnote_definition_span(line).map(|s| (n, s, true)));
+    /// }
+    /// let f = Footnotes::from_spans(spans, |n| lines.get(n).map(|l| l.to_string()));
+    /// assert_eq!(f.definition("woz").unwrap().text, "Wozniak");
+    /// assert_eq!(f.number("woz"), Some(1));
+    /// ```
+    pub fn from_spans(
+        spans: impl IntoIterator<Item = (usize, FootnoteSpan, bool)>,
+        line: impl Fn(usize) -> Option<String>,
+    ) -> Self {
         let mut markers = Vec::new();
         let mut definitions = Vec::new();
-        for (n, (line_start, line)) in lines.iter().enumerate() {
-            for span in footnote_marker_spans(line) {
-                if !excluded(line_start + byte_of(line, span.start)) {
-                    markers.push(FootnoteMarker { line: n, span });
-                }
+        for (n, span, definition) in spans {
+            if definition {
+                definitions.push(Self::definition_from(&line, n, span));
+            } else {
+                markers.push(FootnoteMarker { line: n, span });
             }
-            let Some(span) = footnote_definition_span(line) else {
-                continue;
-            };
-            if excluded(line_start + byte_of(line, span.start)) {
-                continue;
-            }
-            definitions.push(Self::definition_from(&lines, n, span));
         }
+        let index = FootnoteIndex::from_labels(
+            markers
+                .iter()
+                .map(|m| (m.span.key.clone(), true))
+                .chain(definitions.iter().map(|d| (d.span.key.clone(), false))),
+        );
         Self {
             markers,
             definitions,
+            index,
         }
     }
 
     fn definition_from(
-        lines: &[(usize, &str)],
+        line: &impl Fn(usize) -> Option<String>,
         n: usize,
         span: FootnoteSpan,
     ) -> FootnoteDefinition {
-        let first = lines[n].1;
+        let first = line(n).unwrap_or_default();
         let after: Vec<char> = first.chars().skip(span.end).collect();
         let skipped = after.iter().take_while(|c| c.is_whitespace()).count();
         let text_col = span.end + skipped;
@@ -249,21 +240,24 @@ impl Footnotes {
         // Continuation lines, with the blank lines before one of them.
         let mut last = n;
         let mut next = n + 1;
-        while next < lines.len() {
-            let blank_run = lines[next..]
-                .iter()
-                .take_while(|(_, l)| l.trim().is_empty())
-                .count();
-            let Some(body) = lines
-                .get(next + blank_run)
-                .and_then(|(_, l)| continuation(l))
-            else {
+        loop {
+            let mut blank_run = 0;
+            let candidate = loop {
+                match line(next + blank_run) {
+                    Some(l) if l.trim().is_empty() => blank_run += 1,
+                    other => break other,
+                }
+            };
+            let Some(candidate) = candidate else {
+                break;
+            };
+            let Some(body) = continuation(&candidate) else {
                 break;
             };
             text.extend(std::iter::repeat_n(String::new(), blank_run));
             text.push(body.to_string());
             last = next + blank_run;
-            let indent = lines[last].1.chars().count() - body.chars().count();
+            let indent = candidate.chars().count() - body.chars().count();
             text_start.get_or_insert((last, indent));
             next = last + 1;
         }
@@ -315,17 +309,94 @@ impl Footnotes {
             .find(|d| d.line == line && (d.span.start..d.span.end).contains(&col))
     }
 
-    /// The keys that have a definition.
-    pub fn defined_keys(&self) -> BTreeSet<String> {
-        self.definitions
-            .iter()
-            .map(|d| d.span.key.clone())
-            .collect()
+    /// The defined keys and the number of each marker key: the keys are
+    /// numbered from 1 in the order of their first marker. A definition
+    /// never makes a number. See [`FootnoteIndex::from_labels`].
+    pub fn index(&self) -> &FootnoteIndex {
+        &self.index
+    }
+
+    /// The number of `key`, keyed with [`footnote_label_key`] first.
+    /// `None` when no marker uses it.
+    pub fn number(&self, key: &str) -> Option<usize> {
+        self.index.numbers.get(&footnote_label_key(key)).copied()
+    }
+
+    /// Whether a definition has `key`, keyed with [`footnote_label_key`]
+    /// first.
+    pub fn is_defined(&self, key: &str) -> bool {
+        self.index.defined.contains(&footnote_label_key(key))
+    }
+}
+
+/// What a note says about its footnote labels, by label key (see
+/// [`footnote_label_key`]): the keys that have a definition, and the number
+/// of each key that a marker uses, from 1, in the order of first use.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FootnoteIndex {
+    pub defined: BTreeSet<String>,
+    pub numbers: BTreeMap<String, usize>,
+}
+
+impl FootnoteIndex {
+    /// The index of `labels`: label keys in document order, each with
+    /// whether it is a marker (else a definition). A definition adds its
+    /// key to `defined`. A marker key that is new takes the next number,
+    /// from 1. Every caller numbers through here, so the rule lives once.
+    ///
+    /// ```
+    /// use kimun_core::note::scan::FootnoteIndex;
+    /// let labels = [("b", true), ("a", false), ("a", true), ("b", true)];
+    /// let index = FootnoteIndex::from_labels(labels.map(|(k, m)| (k.to_string(), m)));
+    /// assert_eq!(index.numbers["b"], 1);
+    /// assert_eq!(index.numbers["a"], 2);
+    /// assert!(index.defined.contains("a"));
+    /// ```
+    pub fn from_labels(labels: impl IntoIterator<Item = (String, bool)>) -> Self {
+        let mut index = Self::default();
+        for (key, marker) in labels {
+            if marker {
+                let next = index.numbers.len() + 1;
+                index.numbers.entry(key).or_insert(next);
+            } else {
+                index.defined.insert(key);
+            }
+        }
+        index
+    }
+}
+
+/// Test helpers: a model over every span of a text, as a caller that
+/// finds no code would build it.
+#[cfg(test)]
+mod build_support {
+    use super::*;
+
+    /// The spans of `text` as a parse finds them, no zone test, with a
+    /// line reader over `text`.
+    pub(super) fn spans_of(text: &str) -> (Vec<(usize, FootnoteSpan, bool)>, Vec<String>) {
+        let lines: Vec<String> = text.split('\n').map(str::to_string).collect();
+        let mut spans = Vec::new();
+        for (n, line) in lines.iter().enumerate() {
+            for span in footnote_marker_spans(line) {
+                spans.push((n, span, false));
+            }
+            if let Some(span) = footnote_definition_span(line) {
+                spans.push((n, span, true));
+            }
+        }
+        (spans, lines)
+    }
+
+    pub(super) fn build(text: &str) -> Footnotes {
+        let (spans, lines) = spans_of(text);
+        Footnotes::from_spans(spans, |n| lines.get(n).cloned())
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::build_support::build;
     use super::*;
 
     #[test]
@@ -376,7 +447,7 @@ mod tests {
     #[test]
     fn the_model_pairs_markers_with_the_first_definition() {
         let text = "a [^Woz  Mem] b [^nope]\n\n[^woz mem]: Wozniak\n    more text\n\n    and more\nplain\n\n[^woz mem]: second\n";
-        let f = Footnotes::of(text);
+        let f = build(text);
         assert_eq!(f.markers().len(), 2);
         let def = f.definition("woz mem").unwrap();
         assert_eq!(def.line, 2);
@@ -385,34 +456,15 @@ mod tests {
         assert_eq!(def.text_col, 12);
         assert_eq!(def.text_start, (2, 12));
         assert!(f.definition("nope").is_none());
-        assert_eq!(
-            f.defined_keys().into_iter().collect::<Vec<_>>(),
-            ["woz mem"]
-        );
+        assert_eq!(f.index().defined.iter().collect::<Vec<_>>(), ["woz mem"]);
         assert_eq!(f.first_marker("woz mem").unwrap().line, 0);
         assert_eq!(f.marker_at(0, 5).unwrap().span.key, "woz mem");
         assert!(f.definition_at(2, 3).is_some());
     }
 
     #[test]
-    fn code_and_front_matter_hold_no_footnotes() {
-        let text =
-            "---\nnote: [^fm]\n---\n`[^code]` x\n\n```\n[^fence]: x\n```\n\n    [^indented]\n";
-        let f = Footnotes::of(text);
-        assert!(f.markers().is_empty());
-        assert!(f.definitions().is_empty());
-    }
-
-    #[test]
-    fn crlf_lines_count_like_lf() {
-        let f = Footnotes::of("a [^x]\r\n\r\n[^x]: def\r\n");
-        assert_eq!(f.definition("x").unwrap().line, 2);
-        assert_eq!(f.definition("x").unwrap().text, "def");
-    }
-
-    #[test]
     fn a_definition_with_no_text_has_an_empty_text() {
-        let f = Footnotes::of("[^x]:");
+        let f = build("[^x]:");
         let def = f.definition("x").unwrap();
         assert_eq!((def.text_col, def.text.as_str()), (5, ""));
         assert_eq!(def.text_start, (0, 5));
@@ -420,7 +472,7 @@ mod tests {
 
     #[test]
     fn continuation_keeps_its_deeper_indent() {
-        let f = Footnotes::of(
+        let f = build(
             "[^x]: list
     - a
         - b",
@@ -435,20 +487,13 @@ mod tests {
 
     #[test]
     fn a_definition_that_starts_on_the_next_line_has_no_blank_first_row() {
-        let f = Footnotes::of(
+        let f = build(
             "[^x]:
     cont",
         );
         assert_eq!(f.definition("x").unwrap().text, "cont");
         assert_eq!(f.definition("x").unwrap().text_col, 5);
         assert_eq!(f.definition("x").unwrap().text_start, (1, 4));
-    }
-
-    #[test]
-    fn a_marker_in_a_later_definition_paragraph_is_code() {
-        let f = Footnotes::of("[^a]: x\n\n    see [^b]");
-        assert!(f.markers().is_empty());
-        assert_eq!(f.definition("a").unwrap().text, "x\n\nsee [^b]");
     }
 
     #[test]
@@ -459,9 +504,86 @@ mod tests {
 
     #[test]
     fn a_tab_indent_continues_a_definition() {
-        let f = Footnotes::of("[^x]: one\n\ttwo\nthree");
+        let f = build("[^x]: one\n\ttwo\nthree");
         let def = f.definition("x").unwrap();
         assert_eq!(def.lines, 0..2);
         assert_eq!(def.text, "one\ntwo");
+    }
+}
+
+#[cfg(test)]
+mod number_tests {
+    use super::build_support::build;
+
+    #[test]
+    fn numbers_follow_the_first_marker_of_each_label() {
+        let f = build("b [^b] a [^a] b [^B]\n\n[^a]: x\n[^b]: y");
+        let index = f.index();
+        assert_eq!(index.numbers.get("b"), Some(&1));
+        assert_eq!(index.numbers.get("a"), Some(&2));
+        assert_eq!(index.numbers.len(), 2);
+        assert_eq!(index.defined.iter().collect::<Vec<_>>(), ["a", "b"]);
+    }
+
+    #[test]
+    fn a_broken_marker_gets_a_number() {
+        let index = build("x [^gone]").index().clone();
+        assert_eq!(index.numbers.get("gone"), Some(&1));
+        assert!(index.defined.is_empty());
+    }
+
+    #[test]
+    fn a_definition_with_no_marker_has_no_number() {
+        assert_eq!(build("[^x]: alone").number("x"), None);
+    }
+
+    #[test]
+    fn number_matches_any_case_and_spacing() {
+        let f = build("see [^Woz  Mem]");
+        assert_eq!(f.number("woz mem"), Some(1));
+        assert_eq!(f.number("WOZ MEM"), Some(1));
+    }
+}
+
+#[cfg(test)]
+mod from_spans_tests {
+    use super::build_support::build;
+
+    #[test]
+    fn from_spans_pairs_markers_and_definitions() {
+        let f = build("x [^a]\ny [^A]\n\n[^a]: first\n    second");
+        let def = f.definition("a").unwrap();
+        assert_eq!(def.text, "first\nsecond");
+        assert_eq!(def.text_start, (3, 6));
+        assert_eq!(def.lines, 3..5);
+        assert_eq!(f.first_marker("a").unwrap().line, 0);
+        assert_eq!(f.markers().len(), 2);
+    }
+
+    #[test]
+    fn from_spans_numbers_in_document_order() {
+        let f = build("[^b] [^a] [^b]");
+        assert_eq!(f.number("b"), Some(1));
+        assert_eq!(f.number("a"), Some(2));
+    }
+
+    #[test]
+    fn from_spans_skips_nothing_it_is_given() {
+        // The builder takes what the caller passes, also a marker in a
+        // fence: the caller decides.
+        let f = build("```\n[^x]\n```\n\n[^x]: d");
+        assert_eq!(f.markers().len(), 1);
+        assert!(f.is_defined("x"));
+    }
+
+    #[test]
+    fn number_and_is_defined_read_the_stored_index() {
+        let f = build("[^b] [^a]\n\n[^a]: x\n[^c]: y");
+        assert_eq!(f.number("a"), f.index().numbers.get("a").copied());
+        assert_eq!(f.number("c"), None);
+        assert!(f.is_defined("A"));
+        assert!(f.is_defined("c"));
+        assert!(!f.is_defined("b"));
+        assert_eq!(f.index().defined.len(), 2);
     }
 }
