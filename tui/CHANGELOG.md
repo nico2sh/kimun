@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.1](https://github.com/nico2sh/kimun/compare/kimun-notes-v0.26.0...kimun-notes-v0.26.1) - 2026-12-07
+
+### Added
+
+- version check of the tui from the gui with warn
+
+### Fixed
+
+- follow up after wiki lint
+
+### Other
+
+- Merge branch 'main' into prompt-fixes
+- Merge remote-tracking branch 'origin/main' into versios-check
+- fixed the docs on the ai section
+
 ## [0.26.0](https://github.com/nico2sh/kimun/compare/kimun-notes-v0.25.6...kimun-notes-v0.26.0) - 2026-12-07
 
 ### Added
