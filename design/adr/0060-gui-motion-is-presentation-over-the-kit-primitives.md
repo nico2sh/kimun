@@ -235,3 +235,21 @@ A leaf change in the middle of a zoom motion now starts from the
 rectangle on screen, as item 4 asks. Before, the rectangle jumped for one
 frame to the new leaf's cell rule. The view in the rectangle changes to
 the new leaf at once, because a crossfade draws two views (decision 9).
+
+### As built, 2026-12-06: one builder and a draw plan
+
+One builder, `render_zoomed_view` in `gui/src/workspace/zoom_motion.rs`,
+draws the zoomed view at rest and in motion. The view always sits under
+one wrapper id, `ZOOM_VIEW_ID`, so its element path does not change at the
+end of a motion. Rest is the builder's end case: the whole area, the wide
+layout, opacity 1, and no arrangement under it. At rest the wrapper fills
+the area in the layout flow, and it has no rectangle of its own. Only the
+zoomed view's footer in its wide layout carries the zoom segment. Before,
+a moving slot zoom drew a second zoom button in the arrangement's footer.
+
+`gui/src/workspace/draw_plan.rs` says how each leaf is drawn in one frame:
+absent, in the frame, leaving, the zoom's blank cell, or zoomed.
+`Workspace::motion_frame` builds it once per frame, after the zoom frame,
+and only the render code reads it. Commands, focus and fit read the
+layout model. The keyboard resize step is a command, so it reads the
+model and not the plan.

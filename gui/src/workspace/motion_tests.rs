@@ -16,6 +16,7 @@ use kimun_notes::logic::layout::Side;
 use kimun_notes::logic::layout_tree::{RailPosition, SlotId};
 
 use super::LayoutStore;
+use super::draw_plan::LeafDraw;
 use super::motion::{CellKey, Enter, FocusTarget, Motion, MotionKey, Siblings, Spec, ValueSpec};
 use super::motion_test_support::slot_width;
 use super::tests::{Shell, gui, open_animated, open_shell_motion};
@@ -597,13 +598,21 @@ fn a_moved_view_is_not_drawn_in_its_old_slot_too(cx: &mut TestAppContext) {
         assert_eq!(w.layout.shown(right), Some(DrawerView::Files));
         // The old slot closes over time, as a blank frame (the view is
         // drawn once, in its new slot).
-        assert!(w.leaf_present(Leaf::Slot(left)), "the old frame closes");
+        assert_eq!(
+            w.draw_plan.borrow().leaf(Leaf::Slot(left)),
+            LeafDraw::Leaving,
+            "the old frame closes"
+        );
     });
     wait(cx, 400);
     frame(cx, &shell);
     cx.read(|cx| {
         let w = shell.workspace.read(cx);
-        assert!(!w.leaf_present(Leaf::Slot(left)), "and is gone after");
+        assert_eq!(
+            w.draw_plan.borrow().leaf(Leaf::Slot(left)),
+            LeafDraw::Absent,
+            "and is gone after"
+        );
     });
 }
 

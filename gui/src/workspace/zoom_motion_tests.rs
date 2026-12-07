@@ -15,7 +15,8 @@ use super::motion::MotionKey;
 use super::motion_tests::{frame, wait};
 use super::slot_id;
 use super::tests::{Shell, gui, open_animated, open_shell_motion};
-use super::zoom_motion::ZOOM_LAYER_ID;
+use super::zoom_frame::ZoomDraw;
+use super::zoom_motion::ZOOM_VIEW_ID;
 use super::{LayoutStore, Workspace};
 
 /// FILES left, the editor, OUTLINE right, TAGS at the bottom.
@@ -117,6 +118,16 @@ fn zoom_presence(cx: &TestAppContext, shell: &Shell) -> (f32, f32) {
     })
 }
 
+/// Whether the zoom moves in this frame's stored draw.
+fn zoom_moving(cx: &TestAppContext, shell: &Shell) -> bool {
+    cx.read(|cx| {
+        matches!(
+            shell.workspace.read(cx).zoom_draw(),
+            ZoomDraw::Moving { .. }
+        )
+    })
+}
+
 /// Give the first slot of `side` the keyboard and zoom it.
 fn zoom_side(cx: &mut TestAppContext, shell: &Shell, side: Side) {
     cx.update_window(shell.handle, |_, window, cx| {
@@ -156,7 +167,7 @@ fn view_id(leaf: Leaf, shell: &Shell, cx: &TestAppContext) -> ElementId {
 
 /// Zoom the leaf `focus` gives the keyboard to, from rest: the view grows
 /// from its cell to the area, then shrinks back to its cell on exit. At
-/// rest the zoom draws as before: the leaf alone, with no layer.
+/// rest the zoom draws the leaf alone, with no motion.
 fn enters_and_leaves(
     cx: &mut TestAppContext,
     focus: impl FnOnce(&mut Workspace, &mut gpui_kit::Window, &mut gpui_kit::Context<Workspace>) -> Leaf,
@@ -176,12 +187,12 @@ fn enters_and_leaves(
     frame(cx, &shell);
     let at = bounds(cx, &shell, id.clone()).unwrap();
     assert!(same(at, cell), "enter, 0 ms: {at:?} at {cell:?}");
-    assert!(bounds(cx, &shell, ZOOM_LAYER_ID).is_some(), "the layer");
+    assert!(zoom_moving(cx, &shell), "the zoom moves");
     // In the frame stage, the rectangle grows. The view keeps its cell
     // size inside it, clipped (a slot's frame fills it).
     wait(cx, 60);
     frame(cx, &shell);
-    let at = bounds(cx, &shell, ZOOM_LAYER_ID).unwrap();
+    let at = bounds(cx, &shell, ZOOM_VIEW_ID).unwrap();
     assert!(between(at, cell, area), "enter, 60 ms: {at:?}");
     let view = bounds(cx, &shell, id.clone()).unwrap();
     assert!(
@@ -196,15 +207,12 @@ fn enters_and_leaves(
         near(at.size.width, area.size.width),
         "enter, 150 ms: {at:?} in {area:?}"
     );
-    // At rest: the leaf alone, no layer.
+    // At rest: the leaf alone, no motion.
     wait(cx, 250);
     frame(cx, &shell);
     let rest = bounds(cx, &shell, id.clone()).unwrap();
     assert!(near(rest.size.width, area.size.width), "rest: {rest:?}");
-    assert!(
-        bounds(cx, &shell, ZOOM_LAYER_ID).is_none(),
-        "no layer at rest"
-    );
+    assert!(!zoom_moving(cx, &shell), "no motion at rest");
     assert_eq!(count(cx, &shell, id.clone()), 1);
     // Exit: the wide content fades with the frame whole, then it shrinks.
     ws_update(cx, &shell, |w, window, cx| w.toggle_zoom(window, cx));
@@ -213,13 +221,13 @@ fn enters_and_leaves(
     assert!(near(at.size.width, area.size.width), "exit, 0 ms: {at:?}");
     wait(cx, 150);
     frame(cx, &shell);
-    let at = bounds(cx, &shell, ZOOM_LAYER_ID).unwrap();
+    let at = bounds(cx, &shell, ZOOM_VIEW_ID).unwrap();
     assert!(between(at, cell, area), "exit, 150 ms: {at:?}");
     wait(cx, 400);
     frame(cx, &shell);
     let at = bounds(cx, &shell, id.clone()).unwrap();
     assert!(same(at, cell), "exit, rest: {at:?} at {cell:?}");
-    assert!(bounds(cx, &shell, ZOOM_LAYER_ID).is_none());
+    assert!(!zoom_moving(cx, &shell));
 }
 
 fn focus_side(
@@ -260,10 +268,10 @@ fn zoom_enters_and_leaves_for_the_editor(cx: &mut TestAppContext) {
 }
 
 /// During the motion the arrangement is drawn at its true sizes under the
-/// layer, and the zoomed leaf's cell is a blank frame: the view is drawn
-/// once, in the layer.
+/// zoomed view, and the zoomed leaf's cell is a blank frame: the view is
+/// drawn once, in the zoomed view's wrapper.
 #[gpui_kit::test]
-fn the_arrangement_fades_under_the_layer(cx: &mut TestAppContext) {
+fn the_arrangement_fades_under_the_zoomed_view(cx: &mut TestAppContext) {
     let shell = four_sides(cx);
     let mut leaf = None;
     ws_update(cx, &shell, |w, window, cx| {
@@ -276,11 +284,12 @@ fn the_arrangement_fades_under_the_layer(cx: &mut TestAppContext) {
     frame(cx, &shell);
     wait(cx, 60);
     frame(cx, &shell);
-    let now = bounds(cx, &shell, "editor-panel").expect("the editor under the layer");
+    let now = bounds(cx, &shell, "editor-panel").expect("the editor under the zoomed view");
     assert!(same(now, editor), "{now:?} at {editor:?}");
-    let now = bounds(cx, &shell, slot_id(DrawerView::Outline)).expect("OUTLINE under the layer");
+    let now =
+        bounds(cx, &shell, slot_id(DrawerView::Outline)).expect("OUTLINE under the zoomed view");
     assert!(same(now, outline), "{now:?} at {outline:?}");
-    assert!(bounds(cx, &shell, ZOOM_LAYER_ID).is_some());
+    assert!(zoom_moving(cx, &shell));
 }
 
 #[gpui_kit::test]
@@ -311,11 +320,11 @@ fn the_view_is_drawn_once_per_frame(cx: &mut TestAppContext) {
     let blank = bounds(cx, &shell, Workspace::zoom_blank_id(leaf)).expect("the blank cell");
     assert!(same(blank, cell), "{blank:?} at {cell:?}");
     assert_eq!(count(cx, &shell, slot_id(DrawerView::Files)), 1);
-    let layer = bounds(cx, &shell, ZOOM_LAYER_ID).unwrap();
+    let wrapper = bounds(cx, &shell, ZOOM_VIEW_ID).unwrap();
     let view = bounds(cx, &shell, slot_id(DrawerView::Files)).unwrap();
     assert!(
-        same(view, layer),
-        "the view fills the layer: {view:?} in {layer:?}"
+        same(view, wrapper),
+        "the view fills its wrapper: {view:?} in {wrapper:?}"
     );
 }
 
@@ -410,22 +419,22 @@ fn a_reverse_mid_motion_starts_from_the_rectangle_on_screen(cx: &mut TestAppCont
     frame(cx, &shell);
     wait(cx, 60);
     frame(cx, &shell);
-    let before = bounds(cx, &shell, ZOOM_LAYER_ID).expect("the layer");
+    let before = bounds(cx, &shell, ZOOM_VIEW_ID).expect("the zoomed view");
     ws_update(cx, &shell, |w, window, cx| w.toggle_zoom(window, cx));
     frame(cx, &shell);
-    let after = bounds(cx, &shell, ZOOM_LAYER_ID).expect("the layer after the reverse");
+    let after = bounds(cx, &shell, ZOOM_VIEW_ID).expect("the zoomed view after the reverse");
     assert!(same(after, before), "{after:?} after {before:?}");
     assert_eq!(count(cx, &shell, slot_id(DrawerView::Files)), 1);
     settle(cx, &shell);
-    assert!(bounds(cx, &shell, ZOOM_LAYER_ID).is_none());
+    assert!(!zoom_moving(cx, &shell));
     assert_eq!(cx.read(|cx| shell.workspace.read(cx).layout.zoomed()), None);
 }
 
-/// Whether the first frame shows the zoom's end state: no layer, and the
+/// Whether the first frame shows the zoom's end state: no motion, and the
 /// zoom key at its target.
 fn snapped(cx: &mut TestAppContext, shell: &Shell, zoomed: bool) {
     frame(cx, shell);
-    assert!(bounds(cx, shell, ZOOM_LAYER_ID).is_none(), "no layer");
+    assert!(!zoom_moving(cx, shell), "no motion");
     let want = if zoomed { 1.0 } else { 0.0 };
     assert_eq!(zoom_presence(cx, shell), (want, want));
 }
@@ -564,7 +573,7 @@ fn a_zoom_snaps_when_another_tab_shows(cx: &mut TestAppContext) {
 }
 
 /// A rail click that draws a hidden slot ends the zoom: the slot opens
-/// under the layer while the zoomed view shrinks to its cell, as that cell
+/// under the zoomed view while it shrinks to its cell, as that cell
 /// is drawn on each frame.
 #[gpui_kit::test]
 fn an_exit_runs_with_a_slot_that_opens(cx: &mut TestAppContext) {
@@ -582,10 +591,7 @@ fn an_exit_runs_with_a_slot_that_opens(cx: &mut TestAppContext) {
     });
     frame(cx, &shell);
     assert_eq!(cx.read(|cx| shell.workspace.read(cx).layout.zoomed()), None);
-    assert!(
-        bounds(cx, &shell, ZOOM_LAYER_ID).is_some(),
-        "the exit moves"
-    );
+    assert!(zoom_moving(cx, &shell), "the exit moves");
     // In the slot's frame stage (the first 120 ms).
     wait(cx, 60);
     frame(cx, &shell);
@@ -596,7 +602,7 @@ fn an_exit_runs_with_a_slot_that_opens(cx: &mut TestAppContext) {
         f32::from(outline.size.width) < f32::from(full.size.width) - 1.0,
         "OUTLINE grows: {outline:?} then {full:?}"
     );
-    assert!(bounds(cx, &shell, ZOOM_LAYER_ID).is_none());
+    assert!(!zoom_moving(cx, &shell));
     // The view ends on its cell as drawn now.
     let files = bounds(cx, &shell, slot_id(DrawerView::Files)).unwrap();
     let editor = bounds(cx, &shell, "editor-panel").unwrap();
@@ -622,7 +628,7 @@ fn a_leaf_change_mid_exit_starts_from_the_rectangle_on_screen(cx: &mut TestAppCo
     // An exit fades the content first: at 150 ms the rectangle shrinks.
     wait(cx, 150);
     frame(cx, &shell);
-    let before = bounds(cx, &shell, ZOOM_LAYER_ID).expect("the exit moves");
+    let before = bounds(cx, &shell, ZOOM_VIEW_ID).expect("the exit moves");
     let (frame_value, _) = zoom_presence(cx, &shell);
     assert!(
         frame_value > 0.0 && frame_value < 1.0,
@@ -637,14 +643,116 @@ fn a_leaf_change_mid_exit_starts_from_the_rectangle_on_screen(cx: &mut TestAppCo
         cx.read(|cx| shell.workspace.read(cx).layout.zoomed()),
         Some(Leaf::Editor)
     );
-    let after = bounds(cx, &shell, ZOOM_LAYER_ID).expect("the enter moves");
+    let after = bounds(cx, &shell, ZOOM_VIEW_ID).expect("the enter moves");
     assert!(same(after, before), "{after:?} after {before:?}");
     assert_eq!(count(cx, &shell, "editor-panel"), 1, "the editor once");
     settle(cx, &shell);
-    assert!(bounds(cx, &shell, ZOOM_LAYER_ID).is_none());
+    assert!(!zoom_moving(cx, &shell));
     assert_eq!(zoom_presence(cx, &shell), (1.0, 1.0));
     assert_eq!(
         cx.read(|cx| shell.workspace.read(cx).layout.zoomed()),
         Some(Leaf::Editor)
     );
+}
+
+// ── one builder for the zoomed view ──────────────────────────────────────
+
+/// Whether `inner` lies inside `outer`, within 1 px.
+fn inside(inner: Bounds<Pixels>, outer: Bounds<Pixels>) -> bool {
+    let px = |p: Pixels| f32::from(p);
+    px(inner.left()) >= px(outer.left()) - 1.0
+        && px(inner.top()) >= px(outer.top()) - 1.0
+        && px(inner.right()) <= px(outer.right()) + 1.0
+        && px(inner.bottom()) <= px(outer.bottom()) + 1.0
+}
+
+/// A slot zoom draws one zoom button on every frame of its motion: only
+/// the zoomed view's footer carries it, not the arrangement's.
+#[gpui_kit::test]
+fn a_moving_slot_zoom_draws_one_zoom_button(cx: &mut TestAppContext) {
+    use crate::status_row::{ZOOM_ID, ZOOM_RESTORE_ID};
+    let shell = four_sides(cx);
+    zoom_side(cx, &shell, Side::Left);
+    frame(cx, &shell);
+    let mut last = 0;
+    for millis in [60, 120, 160] {
+        wait(cx, millis - last);
+        last = millis;
+        frame(cx, &shell);
+        let zoom = count(cx, &shell, ZOOM_ID);
+        let restore = count(cx, &shell, ZOOM_RESTORE_ID);
+        assert!(zoom <= 1 && restore <= 1, "{millis} ms: {zoom}, {restore}");
+        if millis == 160 {
+            assert_eq!((zoom, restore), (1, 1), "the content stage");
+        }
+    }
+    settle(cx, &shell);
+    assert_eq!(count(cx, &shell, ZOOM_ID), 1);
+    assert_eq!(count(cx, &shell, ZOOM_RESTORE_ID), 1);
+}
+
+/// The zoomed editor keeps its groups at cell size in the frame stage,
+/// with no zoom segment. From the content stage on it shows its group
+/// alone, with the zoom segment.
+#[gpui_kit::test]
+fn the_editor_shows_its_groups_until_the_content_stage(cx: &mut TestAppContext) {
+    use super::start_tests::{drive, open_started_motion, runtime, vault_start};
+    use crate::startup::FirstNote;
+    use crate::status_row::ZOOM_ID;
+    use crate::test_vault::test_vault;
+    use kimun_core::nfs::VaultPath;
+    use kimun_notes::logic::layout_tree::Axis;
+    let rt = runtime();
+    let _guard = rt.enter();
+    let v = rt.block_on(test_vault(&[("a.md", "alpha"), ("b.md", "beta")], &[]));
+    let started = open_started_motion(
+        cx,
+        vault_start(&v, FirstNote::Note(VaultPath::new("a.md"))),
+        v.settings.clone(),
+        false,
+        false,
+    );
+    drive(&rt, cx, |cx| started.text(cx) == "alpha");
+    started.workspace.update(cx, |w, cx| {
+        w.open_note_in_split(VaultPath::new("b.md"), Axis::Horizontal, cx)
+    });
+    drive(&rt, cx, |cx| started.text(cx) == "beta");
+    let shell = Shell {
+        handle: started.handle,
+        workspace: started.workspace.clone(),
+    };
+    settle(cx, &shell);
+    assert_eq!(count(cx, &shell, "editor"), 2, "two groups");
+    ws_update(cx, &shell, |w, window, cx| {
+        w.focus_panel(Panel::Editor, window, cx);
+        w.toggle_zoom(window, cx);
+    });
+    frame(cx, &shell);
+    wait(cx, 60);
+    frame(cx, &shell);
+    assert!(zoom_presence(cx, &shell).1 == 0.0, "the frame stage");
+    assert_eq!(count(cx, &shell, "editor"), 2, "the groups stay");
+    assert_eq!(count(cx, &shell, ZOOM_ID), 0, "no zoom segment yet");
+    settle(cx, &shell);
+    assert_eq!(count(cx, &shell, "editor"), 1, "the group alone");
+    assert_eq!(count(cx, &shell, ZOOM_ID), 1);
+}
+
+/// The zoomed view sits under one wrapper at rest and in motion, so its
+/// element path does not change at the end of the motion.
+#[gpui_kit::test]
+fn the_zoomed_view_has_one_wrapper_at_rest_and_in_motion(cx: &mut TestAppContext) {
+    let shell = four_sides(cx);
+    zoom_side(cx, &shell, Side::Left);
+    frame(cx, &shell);
+    wait(cx, 60);
+    frame(cx, &shell);
+    let files = slot_id(DrawerView::Files);
+    let wrapper = bounds(cx, &shell, ZOOM_VIEW_ID).expect("the wrapper in motion");
+    let view = bounds(cx, &shell, files.clone()).expect("the view in motion");
+    assert!(inside(view, wrapper), "{view:?} in {wrapper:?}");
+    settle(cx, &shell);
+    let wrapper = bounds(cx, &shell, ZOOM_VIEW_ID).expect("the wrapper at rest");
+    let view = bounds(cx, &shell, files).expect("the view at rest");
+    assert!(inside(view, wrapper), "{view:?} in {wrapper:?}");
 }

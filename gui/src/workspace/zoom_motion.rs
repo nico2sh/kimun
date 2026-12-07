@@ -5,17 +5,26 @@
 //! key [`MotionKey::Zoom`] drives it. Its frame value moves the rectangle,
 //! and its content value fades the wide content in.
 //!
+//! One builder, [`Workspace::render_zoomed_view`], draws the zoomed view
+//! at rest and in motion, always under [`ZOOM_VIEW_ID`].
+//! [`Workspace::zoom_view`] says how, as a [`ZoomView`]. Rest is the
+//! builder's end case: the whole area, the wide layout, opacity 1, and no
+//! arrangement under it.
+//!
 //! While the motion runs, [`Workspace::render_tree`] draws the arrangement
 //! at its true sizes, fading it out on enter and in on exit, under a cover
 //! that takes the pointer. The zoomed leaf's cell in it is a blank frame
 //! with ids of its own ([`Workspace::zoom_blank_id`]). The view is drawn
-//! once, in a layer at the rectangle.
+//! once, by the builder at the rectangle.
 //!
 //! The content keeps the reveal order. While the content value is 0, the
 //! view is laid out at its cell size, pinned and clipped. Once it is above
 //! 0, the view has its wide layout and fades in with it. A zoomed slot's
-//! footer belongs to the wide content. Views that pick their layout by
-//! zoom read [`Workspace::zoom_as_drawn`], not the model.
+//! footer belongs to the wide content. Only the zoomed view's footer in
+//! its wide layout carries the zoom segment. The arrangement's footer
+//! under a moving zoom fades with the arrangement and carries none. The
+//! editor takes its wide layout from the builder's flag. A slot reads the
+//! draw plan's zoomed view (`DrawPlan::zoomed_view`), not the model.
 //!
 //! The rectangle comes from bounds as last painted: each leaf's cell, and
 //! the tree's area. The drawing code records them, one frame behind, as
@@ -43,8 +52,27 @@ use super::tree_view::{LEAF_MARGIN, SlotPaint};
 use super::zoom_frame::{self, RectStart, ZoomDraw};
 use crate::theme;
 
-/// The layer that draws the zoomed view while a zoom moves.
-pub(crate) const ZOOM_LAYER_ID: &str = "zoom-layer";
+/// The wrapper of the zoomed view, at rest and in motion. The view's
+/// element path goes through it in both cases, so it does not change at
+/// the end of a motion.
+pub(crate) const ZOOM_VIEW_ID: &str = "zoom-view";
+
+/// How the builder draws the zoomed view in one frame.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct ZoomView {
+    /// Where the view sits, from the tree area's origin. `None` at rest:
+    /// the view then fills the area in the layout flow, to the pixel, also
+    /// on a first frame with no bounds painted yet.
+    pub rect: Option<Bounds<Pixels>>,
+    /// The size the view is laid out at: the cell's in the frame stage,
+    /// the area's when wide.
+    pub pinned: (f64, f64),
+    /// The wide layout: the group alone, the side panes, and the footer's
+    /// zoom segment.
+    pub wide: bool,
+    /// The view's opacity.
+    pub opacity: f32,
+}
 
 /// What the drawing code last painted, for the zoom rectangle: each leaf's
 /// cell in the arrangement, and the tree's area.
@@ -63,20 +91,10 @@ struct ZoomRect {
 }
 
 impl Workspace {
-    /// How the zoom is drawn this frame, as `Workspace::motion_frame`
-    /// stored it (`ZoomFrame::after_sample`).
+    /// How the zoom is drawn this frame, from the draw plan that
+    /// `Workspace::motion_frame` stored (`super::draw_plan`).
     pub(super) fn zoom_draw(&self) -> ZoomDraw {
-        self.zoom_frame.borrow().draw()
-    }
-
-    /// The leaf the drawing code treats as zoomed: the zoom's leaf while
-    /// its content value is above 0. Views pick their layout by it.
-    pub(super) fn zoom_as_drawn(&self) -> Option<Leaf> {
-        match self.zoom_draw() {
-            ZoomDraw::Rest(leaf) => Some(leaf),
-            ZoomDraw::Moving { leaf, content, .. } if content > 0.0 => Some(leaf),
-            _ => None,
-        }
+        self.draw_plan.borrow().zoom()
     }
 
     /// The id of `leaf`'s blank cell while a zoom moves.
@@ -84,16 +102,6 @@ impl Workspace {
         match leaf {
             Leaf::Editor => "zoom-blank-editor".into(),
             Leaf::Slot(slot) => format!("zoom-blank-{slot:?}").into(),
-        }
-    }
-
-    /// Whether `leaf` is drawn in this frame's layout pass. At rest in a
-    /// zoom, only the zoomed leaf. Otherwise, also while a zoom moves, the
-    /// leaves of the arrangement.
-    pub(super) fn leaf_in_frame(&self, leaf: Leaf) -> bool {
-        match self.zoom_draw() {
-            ZoomDraw::Rest(zoomed) => leaf == zoomed && self.leaf_drawn(leaf),
-            ZoomDraw::Idle | ZoomDraw::Moving { .. } => self.arrangement_visible(leaf),
         }
     }
 
@@ -160,35 +168,78 @@ impl Workspace {
         })
     }
 
-    /// The layer over the arrangement while a zoom moves: the view at the
-    /// rectangle. With content at 0 the view keeps its cell size, pinned
-    /// and clipped. Above 0 it has its wide layout at that opacity, and a
-    /// zoomed slot has the footer under it. `None` with no zoom motion.
-    /// Everything comes from this frame's stored draw.
-    pub(super) fn render_zoom_layer(
+    /// The zoomed view for this frame's stored draw, and how to draw it.
+    /// At rest it fills the area in its wide layout. In motion it sits at
+    /// the rectangle, which this reports with `ZoomFrame::drew`, so call it
+    /// once per frame, from the render pass. With content at 0 it keeps its
+    /// cell size, pinned and clipped. Above 0 it has its wide layout at
+    /// that opacity. `None` with no zoom, or in motion before the tree was
+    /// painted once.
+    pub(super) fn zoom_view(&self, window: &mut Window) -> Option<(Leaf, ZoomView)> {
+        match self.zoom_draw() {
+            ZoomDraw::Idle => None,
+            ZoomDraw::Rest(leaf) => Some((
+                leaf,
+                ZoomView {
+                    rect: None,
+                    pinned: self.drawn_tree_area(window),
+                    wide: true,
+                    opacity: 1.0,
+                },
+            )),
+            ZoomDraw::Moving {
+                leaf,
+                frame,
+                content,
+                entering,
+                start,
+            } => {
+                let ZoomRect { rect, cell, area } = self.zoom_rect(leaf, frame, entering, start)?;
+                self.zoom_frame.borrow_mut().drew(rect);
+                let wide = content > 0.0;
+                let size_of =
+                    |b: Bounds<Pixels>| (f64::from(b.size.width), f64::from(b.size.height));
+                let from_area = Bounds {
+                    origin: gpui_kit::point(
+                        rect.origin.x - area.origin.x,
+                        rect.origin.y - area.origin.y,
+                    ),
+                    size: rect.size,
+                };
+                Some((
+                    leaf,
+                    ZoomView {
+                        rect: Some(from_area),
+                        pinned: if wide { size_of(area) } else { size_of(cell) },
+                        wide,
+                        opacity: if wide { content } else { 1.0 },
+                    },
+                ))
+            }
+        }
+    }
+
+    /// The zoomed `leaf` for `view`, always under [`ZOOM_VIEW_ID`]. A slot
+    /// draws the footer under it when wide. The editor carries its own
+    /// footer. Only this footer carries the zoom segment. `None` for a slot
+    /// that shows no view.
+    pub(super) fn render_zoomed_view(
         &self,
+        leaf: Leaf,
+        view: ZoomView,
         window: &mut Window,
         rem: f64,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let ZoomDraw::Moving {
-            leaf,
-            frame,
-            content,
-            entering,
-            start,
-        } = self.zoom_draw()
-        else {
-            return None;
-        };
-        let ZoomRect { rect, cell, area } = self.zoom_rect(leaf, frame, entering, start)?;
-        self.zoom_frame.borrow_mut().drew(rect);
-        let wide = content > 0.0;
-        let size_of = |b: Bounds<Pixels>| (f64::from(b.size.width), f64::from(b.size.height));
-        let pinned = if wide { size_of(area) } else { size_of(cell) };
-        let view: AnyElement = match leaf {
+        let ZoomView {
+            rect,
+            pinned,
+            wide,
+            opacity,
+        } = view;
+        let content: AnyElement = match leaf {
             Leaf::Editor => {
-                let editor = self.render_editor(pinned, window, cx);
+                let editor = self.render_editor(pinned, wide, window, cx);
                 div()
                     .flex()
                     .when(wide, |pin| pin.flex_1().min_w_0().min_h_0())
@@ -218,25 +269,26 @@ impl Workspace {
                     .min_h_0()
                     .child(div().flex().flex_1().min_h_0().child(slot))
                     .when(wide, |column| {
-                        column.child(self.render_footer(false, window, cx))
+                        column.child(self.render_footer(false, true, window, cx))
                     })
                     .into_any_element()
             }
         };
-        Some(
-            div()
-                .id(ZOOM_LAYER_ID)
-                .test_support()
+        let wrapper = div()
+            .id(ZOOM_VIEW_ID)
+            .test_support()
+            .flex()
+            .overflow_hidden()
+            .faded(opacity);
+        let wrapper = match rect {
+            Some(rect) => wrapper
                 .absolute()
-                .left(rect.origin.x - area.origin.x)
-                .top(rect.origin.y - area.origin.y)
+                .left(rect.origin.x)
+                .top(rect.origin.y)
                 .w(rect.size.width)
-                .h(rect.size.height)
-                .flex()
-                .overflow_hidden()
-                .faded(if wide { content } else { 1.0 })
-                .child(view)
-                .into_any_element(),
-        )
+                .h(rect.size.height),
+            None => wrapper.flex_1().min_w_0().min_h_0(),
+        };
+        Some(wrapper.child(content).into_any_element())
     }
 }

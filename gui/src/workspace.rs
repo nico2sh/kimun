@@ -455,6 +455,9 @@ pub(crate) struct Workspace {
     /// The zoom key's state from one frame to the next, and this frame's
     /// draw ([`zoom_frame`]).
     zoom_frame: std::cell::RefCell<zoom_frame::ZoomFrame>,
+    /// How each leaf is drawn this frame. `motion_frame` builds it, and
+    /// only the render code reads it ([`draw_plan`]).
+    draw_plan: std::cell::RefCell<draw_plan::DrawPlan>,
     /// The title bar's height in px as last drawn (0 without one): what
     /// the tree's height is fitted against.
     title_bar_height: Rc<std::cell::Cell<f64>>,
@@ -837,6 +840,7 @@ impl Workspace {
             zoom_return: None,
             zoom_bounds: Default::default(),
             zoom_frame: Default::default(),
+            draw_plan: Default::default(),
             title_bar_height: Default::default(),
             divider_cells: Default::default(),
             motion: Default::default(),
@@ -3460,18 +3464,19 @@ impl Workspace {
     /// The editor Panel, `size` px (its layout cell): the tab strip, the
     /// shown tab's groups and the Footer. One group draws its document
     /// alone, as the Panel always did; two or more are laid out side by
-    /// side, each under its header ([`Self::render_groups`]). Zoomed, only
-    /// the active group shows, with no strip and no header (ADR-0058).
+    /// side, each under its header ([`Self::render_groups`]). Drawn as the
+    /// zoomed view in its wide layout (`zoomed_view`), only the active group
+    /// shows, with no strip and no header (ADR-0058), and the Footer has
+    /// the zoom segment. The one flag decides both, so they agree.
     pub(super) fn render_editor(
         &self,
         size: (f64, f64),
+        zoomed_view: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        // As drawn: while a zoom moves, the frame stage keeps the groups.
-        let zoomed = self.zoom_as_drawn() == Some(Leaf::Editor);
         let region = self.layout.region();
-        let several = !zoomed && region.groups(region.shown()).len() > 1;
+        let several = !zoomed_view && region.groups(region.shown()).len() > 1;
         let active = self.layout.active_group();
         let document = if several {
             self.render_groups(size, f64::from(window.rem_size()), cx)
@@ -3523,27 +3528,30 @@ impl Workspace {
                 }))
                 // The tab strip over the shown tab, with two tabs or more;
                 // a zoom shows the group alone.
-                .children(if zoomed {
+                .children(if zoomed_view {
                     None
                 } else {
                     self.render_tab_strip(f32::from(window.rem_size()), cx)
                 })
                 .child(document)
-                .child(self.render_footer(editor_shown, window, cx)),
+                .child(self.render_footer(editor_shown, zoomed_view, window, cx)),
             )
             // While a view is dragged: where it fills or makes a side.
             .children(self.window_strips(cx))
     }
 
     /// The Footer: under the editor Panel, or under the zoomed slot while
-    /// one is zoomed (with the zoom hint and restore button then).
+    /// one is zoomed. Only the zoomed view's Footer in its wide layout
+    /// (`zoomed_view`) has the zoom hint and restore button. The
+    /// arrangement's Footer under a moving zoom has none.
     pub(super) fn render_footer(
         &self,
         editor_shown: bool,
+        zoomed_view: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let zoom = self.zoom_as_drawn().map(|_| status_row::ZoomSegment {
+        let zoom = zoomed_view.then(|| status_row::ZoomSegment {
             hint: self.chord_labels.zoom_hint.clone(),
             on_restore: cx.listener(|this, _: &ClickEvent, window, cx| this.leave_zoom(window, cx)),
         });
@@ -3962,6 +3970,7 @@ mod drawer_list;
 mod drop_zones;
 mod facet;
 pub(crate) use facet::init_keys as init_facet_keys;
+mod draw_plan;
 mod facet_group;
 mod facet_list;
 mod facet_pill;

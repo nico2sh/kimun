@@ -1029,3 +1029,45 @@ fn a_ghost_holds_its_room_where_the_cell_stood(cx: &mut TestAppContext) {
         "at 30 ms: {middle}"
     );
 }
+
+/// The keyboard resize step is a command: it reads the layout model, not
+/// the last frame's draw plan. Right after OUTLINE's side is hidden, with
+/// no frame between, the editor's grow step moves the divider after FILES,
+/// its next drawn neighbor, and leaves OUTLINE's weight alone.
+#[gpui_kit::test]
+fn the_resize_step_reads_the_model(cx: &mut TestAppContext) {
+    use kimun_notes::logic::layout::Side;
+    use kimun_notes::logic::layout_tree::TreeShape;
+    let shell = open_files_and_outline(cx);
+    let weights = |cx: &TestAppContext| -> Vec<(Leaf, f64)> {
+        cx.read(|cx| match shell.workspace.read(cx).layout.shape() {
+            TreeShape::Split { children, .. } => children
+                .iter()
+                .filter_map(|(weight, child)| match child {
+                    TreeShape::Leaf(leaf) => Some((*leaf, *weight)),
+                    TreeShape::Split { .. } => None,
+                })
+                .collect(),
+            TreeShape::Leaf(_) => Vec::new(),
+        })
+    };
+    let before = weights(cx);
+    assert_eq!(before.len(), 3, "FILES, the editor, OUTLINE: {before:?}");
+    cx.update_window(shell.handle, |_, window, cx| {
+        shell.workspace.update(cx, |w, cx| {
+            w.focus_panel(kimun_notes::logic::layout::Panel::Editor, window, cx);
+            w.toggle_side(Side::Right, window, cx);
+            w.step_focused_leaf(true, window, cx);
+        })
+    })
+    .unwrap();
+    let after = weights(cx);
+    assert!(
+        after[0].1 < before[0].1 - 1e-6,
+        "FILES gave room: {before:?} to {after:?}"
+    );
+    assert!(
+        (after[2].1 - before[2].1).abs() < 1e-6,
+        "OUTLINE kept its weight: {before:?} to {after:?}"
+    );
+}

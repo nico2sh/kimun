@@ -49,6 +49,8 @@
 //!   `frame_facts`.
 //! - Ids that a whole new layout can reuse need a `Motion::forget`, as in
 //!   `install_layout`, and a `snap_next_frame` so the new ones draw in place.
+//! - A widget whose drawing depends on several facts adds a state to the
+//!   draw plan (`super::draw_plan`), not a new check in the render code.
 //!
 //! A cell that changes size, without opening or closing, is a weight: a
 //! `ValueSpec` with a `CellKey` (the child's last leaf, its depth in the
@@ -88,6 +90,7 @@ use kimun_notes::logic::editor_region::TabId;
 use kimun_notes::logic::layout_tree::{Leaf, RailPosition, SlotId, TreeShape};
 
 use super::Workspace;
+use super::draw_plan::DrawPlan;
 use super::zoom_frame::ZoomFrame;
 mod focus;
 mod weights;
@@ -522,6 +525,10 @@ impl Workspace {
             motion.sample_all(&specs, window, cx);
             zoom.after_sample(model, motion.presence(MotionKey::Zoom), visible);
         }
+        // How each leaf is drawn, for the render code. It sees the slot
+        // snapshots of earlier frames.
+        let plan = DrawPlan::build(self.zoom_frame.borrow().draw(), self.leaf_facts(&motion));
+        *self.draw_plan.borrow_mut() = plan;
         motion.sample_weights(&weights, window, cx);
     }
 
