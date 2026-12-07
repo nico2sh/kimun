@@ -17,7 +17,7 @@ The method has three parts:
 
 The wiki uses the [Open Knowledge Format](https://github.com/open-knowledge-format/open-knowledge-format) (OKF) v0.3. OKF is an open format for a folder of Markdown pages with YAML properties. Other tools and agents can read a Kimün wiki without Kimün. To move the wiki to another tool, copy the wiki folder.
 
-Kimün does the parts that need no judgment. It saves web pages as sources, protects the sources, and checks the wiki for facts that are wrong. The agent does the parts that need judgment, such as writing pages. Kimün makes no call to an AI model for the wiki.
+Kimün does the parts that need no judgment. It saves web pages as sources, protects the sources, and checks the wiki for facts that are wrong. The agent does the parts that need judgment, such as writing pages. The wiki commands and the MCP tools make no call to an AI model. [Lint](#lint-your-wiki) and [ingest](#ingest-a-source) in Ask send wiki text to your AI provider.
 
 A vault that is not a wiki does not change. Kimün treats a vault as a wiki only after you set it up.
 
@@ -29,7 +29,7 @@ Kimün supports this method as a built-in feature. It gives you a frame for a kn
 - Skills: the `kimun-wiki` skill teaches an agent the routine. The agent learns to save a source, update pages, answer from the wiki, and check it.
 - Tools: an agent can save a web page as a source, stamp a source, list the pages, check the wiki, and rewrite the index notes. The same steps work from the command line.
 - Protection: Kimün refuses edits to the sources folder, so the sources stay as you saved them.
-- Retrieval: the pages are normal notes. You find them with search and Ask. Search also matches other forms of a word and the words of note cards. Search by meaning is an optional build feature, see [Search by meaning](@/using-kimun/ai.md#search-by-meaning). Ask knows which notes are pages and which are sources. It warns you about a page with a known problem.
+- Retrieval: the pages are normal notes. You find them with search and Ask. Search also matches other forms of a word and the words of note cards. The apps do not search by meaning with a local model yet, see [Search by meaning](@/using-kimun/ai.md#search-by-meaning). Ask knows which notes are pages and which are sources. It warns you about a page with a known problem.
 
 The agent writes the pages and judges the facts. Kimün saves, protects, and checks. The agent keeps the pages tidy and linked, so the knowledge base is easy to search.
 

@@ -31,6 +31,7 @@ These are the shortcuts of the terminal app. In the app, press `F1` for help and
 | Change the sort order | `Ctrl+R` |
 | Rename, move, or delete a note | `F2` |
 | Switch workspace | `F5` |
+| Ask | `F6` |
 | Move focus right or left | `Ctrl+L` or `Ctrl+H` |
 | Bold, italic, strikethrough | `Ctrl+B t b`, `Ctrl+B t i`, `Ctrl+B t s` |
 | Help | `F1` |

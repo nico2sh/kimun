@@ -67,7 +67,7 @@ curl -fsSL https://kimun.2co.dev/install.sh | sh -s -- --uninstall
 
 On Windows, run `& ([scriptblock]::Create((irm https://kimun.2co.dev/install.ps1))) -Uninstall` in PowerShell.
 
-This removes the apps. It does not remove your notes or your settings.
+This removes the apps. It does not remove your notes or your settings. Your settings include `llm.toml`, which can hold your API key. To remove the key, delete `llm.toml`. See [Where Kimün keeps its files](#where-kimun-keeps-its-files).
 
 ## Where Kimün keeps its files
 
@@ -76,4 +76,4 @@ Your notes folder holds only your Markdown files. Kimün keeps its own files in 
 - Linux and macOS: `~/.config/kimun/`
 - Windows: `%USERPROFILE%\kimun\`
 
-That folder holds your settings (`config.toml`) and the search index of each workspace. Kimün can rebuild the index at any time, so you can delete it.
+That folder holds your settings (`config.toml`), the AI provider settings (`llm.toml`) and the search index of each workspace. `llm.toml` can hold your API key. Kimün can rebuild the index at any time, so you can delete it.

@@ -9,6 +9,8 @@ MCP (Model Context Protocol) is a standard way to connect an AI app to other too
 
 ## Set up
 
+The MCP server runs in the `kimun` terminal app. If you installed only the desktop app, install the terminal app first. See [Installation](@/getting-started/installation.md). Then run `kimun --version` in a terminal to make sure that the command works. On Windows, open a new terminal after the install. If the AI app cannot start `kimun`, `claude mcp add` still succeeds, and the AI app shows no Kimün tools later.
+
 For Claude Code, run this command:
 
 ```sh
@@ -36,6 +38,14 @@ It prints the settings to add to your AI app. The JSON block goes to standard ou
 
 Then restart your AI app.
 
+## Which vault the server opens
+
+When the AI app starts the server, the server opens the current workspace. It keeps that workspace until the AI app stops it. To serve another workspace, run `kimun workspace use <name>`, then restart the AI app.
+
+You can also give the server its own configuration file. Put `--config` and the path of the file before `mcp`, for example `claude mcp add kimun -- kimun --config ~/work.toml mcp`. The output of `kimun mcp --print-config` does not include `--config`, so add it to the `args` list yourself. In the `args` list, write the full path of the file, because `~` does not expand there. If the file does not exist, Kimün writes a new configuration file with no workspace at that path. The server then stops with the error `No workspace configured. Run 'kimun' to set up a workspace.`, and the AI app shows no Kimün tools.
+
+When its own tools change notes, the server keeps its search index in step. If notes change outside these tools, the index goes stale, and search can miss notes. For example, the editor of another app, a sync tool, or an AI app that writes files with its own file tools can cause this. Run `kimun workspace reindex`, then restart the AI app. If the server uses `--config`, put the same flag before `workspace`, for example `kimun --config ~/work.toml workspace reindex`.
+
 ## Tools
 
 These are the tools:
@@ -54,6 +64,8 @@ These are the tools:
 `search_notes` has two forms. With `query`, it searches the words, with stems and synonyms, and gives the best match first. With `queries`, the AI app gives 4 to 10 short variants of one question. Kimün searches all of them, merges the results into one list, and shows which lists found each note (`matched_by: q1, q3`: `q1` is the first variant). When a note has a card, it shows the card summary of the note. If the evidence is thin, the list starts with `weak: true`, and the AI app searches again with other variants. Kimün makes no call to a language model: the AI app writes the variants.
 
 `write_card` saves a card for a note: a summary, keywords, questions and entities. The AI app writes the card after it reads a note that has none, with the `source_hash` that `show_note` prints. Cards help search find a note by meaning. Set `write_cards = false` in `.kimun/retrieval.toml` in the vault to turn this off. The tool then says so, and the AI app stops calling it.
+
+The server also lists each note as a resource, with an address such as `note://journal/2026-12-07.md`. An AI app that shows resources can open a note this way.
 
 Tell the AI app dates as `YYYY-MM-DD`. The AI app works out phrases such as "last week" itself. Both ends of a date range count.
 

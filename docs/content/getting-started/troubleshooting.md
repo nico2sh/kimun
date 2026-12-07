@@ -33,7 +33,7 @@ Kimün uses the mouse. To use the mouse of your terminal for one action, hold `S
 
 ## Search misses a note
 
-Run `kimun workspace reindex <name>`. This rebuilds the search index.
+Run `kimun workspace reindex`. This rebuilds the search index of the current workspace. For another workspace, add its name, for example `kimun workspace reindex --name work`.
 
 ## Kimün says the index was made by a newer version
 
@@ -50,6 +50,49 @@ The terminal app and the desktop app probably have different versions. An older 
 Update the older app. In the terminal app, run `kimun update`. In the desktop app, open Preferences, go to Display, and select Check now. Then open the vault again. The newer app rebuilds the index on its own.
 
 The desktop app shows a red message at start when the two versions differ. It also shows the version of the terminal app in Preferences, in the Display section.
+
+## Ask and AI assistants
+
+These entries cover [Ask](@/using-kimun/ai.md#ask) and the [MCP server](@/using-kimun/ai-mcp-server.md). Ask shows an error in place of the answer, or in the title of the question box.
+
+### Ask says "no API key"
+
+The message ends with ``no API key: set it with `kimun llm key`, or the ANTHROPIC_API_KEY environment variable``. The name of the variable changes with the provider. Kimün has no key for the provider that you chose. Type the key in Preferences, under AI provider, or run `kimun llm key`. See [Set an AI provider](@/using-kimun/ai.md#set-an-ai-provider).
+
+If you set a base URL, Kimün does not use the environment variable. Then save the key with `kimun llm key`.
+
+### Ask shows "model API error"
+
+The message starts with `model API error:` and an HTTP status number. The text of the reply of the provider follows it. The status tells you the cause:
+
+| Status | Usual cause | What to do |
+|---|---|---|
+| 401 or 403 | The API key is wrong, or it has no access. | Make a new key at the provider. Save it in Preferences or with `kimun llm key`. If the environment variable of the provider is set, it overrides the saved key. Then fix or remove the variable. |
+| 404 | The model name is wrong. | Type the model name as the provider spells it. Run `kimun llm show` to see the name that Kimün uses. |
+| 402 or 429 | You sent too many requests in a short time, or your account has no credit. | Wait, or add credit at the provider. |
+
+### Ask shows "request to the model failed"
+
+The message starts with `request to the model failed:`. Kimün did not get a reply. The provider is out of reach, or the request took too long.
+
+If you use a local model, start the local program, for example Ollama. Make sure that the base URL is correct, for example `http://localhost:11434/v1`. Run `kimun llm show` to see it.
+
+### Ask answers from few notes when you use a local model
+
+Ask shows no error, but the answer uses only a few notes. The model does not support tool calling, so Ask cannot search again or read more notes. Ask answers from the results of its first search only.
+
+To make sure that this is the cause, open the log file. See [Report a problem](#report-a-problem). Look for a line that contains `rejected tools`, such as `openai rejected tools (400 Bad Request):`. Then choose a model that supports tool calling.
+
+### The AI app shows no Kimün tools
+
+The AI app starts the `kimun` terminal app for the MCP server. If the AI app shows no tools from Kimün, do these steps:
+
+1. Run `kimun --version` in a terminal. If the command is not found, install the terminal app. See [Installation](@/getting-started/installation.md). On Windows, open a new terminal after the install.
+2. Restart the AI app. When the AI app starts, it starts the server. It does not start the server again later.
+
+### The AI app finds old results
+
+The AI app searches the index of the vault. If you, a sync tool or the AI app itself change notes outside Kimün, the index goes stale. Run `kimun workspace reindex`, then restart the AI app. See [Which vault the server opens](@/using-kimun/ai-mcp-server.md#which-vault-the-server-opens).
 
 ## Report a problem
 
