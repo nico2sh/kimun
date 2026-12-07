@@ -9,11 +9,13 @@ You can let an AI assistant read and write your notes. Kimün gives the assistan
 
 Both the tools and the skills back up old text before they change it, so you can undo a mistake. See [Backups](@/using-kimun/cli.md#backups).
 
-## What the tools need
+## What the MCP tools need
 
-None of the tools needs a language model or a running service. Search runs on the index on this computer. The AI app writes several variants of a question, and Kimün searches them together. Only `wiki_clip` reaches the network, because it fetches a page.
+None of the MCP tools needs a language model or a running service. Ask is different: it needs an AI provider. See [Ask](#ask). Search runs on the index on this computer. The AI app writes several variants of a question, and Kimün searches them together. Only `wiki_clip` reaches the network, because it fetches a page.
 
 ## Quick start
+
+The MCP server and `kimun skill install` run the `kimun` terminal app. If you installed only the desktop app, install the terminal app first. See [Installation](@/getting-started/installation.md). Then run `kimun --version` in a terminal to make sure that the command works. On Windows, open a new terminal after the install.
 
 ### 1. Add the MCP server
 
@@ -224,9 +226,11 @@ kimun llm set --provider openai --model llama3.2 --base-url http://localhost:114
 
 A local model needs no key.
 
-Ollama gives a model only 2,000 to 4,000 tokens of context by default. A longer prompt is cut without a warning, and the answer gets worse. Set `OLLAMA_CONTEXT_LENGTH` to 32768 or more before you start Ollama. Choose a model that supports tool calling, because Ask uses tools to search and read your notes.
+Ollama gives a model only 2,000 to 4,000 tokens of context by default. A longer prompt is cut without a warning, and the answer gets worse. Set `OLLAMA_CONTEXT_LENGTH` before you start Ollama. A context of 32,768 tokens fits only short questions. Ask lets the prompt of a question grow to about 90,000 tokens, and the prompt of a task to about 180,000 tokens. Set the largest context that your model and your computer can hold. Choose a model that supports tool calling, because Ask uses tools to search and read your notes.
 
-Kimün keeps these settings in a file named `llm.toml`, in the same folder as `config.toml`. See [Settings](@/getting-started/configuration.md#ai-provider). When you save a change in Preferences, Ask uses the new provider at once. Did you change the file with `kimun llm`? Then Ask reads it again the next time you open Ask. In the desktop app, a switch back to its window also makes Ask read it again. You do not need to restart the app. Ask does not read the file again while an Ask view is already open. Leave Ask and open it again to use the new settings.
+If Ask shows an error, see [Ask and AI assistants](@/getting-started/troubleshooting.md#ask-and-ai-assistants) in Troubleshooting.
+
+Kimün keeps these settings in a file named `llm.toml`, in the same folder as `config.toml`. The `--config` option does not change where this file is. See [Settings](@/getting-started/configuration.md#ai-provider). When you save a change in Preferences, Ask uses the new provider at once. Did you change the file with `kimun llm`? Then Ask reads it again the next time you open Ask. In the desktop app, a switch back to its window also makes Ask read it again. You do not need to restart the app. Ask does not read the file again while an Ask view is already open. Leave Ask and open it again to use the new settings.
 
 ### What Ask sends and writes
 
@@ -252,7 +256,7 @@ When you turn cards off, the cards that exist stay, and search still uses them.
 
 ### Search by meaning
 
-Ask searches the index on this computer. It needs no model besides the AI provider you set. A build of Kimün made with the `embeddings` feature can also search by meaning on this computer. The feature is off by default, and you must build Kimün from source to turn it on.
+Ask searches the index on this computer. It needs no model besides the AI provider you set. The apps do not search by meaning with a local model yet. Cards add summary words to the index, so search can find a note that uses other words than your question. See [What Ask sends and writes](#what-ask-sends-and-writes).
 
 ### If you used the Kimün server
 

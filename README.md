@@ -105,6 +105,8 @@ Press `F1` in the app for help. The desktop app has its own [shortcuts](https://
 
 An AI assistant can search, read, and edit your notes. Kimün saves a backup of the old text before a change.
 
+The MCP server and `kimun skill install` run the `kimun` terminal app. If you installed only the desktop app, install the terminal app first. Then run `kimun --version` to make sure that the command works.
+
 To add the MCP server to Claude Code, run this command one time:
 
 ```bash
@@ -134,9 +136,9 @@ Kimün gives you the frame for it:
 - Skills: the `kimun-wiki` skill teaches your assistant the routine. It saves a source, updates the pages, answers from the wiki, and checks it.
 - Tools: your assistant can save a web page as a source and check the wiki for stale pages, broken links, and missing facts.
 - Protection: Kimün refuses edits to the sources folder, so the sources stay as you saved them.
-- Retrieval: search and Ask work on the pages. Search also matches other forms of a word and the words of note cards. Search by meaning is an optional build feature (`embeddings`), off in the released apps. Ask knows which notes are pages and which are sources, and it warns you about a page with a known problem.
+- Retrieval: search and Ask work on the pages. Search also matches other forms of a word and the words of note cards. The apps do not search by meaning with a local model yet. Ask knows which notes are pages and which are sources, and it warns you about a page with a known problem.
 
-Your assistant writes and judges. Kimün saves, protects, and checks. Kimün makes no call to an AI model for the wiki. To set up the skills, see [AI assistants](#ai-assistants). The [wiki guide](https://nico2sh.github.io/kimun/using-kimun/wiki/) has the full steps.
+Your assistant writes and judges. Kimün saves, protects, and checks. The wiki commands and the MCP tools make no call to an AI model. Lint and ingest in Ask send wiki text to your AI provider. To set up the skills, see [AI assistants](#ai-assistants). The [wiki guide](https://nico2sh.github.io/kimun/using-kimun/wiki/) has the full steps.
 
 ---
 
