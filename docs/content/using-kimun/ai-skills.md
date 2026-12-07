@@ -1,5 +1,5 @@
 +++
-title = "CLI Skill"
+title = "Skills"
 weight = 21
 +++
 
@@ -55,7 +55,7 @@ If you do not have Node, Kimün can copy the skills itself:
 kimun skill install
 ```
 
-The command writes into the skills folder of Claude Code and the skills folder of Codex. If an app is not installed, the command skips its folder. To install one skill only, add `--only ask`, `--only cli`, or `--only wiki`. To write into another folder, add `--dir PATH`. Kimün then writes `PATH/kimun-ask/`, `PATH/kimun-cli/`, and `PATH/kimun-wiki/`.
+The command writes into the skills folder of Claude Code, `~/.claude/skills`, and the skills folder of Codex, `~/.agents/skills`. If the folder `~/.claude` or `~/.agents` does not exist, the command skips that app and tells you. To install one skill only, add `--only ask`, `--only cli`, or `--only wiki`. To write into another folder, add `--dir PATH`. Kimün then writes `PATH/kimun-ask/`, `PATH/kimun-cli/`, and `PATH/kimun-wiki/`.
 
 The command follows these rules:
 

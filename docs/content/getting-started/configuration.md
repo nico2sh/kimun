@@ -64,6 +64,7 @@ api_key = "<your key>"
 | `model` | The name of the model, as the provider spells it. |
 | `base_url` | For `openai` only: the address of a server that works like OpenAI, such as Ollama. A local server needs no key. |
 | `api_key` | Your API key. An environment variable such as `ANTHROPIC_API_KEY` replaces it, but not when `base_url` points to another host. |
+| `reasoning` | For `openrouter` only: `low`, `medium` or `high`. Kimün sends it as the reasoning effort of the model. Without it, the model uses its own default. Preferences and `kimun llm set` cannot set it, so add it to the file yourself. |
 
 Ask sends your question and the notes it reads to this provider. A local server, such as Ollama, keeps everything on your computer. Ask also writes card files to `.kimun/cards/` in your vault. They sync with the vault and show up in git. To stop this, clear the checkbox **Write retrieval cards during Ask** in Preferences. The checkbox sets `write_cards = false` in `.kimun/retrieval.toml` in your vault. You can also edit that file yourself.
 
