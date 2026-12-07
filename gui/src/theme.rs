@@ -697,6 +697,10 @@ fn role_style(role: Role, theme: &Theme) -> CellStyle {
                 s.fg = fg_of(&theme.color_tag, theme);
                 s.bold = true;
             }
+            // A footnote reads as a quiet label: link colour, no underline.
+            ElementKind::FootnoteMarker | ElementKind::FootnoteDefinition => {
+                s.fg = fg_of(theme.link_color(), theme);
+            }
         },
     }
     s
@@ -716,6 +720,7 @@ pub fn run_style(run: &Run, theme: &Theme) -> CellStyle {
     let mut dim = false;
     for kind in run.overlays.iter() {
         match kind {
+            OverlayKind::BrokenFootnote => s.fg = error(theme),
             OverlayKind::TaskBox => s.fg = fg_of(&theme.accent, theme),
             OverlayKind::TaskDone => {
                 dim = true;

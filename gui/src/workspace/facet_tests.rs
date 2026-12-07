@@ -3232,3 +3232,483 @@ fn tab_and_enter_reach_remove_last_pick(cx: &mut TestAppContext) {
     key(cx, "enter");
     assert_eq!(picks(&view, cx), [tag("a")], "Enter clicked it");
 }
+
+// ── footnotes (ADR-0075, spec rules 25 to 30) ───────────────────────────
+
+mod footnotes {
+    use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
+    use gpui_kit::{
+        AppContext as _, Entity, InputEvent as _, MouseButton, Pixels, Point, ScrollDelta,
+        ScrollEvent, TestAppContext, point, px,
+    };
+    use kimun_core::nfs::VaultPath;
+    use kimun_notes::logic::editor::footnote::PeekContent;
+    use kimun_notes::logic::layout_tree::GroupId;
+    use tokio::runtime::Runtime;
+
+    use super::super::facet::{FacetEvent, FacetView, MORE_LIST_ID};
+    use super::super::footnote_peek::{
+        FOOTNOTE_PEEK_BODY_ID, FOOTNOTE_PEEK_ID, GO_TO_DEFINITION_ID,
+    };
+    use super::super::start_tests::{Started, drive, runtime};
+    use super::in_a_group::{active, drawn, facet, open_facet, path, started, tabs};
+    use super::{Events, open, press, tag};
+    use crate::editor_view::EditorView;
+    use crate::test_vault::TestVault;
+
+    /// The marker is in the `#x` block; its definition is in a block that
+    /// the `#x` pick hides. Line 2 holds the marker, line 8 the definition.
+    /// The definition has one word: the parser reads it as a link reference
+    /// definition, and core still gives it a block.
+    const NOTE: &str = "# A\n\nalpha #x with [^woz]\n\n# B\n\nbeta\n\n[^woz]: Wozniak\n";
+
+    /// The window position of the middle of the first cell of `needle` in
+    /// `chunk`'s last frame. `None` when it is not drawn.
+    fn needle_in(
+        chunk: &Entity<EditorView>,
+        needle: &str,
+        cx: &mut gpui_kit::App,
+    ) -> Option<Point<Pixels>> {
+        let painted = chunk.read(cx).painted.clone()?;
+        let (row, col) = painted
+            .row_paint
+            .iter()
+            .enumerate()
+            .find_map(|(row, paint)| {
+                let text = paint.text();
+                text.find(needle)
+                    .map(|at| (row, text[..at].chars().count() as u16))
+            })?;
+        let c = painted.cells;
+        Some(point(
+            painted.origin.x + px(c.x_of(col) + c.width() / 2.0),
+            painted.origin.y + px(c.y_of(row as u16) + c.height() / 2.0),
+        ))
+    }
+
+    fn peeks(events: &Events) -> Vec<FacetEvent> {
+        events
+            .borrow()
+            .iter()
+            .filter(|e| matches!(e, FacetEvent::FootnotePeek { .. }))
+            .cloned()
+            .collect()
+    }
+
+    fn opens(events: &Events) -> Vec<FacetEvent> {
+        events
+            .borrow()
+            .iter()
+            .filter(|e| matches!(e, FacetEvent::OpenNote { .. } | FacetEvent::Follow { .. }))
+            .cloned()
+            .collect()
+    }
+
+    fn woz() -> PeekContent {
+        PeekContent::Definition {
+            label: "woz".into(),
+            text: "Wozniak".into(),
+            line: 8,
+            col: 8,
+        }
+    }
+
+    // ── the view alone ──────────────────────────────────────────────────
+
+    #[gpui_kit::test]
+    fn a_marker_whose_definition_is_in_another_chunk_is_not_red(cx: &mut TestAppContext) {
+        let (view, cx, _events, _sub) = open(cx, NOTE, vec![tag("x")]);
+        let texts = super::chunk_texts(&view, cx);
+        assert!(
+            texts.iter().all(|t| !t.contains("Wozniak")),
+            "the pick hides the definition: {texts:?}"
+        );
+        let chunk = super::chunk(&view, 0, cx);
+        let defined = cx.update(|_, cx| {
+            let display = &chunk.read(cx).editor.session().display;
+            (
+                display.footnote_keys_overridden(),
+                display.footnote_defined("woz"),
+            )
+        });
+        assert_eq!(defined, (true, true), "the whole note defines it");
+    }
+
+    #[gpui_kit::test]
+    fn a_single_click_on_a_marker_opens_a_peek_with_the_whole_note_definition(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, cx, events, _sub) = open(cx, NOTE, vec![tag("x")]);
+        let chunk = super::chunk(&view, 0, cx);
+        let at = cx.update(|window, cx| {
+            window.render_frame(cx);
+            needle_in(&chunk, "woz", cx).expect("the marker is drawn")
+        });
+        press(cx, at, false);
+        let peeks = peeks(&events);
+        assert_eq!(peeks.len(), 1, "one click, one peek: {peeks:?}");
+        let FacetEvent::FootnotePeek(peek) = &peeks[0] else {
+            unreachable!()
+        };
+        assert_eq!(peek.note, VaultPath::new("/notes/n.md"));
+        assert_eq!(peek.content, woz());
+        assert!(
+            peek.anchor.top() < at.y && at.y < peek.anchor.bottom(),
+            "on the marker's row"
+        );
+        assert!(opens(&events).is_empty(), "no follow and no open");
+    }
+
+    #[gpui_kit::test]
+    fn a_click_on_a_definition_label_opens_the_note_at_the_first_marker(cx: &mut TestAppContext) {
+        let (view, cx, events, _sub) = open(cx, NOTE, vec![]);
+        // The whole note in one piece: the definition starts row 8.
+        let at = super::cell(&view, 0, 0, 8, cx);
+        press(cx, at, false);
+        assert_eq!(
+            opens(&events),
+            [FacetEvent::OpenNote {
+                note: VaultPath::new("/notes/n.md"),
+                line: 2,
+            }]
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_definition_no_marker_uses_does_nothing_on_a_click(cx: &mut TestAppContext) {
+        let (view, cx, events, _sub) = open(cx, "text\n\n[^lone]: alone\n", vec![]);
+        let at = super::cell(&view, 0, 0, 2, cx);
+        press(cx, at, false);
+        assert!(opens(&events).is_empty(), "{:?}", events.borrow());
+        assert!(peeks(&events).is_empty());
+    }
+
+    // ── the view in a group ─────────────────────────────────────────────
+
+    /// A vault with `a.md` holding `note`, a facet view of it with `picks`
+    /// in the first group.
+    fn in_a_facet(
+        cx: &mut TestAppContext,
+        rt: &Runtime,
+        note: &'static str,
+        picks: Vec<kimun_core::note::Facet>,
+    ) -> (TestVault, Started, GroupId) {
+        let (v, s) = started(cx, rt, &[("a.md", note)], "a.md");
+        let group = active(&s, cx);
+        open_facet(&s, rt, group, "a.md", picks, cx);
+        (v, s, group)
+    }
+
+    fn view_of(s: &Started, group: GroupId, cx: &TestAppContext) -> Entity<FacetView> {
+        facet(s, group, cx).expect("a facet view")
+    }
+
+    /// The middle of the first cell of `needle` in piece `i` of the group's
+    /// facet view, after a fresh frame.
+    fn piece_cell(
+        s: &Started,
+        group: GroupId,
+        i: usize,
+        needle: &str,
+        cx: &mut TestAppContext,
+    ) -> Point<Pixels> {
+        let view = view_of(s, group, cx);
+        cx.update_window(s.handle, |_, window, cx| {
+            window.render_frame(cx);
+            let chunk = view.read(cx).chunks()[i].clone();
+            needle_in(&chunk, needle, cx)
+        })
+        .unwrap()
+        .expect("drawn in the piece")
+    }
+
+    fn click_at(s: &Started, at: Point<Pixels>, button: MouseButton, cx: &mut TestAppContext) {
+        cx.update_window(s.handle, |_, window, cx| {
+            window.pointer_down(at, button, cx);
+            window.pointer_up(at, button, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn key(s: &Started, key: &str, cx: &mut TestAppContext) {
+        cx.update_window(s.handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.press(key, cx)
+        })
+        .unwrap();
+        cx.run_until_parked();
+    }
+
+    fn peek_open(s: &Started, cx: &mut TestAppContext) -> bool {
+        let open = cx.read(|cx| s.workspace.read(cx).footnote_peek.is_some());
+        assert_eq!(open, drawn(s, FOOTNOTE_PEEK_ID, cx), "drawn while open");
+        open
+    }
+
+    fn peek_content(s: &Started, cx: &TestAppContext) -> Option<PeekContent> {
+        cx.read(|cx| {
+            s.workspace
+                .read(cx)
+                .footnote_peek
+                .as_ref()
+                .map(|open| open.view.read(cx).content().clone())
+        })
+    }
+
+    /// Click the marker in the first piece at the first cell of `needle`:
+    /// the peek opens. A second open presses another cell, because a press
+    /// on the cell just followed is the second half of a double click.
+    fn open_peek(s: &Started, group: GroupId, needle: &str, cx: &mut TestAppContext) {
+        let at = piece_cell(s, group, 0, needle, cx);
+        click_at(s, at, MouseButton::Left, cx);
+        assert!(peek_open(s, cx));
+    }
+
+    /// The active group's editor text and caret, once it shows `a.md`.
+    fn editor_on_a(s: &Started, rt: &Runtime, cx: &mut TestAppContext) -> (usize, usize) {
+        drive(rt, cx, |cx| {
+            cx.read(|cx| {
+                let w = s.workspace.read(cx);
+                w.active_state().facet.is_none()
+                    && w.status
+                        .note
+                        .as_ref()
+                        .is_some_and(|n| n.is_like(&path("a.md")))
+            })
+        });
+        cx.read(|cx| {
+            s.workspace
+                .read(cx)
+                .active_state()
+                .editor
+                .read(cx)
+                .editor
+                .cursor()
+        })
+    }
+
+    #[gpui_kit::test]
+    fn go_to_definition_in_a_facet_peek_opens_the_note_at_the_definition_line(
+        cx: &mut TestAppContext,
+    ) {
+        let rt = runtime();
+        let _guard = rt.enter();
+        let (_v, s, group) = in_a_facet(cx, &rt, NOTE, vec![tag("x")]);
+        open_peek(&s, group, "woz", cx);
+        assert_eq!(peek_content(&s, cx), Some(woz()), "from the whole note");
+        cx.update_window(s.handle, |_, window, cx| {
+            window.click(GO_TO_DEFINITION_ID, cx)
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(!peek_open(&s, cx));
+        assert_eq!(editor_on_a(&s, &rt, cx).0, 8, "at the definition line");
+    }
+
+    #[gpui_kit::test]
+    fn the_follow_chord_in_a_facet_peek_opens_the_note_at_the_definition_line(
+        cx: &mut TestAppContext,
+    ) {
+        let rt = runtime();
+        let _guard = rt.enter();
+        let (_v, s, group) = in_a_facet(cx, &rt, NOTE, vec![tag("x")]);
+        open_peek(&s, group, "woz", cx);
+        key(&s, "ctrl-enter", cx);
+        assert!(!peek_open(&s, cx));
+        assert_eq!(editor_on_a(&s, &rt, cx).0, 8);
+    }
+
+    #[gpui_kit::test]
+    fn esc_a_scroll_and_a_picks_change_close_the_facet_peek(cx: &mut TestAppContext) {
+        let rt = runtime();
+        let _guard = rt.enter();
+        let (_v, s, group) = in_a_facet(cx, &rt, NOTE, vec![tag("x")]);
+        open_peek(&s, group, "woz", cx);
+        key(&s, "escape", cx);
+        assert!(!peek_open(&s, cx), "Esc closes it");
+        assert!(facet(&s, group, cx).is_some(), "and leaves the view");
+        // A wheel step on the view.
+        open_peek(&s, group, "oz", cx);
+        let on_view = piece_cell(&s, group, 0, "alpha", cx);
+        cx.update_window(s.handle, |_, window, cx| {
+            window.dispatch_event(
+                ScrollEvent {
+                    position: on_view,
+                    delta: ScrollDelta::Pixels(point(px(0.), px(-20.))),
+                    ..Default::default()
+                }
+                .to_platform_input(),
+                cx,
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(!peek_open(&s, cx), "a scroll of the view closes it");
+        // A change of the picks.
+        open_peek(&s, group, "z", cx);
+        let view = view_of(&s, group, cx);
+        view.update(cx, |view, cx| view.toggle(tag("x"), cx));
+        cx.run_until_parked();
+        assert!(!peek_open(&s, cx), "a picks change closes it");
+    }
+
+    #[gpui_kit::test]
+    fn page_down_scrolls_the_facet_peek(cx: &mut TestAppContext) {
+        let rt = runtime();
+        let _guard = rt.enter();
+        let mut note = String::from("alpha #x with [^long]\n\n[^long]: first\n");
+        for n in 0..40 {
+            note.push_str(&format!("    line {n}\n"));
+        }
+        let note: &'static str = Box::leak(note.into_boxed_str());
+        let (_v, s, group) = in_a_facet(cx, &rt, note, vec![tag("x")]);
+        let at = piece_cell(&s, group, 0, "long", cx);
+        click_at(&s, at, MouseButton::Left, cx);
+        assert!(peek_open(&s, cx));
+        assert!(drawn(&s, FOOTNOTE_PEEK_BODY_ID, cx));
+        let scrolled = |cx: &TestAppContext| {
+            cx.read(|cx| {
+                s.workspace
+                    .read(cx)
+                    .footnote_peek
+                    .as_ref()
+                    .map(|o| f32::from(o.view.read(cx).scrolled()))
+            })
+        };
+        assert_eq!(scrolled(cx), Some(0.0));
+        key(&s, "pagedown", cx);
+        assert!(peek_open(&s, cx));
+        assert!(scrolled(cx).unwrap() > 0.0, "Page Down scrolls the peek");
+    }
+
+    #[gpui_kit::test]
+    fn a_key_closes_the_facet_peek_and_acts_in_the_facet_view(cx: &mut TestAppContext) {
+        let rt = runtime();
+        let _guard = rt.enter();
+        let (_v, s, group) = in_a_facet(cx, &rt, NOTE, vec![tag("x")]);
+        open_peek(&s, group, "woz", cx);
+        assert!(!drawn(&s, MORE_LIST_ID, cx));
+        key(&s, "/", cx);
+        assert!(!peek_open(&s, cx), "the key closes it");
+        assert!(drawn(&s, MORE_LIST_ID, cx), "and opens the find list");
+    }
+
+    #[gpui_kit::test]
+    fn the_facet_link_menu_shows_the_footnote_items_and_go_to_reference_opens_the_note(
+        cx: &mut TestAppContext,
+    ) {
+        let rt = runtime();
+        let _guard = rt.enter();
+        let (_v, s, group) = in_a_facet(cx, &rt, NOTE, vec![]);
+        let marker = piece_cell(&s, group, 0, "woz", cx);
+        click_at(&s, marker, MouseButton::Right, cx);
+        assert!(drawn(&s, "link-menu-peek-footnote", cx));
+        assert!(drawn(&s, "link-menu-go-to-definition", cx));
+        assert!(drawn(&s, "link-menu-copy-label", cx));
+        // Peek footnote opens the facet peek, as a click on the marker.
+        cx.update_window(s.handle, |_, window, cx| {
+            window.click("link-menu-peek-footnote", cx)
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(peek_open(&s, cx));
+        assert_eq!(peek_content(&s, cx), Some(woz()));
+        key(&s, "escape", cx);
+        // On the definition label: Go to reference opens the note at the
+        // first marker.
+        let label = piece_cell(&s, group, 0, "woz Wozniak", cx);
+        click_at(&s, label, MouseButton::Right, cx);
+        assert!(drawn(&s, "link-menu-go-to-reference", cx));
+        cx.update_window(s.handle, |_, window, cx| {
+            window.click("link-menu-go-to-reference", cx)
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(editor_on_a(&s, &rt, cx).0, 2, "at the marker line");
+    }
+
+    #[gpui_kit::test]
+    fn go_to_definition_from_the_facet_link_menu_lands_where_the_peek_jump_does(
+        cx: &mut TestAppContext,
+    ) {
+        let rt = runtime();
+        let _guard = rt.enter();
+        // The definition text starts on the next, indented line.
+        let (_v, s, group) = in_a_facet(cx, &rt, "alpha [^w]\n\n[^w]:\n    Wozniak\n", vec![]);
+        let marker = piece_cell(&s, group, 0, "w", cx);
+        click_at(&s, marker, MouseButton::Left, cx);
+        let Some(PeekContent::Definition { line, .. }) = peek_content(&s, cx) else {
+            panic!("the peek shows the definition");
+        };
+        assert_eq!(line, 3, "the peek jump lands on the text line");
+        key(&s, "escape", cx);
+        click_at(&s, marker, MouseButton::Right, cx);
+        cx.update_window(s.handle, |_, window, cx| {
+            window.click("link-menu-go-to-definition", cx)
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            editor_on_a(&s, &rt, cx).0,
+            line,
+            "the menu jump lands there too"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_change_of_the_note_on_disk_closes_the_facet_peek(cx: &mut TestAppContext) {
+        let rt = runtime();
+        let _guard = rt.enter();
+        let (_v, s, group) = in_a_facet(cx, &rt, NOTE, vec![tag("x")]);
+        open_peek(&s, group, "woz", cx);
+        let view = view_of(&s, group, cx);
+        let changed = NOTE.replace("Wozniak", "Steve Wozniak");
+        view.update(cx, |view, cx| view.set_text(changed, cx));
+        cx.run_until_parked();
+        assert!(!peek_open(&s, cx), "the old definition does not stay");
+        assert!(facet(&s, group, cx).is_some(), "the view stays");
+    }
+
+    #[gpui_kit::test]
+    fn a_link_in_a_facet_peek_opens_in_a_new_tab(cx: &mut TestAppContext) {
+        let rt = runtime();
+        let _guard = rt.enter();
+        let (_v, s) = started(
+            cx,
+            &rt,
+            &[
+                ("a.md", "alpha [^woz]\n\n[^woz]: See [[target]] now\n"),
+                ("target.md", "the target"),
+            ],
+            "a.md",
+        );
+        let group = active(&s, cx);
+        open_facet(&s, &rt, group, "a.md", vec![], cx);
+        let before = tabs(&s, cx);
+        open_peek(&s, group, "woz", cx);
+        let body = cx
+            .read(|cx| {
+                s.workspace
+                    .read(cx)
+                    .footnote_peek
+                    .as_ref()
+                    .and_then(|open| open.view.read(cx).body().cloned())
+            })
+            .expect("the peek has a body");
+        let link = cx
+            .update_window(s.handle, |_, window, cx| {
+                window.render_frame(cx);
+                needle_in(&body, "target", cx)
+            })
+            .unwrap()
+            .expect("the link is drawn in the peek");
+        click_at(&s, link, MouseButton::Left, cx);
+        assert!(!peek_open(&s, cx), "the follow closes the peek");
+        drive(&rt, cx, |cx| tabs(&s, cx) == before + 1);
+        assert!(
+            facet(&s, group, cx).is_some(),
+            "the facet view stays in its tab"
+        );
+    }
+}

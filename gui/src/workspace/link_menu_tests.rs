@@ -3,11 +3,15 @@
 //! keyboard goes, and what closes it.
 #![cfg(test)]
 
-use super::link_menu::{LinkItem, LinkMenuContext, link_menu_items};
+use super::link_menu::{FootnoteMenu, LinkItem, LinkMenuContext, link_menu_items};
 use kimun_notes::logic::follow::TargetClass;
 
 fn items(class: Option<TargetClass>, facet: bool) -> Vec<LinkItem> {
-    link_menu_items(&LinkMenuContext { class, facet })
+    link_menu_items(&LinkMenuContext {
+        class,
+        facet,
+        footnote: None,
+    })
 }
 
 #[test]
@@ -149,6 +153,93 @@ fn link_menu_labels_read_in_order() {
         ]
     );
     assert_eq!(labels(None), vec!["Search for label", "Copy label"]);
+}
+
+// ── footnotes ───────────────────────────────────────────────────────────
+
+fn footnote_items(footnote: FootnoteMenu, facet: bool) -> Vec<LinkItem> {
+    link_menu_items(&LinkMenuContext {
+        class: None,
+        facet,
+        footnote: Some(footnote),
+    })
+}
+
+#[test]
+fn link_menu_items_for_a_footnote_marker() {
+    assert_eq!(
+        footnote_items(FootnoteMenu::Marker, false),
+        vec![
+            LinkItem::PeekFootnote,
+            LinkItem::GoToDefinition,
+            LinkItem::CopyLabel,
+        ]
+    );
+    let labels: Vec<_> = footnote_items(FootnoteMenu::Marker, false)
+        .into_iter()
+        .map(LinkItem::label)
+        .collect();
+    assert_eq!(
+        labels,
+        vec!["Peek footnote", "Go to definition", "Copy label"]
+    );
+}
+
+#[test]
+fn link_menu_items_for_a_broken_marker() {
+    assert_eq!(
+        footnote_items(FootnoteMenu::BrokenMarker, false),
+        vec![LinkItem::PeekFootnote, LinkItem::CopyLabel]
+    );
+}
+
+#[test]
+fn link_menu_items_for_a_definition_label() {
+    assert_eq!(
+        footnote_items(FootnoteMenu::Definition, false),
+        vec![LinkItem::GoToReference, LinkItem::CopyLabel]
+    );
+    assert_eq!(LinkItem::GoToReference.label(), "Go to reference");
+}
+
+#[test]
+fn link_menu_items_for_a_footnote_in_a_facet_view() {
+    for footnote in [
+        FootnoteMenu::Marker,
+        FootnoteMenu::BrokenMarker,
+        FootnoteMenu::Definition,
+    ] {
+        assert_eq!(
+            footnote_items(footnote, true),
+            footnote_items(footnote, false)
+        );
+    }
+}
+
+/// The context says which footnote a target is, from its `defined` flag.
+#[test]
+fn the_context_names_the_footnote_kind() {
+    use kimun_core::nfs::VaultPath;
+    use kimun_notes::logic::editor::claim::FollowTarget;
+    let from = VaultPath::new("a.md");
+    let of = |target: FollowTarget| LinkMenuContext::of(&target, &from, false).footnote;
+    let marker = |defined| FollowTarget::FootnoteMarker {
+        label: "x".into(),
+        row: 0,
+        col: 0,
+        defined,
+    };
+    assert_eq!(of(marker(true)), Some(FootnoteMenu::Marker));
+    assert_eq!(of(marker(false)), Some(FootnoteMenu::BrokenMarker));
+    assert_eq!(
+        of(FollowTarget::FootnoteDefinition {
+            label: "x".into(),
+            row: 0,
+            col: 0
+        }),
+        Some(FootnoteMenu::Definition)
+    );
+    assert_eq!(of(FollowTarget::Label("x".into())), None);
 }
 
 // ── the menu in the workspace ───────────────────────────────────────────
@@ -314,6 +405,7 @@ mod in_workspace {
     fn pick_of(group: GroupId, from: &str, target: FollowTarget, facet: bool) -> LinkMenuPick {
         LinkMenuPick {
             group,
+            at: point(px(100.), px(100.)),
             from: path(from),
             target,
             facet,
@@ -409,12 +501,7 @@ mod in_workspace {
         assert!(s.shown_modal(cx).is_some());
         cx.update_window(s.handle, |_, window, cx| {
             workspace.update(cx, |w, cx| {
-                w.open_link_menu(
-                    pick_of(group, "a.md", beta(), false),
-                    point(px(100.), px(100.)),
-                    window,
-                    cx,
-                )
+                w.open_link_menu(pick_of(group, "a.md", beta(), false), window, cx)
             })
         })
         .unwrap();
@@ -445,12 +532,7 @@ mod in_workspace {
         let workspace = s.workspace.clone();
         cx.update_window(s.handle, |_, window, cx| {
             workspace.update(cx, |w, cx| {
-                w.open_link_menu(
-                    pick_of(group, "a.md", beta(), false),
-                    point(px(100.), px(100.)),
-                    window,
-                    cx,
-                )
+                w.open_link_menu(pick_of(group, "a.md", beta(), false), window, cx)
             })
         })
         .unwrap();
@@ -1035,6 +1117,210 @@ mod in_workspace {
                 note_in(&s, active(&s, cx), cx)
             );
             assert!(facet(&s, group, cx).is_some(), "the view stays");
+        }
+    }
+
+    // ── footnote items ──────────────────────────────────────────────────
+
+    mod footnotes {
+        use gpui_kit::{Bounds, ClipboardItem};
+        use kimun_notes::logic::editor::footnote::PeekContent;
+
+        use super::super::super::link_menu::LABEL_COPIED;
+        use super::*;
+
+        const NOTE: &str = "see [^woz] and more\n\n[^woz]: Wozniak\n";
+
+        fn start_on_footnote(cx: &mut TestAppContext, rt: &Runtime) -> (TestVault, Started) {
+            start_on_note(cx, rt, NOTE)
+        }
+
+        fn start_on_note(
+            cx: &mut TestAppContext,
+            rt: &Runtime,
+            note: &'static str,
+        ) -> (TestVault, Started) {
+            let v = rt.block_on(test_vault(&[("a.md", note)], &[]));
+            let started = open_started(
+                cx,
+                vault_start(&v, FirstNote::Note(path("a.md"))),
+                v.settings.clone(),
+            );
+            drive(rt, cx, |cx| {
+                started.text(cx) == note && !started.indexing(cx)
+            });
+            (v, started)
+        }
+
+        /// The bounds of editor cell (`col`, `row`) in a fresh frame.
+        fn cell_at(s: &Started, col: u16, row: u16, cx: &mut TestAppContext) -> Bounds<Pixels> {
+            let editor = active_editor(s, cx);
+            cx.update_window(s.handle, |_, window, cx| {
+                window.render_frame(cx);
+                let painted = editor.read(cx).painted.clone().unwrap();
+                let c = painted.cells;
+                Bounds::new(
+                    point(
+                        painted.origin.x + px(c.x_of(col)),
+                        painted.origin.y + px(c.y_of(row)),
+                    ),
+                    gpui_kit::size(px(c.width()), px(c.height())),
+                )
+            })
+            .unwrap()
+        }
+
+        fn caret(s: &Started, cx: &TestAppContext) -> (usize, usize) {
+            let editor = active_editor(s, cx);
+            cx.read(|cx| editor.read(cx).editor.buffer().cursor())
+        }
+
+        /// Right-click the first cell of `needle` in the active editor.
+        fn right_click_on(s: &Started, needle: &str, cx: &mut TestAppContext) {
+            let editor = active_editor(s, cx);
+            let at = cell_of(s, &editor, needle, cx).expect("painted");
+            right_click_at(s, at, cx);
+        }
+
+        fn pick(s: &Started, id: &'static str, cx: &mut TestAppContext) {
+            cx.update_window(s.handle, |_, window, cx| {
+                window.render_frame(cx);
+                window.click(id, cx);
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+
+        fn peek_content(s: &Started, cx: &TestAppContext) -> Option<PeekContent> {
+            cx.read(|cx| {
+                s.workspace
+                    .read(cx)
+                    .footnote_peek
+                    .as_ref()
+                    .map(|open| open.view.read(cx).content().clone())
+            })
+        }
+
+        #[gpui_kit::test]
+        fn right_click_on_a_marker_opens_the_link_menu_with_peek_footnote(cx: &mut TestAppContext) {
+            let rt = runtime();
+            let _guard = rt.enter();
+            let (_v, s) = start_on_footnote(cx, &rt);
+            let at = caret(&s, cx);
+            right_click_on(&s, "woz", cx);
+            assert!(link_menu_open(&s, cx));
+            assert!(!note_menu_open(&s, cx));
+            assert!(drawn(&s, "link-menu-peek-footnote", cx));
+            assert!(drawn(&s, "link-menu-go-to-definition", cx));
+            assert!(drawn(&s, "link-menu-copy-label", cx));
+            assert!(!drawn(&s, "link-menu-go-to-reference", cx));
+            assert!(!drawn(&s, "link-menu-search-label", cx));
+            assert_eq!(caret(&s, cx), at, "a right-click leaves the caret");
+            press(&s, "escape", cx);
+            // On the definition label: the way back, and the copy.
+            right_click_on(&s, "Wozniak", cx);
+            assert!(!link_menu_open(&s, cx), "the definition text is no target");
+            assert!(note_menu_open(&s, cx));
+            press(&s, "escape", cx);
+            let editor = active_editor(&s, cx);
+            let label = cx
+                .update_window(s.handle, |_, window, cx| {
+                    window.render_frame(cx);
+                    let painted = editor.read(cx).painted.clone().unwrap();
+                    let c = painted.cells;
+                    point(
+                        painted.origin.x + px(c.x_of(0) + c.width() / 2.0),
+                        painted.origin.y + px(c.y_of(2) + c.height() / 2.0),
+                    )
+                })
+                .unwrap();
+            right_click_at(&s, label, cx);
+            assert!(link_menu_open(&s, cx));
+            assert!(drawn(&s, "link-menu-go-to-reference", cx));
+            assert!(drawn(&s, "link-menu-copy-label", cx));
+            assert!(!drawn(&s, "link-menu-peek-footnote", cx));
+        }
+
+        #[gpui_kit::test]
+        fn peek_footnote_from_the_link_menu_opens_the_peek(cx: &mut TestAppContext) {
+            let rt = runtime();
+            let _guard = rt.enter();
+            let (_v, s) = start_on_footnote(cx, &rt);
+            let editor = active_editor(&s, cx);
+            // The middle of the marker, not its first cell.
+            let marker = cell_of(&s, &editor, "oz", cx).unwrap();
+            right_click_at(&s, marker, cx);
+            pick(&s, "link-menu-peek-footnote", cx);
+            assert!(!link_menu_open(&s, cx));
+            assert_eq!(
+                peek_content(&s, cx),
+                Some(PeekContent::Definition {
+                    label: "woz".into(),
+                    text: "Wozniak".into(),
+                    line: 2,
+                    col: 8,
+                })
+            );
+            assert!(drawn(
+                &s,
+                super::super::super::footnote_peek::FOOTNOTE_PEEK_ID,
+                cx
+            ));
+            assert!(
+                editor_focused(&s, &editor, cx),
+                "the editor keeps the keyboard"
+            );
+            // It hangs from the marker's first cell, as after a follow:
+            // the row shows the marker as its label, `see woz`, so the
+            // marker starts at cell 4.
+            let start = cell_at(&s, 4, 0, cx);
+            let peek = cx
+                .update_window(s.handle, |_, window, cx| {
+                    window.render_frame(cx);
+                    window
+                        .find(super::super::super::footnote_peek::FOOTNOTE_PEEK_ID)
+                        .bounds()
+                })
+                .unwrap();
+            assert!(
+                (peek.top() - start.bottom()).abs() < px(0.5),
+                "{peek:?} under {start:?}"
+            );
+            assert!(
+                (peek.left() - start.left()).abs() < px(0.5),
+                "{peek:?} at {start:?}"
+            );
+        }
+
+        #[gpui_kit::test]
+        fn go_to_definition_and_go_to_reference_move_the_caret(cx: &mut TestAppContext) {
+            let rt = runtime();
+            let _guard = rt.enter();
+            // Two markers: the way back goes to the one the jump left, not
+            // to the first.
+            let (_v, s) = start_on_note(cx, &rt, "x [^woz]\ny [^woz]\n\n[^woz]: Wozniak\n");
+            // Row 1 shows its marker as the label `y woz` (the caret is on
+            // row 0); its `w` is cell 2.
+            right_click_at(&s, cell_at(&s, 2, 1, cx).center(), cx);
+            pick(&s, "link-menu-go-to-definition", cx);
+            assert_eq!(caret(&s, cx), (3, 8), "on the definition text");
+            right_click_at(&s, cell_at(&s, 0, 3, cx).center(), cx);
+            pick(&s, "link-menu-go-to-reference", cx);
+            assert_eq!(caret(&s, cx), (1, 2), "back on the second marker");
+        }
+
+        #[gpui_kit::test]
+        fn copy_label_copies_the_marker_syntax(cx: &mut TestAppContext) {
+            let rt = runtime();
+            let _guard = rt.enter();
+            let (_v, s) = start_on_footnote(cx, &rt);
+            cx.write_to_clipboard(ClipboardItem::new_string("before".into()));
+            right_click_on(&s, "woz", cx);
+            pick(&s, "link-menu-copy-label", cx);
+            let copied = cx.read_from_clipboard().and_then(|item| item.text());
+            assert_eq!(copied.as_deref(), Some("[^woz]"));
+            assert_eq!(s.flash(cx).as_deref(), Some(LABEL_COPIED));
+            assert_eq!(s.text(cx), NOTE, "nothing changed");
         }
     }
 }

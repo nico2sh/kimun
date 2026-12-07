@@ -1,6 +1,6 @@
 # Footnotes in the editor
 
-Date: 2026-12-07. Status: approved on 2026-12-07. Decision record: `design/adr/0074-footnotes-render-in-the-editor-with-a-peek.md`. Glossary terms: Footnote and Footnote peek in `CONTEXT.md`.
+Date: 2026-12-07. Status: approved on 2026-12-07. Decision record: `design/adr/0075-footnotes-render-in-the-editor-with-a-peek.md`. Glossary terms: Footnote and Footnote peek in `CONTEXT.md`.
 
 ## Intent
 
@@ -44,7 +44,7 @@ Three ways to see the definition were considered. The user picked A plus B.
 - B, jump. A follow on a marker moves the cursor to the definition, and a follow on the definition label jumps back. It reuses the follow gestures and costs little, but the reader leaves their place.
 - C, inline. The definition shows muted after the marker all the time. Rejected, because long citations make the text noisier, which is the first complaint.
 
-A plus B means that the follow on a marker opens the peek, and the peek offers the jump. Waiting for reading mode was also rejected, see ADR-0074.
+A plus B means that the follow on a marker opens the peek, and the peek offers the jump. Waiting for reading mode was also rejected, see ADR-0075.
 
 ## Behavior
 

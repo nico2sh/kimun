@@ -81,6 +81,22 @@ The editor shows Markdown with style, such as bold headings and colored links. Y
 
 Press `Ctrl+F` to find text in the note. Press `Enter` for the next match and `Shift+Enter` for the previous one. Press `Tab` to add a replacement field. Then press `Enter` to replace one match, or `Ctrl+A` to replace all. `Ctrl+Z` undoes it. Press `Esc` to close.
 
+### Footnotes
+
+A footnote has two parts. The marker `[^label]` sits in the text. The definition `[^label]: text` sits on its own line. The editor shows a marker as its label in the link color, without `[^` and `]`. A definition line shows its label the same way. If no definition has the label of a marker, the marker shows in red.
+
+To read a footnote without leaving your place, open the peek on its marker. The peek is a small box under the marker that shows the definition. Open it as you follow a link: double-click the marker, or put the cursor on it and press `Ctrl+Enter` or `Ctrl+U`.
+
+While the peek is open, these keys work:
+
+- `Ctrl+Enter` or `Ctrl+U` moves the cursor to the definition.
+- `Page Up` and `Page Down` scroll a long definition.
+- `Esc` closes the peek.
+
+Any other key closes the peek and then acts in the editor. A click outside the peek, a cursor move, or a scroll of the note also closes it. Click a link in the peek to follow it.
+
+To go back from a definition, follow its label. The cursor moves to the marker you came from, or to the first marker with that label.
+
 ## Properties
 
 Properties are facts about a note, such as `status` or `due`. Kimün stores them at the top of the file. Press `Ctrl+B n p`, or click `props` in the status bar, to see them. In the window you can add (`a`), edit (`e`), and delete (`d`) a property.

@@ -79,7 +79,8 @@ fn span(chars: &[char], start: usize, close: usize, end: usize) -> FootnoteSpan 
 /// The footnote markers of one line, left to right.
 ///
 /// A marker is `[^label]`, not preceded by `\` or `!` and not followed by
-/// `(`. The definition start of a definition line is not a marker.
+/// `(`. So `![^x]` is not a marker. The definition start of a definition
+/// line is not a marker.
 ///
 /// ```
 /// use kimun_core::note::scan::footnote_marker_spans;
@@ -110,7 +111,8 @@ pub fn footnote_marker_spans(line: &str) -> Vec<FootnoteSpan> {
 }
 
 /// The definition start of one line, `[^label]:` after at most 3 spaces of
-/// indent, or `None` when the line is no definition.
+/// indent, or `None` when the line is no definition. A definition in a block
+/// quote or a list item, such as `> [^x]: y` or `- [^x]: y`, is not one.
 ///
 /// ```
 /// use kimun_core::note::scan::footnote_definition_span;
@@ -146,6 +148,10 @@ pub struct FootnoteDefinition {
     pub span: FootnoteSpan,
     /// Char column on `line` where the definition text starts.
     pub text_col: usize,
+    /// Line and char column where the definition text starts: `(line,
+    /// text_col)`, or the first continuation line when the first line holds
+    /// no text. A jump to the definition lands here.
+    pub text_start: (usize, usize),
     /// From `line` through the last continuation line.
     pub lines: Range<usize>,
     /// The definition text, continuation indent removed, lines joined by
@@ -155,6 +161,11 @@ pub struct FootnoteDefinition {
 
 /// The footnotes of a whole note: every marker and every definition outside
 /// the front matter and code, in document order.
+///
+/// Code zones come from a CommonMark parse without footnotes. So a later
+/// paragraph of a definition, indented after a blank line, is an indented
+/// code block, and a marker in it is not listed. The editor draws that line
+/// as code too.
 ///
 /// ```
 /// use kimun_core::note::scan::Footnotes;
@@ -185,6 +196,9 @@ impl Footnotes {
     pub fn of(text: &str) -> Self {
         let frontmatter_end = frontmatter_end_byte(text);
         let code = code_char_ranges(text);
+        // A start byte inside `s..e` is in the zone. The bound is inclusive at
+        // `s`, unlike `ExclusionZones::in_any`, because a span that starts on
+        // the zone's first byte (the opening backtick) is in it.
         let excluded = |byte: usize| {
             byte < frontmatter_end || code.iter().any(|(s, e)| (*s..*e).contains(&byte))
         };
@@ -230,6 +244,7 @@ impl Footnotes {
         let skipped = after.iter().take_while(|c| c.is_whitespace()).count();
         let text_col = span.end + skipped;
         let mut text = vec![after[skipped..].iter().collect::<String>()];
+        let mut text_start = (!text[0].is_empty()).then_some((n, text_col));
 
         // Continuation lines, with the blank lines before one of them.
         let mut last = n;
@@ -246,16 +261,21 @@ impl Footnotes {
                 break;
             };
             text.extend(std::iter::repeat_n(String::new(), blank_run));
-            text.push(body.trim_start_matches([' ', '\t']).to_string());
+            text.push(body.to_string());
             last = next + blank_run;
+            let indent = lines[last].1.chars().count() - body.chars().count();
+            text_start.get_or_insert((last, indent));
             next = last + 1;
         }
         FootnoteDefinition {
             line: n,
             span,
             text_col,
+            text_start: text_start.unwrap_or((n, text_col)),
             lines: n..last + 1,
-            text: text.join("\n"),
+            // A definition that starts on the next line has no first-line
+            // text: drop the empty rows before the first text.
+            text: text.join("\n").trim_start_matches('\n').to_string(),
         }
     }
 
@@ -363,6 +383,7 @@ mod tests {
         assert_eq!(def.lines, 2..6);
         assert_eq!(def.text, "Wozniak\nmore text\n\nand more");
         assert_eq!(def.text_col, 12);
+        assert_eq!(def.text_start, (2, 12));
         assert!(f.definition("nope").is_none());
         assert_eq!(
             f.defined_keys().into_iter().collect::<Vec<_>>(),
@@ -394,6 +415,46 @@ mod tests {
         let f = Footnotes::of("[^x]:");
         let def = f.definition("x").unwrap();
         assert_eq!((def.text_col, def.text.as_str()), (5, ""));
+        assert_eq!(def.text_start, (0, 5));
+    }
+
+    #[test]
+    fn continuation_keeps_its_deeper_indent() {
+        let f = Footnotes::of(
+            "[^x]: list
+    - a
+        - b",
+        );
+        assert_eq!(
+            f.definition("x").unwrap().text,
+            "list
+- a
+    - b"
+        );
+    }
+
+    #[test]
+    fn a_definition_that_starts_on_the_next_line_has_no_blank_first_row() {
+        let f = Footnotes::of(
+            "[^x]:
+    cont",
+        );
+        assert_eq!(f.definition("x").unwrap().text, "cont");
+        assert_eq!(f.definition("x").unwrap().text_col, 5);
+        assert_eq!(f.definition("x").unwrap().text_start, (1, 4));
+    }
+
+    #[test]
+    fn a_marker_in_a_later_definition_paragraph_is_code() {
+        let f = Footnotes::of("[^a]: x\n\n    see [^b]");
+        assert!(f.markers().is_empty());
+        assert_eq!(f.definition("a").unwrap().text, "x\n\nsee [^b]");
+    }
+
+    #[test]
+    fn a_definition_in_a_quote_or_list_is_not_one() {
+        assert!(footnote_definition_span("> [^x]: y").is_none());
+        assert!(footnote_definition_span("- [^x]: y").is_none());
     }
 
     #[test]

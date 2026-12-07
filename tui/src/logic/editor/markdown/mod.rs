@@ -114,6 +114,11 @@ pub enum ElementKind {
     WikiLink,
     Image,
     Label,
+    /// A footnote marker `[^label]`: the label shows, `[^` and `]` hide.
+    FootnoteMarker,
+    /// The `[^label]:` start of a footnote definition: the label shows,
+    /// `[^`, `]` and `:` hide.
+    FootnoteDefinition,
 }
 
 /// A single image-link span on a parsed line, replaced visually with a
@@ -743,6 +748,115 @@ mod tests {
                 .any(|e| e.kind == ElementKind::Blockquote),
             "row 1 must tag as Blockquote"
         );
+    }
+
+    #[test]
+    fn a_marker_shows_only_its_label() {
+        let line = "see [^woz] for more";
+        let p = ParsedLine::parse(line);
+        let e = p
+            .elements
+            .iter()
+            .find(|e| e.kind == ElementKind::FootnoteMarker)
+            .unwrap();
+        assert_eq!((e.start_char, e.end_char), (4, 10));
+        let shown: String = line
+            .chars()
+            .zip(&p.content_vis)
+            .filter(|(_, v)| **v)
+            .map(|(c, _)| c)
+            .collect();
+        assert_eq!(shown, "see woz for more");
+    }
+
+    #[test]
+    fn a_definition_label_hides_brackets_and_colon() {
+        let line = "[^woz]: Wozniak, *Supermemo*";
+        let p = ParsedLine::parse(line);
+        assert!(
+            p.elements
+                .iter()
+                .any(|e| e.kind == ElementKind::FootnoteDefinition && e.end_char == 7)
+        );
+        assert!(p.elements.iter().any(|e| e.kind == ElementKind::Italic));
+        assert!(!p.content_vis[0] && !p.content_vis[1] && !p.content_vis[5] && !p.content_vis[6]);
+    }
+
+    #[test]
+    fn a_one_word_definition_still_draws_and_its_marker_is_no_link() {
+        let buf = ParsedBuffer::parse_lines(&[
+            "a [^woz] b".into(),
+            String::new(),
+            "[^woz]: Wozniak".into(),
+        ]);
+        assert!(
+            buf.lines[0]
+                .elements
+                .iter()
+                .all(|e| e.kind != ElementKind::Link)
+        );
+        assert!(
+            buf.lines[0]
+                .elements
+                .iter()
+                .any(|e| e.kind == ElementKind::FootnoteMarker)
+        );
+        assert!(
+            buf.lines[2].content_vis[8..].iter().all(|v| *v),
+            "definition text visible"
+        );
+        assert!(
+            buf.lines[2].content_vis[2..5].iter().all(|v| *v),
+            "label visible"
+        );
+    }
+
+    #[test]
+    fn footnotes_in_code_stay_plain() {
+        let buf = ParsedBuffer::parse_lines(&[
+            "`[^a]`".into(),
+            "```".into(),
+            "[^b]: x".into(),
+            "```".into(),
+        ]);
+        for line in &buf.lines {
+            assert!(line.elements.iter().all(|e| !matches!(
+                e.kind,
+                ElementKind::FootnoteMarker | ElementKind::FootnoteDefinition
+            )));
+        }
+    }
+
+    fn shown(line: &str, p: &ParsedLine) -> String {
+        line.chars()
+            .zip(&p.content_vis)
+            .filter(|(_, v)| **v)
+            .map(|(c, _)| c)
+            .collect()
+    }
+
+    #[test]
+    fn a_marker_in_link_text_keeps_the_link() {
+        let line = "[see [^1]](http://x)";
+        let p = ParsedLine::parse(line);
+        assert!(p.elements.iter().any(|e| e.kind == ElementKind::Link));
+        assert!(
+            p.elements
+                .iter()
+                .any(|e| e.kind == ElementKind::FootnoteMarker)
+        );
+    }
+
+    #[test]
+    fn a_definition_whose_text_is_a_marker_keeps_the_space() {
+        let line = "[^x]: [^y]";
+        assert_eq!(shown(line, &ParsedLine::parse(line)), "x y");
+    }
+
+    #[test]
+    fn a_hashtag_in_a_footnote_label_is_no_label() {
+        let p = ParsedLine::parse("see [^#tag] x");
+        assert!(p.elements.iter().all(|e| e.kind != ElementKind::Label));
     }
 
     #[test]

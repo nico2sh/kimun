@@ -78,45 +78,9 @@ pub fn render(frame: &mut Frame, state: &AutocompleteState, screen: Rect, theme:
     let popup_width = desired_width.min(screen.width);
     let popup_height = visible_rows.saturating_add(BORDERS).min(screen.height);
 
-    let (anchor_col, anchor_row) = state.anchor;
-    let screen_right = screen.x.saturating_add(screen.width);
-    let popup_x = if anchor_col.saturating_add(popup_width) > screen_right {
-        screen_right.saturating_sub(popup_width)
-    } else {
-        anchor_col.max(screen.x)
-    };
-
-    // Prefer below the trigger; flip above when there is no room.
-    let screen_bottom = screen.y.saturating_add(screen.height);
-    let space_below = screen_bottom.saturating_sub(anchor_row.saturating_add(1));
-    let popup_y = if space_below >= popup_height {
-        anchor_row.saturating_add(1)
-    } else if anchor_row >= popup_height.saturating_add(screen.y) {
-        anchor_row.saturating_sub(popup_height)
-    } else {
-        // Last resort: clamp inside the screen, accepting that the popup
-        // may cover the trigger line. Better than rendering off-screen.
-        screen_bottom.saturating_sub(popup_height).max(screen.y)
-    };
-
-    let area = Rect {
-        x: popup_x,
-        y: popup_y,
-        width: popup_width,
-        height: popup_height,
-    };
-
-    frame.render_widget(Clear, area);
-    crate::components::clickable::occlude(area);
-
+    let area = anchored_rect(state.anchor, popup_width, popup_height, screen);
     let title = format!(" {} ", visible_title(state));
-    let block = Block::default()
-        .title(title)
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(theme.focus_border.to_ratatui()))
-        .style(theme.panel_style());
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
+    let inner = draw_box(frame, area, theme, Some(title));
 
     let inner_width = inner.width as usize;
 
@@ -212,7 +176,64 @@ fn build_row<'a>(
     ListItem::new(Line::from(spans))
 }
 
-fn render_overflow_marker(
+/// Where a floating box of `width` x `height` goes for a cursor at `anchor`
+/// (col, row) inside `screen`: below the anchor row, or above it when there
+/// is no room below, clamped to the right edge. Shared by the autocomplete
+/// popup and the footnote peek.
+pub(crate) fn anchored_rect(anchor: (u16, u16), width: u16, height: u16, screen: Rect) -> Rect {
+    let (anchor_col, anchor_row) = anchor;
+    let screen_right = screen.x.saturating_add(screen.width);
+    let x = if anchor_col.saturating_add(width) > screen_right {
+        screen_right.saturating_sub(width)
+    } else {
+        anchor_col.max(screen.x)
+    };
+
+    // Prefer below the anchor; flip above when there is no room.
+    let screen_bottom = screen.y.saturating_add(screen.height);
+    let space_below = screen_bottom.saturating_sub(anchor_row.saturating_add(1));
+    let y = if space_below >= height {
+        anchor_row.saturating_add(1)
+    } else if anchor_row >= height.saturating_add(screen.y) {
+        anchor_row.saturating_sub(height)
+    } else {
+        // Last resort: clamp inside the screen, accepting that the box may
+        // cover the anchor line. Better than rendering off-screen.
+        screen_bottom.saturating_sub(height).max(screen.y)
+    };
+    Rect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+/// Clear `area`, drop the click targets under it, and draw the floating
+/// box border with an optional title. Returns the inner area.
+pub(crate) fn draw_box(
+    frame: &mut Frame,
+    area: Rect,
+    theme: &Theme,
+    title: Option<String>,
+) -> Rect {
+    frame.render_widget(Clear, area);
+    crate::components::clickable::occlude(area);
+    let mut block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(theme.focus_border.to_ratatui()))
+        .style(theme.panel_style());
+    if let Some(title) = title {
+        block = block.title(title);
+    }
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    inner
+}
+
+/// A `▲ N more` / `▼ N more` label on the top or bottom border of `area`,
+/// for a floating box that holds more rows than it shows.
+pub(crate) fn render_overflow_marker(
     frame: &mut Frame,
     area: Rect,
     glyph: char,

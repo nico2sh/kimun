@@ -4,8 +4,12 @@
 //! does not draw. Each editor measures its own height (module
 //! `editor_view::measure`), so nothing here sizes a chunk.
 
+use std::collections::{BTreeSet, HashMap};
+
 use gpui_kit::{AppContext as _, Context};
+use kimun_core::nfs::VaultPath;
 use kimun_core::note::Reveal;
+use kimun_core::note::scan::Footnotes;
 
 use super::members::chunk_plan;
 use super::{FacetEvent, FacetView};
@@ -26,6 +30,7 @@ impl FacetView {
         {
             self.plans_run += 1;
         }
+        self.plan_revision += 1;
         let (old_plans, old_refs) = self.members.plan(self.limit);
         let len = self.members.len();
         self.chunks.truncate(len);
@@ -76,6 +81,9 @@ impl FacetView {
                 }
             }
         }
+        // Markers color by their whole note: a definition can sit in a
+        // piece the picks hide.
+        self.sync_footnote_keys(cx);
         // A new chunk, or one now from another note, draws its images from
         // its own note.
         self.sync_image_sources(cx);
@@ -85,6 +93,22 @@ impl FacetView {
         let shape = self.bar_shape();
         self.bar_motion.mark_if_shape_changed(shape);
         cx.notify();
+    }
+
+    /// Hand each chunk the defined footnote keys of its whole note. A chunk
+    /// whose keys are unchanged does nothing.
+    fn sync_footnote_keys(&mut self, cx: &mut Context<Self>) {
+        let mut keys: HashMap<VaultPath, BTreeSet<String>> = HashMap::new();
+        for (i, chunk) in self.chunks.iter().enumerate() {
+            let Some(member) = self.members.member_of(i) else {
+                continue;
+            };
+            let defined = keys
+                .entry(member.path.clone())
+                .or_insert_with(|| Footnotes::of(&member.text).defined_keys())
+                .clone();
+            chunk.update(cx, |chunk, cx| chunk.set_footnote_keys(Some(defined), cx));
+        }
     }
 
     /// Reveal one block hidden in gap `g`: next to the chunk above it

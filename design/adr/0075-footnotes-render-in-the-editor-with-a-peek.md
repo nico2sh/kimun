@@ -1,4 +1,4 @@
-# 0074. Footnotes render in the editor with a peek
+# 0075. Footnotes render in the editor with a peek
 
 Date: 2026-12-07
 
@@ -30,3 +30,4 @@ An earlier design, which is not in the repository, put footnotes in a reading mo
 - The editor styles footnotes from a core footnote model over the whole note, not from pulldown-cmark footnote events. The editor re-parses only a slice of the note, and in that slice pulldown-cmark cannot tell a broken marker from a good one.
 - The editor gets its first anchored read-only box in each app. Later features that show content in place can reuse it.
 - The nvim backend draws its own text, so it gets no footnote styling and no peek.
+- The desktop peek never takes focus, so the editor keeps the keys. As a result, the reader cannot select or copy text in the peek. To copy a definition, the reader jumps to it.

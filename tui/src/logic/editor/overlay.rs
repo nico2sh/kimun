@@ -36,6 +36,9 @@ impl Overlay {
 /// which meant reasoning it out by hand for each new highlight.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum OverlayKind {
+    /// A **footnote** marker with no definition in the note: drawn in the
+    /// error colour. First, so every highlight paints over it.
+    BrokenFootnote,
     /// A task checkbox: `- [ ]` / `- [x]`.
     TaskBox,
     /// The text of a completed task, struck through.
@@ -53,7 +56,7 @@ pub enum OverlayKind {
     /// The previewed **current match**.
     PreviewCurrent,
     /// A **follow target** (wikilink, markdown link, image link, hashtag
-    /// label) as drawn, emphasis inside its label included. No style of its
+    /// label, footnote marker or definition label) as drawn, emphasis inside its label included. No style of its
     /// own: a pointer host marks the cells clickable. Not derived for the
     /// element the caret is in, which is being edited as raw source.
     FollowTarget,
@@ -61,7 +64,8 @@ pub enum OverlayKind {
 
 impl OverlayKind {
     /// Every kind, in stacking (declaration) order.
-    pub const ALL: [OverlayKind; 9] = [
+    pub const ALL: [OverlayKind; 10] = [
+        OverlayKind::BrokenFootnote,
         OverlayKind::TaskBox,
         OverlayKind::TaskDone,
         OverlayKind::Needle,
@@ -78,15 +82,16 @@ impl OverlayKind {
     /// assertions below are updated with it.
     const fn index(self) -> u8 {
         match self {
-            OverlayKind::TaskBox => 0,
-            OverlayKind::TaskDone => 1,
-            OverlayKind::Needle => 2,
-            OverlayKind::Match => 3,
-            OverlayKind::Selection => 4,
-            OverlayKind::CurrentMatch => 5,
-            OverlayKind::Preview => 6,
-            OverlayKind::PreviewCurrent => 7,
-            OverlayKind::FollowTarget => 8,
+            OverlayKind::BrokenFootnote => 0,
+            OverlayKind::TaskBox => 1,
+            OverlayKind::TaskDone => 2,
+            OverlayKind::Needle => 3,
+            OverlayKind::Match => 4,
+            OverlayKind::Selection => 5,
+            OverlayKind::CurrentMatch => 6,
+            OverlayKind::Preview => 7,
+            OverlayKind::PreviewCurrent => 8,
+            OverlayKind::FollowTarget => 9,
         }
     }
 
@@ -160,6 +165,6 @@ mod tests {
             s.insert(k);
             assert!(s.contains(k));
         }
-        assert_eq!(s.iter().count(), 9);
+        assert_eq!(s.iter().count(), 10);
     }
 }

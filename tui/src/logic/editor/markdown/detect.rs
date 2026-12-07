@@ -1,5 +1,6 @@
 //! Per-line detectors for non-pulldown markdown extensions: wikilinks
-//! (`[[name]]`) and image placeholders (`![alt](url)`).
+//! (`[[name]]`), footnotes (`[^label]`, `[^label]:`) and image placeholders
+//! (`![alt](url)`).
 //!
 //! Each detector mutates the per-line `content_vis` mask (hiding sigil
 //! chars from the renderer) and pushes into the row's `elements`
@@ -39,6 +40,84 @@ pub(crate) fn detect_wikilinks(line: &str, content_vis: &mut [bool], elements: &
             end_char: span.end,
             kind: ElementKind::WikiLink,
         });
+    }
+}
+
+/// Detects footnote markers and a footnote definition start on `line`, with
+/// the core line scanners, so the editor and the note model share one
+/// syntax. Hides the sigils, shows the label, and pushes a `FootnoteMarker`
+/// or `FootnoteDefinition` element.
+///
+/// Does nothing on a code block line, and skips a span that overlaps inline
+/// code. Pulldown-cmark reads a one-word definition, `[^woz]: Wozniak`, as a
+/// link reference definition: the line emits nothing and every `[^woz]` in
+/// the parsed slice turns into a shortcut link. So a `Link` that covers a
+/// marker is removed, and a definition whose text is all hidden shows it.
+pub(crate) fn detect_footnotes(
+    line: &str,
+    in_code_block: bool,
+    content_vis: &mut [bool],
+    elements: &mut Vec<Element>,
+) {
+    use kimun_core::note::scan::{FootnoteSpan, footnote_definition_span, footnote_marker_spans};
+
+    if in_code_block || !line.contains("[^") {
+        return;
+    }
+    let in_code = |span: &FootnoteSpan, elements: &[Element]| {
+        elements.iter().any(|e| {
+            e.kind == ElementKind::InlineCode && span.start < e.end_char && e.start_char < span.end
+        })
+    };
+    let show_label = |content_vis: &mut [bool], span: &FootnoteSpan| {
+        set_vis(content_vis, span.start..span.label.start, false);
+        set_vis(content_vis, span.label.clone(), true);
+        set_vis(content_vis, span.label.end..span.end, false);
+    };
+
+    // The definition goes first: its "all hidden" test must see the line
+    // as pulldown-cmark left it, before a marker in the text shows a label.
+    if let Some(span) = footnote_definition_span(line)
+        && !in_code(&span, elements)
+    {
+        let len = content_vis.len();
+        let rest_hidden = content_vis
+            .get(span.end..len)
+            .is_some_and(|rest| rest.iter().all(|v| !*v));
+        show_label(content_vis, &span);
+        if rest_hidden {
+            set_vis(content_vis, span.end..len, true);
+        }
+        elements.push(Element {
+            start_char: span.start,
+            end_char: span.end,
+            kind: ElementKind::FootnoteDefinition,
+        });
+    }
+
+    for span in footnote_marker_spans(line) {
+        if in_code(&span, elements) {
+            continue;
+        }
+        // Only the shortcut link `[^woz]` that a one-word definition makes
+        // covers the marker exactly. A link whose text holds a marker stays.
+        elements.retain(|e| {
+            !(e.kind == ElementKind::Link && e.start_char == span.start && e.end_char == span.end)
+        });
+        show_label(content_vis, &span);
+        elements.push(Element {
+            start_char: span.start,
+            end_char: span.end,
+            kind: ElementKind::FootnoteMarker,
+        });
+    }
+}
+
+fn set_vis(content_vis: &mut [bool], range: std::ops::Range<usize>, visible: bool) {
+    for pos in range {
+        if let Some(v) = content_vis.get_mut(pos) {
+            *v = visible;
+        }
     }
 }
 

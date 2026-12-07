@@ -6,7 +6,7 @@ use std::ops::Range;
 
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
-use super::walk;
+use super::{footnotes, walk};
 
 /// What a [`NoteBlock`] is.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -168,7 +168,38 @@ pub fn note_blocks(text: &str) -> Vec<NoteBlock> {
             _ => {}
         }
     }
+    add_footnote_definitions(text, offset, &mut blocks);
     blocks
+}
+
+/// Add a paragraph block for each footnote definition line that no block
+/// covers. The parser reads a definition with one word, a URL or a quoted
+/// title, such as `[^woz]: Wozniak`, as a link reference definition and
+/// gives it no block. A line inside code or HTML is already covered by its
+/// block, and the front matter, before `offset`, is never scanned.
+fn add_footnote_definitions(text: &str, offset: usize, blocks: &mut Vec<NoteBlock>) {
+    let mut added = false;
+    let mut start = offset;
+    for line in text[offset..].split_inclusive('\n') {
+        let line_start = start;
+        start += line.len();
+        // The cheap line test first: few lines are definitions.
+        if footnotes::footnote_definition_span(line.trim_end()).is_none()
+            || blocks.iter().any(|b| b.range.contains(&line_start))
+        {
+            continue;
+        }
+        blocks.push(NoteBlock {
+            range: trim_range(text, line_start..start),
+            kind: BlockKind::Paragraph,
+            depth: 0,
+            lead: None,
+        });
+        added = true;
+    }
+    if added {
+        blocks.sort_by_key(|b| b.range.start);
+    }
 }
 
 /// `range` without trailing whitespace, so a CRLF note and the same note in
@@ -191,6 +222,43 @@ mod tests {
 
     fn slice<'a>(text: &'a str, b: &NoteBlock) -> &'a str {
         &text[b.range.clone()]
+    }
+
+    /// The block texts of `text`, in order.
+    fn texts(text: &str) -> Vec<&str> {
+        note_blocks(text).iter().map(|b| slice(text, b)).collect()
+    }
+
+    #[test]
+    fn a_one_word_footnote_definition_is_a_paragraph() {
+        let text = "a [^woz]\n\n[^woz]: Wozniak\n";
+        assert_eq!(texts(text), ["a [^woz]", "[^woz]: Wozniak"]);
+        assert_eq!(note_blocks(text)[1].kind, BlockKind::Paragraph);
+    }
+
+    #[test]
+    fn a_url_or_titled_footnote_definition_is_a_paragraph() {
+        let text = "a [^u] [^t]\n\n[^u]: https://example.org\n[^t]: Wozniak \"Steve\"\n\nend\n";
+        assert_eq!(
+            texts(text),
+            [
+                "a [^u] [^t]",
+                "[^u]: https://example.org",
+                "[^t]: Wozniak \"Steve\"",
+                "end"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_link_reference_definition_stays_without_a_block() {
+        assert_eq!(texts("a [x]\n\n[x]: https://e.org\n"), ["a [x]"]);
+    }
+
+    #[test]
+    fn a_footnote_definition_look_alike_in_code_is_part_of_the_code() {
+        let text = "```\n[^woz]: Wozniak\n```\n";
+        assert_eq!(kinds(text), [(BlockKind::Code, 0)]);
     }
 
     #[test]

@@ -1,6 +1,7 @@
 pub mod autocomplete_glue;
 pub mod backend;
 pub mod find_bar;
+mod footnote_peek;
 pub mod markdown;
 mod markdown_style;
 pub mod nvim_decode;
@@ -56,6 +57,7 @@ use crate::logic::editor::Editor;
 use crate::logic::editor::claim::{ClipboardImage, EditorClaim, FollowTarget};
 #[cfg(test)]
 use crate::logic::editor::find_bar::{BarFocus, SearchStatus};
+use crate::logic::editor::footnote::PeekContent;
 use crate::logic::editor::handled::{Handled, KeyPath};
 use crate::logic::editor::request::EditorRequest;
 #[cfg(test)]
@@ -75,7 +77,6 @@ use crate::components::event_state::EventState;
 use crate::components::events::InputEvent;
 use crate::keys::KeyBindings;
 use crate::logic::autocomplete::apply_accept;
-#[cfg(test)]
 use crate::logic::message::AppMessage;
 use crate::logic::message::AppTx;
 use crate::logic::message::Notifier;
@@ -184,6 +185,14 @@ pub struct TextEditorComponent {
     /// backend so `maybe_recover_from_dead_nvim` can spin up the
     /// autocomplete controller after the fallback to Textarea.
     autocomplete_vault: Option<Arc<NoteVault>>,
+    /// The open **footnote peek**, if any. Textarea only.
+    footnote_peek: Option<footnote_peek::FootnotePeek>,
+    /// The screen cell of the last press the peek acted on (a jump, a
+    /// follow, or a press inside it), until the next input. The second
+    /// press of a double-click and the follow half of a Ctrl-click ask the
+    /// screen to follow at the cursor; this tells it the press was already
+    /// spent.
+    footnote_peek_press: Option<(u16, u16)>,
 }
 
 impl TextEditorComponent {
@@ -202,6 +211,8 @@ impl TextEditorComponent {
             find_paint: find_bar::FindBarPaint::default(),
             autocomplete: None,
             autocomplete_vault: None,
+            footnote_peek: None,
+            footnote_peek_press: None,
         }
     }
 
@@ -889,6 +900,181 @@ impl TextEditorComponent {
         if let Some(c) = self.autocomplete.as_mut() {
             c.close();
         }
+        self.close_footnote_peek();
+    }
+
+    /// Open a **footnote peek** with `content` at the marker that starts at
+    /// `marker`, replacing any open one. Textarea only: nvim draws its own
+    /// text.
+    pub fn open_footnote_peek(&mut self, content: PeekContent, marker: (usize, usize)) {
+        if self.backend.as_editor().is_none() {
+            return;
+        }
+        let revision = self.session().revs.current();
+        self.footnote_peek = Some(footnote_peek::FootnotePeek::new(content, marker, revision));
+    }
+
+    /// Close the footnote peek, if one is open.
+    pub fn close_footnote_peek(&mut self) {
+        self.footnote_peek = None;
+    }
+
+    pub fn footnote_peek_open(&self) -> bool {
+        self.footnote_peek.is_some()
+    }
+
+    /// Whether a press at screen cell (`column`, `row`) was the peek's: the
+    /// last input was a press there that the peek acted on and closed. The
+    /// screen asks before it follows at the cursor for a double-click or a
+    /// Ctrl-click, so one gesture does not act twice.
+    pub fn footnote_peek_took_press(&self, column: u16, row: u16) -> bool {
+        self.footnote_peek.is_none() && self.footnote_peek_press == Some((column, row))
+    }
+
+    /// Close the peek and jump to its definition, from its marker. False
+    /// when no peek is open or the marker is broken; the peek closes all
+    /// the same.
+    pub fn footnote_peek_jump(&mut self) -> bool {
+        let Some(peek) = self.footnote_peek.take() else {
+            return false;
+        };
+        let PeekContent::Definition { label, .. } = peek.content() else {
+            return false;
+        };
+        let Some(ed) = self.backend.as_editor_mut() else {
+            return false;
+        };
+        ed.jump_to_footnote_definition(label, peek.marker())
+    }
+
+    /// What a peek on the marker labelled `label` shows. `None` on nvim.
+    pub fn footnote_peek_content(&self, label: &str) -> Option<PeekContent> {
+        self.backend.as_editor().map(|ed| ed.footnote_peek(label))
+    }
+
+    /// Jump from a definition labelled `label` back to a marker. False on
+    /// nvim, or when no marker uses the label.
+    pub fn jump_to_footnote_reference(&mut self, label: &str) -> bool {
+        self.backend
+            .as_editor_mut()
+            .is_some_and(|ed| ed.jump_to_footnote_reference(label))
+    }
+
+    /// Forget the marker the last jump to a definition came from.
+    pub fn forget_footnote_trail(&mut self) {
+        if let Some(ed) = self.backend.as_editor_mut() {
+            ed.forget_footnote_trail();
+        }
+    }
+
+    /// A key while the peek is open: Esc closes it, Page Up and Page Down
+    /// scroll it, and each is consumed. Any other key closes it and goes on
+    /// to the editor as usual (`None`).
+    fn footnote_peek_key(
+        &mut self,
+        key: &ratatui::crossterm::event::KeyEvent,
+    ) -> Option<EventState> {
+        use ratatui::crossterm::event::KeyCode;
+        let peek = self.footnote_peek.as_mut()?;
+        match key.code {
+            KeyCode::Esc => {
+                self.footnote_peek = None;
+                Some(EventState::Consumed)
+            }
+            KeyCode::PageDown | KeyCode::PageUp => {
+                peek.page(key.code == KeyCode::PageDown);
+                Some(EventState::Consumed)
+            }
+            _ => {
+                self.footnote_peek = None;
+                None
+            }
+        }
+    }
+
+    /// A mouse event while the peek is open. A left press on the action
+    /// row jumps, on a link or a tag in the body follows it, and anywhere
+    /// else inside does nothing; each is consumed. A press outside or a
+    /// wheel scroll closes the peek and goes on as usual (`None`).
+    fn footnote_peek_mouse(
+        &mut self,
+        mouse: &ratatui::crossterm::event::MouseEvent,
+        tx: &AppTx,
+    ) -> Option<EventState> {
+        use footnote_peek::PeekPress;
+        let peek = self.footnote_peek.as_ref()?;
+        match mouse.kind {
+            MouseEventKind::ScrollUp
+            | MouseEventKind::ScrollDown
+            | MouseEventKind::ScrollLeft
+            | MouseEventKind::ScrollRight => {
+                self.footnote_peek = None;
+                None
+            }
+            MouseEventKind::Down(button) => match peek.press_at(mouse.column, mouse.row) {
+                PeekPress::Outside => {
+                    self.footnote_peek = None;
+                    None
+                }
+                press => {
+                    self.footnote_peek_press = Some((mouse.column, mouse.row));
+                    self.footnote_peek_inside(press, button, tx)
+                }
+            },
+            _ if peek
+                .rect()
+                .contains(ratatui::layout::Position::new(mouse.column, mouse.row)) =>
+            {
+                Some(EventState::Consumed)
+            }
+            _ => None,
+        }
+    }
+
+    /// A press inside the peek: the action row jumps, a link or a tag in
+    /// the body follows, anything else does nothing. Always consumed.
+    fn footnote_peek_inside(
+        &mut self,
+        press: footnote_peek::PeekPress,
+        button: MouseButton,
+        tx: &AppTx,
+    ) -> Option<EventState> {
+        use footnote_peek::PeekPress;
+        match press {
+            PeekPress::GoToDefinition if button == MouseButton::Left => {
+                self.footnote_peek_jump();
+                Some(EventState::Consumed)
+            }
+            PeekPress::Follow(target) if button == MouseButton::Left => {
+                self.footnote_peek = None;
+                self.forget_footnote_trail();
+                let message = match target {
+                    FollowTarget::Link { target, kind } => AppMessage::FollowLink { target, kind },
+                    FollowTarget::Label(name) => AppMessage::FollowLabel(name),
+                    _ => return Some(EventState::Consumed),
+                };
+                tx.send(message).ok();
+                Some(EventState::Consumed)
+            }
+            _ => Some(EventState::Consumed),
+        }
+    }
+
+    /// Close the peek when the note changed under it or the cursor left
+    /// its marker.
+    fn settle_footnote_peek(&mut self) {
+        let Some(peek) = self.footnote_peek.as_ref() else {
+            return;
+        };
+        let stale = peek.revision() != self.session().revs.current();
+        let (row, col) = peek.marker();
+        let on_marker = matches!(
+            self.follow_target_at_cursor(),
+            Some(FollowTarget::FootnoteMarker { row: r, col: c, .. }) if (r, c) == (row, col)
+        );
+        if stale || !on_marker {
+            self.footnote_peek = None;
+        }
     }
 
     /// Hand the host's wake-up to the component: the background full-parse
@@ -1074,6 +1260,14 @@ fn event_state(handled: Handled) -> EventState {
 /// rows, so cost is bounded by the visible area regardless of note size.
 impl Component for TextEditorComponent {
     fn handle_input(&mut self, event: &InputEvent, tx: &AppTx) -> EventState {
+        // The record holds until the next key or press: the release and
+        // moves between the two presses of a double-click keep it.
+        if !matches!(
+            event,
+            InputEvent::Mouse(m) if !matches!(m.kind, MouseEventKind::Down(_))
+        ) {
+            self.footnote_peek_press = None;
+        }
         self.maybe_recover_from_dead_nvim();
         self.ensure_notifier(tx);
 
@@ -1084,6 +1278,9 @@ impl Component for TextEditorComponent {
                 // (`field_key_input`, in `dispatch_to_find_bar`); the popup and
                 // nvim stages keep the raw event: they speak crossterm.
                 let input = crate::keys::crossterm_input::key_input(key);
+                if let Some(state) = self.footnote_peek_key(key) {
+                    return state;
+                }
                 // Cheap popup-open probe first. The snapshot is now a
                 // Cow-borrowed view of the textarea's lines (zero
                 // allocation on the Textarea path — perf #8), so
@@ -1174,6 +1371,9 @@ impl Component for TextEditorComponent {
                 event_state(handled)
             }
             InputEvent::Mouse(mouse) => {
+                if let Some(state) = self.footnote_peek_mouse(mouse, tx) {
+                    return state;
+                }
                 // An open popup gets first crack: a click on a suggestion
                 // accepts it — the same edit Tab/Enter make — and the wheel
                 // over it moves the highlight instead of the buffer.
@@ -1412,6 +1612,15 @@ impl Component for TextEditorComponent {
                 None => ac.clear_rows_rect(),
             }
         }
+
+        // The footnote peek, over the editor and the popup.
+        self.settle_footnote_peek();
+        if let Some(peek) = self.footnote_peek.as_mut() {
+            match live_anchor {
+                Some(anchor) => peek.render(f, anchor, editor_rect, theme),
+                None => peek.hide(),
+            }
+        }
     }
 
     fn hint_shortcuts(&self) -> Vec<(String, String)> {
@@ -1460,6 +1669,22 @@ impl Component for TextEditorComponent {
                     .first_combo_for(&ActionShortcuts::FollowLink)
                 {
                     hints.push((k, "browse tag".to_string()));
+                }
+            }
+            Some(FollowTarget::FootnoteMarker { .. }) => {
+                if let Some(k) = self
+                    .key_bindings
+                    .first_combo_for(&ActionShortcuts::FollowLink)
+                {
+                    hints.push((k, "peek footnote".to_string()));
+                }
+            }
+            Some(FollowTarget::FootnoteDefinition { .. }) => {
+                if let Some(k) = self
+                    .key_bindings
+                    .first_combo_for(&ActionShortcuts::FollowLink)
+                {
+                    hints.push((k, "go to reference".to_string()));
                 }
             }
             None => {}

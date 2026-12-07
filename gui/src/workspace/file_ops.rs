@@ -563,7 +563,7 @@ impl Workspace {
         // A note menu or a Link menu on the old path would act on a stale
         // one.
         self.forget_note_menu_under(from, cx);
-        self.forget_link_menu_under(from, cx);
+        self.forget_transient_overlays_under(from, cx);
         let mut reads = Vec::new();
         for group in self.group_ids() {
             let Some(host) = self.host_in_mut(group) else {
@@ -590,7 +590,7 @@ impl Workspace {
     /// says so in the editor Panel.
     pub(crate) fn note_deleted(&mut self, path: &VaultPath, cx: &mut Context<Self>) -> bool {
         self.forget_note_menu_under(path, cx);
-        self.forget_link_menu_under(path, cx);
+        self.forget_transient_overlays_under(path, cx);
         self.empty_groups_where(|note| note.is_at_or_below(path), cx)
     }
 

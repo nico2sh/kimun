@@ -9,6 +9,7 @@ pub mod display;
 pub mod editor;
 pub mod find_bar;
 pub mod find_replace;
+pub mod footnote;
 pub mod frame;
 pub mod frontmatter_reveal;
 pub mod handled;

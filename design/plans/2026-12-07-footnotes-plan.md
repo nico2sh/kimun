@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust, `kimun_core`, and `kimun-notes`, which is the `tui` crate with the shared logic layer. Also ratatui for the terminal app, GPUI with gpui-kit for the desktop app, and pulldown-cmark 0.13 with its options unchanged.
 
-**Spec:** `design/specs/2026-12-07-footnotes-design.md`, with its amendment of 2026-12-07. ADR: `design/adr/0074-footnotes-render-in-the-editor-with-a-peek.md`. Glossary: Footnote, Footnote peek, Follow target in `CONTEXT.md`.
+**Spec:** `design/specs/2026-12-07-footnotes-design.md`, with its amendment of 2026-12-07. ADR: `design/adr/0075-footnotes-render-in-the-editor-with-a-peek.md`. Glossary: Footnote, Footnote peek, Follow target in `CONTEXT.md`.
 
 ## Global Constraints
 
@@ -177,7 +177,7 @@ Run: `rtk proxy cargo test -p kimun-core footnotes`. Expected: all pass. Then ru
 **Interfaces:**
 - Consumes: `footnote_marker_spans`, `footnote_definition_span` from Task 1.
 - Produces:
-  - `ElementKind::FootnoteMarker` and `ElementKind::FootnoteLabel`.
+  - `ElementKind::FootnoteMarker` and `ElementKind::FootnoteDefinition`.
   - `pub(crate) fn detect_footnotes(line: &str, in_code_block: bool, content_vis: &mut [bool], elements: &mut Vec<Element>)` in `detect.rs`.
 
 Rules for `detect_footnotes`:
@@ -206,7 +206,7 @@ fn a_marker_shows_only_its_label() {
 fn a_definition_label_hides_brackets_and_colon() {
     let line = "[^woz]: Wozniak, *Supermemo*";
     let p = ParsedLine::parse(line);
-    assert!(p.elements.iter().any(|e| e.kind == ElementKind::FootnoteLabel && e.end_char == 7));
+    assert!(p.elements.iter().any(|e| e.kind == ElementKind::FootnoteDefinition && e.end_char == 7));
     assert!(p.elements.iter().any(|e| e.kind == ElementKind::Italic));
     assert!(!p.content_vis[0] && !p.content_vis[1] && !p.content_vis[5] && !p.content_vis[6]);
 }
@@ -223,7 +223,7 @@ fn a_one_word_definition_still_draws_and_its_marker_is_no_link() {
 fn footnotes_in_code_stay_plain() {
     let buf = ParsedBuffer::parse_lines(&["`[^a]`".into(), "```".into(), "[^b]: x".into(), "```".into()]);
     for line in &buf.lines {
-        assert!(line.elements.iter().all(|e| !matches!(e.kind, ElementKind::FootnoteMarker | ElementKind::FootnoteLabel)));
+        assert!(line.elements.iter().all(|e| !matches!(e.kind, ElementKind::FootnoteMarker | ElementKind::FootnoteDefinition)));
     }
 }
 ```
@@ -251,14 +251,14 @@ This task answers the spec's open question on far rows. The parse result never h
 - Test: `tui/src/logic/editor/display.rs` tests
 
 **Interfaces:**
-- Consumes: `ElementKind::FootnoteMarker`, `ElementKind::FootnoteLabel`, `footnote_label_key`.
+- Consumes: `ElementKind::FootnoteMarker`, `ElementKind::FootnoteDefinition`, `footnote_label_key`.
 - Produces:
   - `OverlayKind::BrokenFootnote`, first in stacking order (index 0). Shift the other indexes and update `ALL`.
   - `EditorDisplay::footnote_defined(&self, key: &str) -> bool`.
   - `EditorDisplay::set_footnote_keys(&mut self, keys: Option<std::collections::BTreeSet<String>>)`. `Some` replaces the display's own set. The facet view uses it in Task 8. `None` returns to the own set.
 
 Rules:
-- The display rebuilds its own set after every parse or splice in `update_sized`, and in `install_full_parse`. It walks the `FootnoteLabel` elements of all rows, skips front matter rows, and keys each label with `footnote_label_key`.
+- The display rebuilds its own set after every parse or splice in `update_sized`, and in `install_full_parse`. It walks the `FootnoteDefinition` elements of all rows, skips front matter rows, and keys each label with `footnote_label_key`.
 - While the parse state is the placeholder, `footnote_defined` answers true, so nothing turns red before the real parse lands.
 - In `derive_content_overlays`, a `FootnoteMarker` whose key is not defined gets `BrokenFootnote` over the whole element, with the same skips as `FollowTarget`: not under the caret, not on a force-raw row, not on a row revealed whole. Both footnote kinds also get the `FollowTarget` overlay.
 - The terminal app paints `BrokenFootnote` as fg `theme.red`. The desktop app paints it as fg `error(theme)`.

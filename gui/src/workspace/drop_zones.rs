@@ -423,7 +423,7 @@ impl Workspace {
         this.update(cx, |this, cx| {
             this.drag = Some(live);
             this.forget_note_menu(cx);
-            this.forget_link_menu(cx);
+            this.forget_transient_overlays(cx);
             cx.notify();
         })
         .ok();

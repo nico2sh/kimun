@@ -17,6 +17,7 @@ use crate::logic::editor::markdown::{
 use crate::logic::editor::overlay::{Overlay, OverlayKind};
 use crate::logic::editor::rope_buffer::RopeBuffer;
 use crate::ropetext::{Column, Layout, Metrics, RowHints, Viewport, motion};
+use std::collections::BTreeSet;
 use std::ops::Range;
 
 /// Terminal cursor shape the editor requests while focused.
@@ -242,6 +243,22 @@ pub struct EditorDisplay {
     overlays: Vec<Overlay>,
     /// Vault-search **needles** to emphasise, lower-cased.
     needles: Vec<String>,
+    /// The **footnote** label keys that have a definition in this buffer,
+    /// outside the frontmatter. Rebuilt after every parse change, so a
+    /// marker far from an edit turns broken or back on the next frame with
+    /// no re-parse of its row.
+    ///
+    /// It mirrors `Footnotes::defined_keys` from core, which the follow and
+    /// the peek use, but it reads the editor parse to avoid a rescan of the
+    /// whole note per keystroke. The two agree except in an HTML block:
+    /// core counts HTML as code and the editor parser does not. So a
+    /// definition inside `<div>` colours its marker as defined while the
+    /// peek finds no definition, and a marker inside `<div>` can draw red
+    /// with no follow.
+    footnote_keys: BTreeSet<String>,
+    /// Keys set from outside, in place of `footnote_keys`: a facet chunk
+    /// shows part of a note, but its markers pair with the whole note.
+    footnote_keys_override: Option<BTreeSet<String>>,
     /// Set when the next update follows an edit that touched rows the cursor
     /// does not identify — a **replace all**, not a keystroke. Consumed by the
     /// next `update`, which then skips `compute_damage_range`'s cursor fast
@@ -430,6 +447,8 @@ impl EditorDisplay {
             rendered_cache: Vec::new(),
             overlays: Vec::new(),
             needles: Vec::new(),
+            footnote_keys: BTreeSet::new(),
+            footnote_keys_override: None,
             bulk_edit_pending: false,
             last_parse_was_incremental: false,
             last_splice_path: None,
@@ -489,6 +508,9 @@ impl EditorDisplay {
         self.fence_ranges = crate::logic::editor::parse_incremental::fence_ranges_from_kinds(
             &self.parse_state.buf().kinds,
         );
+        let text = std::mem::take(&mut self.text_snapshot);
+        self.rebuild_footnote_keys(&text);
+        self.text_snapshot = text;
         // Force Gate 2 full rebuild on the next update: the
         // placeholder's all-Plain kinds produced different fence
         // ranges and rendered masks than the real parse will.
@@ -646,7 +668,9 @@ impl EditorDisplay {
             // Follow targets: the whole link element, so emphasis inside a
             // link label (`[**a**](u)`, whose innermost role is Bold) is
             // still the link. Skipped for the element under the caret and
-            // for a row revealed in full, which draw raw source.
+            // for a row revealed in full, which draw raw source. A
+            // frontmatter row is force-raw too, so a `[^x]` in a property
+            // is plain text (spec rule 7).
             if self.is_force_raw(row) {
                 continue;
             }
@@ -657,6 +681,17 @@ impl EditorDisplay {
             if reveal::row_reveals_whole(line, parsed, caret, false) {
                 continue;
             }
+            // The core scanner gives each marker its key, so the editor
+            // repeats no footnote syntax.
+            let markers = if parsed
+                .elements
+                .iter()
+                .any(|e| e.kind == ElementKind::FootnoteMarker)
+            {
+                kimun_core::note::scan::footnote_marker_spans(line)
+            } else {
+                Vec::new()
+            };
             for e in &parsed.elements {
                 let target = matches!(
                     e.kind,
@@ -664,18 +699,84 @@ impl EditorDisplay {
                         | ElementKind::WikiLink
                         | ElementKind::Image
                         | ElementKind::Label
+                        | ElementKind::FootnoteMarker
+                        | ElementKind::FootnoteDefinition
                 );
                 let edited = caret.is_some_and(|c| e.start_char <= c && c < e.end_char);
-                if target && !edited && e.start_char < e.end_char {
+                if !target || edited || e.start_char >= e.end_char {
+                    continue;
+                }
+                self.overlays.push(Overlay::new(
+                    row,
+                    e.start_char,
+                    e.end_char,
+                    OverlayKind::FollowTarget,
+                ));
+                let broken = e.kind == ElementKind::FootnoteMarker
+                    && markers
+                        .iter()
+                        .find(|m| m.start == e.start_char)
+                        .is_some_and(|m| !self.footnote_defined(&m.key));
+                if broken {
                     self.overlays.push(Overlay::new(
                         row,
                         e.start_char,
                         e.end_char,
-                        OverlayKind::FollowTarget,
+                        OverlayKind::BrokenFootnote,
                     ));
                 }
             }
         }
+    }
+
+    /// Whether a **footnote** marker with label key `key` has a definition.
+    /// True while the parse is a placeholder, so no marker turns red before
+    /// the real parse lands.
+    pub fn footnote_defined(&self, key: &str) -> bool {
+        if let Some(keys) = &self.footnote_keys_override {
+            return keys.contains(key);
+        }
+        self.parse_state.is_placeholder() || self.footnote_keys.contains(key)
+    }
+
+    /// Decide footnote definedness from `keys` in place of this buffer's own
+    /// definitions, or return to them with `None`. A facet chunk passes the
+    /// keys of the whole note. Sticky across frames.
+    pub fn set_footnote_keys(&mut self, keys: Option<BTreeSet<String>>) {
+        self.footnote_keys_override = keys;
+    }
+
+    /// Whether [`Self::set_footnote_keys`] set keys from outside.
+    pub fn footnote_keys_overridden(&self) -> bool {
+        self.footnote_keys_override.is_some()
+    }
+
+    /// Rebuild `footnote_keys` from the definition labels of every row of
+    /// `text` outside the frontmatter. `text` is the text the parse state
+    /// was built from.
+    fn rebuild_footnote_keys(&mut self, text: &crate::ropetext::Text) {
+        let frontmatter = self.frontmatter.as_ref().map(|f| f.lines.clone());
+        let mut keys = BTreeSet::new();
+        for (row, parsed) in self.parse_state.buf().lines.iter().enumerate() {
+            if frontmatter.as_ref().is_some_and(|f| f.contains(&row)) {
+                continue;
+            }
+            if !parsed
+                .elements
+                .iter()
+                .any(|e| e.kind == ElementKind::FootnoteDefinition)
+            {
+                continue;
+            }
+            let Some(span) = text
+                .line(row)
+                .and_then(|line| kimun_core::note::scan::footnote_definition_span(&line))
+            else {
+                continue;
+            };
+            keys.insert(span.key);
+        }
+        self.footnote_keys = keys;
     }
 
     /// Vault-search **needles** to emphasise. Sticky across frames, unlike
@@ -1161,6 +1262,7 @@ impl EditorDisplay {
                 box_width,
                 keys,
             });
+            self.rebuild_footnote_keys(text);
             // Incremental update of `lines_snapshot` mirrors the parse
             // path: on the splice path only the rows in `range` can
             // have changed (try_incremental_parse already bails when
@@ -2772,6 +2874,77 @@ pub(crate) mod tests {
             .filter(|r| r.overlays.contains(kind))
             .map(|r| r.text.clone())
             .collect()
+    }
+
+    fn rows(text: &[&str]) -> Vec<String> {
+        text.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_marker_turns_red_when_its_definition_goes_and_back_when_it_returns() {
+        let mut lines = rows(&["a [^x] b", "", "[^x]: def"]);
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (2, 9), (60, 24), 1, None);
+        assert!(marked(&v, 0, OverlayKind::BrokenFootnote).is_empty());
+        assert_eq!(marked(&v, 0, OverlayKind::FollowTarget), vec!["x"]);
+
+        lines[2].clear();
+        update_view(&mut v, &lines, (2, 0), (60, 24), 2, None);
+        assert!(v.last_parse_was_incremental, "row 0 is not re-parsed");
+        assert_eq!(marked(&v, 0, OverlayKind::BrokenFootnote), vec!["x"]);
+
+        lines[2] = "[^x]: def".to_string();
+        update_view(&mut v, &lines, (2, 9), (60, 24), 3, None);
+        assert!(v.last_parse_was_incremental, "row 0 is not re-parsed");
+        assert!(marked(&v, 0, OverlayKind::BrokenFootnote).is_empty());
+    }
+
+    #[test]
+    fn a_label_in_another_case_is_defined() {
+        let lines = rows(&["a [^X  Y] b", "", "[^x y]: def"]);
+        let v = make_view_for_lines(&lines, (2, 0), 60);
+        assert!(marked(&v, 0, OverlayKind::BrokenFootnote).is_empty());
+    }
+
+    #[test]
+    fn a_marker_under_the_caret_is_not_marked_broken() {
+        let lines = rows(&["a [^x] b"]);
+        let v = make_view_for_lines(&lines, (0, 3), 60);
+        assert!(marked(&v, 0, OverlayKind::BrokenFootnote).is_empty());
+    }
+
+    #[test]
+    fn a_marker_in_the_frontmatter_is_plain_text() {
+        let lines = rows(&["---", "k: [^x]", "---", "body"]);
+        let v = make_view_for_lines(&lines, (3, 0), 60);
+        assert!(v.overlays.iter().all(|o| o.row != 1), "{:?}", v.overlays);
+    }
+
+    #[test]
+    fn no_marker_is_broken_before_the_full_parse_lands() {
+        let mut lines = rows(&["a [^x] b"]);
+        lines.extend((0..1000).map(|i| format!("p {i}")));
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (5, 0), (60, 24), 1, None);
+        assert!(v.parse_state.is_placeholder());
+        assert!(marked(&v, 0, OverlayKind::BrokenFootnote).is_empty());
+
+        v.install_full_parse(1, ParsedBuffer::parse_lines(&lines));
+        update_view(&mut v, &lines, (5, 0), (60, 24), 1, None);
+        assert_eq!(marked(&v, 0, OverlayKind::BrokenFootnote), vec!["x"]);
+    }
+
+    #[test]
+    fn the_facet_override_decides_definedness() {
+        let lines = rows(&["a [^x] b"]);
+        let mut v = EditorDisplay::new();
+        v.set_footnote_keys(Some(["x".to_string()].into()));
+        update_view(&mut v, &lines, (0, 0), (60, 24), 1, None);
+        assert!(marked(&v, 0, OverlayKind::BrokenFootnote).is_empty());
+
+        v.set_footnote_keys(Some(BTreeSet::new()));
+        update_view(&mut v, &lines, (0, 0), (60, 24), 1, None);
+        assert_eq!(marked(&v, 0, OverlayKind::BrokenFootnote), vec!["x"]);
     }
 
     #[test]

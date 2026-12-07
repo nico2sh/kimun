@@ -199,6 +199,13 @@ impl Workspace {
         cx.notify();
     }
 
+    /// The group that shows `view`.
+    fn group_of_facet(&self, view: &Entity<FacetView>) -> Option<GroupId> {
+        self.group_ids()
+            .into_iter()
+            .find(|g| self.state(*g).and_then(|s| s.facet.as_ref()) == Some(view))
+    }
+
     /// What a facet view asks of its group.
     pub(super) fn on_facet_event(
         &mut self,
@@ -223,36 +230,50 @@ impl Workspace {
                 target: FollowTarget::Label(name),
                 ..
             } => self.follow_label(name, cx),
+            // The view turns a footnote follow into a peek or an open.
+            FacetEvent::Follow {
+                target:
+                    FollowTarget::FootnoteMarker { .. } | FollowTarget::FootnoteDefinition { .. },
+                ..
+            } => {}
+            // A click on a footnote marker in a piece: the peek, for the
+            // group that shows the view.
+            FacetEvent::FootnotePeek(peek) => {
+                if let Some(group) = self.group_of_facet(&view) {
+                    self.open_facet_peek(group, peek.clone(), cx);
+                }
+            }
             // A right-click on a link in a piece: the Link menu, from the
             // piece's own note, for the group that shows the view.
             FacetEvent::LinkMenu { from, at, target } => {
-                let group = self
-                    .group_ids()
-                    .into_iter()
-                    .find(|g| self.state(*g).and_then(|s| s.facet.as_ref()) == Some(&view));
+                let group = self.group_of_facet(&view);
                 if let Some(group) = group {
                     let pick = LinkMenuPick {
                         group,
+                        at: *at,
                         from: from.clone(),
                         target: target.clone(),
                         facet: true,
                     };
-                    let at = *at;
                     self.with_window(cx, move |workspace, window, cx| {
-                        workspace.open_link_menu(pick, at, window, cx);
+                        workspace.open_link_menu(pick, window, cx);
                     });
                 }
             }
             FacetEvent::ToggleTask { note, line, seen } => {
                 self.toggle_facet_task(note.clone(), *line, seen.clone(), cx)
             }
-            FacetEvent::PicksChanged => self.facet_picks_changed(cx),
+            FacetEvent::PicksChanged => {
+                // The piece the peek hung from may be gone.
+                let group = self.group_of_facet(&view);
+                if let Some(group) = group {
+                    self.close_footnote_peek_of(group, cx);
+                }
+                self.facet_picks_changed(cx)
+            }
             // A single-note view never emits it.
             FacetEvent::Refresh => {
-                let group = self
-                    .group_ids()
-                    .into_iter()
-                    .find(|g| self.state(*g).and_then(|s| s.facet.as_ref()) == Some(&view));
+                let group = self.group_of_facet(&view);
                 if let Some(group) = group {
                     self.refresh_collection(group, cx);
                 }

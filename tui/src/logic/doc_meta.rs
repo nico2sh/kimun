@@ -288,6 +288,14 @@ impl DocMeta {
                 self.link_meta = None;
                 Some(format!("→ #{name} · tag query"))
             }
+            Some(FollowTarget::FootnoteMarker { label, .. }) => {
+                self.link_meta = None;
+                Some(format!("→ [^{label}] · footnote"))
+            }
+            Some(FollowTarget::FootnoteDefinition { label, .. }) => {
+                self.link_meta = None;
+                Some(format!("→ [^{label}] · back to reference"))
+            }
             None => {
                 self.link_meta = None;
                 None
@@ -407,6 +415,32 @@ mod tests {
             &current,
         );
         assert_eq!(dm.git_label().as_deref(), Some("git ✓"));
+    }
+
+    #[tokio::test]
+    async fn footer_hint_names_a_footnote() {
+        let (mut dm, _dir) = meta().await;
+        let current = note("/a.md");
+        let marker = FollowTarget::FootnoteMarker {
+            label: "Woz".into(),
+            row: 0,
+            col: 2,
+            defined: true,
+        };
+        assert_eq!(
+            dm.link_segment(Some(&marker), &current, None).as_deref(),
+            Some("→ [^Woz] · footnote")
+        );
+        let definition = FollowTarget::FootnoteDefinition {
+            label: "woz".into(),
+            row: 2,
+            col: 0,
+        };
+        assert_eq!(
+            dm.link_segment(Some(&definition), &current, None)
+                .as_deref(),
+            Some("→ [^woz] · back to reference")
+        );
     }
 
     #[tokio::test]

@@ -25,6 +25,7 @@ use std::ops::{Deref, DerefMut};
 fn overlay_style(kind: OverlayKind, theme: &Theme, style: Style) -> Style {
     use ratatui::style::Modifier;
     match kind {
+        OverlayKind::BrokenFootnote => style.fg(theme.red.to_ratatui()),
         OverlayKind::TaskBox => style.fg(theme.accent.to_ratatui()),
         OverlayKind::TaskDone => style.add_modifier(Modifier::DIM | Modifier::CROSSED_OUT),
         OverlayKind::Needle | OverlayKind::Match => style

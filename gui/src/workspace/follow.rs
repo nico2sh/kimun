@@ -55,6 +55,12 @@ impl Workspace {
     /// nothing there is followable. On the attachment view, open the
     /// attachment externally (there is no caret).
     pub(crate) fn follow_at_cursor(&mut self, cx: &mut Context<Self>) -> bool {
+        // With the footnote peek open here (in the editor or in a facet
+        // view), the chord jumps to its definition.
+        let group = self.layout.active_group();
+        if self.footnote_peek_in(group) {
+            return self.footnote_peek_jump(cx);
+        }
         if self.active_state().attachment.is_some() {
             self.open_attachment_externally(cx);
             return true;
@@ -73,8 +79,21 @@ impl Workspace {
         }
         let target = editor.editor.follow_target_at_cursor();
         match target {
-            Some(FollowTarget::Link { target, kind }) => self.follow_link(target, kind, cx),
-            Some(FollowTarget::Label(name)) => self.follow_label(&name, cx),
+            Some(target @ (FollowTarget::Link { .. } | FollowTarget::Label(_))) => {
+                // A follow away from the note forgets the footnote jump back.
+                self.active_state()
+                    .editor
+                    .clone()
+                    .update(cx, |view, _| view.editor.forget_footnote_trail());
+                match target {
+                    FollowTarget::Link { target, kind } => self.follow_link(target, kind, cx),
+                    FollowTarget::Label(name) => self.follow_label(&name, cx),
+                    _ => {}
+                }
+            }
+            // A marker opens the peek at the caret; a definition label
+            // jumps back to its marker.
+            Some(target) => return self.follow_footnote_in_editor(group, target, None, cx),
             None => return false,
         }
         true

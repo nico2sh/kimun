@@ -700,6 +700,33 @@ mod tests {
     }
 
     #[test]
+    fn a_marker_reveals_raw_under_the_cursor() {
+        let revealed = runs("see [^woz] x", Some(6), false, 40);
+        assert!(joined(&revealed).contains("[^woz]"), "{revealed:?}");
+        let rs = runs("see [^woz] x", None, false, 40);
+        assert_eq!(joined(&rs), "see woz x");
+        assert!(
+            rs.iter()
+                .any(|r| r.role == Role::Element(ElementKind::FootnoteMarker) && r.text == "woz"),
+            "{rs:?}"
+        );
+    }
+
+    #[test]
+    fn a_definition_label_reveals_raw_under_the_cursor() {
+        let revealed = runs("[^woz]: def x", Some(3), false, 40);
+        assert!(joined(&revealed).contains("[^woz]:"), "{revealed:?}");
+        let rs = runs("[^woz]: def x", None, false, 40);
+        assert_eq!(joined(&rs), "woz def x");
+        assert!(
+            rs.iter().any(
+                |r| r.role == Role::Element(ElementKind::FootnoteDefinition) && r.text == "woz"
+            ),
+            "{rs:?}"
+        );
+    }
+
+    #[test]
     fn heading_marker_is_a_sigil_role() {
         let rs = runs("# Title", None, false, 40);
         assert!(
@@ -729,6 +756,8 @@ mod tests {
             Blockquote,
             WikiLink,
             Label,
+            FootnoteMarker,
+            FootnoteDefinition,
         ];
         let mut seen = std::collections::HashSet::new();
         assert!(seen.insert(Role::for_style(None, false)));
@@ -744,7 +773,7 @@ mod tests {
                 assert_eq!(plain, sig, "{k:?} ignores the sigil flag");
             }
         }
-        assert_eq!(seen.len(), 2 + 12 + 3);
+        assert_eq!(seen.len(), 2 + 14 + 3);
     }
 
     // ---- overlay / code-box passes -------------------------------------
