@@ -10,6 +10,8 @@
 //! rather than an in-app binary swap.
 //! User-owned config (`update_check`) lives in `config.toml`; machine-managed
 //! state (throttle, last-known version, dismissals) lives in `update_state.toml`.
+//! The desktop app's dismissal of a terminal app mismatch lives apart, in
+//! `terminal_app_state.toml` (see [`TerminalAppState`] for why).
 
 mod apply;
 mod channel;
@@ -19,12 +21,14 @@ mod platform;
 mod provider;
 mod state;
 mod terminal_app;
+mod terminal_app_state;
 
 pub use channel::InstallChannel;
 pub use platform::{Product, bundle_asset_name};
 pub use provider::{LatestRelease, ReleaseProvider};
 pub use state::UpdateState;
 pub use terminal_app::{TerminalApp, detect_terminal_app};
+pub use terminal_app_state::{TerminalAppState, VersionPair};
 
 /// The active release backend. **Single switch point** for *where* releases are
 /// fetched from: implement [`ReleaseProvider`] elsewhere and return it here.

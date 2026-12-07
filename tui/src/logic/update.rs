@@ -128,21 +128,93 @@ pub use crate::update::TerminalApp;
 /// What the row says while the lookup runs.
 pub const TERMINAL_APP_CHECKING_TEXT: &str = "Terminal app: checking…";
 
-/// The row's text. The `kimun update` hint appears only when the terminal app
-/// is older than the desktop app (`desktop`): for a newer one the command
-/// would do nothing for the desktop app. Versions that cannot be compared
-/// (a pre-release, garbage) give no hint, like the update check.
+/// The row's text. When the terminal app is older than the desktop app
+/// (`desktop`), the hint is `kimun update`. When it is newer, the hint is the
+/// desktop app's own `Check now`, because `kimun update` would do nothing for
+/// the desktop app. Versions that cannot be compared (a pre-release, garbage)
+/// give no hint, like the update check. The direction comes from
+/// [`terminal_app_mismatch`], so the row and the launch warning always agree.
 pub fn terminal_app_text(app: &TerminalApp, desktop: &str) -> String {
     match app {
         TerminalApp::NotInstalled => "Terminal app: not installed".to_string(),
-        TerminalApp::Installed { version } if update::is_newer(desktop, version) => format!(
-            "Terminal app: {version} (this app is {desktop}). Run `kimun update` to update it."
-        ),
-        TerminalApp::Installed { version } => format!("Terminal app: {version}"),
+        TerminalApp::Installed { version } => match terminal_app_mismatch(app, desktop) {
+            Some(m) if m.terminal_is_older => format!(
+                "Terminal app: {version} (this app is {desktop}). Run `kimun update` to update it."
+            ),
+            Some(_) => format!(
+                "Terminal app: {version} (this app is {desktop}). Check for updates with Check now."
+            ),
+            None => format!("Terminal app: {version}"),
+        },
         TerminalApp::VersionUnknown { path } => {
             format!("Terminal app: found at {path}, version unknown")
         }
     }
+}
+
+// ---- The terminal app mismatch ---------------------------------------------
+
+pub use crate::update::VersionPair;
+
+/// The installed terminal app reports another version than the desktop app.
+/// Two versions can break the notes index: an older app can rebuild an index
+/// that a newer one wrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalAppMismatch {
+    /// The two versions, as a dismissal stores them.
+    pub pair: VersionPair,
+    /// Whether the terminal app is the older of the two.
+    pub terminal_is_older: bool,
+}
+
+/// The mismatch between `app` and the desktop app's version `desktop`, if
+/// any. Only an installed terminal app whose version and `desktop` both parse
+/// as plain `X.Y.Z` can mismatch: a missing app, an unknown version or a
+/// pre-release is no mismatch, so a correct install never warns. Any
+/// difference counts, the patch number included.
+pub fn terminal_app_mismatch(app: &TerminalApp, desktop: &str) -> Option<TerminalAppMismatch> {
+    let TerminalApp::Installed { version } = app else {
+        return None;
+    };
+    let terminal = update::parse_version(version)?;
+    let ours = update::parse_version(desktop)?;
+    (terminal != ours).then(|| TerminalAppMismatch {
+        pair: VersionPair {
+            desktop: desktop.to_string(),
+            terminal: version.clone(),
+        },
+        terminal_is_older: terminal < ours,
+    })
+}
+
+impl TerminalAppMismatch {
+    /// Whether the user chose not to be warned for this exact pair. Any change
+    /// of either version brings the warning back.
+    pub fn is_dismissed(&self, dismissed: Option<&VersionPair>) -> bool {
+        dismissed == Some(&self.pair)
+    }
+}
+
+/// The launch warning: the cause, then the fix for the direction.
+pub fn mismatch_text(m: &TerminalAppMismatch) -> String {
+    let VersionPair { desktop, terminal } = &m.pair;
+    let fix = if m.terminal_is_older {
+        "Run `kimun update` in a terminal."
+    } else {
+        "Check for updates in Preferences > Display."
+    };
+    format!(
+        "The terminal app is {terminal}, but this app is {desktop}. Different versions can \
+         break the notes index. {fix}"
+    )
+}
+
+/// The warning's action: store the pair and stop warning for it.
+pub const MISMATCH_DISMISS_LABEL: &str = "Do not warn for these versions";
+
+/// Storing the dismissed pair failed.
+pub fn save_choice_failed_text(reason: &str) -> String {
+    format!("Cannot save the choice: {reason}")
 }
 
 /// What a manual check says while it runs.
@@ -1243,11 +1315,11 @@ mod tests {
     }
 
     #[test]
-    fn a_newer_terminal_app_has_no_hint() {
-        // `kimun update` would do nothing for the desktop app.
+    fn a_newer_terminal_app_gets_the_check_now_hint() {
+        // `kimun update` would do nothing for the desktop app: point at its own update.
         assert_eq!(
             terminal_app_text(&installed("0.26.0"), "0.25.3"),
-            "Terminal app: 0.26.0"
+            "Terminal app: 0.26.0 (this app is 0.25.3). Check for updates with Check now."
         );
     }
 
@@ -1272,6 +1344,106 @@ mod tests {
         assert_eq!(
             terminal_app_text(&app, "0.25.3"),
             "Terminal app: found at /usr/local/bin/kimun, version unknown"
+        );
+    }
+
+    // ---- The terminal app mismatch -----------------------------------------
+
+    fn pair(desktop: &str, terminal: &str) -> VersionPair {
+        VersionPair {
+            desktop: desktop.into(),
+            terminal: terminal.into(),
+        }
+    }
+
+    #[test]
+    fn an_older_terminal_app_is_a_mismatch() {
+        assert_eq!(
+            terminal_app_mismatch(&installed("0.24.8"), "0.26.0"),
+            Some(TerminalAppMismatch {
+                pair: pair("0.26.0", "0.24.8"),
+                terminal_is_older: true,
+            })
+        );
+    }
+
+    #[test]
+    fn a_newer_terminal_app_is_a_mismatch() {
+        let m = terminal_app_mismatch(&installed("0.27.0"), "0.26.0").unwrap();
+        assert!(!m.terminal_is_older);
+        assert_eq!(m.pair, pair("0.26.0", "0.27.0"));
+    }
+
+    #[test]
+    fn a_patch_difference_is_a_mismatch() {
+        assert!(terminal_app_mismatch(&installed("0.26.1"), "0.26.0").is_some());
+    }
+
+    #[test]
+    fn equal_versions_are_no_mismatch() {
+        assert_eq!(terminal_app_mismatch(&installed("0.26.0"), "0.26.0"), None);
+    }
+
+    #[test]
+    fn unparseable_versions_are_no_mismatch() {
+        assert_eq!(
+            terminal_app_mismatch(&installed("0.24.0-beta.1"), "0.26.0"),
+            None
+        );
+        assert_eq!(
+            terminal_app_mismatch(&installed("0.24.0"), "0.26.0-beta.1"),
+            None
+        );
+        assert_eq!(terminal_app_mismatch(&installed("garbage"), "0.26.0"), None);
+    }
+
+    #[test]
+    fn a_missing_or_unknown_terminal_app_is_no_mismatch() {
+        assert_eq!(
+            terminal_app_mismatch(&TerminalApp::NotInstalled, "0.26.0"),
+            None
+        );
+        let unknown = TerminalApp::VersionUnknown {
+            path: "/usr/local/bin/kimun".into(),
+        };
+        assert_eq!(terminal_app_mismatch(&unknown, "0.26.0"), None);
+    }
+
+    #[test]
+    fn a_dismissal_matches_its_exact_pair() {
+        let m = terminal_app_mismatch(&installed("0.24.8"), "0.26.0").unwrap();
+        assert!(m.is_dismissed(Some(&pair("0.26.0", "0.24.8"))));
+        assert!(!m.is_dismissed(None));
+    }
+
+    #[test]
+    fn a_dismissal_for_another_pair_does_not_match() {
+        let m = terminal_app_mismatch(&installed("0.24.8"), "0.26.0").unwrap();
+        assert!(!m.is_dismissed(Some(&pair("0.26.0", "0.24.9"))));
+        assert!(!m.is_dismissed(Some(&pair("0.25.0", "0.24.8"))));
+    }
+
+    #[test]
+    fn the_warning_words_each_direction() {
+        let older = terminal_app_mismatch(&installed("0.24.8"), "0.26.0").unwrap();
+        assert_eq!(
+            mismatch_text(&older),
+            "The terminal app is 0.24.8, but this app is 0.26.0. Different versions can \
+             break the notes index. Run `kimun update` in a terminal."
+        );
+        let newer = terminal_app_mismatch(&installed("0.27.0"), "0.26.0").unwrap();
+        assert_eq!(
+            mismatch_text(&newer),
+            "The terminal app is 0.27.0, but this app is 0.26.0. Different versions can \
+             break the notes index. Check for updates in Preferences > Display."
+        );
+    }
+
+    #[test]
+    fn a_failed_save_names_the_reason() {
+        assert_eq!(
+            save_choice_failed_text("disk full"),
+            "Cannot save the choice: disk full"
         );
     }
 }

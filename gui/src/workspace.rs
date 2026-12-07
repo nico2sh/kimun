@@ -882,7 +882,10 @@ impl Workspace {
             find: None,
             tags: None,
             _views_events: Vec::new(),
-            terminal_app: terminal_app::TerminalAppHost::new(terminal_app::default_lookup()),
+            terminal_app: terminal_app::TerminalAppHost::new(
+                terminal_app::default_lookup(),
+                terminal_app::default_store(),
+            ),
             caps: Caps::default(),
             following: None,
             opener: follow::system_opener(),
@@ -1166,9 +1169,11 @@ impl Workspace {
             }
             self.ensure_files_listing(cx);
         }
-        // Once per launch, never under the setup assistant (it runs on the
-        // entry that follows the assistant's finish).
+        // Once per launch, never under the setup assistant (they run on the
+        // entry that follows the assistant's finish). Independent checks:
+        // one failing does not stop the other.
         self.check_updates_on_start(cx);
+        self.check_terminal_app_on_start(cx);
         cx.notify();
     }
 
@@ -1438,6 +1443,23 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         self.flash_actionable(text.into(), true, action, cx);
+    }
+
+    /// An error toast with `action`'s button and no timer (the terminal app
+    /// mismatch warning). The kit never hides a toast with an action on its
+    /// own, so this one stays until the user clicks its close button or its
+    /// action. A timer that an earlier timed toast with the same text started
+    /// is dropped, so it does not take this one down. Like every flash, it
+    /// leaves the stack after [`MAX_FLASH_TOASTS`] newer toasts.
+    pub(crate) fn flash_error_until_closed(
+        &mut self,
+        text: impl Into<SharedString>,
+        action: ToastAction,
+        cx: &mut Context<Self>,
+    ) {
+        let text = text.into();
+        self.action_timers.remove(&text);
+        self.show_flash(text, true, Some(action), cx);
     }
 
     fn flash_actionable(
