@@ -480,6 +480,7 @@ pub async fn run(
         allow_actions,
         write_cards,
         kind,
+        after_actions: !prior_results.is_empty(),
     };
     let mut system = system_prompt_for(&parts, limits.reads);
     // A chat turn's prompt stays as it was; a task hears of its budget.

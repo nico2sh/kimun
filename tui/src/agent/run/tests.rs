@@ -3,6 +3,7 @@
 use super::*;
 use crate::agent::catalogue::Catalogue;
 use crate::agent::context::{CheckSummary, IngestSource, LintReport, RuleCount};
+use crate::agent::prompt::LINT_AFTER_ACTIONS;
 use crate::agent::testing::{CANNED_ASK, Script, ScriptedLlm};
 use crate::agent::tools::{READ_TOOL, WRITE_CARD_TOOL};
 use kimun_core::nfs::VaultPath;
@@ -1354,6 +1355,28 @@ fn lint_input<'a>(report: &'a LintReport, allow_actions: bool) -> AskInput<'a> {
         allow_actions,
         kind: AskKind::Lint(report),
         ..input(&[])
+    }
+}
+
+/// A continuation of a lint (with the results of the confirmed group) tells
+/// the model that the report came after the changes. A first run does not.
+#[tokio::test]
+async fn a_lint_continuation_says_that_the_report_follows_the_changes() {
+    let (_d, vault) = vault().await;
+    let report = LintReport::default();
+    let results = [ActionResult {
+        label: "Append to wiki/a".into(),
+        outcome: ActionOutcome::Done,
+    }];
+    for (prior, expected) in [(&[][..], false), (&results[..], true)] {
+        let llm = ScriptedLlm::new(vec![text("The wiki is clean.")]);
+        let input = AskInput {
+            prior_results: prior,
+            ..lint_input(&report, true)
+        };
+        ask_with(&vault, &llm, input).await;
+        let system = &llm.seen_chats()[0].system;
+        assert_eq!(system.contains(LINT_AFTER_ACTIONS), expected, "{system}");
     }
 }
 
