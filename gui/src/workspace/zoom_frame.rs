@@ -8,8 +8,9 @@
 //! `Workspace::motion_frame` asks it twice in each frame. Before the
 //! presence store samples, [`ZoomFrame::before_sample`] says whether the
 //! zoom key snaps alone. After the sample, [`ZoomFrame::after_sample`] gives
-//! this frame's [`ZoomDraw`] and stores it. The render code reads the stored
-//! value and reports the rectangle it drew with [`ZoomFrame::drew`].
+//! this frame's [`ZoomDraw`]. The draw plan (`super::draw_plan`) holds that
+//! value for the render code. The render code reports the rectangle it drew
+//! with [`ZoomFrame::drew`].
 //!
 //! A leaf change in the middle of a motion starts the rectangle from where
 //! it is on screen ([`RectStart::Captured`]). The view in it changes to the
@@ -66,8 +67,6 @@ pub(super) struct ZoomFrame {
     start: RectStart,
     /// The rectangle the render code drew last, for a capture.
     last_drawn: Option<Bounds<Pixels>>,
-    /// This frame's draw.
-    draw: ZoomDraw,
 }
 
 impl ZoomFrame {
@@ -105,7 +104,7 @@ impl ZoomFrame {
     }
 
     /// After the store sampled: this frame's draw, from the model zoom and
-    /// the zoom key's presence. Stores and returns it.
+    /// the zoom key's presence.
     pub(super) fn after_sample(
         &mut self,
         model: Option<Leaf>,
@@ -122,7 +121,7 @@ impl ZoomFrame {
                 .filter(|leaf| (frame > 0.0 || content > 0.0) && visible(*leaf))
                 .map(|leaf| (leaf, false)),
         };
-        let draw = match (model, motion) {
+        match (model, motion) {
             (_, Some((leaf, entering))) => {
                 let leaf_changed = self.leaf.is_some_and(|last| last != leaf);
                 let captured = matches!(self.start, RectStart::Captured { .. });
@@ -151,9 +150,7 @@ impl ZoomFrame {
                 self.rest(None);
                 ZoomDraw::Idle
             }
-        };
-        self.draw = draw;
-        draw
+        }
     }
 
     /// No motion: keep `leaf`, and drop the capture and the drawn
@@ -163,11 +160,6 @@ impl ZoomFrame {
         self.entering = leaf.is_some();
         self.start = RectStart::Cell;
         self.last_drawn = None;
-    }
-
-    /// This frame's draw.
-    pub(super) fn draw(&self) -> ZoomDraw {
-        self.draw
     }
 
     /// The render code reports the rectangle it drew, for a later capture.
@@ -263,21 +255,20 @@ mod tests {
 
     /// A slot exit at frame 0.4 with `drawn` on screen, then the model
     /// zooms the editor.
-    fn leaf_change(drawn: Bounds<Pixels>) -> (ZoomFrame, Leaf) {
+    fn leaf_change(drawn: Bounds<Pixels>) -> (ZoomFrame, ZoomDraw) {
         let (slot, ..) = fixture();
         let mut zoom = ZoomFrame::default();
         zoom.after_sample(Some(slot), p(1.0, 1.0), all);
         zoom.after_sample(None, p(0.4, 0.0), all);
         zoom.drew(drawn);
-        zoom.after_sample(Some(Leaf::Editor), p(0.4, 0.0), all);
-        (zoom, slot)
+        let draw = zoom.after_sample(Some(Leaf::Editor), p(0.4, 0.0), all);
+        (zoom, draw)
     }
 
     #[test]
     fn no_zoom_and_no_presence_is_idle() {
         let mut zoom = ZoomFrame::default();
         assert_eq!(zoom.after_sample(None, p(0.0, 0.0), all), ZoomDraw::Idle);
-        assert_eq!(zoom.draw(), ZoomDraw::Idle);
     }
 
     #[test]
@@ -288,7 +279,6 @@ mod tests {
             zoom.after_sample(Some(slot), p(1.0, 1.0), all),
             ZoomDraw::Rest(slot)
         );
-        assert_eq!(zoom.draw(), ZoomDraw::Rest(slot));
     }
 
     #[test]
@@ -358,7 +348,7 @@ mod tests {
     #[test]
     fn a_leaf_change_captures_the_rectangle_on_screen() {
         let drawn = rect(10.0, 20.0, 300.0, 400.0);
-        let (mut zoom, _) = leaf_change(drawn);
+        let (mut zoom, first) = leaf_change(drawn);
         let captured = (
             Leaf::Editor,
             true,
@@ -367,7 +357,7 @@ mod tests {
                 at: 0.4,
             },
         );
-        assert_eq!(moving(zoom.draw()), captured);
+        assert_eq!(moving(first), captured);
         // The next frame keeps the capture: same leaf, same direction.
         zoom.drew(rect(5.0, 10.0, 500.0, 600.0));
         let draw = zoom.after_sample(Some(Leaf::Editor), p(0.6, 0.0), all);

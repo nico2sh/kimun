@@ -452,8 +452,7 @@ pub(crate) struct Workspace {
     /// The bounds a zoom rectangle moves between, as last painted
     /// ([`zoom_motion`]).
     zoom_bounds: Rc<std::cell::RefCell<zoom_motion::ZoomBounds>>,
-    /// The zoom key's state from one frame to the next, and this frame's
-    /// draw ([`zoom_frame`]).
+    /// The zoom key's state from one frame to the next ([`zoom_frame`]).
     zoom_frame: std::cell::RefCell<zoom_frame::ZoomFrame>,
     /// How each leaf is drawn this frame. `motion_frame` builds it, and
     /// only the render code reads it ([`draw_plan`]).
@@ -3558,7 +3557,6 @@ impl Workspace {
         let back_to_ask = self
             .zoom_return
             .as_ref()
-            .filter(|_| zoom.is_none())
             .map(|_| status_row::BackToAskSegment {
                 on_click: cx
                     .listener(|this, _: &ClickEvent, window, cx| this.back_to_ask(window, cx)),

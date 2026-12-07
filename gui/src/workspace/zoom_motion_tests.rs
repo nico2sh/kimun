@@ -8,16 +8,17 @@
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Bounds, ElementId, Pixels, TestAppContext};
 use kimun_notes::logic::layout::{Panel, Side};
-use kimun_notes::logic::layout_tree::Leaf;
+use kimun_notes::logic::layout_tree::{Focus, Leaf};
 use kimun_notes::logic::nav::DrawerView;
 
 use super::motion::MotionKey;
 use super::motion_tests::{frame, wait};
 use super::slot_id;
-use super::tests::{Shell, gui, open_animated, open_shell_motion};
+use super::tests::{Shell, gui, open_animated, open_shell_layout, open_shell_motion};
 use super::zoom_frame::ZoomDraw;
 use super::zoom_motion::ZOOM_VIEW_ID;
 use super::{LayoutStore, Workspace};
+use crate::shell_tree;
 
 /// FILES left, the editor, OUTLINE right, TAGS at the bottom.
 const FOUR_SIDES: &str = "[gui.layout]\nsplit = \"vertical\"\nchildren = [\n\
@@ -689,6 +690,59 @@ fn a_moving_slot_zoom_draws_one_zoom_button(cx: &mut TestAppContext) {
     settle(cx, &shell);
     assert_eq!(count(cx, &shell, ZOOM_ID), 1);
     assert_eq!(count(cx, &shell, ZOOM_RESTORE_ID), 1);
+}
+
+/// A workspace that is zoomed before its first frame draws the zoom at
+/// rest at once, with no motion (spec item 8, the first frame). Two rules
+/// give this: the first frame snaps every key, and the zoom key enters at
+/// rest (`Enter::AtRest`). Each one alone keeps the zoom at rest.
+#[gpui_kit::test]
+fn a_zoom_on_the_first_frame_is_at_rest(cx: &mut TestAppContext) {
+    let mut layout = shell_tree::restore(&gui(FOUR_SIDES), shell_tree::RESTORE_CAPS);
+    let slot = Leaf::Slot(layout.slots()[0]);
+    layout.focus(Focus::Leaf(slot));
+    layout.zoom(Some(slot));
+    let shell = open_shell_layout(cx, 1200., layout, "", false, LayoutStore::Off, false);
+    frame(cx, &shell);
+    assert_eq!(
+        cx.read(|cx| shell.workspace.read(cx).zoom_draw()),
+        ZoomDraw::Rest(slot)
+    );
+    assert_eq!(zoom_presence(cx, &shell), (1.0, 1.0));
+    let id = view_id(slot, &shell, cx);
+    let at = bounds(cx, &shell, id).expect("the zoomed view is drawn");
+    let area = bounds(cx, &shell, "layout-tree").expect("the tree is drawn");
+    assert!(near(at.size.width, area.size.width), "{at:?} in {area:?}");
+}
+
+/// A zoomed slot's footer and its view's layout read one rule. In every
+/// frame of an enter and an exit, the zoom segment shows exactly when the
+/// draw plan gives the slot its wide layout (`SlotContext.zoomed`).
+#[gpui_kit::test]
+fn a_zoomed_slot_footer_and_layout_agree(cx: &mut TestAppContext) {
+    use crate::status_row::ZOOM_ID;
+    let shell = four_sides(cx);
+    zoom_side(cx, &shell, Side::Left);
+    let slot = cx.read(|cx| shell.workspace.read(cx).layout.zoomed().unwrap());
+    let mut seen = (false, false);
+    let mut check = |cx: &mut TestAppContext, step: &str| {
+        frame(cx, &shell);
+        let wide =
+            cx.read(|cx| shell.workspace.read(cx).draw_plan.borrow().zoomed_view() == Some(slot));
+        let footer = count(cx, &shell, ZOOM_ID) == 1;
+        assert_eq!(footer, wide, "{step}: footer {footer}, wide layout {wide}");
+        if wide { seen.1 = true } else { seen.0 = true }
+    };
+    for step in 0..12 {
+        check(cx, &format!("enter, step {step}"));
+        wait(cx, 20);
+    }
+    ws_update(cx, &shell, |w, window, cx| w.toggle_zoom(window, cx));
+    for step in 0..12 {
+        check(cx, &format!("exit, step {step}"));
+        wait(cx, 20);
+    }
+    assert_eq!(seen, (true, true), "both layouts were drawn");
 }
 
 /// The zoomed editor keeps its groups at cell size in the frame stage,

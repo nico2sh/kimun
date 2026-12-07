@@ -2,7 +2,7 @@
 
 Date: 2026-12-06
 
-Status: agreed in a design interview with the owner. No code is written. The records are amendments to `design/adr/0053-ask-is-one-view-and-zoom-replaces-taking-over-the-editor.md` and `design/adr/0060-gui-motion-is-presentation-over-the-kit-primitives.md`. The text of both amendments is in this spec. The planner adds them to the ADRs word for word.
+Status: agreed in a design interview with the owner. Built on 2026-12-06, with two changes that the last section records. The records are amendments to `design/adr/0053-ask-is-one-view-and-zoom-replaces-taking-over-the-editor.md` and `design/adr/0060-gui-motion-is-presentation-over-the-kit-primitives.md`. The text of both amendments is in this spec. The planner adds them to the ADRs word for word.
 
 ## Goal
 
@@ -213,3 +213,12 @@ The interview on 2026-12-06 settled these questions. The owner accepted each rec
 9. Views read the zoom as drawn, so ASK changes layout at the content stage.
 10. An exit with no cell to shrink into snaps.
 11. An arrangement change during an exit runs its own motion at the same time.
+
+## Amendment, 2026-12-06: as built
+
+The build differs from this spec in two places. The owner settled both after the spec was approved. The planner decisions in `design/plans/2026-12-06-zoom-return-and-motion-plan.md` give the reasons.
+
+1. `Back to Ask` also shows on `FocusEditor` and on the leader's focus-editor route. Both open nothing, but they end a zoom on ASK and give the keyboard to the editor region. One rule covers every such case.
+2. The zoom motion uses a presence key, `MotionKey::Zoom`, and not a `ValueSpec` tween. The key gives the reveal order, the reverse from the value on screen and reduced motion with no new code in the motion store.
+
+The "As built" notes under the amendments of `design/adr/0053-ask-is-one-view-and-zoom-replaces-taking-over-the-editor.md` and `design/adr/0060-gui-motion-is-presentation-over-the-kit-primitives.md` record what was built.

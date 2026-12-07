@@ -171,10 +171,11 @@ impl Workspace {
     /// The zoomed view for this frame's stored draw, and how to draw it.
     /// At rest it fills the area in its wide layout. In motion it sits at
     /// the rectangle, which this reports with `ZoomFrame::drew`, so call it
-    /// once per frame, from the render pass. With content at 0 it keeps its
-    /// cell size, pinned and clipped. Above 0 it has its wide layout at
-    /// that opacity. `None` with no zoom, or in motion before the tree was
-    /// painted once.
+    /// once per frame, from the render pass. It has its wide layout when
+    /// `DrawPlan::zoomed_view` names its leaf, the same rule that a slot
+    /// view reads. Then it shows at the content value's opacity. Else it
+    /// keeps its cell size, pinned and clipped. `None` with no zoom, or in
+    /// motion before the tree was painted once.
     pub(super) fn zoom_view(&self, window: &mut Window) -> Option<(Leaf, ZoomView)> {
         match self.zoom_draw() {
             ZoomDraw::Idle => None,
@@ -196,7 +197,7 @@ impl Workspace {
             } => {
                 let ZoomRect { rect, cell, area } = self.zoom_rect(leaf, frame, entering, start)?;
                 self.zoom_frame.borrow_mut().drew(rect);
-                let wide = content > 0.0;
+                let wide = self.draw_plan.borrow().zoomed_view() == Some(leaf);
                 let size_of =
                     |b: Bounds<Pixels>| (f64::from(b.size.width), f64::from(b.size.height));
                 let from_area = Bounds {

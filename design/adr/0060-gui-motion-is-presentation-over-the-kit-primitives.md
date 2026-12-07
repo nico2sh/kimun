@@ -250,6 +250,7 @@ a moving slot zoom drew a second zoom button in the arrangement's footer.
 `gui/src/workspace/draw_plan.rs` says how each leaf is drawn in one frame:
 absent, in the frame, leaving, the zoom's blank cell, or zoomed.
 `Workspace::motion_frame` builds it once per frame, after the zoom frame,
-and only the render code reads it. Commands, focus and fit read the
-layout model. The keyboard resize step is a command, so it reads the
+and only the render code reads it. The plan also holds the frame's
+`ZoomDraw`, which `ZoomFrame::after_sample` returns. `ZoomFrame` no longer
+stores a copy of it. Commands, focus and fit read the layout model. The keyboard resize step is a command, so it reads the
 model and not the plan.

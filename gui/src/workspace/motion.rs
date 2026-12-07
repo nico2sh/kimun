@@ -515,7 +515,7 @@ impl Workspace {
         // The zoom can snap alone (`ZoomFrame::before_sample`). Forgotten,
         // its key adopts its target at once (`Enter::AtRest`).
         // The zoom frame is borrowed only for these lines.
-        {
+        let draw = {
             let mut zoom = self.zoom_frame.borrow_mut();
             let model = self.layout.zoomed();
             let visible = |leaf| self.arrangement_visible(leaf);
@@ -523,11 +523,11 @@ impl Workspace {
                 motion.forget(|key| *key == MotionKey::Zoom);
             }
             motion.sample_all(&specs, window, cx);
-            zoom.after_sample(model, motion.presence(MotionKey::Zoom), visible);
-        }
+            zoom.after_sample(model, motion.presence(MotionKey::Zoom), visible)
+        };
         // How each leaf is drawn, for the render code. It sees the slot
         // snapshots of earlier frames.
-        let plan = DrawPlan::build(self.zoom_frame.borrow().draw(), self.leaf_facts(&motion));
+        let plan = DrawPlan::build(draw, self.leaf_facts(&motion));
         *self.draw_plan.borrow_mut() = plan;
         motion.sample_weights(&weights, window, cx);
     }

@@ -143,5 +143,6 @@ also show it, though they open nothing. The rule lives in one place,
 keyboard calls it: a note or attachment open, a picker or search result,
 an open in a new tab, and `FocusEditor`. A rule for opens only needs a
 second path for these commands, and the user sees the same layout after
-both. One exception is on purpose: an empty new tab (`NewTab`) ends the
-zoom with no button, because it opens nothing.
+both. A tab switch is the exception, on purpose. `NewTab`, `NextTab`,
+`PrevTab` and a click on a tab label end the zoom with no button, because
+another tab shows.
