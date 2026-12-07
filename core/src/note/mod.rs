@@ -4,6 +4,7 @@ pub(crate) mod content_extractor;
 pub(crate) mod facet_counts;
 pub(crate) mod facet_view;
 pub(crate) mod facets;
+mod footnotes;
 pub(crate) mod image_embed;
 pub(crate) mod link_target;
 pub(crate) mod properties;
@@ -65,6 +66,10 @@ pub mod scan {
         link_char_spans, link_target_filename, split_link_fragment, target_looks_like_image,
         url_with_allowed_scheme, wikilink_char_spans, ExclusionZones, FrontmatterLines, LinkSpan,
         LinkSpanKind,
+    };
+    pub use super::footnotes::{
+        footnote_definition_span, footnote_label_key, footnote_marker_spans, FootnoteDefinition,
+        FootnoteMarker, FootnoteSpan, Footnotes,
     };
 
     /// A label token detected in note text, with byte-offset range and the

@@ -805,7 +805,7 @@ pub(in crate::note) fn frontmatter_delimiter(text: &str) -> Option<(&str, usize)
 /// Returns the byte offset of the first character after the closing delimiter
 /// of a YAML/TOML frontmatter block (`---` or `+++`), or `0` if no valid
 /// frontmatter is present. Tolerates both LF and CRLF line endings.
-fn frontmatter_end_byte(text: &str) -> usize {
+pub(in crate::note) fn frontmatter_end_byte(text: &str) -> usize {
     frontmatter_bounds(text).map_or(0, |bounds| bounds.end)
 }
 

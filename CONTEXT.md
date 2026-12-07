@@ -128,6 +128,14 @@ When the cursor sits on a styled construct, the editor shows its raw markdown (*
 Off the cursor's row there is no reveal and no fallback: the row draws its styled form, which for an all-sigil construct is blank. Painting raw markdown there instead — as the editor did until the empty-content fallback was removed — was never the model, and disagreed with the wrap, which had already sized the row at nothing.
 _Avoid_: raw mode, edit mode (it is not a mode — it follows the cursor)
 
+**Footnote**:
+A note written apart from the text it explains, in two parts. The **footnote marker** `[^label]` sits in the text. The **footnote definition** `[^label]: text` sits on its own line, usually at the end of the note, and can continue on indented lines. The label pairs them. One definition can serve many markers. A marker with no definition is a broken footnote. When a label has two definitions, the first one counts. In the editor the marker shows its label with the brackets hidden, and follows **Reveal**. A wiki page cites a **source entry** with a footnote whose label is the entry's `id`.
+_Avoid_: citation (an Ask **Citation**, or the wiki sense of a cited source), reference (too generic), note (a note is a file).
+
+**Footnote peek**:
+The small read-only box that shows a **footnote definition** next to its marker, so the reader stays in place. Following a footnote marker opens it. It offers a jump to the definition, and links in it can be followed. Esc, a press outside it, or a cursor move closes it. Following the label of a definition jumps back to the marker the reader came from, or to the first marker.
+_Avoid_: tooltip, hover card (it never opens on hover), popup (too generic).
+
 **Blockquote bar**:
 The vertical `│` gutter the editor paints in place of the `>` sigils of a blockquote. One bar per nesting depth, repeated on wrapped continuation rows so the quote reads as a single left-edged block. Replaced by the raw `> ` on the line being edited (see **Reveal**).
 
@@ -267,7 +275,7 @@ What a fired leader leaf means — open an **Overlay**, reveal a **drawer view**
 _Avoid_: command (collides with **Vim command**), intent (the classifier's **Intent**), action (the leaf itself, `LeaderAction`), dispatch.
 
 **Follow target**:
-What following resolves to — a **link** (a note reference, an external URL, or an attachment, unresolved as written in the note, with its kind — wikilink, markdown link or image — which decides its **link form**) or a **label** (a `#tag`, whose query is run). Named for the action rather than the destination, because the destination is not known until the follow runs: only then is a link decided to be a note, a URL, or a file. Wider than **note link**, which is note→note only and excludes URLs and attachments. Reached by Ctrl-U or by a double-click; in an editor a single click only places the cursor, but in the read-only chunks of a **facet view** a single click follows.
+What following resolves to — a **link** (a note reference, an external URL, or an attachment, unresolved as written in the note, with its kind — wikilink, markdown link or image — which decides its **link form**) or a **label** (a `#tag`, whose query is run), or a **footnote** marker or definition label (which opens the **footnote peek** or jumps between the two). Named for the action rather than the destination, because the destination is not known until the follow runs: only then is a link decided to be a note, a URL, or a file. Wider than **note link**, which is note→note only and excludes URLs and attachments. Reached by Ctrl-U or by a double-click; in an editor a single click only places the cursor, but in the read-only chunks of a **facet view** a single click follows.
 _Avoid_: link target (silent about labels), note target (a link is often not a note at all).
 
 ### App shell
