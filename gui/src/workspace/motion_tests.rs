@@ -16,6 +16,7 @@ use kimun_notes::logic::layout::Side;
 use kimun_notes::logic::layout_tree::{RailPosition, SlotId};
 
 use super::LayoutStore;
+use super::draw_plan::LeafDraw;
 use super::motion::{CellKey, Enter, FocusTarget, Motion, MotionKey, Siblings, Spec, ValueSpec};
 use super::motion_test_support::slot_width;
 use super::tests::{Shell, gui, open_animated, open_shell_motion};
@@ -454,6 +455,9 @@ fn leaving_zoom_draws_the_other_slots_in_place(cx: &mut TestAppContext) {
     })
     .unwrap();
     frame(cx, &shell);
+    // The zoom moves out, and the other slots are in place once it ends.
+    wait(cx, 400);
+    frame(cx, &shell);
     let back = files_over_find_height(cx, &shell, DrawerView::Find).expect("FIND is drawn again");
     assert!(
         (back - find).abs() < 0.5,
@@ -485,33 +489,16 @@ fn the_frame_facts_name_what_changed() {
     let b = size(px(900.), px(480.));
     let left = RailPosition::Left;
     let mut motion = Motion::default();
-    let first = motion.frame_facts(a, None, false, left);
-    assert!(first.first_frame && !first.viewport_changed && !first.zoom_changed);
-    let rest = motion.frame_facts(a, None, false, left);
-    assert_eq!(rest, SnapFacts::default());
-    assert!(motion.frame_facts(b, None, false, left).viewport_changed);
+    let first = motion.frame_facts(a, false, left);
+    assert!(first.first_frame && !first.viewport_changed);
+    assert_eq!(motion.frame_facts(a, false, left), SnapFacts::default());
+    assert!(motion.frame_facts(b, false, left).viewport_changed);
+    assert!(motion.frame_facts(b, true, left).divider_drag);
     assert!(
-        motion
-            .frame_facts(b, Some(Leaf::Editor), false, left)
-            .zoom_changed
-    );
-    assert!(
-        motion
-            .frame_facts(b, Some(Leaf::Editor), true, left)
-            .divider_drag
-    );
-    assert!(motion.frame_facts(b, None, false, left).zoom_changed);
-    assert!(
-        motion
-            .frame_facts(b, None, false, RailPosition::Right)
-            .rail_moved,
+        motion.frame_facts(b, false, RailPosition::Right).rail_moved,
         "a changed rail position is a fact"
     );
-    assert!(
-        !motion
-            .frame_facts(b, None, false, RailPosition::Right)
-            .rail_moved
-    );
+    assert!(!motion.frame_facts(b, false, RailPosition::Right).rail_moved);
 }
 
 #[gpui_kit::test]
@@ -611,13 +598,21 @@ fn a_moved_view_is_not_drawn_in_its_old_slot_too(cx: &mut TestAppContext) {
         assert_eq!(w.layout.shown(right), Some(DrawerView::Files));
         // The old slot closes over time, as a blank frame (the view is
         // drawn once, in its new slot).
-        assert!(w.leaf_present(Leaf::Slot(left)), "the old frame closes");
+        assert_eq!(
+            w.draw_plan.borrow().leaf(Leaf::Slot(left)),
+            LeafDraw::Leaving,
+            "the old frame closes"
+        );
     });
     wait(cx, 400);
     frame(cx, &shell);
     cx.read(|cx| {
         let w = shell.workspace.read(cx);
-        assert!(!w.leaf_present(Leaf::Slot(left)), "and is gone after");
+        assert_eq!(
+            w.draw_plan.borrow().leaf(Leaf::Slot(left)),
+            LeafDraw::Absent,
+            "and is gone after"
+        );
     });
 }
 

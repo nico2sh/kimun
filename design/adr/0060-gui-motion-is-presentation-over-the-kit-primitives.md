@@ -173,3 +173,84 @@ frame only while a value moves. It draws the end state under
   later list-row presence tool must reuse the same speeds and reveal order.
 - The kit's motion API is at 0.9.x. Pinning one module to it limits the cost
   of a change, and the cost remains.
+
+## Amendment, 2026-12-06: zoom moves
+
+Decision 8 no longer lists zoom. A zoom that starts or ends is drawn as a
+motion:
+
+1. The zoomed leaf's rectangle tweens between its cell in the arrangement
+   and the area that the rail leaves. It uses the standard speed and the
+   one curve, and it is drawn in a layer over the arrangement.
+2. While the motion runs, the arrangement is drawn under the layer at its
+   true sizes. It fades out on enter and fades in on exit, and it takes no
+   pointer input. The zoomed leaf's cell in it is a blank frame with ids of
+   its own, as decision 9 does for a moved view, so the view is drawn once.
+   At rest, zoom draws as before: the zoomed leaf alone.
+3. The content keeps the reveal order of decision 5. During the frame
+   stage, the view is laid out at its cell size, pinned and clipped. The
+   content stage then fades in the wide layout. On exit, the wide content
+   fades first, and the frame then shrinks with the cell-size layout. The
+   editor follows the same rule, and it is pinned only while a zoom moves.
+   A view that picks its layout by zoom reads the zoom as drawn, not the
+   model. The footer that a zoomed slot draws under it belongs to the
+   content stage.
+4. A zoom still snaps when another tab shows, when the window size changed,
+   on the first frame, under reduced motion, and when the zoomed leaf is no
+   longer drawn in the arrangement. A change during the motion starts a new
+   motion from what is on screen (decision 7). A change of the arrangement
+   during an exit runs its own motion under the layer, and the leaf shrinks
+   to its cell as that cell is drawn on each frame.
+
+### As built, 2026-12-06
+
+The rectangle uses a presence key, `MotionKey::Zoom`, and not the value
+tween (`ValueSpec`). The value tween is keyed by layout cells only, and the
+function that the spec named for it does not exist. A presence key is the
+recipe in the module doc of `gui/src/workspace/motion.rs`. It gives the
+reveal order, the reverse from the value on screen and reduced motion with
+no change to the presence store. The frame value moves the rectangle, and
+the content value fades the wide content.
+
+The zoom snaps alone through `Motion::forget` on its key, in two cases:
+another tab shows, or the zoomed leaf is no longer drawn in the
+arrangement. The other snaps (first frame, window size, divider drag, rail
+move, reduced motion) still apply to every key. A zoom fits the arrangement
+behind it on every frame, so a slot that collapsed during a zoom is known
+at the exit.
+
+The fallback was not taken: the exit draws the arrangement with the current
+layout pass.
+
+### As built, 2026-12-06: one zoom module
+
+`gui/src/workspace/zoom_frame.rs` owns the life of the zoom key. It
+builds the key's spec, decides when the key snaps alone, and keeps the
+leaf that an exit moves. The presence store keeps no zoom policy: the zoom
+snapshot and the shown tab left it. `Workspace::motion_frame` asks the
+module once before the store samples and once after, and stores one
+`ZoomDraw` for the frame. The drawing code reads that value.
+
+A leaf change in the middle of a zoom motion now starts from the
+rectangle on screen, as item 4 asks. Before, the rectangle jumped for one
+frame to the new leaf's cell rule. The view in the rectangle changes to
+the new leaf at once, because a crossfade draws two views (decision 9).
+
+### As built, 2026-12-06: one builder and a draw plan
+
+One builder, `render_zoomed_view` in `gui/src/workspace/zoom_motion.rs`,
+draws the zoomed view at rest and in motion. The view always sits under
+one wrapper id, `ZOOM_VIEW_ID`, so its element path does not change at the
+end of a motion. Rest is the builder's end case: the whole area, the wide
+layout, opacity 1, and no arrangement under it. At rest the wrapper fills
+the area in the layout flow, and it has no rectangle of its own. Only the
+zoomed view's footer in its wide layout carries the zoom segment. Before,
+a moving slot zoom drew a second zoom button in the arrangement's footer.
+
+`gui/src/workspace/draw_plan.rs` says how each leaf is drawn in one frame:
+absent, in the frame, leaving, the zoom's blank cell, or zoomed.
+`Workspace::motion_frame` builds it once per frame, after the zoom frame,
+and only the render code reads it. The plan also holds the frame's
+`ZoomDraw`, which `ZoomFrame::after_sample` returns. `ZoomFrame` no longer
+stores a copy of it. Commands, focus and fit read the layout model. The keyboard resize step is a command, so it reads the
+model and not the plan.

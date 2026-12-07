@@ -19,7 +19,7 @@ To start it, open Kimün from your application menu. To open one note, run `kimu
 - The rail is a strip at the edge. It lists the views: FILES, FIND, TAGS, LINKS, and OUTLINE. If you set an [AI provider](@/using-kimun/ai.md#set-an-ai-provider), it also lists ASK. Click a view to open it.
 - Views sit in slots next to the editor. Drag a view by its slot header to move it. Drag it to an edge of the window to give it a new slot. Drag a divider to resize a slot.
 - The footer shows the note path, the cursor position, the backlink count, and whether the note is saved.
-- Press `Alt+M` (`Cmd+Option+M` on macOS) to zoom the view that has focus. Press it again to go back. In a tab with several panes, zoom shows the current pane only. The focus keys still move to the other panes, and the zoom then shows the pane they reach. The `⋯` menu in the header of every side view also has `Zoom`.
+- Press `Alt+M` (`Cmd+Option+M` on macOS) to zoom the view that has focus. Press it again to go back. In a tab with several panes, zoom shows the current pane only. The focus keys still move to the other panes, and the zoom then shows the pane they reach. The `⋯` menu in the header of every side view also has `Zoom`. If you open a note from a zoomed Ask view, the zoom ends and the footer shows `Back to Ask`. Click it to zoom Ask again.
 - To hide or show the rail, press `Alt+A` (`Cmd+Option+A` on macOS). To move it to another edge, use `Rail position` in Preferences.
 
 On macOS, use `Cmd` in place of `Ctrl`.

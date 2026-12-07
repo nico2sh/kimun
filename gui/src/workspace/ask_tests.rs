@@ -59,12 +59,12 @@ use crate::test_vault::{TestVault, test_vault};
 use kimun_core::system::SystemPath;
 
 /// The zoom chord with the default Linux/Windows keymap.
-const ZOOM: &str = "alt-m";
+pub(super) const ZOOM: &str = "alt-m";
 
 /// The answer the stub gives when no reply is queued.
 const ANSWER: &str = "**Alpha** says hi [1].";
 
-const NOTES: &[(&str, &str)] = &[("a.md", "alpha"), ("b.md", "beta")];
+pub(super) const NOTES: &[(&str, &str)] = &[("a.md", "alpha"), ("b.md", "beta")];
 
 fn path(p: &str) -> VaultPath {
     VaultPath::new(p)
@@ -248,7 +248,11 @@ impl LlmClient for Stub {
 
 /// A vault holding [`NOTES`], started on `a.md`, indexed; the Thread asks
 /// `stub`, the model of a valid `llm.toml`.
-fn ready(cx: &mut TestAppContext, rt: &Runtime, stub: Arc<Stub>) -> (TestVault, Started) {
+pub(super) fn ready(
+    cx: &mut TestAppContext,
+    rt: &Runtime,
+    stub: Arc<Stub>,
+) -> (TestVault, Started) {
     ready_with(cx, rt, stub, false)
 }
 
@@ -401,7 +405,7 @@ pub(super) fn turns(s: &Started, cx: &TestAppContext) -> Vec<(String, String)> {
     })
 }
 
-fn selected(s: &Started, cx: &TestAppContext) -> Option<String> {
+pub(super) fn selected(s: &Started, cx: &TestAppContext) -> Option<String> {
     let view = view(s, cx);
     cx.read(|cx| {
         view.read(cx)
@@ -424,7 +428,7 @@ pub(super) fn turn_ids(s: &Started, cx: &TestAppContext) -> Vec<u64> {
 }
 
 /// The newest turn's id.
-fn last_turn(s: &Started, cx: &TestAppContext) -> u64 {
+pub(super) fn last_turn(s: &Started, cx: &TestAppContext) -> u64 {
     *turn_ids(s, cx).last().unwrap()
 }
 
@@ -555,7 +559,7 @@ fn placeholder(
     .unwrap()
 }
 
-fn focused(s: &Started, id: &'static str, cx: &mut TestAppContext) -> bool {
+pub(super) fn focused(s: &Started, id: &'static str, cx: &mut TestAppContext) -> bool {
     cx.update_window(s.handle, |_, window, cx| {
         window.render_frame(cx);
         find_el(window, id).expect(id).focused() == Some(true)
@@ -563,7 +567,7 @@ fn focused(s: &Started, id: &'static str, cx: &mut TestAppContext) -> bool {
     .unwrap()
 }
 
-fn open_note(s: &Started, cx: &TestAppContext) -> Option<VaultPath> {
+pub(super) fn open_note(s: &Started, cx: &TestAppContext) -> Option<VaultPath> {
     cx.read(|cx| {
         s.workspace
             .read(cx)
@@ -580,7 +584,7 @@ fn disk(rt: &Runtime, v: &TestVault, p: &VaultPath) -> String {
 }
 
 /// F6, then `question` and Enter; driven until it is answered.
-fn ask(s: &Started, rt: &Runtime, question: &str, cx: &mut TestAppContext) {
+pub(super) fn ask(s: &Started, rt: &Runtime, question: &str, cx: &mut TestAppContext) {
     if !shown(s, cx) {
         press(s, "f6", cx);
         drive(rt, cx, |cx| shown(s, cx));
@@ -615,7 +619,7 @@ pub(super) fn drawn_el(
 }
 
 /// Where the element `id` is laid out in a fresh frame.
-fn bounds(
+pub(super) fn bounds(
     s: &Started,
     id: impl Into<gpui_kit::ElementId>,
     cx: &mut TestAppContext,
@@ -628,12 +632,12 @@ fn bounds(
     .unwrap()
 }
 
-fn zoomed(s: &Started, cx: &TestAppContext) -> Option<Leaf> {
+pub(super) fn zoomed(s: &Started, cx: &TestAppContext) -> Option<Leaf> {
     cx.read(|cx| s.workspace.read(cx).layout.zoomed())
 }
 
 /// ASK's slot (it is placed).
-fn ask_slot(s: &Started, cx: &TestAppContext) -> Leaf {
+pub(super) fn ask_slot(s: &Started, cx: &TestAppContext) -> Leaf {
     cx.read(|cx| {
         Leaf::Slot(
             s.workspace

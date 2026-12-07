@@ -237,3 +237,95 @@ fn a_narrow_window_shrinks_the_path_not_the_save_state(cx: &mut TestAppContext) 
     })
     .unwrap();
 }
+
+// ── the zoom segment and Back to Ask ─────────────────────────────────────
+
+/// Draws the footer alone, with or without a zoom and a `Back to Ask`
+/// button.
+struct FooterProbe {
+    zoom: bool,
+    back_to_ask: bool,
+}
+
+impl gpui_kit::Render for FooterProbe {
+    fn render(
+        &mut self,
+        _: &mut gpui_kit::Window,
+        _: &mut gpui_kit::Context<Self>,
+    ) -> impl gpui_kit::IntoElement {
+        use crate::status_row::{
+            BackToAskSegment, DocFacts, Leading, RailSegment, Status, ZoomSegment, render,
+        };
+        use gpui_kit::IntoElement as _;
+        let theme = kimun_notes::settings::themes::Theme::default();
+        let status = Status::default();
+        let facts = DocFacts::default();
+        let click = |_: &gpui_kit::ClickEvent, _: &mut gpui_kit::Window, _: &mut gpui_kit::App| {};
+        render(
+            &status,
+            &facts,
+            &theme,
+            click,
+            click,
+            Leading {
+                rail: None::<
+                    RailSegment<
+                        fn(&gpui_kit::ClickEvent, &mut gpui_kit::Window, &mut gpui_kit::App),
+                    >,
+                >,
+                workspace: None,
+                zoom: self.zoom.then(|| ZoomSegment {
+                    hint: "Zoomed".into(),
+                    on_restore: click,
+                }),
+                back_to_ask: self
+                    .back_to_ask
+                    .then_some(BackToAskSegment { on_click: click }),
+            },
+        )
+        .into_any_element()
+    }
+}
+
+/// `Back to Ask` shows its label and its accessible name in the place of
+/// the zoom segment, and the two never show together.
+#[gpui_kit::test]
+fn the_back_to_ask_segment_has_its_label_and_name(cx: &mut TestAppContext) {
+    use crate::status_row::{BACK_TO_ASK, BACK_TO_ASK_ID, BACK_TO_ASK_NAME, ZOOM_RESTORE_ID};
+    cx.update(gpui_kit::init);
+    let draw = |cx: &mut TestAppContext, zoom: bool, back_to_ask: bool| {
+        let (handle, _) = cx
+            .update(|cx| {
+                gpui_kit::open_window(gpui_kit::WindowOptions::default(), cx, |_, cx| {
+                    cx.new(|_| FooterProbe { zoom, back_to_ask })
+                })
+            })
+            .expect("open the footer window");
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let button = window
+                .try_find(BACK_TO_ASK_ID)
+                .map(|e| (e.role(), e.label().map(str::to_string)));
+            let restore = window.try_find(ZOOM_RESTORE_ID).is_some();
+            (button, restore)
+        })
+        .unwrap()
+    };
+    let (button, restore) = draw(cx, false, true);
+    assert_eq!(
+        button,
+        Some((
+            Some(gpui_kit::Role::Button),
+            Some(BACK_TO_ASK_NAME.to_string())
+        ))
+    );
+    assert_eq!(BACK_TO_ASK, "Back to Ask");
+    assert_eq!(BACK_TO_ASK_NAME, "Zoom Ask again");
+    assert!(!restore, "no zoom: no restore button");
+    let (button, restore) = draw(cx, true, false);
+    assert!(button.is_none(), "a zoom: no Back to Ask");
+    assert!(restore, "a zoom: the restore button");
+    let (button, restore) = draw(cx, true, true);
+    assert!(button.is_none(), "the zoom segment wins");
+    assert!(restore);
+}

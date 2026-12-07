@@ -291,7 +291,7 @@ impl Workspace {
             return;
         }
         if other_tab || self.layout.zoomed().is_some_and(|z| z != Leaf::Editor) {
-            self.layout.zoom(None);
+            self.end_zoom_for_editor();
         }
         self.layout.focus(Focus::Leaf(Leaf::Editor));
         self.follow_active_group(cx);

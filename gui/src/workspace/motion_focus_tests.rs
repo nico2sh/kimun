@@ -628,7 +628,7 @@ fn a_closed_group_leaves_no_marker(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn a_zoom_changes_the_marker_at_once(cx: &mut TestAppContext) {
+fn a_zoom_takes_the_marker_off_by_the_end_of_its_motion(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
     let (_v, shell, first, _second) = open_two_groups(cx, &rt);
@@ -652,10 +652,12 @@ fn a_zoom_changes_the_marker_at_once(cx: &mut TestAppContext) {
         "the slot is zoomed"
     );
     frame(cx, &shell);
+    wait(cx, 400);
+    frame(cx, &shell);
     assert_eq!(
         marker(cx, &shell, first),
         None,
-        "a zoom takes the marker off at once"
+        "a zoom takes the marker off by the end of its motion"
     );
 }
 

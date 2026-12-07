@@ -133,6 +133,21 @@ pub(super) fn open_shell_motion(
     store: LayoutStore,
     reduce: bool,
 ) -> Shell {
+    let layout = shell_tree::restore(gui, shell_tree::RESTORE_CAPS);
+    open_shell_layout(cx, width, layout, text, vim, store, reduce)
+}
+
+/// [`open_shell_motion`] with the layout tree `layout` as it is, so a test
+/// can start with a state that the settings do not restore, such as a zoom.
+pub(super) fn open_shell_layout(
+    cx: &mut TestAppContext,
+    width: f32,
+    layout: LayoutTree<DrawerView>,
+    text: &str,
+    vim: bool,
+    store: LayoutStore,
+    reduce: bool,
+) -> Shell {
     cx.update(|cx| {
         gpui_kit::init(cx);
         editor_view::init(cx);
@@ -140,7 +155,6 @@ pub(super) fn open_shell_motion(
         keymap::init(cx, Keymap::defaults(Platform::LinuxWindows));
         cx.set_reduce_motion(reduce);
     });
-    let layout = shell_tree::restore(gui, shell_tree::RESTORE_CAPS);
     let text = text.to_string();
     let (handle, workspace) = cx
         .update(|cx| {

@@ -6,7 +6,7 @@
 //! half, [`crate::motion`].
 //!
 //! Each thing that opens and closes has a [`MotionKey`]: a slot, the rail,
-//! the tab strip, a tab label. Its presence follows whether the layout
+//! the tab strip, a tab label, the zoom. Its presence follows whether the layout
 //! model shows it. The model changes at once, and the presence catches up
 //! over a [`Speed`]. The drawing code reads the presence to size the thing
 //! and to fade its content.
@@ -33,7 +33,8 @@
 //!    the pixel.
 //! 5. If it must be drawn after the model dropped it, `Motion::remember` a
 //!    snapshot type of its own where it draws, and `Motion::recall` it
-//!    when it leaves. The store does not change.
+//!    when it leaves. The store does not change. The zoom keeps its leaf
+//!    in `ZoomFrame` (`super::zoom_frame`), not in a snapshot.
 //!
 //! Five more things a new widget can need:
 //!
@@ -48,6 +49,8 @@
 //!   `frame_facts`.
 //! - Ids that a whole new layout can reuse need a `Motion::forget`, as in
 //!   `install_layout`, and a `snap_next_frame` so the new ones draw in place.
+//! - A widget whose drawing depends on several facts adds a state to the
+//!   draw plan (`super::draw_plan`), not a new check in the render code.
 //!
 //! A cell that changes size, without opening or closing, is a weight: a
 //! `ValueSpec` with a `CellKey` (the child's last leaf, its depth in the
@@ -87,6 +90,8 @@ use kimun_notes::logic::editor_region::TabId;
 use kimun_notes::logic::layout_tree::{Leaf, RailPosition, SlotId, TreeShape};
 
 use super::Workspace;
+use super::draw_plan::DrawPlan;
+use super::zoom_frame::ZoomFrame;
 mod focus;
 mod weights;
 
@@ -108,6 +113,12 @@ pub(super) enum MotionKey {
     /// model says what is focused at once, and this catches up. It is not
     /// staged: see [`MotionKey::staged`].
     Focus(FocusTarget),
+    /// The zoom: present while the layout model zooms a leaf. Its frame
+    /// moves the zoomed leaf's rectangle between its cell and the area
+    /// beside the rail. Its content fades the wide content in (ADR-0060,
+    /// amendment of 2026-12-06). `super::zoom_frame` owns its life: its
+    /// spec, its snaps and the leaf an exit moves.
+    Zoom,
 }
 
 impl MotionKey {
@@ -248,10 +259,9 @@ pub(super) struct Motion {
     leaves: u64,
     /// How many entries were made so far: what [`Entry::born`] counts.
     births: u64,
-    /// What the last frame had, to tell what changed: the window size, the
-    /// zoomed leaf and the rail's edge.
+    /// What the last frame had, to tell what changed: the window size and
+    /// the rail's edge.
     last_viewport: Option<Size<Pixels>>,
-    last_zoom: Option<Option<Leaf>>,
     last_rail: Option<RailPosition>,
 }
 
@@ -268,13 +278,12 @@ impl Motion {
         })
     }
 
-    /// What this frame knows that decides a snap, given the window size, the
-    /// zoomed leaf, whether a divider is being dragged and the rail's edge.
-    /// Remembers what changes for the next frame.
+    /// What this frame knows, given the window size, whether a divider is
+    /// being dragged and the rail's edge. Remembers what changes for the
+    /// next frame.
     pub(super) fn frame_facts(
         &mut self,
         viewport: Size<Pixels>,
-        zoom: Option<Leaf>,
         divider_drag: bool,
         rail: RailPosition,
     ) -> SnapFacts {
@@ -282,11 +291,9 @@ impl Motion {
             first_frame: self.last_viewport.is_none(),
             viewport_changed: self.last_viewport.is_some_and(|last| last != viewport),
             divider_drag,
-            zoom_changed: self.last_zoom.is_some_and(|last| last != zoom),
             rail_moved: self.last_rail.is_some_and(|last| last != rail),
         };
         self.last_viewport = Some(viewport);
-        self.last_zoom = Some(zoom);
         self.last_rail = Some(rail);
         facts
     }
@@ -503,22 +510,34 @@ impl Workspace {
             self.weight_specs(|key| motion.holds_cell(key))
         };
         let mut motion = self.motion.borrow_mut();
-        let facts = motion.frame_facts(
-            window.viewport_size(),
-            self.layout.zoomed(),
-            self.resizing,
-            self.rail,
-        );
+        let facts = motion.frame_facts(window.viewport_size(), self.resizing, self.rail);
         motion.begin_frame(facts);
-        motion.sample_all(&specs, window, cx);
+        // The zoom can snap alone (`ZoomFrame::before_sample`). Forgotten,
+        // its key adopts its target at once (`Enter::AtRest`).
+        // The zoom frame is borrowed only for these lines.
+        let draw = {
+            let mut zoom = self.zoom_frame.borrow_mut();
+            let model = self.layout.zoomed();
+            let visible = |leaf| self.arrangement_visible(leaf);
+            if zoom.before_sample(model, self.layout.region().shown(), visible) {
+                motion.forget(|key| *key == MotionKey::Zoom);
+            }
+            motion.sample_all(&specs, window, cx);
+            zoom.after_sample(model, motion.presence(MotionKey::Zoom), visible)
+        };
+        // How each leaf is drawn, for the render code. It sees the slot
+        // snapshots of earlier frames.
+        let plan = DrawPlan::build(draw, self.leaf_facts(&motion));
+        *self.draw_plan.borrow_mut() = plan;
         motion.sample_weights(&weights, window, cx);
     }
 
     /// The weight of every split child of the layout tree, each asked to be
     /// what the model says: a weight that changed moves over time, so a
     /// neighbor of a new column does not jump. A slot closed from the tree
-    /// leaves a ghost instead (see the module doc). A zoomed layout draws
-    /// one leaf and asks for nothing.
+    /// leaves a ghost instead (see the module doc). A zoom does not stop
+    /// them: the arrangement behind it keeps its sizes, and a zoom motion
+    /// draws it.
     pub(super) fn weight_specs(&self, held: impl Fn(CellKey) -> bool) -> Vec<ValueSpec> {
         fn leaves(shape: &TreeShape, out: &mut Vec<Leaf>) {
             match shape {
@@ -575,9 +594,7 @@ impl Workspace {
             }
         }
         let mut specs = Vec::new();
-        if self.layout.zoomed().is_none() {
-            walk(&self.layout.shape(), 1, &held, &mut specs);
-        }
+        walk(&self.layout.shape(), 1, &held, &mut specs);
         specs
     }
 
@@ -613,9 +630,13 @@ impl Workspace {
             speed: Speed::Quick,
             enter: Enter::AfterParent(MotionKey::TabStrip),
         }));
+        // The zoom before the slots: it lies over them.
+        specs.push(ZoomFrame::spec(self.layout.zoomed()));
+        // A slot follows the arrangement, zoom aside: a zoom lies over the
+        // other slots and does not close them.
         specs.extend(self.layout.slots().into_iter().map(|slot| Spec {
             key: MotionKey::Slot(slot),
-            present: self.leaf_visible(Leaf::Slot(slot)),
+            present: self.arrangement_visible(Leaf::Slot(slot)),
             speed: Speed::Standard,
             // A slot that is new after the first frame opens from nothing.
             // The ones a whole new layout brings snap (`install_layout`).

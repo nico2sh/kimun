@@ -57,6 +57,9 @@ pub(crate) const BACKLINKS_ID: &str = "status-backlinks";
 pub(crate) const PROPERTIES_ID: &str = "status-properties";
 pub(crate) const ZOOM_ID: &str = "status-zoom";
 pub(crate) const ZOOM_RESTORE_ID: &str = "status-zoom-restore";
+/// The button that zooms ASK again after an open in the editor ended its
+/// zoom (ADR-0053, amendment of 2026-12-06).
+pub(crate) const BACK_TO_ASK_ID: &str = "status-back-to-ask";
 /// The button that hides and shows the rail (ADR-0055 §8).
 pub(crate) const RAIL_TOGGLE_ID: &str = "status-rail-toggle";
 
@@ -148,6 +151,17 @@ pub(crate) struct ZoomSegment<F> {
 /// The restore button's label.
 pub(crate) const RESTORE: &str = "Restore";
 
+/// After an open in the editor ended a zoom on ASK: what the `Back to Ask`
+/// button runs. It shows only while no zoom is on.
+pub(crate) struct BackToAskSegment<F> {
+    pub(crate) on_click: F,
+}
+
+/// The `Back to Ask` button's label.
+pub(crate) const BACK_TO_ASK: &str = "Back to Ask";
+/// The `Back to Ask` button's accessible name and tooltip.
+pub(crate) const BACK_TO_ASK_NAME: &str = "Zoom Ask again";
+
 /// The footer's button for the rail (ADR-0055 §8): it leads the row, so it
 /// is on screen whenever an editor group or a zoomed slot is, which is
 /// always. Its icon shows the rail's edge and is lit while the rail is
@@ -162,18 +176,22 @@ pub(crate) struct RailSegment<F> {
 
 /// What leads the footer's row, in order: the rail's button and the
 /// workspace chip (both only when the title bar is not there to carry
-/// them), then the zoom hint and its restore button.
-pub(crate) struct Leading<Z, R> {
+/// them), then the zoom hint and its restore button, or the `Back to Ask`
+/// button in their place.
+pub(crate) struct Leading<Z, R, B> {
     /// `None` while the title bar carries the button.
     pub(crate) rail: Option<RailSegment<R>>,
     pub(crate) workspace: Option<AnyElement>,
     pub(crate) zoom: Option<ZoomSegment<Z>>,
+    /// Drawn only when `zoom` is `None`.
+    pub(crate) back_to_ask: Option<BackToAskSegment<B>>,
 }
 
 /// The footer for `status` and `facts`; a click on the backlink count runs
 /// `on_backlinks`, one on the property count `on_properties`. With `zoom`,
 /// the zoom hint and its restore button lead the row, after the rail's
-/// button (`rail`).
+/// button (`rail`). With no `zoom`, the `Back to Ask` button takes their
+/// place.
 pub(crate) fn render(
     status: &Status,
     facts: &DocFacts,
@@ -183,13 +201,17 @@ pub(crate) fn render(
     leading: Leading<
         impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
         impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
     >,
 ) -> impl IntoElement {
     let Leading {
         rail,
         workspace,
         zoom,
+        back_to_ask,
     } = leading;
+    // The two never show together: the zoom segment wins.
+    let back_to_ask = back_to_ask.filter(|_| zoom.is_none());
     // Tabular figures: the caret's line and column, the match index and the
     // counts change in place, and should not jitter as their digits do.
     let label = |id: &'static str, text: SharedString, spoken: SharedString| {
@@ -222,6 +244,9 @@ pub(crate) fn render(
         // carry it.
         .when_some(workspace, |bar, chip| bar.child(chip))
         .when_some(zoom, |bar, zoom| bar.child(zoom_segment(zoom, theme)))
+        .when_some(back_to_ask, |bar, back| {
+            bar.child(back_to_ask_segment(back, theme))
+        })
         .when_some(
             status.note.as_ref().or(status.attachment.as_ref()),
             |bar, path| bar.child(breadcrumb(path, theme)),
@@ -368,6 +393,26 @@ fn zoom_segment(
                 .on_click(zoom.on_restore)
                 .child(RESTORE),
         )
+}
+
+/// The `Back to Ask` button, in the restore button's style.
+fn back_to_ask_segment(
+    back: BackToAskSegment<impl Fn(&ClickEvent, &mut Window, &mut App) + 'static>,
+    theme: &Theme,
+) -> impl IntoElement {
+    let hover = theme::foreground(theme);
+    div()
+        .id(BACK_TO_ASK_ID)
+        .test_support()
+        .role(Role::Button)
+        .aria_label(BACK_TO_ASK_NAME)
+        .flex_none()
+        .whitespace_nowrap()
+        .text_color(theme::accent(theme))
+        .hover(move |style| style.text_color(hover))
+        .tooltip(|window, cx| Tooltip::new(BACK_TO_ASK_NAME).build(window, cx))
+        .on_click(back.on_click)
+        .child(BACK_TO_ASK)
 }
 
 /// The breadcrumb's parts for `slices` (`VaultPath::get_slices`): every
