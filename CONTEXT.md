@@ -374,8 +374,12 @@ _Avoid_: dialog event (the RAG answer overlay is not a dialog), validation resul
 **GUI**:
 The native desktop frontend built on GPUI (the `gpui-kit` crate), a sibling of the TUI over the same core and the same shared editor and app logic. It has the TUI's layout and functionality (rail, drawers or slots, editor, footer, command palette, leader, overlays); the one deliberate difference is **Preferences**, regrouped for a graphical layout. Reads and writes the same `config.toml` as the TUI.
 In text for end users, the GUI is the **desktop app** and the TUI is the **terminal app**. Installer output and the docs use these names for readers who do not know the acronyms. Code, ADRs and this glossary say GUI and TUI.
-The desktop app reports the installed terminal app and never changes it. Preferences shows whether the terminal app is installed and which version it is. If the terminal app is older than the desktop app, Preferences also says to run `kimun update`. The desktop app never installs or updates the terminal app.
+The desktop app reports the installed terminal app and never changes it. Preferences shows whether the terminal app is installed and which version it is. If the terminal app is older than the desktop app, Preferences also says to run `kimun update`. If it is newer, Preferences says to update the desktop app. The desktop app never installs or updates the terminal app.
 _Avoid_: egui app, GPUI app, GUI TUI (it is not a terminal emulator hosting the TUI).
+
+**Terminal app mismatch**:
+The installed terminal app reports a version that differs from the desktop app's version, in any part, including the patch number. Releases ship both apps together, so a mismatch means that the user updated only one of them. Both apps write the same index, and two versions can disagree on its format. The desktop app warns about a mismatch at launch. The user can silence the warning for one pair of versions, and it returns when either version changes. A terminal app that is missing, or whose version cannot be read, is not a mismatch.
+_Avoid_: version conflict, CLI mismatch, outdated CLI.
 
 **Logic layer**:
 A feature's state, rules and intents, free of any UI crate — it never names ratatui, crossterm, egui or gpui, enforced by a CI grep over the whole tree. Takes intents, exposes state; knows nothing of how it is drawn or which key produced the intent. The **TUI** and the **GUI** each wrap it in a **Renderer**.

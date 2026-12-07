@@ -43,6 +43,14 @@ Update the older app. In the terminal app, run `kimun update`. In the desktop ap
 
 A reindex does not fix this message. The older app will not open the vault until you update it.
 
+## Every folder shows 0 notes, or note autocomplete finds nothing
+
+The terminal app and the desktop app probably have different versions. An older version can rebuild the index of a vault that a newer version uses. The newer app then finds no notes.
+
+Update the older app. In the terminal app, run `kimun update`. In the desktop app, open Preferences, go to Display, and select Check now. Then open the vault again. The newer app rebuilds the index on its own.
+
+The desktop app shows a red message at start when the two versions differ. It also shows the version of the terminal app in Preferences, in the Display section.
+
 ## Ask and AI assistants
 
 These entries cover [Ask](@/using-kimun/ai.md#ask) and the [MCP server](@/using-kimun/ai-mcp-server.md). Ask shows an error in place of the answer, or in the title of the question box.

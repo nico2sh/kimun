@@ -406,6 +406,8 @@ The app checks for a new version when it starts. If you installed with the insta
 
 To turn off the check, clear `Check for updates on startup` in Preferences, in the Display section. Click `Check now` to look right away.
 
+When the desktop app starts, it compares its version with the version of the terminal app. If the two versions differ, a red message names both versions. Two versions can break the notes index, so update the older app. If the terminal app is older, run `kimun update` in a terminal. If the desktop app is older, click `Check now` in Preferences, in the Display section. If you keep two versions on purpose, click `Do not warn for these versions` in the message. If either version changes and the two versions still differ, the message shows again. This check runs even when the update check is off.
+
 ## Not available yet
 
 These features are planned but not built in either app: notes from templates, a graph view, git sync, and export.
