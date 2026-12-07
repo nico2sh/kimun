@@ -1,50 +1,5 @@
 {
   "skills": {
-    "adapt": {
-      "computedHash": "af520179359ccd8ad55602efb82e86d34bbce10319eeccb69edd8d13c5c36ccf",
-      "source": "pbakaus/impeccable",
-      "sourceType": "github"
-    },
-    "animate": {
-      "computedHash": "624cba7307ab7b49e418637d86397305ee3255c9a16df477237853de047c0a4a",
-      "source": "pbakaus/impeccable",
-      "sourceType": "github"
-    },
-    "audit": {
-      "computedHash": "4fa41411b4089f0772a754b57672779bb6fdb171a8eee5fb0297f41cf400d057",
-      "source": "pbakaus/impeccable",
-      "sourceType": "github"
-    },
-    "bolder": {
-      "computedHash": "fea00f6ce4f20fc150c9eb15b5ee86f7cb2cb9413b3c6e568911b7e136a19214",
-      "source": "pbakaus/impeccable",
-      "sourceType": "github"
-    },
-    "clarify": {
-      "computedHash": "2673f451db2b228d81cd3a0a295ffacd208846b7ebde0e774b959d1a46beb85f",
-      "source": "pbakaus/impeccable",
-      "sourceType": "github"
-    },
-    "colorize": {
-      "computedHash": "8088dc73312a3cc8bf35ce8c94916d544891730b94847107d3ef2a76d8bb301f",
-      "source": "pbakaus/impeccable",
-      "sourceType": "github"
-    },
-    "critique": {
-      "computedHash": "7b186c2dbcf4daae2edccf3efe35c5aaf98992ced35559b5487447f4ef35066e",
-      "source": "pbakaus/impeccable",
-      "sourceType": "github"
-    },
-    "delight": {
-      "computedHash": "9d3e7407a84c9c80aa765e470a3e1e3337ff3781a59e882e36d50cdac2d4ab65",
-      "source": "pbakaus/impeccable",
-      "sourceType": "github"
-    },
-    "distill": {
-      "computedHash": "0461ba9301d3518ccbe36353165470bd9beaba194bd11d70d44af295700afe31",
-      "source": "pbakaus/impeccable",
-      "sourceType": "github"
-    },
     "gpui-kit": {
       "commit": "9ebbddb58eda0d8ca76f2f5dccec85e4a7125737",
       "computedHash": "00cc501ca7dbeeba4526681c59bca70e6fd43de46b5f4d324cc1922e417ae4fe",
@@ -60,42 +15,9 @@
       "sourceType": "github"
     },
     "impeccable": {
-      "computedHash": "",
-      "source": "pbakaus/impeccable",
-      "sourceType": "github"
-    },
-    "layout": {
-      "computedHash": "2ddf998ab1948372cf3bfd60b062a57e33390fa450ece894741c240e0afa0a00",
-      "source": "pbakaus/impeccable",
-      "sourceType": "github"
-    },
-    "optimize": {
-      "computedHash": "c3cff0a18363c752b14006a91177abbe62bf376b3230647d3da9bcfac554eab5",
-      "source": "pbakaus/impeccable",
-      "sourceType": "github"
-    },
-    "overdrive": {
-      "computedHash": "753d8b3f0693da8a8b4702d1873cf4a05e1a31f4172e491feae8abde6491ae7e",
-      "source": "pbakaus/impeccable",
-      "sourceType": "github"
-    },
-    "polish": {
-      "computedHash": "41d738ce99f3bca10df5dcf059f570224d951ff882a0ebd86e698dabccb4264a",
-      "source": "pbakaus/impeccable",
-      "sourceType": "github"
-    },
-    "quieter": {
-      "computedHash": "f3d7aebb5b91606c3cdf504a2ab5da98c1b36e8c9b4b5666cde8da231acd691e",
-      "source": "pbakaus/impeccable",
-      "sourceType": "github"
-    },
-    "shape": {
-      "computedHash": "9ae4beff9985f925969e1f6eb423a1439910e8719064c2ff0491fac341151519",
-      "source": "pbakaus/impeccable",
-      "sourceType": "github"
-    },
-    "typeset": {
-      "computedHash": "d3c64b00b26cb8728943202f89bc01ca42eba1fdc404c30e46a8e32385ddf670",
+      "commit": "900b47e87d306230cf36efdabb8324bc9a5eb68a",
+      "computedHash": "aa961604eb0ff06cbb77a93957b8cdf3d250a9effcd76ef034f8504ef668a340",
+      "skillPath": ".agents/skills/impeccable/SKILL.md",
       "source": "pbakaus/impeccable",
       "sourceType": "github"
     }
