@@ -3,6 +3,7 @@ use pulldown_cmark::{HeadingLevel, Options, Tag};
 use unicode_segmentation::UnicodeSegmentation;
 
 mod block_opener;
+pub(crate) mod cell_plan;
 pub(crate) mod detect;
 mod parsed_buffer;
 pub mod reveal;
@@ -373,7 +374,7 @@ impl ParsedLine {
 
     /// The start of the stamped number whose slot is `pos`: a click on any
     /// of its digits lands there, before the `[`, as on its first digit.
-    pub(crate) fn stamp_start_at_slot(&self, pos: usize) -> Option<usize> {
+    pub(super) fn stamp_start_at_slot(&self, pos: usize) -> Option<usize> {
         let stamp = self.stamp_at(pos)?;
         stamp
             .glyphs
@@ -439,7 +440,7 @@ impl ParsedLine {
 
     /// Whether the char at `pos` draws as content off the caret: inside a
     /// stamped number only its slots do, elsewhere `content_vis` decides.
-    pub(crate) fn shows_content(&self, pos: usize) -> bool {
+    pub(super) fn shows_content(&self, pos: usize) -> bool {
         match self.stamp_at(pos) {
             Some(stamp) => stamp.glyphs.iter().any(|(slot, _)| *slot == pos),
             None => self.content_vis.get(pos).copied().unwrap_or(false),
@@ -447,7 +448,7 @@ impl ParsedLine {
     }
 
     /// The char a stamped number draws on slot `pos`, else `None`.
-    pub(crate) fn glyph_at(&self, pos: usize) -> Option<char> {
+    pub(super) fn glyph_at(&self, pos: usize) -> Option<char> {
         self.stamp_at(pos)?
             .glyphs
             .iter()
