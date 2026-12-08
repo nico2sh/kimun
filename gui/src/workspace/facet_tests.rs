@@ -3242,7 +3242,9 @@ mod footnotes {
         ScrollEvent, TestAppContext, point, px,
     };
     use kimun_core::nfs::VaultPath;
+    use kimun_notes::logic::editor::claim::FollowTarget;
     use kimun_notes::logic::editor::footnote::PeekContent;
+    use kimun_notes::logic::editor::footnote::follow::FootnoteFollow;
     use kimun_notes::logic::layout_tree::GroupId;
     use tokio::runtime::Runtime;
 
@@ -3312,6 +3314,79 @@ mod footnotes {
             line: 8,
             col: 8,
         }
+    }
+
+    // ── the follow outcome (the follow module) ──────────────────────────
+
+    fn marker_target() -> FollowTarget {
+        FollowTarget::FootnoteMarker {
+            label: "woz".into(),
+            row: 2,
+            col: 14,
+            defined: true,
+        }
+    }
+
+    fn definition_target() -> FollowTarget {
+        FollowTarget::FootnoteDefinition {
+            label: "woz".into(),
+            row: 8,
+            col: 0,
+        }
+    }
+
+    fn follow_of(
+        view: &Entity<FacetView>,
+        target: &FollowTarget,
+        cx: &mut gpui_kit::VisualTestContext,
+    ) -> Option<FootnoteFollow> {
+        let note = VaultPath::new("/notes/n.md");
+        cx.update(|_, cx| view.read(cx).footnote_follow(&note, target))
+    }
+
+    #[gpui_kit::test]
+    fn a_facet_follow_on_a_marker_gives_the_whole_note_peek(cx: &mut TestAppContext) {
+        let (view, cx, _events, _sub) = open(cx, NOTE, vec![tag("x")]);
+        let got = follow_of(&view, &marker_target(), cx);
+        assert!(
+            matches!(&got, Some(FootnoteFollow::Peek { content, .. }) if *content == woz()),
+            "{got:?}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_facet_follow_on_a_definition_jumps_to_the_first_marker_line(cx: &mut TestAppContext) {
+        let (view, cx, _events, _sub) = open(cx, NOTE, vec![]);
+        let got = follow_of(&view, &definition_target(), cx);
+        assert!(
+            matches!(got, Some(FootnoteFollow::Jump { to: (2, _) })),
+            "{got:?}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_facet_peek_jump_reads_the_whole_note_when_the_definition_is_hidden(
+        cx: &mut TestAppContext,
+    ) {
+        // The `#x` pick hides the definition's block.
+        let (view, cx, _events, _sub) = open(cx, NOTE, vec![tag("x")]);
+        let note = VaultPath::new("/notes/n.md");
+        let got = cx.update(|_, cx| view.read(cx).footnote_jump_to_definition(&note, "woz"));
+        assert!(
+            matches!(got, Some(FootnoteFollow::Jump { to: (8, _) })),
+            "{got:?}"
+        );
+    }
+
+    #[gpui_kit::test]
+    fn a_facet_follow_on_an_unused_definition_does_nothing(cx: &mut TestAppContext) {
+        let (view, cx, _events, _sub) = open(cx, "# A\n\ntext\n\n[^woz]: Wozniak\n", vec![]);
+        let target = FollowTarget::FootnoteDefinition {
+            label: "woz".into(),
+            row: 4,
+            col: 0,
+        };
+        assert_eq!(follow_of(&view, &target, cx), Some(FootnoteFollow::Nothing));
     }
 
     // ── the view alone ──────────────────────────────────────────────────

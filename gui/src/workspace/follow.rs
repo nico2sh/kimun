@@ -34,6 +34,7 @@ use gpui_kit::Context;
 use kimun_core::nfs::VaultPath;
 use kimun_core::note::scan::LinkSpanKind;
 use kimun_notes::logic::editor::claim::FollowTarget;
+use kimun_notes::logic::editor::footnote::follow::FootnoteFollow;
 use kimun_notes::logic::follow::{FollowOutcome, resolve};
 use tokio::task::JoinError;
 
@@ -80,11 +81,16 @@ impl Workspace {
         let target = editor.editor.follow_target_at_cursor();
         match target {
             Some(target @ (FollowTarget::Link { .. } | FollowTarget::Label(_))) => {
-                // A follow away from the note forgets the footnote jump back.
-                self.active_state()
+                // The footnote follow forgets the jump back, and gives
+                // `NotFootnote`: the link or the label follows as usual.
+                let outcome = self
+                    .active_state()
                     .editor
                     .clone()
-                    .update(cx, |view, _| view.editor.forget_footnote_trail());
+                    .update(cx, |view, _| view.editor.follow_footnote(&target));
+                if outcome != Some(FootnoteFollow::NotFootnote) {
+                    return false;
+                }
                 match target {
                     FollowTarget::Link { target, kind } => self.follow_link(target, kind, cx),
                     FollowTarget::Label(name) => self.follow_label(&name, cx),

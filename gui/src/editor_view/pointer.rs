@@ -11,6 +11,7 @@ use gpui_kit::{
 };
 use kimun_notes::logic::editor::claim::FollowTarget;
 use kimun_notes::logic::editor::find_bar::BarFocus;
+use kimun_notes::logic::editor::footnote::follow::FootnoteFollow;
 use kimun_notes::logic::input::{Button, Key, KeyInput, Mods, PointerInput, PointerKind};
 use kimun_notes::logic::message::AppMessage;
 
@@ -236,7 +237,15 @@ impl EditorView {
             cx.emit(EditorEvent::OpenRemoteImage { url });
             return true;
         }
-        let message = match self.editor.follow_target_at_cursor() {
+        let target = self.editor.follow_target_at_cursor();
+        // A link or a label: the footnote follow forgets the jump back and
+        // gives `NotFootnote`.
+        if let Some(target @ (FollowTarget::Link { .. } | FollowTarget::Label(_))) = &target
+            && self.editor.follow_footnote(target) != Some(FootnoteFollow::NotFootnote)
+        {
+            return false;
+        }
+        let message = match target {
             Some(FollowTarget::Link { target, kind }) => AppMessage::FollowLink { target, kind },
             Some(FollowTarget::Label(name)) => AppMessage::FollowLabel(name),
             Some(
@@ -251,7 +260,6 @@ impl EditorView {
             }
             None => return false,
         };
-        self.editor.forget_footnote_trail();
         self.tx.send(message).ok();
         true
     }

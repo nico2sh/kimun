@@ -23,7 +23,6 @@
 //! move, an edit, its group closing or showing another note close it.
 
 use std::cell::Cell;
-use std::num::NonZeroU64;
 use std::rc::Rc;
 
 use gpui_kit::base::TestSupportExt as _;
@@ -38,6 +37,10 @@ use gpui_kit::{
 use kimun_core::nfs::VaultPath;
 use kimun_notes::logic::actions::ActionShortcuts;
 use kimun_notes::logic::editor::claim::FollowTarget;
+use kimun_notes::logic::editor::footnote::follow::FootnoteFollow;
+use kimun_notes::logic::editor::footnote::peek::{
+    PeekHit, PeekInput, PeekKey, PeekNow, PeekOrigin, PeekOutcome, PeekRules,
+};
 use kimun_notes::logic::editor::footnote::{
     GO_TO_DEFINITION, PEEK_MAX_COLS, PEEK_MAX_ROWS, PeekContent, missing_message,
 };
@@ -80,6 +83,8 @@ pub(crate) struct FootnotePeekView {
     content: PeekContent,
     /// The editor cells of the editor the peek opened from.
     cells: CellMetrics,
+    /// The most lines the definition shows before it scrolls.
+    body_rows: u16,
     body: Option<Entity<EditorView>>,
     scroll: ScrollHandle,
     _body_events: Option<Subscription>,
@@ -88,7 +93,12 @@ pub(crate) struct FootnotePeekView {
 impl EventEmitter<FootnotePeekEvent> for FootnotePeekView {}
 
 impl FootnotePeekView {
-    pub(crate) fn new(content: PeekContent, cells: CellMetrics, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(
+        content: PeekContent,
+        cells: CellMetrics,
+        body_rows: u16,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let body = match &content {
             PeekContent::Definition { text, .. } => {
                 Some(cx.new(|cx| EditorView::new_peek_body(text, cx)))
@@ -105,12 +115,14 @@ impl FootnotePeekView {
         Self {
             content,
             cells,
+            body_rows,
             body,
             scroll: ScrollHandle::new(),
             _body_events: events,
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn content(&self) -> &PeekContent {
         &self.content
     }
@@ -140,11 +152,10 @@ impl FootnotePeekView {
         self.scroll.set_offset(point(self.scroll.offset().x, y));
     }
 
-    /// The tallest the definition gets: [`PEEK_MAX_ROWS`] lines less the
-    /// heading and the "Go to definition" row, plus the editor pane's
-    /// padding.
+    /// The tallest the definition gets: `body_rows` lines, the cap of the
+    /// size rule (`PeekRules::size`), plus the editor pane's padding.
     fn body_max_height(&self, window: &Window) -> Pixels {
-        let lines = f32::from(PEEK_MAX_ROWS - 2);
+        let lines = f32::from(self.body_rows);
         px(self.cells.height() * lines) + rems(PANE_PAD_Y_REMS * 2.).to_pixels(window.rem_size())
     }
 }
@@ -188,6 +199,7 @@ impl Render for FootnotePeekView {
                         .test_support()
                         .role(Role::Button)
                         .aria_label(GO_TO_DEFINITION)
+                        .whitespace_nowrap()
                         .px_2()
                         .py_1()
                         .border_t_1()
@@ -215,27 +227,6 @@ impl Render for FootnotePeekView {
     }
 }
 
-/// Where a peek opened, which decides how it stays open and how it jumps.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum PeekSource {
-    /// A marker in an editor group's editor, starting at `marker`
-    /// (row, col). `caret` is where the caret was when the peek opened: on
-    /// the marker after a follow, anywhere after the Link menu's `Peek
-    /// footnote`. A caret move closes the peek.
-    /// `revision` is the content revision of the text the peek was read
-    /// from: an edit closes it.
-    Editor {
-        marker: (usize, usize),
-        caret: (usize, usize),
-        revision: NonZeroU64,
-    },
-    /// A marker in a facet view piece of the peek's note. The view has no
-    /// caret: Esc, a press outside, a wheel step, a key and a new plan of
-    /// the view close the peek. `plan` is the view's plan revision at open.
-    /// Its jumps open the note in an editor.
-    Facet { plan: u64 },
-}
-
 /// The open peek: its view, where it hangs, and what it belongs to.
 pub(crate) struct OpenFootnotePeek {
     /// The group the peek opened in.
@@ -245,7 +236,13 @@ pub(crate) struct OpenFootnotePeek {
     pub(crate) view: Entity<FootnotePeekView>,
     /// The marker's cell, in window coordinates.
     pub(crate) anchor: Bounds<Pixels>,
-    pub(crate) source: PeekSource,
+    /// The content and the origin, which decide how the peek reacts to
+    /// input, when it goes stale and its size (see `footnote::peek`). An
+    /// editor origin holds the marker, the revision and the caret at open:
+    /// the caret is on the marker after a follow, anywhere after the Link
+    /// menu's `Peek footnote`. A facet origin holds the view's plan
+    /// revision, and its jumps open the note in an editor.
+    pub(crate) rules: PeekRules,
     /// Where the last frame drew the peek, in window coordinates.
     pub(crate) bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     /// Where the last press inside the peek landed, in window coordinates.
@@ -262,7 +259,7 @@ pub(crate) struct PeekAt {
     pub(crate) group: GroupId,
     pub(crate) note: VaultPath,
     pub(crate) anchor: Bounds<Pixels>,
-    pub(crate) source: PeekSource,
+    pub(crate) origin: PeekOrigin,
     pub(crate) cells: CellMetrics,
 }
 
@@ -280,17 +277,19 @@ impl Workspace {
             group,
             note,
             anchor,
-            source,
+            origin,
             cells,
         } = at;
-        let view = cx.new(|cx| FootnotePeekView::new(content, cells, cx));
+        let rules = PeekRules::new(content.clone(), origin);
+        let body_rows = rules.size(PEEK_MAX_COLS, PEEK_MAX_ROWS + 2).body_rows;
+        let view = cx.new(|cx| FootnotePeekView::new(content, cells, body_rows, cx));
         let events = cx.subscribe(&view, Self::on_footnote_peek_event);
         self.footnote_peek = Some(OpenFootnotePeek {
             group,
             note,
             view,
             anchor,
-            source,
+            rules,
             bounds: Rc::new(Cell::new(None)),
             pressed: Rc::new(Cell::new(None)),
             viewport: None,
@@ -345,12 +344,11 @@ impl Workspace {
             return false;
         };
         cx.notify();
-        let content = open.view.read(cx).content().clone();
-        let PeekContent::Definition { label, line, .. } = content else {
+        let PeekContent::Definition { label, line, .. } = open.rules.content().clone() else {
             return true;
         };
-        match open.source {
-            PeekSource::Editor { marker, .. } => {
+        match *open.rules.origin() {
+            PeekOrigin::Editor { marker, .. } => {
                 if let Some(state) = self.state(open.group) {
                     state.editor.update(cx, |view, cx| {
                         view.editor.jump_to_footnote_definition(&label, marker);
@@ -359,8 +357,22 @@ impl Workspace {
                 }
             }
             // A facet view has no caret: the note opens in an editor at
-            // the definition (rule 27).
-            PeekSource::Facet { .. } => self.open_note_at_line(open.note, line, cx),
+            // the definition, read from the whole note (rule 27). The
+            // peek's own line is the same line, for a view that is gone.
+            PeekOrigin::Facet { .. } => {
+                let jump = self
+                    .state(open.group)
+                    .and_then(|state| state.facet.clone())
+                    .and_then(|view| {
+                        view.read(cx)
+                            .footnote_jump_to_definition(&open.note, &label)
+                    });
+                let line = match jump {
+                    Some(FootnoteFollow::Jump { to }) => to.0,
+                    _ => line,
+                };
+                self.open_note_at_line(open.note, line, cx);
+            }
         }
         true
     }
@@ -383,10 +395,11 @@ impl Workspace {
             return false;
         };
         let editor = state.editor.clone();
-        match target {
-            FollowTarget::FootnoteMarker {
-                label, row, col, ..
-            } => {
+        // The follow decides (see `footnote::follow`). A jump back is done
+        // in the editor already.
+        let outcome = editor.update(cx, |view, _| view.editor.follow_footnote(&target));
+        match outcome {
+            Some(FootnoteFollow::Peek { content, marker }) => {
                 let Some(note) = self.host_in(group).and_then(|host| host.note.clone()) else {
                     return false;
                 };
@@ -399,9 +412,6 @@ impl Workspace {
                 let Some(cells) = view.painted.as_ref().map(|p| p.cells) else {
                     return false;
                 };
-                let Some(content) = view.editor.footnote_peek(&label) else {
-                    return false;
-                };
                 let revision = view.editor.content_revision();
                 let caret = view.editor.cursor();
                 self.open_footnote_peek(
@@ -409,10 +419,10 @@ impl Workspace {
                         group,
                         note,
                         anchor,
-                        source: PeekSource::Editor {
-                            marker: (row, col),
-                            caret,
+                        origin: PeekOrigin::Editor {
+                            marker,
                             revision,
+                            caret,
                         },
                         cells,
                     },
@@ -421,12 +431,13 @@ impl Workspace {
                 );
                 true
             }
-            FollowTarget::FootnoteDefinition { label, .. } => editor.update(cx, |view, cx| {
-                let jumped = view.editor.jump_to_footnote_reference(&label);
-                cx.notify();
-                jumped
-            }),
-            FollowTarget::Link { .. } | FollowTarget::Label(_) => false,
+            Some(FootnoteFollow::Jump { .. }) => {
+                editor.update(cx, |_, cx| cx.notify());
+                true
+            }
+            // A definition that no marker uses, a link or a label (the
+            // callers follow those themselves), or a model of an older text.
+            Some(FootnoteFollow::Nothing | FootnoteFollow::NotFootnote) | None => false,
         }
     }
 
@@ -450,12 +461,15 @@ impl Workspace {
             FootnotePeekEvent::Follow(target) => {
                 let note = open.note.clone();
                 let group = open.group;
-                let facet = matches!(open.source, PeekSource::Facet { .. });
+                let facet = matches!(open.rules.origin(), PeekOrigin::Facet { .. });
                 self.close_footnote_peek(cx);
+                // An editor peek's follow goes through the footnote follow,
+                // which forgets the jump back. The peek gives only links
+                // and labels, so the outcome is `NotFootnote`.
                 if !facet && let Some(state) = self.state(group) {
                     state
                         .editor
-                        .update(cx, |view, _| view.editor.forget_footnote_trail());
+                        .update(cx, |view, _| view.editor.follow_footnote(target));
                 }
                 // A follow from a facet view opens in a new tab (ADR-0061).
                 let at = if facet {
@@ -486,25 +500,28 @@ impl Workspace {
             return;
         };
         let resized = *open.viewport.get_or_insert(viewport) != viewport;
-        let (group, source) = (open.group, open.source.clone());
+        let group = open.group;
         let region = self.layout.region();
         let shown = region.groups(region.shown()).contains(&group);
-        let fresh = !resized
-            && shown
-            && self.state(group).is_some_and(|state| match source {
-                PeekSource::Editor {
-                    caret, revision, ..
-                } => {
-                    let editor = &state.editor.read(cx).editor;
-                    state.facet.is_none()
-                        && editor.content_revision() == revision
-                        && editor.cursor() == caret
+        // The group shows a facet view or an editor now. A peek of the
+        // other kind is stale (`PeekRules::is_fresh`, D1).
+        let now = self.state(group).map(|state| match &state.facet {
+            Some(view) => PeekNow::Facet {
+                plan: view.read(cx).plan_revision(),
+            },
+            None => {
+                let editor = &state.editor.read(cx).editor;
+                PeekNow::Editor {
+                    revision: editor.content_revision(),
+                    caret: editor.cursor(),
                 }
-                PeekSource::Facet { plan } => state
-                    .facet
-                    .as_ref()
-                    .is_some_and(|view| view.read(cx).plan_revision() == plan),
-            });
+            }
+        });
+        let Some(open) = self.footnote_peek.as_ref() else {
+            return;
+        };
+        // The resize and the shown group are this app's own checks.
+        let fresh = !resized && shown && now.is_some_and(|now| open.rules.is_fresh(&now));
         if !fresh {
             self.footnote_peek = None;
         }
@@ -528,23 +545,46 @@ impl Workspace {
         let Some(key) = input::key_down_input(event) else {
             return;
         };
-        if key == KeyInput::plain(Key::Esc) {
+        let peek_key = if key == KeyInput::plain(Key::Esc) {
+            PeekKey::Esc
+        } else if key == KeyInput::plain(Key::PageUp) {
+            PeekKey::PageUp
+        } else if key == KeyInput::plain(Key::PageDown) {
+            PeekKey::PageDown
+        } else if keymap::active(cx).resolve(key, self.key_ctx(cx))
+            == Some(&ActionShortcuts::FollowLink)
+        {
+            PeekKey::Follow
+        } else {
+            PeekKey::Other
+        };
+        match open.rules.input(PeekInput::Key(peek_key)) {
+            PeekOutcome::Close => {
+                self.close_footnote_peek(cx);
+                cx.stop_propagation();
+            }
+            PeekOutcome::Page { down } => {
+                open.view.read(cx).page(down);
+                cx.stop_propagation();
+                cx.notify();
+            }
+            // The chord goes on: the follow handler does the jump.
+            PeekOutcome::Jump => {}
+            _ => self.close_footnote_peek(cx),
+        }
+    }
+
+    /// A press or a wheel step outside the open peek, through the peek
+    /// rules: it closes the peek and goes on to what is under it. A wheel
+    /// step over the peek scrolls its body by itself.
+    fn footnote_peek_outside(&mut self, input: PeekInput, cx: &mut Context<Self>) {
+        let pass = self
+            .footnote_peek
+            .as_ref()
+            .is_some_and(|open| open.rules.input(input) == PeekOutcome::CloseAndPass);
+        if pass {
             self.close_footnote_peek(cx);
-            cx.stop_propagation();
-            return;
         }
-        if key == KeyInput::plain(Key::PageDown) || key == KeyInput::plain(Key::PageUp) {
-            open.view.read(cx).page(key.key == Key::PageDown);
-            cx.stop_propagation();
-            cx.notify();
-            return;
-        }
-        let ctx = self.key_ctx(cx);
-        let follow = keymap::active(cx).resolve(key, ctx) == Some(&ActionShortcuts::FollowLink);
-        if follow {
-            return;
-        }
-        self.close_footnote_peek(cx);
     }
 
     /// The open peek, attached to its marker's cell: below it, or above it
@@ -563,7 +603,18 @@ impl Workspace {
                 .footnote_peek_press
                 .map(|at| swallow_press_at(at, workspace).into_any_element());
         };
-        let width = px(open.view.read(cx).cells.width() * f32::from(PEEK_MAX_COLS));
+        // D3: it fits its content, at most 60 editor cells. The room is the
+        // largest peek, plus the two border rows that only the terminal
+        // draws, so the definition keeps its 8 lines.
+        let size = open.rules.size(PEEK_MAX_COLS, PEEK_MAX_ROWS + 2);
+        let cell = open.view.read(cx).cells.width();
+        // The heading and the action row draw in the UI font, which the
+        // cell count does not measure: the box can grow past its content
+        // width, up to 60 cells, so the action row stays on one line.
+        let (width, max_width) = (
+            px(cell * f32::from(size.cols)),
+            px(cell * f32::from(PEEK_MAX_COLS)),
+        );
         // Records where the peek is, and closes it on a wheel step outside
         // it. GPUI has no outside variant of the wheel handler.
         let (probe_bounds, wheel_bounds) = (open.bounds.clone(), open.bounds.clone());
@@ -578,7 +629,12 @@ impl Workspace {
                             .is_some_and(|b| b.contains(&event.position))
                     {
                         wheel
-                            .update(cx, |this, cx| this.close_footnote_peek(cx))
+                            .update(cx, |this, cx| {
+                                this.footnote_peek_outside(
+                                    PeekInput::Wheel { over_peek: false },
+                                    cx,
+                                )
+                            })
                             .ok();
                     }
                 });
@@ -596,14 +652,17 @@ impl Workspace {
             .aria_label("Footnote")
             .occlude()
             .relative()
-            .w(width)
+            .min_w(width)
+            .max_w(max_width)
             .popover_style(cx)
             .capture_any_mouse_down(move |event, _, _| pressed.set(Some(event.position)))
             // A press outside closes the peek and goes on to what is under
             // it.
             .on_mouse_down_out(move |_, _, cx| {
                 workspace
-                    .update(cx, |this, cx| this.close_footnote_peek(cx))
+                    .update(cx, |this, cx| {
+                        this.footnote_peek_outside(PeekInput::Press(PeekHit::Outside), cx)
+                    })
                     .ok();
             })
             .child(open.view.clone())
@@ -722,7 +781,7 @@ impl Workspace {
                 group,
                 note,
                 anchor,
-                source: PeekSource::Facet { plan },
+                origin: PeekOrigin::Facet { plan },
                 cells,
             },
             content,
@@ -755,9 +814,15 @@ impl Workspace {
                 }
             }
             LinkItem::GoToDefinition | LinkItem::GoToReference => {
-                let line = view.read(cx).footnote_jump_line(&pick.from, &pick.target);
-                if let Some(line) = line {
-                    self.open_note_at_line(pick.from.clone(), line, cx);
+                let view = view.read(cx);
+                let jump = match &pick.target {
+                    FollowTarget::FootnoteMarker { label, .. } => {
+                        view.footnote_jump_to_definition(&pick.from, label)
+                    }
+                    target => view.footnote_follow(&pick.from, target),
+                };
+                if let Some(FootnoteFollow::Jump { to }) = jump {
+                    self.open_note_at_line(pick.from.clone(), to.0, cx);
                 }
             }
             _ => {}

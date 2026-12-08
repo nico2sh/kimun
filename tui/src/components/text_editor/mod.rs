@@ -54,10 +54,14 @@ use self::backend::BackendState;
 use self::nvim_host::NvimHost;
 use self::view::PainterState;
 use crate::logic::editor::Editor;
-use crate::logic::editor::claim::{ClipboardImage, EditorClaim, FollowTarget};
+use crate::logic::editor::claim::{ClipboardImage, EditorClaim, FollowTarget, WHEEL_SCROLL_ROWS};
 #[cfg(test)]
 use crate::logic::editor::find_bar::{BarFocus, SearchStatus};
 use crate::logic::editor::footnote::PeekContent;
+use crate::logic::editor::footnote::follow::FootnoteFollow;
+use crate::logic::editor::footnote::peek::{
+    PeekHit, PeekInput, PeekKey, PeekNow, PeekOrigin, PeekOutcome,
+};
 use crate::logic::editor::handled::{Handled, KeyPath};
 use crate::logic::editor::request::EditorRequest;
 #[cfg(test)]
@@ -910,8 +914,12 @@ impl TextEditorComponent {
         if self.backend.as_editor().is_none() {
             return;
         }
-        let revision = self.session().revs.current();
-        self.footnote_peek = Some(footnote_peek::FootnotePeek::new(content, marker, revision));
+        let origin = PeekOrigin::Editor {
+            marker,
+            revision: self.session().revs.current(),
+            caret: self.backend.cursor(),
+        };
+        self.footnote_peek = Some(footnote_peek::FootnotePeek::new(content, origin));
     }
 
     /// Close the footnote peek, if one is open.
@@ -954,127 +962,144 @@ impl TextEditorComponent {
             .and_then(|ed| ed.footnote_peek(label))
     }
 
-    /// Jump from a definition labelled `label` back to a marker. False on
-    /// nvim, or when no marker uses the label.
-    pub fn jump_to_footnote_reference(&mut self, label: &str) -> bool {
-        self.backend
-            .as_editor_mut()
-            .is_some_and(|ed| ed.jump_to_footnote_reference(label))
-    }
-
-    /// Forget the marker the last jump to a definition came from.
-    pub fn forget_footnote_trail(&mut self) {
-        if let Some(ed) = self.backend.as_editor_mut() {
-            ed.forget_footnote_trail();
+    /// The **footnote follow** on `target`, done by the editor (see
+    /// `Editor::follow_footnote`). `None` while the editor's model is of an
+    /// older text. On nvim, see [`follow_without_editor`].
+    pub fn follow_footnote(&mut self, target: &FollowTarget) -> Option<FootnoteFollow> {
+        match self.backend.as_editor_mut() {
+            Some(ed) => ed.follow_footnote(target),
+            None => follow_without_editor(target),
         }
     }
 
-    /// A key while the peek is open: Esc closes it, Page Up and Page Down
-    /// scroll it, and each is consumed. Any other key closes it and goes on
-    /// to the editor as usual (`None`).
+    /// A key while the peek is open, through the peek rules
+    /// (`footnote::peek`): Esc closes it, Page Up and Page Down scroll it,
+    /// and each is consumed. Any other key closes it and goes on to the
+    /// editor as usual (`None`). The follow shortcut never gets here: the
+    /// screen turns it into the jump first.
     fn footnote_peek_key(
         &mut self,
         key: &ratatui::crossterm::event::KeyEvent,
+        tx: &AppTx,
     ) -> Option<EventState> {
         use ratatui::crossterm::event::KeyCode;
-        let peek = self.footnote_peek.as_mut()?;
-        match key.code {
-            KeyCode::Esc => {
-                self.footnote_peek = None;
-                Some(EventState::Consumed)
-            }
-            KeyCode::PageDown | KeyCode::PageUp => {
-                peek.page(key.code == KeyCode::PageDown);
-                Some(EventState::Consumed)
-            }
-            _ => {
-                self.footnote_peek = None;
-                None
-            }
-        }
+        let peek = self.footnote_peek.as_ref()?;
+        let key = match key.code {
+            KeyCode::Esc => PeekKey::Esc,
+            KeyCode::PageUp => PeekKey::PageUp,
+            KeyCode::PageDown => PeekKey::PageDown,
+            _ => PeekKey::Other,
+        };
+        let outcome = peek.rules().input(PeekInput::Key(key));
+        self.footnote_peek_outcome(outcome, tx)
     }
 
-    /// A mouse event while the peek is open. A left press on the action
-    /// row jumps, on a link or a tag in the body follows it, and anywhere
-    /// else inside does nothing; each is consumed. A press outside or a
-    /// wheel scroll closes the peek and goes on as usual (`None`).
+    /// A mouse event while the peek is open, through the peek rules. A
+    /// left press on the action row jumps, on a link or a tag in the body
+    /// follows it, and anywhere else inside does nothing. A wheel step over
+    /// the peek scrolls its definition. A press outside or a wheel step
+    /// elsewhere closes the peek and goes on as usual (`None`).
     fn footnote_peek_mouse(
         &mut self,
         mouse: &ratatui::crossterm::event::MouseEvent,
         tx: &AppTx,
     ) -> Option<EventState> {
-        use footnote_peek::PeekPress;
         let peek = self.footnote_peek.as_ref()?;
-        match mouse.kind {
+        let over_peek = peek
+            .rect()
+            .contains(ratatui::layout::Position::new(mouse.column, mouse.row));
+        let input = match mouse.kind {
             MouseEventKind::ScrollUp
             | MouseEventKind::ScrollDown
             | MouseEventKind::ScrollLeft
-            | MouseEventKind::ScrollRight => {
+            | MouseEventKind::ScrollRight => PeekInput::Wheel { over_peek },
+            MouseEventKind::Down(button) => {
+                let hit = match peek.press_at(mouse.column, mouse.row) {
+                    PeekHit::Outside => PeekHit::Outside,
+                    // Only a left press acts inside the box.
+                    _ if button != MouseButton::Left => PeekHit::Body,
+                    hit => hit,
+                };
+                if hit != PeekHit::Outside {
+                    self.footnote_peek_press = Some((mouse.column, mouse.row));
+                }
+                PeekInput::Press(hit)
+            }
+            // A drag, a move or a release over the box is the box's.
+            _ if over_peek => return Some(EventState::Consumed),
+            _ => return None,
+        };
+        // The wheel step: the editor's own, downward or upward.
+        let rows = match mouse.kind {
+            MouseEventKind::ScrollUp => -WHEEL_SCROLL_ROWS,
+            MouseEventKind::ScrollDown => WHEEL_SCROLL_ROWS,
+            _ => 0,
+        };
+        match self.footnote_peek.as_ref()?.rules().input(input) {
+            PeekOutcome::ScrollBody => {
+                if let Some(peek) = self.footnote_peek.as_mut() {
+                    peek.scroll(rows);
+                }
+                Some(EventState::Consumed)
+            }
+            outcome => self.footnote_peek_outcome(outcome, tx),
+        }
+    }
+
+    /// Do what the peek rules ask: `Some` when the input is spent, `None`
+    /// when it goes on to the editor.
+    fn footnote_peek_outcome(&mut self, outcome: PeekOutcome, tx: &AppTx) -> Option<EventState> {
+        match outcome {
+            PeekOutcome::Close => {
+                self.footnote_peek = None;
+                Some(EventState::Consumed)
+            }
+            // The wheel scrolls in `footnote_peek_mouse`, which knows the step.
+            PeekOutcome::Consume | PeekOutcome::ScrollBody => Some(EventState::Consumed),
+            PeekOutcome::CloseAndPass => {
                 self.footnote_peek = None;
                 None
             }
-            MouseEventKind::Down(button) => match peek.press_at(mouse.column, mouse.row) {
-                PeekPress::Outside => {
-                    self.footnote_peek = None;
-                    None
+            PeekOutcome::Page { down } => {
+                if let Some(peek) = self.footnote_peek.as_mut() {
+                    peek.page(down);
                 }
-                press => {
-                    self.footnote_peek_press = Some((mouse.column, mouse.row));
-                    self.footnote_peek_inside(press, button, tx)
-                }
-            },
-            _ if peek
-                .rect()
-                .contains(ratatui::layout::Position::new(mouse.column, mouse.row)) =>
-            {
                 Some(EventState::Consumed)
             }
-            _ => None,
-        }
-    }
-
-    /// A press inside the peek: the action row jumps, a link or a tag in
-    /// the body follows, anything else does nothing. Always consumed.
-    fn footnote_peek_inside(
-        &mut self,
-        press: footnote_peek::PeekPress,
-        button: MouseButton,
-        tx: &AppTx,
-    ) -> Option<EventState> {
-        use footnote_peek::PeekPress;
-        match press {
-            PeekPress::GoToDefinition if button == MouseButton::Left => {
+            PeekOutcome::Jump => {
                 self.footnote_peek_jump();
                 Some(EventState::Consumed)
             }
-            PeekPress::Follow(target) if button == MouseButton::Left => {
+            PeekOutcome::Follow(target) => {
                 self.footnote_peek = None;
-                self.forget_footnote_trail();
-                let message = match target {
-                    FollowTarget::Link { target, kind } => AppMessage::FollowLink { target, kind },
-                    FollowTarget::Label(name) => AppMessage::FollowLabel(name),
-                    _ => return Some(EventState::Consumed),
-                };
-                tx.send(message).ok();
+                if self.follow_footnote(&target) == Some(FootnoteFollow::NotFootnote) {
+                    let message = match target {
+                        FollowTarget::Link { target, kind } => {
+                            Some(AppMessage::FollowLink { target, kind })
+                        }
+                        FollowTarget::Label(name) => Some(AppMessage::FollowLabel(name)),
+                        _ => None,
+                    };
+                    if let Some(message) = message {
+                        tx.send(message).ok();
+                    }
+                }
                 Some(EventState::Consumed)
             }
-            _ => Some(EventState::Consumed),
         }
     }
 
-    /// Close the peek when the note changed under it or the cursor left
-    /// its marker.
+    /// Close the peek when it went stale: the note changed under it or the
+    /// caret moved since it opened (D1, `PeekRules::is_fresh`).
     fn settle_footnote_peek(&mut self) {
         let Some(peek) = self.footnote_peek.as_ref() else {
             return;
         };
-        let stale = peek.revision() != self.session().revs.current();
-        let (row, col) = peek.marker();
-        let on_marker = matches!(
-            self.follow_target_at_cursor(),
-            Some(FollowTarget::FootnoteMarker { row: r, col: c, .. }) if (r, c) == (row, col)
-        );
-        if stale || !on_marker {
+        let now = PeekNow::Editor {
+            revision: self.session().revs.current(),
+            caret: self.backend.cursor(),
+        };
+        if !peek.rules().is_fresh(&now) {
             self.footnote_peek = None;
         }
     }
@@ -1280,7 +1305,7 @@ impl Component for TextEditorComponent {
                 // (`field_key_input`, in `dispatch_to_find_bar`); the popup and
                 // nvim stages keep the raw event: they speak crossterm.
                 let input = crate::keys::crossterm_input::key_input(key);
-                if let Some(state) = self.footnote_peek_key(key) {
+                if let Some(state) = self.footnote_peek_key(key, tx) {
                     return state;
                 }
                 // Cheap popup-open probe first. The snapshot is now a
@@ -1704,6 +1729,14 @@ impl Component for TextEditorComponent {
     }
 }
 
+/// The footnote follow on nvim, which keeps no footnote model and no trail:
+/// a link or a tag follows as usual (`NotFootnote`), and a footnote target
+/// does nothing (`None`).
+fn follow_without_editor(target: &FollowTarget) -> Option<FootnoteFollow> {
+    matches!(target, FollowTarget::Link { .. } | FollowTarget::Label(_))
+        .then_some(FootnoteFollow::NotFootnote)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1720,6 +1753,36 @@ mod tests {
 
     fn dummy_tx() -> AppTx {
         tokio::sync::mpsc::unbounded_channel().0
+    }
+
+    #[test]
+    fn without_an_editor_a_link_and_a_tag_follow_and_a_footnote_does_nothing() {
+        let link = FollowTarget::Link {
+            target: "other".into(),
+            kind: kimun_core::note::scan::LinkSpanKind::WikiLink,
+        };
+        let tag = FollowTarget::Label("rust".into());
+        let marker = FollowTarget::FootnoteMarker {
+            label: "w".into(),
+            row: 0,
+            col: 0,
+            defined: true,
+        };
+        let definition = FollowTarget::FootnoteDefinition {
+            label: "w".into(),
+            row: 0,
+            col: 0,
+        };
+        assert_eq!(
+            follow_without_editor(&link),
+            Some(FootnoteFollow::NotFootnote)
+        );
+        assert_eq!(
+            follow_without_editor(&tag),
+            Some(FootnoteFollow::NotFootnote)
+        );
+        assert_eq!(follow_without_editor(&marker), None);
+        assert_eq!(follow_without_editor(&definition), None);
     }
 
     /// A click on a suggestion in the editor's popup inserts it — the same

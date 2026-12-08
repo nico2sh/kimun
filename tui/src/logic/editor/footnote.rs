@@ -7,6 +7,9 @@ use kimun_core::note::scan::{Footnotes, frontmatter_lines};
 
 use super::markdown::ParsedBuffer;
 
+pub mod follow;
+pub mod peek;
+
 /// The widest a peek gets, in terminal columns, border included. The desktop
 /// app takes the same number of editor cells.
 pub const PEEK_MAX_COLS: u16 = 60;

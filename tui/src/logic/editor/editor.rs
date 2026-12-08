@@ -12,6 +12,7 @@ use crate::logic::editor::claim::{
 };
 use crate::logic::editor::find_bar::{FindBar, MatchPosition};
 use crate::logic::editor::footnote::PeekContent;
+use crate::logic::editor::footnote::follow::{FootnoteFollow, FootnoteTrail};
 use crate::logic::editor::handled::{Handled, KeyPath};
 use crate::logic::editor::request::EditorRequest;
 use crate::logic::editor::rope_buffer::{CursorMove, RopeBuffer};
@@ -22,7 +23,7 @@ use crate::logic::editor::{markdown_edits, plain_keys, typing_run};
 use crate::logic::input::{Button, Key, KeyInput, Mods, PointerInput, PointerKind};
 use crate::logic::message::{AppMessage, AppTx};
 use crate::logic::text_action::TextAction;
-use kimun_core::note::scan::{Footnotes, footnote_label_key};
+use kimun_core::note::scan::Footnotes;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
@@ -43,7 +44,7 @@ pub struct Editor {
     /// marker with that key (spec rule 22). The position does not move with
     /// edits: after a line is inserted above, it can name another marker
     /// with the same label, and the jump back lands there.
-    footnote_trail: Option<(String, (usize, usize))>,
+    footnote_trail: FootnoteTrail,
     /// Whether the last key was handled while vim was in Insert. A change either
     /// way ends the open **undo group**: leaving Insert closes vim's session,
     /// entering it starts a fresh one.
@@ -118,7 +119,7 @@ impl Editor {
             session,
             drag_origin: None,
             selection: None,
-            footnote_trail: None,
+            footnote_trail: FootnoteTrail::default(),
             last_insert_session: false,
             requests: Vec::new(),
             find: None,
@@ -394,12 +395,13 @@ impl Editor {
         let Some(footnotes) = self.footnotes() else {
             return false;
         };
-        let Some(def) = footnotes.definition(label) else {
-            return false;
-        };
-        let target = def.text_start;
-        self.footnote_trail = Some((footnote_label_key(label), from));
-        self.jump_cursor_to(target)
+        match self
+            .footnote_trail
+            .jump_to_definition(&footnotes, label, from)
+        {
+            FootnoteFollow::Jump { to } => self.jump_cursor_to(to),
+            _ => false,
+        }
     }
 
     /// Jump back from the definition of `label` to a marker: the one the
@@ -410,24 +412,40 @@ impl Editor {
         let Some(footnotes) = self.footnotes() else {
             return false;
         };
-        let key = footnote_label_key(label);
-        let from_trail = self
-            .footnote_trail
-            .as_ref()
-            .filter(|(k, _)| *k == key)
-            .and_then(|(_, (row, col))| footnotes.marker_at(*row, *col))
-            .filter(|m| m.span.key == key);
-        let Some(marker) = from_trail.or_else(|| footnotes.first_marker(&key)) else {
-            return false;
-        };
-        let target = (marker.line, marker.span.start);
-        self.jump_cursor_to(target)
+        match self.footnote_trail.jump_back(&footnotes, label) {
+            FootnoteFollow::Jump { to } => self.jump_cursor_to(to),
+            _ => false,
+        }
     }
 
     /// Forget the marker the last jump to a definition came from. An app
     /// calls it before it follows a link or a label (spec rule 22).
     pub fn forget_footnote_trail(&mut self) {
-        self.footnote_trail = None;
+        self.footnote_trail.forget();
+    }
+
+    /// The **footnote follow** on `target` (see `footnote::follow`). A
+    /// `Jump` is done here: the caret moves to its place and scrolls into
+    /// view. A link or a label forgets the trail and gives `NotFootnote`
+    /// at once, so the app can follow it before the first parse lands. For
+    /// a marker or a definition, `None` while the display's model is of an
+    /// older text.
+    pub fn follow_footnote(&mut self, target: &FollowTarget) -> Option<FootnoteFollow> {
+        if matches!(target, FollowTarget::Link { .. } | FollowTarget::Label(_)) {
+            self.footnote_trail.forget();
+            return Some(FootnoteFollow::NotFootnote);
+        }
+        let revision = self.content_revision();
+        let display = &self.session.display;
+        let positions = display.footnotes(revision)?;
+        let facts = display.footnote_facts_at(revision)?;
+        let outcome = self.footnote_trail.follow(&positions, facts, target);
+        if let FootnoteFollow::Jump { to } = outcome
+            && !self.jump_cursor_to(to)
+        {
+            return Some(FootnoteFollow::Nothing);
+        }
+        Some(outcome)
     }
 
     /// Move the cursor to (`row`, `col`) as a jump, not a selection gesture,
@@ -3077,6 +3095,82 @@ mod tests {
         place_at(&mut editor, 0, 5);
         assert!(!editor.jump_to_footnote_definition("a", (0, 0)));
         assert_eq!(cursor(&editor), (0, 5));
+    }
+
+    fn marker_target(label: &str, row: usize, col: usize) -> FollowTarget {
+        FollowTarget::FootnoteMarker {
+            label: label.into(),
+            row,
+            col,
+            defined: true,
+        }
+    }
+
+    fn definition_target(label: &str, row: usize) -> FollowTarget {
+        FollowTarget::FootnoteDefinition {
+            label: label.into(),
+            row,
+            col: 0,
+        }
+    }
+
+    #[test]
+    fn follow_footnote_on_a_marker_moves_nothing() {
+        let mut editor = make_editor();
+        load(&mut editor, "a [^x] b\n\n[^x]: def");
+        place_at(&mut editor, 0, 3);
+        let got = editor.follow_footnote(&marker_target("x", 0, 2));
+        assert!(
+            matches!(
+                got,
+                Some(FootnoteFollow::Peek {
+                    content: PeekContent::Definition { .. },
+                    marker: (0, 2)
+                })
+            ),
+            "{got:?}"
+        );
+        assert_eq!(cursor(&editor), (0, 3));
+    }
+
+    #[test]
+    fn follow_footnote_on_a_definition_moves_the_caret_to_the_marker() {
+        let mut editor = make_editor();
+        load(&mut editor, "[^a] x [^a]\n\n[^a]: def");
+        assert!(editor.jump_to_footnote_definition("a", (0, 7)));
+        assert_eq!(
+            editor.follow_footnote(&definition_target("a", 2)),
+            Some(FootnoteFollow::Jump { to: (0, 7) })
+        );
+        assert_eq!(cursor(&editor), (0, 7));
+    }
+
+    #[test]
+    fn follow_footnote_on_a_link_forgets_the_trail() {
+        let mut editor = make_editor();
+        load(&mut editor, "[^a] x [^a]\n\n[^a]: def");
+        assert!(editor.jump_to_footnote_definition("a", (0, 7)));
+        let link = FollowTarget::Link {
+            target: "other".into(),
+            kind: kimun_core::note::scan::LinkSpanKind::WikiLink,
+        };
+        assert_eq!(
+            editor.follow_footnote(&link),
+            Some(FootnoteFollow::NotFootnote)
+        );
+        assert_eq!(
+            editor.follow_footnote(&definition_target("a", 2)),
+            Some(FootnoteFollow::Jump { to: (0, 0) })
+        );
+    }
+
+    #[test]
+    fn follow_footnote_waits_for_the_display() {
+        let mut editor = make_editor();
+        editor.set_text("a [^x] b\n\n[^x]: def".to_string());
+        assert_eq!(editor.follow_footnote(&marker_target("x", 0, 2)), None);
+        assert_eq!(editor.follow_footnote(&definition_target("x", 2)), None);
+        assert_eq!(cursor(&editor), (0, 0));
     }
 
     #[test]

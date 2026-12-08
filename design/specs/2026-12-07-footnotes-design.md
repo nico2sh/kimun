@@ -185,3 +185,15 @@ The user decided on 2026-12-07 that the editor parse is the one rule for what is
 Two behaviors change. A marker in an HTML block now follows and peeks, as it already drew. While a large note waits for its first full parse, a follow on a marker does nothing, and the marker does not draw yet.
 
 On 2026-12-07, a core scan of the whole note cost 2.6 ms at 5000 rows. At 1 MB it cost 13 to 15 ms. The editor parse budget for one keystroke is under 1 ms. This cost is why the rule moved to the editor parse.
+
+## Amendment, 2026-12-08: one follow rule and one peek rule for both apps
+
+The plan is `design/plans/2026-12-08-footnote-follow-and-peek-plan.md`. The follow rules are rules 15, 21 to 23, 27 and 29. The peek rules are rules 12, 13, 18, 19 and 30. Both sets now live in the shared logic layer, and both apps follow them. Where the two apps differed, the user decided on 2026-12-08:
+
+- Rule 19: an editor peek closes on any cursor move since it opened, in both apps. The desktop app also closes it on a window resize, and on a group that is no longer shown. No visible change.
+- Rule 13: both apps count the rows the same way: at most 10, with the heading and the "Go to definition" row. A terminal pane with fewer than 3 inner rows drops the heading. No visible change.
+- Rule 13: in both apps the peek fits its content, up to 60 columns or editor cells. "Go to definition" sets the smallest width. On the desktop, a short definition now gets a narrow peek.
+- Rule 12: near the bottom edge, the desktop peek opens above the marker, as the terminal peek does. The desktop already did this through gpui's `Anchored::attach`, so this needs no desktop code and is no visible change.
+- Rule 19 and its amendment of 2026-12-07: a wheel step over the peek scrolls it, and a wheel step elsewhere closes it, in both apps. In the terminal, the wheel over the peek now scrolls a long definition.
+- Rule 18: in the terminal, a key that the screen handles before the editor, such as a leader chord, now closes the peek. The follow shortcut still jumps.
+

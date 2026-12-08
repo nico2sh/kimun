@@ -84,6 +84,7 @@ use kimun_core::note::scan::Footnotes;
 use kimun_core::note::{Facet, FacetKind, MAX_RANGES};
 use kimun_notes::logic::editor::claim::FollowTarget;
 use kimun_notes::logic::editor::footnote::PeekContent;
+use kimun_notes::logic::editor::footnote::follow::{FootnoteFollow, FootnoteTrail};
 use kimun_notes::logic::facet_bar::FacetBar;
 
 use self::bar_motion::BarMotion;
@@ -525,8 +526,8 @@ impl FacetView {
                 }
             }
             FollowTarget::FootnoteDefinition { .. } => {
-                if let Some(line) = self.footnote_jump_line(&note, &target) {
-                    cx.emit(FacetEvent::OpenNote { note, line });
+                if let Some(FootnoteFollow::Jump { to }) = self.footnote_follow(&note, &target) {
+                    cx.emit(FacetEvent::OpenNote { note, line: to.0 });
                 }
             }
             FollowTarget::Link { .. } | FollowTarget::Label(_) => {
@@ -555,10 +556,9 @@ impl FacetView {
         target: &FollowTarget,
         cx: &App,
     ) -> Option<FacetPeek> {
-        let FollowTarget::FootnoteMarker { label, .. } = target else {
+        let Some(FootnoteFollow::Peek { content, .. }) = self.footnote_follow(note, target) else {
             return None;
         };
-        let content = PeekContent::of(&*self.footnotes_of(note)?, label);
         let (anchor, cells) = self
             .chunks
             .iter()
@@ -584,24 +584,34 @@ impl FacetView {
         self.plan_revision
     }
 
-    /// The source line in `note` that a footnote jump on `target` opens at:
-    /// the start of a marker's definition text (where the peek's jump lands
-    /// too), or a definition's first marker. `None` when there is none.
-    pub(crate) fn footnote_jump_line(
+    /// The **footnote follow** on `target` in a piece of `note`, read from
+    /// the whole note (rule 27). A facet view keeps no trail, so a jump
+    /// back always goes to the first marker (rule 29). A link or a label
+    /// gives `NotFootnote`. `None` when the view does not show `note`.
+    pub(crate) fn footnote_follow(
         &self,
         note: &VaultPath,
         target: &FollowTarget,
-    ) -> Option<usize> {
-        let footnotes = self.footnotes_of(note)?;
-        match target {
-            FollowTarget::FootnoteMarker { label, .. } => {
-                footnotes.definition(label).map(|def| def.text_start.0)
-            }
-            FollowTarget::FootnoteDefinition { label, .. } => {
-                footnotes.first_marker(label).map(|marker| marker.line)
-            }
-            FollowTarget::Link { .. } | FollowTarget::Label(_) => None,
+    ) -> Option<FootnoteFollow> {
+        if matches!(target, FollowTarget::Link { .. } | FollowTarget::Label(_)) {
+            return Some(FootnoteFollow::NotFootnote);
         }
+        let footnotes = self.footnotes_of(note)?;
+        Some(FootnoteTrail::default().follow(&footnotes, &footnotes, target))
+    }
+
+    /// The jump to the definition of `label` in `note`, from the whole
+    /// note: the facet peek's "Go to definition" and the Link menu's item.
+    /// `Jump` to where the definition text starts, or `Nothing` with no
+    /// definition. `None` when the view does not show `note`.
+    pub(crate) fn footnote_jump_to_definition(
+        &self,
+        note: &VaultPath,
+        label: &str,
+    ) -> Option<FootnoteFollow> {
+        let footnotes = self.footnotes_of(note)?;
+        // No trail: the marker that the jump starts from is not kept.
+        Some(FootnoteTrail::default().jump_to_definition(&footnotes, label, (0, 0)))
     }
 
     /// A click on a task checkbox on row `row` of chunk `i`, whose text

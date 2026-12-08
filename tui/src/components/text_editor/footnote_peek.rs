@@ -7,8 +7,6 @@
 //! drawn through the same frame path as the note, so it keeps the inline
 //! styling.
 
-use std::num::NonZeroU64;
-
 use ratatui::Frame;
 use ratatui::layout::{Position, Rect};
 use ratatui::text::Line;
@@ -18,8 +16,9 @@ use crate::components::autocomplete::popup::{anchored_rect, draw_box, render_ove
 use crate::components::clickable;
 use crate::logic::editor::Editor;
 use crate::logic::editor::claim::FollowTarget;
+use crate::logic::editor::footnote::peek::{PeekHit, PeekOrigin, PeekRules};
 use crate::logic::editor::footnote::{
-    GO_TO_DEFINITION, PEEK_MAX_COLS, PEEK_MAX_ROWS, PeekContent, missing_message,
+    GO_TO_DEFINITION, PEEK_MAX_ROWS, PeekContent, missing_message,
 };
 use crate::logic::editor::markdown::raw_display_width;
 use crate::logic::editor::markdown::runs::Role;
@@ -31,11 +30,9 @@ const BORDERS: u16 = 2;
 
 /// The open peek and what it drew last frame.
 pub(crate) struct FootnotePeek {
-    content: PeekContent,
-    /// Where the marker starts in the note, `(row, col)`.
-    marker: (usize, usize),
-    /// The note's content revision when the peek opened. Any edit closes it.
-    revision: NonZeroU64,
+    /// The content and the origin: the marker start, the revision and the
+    /// caret when the peek opened (see `footnote::peek`).
+    rules: PeekRules,
     /// The definition text as a read-only editor. `None` for a broken marker.
     body: Option<Editor>,
     body_painter: PainterState,
@@ -47,21 +44,10 @@ pub(crate) struct FootnotePeek {
     action_rect: Option<Rect>,
 }
 
-/// What a left press inside the peek asks for.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) enum PeekPress {
-    /// A press on the "Go to definition" row.
-    GoToDefinition,
-    /// A press on a link or a tag in the body.
-    Follow(FollowTarget),
-    /// A press on anything else inside the box.
-    Inside,
-    /// A press outside the box.
-    Outside,
-}
-
 impl FootnotePeek {
-    pub(crate) fn new(content: PeekContent, marker: (usize, usize), revision: NonZeroU64) -> Self {
+    /// The peek on `content`, from an editor: `origin` is a
+    /// `PeekOrigin::Editor`.
+    pub(crate) fn new(content: PeekContent, origin: PeekOrigin) -> Self {
         let body = match &content {
             PeekContent::Definition { text, .. } => {
                 let mut editor = Editor::new(false);
@@ -73,9 +59,7 @@ impl FootnotePeek {
             PeekContent::Missing { .. } => None,
         };
         Self {
-            content,
-            marker,
-            revision,
+            rules: PeekRules::new(content, origin),
             body,
             body_painter: PainterState::default(),
             rect: Rect::default(),
@@ -84,16 +68,21 @@ impl FootnotePeek {
         }
     }
 
+    pub(crate) fn rules(&self) -> &PeekRules {
+        &self.rules
+    }
+
     pub(crate) fn content(&self) -> &PeekContent {
-        &self.content
+        self.rules.content()
     }
 
+    /// Where the marker starts in the note, `(row, col)`. The terminal
+    /// opens only editor peeks.
     pub(crate) fn marker(&self) -> (usize, usize) {
-        self.marker
-    }
-
-    pub(crate) fn revision(&self) -> NonZeroU64 {
-        self.revision
+        match self.rules.origin() {
+            PeekOrigin::Editor { marker, .. } => *marker,
+            PeekOrigin::Facet { .. } => (0, 0),
+        }
     }
 
     /// The box as drawn last frame; empty before the first draw.
@@ -112,14 +101,22 @@ impl FootnotePeek {
             .scroll_by(if down { rows } else { -rows })
     }
 
+    /// Scroll the body by `rows`, as a wheel step does. Whether it moved.
+    pub(crate) fn scroll(&mut self, rows: isize) -> bool {
+        let Some(body) = self.body.as_mut() else {
+            return false;
+        };
+        body.session_mut().display.scroll_by(rows)
+    }
+
     /// What a left press at screen cell (`col`, `row`) hits.
-    pub(crate) fn press_at(&self, col: u16, row: u16) -> PeekPress {
+    pub(crate) fn press_at(&self, col: u16, row: u16) -> PeekHit {
         let pos = Position::new(col, row);
         if !self.rect.contains(pos) {
-            return PeekPress::Outside;
+            return PeekHit::Outside;
         }
         if self.action_rect.is_some_and(|r| r.contains(pos)) {
-            return PeekPress::GoToDefinition;
+            return PeekHit::GoToDefinition;
         }
         if self.body_rect.contains(pos)
             && let Some(body) = self.body.as_ref()
@@ -127,9 +124,9 @@ impl FootnotePeek {
                 body.follow_target_at_screen(row - self.body_rect.y, col - self.body_rect.x)
             && matches!(target, FollowTarget::Link { .. } | FollowTarget::Label(_))
         {
-            return PeekPress::Follow(target);
+            return PeekHit::Link(target);
         }
-        PeekPress::Inside
+        PeekHit::Body
     }
 
     /// Forget what was drawn: the peek is not on screen this frame.
@@ -153,37 +150,29 @@ impl FootnotePeek {
             self.hide();
             return;
         }
-        let max_width = PEEK_MAX_COLS.min(screen.width);
-        let inner_max = max_width - BORDERS;
-        let heading = self.content.heading();
-        let (content_width, missing) = match &self.content {
-            PeekContent::Definition { text, .. } => {
-                let widest = text.lines().map(raw_display_width).max().unwrap_or(0);
-                (widest.max(raw_display_width(GO_TO_DEFINITION)), None)
-            }
-            PeekContent::Missing { label, .. } => {
-                let message = missing_message(label);
-                (raw_display_width(&message), Some(message))
-            }
+        // The size rule is the logic layer's (`PeekRules::size`).
+        let size = self.rules.size(screen.width, screen.height);
+        let heading = self.rules.content().heading();
+        let missing = match self.rules.content() {
+            PeekContent::Definition { .. } => None,
+            PeekContent::Missing { label, .. } => Some(missing_message(label)),
         };
-        let content_width = content_width.max(raw_display_width(&heading));
-        let inner_width = (content_width.min(inner_max as usize) as u16).max(1);
+        let inner_width = size.cols - BORDERS;
         let max_inner_rows = PEEK_MAX_ROWS.min(screen.height - BORDERS);
-        // The heading row above the body, when the screen has room for it.
-        let heading_rows = u16::from(max_inner_rows >= 3);
+        let heading_rows = u16::from(size.heading);
 
-        // The body's rows: laid out at the inner width, capped so the
-        // heading and the action row fit around it.
+        // The body's rows: laid out at the inner width, at most the cap of
+        // the size rule, and no more than the definition needs.
         let body_rows = match self.body.as_mut() {
             Some(body) => {
-                let cap = max_inner_rows.saturating_sub(1 + heading_rows).max(1);
+                let cap = size.body_rows;
                 body.prepare_frame(inner_width, cap);
                 let lines = body.session().display.scroll_extent().lines;
                 (lines.min(cap as usize) as u16).max(1)
             }
             None => 1,
         };
-        let action_rows = u16::from(self.body.is_some());
+        let action_rows = u16::from(size.action);
         let inner_height = (heading_rows + body_rows + action_rows).min(max_inner_rows);
         let width = inner_width + BORDERS;
         let height = inner_height + BORDERS;
@@ -396,6 +385,36 @@ mod tests {
     fn long_definition() -> String {
         let more: String = (0..30).map(|i| format!("\n    more {i}")).collect();
         format!("a [^w] b\n\n[^w]: first{more}")
+    }
+
+    #[test]
+    fn a_wheel_over_the_peek_scrolls_the_definition() {
+        // D5: the wheel over the peek scrolls it, and keeps it open.
+        let mut e = editor(false);
+        let mut t = term(80, 30);
+        open_at(&mut e, &mut t, &long_definition(), (0, 3));
+        let rect = peek_rect(&e);
+        let first = row_text(&t, rect.y + 2);
+        assert!(first.contains("first"));
+        let state = e.handle_input(
+            &mouse(MouseEventKind::ScrollDown, rect.x + 2, rect.y + 3),
+            &tx(),
+        );
+        assert_eq!(state, EventState::Consumed);
+        draw(&mut e, &mut t);
+        assert!(e.footnote_peek_open());
+        assert_ne!(
+            row_text(&t, rect.y + 2),
+            first,
+            "the first shown row changed"
+        );
+        e.handle_input(
+            &mouse(MouseEventKind::ScrollUp, rect.x + 2, rect.y + 3),
+            &tx(),
+        );
+        draw(&mut e, &mut t);
+        assert_eq!(row_text(&t, rect.y + 2), first);
+        assert_eq!(e.cursor_pos(), (0, 3), "the editor cursor never moved");
     }
 
     #[test]

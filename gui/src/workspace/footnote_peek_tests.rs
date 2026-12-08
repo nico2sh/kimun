@@ -311,7 +311,10 @@ fn a_broken_marker_peek_shows_the_heading_above_the_message(cx: &mut TestAppCont
 fn the_peek_is_sixty_cells_wide_at_most_and_ten_lines_high_at_most(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let note = long_note(40);
+    // A first line wider than 60 cells: the peek fits its content (D3),
+    // so only a wide definition reaches the most.
+    let wide = format!("[^long]: first {}", "wide ".repeat(20));
+    let note = long_note(40).replace("[^long]: first", &wide);
     let (_v, s) = start(cx, &rt, &[("a.md", &note)], "a.md");
     double_click_on(&s, "¹", cx);
     assert!(peek_open(&s, cx));
@@ -345,6 +348,35 @@ fn the_peek_is_sixty_cells_wide_at_most_and_ten_lines_high_at_most(cx: &mut Test
 }
 
 #[gpui_kit::test]
+fn a_short_definition_gets_a_narrow_peek(cx: &mut TestAppContext) {
+    // D3: the peek fits its content. "Go to definition" is the widest text
+    // here, so it sets the width, and its row stays on one line.
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = start(cx, &rt, &[("a.md", "see [^w] here\n\n[^w]: Woz\n")], "a.md");
+    double_click_on(&s, "¹", cx);
+    assert!(peek_open(&s, cx));
+    let c = cells(&s, cx);
+    let peek = bounds_of(&s, FOOTNOTE_PEEK_ID, cx);
+    let widest = c.width() * f32::from(PEEK_MAX_COLS);
+    let floor = c.width() * ("Go to definition".chars().count() + 2) as f32;
+    assert!(
+        f32::from(peek.size.width) < widest - 1.0,
+        "{peek:?} narrower than {widest}"
+    );
+    assert!(
+        f32::from(peek.size.width) >= floor - 1.0,
+        "{peek:?} at least {floor}"
+    );
+    let row = bounds_of(&s, GO_TO_DEFINITION_ID, cx);
+    let heading = bounds_of(&s, FOOTNOTE_PEEK_HEADING_ID, cx);
+    assert!(
+        row.size.height < heading.size.height + px(2.),
+        "the action row is one line: {row:?} against {heading:?}"
+    );
+}
+
+#[gpui_kit::test]
 fn the_peek_opens_above_the_marker_near_the_bottom_edge(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
@@ -352,12 +384,20 @@ fn the_peek_opens_above_the_marker_near_the_bottom_edge(cx: &mut TestAppContext)
     for n in 0..200 {
         note.push_str(&format!("filler {n}\n"));
     }
-    note.push_str("see [^woz]");
+    // The marker is one row above the last line: the box does not fit
+    // below it, and a box that only shifted up to stay in the window
+    // would cover it (D4).
+    note.push_str("see [^woz]\nz");
     let (_v, s) = start(cx, &rt, &[("a.md", &note)], "a.md");
     press(&s, "ctrl-end", cx);
+    press(&s, "up", cx);
     press(&s, "end", cx);
     press(&s, "left", cx);
-    assert_eq!(caret(&s, cx), (202, 9), "on the marker on the last line");
+    assert_eq!(
+        caret(&s, cx),
+        (202, 9),
+        "on the marker, one row above the last line"
+    );
     press(&s, "ctrl-enter", cx);
     assert!(peek_open(&s, cx));
     let anchor = cx.read(|cx| s.workspace.read(cx).footnote_peek.as_ref().unwrap().anchor);

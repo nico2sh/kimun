@@ -811,6 +811,18 @@ impl EditorScreen {
         if classification.cancel_leader {
             self.leader.cancel();
         }
+        // D6: a key that the screen acts on before the editor closes the
+        // footnote peek, as every other key does (spec rule 18). The follow
+        // shortcut is the one key that acts on the open peek.
+        if matches!(event, InputEvent::Key(_))
+            && !matches!(
+                classification.intent,
+                EditorIntent::Panel { .. } | EditorIntent::FollowLink
+            )
+            && let Some(editor) = self.panels.editor_mut()
+        {
+            editor.close_footnote_peek();
+        }
         self.execute_intent(classification.intent, event, tx)
     }
 
@@ -1973,6 +1985,7 @@ impl EditorScreen {
     /// asks and lets the answer decide.
     fn follow_link_at_cursor(&mut self, tx: &AppTx) -> bool {
         use crate::logic::editor::claim::FollowTarget;
+        use crate::logic::editor::footnote::follow::FootnoteFollow;
         // In the attachment view, FollowLink (Ctrl+U) opens the attachment with
         // the OS default program rather than following a link (there is none).
         if self.panels.is_showing_attachment() {
@@ -1988,32 +2001,27 @@ impl EditorScreen {
             editor.footnote_peek_jump();
             return true;
         }
-        match editor.follow_target_at_cursor() {
-            Some(FollowTarget::Link { target, kind }) => {
-                editor.forget_footnote_trail();
-                tx.send(AppMessage::FollowLink { target, kind }).ok();
-                true
-            }
-            Some(FollowTarget::Label(name)) => {
-                editor.forget_footnote_trail();
-                tx.send(AppMessage::FollowLabel(name)).ok();
-                true
-            }
-            Some(FollowTarget::FootnoteMarker {
-                label, row, col, ..
-            }) => {
-                let Some(content) = editor.footnote_peek_content(&label) else {
-                    return false;
+        let Some(target) = editor.follow_target_at_cursor() else {
+            return false;
+        };
+        match editor.follow_footnote(&target) {
+            Some(FootnoteFollow::NotFootnote) => {
+                let message = match target {
+                    FollowTarget::Link { target, kind } => AppMessage::FollowLink { target, kind },
+                    FollowTarget::Label(name) => AppMessage::FollowLabel(name),
+                    // The module gives `NotFootnote` only for a link or a label.
+                    _ => return false,
                 };
-                editor.open_footnote_peek(content, (row, col));
+                tx.send(message).ok();
                 true
             }
-            Some(FollowTarget::FootnoteDefinition { label, .. }) => {
-                // A definition no marker uses does nothing, but the follow
-                // was still a footnote's: no fallback.
-                editor.jump_to_footnote_reference(&label);
+            Some(FootnoteFollow::Peek { content, marker }) => {
+                editor.open_footnote_peek(content, marker);
                 true
             }
+            // A definition no marker uses does nothing, but the follow was
+            // still a footnote's: no fallback.
+            Some(FootnoteFollow::Jump { .. } | FootnoteFollow::Nothing) => true,
             None => false,
         }
     }
@@ -5259,6 +5267,41 @@ mod tests {
         let editor = screen.panels.editor_mut().unwrap();
         assert!(!editor.footnote_peek_open());
         assert_eq!(editor.cursor_pos(), (2, 8));
+    }
+
+    /// Open the peek on `a ¹ b` with a double-click on the number.
+    fn open_peek_by_double_click(screen: &mut EditorScreen, tx: &AppTx) {
+        screen
+            .panels
+            .editor_mut()
+            .unwrap()
+            .set_text("a [^woz] b\n\n[^woz]: def".to_string());
+        lay_out(screen);
+        let (col, row) = buffer_origin(screen);
+        screen.handle_input(&press_at(col + 2, row), tx);
+        screen.handle_input(&press_at(col + 2, row), tx);
+        assert!(screen.panels.editor_mut().unwrap().footnote_peek_open());
+    }
+
+    #[tokio::test]
+    async fn a_screen_chord_closes_the_peek() {
+        // D6: a key that the screen acts on before the editor closes the
+        // peek, as every other key does.
+        let (mut screen, _, _, _dir) = test_screen().await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        open_peek_by_double_click(&mut screen, &tx);
+        screen.handle_input(&ctrl_key('t'), &tx);
+        assert!(
+            !screen.panels.editor_mut().unwrap().footnote_peek_open(),
+            "the drawer toggle closes the peek"
+        );
+
+        open_peek_by_double_click(&mut screen, &tx);
+        screen.handle_input(&ctrl_key('b'), &tx);
+        assert!(
+            !screen.panels.editor_mut().unwrap().footnote_peek_open(),
+            "the leader key closes the peek"
+        );
     }
 
     /// Draw the screen and return where `needle` first shows, top to bottom.

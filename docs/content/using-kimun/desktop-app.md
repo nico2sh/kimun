@@ -115,15 +115,15 @@ To read all the results as one document, click `Open as collection` in the tool 
 
 A footnote has two parts. The marker `[^label]` sits in the text. The definition `[^label]: text` sits on its own line. The editor shows each marker as a small raised number, such as ¹, in the link color. The numbers follow the order in which the labels first appear as markers. A second marker with the same label shows the same number. The definition line shows the number of its label before the text. A definition that no marker uses shows its label. If no definition has the label of a marker, the marker shows in red. To see and edit the label as you typed it, move the cursor onto the marker or onto the definition label.
 
-To read a footnote without leaving your place, open the peek on its marker. The peek is a small box under the marker that shows the definition. Its first line shows the number and the label, such as `¹ woz`. Open it as you follow a link: double-click the marker, hold `Ctrl` (`Cmd` on macOS) and click it, or put the cursor on it and press `Ctrl+Enter` (`Cmd+Enter` on macOS).
+To read a footnote without leaving your place, open the peek on its marker. The peek is a small box under the marker that shows the definition. If there is no room under the marker, the peek opens above it. The peek is as wide as its text, up to 60 characters. Its first line shows the number and the label, such as `¹ woz`. Open it as you follow a link: double-click the marker, hold `Ctrl` (`Cmd` on macOS) and click it, or put the cursor on it and press `Ctrl+Enter` (`Cmd+Enter` on macOS).
 
 While the peek is open, these keys work:
 
 - `Ctrl+Enter` (`Cmd+Enter` on macOS) moves the cursor to the definition. A click on Go to definition in the peek does the same.
-- `Page Up` and `Page Down` scroll a long definition.
+- `Page Up` and `Page Down` scroll a long definition. The mouse wheel over the peek also scrolls it.
 - `Esc` closes the peek.
 
-Any other key closes the peek and then acts in the editor. A click outside the peek, a cursor move, or a scroll of the note also closes it. Click a link in the peek to follow it.
+Any other key closes the peek and then acts in the editor. A click outside the peek, a cursor move, or a scroll of the note outside the peek also closes it. Click a link in the peek to follow it.
 
 To go back from a definition, follow its label. The cursor moves to the marker you came from, or to the first marker with that label.
 

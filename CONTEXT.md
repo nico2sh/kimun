@@ -133,7 +133,7 @@ A note written apart from the text it explains, in two parts. The **footnote mar
 _Avoid_: citation (an Ask **Citation**, or the wiki sense of a cited source), reference (too generic), note (a note is a file).
 
 **Footnote peek**:
-The small read-only box that shows a **footnote definition** next to its marker, so the reader stays in place. Following a footnote marker opens it. It offers a jump to the definition, and links in it can be followed. Esc, a press outside it, or a cursor move closes it. Following the label of a definition jumps back to the marker the reader came from, or to the first marker.
+The small read-only box that shows a **footnote definition** next to its marker, so the reader stays in place. Following a footnote marker opens it. It offers a jump to the definition, and links in it can be followed. It opens below the marker, or above it when there is no room below, and it is as wide as its text, up to 60 columns. The wheel over it scrolls it. Esc, a press or a wheel step outside it, and a cursor move close it. Any key other than the follow shortcut also closes it, and this includes a screen shortcut. Following the label of a definition jumps back to the marker the reader came from, or to the first marker.
 _Avoid_: tooltip, hover card (it never opens on hover), popup (too generic).
 
 **Blockquote bar**:
