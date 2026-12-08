@@ -25,6 +25,7 @@ Mention a contradiction or a stale claim only if you see one in a page you read.
 When the report says that findings were left out, say how many.
 You did not scan the whole vault for contradictions. Say so.
 When the report has no findings, say that the wiki is clean.
+The count of notes checked covers the wiki pages and the sources. It leaves out the index notes, the log and the schema note.
 The lint report needs no [n] citation. A claim about the content of a page that you read still needs one.
 Read the pages that the findings name with read when you need more.
 You can only explain the findings. You cannot change notes, so do not offer or promise a fix.

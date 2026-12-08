@@ -225,9 +225,14 @@ Mention a contradiction or a stale claim only if you see one in a page you read.
 When the report says that findings were left out, say how many.\n\
 You did not scan the whole vault for contradictions. Say so.\n\
 When the report has no findings, say that the wiki is clean.\n\
+The count of notes checked covers the wiki pages and the sources. It leaves out the index notes, the log and the schema note.\n\
 ",
     citation_rule!("lint report")
 );
+
+/// The line of a lint continuation: the app ran the lint again after the
+/// confirmed changes, so a finding of the earlier answer can be gone.
+pub(super) const LINT_AFTER_ACTIONS: &str = "This report was made after the app ran the changes that the user confirmed. A finding from your earlier answer that is not in this report was fixed by those changes. It was not a mistake.";
 
 #[cfg(test)]
 pub(super) const LINT_CITATION_RULE: &str = citation_rule!("lint report");
@@ -281,8 +286,13 @@ pub(super) const LINT_ACTION_INSTRUCTIONS: &str = concat!(
 );
 
 /// The lint section: the fixed rules and the rendered report.
-fn lint_block(lint: &LintReport, tools: SectionTools) -> String {
+/// A continuation (`after_actions`) also says that the report is new.
+fn lint_block(lint: &LintReport, tools: SectionTools, after_actions: bool) -> String {
     let mut extra = String::new();
+    if after_actions {
+        extra.push_str(LINT_AFTER_ACTIONS);
+        extra.push('\n');
+    }
     if tools != SectionTools::None {
         extra.push_str(LINT_READ_INSTRUCTIONS);
         extra.push('\n');
@@ -427,6 +437,9 @@ pub struct PromptParts<'a> {
     /// `write_card` is offered this turn.
     pub write_cards: bool,
     pub kind: AskKind<'a>,
+    /// A continuation turn: the app ran the changes that the user confirmed
+    /// before this ask, and a lint report was made after them.
+    pub after_actions: bool,
 }
 
 impl PromptParts<'_> {
@@ -467,7 +480,7 @@ impl PromptSections {
         Self {
             run: match parts.kind {
                 AskKind::Question => None,
-                AskKind::Lint(l) => Some(lint_block(l, tools)),
+                AskKind::Lint(l) => Some(lint_block(l, tools, parts.after_actions)),
                 AskKind::Ingest(i) => Some(ingest_block(i, wiki, tools)),
             },
             context: parts.vault_context.map(VaultContext::render),
@@ -915,6 +928,16 @@ mod tests {
             }),
         );
         assert_snapshot(
+            "lint_continuation",
+            &system_prompt(&PromptParts {
+                vault_context: Some(&wiki),
+                allow_actions: true,
+                after_actions: true,
+                kind: AskKind::Lint(&no_findings),
+                ..Default::default()
+            }),
+        );
+        assert_snapshot(
             "lint_no_findings",
             &system_prompt(&PromptParts {
                 allow_actions: true,
@@ -1285,6 +1308,29 @@ mod tests {
             kind: AskKind::Lint(&lint),
             ..Default::default()
         })
+    }
+
+    /// A lint continuation runs the lint again after the confirmed changes.
+    /// The model must not read a fixed finding as its own mistake.
+    #[test]
+    fn only_a_lint_continuation_says_that_the_report_follows_the_changes() {
+        let lint = lint_report();
+        for allow_actions in [true, false] {
+            let first = lint_system(allow_actions);
+            assert!(!first.contains(LINT_AFTER_ACTIONS), "{first}");
+            let after = system_prompt(&PromptParts {
+                allow_actions,
+                after_actions: true,
+                kind: AskKind::Lint(&lint),
+                ..Default::default()
+            });
+            assert!(after.contains(LINT_AFTER_ACTIONS), "{after}");
+        }
+        let question = system_prompt(&PromptParts {
+            after_actions: true,
+            ..Default::default()
+        });
+        assert!(!question.contains(LINT_AFTER_ACTIONS), "{question}");
     }
 
     fn ingest_system(ctx: Option<&VaultContext>, allow_actions: bool) -> String {
