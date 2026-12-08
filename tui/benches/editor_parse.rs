@@ -52,6 +52,9 @@ fn warmed_view(
         let layout = Layout::compute(&job.text, job.width, Metrics::default(), &hints);
         view.install_full_layout(job.generation, layout);
     }
+    // The redraw that follows the install in the app: it takes the full
+    // rebuild the install leaves pending, so a timed update does not.
+    view.update(&snap_for(lines, cursor, 1), rect);
     view
 }
 
@@ -187,6 +190,156 @@ fn bench_full_view_update_5000_lines_incremental(c: &mut Criterion) {
             },
             BatchSize::SmallInput,
         );
+    });
+}
+
+/// 5000 rows of short paragraphs split by blank rows. Every tenth row holds
+/// a marker `[^nK]`, and every tenth row at another offset holds its
+/// definition, with K from 0 to 399. One fence in every fifty rows holds a
+/// marker that does not count.
+fn make_footnote_buffer() -> Vec<String> {
+    (0..5000)
+        .map(|i| {
+            let k = (i / 10) % 400;
+            match (i % 2, i % 10, i % 50) {
+                (_, _, 20) | (_, _, 24) => "```".to_string(),
+                (_, _, 22) => "code [^n0] in a fence".to_string(),
+                (1, _, _) => String::new(),
+                (_, 2, _) => format!("paragraph {i} cites [^n{k}] in its text"),
+                (_, 6, _) => format!("[^n{k}]: the definition of note {k}"),
+                _ => format!("paragraph number {i} with some sample text"),
+            }
+        })
+        .collect()
+}
+
+/// One typed character in a paragraph near the middle of a note with 400
+/// footnotes, through the public `update` path: the parse, the footnote
+/// model and the stamps.
+fn bench_footnote_insert_5000_lines(c: &mut Criterion) {
+    use ratatui::layout::Rect;
+
+    let lines = make_footnote_buffer();
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        width: 80,
+        height: 40,
+    };
+    let row = 2504;
+    let warmed = warmed_view(&lines, (row, 0), rect);
+    let mut edited = lines.clone();
+    edited[row].push('x');
+
+    c.bench_function("footnote_insert_5000_lines", |b| {
+        b.iter_batched(
+            || warmed.clone(),
+            |mut v| {
+                v.note_damage(row..row + 1, 0);
+                v.update(
+                    &snap_for(black_box(&edited), (row, edited[row].len()), 2),
+                    rect,
+                );
+                black_box(v);
+            },
+            BatchSize::SmallInput,
+        );
+    });
+}
+
+/// 5000 rows that repeat one block of every concealment kind: a heading,
+/// list items, a nested blockquote, inline styles, links and an image, a
+/// footnote marker and its definition, a tab after a sigil with CJK text,
+/// and a paragraph that wraps three times at 80 columns.
+fn make_mixed_markdown_buffer() -> Vec<String> {
+    let long = "a long paragraph that wraps, with **bold** words and a [link](u) \
+                and a footnote[^n] in it, and more words to fill the row, and \
+                *italic* text and `code`, and still more words so that it takes \
+                three visual lines at eighty columns in the editor pane";
+    let block = [
+        "# A heading with text",
+        "",
+        "- a list item with **bold**",
+        "1. an ordered item",
+        "",
+        "> > a nested quote with *italic*",
+        "",
+        "plain **bold** *italic* ~~strike~~ `code` [link](u) [[wiki]] ![img](p.png) more",
+        "",
+        "a marker[^n] in text",
+        "",
+        "[^n]: the definition text",
+        "",
+        "- \tafter a tab 世界 漢字",
+        "",
+        long,
+        "",
+    ];
+    block
+        .iter()
+        .cycle()
+        .take(5000)
+        .map(|row| row.to_string())
+        .collect()
+}
+
+/// The view of the mixed buffer at 80 by 40, with the caret inside the
+/// bold of a wrapped paragraph row near the middle.
+fn mixed_view() -> kimun_notes::components::text_editor::view::MarkdownEditorView {
+    use ratatui::layout::Rect;
+    let lines = make_mixed_markdown_buffer();
+    let row = (2500..lines.len())
+        .find(|&r| lines[r].starts_with("a long paragraph"))
+        .expect("the buffer repeats the long paragraph");
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        width: 80,
+        height: 40,
+    };
+    // The caret inside `**bold**`, so the frame runs the reveal path.
+    let col = lines[row]
+        .find("**bold**")
+        .expect("the paragraph holds bold")
+        + 3;
+    let view = warmed_view(&lines, (row, col), rect);
+    let drawn: String = view
+        .frame(80, true)
+        .rows
+        .iter()
+        .filter(|r| r.logical_row == row)
+        .flat_map(|r| r.runs.iter().map(|run| run.text.as_str()))
+        .collect();
+    assert!(
+        drawn.contains("**bold**"),
+        "the caret reveals the bold: {drawn}"
+    );
+    assert!(
+        !drawn.contains("[link](u)"),
+        "only the element under the caret: {drawn}"
+    );
+    view
+}
+
+/// One frame of the mixed buffer: every row walks its characters once.
+fn bench_frame_mixed_markdown_80x40(c: &mut Criterion) {
+    let view = mixed_view();
+    c.bench_function("frame_mixed_markdown_80x40", |b| {
+        b.iter(|| black_box(view.frame(80, true)));
+    });
+}
+
+/// A click on each cell of the 80 by 40 viewport of the mixed buffer.
+fn bench_clicks_mixed_markdown_80x40(c: &mut Criterion) {
+    let view = mixed_view();
+    c.bench_function("clicks_mixed_markdown_80x40", |b| {
+        b.iter(|| {
+            for row in 0..40 {
+                for col in 0..80 {
+                    black_box(view.click_at_screen(row, col));
+                }
+            }
+        });
     });
 }
 
@@ -534,6 +687,9 @@ criterion_group!(
     bench_incremental_fallback_5000_lines,
     bench_wrap_5000_lines,
     bench_full_view_update_5000_lines_incremental,
+    bench_footnote_insert_5000_lines,
+    bench_frame_mixed_markdown_80x40,
+    bench_clicks_mixed_markdown_80x40,
     bench_full_view_update_5000_lines_first_parse,
     bench_full_view_update_5000_lines_backspace,
     bench_full_view_update_heavy_lists_typing,

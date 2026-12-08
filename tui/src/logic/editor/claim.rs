@@ -19,6 +19,34 @@ pub enum FollowTarget {
     Link { target: String, kind: LinkSpanKind },
     /// A hashtag label with the name **without** the leading `#`.
     Label(String),
+    /// A **footnote** marker `[^label]`. `label` is as written, without `[^`
+    /// and `]`. `row` and `col` are where the marker starts in the text of
+    /// the editor that made the target. `defined` says whether the note has
+    /// a definition for it; a facet chunk answers for the whole note.
+    FootnoteMarker {
+        label: String,
+        row: usize,
+        col: usize,
+        defined: bool,
+    },
+    /// The `[^label]:` start of a **footnote** definition. `label` is as
+    /// written; `row` and `col` are where the definition starts.
+    FootnoteDefinition {
+        label: String,
+        row: usize,
+        col: usize,
+    },
+}
+
+impl FollowTarget {
+    /// A footnote marker or definition. A link or a label is not: it
+    /// follows as usual, and it forgets the footnote jump back.
+    pub fn is_footnote(&self) -> bool {
+        matches!(
+            self,
+            FollowTarget::FootnoteMarker { .. } | FollowTarget::FootnoteDefinition { .. }
+        )
+    }
 }
 
 /// Which editor-internal surface currently holds input — the **editor claim**.

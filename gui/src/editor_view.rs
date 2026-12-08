@@ -59,7 +59,7 @@ use std::time::Instant;
 
 use gpui_kit::base::TestSupportExt;
 use gpui_kit::{
-    App, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
+    App, Bounds, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement,
     KeyBinding, MouseButton, MouseDownEvent, NoAction, ParentElement, Pixels, Point, Render,
     Styled, Subscription, Task, Window, div, rems,
 };
@@ -172,6 +172,15 @@ pub enum EditorEvent {
     /// remote embed, or the follow from its line: hand `url` to the
     /// system's handler.
     OpenRemoteImage { url: String },
+    /// A follow (a double-click, a primary press) on a **footnote** marker
+    /// or definition label in an editor that edits. The owner opens the
+    /// **footnote peek** at `anchor`, the cell under the press in window
+    /// coordinates, or jumps. The `FollowLink` chord does not emit it: the
+    /// owner reads the caret itself ([`EditorView::caret_bounds`]).
+    FootnoteFollow {
+        target: FollowTarget,
+        anchor: Bounds<Pixels>,
+    },
     /// "Always load from" `host` on a placeholder: add the host to the
     /// allowed hosts, then load `url` in this editor
     /// ([`EditorView::load_remote`]).
@@ -218,6 +227,10 @@ pub struct EditorView {
     /// It measures its own height (module `measure`). Set by
     /// `new_read_only`, for a facet piece.
     pub(crate) sized_to_text: bool,
+    /// A press may give this editor the keyboard. False for the body of a
+    /// **footnote peek**, which leaves the keyboard to the editor below it
+    /// ([`Self::new_peek_body`]).
+    takes_focus: bool,
     /// The columns the last measure laid the text out at. Prepaint of a
     /// text-sized editor draws at these columns.
     pub(crate) measured_cols: Option<u16>,
@@ -286,6 +299,60 @@ impl EditorView {
         let mut view = Self::read_only_with(text, tx, Some(messages), cx);
         view.sized_to_text = true;
         view
+    }
+
+    /// The read-only body of a **footnote peek**: a [`Self::new_read_only`]
+    /// editor that a press never focuses. A click on a link in it still
+    /// reports [`EditorEvent::ReadOnlyFollow`], and the keyboard stays with
+    /// the editor the peek opened from.
+    pub(crate) fn new_peek_body(text: &str, cx: &mut Context<Self>) -> Self {
+        let mut view = Self::new_read_only(text, cx);
+        view.takes_focus = false;
+        view
+    }
+
+    /// Color and number footnote markers by `source`, the footnote model
+    /// of the whole note, instead of by this editor's own text: a facet
+    /// view chunk shows part of a note, and its markers' definitions and
+    /// first uses can sit outside it. `None` goes back to the editor's own
+    /// text.
+    pub(crate) fn set_footnote_source(
+        &mut self,
+        source: Option<std::sync::Arc<kimun_core::note::scan::Footnotes>>,
+        cx: &mut Context<Self>,
+    ) {
+        // The row cache is keyed by the runs, and a new number or color
+        // changes the runs: no cache clear here.
+        if self
+            .editor
+            .session_mut()
+            .display
+            .set_footnote_source(source)
+        {
+            cx.notify();
+        }
+    }
+
+    /// Where the last press in this editor landed, in window coordinates.
+    /// A [`EditorEvent::ReadOnlyFollow`] owner reads it for the press point,
+    /// which that event does not carry (the sibling `LinkMenu` does). That
+    /// holds only because the event comes from a pointer press or its
+    /// release, never from a key.
+    pub(crate) fn pressed_at(&self) -> Point<Pixels> {
+        self.pressed_at
+    }
+
+    /// The caret cell the last frame drew, in window coordinates. `None`
+    /// before the first frame and while no caret is drawn.
+    pub(crate) fn caret_bounds(&self) -> Option<Bounds<Pixels>> {
+        self.painted.as_ref()?.caret
+    }
+
+    /// Give this editor the keyboard, unless it never takes it.
+    pub(super) fn focus_on_press(&self, window: &mut Window, cx: &mut App) {
+        if self.takes_focus {
+            window.focus(&self.focus_handle, cx);
+        }
     }
 
     /// A channel of the editor's own, and the task that drains it. The task
@@ -435,6 +502,7 @@ impl EditorView {
             measured_width: None,
             measured_stamp: None,
             clicks_ro: ReadOnlyClicks::default(),
+            takes_focus: true,
             _focus_out: None,
             painted: None,
             fonts: None,
@@ -502,7 +570,7 @@ impl Render for EditorView {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _: &MouseDownEvent, window, cx| {
-                    window.focus(&this.focus_handle, cx);
+                    this.focus_on_press(window, cx);
                 }),
             )
             .px(rems(PANE_PAD_X_REMS))

@@ -26,6 +26,7 @@ impl FacetView {
         {
             self.plans_run += 1;
         }
+        self.plan_revision += 1;
         let (old_plans, old_refs) = self.members.plan(self.limit);
         let len = self.members.len();
         self.chunks.truncate(len);
@@ -76,6 +77,9 @@ impl FacetView {
                 }
             }
         }
+        // Markers color and number by their whole note: a definition or a
+        // first use can sit in a piece the picks hide.
+        self.sync_footnote_source(cx);
         // A new chunk, or one now from another note, draws its images from
         // its own note.
         self.sync_image_sources(cx);
@@ -85,6 +89,19 @@ impl FacetView {
         let shape = self.bar_shape();
         self.bar_motion.mark_if_shape_changed(shape);
         cx.notify();
+    }
+
+    /// Hand each chunk the footnote model of its whole note, which the
+    /// member builds once per text. A chunk whose model is unchanged does
+    /// nothing.
+    fn sync_footnote_source(&mut self, cx: &mut Context<Self>) {
+        for (i, chunk) in self.chunks.iter().enumerate() {
+            let Some(member) = self.members.member_of(i) else {
+                continue;
+            };
+            let model = member.footnotes();
+            chunk.update(cx, |chunk, cx| chunk.set_footnote_source(Some(model), cx));
+        }
     }
 
     /// Reveal one block hidden in gap `g`: next to the chunk above it

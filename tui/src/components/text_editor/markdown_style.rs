@@ -65,6 +65,10 @@ pub(super) fn role_style(role: Role, theme: &Theme) -> Style {
             ElementKind::Label => Style::default()
                 .fg(theme.color_tag.to_ratatui())
                 .add_modifier(Modifier::BOLD),
+            // A footnote reads as a quiet label: link colour, no underline.
+            ElementKind::FootnoteMarker | ElementKind::FootnoteDefinition => {
+                Style::default().fg(theme.link_color().to_ratatui())
+            }
         },
     }
 }

@@ -1,14 +1,16 @@
 //! Terminal-free semantic rendering of one visual line.
 //!
-//! [`render_runs`] walks a logical line exactly as the TUI spanner does and
-//! returns [`Run`]s: owned text tagged with a semantic [`Role`] and the
-//! emphasis mask. Mapping a role to colours is the painter's job (the TUI's
-//! `role_style`), so this module knows nothing about any theme or toolkit.
+//! [`render_runs`] reads the row's cell plan (`cell_plan`) and returns
+//! [`Run`]s: owned text tagged with a semantic [`Role`] and the emphasis
+//! mask. The plan decides what each char draws as, so the runs, the wrap
+//! mask and the column mappings agree (ADR 0076). Mapping a role to colours
+//! is the painter's job (the TUI's `role_style`), so this module knows
+//! nothing about any theme or toolkit.
 
-use super::reveal::row_reveals_whole;
+use super::cell_plan::{Draw, Look, Placed, RowKind, RowPlan};
 use super::{
     ElementKind, ParsedLine, VisualSlice, blockquote_gutter, cluster_display_width,
-    cluster_width_at, string_display_width, tab_width_at,
+    cluster_width_at, string_display_width,
 };
 use crate::logic::editor::overlay::{OverlayKind, OverlaySet};
 use unicode_segmentation::UnicodeSegmentation;
@@ -96,14 +98,9 @@ pub fn render_runs(
     cursor_col: Option<usize>,
     available_width: u16,
 ) -> Vec<Run> {
-    let VisualSlice {
-        start_col: visual_start_col,
-        is_first: is_first_visual_line,
-        force_raw,
-    } = slice;
+    let plan = RowPlan::new(logical_line, parsed, cursor_col, slice.force_raw);
     // HR
-    let trimmed = logical_line.trim();
-    if is_first_visual_line && matches!(trimmed, "---" | "***" | "___") {
+    if slice.is_first && plan.kind() == RowKind::Rule {
         if cursor_col.is_some() {
             return vec![Run::new(content, Role::Sigil, 0)];
         }
@@ -113,252 +110,78 @@ pub fn render_runs(
             0,
         )];
     }
-    // Force-raw (inside fenced code block). Expand tabs to spaces (at the
+    let end = slice.start_col + content.chars().count();
+    // Force-raw (inside fenced code block). Tabs expand to spaces (at the
     // editor's TAB_STOP) so the rendered width is deterministic — matching
-    // `raw_display_width` (used to size the code box) and the non-force-raw
-    // tab handling, instead of emitting a literal tab whose width the
-    // terminal decides.
-    if force_raw {
-        // `CodeText` paints like plain text, so fenced code matches
-        // indented code, which renders through the plain-text path.
+    // `raw_display_width` (used to size the code box) — instead of a
+    // literal tab whose width the terminal decides. `CodeText` paints like
+    // plain text, so fenced code matches indented code.
+    if plan.kind() == RowKind::Raw {
         if !content.contains('\t') {
             return vec![Run::new(content, Role::CodeText, 0)];
         }
         let mut expanded = String::with_capacity(content.len());
-        let mut col = 0usize;
-        for cluster in content.graphemes(true) {
-            let w = cluster_width_at(cluster, col);
-            if cluster == "\t" {
-                for _ in 0..w {
-                    expanded.push(' ');
-                }
-            } else {
-                expanded.push_str(cluster);
-            }
-            col += w;
-        }
+        plan.for_each_placed(slice.start_col, end, |p| push_source(&mut expanded, p));
         return vec![Run::new(expanded, Role::CodeText, 0)];
     }
 
-    // Blockquote gutter: when the cursor is off this line, draw a `│` bar
-    // per nesting depth (in `blockquote_bar`) in place of the hidden `>`
-    // markers, on EVERY visual row. When the cursor IS on the line the
-    // markers are revealed raw instead (handled by the sigil path below).
-    let bq_gutter: Option<Vec<Run>> = if cursor_col.is_none() {
-        parsed
-            .blockquote_depth()
-            .map(|d| vec![Run::new(blockquote_gutter(d), Role::BlockquoteBar, 0)])
-    } else {
-        None
-    };
-
     let elements = &parsed.elements;
-    let content_vis = &parsed.content_vis;
-    let content_char_count = content.chars().count();
-
-    let expanded: Option<usize> = cursor_col.and_then(|c| parsed.elem_at(c));
-    // The caret's row is never left invisible: see `row_reveals_whole`.
-    let reveals_whole_row = row_reveals_whole(logical_line, parsed, cursor_col, force_raw);
-
-    // Ungated on the visual row, matching `visible_positions_with` — which
-    // is the wrap mask, and so decides how many cells each row reserves. A
-    // sigil region can outrun the pane (a setext underline, a heading whose
-    // `#` run is the whole row), and the mask reserves those cells on the
-    // continuation row. Gating here left that row with no spans at all.
-    // Inert for an ordinary `# Title` / `- item`, whose `visual_start_col`
-    // is already past the sigil on every row but the first.
-    let heading_sigil_end: Option<usize> = parsed.heading_sigil_end();
-    let list_sigil_end: Option<usize> = parsed.list_sigil_end();
-    // Ungated too, and for the same reason — the reveal window is not the
-    // `>` run: `blockquote_sigil_end` is the element's first content char,
-    // which is the *whole row* when the quote holds no `Event::Text` (an
-    // HTML block inside a quote), so it outruns the pane readily. The
-    // cursor-vs-gutter distinction that does the real work here is
-    // `bq_gutter.is_none()` at the emit site below, which makes this
-    // predicate identical to the mask's `cursor_col.is_some()` gate.
-    let blockquote_sigil_end: Option<usize> = parsed.blockquote_sigil_end();
-
     let mut runs: Vec<Run> = Vec::new();
-    let mut seg_str: String = String::new();
-    let mut seg_elem: Option<usize> = None;
-    let mut seg_is_sigil = false;
-    let mut seg_is_expanded = false;
-    let mut seg_mods: u8 = 0;
-    // Tracks the current rendered visual column for tab-stop calculation.
-    let mut visual_col = 0usize;
-
-    let flush = |seg_str: &mut String,
-                 seg_elem: Option<usize>,
-                 seg_is_sigil: bool,
-                 seg_is_expanded: bool,
-                 seg_mods: u8,
-                 runs: &mut Vec<Run>| {
-        if seg_str.is_empty() {
+    // Blockquote gutter: with the caret off the row, a `│` bar per nesting
+    // depth (in `blockquote_bar`) stands in for the hidden `>` markers, on
+    // every visual row. With the caret on the row the markers draw raw.
+    if let Some(depth) = plan.gutter_depth() {
+        runs.push(Run::new(blockquote_gutter(depth), Role::BlockquoteBar, 0));
+    }
+    let mut seg = String::new();
+    let mut seg_look = Look::default();
+    let flush = |seg: &mut String, look: Look, runs: &mut Vec<Run>| {
+        if seg.is_empty() {
             return;
         }
-        let seg = std::mem::take(seg_str);
-        if seg_is_expanded {
-            runs.push(Run::new(seg, Role::Revealed, 0));
+        let text = std::mem::take(seg);
+        if look.revealed {
+            // A revealed element, or a row revealing in full, reads as raw
+            // source under the caret rather than as a live link.
+            runs.push(Run::new(text, Role::Revealed, 0));
         } else {
             // The emphasis mask of outer elements rides along so a Link /
             // WikiLink nested in `**…**` / `*…*` keeps the bold/italic the
             // innermost-element role alone would drop.
-            let role = Role::for_style(seg_elem.map(|i| elements[i].kind), seg_is_sigil);
-            runs.push(Run::new(seg, role, seg_mods));
+            let role = Role::for_style(look.elem.map(|i| elements[i].kind), look.sigil);
+            runs.push(Run::new(text, role, look.mods));
         }
     };
-
-    // Iterate the visual-line slice rather than walking the whole logical
-    // line and skipping clusters before `visual_start_col`. For a paragraph
-    // wrapped across N visual rows this used to scan the full logical line
-    // N times per frame; now each row's iteration is bounded to its own
-    // slice. `char_pos` is seeded with `visual_start_col` so positions
-    // continue to index into `content_vis`, `elements`, and the image
-    // placeholders, which are all addressed in logical-line coordinates.
-    let mut char_pos = visual_start_col;
-    let visual_end_col = visual_start_col + content_char_count;
-    for cluster in content.graphemes(true) {
-        let pos = char_pos;
-        char_pos += cluster.chars().count();
-        if pos >= visual_end_col {
-            break;
+    plan.for_each_placed(slice.start_col, end, |p| match p.draw {
+        Draw::Hidden => {
+            flush(&mut seg, seg_look, &mut runs);
+            seg_look = Look::default();
         }
-
-        // Image placeholder: at the start of an `![..](..)` range, emit a
-        // single styled placeholder span and let the existing emit logic
-        // skip the underlying chars (they have content_vis=false). When the
-        // cursor sits inside the image element we fall through and render
-        // the raw markdown instead, matching the "expanded element" UX.
-        if let Some(img) = parsed
-            .image_placeholders
-            .iter()
-            .find(|p| p.start_char == pos)
-        {
-            let cursor_in_image = reveals_whole_row
-                || expanded.is_some_and(|i| {
-                    elements[i].start_char == img.start_char && elements[i].end_char == img.end_char
-                });
-            if !cursor_in_image {
-                flush(
-                    &mut seg_str,
-                    seg_elem,
-                    seg_is_sigil,
-                    seg_is_expanded,
-                    seg_mods,
-                    &mut runs,
-                );
-                visual_col += img.placeholder_width;
-                runs.push(Run::new(
-                    img.placeholder.as_str(),
-                    Role::Element(ElementKind::Image),
-                    0,
-                ));
-                seg_elem = None;
-                seg_is_sigil = false;
-                seg_is_expanded = false;
-                seg_mods = 0;
+        Draw::Placeholder(placeholder) => {
+            flush(&mut seg, seg_look, &mut runs);
+            runs.push(Run::new(placeholder, Role::Element(ElementKind::Image), 0));
+            seg_look = Look::default();
+        }
+        Draw::Source | Draw::Glyph(_) => {
+            if p.look != seg_look {
+                flush(&mut seg, seg_look, &mut runs);
+                seg_look = p.look;
             }
+            push_source(&mut seg, p);
         }
-
-        let is_content = pos < content_vis.len() && content_vis[pos];
-        let in_heading_sigil = heading_sigil_end.is_some_and(|end| pos < end);
-        let in_list_sigil = list_sigil_end.is_some_and(|end| pos < end);
-        // Only reveal the raw `> ` markers when there is no gutter, i.e.
-        // when the cursor is on this line.
-        let in_blockquote_sigil =
-            bq_gutter.is_none() && blockquote_sigil_end.is_some_and(|end| pos < end);
-        let in_expanded_elem =
-            expanded.is_some_and(|i| elements[i].start_char <= pos && pos < elements[i].end_char);
-        let this_elem = parsed.elem_at(pos);
-        let emit = is_content
-            || in_heading_sigil
-            || in_list_sigil
-            || in_blockquote_sigil
-            || in_expanded_elem
-            || reveals_whole_row
-            || this_elem.is_none();
-        if !emit {
-            flush(
-                &mut seg_str,
-                seg_elem,
-                seg_is_sigil,
-                seg_is_expanded,
-                seg_mods,
-                &mut runs,
-            );
-            seg_elem = None;
-            seg_is_sigil = false;
-            seg_is_expanded = false;
-            seg_mods = 0;
-            continue;
-        }
-        // A row revealing in full is styled as an expanded element would
-        // be — muted, so it reads as raw source under the caret rather than
-        // as a live link the reader could follow.
-        let this_is_expanded = in_expanded_elem || reveals_whole_row;
-        let this_is_sigil = (in_heading_sigil || in_list_sigil || in_blockquote_sigil)
-            && !is_content
-            && !this_is_expanded;
-        let this_mods = parsed.modifiers_at(pos);
-        if this_elem != seg_elem
-            || this_is_sigil != seg_is_sigil
-            || this_is_expanded != seg_is_expanded
-            || this_mods != seg_mods
-        {
-            flush(
-                &mut seg_str,
-                seg_elem,
-                seg_is_sigil,
-                seg_is_expanded,
-                seg_mods,
-                &mut runs,
-            );
-            seg_elem = this_elem;
-            seg_is_sigil = this_is_sigil;
-            seg_is_expanded = this_is_expanded;
-            seg_mods = this_mods;
-        }
-        if cluster == "\t" {
-            let tw = tab_width_at(visual_col);
-            for _ in 0..tw {
-                seg_str.push(' ');
-            }
-            visual_col += tw;
-        } else if this_is_sigil
-            && in_list_sigil
-            && cursor_col.is_none()
-            && matches!(cluster, "-" | "*" | "+")
-        {
-            // Unordered marker off the caret's line: draw a bullet. `•` is
-            // one cell wide like the ASCII marker, so wrap and cursor math
-            // are untouched. The caret's line keeps the raw source.
-            seg_str.push(LIST_BULLET);
-            visual_col += cluster_display_width(cluster);
-            debug_assert_eq!(
-                cluster_display_width(cluster),
-                string_display_width(&LIST_BULLET.to_string()),
-                "bullet must measure like the marker it replaces"
-            );
-        } else {
-            seg_str.push_str(cluster);
-            visual_col += cluster_display_width(cluster);
-        }
-    }
-    flush(
-        &mut seg_str,
-        seg_elem,
-        seg_is_sigil,
-        seg_is_expanded,
-        seg_mods,
-        &mut runs,
-    );
-
-    // Prepend the blockquote bar gutter (cursor-off-line case).
-    if let Some(mut gutter) = bq_gutter {
-        gutter.extend(runs);
-        runs = gutter;
-    }
+    });
+    flush(&mut seg, seg_look, &mut runs);
     runs
+}
+
+/// Append what a drawn item shows: its glyph, its spaces for a tab, or its
+/// source text.
+fn push_source(out: &mut String, p: &Placed) {
+    match p.draw {
+        Draw::Glyph(glyph) => out.push(glyph),
+        _ if p.text == "\t" => out.extend(std::iter::repeat_n(' ', p.width)),
+        _ => out.push_str(p.text),
+    }
 }
 
 /// Which fence of a frontmatter block a row is.
@@ -571,7 +394,9 @@ pub fn mark_overlay(runs: Vec<Run>, cols: std::ops::Range<usize>, kind: OverlayK
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::logic::editor::markdown::{MOD_BOLD, MOD_ITALIC, MOD_STRIKE, TAB_STOP};
+    use crate::logic::editor::markdown::{
+        MOD_BOLD, MOD_ITALIC, MOD_STRIKE, TAB_STOP, tab_width_at,
+    };
     use crate::logic::editor::overlay::{OverlayKind, OverlaySet};
 
     fn runs(line: &str, cursor: Option<usize>, force_raw: bool, width: u16) -> Vec<Run> {
@@ -587,12 +412,51 @@ mod tests {
     }
 
     #[test]
+    fn an_image_in_a_revealed_heading_draws_its_source_and_no_placeholder() {
+        // The caret on the `#` reveals the heading, and so the image source.
+        // The placeholder hides while its source draws (ADR 0076).
+        let line = "# ![a](u) x";
+        let parsed = ParsedLine::parse(line);
+        let placeholder = parsed.image_placeholders[0].placeholder.clone();
+        let on = render_runs(line, line, &parsed, VisualSlice::first(), Some(0), 80);
+        assert_eq!(joined(&on), line);
+        let off = render_runs(line, line, &parsed, VisualSlice::first(), None, 80);
+        assert_eq!(joined(&off), format!("# {placeholder} x"));
+    }
+
+    #[test]
     fn revealed_segments_carry_no_modifiers() {
         let rs = runs("**bold**", Some(3), false, 40);
         assert_eq!(joined(&rs), "**bold**");
         let revealed: Vec<_> = rs.iter().filter(|r| r.role == Role::Revealed).collect();
         assert!(!revealed.is_empty());
         assert!(revealed.iter().all(|r| r.mods == 0), "{rs:?}");
+    }
+
+    #[test]
+    fn a_rule_line_in_a_code_fence_draws_its_raw_text() {
+        // Inside a fence the row is code: `---` is text, not a rule, on
+        // every visual line and with the caret on or off the row.
+        for line in ["---", "***", "___", "  ---"] {
+            let parsed = ParsedLine::parse(line);
+            let width = line.chars().count();
+            for (start_col, is_first) in [(0, true), (2, false)] {
+                let slice = VisualSlice {
+                    start_col,
+                    is_first,
+                    force_raw: true,
+                };
+                let content: String = line.chars().skip(start_col).take(width).collect();
+                for cursor in [None, Some(0)] {
+                    let rs = render_runs(&content, line, &parsed, slice, cursor, 12);
+                    assert_eq!(
+                        rs,
+                        vec![Run::new(content.clone(), Role::CodeText, 0)],
+                        "{line:?} start {start_col} caret {cursor:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
@@ -700,6 +564,33 @@ mod tests {
     }
 
     #[test]
+    fn a_marker_reveals_raw_under_the_cursor() {
+        let revealed = runs("see [^woz] x", Some(6), false, 40);
+        assert!(joined(&revealed).contains("[^woz]"), "{revealed:?}");
+        let rs = runs("see [^woz] x", None, false, 40);
+        assert_eq!(joined(&rs), "see woz x");
+        assert!(
+            rs.iter()
+                .any(|r| r.role == Role::Element(ElementKind::FootnoteMarker) && r.text == "woz"),
+            "{rs:?}"
+        );
+    }
+
+    #[test]
+    fn a_definition_label_reveals_raw_under_the_cursor() {
+        let revealed = runs("[^woz]: def x", Some(3), false, 40);
+        assert!(joined(&revealed).contains("[^woz]:"), "{revealed:?}");
+        let rs = runs("[^woz]: def x", None, false, 40);
+        assert_eq!(joined(&rs), "woz def x");
+        assert!(
+            rs.iter().any(
+                |r| r.role == Role::Element(ElementKind::FootnoteDefinition) && r.text == "woz"
+            ),
+            "{rs:?}"
+        );
+    }
+
+    #[test]
     fn heading_marker_is_a_sigil_role() {
         let rs = runs("# Title", None, false, 40);
         assert!(
@@ -729,6 +620,8 @@ mod tests {
             Blockquote,
             WikiLink,
             Label,
+            FootnoteMarker,
+            FootnoteDefinition,
         ];
         let mut seen = std::collections::HashSet::new();
         assert!(seen.insert(Role::for_style(None, false)));
@@ -744,7 +637,7 @@ mod tests {
                 assert_eq!(plain, sig, "{k:?} ignores the sigil flag");
             }
         }
-        assert_eq!(seen.len(), 2 + 12 + 3);
+        assert_eq!(seen.len(), 2 + 14 + 3);
     }
 
     // ---- overlay / code-box passes -------------------------------------
@@ -854,5 +747,147 @@ mod tests {
         let out = box_runs(vec![r("abcdef")], 3);
         assert_eq!(out.len(), 1);
         assert!(out[0].code_box);
+    }
+
+    // ── footnote numbers (Task 11) ──────────────────────────────────────
+
+    use crate::logic::editor::markdown::StampChange;
+
+    /// `line` parsed and stamped with `numbers` (element start, number).
+    fn stamped(line: &str, numbers: &[(usize, usize)]) -> ParsedLine {
+        let mut parsed = ParsedLine::parse(line);
+        parsed.set_footnote_numbers(line, numbers);
+        parsed
+    }
+
+    fn stamped_runs(line: &str, numbers: &[(usize, usize)], cursor: Option<usize>) -> Vec<Run> {
+        let parsed = stamped(line, numbers);
+        render_runs(line, line, &parsed, VisualSlice::first(), cursor, 80)
+    }
+
+    #[test]
+    fn a_stamped_marker_draws_its_number() {
+        let rs = stamped_runs("by hand[^woz].", &[(7, 1)], None);
+        assert_eq!(joined(&rs), "by hand¹.");
+        assert!(
+            rs.iter()
+                .any(|r| r.role == Role::Element(ElementKind::FootnoteMarker) && r.text == "¹"),
+            "{rs:?}"
+        );
+    }
+
+    #[test]
+    fn a_two_digit_number_takes_two_cells() {
+        let line = "by hand[^woz].";
+        let rs = stamped_runs(line, &[(7, 12)], None);
+        assert_eq!(joined(&rs), "by hand¹².");
+        let parsed = stamped(line, &[(7, 12)]);
+        let visible = crate::logic::editor::markdown::reveal::visible_positions_with(
+            line, &parsed, None, false,
+        );
+        assert_eq!(visible[7..13].iter().filter(|v| **v).count(), 2);
+    }
+
+    #[test]
+    fn the_caret_on_a_stamped_marker_shows_the_raw_text() {
+        let rs = stamped_runs("by hand[^woz].", &[(7, 1)], Some(9));
+        assert_eq!(joined(&rs), "by hand[^woz].");
+    }
+
+    #[test]
+    fn a_click_after_a_number_lands_on_the_next_character() {
+        let line = "by hand[^woz].";
+        let parsed = stamped(line, &[(7, 1)]);
+        // `by hand¹.`: the `.` is drawn at cell 8.
+        let col = crate::logic::editor::markdown::reveal::rendered_col_to_logical_with(
+            line,
+            &parsed,
+            VisualSlice::first(),
+            8,
+            None,
+        );
+        assert_eq!(col, 13);
+        let back = crate::logic::editor::markdown::reveal::rendered_col_with_reveal(
+            line,
+            &parsed,
+            VisualSlice::first(),
+            13,
+            None,
+        );
+        assert_eq!(back, 8);
+    }
+
+    #[test]
+    fn a_click_on_any_digit_lands_at_the_marker_start() {
+        use crate::logic::editor::markdown::reveal::rendered_col_to_logical_with;
+        let line = "a[^woz]b";
+        let parsed = stamped(line, &[(1, 12)]);
+        // `a¹²b`: both digits map to the `[`, and `b` to itself.
+        let at =
+            |cell| rendered_col_to_logical_with(line, &parsed, VisualSlice::first(), cell, None);
+        assert_eq!(at(1), 1);
+        assert_eq!(at(2), 1, "the second digit is not inside the marker");
+        assert_eq!(at(3), 7);
+    }
+
+    #[test]
+    fn a_numbered_definition_draws_number_space_text() {
+        assert_eq!(
+            joined(&stamped_runs("[^woz]: Steve", &[(0, 1)], None)),
+            "¹ Steve"
+        );
+        assert_eq!(
+            joined(&stamped_runs("[^woz]:Steve", &[(0, 1)], None)),
+            "¹ Steve"
+        );
+        assert_eq!(joined(&stamped_runs("[^woz]:", &[(0, 1)], None)), "¹");
+    }
+
+    #[test]
+    fn a_number_too_long_for_its_slots_keeps_the_label() {
+        let line = "[^é]";
+        let mut parsed = ParsedLine::parse(line);
+        assert_eq!(
+            parsed.set_footnote_numbers(line, &[(0, 1234)]),
+            StampChange::None
+        );
+        assert!(parsed.footnote_numbers().is_empty());
+        let rs = render_runs(line, line, &parsed, VisualSlice::first(), None, 80);
+        assert_eq!(joined(&rs), "é");
+    }
+
+    #[test]
+    fn set_footnote_numbers_reports_a_change() {
+        let line = "a [^x]";
+        let mut parsed = ParsedLine::parse(line);
+        assert_eq!(
+            parsed.set_footnote_numbers(line, &[(2, 1)]),
+            StampChange::Slots
+        );
+        assert_eq!(
+            parsed.set_footnote_numbers(line, &[(2, 1)]),
+            StampChange::None
+        );
+        assert_eq!(
+            parsed.set_footnote_numbers(line, &[(2, 4)]),
+            StampChange::Glyphs
+        );
+        assert_eq!(
+            parsed.set_footnote_numbers(line, &[(2, 12)]),
+            StampChange::Slots
+        );
+        assert_eq!(parsed.set_footnote_numbers(line, &[]), StampChange::Slots);
+    }
+
+    #[test]
+    fn a_pair_that_starts_no_footnote_gives_no_stamp() {
+        let line = "a [^x] b";
+        let mut parsed = ParsedLine::parse(line);
+        assert_eq!(
+            parsed.set_footnote_numbers(line, &[(0, 1)]),
+            StampChange::None
+        );
+        assert_eq!(parsed.glyph_at(2), None);
+        assert!(parsed.shows_content(4), "the label shows");
     }
 }

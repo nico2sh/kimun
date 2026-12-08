@@ -1,7 +1,9 @@
+use kimun_core::note::scan::FootnoteSpan;
 use pulldown_cmark::{HeadingLevel, Options, Tag};
 use unicode_segmentation::UnicodeSegmentation;
 
 mod block_opener;
+pub(crate) mod cell_plan;
 pub(crate) mod detect;
 mod parsed_buffer;
 pub mod reveal;
@@ -114,6 +116,11 @@ pub enum ElementKind {
     WikiLink,
     Image,
     Label,
+    /// A footnote marker `[^label]`: the label shows, `[^` and `]` hide.
+    FootnoteMarker,
+    /// The `[^label]:` start of a footnote definition: the label shows,
+    /// `[^`, `]` and `:` hide.
+    FootnoteDefinition,
 }
 
 /// A single image-link span on a parsed line, replaced visually with a
@@ -203,6 +210,40 @@ pub struct ParsedLine {
     /// prefix) and nested quotes report the correct depth. Set by
     /// `ParsedBuffer::parse`.
     blockquote_depth: Option<u8>,
+    /// The footnote numbers the display stamped on this line
+    /// ([`Self::set_footnote_numbers`]), sorted by `start_char`. A fresh
+    /// parse has none, so the stamp is never part of a parse comparison.
+    footnote_numbers: Vec<FootnoteNumber>,
+    /// Each footnote span the parse tagged on this line, with whether it is
+    /// a definition, in start order. It follows the footnote elements, so
+    /// the parse comparison, which counts the elements, covers it.
+    footnote_spans: Vec<(FootnoteSpan, bool)>,
+}
+
+/// What [`ParsedLine::set_footnote_numbers`] changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StampChange {
+    /// The stamp is as it was.
+    None,
+    /// Only the drawn digits changed, such as `³` to `⁴`. The visible
+    /// cells, and so the mask and the wrap, are the same: the row only
+    /// draws again.
+    Glyphs,
+    /// The slots changed, such as `⁹` to `¹⁰`, or a stamp came or went.
+    /// The row's mask and wrap change.
+    Slots,
+}
+
+/// A footnote marker or definition label that draws as a number. The range
+/// is the element's. Each digit draws on one slot: a char of the range that
+/// is ASCII graphic, so the slot and the digit are both one cell wide.
+/// `glyphs` holds each slot and the char it draws, in position order. Every
+/// other char of the range is hidden.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FootnoteNumber {
+    pub(crate) start_char: usize,
+    pub(crate) end_char: usize,
+    pub(crate) glyphs: Vec<(usize, char)>,
 }
 
 impl ParsedLine {
@@ -292,6 +333,127 @@ impl ParsedLine {
             }
         }
         e.end_char
+    }
+
+    /// Stamp the footnote numbers of `line`, this parsed line's text. Each
+    /// pair is a footnote element's start char and its number. The stamp
+    /// replaces the old one. A pair whose start is no footnote element, or
+    /// whose number has more digits than the element has slots, gives no
+    /// stamp: that element keeps its label look. Returns what changed.
+    pub(crate) fn set_footnote_numbers(
+        &mut self,
+        line: &str,
+        numbers: &[(usize, usize)],
+    ) -> StampChange {
+        let chars: Vec<char> = line.chars().collect();
+        let mut stamps: Vec<FootnoteNumber> = numbers
+            .iter()
+            .filter_map(|&(start, number)| self.footnote_stamp(&chars, start, number))
+            .collect();
+        stamps.sort_by_key(|stamp| stamp.start_char);
+        stamps.dedup_by_key(|stamp| stamp.start_char);
+        let slots = |stamps: &[FootnoteNumber]| -> Vec<(usize, usize, Vec<usize>)> {
+            stamps
+                .iter()
+                .map(|s| {
+                    let at = s.glyphs.iter().map(|(slot, _)| *slot).collect();
+                    (s.start_char, s.end_char, at)
+                })
+                .collect()
+        };
+        let change = if stamps == self.footnote_numbers {
+            StampChange::None
+        } else if slots(&stamps) == slots(&self.footnote_numbers) {
+            StampChange::Glyphs
+        } else {
+            StampChange::Slots
+        };
+        self.footnote_numbers = stamps;
+        change
+    }
+
+    /// The start of the stamped number whose slot is `pos`: a click on any
+    /// of its digits lands there, before the `[`, as on its first digit.
+    pub(super) fn stamp_start_at_slot(&self, pos: usize) -> Option<usize> {
+        let stamp = self.stamp_at(pos)?;
+        stamp
+            .glyphs
+            .iter()
+            .any(|(slot, _)| *slot == pos)
+            .then_some(stamp.start_char)
+    }
+
+    /// The stamp of the footnote element that starts at `start`, drawing
+    /// `number`. A definition followed by a char that is not whitespace
+    /// takes one more slot, which draws a space.
+    fn footnote_stamp(
+        &self,
+        chars: &[char],
+        start: usize,
+        number: usize,
+    ) -> Option<FootnoteNumber> {
+        let element = self.elements.iter().find(|e| {
+            e.start_char == start
+                && matches!(
+                    e.kind,
+                    ElementKind::FootnoteMarker | ElementKind::FootnoteDefinition
+                )
+        })?;
+        let mut glyphs: Vec<char> = crate::logic::editor::footnote::superscript_number(number)
+            .chars()
+            .collect();
+        let followed = chars
+            .get(element.end_char)
+            .is_some_and(|c| !c.is_whitespace());
+        if element.kind == ElementKind::FootnoteDefinition && followed {
+            glyphs.push(' ');
+        }
+        let slots: Vec<usize> = (element.start_char..element.end_char.min(chars.len()))
+            .filter(|&pos| chars[pos].is_ascii_graphic())
+            .take(glyphs.len())
+            .collect();
+        (slots.len() == glyphs.len()).then(|| FootnoteNumber {
+            start_char: element.start_char,
+            end_char: element.end_char,
+            glyphs: slots.into_iter().zip(glyphs).collect(),
+        })
+    }
+
+    /// Each footnote span the parse tagged on this line, with whether it is
+    /// a definition, in start order: a marker or a definition that is not
+    /// in code. This is the rule for what counts as a footnote.
+    pub fn footnote_spans(&self) -> &[(FootnoteSpan, bool)] {
+        &self.footnote_spans
+    }
+
+    /// The footnote numbers stamped on this line, by start char.
+    pub(crate) fn footnote_numbers(&self) -> &[FootnoteNumber] {
+        &self.footnote_numbers
+    }
+
+    /// The stamp whose range holds `pos`.
+    fn stamp_at(&self, pos: usize) -> Option<&FootnoteNumber> {
+        self.footnote_numbers
+            .iter()
+            .find(|stamp| stamp.start_char <= pos && pos < stamp.end_char)
+    }
+
+    /// Whether the char at `pos` draws as content off the caret: inside a
+    /// stamped number only its slots do, elsewhere `content_vis` decides.
+    pub(super) fn shows_content(&self, pos: usize) -> bool {
+        match self.stamp_at(pos) {
+            Some(stamp) => stamp.glyphs.iter().any(|(slot, _)| *slot == pos),
+            None => self.content_vis.get(pos).copied().unwrap_or(false),
+        }
+    }
+
+    /// The char a stamped number draws on slot `pos`, else `None`.
+    pub(super) fn glyph_at(&self, pos: usize) -> Option<char> {
+        self.stamp_at(pos)?
+            .glyphs
+            .iter()
+            .find(|(slot, _)| *slot == pos)
+            .map(|(_, glyph)| *glyph)
     }
 
     /// Char offset where the list-item sigil ends on this line, or `None` if this
@@ -743,6 +905,115 @@ mod tests {
                 .any(|e| e.kind == ElementKind::Blockquote),
             "row 1 must tag as Blockquote"
         );
+    }
+
+    #[test]
+    fn a_marker_shows_only_its_label() {
+        let line = "see [^woz] for more";
+        let p = ParsedLine::parse(line);
+        let e = p
+            .elements
+            .iter()
+            .find(|e| e.kind == ElementKind::FootnoteMarker)
+            .unwrap();
+        assert_eq!((e.start_char, e.end_char), (4, 10));
+        let shown: String = line
+            .chars()
+            .zip(&p.content_vis)
+            .filter(|(_, v)| **v)
+            .map(|(c, _)| c)
+            .collect();
+        assert_eq!(shown, "see woz for more");
+    }
+
+    #[test]
+    fn a_definition_label_hides_brackets_and_colon() {
+        let line = "[^woz]: Wozniak, *Supermemo*";
+        let p = ParsedLine::parse(line);
+        assert!(
+            p.elements
+                .iter()
+                .any(|e| e.kind == ElementKind::FootnoteDefinition && e.end_char == 7)
+        );
+        assert!(p.elements.iter().any(|e| e.kind == ElementKind::Italic));
+        assert!(!p.content_vis[0] && !p.content_vis[1] && !p.content_vis[5] && !p.content_vis[6]);
+    }
+
+    #[test]
+    fn a_one_word_definition_still_draws_and_its_marker_is_no_link() {
+        let buf = ParsedBuffer::parse_lines(&[
+            "a [^woz] b".into(),
+            String::new(),
+            "[^woz]: Wozniak".into(),
+        ]);
+        assert!(
+            buf.lines[0]
+                .elements
+                .iter()
+                .all(|e| e.kind != ElementKind::Link)
+        );
+        assert!(
+            buf.lines[0]
+                .elements
+                .iter()
+                .any(|e| e.kind == ElementKind::FootnoteMarker)
+        );
+        assert!(
+            buf.lines[2].content_vis[8..].iter().all(|v| *v),
+            "definition text visible"
+        );
+        assert!(
+            buf.lines[2].content_vis[2..5].iter().all(|v| *v),
+            "label visible"
+        );
+    }
+
+    #[test]
+    fn footnotes_in_code_stay_plain() {
+        let buf = ParsedBuffer::parse_lines(&[
+            "`[^a]`".into(),
+            "```".into(),
+            "[^b]: x".into(),
+            "```".into(),
+        ]);
+        for line in &buf.lines {
+            assert!(line.elements.iter().all(|e| !matches!(
+                e.kind,
+                ElementKind::FootnoteMarker | ElementKind::FootnoteDefinition
+            )));
+        }
+    }
+
+    fn shown(line: &str, p: &ParsedLine) -> String {
+        line.chars()
+            .zip(&p.content_vis)
+            .filter(|(_, v)| **v)
+            .map(|(c, _)| c)
+            .collect()
+    }
+
+    #[test]
+    fn a_marker_in_link_text_keeps_the_link() {
+        let line = "[see [^1]](http://x)";
+        let p = ParsedLine::parse(line);
+        assert!(p.elements.iter().any(|e| e.kind == ElementKind::Link));
+        assert!(
+            p.elements
+                .iter()
+                .any(|e| e.kind == ElementKind::FootnoteMarker)
+        );
+    }
+
+    #[test]
+    fn a_definition_whose_text_is_a_marker_keeps_the_space() {
+        let line = "[^x]: [^y]";
+        assert_eq!(shown(line, &ParsedLine::parse(line)), "x y");
+    }
+
+    #[test]
+    fn a_hashtag_in_a_footnote_label_is_no_label() {
+        let p = ParsedLine::parse("see [^#tag] x");
+        assert!(p.elements.iter().all(|e| e.kind != ElementKind::Label));
     }
 
     #[test]

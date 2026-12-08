@@ -19,7 +19,7 @@ use gpui_kit::{
 use gpui_kit::base::TestSupportExt as _;
 
 /// How far the menu keeps from the window's edges, in rems.
-const EDGE_MARGIN_REMS: f32 = 0.5;
+pub(super) const EDGE_MARGIN_REMS: f32 = 0.5;
 
 /// Where and how [`overlay`] draws a menu.
 pub(super) struct Placement {

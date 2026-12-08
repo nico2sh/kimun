@@ -584,6 +584,12 @@ pub(crate) struct Workspace {
     pub(crate) note_menu: Option<note_menu::OpenNoteMenu>,
     /// The Link menu, while it is open ([`link_menu`]).
     pub(crate) link_menu: Option<link_menu::OpenLinkMenu>,
+    /// The **footnote peek**, while one is open ([`footnote_peek`]).
+    pub(crate) footnote_peek: Option<footnote_peek::OpenFootnotePeek>,
+    /// Where a press in the footnote peek acted and closed it, until the
+    /// next press or key: a press there is the second half of its
+    /// double-click, and is swallowed.
+    footnote_peek_press: Option<gpui_kit::Point<gpui_kit::Pixels>>,
     /// Where each drawn group was last laid out ([`note_menu::GroupBounds`]).
     group_bounds: note_menu::GroupBounds,
     /// The command palette's view while it is open (tests read its rows).
@@ -900,6 +906,8 @@ impl Workspace {
             modal: None,
             note_menu: None,
             link_menu: None,
+            footnote_peek: None,
+            footnote_peek_press: None,
             group_bounds: Default::default(),
             palette: None,
             view_chooser: None,
@@ -1016,6 +1024,17 @@ impl Workspace {
                 }
             }
             EditorEvent::OpenRemoteImage { url } => self.open_remote_image(url, cx),
+            // A follow on a footnote: the peek at the marker, or a jump.
+            EditorEvent::FootnoteFollow { target, anchor } => {
+                let group = self
+                    .groups
+                    .iter()
+                    .find(|(_, state)| &state.editor == editor)
+                    .map(|(group, _)| *group);
+                if let Some(group) = group {
+                    self.follow_footnote_in_editor(group, target.clone(), Some(*anchor), cx);
+                }
+            }
             EditorEvent::AlwaysLoadFrom { host, url } => {
                 self.always_load_in_editor(editor.clone(), host.clone(), url.clone(), cx)
             }
@@ -2841,8 +2860,14 @@ impl Workspace {
         if *action != ActionShortcuts::FileOperations {
             self.close_note_menu(window, cx);
         }
-        // The Link menu has no chord of its own: every chord closes it.
-        self.close_link_menu(window, cx);
+        // The Link menu has no chord of its own: every chord closes it. So
+        // does every chord but the follow, which jumps from the footnote
+        // peek.
+        if *action == ActionShortcuts::FollowLink {
+            self.close_link_menu(window, cx);
+        } else {
+            self.close_transient_overlays(window, cx);
+        }
         match action {
             ActionShortcuts::OpenCommandPalette => {
                 self.toggle_modal(ModalKind::Palette, Self::open_palette, window, cx)
@@ -3811,11 +3836,13 @@ impl Workspace {
         // tree both read the presence of this frame.
         self.refit(window, cx);
         self.motion_frame(window, cx);
+        self.settle_footnote_peek(window, cx);
         let rail_drawn =
             self.rail_wanted() || self.motion.borrow().presence(MotionKey::Rail).frame > 0.0;
         div()
             .id("workspace")
             .key_context(KEY_CONTEXT)
+            .capture_key_down(cx.listener(Self::footnote_peek_key))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_drag_move(cx.listener(Self::on_divider_move))
             .on_mouse_up(
@@ -3848,6 +3875,7 @@ impl Workspace {
             // use reaches the workspace's chords.
             .children(self.render_note_menu(window, cx))
             .children(self.render_link_menu(window, cx))
+            .children(self.render_footnote_peek(window, cx))
             .into_any_element()
     }
 }
@@ -4002,6 +4030,7 @@ mod files;
 mod find;
 mod folder_chooser;
 mod follow;
+mod footnote_peek;
 mod group;
 mod group_drop;
 mod group_header;
@@ -4124,6 +4153,8 @@ mod folder_chooser_tests;
 mod follow_tests;
 #[cfg(test)]
 mod footer_tests;
+#[cfg(test)]
+mod footnote_peek_tests;
 #[cfg(test)]
 mod ingest_entry_tests;
 #[cfg(test)]

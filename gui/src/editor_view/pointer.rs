@@ -6,8 +6,8 @@
 use std::time::{Duration, Instant};
 
 use gpui_kit::{
-    Context, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollEvent,
-    Window,
+    Bounds, Context, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    ScrollEvent, Window, point, px, size,
 };
 use kimun_notes::logic::editor::claim::FollowTarget;
 use kimun_notes::logic::editor::find_bar::BarFocus;
@@ -75,7 +75,7 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        window.focus(&self.focus_handle, cx);
+        self.focus_on_press(window, cx);
         self.pressed_at = event.position;
         // A press on the text (the popup's own rows never get here) dismisses
         // the popup.
@@ -160,7 +160,8 @@ impl EditorView {
             self.feed_pointer(&pointer, true);
             // Stay armed even when it follows: the release must still reach
             // the editor to end the press `handle_pointer` started.
-            self.follow_at_caret(cx);
+            let anchor = self.cell_bounds(pointer.col, pointer.row);
+            self.follow_at_caret(anchor, cx);
             self.dragging = true;
             self.settle(window, cx);
             return;
@@ -173,7 +174,7 @@ impl EditorView {
             if self
                 .clicks
                 .completes_double(pointer.col, pointer.row, (self.clock)())
-                && self.follow_at_caret(cx)
+                && self.follow_at_caret(self.cell_bounds(pointer.col, pointer.row), cx)
             {
                 self.dragging = false;
                 self.settle(window, cx);
@@ -223,8 +224,10 @@ impl EditorView {
     /// line it asks to open the file the image draws: a bare `![[name]]`
     /// finds it by the closest-file rule, which the link lookup does not
     /// know. On a **Remote image**'s line it asks to open the address in
-    /// the browser.
-    fn follow_at_caret(&self, cx: &mut Context<Self>) -> bool {
+    /// the browser. On a **footnote** it asks for the peek or the jump
+    /// ([`EditorEvent::FootnoteFollow`]) at `anchor`, the pressed cell. A
+    /// follow on a link or a label forgets the footnote jump back.
+    fn follow_at_caret(&mut self, anchor: Option<Bounds<Pixels>>, cx: &mut Context<Self>) -> bool {
         if let Some(path) = self.image_at_cursor() {
             self.tx.send(AppMessage::OpenAttachment(path)).ok();
             return true;
@@ -233,13 +236,57 @@ impl EditorView {
             cx.emit(EditorEvent::OpenRemoteImage { url });
             return true;
         }
-        let message = match self.editor.follow_target_at_cursor() {
-            Some(FollowTarget::Link { target, kind }) => AppMessage::FollowLink { target, kind },
-            Some(FollowTarget::Label(name)) => AppMessage::FollowLabel(name),
-            None => return false,
+        let Some(target) = self.editor.follow_target_at_cursor() else {
+            return false;
         };
-        self.tx.send(message).ok();
+        // A link or a label follows, and forgets the footnote jump back.
+        if let Some(message) = AppMessage::follow(&target) {
+            self.editor.forget_footnote_trail();
+            self.tx.send(message).ok();
+            return true;
+        }
+        let Some(anchor) = anchor else {
+            return false;
+        };
+        cx.emit(EditorEvent::FootnoteFollow { target, anchor });
         true
+    }
+
+    /// The first cell of `target` on the row under `at` (window
+    /// coordinates), in the last frame: the cell under `at`, moved left
+    /// while the cell before it shows the same target. `None` when `at`
+    /// is not on `target`.
+    pub(crate) fn target_start_bounds(
+        &self,
+        at: Point<Pixels>,
+        target: &FollowTarget,
+    ) -> Option<Bounds<Pixels>> {
+        let painted = self.painted.as_ref()?;
+        let c = painted.cells;
+        let row = c.row_at(f32::from(at.y - painted.origin.y));
+        let mut col = c.col_at(f32::from(at.x - painted.origin.x));
+        if self.editor.follow_target_at_screen(row, col).as_ref() != Some(target) {
+            return None;
+        }
+        while col > 0 && self.editor.follow_target_at_screen(row, col - 1).as_ref() == Some(target)
+        {
+            col -= 1;
+        }
+        self.cell_bounds(col, row)
+    }
+
+    /// The bounds of grid cell (`col`, `row`) in the last frame, in window
+    /// coordinates. `None` before the first frame.
+    fn cell_bounds(&self, col: u16, row: u16) -> Option<Bounds<Pixels>> {
+        let painted = self.painted.as_ref()?;
+        let c = painted.cells;
+        Some(Bounds::new(
+            point(
+                painted.origin.x + px(c.x_of(col)),
+                painted.origin.y + px(c.y_of(row)),
+            ),
+            size(px(c.width()), px(c.height())),
+        ))
     }
 
     /// A press on find bar row `row` (0 the query, 1 the replacement) gives

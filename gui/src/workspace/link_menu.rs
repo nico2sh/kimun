@@ -35,6 +35,7 @@ use gpui_kit::{
 };
 use kimun_core::nfs::VaultPath;
 use kimun_notes::logic::editor::claim::FollowTarget;
+use kimun_notes::logic::editor::footnote::GO_TO_DEFINITION;
 use kimun_notes::logic::follow::{TargetClass, classify};
 use kimun_notes::logic::input::{Key, KeyInput, Mods};
 use kimun_notes::logic::layout_tree::{Axis as TreeAxis, GroupId};
@@ -74,6 +75,9 @@ pub(crate) enum LinkItem {
     SearchLabel,
     CopyLink,
     CopyLabel,
+    PeekFootnote,
+    GoToDefinition,
+    GoToMarker,
 }
 
 impl LinkItem {
@@ -88,6 +92,9 @@ impl LinkItem {
             LinkItem::SearchLabel => "Search for label",
             LinkItem::CopyLink => "Copy link",
             LinkItem::CopyLabel => "Copy label",
+            LinkItem::PeekFootnote => "Peek footnote",
+            LinkItem::GoToDefinition => GO_TO_DEFINITION,
+            LinkItem::GoToMarker => "Go to marker",
         }
     }
 
@@ -108,6 +115,9 @@ pub(crate) fn link_item_element_id(item: LinkItem) -> &'static str {
         LinkItem::SearchLabel => "link-menu-search-label",
         LinkItem::CopyLink => "link-menu-copy-link",
         LinkItem::CopyLabel => "link-menu-copy-label",
+        LinkItem::PeekFootnote => "link-menu-peek-footnote",
+        LinkItem::GoToDefinition => "link-menu-go-to-definition",
+        LinkItem::GoToMarker => "link-menu-go-to-marker",
     }
 }
 
@@ -119,6 +129,19 @@ pub(crate) struct LinkMenuContext {
     /// The menu opened in a facet view piece: a follow there opens in a new
     /// tab (ADR-0061), so there is no plain `Open`.
     pub facet: bool,
+    /// What kind of footnote the target is; `None` for a link or a label.
+    pub footnote: Option<FootnoteMenu>,
+}
+
+/// The footnote a Link menu opened on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FootnoteMenu {
+    /// A marker with a definition.
+    Marker,
+    /// A marker the note has no definition for.
+    BrokenMarker,
+    /// The `[^label]:` start of a definition.
+    Definition,
 }
 
 impl LinkMenuContext {
@@ -129,14 +152,44 @@ impl LinkMenuContext {
     pub(crate) fn of(target: &FollowTarget, from: &VaultPath, facet: bool) -> Self {
         let class = match target {
             FollowTarget::Link { target, kind } => Some(classify(target, *kind, from)),
-            FollowTarget::Label(_) => None,
+            FollowTarget::Label(_)
+            | FollowTarget::FootnoteMarker { .. }
+            | FollowTarget::FootnoteDefinition { .. } => None,
         };
-        Self { class, facet }
+        let footnote = match target {
+            FollowTarget::FootnoteMarker { defined: true, .. } => Some(FootnoteMenu::Marker),
+            FollowTarget::FootnoteMarker { defined: false, .. } => Some(FootnoteMenu::BrokenMarker),
+            FollowTarget::FootnoteDefinition { .. } => Some(FootnoteMenu::Definition),
+            FollowTarget::Link { .. } | FollowTarget::Label(_) => None,
+        };
+        Self {
+            class,
+            facet,
+            footnote,
+        }
     }
 }
 
 /// The items to show, in order: the ways to open, then the copy item.
 pub(crate) fn link_menu_items(ctx: &LinkMenuContext) -> Vec<LinkItem> {
+    // A footnote's items are the same in a facet view: none of them is
+    // the plain `Open`.
+    match ctx.footnote {
+        Some(FootnoteMenu::Marker) => {
+            return vec![
+                LinkItem::PeekFootnote,
+                LinkItem::GoToDefinition,
+                LinkItem::CopyLabel,
+            ];
+        }
+        Some(FootnoteMenu::BrokenMarker) => {
+            return vec![LinkItem::PeekFootnote, LinkItem::CopyLabel];
+        }
+        Some(FootnoteMenu::Definition) => {
+            return vec![LinkItem::GoToMarker, LinkItem::CopyLabel];
+        }
+        None => {}
+    }
     let mut items = match ctx.class {
         Some(TargetClass::Note) => vec![
             LinkItem::Open,
@@ -168,6 +221,8 @@ pub(crate) fn link_menu_items(ctx: &LinkMenuContext) -> Vec<LinkItem> {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct LinkMenuPick {
     pub group: GroupId,
+    /// Where the menu was opened, in window coordinates.
+    pub at: Point<Pixels>,
     pub from: VaultPath,
     pub target: FollowTarget,
     pub facet: bool,
@@ -314,6 +369,7 @@ impl OpenLinkMenu {
     fn pick(&self) -> LinkMenuPick {
         LinkMenuPick {
             group: self.group,
+            at: self.at,
             from: self.from.clone(),
             target: self.target.clone(),
             facet: self.facet,
@@ -323,18 +379,18 @@ impl OpenLinkMenu {
 
 impl Workspace {
     /// Open the Link menu for what `pick` names (its group, its note, its
-    /// target), right-clicked at `at` (window coordinates), with the
+    /// target), right-clicked at `pick.at` (window coordinates), with the
     /// keyboard. Refused while a modal is open, and for a group that is
     /// gone. An open note menu or Link menu gives way to it.
     pub(crate) fn open_link_menu(
         &mut self,
         pick: LinkMenuPick,
-        at: Point<Pixels>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let LinkMenuPick {
             group,
+            at,
             from,
             target,
             facet,
@@ -384,11 +440,12 @@ impl Workspace {
         };
         let pick = LinkMenuPick {
             group,
+            at,
             from,
             target,
             facet: false,
         };
-        self.open_link_menu(pick, at, window, cx);
+        self.open_link_menu(pick, window, cx);
     }
 
     /// Dismiss the open Link menu: the keyboard goes back where it was.
@@ -533,6 +590,11 @@ impl Workspace {
                 FollowTarget::Link { target, .. } => (target, LINK_COPIED),
                 // The label as the note writes it.
                 FollowTarget::Label(name) => (format!("#{name}"), LABEL_COPIED),
+                // The marker syntax, `[^label]`.
+                FollowTarget::FootnoteMarker { label, .. }
+                | FollowTarget::FootnoteDefinition { label, .. } => {
+                    (format!("[^{label}]"), LABEL_COPIED)
+                }
             };
             cx.write_to_clipboard(ClipboardItem::new_string(text));
             self.flash(flash, cx);
@@ -550,6 +612,15 @@ impl Workspace {
             LinkItem::SearchLabel => {
                 if let FollowTarget::Label(name) = &pick.target {
                     self.follow_label(name, cx);
+                }
+                cx.notify();
+                return;
+            }
+            LinkItem::PeekFootnote | LinkItem::GoToDefinition | LinkItem::GoToMarker => {
+                if pick.facet {
+                    self.run_footnote_item_in_facet(&pick, item, cx);
+                } else {
+                    self.run_footnote_item_in_editor(&pick, item, cx);
                 }
                 cx.notify();
                 return;

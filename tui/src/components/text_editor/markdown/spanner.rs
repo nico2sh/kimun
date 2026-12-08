@@ -319,15 +319,21 @@ mod tests {
     fn click_maps_over_revealed_blockquote_marker_on_cursor_row() {
         // Cursor-row blockquote (markers revealed, no gutter): rendered_col 0/1
         // map to the '>' and ' ' (logical 0/1), rendered_col 2 to 'h' (logical 2)
-        // — not skipped as hidden.
-        assert_eq!(
-            MarkdownSpanner::rendered_col_to_logical("> hi", 0, 0, true, false),
-            0
-        );
-        assert_eq!(
-            MarkdownSpanner::rendered_col_to_logical("> hi", 0, 2, true, false),
-            2
-        );
+        // — not skipped as hidden. The caret on the row reveals the markers
+        // (ADR 0076), so the test passes it.
+        let line = "> hi";
+        let parsed = ParsedLine::parse(line);
+        let click = |cell| {
+            MarkdownSpanner::rendered_col_to_logical_with(
+                line,
+                &parsed,
+                VisualSlice::first(),
+                cell,
+                Some(4),
+            )
+        };
+        assert_eq!(click(0), 0);
+        assert_eq!(click(2), 2);
     }
 
     #[test]

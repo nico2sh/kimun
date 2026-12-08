@@ -75,12 +75,16 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::{
-    Context, Entity, EventEmitter, FocusHandle, Pixels, Point, Rems, ScrollHandle, Subscription,
+    App, Bounds, Context, Entity, EventEmitter, FocusHandle, Pixels, Point, Rems, ScrollHandle,
+    Subscription,
 };
 use kimun_core::NoteVault;
 use kimun_core::nfs::VaultPath;
+use kimun_core::note::scan::Footnotes;
 use kimun_core::note::{Facet, FacetKind, MAX_RANGES};
 use kimun_notes::logic::editor::claim::FollowTarget;
+use kimun_notes::logic::editor::footnote::PeekContent;
+use kimun_notes::logic::editor::footnote::follow::{FootnoteFollow, FootnoteTrail};
 use kimun_notes::logic::facet_bar::FacetBar;
 
 use self::bar_motion::BarMotion;
@@ -90,6 +94,7 @@ use self::members::{Member, Members};
 use self::more::More;
 use self::undo::Undo;
 use crate::editor_view::EditorView;
+use crate::grid::CellMetrics;
 use crate::workspace::facet_ui::Strip;
 
 mod bar_motion;
@@ -130,12 +135,29 @@ pub(crate) use self::keys::init as init_keys;
 pub(crate) use self::line::LIST_CAP;
 pub use self::members::MemberInit;
 
+/// A **footnote peek** on a marker in a piece of `note`: `content`, read
+/// from the whole note, below `anchor`, the marker's first cell. `cells` is
+/// the size of the piece's editor cells. `plan` is the view's
+/// [`FacetView::plan_revision`] then: a new plan moves or drops the piece,
+/// so it closes the peek.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FacetPeek {
+    pub(crate) note: VaultPath,
+    pub(crate) content: PeekContent,
+    pub(crate) anchor: Bounds<Pixels>,
+    pub(crate) cells: CellMetrics,
+    pub(crate) plan: u64,
+}
+
 /// What the view asks of its host.
 #[derive(Debug, Clone, PartialEq)]
 pub enum FacetEvent {
-    /// Jump to `note`, the piece's own note, at the piece's first source
-    /// line (0-based).
+    /// Jump to `note`, the piece's own note, at source line `line`
+    /// (0-based): the piece's first line, or a footnote's marker.
     OpenNote { note: VaultPath, line: usize },
+    /// A click on a **footnote** marker in a piece: the host opens the
+    /// **footnote peek** it describes.
+    FootnotePeek(FacetPeek),
     /// A click on a link or tag in a piece of `from`, the note a relative
     /// link resolves against.
     Follow {
@@ -303,6 +325,8 @@ pub struct FacetView {
     /// How many times [`Self::plan`] ran (tests).
     #[cfg(test)]
     plans_run: usize,
+    /// Counts the plans: each one can move, change or drop a piece.
+    plan_revision: u64,
     /// The chip the last frame drew in the selected style (tests).
     #[cfg(test)]
     open_chip: std::cell::Cell<Option<ListKind>>,
@@ -373,6 +397,7 @@ impl FacetView {
             forged: gpui_kit::px(0.),
             #[cfg(test)]
             plans_run: 0,
+            plan_revision: 0,
             #[cfg(test)]
             open_chip: Default::default(),
             #[cfg(test)]
@@ -482,11 +507,111 @@ impl FacetView {
     }
 
     /// A click on `target` in chunk `i`: ask the host to follow it,
-    /// from the chunk's own note (a relative link resolves against it).
+    /// from the chunk's own note (a relative link resolves against it). A
+    /// footnote marker asks for the peek instead, read from the whole note.
+    /// A definition label asks to open the note at the first marker that
+    /// uses it, and does nothing when none does.
     fn follow(&mut self, i: usize, target: FollowTarget, cx: &mut Context<Self>) {
-        if let Some(note) = self.members.member_of(i).map(|m| m.path.clone()) {
-            cx.emit(FacetEvent::Follow { from: note, target });
+        let Some(note) = self.members.member_of(i).map(|m| m.path.clone()) else {
+            return;
+        };
+        match &target {
+            FollowTarget::FootnoteMarker { .. } => {
+                let Some(chunk) = self.chunks.get(i) else {
+                    return;
+                };
+                let at = chunk.read(cx).pressed_at();
+                if let Some(peek) = self.footnote_peek_at(&note, at, &target, cx) {
+                    cx.emit(FacetEvent::FootnotePeek(peek));
+                }
+            }
+            FollowTarget::FootnoteDefinition { .. } => {
+                if let Some(FootnoteFollow::Jump { to }) = self.footnote_follow(&note, &target) {
+                    cx.emit(FacetEvent::OpenNote { note, line: to.0 });
+                }
+            }
+            FollowTarget::Link { .. } | FollowTarget::Label(_) => {
+                cx.emit(FacetEvent::Follow { from: note, target });
+            }
         }
+    }
+
+    /// The footnote model of the whole `note`, when the view shows it.
+    fn footnotes_of(&self, note: &VaultPath) -> Option<Arc<Footnotes>> {
+        self.members
+            .list
+            .iter()
+            .find(|member| &member.path == note)
+            .map(Member::footnotes)
+    }
+
+    /// The peek on the marker `target`, pressed at `at` (window
+    /// coordinates) in a piece of `note`: the definition from the whole
+    /// note, hung from the marker's first cell in the piece under `at`.
+    /// `None` when no drawn piece shows the marker there.
+    pub(crate) fn footnote_peek_at(
+        &self,
+        note: &VaultPath,
+        at: Point<Pixels>,
+        target: &FollowTarget,
+        cx: &App,
+    ) -> Option<FacetPeek> {
+        let Some(FootnoteFollow::Peek { content, .. }) = self.footnote_follow(note, target) else {
+            return None;
+        };
+        let (anchor, cells) = self
+            .chunks
+            .iter()
+            .enumerate()
+            .filter(|(j, _)| self.members.note_of(*j) == Some(note))
+            .find_map(|(_, chunk)| {
+                let chunk = chunk.read(cx);
+                let anchor = chunk.target_start_bounds(at, target)?;
+                Some((anchor, chunk.painted.as_ref()?.cells))
+            })?;
+        Some(FacetPeek {
+            note: note.clone(),
+            content,
+            anchor,
+            cells,
+            plan: self.plan_revision,
+        })
+    }
+
+    /// How many plans the view made: a peek opened before the latest one
+    /// is stale.
+    pub(crate) fn plan_revision(&self) -> u64 {
+        self.plan_revision
+    }
+
+    /// The **footnote follow** on `target` in a piece of `note`, read from
+    /// the whole note (rule 27). A facet view keeps no trail, so a jump
+    /// back always goes to the first marker (rule 29). A link or a label
+    /// gives `NotFootnote`. `None` when the view does not show `note`.
+    pub(crate) fn footnote_follow(
+        &self,
+        note: &VaultPath,
+        target: &FollowTarget,
+    ) -> Option<FootnoteFollow> {
+        if !target.is_footnote() {
+            return Some(FootnoteFollow::NotFootnote);
+        }
+        let footnotes = self.footnotes_of(note)?;
+        Some(FootnoteTrail::default().follow(&footnotes, &footnotes, target))
+    }
+
+    /// The jump to the definition of `label` in `note`, from the whole
+    /// note: the facet peek's "Go to definition" and the Link menu's item.
+    /// `Jump` to where the definition text starts, or `Nothing` with no
+    /// definition. `None` when the view does not show `note`.
+    pub(crate) fn footnote_jump_to_definition(
+        &self,
+        note: &VaultPath,
+        label: &str,
+    ) -> Option<FootnoteFollow> {
+        let footnotes = self.footnotes_of(note)?;
+        // No trail: the marker that the jump starts from is not kept.
+        Some(FootnoteTrail::default().jump_to_definition(&footnotes, label, (0, 0)))
     }
 
     /// A click on a task checkbox on row `row` of chunk `i`, whose text

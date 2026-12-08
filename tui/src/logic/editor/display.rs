@@ -17,6 +17,13 @@ use crate::logic::editor::markdown::{
 use crate::logic::editor::overlay::{Overlay, OverlayKind};
 use crate::logic::editor::rope_buffer::RopeBuffer;
 use crate::ropetext::{Column, Layout, Metrics, RowHints, Viewport, motion};
+use kimun_core::note::scan::Footnotes;
+use std::num::NonZeroU64;
+use std::sync::Arc;
+
+use crate::logic::editor::footnote::footnotes_from_parse;
+
+use crate::logic::editor::markdown::StampChange;
 use std::ops::Range;
 
 /// Terminal cursor shape the editor requests while focused.
@@ -242,6 +249,24 @@ pub struct EditorDisplay {
     overlays: Vec<Overlay>,
     /// Vault-search **needles** to emphasise, lower-cased.
     needles: Vec<String>,
+    /// The **footnote** model of this display's own parse: every marker and
+    /// definition the parse tagged, outside the frontmatter. Rebuilt after
+    /// every parse change, so a marker far from an edit turns broken or
+    /// back, and takes its new number, on the next frame with no re-parse
+    /// of its row. The follow, the peek and the jumps read it too, so all
+    /// of them agree with what the rows draw.
+    footnotes: Arc<Footnotes>,
+    /// The content revision `footnotes` describes. `None` while the parse
+    /// is a placeholder: no marker is followable before the real parse.
+    footnotes_revision: Option<u64>,
+    /// The model of the whole note a facet chunk comes from, set from
+    /// outside. A chunk shows part of a note, but its markers pair with,
+    /// and number by, the whole note.
+    footnote_source: Option<Arc<Footnotes>>,
+    /// The next update rebuilds every mask and the layout although the
+    /// text did not change: the footnote numbers changed out of band
+    /// ([`Self::set_footnote_source`], [`Self::install_full_parse`]).
+    full_rebuild_pending: bool,
     /// Set when the next update follows an edit that touched rows the cursor
     /// does not identify — a **replace all**, not a keystroke. Consumed by the
     /// next `update`, which then skips `compute_damage_range`'s cursor fast
@@ -387,6 +412,14 @@ impl ParseState {
         matches!(self, Self::Placeholder { .. })
     }
 
+    /// Mutable buffer access, for the footnote stamps. A stamp never
+    /// changes what a parse compares, so it is safe in both states.
+    fn buf_mut(&mut self) -> &mut ParsedBuffer {
+        match self {
+            Self::Real(b) | Self::Placeholder { buf: b, .. } => b,
+        }
+    }
+
     /// Splice an incremental slice into a Real parse. Called only after
     /// the `is_placeholder()` gate in Gate 1 has declined the
     /// incremental path for placeholders, so the `Placeholder` arm is
@@ -430,6 +463,10 @@ impl EditorDisplay {
             rendered_cache: Vec::new(),
             overlays: Vec::new(),
             needles: Vec::new(),
+            footnotes: Arc::default(),
+            footnotes_revision: None,
+            footnote_source: None,
+            full_rebuild_pending: false,
             bulk_edit_pending: false,
             last_parse_was_incremental: false,
             last_splice_path: None,
@@ -489,10 +526,15 @@ impl EditorDisplay {
         self.fence_ranges = crate::logic::editor::parse_incremental::fence_ranges_from_kinds(
             &self.parse_state.buf().kinds,
         );
+        let text = std::mem::take(&mut self.text_snapshot);
+        self.rebuild_footnotes(&text, generation, None);
+        self.text_snapshot = text;
         // Force Gate 2 full rebuild on the next update: the
         // placeholder's all-Plain kinds produced different fence
-        // ranges and rendered masks than the real parse will.
-        self.last_text_change = TextChangeKind::Full;
+        // ranges and rendered masks than the real parse will. That
+        // update has the same generation, so it would take no text
+        // change: the pending flag carries the rebuild through.
+        self.full_rebuild_pending = true;
         self.last_layout_generation = u64::MAX;
     }
 
@@ -646,7 +688,9 @@ impl EditorDisplay {
             // Follow targets: the whole link element, so emphasis inside a
             // link label (`[**a**](u)`, whose innermost role is Bold) is
             // still the link. Skipped for the element under the caret and
-            // for a row revealed in full, which draw raw source.
+            // for a row revealed in full, which draw raw source. A
+            // frontmatter row is force-raw too, so a `[^x]` in a property
+            // is plain text (spec rule 7).
             if self.is_force_raw(row) {
                 continue;
             }
@@ -664,18 +708,186 @@ impl EditorDisplay {
                         | ElementKind::WikiLink
                         | ElementKind::Image
                         | ElementKind::Label
+                        | ElementKind::FootnoteMarker
+                        | ElementKind::FootnoteDefinition
                 );
                 let edited = caret.is_some_and(|c| e.start_char <= c && c < e.end_char);
-                if target && !edited && e.start_char < e.end_char {
+                if !target || edited || e.start_char >= e.end_char {
+                    continue;
+                }
+                self.overlays.push(Overlay::new(
+                    row,
+                    e.start_char,
+                    e.end_char,
+                    OverlayKind::FollowTarget,
+                ));
+                let broken = e.kind == ElementKind::FootnoteMarker
+                    && parsed
+                        .footnote_spans()
+                        .iter()
+                        .find(|(span, definition)| !definition && span.start == e.start_char)
+                        .is_some_and(|(span, _)| !self.footnote_defined(&span.key));
+                if broken {
                     self.overlays.push(Overlay::new(
                         row,
                         e.start_char,
                         e.end_char,
-                        OverlayKind::FollowTarget,
+                        OverlayKind::BrokenFootnote,
                     ));
                 }
             }
         }
+    }
+
+    /// Whether a **footnote** marker with label key `key` has a definition.
+    /// True while the parse is a placeholder, so no marker turns red before
+    /// the real parse lands.
+    fn footnote_defined(&self, key: &str) -> bool {
+        match &self.footnote_source {
+            Some(source) => source.is_defined(key),
+            None => self.parse_state.is_placeholder() || self.footnotes.is_defined(key),
+        }
+    }
+
+    /// The number a **footnote** marker with label key `key` draws, if any.
+    #[cfg(test)]
+    fn footnote_number(&self, key: &str) -> Option<usize> {
+        self.footnote_facts().number(key)
+    }
+
+    /// The footnote model of this display's own parse, if that parse
+    /// describes the text of `revision`. `None` while the parse is a
+    /// placeholder, and after an edit until `update` runs for it: a follow
+    /// then finds no footnote, and never one of the old text.
+    pub fn footnotes(&self, revision: NonZeroU64) -> Option<Arc<Footnotes>> {
+        (self.footnotes_revision == Some(revision.get())).then(|| Arc::clone(&self.footnotes))
+    }
+
+    /// The model of the whole note set with [`Self::set_footnote_source`],
+    /// if any.
+    pub fn footnote_source(&self) -> Option<&Arc<Footnotes>> {
+        self.footnote_source.as_ref()
+    }
+
+    /// The model that numbers and definedness come from, if this
+    /// display's own model describes the text of `revision`: the source
+    /// when one is set, else the own model. `None` while the own model is
+    /// stale or the parse is a placeholder, with a source set or not.
+    pub fn footnote_facts_at(&self, revision: NonZeroU64) -> Option<&Footnotes> {
+        (self.footnotes_revision == Some(revision.get())).then(|| self.footnote_facts())
+    }
+
+    /// The model that numbers and definedness come from, unchecked: the
+    /// rows draw from it. A reader from outside goes through
+    /// [`Self::footnote_facts_at`].
+    fn footnote_facts(&self) -> &Footnotes {
+        self.footnote_source.as_deref().unwrap_or(&self.footnotes)
+    }
+
+    /// Number and pair the markers by `source`, the model of the whole note
+    /// a facet chunk comes from, or by this display's own model with
+    /// `None`. Sticky across frames. Returns whether the source changed:
+    /// false for the same model or an equal one. When a row's number
+    /// changes width, the next update rebuilds every mask and the layout.
+    pub fn set_footnote_source(&mut self, source: Option<Arc<Footnotes>>) -> bool {
+        let same = match (&self.footnote_source, &source) {
+            (None, None) => true,
+            (Some(old), Some(new)) => Arc::ptr_eq(old, new) || old == new,
+            _ => false,
+        };
+        if same {
+            return false;
+        }
+        self.footnote_source = source;
+        let text = std::mem::take(&mut self.text_snapshot);
+        let changed = self.stamp_footnote_numbers(&text, None);
+        self.text_snapshot = text;
+        if changed {
+            self.full_rebuild_pending = true;
+            self.last_layout_generation = u64::MAX;
+        }
+        true
+    }
+
+    /// Rebuild the own model from the parse of `text`, the text of content
+    /// revision `generation`, then stamp the numbers on the rows. `parsed`
+    /// holds the rows this update parsed again, and `None` means no range:
+    /// every row counts as outside it. Returns whether a row outside
+    /// `parsed` changed its slots: its mask and wrap must then rebuild too.
+    fn rebuild_footnotes(
+        &mut self,
+        text: &crate::ropetext::Text,
+        generation: u64,
+        parsed: Option<&std::ops::Range<usize>>,
+    ) -> bool {
+        if self.parse_state.is_placeholder() {
+            self.footnotes = Arc::default();
+            self.footnotes_revision = None;
+            return false;
+        }
+        let frontmatter = self.frontmatter.as_ref().map(|f| f.lines.clone());
+        self.footnotes = Arc::new(footnotes_from_parse(
+            self.parse_state.buf(),
+            frontmatter,
+            |row| text.line(row).map(std::borrow::Cow::into_owned),
+        ));
+        self.footnotes_revision = Some(generation);
+        self.stamp_footnote_numbers(text, parsed)
+    }
+
+    /// Stamp each row's footnote spans with the numbers of
+    /// [`Self::footnote_facts`], and clear the stamp of a row that has none
+    /// now. While the parse is a placeholder, no row is stamped. Returns
+    /// whether a row outside `parsed` (`None`: every row counts as outside)
+    /// changed its slots. A change of digits alone draws again and needs no
+    /// rebuild.
+    fn stamp_footnote_numbers(
+        &mut self,
+        text: &crate::ropetext::Text,
+        parsed: Option<&std::ops::Range<usize>>,
+    ) -> bool {
+        if self.parse_state.is_placeholder() {
+            return false;
+        }
+        let facts = self
+            .footnote_source
+            .clone()
+            .unwrap_or_else(|| Arc::clone(&self.footnotes));
+        let numbers = &facts.index().numbers;
+        let frontmatter = self.frontmatter.as_ref().map(|f| f.lines.clone());
+        let mut pairs_of: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
+        for (row, line) in self.parse_state.buf().lines.iter().enumerate() {
+            let spans = line.footnote_spans();
+            if spans.is_empty() || frontmatter.as_ref().is_some_and(|f| f.contains(&row)) {
+                // A row stamped before that holds no footnote now: clear it.
+                if !line.footnote_numbers().is_empty() {
+                    pairs_of.push((row, Vec::new()));
+                }
+                continue;
+            }
+            // The parse folded each key, so it reads the numbers as is.
+            let pairs = spans
+                .iter()
+                .filter_map(|(span, _)| numbers.get(&span.key).map(|n| (span.start, *n)))
+                .collect();
+            pairs_of.push((row, pairs));
+        }
+        let mut far_change = false;
+        for (row, pairs) in pairs_of {
+            let Some(line_text) = text.line(row) else {
+                continue;
+            };
+            let Some(line) = self.parse_state.buf_mut().lines.get_mut(row) else {
+                continue;
+            };
+            // A digit change that keeps the cells only draws again: the
+            // frame reads the digits from the stamp each time.
+            let change = line.set_footnote_numbers(&line_text, &pairs);
+            if change == StampChange::Slots && !parsed.is_some_and(|range| range.contains(&row)) {
+                far_change = true;
+            }
+        }
+        far_change
     }
 
     /// Vault-search **needles** to emphasise. Sticky across frames, unlike
@@ -1161,6 +1373,18 @@ impl EditorDisplay {
                 box_width,
                 keys,
             });
+            // A marker added or removed renumbers rows far from the edit,
+            // and a spliced row arrives with no stamp. A number of another
+            // width on a far row changes its mask and its wrap.
+            let parsed_rows = match &self.last_text_change {
+                TextChangeKind::Incremental(range) => Some(range.clone()),
+                TextChangeKind::Full | TextChangeKind::None => None,
+            };
+            if self.rebuild_footnotes(text, generation, parsed_rows.as_ref())
+                && parsed_rows.is_some()
+            {
+                self.last_text_change = TextChangeKind::Full;
+            }
             // Incremental update of `lines_snapshot` mirrors the parse
             // path: on the splice path only the rows in `range` can
             // have changed (try_incremental_parse already bails when
@@ -1179,6 +1403,10 @@ impl EditorDisplay {
             self.last_seen_generation = generation;
         } else {
             self.last_text_change = TextChangeKind::None;
+        }
+        // The footnote numbers changed out of band since the last update.
+        if std::mem::take(&mut self.full_rebuild_pending) {
+            self.last_text_change = TextChangeKind::Full;
         }
 
         self.cursor_snapshot = cursor;
@@ -2772,6 +3000,254 @@ pub(crate) mod tests {
             .filter(|r| r.overlays.contains(kind))
             .map(|r| r.text.clone())
             .collect()
+    }
+
+    fn rows(text: &[&str]) -> Vec<String> {
+        text.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_marker_turns_red_when_its_definition_goes_and_back_when_it_returns() {
+        let mut lines = rows(&["a [^x] b", "", "[^x]: def"]);
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (2, 9), (60, 24), 1, None);
+        assert!(marked(&v, 0, OverlayKind::BrokenFootnote).is_empty());
+        // The marker draws its number.
+        assert_eq!(marked(&v, 0, OverlayKind::FollowTarget), vec!["¹"]);
+
+        lines[2].clear();
+        update_view(&mut v, &lines, (2, 0), (60, 24), 2, None);
+        assert!(v.last_parse_was_incremental, "row 0 is not re-parsed");
+        assert_eq!(marked(&v, 0, OverlayKind::BrokenFootnote), vec!["¹"]);
+
+        lines[2] = "[^x]: def".to_string();
+        update_view(&mut v, &lines, (2, 9), (60, 24), 3, None);
+        assert!(v.last_parse_was_incremental, "row 0 is not re-parsed");
+        assert!(marked(&v, 0, OverlayKind::BrokenFootnote).is_empty());
+    }
+
+    #[test]
+    fn a_label_in_another_case_is_defined() {
+        let lines = rows(&["a [^X  Y] b", "", "[^x y]: def"]);
+        let v = make_view_for_lines(&lines, (2, 0), 60);
+        assert!(marked(&v, 0, OverlayKind::BrokenFootnote).is_empty());
+    }
+
+    #[test]
+    fn a_marker_under_the_caret_is_not_marked_broken() {
+        let lines = rows(&["a [^x] b"]);
+        let v = make_view_for_lines(&lines, (0, 3), 60);
+        assert!(marked(&v, 0, OverlayKind::BrokenFootnote).is_empty());
+    }
+
+    #[test]
+    fn a_marker_in_the_frontmatter_is_plain_text() {
+        let lines = rows(&["---", "k: [^x]", "---", "body"]);
+        let v = make_view_for_lines(&lines, (3, 0), 60);
+        assert!(v.overlays.iter().all(|o| o.row != 1), "{:?}", v.overlays);
+    }
+
+    #[test]
+    fn no_marker_is_broken_before_the_full_parse_lands() {
+        let mut lines = rows(&["a [^x] b"]);
+        lines.extend((0..1000).map(|i| format!("p {i}")));
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (5, 0), (60, 24), 1, None);
+        assert!(v.parse_state.is_placeholder());
+        assert!(marked(&v, 0, OverlayKind::BrokenFootnote).is_empty());
+
+        v.install_full_parse(1, ParsedBuffer::parse_lines(&lines));
+        update_view(&mut v, &lines, (5, 0), (60, 24), 1, None);
+        assert_eq!(marked(&v, 0, OverlayKind::BrokenFootnote), vec!["¹"]);
+    }
+
+    #[test]
+    fn the_facet_override_decides_definedness() {
+        let lines = rows(&["a [^x] b"]);
+        let mut v = EditorDisplay::new();
+        v.set_footnote_source(source("a [^x] b\n\n[^x]: d"));
+        update_view(&mut v, &lines, (0, 0), (60, 24), 1, None);
+        assert!(marked(&v, 0, OverlayKind::BrokenFootnote).is_empty());
+
+        v.set_footnote_source(source("a [^x] b"));
+        update_view(&mut v, &lines, (0, 0), (60, 24), 1, None);
+        assert_eq!(marked(&v, 0, OverlayKind::BrokenFootnote), vec!["¹"]);
+    }
+
+    // ── footnote numbers (Task 12) ──────────────────────────────────────
+
+    /// The footnote model of the whole note `text`, as a facet view hands
+    /// it to a chunk.
+    fn source(text: &str) -> Option<std::sync::Arc<kimun_core::note::scan::Footnotes>> {
+        Some(std::sync::Arc::new(
+            crate::logic::editor::footnote::note_footnotes(text),
+        ))
+    }
+
+    /// A whole note where label `c` takes number `n`: `n - 1` other labels
+    /// come first, and `c` has a definition.
+    fn numbered_c(n: usize) -> Option<std::sync::Arc<kimun_core::note::scan::Footnotes>> {
+        let before: String = (1..n).map(|i| format!("[^o{i}] ")).collect();
+        source(&format!("{before}see [^c]\n\n[^c]: d"))
+    }
+
+    #[test]
+    fn a_source_change_reports_a_change() {
+        let lines = rows(&["see [^c]", "end"]);
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (1, 0), (40, 24), 1, None);
+        let three = numbered_c(3);
+        assert!(v.set_footnote_source(three.clone()));
+        assert!(!v.set_footnote_source(three), "the same model");
+        assert!(!v.set_footnote_source(numbered_c(3)), "an equal model");
+        assert!(v.set_footnote_source(numbered_c(4)));
+        assert!(v.set_footnote_source(None));
+    }
+
+    /// The drawn text of each visual line of logical row `row`, in a frame
+    /// tall enough for every row of the tests below.
+    fn drawn(v: &EditorDisplay, row: usize) -> Vec<String> {
+        v.frame(40, true)
+            .rows
+            .iter()
+            .filter(|r| r.logical_row == row)
+            .map(frame_row_text)
+            .collect()
+    }
+
+    /// `head`, 20 filler paragraphs, then `last`: each its own block, so
+    /// an edit of `head` parses no row near `last` again.
+    fn far(head: &str, last: &str) -> Vec<String> {
+        let mut lines = vec![head.to_string(), String::new()];
+        for i in 0..20 {
+            lines.push(format!("filler {i}"));
+            lines.push(String::new());
+        }
+        lines.push(last.to_string());
+        lines
+    }
+
+    #[test]
+    fn markers_are_numbered_in_order_of_first_use() {
+        let lines = rows(&["a[^x] b[^y] c[^x]", "", "[^x]: 1", "[^y]: 2", "end"]);
+        let v = make_view_for_lines(&lines, (4, 0), 40);
+        assert_eq!(drawn(&v, 0), ["a¹ b² c¹"]);
+        assert_eq!(drawn(&v, 2), ["¹ 1"]);
+        assert_eq!(drawn(&v, 3), ["² 2"]);
+        assert_eq!(v.footnote_number("y"), Some(2));
+    }
+
+    #[test]
+    fn a_marker_typed_above_renumbers_a_far_row() {
+        let mut lines = far("top", "end[^b]");
+        let last = lines.len() - 1;
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (0, 0), (40, 60), 1, None);
+        assert_eq!(drawn(&v, last), ["end¹"]);
+        lines[0] = "top[^a]".to_string();
+        update_view(&mut v, &lines, (0, 7), (40, 60), 2, None);
+        assert!(
+            v.last_parse_was_incremental,
+            "the edit took the splice path"
+        );
+        assert_eq!(drawn(&v, last), ["end²"]);
+        assert_eq!(drawn(&v, 0), ["top¹"]);
+        // `¹` to `²` keeps the far row's width: no full rebuild.
+        assert!(
+            matches!(v.last_text_change, TextChangeKind::Incremental(_)),
+            "{:?}",
+            v.last_text_change
+        );
+    }
+
+    #[test]
+    fn an_edit_on_a_marker_row_keeps_its_number() {
+        let mut lines = rows(&["a [^x] b", "", "[^x]: def"]);
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (0, 0), (40, 24), 1, None);
+        assert_eq!(drawn(&v, 0), ["a ¹ b"]);
+        lines[0] = "a [^x] bc".to_string();
+        update_view(&mut v, &lines, (0, 9), (40, 24), 2, None);
+        assert!(v.last_parse_was_incremental);
+        assert_eq!(drawn(&v, 0), ["a ¹ bc"], "the spliced row is stamped again");
+    }
+
+    #[test]
+    fn the_tenth_label_rewraps_a_far_row() {
+        let head = "[^a] [^b] [^c] [^d] [^e] [^f] [^g] [^h]";
+        // `⁹` and 39 more cells: exactly the 40 columns.
+        let last_line = format!("[^i]{}", "x".repeat(39));
+        let mut lines = far(head, &last_line);
+        let last = lines.len() - 1;
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (1, 0), (40, 60), 1, None);
+        assert_eq!(drawn(&v, last).len(), 1, "{:?}", drawn(&v, last));
+        assert!(drawn(&v, last)[0].starts_with('⁹'));
+        // `z` takes 9, so `i` on the far row takes 10.
+        lines[0] = format!("{head} [^z]");
+        let end = lines[0].chars().count();
+        update_view(&mut v, &lines, (0, end), (40, 60), 2, None);
+        assert!(
+            v.last_parse_was_incremental,
+            "the edit took the splice path"
+        );
+        // `⁹` to `¹⁰` widens the far row: a full rebuild.
+        assert!(matches!(v.last_text_change, TextChangeKind::Full));
+        let rows_drawn = drawn(&v, last);
+        assert_eq!(rows_drawn.len(), 2, "{rows_drawn:?}");
+        assert!(rows_drawn[0].starts_with("¹⁰"), "{rows_drawn:?}");
+    }
+
+    #[test]
+    fn a_definition_gains_its_number_when_a_marker_appears() {
+        let mut lines = rows(&["x", "", "[^d]: def"]);
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (0, 0), (40, 24), 1, None);
+        assert_eq!(drawn(&v, 2), ["d def"]);
+        lines[0] = "x[^d]".to_string();
+        update_view(&mut v, &lines, (0, 5), (40, 24), 2, None);
+        assert_eq!(drawn(&v, 2), ["¹ def"]);
+    }
+
+    #[test]
+    fn the_facet_override_numbers_a_chunk() {
+        let lines = rows(&["see [^c]", "end"]);
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (1, 0), (40, 24), 1, None);
+        assert_eq!(drawn(&v, 0), ["see ¹"]);
+        v.set_footnote_source(numbered_c(3));
+        update_view(&mut v, &lines, (1, 0), (40, 24), 1, None);
+        assert_eq!(drawn(&v, 0), ["see ³"]);
+        v.set_footnote_source(None);
+        update_view(&mut v, &lines, (1, 0), (40, 24), 1, None);
+        assert_eq!(drawn(&v, 0), ["see ¹"]);
+    }
+
+    #[test]
+    fn a_wider_override_number_rewraps_the_row() {
+        // `¹` and 39 more cells: exactly the 40 columns.
+        let lines = rows(&["end", &format!("[^c]{}", "x".repeat(39))]);
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (0, 0), (40, 24), 1, None);
+        assert_eq!(drawn(&v, 1).len(), 1, "{:?}", drawn(&v, 1));
+        v.set_footnote_source(numbered_c(12));
+        update_view(&mut v, &lines, (0, 0), (40, 24), 1, None);
+        let wrapped = drawn(&v, 1);
+        assert_eq!(wrapped.len(), 2, "{wrapped:?}");
+        assert!(wrapped[0].starts_with("¹²"), "{wrapped:?}");
+    }
+
+    #[test]
+    fn no_row_is_numbered_before_the_full_parse_lands() {
+        let mut lines = rows(&["a [^x] b"]);
+        lines.extend((0..1000).map(|i| format!("p {i}")));
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (5, 0), (60, 24), 1, None);
+        assert!(v.parse_state.is_placeholder());
+        assert_eq!(drawn(&v, 0), ["a [^x] b"], "the placeholder draws raw text");
+        v.install_full_parse(1, ParsedBuffer::parse_lines(&lines));
+        update_view(&mut v, &lines, (5, 0), (60, 24), 1, None);
+        assert_eq!(drawn(&v, 0), ["a ¹ b"], "numbered with no edit");
     }
 
     #[test]

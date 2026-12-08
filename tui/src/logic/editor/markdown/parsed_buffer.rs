@@ -3,7 +3,7 @@
 //! lazy-depth tracking that gates reset-boundary detection, and the
 //! splice/parse-range machinery used by the incremental editor view.
 
-use super::detect::{detect_image_placeholders, detect_wikilinks};
+use super::detect::{detect_footnotes, detect_image_placeholders, detect_wikilinks};
 use super::{
     Element, ElementKind, PARSER_OPTIONS, ParsedLine, leading_ws_byte_len, list_marker_len,
     tag_to_kind,
@@ -515,6 +515,14 @@ impl ParsedBuffer {
                 }
             }
 
+            let mut footnote_spans = Vec::new();
+            detect_footnotes(
+                line,
+                line_in_code_block[row],
+                &mut cv,
+                &mut els,
+                &mut footnote_spans,
+            );
             detect_wikilinks(line, &mut cv, &mut els);
             let image_placeholders = detect_image_placeholders(line, &mut cv, &mut els);
 
@@ -522,7 +530,8 @@ impl ParsedBuffer {
             // Guards (all must pass):
             //   F4: skip if this line is inside a fenced code block
             //   F2: word-boundary guard (handled inside label_matches)
-            //   F3: skip if the span overlaps InlineCode, Link, WikiLink, or Image
+            //   F3: skip if the span overlaps InlineCode, Link, WikiLink, Image or
+            //       a footnote
             if !line_in_code_block[row] {
                 let line_str = line.as_str();
                 for lm in kimun_core::note::scan::label_matches(line_str) {
@@ -538,6 +547,8 @@ impl ParsedBuffer {
                                 | ElementKind::Link
                                 | ElementKind::WikiLink
                                 | ElementKind::Image
+                                | ElementKind::FootnoteMarker
+                                | ElementKind::FootnoteDefinition
                         ) && !(end_char <= e.start_char || start_char >= e.end_char)
                     });
                     if !overlaps_existing {
@@ -599,6 +610,8 @@ impl ParsedBuffer {
                 list_sigil_end: list_sigil_end[row],
                 image_placeholders,
                 blockquote_depth,
+                footnote_numbers: Vec::new(),
+                footnote_spans,
             });
         }
 
@@ -725,6 +738,8 @@ impl ParsedBuffer {
                 list_sigil_end: None,
                 image_placeholders: Vec::new(),
                 blockquote_depth: None,
+                footnote_numbers: Vec::new(),
+                footnote_spans: Vec::new(),
             });
         }
         let kinds = vec![LineConstructKind::Plain; lines.len()];

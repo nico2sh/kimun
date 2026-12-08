@@ -103,6 +103,23 @@ pub struct PaintedImage {
 }
 
 impl Painted {
+    /// The window position of the middle of the first cell of `needle`,
+    /// on the first row that shows it. The column counts cells, so a wide
+    /// character before `needle` takes two (tests).
+    #[cfg(test)]
+    pub fn cell_of(&self, needle: &str) -> Option<Point<Pixels>> {
+        let (row, col) = self.row_paint.iter().enumerate().find_map(|(row, paint)| {
+            let text = paint.text();
+            text.find(needle)
+                .map(|at| (row, crate::row_paint::cells_of(&text[..at])))
+        })?;
+        let c = self.cells;
+        Some(gpui_kit::point(
+            self.origin.x + gpui_kit::px(c.x_of(col) + c.width() / 2.0),
+            self.origin.y + gpui_kit::px(c.y_of(row as u16) + c.height() / 2.0),
+        ))
+    }
+
     /// Whether the pointer at `at` shows the pointing hand (tests).
     #[cfg(test)]
     pub(crate) fn hand_at(&self, at: Point<Pixels>) -> bool {

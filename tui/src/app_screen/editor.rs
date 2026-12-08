@@ -811,6 +811,18 @@ impl EditorScreen {
         if classification.cancel_leader {
             self.leader.cancel();
         }
+        // D6: a key that the screen acts on before the editor closes the
+        // footnote peek, as every other key does (spec rule 18). The follow
+        // shortcut is the one key that acts on the open peek.
+        if matches!(event, InputEvent::Key(_))
+            && !matches!(
+                classification.intent,
+                EditorIntent::Panel { .. } | EditorIntent::FollowLink
+            )
+            && let Some(editor) = self.panels.editor_mut()
+        {
+            editor.close_footnote_peek();
+        }
         self.execute_intent(classification.intent, event, tx)
     }
 
@@ -862,6 +874,17 @@ impl EditorScreen {
                     && crate::app_screen::click_run::is_modifier_click(m)
                 {
                     placed = Some(self.execute_intent(EditorIntent::Mouse, event, tx));
+                }
+                // A press the footnote peek already acted on (its action
+                // row, a link in its body) is spent: following at the
+                // cursor now would act on the same gesture twice.
+                if let InputEvent::Mouse(m) = event
+                    && self
+                        .panels
+                        .editor_mut()
+                        .is_some_and(|ed| ed.footnote_peek_took_press(m.column, m.row))
+                {
+                    return EventState::Consumed;
                 }
                 if self.follow_link_at_cursor(tx) {
                     EventState::Consumed
@@ -1961,7 +1984,7 @@ impl EditorScreen {
     /// exactly that guess: the classifier cannot hit-test the buffer, so it
     /// asks and lets the answer decide.
     fn follow_link_at_cursor(&mut self, tx: &AppTx) -> bool {
-        use crate::logic::editor::claim::FollowTarget;
+        use crate::logic::editor::footnote::follow::FootnoteFollow;
         // In the attachment view, FollowLink (Ctrl+U) opens the attachment with
         // the OS default program rather than following a link (there is none).
         if self.panels.is_showing_attachment() {
@@ -1971,15 +1994,30 @@ impl EditorScreen {
         let Some(editor) = self.panels.editor_mut() else {
             return false;
         };
-        match editor.follow_target_at_cursor() {
-            Some(FollowTarget::Link { target, kind }) => {
-                tx.send(AppMessage::FollowLink { target, kind }).ok();
+        // With a footnote peek open, the follow shortcut jumps to its
+        // definition rather than opening the peek again.
+        if editor.footnote_peek_open() {
+            editor.footnote_peek_jump();
+            return true;
+        }
+        let Some(target) = editor.follow_target_at_cursor() else {
+            return false;
+        };
+        if let Some(message) = AppMessage::follow(&target) {
+            editor.forget_footnote_trail();
+            tx.send(message).ok();
+            return true;
+        }
+        match editor.follow_footnote(&target) {
+            Some(FootnoteFollow::Peek { content, marker }) => {
+                editor.open_footnote_peek(content, marker);
                 true
             }
-            Some(FollowTarget::Label(name)) => {
-                tx.send(AppMessage::FollowLabel(name)).ok();
-                true
-            }
+            // A definition no marker uses does nothing, but the follow was
+            // still a footnote's: no fallback.
+            Some(
+                FootnoteFollow::Jump { .. } | FootnoteFollow::Nothing | FootnoteFollow::NotFootnote,
+            ) => true,
             None => false,
         }
     }
@@ -5196,6 +5234,192 @@ mod tests {
             followed,
             ("target note".to_string(), LinkSpanKind::WikiLink)
         );
+    }
+
+    /// A double-click on a footnote marker opens the peek, and the follow
+    /// shortcut in the peek jumps to the definition.
+    #[tokio::test]
+    async fn follow_shortcut_in_the_peek_jumps_to_the_definition() {
+        let (mut screen, _, _, _dir) = test_screen().await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        screen
+            .panels
+            .editor_mut()
+            .unwrap()
+            .set_text("a [^woz] b\n\n[^woz]: def".to_string());
+        lay_out(&mut screen);
+        // `a ¹ b`: the press lands on the number.
+        let (col, row) = buffer_origin(&screen);
+        let (col, row) = (col + 2, row);
+        screen.handle_input(&press_at(col, row), &tx);
+        screen.handle_input(&press_at(col, row), &tx);
+        let editor = screen.panels.editor_mut().unwrap();
+        assert!(
+            editor.footnote_peek_open(),
+            "the double-click opens the peek"
+        );
+
+        screen.handle_input(&ctrl_key('u'), &tx);
+        let editor = screen.panels.editor_mut().unwrap();
+        assert!(!editor.footnote_peek_open());
+        assert_eq!(editor.cursor_pos(), (2, 8));
+    }
+
+    #[tokio::test]
+    async fn a_screen_chord_closes_the_peek() {
+        // D6: a key that the screen acts on before the editor closes the
+        // peek, as every other key does.
+        let (mut screen, _, _, _dir) = test_screen().await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        open_peek_on_screen(&mut screen, "a [^woz] b\n\n[^woz]: def", &tx);
+        screen.handle_input(&ctrl_key('t'), &tx);
+        assert!(
+            !screen.panels.editor_mut().unwrap().footnote_peek_open(),
+            "the drawer toggle closes the peek"
+        );
+
+        open_peek_on_screen(&mut screen, "a [^woz] b\n\n[^woz]: def", &tx);
+        screen.handle_input(&ctrl_key('b'), &tx);
+        assert!(
+            !screen.panels.editor_mut().unwrap().footnote_peek_open(),
+            "the leader key closes the peek"
+        );
+    }
+
+    /// Draw the screen and return where `needle` first shows, top to bottom.
+    fn find_on_screen(screen: &mut EditorScreen, needle: &str) -> (u16, u16) {
+        let mut term = ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+        term.draw(|f| screen.render(f)).unwrap();
+        let buf = term.backend().buffer();
+        (0..40u16)
+            .find_map(|row| {
+                let line: Vec<String> = (0..120u16)
+                    .map(|x| buf[(x, row)].symbol().to_string())
+                    .collect();
+                let text: String = line.concat();
+                let byte = text.find(needle)?;
+                let col = text[..byte].chars().count() as u16;
+                Some((col, row))
+            })
+            .unwrap_or_else(|| panic!("{needle:?} is not on screen"))
+    }
+
+    /// Open the footnote peek on the marker of `text`'s first row with a
+    /// double-click on its number. The row starts `a ¹`.
+    fn open_peek_on_screen(screen: &mut EditorScreen, text: &str, tx: &AppTx) {
+        screen
+            .panels
+            .editor_mut()
+            .unwrap()
+            .set_text(text.to_string());
+        lay_out(screen);
+        let (col, row) = buffer_origin(screen);
+        screen.handle_input(&press_at(col + 2, row), tx);
+        screen.handle_input(&press_at(col + 2, row), tx);
+        assert!(screen.panels.editor_mut().unwrap().footnote_peek_open());
+    }
+
+    fn follow_links(rx: &mut tokio::sync::mpsc::UnboundedReceiver<AppMessage>) -> usize {
+        crate::test_support::drain(rx)
+            .into_iter()
+            .filter(|m| matches!(m, AppMessage::FollowLink { .. }))
+            .count()
+    }
+
+    /// A Ctrl-click on "Go to definition" jumps and does no more, even when
+    /// the definition starts with a link.
+    #[tokio::test]
+    async fn a_ctrl_click_on_go_to_definition_only_jumps() {
+        let (mut screen, _, _, _dir) = test_screen().await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        open_peek_on_screen(
+            &mut screen,
+            "a [^woz] b\n\n[^woz]: [x](https://e.org) tail",
+            &tx,
+        );
+        let (col, row) = find_on_screen(&mut screen, "Go to definition");
+        let mut press = press_at(col + 1, row);
+        if let InputEvent::Mouse(m) = &mut press {
+            m.modifiers = ratatui::crossterm::event::KeyModifiers::CONTROL;
+        }
+        screen.handle_input(&press, &tx);
+        let editor = screen.panels.editor_mut().unwrap();
+        assert!(!editor.footnote_peek_open());
+        assert_eq!(editor.cursor_pos(), (2, 8));
+        assert_eq!(
+            follow_links(&mut rx),
+            0,
+            "the link at the definition is not followed"
+        );
+    }
+
+    /// A double-click on a link in the peek follows it once and does not
+    /// open the peek again.
+    #[tokio::test]
+    async fn a_double_click_on_a_link_in_the_peek_follows_it_once() {
+        let (mut screen, _, _, _dir) = test_screen().await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        open_peek_on_screen(
+            &mut screen,
+            "a [^woz] b\n\n[^woz]: see [xx](https://e.org)",
+            &tx,
+        );
+        let (col, row) = find_on_screen(&mut screen, "xx");
+        screen.handle_input(&press_at(col, row), &tx);
+        screen.handle_input(&press_at(col, row), &tx);
+        assert!(!screen.panels.editor_mut().unwrap().footnote_peek_open());
+        assert_eq!(follow_links(&mut rx), 1);
+    }
+
+    /// A double-click on "Go to definition" leaves the cursor at the start
+    /// of the definition text.
+    #[tokio::test]
+    async fn a_double_click_on_go_to_definition_lands_on_the_definition_start() {
+        let (mut screen, _, _, _dir) = test_screen().await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        open_peek_on_screen(&mut screen, "a [^woz] b\n\n[^woz]: definition text", &tx);
+        let (col, row) = find_on_screen(&mut screen, "Go to definition");
+        screen.handle_input(&press_at(col + 6, row), &tx);
+        screen.handle_input(&press_at(col + 6, row), &tx);
+        assert_eq!(screen.panels.editor_mut().unwrap().cursor_pos(), (2, 8));
+    }
+
+    /// The follow shortcut on a definition label jumps back to its marker.
+    #[tokio::test]
+    async fn follow_on_a_definition_label_jumps_back_to_the_marker() {
+        let (mut screen, _, _, _dir) = test_screen().await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let editor = screen.panels.editor_mut().unwrap();
+        editor.set_text("a [^woz] b\n\n[^woz]: def".to_string());
+        editor.jump_to_row(2);
+        lay_out(&mut screen);
+        screen.handle_input(&ctrl_key('u'), &tx);
+        assert_eq!(screen.panels.editor_mut().unwrap().cursor_pos(), (0, 2));
+    }
+
+    /// A Ctrl+click or an Alt+click on a marker opens the peek in one press.
+    #[tokio::test]
+    async fn a_ctrl_or_alt_click_on_a_marker_opens_the_peek() {
+        use ratatui::crossterm::event::KeyModifiers;
+        let (mut screen, _, _, _dir) = test_screen().await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        for modifiers in [KeyModifiers::CONTROL, KeyModifiers::ALT] {
+            screen
+                .panels
+                .editor_mut()
+                .unwrap()
+                .set_text("a [^woz] b\n\n[^woz]: def".to_string());
+            lay_out(&mut screen);
+            let (col, row) = buffer_origin(&screen);
+            let mut press = press_at(col + 2, row);
+            if let InputEvent::Mouse(m) = &mut press {
+                m.modifiers = modifiers;
+            }
+            screen.handle_input(&press, &tx);
+            let editor = screen.panels.editor_mut().unwrap();
+            assert!(editor.footnote_peek_open(), "{modifiers:?}");
+            editor.close_footnote_peek();
+        }
     }
 
     /// Ctrl+click follows in one press: it places the cursor, then follows.
