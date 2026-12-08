@@ -972,7 +972,7 @@ impl TextEditorComponent {
 
     /// The **footnote follow** on `target`, done by the editor (see
     /// `Editor::follow_footnote`). `None` while the editor's model is of an
-    /// older text. On nvim, see [`follow_without_editor`].
+    /// older text. On nvim, `follow_without_editor` answers.
     pub fn follow_footnote(&mut self, target: &FollowTarget) -> Option<FootnoteFollow> {
         match self.backend.as_editor_mut() {
             Some(ed) => ed.follow_footnote(target),
