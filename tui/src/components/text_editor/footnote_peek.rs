@@ -16,17 +16,13 @@ use crate::components::autocomplete::popup::{anchored_rect, draw_box, render_ove
 use crate::components::clickable;
 use crate::logic::editor::Editor;
 use crate::logic::editor::claim::FollowTarget;
-use crate::logic::editor::footnote::peek::{PeekHit, PeekOrigin, PeekRules};
-use crate::logic::editor::footnote::{
-    GO_TO_DEFINITION, PEEK_MAX_ROWS, PeekContent, missing_message,
-};
+use crate::logic::editor::footnote::peek::{PEEK_BORDERS, PeekHit, PeekOrigin, PeekRules};
+use crate::logic::editor::footnote::{GO_TO_DEFINITION, PeekContent, missing_message};
 use crate::logic::editor::markdown::raw_display_width;
 use crate::logic::editor::markdown::runs::Role;
 use crate::settings::themes::Theme;
 
 use super::view::{PainterState, paint_frame};
-
-const BORDERS: u16 = 2;
 
 /// The open peek and what it drew last frame.
 pub(crate) struct FootnotePeek {
@@ -146,7 +142,7 @@ impl FootnotePeek {
         screen: Rect,
         theme: &Theme,
     ) {
-        if screen.width < BORDERS + 1 || screen.height < BORDERS + 1 {
+        if screen.width < PEEK_BORDERS + 1 || screen.height < PEEK_BORDERS + 1 {
             self.hide();
             return;
         }
@@ -157,8 +153,7 @@ impl FootnotePeek {
             PeekContent::Definition { .. } => None,
             PeekContent::Missing { label, .. } => Some(missing_message(label)),
         };
-        let inner_width = size.cols - BORDERS;
-        let max_inner_rows = PEEK_MAX_ROWS.min(screen.height - BORDERS);
+        let inner_width = size.cols - PEEK_BORDERS;
         let heading_rows = u16::from(size.heading);
 
         // The body's rows: laid out at the inner width, at most the cap of
@@ -173,9 +168,9 @@ impl FootnotePeek {
             None => 1,
         };
         let action_rows = u16::from(size.action);
-        let inner_height = (heading_rows + body_rows + action_rows).min(max_inner_rows);
-        let width = inner_width + BORDERS;
-        let height = inner_height + BORDERS;
+        let inner_height = (heading_rows + body_rows + action_rows).min(size.inner_rows);
+        let width = inner_width + PEEK_BORDERS;
+        let height = inner_height + PEEK_BORDERS;
 
         let area = anchored_rect(anchor, width, height, screen);
         let inner = draw_box(f, area, theme, None);

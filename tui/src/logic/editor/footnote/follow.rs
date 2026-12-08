@@ -46,12 +46,18 @@ impl FootnoteTrail {
         target: &FollowTarget,
     ) -> FootnoteFollow {
         match target {
+            // A follow on another marker ends the trail (rule 22). A jump
+            // to the definition from the peek sets it again, from this
+            // marker.
             FollowTarget::FootnoteMarker {
                 label, row, col, ..
-            } => FootnoteFollow::Peek {
-                content: PeekContent::of(facts, label),
-                marker: (*row, *col),
-            },
+            } => {
+                self.forget();
+                FootnoteFollow::Peek {
+                    content: PeekContent::of(facts, label),
+                    marker: (*row, *col),
+                }
+            }
             FollowTarget::FootnoteDefinition { label, .. } => self.jump_back(positions, label),
             FollowTarget::Link { .. } | FollowTarget::Label(_) => {
                 self.forget();
@@ -78,7 +84,9 @@ impl FootnoteTrail {
 
     /// The jump back from the definition of `label` to a marker: the one
     /// the trail holds while it is still a marker with that label, else the
-    /// first marker with that label. `Nothing` when no marker uses it.
+    /// first marker with that label. `Nothing` when no marker uses it. A
+    /// jump back keeps the remembered marker, so a second jump back from
+    /// the same definition goes to the same marker.
     pub fn jump_back(&self, positions: &Footnotes, label: &str) -> FootnoteFollow {
         let key = footnote_label_key(label);
         let from_trail = self
@@ -229,6 +237,26 @@ mod tests {
             FootnoteFollow::Nothing
         );
         assert_eq!(trail, kept);
+    }
+
+    #[test]
+    fn a_marker_follow_forgets_the_trail() {
+        // Rule 22: the trail lasts until the next follow in the group. The
+        // jump back keeps it, a peek on another marker ends it.
+        let three = "a [^w] b\n[^w] c\n[^w] d\n\n[^w]: Woz";
+        let model = note_footnotes(three);
+        let mut trail = FootnoteTrail::default();
+        trail.jump_to_definition(&model, "w", (1, 0));
+        assert_eq!(
+            trail.follow(&model, &model, &definition("w", 4)),
+            FootnoteFollow::Jump { to: (1, 0) }
+        );
+        let peek = trail.follow(&model, &model, &marker("w", 2, 0, true));
+        assert!(matches!(peek, FootnoteFollow::Peek { .. }), "{peek:?}");
+        assert_eq!(
+            trail.follow(&model, &model, &definition("w", 4)),
+            FootnoteFollow::Jump { to: (0, 2) }
+        );
     }
 
     #[test]

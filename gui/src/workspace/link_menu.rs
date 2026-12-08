@@ -77,7 +77,7 @@ pub(crate) enum LinkItem {
     CopyLabel,
     PeekFootnote,
     GoToDefinition,
-    GoToReference,
+    GoToMarker,
 }
 
 impl LinkItem {
@@ -94,7 +94,7 @@ impl LinkItem {
             LinkItem::CopyLabel => "Copy label",
             LinkItem::PeekFootnote => "Peek footnote",
             LinkItem::GoToDefinition => GO_TO_DEFINITION,
-            LinkItem::GoToReference => "Go to reference",
+            LinkItem::GoToMarker => "Go to marker",
         }
     }
 
@@ -117,7 +117,7 @@ pub(crate) fn link_item_element_id(item: LinkItem) -> &'static str {
         LinkItem::CopyLabel => "link-menu-copy-label",
         LinkItem::PeekFootnote => "link-menu-peek-footnote",
         LinkItem::GoToDefinition => "link-menu-go-to-definition",
-        LinkItem::GoToReference => "link-menu-go-to-reference",
+        LinkItem::GoToMarker => "link-menu-go-to-marker",
     }
 }
 
@@ -186,7 +186,7 @@ pub(crate) fn link_menu_items(ctx: &LinkMenuContext) -> Vec<LinkItem> {
             return vec![LinkItem::PeekFootnote, LinkItem::CopyLabel];
         }
         Some(FootnoteMenu::Definition) => {
-            return vec![LinkItem::GoToReference, LinkItem::CopyLabel];
+            return vec![LinkItem::GoToMarker, LinkItem::CopyLabel];
         }
         None => {}
     }
@@ -616,7 +616,7 @@ impl Workspace {
                 cx.notify();
                 return;
             }
-            LinkItem::PeekFootnote | LinkItem::GoToDefinition | LinkItem::GoToReference => {
+            LinkItem::PeekFootnote | LinkItem::GoToDefinition | LinkItem::GoToMarker => {
                 if pick.facet {
                     self.run_footnote_item_in_facet(&pick, item, cx);
                 } else {

@@ -197,9 +197,9 @@ fn link_menu_items_for_a_broken_marker() {
 fn link_menu_items_for_a_definition_label() {
     assert_eq!(
         footnote_items(FootnoteMenu::Definition, false),
-        vec![LinkItem::GoToReference, LinkItem::CopyLabel]
+        vec![LinkItem::GoToMarker, LinkItem::CopyLabel]
     );
-    assert_eq!(LinkItem::GoToReference.label(), "Go to reference");
+    assert_eq!(LinkItem::GoToMarker.label(), "Go to marker");
 }
 
 #[test]
@@ -300,21 +300,7 @@ mod in_workspace {
     ) -> Option<Point<Pixels>> {
         cx.update_window(s.handle, |_, window, cx| {
             window.render_frame(cx);
-            let painted = editor.read(cx).painted.clone()?;
-            let (row, col) = painted
-                .row_paint
-                .iter()
-                .enumerate()
-                .find_map(|(row, paint)| {
-                    let text = paint.text();
-                    text.find(needle)
-                        .map(|at| (row, text[..at].chars().count() as u16))
-                })?;
-            let c = painted.cells;
-            Some(point(
-                painted.origin.x + px(c.x_of(col) + c.width() / 2.0),
-                painted.origin.y + px(c.y_of(row as u16) + c.height() / 2.0),
-            ))
+            editor.read(cx).painted.as_ref()?.cell_of(needle)
         })
         .unwrap()
     }
@@ -1215,7 +1201,7 @@ mod in_workspace {
             assert!(drawn(&s, "link-menu-peek-footnote", cx));
             assert!(drawn(&s, "link-menu-go-to-definition", cx));
             assert!(drawn(&s, "link-menu-copy-label", cx));
-            assert!(!drawn(&s, "link-menu-go-to-reference", cx));
+            assert!(!drawn(&s, "link-menu-go-to-marker", cx));
             assert!(!drawn(&s, "link-menu-search-label", cx));
             assert_eq!(caret(&s, cx), at, "a right-click leaves the caret");
             press(&s, "escape", cx);
@@ -1238,7 +1224,7 @@ mod in_workspace {
                 .unwrap();
             right_click_at(&s, label, cx);
             assert!(link_menu_open(&s, cx));
-            assert!(drawn(&s, "link-menu-go-to-reference", cx));
+            assert!(drawn(&s, "link-menu-go-to-marker", cx));
             assert!(drawn(&s, "link-menu-copy-label", cx));
             assert!(!drawn(&s, "link-menu-peek-footnote", cx));
         }
@@ -1297,7 +1283,7 @@ mod in_workspace {
         }
 
         #[gpui_kit::test]
-        fn go_to_definition_and_go_to_reference_move_the_caret(cx: &mut TestAppContext) {
+        fn go_to_definition_and_go_to_marker_move_the_caret(cx: &mut TestAppContext) {
             let rt = runtime();
             let _guard = rt.enter();
             // Two markers: the way back goes to the one the jump left, not
@@ -1309,7 +1295,7 @@ mod in_workspace {
             pick(&s, "link-menu-go-to-definition", cx);
             assert_eq!(caret(&s, cx), (3, 8), "on the definition text");
             right_click_at(&s, cell_at(&s, 0, 3, cx).center(), cx);
-            pick(&s, "link-menu-go-to-reference", cx);
+            pick(&s, "link-menu-go-to-marker", cx);
             assert_eq!(caret(&s, cx), (1, 2), "back on the second marker");
         }
 

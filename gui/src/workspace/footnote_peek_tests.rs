@@ -80,21 +80,7 @@ fn cell_in(
 ) -> Option<Point<Pixels>> {
     cx.update_window(s.handle, |_, window, cx| {
         window.render_frame(cx);
-        let painted = editor.read(cx).painted.clone()?;
-        let (row, col) = painted
-            .row_paint
-            .iter()
-            .enumerate()
-            .find_map(|(row, paint)| {
-                let text = paint.text();
-                text.find(needle)
-                    .map(|at| (row, text[..at].chars().count() as u16))
-            })?;
-        let c = painted.cells;
-        Some(point(
-            painted.origin.x + px(c.x_of(col) + c.width() / 2.0),
-            painted.origin.y + px(c.y_of(row as u16) + c.height() / 2.0),
-        ))
+        editor.read(cx).painted.as_ref()?.cell_of(needle)
     })
     .unwrap()
 }
@@ -219,6 +205,18 @@ fn cells(s: &Started, cx: &mut TestAppContext) -> crate::grid::CellMetrics {
         editor.read(cx).painted.clone().expect("a frame").cells
     })
     .unwrap()
+}
+
+#[gpui_kit::test]
+fn the_cell_of_a_marker_after_wide_characters_counts_cells(cx: &mut TestAppContext) {
+    // Each of the six wide characters takes two cells: a column counted in
+    // characters would land on the text, not on the marker.
+    let rt = runtime();
+    let _guard = rt.enter();
+    let note = "漢字漢字漢字 [^w] x\n\n[^w]: Woz\n";
+    let (_v, s) = start(cx, &rt, &[("a.md", note)], "a.md");
+    double_click_on(&s, "¹", cx);
+    assert!(peek_open(&s, cx));
 }
 
 #[gpui_kit::test]

@@ -408,7 +408,7 @@ impl Editor {
     /// last jump came from while it still holds a marker with that label,
     /// else the first marker with that label. The cursor goes to the marker
     /// start. False, with nothing changed, when no marker uses the label.
-    pub fn jump_to_footnote_reference(&mut self, label: &str) -> bool {
+    pub fn jump_to_footnote_marker(&mut self, label: &str) -> bool {
         let Some(footnotes) = self.footnotes() else {
             return false;
         };
@@ -431,7 +431,7 @@ impl Editor {
     /// a marker or a definition, `None` while the display's model is of an
     /// older text.
     pub fn follow_footnote(&mut self, target: &FollowTarget) -> Option<FootnoteFollow> {
-        if matches!(target, FollowTarget::Link { .. } | FollowTarget::Label(_)) {
+        if !target.is_footnote() {
             self.footnote_trail.forget();
             return Some(FootnoteFollow::NotFootnote);
         }
@@ -2991,7 +2991,7 @@ mod tests {
         load(&mut editor, "[^a] x [^a]\n\n[^a]: def");
         assert!(editor.jump_to_footnote_definition("a", (0, 7)));
         assert_eq!(cursor(&editor), (2, 6));
-        assert!(editor.jump_to_footnote_reference("a"));
+        assert!(editor.jump_to_footnote_marker("a"));
         assert_eq!(cursor(&editor), (0, 7));
     }
 
@@ -3000,7 +3000,7 @@ mod tests {
         let mut editor = make_editor();
         load(&mut editor, "[^a] x [^a]\n\n[^a]: def");
         place_at(&mut editor, 2, 2);
-        assert!(editor.jump_to_footnote_reference("A"));
+        assert!(editor.jump_to_footnote_marker("A"));
         assert_eq!(cursor(&editor), (0, 0));
     }
 
@@ -3017,7 +3017,7 @@ mod tests {
         }
         editor.after_edit();
         editor.prepare_frame(60, 30);
-        assert!(editor.jump_to_footnote_reference("a"));
+        assert!(editor.jump_to_footnote_marker("a"));
         assert_eq!(cursor(&editor), (0, 0));
     }
 
@@ -3027,7 +3027,7 @@ mod tests {
         load(&mut editor, "[^1] x [^1]\n\n[^1]: a");
         assert!(editor.jump_to_footnote_definition("1", (0, 7)));
         load(&mut editor, "[^1] y [^1]\n\n[^1]: b");
-        assert!(editor.jump_to_footnote_reference("1"));
+        assert!(editor.jump_to_footnote_marker("1"));
         assert_eq!(cursor(&editor), (0, 0));
     }
 
@@ -3075,7 +3075,7 @@ mod tests {
         load(&mut editor, "[^a] x [^a]\n\n[^a]: def");
         assert!(editor.jump_to_footnote_definition("a", (0, 7)));
         editor.forget_footnote_trail();
-        assert!(editor.jump_to_footnote_reference("a"));
+        assert!(editor.jump_to_footnote_marker("a"));
         assert_eq!(cursor(&editor), (0, 0));
     }
 
@@ -3084,7 +3084,7 @@ mod tests {
         let mut editor = make_editor();
         load(&mut editor, "text\n\n[^a]: def");
         place_at(&mut editor, 2, 1);
-        assert!(!editor.jump_to_footnote_reference("a"));
+        assert!(!editor.jump_to_footnote_marker("a"));
         assert_eq!(cursor(&editor), (2, 1));
     }
 

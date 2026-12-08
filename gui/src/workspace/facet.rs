@@ -593,7 +593,7 @@ impl FacetView {
         note: &VaultPath,
         target: &FollowTarget,
     ) -> Option<FootnoteFollow> {
-        if matches!(target, FollowTarget::Link { .. } | FollowTarget::Label(_)) {
+        if !target.is_footnote() {
             return Some(FootnoteFollow::NotFootnote);
         }
         let footnotes = self.footnotes_of(note)?;

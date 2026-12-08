@@ -197,3 +197,9 @@ The plan is `design/plans/2026-12-08-footnote-follow-and-peek-plan.md`. The foll
 - Rule 19 and its amendment of 2026-12-07: a wheel step over the peek scrolls it, and a wheel step elsewhere closes it, in both apps. In the terminal, the wheel over the peek now scrolls a long definition.
 - Rule 18: in the terminal, a key that the screen handles before the editor, such as a leader chord, now closes the peek. The follow shortcut still jumps.
 
+
+## Amendment, 2026-12-08: review fixes
+
+- Rule 12: the side rule does not live in the shared module. The terminal app places the peek with `anchored_rect` in `tui/src/components/autocomplete/popup.rs`. The desktop app places it with gpui's `Anchored::attach`.
+- Rules 9 and 29: the Link menu item on a definition label is "Go to marker", not "Go to reference". The glossary avoids the word "reference" for a footnote.
+- Rule 22: a follow on another marker ends the remembered marker. Before this fix, the jump back after a peek on a third marker went to the marker of the earlier jump.

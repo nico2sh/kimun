@@ -34,7 +34,6 @@ use gpui_kit::Context;
 use kimun_core::nfs::VaultPath;
 use kimun_core::note::scan::LinkSpanKind;
 use kimun_notes::logic::editor::claim::FollowTarget;
-use kimun_notes::logic::editor::footnote::follow::FootnoteFollow;
 use kimun_notes::logic::follow::{FollowOutcome, resolve};
 use tokio::task::JoinError;
 
@@ -79,28 +78,23 @@ impl Workspace {
             return true;
         }
         let target = editor.editor.follow_target_at_cursor();
+        let Some(target) = target else {
+            return false;
+        };
+        // A marker opens the peek at the caret; a definition label jumps
+        // back to its marker.
+        if target.is_footnote() {
+            return self.follow_footnote_in_editor(group, target, None, cx);
+        }
+        // A link or a label follows as usual, and forgets the jump back.
+        self.active_state()
+            .editor
+            .clone()
+            .update(cx, |view, _| view.editor.forget_footnote_trail());
         match target {
-            Some(target @ (FollowTarget::Link { .. } | FollowTarget::Label(_))) => {
-                // The footnote follow forgets the jump back, and gives
-                // `NotFootnote`: the link or the label follows as usual.
-                let outcome = self
-                    .active_state()
-                    .editor
-                    .clone()
-                    .update(cx, |view, _| view.editor.follow_footnote(&target));
-                if outcome != Some(FootnoteFollow::NotFootnote) {
-                    return false;
-                }
-                match target {
-                    FollowTarget::Link { target, kind } => self.follow_link(target, kind, cx),
-                    FollowTarget::Label(name) => self.follow_label(&name, cx),
-                    _ => {}
-                }
-            }
-            // A marker opens the peek at the caret; a definition label
-            // jumps back to its marker.
-            Some(target) => return self.follow_footnote_in_editor(group, target, None, cx),
-            None => return false,
+            FollowTarget::Link { target, kind } => self.follow_link(target, kind, cx),
+            FollowTarget::Label(name) => self.follow_label(&name, cx),
+            FollowTarget::FootnoteMarker { .. } | FollowTarget::FootnoteDefinition { .. } => {}
         }
         true
     }

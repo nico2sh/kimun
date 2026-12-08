@@ -456,6 +456,20 @@ pub enum SavedSearchFlow {
 }
 
 impl AppMessage {
+    /// The message that follows a link or a label. `None` for a footnote,
+    /// which the footnote follow handles.
+    pub fn follow(target: &crate::logic::editor::claim::FollowTarget) -> Option<Self> {
+        use crate::logic::editor::claim::FollowTarget;
+        match target {
+            FollowTarget::Link { target, kind } => Some(AppMessage::FollowLink {
+                target: target.clone(),
+                kind: *kind,
+            }),
+            FollowTarget::Label(name) => Some(AppMessage::FollowLabel(name.clone())),
+            FollowTarget::FootnoteMarker { .. } | FollowTarget::FootnoteDefinition { .. } => None,
+        }
+    }
+
     /// `OpenPath` without query emphasis — the common case.
     pub fn open(path: kimun_core::nfs::VaultPath) -> Self {
         AppMessage::OpenPath {

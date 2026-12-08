@@ -38,6 +38,17 @@ pub enum FollowTarget {
     },
 }
 
+impl FollowTarget {
+    /// A footnote marker or definition. A link or a label is not: it
+    /// follows as usual, and it forgets the footnote jump back.
+    pub fn is_footnote(&self) -> bool {
+        matches!(
+            self,
+            FollowTarget::FootnoteMarker { .. } | FollowTarget::FootnoteDefinition { .. }
+        )
+    }
+}
+
 /// Which editor-internal surface currently holds input — the **editor claim**.
 ///
 /// Read into the `Intent` classifier's snapshot so ownership is decided once,

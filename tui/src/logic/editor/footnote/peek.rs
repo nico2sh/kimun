@@ -1,7 +1,8 @@
 //! The rules of an open **footnote peek**, decided once for both apps: which
 //! input closes, scrolls, jumps or passes on, when the peek goes stale, its
-//! size in cells, and its side of the marker. Each app translates its own
-//! input into a [`PeekInput`], and draws and places the box itself.
+//! size in cells. Each app translates its own input into a [`PeekInput`],
+//! and draws and places the box itself: the terminal with `anchored_rect`,
+//! the desktop with gpui's `Anchored::attach`.
 
 use std::num::NonZeroU64;
 
@@ -9,8 +10,9 @@ use super::{GO_TO_DEFINITION, PEEK_MAX_COLS, PEEK_MAX_ROWS, PeekContent, missing
 use crate::logic::editor::claim::FollowTarget;
 use crate::logic::editor::markdown::raw_display_width;
 
-/// The border of a terminal peek, or the padding of a desktop one, in cells.
-const BORDERS: u16 = 2;
+/// The border of a terminal peek, or the padding of a desktop one, in
+/// cells: one on each side, across and down.
+pub const PEEK_BORDERS: u16 = 2;
 
 /// What a peek opened from, which decides when it goes stale.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,19 +99,15 @@ pub enum PeekOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PeekSize {
     pub cols: u16,
+    /// The most rows inside the border: the heading, the definition and
+    /// the "Go to definition" row together.
+    pub inner_rows: u16,
     /// Whether the heading row shows.
     pub heading: bool,
     /// The most rows the definition gets. It scrolls past them.
     pub body_rows: u16,
     /// Whether the "Go to definition" row shows.
     pub action: bool,
-}
-
-/// Below or above the marker.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PeekSide {
-    Below,
-    Above,
 }
 
 /// An open peek, without drawing or toolkit.
@@ -166,9 +164,16 @@ impl PeekRules {
         }
     }
 
+    /// The size with room for the largest peek: the desktop's, whose
+    /// window does not limit it. The room counts the border rows, so the
+    /// definition keeps its full height.
+    pub fn largest_size(&self) -> PeekSize {
+        self.size(PEEK_MAX_COLS, PEEK_MAX_ROWS + PEEK_BORDERS)
+    }
+
     /// The size for `room_cols` by `room_rows` cells of room.
     pub fn size(&self, room_cols: u16, room_rows: u16) -> PeekSize {
-        let inner_max = PEEK_MAX_COLS.min(room_cols).saturating_sub(BORDERS);
+        let inner_max = PEEK_MAX_COLS.min(room_cols).saturating_sub(PEEK_BORDERS);
         let (content_width, action) = match &self.content {
             PeekContent::Definition { text, .. } => {
                 let widest = text.lines().map(raw_display_width).max().unwrap_or(0);
@@ -180,7 +185,7 @@ impl PeekRules {
         };
         let content_width = content_width.max(raw_display_width(&self.content.heading()));
         let inner_width = (content_width.min(inner_max as usize) as u16).max(1);
-        let inner_rows = PEEK_MAX_ROWS.min(room_rows.saturating_sub(BORDERS));
+        let inner_rows = PEEK_MAX_ROWS.min(room_rows.saturating_sub(PEEK_BORDERS));
         // The heading row above the body, when there is room for it.
         let heading = inner_rows >= 3;
         // The definition's rows: capped so the heading and the action row
@@ -191,21 +196,12 @@ impl PeekRules {
             1
         };
         PeekSize {
-            cols: inner_width + BORDERS,
+            cols: inner_width + PEEK_BORDERS,
+            inner_rows,
             heading,
             body_rows,
             action,
         }
-    }
-}
-
-/// The side for a box `height` high, with `above` and `below` free beside
-/// the marker. Any unit: cells or pixels.
-pub fn peek_side(above: f32, below: f32, height: f32) -> PeekSide {
-    if below < height && above >= height {
-        PeekSide::Above
-    } else {
-        PeekSide::Below
     }
 }
 
@@ -349,11 +345,19 @@ mod tests {
             rules("Woz").size(80, 40),
             PeekSize {
                 cols: raw_display_width(GO_TO_DEFINITION) as u16 + 2,
+                inner_rows: 10,
                 heading: true,
                 body_rows: 8,
                 action: true,
             }
         );
+    }
+
+    #[test]
+    fn the_largest_size_keeps_the_definition_at_eight_rows() {
+        // The desktop room counts the border rows it does not draw (D2).
+        let size = rules("Woz").largest_size();
+        assert_eq!((size.inner_rows, size.body_rows), (PEEK_MAX_ROWS, 8));
     }
 
     #[test]
@@ -378,13 +382,5 @@ mod tests {
             size.cols as usize,
             raw_display_width(&missing_message("w")) + 2
         );
-    }
-
-    #[test]
-    fn the_peek_flips_above_near_the_bottom() {
-        // D4: below when it fits, else above when that fits, else below.
-        assert_eq!(peek_side(20., 3., 10.), PeekSide::Above);
-        assert_eq!(peek_side(20., 12., 10.), PeekSide::Below);
-        assert_eq!(peek_side(2., 3., 10.), PeekSide::Below);
     }
 }

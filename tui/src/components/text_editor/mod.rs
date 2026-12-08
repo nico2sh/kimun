@@ -962,6 +962,14 @@ impl TextEditorComponent {
             .and_then(|ed| ed.footnote_peek(label))
     }
 
+    /// Forget the footnote jump back: a link or a label follow ends it
+    /// (spec rule 22). nvim keeps no trail.
+    pub fn forget_footnote_trail(&mut self) {
+        if let Some(ed) = self.backend.as_editor_mut() {
+            ed.forget_footnote_trail();
+        }
+    }
+
     /// The **footnote follow** on `target`, done by the editor (see
     /// `Editor::follow_footnote`). `None` while the editor's model is of an
     /// older text. On nvim, see [`follow_without_editor`].
@@ -1072,17 +1080,11 @@ impl TextEditorComponent {
             }
             PeekOutcome::Follow(target) => {
                 self.footnote_peek = None;
-                if self.follow_footnote(&target) == Some(FootnoteFollow::NotFootnote) {
-                    let message = match target {
-                        FollowTarget::Link { target, kind } => {
-                            Some(AppMessage::FollowLink { target, kind })
-                        }
-                        FollowTarget::Label(name) => Some(AppMessage::FollowLabel(name)),
-                        _ => None,
-                    };
-                    if let Some(message) = message {
-                        tx.send(message).ok();
-                    }
+                // A footnote inside a definition: the peek shows one
+                // definition only, so nothing to follow.
+                if let Some(message) = AppMessage::follow(&target) {
+                    self.forget_footnote_trail();
+                    tx.send(message).ok();
                 }
                 Some(EventState::Consumed)
             }
@@ -1711,7 +1713,7 @@ impl Component for TextEditorComponent {
                     .key_bindings
                     .first_combo_for(&ActionShortcuts::FollowLink)
                 {
-                    hints.push((k, "go to reference".to_string()));
+                    hints.push((k, "go to marker".to_string()));
                 }
             }
             None => {}
@@ -1733,8 +1735,7 @@ impl Component for TextEditorComponent {
 /// a link or a tag follows as usual (`NotFootnote`), and a footnote target
 /// does nothing (`None`).
 fn follow_without_editor(target: &FollowTarget) -> Option<FootnoteFollow> {
-    matches!(target, FollowTarget::Link { .. } | FollowTarget::Label(_))
-        .then_some(FootnoteFollow::NotFootnote)
+    (!target.is_footnote()).then_some(FootnoteFollow::NotFootnote)
 }
 
 #[cfg(test)]

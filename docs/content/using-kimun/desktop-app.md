@@ -127,9 +127,9 @@ Any other key closes the peek and then acts in the editor. A click outside the p
 
 To go back from a definition, follow its label. The cursor moves to the marker you came from, or to the first marker with that label.
 
-Right-click a marker to open the link menu with Peek footnote, Go to definition, and Copy label. On a definition label, the menu has Go to reference and Copy label. Copy label copies the marker, such as `[^label]`.
+Right-click a marker to open the link menu with Peek footnote, Go to definition, and Copy label. If the note has no definition for the marker, the menu has no Go to definition. On a definition label, the menu has Go to marker and Copy label. Copy label copies the marker, such as `[^label]`.
 
-In a [facet view](@/using-kimun/facet-view.md), one click on a marker opens the peek. A marker shows the number that it has in the whole note. The peek shows the definition from the whole note, also when the picks hide it. Go to definition opens the note at the definition. A click on a definition label opens the note at the first marker with that label.
+In a [facet view](@/using-kimun/facet-view.md), one click on a marker opens the peek. A marker shows the number that it has in the whole note. The peek shows the definition from the whole note, also when the picks hide it. Go to definition opens the note at the definition. A click on a definition label, or Go to marker in its link menu, opens the note at the first marker with that label. A facet view has no cursor. So in a facet view, these close the peek: `Esc`, a click outside the peek, a scroll of the view, and a change of the picks. `Page Up` and `Page Down` scroll the peek. Any other key closes the peek and then acts in the facet view.
 
 ### Images
 

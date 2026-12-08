@@ -3271,21 +3271,7 @@ mod footnotes {
         needle: &str,
         cx: &mut gpui_kit::App,
     ) -> Option<Point<Pixels>> {
-        let painted = chunk.read(cx).painted.clone()?;
-        let (row, col) = painted
-            .row_paint
-            .iter()
-            .enumerate()
-            .find_map(|(row, paint)| {
-                let text = paint.text();
-                text.find(needle)
-                    .map(|at| (row, text[..at].chars().count() as u16))
-            })?;
-        let c = painted.cells;
-        Some(point(
-            painted.origin.x + px(c.x_of(col) + c.width() / 2.0),
-            painted.origin.y + px(c.y_of(row as u16) + c.height() / 2.0),
-        ))
+        chunk.read(cx).painted.as_ref()?.cell_of(needle)
     }
 
     fn peeks(events: &Events) -> Vec<FacetEvent> {
@@ -3769,7 +3755,7 @@ mod footnotes {
     }
 
     #[gpui_kit::test]
-    fn the_facet_link_menu_shows_the_footnote_items_and_go_to_reference_opens_the_note(
+    fn the_facet_link_menu_shows_the_footnote_items_and_go_to_marker_opens_the_note(
         cx: &mut TestAppContext,
     ) {
         let rt = runtime();
@@ -3789,13 +3775,13 @@ mod footnotes {
         assert!(peek_open(&s, cx));
         assert_eq!(peek_content(&s, cx), Some(woz()));
         key(&s, "escape", cx);
-        // On the definition label: Go to reference opens the note at the
+        // On the definition label: Go to marker opens the note at the
         // first marker.
         let label = piece_cell(&s, group, 0, "¹ Wozniak", cx);
         click_at(&s, label, MouseButton::Right, cx);
-        assert!(drawn(&s, "link-menu-go-to-reference", cx));
+        assert!(drawn(&s, "link-menu-go-to-marker", cx));
         cx.update_window(s.handle, |_, window, cx| {
-            window.click("link-menu-go-to-reference", cx)
+            window.click("link-menu-go-to-marker", cx)
         })
         .unwrap();
         cx.run_until_parked();

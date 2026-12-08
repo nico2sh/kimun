@@ -8,9 +8,9 @@
 //! **In the window.** The workspace holds at most one open peek
 //! ([`OpenFootnotePeek`]), as it holds the Link menu. It is drawn as a
 //! deferred box attached to the marker's cell: below it, or above it near
-//! the window's bottom edge. It is 60 editor cells wide and at most
-//! [`PEEK_MAX_ROWS`] lines high: a heading with the footnote number and
-//! label, the definition, and the "Go to definition" row. A longer
+//! the window's bottom edge. It fits its content, at most 60 editor cells
+//! wide and `PEEK_MAX_ROWS` lines high: a heading with the footnote number
+//! and label, the definition, and the "Go to definition" row. A longer
 //! definition scrolls inside it, under the heading.
 //!
 //! **The keyboard stays with the editor.** The peek never takes focus, and
@@ -42,7 +42,7 @@ use kimun_notes::logic::editor::footnote::peek::{
     PeekHit, PeekInput, PeekKey, PeekNow, PeekOrigin, PeekOutcome, PeekRules,
 };
 use kimun_notes::logic::editor::footnote::{
-    GO_TO_DEFINITION, PEEK_MAX_COLS, PEEK_MAX_ROWS, PeekContent, missing_message,
+    GO_TO_DEFINITION, PEEK_MAX_COLS, PeekContent, missing_message,
 };
 use kimun_notes::logic::input::{Key, KeyInput};
 use kimun_notes::logic::layout_tree::GroupId;
@@ -281,7 +281,7 @@ impl Workspace {
             cells,
         } = at;
         let rules = PeekRules::new(content.clone(), origin);
-        let body_rows = rules.size(PEEK_MAX_COLS, PEEK_MAX_ROWS + 2).body_rows;
+        let body_rows = rules.largest_size().body_rows;
         let view = cx.new(|cx| FootnotePeekView::new(content, cells, body_rows, cx));
         let events = cx.subscribe(&view, Self::on_footnote_peek_event);
         self.footnote_peek = Some(OpenFootnotePeek {
@@ -603,10 +603,8 @@ impl Workspace {
                 .footnote_peek_press
                 .map(|at| swallow_press_at(at, workspace).into_any_element());
         };
-        // D3: it fits its content, at most 60 editor cells. The room is the
-        // largest peek, plus the two border rows that only the terminal
-        // draws, so the definition keeps its 8 lines.
-        let size = open.rules.size(PEEK_MAX_COLS, PEEK_MAX_ROWS + 2);
+        // D3: it fits its content, at most 60 editor cells.
+        let size = open.rules.largest_size();
         let cell = open.view.read(cx).cells.width();
         // The heading and the action row draw in the UI font, which the
         // cell count does not measure: the box can grow past its content
@@ -720,7 +718,7 @@ fn swallow_press_at(at: Point<Pixels>, workspace: WeakEntity<Workspace>) -> impl
 impl Workspace {
     /// Run a footnote item of the Link menu that `pick` opened in an editor
     /// group: `Peek footnote` opens the peek under the menu's point, `Go to
-    /// definition` and `Go to reference` jump. The caret stays where it was
+    /// definition` and `Go to marker` jump. The caret stays where it was
     /// until a jump moves it.
     pub(super) fn run_footnote_item_in_editor(
         &mut self,
@@ -753,7 +751,7 @@ impl Workspace {
                     cx.notify();
                 });
             }
-            (LinkItem::GoToReference, target @ FollowTarget::FootnoteDefinition { .. }) => {
+            (LinkItem::GoToMarker, target @ FollowTarget::FootnoteDefinition { .. }) => {
                 self.follow_footnote_in_editor(pick.group, target, None, cx);
             }
             _ => {}
@@ -792,7 +790,7 @@ impl Workspace {
     /// Run a footnote item of the Link menu that `pick` opened in a facet
     /// view: `Peek footnote` opens the peek as a click on the marker does,
     /// `Go to definition` opens the note at the definition line, and `Go to
-    /// reference` at the first marker line. The lines come from the whole
+    /// marker` at the first marker line. The lines come from the whole
     /// text of `pick.from`.
     pub(super) fn run_footnote_item_in_facet(
         &mut self,
@@ -813,7 +811,7 @@ impl Workspace {
                     self.open_facet_peek(pick.group, peek, cx);
                 }
             }
-            LinkItem::GoToDefinition | LinkItem::GoToReference => {
+            LinkItem::GoToDefinition | LinkItem::GoToMarker => {
                 let view = view.read(cx);
                 let jump = match &pick.target {
                     FollowTarget::FootnoteMarker { label, .. } => {
