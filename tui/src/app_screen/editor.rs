@@ -2655,7 +2655,9 @@ mod tests {
     }
 
     /// One screen over a fresh temp vault. Returns the `TempDir` so the vault
-    /// directory outlives the test body.
+    /// directory outlives the test body. The folder sits under the swept test
+    /// root: the background index can recreate `kimun.sqlite` while the
+    /// `TempDir` deletes the folder, and then a later sweep removes it.
     async fn test_screen() -> (
         EditorScreen,
         Arc<NoteVault>,
@@ -2666,7 +2668,7 @@ mod tests {
         use kimun_core::VaultConfig;
         use std::sync::RwLock;
 
-        let dir = tempfile::TempDir::new().unwrap();
+        let dir = tempfile::TempDir::new_in(crate::test_tmp::root()).unwrap();
         let vault = Arc::new(
             NoteVault::new(VaultConfig::new(crate::test_support::sys(dir.path())))
                 .await
@@ -4110,7 +4112,7 @@ mod tests {
             .create_note(&VaultPath::new("here.md"), "text")
             .await
             .unwrap();
-        let history_dir = tempfile::TempDir::new().unwrap();
+        let history_dir = tempfile::TempDir::new_in(crate::test_tmp::root()).unwrap();
         let settings: SharedSettings = Arc::new(RwLock::new(AppSettings::for_test_workspace(
             "ws",
             vault.workspace_path(),

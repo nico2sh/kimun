@@ -734,7 +734,9 @@ mod tests {
 
     /// A vault whose `.kimun/wiki.toml` does not parse.
     async fn broken_wiki_vault() -> Arc<NoteVault> {
-        let dir = tempfile::tempdir().unwrap().keep();
+        let dir = tempfile::TempDir::new_in(crate::test_tmp::root())
+            .unwrap()
+            .keep();
         std::fs::create_dir_all(dir.join(".kimun")).unwrap();
         std::fs::write(dir.join(".kimun").join("wiki.toml"), "not = [valid").unwrap();
         let ws = crate::test_support::sys(&dir);

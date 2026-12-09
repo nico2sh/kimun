@@ -55,6 +55,20 @@ fn warmed_view(
     // The redraw that follows the install in the app: it takes the full
     // rebuild the install leaves pending, so a timed update does not.
     view.update(&snap_for(lines, cursor, 1), rect);
+    // That rebuild can stub the layout again: complete it too.
+    if let Some(job) = view.take_pending_full_layout() {
+        let hints: Vec<RowHints<'_>> = Vec::new();
+        let layout = Layout::compute(&job.text, job.width, Metrics::default(), &hints);
+        view.install_full_layout(job.generation, layout);
+        view.update(&snap_for(lines, cursor, 1), rect);
+    }
+    // The bench proves its own state: no deferred work is left for a timed
+    // update to pay.
+    assert!(
+        view.clone().take_pending_full_parse().is_none()
+            && view.clone().take_pending_full_layout().is_none(),
+        "warmed_view left deferred work"
+    );
     view
 }
 
@@ -588,7 +602,6 @@ fn bench_incremental_range_parse_5000_lines(c: &mut Criterion) {
 /// defer to a background task, so the keystroke does not pay the rebuild — it
 /// pays a frame of unstyled, unwrapped rendering instead.
 fn bench_newline_vs_typing(c: &mut Criterion) {
-    use kimun_notes::components::text_editor::view::MarkdownEditorView;
     use ratatui::layout::Rect;
 
     let rect = Rect {
@@ -610,8 +623,6 @@ fn bench_newline_vs_typing(c: &mut Criterion) {
         // constructs a rope, which is O(rows) — inside the loop it costs more
         // than the thing being measured and hides it completely. The editor uses
         // `of_buffer`, which rebuilds nothing, so that is what this must use.
-        let base = Text::from(lines.join("\n").as_str());
-
         let mut typed_lines = lines.clone();
         typed_lines[mid].push('x');
         let typed = Text::from(typed_lines.join("\n").as_str());
@@ -623,25 +634,10 @@ fn bench_newline_vs_typing(c: &mut Criterion) {
         let split = Text::from(split_lines.join("\n").as_str());
 
         let rev = |n: u64| NonZeroU64::new(n).unwrap();
-        let mut warmed = MarkdownEditorView::new();
-        warmed.update(
-            &EditorSnapshot::of_buffer(base.clone(), (mid, 0), rev(1)),
-            rect,
-        );
-        // Above `LARGE_BUFFER_THRESHOLD` the first update installs a placeholder
-        // parse and an unwrapped layout stub and defers the real work to a
-        // background task. A bench that never completes that work measures a view
-        // permanently waiting — every later update re-stubs, which is O(rows) and
-        // buries the difference this is trying to see. Do what the component does
-        // when the task returns.
-        if let Some(generation) = warmed.take_pending_full_parse() {
-            warmed.install_full_parse(generation, ParsedBuffer::parse(&base));
-        }
-        if let Some(job) = warmed.take_pending_full_layout() {
-            let hints: Vec<RowHints<'_>> = Vec::new();
-            let layout = Layout::compute(&job.text, job.width, Metrics::default(), &hints);
-            warmed.install_full_layout(job.generation, layout);
-        }
+        // Warmed as every other bench is, with the full rebuild that the
+        // parse install leaves pending already taken: else the first timed
+        // key of each batch pays it, about 40 times the key at 5000 rows.
+        let warmed = warmed_view(&lines, (mid, 0), rect);
 
         let mut group = c.benchmark_group(format!("keystroke_{rows}_rows"));
         group.bench_function("typing", |b| {
