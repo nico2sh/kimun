@@ -6,8 +6,8 @@
 use super::detect::{detect_footnotes, detect_image_placeholders, detect_wikilinks};
 use super::table::{self, Align, TableRowRole, scan_row};
 use super::{
-    Element, ElementKind, PARSER_OPTIONS, ParsedLine, ViewStamps, leading_ws_byte_len,
-    list_marker_len, tag_to_kind,
+    Element, ElementKind, PARSER_OPTIONS, ParsedLine, leading_ws_byte_len, list_marker_len,
+    tag_to_kind,
 };
 use crate::logic::editor::parse_incremental::LineConstructKind;
 use crate::logic::editor::text_coords::byte_col_to_char_col;
@@ -707,7 +707,6 @@ impl ParsedBuffer {
                 list_sigil_end: list_sigil_end[row],
                 image_placeholders,
                 blockquote_depth,
-                stamps: ViewStamps::default(),
                 footnote_spans,
                 table_row,
             });
@@ -836,7 +835,6 @@ impl ParsedBuffer {
                 list_sigil_end: None,
                 image_placeholders: Vec::new(),
                 blockquote_depth: None,
-                stamps: ViewStamps::default(),
                 footnote_spans: Vec::new(),
                 table_row: None,
             });

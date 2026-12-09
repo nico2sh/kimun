@@ -198,15 +198,6 @@ impl<'a> RowFacts<'a> {
         }
     }
 
-    /// The row's parse and the stamps it holds. Task 3 of the view-stamps
-    /// plan removes this, with the stamps on the parse.
-    pub(crate) fn of_line(parsed: &'a ParsedLine) -> Self {
-        Self {
-            parsed,
-            stamps: parsed.stamps(),
-        }
-    }
-
     /// Whether the char at `pos` draws as content off the caret.
     pub(crate) fn shows_content(self, pos: usize) -> bool {
         self.stamps.shows_content(self.parsed, pos)

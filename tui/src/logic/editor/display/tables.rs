@@ -8,9 +8,10 @@
 use std::ops::Range;
 use std::sync::Arc;
 
+use super::row_stamps::RowStamps;
 use crate::logic::editor::markdown::cell_plan::RowPlan;
 use crate::logic::editor::markdown::table::{TableGrid, TableRowRole};
-use crate::logic::editor::markdown::{ParsedBuffer, ParsedLine, RowFacts};
+use crate::logic::editor::markdown::{ParsedBuffer, RowFacts};
 use crate::logic::editor::parse_incremental::table_ranges_from_kinds;
 use crate::ropetext::Text;
 
@@ -45,12 +46,12 @@ struct TableSpan {
 impl TableState {
     /// Rebuild the spans from `parsed`, the parse of `text`: every
     /// top-level table, with the widths of its columns. Each offset starts
-    /// at 0.
-    pub(super) fn rebuild(&mut self, parsed: &ParsedBuffer, text: &Text) {
+    /// at 0. Measuring reads the footnote numbers in `stamps`.
+    pub(super) fn rebuild(&mut self, parsed: &ParsedBuffer, stamps: &RowStamps, text: &Text) {
         let held = self.held_start();
         self.spans = table_ranges_from_kinds(&parsed.kinds, &parsed.lines)
             .into_iter()
-            .map(|rows| measure(parsed, text, rows))
+            .map(|rows| measure(parsed, stamps, text, rows))
             .collect();
         self.keep_held(held);
     }
@@ -59,7 +60,13 @@ impl TableState {
     /// that overlaps the edit measures again, and any other table keeps its
     /// widths. The line count did not change, so an untouched table keeps
     /// its rows. Every offset goes back to 0 (rule 18).
-    pub(super) fn patch(&mut self, parsed: &ParsedBuffer, text: &Text, damaged: Range<usize>) {
+    pub(super) fn patch(
+        &mut self,
+        parsed: &ParsedBuffer,
+        stamps: &RowStamps,
+        text: &Text,
+        damaged: Range<usize>,
+    ) {
         let held = self.held_start();
         let old = std::mem::take(&mut self.spans);
         self.spans = table_ranges_from_kinds(&parsed.kinds, &parsed.lines)
@@ -72,7 +79,7 @@ impl TableState {
                         widths: span.widths.clone(),
                         offset: 0,
                     },
-                    _ => measure(parsed, text, rows),
+                    _ => measure(parsed, stamps, text, rows),
                 }
             })
             .collect();
@@ -80,10 +87,11 @@ impl TableState {
     }
 
     /// Decide which table the cursor row reveals, unless the reveal is
-    /// held, then stamp each table row of `lines`: a grid off the revealed
-    /// table, none on it. Returns the rows whose stamp changed, sorted. The
-    /// row-look store compares their looks.
-    pub(super) fn stamp(&mut self, lines: &mut [ParsedLine], cursor_row: usize) -> Vec<usize> {
+    /// held, then stamp each table row in `stamps`: a grid off the revealed
+    /// table, none on it. A row that holds a grid but is in no table now
+    /// loses it. Returns the rows whose stamp changed, sorted. The row-look
+    /// store compares their looks.
+    pub(super) fn stamp(&mut self, stamps: &mut RowStamps, cursor_row: usize) -> Vec<usize> {
         if !self.held {
             self.revealed = self.spans.iter().position(|t| t.rows.contains(&cursor_row));
         }
@@ -94,13 +102,21 @@ impl TableState {
                 offset: span.offset,
             });
             for row in span.rows.clone() {
-                if let Some(line) = lines.get_mut(row)
-                    && line.stamps_mut().set_grid(grid.clone())
-                {
+                if stamps.set_grid(row, grid.clone()) {
                     changed.push(row);
                 }
             }
         }
+        // A row that stopped being a table row keeps no grid.
+        let stale: Vec<usize> = stamps
+            .grid_rows()
+            .filter(|row| !self.spans.iter().any(|span| span.rows.contains(row)))
+            .collect();
+        for row in stale {
+            stamps.set_grid(row, None);
+            changed.push(row);
+        }
+        changed.sort_unstable();
         changed
     }
 
@@ -216,19 +232,28 @@ impl TableSpan {
 /// The table in `rows` of `parsed`, with each column as wide as its widest
 /// drawn cell text over the header and the body rows. The delimiter row
 /// does not count. The widths do not depend on the pane width.
-fn measure(parsed: &ParsedBuffer, text: &Text, rows: Range<usize>) -> TableSpan {
+fn measure(
+    parsed: &ParsedBuffer,
+    stamps: &RowStamps,
+    text: &Text,
+    rows: Range<usize>,
+) -> TableSpan {
     let mut widths: Vec<usize> = Vec::new();
     for row in rows.clone() {
-        let (Some(line), Some(parsed)) = (text.line(row), parsed.lines.get(row)) else {
+        let (Some(line), Some(row_parse)) = (text.line(row), parsed.lines.get(row)) else {
             continue;
         };
-        let Some(table) = parsed.table_row() else {
+        let Some(table) = row_parse.table_row() else {
             continue;
         };
         if table.role == TableRowRole::Delimiter {
             continue;
         }
-        let plan = RowPlan::flat(&line, RowFacts::of_line(parsed));
+        let facts = RowFacts {
+            parsed: row_parse,
+            stamps: stamps.row(row),
+        };
+        let plan = RowPlan::flat(&line, facts);
         for (col, cell) in table.cells.iter().enumerate() {
             let width = plan.cell_text_width(cell.clone());
             match widths.get_mut(col) {

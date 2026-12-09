@@ -196,24 +196,34 @@ pub(super) fn assert_fresh_view(v: &EditorDisplay, context: &str) {
     );
     let fresh = fresh_view_of(v);
     assert_parse_fresh(v, context);
+    // The stamps, row by row over the note. A row past the end of the
+    // store's table has none, as a row of it with empty stamps.
+    let rows = v.text_snapshot.line_count();
     let stamps = |d: &EditorDisplay| -> Vec<Vec<FootnoteNumber>> {
-        d.parse_state
-            .buf()
-            .lines
-            .iter()
-            .map(|l| l.stamps().footnotes().to_vec())
+        (0..rows)
+            .map(|row| d.looks.stamps().row(row).footnotes().to_vec())
             .collect()
     };
     first_diff("footnote_numbers", &stamps(v), &stamps(&fresh), context);
     let grids = |d: &EditorDisplay| -> Vec<Option<TableGrid>> {
-        d.parse_state
-            .buf()
-            .lines
-            .iter()
-            .map(|l| l.stamps().grid().cloned())
+        (0..rows)
+            .map(|row| d.looks.stamps().row(row).grid().cloned())
             .collect()
     };
     first_diff("table_grid", &grids(v), &grids(&fresh), context);
+    // No stamp sits on a row past the end of the note.
+    let past = |d: &EditorDisplay| {
+        let stamps = d.looks.stamps();
+        stamps
+            .grid_rows()
+            .chain(stamps.footnote_rows())
+            .find(|&row| row >= rows)
+    };
+    assert_eq!(
+        past(v),
+        None,
+        "a stamp past the end of the note ({context})"
+    );
     first_diff(
         "fence_ranges",
         &v.fence_ranges,
@@ -383,10 +393,10 @@ mod tests {
     #[should_panic(expected = "footnote_numbers")]
     fn a_wrong_footnote_stamp_fails() {
         let (mut v, _) = settled();
-        let line = &mut v.parse_state.buf_mut().lines[11];
-        let mut stamps = std::mem::take(line.stamps_mut());
-        stamps.set_footnotes(line, "a marker [^1] here", &[]);
-        *line.stamps_mut() = stamps;
+        let line = v.parse_state.buf().lines[11].clone();
+        v.looks
+            .stamps_mut()
+            .set_footnotes(11, &line, "a marker [^1] here", &[]);
         assert_fresh_view(&v, "broken");
     }
 
@@ -394,9 +404,7 @@ mod tests {
     #[should_panic(expected = "table_grid")]
     fn a_missing_grid_stamp_fails() {
         let (mut v, _) = settled();
-        v.parse_state.buf_mut().lines[15]
-            .stamps_mut()
-            .set_grid(None);
+        v.looks.stamps_mut().set_grid(15, None);
         assert_fresh_view(&v, "broken");
     }
 
@@ -447,8 +455,10 @@ mod tests {
     fn a_wrong_table_state_fails() {
         let (mut v, _) = settled();
         // The spans go, and the stamps on the rows stay.
+        let stamps = v.looks.stamps().clone();
         v.tables.rebuild(
             &ParsedBuffer::parse_lines(&[]),
+            &stamps,
             &crate::ropetext::Text::default(),
         );
         assert_fresh_view(&v, "broken");

@@ -222,10 +222,6 @@ pub struct ParsedLine {
     /// prefix) and nested quotes report the correct depth. Set by
     /// `ParsedBuffer::parse`.
     blockquote_depth: Option<u8>,
-    /// The view stamps the display wrote on this line. A fresh parse has
-    /// none, so the stamps are never part of a parse comparison. Task 3 of
-    /// the view-stamps plan moves them into the row-look store.
-    stamps: ViewStamps,
     /// Each footnote span the parse tagged on this line, with whether it is
     /// a definition, in start order. It follows the footnote elements, so
     /// the parse comparison, which counts the elements, covers it.
@@ -356,15 +352,6 @@ impl ParsedLine {
     /// The table facts of this row, or `None` when it is no table row.
     pub(crate) fn table_row(&self) -> Option<&table::TableRow> {
         self.table_row.as_deref()
-    }
-
-    /// The view stamps on this line.
-    pub(crate) fn stamps(&self) -> &ViewStamps {
-        &self.stamps
-    }
-
-    pub(crate) fn stamps_mut(&mut self) -> &mut ViewStamps {
-        &mut self.stamps
     }
 
     /// Diagnostic helper: compare every field for byte-identity. Used by

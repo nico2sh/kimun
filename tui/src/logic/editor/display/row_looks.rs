@@ -11,6 +11,8 @@
 
 use std::ops::Range;
 
+use super::row_stamps::RowStamps;
+
 use crate::logic::editor::markdown::{ParsedBuffer, RowFacts, blockquote_gutter_width, reveal};
 use crate::ropetext::{Column, Layout, Metrics, RowHints, Text, Viewport};
 
@@ -112,6 +114,9 @@ pub(super) struct RowLooks {
     layout: Layout,
     /// Set while a stub waits for a background layout.
     pending: Option<PendingLayout>,
+    /// The view stamps of every row: the table grids and the footnote
+    /// numbers. Their writers report the rows that changed.
+    stamps: RowStamps,
     /// How many snapshots `take_job` took. Tests only.
     #[cfg(test)]
     snapshots_taken: usize,
@@ -128,6 +133,7 @@ impl Default for RowLooks {
             no_wrap: Vec::new(),
             layout: Layout::compute(&Text::new(), 0, Metrics::default(), &[]),
             pending: None,
+            stamps: RowStamps::default(),
             #[cfg(test)]
             snapshots_taken: 0,
         }
@@ -293,6 +299,14 @@ impl RowLooks {
     #[cfg(test)]
     pub(super) fn no_wrap(&self) -> &[bool] {
         &self.no_wrap
+    }
+
+    pub(super) fn stamps(&self) -> &RowStamps {
+        &self.stamps
+    }
+
+    pub(super) fn stamps_mut(&mut self) -> &mut RowStamps {
+        &mut self.stamps
     }
 
     pub(super) fn layout(&self) -> &Layout {
@@ -523,7 +537,10 @@ impl RowLooks {
                 let cursor_col = (row == inputs.cursor.0).then_some(inputs.cursor.1);
                 reveal::visible_positions_with(
                     &line,
-                    RowFacts::of_line(parsed),
+                    RowFacts {
+                        parsed,
+                        stamps: self.stamps.row(row),
+                    },
                     cursor_col,
                     force_raw,
                 )
@@ -549,7 +566,7 @@ impl RowLooks {
             inset,
             hidden: inputs.hidden.as_ref().is_some_and(|h| h.contains(&row)),
             reserve,
-            no_wrap: parsed.stamps().grid().is_some(),
+            no_wrap: self.stamps.row(row).grid().is_some(),
         }
     }
 
@@ -992,14 +1009,15 @@ mod tests {
             "",
             "end",
         ];
-        let mut n = note(&lines);
+        let n = note(&lines);
         let mut tables = TableState::default();
-        tables.rebuild(&n.parsed, &n.text);
-        tables.stamp(&mut n.parsed.lines, 0);
-        let mut looks = filled(&n, (0, 0));
+        let mut looks = RowLooks::default();
+        tables.rebuild(&n.parsed, looks.stamps(), &n.text);
+        tables.stamp(looks.stamps_mut(), 0);
+        looks.refresh(&inputs(&n, None, (0, 0)), Candidates::all());
         assert!(looks.no_wrap()[2], "a grid row does not wrap");
         // The cursor enters the table: it reveals, and its rows lose the grid.
-        let restamped = tables.stamp(&mut n.parsed.lines, 3);
+        let restamped = tables.stamp(looks.stamps_mut(), 3);
         let mut candidates = Candidates::default();
         for row in restamped {
             candidates.row(row);

@@ -12,7 +12,7 @@ use crate::logic::editor::markdown::runs::{
     frontmatter_summary_runs, mark_overlay, render_runs,
 };
 use crate::logic::editor::markdown::{
-    ElementKind, ParsedBuffer, RowFacts, VisualSlice, opener_shape, reveal,
+    ElementKind, ParsedBuffer, ParsedLine, RowFacts, VisualSlice, opener_shape, reveal,
 };
 use crate::logic::editor::overlay::{Overlay, OverlayKind};
 use crate::logic::editor::rope_buffer::RopeBuffer;
@@ -33,6 +33,7 @@ mod fuzz_tests;
 #[cfg(test)]
 mod oracle;
 mod row_looks;
+mod row_stamps;
 mod tables;
 pub use row_looks::LookSnapshot;
 use row_looks::{Candidates, LARGE_BUFFER_THRESHOLD, LookInputs, LookReport, RowLooks, ViewKeep};
@@ -373,8 +374,8 @@ impl ParseState {
         matches!(self, Self::Placeholder { .. })
     }
 
-    /// Mutable buffer access, for the footnote stamps. A stamp never
-    /// changes what a parse compares, so it is safe in both states.
+    /// Mutable buffer access, for tests that break a parse on purpose.
+    #[cfg(test)]
     fn buf_mut(&mut self) -> &mut ParsedBuffer {
         match self {
             Self::Real(b) | Self::Placeholder { buf: b, .. } => b,
@@ -476,7 +477,8 @@ impl EditorDisplay {
         );
         let text = std::mem::take(&mut self.text_snapshot);
         self.rebuild_footnotes(&text, generation, None);
-        self.tables.rebuild(self.parse_state.buf(), &text);
+        self.tables
+            .rebuild(self.parse_state.buf(), self.looks.stamps(), &text);
         self.text_snapshot = text;
         // Force Gate 2 full rebuild on the next update: the
         // placeholder's all-Plain kinds produced different fence
@@ -603,7 +605,11 @@ impl EditorDisplay {
                 continue;
             };
             let caret = (self.cursor_snapshot.0 == row).then_some(self.cursor_snapshot.1);
-            if reveal::row_reveals_whole(line, RowFacts::of_line(parsed), caret, false) {
+            let facts = RowFacts {
+                parsed,
+                stamps: self.looks.stamps().row(row),
+            };
+            if reveal::row_reveals_whole(line, facts, caret, false) {
                 continue;
             }
             for e in &parsed.elements {
@@ -727,6 +733,12 @@ impl EditorDisplay {
         if self.parse_state.is_placeholder() {
             self.footnotes = Arc::default();
             self.footnotes_revision = None;
+            // A placeholder parse draws no number.
+            let stamped: Vec<usize> = self.looks.stamps().footnote_rows().collect();
+            let empty = ParsedLine::parse("");
+            for row in stamped {
+                self.looks.stamps_mut().set_footnotes(row, &empty, "", &[]);
+            }
             return false;
         }
         let frontmatter = self.frontmatter.as_ref().map(|f| f.lines.clone());
@@ -764,7 +776,7 @@ impl EditorDisplay {
             let spans = line.footnote_spans();
             if spans.is_empty() || frontmatter.as_ref().is_some_and(|f| f.contains(&row)) {
                 // A row stamped before that holds no footnote now: clear it.
-                if !line.stamps().footnotes().is_empty() {
+                if !self.looks.stamps().row(row).footnotes().is_empty() {
                     pairs_of.push((row, Vec::new()));
                 }
                 continue;
@@ -781,15 +793,15 @@ impl EditorDisplay {
             let Some(line_text) = text.line(row) else {
                 continue;
             };
-            let Some(line) = self.parse_state.buf_mut().lines.get_mut(row) else {
+            let Some(line) = self.parse_state.buf().lines.get(row) else {
                 continue;
             };
             // A digit change that keeps the cells only draws again: the
             // frame reads the digits from the stamp each time.
-            // The stamps sit on the parse until the store owns them.
-            let mut stamps = std::mem::take(line.stamps_mut());
-            let change = stamps.set_footnotes(line, &line_text, &pairs);
-            *line.stamps_mut() = stamps;
+            let change = self
+                .looks
+                .stamps_mut()
+                .set_footnotes(row, line, &line_text, &pairs);
             if change == StampChange::Slots && !parsed.is_some_and(|range| range.contains(&row)) {
                 far_change = true;
             }
@@ -1223,6 +1235,20 @@ impl EditorDisplay {
                     TextChangeKind::Full
                 }
             };
+            // The stamps follow their rows into the new numbering before
+            // anything writes them. With no reported edit across a line-count
+            // change, no row is known to have moved, and every row starts
+            // with no stamps.
+            let old_rows = self.text_snapshot.line_count();
+            let delta = row_count as isize - old_rows as isize;
+            match reported_for_layout
+                .as_ref()
+                .filter(|rows| rows.end <= row_count)
+            {
+                Some(rows) => self.looks.stamps_mut().follow_edit(rows, delta, row_count),
+                None if delta != 0 => self.looks.stamps_mut().reset(row_count),
+                None => {}
+            }
             #[cfg(debug_assertions)]
             if self.last_parse_was_incremental && verify_incremental_enabled() {
                 let fresh = ParsedBuffer::parse(text);
@@ -1325,9 +1351,13 @@ impl EditorDisplay {
         // change the drawn width of a cell. A text change resets every
         // offset to 0 (rule 18).
         match self.last_text_change.clone() {
-            TextChangeKind::Full => self.tables.rebuild(self.parse_state.buf(), text),
+            TextChangeKind::Full => {
+                self.tables
+                    .rebuild(self.parse_state.buf(), self.looks.stamps(), text)
+            }
             TextChangeKind::Incremental(range) => {
-                self.tables.patch(self.parse_state.buf(), text, range)
+                self.tables
+                    .patch(self.parse_state.buf(), self.looks.stamps(), text, range)
             }
             TextChangeKind::None => {}
         }
@@ -1336,9 +1366,7 @@ impl EditorDisplay {
         self.tables.clamp(width as usize);
         // Rows whose grid stamp or no-wrap hint changed: their masks and
         // wrap rebuild.
-        let restamped_rows = self
-            .tables
-            .stamp(&mut self.parse_state.buf_mut().lines, cursor.0);
+        let restamped_rows = self.tables.stamp(self.looks.stamps_mut(), cursor.0);
 
         self.cursor_snapshot = cursor;
 
@@ -1546,6 +1574,14 @@ impl EditorDisplay {
         self.viewport.clamp(self.looks.layout());
     }
 
+    /// What decides the drawing of `row`: its parse and its view stamps.
+    fn facts(&self, row: usize) -> RowFacts<'_> {
+        RowFacts {
+            parsed: &self.parse_state.buf().lines[row],
+            stamps: self.looks.stamps().row(row),
+        }
+    }
+
     /// The layout of the note, as of the last update.
     pub fn layout(&self) -> &Layout {
         self.looks.layout()
@@ -1587,10 +1623,7 @@ impl EditorDisplay {
         if moved {
             let cursor_row = self.cursor_snapshot.0;
             let mut candidates = Candidates::default();
-            for row in self
-                .tables
-                .stamp(&mut self.parse_state.buf_mut().lines, cursor_row)
-            {
+            for row in self.tables.stamp(self.looks.stamps_mut(), cursor_row) {
                 candidates.row(row);
             }
             let hidden = self.looks.hidden().cloned();
@@ -2091,6 +2124,10 @@ impl EditorDisplay {
                 // the same `EditorSnapshot` in the last `update()`.
                 let logical_line = row_text.as_str();
                 let parsed = &parsed_lines[vl.logical_row];
+                let facts = RowFacts {
+                    parsed,
+                    stamps: self.looks.stamps().row(vl.logical_row),
+                };
                 let content = &logical_line[vl.bytes.clone()];
                 let runs = match frontmatter_row {
                     Some(FrontmatterRow::Fence(FrontmatterFence::Opening))
@@ -2105,7 +2142,7 @@ impl EditorDisplay {
                     Some(FrontmatterRow::Property) => as_frontmatter_text(render_runs(
                         content,
                         logical_line,
-                        RowFacts::of_line(parsed),
+                        facts,
                         VisualSlice {
                             start_col: vl.chars.start,
                             is_first: vl.first,
@@ -2117,7 +2154,7 @@ impl EditorDisplay {
                     _ => render_runs(
                         content,
                         logical_line,
-                        RowFacts::of_line(parsed),
+                        facts,
                         VisualSlice {
                             start_col: vl.chars.start,
                             is_first: vl.first,
@@ -2166,7 +2203,7 @@ impl EditorDisplay {
                     let to_rendered = |col: usize| {
                         reveal::rendered_col_with_reveal(
                             logical_line,
-                            RowFacts::of_line(parsed),
+                            facts,
                             VisualSlice {
                                 start_col: effective_start_col,
                                 is_first: vl.first,
@@ -2226,13 +2263,13 @@ impl EditorDisplay {
                 .get(cursor_vrow)
                 .filter(|_| cursor_vrow >= scroll && cursor_vrow < scroll + height)
             {
-                let parsed = &self.parse_state.buf().lines[cursor.0];
+                let facts = self.facts(cursor.0);
                 let row_text = text.line(cursor.0).unwrap_or_default();
                 let logical_line = row_text.as_ref();
                 let force_raw = self.is_force_raw(cursor.0);
                 let rendered_col = reveal::rendered_cursor_col_with(
                     logical_line,
-                    RowFacts::of_line(parsed),
+                    facts,
                     vl.chars.start,
                     cursor.1,
                     vl.first,
@@ -2458,6 +2495,7 @@ impl EditorDisplay {
         let row_text = self.text_snapshot.line(vl.logical_row).unwrap_or_default();
         let logical_line = row_text.as_ref();
         let parsed = &self.parse_state.buf().lines[vl.logical_row];
+        let facts = self.facts(vl.logical_row);
         let force_raw = self.is_force_raw(vl.logical_row);
         let gutter = self
             .looks
@@ -2482,7 +2520,7 @@ impl EditorDisplay {
             (vl.logical_row == self.cursor_snapshot.0).then_some(self.cursor_snapshot.1);
         let logical_col = reveal::rendered_col_to_logical_with(
             logical_line,
-            RowFacts::of_line(parsed),
+            facts,
             VisualSlice {
                 start_col: effective_start_col,
                 is_first: vl.first,
@@ -4429,12 +4467,11 @@ pub(crate) mod tests {
         let mut rebuilt = v.clone();
         let text = rebuilt.text_snapshot.clone();
         let buf = rebuilt.parse_state.buf().clone();
-        rebuilt.tables.rebuild(&buf, &text);
+        let stamps = rebuilt.looks.stamps().clone();
+        rebuilt.tables.rebuild(&buf, &stamps, &text);
         // The display stamps after each rebuild: the stamp decides the reveal.
         let cursor_row = v.cursor_snapshot.0;
-        rebuilt
-            .tables
-            .stamp(&mut rebuilt.parse_state.buf_mut().lines, cursor_row);
+        rebuilt.tables.stamp(rebuilt.looks.stamps_mut(), cursor_row);
         assert_eq!(v.tables, rebuilt.tables, "patched tables diverge");
         assert_fresh_view(v, "tables");
     }
@@ -5807,6 +5844,99 @@ mod frontmatter_fold_tests {
 /// promise that it never gets any.
 /// The view keeps its text when a row above it changes (ADR 0078,
 /// amendment of 2026-12-09).
+/// The view stamps live in the row-look store and survive a parse: each
+/// writer corrects every row whose stamp changed, and the stamps follow
+/// their rows across an edit.
+#[cfg(test)]
+mod view_stamp_tests {
+    use super::oracle::assert_fresh_view;
+    use super::tests::{rows, update_view};
+    use super::*;
+
+    const TABLE: [&str; 7] = [
+        "intro",
+        "",
+        "| a | b |",
+        "|---|---|",
+        "| 1 | 2 |",
+        "| 3 | 4 |",
+        "end",
+    ];
+
+    fn shown(lines: &[String], cursor: (usize, usize)) -> EditorDisplay {
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, lines, cursor, (40, 24), 1, None);
+        v
+    }
+
+    #[test]
+    fn a_blank_row_that_splits_a_table_clears_the_grid_of_the_rows_below() {
+        let before = rows(&TABLE);
+        let mut v = shown(&before, (0, 0));
+        assert!(
+            v.looks.stamps().row(5).grid().is_some(),
+            "precondition: a grid"
+        );
+        // A blank row after the first body row: the row below it is plain
+        // text now.
+        let mut after = before.clone();
+        after.insert(5, String::new());
+        v.note_damage(5..6, 1);
+        update_view(&mut v, &after, (0, 0), (40, 24), 2, None);
+        assert_eq!(v.looks.stamps().row(6).grid(), None);
+        assert_fresh_view(&v, "a table split by a blank row");
+    }
+
+    #[test]
+    fn a_row_inserted_above_a_table_keeps_its_grid_on_the_moved_rows() {
+        let before = rows(&TABLE);
+        let mut v = shown(&before, (0, 0));
+        let mut after = before.clone();
+        after.insert(1, "more intro".into());
+        v.note_damage(1..2, 1);
+        update_view(&mut v, &after, (1, 0), (40, 24), 2, None);
+        assert!(
+            v.looks.stamps().row(3).grid().is_some(),
+            "the header moved to row 3"
+        );
+        assert_eq!(v.looks.stamps().row(2).grid(), None);
+        assert_fresh_view(&v, "a row inserted above a table");
+    }
+
+    #[test]
+    fn a_row_inserted_above_a_footnote_keeps_its_number_on_the_moved_row() {
+        let before = rows(&["intro", "", "a marker [^n] here", "", "[^n]: the note"]);
+        let mut v = shown(&before, (0, 0));
+        assert!(
+            !v.looks.stamps().row(2).footnotes().is_empty(),
+            "precondition: a number"
+        );
+        let mut after = before.clone();
+        after.insert(1, "more intro".into());
+        v.note_damage(1..2, 1);
+        update_view(&mut v, &after, (1, 0), (40, 24), 2, None);
+        assert!(
+            !v.looks.stamps().row(3).footnotes().is_empty(),
+            "the marker moved to row 3"
+        );
+        assert!(v.looks.stamps().row(2).footnotes().is_empty());
+        assert_fresh_view(&v, "a row inserted above a footnote");
+    }
+
+    #[test]
+    fn a_fence_typed_above_a_table_clears_its_grid() {
+        let before = rows(&TABLE);
+        let mut v = shown(&before, (0, 0));
+        // A full parse with the same line count: the table rows become code.
+        let mut after = before.clone();
+        after[1] = "```".into();
+        v.note_damage(1..2, 0);
+        update_view(&mut v, &after, (1, 3), (40, 24), 2, None);
+        assert_eq!(v.looks.stamps().grid_rows().count(), 0);
+        assert_fresh_view(&v, "a fence typed above a table");
+    }
+}
+
 #[cfg(test)]
 mod view_keep_tests {
     use super::tests::{frame_row_text, update_view};
