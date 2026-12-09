@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc acba2842054bc1eda542e6329b0576317ca88ab8d3267a925608b9f5cf11790a # shrinks to blocks = [["setext", "=====", ""], ["plain paragraph", "second line of it", ""], ["- list item", "  continuation", "  > quote inside", ""], ["> quoted line", "lazy continuation", ""]], row_pick = Index(14189803133622732013), edit_pick = Index(6148914691236517206)
