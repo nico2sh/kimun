@@ -5687,6 +5687,7 @@ pub(crate) mod tests {
 /// own comment asks for; anything else is a reason the kind stays excluded.
 #[cfg(test)]
 mod widener_soak {
+    use super::oracle::assert_fresh_view;
     use super::tests::update_view;
     use super::*;
     use proptest::prelude::*;
@@ -5805,35 +5806,12 @@ mod widener_soak {
             view.note_damage(target..target + 1, 0);
             update_view(&mut view, &edited, (target, 0), (40, 20), 2, None);
 
-            // A full-parse fallback trivially agrees; only a *wrong splice* fails.
-            let fresh = ParsedBuffer::parse_lines(&edited);
-            prop_assert_eq!(
-                &view.parse_state.buf().kinds,
-                &fresh.kinds,
-                "kinds diverged (incremental={}) for {:?} -> row {} = {:?}",
-                view.last_parse_was_incremental(),
-                lines,
-                target,
-                edited[target]
-            );
-            prop_assert_eq!(
-                &view.parse_state.buf().lazy_depth,
-                &fresh.lazy_depth,
-                "lazy_depth diverged (incremental={})",
-                view.last_parse_was_incremental()
-            );
-            // A right splice can still change a row's quote depth, so the
-            // insets drawn from it must follow.
-            let mut fresh_view = EditorDisplay::new();
-            update_view(&mut fresh_view, &edited, (target, 0), (40, 20), 1, None);
-            prop_assert_eq!(
-                &view.gutter_insets,
-                &fresh_view.gutter_insets,
-                "insets diverged (incremental={}) for {:?} -> row {} = {:?}",
-                view.last_parse_was_incremental(),
-                lines,
-                target,
-                edited[target]
+            // A full-parse fallback trivially agrees; only a *wrong splice*
+            // or a cache it left stale fails. Proptest catches the panic and
+            // shrinks the case.
+            assert_fresh_view(
+                &view,
+                &format!("{lines:?} -> row {target} = {:?}", edited[target]),
             );
         }
     }

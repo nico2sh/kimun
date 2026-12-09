@@ -297,7 +297,7 @@ mod regressions {
     /// or an edit near a footnote definition whose label another
     /// definition also uses. The splice parses it without the other one.
     #[test]
-    #[ignore = "incremental parse: duplicate footnote label, waits for a decision"]
+    #[ignore = "known, documented incremental-parse limit: a repeated footnote label"]
     fn a_repeated_footnote_label_parses_as_a_full_parse_does() {
         let before = rows(&[
             "```",
