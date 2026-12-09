@@ -225,6 +225,12 @@ impl TableState {
         self.spans.is_empty()
     }
 
+    /// Whether the reveal is held, for the oracle that copies it.
+    #[cfg(test)]
+    pub(super) fn held_for_testing(&self) -> bool {
+        self.held
+    }
+
     /// The offset of each table, in order.
     #[cfg(test)]
     pub(super) fn offsets_for_testing(&self) -> Vec<usize> {

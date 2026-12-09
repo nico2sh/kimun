@@ -26,6 +26,8 @@ use crate::logic::editor::footnote::footnotes_from_parse;
 use crate::logic::editor::markdown::StampChange;
 use std::ops::Range;
 
+#[cfg(test)]
+mod oracle;
 mod tables;
 use tables::TableState;
 
