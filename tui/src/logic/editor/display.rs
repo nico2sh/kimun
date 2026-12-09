@@ -35,9 +35,7 @@ mod oracle;
 mod row_looks;
 mod tables;
 pub use row_looks::LookSnapshot;
-use row_looks::{
-    Candidates, LARGE_BUFFER_THRESHOLD, LookInputs, LookReport, RowLooks, Run, ViewKeep,
-};
+use row_looks::{Candidates, LARGE_BUFFER_THRESHOLD, LookInputs, LookReport, RowLooks, ViewKeep};
 use tables::TableState;
 
 /// Terminal cursor shape the editor requests while focused.
@@ -823,15 +821,9 @@ impl EditorDisplay {
             return;
         }
         self.looks.set_reserves_for_testing(dense);
-        if self.looks.pending().is_some() {
-            return;
-        }
-        let rows = self.looks.rows_with_stale_pads();
-        let text = self.text_snapshot.clone();
-        let generation = self.last_layout_generation;
-        if self.apply_rows(&text, rows, generation) && !self.detached {
-            self.viewport.follow_row(self.cursor_vrow);
-        }
+        let mut candidates = Candidates::default();
+        candidates.stale_pads();
+        self.refresh_and_apply_off_frame(candidates);
     }
 
     /// Name the rows that embed an **Inline image** and how tall each image
@@ -863,6 +855,16 @@ impl EditorDisplay {
         for row in self.looks.set_image_lines(dense) {
             candidates.row(row);
         }
+        // A row whose pads differ from its reserve lays out again too.
+        candidates.stale_pads();
+        self.refresh_and_apply_off_frame(candidates);
+    }
+
+    /// Refresh the looks of `candidates` outside an update, with the text
+    /// and the cursor of the last update, and lay out what the store
+    /// reports. Lays out nothing while a stub is installed: the background
+    /// job captured the looks, and its install compares them.
+    fn refresh_and_apply_off_frame(&mut self, candidates: Candidates) {
         let hidden = self.looks.hidden().cloned();
         let report = self.looks.refresh(
             &LookInputs {
@@ -875,64 +877,24 @@ impl EditorDisplay {
             },
             candidates,
         );
-        // Skipped while a stub is installed: the background job captured
-        // the looks, and its install lays out the rows whose pads differ.
-        if self.looks.pending().is_some() {
+        if self.looks.pending().is_some() || report == LookReport::Same {
             return;
         }
-        // The rows whose look changed lay out again, with every row whose
-        // pads differ from its reserve.
-        let mut changed: Vec<usize> = match report {
-            LookReport::Runs(runs) => runs.into_iter().flat_map(|run| run.rows).collect(),
-            LookReport::Same | LookReport::All => Vec::new(),
-        };
-        changed.extend(self.looks.rows_with_stale_pads());
-        changed.retain(|&row| row < rows);
         let text = self.text_snapshot.clone();
-        let generation = self.last_layout_generation;
-        if self.apply_rows(&text, changed, generation) && !self.detached {
-            self.viewport.follow_row(self.cursor_vrow);
-        }
-    }
-
-    /// Lay out `rows` again with the current looks, as runs with no change
-    /// in the line count. Returns whether any row was laid out.
-    fn apply_rows(
-        &mut self,
-        text: &crate::ropetext::Text,
-        mut rows: Vec<usize>,
-        generation: u64,
-    ) -> bool {
-        rows.sort_unstable();
-        rows.dedup();
-        let mut runs: Vec<Run> = Vec::new();
-        for row in rows {
-            match runs.last_mut() {
-                Some(last) if last.rows.end == row => last.rows.end = row + 1,
-                _ => runs.push(Run {
-                    rows: row..row + 1,
-                    delta: 0,
-                }),
-            }
-        }
-        let laid = !runs.is_empty();
-        let report = if laid {
-            LookReport::Runs(runs)
-        } else {
-            LookReport::Same
-        };
         self.looks.apply(
-            text,
+            &text,
             &report,
             self.last_layout_width,
-            generation,
+            self.last_layout_generation,
             ViewKeep {
                 viewport: &mut self.viewport,
                 cursor_vrow: &mut self.cursor_vrow,
                 cursor: self.cursor_snapshot,
             },
         );
-        laid
+        if !self.detached {
+            self.viewport.follow_row(self.cursor_vrow);
+        }
     }
 
     /// Whether `row` is an inline image's embed row drawn as nothing: it

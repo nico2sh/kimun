@@ -112,6 +112,9 @@ pub(super) struct RowLooks {
     layout: Layout,
     /// Set while a stub waits for a background layout.
     pending: Option<PendingLayout>,
+    /// How many snapshots `take_job` took. Tests only.
+    #[cfg(test)]
+    snapshots_taken: usize,
 }
 
 impl Default for RowLooks {
@@ -125,6 +128,8 @@ impl Default for RowLooks {
             no_wrap: Vec::new(),
             layout: Layout::compute(&Text::new(), 0, Metrics::default(), &[]),
             pending: None,
+            #[cfg(test)]
+            snapshots_taken: 0,
         }
     }
 }
@@ -151,6 +156,8 @@ pub(super) struct Candidates {
     all: bool,
     /// Lay out every row, whatever the compare finds.
     relayout_all: bool,
+    /// Report every row whose laid pad lines differ from its reserve.
+    stale_pads: bool,
     /// The edit, in the new numbering, and the change in the line count.
     edit: Option<(Range<usize>, isize)>,
     rows: Vec<usize>,
@@ -183,6 +190,12 @@ impl Candidates {
     }
 
     /// A width change or a new stub: every row lays out again.
+    /// Every row whose laid pad lines differ from its reserve: the reserves
+    /// changed outside a compare, or the layout lost a pad count.
+    pub fn stale_pads(&mut self) {
+        self.stale_pads = true;
+    }
+
     pub fn relayout_all(&mut self) {
         self.relayout_all = true;
     }
@@ -192,8 +205,8 @@ impl Candidates {
 /// in the line count that it carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Run {
-    pub rows: Range<usize>,
-    pub delta: isize,
+    rows: Range<usize>,
+    delta: isize,
 }
 
 /// The rows whose look changed.
@@ -297,6 +310,11 @@ impl RowLooks {
         text: &Text,
         width: usize,
     ) -> Option<super::PendingLayoutJob> {
+        // The owner asks on every frame: copy the looks only for a job that
+        // is due.
+        if !self.pending.as_ref().is_some_and(|p| p.looks.is_none()) {
+            return None;
+        }
         let snapshot = LookSnapshot {
             masks: self.masks.clone(),
             insets: self.insets.clone(),
@@ -304,7 +322,11 @@ impl RowLooks {
             hidden: self.hidden.clone(),
             no_wrap: self.no_wrap.clone(),
         };
-        let pending = self.pending.as_mut().filter(|p| p.looks.is_none())?;
+        #[cfg(test)]
+        {
+            self.snapshots_taken += 1;
+        }
+        let pending = self.pending.as_mut()?;
         pending.looks = Some(snapshot.clone());
         Some(super::PendingLayoutJob {
             generation: pending.generation,
@@ -352,6 +374,11 @@ impl RowLooks {
         true
     }
 
+    #[cfg(test)]
+    pub(super) fn snapshots_taken_for_testing(&self) -> usize {
+        self.snapshots_taken
+    }
+
     /// Put `layout` in place. Tests only.
     #[cfg(test)]
     pub(super) fn set_layout_for_testing(&mut self, layout: Layout) {
@@ -360,7 +387,7 @@ impl RowLooks {
 
     /// The rows whose laid pad lines differ from their reserve: a hidden
     /// row lays out no pads, whatever it reserves.
-    pub(super) fn rows_with_stale_pads(&self) -> Vec<usize> {
+    fn rows_with_stale_pads(&self) -> Vec<usize> {
         if self.reserves.is_empty() {
             return Vec::new();
         }
@@ -633,6 +660,15 @@ impl RowLooks {
         }
         if candidates.relayout_all {
             return LookReport::All;
+        }
+        if candidates.stale_pads {
+            changed.extend(
+                self.rows_with_stale_pads()
+                    .into_iter()
+                    .filter(|&row| row < rows),
+            );
+            changed.sort_unstable();
+            changed.dedup();
         }
         runs_of(&changed, candidates.edit)
     }
@@ -1229,5 +1265,43 @@ mod tests {
         ));
         assert_eq!(looks.layout().visual_lines(), &stub[..]);
         assert!(looks.pending().is_some());
+    }
+
+    #[test]
+    fn a_stale_pad_candidate_reports_the_rows_whose_pads_differ() {
+        let n = note(&["a", "b", "c", "d"]);
+        let (mut looks, _viewport, _vrow) = laid(&n, (0, 0), 10);
+        looks.set_reserves_for_testing(vec![0, 2, 0, 1]);
+        let mut candidates = Candidates::default();
+        candidates.stale_pads();
+        let report = looks.refresh(&inputs(&n, None, (0, 0)), candidates);
+        assert_eq!(
+            runs(report),
+            vec![
+                Run {
+                    rows: 1..2,
+                    delta: 0
+                },
+                Run {
+                    rows: 3..4,
+                    delta: 0
+                },
+            ]
+        );
+        // With no stale-pad candidate, the same reserves report nothing.
+        let report = looks.refresh(&inputs(&n, None, (0, 0)), Candidates::default());
+        assert_eq!(report, LookReport::Same);
+    }
+
+    #[test]
+    fn take_job_with_no_stub_takes_no_snapshot() {
+        let n = note(&["a", "b"]);
+        let (mut looks, _viewport, _vrow) = laid(&n, (0, 0), 10);
+        assert!(
+            looks.pending().is_none(),
+            "precondition: a small note has no stub"
+        );
+        assert!(looks.take_job(&n.text, 10).is_none());
+        assert_eq!(looks.snapshots_taken_for_testing(), 0);
     }
 }
