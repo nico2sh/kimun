@@ -326,7 +326,7 @@ mod regressions {
     /// item above a blank row, and the splice keeps the old lazy depth of
     /// that blank row.
     #[test]
-    #[ignore = "incremental parse: lazy depth below a new empty list item, waits for a decision"]
+    #[ignore = "known, documented incremental-parse limit: lazy depth below a new empty list item"]
     fn an_empty_list_item_left_by_a_delete_sets_the_lazy_depth_below() {
         after_one_edit(
             &["--", "", "[^1]: th:e note"],
