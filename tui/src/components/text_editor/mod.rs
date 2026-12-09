@@ -1175,12 +1175,10 @@ impl TextEditorComponent {
         }
     }
 
-    /// A pointer event inside the editor that has no [`PointerInput`]
-    /// (horizontal scroll), on the nvim engine: still an action, but the
-    /// terminal owns it.
-    fn ignored_nvim_pointer(&mut self) -> EventState {
-        self.interrupt_typing();
-        EventState::NotConsumed
+    /// End the table reveal hold that a press in a grid started: the next
+    /// frame reveals the table under the cursor (rule 13a).
+    pub fn release_table_hold(&mut self) {
+        self.session_mut().display.hold_table_reveal(false);
     }
 
     /// Drain what the editor has asked its host to do since the last call.
@@ -1204,6 +1202,12 @@ impl TextEditorComponent {
             && self.selection().is_none_or(|(start, end)| start == end)
         {
             self.nvim_requests.push(EditorRequest::ContextMenu);
+            return EventState::Consumed;
+        }
+        // The table reveal and the sideways grid scroll belong to kimün's
+        // display, as on the textarea engine. Off a grid, the wheel stays
+        // nvim's, as before.
+        if self.session_mut().display.table_pointer(pointer) {
             return EventState::Consumed;
         }
         EventState::NotConsumed
@@ -1296,6 +1300,22 @@ impl Component for TextEditorComponent {
             InputEvent::Mouse(m) if !matches!(m.kind, MouseEventKind::Down(_))
         ) {
             self.footnote_peek_press = None;
+        }
+        // A release ends the table hold wherever it lands, also outside the
+        // editor or over a footnote peek, and so does a key: a hold left on
+        // would keep a grid under the cursor (rule 13a). A release inside
+        // the editor ends it again in `table_pointer`, which nvim and the
+        // desktop app also use. The screen ends it for a release that never
+        // reaches this component.
+        if matches!(
+            event,
+            InputEvent::Key(_)
+                | InputEvent::Mouse(ratatui::crossterm::event::MouseEvent {
+                    kind: MouseEventKind::Up(_),
+                    ..
+                })
+        ) {
+            self.release_table_hold();
         }
         self.maybe_recover_from_dead_nvim();
         self.ensure_notifier(tx);
@@ -1425,19 +1445,13 @@ impl Component for TextEditorComponent {
                     let pointer = pointer_input(mouse, (self.rect.x, self.rect.y));
                     match self.backend.as_editor_mut() {
                         Some(ed) => {
-                            let handled = match pointer {
-                                Some(pointer) => ed.handle_pointer(&pointer, tx),
-                                None => ed.ignored_pointer(),
-                            };
+                            let handled = ed.handle_pointer(&pointer, tx);
                             // A wheel scroll that moved the view closes the
                             // popup, before the diff below.
                             self.drain_host_requests(tx);
                             event_state(handled)
                         }
-                        None => match pointer {
-                            Some(pointer) => self.handle_nvim_pointer(&pointer),
-                            None => self.ignored_nvim_pointer(),
-                        },
+                        None => self.handle_nvim_pointer(&pointer),
                     }
                 } else {
                     EventState::NotConsumed
@@ -4548,6 +4562,54 @@ cccccccc"
         editor
     }
 
+    /// Draw `editor` into a 30 by 6 pane, as a frame does.
+    fn draw_six_rows(editor: &mut TextEditorComponent) {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        let mut term = Terminal::new(TestBackend::new(30, 6)).unwrap();
+        term.draw(|f| editor.render(f, Rect::new(0, 0, 30, 6), &Theme::default(), true))
+            .unwrap();
+    }
+
+    /// A press in a grid holds the table reveal. A release outside the
+    /// editor, or a key, still lets it go (rule 13a).
+    #[test]
+    fn a_release_outside_or_a_key_ends_the_table_hold() {
+        use ratatui::crossterm::event::{
+            KeyCode, KeyEvent, MouseButton, MouseEvent, MouseEventKind,
+        };
+        let tx = dummy_tx();
+        let text = "intro\n\n| Name | Role |\n|---|---|\n| Ana | ed |\n\nafter";
+        let at = |kind, row| {
+            InputEvent::Mouse(MouseEvent {
+                kind,
+                column: 3,
+                row,
+                modifiers: KeyModifiers::NONE,
+            })
+        };
+        let revealed =
+            |editor: &TextEditorComponent| editor.session().display.revealed_table_for_testing();
+        // A release below the pane, over the status bar.
+        let mut editor = make_vim_editor();
+        editor.set_text(text.to_string());
+        draw_six_rows(&mut editor);
+        editor.handle_input(&at(MouseEventKind::Down(MouseButton::Left), 4), &tx);
+        draw_six_rows(&mut editor);
+        assert_eq!(revealed(&editor), None, "the press holds the grid");
+        editor.handle_input(&at(MouseEventKind::Up(MouseButton::Left), 20), &tx);
+        draw_six_rows(&mut editor);
+        assert_eq!(revealed(&editor), Some(2..5));
+        // A key after a press with no release at all.
+        let mut editor = make_vim_editor();
+        editor.set_text(text.to_string());
+        draw_six_rows(&mut editor);
+        editor.handle_input(&at(MouseEventKind::Down(MouseButton::Left), 4), &tx);
+        editor.handle_input(&InputEvent::Key(KeyEvent::from(KeyCode::Left)), &tx);
+        draw_six_rows(&mut editor);
+        assert_eq!(revealed(&editor), Some(2..5));
+    }
+
     /// A selectionless right-click asks the host for the context menu, once;
     /// with a selection it copies instead and asks for nothing.
     #[test]
@@ -4613,10 +4675,11 @@ cccccccc"
         }
     }
 
-    /// Pointer events with no `PointerInput` (horizontal scroll) inside the editor are still the editor's: they are consumed as
-    /// an action that changes nothing, and never open the context menu.
+    /// A sideways wheel inside the editor and off a table grid is still the
+    /// editor's: it is consumed as an action that changes nothing, and never
+    /// opens the context menu.
     #[test]
-    fn an_ignored_pointer_event_inside_is_consumed_and_changes_nothing() {
+    fn a_sideways_wheel_off_a_grid_is_consumed_and_changes_nothing() {
         use ratatui::crossterm::event::{MouseEvent, MouseEventKind};
         let tx = dummy_tx();
         let events = [

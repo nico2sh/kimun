@@ -4,14 +4,16 @@
 //! splice/parse-range machinery used by the incremental editor view.
 
 use super::detect::{detect_footnotes, detect_image_placeholders, detect_wikilinks};
+use super::table::{self, Align, TableRowRole, scan_row};
 use super::{
     Element, ElementKind, PARSER_OPTIONS, ParsedLine, leading_ws_byte_len, list_marker_len,
     tag_to_kind,
 };
 use crate::logic::editor::parse_incremental::LineConstructKind;
 use crate::logic::editor::text_coords::byte_col_to_char_col;
-use pulldown_cmark::{CodeBlockKind, Event, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
 use std::ops::Range;
+use std::sync::Arc;
 
 /// A text's rows, as owned strings.
 ///
@@ -81,6 +83,12 @@ impl ParsedBuffer {
     /// post-passes classify them. [`Self::parse`] is the door the editor uses —
     /// this is what it does once the rows exist.
     pub fn parse_lines(lines: &[String]) -> ParsedBuffer {
+        Self::parse_lines_with(lines, PARSER_OPTIONS)
+    }
+
+    /// [`Self::parse_lines`] with the pulldown-cmark `options` of the caller.
+    /// An Ask answer parses without tables, so its pipes stay text.
+    pub fn parse_lines_with(lines: &[String], options: Options) -> ParsedBuffer {
         // Build joined buffer and per-line byte-offset table.
         let total_bytes: usize =
             lines.iter().map(|l| l.len()).sum::<usize>() + lines.len().saturating_sub(1);
@@ -218,10 +226,66 @@ impl ParsedBuffer {
         let mut code_block_depth = 0u32;
         let mut code_block_start: Option<usize> = None;
 
-        let parser = Parser::new_ext(&joined, PARSER_OPTIONS);
+        // Tables. `containers` counts the open list items and blockquotes,
+        // so a table inside one is nested (rule 3). `table_marks` notes
+        // each table row with the char column where pulldown starts it.
+        // `table_cells` holds pulldown's cell ranges, whose text follows
+        // the Text events: every other char of a table row draws as text.
+        let mut containers = 0u32;
+        let mut tables: Vec<(Arc<[Align]>, bool)> = Vec::new();
+        let mut table_marks: Vec<TableMark> = Vec::new();
+        let mut table_cells: Vec<Vec<Range<usize>>> = vec![Vec::new(); lines.len()];
+
+        let parser = Parser::new_ext(&joined, options);
         for (event, range) in parser.into_offset_iter() {
             let (sr, sc) = byte_to_row_col(range.start, lines, &line_starts);
             let (er, ec) = byte_to_row_col(range.end, lines, &line_starts);
+
+            match &event {
+                Event::Start(Tag::Item | Tag::BlockQuote(_)) => containers += 1,
+                Event::End(TagEnd::Item | TagEnd::BlockQuote(_)) => {
+                    containers = containers.saturating_sub(1);
+                }
+                Event::Start(Tag::Table(align)) => tables.push((
+                    align.iter().copied().map(Align::from_pulldown).collect(),
+                    containers > 0,
+                )),
+                Event::End(TagEnd::Table) => {
+                    tables.pop();
+                }
+                Event::Start(Tag::TableHead) if sr < lines.len() => {
+                    if let Some((align, nested)) = tables.last() {
+                        let mark = |row, role| TableMark {
+                            row,
+                            start: sc,
+                            role,
+                            nested: *nested,
+                            align: align.clone(),
+                        };
+                        table_marks.push(mark(sr, TableRowRole::Header));
+                        // The delimiter row emits no event. It is always the
+                        // row right after the header.
+                        if sr + 1 < lines.len() {
+                            table_marks.push(mark(sr + 1, TableRowRole::Delimiter));
+                        }
+                    }
+                }
+                Event::Start(Tag::TableRow) if sr < lines.len() => {
+                    if let Some((align, nested)) = tables.last() {
+                        table_marks.push(TableMark {
+                            row: sr,
+                            start: sc,
+                            role: TableRowRole::Body,
+                            nested: *nested,
+                            align: align.clone(),
+                        });
+                    }
+                }
+                Event::Start(Tag::TableCell) if sr == er && sr < lines.len() => {
+                    table_cells[sr].push(sc..ec);
+                }
+                _ => {}
+            }
 
             // V2 lazy_delta tracking — only constructs that
             // lazy-extend across blank rows per CommonMark §4.4 / §4.6
@@ -409,13 +473,13 @@ impl ParsedBuffer {
                 // to walk past it on every nearby edit. Leave kind as-is.
                 Event::InlineHtml(_) => {}
                 Event::End(TagEnd::Item) => {}
-                Event::Code(ref code_text) if sr == er && sr < lines.len() => {
-                    // Inline code — always single-line in practice.
-                    let code_len = code_text.chars().count();
-                    let range_char_len = ec.saturating_sub(sc);
-                    let sigil_each = range_char_len.saturating_sub(code_len) / 2;
-                    let cs = sc + sigil_each;
-                    for vis in content_vis[sr].iter_mut().skip(cs).take(code_len) {
+                Event::Code(_) if sr == er && sr < lines.len() => {
+                    // Inline code — always single-line in practice. The
+                    // shown text comes from the source, not from the code
+                    // text: inside a table cell pulldown drops the
+                    // backslash of `\|`, so the code text can be shorter.
+                    let shown = code_span_text(&lines[sr], sc..ec);
+                    for vis in content_vis[sr].iter_mut().take(shown.end).skip(shown.start) {
                         *vis = true;
                     }
                     elements[sr].push(Element {
@@ -468,6 +532,16 @@ impl ParsedBuffer {
             }
         }
 
+        // A top-level table row is a `Table` row. A nested one keeps the
+        // kind of its container.
+        let mut table_mark_of: Vec<Option<usize>> = vec![None; lines.len()];
+        for (i, mark) in table_marks.iter().enumerate() {
+            table_mark_of[mark.row] = Some(i);
+            if !mark.nested {
+                kinds[mark.row] = LineConstructKind::Table;
+            }
+        }
+
         // Build a per-line flag: `true` = this line is inside a fenced/indented code block.
         // Lines whose byte range overlaps any code-block range are suppressed from label scan.
         let line_in_code_block: Vec<bool> = {
@@ -513,6 +587,11 @@ impl ParsedBuffer {
                         }
                     }
                 }
+            }
+
+            let table_mark = table_mark_of[row].map(|i| &table_marks[i]);
+            if let Some(mark) = table_mark {
+                show_table_text(line, mark.start, &table_cells[row], &mut cv);
             }
 
             let mut footnote_spans = Vec::new();
@@ -563,6 +642,24 @@ impl ParsedBuffer {
             // Re-sort so elem_vis / elem_index precomputation sees elements in line order.
             els.sort_by_key(|e| e.start_char);
 
+            // The table facts need the wikilinks, so a link alias stays in
+            // its cell (rule 1a).
+            let table_row = table_mark.map(|mark| {
+                let wikilinks: Vec<Range<usize>> = els
+                    .iter()
+                    .filter(|e| e.kind == ElementKind::WikiLink)
+                    .map(|e| e.start_char..e.end_char)
+                    .collect();
+                Box::new(scan_row(
+                    line,
+                    mark.start,
+                    &wikilinks,
+                    mark.role,
+                    mark.nested,
+                    mark.align.clone(),
+                ))
+            });
+
             // F6: use u16 for elem_index (supports up to 65535 elements per line)
             debug_assert!(
                 els.len() < u16::MAX as usize,
@@ -612,6 +709,8 @@ impl ParsedBuffer {
                 blockquote_depth,
                 footnote_numbers: Vec::new(),
                 footnote_spans,
+                table_row,
+                table_grid: None,
             });
         }
 
@@ -740,6 +839,8 @@ impl ParsedBuffer {
                 blockquote_depth: None,
                 footnote_numbers: Vec::new(),
                 footnote_spans: Vec::new(),
+                table_row: None,
+                table_grid: None,
             });
         }
         let kinds = vec![LineConstructKind::Plain; lines.len()];
@@ -940,6 +1041,66 @@ fn is_lazy_continuable_tag_end(tag_end: &TagEnd) -> bool {
         tag_end,
         TagEnd::List(_) | TagEnd::BlockQuote(_) | TagEnd::HtmlBlock
     )
+}
+
+/// The chars of the code span at `range` of `line` that draw as code text:
+/// between the backtick runs, without the one space that CommonMark strips
+/// from each side when both sides have one and the text is not all spaces.
+fn code_span_text(line: &str, range: Range<usize>) -> Range<usize> {
+    let chars: Vec<char> = line.chars().skip(range.start).take(range.len()).collect();
+    let open = chars.iter().take_while(|&&c| c == '`').count();
+    let close = chars[open..]
+        .iter()
+        .rev()
+        .take_while(|&&c| c == '`')
+        .count();
+    let (mut lo, mut hi) = (open, chars.len() - close);
+    let inner = &chars[lo..hi];
+    if inner.len() >= 2
+        && inner[0] == ' '
+        && inner[inner.len() - 1] == ' '
+        && inner.iter().any(|&c| c != ' ')
+    {
+        lo += 1;
+        hi -= 1;
+    }
+    range.start + lo..range.start + hi
+}
+
+/// A table row that the event walk found.
+struct TableMark {
+    row: usize,
+    /// The char column where pulldown starts the row.
+    start: usize,
+    role: TableRowRole,
+    nested: bool,
+    align: Arc<[Align]>,
+}
+
+/// Marks the chars of a table row as text from `start` to the last char
+/// that is not a space, outside the trimmed text of each cell pulldown
+/// parsed. So the pipes, the spaces around the cells, the delimiter row and
+/// the cells past the header count draw as text, as in a paragraph. Inside a
+/// parsed cell, the Text events decide, so emphasis stars stay hidden.
+fn show_table_text(line: &str, start: usize, cells: &[Range<usize>], content_vis: &mut [bool]) {
+    let chars: Vec<char> = line.chars().collect();
+    let Some(text) = table::trim(&chars, start..chars.len()) else {
+        return;
+    };
+    let trimmed: Vec<Range<usize>> = cells
+        .iter()
+        .filter_map(|c| table::trim(&chars, c.clone()))
+        .collect();
+    for (pos, vis) in content_vis
+        .iter_mut()
+        .enumerate()
+        .take(text.end)
+        .skip(start)
+    {
+        if !trimmed.iter().any(|c| c.contains(&pos)) {
+            *vis = true;
+        }
+    }
 }
 
 /// Convert a byte offset in the joined buffer to `(row, char_col)` within

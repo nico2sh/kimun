@@ -273,6 +273,94 @@ fn no_picks_draws_one_chunk_with_the_whole_note(cx: &mut TestAppContext) {
     assert!(rows >= 5, "{rows} rows");
 }
 
+/// A tag in a table row narrows to a chunk of the header and that row, drawn
+/// as a grid. The facet view has no cursor, so a click never reveals the
+/// table (rule 21).
+#[gpui_kit::test]
+fn a_table_chunk_draws_a_grid_and_never_reveals(cx: &mut TestAppContext) {
+    let text = "intro\n\n| Name | Note |\n|---|---|\n| Ana | x |\n| Bo | #b |\n";
+    let (view, cx, _events, _sub) = open(cx, text, vec![tag("b")]);
+    assert_eq!(
+        chunk_texts(&view, cx),
+        ["| Name | Note |\n|---|---|\n| Bo | #b |"]
+    );
+    let chunk = chunk(&view, 0, cx);
+    let grid = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            let painted = chunk.read(cx).painted.clone().expect("painted");
+            painted
+                .row_paint
+                .iter()
+                .take(3)
+                .map(|row| (!row.table_lines.is_empty(), row.text().contains('|')))
+                .collect::<Vec<_>>()
+        })
+    };
+    assert_eq!(grid(cx), [(true, false); 3], "three grid rows, no pipes");
+    let at = cell(&view, 0, 3, 2, cx);
+    press(cx, at, false);
+    assert_eq!(grid(cx), [(true, false); 3], "a click keeps the grid");
+}
+
+/// In a narrow column, a sideways scroll over a wide table chunk scrolls its
+/// grid, and so does Shift with the wheel (rule 17). A vertical swipe there,
+/// even one that drifts a little sideways, scrolls the column.
+#[gpui_kit::test]
+fn a_sideways_scroll_over_a_wide_table_chunk_scrolls_its_grid(cx: &mut TestAppContext) {
+    use gpui_kit::{Modifiers, ScrollDelta, ScrollEvent};
+    let wide = "a long header cell";
+    let mut text =
+        format!("| {wide} | {wide} | {wide} |\n|---|---|---|\n| x | y | z |\n| x | y | #b |\n");
+    for i in 0..30 {
+        text.push_str(&format!("\npara {i} #b\n"));
+    }
+    let (view, cx, _events, _sub) = open(cx, &text, vec![tag("b")]);
+    cx.simulate_resize(gpui_kit::size(px(260.), px(300.)));
+    for _ in 0..3 {
+        cx.update(|window, cx| window.render_frame(cx));
+        cx.run_until_parked();
+    }
+    let chunk = chunk(&view, 0, cx);
+    let first_row = |cx: &mut VisualTestContext| {
+        cx.update(|window, cx| {
+            window.render_frame(cx);
+            chunk.read(cx).painted.clone().expect("painted").row_paint[0].text()
+        })
+    };
+    let column =
+        |cx: &mut VisualTestContext| cx.update(|_, cx| f32::from(view.read(cx).scroll.offset().y));
+    let wheel = |cx: &mut VisualTestContext, dx: f32, dy: f32, modifiers: Modifiers| {
+        let position = cell(&view, 0, 3, 0, cx);
+        cx.simulate_event(ScrollEvent {
+            position,
+            delta: ScrollDelta::Pixels(point(px(dx), px(dy))),
+            modifiers,
+            ..Default::default()
+        });
+        cx.run_until_parked();
+    };
+    assert!(
+        !first_row(cx).starts_with('‹'),
+        "the grid starts unscrolled"
+    );
+    wheel(cx, -200.0, 0.0, Modifiers::none());
+    assert!(
+        first_row(cx).starts_with('‹'),
+        "a sideways scroll moves the grid"
+    );
+    wheel(cx, 0.0, 400.0, Modifiers::shift());
+    assert!(
+        !first_row(cx).starts_with('‹'),
+        "Shift with the wheel moves it back"
+    );
+    assert_eq!(column(cx), 0.0, "neither moved the column");
+    // A trackpad swipe down drifts a little sideways: still the column's.
+    wheel(cx, -3.0, -10.0, Modifiers::none());
+    assert!(column(cx) < 0.0, "a drifting swipe scrolls the column");
+    assert!(!first_row(cx).starts_with('‹'), "and leaves the grid");
+}
+
 /// In a group narrower than a paragraph the editor soft-wraps it: the chunk
 /// grows to every visual row, none cut off below its bounds.
 #[gpui_kit::test]

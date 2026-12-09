@@ -2,10 +2,10 @@
 //! [`EditorDisplay`] that turns its [`EditorDisplay::frame`] into ratatui
 //! cells and drives the terminal cursor.
 
-use super::markdown_style::{mask_to_modifier, role_style};
+use super::markdown_style::{mask_to_modifier, role_style, to_style};
 use crate::logic::editor::display::{CursorShape, EditorDisplay};
 use crate::logic::editor::frame::EditorFrame;
-use crate::logic::editor::markdown::runs::Run;
+use crate::logic::editor::markdown::{self, runs::Run, style::ThemeSlot};
 use crate::logic::editor::overlay::OverlayKind;
 use crate::logic::editor::snapshot::EditorSnapshot;
 use crate::settings::themes::Theme;
@@ -17,44 +17,13 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::Paragraph;
 use std::ops::{Deref, DerefMut};
 
-/// How `kind` restyles the cells it covers.
+/// How `kind` restyles the cells it covers: its look from the shared table,
+/// laid over the style so far.
 ///
-/// The one place presentation for overlays lives: producers carry a kind,
-/// never a `Style`, so a find bar cannot hold an opinion about colour that
-/// has to be kept in sync with anything.
+/// Producers carry a kind, never a `Style`, so a find bar cannot hold an
+/// opinion about colour that has to be kept in sync with anything.
 fn overlay_style(kind: OverlayKind, theme: &Theme, style: Style) -> Style {
-    use ratatui::style::Modifier;
-    match kind {
-        OverlayKind::BrokenFootnote => style.fg(theme.red.to_ratatui()),
-        OverlayKind::TaskBox => style.fg(theme.accent.to_ratatui()),
-        OverlayKind::TaskDone => style.add_modifier(Modifier::DIM | Modifier::CROSSED_OUT),
-        OverlayKind::Needle | OverlayKind::Match => style
-            .fg(theme.color_search_match.to_ratatui())
-            .add_modifier(Modifier::BOLD),
-        OverlayKind::Selection | OverlayKind::CurrentMatch => {
-            style.bg(theme.selection_bg.to_ratatui())
-        }
-        OverlayKind::Preview => style.bg(theme.color_replace_preview.to_ratatui()),
-        // A foreground override, not a modifier: BOLD is a no-op on text
-        // that is already bold, which once left the current match
-        // indistinguishable from the rest.
-        OverlayKind::PreviewCurrent => style
-            .bg(theme.color_replace_preview.to_ratatui())
-            .fg(cursor_fg(theme))
-            .add_modifier(Modifier::BOLD),
-        // Marks clickable cells for a pointer host; a terminal has no pointer
-        // shape to change, and the role already styles the link.
-        OverlayKind::FollowTarget => style,
-    }
-}
-
-/// The `cursor` role, substituting a chromatic colour when the theme defers to
-/// the terminal — `Reset` foreground on `Reset` body text marks nothing.
-fn cursor_fg(theme: &Theme) -> ratatui::style::Color {
-    match theme.cursor {
-        crate::settings::themes::ThemeColor::Reset => theme.fg_bright.to_ratatui(),
-        _ => theme.cursor.to_ratatui(),
-    }
+    style.patch(to_style(markdown::style::overlay_style(kind), theme))
 }
 
 /// The style a [`Run`] paints with: role + emphasis, then the code-box
@@ -62,7 +31,7 @@ fn cursor_fg(theme: &Theme) -> ratatui::style::Color {
 fn run_style(run: &Run, theme: &Theme) -> Style {
     let mut s = role_style(run.role, theme).add_modifier(mask_to_modifier(run.mods));
     if run.code_box {
-        s = s.bg(theme.code_bg.to_ratatui());
+        s = s.bg(ThemeSlot::CodeBg.color(theme).to_ratatui());
     }
     for kind in run.overlays.iter() {
         s = overlay_style(kind, theme, s);
@@ -246,6 +215,57 @@ mod tests {
     }
 
     #[test]
+    fn a_small_grid_renders() {
+        use crate::logic::editor::markdown::runs::Role;
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        use ratatui::style::Modifier;
+        let lines: Vec<String> = [
+            "intro",
+            "",
+            "| Name | Role |",
+            "|------|:----:|",
+            "| Ana | ed |",
+            "| Bo |",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let theme = Theme::default();
+        let mut v = make_view_for_lines(&lines, (0, 0), 30);
+        let mut terminal = Terminal::new(TestBackend::new(30, 8)).unwrap();
+        terminal
+            .draw(|f| v.render(f, f.area(), &theme, true, None))
+            .unwrap();
+        let buf = terminal.backend().buffer().clone();
+        let row =
+            |y: u16| -> String { (0..15).map(|x| buf[(x, y)].symbol().to_string()).collect() };
+        assert_eq!(
+            (2..6).map(row).collect::<Vec<_>>(),
+            [
+                "│ Name │ Role │",
+                "├──────┼──────┤",
+                "│ Ana  │  ed  │",
+                "│ Bo   │      │"
+            ]
+        );
+        let line = role_style(Role::TableLine, &theme);
+        assert_eq!(buf[(0, 2)].fg, line.fg.unwrap());
+        assert_eq!(buf[(3, 3)].fg, line.fg.unwrap());
+        let header = role_style(Role::TableHeader, &theme);
+        assert_eq!(buf[(2, 2)].fg, header.fg.unwrap());
+        assert!(buf[(2, 2)].modifier.contains(Modifier::BOLD));
+        assert_eq!(
+            header.fg,
+            role_style(
+                Role::Element(crate::logic::editor::markdown::ElementKind::Bold),
+                &theme
+            )
+            .fg
+        );
+    }
+
+    #[test]
     fn frame_rows_match_what_render_paints() {
         use ratatui::Terminal;
         use ratatui::backend::TestBackend;
@@ -319,6 +339,33 @@ mod tests {
         assert_eq!(
             run_style(&run, &theme).bg,
             Some(theme.color_replace_preview.to_ratatui())
+        );
+    }
+
+    #[test]
+    fn preview_current_lays_its_look_over_the_run() {
+        // The cursor fg and the preview bg replace the role's colors, and
+        // BOLD adds to the role's own modifier.
+        let theme = Theme {
+            fg_secondary: crate::settings::themes::ThemeColor::Rgb(90, 90, 90),
+            color_replace_preview: crate::settings::themes::ThemeColor::Rgb(40, 80, 40),
+            cursor: crate::settings::themes::ThemeColor::Rgb(250, 120, 0),
+            ..Theme::default()
+        };
+        let mut run = Run::new(
+            "x",
+            crate::logic::editor::markdown::runs::Role::Element(
+                crate::logic::editor::markdown::ElementKind::Italic,
+            ),
+            0,
+        );
+        run.overlays.insert(OverlayKind::PreviewCurrent);
+        assert_eq!(
+            run_style(&run, &theme),
+            Style::default()
+                .fg(ratatui::style::Color::Rgb(250, 120, 0))
+                .bg(ratatui::style::Color::Rgb(40, 80, 40))
+                .add_modifier(ratatui::style::Modifier::ITALIC | ratatui::style::Modifier::BOLD)
         );
     }
 

@@ -13,9 +13,10 @@
 //!   the same treatment.
 
 use gpui_kit::Rgba;
+use kimun_notes::logic::editor::markdown::ElementKind;
 use kimun_notes::logic::editor::markdown::runs::{Role, Run};
-use kimun_notes::logic::editor::markdown::{ElementKind, MOD_BOLD, MOD_ITALIC, MOD_STRIKE};
-use kimun_notes::logic::editor::overlay::OverlayKind;
+use kimun_notes::logic::editor::markdown::style::{self, App, MarkStyle, ThemeSlot};
+use kimun_notes::logic::editor::markdown::{MOD_BOLD, MOD_ITALIC, MOD_STRIKE};
 use kimun_notes::settings::themes::{Theme, ThemeColor};
 
 /// What a `ThemeColor::Reset` resolves against.
@@ -148,10 +149,7 @@ pub fn selection_background(theme: &Theme) -> Rgba {
 /// The caret. `Reset` (terminal default) falls back to the bright text colour,
 /// as the TUI does for its preview-current highlight.
 pub fn caret(theme: &Theme) -> Rgba {
-    match theme.cursor {
-        ThemeColor::Reset => to_gpui(&theme.fg_bright, Token::Foreground, theme),
-        ref c => to_gpui(c, Token::Foreground, theme),
-    }
+    fg_of(ThemeSlot::CursorFg.color(theme), theme)
 }
 
 /// The vim mode label in the mode line: the colour the TUI footer gives the
@@ -581,7 +579,10 @@ pub fn accent(theme: &Theme) -> Rgba {
 /// A link drawn outside the editor (a wikilink in a property value): the
 /// colour the editor gives a `[[wikilink]]`.
 pub fn link(theme: &Theme) -> Rgba {
-    role_style(Role::Element(ElementKind::WikiLink), theme).fg
+    let wikilink = style::role_style(Role::Element(ElementKind::WikiLink), App::Desktop);
+    wikilink
+        .fg
+        .map_or_else(|| foreground(theme), |slot| slot_fg(slot, theme))
 }
 
 /// A folder's glyph and name: the TUI's directory colour.
@@ -608,8 +609,8 @@ pub fn tag(theme: &Theme) -> Rgba {
 // ---- Edit surface: Role -> style --------------------------------------------
 
 /// How one run of the **Editor frame** paints: the GPUI counterpart of the
-/// TUI's ratatui `Style` (`tui/src/components/text_editor/markdown_style.rs`
-/// `role_style` + `view.rs` `run_style`), whose semantics it mirrors.
+/// TUI's ratatui `Style`. Both read the shared Markdown style table
+/// (`kimun_notes::logic::editor::markdown::style`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CellStyle {
     pub fg: Rgba,
@@ -636,129 +637,71 @@ fn bg_of(c: &ThemeColor, theme: &Theme) -> Option<Rgba> {
     }
 }
 
-/// The style a [`Role`] paints with (mirror of the TUI's `role_style`).
 /// The color of a markdown sigil (`Role::Sigil`). The footnote peek heading
 /// draws in it too.
 pub(crate) fn sigil_color(theme: &Theme) -> Rgba {
     fg_of(&theme.gray, theme)
 }
 
-fn role_style(role: Role, theme: &Theme) -> CellStyle {
-    let mut s = CellStyle {
-        fg: foreground(theme),
-        bg: None,
-        bold: false,
-        italic: false,
-        underline: false,
-        strike: false,
-    };
-    match role {
-        Role::Plain | Role::CodeText | Role::CodeBoxPad => {}
-        Role::Sigil | Role::Revealed | Role::Rule | Role::ElementSigil(_) => {
-            s.fg = sigil_color(theme);
-        }
-        Role::BlockquoteBar => s.fg = fg_of(&theme.blockquote_bar, theme),
-        Role::FrontmatterTitle | Role::FrontmatterText => {
-            s.fg = fg_of(&theme.fg_secondary, theme);
-        }
-        Role::Element(kind) => match kind {
-            // Weight only: the GUI has a real bold face, so no colour cue
-            // (the TUI needs one; a terminal cell can't always embolden).
-            ElementKind::Bold => s.bold = true,
-            ElementKind::Italic => {
-                s.fg = fg_of(&theme.fg_secondary, theme);
-                s.italic = true;
-            }
-            ElementKind::Strikethrough => {
-                s.fg = fg_of(&theme.fg_secondary, theme);
-                s.strike = true;
-            }
-            ElementKind::InlineCode => {
-                s.fg = fg_of(theme.code_color(), theme);
-                s.bg = bg_of(&theme.bg_soft, theme);
-            }
-            ElementKind::Link => {
-                s.fg = fg_of(theme.link_color(), theme);
-                s.underline = true;
-            }
-            ElementKind::Image => {
-                s.fg = fg_of(theme.link_color(), theme);
-                s.italic = true;
-            }
-            ElementKind::HeadingH1 => {
-                s.fg = fg_of(theme.heading_color(), theme);
-                s.bold = true;
-            }
-            ElementKind::HeadingH2 => s.fg = fg_of(theme.heading_color(), theme),
-            ElementKind::HeadingH3 => {
-                s.fg = fg_of(&theme.yellow, theme);
-                s.bold = true;
-            }
-            ElementKind::Blockquote => s.fg = fg_of(&theme.fg_secondary, theme),
-            ElementKind::WikiLink => {
-                s.fg = fg_of(&theme.blue, theme);
-                s.underline = true;
-            }
-            ElementKind::Label => {
-                s.fg = fg_of(&theme.color_tag, theme);
-                s.bold = true;
-            }
-            // A footnote reads as a quiet label: link colour, no underline.
-            ElementKind::FootnoteMarker | ElementKind::FootnoteDefinition => {
-                s.fg = fg_of(theme.link_color(), theme);
-            }
-        },
+/// A shared foreground slot as a GPUI color. `Fg` and `Red` resolve
+/// through [`foreground`] and [`error`], so the editor text matches the
+/// rest of the window.
+fn slot_fg(slot: ThemeSlot, theme: &Theme) -> Rgba {
+    match slot {
+        ThemeSlot::Fg => foreground(theme),
+        ThemeSlot::Red => error(theme),
+        slot => fg_of(slot.color(theme), theme),
     }
-    s
 }
 
-/// The style a [`Run`] paints with: role + emphasis mask, then the code-box
-/// background, then each overlay in stacking order (mirror of the TUI's
-/// `run_style` / `overlay_style`).
-pub fn run_style(run: &Run, theme: &Theme) -> CellStyle {
-    let mut s = role_style(run.role, theme);
-    s.bold |= run.mods & MOD_BOLD != 0;
-    s.italic |= run.mods & MOD_ITALIC != 0;
-    s.strike |= run.mods & MOD_STRIKE != 0;
+/// A shared background slot as a GPUI color. `Reset` means no background
+/// of its own. The selection resolves through [`selection_background`], so
+/// it always stands apart from the page.
+fn slot_bg(slot: ThemeSlot, theme: &Theme) -> Option<Rgba> {
+    match slot {
+        ThemeSlot::SelectionBg => Some(selection_background(theme)),
+        slot => bg_of(slot.color(theme), theme),
+    }
+}
+
+/// The look of a run in shared terms: the role from the shared table, the
+/// emphasis mask, the code-box background, then each overlay in stacking
+/// order.
+fn run_mark(run: &Run) -> MarkStyle {
+    let mut m = style::role_style(run.role, App::Desktop).over(MarkStyle {
+        bold: run.mods & MOD_BOLD != 0,
+        italic: run.mods & MOD_ITALIC != 0,
+        strike: run.mods & MOD_STRIKE != 0,
+        ..MarkStyle::default()
+    });
     if run.code_box {
-        s.bg = bg_of(&theme.code_bg, theme);
+        m.bg = Some(ThemeSlot::CodeBg);
     }
-    let mut dim = false;
     for kind in run.overlays.iter() {
-        match kind {
-            OverlayKind::BrokenFootnote => s.fg = error(theme),
-            OverlayKind::TaskBox => s.fg = fg_of(&theme.accent, theme),
-            OverlayKind::TaskDone => {
-                dim = true;
-                s.strike = true;
-            }
-            OverlayKind::Needle | OverlayKind::Match => {
-                s.fg = fg_of(&theme.color_search_match, theme);
-                s.bold = true;
-            }
-            OverlayKind::Selection | OverlayKind::CurrentMatch => {
-                s.bg = Some(selection_background(theme));
-            }
-            OverlayKind::Preview => s.bg = bg_of(&theme.color_replace_preview, theme),
-            // Clickable cells, for the pointer (`RowPaint::targets`); no ink.
-            OverlayKind::FollowTarget => {}
-            OverlayKind::PreviewCurrent => {
-                // The match about to be replaced: inverse video in the search
-                // accent, so it stands apart from the other previewed matches
-                // (which share the preview background) at a glance.
-                let (bg, _) = base(theme);
-                s.bg = Some(fg_of(&theme.color_search_match, theme));
-                s.fg = rgba(bg);
-                s.bold = true;
-            }
-        }
+        m = m.over(style::overlay_style(kind));
     }
+    m
+}
+
+/// The style a [`Run`] paints with: the shared look adapted to the desktop
+/// app. A role with no foreground of its own paints in [`foreground`].
+pub fn run_style(run: &Run, theme: &Theme) -> CellStyle {
+    let m = run_mark(run);
+    let mut fg =
+        m.fg.map_or_else(|| foreground(theme), |slot| slot_fg(slot, theme));
     // A terminal's DIM applies to whatever foreground the cell ends with.
-    if dim {
+    if m.dim {
         let (bg, _) = base(theme);
-        s.fg = mix_rgba(s.fg, rgba(bg), DIM_MIX);
+        fg = mix_rgba(fg, rgba(bg), DIM_MIX);
     }
-    s
+    CellStyle {
+        fg,
+        bg: m.bg.and_then(|slot| slot_bg(slot, theme)),
+        bold: m.bold,
+        italic: m.italic,
+        underline: m.underline,
+        strike: m.strike,
+    }
 }
 
 /// `a` moved toward `b` by `t` (0 to 1), opaque: `b` at alpha `t` drawn
@@ -859,6 +802,7 @@ mod tests {
     }
 
     use super::*;
+    use kimun_notes::logic::editor::overlay::OverlayKind;
 
     /// Muted text reads at its target against the page in every built-in
     /// theme, with no theme file changed: 4.5:1, or the text's own
@@ -1382,24 +1326,40 @@ mod tests {
     }
 
     #[test]
-    fn roles_mirror_the_tui_table() {
-        let t = rgb_theme();
-        let sigil = run_style(&run(Role::Sigil, 0), &t);
-        assert_eq!(sigil.fg, rgba((100, 100, 100)));
+    fn the_adapter_keeps_the_desktop_look() {
+        let t = Theme {
+            red: ThemeColor::Rgb(220, 30, 30),
+            color_replace_preview: ThemeColor::Rgb(40, 80, 40),
+            cursor: ThemeColor::Rgb(250, 120, 0),
+            ..rgb_theme()
+        };
+        // Weight only: the desktop app has a real bold face (spec rule 24).
         let bold = run_style(&run(Role::Element(ElementKind::Bold), 0), &t);
         assert_eq!((bold.fg, bold.bold), (foreground(&t), true));
-        let h3 = run_style(&run(Role::Element(ElementKind::HeadingH3), 0), &t);
-        assert_eq!((h3.fg, h3.bold), (rgba((250, 250, 0)), true));
-        let link = run_style(&run(Role::Element(ElementKind::Link), 0), &t);
-        assert_eq!(link.fg, rgba((10, 20, 250)));
-        let wiki = run_style(&run(Role::Element(ElementKind::WikiLink), 0), &t);
-        assert_eq!(wiki.fg, fg_of(&t.blue, &t));
-        // Underlined like the TUI editor (user decision, M3 review).
-        assert!(link.underline && wiki.underline);
-        assert!(!(link.bold || link.strike || wiki.bold || wiki.strike));
-        // InlineCode's bg_soft is Reset here: no background of its own.
-        let code = run_style(&run(Role::Element(ElementKind::InlineCode), 0), &t);
-        assert_eq!(code.bg, None);
+        let sigil = run_style(&run(Role::Sigil, 0), &t);
+        assert_eq!(sigil.fg, rgba((100, 100, 100)));
+
+        let mut broken = run(Role::Plain, 0);
+        broken.overlays.insert(OverlayKind::BrokenFootnote);
+        assert_eq!(run_style(&broken, &t).fg, error(&t));
+
+        let mut done = run(Role::Plain, 0);
+        done.overlays.insert(OverlayKind::TaskDone);
+        let done = run_style(&done, &t);
+        assert_eq!(
+            done.fg,
+            mix_rgba(foreground(&t), rgba((0, 0, 0)), DIM_MIX),
+            "a done task mixes its text toward the page"
+        );
+        assert!(done.strike);
+
+        // The terminal app's look (spec rule 26).
+        let mut current = run(Role::Plain, 0);
+        current.overlays.insert(OverlayKind::PreviewCurrent);
+        let current = run_style(&current, &t);
+        assert_eq!(current.bg, Some(rgba((40, 80, 40))));
+        assert_eq!(current.fg, caret(&t));
+        assert!(current.bold);
     }
 
     #[test]

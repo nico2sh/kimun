@@ -4,12 +4,12 @@
 //! [`Run`]s: owned text tagged with a semantic [`Role`] and the emphasis
 //! mask. The plan decides what each char draws as, so the runs, the wrap
 //! mask and the column mappings agree (ADR 0076). Mapping a role to colours
-//! is the painter's job (the TUI's `role_style`), so this module knows
+//! is the painter's job (the shared table in `style`), so this module knows
 //! nothing about any theme or toolkit.
 
 use super::cell_plan::{Draw, Look, Placed, RowKind, RowPlan};
 use super::{
-    ElementKind, ParsedLine, VisualSlice, blockquote_gutter, cluster_display_width,
+    ElementKind, MOD_BOLD, ParsedLine, VisualSlice, blockquote_gutter, cluster_display_width,
     cluster_width_at, string_display_width,
 };
 use crate::logic::editor::overlay::{OverlayKind, OverlaySet};
@@ -44,6 +44,12 @@ pub enum Role {
     Element(ElementKind),
     /// The marker region of a heading (H1, H2 or H3).
     ElementSigil(ElementKind),
+    /// A line glyph of a table grid: a pipe or the delimiter rule.
+    TableLine,
+    /// Header cell text of a table with no element of its own.
+    TableHeader,
+    /// The mark at a cut edge of a table grid that scrolls sideways.
+    TableEdge,
 }
 
 impl Role {
@@ -145,11 +151,8 @@ pub fn render_runs(
             // source under the caret rather than as a live link.
             runs.push(Run::new(text, Role::Revealed, 0));
         } else {
-            // The emphasis mask of outer elements rides along so a Link /
-            // WikiLink nested in `**…**` / `*…*` keeps the bold/italic the
-            // innermost-element role alone would drop.
-            let role = Role::for_style(look.elem.map(|i| elements[i].kind), look.sigil);
-            runs.push(Run::new(text, role, look.mods));
+            let (role, mods) = drawn_role(look, elements);
+            runs.push(Run::new(text, role, mods));
         }
     };
     plan.for_each_placed(slice.start_col, end, |p| match p.draw {
@@ -162,7 +165,7 @@ pub fn render_runs(
             runs.push(Run::new(placeholder, Role::Element(ElementKind::Image), 0));
             seg_look = Look::default();
         }
-        Draw::Source | Draw::Glyph(_) => {
+        Draw::Source | Draw::Glyph(_) | Draw::Fill { .. } => {
             if p.look != seg_look {
                 flush(&mut seg, seg_look, &mut runs);
                 seg_look = p.look;
@@ -171,7 +174,74 @@ pub fn render_runs(
         }
     });
     flush(&mut seg, seg_look, &mut runs);
-    runs
+    match plan.grid_width() {
+        Some(total) => cut_grid(runs, plan.grid_offset(), total, available_width.into()),
+        None => runs,
+    }
+}
+
+/// The window of a grid row that fits the pane (rule 16). `runs` draw the
+/// whole row, `total` cells wide. `hidden` is how many cells of the row lie
+/// left of the pane edge. A muted `‹` marks a cut on the left and a muted
+/// `›` marks a cut on the right.
+fn cut_grid(runs: Vec<Run>, hidden: usize, total: usize, width: usize) -> Vec<Run> {
+    // Each mark takes one cell of the window. In a pane one cell wide with
+    // cuts on both sides, `›` wins.
+    let right = width > 0 && total > hidden + width;
+    let left = hidden > 0 && width > usize::from(right);
+    let (left, right) = (usize::from(left), usize::from(right));
+    let mut out = Vec::new();
+    if left == 1 {
+        out.push(Run::new("‹", Role::TableEdge, 0));
+    }
+    out.extend(cut_cells(runs, hidden + left..hidden + width - right));
+    if right == 1 {
+        out.push(Run::new("›", Role::TableEdge, 0));
+    }
+    out
+}
+
+/// The part of `runs` in the cells of `window`. A cluster that an edge of
+/// the window cuts draws as one space for each of its cells inside it.
+fn cut_cells(runs: Vec<Run>, window: std::ops::Range<usize>) -> Vec<Run> {
+    let mut out = Vec::new();
+    let mut cell = 0;
+    for run in runs {
+        let mut text = String::new();
+        for cluster in run.text.graphemes(true) {
+            let width = cluster_display_width(cluster);
+            let (start, end) = (cell, cell + width);
+            cell = end;
+            if start >= window.start && end <= window.end {
+                text.push_str(cluster);
+            } else {
+                let inside = end.min(window.end).saturating_sub(start.max(window.start));
+                text.extend(std::iter::repeat_n(' ', inside));
+            }
+        }
+        if !text.is_empty() {
+            out.push(Run { text, ..run });
+        }
+    }
+    out
+}
+
+/// The role and the emphasis mask of a drawn, unrevealed run with `look`.
+///
+/// The emphasis mask of outer elements rides along, so a Link or WikiLink
+/// nested in `**…**` or `*…*` keeps the bold or italic that the role of the
+/// innermost element alone drops. A table header cell is bold: its own role
+/// with no element, else the element's role with bold added.
+fn drawn_role(look: Look, elements: &[super::Element]) -> (Role, u8) {
+    if look.line {
+        return (Role::TableLine, 0);
+    }
+    let role = Role::for_style(look.elem.map(|i| elements[i].kind), look.sigil);
+    match role {
+        _ if !look.header || look.sigil => (role, look.mods),
+        Role::Plain => (Role::TableHeader, look.mods),
+        _ => (role, look.mods | MOD_BOLD),
+    }
 }
 
 /// Append what a drawn item shows: its glyph, its spaces for a tab, or its
@@ -179,6 +249,7 @@ pub fn render_runs(
 fn push_source(out: &mut String, p: &Placed) {
     match p.draw {
         Draw::Glyph(glyph) => out.push(glyph),
+        Draw::Fill { glyph } => out.extend(std::iter::repeat_n(glyph, p.width)),
         _ if p.text == "\t" => out.extend(std::iter::repeat_n(' ', p.width)),
         _ => out.push_str(p.text),
     }
@@ -409,6 +480,334 @@ mod tests {
     }
     fn joined(rs: &[Run]) -> String {
         rs.iter().map(|r| r.text.as_str()).collect()
+    }
+
+    /// The runs of each row of a parsed table, with the caret at
+    /// `caret` = (row, col) or off every row.
+    fn table_runs(lines: &[&str], caret: Option<(usize, usize)>) -> Vec<Vec<Run>> {
+        let owned: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
+        let buf = crate::logic::editor::markdown::ParsedBuffer::parse_lines(&owned);
+        (0..lines.len())
+            .map(|i| {
+                let cursor = caret.filter(|c| c.0 == i).map(|c| c.1);
+                render_runs(
+                    lines[i],
+                    lines[i],
+                    &buf.lines[i],
+                    VisualSlice::first(),
+                    cursor,
+                    80,
+                )
+            })
+            .collect()
+    }
+
+    fn roles(rs: &[Run]) -> Vec<(&str, Role, u8)> {
+        rs.iter()
+            .map(|r| (r.text.as_str(), r.role, r.mods))
+            .collect()
+    }
+
+    /// The runs of each row of a parsed table with a grid of `widths`
+    /// stamped on every row, with the caret off the table.
+    fn grid_runs(lines: &[&str], widths: &[usize]) -> Vec<Vec<Run>> {
+        scrolled_grid_runs(lines, widths, 0, 80)
+    }
+
+    /// [`grid_runs`] with the grid scrolled `offset` cells, in a pane
+    /// `width` cells wide.
+    fn scrolled_grid_runs(
+        lines: &[&str],
+        widths: &[usize],
+        offset: usize,
+        width: u16,
+    ) -> Vec<Vec<Run>> {
+        use crate::logic::editor::markdown::table::TableGrid;
+        let owned: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
+        let mut buf = crate::logic::editor::markdown::ParsedBuffer::parse_lines(&owned);
+        for line in &mut buf.lines {
+            line.set_table_grid(Some(TableGrid {
+                widths: widths.into(),
+                offset,
+            }));
+        }
+        (0..lines.len())
+            .map(|i| {
+                render_runs(
+                    lines[i],
+                    lines[i],
+                    &buf.lines[i],
+                    VisualSlice::first(),
+                    None,
+                    width,
+                )
+            })
+            .collect()
+    }
+
+    fn grid(lines: &[&str], widths: &[usize]) -> Vec<String> {
+        grid_runs(lines, widths)
+            .iter()
+            .map(|rs| joined(rs))
+            .collect()
+    }
+
+    fn scrolled(lines: &[&str], widths: &[usize], offset: usize, width: u16) -> Vec<String> {
+        scrolled_grid_runs(lines, widths, offset, width)
+            .iter()
+            .map(|rs| joined(rs))
+            .collect()
+    }
+
+    const WIDE: [&str; 2] = ["| Name | Role |", "|------|:----:|"];
+
+    #[test]
+    fn a_wide_grid_is_cut_with_a_right_mark() {
+        let rows = scrolled_grid_runs(&WIDE, &[4, 4], 0, 10);
+        assert_eq!(joined(&rows[0]), "│ Name │ ›");
+        assert_eq!(joined(&rows[1]), "├──────┼─›");
+        let last = rows[0].last().unwrap();
+        assert_eq!((last.text.as_str(), last.role), ("›", Role::TableEdge));
+    }
+
+    #[test]
+    fn a_scrolled_grid_shows_both_marks() {
+        let rows = scrolled_grid_runs(&WIDE, &[4, 4], 4, 8);
+        assert_eq!(joined(&rows[0]), "‹e │ Ro›");
+        let first = &rows[0][0];
+        assert_eq!((first.text.as_str(), first.role), ("‹", Role::TableEdge));
+        // A grid scrolled to its end has no right mark.
+        assert_eq!(scrolled(&WIDE, &[4, 4], 7, 8)[0], "‹ Role │");
+    }
+
+    #[test]
+    fn a_wide_char_cut_at_an_edge_draws_spaces() {
+        // The cut keeps each cell of a cut cluster as a space.
+        // `a日本b` draws `a` in cell 0, `日` in 1-2, `本` in 3-4, `b` in 5.
+        let cut = |window| joined(&cut_cells(vec![Run::new("a日本b", Role::Plain, 0)], window));
+        assert_eq!(cut(2..6), " 本b");
+        assert_eq!(cut(2..4), "  ");
+        assert_eq!(cut(0..2), "a ");
+        // In a row, the edge mark takes the cut half of `日`.
+        let lines = ["| 日本 | x |", "|---|---|"];
+        // `│ 日本 │ x │`: `日` draws in cells 2-3 and `本` in cells 4-5.
+        assert_eq!(scrolled(&lines, &[4, 1], 3, 6)[0], "‹本 │›");
+        // A mark on the first half of `日` leaves a space for the second.
+        assert_eq!(scrolled(&lines, &[4, 1], 2, 6)[0], "‹ 本 ›");
+        for row in scrolled(&lines, &[4, 1], 3, 6) {
+            assert_eq!(string_display_width(&row), 6, "{row}");
+        }
+    }
+
+    #[test]
+    fn a_two_cell_pane_shows_both_marks() {
+        assert_eq!(scrolled(&WIDE, &[4, 4], 1, 2)[0], "‹›");
+        assert_eq!(scrolled(&WIDE, &[4, 4], 1, 1)[0], "›");
+        assert_eq!(scrolled(&WIDE, &[4, 4], 0, 1)[0], "›");
+        assert_eq!(scrolled(&WIDE, &[4, 4], 1, 0)[0], "");
+    }
+
+    #[test]
+    fn a_grid_pads_cells_and_draws_lines() {
+        let rows = grid(
+            &[
+                "| Name | Role |",
+                "|------|:----:|",
+                "| Ana | ed |",
+                "| Bo |",
+            ],
+            &[4, 4],
+        );
+        assert_eq!(
+            rows,
+            [
+                "│ Name │ Role │",
+                "├──────┼──────┤",
+                "│ Ana  │  ed  │",
+                "│ Bo   │      │"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_grid_without_outer_pipes_gets_a_blank_cell_and_extra_columns() {
+        // A blank cell stands in for each missing outer pipe (rule 7a), so
+        // every row has the same width.
+        let rows = grid(&["a | bb", "--|--:", "cc | d | e"], &[2, 2, 1]);
+        assert_eq!(
+            rows,
+            ["  a  │ bb │    ", "─────┼────┼────", "  cc │  d │ e  "]
+        );
+        let rows = grid(&["| a | b", "|---|---|", "a | b |"], &[1, 1]);
+        assert_eq!(rows, ["│ a │ b  ", "├───┼───┤", "  a │ b │"]);
+        // The reverse: a trailing pipe over a delimiter row without one.
+        let rows = grid(&["x |  |", ":--|:--"], &[1, 0]);
+        assert_eq!(rows, ["  x │  │", "────┼───"]);
+    }
+
+    #[test]
+    fn a_delimiter_with_a_trailing_pipe_keeps_its_outer_line_past_missing_cells() {
+        let rows = grid(&["| a |", "|---|", "| b | c |"], &[1, 1]);
+        assert_eq!(rows, ["│ a │   │", "├───┼───┤", "│ b │ c │"]);
+    }
+
+    #[test]
+    fn an_alias_in_the_header_draws_one_more_rule_segment() {
+        // A known limit (spec amendment of 2026-12-08): GFM counts the alias
+        // pipe, the editor joins the link.
+        let rows = grid(&["| [[a|b]] | c |", "|---|---|---|"], &[3, 1]);
+        assert_eq!(rows, ["│ a|b │ c │", "├─────┼───┼──┤"]);
+    }
+
+    #[test]
+    fn grid_lines_are_table_line_runs_and_the_header_is_bold() {
+        let rows = grid_runs(&["| Name | Role |", "|------|:----:|"], &[4, 4]);
+        assert_eq!(
+            roles(&rows[0]),
+            vec![
+                ("│", Role::TableLine, 0),
+                (" ", Role::Plain, 0),
+                ("Name", Role::TableHeader, 0),
+                (" ", Role::Plain, 0),
+                ("│", Role::TableLine, 0),
+                (" ", Role::Plain, 0),
+                ("Role", Role::TableHeader, 0),
+                (" ", Role::Plain, 0),
+                ("│", Role::TableLine, 0),
+            ]
+        );
+        assert!(
+            rows[1].iter().all(|r| r.role == Role::TableLine),
+            "{:?}",
+            rows[1]
+        );
+    }
+
+    #[test]
+    fn a_tab_in_a_cell_is_one_space() {
+        assert_eq!(grid(&["| a\tb |", "|---|"], &[3]), ["│ a b │", "├─────┤"]);
+    }
+
+    #[test]
+    fn wide_chars_pad_by_width() {
+        let rows = grid(&["| 日本 | x |", "|---|---|", "| a | b |"], &[4, 1]);
+        assert_eq!(rows, ["│ 日本 │ x │", "├──────┼───┤", "│ a    │ b │"]);
+    }
+
+    #[test]
+    fn cell_widths_are_drawn_widths() {
+        let width = |cell: &str, numbers: &[(usize, usize)]| {
+            // A body row: a header cell with an alias pipe makes no table.
+            let lines = [
+                "| h |".to_string(),
+                "|---|".to_string(),
+                format!("| {cell} |"),
+            ];
+            let mut buf = crate::logic::editor::markdown::ParsedBuffer::parse_lines(&lines);
+            buf.lines[2].set_footnote_numbers(&lines[2], numbers);
+            let range = buf.lines[2].table_row().unwrap().cells[0].clone();
+            RowPlan::flat(&lines[2], &buf.lines[2]).cell_text_width(range)
+        };
+        assert_eq!(width("[docs](https://example.com)", &[]), 4);
+        // The editor draws a wikilink as its whole target text.
+        assert_eq!(width("[[a|b]]", &[]), 3);
+        assert_eq!(width("`abc`", &[]), 3);
+        assert_eq!(width("[^n]", &[(2, 1)]), 1);
+        assert_eq!(width("a\tb", &[]), 3);
+        assert_eq!(width("日本", &[]), 4);
+    }
+
+    #[test]
+    fn a_raw_table_mutes_its_pipes_and_bolds_its_header() {
+        let rows = table_runs(&["| Name | **Role** |", "|---|---|", "| a | b |"], None);
+        let bold = Role::Element(ElementKind::Bold);
+        assert_eq!(
+            roles(&rows[0]),
+            vec![
+                ("|", Role::Sigil, 0),
+                (" ", Role::Plain, 0),
+                ("Name", Role::TableHeader, 0),
+                (" ", Role::Plain, 0),
+                ("|", Role::Sigil, 0),
+                (" ", Role::Plain, 0),
+                ("Role", bold, MOD_BOLD),
+                (" ", Role::Plain, 0),
+                ("|", Role::Sigil, 0),
+            ]
+        );
+        assert_eq!(roles(&rows[1]), vec![("|---|---|", Role::Sigil, 0)]);
+        assert_eq!(
+            roles(&rows[2]),
+            vec![
+                ("|", Role::Sigil, 0),
+                (" a ", Role::Plain, 0),
+                ("|", Role::Sigil, 0),
+                (" b ", Role::Plain, 0),
+                ("|", Role::Sigil, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_table_in_a_quote_mutes_its_pipes() {
+        // Rule 14: muted pipes and a bold header, in a quote too.
+        let rows = table_runs(&["> | a | b |", "> |---|---|"], None);
+        let quote = Role::Element(ElementKind::Blockquote);
+        assert_eq!(
+            roles(&rows[0]),
+            vec![
+                ("│ ", Role::BlockquoteBar, 0),
+                ("|", Role::Sigil, 0),
+                (" ", quote, 0),
+                ("a", quote, MOD_BOLD),
+                (" ", quote, 0),
+                ("|", Role::Sigil, 0),
+                (" ", quote, 0),
+                ("b", quote, MOD_BOLD),
+                (" ", quote, 0),
+                ("|", Role::Sigil, 0),
+            ]
+        );
+        assert_eq!(
+            roles(&rows[1]),
+            vec![
+                ("│ ", Role::BlockquoteBar, 0),
+                ("|---|---|", Role::Sigil, 0)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_raw_table_header_inside_an_element_adds_bold() {
+        let rows = table_runs(&["| *it* | [l](u) |", "|---|---|"], None);
+        let italic = rows[0].iter().find(|r| r.text == "it").unwrap();
+        assert_eq!(italic.role, Role::Element(ElementKind::Italic));
+        assert_eq!(italic.mods, MOD_ITALIC | MOD_BOLD);
+        let link = rows[0].iter().find(|r| r.text == "l").unwrap();
+        assert_eq!(
+            (link.role, link.mods),
+            (Role::Element(ElementKind::Link), MOD_BOLD)
+        );
+    }
+
+    #[test]
+    fn a_raw_table_follows_reveal_inside_cells() {
+        // The caret inside `**Role**` reveals its stars (rule 11).
+        let rows = table_runs(&["| Name | **Role** |", "|---|---|"], Some((0, 11)));
+        assert_eq!(
+            roles(&rows[0]),
+            vec![
+                ("|", Role::Sigil, 0),
+                (" ", Role::Plain, 0),
+                ("Name", Role::TableHeader, 0),
+                (" ", Role::Plain, 0),
+                ("|", Role::Sigil, 0),
+                (" ", Role::Plain, 0),
+                ("**Role**", Role::Revealed, 0),
+                (" ", Role::Plain, 0),
+                ("|", Role::Sigil, 0),
+            ]
+        );
     }
 
     #[test]

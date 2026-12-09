@@ -97,6 +97,14 @@ Any other key closes the peek and then acts. This includes a screen shortcut, su
 
 To go back from a definition, follow its label. The cursor moves to the marker you came from, or to the first marker with that label.
 
+### Tables
+
+If the cursor is outside a table, the editor draws the table as a grid. The columns line up, and thin lines separate the cells. The header row is bold, in the accent color. If the cursor is in any row of the table, the whole table shows its text as you typed it, so you can edit it. The pipes stay muted and the header stays bold.
+
+A click in a grid moves the cursor there. The table shows its text when you release the mouse button. A table inside a list item or a blockquote never draws as a grid. It always shows its text. A table of more than 256 rows is slower to edit: each key reparses the whole note. In a long note, a key in such a table can draw one frame without Markdown styling.
+
+A table that is wider than the editor scrolls sideways. A `›` at the right edge or a `‹` at the left edge marks a cut side. An edit to the note, or closing it, scrolls each table back to its first column. To scroll a wide table, point at it and use the sideways wheel, or hold `Shift` and use the wheel. Some terminals send no sideways wheel events and no `Shift` with the wheel. In those terminals, move the cursor into the table to read all of its text.
+
 ## Properties
 
 Properties are facts about a note, such as `status` or `due`. Kimün stores them at the top of the file. Press `Ctrl+B n p`, or click `props` in the status bar, to see them. In the window you can add (`a`), edit (`e`), and delete (`d`) a property.

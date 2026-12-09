@@ -9,6 +9,7 @@
 //! walk without looks for the mask and the column mappings.
 
 use super::runs::LIST_BULLET;
+use super::table::{Align, TableGrid, TableRow, TableRowRole};
 use super::{ImagePlaceholder, ParsedLine, cluster_width_at};
 use unicode_segmentation::{Graphemes, UnicodeSegmentation};
 
@@ -22,6 +23,9 @@ pub(crate) enum RowKind {
     /// `---`, `***` or `___`: every char counts as drawn. `render_runs`
     /// draws the rule on the first visual line with the caret off the row.
     Rule,
+    /// A row of a top-level table with a grid stamp: its cells pad to the
+    /// column widths and its pipes draw as lines. The caret reveals nothing.
+    Grid,
 }
 
 /// What one placed item draws.
@@ -35,6 +39,9 @@ pub(crate) enum Draw<'a> {
     Glyph(char),
     /// An image placeholder, drawn before the image's first char.
     Placeholder(&'a str),
+    /// Cells that are no char of the note: the padding and the lines of a
+    /// table grid. `glyph` fills every cell of the item.
+    Fill { glyph: char },
 }
 
 /// The style key of a placed char. `render_runs` starts a new run when it changes.
@@ -45,6 +52,11 @@ pub(crate) struct Look {
     pub(crate) sigil: bool,
     pub(crate) revealed: bool,
     pub(crate) mods: u8,
+    /// Text inside a header cell of a table.
+    pub(crate) header: bool,
+    /// A line of a table grid: a pipe glyph, the delimiter rule or a cut
+    /// edge.
+    pub(crate) line: bool,
 }
 
 /// One grapheme cluster, or one placeholder, placed in a visual slice.
@@ -83,6 +95,173 @@ pub(crate) struct RowPlan<'a> {
     /// The list sigil end on its own, for the bullet.
     list_sigil_end: Option<usize>,
     reveals_whole: bool,
+    /// The table facts of a table row: its pipes draw muted, and so does a
+    /// delimiter row. A header cell draws bold.
+    table: Option<&'a TableRow>,
+    /// What each char and each fill of a grid row draws.
+    grid: Option<GridPlan>,
+}
+
+/// What one char of a grid row draws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GridChar {
+    /// A space around the cell text, or a char of a delimiter cell.
+    Hidden,
+    /// Cell text: drawn by the markdown rules.
+    Text,
+    /// A pipe, drawn as this line glyph.
+    Pipe(char),
+}
+
+/// Cells drawn before the char at `pos`, or at the row end when `pos` is
+/// the row length.
+#[derive(Debug, Clone, Copy)]
+struct GridFill {
+    pos: usize,
+    glyph: char,
+    width: usize,
+    /// The column a click on the fill lands on.
+    snap: usize,
+    line: bool,
+}
+
+/// The grid of one row: what each char draws, and the fills in order.
+struct GridPlan {
+    chars: Vec<GridChar>,
+    fills: Vec<GridFill>,
+    /// The cells the grid is scrolled to the left.
+    offset: usize,
+}
+
+impl GridPlan {
+    /// The grid of `table`, one row of a table stamped with `grid`. `flat`
+    /// is the same row planned with no grid and the caret off it, which
+    /// measures the cell text.
+    fn new(flat: &RowPlan, table: &TableRow, grid: &TableGrid) -> GridPlan {
+        let n = flat.line.chars().count();
+        let delim = table.role == TableRowRole::Delimiter;
+        let missing = grid.widths.len().saturating_sub(table.cells.len());
+        let mut chars = vec![GridChar::Hidden; n];
+        let last = table.pipes.len().saturating_sub(1);
+        for (i, &pipe) in table.pipes.iter().enumerate() {
+            let left_end = i == 0 && table.leading_pipe;
+            // With missing cells, the last separator is the outer line.
+            let right_end = i == last && table.trailing_pipe && missing == 0;
+            let glyph = line_glyph(delim, left_end, right_end);
+            if pipe < n {
+                chars[pipe] = GridChar::Pipe(glyph);
+            }
+        }
+        if !delim {
+            for cell in &table.cells {
+                for pos in cell.clone().take_while(|&p| p < n) {
+                    chars[pos] = GridChar::Text;
+                }
+            }
+        }
+        let pad = if delim { '─' } else { ' ' };
+        let fill = |pos, glyph, width, line| GridFill {
+            pos,
+            glyph,
+            width,
+            snap: pos,
+            line,
+        };
+        let mut fills = Vec::new();
+        // A row without an outer pipe gets a blank cell in its place (rule 7a).
+        if !table.leading_pipe {
+            fills.push(fill(0, pad, 1, delim));
+        }
+        for (i, cell) in table.cells.iter().enumerate() {
+            let w = grid.widths.get(i).copied().unwrap_or(0);
+            if delim || cell.is_empty() {
+                fills.push(fill(cell.start, pad, w + 2, delim));
+                continue;
+            }
+            let extra = w.saturating_sub(flat.cell_text_width(cell.clone()));
+            let (left, right) = match table.align.get(i).copied().unwrap_or(Align::Left) {
+                Align::Left => (0, extra),
+                Align::Right => (extra, 0),
+                Align::Center => (extra / 2, extra - extra / 2),
+            };
+            fills.push(fill(cell.start, ' ', 1 + left, false));
+            fills.push(fill(cell.end, ' ', right + 1, false));
+        }
+        // Missing cells draw at the row end. A trailing pipe stays the
+        // outer line: the new separator comes after the fill.
+        for k in 0..missing {
+            let w = grid.widths[table.cells.len() + k];
+            let right_end = table.trailing_pipe && k + 1 == missing;
+            let glyph = line_glyph(delim, false, right_end);
+            let (sep, cells) = (fill(n, glyph, 1, true), fill(n, pad, w + 2, delim));
+            if table.trailing_pipe {
+                fills.extend([cells, sep]);
+            } else {
+                fills.extend([sep, cells]);
+            }
+        }
+        // A row without a trailing pipe gets a blank cell at the right end
+        // (rule 7a), so every row of the grid has the same width.
+        if !table.trailing_pipe {
+            fills.push(fill(n, pad, 1, delim));
+        }
+        // A stable sort: the fills at one position keep the order above,
+        // so each separator stays next to its cells.
+        fills.sort_by_key(|f| f.pos);
+        GridPlan {
+            chars,
+            fills,
+            offset: grid.offset,
+        }
+    }
+}
+
+/// The glyph of a grid line where a pipe or a separator stands: `│` on a
+/// header or body row. On the delimiter row, `├` at the left end, `┤` at
+/// the right end and `┼` between, where the rule meets a column line.
+fn line_glyph(delim: bool, left_end: bool, right_end: bool) -> char {
+    match (delim, left_end, right_end) {
+        (false, _, _) => '│',
+        (true, true, _) => '├',
+        (true, false, true) => '┤',
+        (true, false, false) => '┼',
+    }
+}
+
+/// Whether a plan reads the grid stamp of its row.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stamp {
+    Read,
+    Ignore,
+}
+
+/// The walk of a row that is no table: it never reads the table facts.
+const PLAIN: u8 = 0;
+/// The walk of a table row that draws as text: its pipes draw muted.
+const TABLE: u8 = 1;
+/// The walk of a grid row: its chars and fills come from the grid plan.
+const GRID: u8 = 2;
+
+/// Run `$body` with `$m` a const walk mode for `$plan`: one branch per walk,
+/// so a row that is no table pays no grid or table check per char.
+macro_rules! by_mode {
+    ($plan:expr, $m:ident => $body:expr) => {
+        match $plan.mode() {
+            GRID => {
+                const $m: u8 = GRID;
+                $body
+            }
+            TABLE => {
+                const $m: u8 = TABLE;
+                $body
+            }
+            // `mode()` gives only the three modes: any other walks as plain.
+            _ => {
+                const $m: u8 = PLAIN;
+                $body
+            }
+        }
+    };
 }
 
 impl<'a> RowPlan<'a> {
@@ -94,8 +273,39 @@ impl<'a> RowPlan<'a> {
         caret: Option<usize>,
         force_raw: bool,
     ) -> Self {
+        Self::new_inner(line, parsed, caret, force_raw, Stamp::Read)
+    }
+
+    /// The plan of `line` with the caret off it and no grid: the row as a
+    /// raw table row draws. The display measures the cells of a table on
+    /// it with [`Self::cell_text_width`], one flat plan per row.
+    pub(crate) fn flat(line: &'a str, parsed: &'a ParsedLine) -> Self {
+        Self::new_inner(line, parsed, None, false, Stamp::Ignore)
+    }
+
+    /// [`Self::new`], with the grid stamp read or ignored.
+    fn new_inner(
+        line: &'a str,
+        parsed: &'a ParsedLine,
+        caret: Option<usize>,
+        force_raw: bool,
+        stamp: Stamp,
+    ) -> Self {
+        let table = parsed.table_row();
+        let stamp = parsed
+            .table_grid()
+            .filter(|_| stamp == Stamp::Read && !force_raw && table.is_some_and(|t| !t.nested));
+        // A grid row ignores the caret: the display reveals the whole table
+        // instead, so a caret on a grid row only happens during a drag.
+        let caret = if stamp.is_some() { None } else { caret };
+        // A table row comes before the rule check, so a delimiter row never
+        // draws as a horizontal rule.
         let kind = if force_raw {
             RowKind::Raw
+        } else if stamp.is_some() {
+            RowKind::Grid
+        } else if table.is_some() {
+            RowKind::Markdown
         } else if matches!(line.trim(), "---" | "***" | "___") {
             RowKind::Rule
         } else {
@@ -131,7 +341,12 @@ impl<'a> RowPlan<'a> {
             stamped: !parsed.footnote_numbers().is_empty(),
             list_sigil_end: parsed.list_sigil_end(),
             reveals_whole: false,
+            table,
+            grid: None,
         };
+        if let (Some(table), Some(stamp)) = (table, stamp) {
+            plan.grid = Some(GridPlan::new(&Self::flat(line, parsed), table, stamp));
+        }
         // A row the caret is on must never be invisible: when no char of it
         // draws, the whole row reveals instead.
         plan.reveals_whole = kind == RowKind::Markdown
@@ -151,6 +366,24 @@ impl<'a> RowPlan<'a> {
         self.reveals_whole
     }
 
+    /// The drawn width of the chars in `range` on a [`Self::flat`] plan. A
+    /// tab counts one cell, as a grid draws it.
+    pub(crate) fn cell_text_width(&self, range: std::ops::Range<usize>) -> usize {
+        debug_assert!(
+            self.caret.is_none() && self.grid.is_none() && self.kind != RowKind::Raw,
+            "cell_text_width measures on a flat plan"
+        );
+        by_mode!(self, M => self
+            .steps::<M>(range.start)
+            .take_while(|step| step.pos < range.end)
+            .map(|step| match step.kind {
+                StepKind::Hidden => 0,
+                _ if step.text == "\t" => 1,
+                _ => step.width,
+            })
+            .sum())
+    }
+
     /// The blockquote depth when the row draws the `│` gutter: the caret is off the row.
     pub(crate) fn gutter_depth(&self) -> Option<u8> {
         if self.caret.is_none() {
@@ -163,6 +396,16 @@ impl<'a> RowPlan<'a> {
     /// The wrap mask: per char of the row, whether it draws.
     pub(crate) fn visible(&self) -> Vec<bool> {
         let total = self.line.chars().count();
+        if let Some(grid) = &self.grid {
+            let (rule, parsed) = (self.draws, self.parsed);
+            return (0..total)
+                .map(|pos| match grid.chars[pos] {
+                    GridChar::Hidden => false,
+                    GridChar::Pipe(_) => true,
+                    GridChar::Text => rule.char_draws(parsed, pos),
+                })
+                .collect();
+        }
         if self.kind != RowKind::Markdown || self.reveals_whole {
             return vec![true; total];
         }
@@ -176,8 +419,10 @@ impl<'a> RowPlan<'a> {
     /// The tests read the plan through it. The renderer uses
     /// [`Self::for_each_placed`], which is faster per item.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(crate) fn placed(&self, start_col: usize) -> impl Iterator<Item = Placed<'a>> + '_ {
-        self.steps(start_col).map(|step| self.place(step))
+    pub(crate) fn placed(&self, start_col: usize) -> Box<dyn Iterator<Item = Placed<'a>> + '_> {
+        by_mode!(self, M => Box::new(
+            self.steps::<M>(start_col).map(|step| self.place::<M>(step))
+        ))
     }
 
     /// Call `f` with every cluster and placeholder from `start_col` up to
@@ -189,23 +434,53 @@ impl<'a> RowPlan<'a> {
         end: usize,
         mut f: impl FnMut(&Placed<'a>),
     ) {
-        for step in self.steps(start_col) {
-            if step.pos >= end {
-                break;
+        // A grid row's fills at the row end belong to the slice that ends there.
+        let row_end = match self.grid {
+            Some(_) if end >= self.line.chars().count() => end,
+            _ => usize::MAX,
+        };
+        by_mode!(self, M => {
+            for step in self.steps::<M>(start_col) {
+                if step.pos >= end
+                    && !(step.pos == row_end && matches!(step.kind, StepKind::Fill { .. }))
+                {
+                    break;
+                }
+                f(&self.place::<M>(step));
             }
-            f(&self.place(step));
-        }
+        })
     }
 
     /// The cell of logical column `col`, counted from `start_col`.
+    ///
+    /// On a scrolled grid row the cell counts from the left pane edge, and
+    /// a column left of the edge gets cell 0.
     pub(crate) fn cell_of(&self, start_col: usize, col: usize) -> usize {
         if self.one_cell_per_char(start_col) {
             return col;
         }
-        self.steps(start_col)
-            .take_while(|step| step.pos < col)
+        // A fill sits before the char at its position, so it counts.
+        let cell: usize = by_mode!(self, M => self
+            .steps::<M>(start_col)
+            .take_while(|step| {
+                step.pos < col || (step.pos == col && matches!(step.kind, StepKind::Fill { .. }))
+            })
             .map(|step| step.width)
-            .sum()
+            .sum());
+        cell.saturating_sub(self.grid_offset())
+    }
+
+    /// The cells a grid row is scrolled to the left, 0 on any other row.
+    pub(crate) fn grid_offset(&self) -> usize {
+        self.grid.as_ref().map_or(0, |g| g.offset)
+    }
+
+    /// The total cells of a grid row, scrolled or not. `None` on any other
+    /// row.
+    pub(crate) fn grid_width(&self) -> Option<usize> {
+        self.grid
+            .as_ref()
+            .map(|_| self.steps::<GRID>(0).map(|step| step.width).sum())
     }
 
     /// The logical column for `cell`, counted from `start_col`. An undrawn
@@ -215,27 +490,34 @@ impl<'a> RowPlan<'a> {
         if self.one_cell_per_char(start_col) {
             return cell;
         }
-        for step in self.steps(start_col) {
-            let hit = match step.kind {
-                StepKind::Hidden => false,
-                StepKind::Placeholder(_) => step.cell + step.width > cell,
-                StepKind::Raw | StepKind::Drawn { .. } => step.cell >= cell,
-            };
-            if hit {
-                return self.snap(&step);
+        // On a scrolled grid, `cell` counts from the left pane edge.
+        let cell = cell + self.grid_offset();
+        by_mode!(self, M => {
+            for step in self.steps::<M>(start_col) {
+                let hit = match step.kind {
+                    StepKind::Hidden => false,
+                    StepKind::Placeholder(_) | StepKind::Fill { .. } => {
+                        step.cell + step.width > cell
+                    }
+                    StepKind::Raw | StepKind::Drawn { .. } => step.cell >= cell,
+                };
+                if hit {
+                    return self.snap(&step);
+                }
             }
-        }
+        });
         self.line.chars().count()
     }
 
     /// The walk of the slice from `start_col`: whether each item draws, and
     /// its cells. [`Self::place`] adds what it draws and how it looks.
-    fn steps(&self, start_col: usize) -> Steps<'_, 'a> {
+    fn steps<const M: u8>(&self, start_col: usize) -> Steps<'_, 'a, M> {
         let start_byte = self
             .line
             .char_indices()
             .nth(start_col)
             .map_or(self.line.len(), |(b, _)| b);
+        let fills = self.grid.as_ref().map_or(&[][..], |g| &g.fills[..]);
         Steps {
             plan: self,
             conceals: self.conceals(start_col),
@@ -243,6 +525,19 @@ impl<'a> RowPlan<'a> {
             pos: start_col,
             cell: 0,
             pending: None,
+            fills,
+            next_fill: fills.partition_point(|f| f.pos < start_col),
+        }
+    }
+
+    /// The walk mode of the row: [`GRID`], [`TABLE`] or [`PLAIN`].
+    fn mode(&self) -> u8 {
+        if self.grid.is_some() {
+            GRID
+        } else if self.table.is_some() {
+            TABLE
+        } else {
+            PLAIN
         }
     }
 
@@ -258,7 +553,7 @@ impl<'a> RowPlan<'a> {
     /// draws it.
     fn conceals(&self, start_col: usize) -> bool {
         match self.kind {
-            RowKind::Markdown => true,
+            RowKind::Markdown | RowKind::Grid => true,
             RowKind::Raw => false,
             RowKind::Rule => start_col != 0,
         }
@@ -282,9 +577,28 @@ impl<'a> RowPlan<'a> {
 
     /// Decide one cluster of a slice: whether it draws, and its cells.
     #[inline]
-    fn step(&self, conceals: bool, pos: usize, text: &'a str, cell: usize) -> Step<'a> {
+    fn step<const M: u8>(
+        &self,
+        conceals: bool,
+        pos: usize,
+        text: &'a str,
+        cell: usize,
+    ) -> Step<'a> {
+        let grid_char = match &self.grid {
+            Some(grid) if M == GRID => Some(grid.chars[pos]),
+            _ => None,
+        };
         let kind = if !conceals {
             StepKind::Raw
+        } else if let Some(grid_char) = grid_char {
+            match grid_char {
+                GridChar::Hidden => StepKind::Hidden,
+                GridChar::Pipe(_) => StepKind::Drawn { revealed: false },
+                GridChar::Text if self.draws.char_draws(self.parsed, pos) => {
+                    StepKind::Drawn { revealed: false }
+                }
+                GridChar::Text => StepKind::Hidden,
+            }
         } else if self.reveals_whole || self.draws.char_draws(self.parsed, pos) {
             StepKind::Drawn {
                 revealed: self.reveals_whole || self.draws.in_expanded(pos),
@@ -294,6 +608,9 @@ impl<'a> RowPlan<'a> {
         };
         let width = match kind {
             StepKind::Hidden => 0,
+            // A tab in a grid cell draws as one space, so its width does not
+            // depend on the padding before it.
+            _ if grid_char.is_some() && text == "\t" => 1,
             _ => cluster_width_at(text, cell),
         };
         Step {
@@ -311,6 +628,7 @@ impl<'a> RowPlan<'a> {
     fn snap(&self, step: &Step<'a>) -> usize {
         match step.kind {
             StepKind::Placeholder(img) => img.start_char,
+            StepKind::Fill { snap, .. } => snap,
             StepKind::Drawn { revealed: false } if self.stamped => self
                 .parsed
                 .stamp_start_at_slot(step.pos)
@@ -321,7 +639,7 @@ impl<'a> RowPlan<'a> {
 
     /// What `step` draws and how it looks.
     #[inline]
-    fn place(&self, step: Step<'a>) -> Placed<'a> {
+    fn place<const M: u8>(&self, step: Step<'a>) -> Placed<'a> {
         let pos = step.pos;
         let snap = self.snap(&step);
         let placed = |draw: Draw<'a>, look: Look| Placed {
@@ -340,15 +658,60 @@ impl<'a> RowPlan<'a> {
             }
             // A hidden char draws nothing, so it has no look.
             StepKind::Hidden => return placed(Draw::Hidden, Look::default()),
+            StepKind::Fill { glyph, line, .. } => {
+                let look = Look {
+                    line,
+                    ..Look::default()
+                };
+                return placed(Draw::Fill { glyph }, look);
+            }
             StepKind::Drawn { revealed } => revealed,
         };
+        if M == GRID
+            && let Some(GridChar::Pipe(glyph)) = self.grid.as_ref().map(|g| g.chars[pos])
+        {
+            let look = Look {
+                line: true,
+                ..Look::default()
+            };
+            return placed(Draw::Glyph(glyph), look);
+        }
         let parsed = self.parsed;
-        let look = Look {
+        let mut look = Look {
             elem: parsed.elem_at(pos),
             sigil: !revealed && self.draws.in_sigil(pos) && !parsed.shows_content(pos),
             revealed,
             mods: parsed.modifiers_at(pos),
+            header: false,
+            line: false,
         };
+        if M != PLAIN
+            && let Some(table) = self.table
+        {
+            // Rules 11 and 14: the pipes and the delimiter row draw muted,
+            // also in a quote, so the quote element does not color them.
+            if M == TABLE
+                && !revealed
+                && (table.role == TableRowRole::Delimiter
+                    || table.pipes.binary_search(&pos).is_ok())
+            {
+                look.sigil = true;
+                look.elem = None;
+            }
+            look.header = table.role == TableRowRole::Header
+                && table
+                    .cells
+                    .binary_search_by(|cell| {
+                        if cell.end <= pos {
+                            std::cmp::Ordering::Less
+                        } else if cell.start > pos {
+                            std::cmp::Ordering::Greater
+                        } else {
+                            std::cmp::Ordering::Equal
+                        }
+                    })
+                    .is_ok();
+        }
         let bullet = look.sigil
             && self.list_sigil_end.is_some_and(|end| pos < end)
             && self.caret.is_none()
@@ -418,10 +781,16 @@ enum StepKind<'a> {
     Drawn { revealed: bool },
     /// An image placeholder, before the image's first cluster.
     Placeholder(&'a ImagePlaceholder),
+    /// A fill of a grid row, before the cluster at its position.
+    Fill {
+        glyph: char,
+        snap: usize,
+        line: bool,
+    },
 }
 
 /// The walk behind [`RowPlan::steps`].
-struct Steps<'p, 'a> {
+struct Steps<'p, 'a, const M: u8> {
     plan: &'p RowPlan<'a>,
     /// The result of [`RowPlan::conceals`] for the slice.
     conceals: bool,
@@ -431,13 +800,38 @@ struct Steps<'p, 'a> {
     cell: usize,
     /// A cluster held back while its image placeholder goes first.
     pending: Option<(usize, &'a str)>,
+    /// The fills of a grid row, in order. Empty on any other row.
+    fills: &'p [GridFill],
+    /// The next fill to emit.
+    next_fill: usize,
 }
 
-impl<'a> Iterator for Steps<'_, 'a> {
+impl<'a, const M: u8> Iterator for Steps<'_, 'a, M> {
     type Item = Step<'a>;
 
     #[inline]
     fn next(&mut self) -> Option<Step<'a>> {
+        // A fill goes before the cluster at its position, or at the row end.
+        if M == GRID
+            && self.pending.is_none()
+            && let Some(fill) = self.fills.get(self.next_fill)
+            && fill.pos <= self.pos
+        {
+            self.next_fill += 1;
+            let step = Step {
+                pos: fill.pos,
+                text: "",
+                cell: self.cell,
+                width: fill.width,
+                kind: StepKind::Fill {
+                    glyph: fill.glyph,
+                    snap: fill.snap,
+                    line: fill.line,
+                },
+            };
+            self.cell += fill.width;
+            return Some(step);
+        }
         let (pos, text) = match self.pending.take() {
             Some(held) => held,
             None => {
@@ -461,7 +855,7 @@ impl<'a> Iterator for Steps<'_, 'a> {
                 (pos, text)
             }
         };
-        let step = self.plan.step(self.conceals, pos, text, self.cell);
+        let step = self.plan.step::<M>(self.conceals, pos, text, self.cell);
         self.cell += step.width;
         Some(step)
     }
@@ -488,6 +882,7 @@ mod tests {
                 Draw::Source => out.push_str(p.text),
                 Draw::Glyph(c) => out.push(c),
                 Draw::Placeholder(s) => out.push_str(s),
+                Draw::Fill { glyph } => out.extend(std::iter::repeat_n(glyph, p.width)),
             }
         }
         out
@@ -497,6 +892,208 @@ mod tests {
         let mut parsed = ParsedLine::parse(line);
         parsed.set_footnote_numbers(line, numbers);
         parsed
+    }
+
+    /// A parsed table with a grid of `widths` stamped on every row.
+    fn grid_buf(lines: &[&str], widths: &[usize]) -> (Vec<String>, Vec<ParsedLine>) {
+        use crate::logic::editor::markdown::table::TableGrid;
+        let owned: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
+        let mut buf = crate::logic::editor::markdown::ParsedBuffer::parse_lines(&owned);
+        for line in &mut buf.lines {
+            line.set_table_grid(Some(TableGrid {
+                widths: widths.into(),
+                offset: 0,
+            }));
+        }
+        (owned, buf.lines)
+    }
+
+    /// The four walks agree on `plan`, a row with no wrap: the cells of the
+    /// placed items add up to the drawn width, each drawn char maps to its
+    /// cell and back, and every cell maps to the snap of the item on it.
+    fn walks_agree(plan: &RowPlan, len: usize) -> Result<(), TestCaseError> {
+        let placed: Vec<Placed> = plan.placed(0).collect();
+        let sum: usize = placed.iter().map(|p| p.width).sum();
+        prop_assert_eq!(sum, string_display_width(&drawn(plan, 0)));
+        prop_assert_eq!(plan.cell_of(0, len), sum);
+        for p in &placed {
+            if p.width == 0 {
+                continue;
+            }
+            if !matches!(p.draw, Draw::Fill { .. } | Draw::Placeholder(_)) {
+                prop_assert_eq!(plan.cell_of(0, p.pos), p.cell, "pos {}", p.pos);
+            }
+            for cell in p.cell..p.cell + p.width {
+                let expect = match p.draw {
+                    Draw::Fill { .. } | Draw::Placeholder(_) => p.snap,
+                    // A wide char's second cell belongs to the next item.
+                    _ if cell > p.cell => continue,
+                    _ => p.snap,
+                };
+                prop_assert_eq!(plan.col_at(0, cell), expect, "cell {}", cell);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn the_four_walks_agree_on_a_grid_row() {
+        let lines = [
+            "| Name | Role |",
+            "|------|:----:|",
+            "| Ana | ed |",
+            "| Bo |",
+        ];
+        let (owned, parsed) = grid_buf(&lines, &[4, 4]);
+        for (i, line) in owned.iter().enumerate() {
+            let plan = RowPlan::new(line, &parsed[i], None, false);
+            assert_eq!(plan.kind(), RowKind::Grid);
+            walks_agree(&plan, line.chars().count()).unwrap();
+            // Only the trimmed spaces and the delimiter cells hide.
+            let table = parsed[i].table_row().unwrap();
+            let expect: Vec<bool> = (0..line.chars().count())
+                .map(|pos| {
+                    table.pipes.contains(&pos)
+                        || (table.role != TableRowRole::Delimiter
+                            && table.cells.iter().any(|c| c.contains(&pos)))
+                })
+                .collect();
+            assert_eq!(plan.visible(), expect, "row {i}");
+        }
+        // `| Ana | ed |`: the pipes and the cell text draw.
+        let plan = RowPlan::new(&owned[2], &parsed[2], None, false);
+        let (t, f) = (true, false);
+        assert_eq!(plan.visible(), [t, f, t, t, t, f, t, f, t, t, f, t]);
+        // A click on the pad before `Ana` lands on `A`, and one on the pad
+        // after it lands on the column after `a`.
+        let plan = RowPlan::new(&owned[2], &parsed[2], None, false);
+        assert_eq!(plan.col_at(0, 1), 2);
+        assert_eq!(plan.col_at(0, 5), 5);
+        assert_eq!(plan.col_at(0, 6), 5);
+        assert_eq!(plan.cell_of(0, 2), 2);
+    }
+
+    #[test]
+    fn clicks_follow_the_offset() {
+        let (owned, mut parsed) = grid_buf(&["| Name | Role |", "|------|:----:|"], &[4, 4]);
+        let unscrolled = RowPlan::new(&owned[0], &parsed[0], None, false);
+        assert_eq!(unscrolled.grid_width(), Some(15));
+        let (unscrolled_col, unscrolled_cell) = (unscrolled.col_at(0, 5), unscrolled.cell_of(0, 9));
+        parsed[0].set_table_grid(Some(TableGrid {
+            widths: [4, 4].into(),
+            offset: 4,
+        }));
+        let plan = RowPlan::new(&owned[0], &parsed[0], None, false);
+        // Window cell 1 is grid cell 5, where `e` of `Name` draws.
+        assert_eq!(plan.col_at(0, 1), unscrolled_col);
+        assert_eq!(plan.col_at(0, 1), 5);
+        // `N` draws left of the window, so its cell is 0.
+        assert_eq!(plan.cell_of(0, 2), 0);
+        assert_eq!(plan.cell_of(0, 9), unscrolled_cell - 4);
+        assert_eq!(plan.grid_width(), Some(15));
+        let row = ParsedLine::parse("plain text");
+        assert_eq!(
+            RowPlan::new("plain text", &row, None, false).grid_width(),
+            None
+        );
+    }
+
+    #[test]
+    fn the_grid_width_of_a_row_is_the_width_of_its_grid() {
+        let rows = [
+            "| Name | Role |",
+            "|------|:----:|",
+            "| Ana | ed |",
+            "| Bo |",
+        ];
+        let (owned, parsed) = grid_buf(&rows, &[4, 4]);
+        for (i, line) in owned.iter().enumerate() {
+            let plan = RowPlan::new(line, &parsed[i], None, false);
+            let grid = parsed[i].table_grid().unwrap();
+            assert_eq!(
+                plan.grid_width(),
+                Some(super::super::table::grid_width(&grid.widths)),
+                "row {i}"
+            );
+        }
+        let (owned, parsed) = grid_buf(&["a | bb", "--|--:", "cc | d | e"], &[2, 2, 1]);
+        for (i, line) in owned.iter().enumerate() {
+            let plan = RowPlan::new(line, &parsed[i], None, false);
+            assert_eq!(plan.grid_width(), Some(15), "row {i}");
+        }
+    }
+
+    #[test]
+    fn a_grid_row_ignores_the_caret() {
+        let (owned, parsed) = grid_buf(
+            &["| **Name** | Role |", "|---|---|", "| Ana | ed |"],
+            &[4, 4],
+        );
+        for (i, line) in owned.iter().enumerate() {
+            let off = RowPlan::new(line, &parsed[i], None, false);
+            for caret in 0..=line.chars().count() {
+                let on = RowPlan::new(line, &parsed[i], Some(caret), false);
+                assert_eq!(drawn(&on, 0), drawn(&off, 0), "row {i} caret {caret}");
+            }
+        }
+    }
+
+    /// A generated table: a header, a delimiter row and body rows, each
+    /// cell a short run of text that may hold markup, a tab or a wide char.
+    fn table_case() -> impl Strategy<Value = Vec<String>> {
+        // Each row picks its own outer pipes, so a table can mix the forms.
+        let row = || {
+            let cell = proptest::string::string_regex("[a* `\\t日|]{0,5}").unwrap();
+            (
+                proptest::collection::vec(cell, 1..4),
+                any::<bool>(),
+                any::<bool>(),
+            )
+        };
+        let aligns = proptest::collection::vec(0..4usize, 4);
+        (
+            row(),
+            proptest::collection::vec(row(), 0..3),
+            aligns,
+            any::<(bool, bool)>(),
+        )
+            .prop_map(|(head, body, aligns, (d_lead, d_trail))| {
+                let join = |(cells, lead, trail): &(Vec<String>, bool, bool)| {
+                    let inner = cells
+                        .iter()
+                        .map(|c| c.replace('|', "\\|"))
+                        .collect::<Vec<_>>()
+                        .join(" | ");
+                    // With no outer pipe, the outer cell must not be blank.
+                    let lead = if *lead { "| " } else { "x" };
+                    let trail = if *trail { " |" } else { "y" };
+                    format!("{lead}{inner}{trail}")
+                };
+                let delim: Vec<&str> = (0..head.0.len())
+                    .map(|i| [":--", "---", ":-:", "--:"][aligns[i]])
+                    .collect();
+                let mut lines = vec![join(&head)];
+                lines.push(format!(
+                    "{}{}{}",
+                    if d_lead { "|" } else { "" },
+                    delim.join("|"),
+                    if d_trail { "|" } else { "" }
+                ));
+                lines.extend(body.iter().map(join));
+                lines
+            })
+    }
+
+    #[test]
+    fn a_delimiter_row_is_never_a_rule() {
+        let owned: Vec<String> = ["a | b", "---|---"].iter().map(|s| s.to_string()).collect();
+        let buf = crate::logic::editor::markdown::ParsedBuffer::parse_lines(&owned);
+        let plan = RowPlan::new(&owned[1], &buf.lines[1], None, false);
+        assert_eq!(plan.kind(), RowKind::Markdown);
+        assert!(
+            plan.placed(0)
+                .all(|p| p.look.sigil && p.draw == Draw::Source)
+        );
     }
 
     #[test]
@@ -905,6 +1502,74 @@ mod tests {
                     );
                 }
             }
+        }
+
+        #[test]
+        fn the_walks_agree_on_generated_grid_rows(lines in table_case()) {
+            let owned: Vec<String> = lines.clone();
+            let mut buf = crate::logic::editor::markdown::ParsedBuffer::parse_lines(&owned);
+            prop_assume!(buf.lines[0].table_row().is_some());
+            // The widths a display measures: the widest drawn cell text of
+            // each column over the header and the body rows.
+            let mut widths: Vec<usize> = Vec::new();
+            for (i, line) in owned.iter().enumerate() {
+                let Some(table) = buf.lines[i].table_row() else { continue };
+                if table.role == TableRowRole::Delimiter {
+                    continue;
+                }
+                let plan = RowPlan::flat(line, &buf.lines[i]);
+                for (col, cell) in table.cells.iter().enumerate() {
+                    let w = plan.cell_text_width(cell.clone());
+                    if widths.len() <= col {
+                        widths.push(0);
+                    }
+                    widths[col] = widths[col].max(w);
+                }
+            }
+            let widths: std::sync::Arc<[usize]> = widths.into();
+            for line in &mut buf.lines {
+                line.set_table_grid(Some(crate::logic::editor::markdown::table::TableGrid {
+                    widths: widths.clone(),
+                    offset: 0,
+                }));
+            }
+            let mut width_of_rows = Vec::new();
+            for (i, line) in owned.iter().enumerate() {
+                if buf.lines[i].table_row().is_none() {
+                    continue;
+                }
+                let plan = RowPlan::new(line, &buf.lines[i], None, false);
+                walks_agree(&plan, line.chars().count())?;
+                width_of_rows.push(plan.cell_of(0, line.chars().count()));
+            }
+            // A scrolled grid shifts every cell by the offset.
+            let offset = width_of_rows.first().copied().unwrap_or(0) / 2;
+            for (i, line) in owned.iter().enumerate() {
+                if buf.lines[i].table_row().is_none() {
+                    continue;
+                }
+                let unscrolled_walk: Vec<(usize, usize)> = {
+                    let plan = RowPlan::new(line, &buf.lines[i], None, false);
+                    let n = line.chars().count();
+                    (0..=n.max(width_of_rows[0]))
+                        .map(|k| (plan.cell_of(0, k.min(n)), plan.col_at(0, k)))
+                        .collect()
+                };
+                buf.lines[i].set_table_grid(Some(crate::logic::editor::markdown::table::TableGrid {
+                    widths: widths.clone(),
+                    offset,
+                }));
+                let plan = RowPlan::new(line, &buf.lines[i], None, false);
+                let n = line.chars().count();
+                for (col, &(cell, _)) in unscrolled_walk.iter().enumerate().take(n + 1) {
+                    prop_assert_eq!(plan.cell_of(0, col), cell.saturating_sub(offset));
+                }
+                for cell in 0..unscrolled_walk.len() - offset {
+                    prop_assert_eq!(plan.col_at(0, cell), unscrolled_walk[cell + offset].1);
+                }
+            }
+            // Every row of the grid has the same width.
+            prop_assert!(width_of_rows.windows(2).all(|w| w[0] == w[1]), "{:?} {:?}", width_of_rows, owned);
         }
 
         #[test]

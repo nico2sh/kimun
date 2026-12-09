@@ -212,6 +212,32 @@ fn a_drag_that_began_outside_the_editor_selects_nothing(cx: &mut TestAppContext)
     .unwrap();
 }
 
+/// A press on a grid row holds the table reveal. When the release is lost
+/// outside the window, the next move ends the drag and the hold, so the
+/// table reveals under the cursor (rule 13a).
+#[gpui_kit::test]
+fn a_lost_release_ends_the_table_hold(cx: &mut TestAppContext) {
+    let (handle, view) = open(
+        cx,
+        "intro\n\n| Name | Role |\n|---|---|\n| Ana | ed |\n\nafter",
+    );
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let grid = |window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+            window.render_frame(cx);
+            let painted = view.read(cx).painted.clone().expect("painted");
+            !painted.row_paint[2].table_lines.is_empty()
+        };
+        let at = cell_center(&view, 3, 4, cx);
+        window.pointer_down(at, MouseButton::Left, cx);
+        assert_eq!(view.read(cx).editor.cursor().0, 4);
+        assert!(grid(window, cx), "the press holds the grid");
+        window.pointer_move(at, None, cx);
+        assert!(!grid(window, cx), "the lost release ends the hold");
+    })
+    .unwrap();
+}
+
 #[gpui_kit::test]
 fn wheel_scrolls_the_view_not_the_cursor(cx: &mut TestAppContext) {
     let long = (0..200)
@@ -1743,8 +1769,9 @@ fn an_empty_replacement_marks_the_removal_point_and_nothing_after_it(cx: &mut Te
         let sel = theme::selection_background(&t);
         assert!(row.fills.iter().all(|f| f.color != sel), "{:?}", row.fills);
         // The removal point is the one cell after "Thr" (here the space),
-        // filled in the search-match colour (inverse video); nothing else is filled.
-        let preview = theme::fg_of(&t.color_search_match, &t);
+        // filled in the replace preview colour, the terminal app's look
+        // (spec rule 26); nothing else is filled.
+        let preview = theme::fg_of(&t.color_replace_preview, &t);
         let fills: Vec<_> = row
             .fills
             .iter()

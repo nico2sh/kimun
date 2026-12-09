@@ -8,11 +8,18 @@ pub(crate) mod detect;
 mod parsed_buffer;
 pub mod reveal;
 pub mod runs;
+pub mod style;
+pub(crate) mod table;
 pub(crate) use block_opener::opener_shape;
 pub use parsed_buffer::ParsedBuffer;
 
-/// Shared parser options used by all pulldown-cmark call sites in this module.
-pub(crate) const PARSER_OPTIONS: Options = Options::ENABLE_STRIKETHROUGH;
+/// Parser options of the editor parse: strikethrough and GFM tables.
+pub(crate) const PARSER_OPTIONS: Options =
+    Options::ENABLE_STRIKETHROUGH.union(Options::ENABLE_TABLES);
+
+/// Parser options of an Ask answer. Answers keep their raw pipes, because
+/// their renderer draws no table grid.
+pub(crate) const ASK_PARSER_OPTIONS: Options = Options::ENABLE_STRIKETHROUGH;
 
 /// Visual columns per tab stop, for everything that draws a tab: the renderer's
 /// expansion, the **code box** sizing via [`raw_display_width`], and nvim's own
@@ -218,6 +225,13 @@ pub struct ParsedLine {
     /// a definition, in start order. It follows the footnote elements, so
     /// the parse comparison, which counts the elements, covers it.
     footnote_spans: Vec<(FootnoteSpan, bool)>,
+    /// The table facts of this row, if it is a table row. Boxed, because
+    /// most rows are not.
+    table_row: Option<Box<table::TableRow>>,
+    /// The grid the display stamped on this table row
+    /// ([`Self::set_table_grid`]). A fresh parse has none, so the stamp is
+    /// never part of a parse comparison.
+    table_grid: Option<table::TableGrid>,
 }
 
 /// What [`ParsedLine::set_footnote_numbers`] changed.
@@ -478,6 +492,24 @@ impl ParsedLine {
             .map(|idx| self.first_content_char(idx))
     }
 
+    /// The table facts of this row, or `None` when it is no table row.
+    pub(crate) fn table_row(&self) -> Option<&table::TableRow> {
+        self.table_row.as_deref()
+    }
+
+    /// Stamp the grid of this table row, or clear it with `None`. Returns
+    /// whether the stamp changed.
+    pub(crate) fn set_table_grid(&mut self, grid: Option<table::TableGrid>) -> bool {
+        let changed = self.table_grid != grid;
+        self.table_grid = grid;
+        changed
+    }
+
+    /// The grid stamped on this row, if any.
+    pub(crate) fn table_grid(&self) -> Option<&table::TableGrid> {
+        self.table_grid.as_ref()
+    }
+
     /// Diagnostic helper: compare every field for byte-identity. Used by
     /// the view's debug-only correctness assertion. Returns Ok(()) when
     /// all fields match, Err with a human-readable message describing the
@@ -505,6 +537,10 @@ impl ParsedLine {
             self.elements.len(),
             other.elements.len(),
             "row {row} elements.len() diverge"
+        );
+        assert_eq!(
+            self.table_row, other.table_row,
+            "row {row} table_row diverge"
         );
     }
 }

@@ -2338,6 +2338,13 @@ impl AppScreen for EditorScreen {
         // cannot advance it and stay pure. Nothing user-visible moves here.
         if let InputEvent::Mouse(m) = event {
             self.pointer = Some(ratatui::layout::Position::new(m.column, m.row));
+            // A release over the sidebar or the status bar never reaches the
+            // editor, but it still ends the table hold of a press in a grid.
+            if matches!(m.kind, ratatui::crossterm::event::MouseEventKind::Up(_))
+                && let Some(editor) = self.panels.editor_mut()
+            {
+                editor.release_table_hold();
+            }
         }
         self.overlays.observe_input(event);
         let double_click = self.track_click(event, std::time::Instant::now());
@@ -5382,6 +5389,45 @@ mod tests {
         screen.handle_input(&press_at(col + 6, row), &tx);
         screen.handle_input(&press_at(col + 6, row), &tx);
         assert_eq!(screen.panels.editor_mut().unwrap().cursor_pos(), (2, 8));
+    }
+
+    /// A press on a grid row holds the table reveal. A release over the
+    /// status bar never reaches the editor component, but it still ends the
+    /// hold, so the table reveals under the cursor (rule 13a).
+    #[tokio::test]
+    async fn a_release_over_the_status_bar_ends_the_table_hold() {
+        use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+        let (mut screen, _, _, _dir) = test_screen().await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        screen
+            .panels
+            .editor_mut()
+            .unwrap()
+            .set_text("intro\n\n| Name | Role |\n|---|---|\n| Ana | ed |\n\nafter".to_string());
+        lay_out(&mut screen);
+        let (col, row) = buffer_origin(&screen);
+        screen.handle_input(&press_at(col + 3, row + 4), &tx);
+        assert_eq!(screen.panels.editor_mut().unwrap().cursor_pos().0, 4);
+        lay_out(&mut screen);
+        let revealed = |screen: &mut EditorScreen| {
+            let mut term =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+            term.draw(|f| screen.render(f)).unwrap();
+            let buf = term.backend().buffer();
+            (0..40u16).any(|y| {
+                let line: String = (0..120u16).map(|x| buf[(x, y)].symbol()).collect();
+                line.contains("| Name")
+            })
+        };
+        assert!(!revealed(&mut screen), "the press holds the grid");
+        let release = InputEvent::Mouse(MouseEvent {
+            kind: MouseEventKind::Up(MouseButton::Left),
+            column: 0,
+            row: 39,
+            modifiers: KeyModifiers::NONE,
+        });
+        screen.handle_input(&release, &tx);
+        assert!(revealed(&mut screen), "the release ends the hold");
     }
 
     /// The follow shortcut on a definition label jumps back to its marker.

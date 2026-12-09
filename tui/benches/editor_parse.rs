@@ -148,6 +148,7 @@ fn bench_wrap_5000_lines(c: &mut Criterion) {
                     inset: 0,
                     hidden: false,
                     reserve: 0,
+                    no_wrap: false,
                 })
                 .collect();
             let layout = Layout::compute(black_box(&text), 80, Metrics::default(), &hints);
@@ -677,6 +678,81 @@ fn bench_newline_vs_typing(c: &mut Criterion) {
     }
 }
 
+/// A note of a heading, a blank row, and one table of 3 columns and
+/// `body_rows` body rows. The last column is wide, so the grid is wider than
+/// 80 cells and scrolls.
+fn make_table_note(body_rows: usize) -> Vec<String> {
+    let mut lines = vec!["# Tables".to_string(), String::new()];
+    lines.push("| Name | Role | Notes |".to_string());
+    lines.push("|------|:----:|-------|".to_string());
+    for i in 0..body_rows {
+        lines.push(format!(
+            "| person {i} | **lead** | a long note about row {i} that runs well past the pane edge, with [a link](u) |"
+        ));
+    }
+    lines
+}
+
+/// One frame of a note whose table draws as a wide grid, the cursor above
+/// the table.
+fn bench_frame_table_80x40(c: &mut Criterion) {
+    use ratatui::layout::Rect;
+    let mut lines = make_table_note(30);
+    while lines.len() < 40 {
+        lines.push("tail".to_string());
+    }
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        width: 80,
+        height: 40,
+    };
+    let view = warmed_view(&lines, (0, 0), rect);
+    let drawn: String = view.frame(80, true).rows[2]
+        .runs
+        .iter()
+        .map(|run| run.text.as_str())
+        .collect();
+    assert!(
+        drawn.starts_with('│') && drawn.ends_with('›'),
+        "a wide grid: {drawn}"
+    );
+    c.bench_function("frame_table_80x40", |b| {
+        b.iter(|| black_box(view.frame(80, true)));
+    });
+}
+
+/// One char typed in a cell of a 300-row table: the update after the key.
+fn bench_keystroke_in_table_300_rows(c: &mut Criterion) {
+    use ratatui::layout::Rect;
+    let lines = make_table_note(296);
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        width: 80,
+        height: 40,
+    };
+    let target_row = 150;
+    let col = lines[target_row].find(" |").expect("a cell end");
+    let warmed = warmed_view(&lines, (target_row, col), rect);
+    let mut edited = lines.clone();
+    edited[target_row].insert(col, 'x');
+    c.bench_function("keystroke_in_table_300_rows", |b| {
+        b.iter_batched(
+            || warmed.clone(),
+            |mut v| {
+                v.note_damage(target_row..target_row + 1, 0);
+                v.update(
+                    &snap_for(black_box(&edited), (target_row, col + 1), 2),
+                    rect,
+                );
+                black_box(v);
+            },
+            BatchSize::SmallInput,
+        );
+    });
+}
+
 criterion_group!(
     benches,
     bench_newline_vs_typing,
@@ -695,5 +771,7 @@ criterion_group!(
     bench_full_view_update_heavy_lists_typing,
     bench_full_view_update_heavy_lists_first_parse,
     bench_full_view_update_blockquotes_typing,
+    bench_frame_table_80x40,
+    bench_keystroke_in_table_300_rows,
 );
 criterion_main!(benches);

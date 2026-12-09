@@ -23,6 +23,39 @@ use crate::theme::{self, CellStyle};
 /// The blockquote gutter glyph the logic draws per quote depth.
 const QUOTE_BAR: &str = "│";
 
+/// One cell of a table grid line, painted as strokes in place of its
+/// box-drawing glyph: a vertical stroke through the cell, and a horizontal
+/// one at mid row over its left half, its right half, or both.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TableJoint {
+    pub col: u16,
+    pub vertical: bool,
+    pub left: bool,
+    pub right: bool,
+    pub color: Rgba,
+}
+
+impl TableJoint {
+    /// The strokes of a grid glyph, `None` for any other cluster.
+    fn of(cluster: &str, col: u16, color: Rgba) -> Option<Self> {
+        let (vertical, left, right) = match cluster {
+            "│" => (true, false, false),
+            "─" => (false, true, true),
+            "┼" => (true, true, true),
+            "├" => (true, false, true),
+            "┤" => (true, true, false),
+            _ => return None,
+        };
+        Some(TableJoint {
+            col,
+            vertical,
+            left,
+            right,
+            color,
+        })
+    }
+}
+
 /// A stretch of one frame row shaped and painted in one call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Piece {
@@ -144,6 +177,9 @@ pub struct RowPaint {
     /// Blockquote bars: one per `│` cell, a stroke the full row height, so
     /// consecutive quote rows read as one bar.
     pub bars: Vec<CellSpan>,
+    /// Table grid lines: one joint per line cell, in place of its glyph,
+    /// so the lines of consecutive rows meet.
+    pub table_lines: Vec<TableJoint>,
     /// Cells that draw a follow target (link, wikilink, image, label): the
     /// pointer is a hand over them.
     pub targets: Vec<(u16, u16)>,
@@ -190,6 +226,14 @@ impl RowPaint {
                         at = at.saturating_add(cluster_cells(cluster));
                     }
                 }
+                Role::TableLine => {
+                    let mut at = col;
+                    for cluster in run.text.graphemes(true) {
+                        out.table_lines
+                            .extend(TableJoint::of(cluster, at, style.fg));
+                        at = at.saturating_add(cluster_cells(cluster));
+                    }
+                }
                 _ => {}
             }
             // The logic marks the whole drawn link, emphasis in its label
@@ -211,7 +255,7 @@ impl RowPaint {
             let run = &runs[piece.run];
             let style = styles[piece.run];
             // Strokes stand in for these glyphs.
-            if matches!(run.role, Role::Rule | Role::BlockquoteBar) {
+            if matches!(run.role, Role::Rule | Role::BlockquoteBar | Role::TableLine) {
                 continue;
             }
             // Blank and undecorated: nothing to draw over the fill.
@@ -470,6 +514,63 @@ mod tests {
         // The text starts after the gutter; no bar glyph is drawn.
         assert_eq!(row.text(), "   quote");
         assert_eq!(row.pieces.len(), 1);
+    }
+
+    #[test]
+    fn grid_lines_are_strokes_not_glyphs() {
+        let t = theme();
+        let row = RowPaint::new(&[Run::new("├──┼──┤", Role::TableLine, 0)], &t);
+        let color = theme::run_style(&Run::new("│", Role::TableLine, 0), &t).fg;
+        let joint = |col, vertical, left, right| TableJoint {
+            col,
+            vertical,
+            left,
+            right,
+            color,
+        };
+        assert_eq!(
+            row.table_lines,
+            vec![
+                joint(0, true, false, true),
+                joint(1, false, true, true),
+                joint(2, false, true, true),
+                joint(3, true, true, true),
+                joint(4, false, true, true),
+                joint(5, false, true, true),
+                joint(6, true, true, false),
+            ]
+        );
+        assert!(row.pieces.is_empty(), "no glyph for a grid line");
+        // A cell row: the bars are strokes and the text is glyphs.
+        let row = RowPaint::new(
+            &[
+                Run::new("│", Role::TableLine, 0),
+                plain(" a "),
+                Run::new("│", Role::TableLine, 0),
+            ],
+            &t,
+        );
+        assert_eq!(
+            row.table_lines,
+            vec![joint(0, true, false, false), joint(4, true, false, false)]
+        );
+        assert_eq!(row.text(), "  a ");
+    }
+
+    #[test]
+    fn an_edge_mark_paints_as_text() {
+        let t = theme();
+        let row = RowPaint::new(
+            &[
+                Run::new("‹", Role::TableEdge, 0),
+                plain("a "),
+                Run::new("│", Role::TableLine, 0),
+                Run::new("›", Role::TableEdge, 0),
+            ],
+            &t,
+        );
+        assert_eq!(row.text(), "‹a  ›");
+        assert_eq!(row.table_lines.len(), 1);
     }
 
     #[test]

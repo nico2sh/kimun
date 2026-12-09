@@ -26,6 +26,9 @@ pub enum LineConstructKind {
     SetextUnderline,
     HtmlBlock,
     Heading,
+    /// A row of a table at the top level of the note. A table row inside a
+    /// list item or a blockquote keeps the kind of its container.
+    Table,
 }
 
 /// Result of widening a damaged range to safe construct boundaries.
@@ -353,6 +356,35 @@ pub fn code_block_ranges_from_kinds(kinds: &[LineConstructKind]) -> Vec<Range<us
     ranges
 }
 
+/// The row range of each top-level table: each run of `Table` rows, split
+/// before every header row, because two tables can touch.
+pub fn table_ranges_from_kinds(
+    kinds: &[LineConstructKind],
+    lines: &[crate::logic::editor::markdown::ParsedLine],
+) -> Vec<Range<usize>> {
+    use crate::logic::editor::markdown::table::TableRowRole;
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    let mut open: Option<usize> = None;
+    for (row, kind) in kinds.iter().enumerate() {
+        let header = lines
+            .get(row)
+            .and_then(|l| l.table_row())
+            .is_some_and(|t| t.role == TableRowRole::Header);
+        if (*kind != LineConstructKind::Table || header)
+            && let Some(start) = open.take()
+        {
+            ranges.push(start..row);
+        }
+        if *kind == LineConstructKind::Table && open.is_none() {
+            open = Some(row);
+        }
+    }
+    if let Some(start) = open {
+        ranges.push(start..kinds.len());
+    }
+    ranges
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -361,6 +393,33 @@ mod tests {
     fn kinds_of(lines: &[&str]) -> Vec<LineConstructKind> {
         let owned: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
         ParsedBuffer::parse_lines(&owned).kinds
+    }
+
+    #[test]
+    fn table_ranges_split_at_each_header() {
+        let owned: Vec<String> = ["| a |", "|---|", "", "| b |", "|---|", "| c |"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let mut buf = ParsedBuffer::parse_lines(&owned);
+        assert_eq!(
+            table_ranges_from_kinds(&buf.kinds, &buf.lines),
+            vec![0..2, 3..6]
+        );
+        // Two tables that touch still give two ranges.
+        buf.kinds.remove(2);
+        buf.lines.remove(2);
+        assert_eq!(
+            table_ranges_from_kinds(&buf.kinds, &buf.lines),
+            vec![0..2, 2..5]
+        );
+        // A nested table is no range.
+        let nested: Vec<String> = ["> | a |", "> |---|"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let buf = ParsedBuffer::parse_lines(&nested);
+        assert!(table_ranges_from_kinds(&buf.kinds, &buf.lines).is_empty());
     }
 
     #[test]

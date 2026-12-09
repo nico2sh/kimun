@@ -223,7 +223,11 @@ pub fn parse_answer(answer: &str) -> Vec<AnswerLine> {
         .iter()
         .map(|r| answer[r.clone()].to_string())
         .collect();
-    let parsed = ParsedBuffer::parse_lines(&logicals);
+    // Without tables: the answer renderer draws no grid, so pipes stay text.
+    let parsed = ParsedBuffer::parse_lines_with(
+        &logicals,
+        crate::logic::editor::markdown::ASK_PARSER_OPTIONS,
+    );
     let mut nesting = Nesting::default();
     ranges
         .into_iter()
@@ -436,6 +440,26 @@ fn inline_spans(text: &str, line: &ParsedLine) -> Vec<AnswerSpan> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ask_answers_keep_raw_pipes() {
+        // Each line of a table answer gives the spans it gives alone, where it
+        // is a plain paragraph line.
+        let answer = "| a | **b** |\n|---|---|\n| 1 | 2 |";
+        let lines = parse_answer(answer);
+        for line in &lines {
+            let text = line.text(answer);
+            let alone = parse_answer(text);
+            assert_eq!(line.spans, alone[0].spans, "{text:?}");
+            assert_eq!(line.kind, alone[0].kind, "{text:?}");
+        }
+        let logicals: Vec<String> = answer.split('\n').map(str::to_string).collect();
+        let parsed = ParsedBuffer::parse_lines_with(
+            &logicals,
+            crate::logic::editor::markdown::ASK_PARSER_OPTIONS,
+        );
+        assert!(parsed.lines.iter().all(|l| l.table_row().is_none()));
+    }
 
     #[test]
     fn shown_lays_spans_end_to_end_and_merges_runs() {

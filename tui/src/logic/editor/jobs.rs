@@ -112,6 +112,7 @@ impl BackgroundJobs {
                     &job.gutter_insets,
                     &job.image_reserves,
                     job.hidden.as_ref(),
+                    &job.no_wrap,
                 );
                 let layout = crate::ropetext::Layout::compute(
                     &job.text,

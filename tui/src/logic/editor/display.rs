@@ -26,6 +26,9 @@ use crate::logic::editor::footnote::footnotes_from_parse;
 use crate::logic::editor::markdown::StampChange;
 use std::ops::Range;
 
+mod tables;
+use tables::TableState;
+
 /// Terminal cursor shape the editor requests while focused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CursorShape {
@@ -310,6 +313,8 @@ pub struct EditorDisplay {
     /// permanently unwrapped because one of them happened to parse
     /// incrementally. Cleared by `install_full_layout`.
     layout_pending: Option<PendingLayout>,
+    /// The tables of the note and how each draws ([`TableState`]).
+    tables: TableState,
 }
 
 /// A `Layout::unwrapped` stub awaiting a background `Layout::compute`, the
@@ -317,10 +322,13 @@ pub struct EditorDisplay {
 /// `content_revision` the stub was installed for; `spawned` flips true once
 /// `take_pending_full_layout` has handed the job out, so it is claimed
 /// exactly once per stub.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct PendingLayout {
     generation: u64,
     spawned: bool,
+    /// The rows of the table revealed when the job was handed out: the
+    /// job laid that table out with the hints of that moment.
+    revealed: Option<Range<usize>>,
 }
 
 /// Everything a background task needs to compute the real `Layout` for a
@@ -337,6 +345,8 @@ pub struct PendingLayoutJob {
     pub image_reserves: Vec<usize>,
     /// The rows a folded frontmatter block hides, as of capture.
     pub hidden: Option<Range<usize>>,
+    /// The rows that draw as a grid and do not wrap, as of capture.
+    pub no_wrap: Vec<bool>,
 }
 
 /// True when `KIMUN_VIEW_VERIFY_INCREMENTAL=1` is set. Reads the
@@ -474,6 +484,7 @@ impl EditorDisplay {
             visual_goal: None,
             reported_damage: None,
             layout_pending: None,
+            tables: TableState::default(),
         }
     }
 
@@ -528,6 +539,7 @@ impl EditorDisplay {
         );
         let text = std::mem::take(&mut self.text_snapshot);
         self.rebuild_footnotes(&text, generation, None);
+        self.tables.rebuild(self.parse_state.buf(), &text);
         self.text_snapshot = text;
         // Force Gate 2 full rebuild on the next update: the
         // placeholder's all-Plain kinds produced different fence
@@ -549,6 +561,7 @@ impl EditorDisplay {
             return None;
         }
         pending.spawned = true;
+        pending.revealed = self.tables.revealed_rows();
         Some(PendingLayoutJob {
             generation: pending.generation,
             text: self.text_snapshot.clone(),
@@ -557,6 +570,7 @@ impl EditorDisplay {
             gutter_insets: self.gutter_insets.clone(),
             image_reserves: self.image_reserves.clone(),
             hidden: self.fm_hidden.clone(),
+            no_wrap: self.tables.no_wrap().to_vec(),
         })
     }
 
@@ -574,13 +588,15 @@ impl EditorDisplay {
             return; // stale
         }
         self.layout = layout;
-        self.layout_pending = None;
+        let captured = self.layout_pending.take().and_then(|p| p.revealed);
         // The job was laid out with the block as it stood at capture; the
         // reader may have opened or folded it since.
         let text = self.text_snapshot.clone();
         self.relayout_frontmatter(&text);
         // Likewise the pads: the reserves may have changed since capture.
         self.relayout_reserved_rows(&text, &[]);
+        // And the tables: one may have revealed or hidden since capture.
+        self.relayout_revealed_tables(&text, captured);
         // The wrapped layout numbers visual rows differently from the stub, so
         // a detached top would now point somewhere else in the note.
         self.detached = false;
@@ -604,6 +620,7 @@ impl EditorDisplay {
             self.layout_pending = Some(PendingLayout {
                 generation,
                 spawned: false,
+                revealed: None,
             });
         } else {
             let hints = row_hints(
@@ -611,6 +628,7 @@ impl EditorDisplay {
                 &self.gutter_insets,
                 &self.image_reserves,
                 self.fm_hidden.as_ref(),
+                self.tables.no_wrap(),
             );
             self.layout = Layout::compute(text, width as usize, Metrics::default(), &hints);
             self.layout_pending = None;
@@ -1094,6 +1112,7 @@ impl EditorDisplay {
             &self.gutter_insets,
             &self.image_reserves,
             self.fm_hidden.as_ref(),
+            self.tables.no_wrap(),
         );
         let goal = self
             .visual_goal
@@ -1408,6 +1427,29 @@ impl EditorDisplay {
         if std::mem::take(&mut self.full_rebuild_pending) {
             self.last_text_change = TextChangeKind::Full;
         }
+        // The table spans follow the parse and the footnote stamps, which
+        // change the drawn width of a cell. A text change resets every
+        // offset to 0 (rule 18).
+        match self.last_text_change.clone() {
+            TextChangeKind::Full => self.tables.rebuild(self.parse_state.buf(), text),
+            TextChangeKind::Incremental(range) => {
+                self.tables.patch(self.parse_state.buf(), text, range)
+            }
+            TextChangeKind::None => {}
+        }
+        // A pane that grows until a grid fits shows the grid from its
+        // first column again.
+        self.tables.clamp(width as usize);
+        // Rows whose grid stamp or no-wrap hint changed: their masks and
+        // wrap rebuild.
+        let text_changed = !matches!(self.last_text_change, TextChangeKind::None);
+        let edit_start = reported_for_layout.as_ref().map(|rows| rows.start);
+        let restamped_rows = self.tables.stamp(
+            &mut self.parse_state.buf_mut().lines,
+            cursor.0,
+            text_changed,
+            edit_start,
+        );
 
         self.cursor_snapshot = cursor;
 
@@ -1439,7 +1481,8 @@ impl EditorDisplay {
             || width != self.last_layout_width
             || cursor.0 != self.last_layout_cursor.0
             || new_expanded != old_expanded
-            || hidden_changed;
+            || hidden_changed
+            || !restamped_rows.is_empty();
 
         if need_layout {
             let width_changed = width != self.last_layout_width;
@@ -1466,10 +1509,15 @@ impl EditorDisplay {
             // Drop any row past the current buffer end — happens when a
             // stale snapshot's cursor row exceeds `lines.len()`. Both
             // rendered_cache and wrap splices require in-range rows.
-            let cursor_affected_rows: Vec<usize> = cursor_affected_rows
+            // A table that reveals or hides changes the mask and the wrap of
+            // each of its rows, as the cursor rows do.
+            let mut cursor_affected_rows: Vec<usize> = cursor_affected_rows
                 .into_iter()
+                .chain(restamped_rows.iter().copied())
                 .filter(|&r| r < row_count)
                 .collect();
+            cursor_affected_rows.sort_unstable();
+            cursor_affected_rows.dedup();
             // Determine the set of rows to rebuild in rendered_cache.
             let rebuild_strategy = if self.rendered_cache.len() != row_count {
                 // Line count differs → full rebuild required.
@@ -1565,7 +1613,17 @@ impl EditorDisplay {
             let relayout_across_line_change = line_count_changed
                 .then(|| reported_for_layout.clone())
                 .flatten()
-                .filter(|rows| rows.end <= row_count);
+                .filter(|rows| rows.end <= row_count)
+                // A grid stamp that changed outside the edit changes that
+                // row's wrap too.
+                .map(
+                    |rows| match (restamped_rows.first(), restamped_rows.last()) {
+                        (Some(&first), Some(&last)) => {
+                            rows.start.min(first)..rows.end.max(last + 1).min(row_count)
+                        }
+                        _ => rows,
+                    },
+                );
             if width_changed || stub_still_pending {
                 self.full_layout_rebuild(&snap.text, width, row_count, generation);
             } else if let Some(rows) = relayout_across_line_change {
@@ -1575,6 +1633,7 @@ impl EditorDisplay {
                     &self.gutter_insets,
                     &self.image_reserves,
                     self.fm_hidden.as_ref(),
+                    self.tables.no_wrap(),
                 );
                 self.layout.relayout_rows(&snap.text, &hints, rows, delta);
             } else if line_count_changed {
@@ -1600,6 +1659,7 @@ impl EditorDisplay {
                             &self.gutter_insets,
                             &self.image_reserves,
                             self.fm_hidden.as_ref(),
+                            self.tables.no_wrap(),
                         );
                         // Line count is unchanged on this path — the caller above
                         // takes the full-recompute branch when it is not — so the
@@ -1615,6 +1675,7 @@ impl EditorDisplay {
                                 &self.gutter_insets,
                                 &self.image_reserves,
                                 self.fm_hidden.as_ref(),
+                                self.tables.no_wrap(),
                             );
                             self.layout
                                 .relayout_rows(&snap.text, &hints, first..last + 1, 0);
@@ -1698,6 +1759,72 @@ impl EditorDisplay {
         let moved = self.viewport.scroll_by(&self.layout, delta);
         self.detached |= moved;
         moved
+    }
+
+    /// Sideways scroll over a table grid: move the grid under screen cell
+    /// (`screen_row`, `screen_col`) by `delta_cells` cells (rules 16 and
+    /// 17). `None` when the cell is not on a grid row wider than the pane:
+    /// the caller then treats the wheel as it would anywhere else.
+    /// Otherwise `Some(moved)`. The rows do not wrap, so the layout stays.
+    pub fn scroll_table_at(
+        &mut self,
+        screen_row: usize,
+        screen_col: usize,
+        delta_cells: isize,
+    ) -> Option<bool> {
+        let (index, width) = self.grid_at_screen(screen_row, screen_col)?;
+        let moved = self.tables.scroll(index, delta_cells, width);
+        if moved {
+            let cursor_row = self.cursor_snapshot.0;
+            self.tables.stamp(
+                &mut self.parse_state.buf_mut().lines,
+                cursor_row,
+                false,
+                None,
+            );
+        }
+        Some(moved)
+    }
+
+    /// What a pointer event does to the tables, the same for every engine
+    /// and app. A left press holds the reveal and any release ends the hold
+    /// (rule 13a). A sideways wheel, or Shift with the wheel, scrolls the
+    /// grid under the pointer (rule 17). Returns `true` when the event was
+    /// a scroll over a grid, and `false` otherwise: the caller then decides
+    /// what the event does off a grid.
+    pub fn table_pointer(&mut self, pointer: &crate::logic::input::PointerInput) -> bool {
+        use crate::logic::input::{Button, PointerKind};
+        match pointer.kind {
+            PointerKind::Down(Button::Left) => self.hold_table_reveal(true),
+            PointerKind::Up(_) => self.hold_table_reveal(false),
+            _ => {}
+        }
+        let Some(cells) = crate::logic::editor::claim::table_scroll_cells(pointer) else {
+            return false;
+        };
+        self.scroll_table_at(pointer.row as usize, pointer.col as usize, cells)
+            .is_some()
+    }
+
+    /// Whether screen cell (`screen_row`, `screen_col`) is on a grid row
+    /// that [`Self::scroll_table_at`] can move.
+    pub fn table_scrollable_at(&self, screen_row: usize, screen_col: usize) -> bool {
+        self.grid_at_screen(screen_row, screen_col).is_some()
+    }
+
+    /// The table of the grid row under a screen cell, and the pane width,
+    /// when that grid is wider than the pane.
+    fn grid_at_screen(&self, screen_row: usize, screen_col: usize) -> Option<(usize, usize)> {
+        let width = self.last_layout_width as usize;
+        if screen_col >= width {
+            return None;
+        }
+        let vl = self
+            .layout
+            .visual_lines()
+            .get(screen_row + self.viewport.top())?;
+        let index = self.tables.scrollable_at(vl.logical_row, width)?;
+        Some((index, width))
     }
 
     /// Re-attach the viewport to the cursor: the next `update` scrolls the
@@ -2337,6 +2464,7 @@ impl EditorDisplay {
             &self.gutter_insets,
             &self.image_reserves,
             self.fm_hidden.as_ref(),
+            self.tables.no_wrap(),
         );
         self.layout.relayout_rows(text, &hints, rows, 0);
         let delta = self.layout.visual_line_count() as isize - before as isize;
@@ -2373,6 +2501,7 @@ impl EditorDisplay {
             &self.gutter_insets,
             &self.image_reserves,
             self.fm_hidden.as_ref(),
+            self.tables.no_wrap(),
         );
         // A hidden row lays out no pads, whatever it reserves.
         let wanted = |row: usize| {
@@ -2500,6 +2629,48 @@ impl EditorDisplay {
                     *entry = Some(boxed);
                 }
             }
+        }
+    }
+
+    /// Hold the table reveal while a drag runs over the note (rule 13a):
+    /// the revealed table stays as it is, and no grid changes its look.
+    /// Releasing it lets the next update decide again.
+    pub fn hold_table_reveal(&mut self, hold: bool) {
+        self.tables.hold(hold);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn table_rows_for_testing(&self) -> Vec<Range<usize>> {
+        self.tables.rows().collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn revealed_table_for_testing(&self) -> Option<Range<usize>> {
+        self.tables.revealed_rows()
+    }
+
+    /// Lay out the table revealed at the capture of a background layout
+    /// (`captured`) and the table revealed now again, with the current
+    /// hints. Between capture and install the text did not change, so only
+    /// a reveal can change a hint, and only on those two tables.
+    fn relayout_revealed_tables(
+        &mut self,
+        text: &crate::ropetext::Text,
+        captured: Option<Range<usize>>,
+    ) {
+        let now = self.tables.revealed_rows();
+        if self.tables.is_empty() || captured == now || !self.layout.describes(text) {
+            return;
+        }
+        let hints = row_hints(
+            &self.rendered_cache,
+            &self.gutter_insets,
+            &self.image_reserves,
+            self.fm_hidden.as_ref(),
+            self.tables.no_wrap(),
+        );
+        for rows in [captured, now].into_iter().flatten() {
+            self.layout.relayout_rows(text, &hints, rows, 0);
         }
     }
 
@@ -2679,6 +2850,7 @@ pub(crate) fn row_hints<'a>(
     insets: &'a [usize],
     reserves: &[usize],
     hidden: Option<&Range<usize>>,
+    no_wrap: &[bool],
 ) -> Vec<RowHints<'a>> {
     let rows = rendered.len().max(insets.len()).max(reserves.len());
     (0..rows)
@@ -2687,6 +2859,7 @@ pub(crate) fn row_hints<'a>(
             inset: insets.get(row).copied().unwrap_or(0),
             hidden: hidden.is_some_and(|rows| rows.contains(&row)),
             reserve: reserves.get(row).copied().unwrap_or(0),
+            no_wrap: no_wrap.get(row).copied().unwrap_or(false),
         })
         .collect()
 }
@@ -2806,6 +2979,7 @@ pub(crate) mod tests {
                 &v.gutter_insets,
                 &v.image_reserves,
                 v.fm_hidden.as_ref(),
+                v.tables.no_wrap(),
             );
             for vrow in 0..v.layout.visual_lines().len() {
                 for vcol in 0..24 {
@@ -4087,6 +4261,7 @@ pub(crate) mod tests {
                 &v.gutter_insets,
                 &v.image_reserves,
                 v.fm_hidden.as_ref(),
+                v.tables.no_wrap(),
             );
             Layout::compute(&v.text_snapshot, 40, Metrics::default(), &hints).visual_line_count()
         };
@@ -4106,6 +4281,7 @@ pub(crate) mod tests {
             &job.gutter_insets,
             &job.image_reserves,
             job.hidden.as_ref(),
+            &job.no_wrap,
         );
         let real = Layout::compute(&job.text, job.width, Metrics::default(), &hints);
         let real_count = real.visual_line_count();
@@ -4181,6 +4357,7 @@ pub(crate) mod tests {
             &v.gutter_insets,
             &v.image_reserves,
             v.fm_hidden.as_ref(),
+            v.tables.no_wrap(),
         );
         let real = Layout::compute(&v.text_snapshot, 40, Metrics::default(), &hints);
         v.install_full_layout(2, real);
@@ -4212,6 +4389,7 @@ pub(crate) mod tests {
             &job.gutter_insets,
             &job.image_reserves,
             job.hidden.as_ref(),
+            &job.no_wrap,
         );
         let stale_width_layout = Layout::compute(&job.text, job.width, Metrics::default(), &hints);
         v.install_full_layout(job.generation, stale_width_layout);
@@ -4549,7 +4727,7 @@ pub(crate) mod tests {
 
         // After incremental wrap, layout must equal a fresh compute of the edited buffer.
         let fresh_text = crate::ropetext::Text::from(edited.join("\n").as_str());
-        let fresh_hints = row_hints(v.rendered_cache_for_testing(), &[], &[], None);
+        let fresh_hints = row_hints(v.rendered_cache_for_testing(), &[], &[], None, &[]);
         let fresh_layout = Layout::compute(&fresh_text, 40, Metrics::default(), &fresh_hints);
 
         let actual = v.layout.visual_lines();
@@ -4576,6 +4754,763 @@ pub(crate) mod tests {
         );
 
         assert!(v.last_parse_was_incremental, "expected incremental path");
+    }
+
+    /// Paragraphs, each followed by a blank row, with `block` in the middle:
+    /// the blanks are reset boundaries, so an edit in `block` can stay on the
+    /// incremental path. Returns the lines and the first row of `block`.
+    fn note_with_block(block: &[&str]) -> (Vec<String>, usize) {
+        let mut lines = Vec::new();
+        for i in 0..60 {
+            lines.push(format!("paragraph {i}"));
+            lines.push(String::new());
+        }
+        let at = lines.len();
+        lines.extend(block.iter().map(|s| s.to_string()));
+        lines.push(String::new());
+        for i in 0..60 {
+            lines.push(format!("tail {i}"));
+            lines.push(String::new());
+        }
+        (lines, at)
+    }
+
+    /// A note with one table in rows 2 to 5, a paragraph above it and one
+    /// below.
+    fn table_note() -> Vec<String> {
+        [
+            "intro",
+            "",
+            "| Name | Role |",
+            "|------|:----:|",
+            "| Ana | ed |",
+            "| Bo |",
+            "",
+            "after",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+    }
+
+    const TABLE_GRID: [&str; 4] = [
+        "│ Name │ Role │",
+        "├──────┼──────┤",
+        "│ Ana  │  ed  │",
+        "│ Bo   │      │",
+    ];
+
+    /// The drawn text of each visual line of the logical rows in `rows`.
+    fn drawn_rows(v: &EditorDisplay, rows: Range<usize>, width: u16) -> Vec<String> {
+        // A read-only view has no caret row, so it draws no caret.
+        v.frame(width, v.reveal_caret_row)
+            .rows
+            .iter()
+            .filter(|r| rows.contains(&r.logical_row))
+            .map(frame_row_text)
+            .collect()
+    }
+
+    /// The visual lines of `row`.
+    fn lines_of(v: &EditorDisplay, row: usize) -> usize {
+        v.layout
+            .visual_lines()
+            .iter()
+            .filter(|l| l.logical_row == row)
+            .count()
+    }
+
+    /// The layout of `v` matches a fresh layout of its text and hints.
+    fn layout_is_fresh(v: &EditorDisplay, width: u16) {
+        let hints = row_hints(
+            &v.rendered_cache,
+            &v.gutter_insets,
+            &v.image_reserves,
+            v.fm_hidden.as_ref(),
+            v.tables.no_wrap(),
+        );
+        let fresh = Layout::compute(&v.text_snapshot, width as usize, Metrics::default(), &hints);
+        assert_eq!(v.layout.visual_lines(), fresh.visual_lines());
+    }
+
+    /// The table state of `v` matches a rebuild of its own parse, and a
+    /// fresh view of `lines` with the same cursor and width.
+    fn tables_match_a_rebuild(v: &EditorDisplay, lines: &[String], width: u16) {
+        let mut rebuilt = v.clone();
+        let text = rebuilt.text_snapshot.clone();
+        let buf = rebuilt.parse_state.buf().clone();
+        rebuilt.tables.rebuild(&buf, &text);
+        // The display stamps after each rebuild: the stamp decides the reveal.
+        let cursor_row = v.cursor_snapshot.0;
+        rebuilt.tables.stamp(
+            &mut rebuilt.parse_state.buf_mut().lines,
+            cursor_row,
+            true,
+            None,
+        );
+        assert_eq!(v.tables, rebuilt.tables, "patched tables diverge");
+        let mut fresh = EditorDisplay::new();
+        fresh.reveal_caret_row = v.reveal_caret_row;
+        update_view(&mut fresh, lines, v.cursor_snapshot, (width, 24), 1, None);
+        assert_eq!(v.tables, fresh.tables, "tables diverge from a fresh view");
+        // The compare above covers the reveal and the no-wrap hints too.
+        assert_eq!(v.layout.visual_lines(), fresh.layout.visual_lines());
+    }
+
+    #[test]
+    fn an_edit_that_reveals_a_table_lets_its_rows_wrap() {
+        // An undo or a replace: one update makes a cell longer and puts the
+        // cursor in the table.
+        let (mut lines, at) = note_with_block(&["| Name | Role |", "|---|---|", "| Ana | ed |"]);
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (0, 0), (10, 24), 1, None);
+        assert_eq!(lines_of(&v, at + 2), 1);
+        lines[at + 2].insert_str(5, "xxxx");
+        update_view(&mut v, &lines, (at + 2, 3), (10, 24), 2, None);
+        assert!(v.last_parse_was_incremental, "expected incremental path");
+        assert_eq!(v.revealed_table_for_testing(), Some(at..at + 3));
+        assert!(lines_of(&v, at + 2) > 1, "a revealed row wraps");
+        tables_match_a_rebuild(&v, &lines, 10);
+    }
+
+    #[test]
+    fn a_table_that_an_edit_moves_and_reveals_wraps_every_row() {
+        // An undo of a Backspace that joined the blank row above a table:
+        // the row comes back and the cursor lands on the header.
+        let mut lines: Vec<String> = [
+            "intro",
+            "| Name | Role |",
+            "|------|------|",
+            "| Ana | ed |",
+            "",
+            "after",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (5, 0), (10, 24), 1, None);
+        lines.insert(1, String::new());
+        v.note_damage(0..2, 1);
+        update_view(&mut v, &lines, (2, 0), (10, 24), 2, None);
+        assert_eq!(v.revealed_table_for_testing(), Some(2..5));
+        for row in 2..5 {
+            assert!(lines_of(&v, row) > 1, "row {row} wraps");
+        }
+        tables_match_a_rebuild(&v, &lines, 10);
+    }
+
+    /// The view matches a fresh view of `lines` with the same cursor,
+    /// width and table offsets: the table state, the masks, the insets,
+    /// the layout and, at the same viewport, the frame text.
+    fn same_as_fresh(v: &EditorDisplay, lines: &[String], width: u16, context: &str) {
+        let mut fresh = EditorDisplay::new();
+        let cursor = v.cursor_snapshot;
+        update_view(&mut fresh, lines, cursor, (width, 24), 1, None);
+        fresh
+            .tables
+            .set_offsets_for_testing(&v.tables.offsets_for_testing());
+        fresh.tables.stamp(
+            &mut fresh.parse_state.buf_mut().lines,
+            cursor.0,
+            false,
+            None,
+        );
+        assert_eq!(v.tables, fresh.tables, "tables: {context}");
+        assert_eq!(v.rendered_cache, fresh.rendered_cache, "masks: {context}");
+        assert_eq!(v.gutter_insets, fresh.gutter_insets, "insets: {context}");
+        assert_eq!(
+            v.layout.visual_lines(),
+            fresh.layout.visual_lines(),
+            "layout: {context}"
+        );
+        if v.viewport.top() == fresh.viewport.top() {
+            let text = |d: &EditorDisplay| -> Vec<String> {
+                d.frame(width, true)
+                    .rows
+                    .iter()
+                    .map(frame_row_text)
+                    .collect()
+            };
+            assert_eq!(text(v), text(&fresh), "frame: {context}");
+        }
+    }
+
+    #[test]
+    fn random_edits_near_tables_match_a_fresh_view() {
+        // A seeded fuzz run: edits with the damage reported, cursor moves
+        // into a table in the same update, sideways scrolls and pane
+        // widths. It checks that each frame is right, not how many rows a
+        // frame lays out again: a relayout wider than needed still passes. `>` stays out of the chars: a lazy quote line has a known
+        // wrap error of its own.
+        let start: Vec<String> = [
+            "intro",
+            "",
+            "| Name | Role |",
+            "|---|:---:|",
+            "| Ana | ed |",
+            "",
+            "middle text here",
+            "",
+            "| a | bb | ccc |",
+            "|---|---|---|",
+            "| dddd | e | f |",
+            "",
+            "end",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let chars: Vec<char> = "ab |-:x".chars().collect();
+        let widths = [10u16, 14, 20, 40, 60];
+        for seed in 1..=16u64 {
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut pick = |n: usize| -> usize {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                ((state >> 33) as usize) % n.max(1)
+            };
+            let mut lines = start.clone();
+            let mut width = 20u16;
+            let mut revision = 1;
+            let mut cursor = (lines.len() - 1, 0);
+            let mut v = EditorDisplay::new();
+            update_view(&mut v, &lines, cursor, (width, 24), revision, None);
+            for step in 0..40 {
+                let op = pick(7);
+                let row = pick(lines.len());
+                let mut edited = true;
+                match op {
+                    0 => {
+                        let col = pick(lines[row].chars().count() + 1);
+                        let at = lines[row]
+                            .char_indices()
+                            .nth(col)
+                            .map_or(lines[row].len(), |(b, _)| b);
+                        lines[row].insert(at, chars[pick(chars.len())]);
+                        v.note_damage(row..row + 1, 0);
+                        cursor = (row, col + 1);
+                    }
+                    1 if !lines[row].is_empty() => {
+                        let col = pick(lines[row].chars().count());
+                        let at = lines[row].char_indices().nth(col).map(|(b, _)| b).unwrap();
+                        lines[row].remove(at);
+                        v.note_damage(row..row + 1, 0);
+                        cursor = (row, col);
+                    }
+                    2 => {
+                        let at = pick(lines.len() + 1);
+                        lines.insert(at, String::new());
+                        v.note_damage(at.saturating_sub(1)..at + 1, 1);
+                        cursor = (at, 0);
+                    }
+                    3 if lines.len() > 2 => {
+                        lines.remove(row);
+                        let end = (row + 1).min(lines.len());
+                        v.note_damage(row.saturating_sub(1)..end, -1);
+                        cursor = (row.min(lines.len() - 1), 0);
+                    }
+                    4 => {
+                        let screen = pick(24);
+                        let delta = if pick(2) == 0 { 4 } else { -4 };
+                        v.scroll_table_at(screen, 0, delta);
+                        same_as_fresh(
+                            &v,
+                            &lines,
+                            width,
+                            &format!("seed {seed} step {step} scroll"),
+                        );
+                        continue;
+                    }
+                    5 => {
+                        width = widths[pick(widths.len())];
+                        edited = false;
+                    }
+                    _ => {
+                        cursor = (row, 0);
+                        edited = false;
+                    }
+                }
+                // Half the edits also put the cursor in a table, as an undo
+                // or a replace does.
+                if edited && pick(2) == 0 {
+                    let rows: Vec<usize> = (0..lines.len())
+                        .filter(|&r| lines[r].starts_with('|'))
+                        .collect();
+                    if !rows.is_empty() {
+                        cursor = (rows[pick(rows.len())], 0);
+                    }
+                }
+                if edited {
+                    revision += 1;
+                }
+                cursor.0 = cursor.0.min(lines.len() - 1);
+                cursor.1 = cursor.1.min(lines[cursor.0].chars().count());
+                update_view(&mut v, &lines, cursor, (width, 24), revision, None);
+                same_as_fresh(
+                    &v,
+                    &lines,
+                    width,
+                    &format!("seed {seed} step {step} op {op}"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_table_that_a_row_insert_breaks_wraps_its_old_rows() {
+        // An undo restores a blank row inside a grid: the rows under it
+        // are no table any more, and they move down one row.
+        let mut lines: Vec<String> = [
+            "intro",
+            "",
+            "| Name | Role | Area |",
+            "|---|---|---|",
+            "| Ana | editor | north |",
+            "",
+            "after",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (6, 0), (20, 24), 1, None);
+        assert_eq!(lines_of(&v, 4), 1);
+        lines.insert(3, String::new());
+        v.note_damage(2..4, 1);
+        update_view(&mut v, &lines, (3, 0), (20, 24), 2, None);
+        assert!(v.table_rows_for_testing().is_empty());
+        assert!(lines_of(&v, 5) > 1, "the old body row wraps");
+        tables_match_a_rebuild(&v, &lines, 20);
+    }
+
+    #[test]
+    fn a_background_layout_keeps_a_reveal_made_while_it_ran() {
+        let mut lines = make_long_lines(1200);
+        let at = lines.len() + 1;
+        lines.extend(["", "| Name | Role |", "|---|---|", "| Ana | ed |"].map(String::from));
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (0, 0), (10, 24), 1, None);
+        // The real parse lands first, so the note has its table.
+        let generation = v
+            .take_pending_full_parse()
+            .expect("large buffer defers its parse");
+        v.install_full_parse(generation, ParsedBuffer::parse_lines(&lines));
+        update_view(&mut v, &lines, (0, 0), (10, 24), 1, None);
+        assert_eq!(v.table_rows_for_testing(), vec![(at..at + 3)]);
+        let job = v
+            .take_pending_full_layout()
+            .expect("large buffer defers its layout");
+        // The cursor enters the table while the job runs.
+        update_view(&mut v, &lines, (at + 2, 3), (10, 24), 1, None);
+        let hints = row_hints(
+            &job.rendered_cache,
+            &job.gutter_insets,
+            &job.image_reserves,
+            job.hidden.as_ref(),
+            &job.no_wrap,
+        );
+        let layout = Layout::compute(&job.text, job.width, Metrics::default(), &hints);
+        v.install_full_layout(job.generation, layout);
+        assert_eq!(v.revealed_table_for_testing(), Some(at..at + 3));
+        assert!(lines_of(&v, at) > 1, "a revealed row wraps");
+        layout_is_fresh(&v, 10);
+    }
+
+    /// The screen row that draws the first visual line of `row`.
+    fn screen_row_of(v: &EditorDisplay, row: usize) -> usize {
+        let vrow = v
+            .layout
+            .visual_lines()
+            .iter()
+            .position(|l| l.logical_row == row)
+            .expect("row is laid out");
+        vrow - v.viewport.top()
+    }
+
+    #[test]
+    fn a_wide_grid_scrolls_and_clamps() {
+        let lines = table_note();
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (0, 0), (10, 24), 1, None);
+        let header = screen_row_of(&v, 2);
+        assert!(v.table_scrollable_at(header, 3));
+        assert_eq!(v.scroll_table_at(header, 3, 4), Some(true));
+        assert_eq!(drawn_rows(&v, 2..3, 10), ["‹e │ Role›"]);
+        assert_eq!(v.scroll_table_at(header, 3, 4), Some(true));
+        assert_eq!(drawn_rows(&v, 2..3, 10), ["‹ │ Role │"]);
+        assert_eq!(v.scroll_table_at(header, 3, 4), Some(false), "clamped at 5");
+        // Every row of the table scrolls together.
+        assert_eq!(drawn_rows(&v, 4..5, 10), ["‹ │  ed  │"]);
+        assert_eq!(v.scroll_table_at(header + 2, 0, -20), Some(true));
+        assert_eq!(drawn_rows(&v, 2..3, 10), ["│ Name │ ›"]);
+        // A scroll keeps the layout as it is: the rows do not wrap.
+        layout_is_fresh(&v, 10);
+    }
+
+    #[test]
+    fn a_grid_that_fits_does_not_scroll() {
+        let lines = table_note();
+        let mut v = make_view_for_lines(&lines, (0, 0), 40);
+        let header = screen_row_of(&v, 2);
+        assert!(!v.table_scrollable_at(header, 3));
+        assert_eq!(v.scroll_table_at(header, 3, 4), None);
+    }
+
+    #[test]
+    fn a_paragraph_row_does_not_scroll() {
+        let lines = table_note();
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (7, 0), (10, 24), 1, None);
+        assert_eq!(v.scroll_table_at(screen_row_of(&v, 0), 0, 4), None);
+        // Nor does a revealed table.
+        update_view(&mut v, &lines, (4, 0), (10, 24), 1, None);
+        assert_eq!(v.scroll_table_at(screen_row_of(&v, 2), 0, 4), None);
+    }
+
+    /// Two wide tables with a paragraph between them.
+    fn two_tables() -> Vec<String> {
+        [
+            "| Name | Role |",
+            "|------|------|",
+            "",
+            "middle",
+            "",
+            "| Name | Role |",
+            "|------|------|",
+            "",
+            "end",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+    }
+
+    #[test]
+    fn each_table_keeps_its_own_offset() {
+        let lines = two_tables();
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (3, 0), (10, 24), 1, None);
+        assert_eq!(v.scroll_table_at(screen_row_of(&v, 0), 0, 4), Some(true));
+        assert_eq!(drawn_rows(&v, 0..1, 10), ["‹e │ Role›"]);
+        assert_eq!(drawn_rows(&v, 5..6, 10), ["│ Name │ ›"]);
+        // A cursor move keeps the offsets.
+        update_view(&mut v, &lines, (8, 0), (10, 24), 1, None);
+        assert_eq!(drawn_rows(&v, 0..1, 10), ["‹e │ Role›"]);
+    }
+
+    #[test]
+    fn an_edit_resets_every_offset() {
+        let mut lines = two_tables();
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (3, 0), (10, 24), 1, None);
+        v.scroll_table_at(screen_row_of(&v, 0), 0, 4);
+        v.scroll_table_at(screen_row_of(&v, 5), 0, 4);
+        lines[3].push('x');
+        update_view(&mut v, &lines, (3, 7), (10, 24), 2, None);
+        assert_eq!(drawn_rows(&v, 0..1, 10), ["│ Name │ ›"]);
+        assert_eq!(drawn_rows(&v, 5..6, 10), ["│ Name │ ›"]);
+    }
+
+    #[test]
+    fn a_click_in_a_scrolled_grid_lands_on_the_drawn_char() {
+        let lines = table_note();
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (0, 0), (10, 24), 1, None);
+        let header = screen_row_of(&v, 2);
+        v.scroll_table_at(header, 3, 4);
+        // `‹e │ Role›`: cell 5 draws `R`, column 9 of `| Name | Role |`.
+        assert_eq!(v.click_at_screen(header, 5), (2, 9));
+        assert_eq!(v.text_at_screen(header, 5), Some((2, 9)));
+    }
+
+    #[test]
+    fn a_pane_that_grows_shows_the_first_columns_again() {
+        // Amendment of Task 8: the offset clamps on every layout.
+        let lines = table_note();
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (0, 0), (10, 24), 1, None);
+        v.scroll_table_at(screen_row_of(&v, 2), 3, 4);
+        update_view(&mut v, &lines, (0, 0), (40, 24), 1, None);
+        assert_eq!(drawn_rows(&v, 2..6, 40), TABLE_GRID);
+        // A pane that grows part of the way keeps the scroll it can.
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (0, 0), (10, 24), 1, None);
+        v.scroll_table_at(screen_row_of(&v, 2), 3, 5);
+        update_view(&mut v, &lines, (0, 0), (12, 24), 1, None);
+        assert_eq!(drawn_rows(&v, 2..3, 12), ["‹me │ Role │"]);
+    }
+
+    #[test]
+    fn a_table_off_the_cursor_draws_as_a_grid() {
+        let lines = table_note();
+        let v = make_view_for_lines(&lines, (0, 0), 40);
+        assert_eq!(v.table_rows_for_testing(), vec![(2..6)]);
+        assert_eq!(v.revealed_table_for_testing(), None);
+        assert_eq!(drawn_rows(&v, 2..6, 40), TABLE_GRID);
+    }
+
+    #[test]
+    fn the_cursor_in_any_row_reveals_the_whole_table() {
+        let lines = table_note();
+        let v = make_view_for_lines(&lines, (5, 2), 40);
+        assert_eq!(v.revealed_table_for_testing(), Some(2..6));
+        assert_eq!(drawn_rows(&v, 2..6, 40), lines[2..6]);
+    }
+
+    #[test]
+    fn leaving_the_table_brings_the_grid_back() {
+        let lines = table_note();
+        let mut v = make_view_for_lines(&lines, (5, 2), 40);
+        update_view(&mut v, &lines, (7, 0), rect(24), 1, None);
+        assert_eq!(v.revealed_table_for_testing(), None);
+        assert_eq!(drawn_rows(&v, 2..6, 40), TABLE_GRID);
+        layout_is_fresh(&v, 40);
+    }
+
+    #[test]
+    fn a_jump_into_a_table_reveals_it() {
+        let (lines, at) = note_with_block(&["| Name | Role |", "|---|---|", "| Ana | ed |"]);
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (0, 0), rect(10), 1, None);
+        assert_eq!(v.revealed_table_for_testing(), None);
+        // The find bar sets the cursor straight onto a cell.
+        update_view(&mut v, &lines, (at + 2, 3), rect(10), 1, None);
+        assert_eq!(v.revealed_table_for_testing(), Some(at..at + 3));
+        let extent = v.scroll_extent();
+        assert!(
+            (extent.top..extent.top + extent.rows).contains(&v.cursor_vrow),
+            "{extent:?} {}",
+            v.cursor_vrow
+        );
+        assert_eq!(drawn_rows(&v, at + 2..at + 3, 40), ["| Ana | ed |"]);
+    }
+
+    #[test]
+    fn a_held_reveal_does_not_change_during_a_drag() {
+        let lines = table_note();
+        let mut v = make_view_for_lines(&lines, (0, 0), 40);
+        v.hold_table_reveal(true);
+        update_view(&mut v, &lines, (4, 3), rect(24), 1, None);
+        assert_eq!(v.revealed_table_for_testing(), None);
+        assert_eq!(drawn_rows(&v, 2..6, 40), TABLE_GRID);
+        v.hold_table_reveal(false);
+        update_view(&mut v, &lines, (4, 3), rect(24), 1, None);
+        assert_eq!(v.revealed_table_for_testing(), Some(2..6));
+        assert_eq!(drawn_rows(&v, 2..6, 40), lines[2..6]);
+        layout_is_fresh(&v, 40);
+    }
+
+    #[test]
+    fn grid_rows_do_not_wrap_but_revealed_rows_do() {
+        let lines = table_note();
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (0, 0), (10, 24), 1, None);
+        assert_eq!(lines_of(&v, 2), 1);
+        update_view(&mut v, &lines, (4, 0), (10, 24), 1, None);
+        assert!(lines_of(&v, 2) > 1, "a revealed row wraps");
+        layout_is_fresh(&v, 10);
+        update_view(&mut v, &lines, (0, 0), (10, 24), 1, None);
+        assert_eq!(lines_of(&v, 2), 1);
+        layout_is_fresh(&v, 10);
+    }
+
+    #[test]
+    fn column_widths_follow_an_edit() {
+        let (mut lines, at) = note_with_block(&["| Name | Role |", "|---|---|", "| Ana | ed |"]);
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (at + 2, 5), rect(24), 1, None);
+        lines[at + 2].insert_str(5, "xxxxxxx");
+        update_view(&mut v, &lines, (at + 2, 12), rect(24), 2, None);
+        assert!(v.last_parse_was_incremental, "expected incremental path");
+        full_rebuild_equals_view_state(&v, &lines);
+        tables_match_a_rebuild(&v, &lines, 40);
+        // Leave the table to the blank row under it.
+        update_view(&mut v, &lines, (at + 3, 0), rect(24), 2, None);
+        assert_eq!(
+            drawn_rows(&v, at..at + 3, 40),
+            [
+                "│ Name       │ Role │",
+                "├────────────┼──────┤",
+                "│ Anaxxxxxxx │ ed   │"
+            ]
+        );
+        layout_is_fresh(&v, 40);
+    }
+
+    #[test]
+    fn a_nested_table_never_gets_a_grid() {
+        let lines: Vec<String> = [
+            "para",
+            "",
+            "- item",
+            "  | a | b |",
+            "  |---|---|",
+            "  | c | d |",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let v = make_view_for_lines(&lines, (0, 0), 40);
+        assert!(v.table_rows_for_testing().is_empty());
+        assert!(drawn_rows(&v, 3..6, 40).iter().all(|r| !r.contains('│')));
+    }
+
+    #[test]
+    fn a_read_only_display_never_reveals() {
+        let lines = table_note();
+        let mut v = EditorDisplay::new();
+        v.set_reveal_caret_row(false);
+        update_view(&mut v, &lines, (4, 3), rect(24), 1, None);
+        assert_eq!(v.revealed_table_for_testing(), None);
+        assert_eq!(drawn_rows(&v, 2..6, 40), TABLE_GRID);
+    }
+
+    #[test]
+    fn typing_a_table_line_by_line() {
+        let mut lines: Vec<String> = ["intro", "", ""].iter().map(|s| s.to_string()).collect();
+        let mut v = make_view_for_lines(&lines, (2, 0), 40);
+        let mut revision = 2;
+        for (row, text) in [(2, "| a | b |"), (3, "|---|---|")] {
+            if row == lines.len() {
+                lines.push(String::new());
+                update_view(&mut v, &lines, (row, 0), rect(24), revision, None);
+                revision += 1;
+            }
+            for ch in text.chars() {
+                lines[row].push(ch);
+                let col = lines[row].chars().count();
+                update_view(&mut v, &lines, (row, col), rect(24), revision, None);
+                revision += 1;
+                full_rebuild_equals_view_state(&v, &lines);
+                assert!(
+                    drawn_rows(&v, 0..lines.len(), 40)
+                        .iter()
+                        .all(|r| !r.contains('│')),
+                    "the table under the cursor stays raw"
+                );
+                layout_is_fresh(&v, 40);
+                tables_match_a_rebuild(&v, &lines, 40);
+            }
+        }
+        assert_eq!(v.revealed_table_for_testing(), Some(2..4));
+        update_view(&mut v, &lines, (0, 0), rect(24), revision, None);
+        assert_eq!(drawn_rows(&v, 2..4, 40), ["│ a │ b │", "├───┼───┤"]);
+    }
+
+    #[test]
+    fn a_reveal_after_a_line_count_change_relayouts_the_table() {
+        // Enter under the table moves the cursor out of it and adds a row.
+        let mut lines = table_note();
+        let mut v = make_view_for_lines(&lines, (5, 6), 10);
+        lines.insert(6, String::new());
+        // The buffer reports the edited rows, so the layout takes the
+        // relayout path across the line count change.
+        v.reported_damage = Some(5..7);
+        update_view(&mut v, &lines, (6, 0), (10, 24), 2, None);
+        assert_eq!(v.revealed_table_for_testing(), None);
+        assert_eq!(lines_of(&v, 2), 1);
+        layout_is_fresh(&v, 10);
+    }
+
+    #[test]
+    fn incremental_edit_inside_a_table() {
+        let (mut lines, at) = note_with_block(&["| Name | Role |", "|---|---|", "| Ana | ed |"]);
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (at + 2, 2), rect(40), 1, None);
+        for (revision, ch) in (2..).zip(['x', '|', 'y', ' ']) {
+            lines[at + 2].insert(5, ch);
+            update_view(&mut v, &lines, (at + 2, 6), rect(40), revision, None);
+            full_rebuild_equals_view_state(&v, &lines);
+        }
+        lines[at].insert(3, 'z');
+        update_view(&mut v, &lines, (at, 4), rect(40), 9, None);
+        assert!(v.last_parse_was_incremental, "expected incremental path");
+        full_rebuild_equals_view_state(&v, &lines);
+    }
+
+    #[test]
+    fn incremental_edit_that_adds_a_table() {
+        // Type the delimiter row under a pipe line, one key at a time.
+        let (mut lines, at) = note_with_block(&["| a | b |"]);
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (at, 9), rect(40), 1, None);
+        lines.insert(at + 1, String::new());
+        update_view(&mut v, &lines, (at + 1, 0), rect(40), 2, None);
+        full_rebuild_equals_view_state(&v, &lines);
+        for (revision, ch) in (3..).zip("|---|---|".chars()) {
+            lines[at + 1].push(ch);
+            let col = lines[at + 1].chars().count();
+            update_view(&mut v, &lines, (at + 1, col), rect(40), revision, None);
+            full_rebuild_equals_view_state(&v, &lines);
+        }
+        assert!(v.last_parse_was_incremental, "expected incremental path");
+        assert!(v.parse_state.buf().lines[at].table_row().is_some());
+    }
+
+    #[test]
+    fn incremental_edit_that_types_a_table_under_a_paragraph() {
+        // No blank row between the paragraph and the table.
+        let (mut lines, at) = note_with_block(&["intro line", "| a | b |"]);
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (at + 1, 9), rect(40), 1, None);
+        lines.insert(at + 2, String::new());
+        update_view(&mut v, &lines, (at + 2, 0), rect(40), 2, None);
+        full_rebuild_equals_view_state(&v, &lines);
+        for (revision, ch) in (3..).zip("|---|---|".chars()) {
+            lines[at + 2].push(ch);
+            let col = lines[at + 2].chars().count();
+            update_view(&mut v, &lines, (at + 2, col), rect(40), revision, None);
+            full_rebuild_equals_view_state(&v, &lines);
+        }
+        assert!(v.last_parse_was_incremental, "expected incremental path");
+        assert!(v.parse_state.buf().lines[at].table_row().is_none());
+        assert!(v.parse_state.buf().lines[at + 1].table_row().is_some());
+    }
+
+    #[test]
+    fn incremental_edit_on_the_last_row_with_text_under_it() {
+        // GFM makes the text line a body row; a heading under it ends the table.
+        let (mut lines, at) = note_with_block(&[
+            "| a | b |",
+            "|---|---|",
+            "| 1 | 2 |",
+            "loose text",
+            "# head",
+        ]);
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (at + 2, 9), rect(40), 1, None);
+        for (revision, ch) in (2..).zip(['x', '|', 'y']) {
+            lines[at + 2].push(ch);
+            let col = lines[at + 2].chars().count();
+            update_view(&mut v, &lines, (at + 2, col), rect(40), revision, None);
+            full_rebuild_equals_view_state(&v, &lines);
+            assert!(v.last_parse_was_incremental, "expected incremental path");
+        }
+        let buf = v.parse_state.buf();
+        assert!(buf.lines[at + 3].table_row().is_some());
+        assert!(buf.lines[at + 4].table_row().is_none());
+    }
+
+    #[test]
+    fn incremental_edit_that_removes_a_table() {
+        let (mut lines, at) = note_with_block(&["| a | b |", "|---|---|", "| 1 | 2 |"]);
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (at + 1, 9), rect(40), 1, None);
+        assert!(v.parse_state.buf().lines[at].table_row().is_some());
+        let mut revision = 2;
+        while !lines[at + 1].is_empty() {
+            lines[at + 1].pop();
+            let col = lines[at + 1].chars().count();
+            update_view(&mut v, &lines, (at + 1, col), rect(40), revision, None);
+            full_rebuild_equals_view_state(&v, &lines);
+            revision += 1;
+        }
+        lines.remove(at + 1);
+        update_view(&mut v, &lines, (at, 9), rect(40), revision, None);
+        full_rebuild_equals_view_state(&v, &lines);
+        assert!(v.parse_state.buf().lines[at].table_row().is_none());
     }
 
     #[test]
@@ -5464,6 +6399,7 @@ mod image_reserve_tests {
             &v.gutter_insets,
             &v.image_reserves,
             v.fm_hidden.as_ref(),
+            v.tables.no_wrap(),
         );
         Layout::compute(&v.text_snapshot, 40, Metrics::default(), &hints)
     }
@@ -5628,6 +6564,7 @@ mod image_reserve_tests {
             &job.gutter_insets,
             &job.image_reserves,
             job.hidden.as_ref(),
+            &job.no_wrap,
         );
         let real = Layout::compute(&job.text, job.width, Metrics::default(), &hints);
         v.install_full_layout(job.generation, real);
