@@ -45,3 +45,23 @@ Three fixes on the `tables` branch broke the unchecked rule: the stale wrap fix 
 - The double `tables.rebuild` on a full change is out of scope.
 - The stamps on `ParsedLine` stay where they are. Moving them off is a separate later step, candidate 4 of the same review.
 - ADR 0041 (the engine knows nothing of Markdown), ADR 0076 (one cell plan) and ADR 0077 (tables as a grid) still hold. The store sits between the cell plan and the layout, and the layout still sees only hints.
+
+## Amendment, 2026-12-09: the order of the runs
+
+Rule 4 said that the apply step works from the bottom up. That order does not work with `Layout::relayout_rows`. Until the run with the change in the line count is applied, the layout has the old row count. A run applied before it fails the check that the layout and the text have the same row count. A run below the edit also names its rows in the new numbering, which the layout does not use yet.
+
+The apply step now lays out the run that holds the edit first, with the change in the line count. After that run, the layout uses the new numbering. Then it lays out every other run with a change of zero, from the top down. The user chose this order on 2026-12-09. The layout engine does not change.
+
+## Amendment, 2026-12-09: visible changes that improve the editor
+
+Rule 7 said that the refactor changes nothing that the user sees. The user relaxed it on 2026-12-09. The refactor can change visible behavior when the change makes the editor faster, easier to use, or more correct. Each such change must meet three conditions:
+
+1. This section names it.
+2. A test covers it.
+3. The developer reports it at its commit point.
+
+A change that makes anything worse is still a bug.
+
+The changes so far:
+
+1. The viewport keeps its text. The apply step keeps the viewport on the same text for every run it lays out, also during a keystroke update. Before, a run above the viewport kept the number of the top visual line, so the text in view moved by the change in visual lines. The cursor still stays on screen, because the update follows the cursor after the apply. The test is `a_detached_view_keeps_its_text_when_a_row_above_it_changes` in `tui/src/logic/editor/display.rs`.
