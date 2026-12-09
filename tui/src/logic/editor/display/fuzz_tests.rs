@@ -506,7 +506,8 @@ mod row_look_gaps {
         // mask changes after the snapshot.
         update_view(&mut v, &lines, (5, 14), (30, 24), 1, None);
         assert_ne!(
-            job.rendered_cache[5], v.rendered_cache[5],
+            job.rendered_cache[5],
+            v.looks.masks()[5],
             "precondition: the link row's mask changed after the snapshot"
         );
         let hints = row_hints(

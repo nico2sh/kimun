@@ -30,7 +30,9 @@ use std::ops::Range;
 mod fuzz_tests;
 #[cfg(test)]
 mod oracle;
+mod row_looks;
 mod tables;
+use row_looks::RowLooks;
 use tables::TableState;
 
 /// Terminal cursor shape the editor requests while focused.
@@ -41,7 +43,7 @@ pub enum CursorShape {
 }
 
 /// Describes how `view.update`'s Gate 1 modified the parse caches this
-/// frame. Read by Gate 2 to decide what subset of `rendered_cache` and
+/// frame. Read by Gate 2 to decide what subset of the masks and
 /// `WordWrapLayout` needs to be rebuilt.
 #[derive(Debug, Clone)]
 enum TextChangeKind {
@@ -50,11 +52,11 @@ enum TextChangeKind {
     None,
     /// Gate 1 took the incremental splice path; only rows in this
     /// range had their ParsedLine entries replaced. Gate 2 should
-    /// rebuild rendered_cache only for these rows + the cursor rows.
+    /// rebuild the masks only for these rows + the cursor rows.
     Incremental(std::ops::Range<usize>),
     /// Full rebuild (initial parse, line-count change, cap trip,
     /// structural-marker change, post-slice verification miss). Gate 2
-    /// must rebuild rendered_cache for every row.
+    /// must rebuild the masks for every row.
     Full,
 }
 
@@ -166,6 +168,9 @@ pub struct ScrollExtent {
 
 #[derive(Clone)]
 pub struct EditorDisplay {
+    /// The look of every row: masks, insets, reserves, image lines and the
+    /// hidden rows (ADR 0078).
+    looks: RowLooks,
     pub layout: Layout,
     /// The visible rows. Its height is the last `update`'s, so overlay
     /// derivation can bound itself to what is on screen.
@@ -202,32 +207,11 @@ pub struct EditorDisplay {
     frontmatter: Option<FrontmatterBox>,
     /// What keeps the frontmatter block open: pointer, cursor, find, pin.
     fm_reveal: FrontmatterReveal,
-    /// The rows the layout hides: a folded block's rows after its opening
-    /// fence. `None` while the block is open or absent.
-    fm_hidden: Option<Range<usize>>,
     /// Per-logical-row code-box width (display cols), or `None` when the row
     /// is not in a code block. All rows of one block share the block's
     /// widest-rendered-line width, capped at the editor width. Rebuilt in
     /// `update()` whenever text or width changes.
     code_box_width: Vec<Option<u16>>,
-    /// Per-logical-row left gutter width (display cols) for the blockquote
-    /// bar: `depth + 1` on blockquote rows that are NOT the cursor row, else
-    /// 0. Cursor-dependent (the cursor row reveals raw `> `), so rebuilt with
-    /// the same cursor-affected-row logic as `rendered_cache`.
-    gutter_insets: Vec<usize>,
-    /// Per-logical-row count of blank pad lines the layout reserves under the
-    /// row, for a frontend to paint an inline image over. Empty (no pads
-    /// anywhere) unless a frontend hands image lines in through
-    /// [`Self::set_image_lines`]; the TUI never does.
-    image_reserves: Vec<usize>,
-    /// Per-logical-row image height in lines for an inline image's embed
-    /// row, `None` on every other row. Empty unless a frontend hands lines in
-    /// through [`Self::set_image_lines`]; the TUI never does. Off the cursor
-    /// row an embed row draws nothing (its rendered mask hides every char)
-    /// and reserves one pad line fewer than the image is tall, so the image
-    /// covers the row and its pads. On the cursor row the raw markdown shows
-    /// and the image takes pads below it.
-    image_lines: Vec<Option<usize>>,
     /// Per-line parse cache built in `update()`. Eliminates redundant pulldown-cmark
     /// invocations across `render()`, cursor placement, and click mapping.
     /// Either a Real or Placeholder parse — see [`ParseState`].
@@ -246,10 +230,6 @@ pub struct EditorDisplay {
     /// Visual row of the cursor, cached after layout so `render()` doesn't call
     /// `logical_to_visual` a second time.
     cursor_vrow: usize,
-    /// Per-line rendered-position bitmask, cached between layout recomputes.
-    /// Only the two cursor rows (old and new) are rebuilt when just the cursor row changes;
-    /// all rows are rebuilt when content or width changes.
-    rendered_cache: Vec<Vec<bool>>,
     /// Every **overlay** to paint this frame, from outside. The view derives
     /// task and needle overlays itself (they come from the lines it already
     /// holds, and only visible rows are worth scanning).
@@ -291,7 +271,7 @@ pub struct EditorDisplay {
     /// asserting the chosen widener path.
     last_splice_path: Option<SplicePath>,
     /// Tracks how Gate 1 changed (or did not change) the parse caches.
-    /// Gate 2 reads this to decide the scope of rendered_cache rebuild.
+    /// Gate 2 reads this to decide the scope of the masks rebuild.
     last_text_change: TextChangeKind,
     /// The cell a run of ↑/↓ is aiming at.
     ///
@@ -337,7 +317,7 @@ struct PendingLayout {
 
 /// Everything a background task needs to compute the real `Layout` for a
 /// stubbed generation, fully owned so it can move into `tokio::spawn`.
-/// `RowHints` borrows, so it is rebuilt from `rendered_cache`/`gutter_insets`
+/// `RowHints` borrows, so it is rebuilt from the masks, the insets
 /// *inside* the task rather than carried across the boundary itself.
 pub struct PendingLayoutJob {
     pub generation: u64,
@@ -459,13 +439,10 @@ impl EditorDisplay {
             cursor_snapshot: (0, 0),
             reveal_caret_row: true,
             fence_ranges: Vec::new(),
+            looks: RowLooks::default(),
             frontmatter: None,
             fm_reveal: FrontmatterReveal::default(),
-            fm_hidden: None,
             code_box_width: Vec::new(),
-            gutter_insets: Vec::new(),
-            image_reserves: Vec::new(),
-            image_lines: Vec::new(),
             // Empty buffer, spliceable — preserves the previous
             // `placeholder_active: false` initial state.
             parse_state: ParseState::Real(ParsedBuffer::placeholder(&crate::ropetext::Text::new())),
@@ -474,7 +451,6 @@ impl EditorDisplay {
             last_layout_width: 0,
             last_layout_cursor: (usize::MAX, usize::MAX),
             cursor_vrow: 0,
-            rendered_cache: Vec::new(),
             overlays: Vec::new(),
             needles: Vec::new(),
             footnotes: Arc::default(),
@@ -531,7 +507,7 @@ impl EditorDisplay {
     /// Install the result of a background full parse. No-op when
     /// the editor has advanced past `generation` — that result is
     /// stale and a fresh spawn is already in flight. Invalidates the
-    /// layout + rendered_cache so the next `update()` rebuilds Gate
+    /// layout + the masks so the next `update()` rebuilds Gate
     /// 2 against the fresh `ParsedBuffer`.
     pub fn install_full_parse(&mut self, generation: u64, buf: ParsedBuffer) {
         if generation != self.last_seen_generation {
@@ -570,10 +546,10 @@ impl EditorDisplay {
             generation: pending.generation,
             text: self.text_snapshot.clone(),
             width: self.last_layout_width as usize,
-            rendered_cache: self.rendered_cache.clone(),
-            gutter_insets: self.gutter_insets.clone(),
-            image_reserves: self.image_reserves.clone(),
-            hidden: self.fm_hidden.clone(),
+            rendered_cache: self.looks.masks().to_vec(),
+            gutter_insets: self.looks.insets().to_vec(),
+            image_reserves: self.looks.reserves().to_vec(),
+            hidden: self.looks.hidden().cloned(),
             no_wrap: self.tables.no_wrap().to_vec(),
         })
     }
@@ -627,13 +603,7 @@ impl EditorDisplay {
                 revealed: None,
             });
         } else {
-            let hints = row_hints(
-                &self.rendered_cache,
-                &self.gutter_insets,
-                &self.image_reserves,
-                self.fm_hidden.as_ref(),
-                self.tables.no_wrap(),
-            );
+            let hints = self.looks.hints(self.tables.no_wrap());
             self.layout = Layout::compute(text, width as usize, Metrics::default(), &hints);
             self.layout_pending = None;
         }
@@ -933,10 +903,10 @@ impl EditorDisplay {
                 *entry = pads;
             }
         }
-        if dense == self.image_reserves {
+        if dense == self.looks.reserves() {
             return;
         }
-        self.image_reserves = dense;
+        *self.looks.reserves_mut() = dense;
         let text = self.text_snapshot.clone();
         self.relayout_reserved_rows(&text, &[]);
     }
@@ -969,14 +939,15 @@ impl EditorDisplay {
         let cursor = self.cursor_snapshot;
         // `update` built every mask with the lines as they stood, so only a
         // change of lines can flip one.
-        let concealed_before: Vec<bool> = if dense == self.image_lines {
+        let concealed_before: Vec<bool> = if dense == self.looks.image_lines() {
             Vec::new()
         } else {
             (0..rows).map(|row| self.conceals(row)).collect()
         };
-        self.image_lines = dense;
+        *self.looks.image_lines_mut() = dense;
         let reserves: Vec<usize> = self
-            .image_lines
+            .looks
+            .image_lines()
             .iter()
             .enumerate()
             .map(|(row, image)| match *image {
@@ -989,27 +960,32 @@ impl EditorDisplay {
         // rebuilt here, as `update` builds it, and their wrap is redone.
         let text = self.text_snapshot.clone();
         let mut flipped = vec![false; concealed_before.len()];
-        if self.rendered_cache.len() == rows {
+        if self.looks.masks().len() == rows {
             for (row, was) in concealed_before.into_iter().enumerate() {
                 if was == self.conceals(row) {
                     continue;
                 }
                 flipped[row] = true;
                 let line = text.line(row).unwrap_or_default();
-                self.rendered_cache[row] = self.row_mask(row, &line, cursor);
+                self.looks.masks_mut()[row] = self.row_mask(row, &line, cursor);
             }
         }
-        if reserves == self.image_reserves && !flipped.contains(&true) {
+        if reserves == self.looks.reserves() && !flipped.contains(&true) {
             return;
         }
-        self.image_reserves = reserves;
+        *self.looks.reserves_mut() = reserves;
         self.relayout_reserved_rows(&text, &flipped);
     }
 
     /// Whether `row` is an inline image's embed row drawn as nothing: it
     /// embeds an image and is not the cursor row.
     fn conceals(&self, row: usize) -> bool {
-        row != self.cursor_snapshot.0 && self.image_lines.get(row).is_some_and(Option::is_some)
+        row != self.cursor_snapshot.0
+            && self
+                .looks
+                .image_lines()
+                .get(row)
+                .is_some_and(Option::is_some)
     }
 
     /// The image lines that draw something in the pane, top to bottom, and
@@ -1021,7 +997,7 @@ impl EditorDisplay {
         let scroll = self.viewport.top();
         let bottom = scroll + self.viewport.height();
         let mut spots = Vec::new();
-        for (row, image) in self.image_lines.iter().enumerate() {
+        for (row, image) in self.looks.image_lines().iter().enumerate() {
             let Some(rows) = *image else { continue };
             let Some(start) = self.layout.row_start(row) else {
                 continue;
@@ -1111,13 +1087,7 @@ impl EditorDisplay {
         let Some(cursor) = text.position(buf.cursor().0, Column::new(buf.cursor().1)) else {
             return false;
         };
-        let hints = row_hints(
-            &self.rendered_cache,
-            &self.gutter_insets,
-            &self.image_reserves,
-            self.fm_hidden.as_ref(),
-            self.tables.no_wrap(),
-        );
+        let hints = self.looks.hints(self.tables.no_wrap());
         let goal = self
             .visual_goal
             .unwrap_or_else(|| self.layout.cell_of(&text, &hints, cursor).column);
@@ -1156,7 +1126,7 @@ impl EditorDisplay {
         landed: crate::ropetext::Position,
         down: bool,
     ) -> crate::ropetext::Position {
-        let Some(hidden) = &self.fm_hidden else {
+        let Some(hidden) = self.looks.hidden() else {
             return landed;
         };
         let opening = hidden.start - 1;
@@ -1492,8 +1462,8 @@ impl EditorDisplay {
             let open = self.fm_reveal.is_open(&block.lines, cursor);
             (!open).then(|| block.lines.start + 1..block.lines.end)
         });
-        let hidden_changed = hidden != self.fm_hidden;
-        let old_hidden = std::mem::replace(&mut self.fm_hidden, hidden);
+        let hidden_changed = hidden.as_ref() != self.looks.hidden();
+        let old_hidden = std::mem::replace(self.looks.hidden_mut(), hidden);
         let need_layout = generation != self.last_layout_generation
             || width != self.last_layout_width
             || cursor.0 != self.last_layout_cursor.0
@@ -1511,7 +1481,7 @@ impl EditorDisplay {
             // when an inline element (link/bold/etc.) was just expanded
             // or collapsed by a within-row cursor move. Both shapes
             // change `visible_positions_with`'s `expanded` argument,
-            // so both rendered_cache AND wrap need to re-derive that
+            // so both the masks AND wrap need to re-derive that
             // row's mask + visual-line splits.
             let cursor_affected_rows: Vec<usize> = if cursor_changed {
                 let mut rows = vec![self.last_layout_cursor.0, cursor.0];
@@ -1525,7 +1495,7 @@ impl EditorDisplay {
             };
             // Drop any row past the current buffer end — happens when a
             // stale snapshot's cursor row exceeds `lines.len()`. Both
-            // rendered_cache and wrap splices require in-range rows.
+            // the masks and wrap splices require in-range rows.
             // A table that reveals or hides changes the mask and the wrap of
             // each of its rows, as the cursor rows do.
             let mut cursor_affected_rows: Vec<usize> = cursor_affected_rows
@@ -1535,8 +1505,8 @@ impl EditorDisplay {
                 .collect();
             cursor_affected_rows.sort_unstable();
             cursor_affected_rows.dedup();
-            // Determine the set of rows to rebuild in rendered_cache.
-            let rebuild_strategy = if self.rendered_cache.len() != row_count {
+            // Determine the set of rows to rebuild in the masks.
+            let rebuild_strategy = if self.looks.masks().len() != row_count {
                 // Line count differs → full rebuild required.
                 RenderedCacheRebuild::Full
             } else {
@@ -1559,7 +1529,7 @@ impl EditorDisplay {
                 }
             };
 
-            // Width-only change: masks are width-independent; skip rendered_cache rebuild.
+            // Width-only change: masks are width-independent; skip the masks rebuild.
             let _ = width_changed; // acknowledged: width doesn't affect rendered_cache
             // A line-count change rebuilds every mask and inset. The old ones
             // stay, so the relayout below can find the rows outside the edit
@@ -1568,7 +1538,7 @@ impl EditorDisplay {
             let delta = row_count as isize - self.layout.row_count() as isize;
             let old_masks =
                 if line_count_changed && matches!(rebuild_strategy, RenderedCacheRebuild::Full) {
-                    std::mem::take(&mut self.rendered_cache)
+                    std::mem::take(self.looks.masks_mut())
                 } else {
                     Vec::new()
                 };
@@ -1578,15 +1548,15 @@ impl EditorDisplay {
             // rows: a splice can change a row's quote depth, as when a letter
             // typed before a lone `*` under a quote makes it a lazy line.
             let rebuild_insets = matches!(self.last_text_change, TextChangeKind::Full)
-                || self.gutter_insets.len() != row_count;
+                || self.looks.insets().len() != row_count;
             let old_insets = if line_count_changed && rebuild_insets {
-                std::mem::take(&mut self.gutter_insets)
+                std::mem::take(self.looks.insets_mut())
             } else {
                 Vec::new()
             };
             match rebuild_strategy {
                 RenderedCacheRebuild::Full => {
-                    self.rendered_cache = text
+                    *self.looks.masks_mut() = text
                         .lines()
                         .enumerate()
                         .map(|(i, l)| self.row_mask(i, &l, cursor))
@@ -1599,7 +1569,7 @@ impl EditorDisplay {
                         }
                         let new_entry =
                             self.row_mask(row, &text.line(row).unwrap_or_default(), cursor);
-                        if let Some(entry) = self.rendered_cache.get_mut(row) {
+                        if let Some(entry) = self.looks.masks_mut().get_mut(row) {
                             *entry = new_entry;
                         }
                     }
@@ -1663,11 +1633,11 @@ impl EditorDisplay {
                         let old = old_hidden.clone().map(|h| {
                             crate::logic::editor::rope_buffer::shift_rows(h, rows.start, delta)
                         });
-                        [old, self.fm_hidden.clone()]
+                        [old, self.looks.hidden().cloned()]
                     });
                     let changed = [
-                        changed_rows(&old_masks, &self.rendered_cache, &rows, delta),
-                        changed_rows(&old_insets, &self.gutter_insets, &rows, delta),
+                        changed_rows(&old_masks, self.looks.masks(), &rows, delta),
+                        changed_rows(&old_insets, self.looks.insets(), &rows, delta),
                         restamped_rows
                             .first()
                             .zip(restamped_rows.last())
@@ -1684,13 +1654,7 @@ impl EditorDisplay {
             if width_changed || stub_still_pending {
                 self.full_layout_rebuild(text, width, row_count, generation);
             } else if let Some(rows) = relayout_across_line_change {
-                let hints = row_hints(
-                    &self.rendered_cache,
-                    &self.gutter_insets,
-                    &self.image_reserves,
-                    self.fm_hidden.as_ref(),
-                    self.tables.no_wrap(),
-                );
+                let hints = self.looks.hints(self.tables.no_wrap());
                 self.layout.relayout_rows(text, &hints, rows, delta);
             } else if line_count_changed {
                 self.full_layout_rebuild(text, width, row_count, generation);
@@ -1710,13 +1674,7 @@ impl EditorDisplay {
                                 .map(|r| r + 1)
                                 .unwrap_or(range.end),
                         );
-                        let hints = row_hints(
-                            &self.rendered_cache,
-                            &self.gutter_insets,
-                            &self.image_reserves,
-                            self.fm_hidden.as_ref(),
-                            self.tables.no_wrap(),
-                        );
+                        let hints = self.looks.hints(self.tables.no_wrap());
                         // Line count is unchanged on this path — the caller above
                         // takes the full-recompute branch when it is not — so the
                         // relayout shifts nothing.
@@ -1726,13 +1684,7 @@ impl EditorDisplay {
                         if let (Some(&first), Some(&last)) =
                             (cursor_affected_rows.first(), cursor_affected_rows.last())
                         {
-                            let hints = row_hints(
-                                &self.rendered_cache,
-                                &self.gutter_insets,
-                                &self.image_reserves,
-                                self.fm_hidden.as_ref(),
-                                self.tables.no_wrap(),
-                            );
+                            let hints = self.looks.hints(self.tables.no_wrap());
                             self.layout.relayout_rows(text, &hints, first..last + 1, 0);
                         }
                     }
@@ -2311,7 +2263,7 @@ impl EditorDisplay {
                 let content = &logical_line[vl.bytes.clone()];
                 let runs = match frontmatter_row {
                     Some(FrontmatterRow::Fence(FrontmatterFence::Opening))
-                        if vl.first && self.fm_hidden.is_some() =>
+                        if vl.first && self.looks.hidden().is_some() =>
                     {
                         let keys = self.frontmatter.as_ref().map_or(&[][..], |b| &b.keys);
                         frontmatter_summary_runs(keys, width)
@@ -2369,7 +2321,12 @@ impl EditorDisplay {
                     // column, and every overlay at or after it lands short by
                     // the bar. `click_to_logical_u16` already skips rather than
                     // credits — this is the same basis, in the same direction.
-                    let gutter_off = self.gutter_insets.get(vl.logical_row).copied().unwrap_or(0);
+                    let gutter_off = self
+                        .looks
+                        .insets()
+                        .get(vl.logical_row)
+                        .copied()
+                        .unwrap_or(0);
                     let effective_start_col = if gutter_off > 0 && vl.first {
                         parsed.blockquote_sigil_end().unwrap_or(vl.chars.start)
                     } else {
@@ -2476,7 +2433,7 @@ impl EditorDisplay {
     /// masks the view is using, for equivalence checks.
     #[cfg(test)]
     pub(crate) fn rendered_cache_for_testing(&self) -> &[Vec<bool>] {
-        &self.rendered_cache
+        self.looks.masks()
     }
 
     #[cfg(test)]
@@ -2486,7 +2443,7 @@ impl EditorDisplay {
 
     #[cfg(test)]
     pub(crate) fn gutter_insets_for_testing(&self) -> &[usize] {
-        &self.gutter_insets
+        self.looks.insets()
     }
 
     /// Whether `row` renders raw, with no markdown styling: a row of a fenced
@@ -2499,7 +2456,7 @@ impl EditorDisplay {
                 .is_some_and(|block| block.lines.contains(&row))
     }
 
-    /// Re-lay the frontmatter block's rows with the rows `fm_hidden` names
+    /// Re-lay the frontmatter block's rows with the hidden rows of the store
     /// hidden, leaving every other row alone. Folding or opening the block
     /// changes how many visual lines sit above the rest of the note, so a view
     /// scrolled below the block moves by the difference and keeps showing the
@@ -2514,13 +2471,7 @@ impl EditorDisplay {
         let top = self.viewport.top();
         let below = self.layout.row_start(rows.end);
         let before = self.layout.visual_line_count();
-        let hints = row_hints(
-            &self.rendered_cache,
-            &self.gutter_insets,
-            &self.image_reserves,
-            self.fm_hidden.as_ref(),
-            self.tables.no_wrap(),
-        );
+        let hints = self.looks.hints(self.tables.no_wrap());
         self.layout.relayout_rows(text, &hints, rows, 0);
         let delta = self.layout.visual_line_count() as isize - before as isize;
         if delta != 0 && below.is_some_and(|start| top >= start) {
@@ -2528,7 +2479,7 @@ impl EditorDisplay {
         }
     }
 
-    /// Re-lay every row whose pad lines differ from `image_reserves`, and
+    /// Re-lay every row whose pad lines differ from the reserves, and
     /// every row `flipped` marks (its rendered mask changed), leaving every
     /// other row alone. Like [`Self::relayout_frontmatter`], a view
     /// scrolled below a changed row moves by the difference and keeps showing
@@ -2538,7 +2489,7 @@ impl EditorDisplay {
     /// job captured the reserves, and `install_full_layout` comes back here.
     fn relayout_reserved_rows(&mut self, text: &crate::ropetext::Text, flipped: &[bool]) {
         // Never handed reserves (the TUI): no row can hold a pad.
-        if self.image_reserves.is_empty()
+        if self.looks.reserves().is_empty()
             || self.layout_pending.is_some()
             || !self.layout.describes(text)
         {
@@ -2551,13 +2502,7 @@ impl EditorDisplay {
                 *count += 1;
             }
         }
-        let hints = row_hints(
-            &self.rendered_cache,
-            &self.gutter_insets,
-            &self.image_reserves,
-            self.fm_hidden.as_ref(),
-            self.tables.no_wrap(),
-        );
+        let hints = self.looks.hints(self.tables.no_wrap());
         // A hidden row lays out no pads, whatever it reserves.
         let wanted = |row: usize| {
             hints
@@ -2717,19 +2662,13 @@ impl EditorDisplay {
         if self.tables.is_empty() || captured == now || !self.layout.describes(text) {
             return;
         }
-        let hints = row_hints(
-            &self.rendered_cache,
-            &self.gutter_insets,
-            &self.image_reserves,
-            self.fm_hidden.as_ref(),
-            self.tables.no_wrap(),
-        );
+        let hints = self.looks.hints(self.tables.no_wrap());
         for rows in [captured, now].into_iter().flatten() {
             self.layout.relayout_rows(text, &hints, rows, 0);
         }
     }
 
-    /// Rebuild `gutter_insets` from parse state + cursor. A blockquote row
+    /// Rebuild the insets from parse state + cursor. A blockquote row
     /// that is not the cursor row reserves `depth + 1` cols for the bar; the
     /// cursor row reserves 0 (its markers are revealed raw). Full
     /// `O(row_count)` rebuild — see `patch_gutter_insets` for the
@@ -2737,7 +2676,7 @@ impl EditorDisplay {
     /// plausibly have changed.
     fn rebuild_gutter_insets(&mut self, row_count: usize, cursor_row: usize) {
         let parsed = &self.parse_state.buf().lines;
-        self.gutter_insets = (0..row_count)
+        *self.looks.insets_mut() = (0..row_count)
             .map(|row| {
                 if row == cursor_row {
                     return 0;
@@ -2750,11 +2689,11 @@ impl EditorDisplay {
             .collect();
     }
 
-    /// Update `gutter_insets` for exactly `rows`, in place. Safe whenever
+    /// Update the insets for exactly `rows`, in place. Safe whenever
     /// the parse took the incremental splice path: the structural guards in
     /// `try_incremental_parse` (opener-shape / lazy-depth) already refuse
     /// to splice an edit that could change a row's blockquote depth, so the
-    /// only thing that can legitimately change `gutter_insets` between two
+    /// only thing that can legitimately change the insets between two
     /// incrementally-linked frames is which row the cursor is on.
     fn patch_gutter_insets(&mut self, rows: &[usize], cursor_row: usize) {
         let parsed = &self.parse_state.buf().lines;
@@ -2767,7 +2706,7 @@ impl EditorDisplay {
                     None => 0,
                 }
             };
-            if let Some(entry) = self.gutter_insets.get_mut(row) {
+            if let Some(entry) = self.looks.insets_mut().get_mut(row) {
                 *entry = inset;
             }
         }
@@ -2844,7 +2783,8 @@ impl EditorDisplay {
         let parsed = &self.parse_state.buf().lines[vl.logical_row];
         let force_raw = self.is_force_raw(vl.logical_row);
         let gutter = self
-            .gutter_insets
+            .looks
+            .insets()
             .get(vl.logical_row)
             .copied()
             .unwrap_or(self.cursor_vrow);
@@ -3003,7 +2943,7 @@ pub(crate) mod tests {
     /// 1. **Blockquote sigil skip.** On `> quoted ...`, cells 0-2 map to column 2
     ///    in the TUI (it skips the `> ` via `blockquote_sigil_end` on a first
     ///    visual line) and to 0 in the engine, which applies only `inset`. Mark
-    ///    those sigil chars invisible in `rendered_cache` and the engine reaches
+    ///    those sigil chars invisible in the masks and the engine reaches
     ///    2 on its own.
     /// 2. **Tie-breaking at the edge of a concealed run** — which side a click
     ///    between a hidden run and its neighbour falls to. Needs stating as a
@@ -3055,13 +2995,7 @@ pub(crate) mod tests {
             let mut v = EditorDisplay::new();
             update_view(&mut v, &lines, (park, 0), rect(20), 1, None);
             let text = v.text_snapshot.clone();
-            let hints = row_hints(
-                &v.rendered_cache,
-                &v.gutter_insets,
-                &v.image_reserves,
-                v.fm_hidden.as_ref(),
-                v.tables.no_wrap(),
-            );
+            let hints = v.looks.hints(v.tables.no_wrap());
             for vrow in 0..v.layout.visual_lines().len() {
                 for vcol in 0..24 {
                     let (tui_row, tui_col) = v.click_to_logical_for_testing(vrow, vcol);
@@ -3807,7 +3741,7 @@ pub(crate) mod tests {
         // Regression: when the cursor moves within a row, crossing into
         // or out of an expandable inline element (link/bold/etc.), the
         // rendered mask flips (the element reveals or hides its hidden
-        // sigils). Both rendered_cache and the wrap layout depend on
+        // sigils). Both the masks and the wrap layout depend on
         // the mask. Previously Gate 2 took the `TextChangeKind::None`
         // wrap branch and skipped re-splicing, leaving stale visual
         // lines until the next text edit.
@@ -4337,13 +4271,7 @@ pub(crate) mod tests {
             "stub row count must match input"
         );
         let real_visual_lines = {
-            let hints = row_hints(
-                &v.rendered_cache,
-                &v.gutter_insets,
-                &v.image_reserves,
-                v.fm_hidden.as_ref(),
-                v.tables.no_wrap(),
-            );
+            let hints = v.looks.hints(v.tables.no_wrap());
             Layout::compute(&v.text_snapshot, 40, Metrics::default(), &hints).visual_line_count()
         };
         assert!(
@@ -4433,13 +4361,7 @@ pub(crate) mod tests {
         );
 
         // The current generation's install lands.
-        let hints = row_hints(
-            &v.rendered_cache,
-            &v.gutter_insets,
-            &v.image_reserves,
-            v.fm_hidden.as_ref(),
-            v.tables.no_wrap(),
-        );
+        let hints = v.looks.hints(v.tables.no_wrap());
         let real = Layout::compute(&v.text_snapshot, 40, Metrics::default(), &hints);
         v.install_full_layout(2, real);
         assert!(
@@ -5455,7 +5377,7 @@ pub(crate) mod tests {
         // Blockquote rows at the top; a content edit far away (row 150)
         // combined with the cursor moving between two blockquote rows in
         // the same frame. The edit alone keeps the parse incremental; the
-        // cursor move is what gutter_insets must still react to correctly
+        // cursor move is what the insets must still react to correctly
         // without re-walking every row.
         let mut v = EditorDisplay::new();
         // Blank line after the blockquote so the paragraph run below gets
@@ -5530,7 +5452,7 @@ pub(crate) mod tests {
 
     #[test]
     fn incremental_text_change_does_not_rebuild_all_of_rendered_cache() {
-        // Verify that after an incremental text edit, rendered_cache rows
+        // Verify that after an incremental text edit, the mask rows
         // outside the widened range are NOT re-derived from scratch. We
         // can't directly observe the rebuild, but we CAN verify the cache
         // contents stay correct (matching a full rebuild's output).
@@ -5540,9 +5462,10 @@ pub(crate) mod tests {
             .collect();
         update_view(&mut v, &lines, (100, 0), rect(40), 1, None);
 
-        // Snapshot rendered_cache before the edit.
+        // Snapshot the masks before the edit.
         let before: Vec<Vec<bool>> = v
-            .rendered_cache
+            .looks
+            .masks()
             .iter()
             .enumerate()
             .filter(|(i, _)| *i < 50 || *i > 150)
@@ -5556,7 +5479,8 @@ pub(crate) mod tests {
 
         // Rows far outside the damaged range must be byte-identical.
         let after: Vec<Vec<bool>> = v
-            .rendered_cache
+            .looks
+            .masks()
             .iter()
             .enumerate()
             .filter(|(i, _)| *i < 50 || *i > 150)
@@ -6244,7 +6168,7 @@ mod frontmatter_fold_tests {
     #[test]
     fn moving_up_into_a_folded_block_lands_on_its_closing_fence() {
         let (mut v, mut buf) = buffer_at(4);
-        assert_eq!(v.fm_hidden, Some(1..4), "folded");
+        assert_eq!(v.looks.hidden(), Some(&(1..4)), "folded");
         assert!(v.move_cursor_visually(&mut buf, false, false));
         assert_eq!(buf.cursor().0, 3, "the closing fence");
     }
@@ -6252,7 +6176,11 @@ mod frontmatter_fold_tests {
     #[test]
     fn moving_down_from_the_folded_block_enters_it_at_the_first_property() {
         let (mut v, mut buf) = buffer_at(0);
-        assert_eq!(v.fm_hidden, Some(1..4), "folded under the fresh-note rule");
+        assert_eq!(
+            v.looks.hidden(),
+            Some(&(1..4)),
+            "folded under the fresh-note rule"
+        );
         assert!(v.move_cursor_visually(&mut buf, true, false));
         assert_eq!(buf.cursor().0, 1, "the first property row, not the body");
     }
@@ -6260,7 +6188,7 @@ mod frontmatter_fold_tests {
     #[test]
     fn moving_down_from_the_closing_fence_of_an_open_block_goes_to_the_body() {
         let (mut v, mut buf) = buffer_at(3);
-        assert_eq!(v.fm_hidden, None, "the cursor inside opens it");
+        assert_eq!(v.looks.hidden(), None, "the cursor inside opens it");
         assert!(v.move_cursor_visually(&mut buf, true, false));
         assert_eq!(buf.cursor().0, 4);
     }
@@ -6533,7 +6461,7 @@ mod image_reserve_tests {
             [(0, false), (1, false), (1, true), (1, true), (2, false)]
         );
         assert_eq!(drawn(&v)[1], "", "the embed text is hidden");
-        assert!(v.rendered_cache[1].iter().all(|shown| !shown));
+        assert!(v.looks.masks()[1].iter().all(|shown| !shown));
         assert_eq!(drawn(&v)[4], "after");
         assert_layout_fresh(&v);
     }

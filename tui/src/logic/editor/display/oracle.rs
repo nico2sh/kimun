@@ -118,9 +118,10 @@ pub(super) fn fresh_view_of(v: &EditorDisplay) -> EditorDisplay {
     );
     // Only a view that a frontend handed image lines gets them: a view
     // that never had any keeps no reserves at all.
-    if !v.image_lines.is_empty() {
+    if !v.looks.image_lines().is_empty() {
         let images: Vec<ImageLine> = v
-            .image_lines
+            .looks
+            .image_lines()
             .iter()
             .enumerate()
             .filter_map(|(row, rows)| rows.map(|rows| ImageLine { row, rows }))
@@ -161,13 +162,7 @@ pub(super) fn assert_parse_fresh(v: &EditorDisplay, context: &str) {
 /// The layout of `v` equals a fresh layout of its own text and hints at its
 /// last width.
 pub(super) fn assert_layout_fresh(v: &EditorDisplay) {
-    let hints = row_hints(
-        &v.rendered_cache,
-        &v.gutter_insets,
-        &v.image_reserves,
-        v.fm_hidden.as_ref(),
-        v.tables.no_wrap(),
-    );
+    let hints = v.looks.hints(v.tables.no_wrap());
     let fresh = Layout::compute(
         &v.text_snapshot,
         v.last_layout_width as usize,
@@ -232,23 +227,32 @@ pub(super) fn assert_fresh_view(v: &EditorDisplay, context: &str) {
         context,
     );
     assert_eq!(v.frontmatter, fresh.frontmatter, "frontmatter ({context})");
-    assert_eq!(v.fm_hidden, fresh.fm_hidden, "fm_hidden ({context})");
+    assert_eq!(
+        v.looks.hidden(),
+        fresh.looks.hidden(),
+        "fm_hidden ({context})"
+    );
     first_diff(
         "code_box_width",
         &v.code_box_width,
         &fresh.code_box_width,
         context,
     );
-    first_diff("insets", &v.gutter_insets, &fresh.gutter_insets, context);
+    first_diff("insets", v.looks.insets(), fresh.looks.insets(), context);
     first_diff(
         "image_reserves",
-        &v.image_reserves,
-        &fresh.image_reserves,
+        v.looks.reserves(),
+        fresh.looks.reserves(),
         context,
     );
-    first_diff("image_lines", &v.image_lines, &fresh.image_lines, context);
+    first_diff(
+        "image_lines",
+        v.looks.image_lines(),
+        fresh.looks.image_lines(),
+        context,
+    );
     assert_eq!(v.cursor_vrow, fresh.cursor_vrow, "cursor_vrow ({context})");
-    first_diff("masks", &v.rendered_cache, &fresh.rendered_cache, context);
+    first_diff("masks", v.looks.masks(), fresh.looks.masks(), context);
     assert_eq!(*v.footnotes, *fresh.footnotes, "footnotes ({context})");
     assert_eq!(
         v.footnotes_revision, fresh.footnotes_revision,
@@ -402,7 +406,7 @@ mod tests {
     #[should_panic(expected = "masks")]
     fn a_wrong_mask_fails() {
         let (mut v, _) = settled();
-        let mask = &mut v.rendered_cache[8];
+        let mask = &mut v.looks.masks_mut()[8];
         mask[0] = !mask[0];
         assert_fresh_view(&v, "broken");
     }
@@ -411,7 +415,7 @@ mod tests {
     #[should_panic(expected = "insets")]
     fn a_wrong_inset_fails() {
         let (mut v, _) = settled();
-        v.gutter_insets[5] += 1;
+        v.looks.insets_mut()[5] += 1;
         assert_fresh_view(&v, "broken");
     }
 
