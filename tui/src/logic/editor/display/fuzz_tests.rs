@@ -463,8 +463,8 @@ mod regressions {
 }
 
 /// The gaps of ADR 0078, found by reading the code before the row-look
-/// store. A gap that is real stays here as an ignored test that the store
-/// turns green. The third gap, a sideways table scroll, is not real: the
+/// store. The first two were real, and the store closed them: these tests
+/// keep them closed. The third gap, a sideways table scroll, is not real: the
 /// scroll changes the grid stamps but no mask, and a grid row is laid out
 /// unwrapped whatever its offset.
 #[cfg(test)]
@@ -500,9 +500,9 @@ mod row_look_gaps {
     }
 
     /// After a resize of a large note, while the background layout runs, the
-    /// row that the cursor moves to shows no text until the layout lands.
+    /// row that the cursor moves to keeps its text. Before the store, the
+    /// row was laid out again at the stub's width 0 and showed nothing.
     #[test]
-    #[ignore = "fixed by row-look store"]
     fn a_cursor_move_while_a_stub_is_pending_wraps_nothing_at_width_zero() {
         let lines = large_note();
         let mut v = settled(&lines, (0, 0));
@@ -531,10 +531,10 @@ mod row_look_gaps {
     }
 
     /// When the cursor moves onto a link while the background layout of a
-    /// large note runs, the landed layout keeps the link row's old wrap, and
-    /// the caret's visual row is off, until the cursor leaves the row.
+    /// large note runs, the install lays out the link row again. Before the
+    /// store, the landed layout kept the row's old wrap, and the caret's
+    /// visual row was off, until the cursor left the row.
     #[test]
-    #[ignore = "fixed by row-look store"]
     fn an_install_lays_out_the_cursor_rows_that_changed_after_the_snapshot() {
         let lines = large_note();
         let mut v = settled(&lines, (0, 0));
@@ -544,17 +544,11 @@ mod row_look_gaps {
         // mask changes after the snapshot.
         update_view(&mut v, &lines, (5, 14), (30, 24), 1, None);
         assert_ne!(
-            job.rendered_cache[5],
+            job.looks.hints()[5].visible,
             v.looks.masks()[5],
             "precondition: the link row's mask changed after the snapshot"
         );
-        let hints = row_hints(
-            &job.rendered_cache,
-            &job.gutter_insets,
-            &job.image_reserves,
-            job.hidden.as_ref(),
-            &job.no_wrap,
-        );
+        let hints = job.looks.hints();
         let layout = Layout::compute(&job.text, job.width, Metrics::default(), &hints);
         v.install_full_layout(job.generation, layout);
         update_view(&mut v, &lines, (5, 14), (30, 24), 1, None);

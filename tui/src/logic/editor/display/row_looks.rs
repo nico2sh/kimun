@@ -23,15 +23,59 @@ pub(super) const LARGE_BUFFER_THRESHOLD: usize = 1000;
 
 /// A `Layout::unwrapped` stub awaiting a background `Layout::compute`, the
 /// layout-side twin of `ParseState::Placeholder`. `generation` is the
-/// `content_revision` the stub was installed for; `spawned` flips true once
-/// the job was handed out, so it is claimed exactly once per stub.
+/// `content_revision` the stub was installed for, and `width` the wrap
+/// width. `looks` is set once the job was handed out, so it is claimed
+/// exactly once per stub.
 #[derive(Debug, Clone)]
 pub(super) struct PendingLayout {
     pub generation: u64,
-    pub spawned: bool,
-    /// The rows of the table revealed when the job was handed out: the
-    /// job laid that table out with the hints of that moment.
-    pub revealed: Option<Range<usize>>,
+    pub width: usize,
+    /// The looks the job lays out with, as of the moment it was handed out.
+    pub looks: Option<LookSnapshot>,
+}
+
+/// A copy of the looks, for a background layout: the job lays out with it,
+/// and the install compares it with the looks of that moment.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LookSnapshot {
+    masks: Vec<Vec<bool>>,
+    insets: Vec<usize>,
+    reserves: Vec<usize>,
+    hidden: Option<Range<usize>>,
+    no_wrap: Vec<bool>,
+}
+
+impl LookSnapshot {
+    /// The layout hints of every row.
+    pub fn hints(&self) -> Vec<RowHints<'_>> {
+        row_hints(
+            &self.masks,
+            &self.insets,
+            &self.reserves,
+            self.hidden.as_ref(),
+            &self.no_wrap,
+        )
+    }
+}
+
+/// The layout hints of every row, from the five look lists.
+fn row_hints<'a>(
+    masks: &'a [Vec<bool>],
+    insets: &[usize],
+    reserves: &[usize],
+    hidden: Option<&Range<usize>>,
+    no_wrap: &[bool],
+) -> Vec<RowHints<'a>> {
+    let rows = masks.len().max(insets.len()).max(reserves.len());
+    (0..rows)
+        .map(|row| RowHints {
+            visible: masks.get(row).map(Vec::as_slice).unwrap_or(&[]),
+            inset: insets.get(row).copied().unwrap_or(0),
+            hidden: hidden.is_some_and(|rows| rows.contains(&row)),
+            reserve: reserves.get(row).copied().unwrap_or(0),
+            no_wrap: no_wrap.get(row).copied().unwrap_or(false),
+        })
+        .collect()
 }
 
 /// What the apply step keeps in step with the layout: the viewport stays
@@ -211,6 +255,7 @@ fn renumber_range(range: Range<usize>, edit: &Range<usize>, delta: isize) -> Ran
 }
 
 impl RowLooks {
+    #[cfg(test)]
     pub(super) fn masks(&self) -> &[Vec<bool>] {
         &self.masks
     }
@@ -219,6 +264,7 @@ impl RowLooks {
         &self.insets
     }
 
+    #[cfg(test)]
     pub(super) fn reserves(&self) -> &[usize] {
         &self.reserves
     }
@@ -231,6 +277,7 @@ impl RowLooks {
         self.hidden.as_ref()
     }
 
+    #[cfg(test)]
     pub(super) fn no_wrap(&self) -> &[bool] {
         &self.no_wrap
     }
@@ -243,16 +290,66 @@ impl RowLooks {
         self.pending.as_ref()
     }
 
-    // Task 5 replaces these two with the snapshot and the install compare.
-    pub(super) fn pending_mut(&mut self) -> Option<&mut PendingLayout> {
-        self.pending.as_mut()
+    /// The background layout that a new stub waits for, or `None`: no stub
+    /// is installed, or its job was already handed out.
+    pub(super) fn take_job(
+        &mut self,
+        text: &Text,
+        width: usize,
+    ) -> Option<super::PendingLayoutJob> {
+        let snapshot = LookSnapshot {
+            masks: self.masks.clone(),
+            insets: self.insets.clone(),
+            reserves: self.reserves.clone(),
+            hidden: self.hidden.clone(),
+            no_wrap: self.no_wrap.clone(),
+        };
+        let pending = self.pending.as_mut().filter(|p| p.looks.is_none())?;
+        pending.looks = Some(snapshot.clone());
+        Some(super::PendingLayoutJob {
+            generation: pending.generation,
+            text: text.clone(),
+            width,
+            looks: snapshot,
+        })
     }
 
-    /// Put a background layout in place of the stub, and return the record
-    /// of the stub.
-    pub(super) fn install_layout(&mut self, layout: Layout) -> Option<PendingLayout> {
+    /// Put a background layout in place of the stub. The rows whose look
+    /// changed since the job was handed out lay out again. Refused, with
+    /// `false`, when no handed-out job waits for `generation`, or when the
+    /// layout's width is not the stub's.
+    pub(super) fn install(
+        &mut self,
+        text: &Text,
+        generation: u64,
+        layout: Layout,
+        keep: ViewKeep<'_>,
+    ) -> bool {
+        let Some(pending) = self.pending.take_if(|p| {
+            p.generation == generation && p.width == layout.width() && p.looks.is_some()
+        }) else {
+            return false;
+        };
+        let snapshot = pending.looks.expect("a handed-out job keeps its snapshot");
         self.layout = layout;
-        self.pending.take()
+        let rows = self.layout.row_count();
+        let hidden = |range: &Option<Range<usize>>, row: usize| {
+            range.as_ref().is_some_and(|h| h.contains(&row))
+        };
+        let changed: Vec<usize> = (0..rows)
+            .filter(|&row| {
+                snapshot.masks.get(row) != self.masks.get(row)
+                    || snapshot.insets.get(row) != self.insets.get(row)
+                    || snapshot.reserves.get(row) != self.reserves.get(row)
+                    || snapshot.no_wrap.get(row) != self.no_wrap.get(row)
+                    || hidden(&snapshot.hidden, row) != hidden(&self.hidden, row)
+            })
+            .collect();
+        // With no edit, the report holds runs only, so the width goes unused.
+        let report = runs_of(&changed, None);
+        let width = u16::try_from(pending.width).unwrap_or(u16::MAX);
+        self.apply(text, &report, width, generation, keep);
+        true
     }
 
     /// Put `layout` in place. Tests only.
@@ -302,7 +399,7 @@ impl RowLooks {
         generation: u64,
         keep: ViewKeep<'_>,
     ) {
-        let hints = super::row_hints(
+        let hints = row_hints(
             &self.masks,
             &self.insets,
             &self.reserves,
@@ -316,14 +413,17 @@ impl RowLooks {
                     self.layout = Layout::unwrapped(text);
                     self.pending = Some(PendingLayout {
                         generation,
-                        spawned: false,
-                        revealed: None,
+                        width: width as usize,
+                        looks: None,
                     });
                 } else {
                     self.layout = Layout::compute(text, width as usize, Metrics::default(), &hints);
                     self.pending = None;
                 }
             }
+            // A stub lays out nothing more: the install compares the looks
+            // and lays out the rows that changed.
+            LookReport::Runs(_) if self.pending.is_some() => {}
             LookReport::Runs(runs) => {
                 for run in runs {
                     // The row after the run, in the layout's numbering.
@@ -368,7 +468,7 @@ impl RowLooks {
 
     /// The layout hints of every row.
     pub(super) fn hints(&self) -> Vec<RowHints<'_>> {
-        super::row_hints(
+        row_hints(
             &self.masks,
             &self.insets,
             &self.reserves,
@@ -1028,5 +1128,106 @@ mod tests {
         assert_eq!(renumber_range(9..12, &(5..7), -1), 8..11);
         // An end inside the edit takes the end of the edit.
         assert_eq!(renumber_range(1..6, &(5..7), -1), 1..7);
+    }
+
+    /// A large note with a link on row 5, laid out at width 10: a stub and
+    /// a pending background layout.
+    fn stubbed() -> (Note, RowLooks, Viewport, usize) {
+        let mut lines = rows(LARGE_BUFFER_THRESHOLD + 5);
+        lines[5] = "a [link](https://example.com/a) here".into();
+        let n = note(&strs(&lines));
+        let (looks, viewport, vrow) = laid(&n, (0, 0), 10);
+        assert!(looks.pending().is_some(), "precondition: a stub");
+        (n, looks, viewport, vrow)
+    }
+
+    /// Move the cursor onto the link of row 5 and apply the report.
+    fn onto_the_link(n: &Note, looks: &mut RowLooks, viewport: &mut Viewport, vrow: &mut usize) {
+        let mut candidates = Candidates::default();
+        candidates.row(0);
+        candidates.row(5);
+        let report = looks.refresh(&inputs(n, None, (5, 4)), candidates);
+        assert!(
+            matches!(report, LookReport::Runs(_)),
+            "the link row changed"
+        );
+        apply(looks, n, &report, viewport, vrow, (5, 4));
+    }
+
+    fn keep<'a>(viewport: &'a mut Viewport, vrow: &'a mut usize) -> ViewKeep<'a> {
+        ViewKeep {
+            viewport,
+            cursor_vrow: vrow,
+            cursor: (5, 4),
+        }
+    }
+
+    #[test]
+    fn while_a_stub_is_installed_runs_lay_out_nothing() {
+        let (n, mut looks, mut viewport, mut vrow) = stubbed();
+        let stub = looks.layout().visual_lines().to_vec();
+        onto_the_link(&n, &mut looks, &mut viewport, &mut vrow);
+        assert_eq!(looks.layout().visual_lines(), &stub[..], "the stub stays");
+    }
+
+    #[test]
+    fn an_install_applies_the_rows_that_changed_since_the_snapshot() {
+        let (n, mut looks, mut viewport, mut vrow) = stubbed();
+        let job = looks.take_job(&n.text, 10).expect("a job is due");
+        onto_the_link(&n, &mut looks, &mut viewport, &mut vrow);
+        let layout = Layout::compute(&job.text, job.width, Metrics::default(), &job.looks.hints());
+        assert!(looks.install(
+            &n.text,
+            job.generation,
+            layout,
+            keep(&mut viewport, &mut vrow)
+        ));
+        let fresh = Layout::compute(&n.text, 10, Metrics::default(), &looks.hints());
+        assert_eq!(looks.layout().visual_lines(), fresh.visual_lines());
+        assert!(looks.pending().is_none());
+    }
+
+    #[test]
+    fn an_install_with_no_change_since_the_snapshot_lays_out_nothing_more() {
+        let (n, mut looks, mut viewport, mut vrow) = stubbed();
+        let job = looks.take_job(&n.text, 10).expect("a job is due");
+        let layout = Layout::compute(&job.text, job.width, Metrics::default(), &job.looks.hints());
+        let lines = layout.visual_lines().to_vec();
+        assert!(looks.install(
+            &n.text,
+            job.generation,
+            layout,
+            keep(&mut viewport, &mut vrow)
+        ));
+        assert_eq!(looks.layout().visual_lines(), &lines[..]);
+    }
+
+    #[test]
+    fn a_stale_install_is_refused() {
+        let (n, mut looks, mut viewport, mut vrow) = stubbed();
+        let job = looks.take_job(&n.text, 10).expect("a job is due");
+        assert!(
+            looks.take_job(&n.text, 10).is_none(),
+            "a job is handed out once"
+        );
+        // A full change installs a new stub for a new generation.
+        looks.refresh(&inputs(&n, None, (0, 0)), Candidates::all());
+        looks.apply(
+            &n.text,
+            &LookReport::All,
+            10,
+            2,
+            keep(&mut viewport, &mut vrow),
+        );
+        let stub = looks.layout().visual_lines().to_vec();
+        let layout = Layout::compute(&job.text, job.width, Metrics::default(), &job.looks.hints());
+        assert!(!looks.install(
+            &n.text,
+            job.generation,
+            layout,
+            keep(&mut viewport, &mut vrow)
+        ));
+        assert_eq!(looks.layout().visual_lines(), &stub[..]);
+        assert!(looks.pending().is_some());
     }
 }

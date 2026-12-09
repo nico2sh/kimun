@@ -53,13 +53,7 @@ pub(super) fn settle(v: &mut EditorDisplay, snap: &EditorSnapshot, width: u16, h
         if let Some(generation) = v.take_pending_full_parse() {
             v.install_full_parse(generation, ParsedBuffer::parse(&v.text_snapshot));
         } else if let Some(job) = v.take_pending_full_layout() {
-            let hints = row_hints(
-                &job.rendered_cache,
-                &job.gutter_insets,
-                &job.image_reserves,
-                job.hidden.as_ref(),
-                &job.no_wrap,
-            );
+            let hints = job.looks.hints();
             let layout = Layout::compute(&job.text, job.width, Metrics::default(), &hints);
             v.install_full_layout(job.generation, layout);
         } else {

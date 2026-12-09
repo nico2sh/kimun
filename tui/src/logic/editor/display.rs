@@ -18,7 +18,7 @@ use crate::logic::editor::overlay::{Overlay, OverlayKind};
 use crate::logic::editor::rope_buffer::RopeBuffer;
 #[cfg(test)]
 use crate::ropetext::Metrics;
-use crate::ropetext::{Column, Layout, RowHints, Viewport, motion};
+use crate::ropetext::{Column, Layout, Viewport, motion};
 use kimun_core::note::scan::Footnotes;
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -34,6 +34,7 @@ mod fuzz_tests;
 mod oracle;
 mod row_looks;
 mod tables;
+pub use row_looks::LookSnapshot;
 use row_looks::{
     Candidates, LARGE_BUFFER_THRESHOLD, LookInputs, LookReport, RowLooks, Run, ViewKeep,
 };
@@ -297,14 +298,8 @@ pub struct PendingLayoutJob {
     pub generation: u64,
     pub text: crate::ropetext::Text,
     pub width: usize,
-    pub rendered_cache: Vec<Vec<bool>>,
-    pub gutter_insets: Vec<usize>,
-    /// The pad lines reserved per row, as of capture.
-    pub image_reserves: Vec<usize>,
-    /// The rows a folded frontmatter block hides, as of capture.
-    pub hidden: Option<Range<usize>>,
-    /// The rows that draw as a grid and do not wrap, as of capture.
-    pub no_wrap: Vec<bool>,
+    /// The looks of every row, as of the moment the job was handed out.
+    pub looks: LookSnapshot,
 }
 
 /// True when `KIMUN_VIEW_VERIFY_INCREMENTAL=1` is set. Reads the
@@ -496,60 +491,33 @@ impl EditorDisplay {
 
     /// Returns `Some(job)` if Gate 2 just installed a `Layout::unwrapped`
     /// stub and the owning component should spawn a background
-    /// `Layout::compute` for it. Consumes the flag so the owner does not
-    /// spawn twice; the owner is responsible for calling
-    /// `install_full_layout` when the task completes.
+    /// `Layout::compute` for it. Hands each job out once; the owner is
+    /// responsible for calling `install_full_layout` when the task
+    /// completes.
     pub fn take_pending_full_layout(&mut self) -> Option<PendingLayoutJob> {
-        let revealed = self.tables.revealed_rows();
-        let pending = self.looks.pending_mut()?;
-        if pending.spawned {
-            return None;
-        }
-        pending.spawned = true;
-        pending.revealed = revealed;
-        let generation = pending.generation;
-        Some(PendingLayoutJob {
-            generation,
-            text: self.text_snapshot.clone(),
-            width: self.last_layout_width as usize,
-            rendered_cache: self.looks.masks().to_vec(),
-            gutter_insets: self.looks.insets().to_vec(),
-            image_reserves: self.looks.reserves().to_vec(),
-            hidden: self.looks.hidden().cloned(),
-            no_wrap: self.looks.no_wrap().to_vec(),
-        })
+        let text = self.text_snapshot.clone();
+        self.looks.take_job(&text, self.last_layout_width as usize)
     }
 
     /// Install the result of a background `Layout::compute`. No-op when the
-    /// editor has advanced past `generation` (a fresh spawn is already in
-    /// flight — mirrors `install_full_parse`'s staleness gate) or when the
-    /// pane was resized since the job was captured (`layout.width()` no
-    /// longer matches `last_layout_width` — a generation match alone
-    /// cannot catch this, since a resize with no content change never
-    /// bumps `content_revision`).
+    /// editor has advanced past `generation` (a fresh stub waits for a new
+    /// job) or when the pane was resized since the job was handed out. The
+    /// rows whose look changed since then lay out again.
     pub fn install_full_layout(&mut self, generation: u64, layout: Layout) {
-        if generation != self.last_seen_generation
-            || layout.width() != self.last_layout_width as usize
-        {
-            return; // stale
-        }
-        let captured = self.looks.install_layout(layout).and_then(|p| p.revealed);
-        // The job was laid out with the looks as they stood at capture. The
-        // reader may have opened or folded the block since, the pads may
-        // have changed, and a table may have revealed or hidden: those rows
-        // lay out again.
-        let row_count = self.looks.layout().row_count();
-        let mut rows: Vec<usize> = self.looks.rows_with_stale_pads();
-        if let Some(block) = &self.frontmatter {
-            rows.extend(block.lines.clone());
-        }
-        let now = self.tables.revealed_rows();
-        if captured != now {
-            rows.extend([captured, now].into_iter().flatten().flatten());
-        }
-        rows.retain(|&row| row < row_count);
         let text = self.text_snapshot.clone();
-        self.apply_rows(&text, rows, generation);
+        let installed = self.looks.install(
+            &text,
+            generation,
+            layout,
+            ViewKeep {
+                viewport: &mut self.viewport,
+                cursor_vrow: &mut self.cursor_vrow,
+                cursor: self.cursor_snapshot,
+            },
+        );
+        if !installed {
+            return;
+        }
         // The wrapped layout numbers visual rows differently from the stub, so
         // a detached top would now point somewhere else in the note.
         self.detached = false;
@@ -2571,36 +2539,6 @@ impl Default for EditorDisplay {
     }
 }
 
-/// Per-row hints for the layout: what the syntax layer draws, how far each
-/// row is inset by its gutter, and how many pad lines it reserves below.
-///
-/// Built per rebuild rather than stored, because both halves already live on the
-/// view and a third copy would be a third thing to keep in step.
-///
-/// `pub(crate)`: the background wrap task spawned by the owning
-/// `TextEditorComponent` (`mod.rs`) rebuilds the same hints from a
-/// [`PendingLayoutJob`]'s owned `rendered_cache`/`gutter_insets`/`image_reserves` clones —
-/// `RowHints` borrows, so it cannot cross the `tokio::spawn` boundary
-/// itself and has to be reconstructed on the other side from owned data.
-pub(crate) fn row_hints<'a>(
-    rendered: &'a [Vec<bool>],
-    insets: &'a [usize],
-    reserves: &[usize],
-    hidden: Option<&Range<usize>>,
-    no_wrap: &[bool],
-) -> Vec<RowHints<'a>> {
-    let rows = rendered.len().max(insets.len()).max(reserves.len());
-    (0..rows)
-        .map(|row| RowHints {
-            visible: rendered.get(row).map(Vec::as_slice).unwrap_or(&[]),
-            inset: insets.get(row).copied().unwrap_or(0),
-            hidden: hidden.is_some_and(|rows| rows.contains(&row)),
-            reserve: reserves.get(row).copied().unwrap_or(0),
-            no_wrap: no_wrap.get(row).copied().unwrap_or(false),
-        })
-        .collect()
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::oracle::{assert_fresh_view, assert_layout_fresh};
@@ -4003,13 +3941,7 @@ pub(crate) mod tests {
         // Caller (TextEditorComponent in production) spawns the real wrap
         // and installs the result. Simulate that here.
         let job = pending.unwrap();
-        let hints = row_hints(
-            &job.rendered_cache,
-            &job.gutter_insets,
-            &job.image_reserves,
-            job.hidden.as_ref(),
-            &job.no_wrap,
-        );
+        let hints = job.looks.hints();
         let real = Layout::compute(&job.text, job.width, Metrics::default(), &hints);
         let real_count = real.visual_line_count();
         v.install_full_layout(job.generation, real);
@@ -4105,13 +4037,7 @@ pub(crate) mod tests {
         // Pane resized before the background wrap for width 40 lands.
         update_view(&mut v, &lines, (0, 0), (80, rect(40).1), 1, None);
 
-        let hints = row_hints(
-            &job.rendered_cache,
-            &job.gutter_insets,
-            &job.image_reserves,
-            job.hidden.as_ref(),
-            &job.no_wrap,
-        );
+        let hints = job.looks.hints();
         let stale_width_layout = Layout::compute(&job.text, job.width, Metrics::default(), &hints);
         v.install_full_layout(job.generation, stale_width_layout);
         assert!(
@@ -4430,7 +4356,14 @@ pub(crate) mod tests {
 
         // After incremental wrap, layout must equal a fresh compute of the edited buffer.
         let fresh_text = crate::ropetext::Text::from(edited.join("\n").as_str());
-        let fresh_hints = row_hints(v.rendered_cache_for_testing(), &[], &[], None, &[]);
+        let fresh_hints: Vec<_> = v
+            .rendered_cache_for_testing()
+            .iter()
+            .map(|visible| crate::ropetext::RowHints {
+                visible,
+                ..Default::default()
+            })
+            .collect();
         let fresh_layout = Layout::compute(&fresh_text, 40, Metrics::default(), &fresh_hints);
 
         let actual = v.layout().visual_lines();
@@ -4639,13 +4572,7 @@ pub(crate) mod tests {
             .expect("large buffer defers its layout");
         // The cursor enters the table while the job runs.
         update_view(&mut v, &lines, (at + 2, 3), (10, 24), 1, None);
-        let hints = row_hints(
-            &job.rendered_cache,
-            &job.gutter_insets,
-            &job.image_reserves,
-            job.hidden.as_ref(),
-            &job.no_wrap,
-        );
+        let hints = job.looks.hints();
         let layout = Layout::compute(&job.text, job.width, Metrics::default(), &hints);
         v.install_full_layout(job.generation, layout);
         assert_eq!(v.revealed_table_for_testing(), Some(at..at + 3));
@@ -6113,16 +6040,10 @@ mod image_reserve_tests {
         update_view(&mut v, &lines, (750, 3), rect(40), 2, None);
         v.set_image_reserves(vec![(10, 2)]);
         let job = v.take_pending_full_layout().expect("a stub is pending");
-        assert_eq!(job.image_reserves.get(10), Some(&2));
+        assert_eq!(job.looks.hints()[10].reserve, 2);
         // The reserves change while the job is out.
         v.set_image_reserves(vec![(10, 2), (20, 3)]);
-        let hints = row_hints(
-            &job.rendered_cache,
-            &job.gutter_insets,
-            &job.image_reserves,
-            job.hidden.as_ref(),
-            &job.no_wrap,
-        );
+        let hints = job.looks.hints();
         let real = Layout::compute(&job.text, job.width, Metrics::default(), &hints);
         v.install_full_layout(job.generation, real);
         let pads = |row: usize| {

@@ -102,18 +102,12 @@ impl BackgroundJobs {
             });
         }
         // Same shape, for the layout side. The job already carries its own
-        // `Text`/`rendered_cache`/`gutter_insets` clones.
+        // `Text` and looks.
         if let Some(job) = display.take_pending_full_layout() {
             let tx = self.layout_tx.clone();
             let redraw = notifier;
             self.layout_task.spawn(async move {
-                let hints = crate::logic::editor::display::row_hints(
-                    &job.rendered_cache,
-                    &job.gutter_insets,
-                    &job.image_reserves,
-                    job.hidden.as_ref(),
-                    &job.no_wrap,
-                );
+                let hints = job.looks.hints();
                 let layout = crate::ropetext::Layout::compute(
                     &job.text,
                     job.width,
