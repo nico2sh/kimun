@@ -2,7 +2,7 @@
 //!
 //! These heuristics are NOT a parser — `parsed_buffer.rs` (pulldown) is
 //! the real classifier. This module exists only for the incremental-splice
-//! structural guard in `view.rs::try_incremental_parse`, which needs to ask
+//! structural guard in `NoteParse::try_incremental_parse` (`note_parse.rs`), which needs to ask
 //! a single question about a single line WITHOUT parsing: "does the prefix
 //! shape of this line look like it opens (or closes) a block construct?".
 //!

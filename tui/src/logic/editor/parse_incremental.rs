@@ -68,7 +68,7 @@ pub(super) const CURSOR_HINT_WINDOW: usize = 4;
 /// `ParsedLine`.
 ///
 /// Callers performing an edit that does not satisfy this must not call it:
-/// `EditorDisplay::note_bulk_edit` forces the slow path
+/// `NoteParse::note_bulk_edit` forces the slow path
 /// for the next update, and every bulk-edit site is expected to use it.
 ///
 /// This used to say distant simultaneous edits "can only happen via
@@ -210,9 +210,9 @@ fn widen_down(kinds: &[LineConstructKind], damaged_end: usize) -> usize {
 /// `FullRebuild` if the expanded range trips either cap (same
 /// semantics as `widen_to_safe`).
 ///
-/// This replaces the heuristic `widen_to_safe`-plus-structural-marker
-/// guard tower. The latter is kept available as a behavioural
-/// comparison source for one release cycle before being deleted.
+/// This is the strict tier of the incremental parse. `widen_to_safe` is the
+/// fallback tier after it. Its removal is a later decision, made with the
+/// widener metrics (ADR 0079, decision 4).
 pub fn expand_to_reset_boundary(
     boundaries: &[usize],
     lines_len: usize,
@@ -262,9 +262,9 @@ pub fn expand_to_reset_boundary(
 /// Returns `Widened(range)` when the widened range fits under the cap,
 /// or `FullRebuild` when the cap is exceeded or the buffer is empty.
 ///
-/// Kept available for one release cycle as a behavioural comparison
-/// source against `expand_to_reset_boundary`. New call sites should use
-/// `expand_to_reset_boundary` instead.
+/// This is the fallback tier of the incremental parse, after the strict
+/// tier `expand_to_reset_boundary`. Its removal is a later decision, made
+/// with the widener metrics (ADR 0079, decision 4).
 pub fn widen_to_safe(kinds: &[LineConstructKind], damaged: Range<usize>) -> WidenResult {
     if kinds.is_empty() {
         return WidenResult::FullRebuild;
@@ -526,7 +526,7 @@ mod tests {
     /// buffer edited in two distant places, with the cursor on one of them, is
     /// reported as a one-row change. Callers that can produce this shape — a
     /// **replace all**, a whole-buffer `set_text`, a grouped undo of either — must
-    /// call `EditorDisplay::note_bulk_edit` instead of relying on this.
+    /// call `NoteParse::note_bulk_edit` instead of relying on this.
     #[test]
     fn the_cursor_hint_under_reports_a_two_place_edit() {
         let old: Vec<String> = ["todo", "a", "b", "c", "d", "e", "todo"]
@@ -906,9 +906,10 @@ mod tests {
     }
 
     #[test]
-    fn investigate_list_fence_indented_code_interaction() {
-        // Initial: row 7 "    a" is after "- a" (row 1) with 5 blank lines in between.
-        // After editing row 9 (blank → space inside fence), fresh parse changes row 7.
+    fn a_space_in_a_blank_fence_row_changes_no_kind() {
+        // Row 7 "    a" sits after "- a" (row 1) with 5 blank rows in between,
+        // right above a fence. A space typed into row 9, a blank row inside the
+        // fence, changes no kind of any row.
         let initial: Vec<String> = vec![
             "".to_string(),      // 0: Blank
             "- a".to_string(),   // 1: ListMarker
@@ -935,21 +936,40 @@ mod tests {
             "".to_string(),      // 22: FenceContent (last row → FenceMarker?)
         ];
         let initial_pb = ParsedBuffer::parse_lines(&initial);
-        eprintln!("initial kinds: {:?}", initial_pb.kinds);
-
         let mut edited = initial.clone();
         edited[9].push(' ');
         let edited_pb = ParsedBuffer::parse_lines(&edited);
-        eprintln!("edited  kinds: {:?}", edited_pb.kinds);
+        assert_eq!(initial_pb.kinds, edited_pb.kinds);
+    }
 
-        // Compare just the first 10 rows to see where divergence starts
-        for i in 0..23 {
-            if initial_pb.kinds[i] != edited_pb.kinds[i] {
-                eprintln!(
-                    "Row {} differs: initial={:?}, edited={:?}",
-                    i, initial_pb.kinds[i], edited_pb.kinds[i]
-                );
-            }
-        }
+    #[test]
+    fn code_block_detection_cursor_inside() {
+        let lines = vec![
+            "text".to_string(),
+            "```rust".to_string(),
+            "let x = 1;".to_string(),
+            "```".to_string(),
+            "more".to_string(),
+        ];
+        let pb = ParsedBuffer::parse_lines(&lines);
+        let ranges = fence_ranges_from_kinds(&pb.kinds);
+        let block = ranges.iter().find(|r| r.contains(&2)).cloned();
+        assert!(block.is_some());
+        let r = block.unwrap();
+        assert_eq!(r.start, 1);
+        assert_eq!(r.end, 4);
+    }
+
+    #[test]
+    fn code_block_detection_cursor_outside() {
+        let lines = vec![
+            "text".to_string(),
+            "```".to_string(),
+            "code".to_string(),
+            "```".to_string(),
+        ];
+        let pb = ParsedBuffer::parse_lines(&lines);
+        let ranges = fence_ranges_from_kinds(&pb.kinds);
+        assert!(ranges.iter().find(|r| r.contains(&0)).is_none());
     }
 }

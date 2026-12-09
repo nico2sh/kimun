@@ -816,7 +816,7 @@ impl ParsedBuffer {
     /// `ParsedBuffer` cheaply while the real `ParsedBuffer::parse`
     /// runs on a background tokio task. Render produces unstyled
     /// markdown for one frame until the async result is installed
-    /// via `install_full_parse`.
+    /// via `NoteParse::install_full_parse`.
     pub fn placeholder(text: &crate::ropetext::Text) -> ParsedBuffer {
         Self::placeholder_lines(&rows_of(text))
     }

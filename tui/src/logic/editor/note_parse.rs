@@ -16,6 +16,8 @@ use crate::logic::editor::parse_incremental::fence_ranges_from_kinds;
 use crate::ropetext::Text;
 
 #[cfg(test)]
+pub(crate) mod soak;
+#[cfg(test)]
 mod tests;
 
 /// A note of this many rows or more parses in the background: a full
@@ -428,9 +430,13 @@ impl NoteParse {
         });
     }
 
-    /// The next update follows an edit that touched rows the cursor does
-    /// not identify, such as a **replace all**: the damage diff ignores the
-    /// cursor row for that update.
+    /// Declare that the edit just performed was a *bulk* one — it changed rows
+    /// the cursor does not point at.
+    ///
+    /// `compute_damage_range`'s fast path trusts the cursor row to be the only
+    /// edited row and will otherwise under-report the damage, leaving distant
+    /// rows rendered from a stale parse. Every edit that rewrites more than the
+    /// cursor's neighbourhood must call this.
     pub fn note_bulk_edit(&mut self) {
         self.bulk_edit_pending = true;
     }
@@ -598,7 +604,7 @@ impl NoteParse {
     /// the caller should fall back to a fresh full-buffer
     /// `ParsedBuffer::parse`. The `path` indicates which widener
     /// tier produced the splice (see [`SplicePath`]).
-    pub(crate) fn try_incremental_parse(
+    fn try_incremental_parse(
         &self,
         text: &Text,
         cursor_row: usize,
@@ -778,7 +784,7 @@ impl NoteParse {
                 // `widened.end + 1` was the proposed fix — re-parse one
                 // extra row and compare it against the parent to catch a
                 // downstream flip. It was built and measured against the
-                // soak in `widener_soak` below, and it does NOT work:
+                // soak in `note_parse/soak.rs`, and it does NOT work:
                 // with the unlock applied, the soak still diverges on
                 // `lazy_depth` within a few thousand cases, whether the
                 // check compares `kinds` alone or `kinds` and
@@ -884,7 +890,7 @@ impl NoteParse {
         // pulldown's state is provably reset, so no reclassification crosses it.
         //
         // Evidence: with `Blockquote`/`ListContinuation` admitted and this block
-        // removed, `widener_soak` diverges within a few thousand cases; with it,
+        // removed, the soak in `note_parse/soak.rs` diverges within a few thousand cases; with it,
         // 100 000 cases pass.
         if needs_downstream_verify {
             let next_boundary = self

@@ -762,13 +762,6 @@ impl EditorDisplay {
         spots
     }
 
-    /// Declare that the edit just performed was a *bulk* one — it changed rows
-    /// the cursor does not point at.
-    ///
-    /// `compute_damage_range`'s fast path trusts the cursor row to be the only
-    /// edited row and will otherwise under-report the damage, leaving distant
-    /// rows rendered from a stale parse. Every edit that rewrites more than the
-    /// cursor's neighbourhood must call this.
     /// Forget where a run of ↑/↓ was aiming. Any other cursor movement ends it.
     pub fn clear_visual_goal(&mut self) {
         self.visual_goal = None;
@@ -901,6 +894,7 @@ impl EditorDisplay {
         self.parse.note_damage(rows, line_delta);
     }
 
+    /// See [`NoteParse::note_bulk_edit`].
     pub fn note_bulk_edit(&mut self) {
         self.parse.note_bulk_edit();
     }
@@ -2659,37 +2653,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn code_block_detection_cursor_inside() {
-        let lines = vec![
-            "text".to_string(),
-            "```rust".to_string(),
-            "let x = 1;".to_string(),
-            "```".to_string(),
-            "more".to_string(),
-        ];
-        let pb = ParsedBuffer::parse_lines(&lines);
-        let ranges = crate::logic::editor::parse_incremental::fence_ranges_from_kinds(&pb.kinds);
-        let block = ranges.iter().find(|r| r.contains(&2)).cloned();
-        assert!(block.is_some());
-        let r = block.unwrap();
-        assert_eq!(r.start, 1);
-        assert_eq!(r.end, 4);
-    }
-
-    #[test]
-    fn code_block_detection_cursor_outside() {
-        let lines = vec![
-            "text".to_string(),
-            "```".to_string(),
-            "code".to_string(),
-            "```".to_string(),
-        ];
-        let pb = ParsedBuffer::parse_lines(&lines);
-        let ranges = crate::logic::editor::parse_incremental::fence_ranges_from_kinds(&pb.kinds);
-        assert!(ranges.iter().find(|r| r.contains(&0)).is_none());
-    }
-
-    #[test]
     fn click_to_logical_does_not_panic_on_stale_layout() {
         // Regression: click_to_logical_u16 raw-indexed parsed_buffer.lines
         // by vl.logical_row. A stale layout whose visual_lines outlive a
@@ -2748,138 +2711,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn reported_damage_agrees_with_the_diff_it_replaced() {
-        // The engine tells the view which rows it changed, so the view no longer
-        // compares the buffer against a copy of its previous self. The two must
-        // reach the same answer, or "told" quietly means something else than
-        // "found" and every parse after an edit is subtly wrong.
-        // Blank lines between blocks, so widening stops at a paragraph boundary
-        // rather than reaching the buffer's edges. Without them every damage range
-        // widens to the whole buffer and this would pass whatever the report says,
-        // proving nothing about it being read.
-        let mut lines: Vec<String> = Vec::new();
-        for block in 0..4 {
-            lines.push(format!("block {block} first line"));
-            lines.push(format!("block {block} second line"));
-            lines.push(String::new());
-        }
-        let mut edited = lines.clone();
-        edited[7].push_str(" more");
-
-        let mut found = EditorDisplay::new();
-        update_view(&mut found, &lines, (7, 0), rect(20), 1, None);
-        let by_diff = found
-            .parse
-            .try_incremental_parse(&text_of(&edited), 7, None);
-
-        let mut told = EditorDisplay::new();
-        update_view(&mut told, &lines, (7, 0), rect(20), 1, None);
-        let by_report = told
-            .parse
-            .try_incremental_parse(&text_of(&edited), 7, Some(7..8));
-
-        assert!(by_diff.is_some(), "the diff finds this edit incrementally");
-        let (diff_range, diff_slice, _) = by_diff.expect("checked");
-        let (report_range, report_slice, _) = by_report.expect("the report must too");
-        assert_eq!(diff_range, report_range, "widened ranges diverge");
-        assert_eq!(diff_slice.kinds, report_slice.kinds, "parsed kinds diverge");
-    }
-
-    #[test]
-    fn a_report_past_the_end_of_the_buffer_falls_back_to_the_diff() {
-        // A stale report — rows that no longer exist — must not be trusted. The
-        // guard is what keeps a report from indexing outside the buffer.
-        let lines = vec!["alpha".to_string(), "beta".to_string()];
-        let mut edited = lines.clone();
-        edited[1].push_str(" more");
-        let mut v = EditorDisplay::new();
-        update_view(&mut v, &lines, (1, 0), rect(20), 1, None);
-        assert!(
-            v.parse
-                .try_incremental_parse(&text_of(&edited), 1, Some(0..99))
-                .is_some(),
-            "an out-of-range report falls back rather than panicking"
-        );
-    }
-
-    #[test]
-    fn try_incremental_parse_falls_back_on_indented_code_flip() {
-        // Regression: a Plain row flipping to IndentedCode (4 leading
-        // spaces) can lazy-extend an indented-code block across the
-        // following Plain rows in the full buffer. The widened slice
-        // can't see that context. Guard must trip fallback.
-        let mut v = EditorDisplay::new();
-        let lines = vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()];
-        update_view(&mut v, &lines, (0, 0), rect(20), 1, None);
-        let new_lines = vec![
-            "alpha".to_string(),
-            "    beta".to_string(),
-            "gamma".to_string(),
-        ];
-        // try_incremental_parse must return None (full-rebuild signal).
-        assert!(
-            v.parse
-                .try_incremental_parse(&text_of(&new_lines), 1, None)
-                .is_none(),
-            "indented-code flip must force a full rebuild"
-        );
-    }
-
-    /// V2 structural guard regression. Buffer `["    code", "",
-    /// "    more"]` has lazy_depth `[1, 1, 1]` (indented code
-    /// multi-chunk per CommonMark §4.4). An edit at row 1 (the blank
-    /// inside the block) must trigger fallback, even though the row
-    /// is itself Blank and would otherwise be a safe-looking
-    /// boundary candidate.
-    #[test]
-    fn try_incremental_parse_falls_back_when_damaged_row_is_inside_lazy_block() {
-        let mut v = EditorDisplay::new();
-        let lines = vec![
-            "    code".to_string(),
-            "".to_string(),
-            "    more".to_string(),
-        ];
-        update_view(&mut v, &lines, (0, 0), rect(20), 1, None);
-        assert_eq!(
-            v.parse.buf().lazy_depth,
-            vec![1, 1, 1],
-            "precondition: parsed_buffer.lazy_depth must mark all three rows as inside the block"
-        );
-        let new_lines = vec![
-            "    code".to_string(),
-            "x".to_string(),
-            "    more".to_string(),
-        ];
-        assert!(
-            v.parse
-                .try_incremental_parse(&text_of(&new_lines), 1, None)
-                .is_none(),
-            "edit inside an open lazy-continuable block must force a full rebuild"
-        );
-    }
-
-    #[test]
-    fn try_incremental_parse_falls_back_on_html_block_flip() {
-        // Regression: a Plain row flipping to an HTML-block opener
-        // (`<div>`) starts a block that lazy-extends through subsequent
-        // Plain rows in the full buffer.
-        let mut v = EditorDisplay::new();
-        let lines = vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()];
-        update_view(&mut v, &lines, (0, 0), rect(20), 1, None);
-        let new_lines = vec![
-            "alpha".to_string(),
-            "<div>".to_string(),
-            "gamma".to_string(),
-        ];
-        assert!(
-            v.parse
-                .try_incremental_parse(&text_of(&new_lines), 1, None)
-                .is_none(),
-            "HTML-block opener flip must force a full rebuild"
-        );
-    }
-
-    #[test]
     fn is_in_code_block_returns_true_for_any_fence_regardless_of_cursor() {
         // Regression: since the fence change, every fenced block renders
         // force-raw — not just the one the cursor sits in. Verify by
@@ -2898,14 +2729,6 @@ pub(crate) mod tests {
         assert!(v.is_in_code_block(2), "fence interior is in-block");
         assert!(!v.is_in_code_block(0), "prose line is not in-block");
         assert!(!v.is_in_code_block(4), "trailing prose is not in-block");
-    }
-
-    #[test]
-    fn parsed_cache_populated_after_update() {
-        let mut v = EditorDisplay::new();
-        let lines = vec!["hello".to_string(), "**bold**".to_string()];
-        update_view(&mut v, &lines, (0, 0), rect(10), 1, None);
-        assert_eq!(v.parse.buf().lines.len(), 2);
     }
 
     #[test]
@@ -3022,164 +2845,6 @@ pub(crate) mod tests {
         update_view(&mut v, &lines, (0, 0), rect(40), 1, Some(((0, 0), (0, 5))));
         update_view(&mut v, &lines, (0, 0), rect(40), 1, None);
         assert!(v.overlays.is_empty());
-    }
-
-    #[test]
-    fn typing_single_char_in_long_buffer_uses_incremental_path() {
-        let mut v = EditorDisplay::new();
-        let mut lines: Vec<String> = (0..1000).map(|i| format!("paragraph {i}")).collect();
-        update_view(&mut v, &lines, (500, 0), rect(40), 1, None);
-        // The 1000-line buffer takes the async-parse placeholder path on
-        // first parse. Simulate the background task completing before the
-        // edit so the next update splices against a real (non-placeholder)
-        // buffer; Gate 1 deliberately refuses to incrementally splice the
-        // all-`Plain` placeholder.
-        v.install_full_parse(1, ParsedBuffer::parse_lines(&lines));
-
-        // Single-char insert at row 500.
-        lines[500].push('x');
-        let edited_len = lines[500].len();
-        update_view(&mut v, &lines, (500, edited_len), rect(40), 2, None);
-
-        // The spliced result must equal a fresh full parse.
-        let fresh = ParsedBuffer::parse_lines(&lines);
-        assert_eq!(v.parse.buf().lines.len(), fresh.lines.len());
-        assert_eq!(v.parse.buf().kinds, fresh.kinds);
-        // Regression: the heuristic widener splices a slice whose
-        // local sentinel boundaries (slice rows 0 and len) are NOT
-        // genuine reset boundaries of the merged buffer. splice must
-        // not promote them — a 1000-line single-paragraph buffer has
-        // reset boundaries only at [0, 1000].
-        assert_eq!(
-            v.parse.buf().reset_boundaries,
-            fresh.reset_boundaries,
-            "heuristic splice must not introduce spurious reset boundaries"
-        );
-        // And the incremental path was actually taken.
-        assert!(
-            v.parse.last_was_incremental(),
-            "single-char paragraph edit should take incremental path"
-        );
-    }
-
-    #[test]
-    fn edit_while_placeholder_active_refuses_incremental_and_rearms() {
-        // Regression: a large-buffer edit installs an unstyled placeholder
-        // (all-`Plain` kinds) pending a background full parse. If the next
-        // edit lands before the parse completes, Gate 1 must NOT splice the
-        // placeholder — its all-`Plain` kinds defeat the structural guards
-        // and would lock in a wrong parse that install_full_parse then drops
-        // as stale. The edit must re-install a placeholder + re-arm pending.
-        let mut v = EditorDisplay::new();
-        let mut lines: Vec<String> = (0..1000).map(|i| format!("paragraph {i}")).collect();
-        update_view(&mut v, &lines, (0, 0), rect(40), 1, None);
-        assert!(v.parse.is_placeholder(), "first parse installs placeholder");
-        assert_eq!(v.take_pending_full_parse(), Some(1));
-
-        // Edit before the background parse resolves the placeholder.
-        lines[0].push_str("```");
-        update_view(&mut v, &lines, (0, lines[0].len()), rect(40), 2, None);
-        assert!(
-            !v.parse.last_was_incremental(),
-            "must not splice the placeholder"
-        );
-        assert!(v.parse.is_placeholder(), "still placeholder pending parse");
-        assert_eq!(
-            v.take_pending_full_parse(),
-            Some(2),
-            "re-armed for new generation"
-        );
-
-        // Background parse for the latest generation completes.
-        v.install_full_parse(2, ParsedBuffer::parse_lines(&lines));
-        assert!(!v.parse.is_placeholder(), "placeholder cleared on install");
-        assert_eq!(v.parse.buf().kinds, ParsedBuffer::parse_lines(&lines).kinds);
-    }
-
-    #[test]
-    fn fence_toggle_triggers_full_rebuild_fallback() {
-        let mut v = EditorDisplay::new();
-        // Use 700 lines so that an unclosed fence at row 350 widens to
-        // end-of-buffer (~351 rows), exceeding the absolute cap (256).
-        // Below the perf #9 LARGE_BUFFER_THRESHOLD (1000), so the
-        // fallback runs synchronously and `parsed_buffer.kinds`
-        // matches a fresh full parse immediately.
-        let mut lines: Vec<String> = (0..700).map(|i| format!("paragraph {i}")).collect();
-        update_view(&mut v, &lines, (350, 0), rect(40), 1, None);
-
-        // Open a fence mid-buffer — structurally invasive, line count changes.
-        lines.insert(350, "```".to_string());
-        update_view(&mut v, &lines, (350, 3), rect(40), 2, None);
-
-        let fresh = ParsedBuffer::parse_lines(&lines);
-        assert_eq!(
-            v.parse.buf().kinds,
-            fresh.kinds,
-            "spliced kinds must equal fresh full parse"
-        );
-        // The unclosed fence at row 350 widens to end-of-buffer (~351 lines,
-        // > 256 cap_abs), so the cap trips and the fallback fires.
-        assert!(
-            !v.parse.last_was_incremental(),
-            "fence toggle (unclosed fence, 700-line buffer) should fall back to full rebuild"
-        );
-        // Buffer < LARGE_BUFFER_THRESHOLD → sync fallback, no
-        // pending-async signal.
-        assert!(
-            v.take_pending_full_parse().is_none(),
-            "small-buffer fallback must NOT defer to async"
-        );
-    }
-
-    #[test]
-    fn fence_toggle_on_large_buffer_defers_to_async_fallback() {
-        // Regression for perf #9: above LARGE_BUFFER_THRESHOLD, the
-        // fallback installs a placeholder ParsedBuffer + signals
-        // pending instead of blocking the typing thread on
-        // ParsedBuffer::parse. The owning component spawns the real
-        // parse on tokio and calls install_full_parse when done.
-        let mut v = EditorDisplay::new();
-        let mut lines: Vec<String> = (0..1500).map(|i| format!("paragraph {i}")).collect();
-        update_view(&mut v, &lines, (750, 0), rect(40), 1, None);
-
-        // Force a fallback path on a large buffer.
-        lines.insert(750, "```".to_string());
-        update_view(&mut v, &lines, (750, 3), rect(40), 2, None);
-
-        assert!(
-            !v.parse.last_was_incremental(),
-            "fence toggle on 1500-line buffer should fall back"
-        );
-        let pending = v.take_pending_full_parse();
-        assert!(
-            pending.is_some(),
-            "large-buffer fallback must signal pending async parse"
-        );
-        // Placeholder kinds: every row is Plain — no fence detection yet.
-        assert!(
-            v.parse.buf().kinds.iter().all(|k| matches!(
-                k,
-                crate::logic::editor::parse_incremental::LineConstructKind::Plain
-            )),
-            "placeholder must classify every row as Plain"
-        );
-        assert_eq!(
-            v.parse.buf().lines.len(),
-            lines.len(),
-            "placeholder row count must match input"
-        );
-
-        // Caller (TextEditorComponent in production) spawns the real
-        // parse and installs the result. Simulate that here.
-        let real = ParsedBuffer::parse_lines(&lines);
-        let generation = pending.unwrap();
-        v.install_full_parse(generation, real);
-        let fresh = ParsedBuffer::parse_lines(&lines);
-        assert_eq!(
-            v.parse.buf().kinds,
-            fresh.kinds,
-            "post-install kinds must match fresh full parse"
-        );
     }
 
     /// Rows long enough that a real 40-wide wrap would split them into
@@ -3344,12 +3009,10 @@ pub(crate) mod tests {
         );
     }
 
+    /// The view half of the parse test of the same name in
+    /// `note_parse/tests.rs`.
     #[test]
-    fn incremental_falls_back_when_fence_marker_modified() {
-        // Regression: editing a row that is currently a FenceMarker can
-        // change the fence's extent across the rest of the buffer.
-        // Incremental parsing's window-bounded widening cannot capture
-        // this, so we must fall back to a full parse.
+    fn incremental_falls_back_when_fence_marker_modified_matches_a_fresh_view() {
         let mut v = EditorDisplay::new();
         let mut lines = vec!["```".to_string(), "".to_string(), "```".to_string()];
         // Fill out the buffer with blank lines so the cap doesn't trip first.
@@ -3362,19 +3025,14 @@ pub(crate) mod tests {
         let mut new_lines = lines.clone();
         new_lines[2].push('0');
         update_view(&mut v, &new_lines, (2, 4), rect(40), 2, None);
-
-        assert!(
-            !v.parse.last_was_incremental(),
-            "fence-marker edit must trigger full-rebuild fallback"
-        );
-        // And the resulting state must equal a fresh parse (which the
-        // fallback path does anyway, but assert defensively).
         text_is(&v, &new_lines);
         assert_fresh_view(&v, "new_lines");
     }
 
+    /// The view half of the parse test of the same name in
+    /// `note_parse/tests.rs`.
     #[test]
-    fn incremental_paste_large_block_falls_back() {
+    fn incremental_paste_large_block_falls_back_matches_a_fresh_view() {
         let mut v = EditorDisplay::new();
         let mut lines: Vec<String> = (0..50).map(|i| format!("line {i}")).collect();
         update_view(&mut v, &lines, (25, 0), rect(40), 1, None);
@@ -3385,10 +3043,6 @@ pub(crate) mod tests {
             lines.insert(25 + offset, p);
         }
         update_view(&mut v, &lines, (25, 0), rect(40), 2, None);
-        assert!(
-            !v.parse.last_was_incremental(),
-            "300-line paste must fall back"
-        );
         text_is(&v, &lines);
         assert_fresh_view(&v, "lines");
     }
@@ -4284,34 +3938,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn incremental_edit_reuses_fence_ranges_without_rescanning() {
-        // A fence block plus plain paragraphs elsewhere. An edit inside a
-        // plain paragraph (not touching the fence) must take the
-        // incremental path — at which point `fence_ranges` is skipped
-        // rather than rescanned, per the structural guards that already
-        // gate the splice. Verify it stays correct anyway.
-        let mut v = EditorDisplay::new();
-        let mut lines: Vec<String> = vec![
-            "```".to_string(),
-            "code line".to_string(),
-            "```".to_string(),
-        ];
-        lines.extend((0..200).map(|i| format!("paragraph {i} with some text")));
-        update_view(&mut v, &lines, (100, 0), rect(40), 1, None);
-
-        lines[100].push('x');
-        update_view(&mut v, &lines, (100, lines[100].len()), rect(40), 2, None);
-        assert!(v.parse.last_was_incremental(), "expected incremental path");
-
-        let fresh = ParsedBuffer::parse_lines(&lines);
-        assert_eq!(
-            v.parse.fence_ranges(),
-            crate::logic::editor::parse_incremental::fence_ranges_from_kinds(&fresh.kinds),
-            "fence_ranges must stay correct after a skipped recompute"
-        );
-    }
-
-    #[test]
     fn incremental_edit_patches_only_cursor_rows_of_gutter_insets() {
         // Blockquote rows at the top; a content edit far away (row 150)
         // combined with the cursor moving between two blockquote rows in
@@ -4434,102 +4060,6 @@ pub(crate) mod tests {
         assert!(v.parse.last_was_incremental());
     }
 
-    // Heuristic widener fires on an in-list content edit.
-    //
-    // Needs a buffer big enough that strict widener (which on a
-    // loose list with no interior reset boundaries expands to
-    // `[0, lines.len()]`) cap-trips, so the edit falls to
-    // widen_to_safe over the loose-list blanks. With
-    // MAX_INCREMENTAL_LINES=256 we use ~500 items.
-
-    fn make_loose_list(n_items: usize) -> Vec<String> {
-        let mut out = Vec::with_capacity(n_items * 2);
-        for i in 0..n_items {
-            out.push(format!("- item {i}"));
-            if i + 1 < n_items {
-                out.push(String::new());
-            }
-        }
-        out
-    }
-
-    #[test]
-    fn try_incremental_parse_uses_heuristic_on_in_list_edit() {
-        let mut v = EditorDisplay::new();
-        let lines = make_loose_list(300);
-        let mid_row = 200;
-        update_view(&mut v, &lines, (mid_row, 0), rect(20), 1, None);
-
-        let mut edited = lines.clone();
-        edited[mid_row].push('x');
-        update_view(
-            &mut v,
-            &edited,
-            (mid_row, edited[mid_row].len()),
-            rect(20),
-            2,
-            None,
-        );
-
-        assert!(
-            v.parse.last_was_incremental(),
-            "edit inside large loose list must take incremental path \
-             (lazy-guard relaxation + widen_to_safe over the loose-list blanks)"
-        );
-        assert_eq!(
-            v.parse.last_splice_path(),
-            Some(crate::logic::editor::note_parse::SplicePath::Heuristic),
-            "expected Heuristic path on large loose list edit, got {:?}",
-            v.parse.last_splice_path()
-        );
-    }
-
-    // Lazy-guard relaxation must NOT skip when the edit is a
-    // list-marker flip. The marker-flip guard above the lazy guard
-    // should bail first, and even if it didn't, the lazy guard's
-    // kind_qualifies check should also bail since ListMarker is the
-    // OLD kind but the new line is a different marker (still a list
-    // marker, so the `looks_like_list_marker` flip check passes —
-    // both old and new look like list markers; the lazy guard would
-    // relax). However the kinds-comparison test ensures the edit
-    // becomes a divergent classification only via the verify path.
-    //
-    // Actually re-reading: marker-style flip "- a" → "* a" does NOT
-    // change `looks_like_list_marker` (both return true). The lazy
-    // guard relaxation lets it through. The widener attempts splice.
-    // If the slice's per-row kinds match the parent's, no divergence;
-    // splice succeeds. If marker-style switches the classification,
-    // verify catches it.
-    //
-    // The scenario "- a" → "* a" produces ListMarker in
-    // both. Slice parses "* a" alone as a list with `*` marker;
-    // kinds[0] = ListMarker. Parent had ListMarker too. No
-    // divergence. Splice succeeds via the heuristic widener.
-    //
-    // This test instead asserts the negative: a more-aggressive
-    // structural change (e.g. removing the marker entirely, turning
-    // a list row into a Plain row) must bail via the existing
-    // looks_like_list_marker flip guard (KindGuard bail).
-    #[test]
-    fn try_incremental_parse_lazy_guard_still_bails_on_marker_removal() {
-        let mut v = EditorDisplay::new();
-        let lines: Vec<String> = vec!["- a".into(), "".into(), "- b".into()];
-        update_view(&mut v, &lines, (0, 3), rect(20), 1, None);
-
-        let mut edited = lines.clone();
-        edited[0] = "a".into(); // remove marker — `- a` → `a`
-        update_view(&mut v, &edited, (0, 1), rect(20), 2, None);
-
-        // The looks_like_list_marker flip guard above the lazy guard
-        // must bail this case (KindGuard). The lazy-guard relaxation
-        // never sees it.
-        assert!(
-            !v.parse.last_was_incremental(),
-            "list-marker removal must NOT take incremental path \
-             — looks_like_list_marker flip guard bails first"
-        );
-    }
-
     #[test]
     fn click_on_barred_blockquote_maps_past_gutter() {
         // Blockquote on row 0 is NOT the cursor row (cursor parked on row 1),
@@ -4542,128 +4072,26 @@ pub(crate) mod tests {
     }
 }
 
-/// Differential soak for the incremental parse widener.
+/// Differential soak for the incremental parse widener: the view half.
 ///
-/// The widener's guards were narrowed to `ListMarker` because a 100 000-case run
-/// found `Blockquote`, `Plain` and `ListContinuation` producing classifications
-/// that disagreed with a fresh parse — usually on a row *past* `widened.end`,
-/// where the in-window post-slice verify does not look. Nothing in the ordinary
-/// suite reproduces that: unlocking `Blockquote` leaves every test green. This is
-/// the harness that does not.
-///
-/// Ignored by default because 100k cases is minutes, not milliseconds:
-///
-/// ```text
-/// SOAK_CASES=100000 cargo test -p kimun-notes --lib widener_soak -- --ignored --nocapture
-/// ```
-///
-/// **To evaluate an unlock**, widen `kind_qualifies` in `try_incremental_parse`
-/// to the kind under test and re-run. A green soak is the evidence the guard's
-/// own comment asks for; anything else is a reason the kind stays excluded.
+/// It drives the edits of the parse soak, `an_incremental_splice_agrees_with_a_fresh_parse`
+/// in `note_parse/soak.rs`, through a whole display and checks it with the
+/// fresh-view oracle. That file says how to run both and how to evaluate an
+/// unlock.
 #[cfg(test)]
 mod widener_soak {
     use super::oracle::assert_fresh_view;
     use super::tests::update_view;
     use super::*;
+    use crate::logic::editor::note_parse::soak::{block, cases, edit};
     use proptest::prelude::*;
-
-    /// Blocks, not independent rows.
-    ///
-    /// The failure this harness exists to reproduce needs a specific
-    /// arrangement — a `>` row nested *inside* a list item (so `lazy_depth == 1`)
-    /// with a blank immediately after it, which is where `damaged.end` lands and
-    /// where the post-edit parse can flip the row to `ListContinuation`. Rows
-    /// drawn independently produce blockquotes and lists constantly and that
-    /// arrangement almost never, which is why the first version of this soak
-    /// passed 20 000 cases of a configuration known to be wrong.
-    fn block() -> impl Strategy<Value = Vec<String>> {
-        prop_oneof![
-            Just(vec!["plain paragraph text".to_string(), String::new()]),
-            Just(vec![
-                "plain paragraph".to_string(),
-                "second line of it".to_string(),
-                String::new(),
-            ]),
-            // A list holding a quote: the nested-lazy shape.
-            Just(vec![
-                "- list item".to_string(),
-                "  > nested quote".to_string(),
-                String::new(),
-            ]),
-            // The same with a marker carrying only whitespace — the exact row the
-            // soak's original finding named.
-            Just(vec![
-                "- list item".to_string(),
-                ">     ".to_string(),
-                String::new(),
-            ]),
-            Just(vec![
-                "- list item".to_string(),
-                "  continuation".to_string(),
-                "  > quote inside".to_string(),
-                String::new(),
-            ]),
-            Just(vec![
-                "> quoted line".to_string(),
-                "lazy continuation".to_string(),
-                String::new(),
-            ]),
-            Just(vec![">     ".to_string(), String::new()]),
-            Just(vec!["# heading".to_string(), String::new()]),
-            Just(vec![
-                "```".to_string(),
-                "fenced".to_string(),
-                "```".to_string(),
-                String::new(),
-            ]),
-            Just(vec!["    indented code".to_string(), String::new()]),
-            Just(vec![
-                "setext".to_string(),
-                "=====".to_string(),
-                String::new()
-            ]),
-        ]
-    }
-
-    /// Edits that keep the row count. Marker-altering ones included: an edit that
-    /// flips a kind is *supposed* to be refused by the guards above the
-    /// relaxation, and a soak that only appends letters never tests that.
-    fn edit(original: &str) -> Vec<String> {
-        let mut out = vec![
-            format!("{original}x"),
-            format!("{original} "),
-            format!("> {original}"),
-            format!("  {original}"),
-        ];
-        if !original.is_empty() {
-            out.push(original[..original.len() - 1].to_string());
-            out.push(original.trim_start().to_string());
-            out.push(original.replacen('>', " ", 1));
-            out.push(original.replacen('-', " ", 1));
-        }
-        // Only variants that actually change the row. Several of these are
-        // no-ops on some inputs — `trim_start` on an already-trimmed row,
-        // `replacen('>')` on a row without one — and filtering here rather than
-        // rejecting in the test is what keeps proptest from aborting on global
-        // rejects long before it has explored anything.
-        out.retain(|candidate| candidate != original);
-        out.dedup();
-        out
-    }
-
-    fn cases() -> u32 {
-        std::env::var("SOAK_CASES")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(256)
-    }
 
     proptest! {
         #![proptest_config(ProptestConfig { cases: cases(), ..ProptestConfig::default() })]
 
         #[test]
         #[ignore = "soak: run explicitly with SOAK_CASES"]
-        fn an_incremental_splice_agrees_with_a_fresh_parse(
+        fn an_incremental_splice_agrees_with_a_fresh_view(
             blocks in prop::collection::vec(block(), 2..8),
             row_pick in any::<prop::sample::Index>(),
             edit_pick in any::<prop::sample::Index>(),
