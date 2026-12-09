@@ -262,6 +262,38 @@ fn bench_footnote_insert_5000_lines(c: &mut Criterion) {
     });
 }
 
+/// A new footnote marker typed on the first row of a note with 400
+/// footnotes, through the public `update` path. The new marker comes first,
+/// so every later number grows by one. The numbers 9 and 99 then grow a
+/// digit on rows far from the edit, which takes the far-change full rebuild
+/// when the stamps live on the parse.
+fn bench_footnote_renumber_5000_lines(c: &mut Criterion) {
+    use ratatui::layout::Rect;
+
+    let lines = make_footnote_buffer();
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        width: 80,
+        height: 40,
+    };
+    let warmed = warmed_view(&lines, (0, 0), rect);
+    let mut edited = lines.clone();
+    edited[0].push_str(" [^new]");
+
+    c.bench_function("footnote_renumber_5000_lines", |b| {
+        b.iter_batched(
+            || warmed.clone(),
+            |mut v| {
+                v.note_damage(0..1, 0);
+                v.update(&snap_for(black_box(&edited), (0, edited[0].len()), 2), rect);
+                black_box(v);
+            },
+            BatchSize::SmallInput,
+        );
+    });
+}
+
 /// 5000 rows that repeat one block of every concealment kind: a heading,
 /// list items, a nested blockquote, inline styles, links and an image, a
 /// footnote marker and its definition, a tab after a sigil with CJK text,
@@ -760,6 +792,7 @@ criterion_group!(
     bench_wrap_5000_lines,
     bench_full_view_update_5000_lines_incremental,
     bench_footnote_insert_5000_lines,
+    bench_footnote_renumber_5000_lines,
     bench_frame_mixed_markdown_80x40,
     bench_clicks_mixed_markdown_80x40,
     bench_full_view_update_5000_lines_first_parse,
