@@ -1262,7 +1262,21 @@ impl EditorDisplay {
         // — readers below can index `parsed_buffer.lines[cursor.0]`
         // without `.get()` guards once Gate 1 has rebuilt the parse
         // cache from these same `lines`.
-        let text = &snap.text;
+        let generation = snap.content_revision.get();
+        // The same content revision means the same content. A replace
+        // preview still builds a new `Text` on every frame: drawing that
+        // object would leave the layout describing another one, and the
+        // relayouts gated on `describes` (the frontmatter fold, the reserved
+        // rows, the revealed tables) would skip the frame. So the stored text
+        // stands in for it. The clone shares the rope, and the revision
+        // compare costs nothing, where a content compare reads the whole text.
+        let stored;
+        let text = if generation == self.last_seen_generation {
+            stored = self.text_snapshot.clone();
+            &stored
+        } else {
+            &snap.text
+        };
         let row_count = text.line_count();
         // A display that shows no caret row reads the caret as off the
         // buffer, so no row is revealed as raw source.
@@ -1271,7 +1285,6 @@ impl EditorDisplay {
         } else {
             (usize::MAX, 0)
         };
-        let generation = snap.content_revision.get();
         // Overlays belong to the snapshot they were built from. Clearing here
         // means a caller that stops previewing (or closes the find bar) cannot
         // leave stale ones painted over real text — it simply stops setting
@@ -1321,12 +1334,12 @@ impl EditorDisplay {
                         // path stays in-bounds; only the markdown
                         // styling is missing for one frame.
                         self.parse_state = ParseState::Placeholder {
-                            buf: ParsedBuffer::placeholder(&snap.text),
+                            buf: ParsedBuffer::placeholder(text),
                             generation,
                             spawned: false,
                         };
                     } else {
-                        self.parse_state = ParseState::Real(ParsedBuffer::parse(&snap.text));
+                        self.parse_state = ParseState::Real(ParsedBuffer::parse(text));
                     }
                     self.last_parse_was_incremental = false;
                     self.last_splice_path = None;
@@ -1335,7 +1348,7 @@ impl EditorDisplay {
             };
             #[cfg(debug_assertions)]
             if self.last_parse_was_incremental && verify_incremental_enabled() {
-                let fresh = ParsedBuffer::parse(&snap.text);
+                let fresh = ParsedBuffer::parse(text);
                 assert_eq!(
                     self.parse_state.buf().kinds,
                     fresh.kinds,
@@ -1420,7 +1433,7 @@ impl EditorDisplay {
             // (often zero — capacity stays put) instead of N.
             match &self.last_text_change {
                 TextChangeKind::Incremental(_) | TextChangeKind::Full | TextChangeKind::None => {
-                    self.text_snapshot = snap.text.clone();
+                    self.text_snapshot = text.clone();
                 }
             }
             self.last_seen_generation = generation;
@@ -1669,7 +1682,7 @@ impl EditorDisplay {
                         })
                 });
             if width_changed || stub_still_pending {
-                self.full_layout_rebuild(&snap.text, width, row_count, generation);
+                self.full_layout_rebuild(text, width, row_count, generation);
             } else if let Some(rows) = relayout_across_line_change {
                 let hints = row_hints(
                     &self.rendered_cache,
@@ -1678,13 +1691,13 @@ impl EditorDisplay {
                     self.fm_hidden.as_ref(),
                     self.tables.no_wrap(),
                 );
-                self.layout.relayout_rows(&snap.text, &hints, rows, delta);
+                self.layout.relayout_rows(text, &hints, rows, delta);
             } else if line_count_changed {
-                self.full_layout_rebuild(&snap.text, width, row_count, generation);
+                self.full_layout_rebuild(text, width, row_count, generation);
             } else {
                 match &self.last_text_change {
                     TextChangeKind::Full => {
-                        self.full_layout_rebuild(&snap.text, width, row_count, generation);
+                        self.full_layout_rebuild(text, width, row_count, generation);
                     }
                     TextChangeKind::Incremental(range) => {
                         let start = range
@@ -1707,7 +1720,7 @@ impl EditorDisplay {
                         // Line count is unchanged on this path — the caller above
                         // takes the full-recompute branch when it is not — so the
                         // relayout shifts nothing.
-                        self.layout.relayout_rows(&snap.text, &hints, start..end, 0);
+                        self.layout.relayout_rows(text, &hints, start..end, 0);
                     }
                     TextChangeKind::None => {
                         if let (Some(&first), Some(&last)) =
@@ -1720,8 +1733,7 @@ impl EditorDisplay {
                                 self.fm_hidden.as_ref(),
                                 self.tables.no_wrap(),
                             );
-                            self.layout
-                                .relayout_rows(&snap.text, &hints, first..last + 1, 0);
+                            self.layout.relayout_rows(text, &hints, first..last + 1, 0);
                         }
                     }
                 }

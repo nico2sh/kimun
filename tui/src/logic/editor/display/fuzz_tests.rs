@@ -116,16 +116,25 @@ fn image_lines(lines: &[String]) -> Vec<ImageLine> {
         .collect()
 }
 
-/// Draw one frame as the editor does: one `Text` per revision, cloned
-/// for every frame of that revision. A new `Text` per frame would carry a
-/// new identity with the same content, which no real edit path makes.
-fn draw(v: &mut EditorDisplay, text: &Text, cursor: (usize, usize), width: u16, revision: u64) {
+/// Draw one frame. The editor keeps one `Text` per revision and clones it
+/// for every frame of that revision. A replace preview (and the nvim
+/// backend) builds a new `Text` on every frame instead: a new identity with
+/// the same content and the same revision. `new_text` draws that way.
+fn draw(
+    v: &mut EditorDisplay,
+    text: &Text,
+    cursor: (usize, usize),
+    width: u16,
+    revision: u64,
+    new_text: bool,
+) {
     let rev = NonZeroU64::new(revision).unwrap();
-    v.update_sized(
-        &EditorSnapshot::of_buffer(text.clone(), cursor, rev),
-        width,
-        24,
-    );
+    let text = if new_text {
+        Text::from(text.to_string().as_str())
+    } else {
+        text.clone()
+    };
+    v.update_sized(&EditorSnapshot::of_buffer(text, cursor, rev), width, 24);
     v.set_overlays(Vec::new());
 }
 
@@ -154,8 +163,11 @@ fn run_seed(seed: u64) {
     if seed.is_multiple_of(4) {
         v.set_reveal_caret_row(false);
     }
+    // One seed in four draws as a replace preview does: a new `Text` on
+    // every frame.
+    let new_text = seed % 4 == 2;
     let mut text = Text::from(lines.join("\n").as_str());
-    draw(&mut v, &text, cursor, width, revision);
+    draw(&mut v, &text, cursor, width, revision, new_text);
     v.set_image_lines(&image_lines(&lines));
     for step in 0..STEPS {
         let op = pick(13);
@@ -267,7 +279,7 @@ fn run_seed(seed: u64) {
         }
         cursor.0 = cursor.0.min(lines.len() - 1);
         cursor.1 = cursor.1.min(lines[cursor.0].chars().count());
-        draw(&mut v, &text, cursor, width, revision);
+        draw(&mut v, &text, cursor, width, revision, new_text);
         v.set_image_lines(&image_lines(&lines));
         let context = format!("seed {seed} step {step} op {op}");
         if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -368,5 +380,47 @@ mod regressions {
             // Off the block, so the block is folded before the edit.
             (4, 0),
         );
+    }
+
+    /// A replace preview builds a new `Text` on every frame, with the same
+    /// content and the same content revision while the preview stands.
+    fn preview_frame(v: &mut EditorDisplay, lines: &[&str], cursor: (usize, usize)) {
+        let text = Text::from(lines.join("\n").as_str());
+        v.update_sized(
+            &EditorSnapshot::of_buffer(text, cursor, NonZeroU64::new(1).unwrap()),
+            40,
+            24,
+        );
+    }
+
+    const NOTE: [&str; 6] = ["---", "title: a", "tags: b", "---", "body text", "more"];
+
+    #[test]
+    fn pinning_the_frontmatter_under_a_replace_preview_shows_its_rows() {
+        let mut v = EditorDisplay::new();
+        preview_frame(&mut v, &NOTE, (5, 0));
+        v.pin_frontmatter(true);
+        preview_frame(&mut v, &NOTE, (5, 0));
+        assert_fresh_view(&v, "pin under a preview");
+    }
+
+    #[test]
+    fn unpinning_the_frontmatter_under_a_replace_preview_folds_it_again() {
+        let mut v = EditorDisplay::new();
+        v.pin_frontmatter(true);
+        preview_frame(&mut v, &NOTE, (5, 0));
+        preview_frame(&mut v, &NOTE, (5, 0));
+        v.pin_frontmatter(false);
+        preview_frame(&mut v, &NOTE, (5, 0));
+        assert_fresh_view(&v, "unpin under a preview");
+    }
+
+    #[test]
+    fn a_find_match_in_a_folded_frontmatter_under_a_replace_preview_shows_its_row() {
+        let mut v = EditorDisplay::new();
+        preview_frame(&mut v, &NOTE, (5, 0));
+        v.set_frontmatter_find_row(Some(1));
+        preview_frame(&mut v, &NOTE, (5, 0));
+        assert_fresh_view(&v, "find row under a preview");
     }
 }
