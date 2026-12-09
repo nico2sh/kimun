@@ -540,6 +540,13 @@ impl NoteParse {
         self.state.buf_mut()
     }
 
+    /// Whether the next update ignores the cursor hint. A test reads it
+    /// because the slow path often finds the same rows as the hint.
+    #[cfg(test)]
+    pub(crate) fn bulk_edit_pending(&self) -> bool {
+        self.bulk_edit_pending
+    }
+
     /// Mutable fence ranges, for tests that break them on purpose.
     #[cfg(test)]
     pub(crate) fn fence_ranges_mut(&mut self) -> &mut Vec<Range<usize>> {

@@ -882,14 +882,7 @@ impl EditorDisplay {
         self.parse.frontmatter().map(|b| b.lines.start + 1)
     }
 
-    /// Record which rows an edit changed, for the next `update` to act on.
-    ///
-    /// `line_delta` is what this edit did to the row count. Several edits can
-    /// land between two frames, and a range recorded before one of them that
-    /// moved rows no longer means what it said — so the accumulated hull is
-    /// brought into the new numbering first. This matters more than it used to:
-    /// the layout now patches across a line-count change rather than rebuilding,
-    /// so an under-reported hull leaves rows wrapped as they used to be.
+    /// See [`NoteParse::note_damage`].
     pub fn note_damage(&mut self, rows: std::ops::Range<usize>, line_delta: isize) {
         self.parse.note_damage(rows, line_delta);
     }
@@ -899,12 +892,7 @@ impl EditorDisplay {
         self.parse.note_bulk_edit();
     }
 
-    /// The next snapshot is not an edit of the last one: a **replace preview**
-    /// swapping in, changing, or swapping out. Such a swap rewrites every
-    /// matched row at once, wherever the cursor is, so neither the damage the
-    /// buffer reported (rows of the *real* text, against which the display
-    /// may not have been drawing) nor the cursor-row hint describes it: drop
-    /// the report and make the next update find the changed span itself.
+    /// See [`NoteParse::note_swapped_snapshot`].
     pub fn note_swapped_snapshot(&mut self) {
         self.parse.note_swapped_snapshot();
     }

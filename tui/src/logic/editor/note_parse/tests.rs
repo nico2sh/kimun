@@ -158,13 +158,23 @@ fn a_bulk_edit_on_a_placeholder_does_not_outlive_its_update() {
     lines[7] = "row 7, replaced".into();
     let text2 = text_of(&lines);
     let _ = parse.update(&text2, 2, 0);
+    // The slow path that the flag selects finds the same rows as the hint
+    // here, so the answer below cannot show a flag left set. Read it.
+    assert!(
+        !parse.bulk_edit_pending(),
+        "the placeholder update consumes the flag"
+    );
     assert!(parse.install_full_parse(2, ParsedBuffer::parse(&text2)));
     // The update after the install answers `All`, and clears its flag.
     let _ = parse.update(&text2, 2, 0);
-    parse.note_damage(500..501, 0);
     lines[500] = "row 500x".into();
     let change = parse.update(&text_of(&lines), 3, 500);
-    assert!(matches!(change, ParseChange::Rows { .. }), "{change:?}");
+    let ParseChange::Rows { parsed, .. } = &change else {
+        panic!("not a splice: {change:?}");
+    };
+    // The keystroke takes the cursor hint, with no reported damage, and
+    // parses only a few rows around it.
+    assert!(parsed.contains(&500) && parsed.len() < 10, "{parsed:?}");
     parse.assert_matches_fresh("a keystroke after the bulk edit");
 }
 

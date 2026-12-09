@@ -557,14 +557,23 @@ Three ignored tests in `note_parse/tests.rs` name the known limits. Each one fai
 
 The third test has a case, but not the name that Task 5 gives it. A scratch search over footnote and table rows found no `content_vis` case in about 480 000 notes. With link reference definitions in the pool, it found one after 13 notes. The smallest case is `["see [a]", "", "x"]` to `["see [a]", "", "[a]: /y"]`. The splice parses only the rows around row 2, so `see [a]` keeps its plain look. `content_vis` is the first field that the row compare checks, so the message is the same as that of the nine seeds of the view-stamps review. Those seeds were not tied to this case, because the review's fuzz variant was deleted. The search took 6 minutes of its hour.
 
-### Follow-up: a reference link draws with its old look until a full parse
+### Follow-up: a range parse does not see definitions outside its window
 
-- Likelihood: occasional. A user types `see [a]`, and later types or edits the definition `[a]: url` on a row below it that already exists. Removing a definition fails the same way.
-- Impact: the reference keeps its old look, as text or as a link, until a full parse. A full parse comes with the next change in the row count, such as Enter. It is a wrong drawing for a while, and no text is lost.
-- Cost: one file, `note_parse.rs`. A guard bails to a full parse when the old or the new text of a damaged row looks like a definition: `[label]:` after at most three spaces. That is about 10 lines. The third limit test then drops its precondition and its ignore.
-- Verdict: fix, as the next step after this move.
+Amended on 2026-12-10, after the review of this branch.
 
-The same guard does not close the repeated-footnote-label limit. A trial on 2026-12-10 added the guard: the link test passed its compare, and `a_repeated_footnote_label_parses_as_a_full_parse_does` still failed with `row 5 elem_index diverge`. In that case the edit changes the table row `| Ana | ed |*`, not a definition row. The definition `[^1]: the note` on row 5 changes its parse because another definition uses the same label. So that limit needs a guard that looks past the damaged rows.
+One cause explains the reference-link case and the repeated-footnote-label limit. A range parse reads only the rows of its window. A link reference definition or a footnote definition outside the window does not exist for it. The verify after a splice does not compare the damaged rows, so nothing bails.
+
+- In the reference-link case, the definition is outside the window, so `see [a]` parses as plain text.
+- In the repeated-label case, the full parse of row 5 is the same before and after the edit. The range parse near row 4 does not see the first `[^1]:` definition on row 2, so its row 5 differs from the full parse.
+
+An edit of the definition row is not the only trigger. Typing on the row of the reference, or on another row of its paragraph, fails too. The reviewer's probe shows it: the text is `see [a] here`, then 60 paragraph rows, then `[a]: /y`. Typing on row 0 gives `row 0 content_vis diverge`. Typing on row 1, in the same paragraph, gives the same message.
+
+- Likelihood: occasional, and common for a user who writes reference links. Any keystroke in a paragraph with such a link can trigger it.
+- Impact: the reference keeps the wrong look, as plain text or as a link, until a full parse. A full parse comes with the next change in the row count, such as Enter. It is a wrong drawing for a while, and no text is lost.
+- Cost: one file, `note_parse.rs`, and the tests. The size depends on the guard, which is not chosen yet.
+- Verdict: fix, as a follow-up after this branch.
+
+The follow-up is open, and its design is not decided yet. A guard on the damaged rows only, as the first version of these notes proposed, closes neither the probe nor the repeated-label limit. A trial on 2026-12-10 showed the second point: with that guard, `a_repeated_footnote_label_parses_as_a_full_parse_does` still failed with `row 5 elem_index diverge`.
 
 ### What ADR 0079 asks for and the code does not do
 
