@@ -249,6 +249,10 @@ pub struct NoteParse {
     /// The content revision `footnotes` describes. `None` while the parse
     /// is a placeholder: no marker is followable before the real parse.
     footnotes_revision: Option<u64>,
+    /// Set when [`Self::install_full_parse`] installed a background parse.
+    /// The next update answers `All`, whatever else it found: the real parse
+    /// replaced the placeholder on every row.
+    install_pending: bool,
 }
 
 impl Default for NoteParse {
@@ -273,6 +277,7 @@ impl NoteParse {
             frontmatter: None,
             footnotes: Arc::default(),
             footnotes_revision: None,
+            install_pending: false,
         }
     }
 
@@ -282,7 +287,14 @@ impl NoteParse {
     /// row.
     pub fn update(&mut self, text: &Text, generation: u64, cursor_row: usize) -> ParseChange {
         if generation == self.generation {
-            return ParseChange::Nothing;
+            return if std::mem::take(&mut self.install_pending) {
+                ParseChange::All {
+                    edit: None,
+                    line_delta: 0,
+                }
+            } else {
+                ParseChange::Nothing
+            };
         }
         let reported = self.reported_damage.take();
         let incremental = if self.state.is_placeholder() {
@@ -375,8 +387,9 @@ impl NoteParse {
         let line_delta = row_count as isize - self.text.line_count() as isize;
         self.text = text.clone();
         self.generation = generation;
+        let installed = std::mem::take(&mut self.install_pending);
         match parsed {
-            Some(parsed) if !block_moved => ParseChange::Rows { parsed, edit },
+            Some(parsed) if !block_moved && !installed => ParseChange::Rows { parsed, edit },
             _ => ParseChange::All { edit, line_delta },
         }
     }
@@ -463,6 +476,7 @@ impl NoteParse {
         self.fence_ranges = fence_ranges_from_kinds(&self.state.buf().kinds);
         let text = self.text.clone();
         self.rebuild_footnotes(&text, generation);
+        self.install_pending = true;
         true
     }
 

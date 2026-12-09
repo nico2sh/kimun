@@ -67,24 +67,6 @@ pub enum CursorShape {
     Block,
 }
 
-/// Describes how `view.update`'s Gate 1 modified the parse caches this
-/// frame. Gate 2 turns it into the candidate rows that the row-look store
-/// compares.
-#[derive(Debug, Clone)]
-enum TextChangeKind {
-    /// No text change this frame (cursor-only update). The candidates are
-    /// the cursor rows and the restamped rows.
-    None,
-    /// Gate 1 took the incremental splice path; only rows in this
-    /// range had their ParsedLine entries replaced. The reported damage
-    /// is the edit run, and the rest of the range adds candidates.
-    Incremental(std::ops::Range<usize>),
-    /// Full rebuild (initial parse, line-count change, cap trip,
-    /// structural-marker change, post-slice verification miss). Every
-    /// row is a candidate, or the edit when the damage is known.
-    Full,
-}
-
 /// An **Inline image**'s embed line, as a frontend hands it to
 /// [`EditorDisplay::set_image_lines`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -195,16 +177,12 @@ pub struct EditorDisplay {
     /// outside. A chunk shows part of a note, but its markers pair with,
     /// and number by, the whole note.
     footnote_source: Option<Arc<Footnotes>>,
-    /// The next update rebuilds every mask and the layout although the
-    /// text did not change: a placeholder parse became a real one
-    /// ([`Self::install_full_parse`]).
-    full_rebuild_pending: bool,
     /// What the last refresh of the looks reported. Tests only.
     #[cfg(test)]
     last_look_report: Option<LookReport>,
-    /// Tracks how Gate 1 changed (or did not change) the parse caches.
-    /// Gate 2 reads this to decide the scope of the masks rebuild.
-    last_text_change: TextChangeKind,
+    /// What the note parse answered on the last update. Tests only.
+    #[cfg(test)]
+    last_parse_change: Option<ParseChange>,
     /// The cell a run of ↑/↓ is aiming at.
     ///
     /// Vim calls it `curswant`: without it, passing through a short drawn line
@@ -249,21 +227,13 @@ impl EditorDisplay {
             overlays: Vec::new(),
             needles: Vec::new(),
             footnote_source: None,
-            full_rebuild_pending: false,
             #[cfg(test)]
             last_look_report: None,
-            last_text_change: TextChangeKind::Full, // first update is a full rebuild
+            #[cfg(test)]
+            last_parse_change: None,
             visual_goal: None,
             tables: TableState::default(),
         }
-    }
-
-    /// Whether the most recent update took the incremental splice path.
-    /// Read-only diagnostic for the incremental-parse property tests
-    /// (`tui/tests/incremental_property.rs`); not part of the production
-    /// render path.
-    pub fn last_parse_was_incremental(&self) -> bool {
-        self.parse.last_was_incremental()
     }
 
     /// The note parse, for tests that read it.
@@ -279,9 +249,8 @@ impl EditorDisplay {
 
     /// Install the result of a background full parse. No-op when
     /// the editor has advanced past `generation` — that result is
-    /// stale and a fresh spawn is already in flight. Invalidates the
-    /// layout + the masks so the next `update()` rebuilds Gate
-    /// 2 against the fresh `ParsedBuffer`.
+    /// stale and a fresh spawn is already in flight. The next `update()`
+    /// rebuilds the looks and the layout against the fresh `ParsedBuffer`.
     pub fn install_full_parse(&mut self, generation: u64, buf: ParsedBuffer) {
         if !self.parse.install_full_parse(generation, buf) {
             return; // stale
@@ -291,12 +260,9 @@ impl EditorDisplay {
         self.tables
             .rebuild(self.parse.buf(), self.looks.stamps(), &text);
         self.text_snapshot = text;
-        // Force Gate 2 full rebuild on the next update: the
-        // placeholder's all-Plain kinds produced different fence
-        // ranges and rendered masks than the real parse will. That
-        // update has the same generation, so it would take no text
-        // change: the pending flag carries the rebuild through.
-        self.full_rebuild_pending = true;
+        // The next update rebuilds every look and the layout: the note
+        // parse answers it with `All`, because the placeholder's all-Plain
+        // kinds drew other fence ranges and masks than the real parse.
     }
 
     /// Returns `Some(job)` if Gate 2 just installed a `Layout::unwrapped`
@@ -1000,22 +966,17 @@ impl EditorDisplay {
             return;
         }
 
-        // Gate 1: content changed — rebuild parse cache and snapshots.
-        //
-        // The layout gate below wants the same report. The parse cache cannot
-        // splice across a line-count change — `ParsedBuffer::splice` requires the
-        // replacement to have as many rows as it replaces — but the layout can,
-        // so the two must not share a verdict. This carries the report past Gate
-        // 1's `take` rather than re-deriving it.
-        let mut reported_for_layout: Option<std::ops::Range<usize>> = None;
+        // Gate 1: the note parse answers what changed (ADR 0079). It also
+        // answers `All` on the update after a background parse landed,
+        // although the text did not change then.
+        let text_changed = generation != self.parse.generation();
+        let change = self.parse.update(text, generation, cursor.0);
+        // The layout gate below reads the same edit. The parse cannot splice
+        // across a line-count change, but the layout can, so the edit
+        // travels with the answer rather than with the parse's verdict.
+        let reported_for_layout = change.edit().cloned();
         let mut footnote_rows: Vec<usize> = Vec::new();
-        if generation != self.parse.generation() {
-            let change = self.parse.update(text, generation, cursor.0);
-            reported_for_layout = change.edit().cloned();
-            self.last_text_change = match &change {
-                ParseChange::Rows { parsed, .. } => TextChangeKind::Incremental(parsed.clone()),
-                ParseChange::All { .. } | ParseChange::Nothing => TextChangeKind::Full,
-            };
+        if text_changed {
             // The stamps follow their rows into the new numbering before
             // anything writes them. With no reported edit across a line-count
             // change, no row is known to have moved, and every row starts
@@ -1033,46 +994,34 @@ impl EditorDisplay {
             // number of another width on a far row changes its mask, its
             // wrap and the width of a table cell: those rows become
             // candidates, and their tables measure again.
-            let changed = match &self.last_text_change {
-                TextChangeKind::Incremental(range) => ChangedText::Only(range.clone()),
-                TextChangeKind::Full | TextChangeKind::None => ChangedText::All,
+            let changed = match &change {
+                ParseChange::Rows { parsed, .. } => ChangedText::Only(parsed.clone()),
+                ParseChange::All { .. } | ParseChange::Nothing => ChangedText::All,
             };
             footnote_rows = self.restamp_footnotes(text, changed);
-            // Incremental update of `lines_snapshot` mirrors the parse
-            // path: on the splice path only the rows in `range` can
-            // have changed (try_incremental_parse already bails when
-            // line count differs); on the full-parse fallback we lose
-            // damage info, so re-clone everything.
-            //
-            // `String::clone_from` reuses the destination's existing
-            // allocation when capacity permits, so the typical
-            // single-char insert costs one String reallocation
-            // (often zero — capacity stays put) instead of N.
-            match &self.last_text_change {
-                TextChangeKind::Incremental(_) | TextChangeKind::Full | TextChangeKind::None => {
-                    self.text_snapshot = text.clone();
-                }
-            }
-        } else {
-            self.last_text_change = TextChangeKind::None;
+            // A `Text` clone shares its structure: this keeps the text, not a
+            // copy of it.
+            self.text_snapshot = text.clone();
         }
-        // The footnote numbers changed out of band since the last update.
-        if std::mem::take(&mut self.full_rebuild_pending) {
-            self.last_text_change = TextChangeKind::Full;
+        // An install restamped the footnotes and rebuilt the tables itself,
+        // so the update after it, with the same text, does no text work.
+        #[cfg(test)]
+        {
+            self.last_parse_change = Some(change.clone());
         }
         // The table spans follow the parse and the footnote stamps, which
         // change the drawn width of a cell. A text change resets every
         // offset to 0 (rule 18).
-        match self.last_text_change.clone() {
-            TextChangeKind::Full => {
+        match &change {
+            ParseChange::All { .. } => {
                 self.tables
                     .rebuild(self.parse.buf(), self.looks.stamps(), text)
             }
-            TextChangeKind::Incremental(range) => {
+            ParseChange::Rows { parsed, .. } => {
                 self.tables
-                    .patch(self.parse.buf(), self.looks.stamps(), text, range)
+                    .patch(self.parse.buf(), self.looks.stamps(), text, parsed.clone())
             }
-            TextChangeKind::None => {}
+            ParseChange::Nothing => {}
         }
         // A footnote number of another width changes a cell's width.
         self.tables
@@ -1112,7 +1061,7 @@ impl EditorDisplay {
         // A full change lays out again whatever the stamps say: a background
         // layout installed after the pending rebuild was set stamps its own
         // generation, and that stamp must not hide the rebuild.
-        let need_layout = matches!(self.last_text_change, TextChangeKind::Full)
+        let need_layout = matches!(change, ParseChange::All { .. })
             || generation != self.last_layout_generation
             || width != self.last_layout_width
             || cursor.0 != self.last_layout_cursor.0
@@ -1177,13 +1126,13 @@ impl EditorDisplay {
                     None => Candidates::all(),
                 }
             } else {
-                match &self.last_text_change {
-                    TextChangeKind::Full => Candidates::all(),
+                match &change {
+                    ParseChange::All { .. } => Candidates::all(),
                     // The parse can widen its range far past the edit. The
                     // rows whose text changed are the reported damage: they
                     // form the edit run, and the rest of the parsed range
                     // only adds candidates.
-                    TextChangeKind::Incremental(range) => {
+                    ParseChange::Rows { parsed: range, .. } => {
                         match reported_for_layout
                             .clone()
                             .filter(|rows| rows.end <= row_count)
@@ -1196,7 +1145,7 @@ impl EditorDisplay {
                             None => Candidates::edit(range.clone(), 0),
                         }
                     }
-                    TextChangeKind::None => Candidates::default(),
+                    ParseChange::Nothing => Candidates::default(),
                 }
             };
             for &row in &cursor_affected_rows {
@@ -1210,8 +1159,8 @@ impl EditorDisplay {
             // late (stale-generation) to matter. Mirrors Gate 1's
             // `is_placeholder()` gate — a cursor-only frame (`None`) leaves
             // an in-flight job alone rather than aborting it for nothing.
-            let stub_still_pending = self.looks.pending().is_some()
-                && !matches!(self.last_text_change, TextChangeKind::None);
+            let stub_still_pending =
+                self.looks.pending().is_some() && !matches!(change, ParseChange::Nothing);
             if width_changed || stub_still_pending {
                 candidates.relayout_all();
             }
@@ -1250,14 +1199,14 @@ impl EditorDisplay {
             // structural guards mean any OTHER block's boundaries (and thus
             // whether it needs re-measuring at all) can't have moved.
             if width_changed
-                || matches!(self.last_text_change, TextChangeKind::Full)
+                || matches!(change, ParseChange::All { .. })
                 || self.code_box_width.len() != row_count
             {
                 self.rebuild_code_box_width(text, width);
-            } else if let TextChangeKind::Incremental(range) = &self.last_text_change {
+            } else if let ParseChange::Rows { parsed: range, .. } = &change {
                 self.patch_code_box_width(text, width, range.clone());
             }
-            if width_changed || !matches!(self.last_text_change, TextChangeKind::None) {
+            if width_changed || !matches!(change, ParseChange::Nothing) {
                 self.refresh_frontmatter_box_width(text, width);
             }
             self.last_layout_generation = generation;
@@ -1649,19 +1598,6 @@ impl EditorDisplay {
             rows,
             cursor: cursor_cell,
         }
-    }
-
-    /// Test accessor: the kinds vector of the current parsed buffer.
-    /// Used by the proptest harness to assert incremental = full parse.
-    pub fn parsed_buffer_kinds(
-        &self,
-    ) -> &[crate::logic::editor::parse_incremental::LineConstructKind] {
-        &self.parse.buf().kinds
-    }
-
-    /// Test accessor: the parsed lines of the current parsed buffer.
-    pub fn parsed_buffer_lines(&self) -> &[crate::logic::editor::markdown::ParsedLine] {
-        &self.parse.buf().lines
     }
 
     /// Test accessor: the rendered-position bitmask cache.
@@ -2376,9 +2312,9 @@ pub(crate) mod tests {
         assert_eq!(drawn(&v, 0), ["top¹"]);
         // `¹` to `²` keeps the far row's width: no full rebuild.
         assert!(
-            matches!(v.last_text_change, TextChangeKind::Incremental(_)),
+            matches!(v.last_parse_change, Some(ParseChange::Rows { .. })),
             "{:?}",
-            v.last_text_change
+            v.last_parse_change
         );
     }
 
@@ -2415,7 +2351,10 @@ pub(crate) mod tests {
         );
         // `⁹` to `¹⁰` widens the far row: it lays out again on its own,
         // with no full change.
-        assert!(matches!(v.last_text_change, TextChangeKind::Incremental(_)));
+        assert!(matches!(
+            v.last_parse_change,
+            Some(ParseChange::Rows { .. })
+        ));
         let rows_drawn = drawn(&v, last);
         assert_eq!(rows_drawn.len(), 2, "{rows_drawn:?}");
         assert!(rows_drawn[0].starts_with("¹⁰"), "{rows_drawn:?}");
@@ -2776,7 +2715,7 @@ pub(crate) mod tests {
         // or out of an expandable inline element (link/bold/etc.), the
         // rendered mask flips (the element reveals or hides its hidden
         // sigils). Both the masks and the wrap layout depend on
-        // the mask. Previously Gate 2 took the `TextChangeKind::None`
+        // the mask. Previously Gate 2 took the `ParseChange::Nothing`
         // wrap branch and skipped re-splicing, leaving stale visual
         // lines until the next text edit.
         //
@@ -5408,6 +5347,80 @@ mod footnote_row_tests {
         let source = crate::logic::editor::footnote::note_footnotes(&text);
         assert!(v.set_footnote_source(Some(Arc::new(source))));
         assert_fresh_view(&v, "a new footnote source, no update");
+    }
+}
+
+/// The display acts on one parse change (ADR 0079): an install of a
+/// background parse, and what follows it.
+#[cfg(test)]
+mod parse_change_tests {
+    use super::oracle::{assert_fresh_view, settle};
+    use super::*;
+    use crate::logic::editor::note_parse::LARGE_BUFFER_THRESHOLD;
+    use crate::logic::editor::snapshot::EditorSnapshot;
+    use crate::ropetext::Text;
+
+    /// A table, then enough rows for a placeholder parse.
+    fn big_table_note() -> Vec<String> {
+        let mut lines: Vec<String> = ["intro", "", "| a | b |", "|---|---|", "| 1 | 2 |", ""]
+            .map(String::from)
+            .to_vec();
+        lines.extend((0..LARGE_BUFFER_THRESHOLD).map(|i| format!("row {i}")));
+        lines
+    }
+
+    fn snap(lines: &[String], cursor: (usize, usize), generation: u64) -> EditorSnapshot {
+        EditorSnapshot::of_buffer(
+            Text::from(lines.join("\n").as_str()),
+            cursor,
+            NonZeroU64::new(generation).unwrap(),
+        )
+    }
+
+    #[test]
+    fn a_stale_install_asks_for_no_rebuild() {
+        let mut lines = big_table_note();
+        let first = snap(&lines, (0, 0), 1);
+        let mut v = EditorDisplay::new();
+        v.update_sized(&first, 40, 24);
+        assert!(v.parse.is_placeholder(), "precondition: a placeholder");
+        lines[10] = "row 4, changed".into();
+        let second = snap(&lines, (10, 0), 2);
+        v.update_sized(&second, 40, 24);
+        v.install_full_parse(1, ParsedBuffer::parse(&first.text));
+        v.update_sized(&second, 40, 24);
+        assert_eq!(v.last_parse_change, Some(ParseChange::Nothing));
+    }
+
+    #[test]
+    fn an_install_then_a_keystroke_matches_a_fresh_view() {
+        let mut lines = big_table_note();
+        let first = snap(&lines, (0, 0), 1);
+        let mut v = EditorDisplay::new();
+        v.update_sized(&first, 40, 24);
+        settle(&mut v, &first, 40, 24);
+        // A new row: the line count changes, so the parse is a placeholder.
+        let r = 10;
+        lines.insert(r + 1, "a new row".into());
+        v.note_damage(r..r + 2, 1);
+        let second = snap(&lines, (r + 1, 0), 2);
+        v.update_sized(&second, 40, 24);
+        let generation = v.take_pending_full_parse().expect("a placeholder");
+        v.install_full_parse(generation, ParsedBuffer::parse(&second.text));
+        // A keystroke before the next update.
+        lines[r].push('x');
+        v.note_damage(r..r + 1, 0);
+        let third = snap(&lines, (r, lines[r].len()), 3);
+        v.update_sized(&third, 40, 24);
+        assert_eq!(
+            v.last_parse_change,
+            Some(ParseChange::All {
+                edit: Some(r..r + 1),
+                line_delta: 0
+            })
+        );
+        settle(&mut v, &third, 40, 24);
+        assert_fresh_view(&v, "an install, then a keystroke");
     }
 }
 

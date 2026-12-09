@@ -152,6 +152,8 @@ fn a_bulk_edit_on_a_placeholder_does_not_outlive_its_update() {
     let text2 = text_of(&lines);
     let _ = parse.update(&text2, 2, 0);
     assert!(parse.install_full_parse(2, ParsedBuffer::parse(&text2)));
+    // The update after the install answers `All`, and clears its flag.
+    let _ = parse.update(&text2, 2, 0);
     parse.note_damage(500..501, 0);
     lines[500] = "row 500x".into();
     let change = parse.update(&text_of(&lines), 3, 500);
@@ -260,4 +262,40 @@ fn a_front_matter_fence_typed_in_a_spliced_edit_answers_all_with_the_edit() {
     assert!(parse.last_was_incremental(), "the splice took the edit");
     assert_eq!(parse.frontmatter().map(|b| b.lines.clone()), Some(0..3));
     parse.assert_matches_fresh("a toml fence typed in place");
+}
+
+#[test]
+fn the_update_after_an_install_answers_all() {
+    let lines = large();
+    let text = text_of(&lines);
+    let mut parse = NoteParse::new();
+    let _ = parse.update(&text, 1, 0);
+    assert!(parse.install_full_parse(1, ParsedBuffer::parse(&text)));
+    assert_eq!(
+        parse.update(&text, 1, 0),
+        ParseChange::All {
+            edit: None,
+            line_delta: 0
+        }
+    );
+    assert_eq!(parse.update(&text, 1, 0), ParseChange::Nothing);
+}
+
+#[test]
+fn an_install_then_a_keystroke_answers_all_with_the_edit() {
+    let mut lines = large();
+    let text = text_of(&lines);
+    let mut parse = NoteParse::new();
+    let _ = parse.update(&text, 1, 0);
+    assert!(parse.install_full_parse(1, ParsedBuffer::parse(&text)));
+    parse.note_damage(500..501, 0);
+    lines[500] = "row 500x".into();
+    assert_eq!(
+        parse.update(&text_of(&lines), 2, 500),
+        ParseChange::All {
+            edit: Some(500..501),
+            line_delta: 0
+        }
+    );
+    parse.assert_matches_fresh("a keystroke after an install");
 }
