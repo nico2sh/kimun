@@ -361,7 +361,7 @@ Written 2026-12-09, after Task 6. Candidate 1 reads this list.
 ### The fuzz
 
 - `random_edits_on_a_mixed_note_match_a_fresh_view` runs 12 seeds of 50 steps by default. It takes 1.95 s in a debug build.
-- `KNOWN_SHARED_FAILURES` is empty. No default seed fails, and no finding waits for the row-look store.
+- `KNOWN_SHARED_FAILURES` holds the 12 deep-run seeds below, each with the name of its ignored test. Its doc now covers documented limits as well as shared fixes. No default seed is in it, and no finding waits for the row-look store. `KIMUN_FUZZ_ALL=1` still runs them.
 
 ### Findings
 
@@ -373,7 +373,7 @@ Written 2026-12-09, after Task 6. Candidate 1 reads this list.
 
 ### The deep run
 
-`KIMUN_FUZZ_SEEDS=500` fails on 12 of 500 seeds, all from findings 2 and 3:
+`KIMUN_FUZZ_SEEDS=500` passes in 79 s, because it skips the 12 listed seeds. With `KIMUN_FUZZ_ALL=1`, those 12 of 500 seeds fail, all from findings 2 and 3:
 
 - Finding 2: seeds 40, 106, 113, 146, 284, 312, 327, 332, 377, 412 and 428. Each text holds two or three definitions of `[^1]`. In seed 327, the second definition has its label split over two rows.
 - Finding 3: seed 414.
@@ -382,6 +382,8 @@ Written 2026-12-09, after Task 6. Candidate 1 reads this list.
 
 - A fuzz or a test of several frames keeps one `Text` per revision, as the editor does with `EditorSnapshot::of_buffer`. `Layout::describes` compares the identity of a `Text`, not its content, so a new `Text` on a frame with no edit stops the frontmatter relayout. The helper `update_view` builds a new `Text` on each frame.
 - The oracle copies a held table reveal with its table, updates the fresh view twice so that the masks follow the table stamps, and draws a read-only view unfocused.
+- The oracle settles a fresh view of 1000 rows or more (`LARGE_BUFFER_THRESHOLD`). It runs and installs the deferred parse and layout, as `warmed_view` in the benches does. Before this change, a large view compared against a placeholder parse. The test `a_settled_large_view_passes` covers it.
+- The `oracle.rs` module doc says what the oracle cannot see: the copied held reveal index, the restamp path that both views share, and the viewport copied after the update.
 
 ### Follow-up diagnosis, outside this effort
 

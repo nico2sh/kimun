@@ -7,6 +7,15 @@
 //! lines, the overlays). [`assert_fresh_view`] then compares every field the
 //! fresh view derives. Path diagnostics, pending flags and gate stamps are
 //! left out: they record how the view got there, not what it shows.
+//!
+//! What the oracle cannot see. Three inputs are copied from the view under
+//! test, so a bug in them passes. The held table reveal index is copied
+//! with the hold, so a held reveal that points at the wrong table after an
+//! edit goes unseen. The second update of the fresh view restamps the
+//! tables through the same path as the view under test, so a bug in that
+//! restamp is on both sides. The viewport is copied after the update, so a
+//! wrong scroll position goes unseen. The frame then compares at the same
+//! top.
 
 use std::fmt::Debug;
 use std::num::NonZeroU64;
@@ -35,6 +44,35 @@ pub(super) fn first_diff<T: PartialEq + Debug>(name: &str, got: &[T], want: &[T]
     }
 }
 
+/// Run and install the work that an update of 1000 rows or more defers
+/// (`LARGE_BUFFER_THRESHOLD`): the background parse and the background
+/// layout, each followed by the redraw the app makes. Then assert that no
+/// deferred work is left. The same steps as `warmed_view` in the benches.
+pub(super) fn settle(v: &mut EditorDisplay, snap: &EditorSnapshot, width: u16, height: u16) {
+    for _ in 0..4 {
+        if let Some(generation) = v.take_pending_full_parse() {
+            v.install_full_parse(generation, ParsedBuffer::parse(&v.text_snapshot));
+        } else if let Some(job) = v.take_pending_full_layout() {
+            let hints = row_hints(
+                &job.rendered_cache,
+                &job.gutter_insets,
+                &job.image_reserves,
+                job.hidden.as_ref(),
+                &job.no_wrap,
+            );
+            let layout = Layout::compute(&job.text, job.width, Metrics::default(), &hints);
+            v.install_full_layout(job.generation, layout);
+        } else {
+            break;
+        }
+        v.update_sized(snap, width, height);
+    }
+    assert!(
+        !v.parse_state.is_placeholder() && v.layout_pending.is_none(),
+        "settle left deferred work"
+    );
+}
+
 /// The fresh view of `v`: a new display updated once with the text, cursor,
 /// size and revision of `v`, with the inputs a fresh view cannot rebuild
 /// copied in.
@@ -47,6 +85,12 @@ pub(super) fn fresh_view_of(v: &EditorDisplay) -> EditorDisplay {
     let revision = NonZeroU64::new(v.last_seen_generation.max(1)).unwrap();
     let snap = EditorSnapshot::of_buffer(v.text_snapshot.clone(), v.cursor_snapshot, revision);
     fresh.update_sized(&snap, v.last_layout_width, v.viewport.height() as u16);
+    settle(
+        &mut fresh,
+        &snap,
+        v.last_layout_width,
+        v.viewport.height() as u16,
+    );
     // After the update: the tables, then the image lines, then what the
     // frame reads.
     // A held reveal keeps the table it had when the hold began: history
@@ -66,6 +110,12 @@ pub(super) fn fresh_view_of(v: &EditorDisplay) -> EditorDisplay {
     // stamp changed. A bare `stamp` would leave them as the first update
     // drew them.
     fresh.update_sized(&snap, v.last_layout_width, v.viewport.height() as u16);
+    settle(
+        &mut fresh,
+        &snap,
+        v.last_layout_width,
+        v.viewport.height() as u16,
+    );
     // Only a view that a frontend handed image lines gets them: a view
     // that never had any keeps no reserves at all.
     if !v.image_lines.is_empty() {
@@ -284,6 +334,22 @@ mod tests {
             rows: 3,
         }]);
         assert_fresh_view(&v, "edited");
+    }
+
+    #[test]
+    fn a_settled_large_view_passes() {
+        // Over `LARGE_BUFFER_THRESHOLD` rows: an update defers the parse
+        // and the layout, so both views must be settled before the compare.
+        let lines: Vec<String> = mixed_note()
+            .into_iter()
+            .chain((0..1500).map(|i| format!("paragraph {i} with words enough to wrap")))
+            .collect();
+        let mut v = EditorDisplay::new();
+        let text = crate::ropetext::Text::from(lines.join("\n").as_str());
+        let snap = EditorSnapshot::of_buffer(text, (0, 0), NonZeroU64::new(1).unwrap());
+        v.update_sized(&snap, 30, 24);
+        settle(&mut v, &snap, 30, 24);
+        assert_fresh_view(&v, "large");
     }
 
     #[test]
