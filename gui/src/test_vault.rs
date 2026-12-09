@@ -56,9 +56,10 @@ pub(crate) fn settings_for(dir: &std::path::Path, workspace: &std::path::Path) -
 }
 
 /// A vault holding `notes` (path, text), whose history is `history` (newest
-/// first). Run inside a tokio runtime.
+/// first). Run inside a tokio runtime. The folder sits under the swept test
+/// root: a background session save can write the history after it drops.
 pub(crate) async fn test_vault(notes: &[(&str, &str)], history: &[&str]) -> TestVault {
-    let dir = tempfile::TempDir::new().unwrap();
+    let dir = tempfile::TempDir::new_in(kimun_notes::test_tmp::root()).unwrap();
     let workspace = dir.path().join("ws");
     std::fs::create_dir(&workspace).unwrap();
     let settings = settings_for(dir.path(), &workspace);

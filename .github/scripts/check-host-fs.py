@@ -55,6 +55,9 @@ GUI_EXEMPT = ("gui/src/bundle/",)
 
 COMMENT = re.compile(r"^\s*//")
 
+# Inner attributes that make a whole file test code.
+TEST_ONLY_GATES = ("#![cfg(test)]", '#![cfg(any(test, feature = "test-support"))]')
+
 # Braces that are not code structure. Counting these desynced the depth
 # tracking below, and a `#[cfg(test)]` block that never appears to close
 # swallows the rest of the file — the gate failing open, silently.
@@ -149,8 +152,10 @@ def offenders(root: Path, pattern: re.Pattern[str], skip: tuple[str, ...] = ()) 
         if any(rel.startswith(prefix) for prefix in skip):
             continue
         source = path.read_text(encoding="utf-8")
-        # A whole module gated with an inner attribute is test code too.
-        if "#![cfg(test)]" in source:
+        # A whole module gated with an inner attribute is test code too. The
+        # `test-support` feature is test code by definition: it never reaches a
+        # shipped build (tui/Cargo.toml).
+        if any(gate in source for gate in TEST_ONLY_GATES):
             continue
         try:
             lines = strip_test_code(source)

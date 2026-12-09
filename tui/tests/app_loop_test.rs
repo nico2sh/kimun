@@ -7,6 +7,7 @@
 //! Temp directories are leaked (`keep()`) on purpose, as `test_support` does:
 //! screens spawn tasks that hold the vault, and on Windows a directory with an
 //! open index cannot be removed — `tempfile` would swallow that silently.
+//! They sit under the swept test root, so a later run removes them.
 
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -31,6 +32,11 @@ use kimun_notes::settings::{AppSettings, SharedSettings};
 mod common;
 use common::{buffer_text, input, press, write_config};
 
+// The library builds without `test-support` for an integration test, so the
+// sweeper comes in by path.
+#[path = "../src/test_tmp.rs"]
+mod test_tmp;
+
 struct Fixture {
     app: App,
     settings: SharedSettings,
@@ -41,12 +47,12 @@ struct Fixture {
 async fn fixture(name: &str) -> Fixture {
     let workspace = tempfile::Builder::new()
         .prefix(&format!("kimun_loop_{name}_ws_"))
-        .tempdir()
+        .tempdir_in(test_tmp::root())
         .unwrap()
         .keep();
     let config_dir = tempfile::Builder::new()
         .prefix(&format!("kimun_loop_{name}_cfg_"))
-        .tempdir()
+        .tempdir_in(test_tmp::root())
         .unwrap()
         .keep();
     let config_path = config_dir.join("config.toml");

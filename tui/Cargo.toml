@@ -90,8 +90,8 @@ self-replace = "1"
 rustix = { version = "1", features = ["termios"] }
 
 [features]
-# The scripted model (`agent::testing::ScriptedLlm`) for the GUI's tests. Never in
-# a shipped build.
+# The scripted model (`agent::testing::ScriptedLlm`) and the swept parent of the
+# test temp folders (`test_tmp`) for the GUI's tests. Never in a shipped build.
 test-support = []
 # The scripted update backend (`logic::update::ScriptedUpdates`): a test fake
 # and the GUI manual gate's `KIMUN_GUI_FAKE_UPDATE`. Never in a shipped build.

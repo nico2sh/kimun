@@ -1556,10 +1556,10 @@ impl EditorDisplay {
                     Vec::new()
                 };
             // Full rebuild only on a genuine full-rebuild frame (or a
-            // length mismatch, defensively) — otherwise the structural
-            // guards that gate the incremental splice already guarantee no
-            // row's blockquote depth changed, so only the rows the cursor
-            // just left or entered need a fresh inset.
+            // length mismatch, defensively). Otherwise the rows the cursor
+            // just left or entered need a fresh inset, and so do the spliced
+            // rows: a splice can change a row's quote depth, as when a letter
+            // typed before a lone `*` under a quote makes it a lazy line.
             let rebuild_insets = matches!(self.last_text_change, TextChangeKind::Full)
                 || self.gutter_insets.len() != row_count;
             let old_insets = if line_count_changed && rebuild_insets {
@@ -1606,8 +1606,14 @@ impl EditorDisplay {
             //   row.
             if rebuild_insets {
                 self.rebuild_gutter_insets(row_count, cursor.0);
-            } else if !cursor_affected_rows.is_empty() {
-                self.patch_gutter_insets(&cursor_affected_rows, cursor.0);
+            } else {
+                let mut rows = cursor_affected_rows.clone();
+                if let TextChangeKind::Incremental(range) = &self.last_text_change {
+                    rows.extend(range.clone());
+                }
+                if !rows.is_empty() {
+                    self.patch_gutter_insets(&rows, cursor.0);
+                }
             }
             // A stub is still outstanding from an earlier full rebuild and
             // content changed again this frame: re-stub for the new
@@ -5971,6 +5977,19 @@ mod widener_soak {
                 "lazy_depth diverged (incremental={})",
                 view.last_parse_was_incremental()
             );
+            // A right splice can still change a row's quote depth, so the
+            // insets drawn from it must follow.
+            let mut fresh_view = EditorDisplay::new();
+            update_view(&mut fresh_view, &edited, (target, 0), (40, 20), 1, None);
+            prop_assert_eq!(
+                &view.gutter_insets,
+                &fresh_view.gutter_insets,
+                "insets diverged (incremental={}) for {:?} -> row {} = {:?}",
+                view.last_parse_was_incremental(),
+                lines,
+                target,
+                edited[target]
+            );
         }
     }
 }
@@ -6995,6 +7014,38 @@ mod stale_wrap_tests {
             3..4,
             1,
             (3, 0),
+        );
+    }
+}
+
+#[cfg(test)]
+mod lazy_splice_tests {
+    use super::tests::{rows, update_view};
+    use super::*;
+
+    /// Typing before a lone `*` under a quote turns a thematic break or an
+    /// empty list item into a lazy paragraph line: its quote bar and inset
+    /// must match a fresh view.
+    #[test]
+    fn a_letter_before_a_lone_star_under_a_quote_makes_it_lazy() {
+        let after = rows(&["> q", "a*", "x"]);
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &rows(&["> q", "*", "x"]), (2, 0), (40, 24), 1, None);
+        v.note_damage(1..2, 0);
+        update_view(&mut v, &after, (2, 0), (40, 24), 2, None);
+        let mut fresh = EditorDisplay::new();
+        update_view(&mut fresh, &after, (2, 0), (40, 24), 1, None);
+        assert_eq!(
+            v.parse_state.buf().lazy_depth,
+            fresh.parse_state.buf().lazy_depth,
+            "lazy depth"
+        );
+        assert_eq!(v.gutter_insets, fresh.gutter_insets, "insets");
+        assert_eq!(v.rendered_cache, fresh.rendered_cache, "masks");
+        assert_eq!(
+            v.layout.visual_lines(),
+            fresh.layout.visual_lines(),
+            "layout"
         );
     }
 }
