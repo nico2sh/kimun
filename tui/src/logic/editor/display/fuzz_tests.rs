@@ -382,6 +382,24 @@ mod regressions {
         );
     }
 
+    /// Typing in a folded front matter block opens it: the typed row and
+    /// the rows it showed again lay out with the new text.
+    #[test]
+    fn typing_in_a_folded_frontmatter_block_shows_its_rows_with_the_new_text() {
+        let before = rows(&["---", "title: a", "tags: b", "---", "", "body"]);
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &before, (5, 0), (20, 24), 1, None);
+        assert!(
+            v.looks.hidden().is_some(),
+            "precondition: the block is folded"
+        );
+        let mut after = before.clone();
+        after[1] = "title: ab".into();
+        v.note_damage(1..2, 0);
+        update_view(&mut v, &after, (1, 9), (20, 24), 2, None);
+        assert_fresh_view(&v, "typing in the block");
+    }
+
     /// A replace preview builds a new `Text` on every frame, with the same
     /// content and the same content revision while the preview stands.
     fn preview_frame(v: &mut EditorDisplay, lines: &[&str], cursor: (usize, usize)) {
@@ -475,7 +493,8 @@ mod row_look_gaps {
             v.layout_pending.is_some(),
             "precondition: a stub is pending"
         );
-        update_view(&mut v, &lines, (5, 0), (30, 24), 1, None);
+        // The cursor lands on the link, so the row's look changes.
+        update_view(&mut v, &lines, (5, 14), (30, 24), 1, None);
         // A stub lays out each row as one visual line that holds the
         // whole row. A wrap at the stub's width 0 leaves the row empty.
         let row5: Vec<_> = v

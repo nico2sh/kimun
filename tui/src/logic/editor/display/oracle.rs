@@ -162,7 +162,7 @@ pub(super) fn assert_parse_fresh(v: &EditorDisplay, context: &str) {
 /// The layout of `v` equals a fresh layout of its own text and hints at its
 /// last width.
 pub(super) fn assert_layout_fresh(v: &EditorDisplay) {
-    let hints = v.looks.hints(v.tables.no_wrap());
+    let hints = v.looks.hints();
     let fresh = Layout::compute(
         &v.text_snapshot,
         v.last_layout_width as usize,
@@ -406,7 +406,7 @@ mod tests {
     #[should_panic(expected = "masks")]
     fn a_wrong_mask_fails() {
         let (mut v, _) = settled();
-        let mask = &mut v.looks.masks_mut()[8];
+        let mask = &mut v.looks.masks_mut_for_testing()[8];
         mask[0] = !mask[0];
         assert_fresh_view(&v, "broken");
     }
@@ -415,7 +415,7 @@ mod tests {
     #[should_panic(expected = "insets")]
     fn a_wrong_inset_fails() {
         let (mut v, _) = settled();
-        v.looks.insets_mut()[5] += 1;
+        v.looks.insets_mut_for_testing()[5] += 1;
         assert_fresh_view(&v, "broken");
     }
 

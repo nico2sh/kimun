@@ -28,12 +28,6 @@ pub(super) struct TableState {
     /// While set, `revealed` keeps its value: a drag over a grid does not
     /// reveal it ([`Self::hold`]).
     held: bool,
-    /// Per logical row: the row draws as a grid, so it lays out as one
-    /// visual line. Empty when the note has no table.
-    no_wrap: Vec<bool>,
-    /// The row count of the last stamp. After a change, the rows under
-    /// the edit have new numbers.
-    row_count: usize,
 }
 
 /// One top-level table of the note, and the grid it draws off the cursor.
@@ -87,22 +81,9 @@ impl TableState {
 
     /// Decide which table the cursor row reveals, unless the reveal is
     /// held, then stamp each table row of `lines`: a grid off the revealed
-    /// table, none on it. Returns the rows whose stamp or no-wrap hint
-    /// changed, sorted: their masks and their wrap rebuild. Also keeps the
-    /// no-wrap hints in step, on a frame where the text, the reveal or a
-    /// stamp changed.
-    ///
-    /// `edit_start` is the first row of the edit that changed the row
-    /// count, when the display knows it: the hints of later rows compare
-    /// with their old rows, which had other numbers.
-    pub(super) fn stamp(
-        &mut self,
-        lines: &mut [ParsedLine],
-        cursor_row: usize,
-        text_changed: bool,
-        edit_start: Option<usize>,
-    ) -> Vec<usize> {
-        let was_revealed = self.revealed;
+    /// table, none on it. Returns the rows whose stamp changed, sorted. The
+    /// row-look store compares their looks.
+    pub(super) fn stamp(&mut self, lines: &mut [ParsedLine], cursor_row: usize) -> Vec<usize> {
         if !self.held {
             self.revealed = self.spans.iter().position(|t| t.rows.contains(&cursor_row));
         }
@@ -120,62 +101,6 @@ impl TableState {
                 }
             }
         }
-        // The no-wrap hints follow the stamps. A parse replaces rows with no
-        // stamp, so a row can flip with no stamp change: compare the whole
-        // list, and relayout each row that flipped.
-        let row_count = lines.len();
-        let stale = text_changed
-            || self.row_count != row_count
-            || was_revealed != self.revealed
-            || !changed.is_empty()
-            || self.no_wrap.len() != if self.spans.is_empty() { 0 } else { row_count };
-        if !stale {
-            return changed;
-        }
-        let no_wrap = if self.spans.is_empty() {
-            Vec::new()
-        } else {
-            let mut no_wrap = vec![false; row_count];
-            for (i, span) in self.spans.iter().enumerate() {
-                if self.revealed != Some(i) {
-                    for row in span.rows.clone().filter(|&r| r < row_count) {
-                        no_wrap[row] = true;
-                    }
-                }
-            }
-            no_wrap
-        };
-        let old_count = std::mem::replace(&mut self.row_count, row_count);
-        let delta = row_count as isize - old_count as isize;
-        // An old row before the edit keeps its number. Any later row moved
-        // by the row delta. A row count change with no known edit start
-        // lays the whole note out again, so it needs no compare.
-        let new_index = |row: usize| match edit_start {
-            Some(start) if row >= start => row.checked_add_signed(delta),
-            Some(_) => Some(row),
-            None if delta == 0 => Some(row),
-            None => None,
-        };
-        if no_wrap != self.no_wrap || delta != 0 {
-            let flag = |list: &[bool], row: usize| list.get(row).copied().unwrap_or(false);
-            let mut was = vec![false; row_count];
-            for (row, _) in self.no_wrap.iter().enumerate().filter(|(_, on)| **on) {
-                if let Some(at) = new_index(row).filter(|&at| at < row_count) {
-                    was[at] = true;
-                }
-            }
-            changed.extend((0..row_count).filter(|&row| flag(&no_wrap, row) != was[row]));
-            self.no_wrap = no_wrap;
-        }
-        // A revealed table's rows keep no stamp, so after a row count
-        // change they report no change of their own: report them all.
-        if old_count != row_count
-            && let Some(rows) = self.revealed_rows()
-        {
-            changed.extend(rows.filter(|&r| r < row_count));
-        }
-        changed.sort_unstable();
-        changed.dedup();
         changed
     }
 
@@ -212,12 +137,6 @@ impl TableState {
     /// release it. Releasing lets the next stamp decide again.
     pub(super) fn hold(&mut self, hold: bool) {
         self.held = hold;
-    }
-
-    /// Per logical row: the row draws as a grid and does not wrap. Empty
-    /// when the note has no table.
-    pub(super) fn no_wrap(&self) -> &[bool] {
-        &self.no_wrap
     }
 
     /// Whether the note has no top-level table.

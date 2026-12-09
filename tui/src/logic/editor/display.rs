@@ -32,7 +32,7 @@ mod fuzz_tests;
 mod oracle;
 mod row_looks;
 mod tables;
-use row_looks::RowLooks;
+use row_looks::{Candidates, LookInputs, LookReport, RowLooks};
 use tables::TableState;
 
 /// Terminal cursor shape the editor requests while focused.
@@ -86,12 +86,6 @@ pub struct ImageSpot {
     /// An image that cannot be drawn, off the cursor row: its one-line note
     /// takes the embed line.
     pub note: bool,
-}
-
-enum RenderedCacheRebuild {
-    Full,
-    Rows(Vec<usize>),
-    None,
 }
 
 /// Where a note's frontmatter block sits and how wide its box is.
@@ -550,7 +544,7 @@ impl EditorDisplay {
             gutter_insets: self.looks.insets().to_vec(),
             image_reserves: self.looks.reserves().to_vec(),
             hidden: self.looks.hidden().cloned(),
-            no_wrap: self.tables.no_wrap().to_vec(),
+            no_wrap: self.looks.no_wrap().to_vec(),
         })
     }
 
@@ -603,7 +597,7 @@ impl EditorDisplay {
                 revealed: None,
             });
         } else {
-            let hints = self.looks.hints(self.tables.no_wrap());
+            let hints = self.looks.hints();
             self.layout = Layout::compute(text, width as usize, Metrics::default(), &hints);
             self.layout_pending = None;
         }
@@ -906,7 +900,7 @@ impl EditorDisplay {
         if dense == self.looks.reserves() {
             return;
         }
-        *self.looks.reserves_mut() = dense;
+        self.looks.set_reserves_for_testing(dense);
         let text = self.text_snapshot.clone();
         self.relayout_reserved_rows(&text, &[]);
     }
@@ -934,46 +928,35 @@ impl EditorDisplay {
                 *entry = Some(line.rows);
             }
         }
-        // Unchanged lines still go on: `update` may have moved the cursor,
-        // which moves a pad line between the rows it left and entered.
-        let cursor = self.cursor_snapshot;
-        // `update` built every mask with the lines as they stood, so only a
-        // change of lines can flip one.
-        let concealed_before: Vec<bool> = if dense == self.looks.image_lines() {
-            Vec::new()
-        } else {
-            (0..rows).map(|row| self.conceals(row)).collect()
-        };
-        *self.looks.image_lines_mut() = dense;
-        let reserves: Vec<usize> = self
-            .looks
-            .image_lines()
-            .iter()
-            .enumerate()
-            .map(|(row, image)| match *image {
-                Some(n) if row == cursor.0 => n,
-                Some(n) => n.saturating_sub(1),
-                None => 0,
-            })
-            .collect();
-        // The rows whose mask flips between drawn and hidden: their mask is
-        // rebuilt here, as `update` builds it, and their wrap is redone.
-        let text = self.text_snapshot.clone();
-        let mut flipped = vec![false; concealed_before.len()];
-        if self.looks.masks().len() == rows {
-            for (row, was) in concealed_before.into_iter().enumerate() {
-                if was == self.conceals(row) {
-                    continue;
+        // `update` refreshed the looks of the cursor rows with the lines as
+        // they stood: only a row whose line changed can change its look now.
+        let mut candidates = Candidates::default();
+        for row in self.looks.set_image_lines(dense) {
+            candidates.row(row);
+        }
+        let hidden = self.looks.hidden().cloned();
+        let report = self.looks.refresh(
+            &LookInputs {
+                text: &self.text_snapshot,
+                parsed: self.parse_state.buf(),
+                fence_ranges: &self.fence_ranges,
+                frontmatter: self.frontmatter.as_ref().map(|block| &block.lines),
+                hidden,
+                cursor: self.cursor_snapshot,
+            },
+            candidates,
+        );
+        // The rows whose look changed lay out again, with every row whose
+        // pads differ from its reserve.
+        let mut flipped = vec![false; rows];
+        if let LookReport::Runs(runs) = report {
+            for run in runs {
+                for row in run.rows.filter(|&row| row < rows) {
+                    flipped[row] = true;
                 }
-                flipped[row] = true;
-                let line = text.line(row).unwrap_or_default();
-                self.looks.masks_mut()[row] = self.row_mask(row, &line, cursor);
             }
         }
-        if reserves == self.looks.reserves() && !flipped.contains(&true) {
-            return;
-        }
-        *self.looks.reserves_mut() = reserves;
+        let text = self.text_snapshot.clone();
         self.relayout_reserved_rows(&text, &flipped);
     }
 
@@ -1038,21 +1021,6 @@ impl EditorDisplay {
         spots
     }
 
-    /// The rendered mask of `row` (its text `line`): which chars draw, by the
-    /// markdown reveal rules, or none at all on a concealed image row.
-    fn row_mask(&self, row: usize, line: &str, cursor: (usize, usize)) -> Vec<bool> {
-        if self.conceals(row) {
-            return vec![false; line.chars().count()];
-        }
-        let cursor_col = (row == cursor.0).then_some(cursor.1);
-        reveal::visible_positions_with(
-            line,
-            &self.parse_state.buf().lines[row],
-            cursor_col,
-            self.is_force_raw(row),
-        )
-    }
-
     /// Declare that the edit just performed was a *bulk* one — it changed rows
     /// the cursor does not point at.
     ///
@@ -1087,7 +1055,7 @@ impl EditorDisplay {
         let Some(cursor) = text.position(buf.cursor().0, Column::new(buf.cursor().1)) else {
             return false;
         };
-        let hints = self.looks.hints(self.tables.no_wrap());
+        let hints = self.looks.hints();
         let goal = self
             .visual_goal
             .unwrap_or_else(|| self.layout.cell_of(&text, &hints, cursor).column);
@@ -1429,14 +1397,9 @@ impl EditorDisplay {
         self.tables.clamp(width as usize);
         // Rows whose grid stamp or no-wrap hint changed: their masks and
         // wrap rebuild.
-        let text_changed = !matches!(self.last_text_change, TextChangeKind::None);
-        let edit_start = reported_for_layout.as_ref().map(|rows| rows.start);
-        let restamped_rows = self.tables.stamp(
-            &mut self.parse_state.buf_mut().lines,
-            cursor.0,
-            text_changed,
-            edit_start,
-        );
+        let restamped_rows = self
+            .tables
+            .stamp(&mut self.parse_state.buf_mut().lines, cursor.0);
 
         self.cursor_snapshot = cursor;
 
@@ -1463,7 +1426,6 @@ impl EditorDisplay {
             (!open).then(|| block.lines.start + 1..block.lines.end)
         });
         let hidden_changed = hidden.as_ref() != self.looks.hidden();
-        let old_hidden = std::mem::replace(self.looks.hidden_mut(), hidden);
         let need_layout = generation != self.last_layout_generation
             || width != self.last_layout_width
             || cursor.0 != self.last_layout_cursor.0
@@ -1505,102 +1467,36 @@ impl EditorDisplay {
                 .collect();
             cursor_affected_rows.sort_unstable();
             cursor_affected_rows.dedup();
-            // Determine the set of rows to rebuild in the masks.
-            let rebuild_strategy = if self.looks.masks().len() != row_count {
-                // Line count differs → full rebuild required.
-                RenderedCacheRebuild::Full
-            } else {
-                match &self.last_text_change {
-                    TextChangeKind::Full => RenderedCacheRebuild::Full,
-                    TextChangeKind::Incremental(range) => {
-                        let mut rows: Vec<usize> = range.clone().collect();
-                        rows.extend(cursor_affected_rows.iter().copied());
-                        rows.sort();
-                        rows.dedup();
-                        RenderedCacheRebuild::Rows(rows)
-                    }
-                    TextChangeKind::None => {
-                        if cursor_affected_rows.is_empty() {
-                            RenderedCacheRebuild::None
-                        } else {
-                            RenderedCacheRebuild::Rows(cursor_affected_rows.clone())
-                        }
-                    }
-                }
-            };
-
-            // Width-only change: masks are width-independent; skip the masks rebuild.
-            let _ = width_changed; // acknowledged: width doesn't affect rendered_cache
-            // A line-count change rebuilds every mask and inset. The old ones
-            // stay, so the relayout below can find the rows outside the edit
-            // whose hints changed with them.
+            // The rows whose look may have changed. The store computes their
+            // looks, compares them with the old ones, renumbered across a
+            // change in the line count, and reports the rows that differ.
             let line_count_changed = self.layout.row_count() != row_count;
             let delta = row_count as isize - self.layout.row_count() as isize;
-            let old_masks =
-                if line_count_changed && matches!(rebuild_strategy, RenderedCacheRebuild::Full) {
-                    std::mem::take(self.looks.masks_mut())
-                } else {
-                    Vec::new()
-                };
-            // Full rebuild only on a genuine full-rebuild frame (or a
-            // length mismatch, defensively). Otherwise the rows the cursor
-            // just left or entered need a fresh inset, and so do the spliced
-            // rows: a splice can change a row's quote depth, as when a letter
-            // typed before a lone `*` under a quote makes it a lazy line.
-            let rebuild_insets = matches!(self.last_text_change, TextChangeKind::Full)
-                || self.looks.insets().len() != row_count;
-            let old_insets = if line_count_changed && rebuild_insets {
-                std::mem::take(self.looks.insets_mut())
-            } else {
-                Vec::new()
-            };
-            match rebuild_strategy {
-                RenderedCacheRebuild::Full => {
-                    *self.looks.masks_mut() = text
-                        .lines()
-                        .enumerate()
-                        .map(|(i, l)| self.row_mask(i, &l, cursor))
-                        .collect();
-                }
-                RenderedCacheRebuild::Rows(rows) => {
-                    for row in rows {
-                        if row >= row_count {
-                            continue; // defensive
-                        }
-                        let new_entry =
-                            self.row_mask(row, &text.line(row).unwrap_or_default(), cursor);
-                        if let Some(entry) = self.looks.masks_mut().get_mut(row) {
-                            *entry = new_entry;
-                        }
+            let mut candidates = if line_count_changed {
+                match reported_for_layout
+                    .clone()
+                    .filter(|rows| rows.end <= row_count)
+                {
+                    // The full reparse of a line-count change can change a
+                    // look anywhere, such as a lazy quote that a blank row
+                    // ends: every row is a candidate, renumbered across the
+                    // edit.
+                    Some(rows) => {
+                        let mut candidates = Candidates::edit(rows, delta);
+                        candidates.rows(0..row_count);
+                        candidates
                     }
+                    None => Candidates::all(),
                 }
-                RenderedCacheRebuild::None => {
-                    // Width-only change or no change: masks are width-independent; nothing to rebuild.
-                }
-            }
-
-            // Width-aware wrap path:
-            // - Width change or line-count change: full recompute (wrap
-            //   depends on width; visual_lines indexing depends on row count).
-            // - TextChangeKind::Full: full recompute.
-            // - TextChangeKind::Incremental(range): splice the edited
-            //   rows plus any cursor-affected rows whose mask flipped.
-            // - TextChangeKind::None: splice only the cursor-affected
-            //   rows. Wrap depends on the rendered mask
-            //   (`wrap_one_row` reads `rendered_row`), and the mask is
-            //   cursor-position-sensitive whenever the cursor crosses
-            //   an inline element boundary — same row or different
-            //   row.
-            if rebuild_insets {
-                self.rebuild_gutter_insets(row_count, cursor.0);
             } else {
-                let mut rows = cursor_affected_rows.clone();
-                if let TextChangeKind::Incremental(range) = &self.last_text_change {
-                    rows.extend(range.clone());
+                match &self.last_text_change {
+                    TextChangeKind::Full => Candidates::all(),
+                    TextChangeKind::Incremental(range) => Candidates::edit(range.clone(), 0),
+                    TextChangeKind::None => Candidates::default(),
                 }
-                if !rows.is_empty() {
-                    self.patch_gutter_insets(&rows, cursor.0);
-                }
+            };
+            for &row in &cursor_affected_rows {
+                candidates.row(row);
             }
             // A stub is still outstanding from an earlier full rebuild and
             // content changed again this frame: re-stub for the new
@@ -1612,81 +1508,54 @@ impl EditorDisplay {
             // an in-flight job alone rather than aborting it for nothing.
             let stub_still_pending = self.layout_pending.is_some()
                 && !matches!(self.last_text_change, TextChangeKind::None);
-            // A line-count change used to force a full re-wrap. It does not have
-            // to: `relayout_rows` takes a delta and renumbers the rows after the
-            // edit, and the delta is knowable without plumbing — the layout knows
-            // how many rows it was built for, and the text knows how many it has
-            // now. What was missing is the damaged range, and Gate 1 was handed
-            // one. Only the *parser* is obliged to give up here.
-            let relayout_across_line_change = line_count_changed
-                .then(|| reported_for_layout.clone())
-                .flatten()
-                .filter(|rows| rows.end <= row_count)
-                // A grid stamp that changed outside the edit changes that
-                // row's wrap too. So does a mask or an inset that the full
-                // reparse changed, such as a lazy quote that a blank row ends
-                // or a fence that a pasted opener starts. And so do the rows a
-                // frontmatter block hid or hides now: an edit that breaks the
-                // block shows rows far from it again.
-                .map(|rows| {
-                    let hidden_rows = hidden_changed.then(|| {
-                        let old = old_hidden.clone().map(|h| {
-                            crate::logic::editor::rope_buffer::shift_rows(h, rows.start, delta)
-                        });
-                        [old, self.looks.hidden().cloned()]
-                    });
-                    let changed = [
-                        changed_rows(&old_masks, self.looks.masks(), &rows, delta),
-                        changed_rows(&old_insets, self.looks.insets(), &rows, delta),
-                        restamped_rows
-                            .first()
-                            .zip(restamped_rows.last())
-                            .map(|(&first, &last)| first..last + 1),
-                    ];
-                    changed
-                        .into_iter()
-                        .chain(hidden_rows.into_iter().flatten())
-                        .flatten()
-                        .fold(rows, |rows, more| {
-                            rows.start.min(more.start)..rows.end.max(more.end).min(row_count)
-                        })
-                });
             if width_changed || stub_still_pending {
-                self.full_layout_rebuild(text, width, row_count, generation);
-            } else if let Some(rows) = relayout_across_line_change {
-                let hints = self.looks.hints(self.tables.no_wrap());
-                self.layout.relayout_rows(text, &hints, rows, delta);
-            } else if line_count_changed {
-                self.full_layout_rebuild(text, width, row_count, generation);
-            } else {
-                match &self.last_text_change {
-                    TextChangeKind::Full => {
-                        self.full_layout_rebuild(text, width, row_count, generation);
-                    }
-                    TextChangeKind::Incremental(range) => {
-                        let start = range
-                            .start
-                            .min(cursor_affected_rows.first().copied().unwrap_or(range.start));
-                        let end = range.end.max(
-                            cursor_affected_rows
-                                .last()
-                                .copied()
-                                .map(|r| r + 1)
-                                .unwrap_or(range.end),
-                        );
-                        let hints = self.looks.hints(self.tables.no_wrap());
-                        // Line count is unchanged on this path — the caller above
-                        // takes the full-recompute branch when it is not — so the
-                        // relayout shifts nothing.
-                        self.layout.relayout_rows(text, &hints, start..end, 0);
-                    }
-                    TextChangeKind::None => {
-                        if let (Some(&first), Some(&last)) =
-                            (cursor_affected_rows.first(), cursor_affected_rows.last())
-                        {
-                            let hints = self.looks.hints(self.tables.no_wrap());
-                            self.layout.relayout_rows(text, &hints, first..last + 1, 0);
-                        }
+                candidates.relayout_all();
+            }
+            let report = self.looks.refresh(
+                &LookInputs {
+                    text,
+                    parsed: self.parse_state.buf(),
+                    fence_ranges: &self.fence_ranges,
+                    frontmatter: self.frontmatter.as_ref().map(|block| &block.lines),
+                    hidden,
+                    cursor,
+                },
+                candidates,
+            );
+            match report {
+                LookReport::All => self.full_layout_rebuild(text, width, row_count, generation),
+                LookReport::Same => {}
+                LookReport::Runs(runs) => {
+                    // One relayout over the hull of the runs, with the delta of
+                    // the edit run. When the fold flips with no change in the
+                    // line count, `relayout_frontmatter` below lays out the
+                    // block rows and keeps the view on its text, so the hull
+                    // leaves them out of every run but the edit run.
+                    let block = (hidden_changed && delta == 0)
+                        .then(|| self.frontmatter.as_ref().map(|b| b.lines.clone()))
+                        .flatten();
+                    let delta = runs.iter().map(|run| run.delta).sum();
+                    // The edit run keeps every row: the layout must take the
+                    // new text.
+                    let edited = !matches!(self.last_text_change, TextChangeKind::None);
+                    let pieces = runs
+                        .into_iter()
+                        .enumerate()
+                        .flat_map(|(i, run)| match &block {
+                            Some(block) if !(edited && i == 0) => vec![
+                                run.rows.start..run.rows.end.min(block.start),
+                                run.rows.start.max(block.end)..run.rows.end,
+                            ]
+                            .into_iter()
+                            .filter(|piece| !piece.is_empty())
+                            .collect(),
+                            _ => vec![run.rows],
+                        });
+                    let hull = pieces
+                        .reduce(|hull, piece| hull.start.min(piece.start)..hull.end.max(piece.end));
+                    if let Some(hull) = hull {
+                        let hints = self.looks.hints();
+                        self.layout.relayout_rows(text, &hints, hull, delta);
                     }
                 }
             }
@@ -1783,12 +1652,8 @@ impl EditorDisplay {
         let moved = self.tables.scroll(index, delta_cells, width);
         if moved {
             let cursor_row = self.cursor_snapshot.0;
-            self.tables.stamp(
-                &mut self.parse_state.buf_mut().lines,
-                cursor_row,
-                false,
-                None,
-            );
+            self.tables
+                .stamp(&mut self.parse_state.buf_mut().lines, cursor_row);
         }
         Some(moved)
     }
@@ -2471,7 +2336,7 @@ impl EditorDisplay {
         let top = self.viewport.top();
         let below = self.layout.row_start(rows.end);
         let before = self.layout.visual_line_count();
-        let hints = self.looks.hints(self.tables.no_wrap());
+        let hints = self.looks.hints();
         self.layout.relayout_rows(text, &hints, rows, 0);
         let delta = self.layout.visual_line_count() as isize - before as isize;
         if delta != 0 && below.is_some_and(|start| top >= start) {
@@ -2502,7 +2367,7 @@ impl EditorDisplay {
                 *count += 1;
             }
         }
-        let hints = self.looks.hints(self.tables.no_wrap());
+        let hints = self.looks.hints();
         // A hidden row lays out no pads, whatever it reserves.
         let wanted = |row: usize| {
             hints
@@ -2662,53 +2527,9 @@ impl EditorDisplay {
         if self.tables.is_empty() || captured == now || !self.layout.describes(text) {
             return;
         }
-        let hints = self.looks.hints(self.tables.no_wrap());
+        let hints = self.looks.hints();
         for rows in [captured, now].into_iter().flatten() {
             self.layout.relayout_rows(text, &hints, rows, 0);
-        }
-    }
-
-    /// Rebuild the insets from parse state + cursor. A blockquote row
-    /// that is not the cursor row reserves `depth + 1` cols for the bar; the
-    /// cursor row reserves 0 (its markers are revealed raw). Full
-    /// `O(row_count)` rebuild — see `patch_gutter_insets` for the
-    /// incremental-path sibling that only touches the rows that can
-    /// plausibly have changed.
-    fn rebuild_gutter_insets(&mut self, row_count: usize, cursor_row: usize) {
-        let parsed = &self.parse_state.buf().lines;
-        *self.looks.insets_mut() = (0..row_count)
-            .map(|row| {
-                if row == cursor_row {
-                    return 0;
-                }
-                match parsed.get(row).and_then(|p| p.blockquote_depth()) {
-                    Some(d) => crate::logic::editor::markdown::blockquote_gutter_width(d),
-                    None => 0,
-                }
-            })
-            .collect();
-    }
-
-    /// Update the insets for exactly `rows`, in place. Safe whenever
-    /// the parse took the incremental splice path: the structural guards in
-    /// `try_incremental_parse` (opener-shape / lazy-depth) already refuse
-    /// to splice an edit that could change a row's blockquote depth, so the
-    /// only thing that can legitimately change the insets between two
-    /// incrementally-linked frames is which row the cursor is on.
-    fn patch_gutter_insets(&mut self, rows: &[usize], cursor_row: usize) {
-        let parsed = &self.parse_state.buf().lines;
-        for &row in rows {
-            let inset = if row == cursor_row {
-                0
-            } else {
-                match parsed.get(row).and_then(|p| p.blockquote_depth()) {
-                    Some(d) => crate::logic::editor::markdown::blockquote_gutter_width(d),
-                    None => 0,
-                }
-            };
-            if let Some(entry) = self.looks.insets_mut().get_mut(row) {
-                *entry = inset;
-            }
         }
     }
 
@@ -2859,30 +2680,6 @@ pub(crate) fn row_hints<'a>(
         .collect()
 }
 
-/// The rows, in the new numbering, from the first to the last whose entry
-/// differs between `old` and `new` outside `damage`, the rows the edit
-/// replaced. `old` holds one entry per row before the edit, and `new` one
-/// entry per row after it, with `delta` more rows. `None` when no row
-/// outside the edit changed, or when `old` was not kept.
-fn changed_rows<T: PartialEq>(
-    old: &[T],
-    new: &[T],
-    damage: &Range<usize>,
-    delta: isize,
-) -> Option<Range<usize>> {
-    if old.is_empty() || new.len() as isize != old.len() as isize + delta {
-        return None;
-    }
-    let before = (0..damage.start.min(new.len())).filter(|&row| old.get(row) != new.get(row));
-    let after = (damage.end..new.len()).filter(|&row| {
-        let old_row = row as isize - delta;
-        usize::try_from(old_row).ok().and_then(|r| old.get(r)) != new.get(row)
-    });
-    let mut changed = before.chain(after);
-    let first = changed.next()?;
-    Some(first..changed.last().unwrap_or(first) + 1)
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::oracle::{assert_fresh_view, assert_layout_fresh};
@@ -2995,7 +2792,7 @@ pub(crate) mod tests {
             let mut v = EditorDisplay::new();
             update_view(&mut v, &lines, (park, 0), rect(20), 1, None);
             let text = v.text_snapshot.clone();
-            let hints = v.looks.hints(v.tables.no_wrap());
+            let hints = v.looks.hints();
             for vrow in 0..v.layout.visual_lines().len() {
                 for vcol in 0..24 {
                     let (tui_row, tui_col) = v.click_to_logical_for_testing(vrow, vcol);
@@ -4271,7 +4068,7 @@ pub(crate) mod tests {
             "stub row count must match input"
         );
         let real_visual_lines = {
-            let hints = v.looks.hints(v.tables.no_wrap());
+            let hints = v.looks.hints();
             Layout::compute(&v.text_snapshot, 40, Metrics::default(), &hints).visual_line_count()
         };
         assert!(
@@ -4361,7 +4158,7 @@ pub(crate) mod tests {
         );
 
         // The current generation's install lands.
-        let hints = v.looks.hints(v.tables.no_wrap());
+        let hints = v.looks.hints();
         let real = Layout::compute(&v.text_snapshot, 40, Metrics::default(), &hints);
         v.install_full_layout(2, real);
         assert!(
@@ -4814,12 +4611,9 @@ pub(crate) mod tests {
         rebuilt.tables.rebuild(&buf, &text);
         // The display stamps after each rebuild: the stamp decides the reveal.
         let cursor_row = v.cursor_snapshot.0;
-        rebuilt.tables.stamp(
-            &mut rebuilt.parse_state.buf_mut().lines,
-            cursor_row,
-            true,
-            None,
-        );
+        rebuilt
+            .tables
+            .stamp(&mut rebuilt.parse_state.buf_mut().lines, cursor_row);
         assert_eq!(v.tables, rebuilt.tables, "patched tables diverge");
         assert_fresh_view(v, "tables");
     }
