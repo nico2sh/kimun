@@ -484,7 +484,6 @@ impl EditorDisplay {
         // update has the same generation, so it would take no text
         // change: the pending flag carries the rebuild through.
         self.full_rebuild_pending = true;
-        self.last_layout_generation = u64::MAX;
     }
 
     /// Returns `Some(job)` if Gate 2 just installed a `Layout::unwrapped`
@@ -710,7 +709,6 @@ impl EditorDisplay {
         self.text_snapshot = text;
         if changed {
             self.full_rebuild_pending = true;
-            self.last_layout_generation = u64::MAX;
         }
         true
     }
@@ -1364,7 +1362,11 @@ impl EditorDisplay {
             (!open).then(|| block.lines.start + 1..block.lines.end)
         });
         let hidden_changed = hidden.as_ref() != self.looks.hidden();
-        let need_layout = generation != self.last_layout_generation
+        // A full change lays out again whatever the stamps say: a background
+        // layout installed after the pending rebuild was set stamps its own
+        // generation, and that stamp must not hide the rebuild.
+        let need_layout = matches!(self.last_text_change, TextChangeKind::Full)
+            || generation != self.last_layout_generation
             || width != self.last_layout_width
             || cursor.0 != self.last_layout_cursor.0
             || new_expanded != old_expanded

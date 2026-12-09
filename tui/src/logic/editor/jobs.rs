@@ -57,9 +57,11 @@ impl BackgroundJobs {
         while let Ok((generation, buf)) = self.full_parse_rx.try_recv() {
             display.install_full_parse(generation, buf);
         }
-        // Same drain, for a just-finished background full wrap. Order
-        // relative to the parse drain above does not matter — the two
-        // are staleness-gated independently on `generation`.
+        // Same drain, for a just-finished background full wrap. The order
+        // matters only in one way: a parse installed here asks the next
+        // update for a full rebuild, and a layout installed after it must
+        // not cancel that. The update lays out again on every full change,
+        // so both orders end in the same view.
         while let Ok((generation, layout)) = self.layout_rx.try_recv() {
             display.install_full_layout(generation, layout);
         }

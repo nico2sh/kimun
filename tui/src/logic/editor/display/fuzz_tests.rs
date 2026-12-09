@@ -460,6 +460,125 @@ mod regressions {
         preview_frame(&mut v, &NOTE, (5, 0));
         assert_fresh_view(&v, "find row under a preview");
     }
+
+    /// A large note with a quote and its lazy line on every tenth row.
+    fn quoted_note(count: usize) -> Vec<String> {
+        (0..count)
+            .map(|i| match i % 10 {
+                4 => format!("> quote {i} with words enough to wrap in the pane"),
+                5 => format!("lazy line {i} of the quote above it"),
+                _ => format!("row {i}"),
+            })
+            .collect()
+    }
+
+    /// Both background jobs land before one pump, as `JobRunner::pump`
+    /// installs them: the parse first, then the layout, then one update.
+    fn land_both(v: &mut EditorDisplay, lines: &[String], cursor: (usize, usize), generation: u64) {
+        let parse = v.take_pending_full_parse().expect("a parse job is due");
+        let job = v.take_pending_full_layout().expect("a layout job is due");
+        let layout = crate::ropetext::Layout::compute(
+            &job.text,
+            job.width,
+            crate::ropetext::Metrics::default(),
+            &job.looks.hints(),
+        );
+        v.install_full_parse(parse, ParsedBuffer::parse(&v.text_snapshot));
+        v.install_full_layout(job.generation, layout);
+        update_view(v, lines, cursor, (40, 24), generation, None);
+    }
+
+    /// Settle what the update after the landing started, and check the view.
+    fn settled_and_fresh(
+        v: &mut EditorDisplay,
+        lines: &[String],
+        cursor: (usize, usize),
+        generation: u64,
+        context: &str,
+    ) {
+        let text = Text::from(lines.join("\n").as_str());
+        let snap = EditorSnapshot::of_buffer(text, cursor, NonZeroU64::new(generation).unwrap());
+        super::super::oracle::settle(v, &snap, 40, 24);
+        assert_fresh_view(v, context);
+    }
+
+    /// Opening a large note: both background jobs land in one pump, and
+    /// the quote bars and the wrap of the real parse show.
+    #[test]
+    fn opening_a_large_note_shows_its_quotes_when_both_jobs_land_together() {
+        let lines = quoted_note(1200);
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (0, 0), (40, 24), 1, None);
+        land_both(&mut v, &lines, (0, 0), 1);
+        settled_and_fresh(&mut v, &lines, (0, 0), 1, "open, both jobs in one pump");
+    }
+
+    /// A bulk edit on a large note: both background jobs land in one pump,
+    /// and the edited quotes show.
+    #[test]
+    fn a_bulk_edit_on_a_large_note_shows_its_quotes_when_both_jobs_land_together() {
+        let before: Vec<String> = (0..1500).map(|i| format!("row {i}")).collect();
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &before, (0, 0), (40, 24), 1, None);
+        settled_and_fresh(&mut v, &before, (0, 0), 1, "precondition: settled");
+        let after = quoted_note(1500);
+        v.note_bulk_edit();
+        update_view(&mut v, &after, (0, 0), (40, 24), 2, None);
+        land_both(&mut v, &after, (0, 0), 2);
+        settled_and_fresh(
+            &mut v,
+            &after,
+            (0, 0),
+            2,
+            "bulk edit, both jobs in one pump",
+        );
+    }
+
+    /// The footnote numbers change while a background layout runs: the
+    /// markers show their new numbers once the layout lands.
+    #[test]
+    fn a_footnote_renumbering_while_a_layout_runs_shows_the_new_numbers() {
+        let lines: Vec<String> = (0..1200)
+            .map(|i| {
+                if i % 10 == 5 {
+                    format!("see [^c] on row {i}")
+                } else {
+                    format!("row {i}")
+                }
+            })
+            .collect();
+        let source = |n: usize| {
+            let before: String = (1..n).map(|i| format!("[^o{i}] ")).collect();
+            Some(std::sync::Arc::new(
+                crate::logic::editor::footnote::note_footnotes(&format!(
+                    "{before}see [^c]\n\n[^c]: d"
+                )),
+            ))
+        };
+        let mut v = EditorDisplay::new();
+        v.set_footnote_source(source(1));
+        update_view(&mut v, &lines, (0, 0), (40, 24), 1, None);
+        settled_and_fresh(&mut v, &lines, (0, 0), 1, "precondition: settled");
+        // A width change defers the layout of the large note.
+        update_view(&mut v, &lines, (0, 0), (30, 24), 1, None);
+        let job = v.take_pending_full_layout().expect("a width change defers");
+        assert!(
+            v.set_footnote_source(source(12)),
+            "precondition: the numbers change"
+        );
+        let layout = crate::ropetext::Layout::compute(
+            &job.text,
+            job.width,
+            crate::ropetext::Metrics::default(),
+            &job.looks.hints(),
+        );
+        v.install_full_layout(job.generation, layout);
+        update_view(&mut v, &lines, (0, 0), (30, 24), 1, None);
+        let text = Text::from(lines.join("\n").as_str());
+        let snap = EditorSnapshot::of_buffer(text, (0, 0), NonZeroU64::new(1).unwrap());
+        super::super::oracle::settle(&mut v, &snap, 30, 24);
+        assert_fresh_view(&v, "footnote renumbering, layout lands after it");
+    }
 }
 
 /// The gaps of ADR 0078, found by reading the code before the row-look
