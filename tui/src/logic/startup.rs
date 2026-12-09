@@ -255,7 +255,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let history_dir = tempfile::TempDir::new().unwrap();
+        let history_dir = tempfile::TempDir::new_in(crate::test_tmp::root()).unwrap();
         let settings =
             AppSettings::for_test_workspace("ws", vault.workspace_path(), sys(history_dir.path()));
         settings.seed_test_history(history);

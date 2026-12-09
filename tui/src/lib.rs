@@ -22,3 +22,7 @@ pub mod util;
 
 #[cfg(test)]
 mod test_support;
+// Test code only. The file repeats this gate as an inner attribute, which
+// `.github/scripts/check-host-fs.py` reads.
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_tmp;

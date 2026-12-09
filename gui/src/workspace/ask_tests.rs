@@ -287,9 +287,12 @@ pub(super) fn ready_with(
 }
 
 /// Point the app at a valid `llm.toml` in a temp dir kept for the test, and
-/// make `stub` the model of its agent.
+/// make `stub` the model of its agent. The dir sits under the swept test root
+/// of `kimun_notes::test_tmp`, so a later run removes it.
 pub(super) fn use_agent(s: &Started, v: &TestVault, stub: Arc<Stub>, cx: &mut TestAppContext) {
-    let dir = tempfile::TempDir::new().unwrap().keep();
+    let dir = tempfile::TempDir::new_in(kimun_notes::test_tmp::root())
+        .unwrap()
+        .keep();
     let file = SystemPath::try_absolute(dir.join("llm.toml")).unwrap();
     std::fs::write(file.as_path(), VALID_LLM).unwrap();
     v.settings.write().unwrap().llm_path = Some(file);

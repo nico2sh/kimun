@@ -829,8 +829,10 @@ mod tests {
         }
     }
 
+    /// Under the swept test root, because several callers forget the
+    /// `TempDir` to keep the vault valid.
     async fn test_vault() -> (TempDir, NoteVault) {
-        let dir = TempDir::new().unwrap();
+        let dir = TempDir::new_in(crate::test_tmp::root()).unwrap();
         let vault = NoteVault::new(VaultConfig::new(crate::test_support::sys(dir.path())))
             .await
             .unwrap();

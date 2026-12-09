@@ -30,12 +30,14 @@ pub fn sys<P: AsRef<std::path::Path>>(path: P) -> SystemPath {
 /// the earlier one's notes and failed with `NoteExists`. It reached CI as a
 /// test that failed roughly one run in four.
 ///
-/// The directory is deliberately leaked rather than guarded: callers hold the
-/// vault, not a `TempDir`, and the OS clears its own temp directory.
+/// The directory is kept rather than guarded, because callers hold the vault,
+/// not a `TempDir`. It lives under [`crate::test_tmp::root`], which a later
+/// test process sweeps once it is old: `/tmp` does not clear itself on every
+/// system.
 pub async fn temp_vault(prefix: &str) -> Arc<NoteVault> {
     let dir = tempfile::Builder::new()
         .prefix(&format!("kimun_{prefix}_test_"))
-        .tempdir()
+        .tempdir_in(crate::test_tmp::root())
         .unwrap()
         .keep();
     Arc::new(NoteVault::new(VaultConfig::new(sys(&dir))).await.unwrap())
