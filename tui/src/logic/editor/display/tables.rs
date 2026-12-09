@@ -231,6 +231,19 @@ impl TableState {
         self.held
     }
 
+    /// The index of the revealed table, for the oracle: a held reveal is
+    /// history that a fresh view cannot rebuild.
+    #[cfg(test)]
+    pub(super) fn revealed_index_for_testing(&self) -> Option<usize> {
+        self.revealed
+    }
+
+    /// Set the index of the revealed table, for the oracle.
+    #[cfg(test)]
+    pub(super) fn set_revealed_index_for_testing(&mut self, revealed: Option<usize>) {
+        self.revealed = revealed;
+    }
+
     /// The offset of each table, in order.
     #[cfg(test)]
     pub(super) fn offsets_for_testing(&self) -> Vec<usize> {

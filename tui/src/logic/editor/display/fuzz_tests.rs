@@ -1,0 +1,351 @@
+//! A seeded fuzz over a mixed note: every step edits, moves, scrolls or
+//! resizes, then checks the whole view with the fresh-view oracle.
+//!
+//! Each failure it finds becomes a named regression test in `regressions`.
+//!
+//! Env vars: `KIMUN_FUZZ_SEEDS=N` runs seeds `1..=N` (default 12).
+//! `KIMUN_FUZZ_SEED=S` runs seed `S` alone, for a repro.
+//! `KIMUN_FUZZ_ALL=1` also runs the seeds in [`KNOWN_SHARED_FAILURES`].
+
+use super::oracle::assert_fresh_view;
+use super::*;
+use crate::logic::editor::snapshot::EditorSnapshot;
+use crate::ropetext::Text;
+
+/// Seeds that hit a failure only the row-look store fixes, each with
+/// the name of the ignored regression test it waits for.
+const KNOWN_SHARED_FAILURES: &[(u64, &str)] = &[];
+
+/// The default seed count. A debug run of all of them takes about 2 s.
+const DEFAULT_SEEDS: u64 = 12;
+
+const STEPS: usize = 50;
+
+/// The start note: frontmatter, a heading, a paragraph, a quote with a lazy
+/// line, a list item that holds a quote, a fence, a footnote marker, an
+/// image row, two tables and the footnote definition.
+pub(super) fn mixed_start() -> Vec<String> {
+    let blocks: &[&[&str]] = &[
+        &["---", "title: mixed", "tags: [a, b]", "---"],
+        &["# A heading"],
+        &["A paragraph of plain words that runs on for about seventy chars."],
+        &["> quoted line one", "> quoted line two", "lazy third line"],
+        &["- a list item", "  > a quote inside it"],
+        &["```", "fn main() {}", "```"],
+        &["A marker [^1] in a paragraph."],
+        &["![a](x.png)"],
+        &["| Name | Role |", "|---|:---:|", "| Ana | ed |"],
+        &["| a | bb | ccc |", "|---|---|---|", "| dddd | e | f |"],
+        &["[^1]: the note"],
+    ];
+    let mut lines = Vec::new();
+    for (i, block) in blocks.iter().enumerate() {
+        if i > 0 {
+            lines.push(String::new());
+        }
+        lines.extend(block.iter().map(|s| s.to_string()));
+    }
+    lines
+}
+
+/// Blocks that op 6 pastes.
+const PASTES: &[&[&str]] = &[
+    &["```", "code"],
+    &["> q", "lazy"],
+    &["| a | b |", "|---|---|"],
+    &["[^1]: def"],
+    &["---"],
+    &["![b](y.png)"],
+];
+
+fn env_u64(name: &str) -> Option<u64> {
+    std::env::var(name).ok().and_then(|v| v.parse().ok())
+}
+
+/// The seeds of this run, and the skipped ones with their test name.
+fn seeds() -> Vec<u64> {
+    let all = std::env::var("KIMUN_FUZZ_ALL").is_ok_and(|v| v == "1");
+    let wanted: Vec<u64> = match env_u64("KIMUN_FUZZ_SEED") {
+        Some(seed) => vec![seed],
+        None => (1..=env_u64("KIMUN_FUZZ_SEEDS").unwrap_or(DEFAULT_SEEDS)).collect(),
+    };
+    wanted
+        .into_iter()
+        .filter(|seed| {
+            let known = KNOWN_SHARED_FAILURES.iter().find(|(s, _)| s == seed);
+            match known {
+                Some((_, test)) if !all => {
+                    eprintln!("fuzz: seed {seed} skipped, waits for {test}");
+                    false
+                }
+                _ => true,
+            }
+        })
+        .collect()
+}
+
+/// The image rows of `lines`: each row whose trimmed text starts with `![`,
+/// 3 lines tall, as a frontend hands them over after each update.
+fn image_lines(lines: &[String]) -> Vec<ImageLine> {
+    lines
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.trim_start().starts_with("!["))
+        .map(|(row, _)| ImageLine { row, rows: 3 })
+        .collect()
+}
+
+/// Draw one frame as the editor does: one `Text` per revision, cloned
+/// for every frame of that revision. A new `Text` per frame would carry a
+/// new identity with the same content, which no real edit path makes.
+fn draw(v: &mut EditorDisplay, text: &Text, cursor: (usize, usize), width: u16, revision: u64) {
+    let rev = NonZeroU64::new(revision).unwrap();
+    v.update_sized(
+        &EditorSnapshot::of_buffer(text.clone(), cursor, rev),
+        width,
+        24,
+    );
+    v.set_overlays(Vec::new());
+}
+
+fn byte_at(line: &str, col: usize) -> usize {
+    line.char_indices().nth(col).map_or(line.len(), |(b, _)| b)
+}
+
+/// Run one seed for [`STEPS`] steps, with the oracle after each.
+fn run_seed(seed: u64) {
+    let chars: Vec<char> = "ab >`[]^!|-:*x".chars().collect();
+    let widths = [10u16, 14, 20, 40, 60];
+    let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut pick = |n: usize| -> usize {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((state >> 33) as usize) % n.max(1)
+    };
+    let mut lines = mixed_start();
+    let mut width = 20u16;
+    let mut revision = 1;
+    let mut cursor = (lines.len() - 1, 0);
+    let mut pinned = false;
+    let mut held = false;
+    let mut v = EditorDisplay::new();
+    if seed.is_multiple_of(4) {
+        v.set_reveal_caret_row(false);
+    }
+    let mut text = Text::from(lines.join("\n").as_str());
+    draw(&mut v, &text, cursor, width, revision);
+    v.set_image_lines(&image_lines(&lines));
+    for step in 0..STEPS {
+        let op = pick(13);
+        let row = pick(lines.len());
+        let mut edited = true;
+        match op {
+            0 => {
+                let col = pick(lines[row].chars().count() + 1);
+                let at = byte_at(&lines[row], col);
+                lines[row].insert(at, chars[pick(chars.len())]);
+                v.note_damage(row..row + 1, 0);
+                cursor = (row, col + 1);
+            }
+            1 if !lines[row].is_empty() => {
+                let col = pick(lines[row].chars().count());
+                let at = byte_at(&lines[row], col);
+                lines[row].remove(at);
+                v.note_damage(row..row + 1, 0);
+                cursor = (row, col);
+            }
+            2 => {
+                let at = pick(lines.len() + 1);
+                lines.insert(at, String::new());
+                v.note_damage(at.saturating_sub(1)..at + 1, 1);
+                cursor = (at, 0);
+            }
+            3 if lines.len() > 2 => {
+                lines.remove(row);
+                let end = (row + 1).min(lines.len());
+                v.note_damage(row.saturating_sub(1)..end, -1);
+                cursor = (row.min(lines.len() - 1), 0);
+            }
+            4 => {
+                // Enter: the row splits in two.
+                let col = pick(lines[row].chars().count() + 1);
+                let at = byte_at(&lines[row], col);
+                let tail = lines[row].split_off(at);
+                lines.insert(row + 1, tail);
+                v.note_damage(row..row + 2, 1);
+                cursor = (row + 1, 0);
+            }
+            5 if row > 0 => {
+                // Backspace at column 0: the row joins the row above.
+                let joined = lines.remove(row);
+                let col = lines[row - 1].chars().count();
+                lines[row - 1].push_str(&joined);
+                v.note_damage(row - 1..row, -1);
+                cursor = (row - 1, col);
+            }
+            6 => {
+                let block = PASTES[pick(PASTES.len())];
+                let at = pick(lines.len() + 1);
+                for (i, text) in block.iter().enumerate() {
+                    lines.insert(at + i, text.to_string());
+                }
+                v.note_damage(at..at + block.len(), block.len() as isize);
+                cursor = (at + block.len() - 1, 0);
+            }
+            7 => {
+                // Replace all: no damage report, a bulk edit.
+                let mut changed = 0;
+                for line in lines.iter_mut() {
+                    if changed < 3 && line.contains('a') {
+                        *line = line.replace('a', "b");
+                        changed += 1;
+                    }
+                }
+                v.note_bulk_edit();
+            }
+            8 => {
+                let screen = pick(24);
+                let delta = if pick(2) == 0 { 4 } else { -4 };
+                v.scroll_table_at(screen, 0, delta);
+                assert_fresh_view(&v, &format!("seed {seed} step {step} scroll"));
+                continue;
+            }
+            9 => {
+                width = widths[pick(widths.len())];
+                edited = false;
+            }
+            10 => {
+                pinned = !pinned;
+                v.pin_frontmatter(pinned);
+                edited = false;
+            }
+            11 => {
+                held = !held;
+                v.hold_table_reveal(held);
+                edited = false;
+            }
+            _ => {
+                cursor = (row, 0);
+                edited = false;
+            }
+        }
+        // Half the edits also put the cursor in a table, as an undo or a
+        // replace does.
+        if edited && pick(2) == 0 {
+            let rows: Vec<usize> = (0..lines.len())
+                .filter(|&r| lines[r].starts_with('|'))
+                .collect();
+            if !rows.is_empty() {
+                cursor = (rows[pick(rows.len())], 0);
+            }
+        }
+        if edited {
+            revision += 1;
+            text = Text::from(lines.join("\n").as_str());
+        }
+        cursor.0 = cursor.0.min(lines.len() - 1);
+        cursor.1 = cursor.1.min(lines[cursor.0].chars().count());
+        draw(&mut v, &text, cursor, width, revision);
+        v.set_image_lines(&image_lines(&lines));
+        let context = format!("seed {seed} step {step} op {op}");
+        if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            assert_fresh_view(&v, &context)
+        })) {
+            eprintln!("fuzz: failed at {context}");
+            std::panic::resume_unwind(panic);
+        }
+    }
+}
+
+#[test]
+fn random_edits_on_a_mixed_note_match_a_fresh_view() {
+    for seed in seeds() {
+        // Some checks panic without the seed in their message, such as the
+        // per-row parse compare: name it before the panic goes on.
+        if let Err(panic) = std::panic::catch_unwind(|| run_seed(seed)) {
+            eprintln!("fuzz: seed {seed} failed; rerun it with KIMUN_FUZZ_SEED={seed}");
+            std::panic::resume_unwind(panic);
+        }
+    }
+}
+
+/// The minimal cases the fuzz found, one test each.
+mod regressions {
+    use super::super::oracle::assert_fresh_view;
+    use super::super::tests::{rows, update_view};
+    use super::*;
+
+    /// Lay out `before`, apply one edit to `after` with its damage report,
+    /// and check the view with the oracle.
+    fn after_one_edit(
+        before: &[&str],
+        after: &[&str],
+        damage: std::ops::Range<usize>,
+        delta: isize,
+        cursor: (usize, usize),
+    ) {
+        let mut v = EditorDisplay::new();
+        let start = (before.len() - 1, 0);
+        update_view(&mut v, &rows(before), start, (20, 24), 1, None);
+        v.note_damage(damage, delta);
+        update_view(&mut v, &rows(after), cursor, (20, 24), 2, None);
+        assert_fresh_view(&v, "one edit");
+    }
+
+    /// Fuzz seeds 40, 106, 113, 146, 327 and others of 500: a replace
+    /// or an edit near a footnote definition whose label another
+    /// definition also uses. The splice parses it without the other one.
+    #[test]
+    #[ignore = "incremental parse: duplicate footnote label, waits for a decision"]
+    fn a_repeated_footnote_label_parses_as_a_full_parse_does() {
+        let before = rows(&[
+            "```",
+            "```",
+            "[^1]: def",
+            "",
+            "| Ana | ed |*",
+            "[^1]: the note",
+        ]);
+        let after = rows(&[
+            "```",
+            "```",
+            "[^1]: def",
+            "",
+            "| Anb | ed |*",
+            "[^1]: the note",
+        ]);
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &before, (5, 0), (20, 24), 1, None);
+        v.note_bulk_edit();
+        update_view(&mut v, &after, (4, 0), (20, 24), 2, None);
+        assert_fresh_view(&v, "repeated label");
+    }
+
+    /// Fuzz seed 414 of 500: deleting a dash of `--` leaves an empty list
+    /// item above a blank row, and the splice keeps the old lazy depth of
+    /// that blank row.
+    #[test]
+    #[ignore = "incremental parse: lazy depth below a new empty list item, waits for a decision"]
+    fn an_empty_list_item_left_by_a_delete_sets_the_lazy_depth_below() {
+        after_one_edit(
+            &["--", "", "[^1]: th:e note"],
+            &["-", "", "[^1]: th:e note"],
+            0..1,
+            0,
+            (0, 1),
+        );
+    }
+
+    #[test]
+    fn joining_the_closing_fence_of_the_frontmatter_shows_its_rows_again() {
+        after_one_edit(
+            &["---", "title: x", "tags: y", "---", "", "after"],
+            &["---", "title: x", "tags: y---", "", "after"],
+            2..3,
+            -1,
+            // Off the block, so the block is folded before the edit.
+            (4, 0),
+        );
+    }
+}

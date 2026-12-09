@@ -27,6 +27,8 @@ use crate::logic::editor::markdown::StampChange;
 use std::ops::Range;
 
 #[cfg(test)]
+mod fuzz_tests;
+#[cfg(test)]
 mod oracle;
 mod tables;
 use tables::TableState;
@@ -1478,7 +1480,7 @@ impl EditorDisplay {
             (!open).then(|| block.lines.start + 1..block.lines.end)
         });
         let hidden_changed = hidden != self.fm_hidden;
-        self.fm_hidden = hidden;
+        let old_hidden = std::mem::replace(&mut self.fm_hidden, hidden);
         let need_layout = generation != self.last_layout_generation
             || width != self.last_layout_width
             || cursor.0 != self.last_layout_cursor.0
@@ -1640,8 +1642,16 @@ impl EditorDisplay {
                 // A grid stamp that changed outside the edit changes that
                 // row's wrap too. So does a mask or an inset that the full
                 // reparse changed, such as a lazy quote that a blank row ends
-                // or a fence that a pasted opener starts.
+                // or a fence that a pasted opener starts. And so do the rows a
+                // frontmatter block hid or hides now: an edit that breaks the
+                // block shows rows far from it again.
                 .map(|rows| {
+                    let hidden_rows = hidden_changed.then(|| {
+                        let old = old_hidden.clone().map(|h| {
+                            crate::logic::editor::rope_buffer::shift_rows(h, rows.start, delta)
+                        });
+                        [old, self.fm_hidden.clone()]
+                    });
                     let changed = [
                         changed_rows(&old_masks, &self.rendered_cache, &rows, delta),
                         changed_rows(&old_insets, &self.gutter_insets, &rows, delta),
@@ -1650,9 +1660,13 @@ impl EditorDisplay {
                             .zip(restamped_rows.last())
                             .map(|(&first, &last)| first..last + 1),
                     ];
-                    changed.into_iter().flatten().fold(rows, |rows, more| {
-                        rows.start.min(more.start)..rows.end.max(more.end).min(row_count)
-                    })
+                    changed
+                        .into_iter()
+                        .chain(hidden_rows.into_iter().flatten())
+                        .flatten()
+                        .fold(rows, |rows, more| {
+                            rows.start.min(more.start)..rows.end.max(more.end).min(row_count)
+                        })
                 });
             if width_changed || stub_still_pending {
                 self.full_layout_rebuild(&snap.text, width, row_count, generation);
@@ -4928,118 +4942,6 @@ pub(crate) mod tests {
             assert!(lines_of(&v, row) > 1, "row {row} wraps");
         }
         tables_match_a_rebuild(&v);
-    }
-
-    #[test]
-    fn random_edits_near_tables_match_a_fresh_view() {
-        // A seeded fuzz run: edits with the damage reported, cursor moves
-        // into a table in the same update, sideways scrolls and pane
-        // widths. It checks that each frame is right, not how many rows a
-        // frame lays out again: a relayout wider than needed still passes. `>` stays out of the chars: a lazy quote line has a known
-        // wrap error of its own.
-        let start: Vec<String> = [
-            "intro",
-            "",
-            "| Name | Role |",
-            "|---|:---:|",
-            "| Ana | ed |",
-            "",
-            "middle text here",
-            "",
-            "| a | bb | ccc |",
-            "|---|---|---|",
-            "| dddd | e | f |",
-            "",
-            "end",
-        ]
-        .iter()
-        .map(|s| s.to_string())
-        .collect();
-        let chars: Vec<char> = "ab |-:x".chars().collect();
-        let widths = [10u16, 14, 20, 40, 60];
-        for seed in 1..=16u64 {
-            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-            let mut pick = |n: usize| -> usize {
-                state = state
-                    .wrapping_mul(6_364_136_223_846_793_005)
-                    .wrapping_add(1_442_695_040_888_963_407);
-                ((state >> 33) as usize) % n.max(1)
-            };
-            let mut lines = start.clone();
-            let mut width = 20u16;
-            let mut revision = 1;
-            let mut cursor = (lines.len() - 1, 0);
-            let mut v = EditorDisplay::new();
-            update_view(&mut v, &lines, cursor, (width, 24), revision, None);
-            for step in 0..40 {
-                let op = pick(7);
-                let row = pick(lines.len());
-                let mut edited = true;
-                match op {
-                    0 => {
-                        let col = pick(lines[row].chars().count() + 1);
-                        let at = lines[row]
-                            .char_indices()
-                            .nth(col)
-                            .map_or(lines[row].len(), |(b, _)| b);
-                        lines[row].insert(at, chars[pick(chars.len())]);
-                        v.note_damage(row..row + 1, 0);
-                        cursor = (row, col + 1);
-                    }
-                    1 if !lines[row].is_empty() => {
-                        let col = pick(lines[row].chars().count());
-                        let at = lines[row].char_indices().nth(col).map(|(b, _)| b).unwrap();
-                        lines[row].remove(at);
-                        v.note_damage(row..row + 1, 0);
-                        cursor = (row, col);
-                    }
-                    2 => {
-                        let at = pick(lines.len() + 1);
-                        lines.insert(at, String::new());
-                        v.note_damage(at.saturating_sub(1)..at + 1, 1);
-                        cursor = (at, 0);
-                    }
-                    3 if lines.len() > 2 => {
-                        lines.remove(row);
-                        let end = (row + 1).min(lines.len());
-                        v.note_damage(row.saturating_sub(1)..end, -1);
-                        cursor = (row.min(lines.len() - 1), 0);
-                    }
-                    4 => {
-                        let screen = pick(24);
-                        let delta = if pick(2) == 0 { 4 } else { -4 };
-                        v.scroll_table_at(screen, 0, delta);
-                        assert_fresh_view(&v, &format!("seed {seed} step {step} scroll"));
-                        continue;
-                    }
-                    5 => {
-                        width = widths[pick(widths.len())];
-                        edited = false;
-                    }
-                    _ => {
-                        cursor = (row, 0);
-                        edited = false;
-                    }
-                }
-                // Half the edits also put the cursor in a table, as an undo
-                // or a replace does.
-                if edited && pick(2) == 0 {
-                    let rows: Vec<usize> = (0..lines.len())
-                        .filter(|&r| lines[r].starts_with('|'))
-                        .collect();
-                    if !rows.is_empty() {
-                        cursor = (rows[pick(rows.len())], 0);
-                    }
-                }
-                if edited {
-                    revision += 1;
-                }
-                cursor.0 = cursor.0.min(lines.len() - 1);
-                cursor.1 = cursor.1.min(lines[cursor.0].chars().count());
-                update_view(&mut v, &lines, cursor, (width, 24), revision, None);
-                assert_fresh_view(&v, &format!("seed {seed} step {step} op {op}"));
-            }
-        }
     }
 
     #[test]

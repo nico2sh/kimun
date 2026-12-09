@@ -49,16 +49,23 @@ pub(super) fn fresh_view_of(v: &EditorDisplay) -> EditorDisplay {
     fresh.update_sized(&snap, v.last_layout_width, v.viewport.height() as u16);
     // After the update: the tables, then the image lines, then what the
     // frame reads.
-    fresh.tables.hold(v.tables.held_for_testing());
+    // A held reveal keeps the table it had when the hold began: history
+    // that a fresh view cannot rebuild, so it is copied with the hold.
+    let held = v.tables.held_for_testing();
+    fresh.tables.hold(held);
+    if held {
+        fresh
+            .tables
+            .set_revealed_index_for_testing(v.tables.revealed_index_for_testing());
+    }
     fresh
         .tables
         .set_offsets_for_testing(&v.tables.offsets_for_testing());
-    fresh.tables.stamp(
-        &mut fresh.parse_state.buf_mut().lines,
-        v.cursor_snapshot.0,
-        false,
-        None,
-    );
+    // A second update of the same text restamps the rows through the real
+    // path, which also rebuilds the masks and the wrap of each row whose
+    // stamp changed. A bare `stamp` would leave them as the first update
+    // drew them.
+    fresh.update_sized(&snap, v.last_layout_width, v.viewport.height() as u16);
     // Only a view that a frontend handed image lines gets them: a view
     // that never had any keeps no reserves at all.
     if !v.image_lines.is_empty() {
@@ -129,8 +136,10 @@ pub(super) fn assert_layout_fresh(v: &EditorDisplay) {
 /// first, for a readable message, then the whole row with its roles and
 /// overlays, then the cursor cell.
 pub(super) fn assert_same_frame(v: &EditorDisplay, fresh: &EditorDisplay, context: &str) {
-    let got = v.frame(v.last_layout_width, true);
-    let want = fresh.frame(fresh.last_layout_width, true);
+    // A read-only view draws unfocused in every frontend: it has no caret.
+    let focused = v.reveal_caret_row;
+    let got = v.frame(v.last_layout_width, focused);
+    let want = fresh.frame(fresh.last_layout_width, focused);
     let text = |f: &EditorFrame| -> Vec<String> { f.rows.iter().map(frame_row_text).collect() };
     first_diff("frame text", &text(&got), &text(&want), context);
     first_diff("frame", &got.rows, &want.rows, context);
