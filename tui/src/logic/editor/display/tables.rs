@@ -3,7 +3,8 @@
 //! rows draw as a grid and do not wrap.
 //!
 //! The display owns one [`TableState`]. It rebuilds or patches it when the
-//! text changes, and stamps the grids on the parsed rows on every update.
+//! text changes, and stamps the grids in the row stamps of the store on
+//! every update.
 
 use std::ops::Range;
 use std::sync::Arc;
@@ -29,6 +30,10 @@ pub(super) struct TableState {
     /// While set, `revealed` keeps its value: a drag over a grid does not
     /// reveal it ([`Self::hold`]).
     held: bool,
+    /// Set when `rebuild` or `patch` replaced the spans: the next stamp
+    /// clears the grid of each row that is in no table now. Only those two
+    /// change which rows the spans hold.
+    spans_changed: bool,
 }
 
 /// One top-level table of the note, and the grid it draws off the cursor.
@@ -53,6 +58,7 @@ impl TableState {
             .into_iter()
             .map(|rows| measure(parsed, stamps, text, rows))
             .collect();
+        self.spans_changed = true;
         self.keep_held(held);
     }
 
@@ -83,6 +89,7 @@ impl TableState {
                 }
             })
             .collect();
+        self.spans_changed = true;
         self.keep_held(held);
     }
 
@@ -125,16 +132,20 @@ impl TableState {
                 }
             }
         }
-        // A row that stopped being a table row keeps no grid.
-        let stale: Vec<usize> = stamps
-            .grid_rows()
-            .filter(|row| !self.spans.iter().any(|span| span.rows.contains(row)))
-            .collect();
-        for row in stale {
-            stamps.set_grid(row, None);
-            changed.push(row);
+        // A row that stopped being a table row keeps no grid. Only new
+        // spans can leave such a row, so the walk over every grid row runs
+        // only then.
+        if std::mem::take(&mut self.spans_changed) {
+            let stale: Vec<usize> = stamps
+                .grid_rows()
+                .filter(|row| !self.spans.iter().any(|span| span.rows.contains(row)))
+                .collect();
+            for row in stale {
+                stamps.set_grid(row, None);
+                changed.push(row);
+            }
+            changed.sort_unstable();
         }
-        changed.sort_unstable();
         changed
     }
 

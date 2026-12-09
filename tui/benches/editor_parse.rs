@@ -265,8 +265,8 @@ fn bench_footnote_insert_5000_lines(c: &mut Criterion) {
 /// A new footnote marker typed on the first row of a note with 400
 /// footnotes, through the public `update` path. The new marker comes first,
 /// so every later number grows by one. The numbers 9 and 99 then grow a
-/// digit on rows far from the edit, which takes the far-change full rebuild
-/// when the stamps live on the parse.
+/// digit on rows far from the edit. Only those rows lay out again, and no
+/// full rebuild runs (ADR 0078, item 5 of the visible changes).
 fn bench_footnote_renumber_5000_lines(c: &mut Criterion) {
     use ratatui::layout::Rect;
 

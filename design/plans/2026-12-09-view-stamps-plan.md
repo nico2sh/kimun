@@ -382,7 +382,7 @@ The benches ran against the baseline `view-stamps-base` of Task 1. The machine l
 | `full_view_update_5000_lines_first_parse` | 4.920 ms | 4.876 ms | -0.9% (second run, +4.2% in the first) |
 | `keystroke_in_table_300_rows` | 3.162 ms | 3.279 ms | +3.7% (second run, +4.3% in the first) |
 
-Every other bench changed by less than 4%. No bench is more than 5% slower. `keystroke_in_table_300_rows` was slower in both runs, but it stayed inside the limit. A likely cause is that a table row now reads its stamps through the store, not from its parse.
+Every other bench changed by less than 4%. No bench is more than 5% slower. `keystroke_in_table_300_rows` was slower in both runs, but it stayed inside the limit. The review found the cause: `TableState::stamp` walked every grid row on every frame, to clear a grid that no table holds. That walk now runs only after `rebuild` or `patch`, which alone change the spans. After that fix, the bench ran at 3.245 ms, +2.6% on the baseline. The load reached 2.7 during that run.
 
 ### Test times, debug build
 
@@ -405,6 +405,18 @@ Every other bench changed by less than 4%. No bench is more than 5% slower. `key
 - The spanner keeps its `&ParsedLine` interface and passes `RowFacts::unstamped`. The spanner reads no stamp, so its output is the same.
 - Footnote stamping returns only the rows whose stamp changed its slots. A row whose digit changed with the same width is not a candidate. It draws again, because the frame reads the digits from the stamp each time. Decision 4 asks for this.
 - The three items that the amendment names as out of scope stay as they are.
+
+### Known limits of the incremental parse
+
+The skip list `KNOWN_SHARED_FAILURES` names two known limits of the incremental parse: a repeated footnote label, and an empty list item left by a delete. The review of 2026-12-09 found a third, with the message `row N content_vis diverge`.
+
+- A fuzz variant with more footnotes failed on 33 of 800 seeds. It adds markers in table cells and pastes of repeated labels.
+- Most of the 33 fail with `elem_index diverge`, 2 with `lazy_depth differ` and 9 with `content_vis diverge`.
+- All 33 fail at the same step, with the same message, on the base 1e114483. So none comes from this change.
+- The likely trigger of `content_vis diverge` is the pastes of repeated labels.
+- The stock fuzz at 800 seeds fails on the 12 seeds of the skip list and on seeds 511, 530, 634 and 705. All four fail with `elem_index diverge`, as on the base.
+
+Each early parse failure stops its seed. So a deep run can miss a later stamp fault in the same seed.
 
 ### Other notes
 

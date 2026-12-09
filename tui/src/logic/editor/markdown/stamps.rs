@@ -55,6 +55,11 @@ impl ViewStamps {
         numbers: Vec::new(),
     };
 
+    /// The stamps of a row that has none, borrowed for any lifetime.
+    pub fn none() -> &'static ViewStamps {
+        &NO_STAMPS
+    }
+
     /// The grid stamped on this table row, if any.
     pub(crate) fn grid(&self) -> Option<&TableGrid> {
         self.grid.as_ref()
@@ -204,7 +209,7 @@ impl<'a> RowFacts<'a> {
     pub fn unstamped(parsed: &'a ParsedLine) -> Self {
         Self {
             parsed,
-            stamps: &NO_STAMPS,
+            stamps: ViewStamps::none(),
         }
     }
 
@@ -293,7 +298,13 @@ mod tests {
     #[test]
     fn a_number_that_grows_a_digit_reports_slots() {
         let line = "a [^x]";
-        let (parsed, mut stamps) = stamped(line, &[(2, 9)]);
+        let parsed = ParsedLine::parse(line);
+        let mut stamps = ViewStamps::default();
+        // A first stamp, from no stamp, takes the slots of the label.
+        assert_eq!(
+            stamps.set_footnotes(&parsed, line, &[(2, 9)]),
+            StampChange::Slots
+        );
         assert_eq!(
             stamps.set_footnotes(&parsed, line, &[(2, 10)]),
             StampChange::Slots

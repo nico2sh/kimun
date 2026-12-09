@@ -632,10 +632,7 @@ impl EditorDisplay {
                 continue;
             };
             let caret = (self.cursor_snapshot.0 == row).then_some(self.cursor_snapshot.1);
-            let facts = RowFacts {
-                parsed,
-                stamps: self.looks.stamps().row(row),
-            };
+            let facts = self.facts(row);
             if reveal::row_reveals_whole(line, facts, caret, false) {
                 continue;
             }
@@ -2190,10 +2187,7 @@ impl EditorDisplay {
                 // the same `EditorSnapshot` in the last `update()`.
                 let logical_line = row_text.as_str();
                 let parsed = &parsed_lines[vl.logical_row];
-                let facts = RowFacts {
-                    parsed,
-                    stamps: self.looks.stamps().row(vl.logical_row),
-                };
+                let facts = self.facts(vl.logical_row);
                 let content = &logical_line[vl.bytes.clone()];
                 let runs = match frontmatter_row {
                     Some(FrontmatterRow::Fence(FrontmatterFence::Opening))

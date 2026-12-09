@@ -10,9 +10,6 @@ use std::ops::Range;
 use crate::logic::editor::markdown::table::TableGrid;
 use crate::logic::editor::markdown::{ParsedLine, StampChange, ViewStamps};
 
-/// No grid and no numbers, for a row past the end.
-static NO_STAMPS: ViewStamps = ViewStamps::EMPTY;
-
 /// The view stamps of every row, in the numbering of the current text.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(super) struct RowStamps {
@@ -22,7 +19,7 @@ pub(super) struct RowStamps {
 impl RowStamps {
     /// The stamps of `row`: none past the end.
     pub fn row(&self, row: usize) -> &ViewStamps {
-        self.rows.get(row).unwrap_or(&NO_STAMPS)
+        self.rows.get(row).unwrap_or(ViewStamps::none())
     }
 
     /// Follow an edit of `rows` (new numbering) with `delta` more rows. The
