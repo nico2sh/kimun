@@ -1544,6 +1544,29 @@ impl EditorDisplay {
 
             // Width-only change: masks are width-independent; skip rendered_cache rebuild.
             let _ = width_changed; // acknowledged: width doesn't affect rendered_cache
+            // A line-count change rebuilds every mask and inset. The old ones
+            // stay, so the relayout below can find the rows outside the edit
+            // whose hints changed with them.
+            let line_count_changed = self.layout.row_count() != row_count;
+            let delta = row_count as isize - self.layout.row_count() as isize;
+            let old_masks =
+                if line_count_changed && matches!(rebuild_strategy, RenderedCacheRebuild::Full) {
+                    std::mem::take(&mut self.rendered_cache)
+                } else {
+                    Vec::new()
+                };
+            // Full rebuild only on a genuine full-rebuild frame (or a
+            // length mismatch, defensively) — otherwise the structural
+            // guards that gate the incremental splice already guarantee no
+            // row's blockquote depth changed, so only the rows the cursor
+            // just left or entered need a fresh inset.
+            let rebuild_insets = matches!(self.last_text_change, TextChangeKind::Full)
+                || self.gutter_insets.len() != row_count;
+            let old_insets = if line_count_changed && rebuild_insets {
+                std::mem::take(&mut self.gutter_insets)
+            } else {
+                Vec::new()
+            };
             match rebuild_strategy {
                 RenderedCacheRebuild::Full => {
                     self.rendered_cache = text
@@ -1581,19 +1604,11 @@ impl EditorDisplay {
             //   cursor-position-sensitive whenever the cursor crosses
             //   an inline element boundary — same row or different
             //   row.
-            // Full rebuild only on a genuine full-rebuild frame (or a
-            // length mismatch, defensively) — otherwise the structural
-            // guards that gate the incremental splice already guarantee no
-            // row's blockquote depth changed, so only the rows the cursor
-            // just left or entered need a fresh inset.
-            if matches!(self.last_text_change, TextChangeKind::Full)
-                || self.gutter_insets.len() != row_count
-            {
+            if rebuild_insets {
                 self.rebuild_gutter_insets(row_count, cursor.0);
             } else if !cursor_affected_rows.is_empty() {
                 self.patch_gutter_insets(&cursor_affected_rows, cursor.0);
             }
-            let line_count_changed = self.layout.row_count() != row_count;
             // A stub is still outstanding from an earlier full rebuild and
             // content changed again this frame: re-stub for the new
             // generation rather than let an incremental relayout patch a
@@ -1615,19 +1630,25 @@ impl EditorDisplay {
                 .flatten()
                 .filter(|rows| rows.end <= row_count)
                 // A grid stamp that changed outside the edit changes that
-                // row's wrap too.
-                .map(
-                    |rows| match (restamped_rows.first(), restamped_rows.last()) {
-                        (Some(&first), Some(&last)) => {
-                            rows.start.min(first)..rows.end.max(last + 1).min(row_count)
-                        }
-                        _ => rows,
-                    },
-                );
+                // row's wrap too. So does a mask or an inset that the full
+                // reparse changed, such as a lazy quote that a blank row ends
+                // or a fence that a pasted opener starts.
+                .map(|rows| {
+                    let changed = [
+                        changed_rows(&old_masks, &self.rendered_cache, &rows, delta),
+                        changed_rows(&old_insets, &self.gutter_insets, &rows, delta),
+                        restamped_rows
+                            .first()
+                            .zip(restamped_rows.last())
+                            .map(|(&first, &last)| first..last + 1),
+                    ];
+                    changed.into_iter().flatten().fold(rows, |rows, more| {
+                        rows.start.min(more.start)..rows.end.max(more.end).min(row_count)
+                    })
+                });
             if width_changed || stub_still_pending {
                 self.full_layout_rebuild(&snap.text, width, row_count, generation);
             } else if let Some(rows) = relayout_across_line_change {
-                let delta = row_count as isize - self.layout.row_count() as isize;
                 let hints = row_hints(
                     &self.rendered_cache,
                     &self.gutter_insets,
@@ -2863,6 +2884,31 @@ pub(crate) fn row_hints<'a>(
         })
         .collect()
 }
+
+/// The rows, in the new numbering, from the first to the last whose entry
+/// differs between `old` and `new` outside `damage`, the rows the edit
+/// replaced. `old` holds one entry per row before the edit, and `new` one
+/// entry per row after it, with `delta` more rows. `None` when no row
+/// outside the edit changed, or when `old` was not kept.
+fn changed_rows<T: PartialEq>(
+    old: &[T],
+    new: &[T],
+    damage: &Range<usize>,
+    delta: isize,
+) -> Option<Range<usize>> {
+    if old.is_empty() || new.len() as isize != old.len() as isize + delta {
+        return None;
+    }
+    let before = (0..damage.start.min(new.len())).filter(|&row| old.get(row) != new.get(row));
+    let after = (damage.end..new.len()).filter(|&row| {
+        let old_row = row as isize - delta;
+        usize::try_from(old_row).ok().and_then(|r| old.get(r)) != new.get(row)
+    });
+    let mut changed = before.chain(after);
+    let first = changed.next()?;
+    Some(first..changed.last().unwrap_or(first) + 1)
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -3176,7 +3222,7 @@ pub(crate) mod tests {
             .collect()
     }
 
-    fn rows(text: &[&str]) -> Vec<String> {
+    pub(super) fn rows(text: &[&str]) -> Vec<String> {
         text.iter().map(|s| s.to_string()).collect()
     }
 
@@ -4903,7 +4949,7 @@ pub(crate) mod tests {
     /// The view matches a fresh view of `lines` with the same cursor,
     /// width and table offsets: the table state, the masks, the insets,
     /// the layout and, at the same viewport, the frame text.
-    fn same_as_fresh(v: &EditorDisplay, lines: &[String], width: u16, context: &str) {
+    pub(super) fn same_as_fresh(v: &EditorDisplay, lines: &[String], width: u16, context: &str) {
         let mut fresh = EditorDisplay::new();
         let cursor = v.cursor_snapshot;
         update_view(&mut fresh, lines, cursor, (width, 24), 1, None);
@@ -6835,5 +6881,120 @@ mod image_reserve_tests {
         update_view(&mut v, &note(), (2, 0), rect(10), 1, None);
         v.cursor_vrow = 9;
         assert_eq!(v.frame(40, true).cursor, None);
+    }
+}
+
+/// A full reparse after a line-count change can change the gutter inset or
+/// the rendered mask of rows outside the reported damage. Those rows must
+/// wrap as a fresh view wraps them.
+#[cfg(test)]
+mod stale_wrap_tests {
+    use super::tests::{rows, same_as_fresh, update_view};
+    use super::*;
+
+    fn para() -> String {
+        "word ".repeat(30).trim_end().to_string()
+    }
+
+    fn marked() -> String {
+        "**bold** [link](http://example.com/a/long/path) ".repeat(4)
+    }
+
+    /// Lay out `before`, apply the edit to `after` with the reported damage,
+    /// and compare the masks, the insets, the layout, the tables and the
+    /// frame text with a fresh view.
+    fn matches_fresh(
+        before: &[String],
+        after: &[String],
+        damage: std::ops::Range<usize>,
+        delta: isize,
+        cursor: (usize, usize),
+    ) {
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, before, cursor, (40, 24), 1, None);
+        v.note_damage(damage.clone(), delta);
+        update_view(&mut v, after, cursor, (40, 24), 2, None);
+        same_as_fresh(&v, after, 40, &format!("damage {damage:?}, delta {delta}"));
+    }
+
+    #[test]
+    fn a_blank_row_that_ends_a_lazy_quote_rewraps_the_paragraph() {
+        let p = para();
+        matches_fresh(
+            &rows(&["> a", &p]),
+            &rows(&["> a", "", &p]),
+            1..2,
+            1,
+            (0, 0),
+        );
+    }
+
+    #[test]
+    fn a_pasted_fence_opener_rewraps_the_rows_it_takes_in() {
+        let q = marked();
+        let before = rows(&["intro", &q]);
+        let after = rows(&["intro", "```", "code", &q]);
+        matches_fresh(&before, &after, 1..3, 2, (2, 4));
+        matches_fresh(&before, &after, 1..3, 2, (0, 0));
+    }
+
+    #[test]
+    fn a_deleted_fence_opener_rewraps_the_rows_it_let_go() {
+        let q = marked();
+        matches_fresh(
+            &rows(&["intro", "```", &q, &q, "```"]),
+            &rows(&["intro", &q, &q, "```"]),
+            1..2,
+            -1,
+            (1, 0),
+        );
+    }
+
+    #[test]
+    fn a_deleted_closing_fence_rewraps_the_rows_after_it() {
+        let q = marked();
+        matches_fresh(
+            &rows(&["```", "code", "```", &q, &q]),
+            &rows(&["```", "code", &q, &q]),
+            2..3,
+            -1,
+            (2, 0),
+        );
+    }
+
+    /// Edits that stayed right before the fix, kept as guards.
+    #[test]
+    fn edits_that_already_matched_still_match() {
+        let p = para();
+        matches_fresh(
+            &rows(&["> a", &p]),
+            &rows(&["> a", "b", "", &p]),
+            1..3,
+            2,
+            (2, 0),
+        );
+        matches_fresh(&rows(&["> a", &p]), &rows(&["a", &p]), 0..1, 0, (0, 0));
+        matches_fresh(&rows(&["a", &p]), &rows(&["> a", &p]), 0..1, 0, (0, 0));
+        matches_fresh(
+            &rows(&["> a", "", &p]),
+            &rows(&["> a", &p]),
+            1..2,
+            -1,
+            (0, 3),
+        );
+        matches_fresh(
+            &rows(&["> a", "", &p]),
+            &rows(&["> a", &p]),
+            1..2,
+            -1,
+            (1, 0),
+        );
+        matches_fresh(
+            &rows(&[">", "x", ">:#", &p]),
+            &rows(&[">", "x", ">:#", "", &p]),
+            3..4,
+            1,
+            (3, 0),
+        );
     }
 }
