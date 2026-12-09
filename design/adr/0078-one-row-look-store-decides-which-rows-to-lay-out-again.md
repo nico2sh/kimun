@@ -87,7 +87,7 @@ The user decided this on 2026-12-09, as candidate 4 of the render architecture r
 
 ### Consequences
 
-- The gates of this ADR still hold: the oracle, both fuzz variants, `KIMUN_FUZZ_SEEDS=500` and the 5% limit on the `warmed_view` benches. The `footnote_insert_5000_lines` bench must also get faster, not only stay inside the 5% limit.
+- The gates of this ADR still hold: the oracle, both fuzz variants, `KIMUN_FUZZ_SEEDS=500` and the 5% limit on the `warmed_view` benches. The `footnote_renumber_5000_lines` bench, which renumbers every footnote of a long note, must also get clearly faster. `footnote_insert_5000_lines` only stays inside the 5% limit (fixed on 2026-12-09).
 - Visible changes follow the rule of the amendment "visible changes that improve the editor". Each one is named in this section, tested and reported at its commit point. None is named yet.
 - Out of scope, for later work:
   - Footnote stamping still walks every row on a change of the content.
