@@ -68,3 +68,28 @@ The changes so far:
 2. A cursor move keeps the text of its row while a background layout runs. Before, a cursor move onto a link while the placeholder layout was installed laid that row out at width 0, and the row showed no text until the background layout landed. Now the apply step lays out nothing on a placeholder. The test is `a_cursor_move_while_a_stub_is_pending_wraps_nothing_at_width_zero` in `tui/src/logic/editor/display/fuzz_tests.rs`.
 3. A background layout catches up with the cursor. Before, when the cursor moved onto a link while the background layout ran, the landed layout kept the old wrap of that row. The caret's visual row was then off until the cursor left the row. Now the install lays out every row whose look changed after the snapshot. The test is `an_install_lays_out_the_cursor_rows_that_changed_after_the_snapshot` in `tui/src/logic/editor/display/fuzz_tests.rs`.
 4. A deleted row under an opening front matter block no longer hides the closing fence. Before, when a row right under the block was deleted in the same frame that the block opened, the closing fence stayed hidden. The old shift of the hidden range moved a range end that sat at the edit. The store now renumbers the range with its own rule. The tests are `deleting_a_row_under_an_opening_frontmatter_block_shows_its_closing_fence` in `tui/src/logic/editor/display/fuzz_tests.rs` and `a_hidden_range_that_ends_at_the_edit_keeps_its_last_row` in `tui/src/logic/editor/display/row_looks.rs`.
+
+## Amendment, 2026-12-09: the store owns the view stamps
+
+The user decided this on 2026-12-09, as candidate 4 of the render architecture review of 2026-12-09. It is the separate later step that the Consequences named, and it replaces the consequence "The stamps on `ParsedLine` stay where they are". ADR 0076 has a matching amendment.
+
+### Context
+
+`ParsedLine` carries two view stamps that the display writes, not the parser. `table_grid` says that the row draws as a grid, with its column widths and its scroll offset. `footnote_numbers` holds the drawn number of each footnote marker. A splice, a full parse and a placeholder all make new parsed lines, so the stamps are dropped and the same update stamps them again. `ParseState::buf_mut` exists only to write them. Footnote stamping walks every row and returns one bool. If a number changes width outside the parsed range, the whole update becomes a full change: every look, the whole layout and every table. `set_footnote_source` forces the same full rebuild on any change of width.
+
+### Decision
+
+1. Both stamps move together.
+2. `RowLooks` owns a second table with one entry per row, `RowStamps`. It holds the grid stamp and the footnote numbers of each row. The store renumbers it across a change in the line count, as it renumbers the looks. Table stamping and footnote stamping write through store methods. Each method returns the rows that changed, and those rows become candidates. The parse cache is read-only for the display, and `ParseState::buf_mut` exists only in tests.
+3. The cell plan, the reveal functions and `render_runs` read a bundle, `RowFacts { parsed, stamps }`, in place of a bare `&ParsedLine`.
+4. Footnote stamping reports the rows whose number changed width, not one bool. Those rows are candidates. A table that holds such a row is measured again. `update_sized` and `set_footnote_source` no longer force a full rebuild. `set_footnote_source` becomes a refresh outside the frame, as `set_image_lines` is. A digit that changes but keeps its width needs no layout.
+5. The order of the writes stays: the footnote stamps come first, then the tables are measured. Table measuring reads the footnote stamps.
+
+### Consequences
+
+- The gates of this ADR still hold: the oracle, both fuzz variants, `KIMUN_FUZZ_SEEDS=500` and the 5% limit on the `warmed_view` benches. The `footnote_insert_5000_lines` bench must also get faster, not only stay inside the 5% limit.
+- Visible changes follow the rule of the amendment "visible changes that improve the editor". Each one is named in this section, tested and reported at its commit point. None is named yet.
+- Out of scope, for later work:
+  - Footnote stamping still walks every row on a change of the content.
+  - Table stamping still walks every table row on every frame.
+  - The double `tables.rebuild` after a background parse stays.

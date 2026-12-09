@@ -49,3 +49,14 @@ On 2026-12-08 the user made two more decisions.
 
 - A rule line inside a code fence. A `---`, `***` or `___` line inside a fenced code block drew as a horizontal rule on its first visual line. The wrap mask and both column mappings treated the same row as code text. The plan fixes this as a third behavior change: the row kind decides, so a fenced rule line draws its raw text on every visual line.
 - The cost of the renderer. With `render_runs` on the plan, the `frame_mixed_markdown_80x40` bench is 26.6% slower than commit 4044eea5: 60.6 µs against 48.0 µs per frame. The user accepts this cost, because all four walks now share one rule and the `clicks_mixed_markdown_80x40` bench is 30.9% faster. The 5% limit still holds for every other bench, and for later changes to this one. The `wrap_5000_lines` bench reads 6.6% slower under the release profile, but it does not call the changed code, and it reads 2.3% faster at `opt-level = 3`.
+
+## Amendment, 2026-12-09: the plan reads row facts
+
+The user decided this on 2026-12-09, as candidate 4 of the render architecture review of 2026-12-09. ADR 0078 has a matching amendment.
+
+The input of the plan grows. Before, `RowPlan::new` and `RowPlan::flat` read a bare `&ParsedLine`. That line also carried two view stamps, which the display writes and the parser does not: the table grid of the row and the drawn footnote numbers. Now the plan reads a bundle, `RowFacts { parsed, stamps }`. It holds the parsed line and the view stamps of the row. The five functions in `reveal.rs` and `render_runs` in `runs.rs` take the same bundle.
+
+- Decisions 1 to 4 still hold. The walks of the plan do not change, and only their input grows. A new concealment still changes the plan, and only the plan.
+- The stamp readers `shows_content`, `glyph_at` and `stamp_start_at_slot` move from `ParsedLine` to the stamp type.
+- The parse cache no longer holds view stamps. So a re-parse no longer drops the stamps of the rows that it re-parses. The stamps of rows outside the edit keep their values through the renumbering. A re-parsed row whose markers or table cells changed still gets its stamp computed again, and only the rows whose stamp really changes are reported.
+- The desktop app paints only the runs from `EditorDisplay::frame`, so its code does not change.

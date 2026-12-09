@@ -120,8 +120,16 @@ The visual lines an **edit buffer** wraps into at a given width, together with t
 _Avoid_: wrap (names one step of it), view (collides with **drawer view**), screen map.
 
 **Row look**:
-Everything the **layout** needs to know about one row of the note. It says which characters draw and how wide the left inset is. It also says if the row is folded away, how many blank lines sit under it for an image, and if it must stay on one visual line. Two rows with the same text and the same look wrap the same way. The editor keeps the looks of all rows in one store, `RowLooks`. A change asks the store to look at some rows again, and the store reports the rows whose look really changed, so that only those rows wrap again.
+Everything the **layout** needs to know about one row of the note. It says which characters draw and how wide the left inset is. It also says if the row is folded away, how many blank lines sit under it for an image, and if it must stay on one visual line. Two rows with the same text and the same look wrap the same way. The editor keeps the looks of all rows in one store, `RowLooks`. A change asks the store to look at some rows again, and the store reports the rows whose look really changed, so that only those rows wrap again. The same store keeps the **view stamps** of every row.
 _Avoid_: row hints (the form the layout reads one row in, not the stored fact), row style (that is the paint, which the layout never sees).
+
+**View stamp**:
+A fact about how one row draws that the parse of the row alone cannot give, because it depends on other rows. A row has two. The first is its **table grid**, with the column widths and the scroll offset. The second is the drawn number of each **footnote** marker in it. The editor writes them after the parse and keeps them beside the **row looks**, never in the parse.
+_Avoid_: annotation, decoration (an **overlay** is a different thing).
+
+**Row facts**:
+Everything the editor reads to decide what each character of one row draws as: the parse of the row and its **view stamps**, taken together.
+_Avoid_: parsed line (that is the parse alone, without the stamps).
 
 **Sigil**:
 The markdown marker characters that signal a construct rather than being read as prose — `#` for headings, `>` for blockquotes, the list bullet/number, the backtick/tilde code fences. The styled view hides or mutes them so the prose reads cleanly. A sigil region runs to the construct's first content character, not to the end of the marker itself, so `>` followed by four spaces is five sigil characters — and on a construct with no content at all it is the whole row, which is why a sigil region can outrun the pane and wrap.
