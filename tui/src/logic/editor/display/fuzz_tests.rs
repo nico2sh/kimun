@@ -424,3 +424,101 @@ mod regressions {
         assert_fresh_view(&v, "find row under a preview");
     }
 }
+
+/// The gaps of ADR 0078, found by reading the code before the row-look
+/// store. A gap that is real stays here as an ignored test that the store
+/// turns green. The third gap, a sideways table scroll, is not real: the
+/// scroll changes the grid stamps but no mask, and a grid row is laid out
+/// unwrapped whatever its offset.
+#[cfg(test)]
+mod row_look_gaps {
+    use super::super::oracle::{assert_fresh_view, settle};
+    use super::super::tests::update_view;
+    use super::*;
+    use crate::ropetext::{Layout, Metrics};
+
+    /// Plain rows longer than the pane, and a link on every tenth row.
+    fn large_note() -> Vec<String> {
+        (0..LARGE_ROWS)
+            .map(|i| {
+                if i % 10 == 5 {
+                    format!("row {i} has a [link](https://example.com/{i}) here")
+                } else {
+                    format!("row {i} with enough words to wrap in a narrow pane")
+                }
+            })
+            .collect()
+    }
+
+    const LARGE_ROWS: usize = 1200;
+
+    /// A large note, laid out and settled at width 40.
+    fn settled(lines: &[String], cursor: (usize, usize)) -> EditorDisplay {
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, lines, cursor, (40, 24), 1, None);
+        let text = Text::from(lines.join("\n").as_str());
+        let snap = EditorSnapshot::of_buffer(text, cursor, NonZeroU64::new(1).unwrap());
+        settle(&mut v, &snap, 40, 24);
+        v
+    }
+
+    /// After a resize of a large note, while the background layout runs, the
+    /// row that the cursor moves to shows no text until the layout lands.
+    #[test]
+    #[ignore = "fixed by row-look store"]
+    fn a_cursor_move_while_a_stub_is_pending_wraps_nothing_at_width_zero() {
+        let lines = large_note();
+        let mut v = settled(&lines, (0, 0));
+        // A width change installs a stub and defers the layout.
+        update_view(&mut v, &lines, (0, 0), (30, 24), 1, None);
+        assert!(
+            v.layout_pending.is_some(),
+            "precondition: a stub is pending"
+        );
+        update_view(&mut v, &lines, (5, 0), (30, 24), 1, None);
+        // A stub lays out each row as one visual line that holds the
+        // whole row. A wrap at the stub's width 0 leaves the row empty.
+        let row5: Vec<_> = v
+            .layout
+            .visual_lines()
+            .iter()
+            .filter(|l| l.logical_row == 5)
+            .map(|l| l.chars.clone())
+            .collect();
+        assert_eq!(
+            row5,
+            vec![0..lines[5].chars().count()],
+            "the cursor row shows its text"
+        );
+    }
+
+    /// When the cursor moves onto a link while the background layout of a
+    /// large note runs, the landed layout keeps the link row's old wrap, and
+    /// the caret's visual row is off, until the cursor leaves the row.
+    #[test]
+    #[ignore = "fixed by row-look store"]
+    fn an_install_lays_out_the_cursor_rows_that_changed_after_the_snapshot() {
+        let lines = large_note();
+        let mut v = settled(&lines, (0, 0));
+        update_view(&mut v, &lines, (0, 0), (30, 24), 1, None);
+        let job = v.take_pending_full_layout().expect("a width change defers");
+        // The cursor moves onto a link row while the job runs: that row's
+        // mask changes after the snapshot.
+        update_view(&mut v, &lines, (5, 14), (30, 24), 1, None);
+        assert_ne!(
+            job.rendered_cache[5], v.rendered_cache[5],
+            "precondition: the link row's mask changed after the snapshot"
+        );
+        let hints = row_hints(
+            &job.rendered_cache,
+            &job.gutter_insets,
+            &job.image_reserves,
+            job.hidden.as_ref(),
+            &job.no_wrap,
+        );
+        let layout = Layout::compute(&job.text, job.width, Metrics::default(), &hints);
+        v.install_full_layout(job.generation, layout);
+        update_view(&mut v, &lines, (5, 14), (30, 24), 1, None);
+        assert_fresh_view(&v, "install after a cursor move");
+    }
+}
