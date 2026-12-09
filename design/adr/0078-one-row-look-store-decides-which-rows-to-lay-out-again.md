@@ -1,0 +1,47 @@
+# 0078. One row-look store decides which rows to lay out again
+
+Date: 2026-12-09
+
+## Status
+
+Accepted on 2026-12-09. This is candidate 1 of the render architecture review of 2026-12-09. It is an internal refactor with no visible change, so it has no spec.
+
+## Context
+
+The layout wraps each row from five per-row hints (`RowHints` in `tui/src/ropetext/layout.rs`): the visible cells, the inset, the hidden flag, the reserve and the no-wrap flag. `row_hints()` in `tui/src/logic/editor/display.rs` builds them from five separate sources: `rendered_cache` for the masks, `gutter_insets`, `fm_hidden`, `image_reserves` and `tables.no_wrap()`.
+
+Eight triggers refresh these sources, and each trigger picks its own rows. Six production calls of `Layout::relayout_rows` each name their own range. `relayout_rows` has a rule that nothing checks: a row outside the range must not change in content or in hints. Three pieces of code compute which rows changed across a change in the line count: `changed_rows`, the renumbering in `TableState::stamp`, and the shift of the hidden front matter range. Image reserves are never renumbered.
+
+Three fixes on the `tables` branch broke the unchecked rule: the stale wrap fix 6fc2f5f7, the lazy splice fix e6a698a7, and the front matter fix in d099aa65. Each time, a trigger missed a row whose look had changed, and the layout kept a stale wrap.
+
+## Decision
+
+1. One module, `tui/src/logic/editor/display/row_looks.rs`, holds the type `RowLooks`. A row look is everything that the layout needs to know about one row: the visible cells, the inset, the hidden flag, the reserve and the no-wrap flag.
+2. `RowLooks` owns the five hints and `image_lines`, because `image_lines` is written together with the reserves and some masks. It reads, but does not own, the parse with its table and footnote stamps, `fence_ranges`, the front matter block and the cursor. `code_box_width` stays outside, because the layout does not read it.
+3. One refresh rule: compare and report. A trigger only adds candidate rows. The candidates are the edit range, the old and the new cursor row, and the restamped table rows. A front matter block with a flipped hidden state and each row with flipped image lines are also candidates. A full change makes every row a candidate. The store computes the look of each candidate row and compares it with the old look, renumbered across the change in the line count. It reports every row that differs, in the new numbering. This replaces the three copies of the renumbering, and it renumbers the image reserves too.
+4. One apply step lays out the reported rows. Rust visibility makes it the only caller of `relayout_rows` and `compute` on the display's layout. It lays out each run of changed rows on its own, not one range that spans them all, and it works from the bottom up. The run that holds the edit carries the change in the line count, and the other runs carry zero. For every run, the apply step also keeps the viewport in place and computes `cursor_vrow` again. `move_cursor_visually` can read hints, but it cannot lay out.
+5. At its start, a background layout takes a snapshot of `RowLooks`. When its result is installed, the install compares the snapshot with the current looks and applies the rows that differ. This replaces `relayout_frontmatter`, `relayout_reserved_rows` and `relayout_revealed_tables` as re-applies after an install. It also covers cursor rows that changed after the snapshot.
+6. While a placeholder layout (`Layout::unwrapped`) is installed, the apply step records changes but lays out nothing. The install compare of rule 5 picks them up.
+7. The refactor changes nothing that the user sees.
+
+## Considered options
+
+- A runtime check inside `relayout_rows` that the rows outside the range did not change. Rejected. It finds a missed row only after the fact, and it costs a walk over the rows outside the range on every edit. Each trigger still picks its own rows.
+- Callers keep naming their rows, with one shared helper for the renumbering. Rejected. It removes the three copies, but a trigger that forgets a row still leaves a stale wrap. In the chosen design, the store finds every row that changed, and a trigger can only add too many candidates.
+- One apply that lays out a single range from the first to the last changed row. Rejected. Two changed rows far apart, such as the old and the new cursor row, then lay out every row between them.
+
+## Consequences
+
+- A caller can no longer lay out rows itself. It adds candidate rows, and the store decides. A missed candidate is still possible, but a candidate that is too many costs only a compare.
+- The background layout job still computes a whole new layout from its own snapshot. The rule of one caller applies to the display's live layout.
+- The test seam is the fresh-view oracle, `tui/src/logic/editor/display/oracle.rs`, and the mixed fuzz in `display/fuzz_tests.rs`. The plan for both is `design/plans/2026-12-09-render-fresh-view-oracle-plan.md`. The oracle, both fuzz variants and `KIMUN_FUZZ_SEEDS=500` must stay green, with the same skip list.
+- Before the refactor, oracle tests cover three gaps found by reading the code:
+  - A cursor move while a placeholder is pending lays rows out at width 0.
+  - An install does not lay out again the cursor rows that changed after the snapshot.
+  - `scroll_table_at` drops the rows that `stamp` returns.
+
+  A gap that the oracle shows to be real becomes a named test that fails on the current code and that the refactor must turn green.
+- The speed gate: no keystroke bench and no frame bench (the `warmed_view` benches) is more than 5% slower than the `tables` branch.
+- The double `tables.rebuild` on a full change is out of scope.
+- The stamps on `ParsedLine` stay where they are. Moving them off is a separate later step, candidate 4 of the same review.
+- ADR 0041 (the engine knows nothing of Markdown), ADR 0076 (one cell plan) and ADR 0077 (tables as a grid) still hold. The store sits between the cell plan and the layout, and the layout still sees only hints.

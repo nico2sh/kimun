@@ -119,6 +119,10 @@ The editor is WYSIWYG-ish: it shows styled markdown, not raw source, except on t
 The visual lines an **edit buffer** wraps into at a given width, together with the viewport over them and the mapping between a logical position, a visual line, and a screen cell. Distinct from the buffer because their lifetimes differ: the buffer survives a resize, a layout does not. Markdown reaches it only as per-row hints — which characters are hidden and how much left inset the row carries — so it wraps the text the reader will actually see without knowing what a **sigil** is.
 _Avoid_: wrap (names one step of it), view (collides with **drawer view**), screen map.
 
+**Row look**:
+Everything the **layout** needs to know about one row of the note. It says which characters draw and how wide the left inset is. It also says if the row is folded away, how many blank lines sit under it for an image, and if it must stay on one visual line. Two rows with the same text and the same look wrap the same way. The editor keeps the looks of all rows in one store, `RowLooks`. A change asks the store to look at some rows again, and the store reports the rows whose look really changed, so that only those rows wrap again.
+_Avoid_: row hints (the form the layout reads one row in, not the stored fact), row style (that is the paint, which the layout never sees).
+
 **Sigil**:
 The markdown marker characters that signal a construct rather than being read as prose — `#` for headings, `>` for blockquotes, the list bullet/number, the backtick/tilde code fences. The styled view hides or mutes them so the prose reads cleanly. A sigil region runs to the construct's first content character, not to the end of the marker itself, so `>` followed by four spaces is five sigil characters — and on a construct with no content at all it is the whole row, which is why a sigil region can outrun the pane and wrap.
 _Avoid_: marker token, syntax char
