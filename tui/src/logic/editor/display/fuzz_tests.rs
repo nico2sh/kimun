@@ -400,6 +400,25 @@ mod regressions {
         assert_fresh_view(&v, "typing in the block");
     }
 
+    /// A row deleted right under a front matter block that opens in the
+    /// same frame: the closing fence shows again with the other rows.
+    #[test]
+    fn deleting_a_row_under_an_opening_frontmatter_block_shows_its_closing_fence() {
+        let before = rows(&["---", "a: 1", "b: 2", "---", "", "# head", "body"]);
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &before, (6, 0), (20, 24), 1, None);
+        assert!(
+            v.looks.hidden().is_some(),
+            "precondition: the block is folded"
+        );
+        v.pin_frontmatter(true);
+        let mut after = before.clone();
+        after.remove(5);
+        v.note_damage(4..6, -1);
+        update_view(&mut v, &after, (5, 0), (20, 24), 2, None);
+        assert_fresh_view(&v, "delete under an opening block");
+    }
+
     /// A replace preview builds a new `Text` on every frame, with the same
     /// content and the same content revision while the preview stands.
     fn preview_frame(v: &mut EditorDisplay, lines: &[&str], cursor: (usize, usize)) {
@@ -490,7 +509,7 @@ mod row_look_gaps {
         // A width change installs a stub and defers the layout.
         update_view(&mut v, &lines, (0, 0), (30, 24), 1, None);
         assert!(
-            v.layout_pending.is_some(),
+            v.looks.pending().is_some(),
             "precondition: a stub is pending"
         );
         // The cursor lands on the link, so the row's look changes.
@@ -498,7 +517,7 @@ mod row_look_gaps {
         // A stub lays out each row as one visual line that holds the
         // whole row. A wrap at the stub's width 0 leaves the row empty.
         let row5: Vec<_> = v
-            .layout
+            .layout()
             .visual_lines()
             .iter()
             .filter(|l| l.logical_row == 5)

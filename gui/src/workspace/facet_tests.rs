@@ -165,7 +165,7 @@ pub(super) fn piece_rows(view: &Entity<FacetView>, cx: &mut VisualTestContext) -
         view.chunks()
             .iter()
             .map(|chunk| {
-                let layout = &chunk.read(cx).editor.session().display.layout;
+                let layout = &chunk.read(cx).editor.session().display.layout();
                 layout.visual_line_count()
             })
             .collect()
@@ -377,7 +377,7 @@ fn a_wrapped_paragraph_shows_every_visual_row(cx: &mut TestAppContext) {
     let (visual, painted) = cx.update(|_, cx| {
         let editor = chunk.read(cx);
         (
-            editor.editor.session().display.layout.visual_line_count(),
+            editor.editor.session().display.layout().visual_line_count(),
             editor.painted.clone().expect("painted"),
         )
     });

@@ -68,7 +68,7 @@ pub(super) fn settle(v: &mut EditorDisplay, snap: &EditorSnapshot, width: u16, h
         v.update_sized(snap, width, height);
     }
     assert!(
-        !v.parse_state.is_placeholder() && v.layout_pending.is_none(),
+        !v.parse_state.is_placeholder() && v.looks.pending().is_none(),
         "settle left deferred work"
     );
 }
@@ -171,7 +171,7 @@ pub(super) fn assert_layout_fresh(v: &EditorDisplay) {
     );
     first_diff(
         "layout of its own hints",
-        v.layout.visual_lines(),
+        v.layout().visual_lines(),
         fresh.visual_lines(),
         "",
     );
@@ -197,7 +197,7 @@ pub(super) fn assert_same_frame(v: &EditorDisplay, fresh: &EditorDisplay, contex
 /// unsettled.
 pub(super) fn assert_fresh_view(v: &EditorDisplay, context: &str) {
     assert!(
-        !v.parse_state.is_placeholder() && v.layout_pending.is_none(),
+        !v.parse_state.is_placeholder() && v.looks.pending().is_none(),
         "oracle needs a settled view (unsettled): {context}"
     );
     let fresh = fresh_view_of(v);
@@ -262,8 +262,8 @@ pub(super) fn assert_fresh_view(v: &EditorDisplay, context: &str) {
     assert_layout_fresh(v);
     first_diff(
         "layout",
-        v.layout.visual_lines(),
-        fresh.layout.visual_lines(),
+        v.layout().visual_lines(),
+        fresh.layout().visual_lines(),
         context,
     );
     assert_same_frame(v, &fresh, context);
@@ -439,7 +439,8 @@ mod tests {
     #[should_panic(expected = "layout")]
     fn a_stale_layout_fails() {
         let (mut v, _) = settled();
-        v.layout = Layout::unwrapped(&v.text_snapshot);
+        v.looks
+            .set_layout_for_testing(Layout::unwrapped(&v.text_snapshot));
         assert_fresh_view(&v, "broken");
     }
 
@@ -493,7 +494,7 @@ mod tests {
         v.install_full_parse(job, parsed);
         let lines: Vec<String> = v.text_snapshot.lines().map(|l| l.into_owned()).collect();
         update_view(&mut v, &lines, (750, 3), (40, 24), 2, None);
-        assert!(v.layout_pending.is_some(), "precondition: a layout stub");
+        assert!(v.looks.pending().is_some(), "precondition: a layout stub");
         assert_fresh_view(&v, "stub");
     }
 }

@@ -343,7 +343,7 @@ fn an_image_rewritten_from_outside_is_decoded_again_after_an_activation(cx: &mut
                 .editor
                 .session()
                 .display
-                .layout
+                .layout()
                 .visual_lines()
                 .iter()
                 .filter(|l| l.pad && l.logical_row == 1)

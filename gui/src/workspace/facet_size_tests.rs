@@ -28,7 +28,7 @@ pub(super) fn misfits(view: &Entity<FacetView>, cx: &mut VisualTestContext) -> V
                 .editor
                 .session()
                 .display
-                .layout
+                .layout()
                 .visual_line_count()
                 .max(1);
             if usize::from(painted.rows) != rows {
@@ -101,7 +101,7 @@ fn rows(view: &Entity<FacetView>, i: usize, cx: &mut VisualTestContext) -> usize
             .editor
             .session()
             .display
-            .layout
+            .layout()
             .visual_line_count()
     })
 }

@@ -79,7 +79,7 @@ impl EditorView {
         self.editor
             .session()
             .display
-            .layout
+            .layout()
             .visual_line_count()
             .max(1)
     }
@@ -155,7 +155,7 @@ impl EditorView {
     /// so a rebuild always moves the address.
     #[cfg(test)]
     fn layout_identity(&self) -> (usize, usize) {
-        let layout = &self.editor.session().display.layout;
+        let layout = &self.editor.session().display.layout();
         (layout.visual_lines().as_ptr() as usize, layout.width())
     }
 }

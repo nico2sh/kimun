@@ -139,11 +139,6 @@ impl TableState {
         self.held = hold;
     }
 
-    /// Whether the note has no top-level table.
-    pub(super) fn is_empty(&self) -> bool {
-        self.spans.is_empty()
-    }
-
     /// Whether the reveal is held, for the oracle that copies it.
     #[cfg(test)]
     pub(super) fn held_for_testing(&self) -> bool {

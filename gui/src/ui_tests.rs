@@ -2970,7 +2970,7 @@ mod inline_images {
             .editor
             .session()
             .display
-            .layout
+            .layout()
             .visual_lines()
             .iter()
             .filter(|l| l.pad && l.logical_row == row)

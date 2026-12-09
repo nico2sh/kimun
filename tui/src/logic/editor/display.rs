@@ -16,7 +16,9 @@ use crate::logic::editor::markdown::{
 };
 use crate::logic::editor::overlay::{Overlay, OverlayKind};
 use crate::logic::editor::rope_buffer::RopeBuffer;
-use crate::ropetext::{Column, Layout, Metrics, RowHints, Viewport, motion};
+#[cfg(test)]
+use crate::ropetext::Metrics;
+use crate::ropetext::{Column, Layout, RowHints, Viewport, motion};
 use kimun_core::note::scan::Footnotes;
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -32,7 +34,9 @@ mod fuzz_tests;
 mod oracle;
 mod row_looks;
 mod tables;
-use row_looks::{Candidates, LookInputs, LookReport, RowLooks};
+use row_looks::{
+    Candidates, LARGE_BUFFER_THRESHOLD, LookInputs, LookReport, RowLooks, Run, ViewKeep,
+};
 use tables::TableState;
 
 /// Terminal cursor shape the editor requests while focused.
@@ -165,7 +169,6 @@ pub struct EditorDisplay {
     /// The look of every row: masks, insets, reserves, image lines and the
     /// hidden rows (ADR 0078).
     looks: RowLooks,
-    pub layout: Layout,
     /// The visible rows. Its height is the last `update`'s, so overlay
     /// derivation can bound itself to what is on screen.
     viewport: Viewport,
@@ -282,31 +285,8 @@ pub struct EditorDisplay {
     /// replacements report nothing — and the diff is the fallback for exactly
     /// those.
     reported_damage: Option<std::ops::Range<usize>>,
-    /// Set when Gate 2 installed a cheap `Layout::unwrapped` stub instead of
-    /// blocking on `Layout::compute`, mirroring `ParseState::Placeholder`.
-    /// While this is `Some`, every content-changing edit re-stubs and
-    /// re-arms for the new generation rather than relaying just the edited
-    /// rows — the same discipline Gate 1 applies via `is_placeholder()`, so
-    /// a run of edits can never leave the untouched rows of a large buffer
-    /// permanently unwrapped because one of them happened to parse
-    /// incrementally. Cleared by `install_full_layout`.
-    layout_pending: Option<PendingLayout>,
     /// The tables of the note and how each draws ([`TableState`]).
     tables: TableState,
-}
-
-/// A `Layout::unwrapped` stub awaiting a background `Layout::compute`, the
-/// layout-side twin of `ParseState::Placeholder`. `generation` is the
-/// `content_revision` the stub was installed for; `spawned` flips true once
-/// `take_pending_full_layout` has handed the job out, so it is claimed
-/// exactly once per stub.
-#[derive(Debug, Clone)]
-struct PendingLayout {
-    generation: u64,
-    spawned: bool,
-    /// The rows of the table revealed when the job was handed out: the
-    /// job laid that table out with the hints of that moment.
-    revealed: Option<Range<usize>>,
 }
 
 /// Everything a background task needs to compute the real `Layout` for a
@@ -425,7 +405,6 @@ impl ParseState {
 impl EditorDisplay {
     pub fn new() -> Self {
         Self {
-            layout: Layout::compute(&crate::ropetext::Text::new(), 0, Metrics::default(), &[]),
             viewport: Viewport::default(),
             detached: false,
             last_drawn: (0, (0, 0), 0),
@@ -457,18 +436,9 @@ impl EditorDisplay {
             last_text_change: TextChangeKind::Full, // first update is a full rebuild
             visual_goal: None,
             reported_damage: None,
-            layout_pending: None,
             tables: TableState::default(),
         }
     }
-
-    /// Threshold above which a fallback to full parse runs
-    /// asynchronously instead of blocking the typing thread. On
-    /// buffers below this size the full parse is fast enough
-    /// (<2ms for a paragraph-only 1000-line buffer per bench) that
-    /// blocking is preferable to the one-frame-of-unstyled-text
-    /// the async path imposes.
-    const LARGE_BUFFER_THRESHOLD: usize = 1000;
 
     /// Returns `Some(generation)` if Gate 1 just installed a
     /// placeholder `ParsedBuffer` and the owning component should
@@ -530,14 +500,16 @@ impl EditorDisplay {
     /// spawn twice; the owner is responsible for calling
     /// `install_full_layout` when the task completes.
     pub fn take_pending_full_layout(&mut self) -> Option<PendingLayoutJob> {
-        let pending = self.layout_pending.as_mut()?;
+        let revealed = self.tables.revealed_rows();
+        let pending = self.looks.pending_mut()?;
         if pending.spawned {
             return None;
         }
         pending.spawned = true;
-        pending.revealed = self.tables.revealed_rows();
+        pending.revealed = revealed;
+        let generation = pending.generation;
         Some(PendingLayoutJob {
-            generation: pending.generation,
+            generation,
             text: self.text_snapshot.clone(),
             width: self.last_layout_width as usize,
             rendered_cache: self.looks.masks().to_vec(),
@@ -561,46 +533,27 @@ impl EditorDisplay {
         {
             return; // stale
         }
-        self.layout = layout;
-        let captured = self.layout_pending.take().and_then(|p| p.revealed);
-        // The job was laid out with the block as it stood at capture; the
-        // reader may have opened or folded it since.
+        let captured = self.looks.install_layout(layout).and_then(|p| p.revealed);
+        // The job was laid out with the looks as they stood at capture. The
+        // reader may have opened or folded the block since, the pads may
+        // have changed, and a table may have revealed or hidden: those rows
+        // lay out again.
+        let row_count = self.looks.layout().row_count();
+        let mut rows: Vec<usize> = self.looks.rows_with_stale_pads();
+        if let Some(block) = &self.frontmatter {
+            rows.extend(block.lines.clone());
+        }
+        let now = self.tables.revealed_rows();
+        if captured != now {
+            rows.extend([captured, now].into_iter().flatten().flatten());
+        }
+        rows.retain(|&row| row < row_count);
         let text = self.text_snapshot.clone();
-        self.relayout_frontmatter(&text);
-        // Likewise the pads: the reserves may have changed since capture.
-        self.relayout_reserved_rows(&text, &[]);
-        // And the tables: one may have revealed or hidden since capture.
-        self.relayout_revealed_tables(&text, captured);
+        self.apply_rows(&text, rows, generation);
         // The wrapped layout numbers visual rows differently from the stub, so
         // a detached top would now point somewhere else in the note.
         self.detached = false;
         self.last_layout_generation = generation;
-    }
-
-    /// Full (non-incremental) layout rebuild: synchronous on a small
-    /// buffer, deferred to a background task on a large one — the
-    /// layout-side twin of Gate 1's placeholder-parse fallback. Called
-    /// from every Gate 2 branch that would otherwise call
-    /// `Layout::compute` unconditionally.
-    fn full_layout_rebuild(
-        &mut self,
-        text: &crate::ropetext::Text,
-        width: u16,
-        row_count: usize,
-        generation: u64,
-    ) {
-        if row_count >= Self::LARGE_BUFFER_THRESHOLD {
-            self.layout = Layout::unwrapped(text);
-            self.layout_pending = Some(PendingLayout {
-                generation,
-                spawned: false,
-                revealed: None,
-            });
-        } else {
-            let hints = self.looks.hints();
-            self.layout = Layout::compute(text, width as usize, Metrics::default(), &hints);
-            self.layout_pending = None;
-        }
     }
 
     /// Hand the view this frame's **overlays**, in logical coordinates. Must be
@@ -626,7 +579,8 @@ impl EditorDisplay {
         let scroll = self.viewport.top();
         let height = self.viewport.height();
         let rows: Vec<usize> = self
-            .layout
+            .looks
+            .layout()
             .visual_lines()
             .iter()
             .skip(scroll)
@@ -891,7 +845,7 @@ impl EditorDisplay {
     /// frontend hands image lines in through [`Self::set_image_lines`].
     #[cfg(test)]
     pub fn set_image_reserves(&mut self, reserves: Vec<(usize, usize)>) {
-        let mut dense = vec![0; self.layout.row_count()];
+        let mut dense = vec![0; self.looks.layout().row_count()];
         for (row, pads) in reserves {
             if let Some(entry) = dense.get_mut(row) {
                 *entry = pads;
@@ -901,8 +855,15 @@ impl EditorDisplay {
             return;
         }
         self.looks.set_reserves_for_testing(dense);
+        if self.looks.pending().is_some() {
+            return;
+        }
+        let rows = self.looks.rows_with_stale_pads();
         let text = self.text_snapshot.clone();
-        self.relayout_reserved_rows(&text, &[]);
+        let generation = self.last_layout_generation;
+        if self.apply_rows(&text, rows, generation) && !self.detached {
+            self.viewport.follow_row(self.cursor_vrow);
+        }
     }
 
     /// Name the rows that embed an **Inline image** and how tall each image
@@ -921,7 +882,7 @@ impl EditorDisplay {
     /// Only rows whose pads or drawn text changed are laid out again; the
     /// same lines again cost one pass over the rows and no layout.
     pub fn set_image_lines(&mut self, lines: &[ImageLine]) {
-        let rows = self.layout.row_count();
+        let rows = self.looks.layout().row_count();
         let mut dense = vec![None; rows];
         for line in lines {
             if let Some(entry) = dense.get_mut(line.row) {
@@ -946,18 +907,64 @@ impl EditorDisplay {
             },
             candidates,
         );
+        // Skipped while a stub is installed: the background job captured
+        // the looks, and its install lays out the rows whose pads differ.
+        if self.looks.pending().is_some() {
+            return;
+        }
         // The rows whose look changed lay out again, with every row whose
         // pads differ from its reserve.
-        let mut flipped = vec![false; rows];
-        if let LookReport::Runs(runs) = report {
-            for run in runs {
-                for row in run.rows.filter(|&row| row < rows) {
-                    flipped[row] = true;
-                }
+        let mut changed: Vec<usize> = match report {
+            LookReport::Runs(runs) => runs.into_iter().flat_map(|run| run.rows).collect(),
+            LookReport::Same | LookReport::All => Vec::new(),
+        };
+        changed.extend(self.looks.rows_with_stale_pads());
+        changed.retain(|&row| row < rows);
+        let text = self.text_snapshot.clone();
+        let generation = self.last_layout_generation;
+        if self.apply_rows(&text, changed, generation) && !self.detached {
+            self.viewport.follow_row(self.cursor_vrow);
+        }
+    }
+
+    /// Lay out `rows` again with the current looks, as runs with no change
+    /// in the line count. Returns whether any row was laid out.
+    fn apply_rows(
+        &mut self,
+        text: &crate::ropetext::Text,
+        mut rows: Vec<usize>,
+        generation: u64,
+    ) -> bool {
+        rows.sort_unstable();
+        rows.dedup();
+        let mut runs: Vec<Run> = Vec::new();
+        for row in rows {
+            match runs.last_mut() {
+                Some(last) if last.rows.end == row => last.rows.end = row + 1,
+                _ => runs.push(Run {
+                    rows: row..row + 1,
+                    delta: 0,
+                }),
             }
         }
-        let text = self.text_snapshot.clone();
-        self.relayout_reserved_rows(&text, &flipped);
+        let laid = !runs.is_empty();
+        let report = if laid {
+            LookReport::Runs(runs)
+        } else {
+            LookReport::Same
+        };
+        self.looks.apply(
+            text,
+            &report,
+            self.last_layout_width,
+            generation,
+            ViewKeep {
+                viewport: &mut self.viewport,
+                cursor_vrow: &mut self.cursor_vrow,
+                cursor: self.cursor_snapshot,
+            },
+        );
+        laid
     }
 
     /// Whether `row` is an inline image's embed row drawn as nothing: it
@@ -976,13 +983,13 @@ impl EditorDisplay {
     /// neither does an image that cannot be drawn on the cursor row (its
     /// markdown shows, no note).
     pub fn image_spots(&self) -> Vec<ImageSpot> {
-        let lines = self.layout.visual_lines();
+        let lines = self.looks.layout().visual_lines();
         let scroll = self.viewport.top();
         let bottom = scroll + self.viewport.height();
         let mut spots = Vec::new();
         for (row, image) in self.looks.image_lines().iter().enumerate() {
             let Some(rows) = *image else { continue };
-            let Some(start) = self.layout.row_start(row) else {
+            let Some(start) = self.looks.layout().row_start(row) else {
                 continue;
             };
             let own: Vec<(usize, bool)> = lines
@@ -1049,7 +1056,7 @@ impl EditorDisplay {
         // Exactly, not approximately: comparing row counts missed every edit that
         // stayed inside one row, and the stale byte ranges then sliced out of
         // bounds — `end byte index 4 is out of bounds for string of length 1`.
-        if !self.layout.describes(&text) {
+        if !self.looks.layout().describes(&text) {
             return false;
         }
         let Some(cursor) = text.position(buf.cursor().0, Column::new(buf.cursor().1)) else {
@@ -1058,10 +1065,10 @@ impl EditorDisplay {
         let hints = self.looks.hints();
         let goal = self
             .visual_goal
-            .unwrap_or_else(|| self.layout.cell_of(&text, &hints, cursor).column);
+            .unwrap_or_else(|| self.looks.layout().cell_of(&text, &hints, cursor).column);
         let landed = motion::visual_vertical(
             &text,
-            &self.layout,
+            self.looks.layout(),
             &hints,
             cursor,
             if down { 1 } else { -1 },
@@ -1135,7 +1142,8 @@ impl EditorDisplay {
         let Some(block) = &self.frontmatter else {
             return false;
         };
-        self.layout
+        self.looks
+            .layout()
             .visual_lines()
             .get(self.viewport.top() + pane_row)
             .is_some_and(|vl| vl.logical_row == block.lines.start && vl.first)
@@ -1260,7 +1268,7 @@ impl EditorDisplay {
                     TextChangeKind::Incremental(range)
                 }
                 None => {
-                    if row_count >= Self::LARGE_BUFFER_THRESHOLD {
+                    if row_count >= LARGE_BUFFER_THRESHOLD {
                         // Async fallback: install a structurally-
                         // correct but unstyled placeholder so this
                         // frame can paint immediately; defer the
@@ -1470,8 +1478,8 @@ impl EditorDisplay {
             // The rows whose look may have changed. The store computes their
             // looks, compares them with the old ones, renumbered across a
             // change in the line count, and reports the rows that differ.
-            let line_count_changed = self.layout.row_count() != row_count;
-            let delta = row_count as isize - self.layout.row_count() as isize;
+            let line_count_changed = self.looks.layout().row_count() != row_count;
+            let delta = row_count as isize - self.looks.layout().row_count() as isize;
             let mut candidates = if line_count_changed {
                 match reported_for_layout
                     .clone()
@@ -1491,7 +1499,23 @@ impl EditorDisplay {
             } else {
                 match &self.last_text_change {
                     TextChangeKind::Full => Candidates::all(),
-                    TextChangeKind::Incremental(range) => Candidates::edit(range.clone(), 0),
+                    // The parse can widen its range far past the edit. The
+                    // rows whose text changed are the reported damage: they
+                    // form the edit run, and the rest of the parsed range
+                    // only adds candidates.
+                    TextChangeKind::Incremental(range) => {
+                        match reported_for_layout
+                            .clone()
+                            .filter(|rows| rows.end <= row_count)
+                        {
+                            Some(rows) => {
+                                let mut candidates = Candidates::edit(rows, 0);
+                                candidates.rows(range.clone());
+                                candidates
+                            }
+                            None => Candidates::edit(range.clone(), 0),
+                        }
+                    }
                     TextChangeKind::None => Candidates::default(),
                 }
             };
@@ -1506,7 +1530,7 @@ impl EditorDisplay {
             // late (stale-generation) to matter. Mirrors Gate 1's
             // `is_placeholder()` gate — a cursor-only frame (`None`) leaves
             // an in-flight job alone rather than aborting it for nothing.
-            let stub_still_pending = self.layout_pending.is_some()
+            let stub_still_pending = self.looks.pending().is_some()
                 && !matches!(self.last_text_change, TextChangeKind::None);
             if width_changed || stub_still_pending {
                 candidates.relayout_all();
@@ -1522,43 +1546,17 @@ impl EditorDisplay {
                 },
                 candidates,
             );
-            match report {
-                LookReport::All => self.full_layout_rebuild(text, width, row_count, generation),
-                LookReport::Same => {}
-                LookReport::Runs(runs) => {
-                    // One relayout over the hull of the runs, with the delta of
-                    // the edit run. When the fold flips with no change in the
-                    // line count, `relayout_frontmatter` below lays out the
-                    // block rows and keeps the view on its text, so the hull
-                    // leaves them out of every run but the edit run.
-                    let block = (hidden_changed && delta == 0)
-                        .then(|| self.frontmatter.as_ref().map(|b| b.lines.clone()))
-                        .flatten();
-                    let delta = runs.iter().map(|run| run.delta).sum();
-                    // The edit run keeps every row: the layout must take the
-                    // new text.
-                    let edited = !matches!(self.last_text_change, TextChangeKind::None);
-                    let pieces = runs
-                        .into_iter()
-                        .enumerate()
-                        .flat_map(|(i, run)| match &block {
-                            Some(block) if !(edited && i == 0) => vec![
-                                run.rows.start..run.rows.end.min(block.start),
-                                run.rows.start.max(block.end)..run.rows.end,
-                            ]
-                            .into_iter()
-                            .filter(|piece| !piece.is_empty())
-                            .collect(),
-                            _ => vec![run.rows],
-                        });
-                    let hull = pieces
-                        .reduce(|hull, piece| hull.start.min(piece.start)..hull.end.max(piece.end));
-                    if let Some(hull) = hull {
-                        let hints = self.looks.hints();
-                        self.layout.relayout_rows(text, &hints, hull, delta);
-                    }
-                }
-            }
+            self.looks.apply(
+                text,
+                &report,
+                width,
+                generation,
+                ViewKeep {
+                    viewport: &mut self.viewport,
+                    cursor_vrow: &mut self.cursor_vrow,
+                    cursor,
+                },
+            );
             // Code-box widths depend only on text content and the wrap width,
             // not the cursor — so skip the (grapheme-walking) rebuild on
             // cursor-only moves, where neither changed. A width change caps
@@ -1574,9 +1572,6 @@ impl EditorDisplay {
                 self.rebuild_code_box_width(text, width);
             } else if let TextChangeKind::Incremental(range) = &self.last_text_change {
                 self.patch_code_box_width(text, width, range.clone());
-            }
-            if hidden_changed {
-                self.relayout_frontmatter(text);
             }
             if width_changed || !matches!(self.last_text_change, TextChangeKind::None) {
                 self.refresh_frontmatter_box_width(text, width);
@@ -1596,10 +1591,9 @@ impl EditorDisplay {
         // the top while the user is still typing in the replace field. The
         // preview cannot place a cursor that does not belong to it, so the honest
         // answer is to leave the viewport where it was.
-        self.cursor_vrow = snap
-            .text
+        self.cursor_vrow = text
             .position(cursor.0, Column::new(cursor.1))
-            .map(|at| self.layout.visual_row_of(at))
+            .map(|at| self.looks.layout().visual_row_of(at))
             .unwrap_or(self.cursor_vrow);
         let drawn = (generation, cursor, width);
         if drawn != self.last_drawn {
@@ -1614,7 +1608,12 @@ impl EditorDisplay {
         // top it had when small, showing only the tail of the note until the
         // cursor moves up. A followed cursor stays visible: it lies below the
         // old top and before the last row.
-        self.viewport.clamp(&self.layout);
+        self.viewport.clamp(self.looks.layout());
+    }
+
+    /// The layout of the note, as of the last update.
+    pub fn layout(&self) -> &Layout {
+        self.looks.layout()
     }
 
     /// Where the viewport sits over the laid-out note, as of the last
@@ -1623,7 +1622,7 @@ impl EditorDisplay {
         ScrollExtent {
             top: self.viewport.top(),
             rows: self.viewport.height(),
-            lines: self.layout.visual_line_count(),
+            lines: self.looks.layout().visual_line_count(),
         }
     }
 
@@ -1632,7 +1631,7 @@ impl EditorDisplay {
     /// moves the view detaches it — a saturated one must not stop the view
     /// following the cursor. Returns whether the view moved.
     pub fn scroll_by(&mut self, delta: isize) -> bool {
-        let moved = self.viewport.scroll_by(&self.layout, delta);
+        let moved = self.viewport.scroll_by(self.looks.layout(), delta);
         self.detached |= moved;
         moved
     }
@@ -1652,8 +1651,39 @@ impl EditorDisplay {
         let moved = self.tables.scroll(index, delta_cells, width);
         if moved {
             let cursor_row = self.cursor_snapshot.0;
-            self.tables
-                .stamp(&mut self.parse_state.buf_mut().lines, cursor_row);
+            let mut candidates = Candidates::default();
+            for row in self
+                .tables
+                .stamp(&mut self.parse_state.buf_mut().lines, cursor_row)
+            {
+                candidates.row(row);
+            }
+            let hidden = self.looks.hidden().cloned();
+            let report = self.looks.refresh(
+                &LookInputs {
+                    text: &self.text_snapshot,
+                    parsed: self.parse_state.buf(),
+                    fence_ranges: &self.fence_ranges,
+                    frontmatter: self.frontmatter.as_ref().map(|block| &block.lines),
+                    hidden,
+                    cursor: self.cursor_snapshot,
+                },
+                candidates,
+            );
+            if self.looks.pending().is_none() {
+                let text = self.text_snapshot.clone();
+                self.looks.apply(
+                    &text,
+                    &report,
+                    self.last_layout_width,
+                    self.last_layout_generation,
+                    ViewKeep {
+                        viewport: &mut self.viewport,
+                        cursor_vrow: &mut self.cursor_vrow,
+                        cursor: self.cursor_snapshot,
+                    },
+                );
+            }
         }
         Some(moved)
     }
@@ -1692,7 +1722,8 @@ impl EditorDisplay {
             return None;
         }
         let vl = self
-            .layout
+            .looks
+            .layout()
             .visual_lines()
             .get(screen_row + self.viewport.top())?;
         let index = self.tables.scrollable_at(vl.logical_row, width)?;
@@ -2080,7 +2111,7 @@ impl EditorDisplay {
         let cursor = self.cursor_snapshot;
         let scroll = self.viewport.top();
         let height = self.viewport.height();
-        let vlines = self.layout.visual_lines();
+        let vlines = self.looks.layout().visual_lines();
 
         let parsed_lines = &self.parse_state.buf().lines;
 
@@ -2248,13 +2279,14 @@ impl EditorDisplay {
         let mut cursor_cell = None;
         if focused
             && !self.parse_state.buf().lines.is_empty()
-            && !self.layout.visual_lines().is_empty()
+            && !self.looks.layout().visual_lines().is_empty()
         {
             let cursor_vrow = self.cursor_vrow;
             // `get`, not an index: a cached row that outlived a layout change
             // must hide the caret for a frame, not panic.
             if let Some(vl) = self
-                .layout
+                .looks
+                .layout()
                 .visual_lines()
                 .get(cursor_vrow)
                 .filter(|_| cursor_vrow >= scroll && cursor_vrow < scroll + height)
@@ -2319,98 +2351,6 @@ impl EditorDisplay {
                 .frontmatter
                 .as_ref()
                 .is_some_and(|block| block.lines.contains(&row))
-    }
-
-    /// Re-lay the frontmatter block's rows with the hidden rows of the store
-    /// hidden, leaving every other row alone. Folding or opening the block
-    /// changes how many visual lines sit above the rest of the note, so a view
-    /// scrolled below the block moves by the difference and keeps showing the
-    /// same text.
-    fn relayout_frontmatter(&mut self, text: &crate::ropetext::Text) {
-        let Some(rows) = self.frontmatter.as_ref().map(|b| b.lines.clone()) else {
-            return;
-        };
-        if rows.end > self.layout.row_count() || !self.layout.describes(text) {
-            return;
-        }
-        let top = self.viewport.top();
-        let below = self.layout.row_start(rows.end);
-        let before = self.layout.visual_line_count();
-        let hints = self.looks.hints();
-        self.layout.relayout_rows(text, &hints, rows, 0);
-        let delta = self.layout.visual_line_count() as isize - before as isize;
-        if delta != 0 && below.is_some_and(|start| top >= start) {
-            self.viewport.scroll_by(&self.layout, delta);
-        }
-    }
-
-    /// Re-lay every row whose pad lines differ from the reserves, and
-    /// every row `flipped` marks (its rendered mask changed), leaving every
-    /// other row alone. Like [`Self::relayout_frontmatter`], a view
-    /// scrolled below a changed row moves by the difference and keeps showing
-    /// the same text.
-    ///
-    /// Skipped while a `Layout::unwrapped` stub is installed: the background
-    /// job captured the reserves, and `install_full_layout` comes back here.
-    fn relayout_reserved_rows(&mut self, text: &crate::ropetext::Text, flipped: &[bool]) {
-        // Never handed reserves (the TUI): no row can hold a pad.
-        if self.looks.reserves().is_empty()
-            || self.layout_pending.is_some()
-            || !self.layout.describes(text)
-        {
-            return;
-        }
-        let rows = self.layout.row_count();
-        let mut laid = vec![0; rows];
-        for line in self.layout.visual_lines().iter().filter(|l| l.pad) {
-            if let Some(count) = laid.get_mut(line.logical_row) {
-                *count += 1;
-            }
-        }
-        let hints = self.looks.hints();
-        // A hidden row lays out no pads, whatever it reserves.
-        let wanted = |row: usize| {
-            hints
-                .get(row)
-                .filter(|h| !h.hidden)
-                .map_or(0, |h| h.reserve)
-        };
-        let stale =
-            |row: usize| laid[row] != wanted(row) || flipped.get(row).copied().unwrap_or(false);
-        let mut changed = false;
-        let mut row = 0;
-        while row < rows {
-            if !stale(row) {
-                row += 1;
-                continue;
-            }
-            let start = row;
-            while row < rows && stale(row) {
-                row += 1;
-            }
-            let top = self.viewport.top();
-            let below = self.layout.row_start(row);
-            let before = self.layout.visual_line_count();
-            self.layout.relayout_rows(text, &hints, start..row, 0);
-            changed = true;
-            let delta = self.layout.visual_line_count() as isize - before as isize;
-            if delta != 0 && below.is_some_and(|start| top >= start) {
-                self.viewport.scroll_by(&self.layout, delta);
-            }
-        }
-        if changed {
-            // The caret's visual row was cached by `update` against the
-            // layout before the pads changed: find it again, as `update`
-            // does, and keep it on screen.
-            let (row, col) = self.cursor_snapshot;
-            self.cursor_vrow = text
-                .position(row, Column::new(col))
-                .map(|at| self.layout.visual_row_of(at))
-                .unwrap_or(self.cursor_vrow);
-            if !self.detached {
-                self.viewport.follow_row(self.cursor_vrow);
-            }
-        }
     }
 
     /// Size the frontmatter box to its widest property row, capped at the
@@ -2514,25 +2454,6 @@ impl EditorDisplay {
         self.tables.revealed_rows()
     }
 
-    /// Lay out the table revealed at the capture of a background layout
-    /// (`captured`) and the table revealed now again, with the current
-    /// hints. Between capture and install the text did not change, so only
-    /// a reveal can change a hint, and only on those two tables.
-    fn relayout_revealed_tables(
-        &mut self,
-        text: &crate::ropetext::Text,
-        captured: Option<Range<usize>>,
-    ) {
-        let now = self.tables.revealed_rows();
-        if self.tables.is_empty() || captured == now || !self.layout.describes(text) {
-            return;
-        }
-        let hints = self.looks.hints();
-        for rows in [captured, now].into_iter().flatten() {
-            self.layout.relayout_rows(text, &hints, rows, 0);
-        }
-    }
-
     /// Markdown-aware mouse click: maps a rendered screen column to
     /// the correct logical column, accounting for hidden markdown
     /// sigils (links, bold markers, etc.).
@@ -2561,7 +2482,7 @@ impl EditorDisplay {
     /// the caret.
     pub fn text_at_screen(&self, screen_row: usize, screen_col: usize) -> Option<(usize, usize)> {
         let vrow = screen_row + self.viewport.top();
-        let vl = self.layout.visual_lines().get(vrow)?;
+        let vl = self.looks.layout().visual_lines().get(vrow)?;
         if vl.pad {
             return None;
         }
@@ -2570,14 +2491,14 @@ impl EditorDisplay {
     }
 
     fn click_to_logical_u16(&self, vrow: usize, vcol: usize) -> (u16, u16) {
-        if self.layout.visual_lines().is_empty() {
+        if self.looks.layout().visual_lines().is_empty() {
             return (0, 0);
         }
-        let vrow = vrow.min(self.layout.visual_lines().len() - 1);
+        let vrow = vrow.min(self.looks.layout().visual_lines().len() - 1);
         // A click on a pad line (over an inline image) lands on the start of
         // the row the pads are reserved under, as `Layout::position_at_cell`
         // does.
-        let vl = &self.layout.visual_lines()[vrow];
+        let vl = &self.looks.layout().visual_lines()[vrow];
         if vl.pad {
             return (vl.logical_row.min(u16::MAX as usize) as u16, 0);
         }
@@ -2598,7 +2519,7 @@ impl EditorDisplay {
     /// logical row and its unclamped logical column, with the visual line's
     /// end column and the row's gutter width.
     fn cell_to_logical(&self, vrow: usize, vcol: usize) -> (usize, usize, usize, usize) {
-        let vl = &self.layout.visual_lines()[vrow];
+        let vl = &self.looks.layout().visual_lines()[vrow];
         let row_text = self.text_snapshot.line(vl.logical_row).unwrap_or_default();
         let logical_line = row_text.as_ref();
         let parsed = &self.parse_state.buf().lines[vl.logical_row];
@@ -2748,7 +2669,7 @@ pub(crate) mod tests {
     ///
     /// A translation layer between the two mappers is the wrong answer — it adds
     /// the seam this exists to remove. But so, for now, is fixing the hints:
-    /// `row_hints` feeds `Layout::compute`/`relayout_rows` at six sites, so the
+    /// the row-look store feeds the masks to every layout, so the
     /// visibility mask is the **wrapping** input. Marking the sigil chars
     /// invisible would change where every line breaks, editor-wide, to fix where
     /// clicks land. The render snapshots would catch it, but that is a re-wrap,
@@ -2793,10 +2714,10 @@ pub(crate) mod tests {
             update_view(&mut v, &lines, (park, 0), rect(20), 1, None);
             let text = v.text_snapshot.clone();
             let hints = v.looks.hints();
-            for vrow in 0..v.layout.visual_lines().len() {
+            for vrow in 0..v.layout().visual_lines().len() {
                 for vcol in 0..24 {
                     let (tui_row, tui_col) = v.click_to_logical_for_testing(vrow, vcol);
-                    let engine = v.layout.position_at_cell(
+                    let engine = v.layout().position_at_cell(
                         &text,
                         &hints,
                         crate::ropetext::Cell {
@@ -2867,9 +2788,9 @@ pub(crate) mod tests {
         let mut v = EditorDisplay::new();
         update_view(&mut v, &lines, (0, 0), rect(20), 1, None);
 
-        let first = v.layout.visual_lines()[0].clone();
+        let first = v.layout().visual_lines()[0].clone();
         assert!(
-            v.layout.visual_lines().len() > 1,
+            v.layout().visual_lines().len() > 1,
             "fixture must actually wrap"
         );
 
@@ -2911,13 +2832,13 @@ pub(crate) mod tests {
         update_view(&mut fresh, &split, (6, 0), rect(20), 1, None);
 
         let patched_lines: Vec<_> = patched
-            .layout
+            .layout()
             .visual_lines()
             .iter()
             .map(|vl| (vl.logical_row, vl.bytes.clone(), vl.first))
             .collect();
         let fresh_lines: Vec<_> = fresh
-            .layout
+            .layout()
             .visual_lines()
             .iter()
             .map(|vl| (vl.logical_row, vl.bytes.clone(), vl.first))
@@ -3526,7 +3447,7 @@ pub(crate) mod tests {
         // briefly. update() rebuilds layout from the new lines, so the
         // pure shrink shouldn't desynchronize them — but we still want a
         // black-box test that simulates a click against the last vrow.
-        let vrows = v.layout.visual_lines().len();
+        let vrows = v.layout().visual_lines().len();
         if vrows > 0 {
             let _ = v.click_to_logical_u16(vrows.saturating_sub(1), 0);
             let _ = v.click_to_logical_u16(vrows + 5, 0);
@@ -3551,16 +3472,16 @@ pub(crate) mod tests {
             vec!["see [link](http://example.com/very/long/path/to/some/page) more".to_string()];
         // First update: cursor outside the link (col 0).
         update_view(&mut v, &lines, (0, 0), rect(5), 1, None);
-        let n_outside = v.layout.visual_lines().len();
+        let n_outside = v.layout().visual_lines().len();
 
         // Second update: cursor inside the link element.
         update_view(&mut v, &lines, (0, 8), rect(5), 1, None);
-        let layout_inside = v.layout.visual_lines().to_vec();
+        let layout_inside = v.layout().visual_lines().to_vec();
 
         // Fresh view with cursor already inside must produce the same layout.
         let mut fresh = EditorDisplay::new();
         update_view(&mut fresh, &lines, (0, 8), rect(5), 1, None);
-        let layout_fresh = fresh.layout.visual_lines().to_vec();
+        let layout_fresh = fresh.layout().visual_lines().to_vec();
         assert_eq!(
             layout_inside, layout_fresh,
             "post-move layout must match a fresh full-recompute"
@@ -4063,7 +3984,7 @@ pub(crate) mod tests {
             "large-buffer full layout rebuild must signal pending async wrap"
         );
         assert_eq!(
-            v.layout.row_count(),
+            v.layout().row_count(),
             lines.len(),
             "stub row count must match input"
         );
@@ -4072,10 +3993,10 @@ pub(crate) mod tests {
             Layout::compute(&v.text_snapshot, 40, Metrics::default(), &hints).visual_line_count()
         };
         assert!(
-            v.layout.visual_line_count() < real_visual_lines,
+            v.layout().visual_line_count() < real_visual_lines,
             "the installed stub must not have wrapped these long rows yet \
              (stub: {}, real: {})",
-            v.layout.visual_line_count(),
+            v.layout().visual_line_count(),
             real_visual_lines
         );
 
@@ -4092,9 +4013,9 @@ pub(crate) mod tests {
         let real = Layout::compute(&job.text, job.width, Metrics::default(), &hints);
         let real_count = real.visual_line_count();
         v.install_full_layout(job.generation, real);
-        assert!(v.layout_pending.is_none(), "pending cleared on install");
+        assert!(v.looks.pending().is_none(), "pending cleared on install");
         assert_eq!(
-            v.layout.visual_line_count(),
+            v.layout().visual_line_count(),
             real_count,
             "post-install layout must equal a fresh compute"
         );
@@ -4131,7 +4052,7 @@ pub(crate) mod tests {
         let mut lines = make_long_lines(1500);
         update_view(&mut v, &lines, (750, 0), rect(40), 1, None);
         assert!(
-            v.layout_pending.is_some(),
+            v.looks.pending().is_some(),
             "first layout defers on a large buffer"
         );
         assert_eq!(v.take_pending_full_layout().map(|j| j.generation), Some(1));
@@ -4140,7 +4061,7 @@ pub(crate) mod tests {
         lines[0].push('x');
         update_view(&mut v, &lines, (0, lines[0].len()), rect(40), 2, None);
         assert!(
-            v.layout_pending.is_some(),
+            v.looks.pending().is_some(),
             "still pending — a content-changing edit must not silently keep the stale stub"
         );
         assert_eq!(
@@ -4153,7 +4074,7 @@ pub(crate) mod tests {
         let stale = Layout::compute(&text_of(&lines), 40, Metrics::default(), &[]);
         v.install_full_layout(1, stale);
         assert!(
-            v.layout_pending.is_some(),
+            v.looks.pending().is_some(),
             "stale-generation install must be a no-op"
         );
 
@@ -4162,7 +4083,7 @@ pub(crate) mod tests {
         let real = Layout::compute(&v.text_snapshot, 40, Metrics::default(), &hints);
         v.install_full_layout(2, real);
         assert!(
-            v.layout_pending.is_none(),
+            v.looks.pending().is_none(),
             "pending cleared on matching-generation install"
         );
     }
@@ -4194,7 +4115,7 @@ pub(crate) mod tests {
         let stale_width_layout = Layout::compute(&job.text, job.width, Metrics::default(), &hints);
         v.install_full_layout(job.generation, stale_width_layout);
         assert!(
-            v.layout_pending.is_some(),
+            v.looks.pending().is_some(),
             "width-mismatched install must be rejected even though the generation matches"
         );
     }
@@ -4500,7 +4421,7 @@ pub(crate) mod tests {
             .map(|i| format!("paragraph {i} with some text that may wrap depending on width"))
             .collect();
         update_view(&mut v, &lines, (100, 0), rect(40), 1, None);
-        let baseline_visual_lines = v.layout.visual_lines().to_vec();
+        let baseline_visual_lines = v.layout().visual_lines().to_vec();
 
         // Edit a paragraph mid-buffer (no line count change).
         let mut edited = lines.clone();
@@ -4512,7 +4433,7 @@ pub(crate) mod tests {
         let fresh_hints = row_hints(v.rendered_cache_for_testing(), &[], &[], None, &[]);
         let fresh_layout = Layout::compute(&fresh_text, 40, Metrics::default(), &fresh_hints);
 
-        let actual = v.layout.visual_lines();
+        let actual = v.layout().visual_lines();
         let fresh = fresh_layout.visual_lines();
         assert_eq!(actual.len(), fresh.len(), "visual_lines count diverges");
         for (i, (a, f)) in actual.iter().zip(fresh.iter()).enumerate() {
@@ -4525,7 +4446,7 @@ pub(crate) mod tests {
             .filter(|vl| vl.logical_row == 50)
             .count();
         let row_50_after = v
-            .layout
+            .layout()
             .visual_lines()
             .iter()
             .filter(|vl| vl.logical_row == 50)
@@ -4595,7 +4516,7 @@ pub(crate) mod tests {
 
     /// The visual lines of `row`.
     fn lines_of(v: &EditorDisplay, row: usize) -> usize {
-        v.layout
+        v.layout()
             .visual_lines()
             .iter()
             .filter(|l| l.logical_row == row)
@@ -4735,7 +4656,7 @@ pub(crate) mod tests {
     /// The screen row that draws the first visual line of `row`.
     fn screen_row_of(v: &EditorDisplay, row: usize) -> usize {
         let vrow = v
-            .layout
+            .layout()
             .visual_lines()
             .iter()
             .position(|l| l.logical_row == row)
@@ -5990,6 +5911,30 @@ mod frontmatter_fold_tests {
 
 /// Pad lines a frontend reserves under rows (inline images), and the TUI's
 /// promise that it never gets any.
+/// The view keeps its text when a row above it changes (ADR 0078,
+/// amendment of 2026-12-09).
+#[cfg(test)]
+mod view_keep_tests {
+    use super::tests::{frame_row_text, update_view};
+    use super::*;
+
+    #[test]
+    fn a_detached_view_keeps_its_text_when_a_row_above_it_changes() {
+        let mut lines: Vec<String> = (0..60).map(|i| format!("row {i}")).collect();
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (30, 0), (20, 10), 1, None);
+        // Scroll so that the cursor row sits inside the view, not at an edge.
+        v.scroll_by(3);
+        let first = |v: &EditorDisplay| frame_row_text(&v.frame(20, true).rows[0]);
+        let shown = first(&v);
+        // A replace changes a row far above the view: it now wraps.
+        lines[2] = "a replaced row that wraps over three lines".into();
+        v.note_damage(2..3, 0);
+        update_view(&mut v, &lines, (30, 0), (20, 10), 2, None);
+        assert_eq!(first(&v), shown, "the view shows the same text");
+    }
+}
+
 #[cfg(test)]
 mod image_reserve_tests {
     use super::oracle::assert_layout_fresh;
@@ -6009,7 +5954,7 @@ mod image_reserve_tests {
 
     /// `(logical row, pad)` of every visual line.
     fn shape(v: &EditorDisplay) -> Vec<(usize, bool)> {
-        v.layout
+        v.layout()
             .visual_lines()
             .iter()
             .map(|l| (l.logical_row, l.pad))
@@ -6181,7 +6126,7 @@ mod image_reserve_tests {
         let real = Layout::compute(&job.text, job.width, Metrics::default(), &hints);
         v.install_full_layout(job.generation, real);
         let pads = |row: usize| {
-            v.layout
+            v.layout()
                 .visual_lines()
                 .iter()
                 .filter(|l| l.pad && l.logical_row == row)
@@ -6212,7 +6157,7 @@ mod image_reserve_tests {
         assert_eq!(v.cursor_vrow, 2);
         v.set_image_reserves(vec![(1, 3)]);
         assert_eq!(v.cursor_vrow, 5, "row 2's visual line, after the pads");
-        assert!(!v.layout.visual_lines()[v.cursor_vrow].pad);
+        assert!(!v.layout().visual_lines()[v.cursor_vrow].pad);
         assert_eq!(v.frame(40, true).cursor, Some((3, 5)));
     }
 
@@ -6345,7 +6290,7 @@ mod image_reserve_tests {
             ]);
             let frame = v.frame(40, true);
             let pads: Vec<usize> = (0..frame.rows.len())
-                .filter(|&r| v.layout.visual_lines()[r].pad)
+                .filter(|&r| v.layout().visual_lines()[r].pad)
                 .collect();
             assert_eq!(pads, [2, 3, 4], "{src:?}");
             assert!(!frame.rows[1].runs.is_empty(), "the embed row draws");
@@ -6426,7 +6371,7 @@ mod image_reserve_tests {
         // A 10-line pane at the top: only `a`.
         assert_eq!(spots(&v).iter().map(|s| s.row).collect::<Vec<_>>(), [2]);
         // Scrolled three lines: `a` starts above the pane, still in view.
-        v.viewport.scroll_by(&v.layout, 3);
+        v.viewport.scroll_by(v.looks.layout(), 3);
         assert_eq!(
             spots(&v),
             [ImageSpot {
@@ -6437,7 +6382,7 @@ mod image_reserve_tests {
             }]
         );
         // Scrolled past it: nothing.
-        v.viewport.scroll_by(&v.layout, 2);
+        v.viewport.scroll_by(v.looks.layout(), 2);
         assert_eq!(spots(&v), []);
     }
 

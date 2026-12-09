@@ -12,10 +12,39 @@
 use std::ops::Range;
 
 use crate::logic::editor::markdown::{ParsedBuffer, blockquote_gutter_width, reveal};
-use crate::ropetext::{RowHints, Text};
+use crate::ropetext::{Column, Layout, Metrics, RowHints, Text, Viewport};
 
-/// The looks of every row, in the numbering of the current text.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// A note of this many rows or more parses and lays out in the background:
+/// a full change installs a placeholder parse, or a `Layout::unwrapped`
+/// stub and a [`PendingLayout`], instead of blocking the typing thread.
+/// Below it, a full parse is fast enough (under 2 ms for 1000 paragraph
+/// rows, per the bench) that blocking beats one frame of unstyled text.
+pub(super) const LARGE_BUFFER_THRESHOLD: usize = 1000;
+
+/// A `Layout::unwrapped` stub awaiting a background `Layout::compute`, the
+/// layout-side twin of `ParseState::Placeholder`. `generation` is the
+/// `content_revision` the stub was installed for; `spawned` flips true once
+/// the job was handed out, so it is claimed exactly once per stub.
+#[derive(Debug, Clone)]
+pub(super) struct PendingLayout {
+    pub generation: u64,
+    pub spawned: bool,
+    /// The rows of the table revealed when the job was handed out: the
+    /// job laid that table out with the hints of that moment.
+    pub revealed: Option<Range<usize>>,
+}
+
+/// What the apply step keeps in step with the layout: the viewport stays
+/// on the same text, and the cursor's visual row is found again.
+pub(super) struct ViewKeep<'a> {
+    pub viewport: &'a mut Viewport,
+    pub cursor_vrow: &'a mut usize,
+    pub cursor: (usize, usize),
+}
+
+/// The looks of every row, in the numbering of the current text, and the
+/// layout made from them.
+#[derive(Debug, Clone)]
 pub(super) struct RowLooks {
     /// The visible cells of each row: `false` where the markup hides a
     /// character.
@@ -35,6 +64,25 @@ pub(super) struct RowLooks {
     /// Per row: the row draws as a table grid, so it lays out as one
     /// visual line.
     no_wrap: Vec<bool>,
+    /// The display's layout. Only [`Self::apply`] lays it out.
+    layout: Layout,
+    /// Set while a stub waits for a background layout.
+    pending: Option<PendingLayout>,
+}
+
+impl Default for RowLooks {
+    fn default() -> Self {
+        Self {
+            masks: Vec::new(),
+            insets: Vec::new(),
+            reserves: Vec::new(),
+            image_lines: Vec::new(),
+            hidden: None,
+            no_wrap: Vec::new(),
+            layout: Layout::compute(&Text::new(), 0, Metrics::default(), &[]),
+            pending: None,
+        }
+    }
 }
 
 /// What the look of a row is computed from. The store reads these and owns
@@ -138,6 +186,30 @@ fn renumber<T: Clone>(list: &mut Vec<T>, rows: &Range<usize>, delta: isize, fill
     true
 }
 
+/// `range`, an old range of rows, in the new numbering after an edit of
+/// `edit` (new numbering) with `delta` more rows. A row before the edit
+/// keeps its number, and a row after it moves by `delta`. An end that falls
+/// inside the edit takes the end of the edit, so the range keeps every row
+/// it may cover.
+fn renumber_range(range: Range<usize>, edit: &Range<usize>, delta: isize) -> Range<usize> {
+    let old_end = edit.end.saturating_add_signed(-delta);
+    let start = if range.start < edit.start {
+        range.start
+    } else if range.start >= old_end {
+        range.start.saturating_add_signed(delta)
+    } else {
+        edit.start
+    };
+    let end = if range.end <= edit.start {
+        range.end
+    } else if range.end >= old_end {
+        range.end.saturating_add_signed(delta)
+    } else {
+        edit.end
+    };
+    start..end.max(start)
+}
+
 impl RowLooks {
     pub(super) fn masks(&self) -> &[Vec<bool>] {
         &self.masks
@@ -161,6 +233,120 @@ impl RowLooks {
 
     pub(super) fn no_wrap(&self) -> &[bool] {
         &self.no_wrap
+    }
+
+    pub(super) fn layout(&self) -> &Layout {
+        &self.layout
+    }
+
+    pub(super) fn pending(&self) -> Option<&PendingLayout> {
+        self.pending.as_ref()
+    }
+
+    // Task 5 replaces these two with the snapshot and the install compare.
+    pub(super) fn pending_mut(&mut self) -> Option<&mut PendingLayout> {
+        self.pending.as_mut()
+    }
+
+    /// Put a background layout in place of the stub, and return the record
+    /// of the stub.
+    pub(super) fn install_layout(&mut self, layout: Layout) -> Option<PendingLayout> {
+        self.layout = layout;
+        self.pending.take()
+    }
+
+    /// Put `layout` in place. Tests only.
+    #[cfg(test)]
+    pub(super) fn set_layout_for_testing(&mut self, layout: Layout) {
+        self.layout = layout;
+    }
+
+    /// The rows whose laid pad lines differ from their reserve: a hidden
+    /// row lays out no pads, whatever it reserves.
+    pub(super) fn rows_with_stale_pads(&self) -> Vec<usize> {
+        if self.reserves.is_empty() {
+            return Vec::new();
+        }
+        let rows = self.layout.row_count();
+        let mut laid = vec![0; rows];
+        for line in self.layout.visual_lines().iter().filter(|l| l.pad) {
+            if let Some(count) = laid.get_mut(line.logical_row) {
+                *count += 1;
+            }
+        }
+        let wanted = |row: usize| {
+            let hidden = self.hidden.as_ref().is_some_and(|h| h.contains(&row));
+            if hidden {
+                0
+            } else {
+                self.reserves.get(row).copied().unwrap_or(0)
+            }
+        };
+        (0..rows).filter(|&row| laid[row] != wanted(row)).collect()
+    }
+
+    /// Lay out what `report` names: the only code that writes the layout.
+    ///
+    /// - `All`: the whole note, or a stub and a [`PendingLayout`] on a note
+    ///   of [`LARGE_BUFFER_THRESHOLD`] rows or more.
+    /// - `Runs`: each run alone, in the given order: the edit run first,
+    ///   with the change in the line count. A run above the viewport keeps
+    ///   the viewport on the same text.
+    ///
+    /// Then the cursor's visual row is found again.
+    pub(super) fn apply(
+        &mut self,
+        text: &Text,
+        report: &LookReport,
+        width: u16,
+        generation: u64,
+        keep: ViewKeep<'_>,
+    ) {
+        let hints = super::row_hints(
+            &self.masks,
+            &self.insets,
+            &self.reserves,
+            self.hidden.as_ref(),
+            &self.no_wrap,
+        );
+        match report {
+            LookReport::Same => {}
+            LookReport::All => {
+                if text.line_count() >= LARGE_BUFFER_THRESHOLD {
+                    self.layout = Layout::unwrapped(text);
+                    self.pending = Some(PendingLayout {
+                        generation,
+                        spawned: false,
+                        revealed: None,
+                    });
+                } else {
+                    self.layout = Layout::compute(text, width as usize, Metrics::default(), &hints);
+                    self.pending = None;
+                }
+            }
+            LookReport::Runs(runs) => {
+                for run in runs {
+                    // The row after the run, in the layout's numbering.
+                    let after = run.rows.end.saturating_add_signed(-run.delta);
+                    let below = self.layout.row_start(after);
+                    let before = self.layout.visual_line_count();
+                    self.layout
+                        .relayout_rows(text, &hints, run.rows.clone(), run.delta);
+                    let grown = self.layout.visual_line_count() as isize - before as isize;
+                    if grown != 0 && below.is_some_and(|start| keep.viewport.top() >= start) {
+                        keep.viewport.scroll_by(&self.layout, grown);
+                    }
+                }
+            }
+        }
+        // The text is not always the buffer's: a replace preview's rows
+        // can leave the cursor past the end of its row. Then the visual
+        // row stays as it was, and the viewport with it.
+        let (row, col) = keep.cursor;
+        *keep.cursor_vrow = text
+            .position(row, Column::new(col))
+            .map(|at| self.layout.visual_row_of(at))
+            .unwrap_or(*keep.cursor_vrow);
     }
 
     /// Set the reserves without image lines. Tests only.
@@ -316,9 +502,7 @@ impl RowLooks {
                 self.rebuild(inputs);
                 return LookReport::All;
             }
-            renumbered_hidden = old_hidden
-                .clone()
-                .map(|h| crate::logic::editor::rope_buffer::shift_rows(h, edit.start, *delta));
+            renumbered_hidden = old_hidden.clone().map(|h| renumber_range(h, edit, *delta));
         } else if self.masks.len() != rows {
             self.rebuild(inputs);
             return LookReport::All;
@@ -415,7 +599,7 @@ mod tests {
     use super::*;
     use crate::logic::editor::markdown::ParsedBuffer;
     use crate::logic::editor::parse_incremental::fence_ranges_from_kinds;
-    use crate::ropetext::Text;
+    use crate::ropetext::{Metrics, Text};
 
     /// The parse of a note, as the display holds it.
     struct Note {
@@ -686,5 +870,163 @@ mod tests {
             "{runs:?}"
         );
         assert!(!looks.no_wrap()[2]);
+    }
+
+    /// A store filled from `note` and laid out at `width`, with a viewport
+    /// of `height` lines.
+    fn laid(note: &Note, cursor: (usize, usize), width: u16) -> (RowLooks, Viewport, usize) {
+        let mut looks = filled(note, cursor);
+        let mut viewport = Viewport::new(10);
+        let mut vrow = 0;
+        looks.apply(
+            &note.text,
+            &LookReport::All,
+            width,
+            1,
+            ViewKeep {
+                viewport: &mut viewport,
+                cursor_vrow: &mut vrow,
+                cursor,
+            },
+        );
+        (looks, viewport, vrow)
+    }
+
+    fn lines_of(layout: &Layout, row: usize) -> Vec<crate::ropetext::VisualLine> {
+        layout
+            .visual_lines()
+            .iter()
+            .filter(|l| l.logical_row == row)
+            .cloned()
+            .collect()
+    }
+
+    fn apply(
+        looks: &mut RowLooks,
+        note: &Note,
+        report: &LookReport,
+        viewport: &mut Viewport,
+        vrow: &mut usize,
+        cursor: (usize, usize),
+    ) {
+        looks.apply(
+            &note.text,
+            report,
+            10,
+            2,
+            ViewKeep {
+                viewport,
+                cursor_vrow: vrow,
+                cursor,
+            },
+        );
+    }
+
+    #[test]
+    fn apply_lays_out_each_run_alone() {
+        let mut lines = rows(30);
+        lines[2] = "a [link](https://example.com/a) here".into();
+        lines[25] = "b [link](https://example.com/b) here".into();
+        let n = note(&strs(&lines));
+        let (mut looks, mut viewport, mut vrow) = laid(&n, (2, 4), 10);
+        let between = lines_of(looks.layout(), 10);
+        let mut candidates = Candidates::default();
+        candidates.row(2);
+        candidates.row(25);
+        let report = looks.refresh(&inputs(&n, None, (25, 4)), candidates);
+        assert_eq!(runs(report.clone()).len(), 2);
+        apply(&mut looks, &n, &report, &mut viewport, &mut vrow, (25, 4));
+        assert_eq!(lines_of(looks.layout(), 10), between);
+        let fresh = Layout::compute(&n.text, 10, Metrics::default(), &looks.hints());
+        assert_eq!(looks.layout().visual_lines(), fresh.visual_lines());
+    }
+
+    #[test]
+    fn apply_takes_the_edit_run_first() {
+        let mut before = rows(12);
+        before[2] = "a [link](https://example.com/a) here".into();
+        before[3] = "b [link](https://example.com/b) here".into();
+        let (mut looks, mut viewport, mut vrow) = laid(&note(&strs(&before)), (2, 4), 10);
+        let mut after = before.clone();
+        after.insert(8, "a new row that wraps".into());
+        let n = note(&strs(&after));
+        let mut candidates = Candidates::edit(8..9, 1);
+        candidates.row(2);
+        candidates.row(3);
+        let report = looks.refresh(&inputs(&n, None, (3, 4)), candidates);
+        apply(&mut looks, &n, &report, &mut viewport, &mut vrow, (3, 4));
+        let fresh = Layout::compute(&n.text, 10, Metrics::default(), &looks.hints());
+        assert_eq!(looks.layout().visual_lines(), fresh.visual_lines());
+    }
+
+    #[test]
+    fn apply_keeps_the_viewport_on_the_same_text() {
+        let before = rows(30);
+        let (mut looks, mut viewport, mut vrow) = laid(&note(&strs(&before)), (25, 0), 20);
+        let top_row = |looks: &RowLooks, viewport: &Viewport| {
+            looks.layout().visual_lines()[viewport.top()].logical_row
+        };
+        viewport.scroll_by(looks.layout(), 20);
+        let shown = top_row(&looks, &viewport);
+        let top = viewport.top();
+        let mut after = before.clone();
+        after[3] = "a row long enough to wrap twice".into();
+        let n = note(&strs(&after));
+        let report = looks.refresh(&inputs(&n, None, (25, 0)), Candidates::edit(3..4, 0));
+        looks.apply(
+            &n.text,
+            &report,
+            20,
+            2,
+            ViewKeep {
+                viewport: &mut viewport,
+                cursor_vrow: &mut vrow,
+                cursor: (25, 0),
+            },
+        );
+        assert_eq!(viewport.top(), top + 1, "the row grew by one line");
+        assert_eq!(top_row(&looks, &viewport), shown);
+    }
+
+    #[test]
+    fn apply_finds_the_cursor_visual_row_again() {
+        let before = rows(10);
+        let (mut looks, mut viewport, mut vrow) = laid(&note(&strs(&before)), (8, 0), 20);
+        assert_eq!(vrow, 8);
+        let mut after = before.clone();
+        after[3] = "a row long enough to wrap twice".into();
+        let n = note(&strs(&after));
+        let report = looks.refresh(&inputs(&n, None, (8, 0)), Candidates::edit(3..4, 0));
+        looks.apply(
+            &n.text,
+            &report,
+            20,
+            2,
+            ViewKeep {
+                viewport: &mut viewport,
+                cursor_vrow: &mut vrow,
+                cursor: (8, 0),
+            },
+        );
+        assert_eq!(vrow, 9);
+    }
+
+    #[test]
+    fn apply_on_all_lays_out_a_stub_on_a_large_note() {
+        let lines = rows(LARGE_BUFFER_THRESHOLD + 5);
+        let n = note(&strs(&lines));
+        let (looks, _, _) = laid(&n, (0, 0), 5);
+        assert_eq!(looks.layout().visual_line_count(), lines.len());
+        assert!(looks.pending().is_some(), "a background layout is due");
+    }
+
+    #[test]
+    fn a_hidden_range_that_ends_at_the_edit_keeps_its_last_row() {
+        // The block's rows 1 to 4 stay where they are when row 6 goes.
+        assert_eq!(renumber_range(1..5, &(5..7), -1), 1..5);
+        // A range after the edit moves with it.
+        assert_eq!(renumber_range(9..12, &(5..7), -1), 8..11);
+        // An end inside the edit takes the end of the edit.
+        assert_eq!(renumber_range(1..6, &(5..7), -1), 1..7);
     }
 }
