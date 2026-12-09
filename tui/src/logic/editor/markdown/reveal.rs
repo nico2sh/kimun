@@ -5,7 +5,7 @@
 //! what each char draws as for the renderer too. See ADR-0049 and ADR 0076.
 
 use super::cell_plan::RowPlan;
-use super::{ParsedLine, VisualSlice};
+use super::{RowFacts, VisualSlice};
 
 /// Rendered screen column for `cursor_col`, treating that same column as
 /// the caret — so the markdown element it lands in counts as revealed.
@@ -18,7 +18,7 @@ use super::{ParsedLine, VisualSlice};
 /// right of the text it belongs to.
 pub fn rendered_cursor_col_with(
     logical_line: &str,
-    parsed: &ParsedLine,
+    facts: RowFacts<'_>,
     visual_start_col: usize,
     cursor_col: usize,
     is_first_visual_line: bool,
@@ -26,7 +26,7 @@ pub fn rendered_cursor_col_with(
 ) -> usize {
     rendered_col_with_reveal(
         logical_line,
-        parsed,
+        facts,
         VisualSlice {
             start_col: visual_start_col,
             is_first: is_first_visual_line,
@@ -46,12 +46,12 @@ pub fn rendered_cursor_col_with(
 /// would disagree with what was actually drawn.
 pub fn rendered_col_with_reveal(
     logical_line: &str,
-    parsed: &ParsedLine,
+    facts: RowFacts<'_>,
     slice: VisualSlice,
     cursor_col: usize,
     reveal_col: Option<usize>,
 ) -> usize {
-    RowPlan::new(logical_line, parsed, reveal_col, slice.force_raw)
+    RowPlan::new(logical_line, facts, reveal_col, slice.force_raw)
         .cell_of(slice.start_col, cursor_col)
 }
 
@@ -59,11 +59,11 @@ pub fn rendered_col_with_reveal(
 /// decides (ADR 0076).
 pub fn visible_positions_with(
     logical_line: &str,
-    parsed: &ParsedLine,
+    facts: RowFacts<'_>,
     cursor_col: Option<usize>,
     force_raw: bool,
 ) -> Vec<bool> {
-    RowPlan::new(logical_line, parsed, cursor_col, force_raw).visible()
+    RowPlan::new(logical_line, facts, cursor_col, force_raw).visible()
 }
 
 /// Whether the caret's own row reveals in full rather than element-wise.
@@ -81,14 +81,14 @@ pub fn visible_positions_with(
 /// could never be stated as a hint. The cell plan decides (ADR 0076).
 pub(crate) fn row_reveals_whole(
     logical_line: &str,
-    parsed: &ParsedLine,
+    facts: RowFacts<'_>,
     cursor_col: Option<usize>,
     force_raw: bool,
 ) -> bool {
     // Only the caret's row can reveal in full. The display asks for every
     // row it marks, so a row without the caret skips the plan's row facts.
     cursor_col.is_some()
-        && RowPlan::new(logical_line, parsed, cursor_col, force_raw).reveals_whole_row()
+        && RowPlan::new(logical_line, facts, cursor_col, force_raw).reveals_whole_row()
 }
 
 /// Logical column for the cell at `rendered_col`, inverse of
@@ -102,11 +102,11 @@ pub(crate) fn row_reveals_whole(
 /// revealed sigil out by the width of what was wrongly skipped.
 pub fn rendered_col_to_logical_with(
     logical_line: &str,
-    parsed: &ParsedLine,
+    facts: RowFacts<'_>,
     slice: VisualSlice,
     rendered_col: usize,
     reveal_col: Option<usize>,
 ) -> usize {
-    RowPlan::new(logical_line, parsed, reveal_col, slice.force_raw)
+    RowPlan::new(logical_line, facts, reveal_col, slice.force_raw)
         .col_at(slice.start_col, rendered_col)
 }

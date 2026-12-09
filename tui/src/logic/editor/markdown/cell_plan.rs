@@ -10,7 +10,7 @@
 
 use super::runs::LIST_BULLET;
 use super::table::{Align, TableGrid, TableRow, TableRowRole};
-use super::{ImagePlaceholder, ParsedLine, cluster_width_at};
+use super::{ImagePlaceholder, RowFacts, cluster_width_at};
 use unicode_segmentation::{Graphemes, UnicodeSegmentation};
 
 /// How a row draws as a whole.
@@ -86,7 +86,7 @@ pub(crate) struct Placed<'a> {
 /// The cell plan of one row with its caret.
 pub(crate) struct RowPlan<'a> {
     line: &'a str,
-    parsed: &'a ParsedLine,
+    facts: RowFacts<'a>,
     caret: Option<usize>,
     kind: RowKind,
     draws: DrawRule,
@@ -269,31 +269,33 @@ impl<'a> RowPlan<'a> {
     /// (`None` when the caret is on another row).
     pub(crate) fn new(
         line: &'a str,
-        parsed: &'a ParsedLine,
+        facts: RowFacts<'a>,
         caret: Option<usize>,
         force_raw: bool,
     ) -> Self {
-        Self::new_inner(line, parsed, caret, force_raw, Stamp::Read)
+        Self::new_inner(line, facts, caret, force_raw, Stamp::Read)
     }
 
     /// The plan of `line` with the caret off it and no grid: the row as a
     /// raw table row draws. The display measures the cells of a table on
     /// it with [`Self::cell_text_width`], one flat plan per row.
-    pub(crate) fn flat(line: &'a str, parsed: &'a ParsedLine) -> Self {
-        Self::new_inner(line, parsed, None, false, Stamp::Ignore)
+    pub(crate) fn flat(line: &'a str, facts: RowFacts<'a>) -> Self {
+        Self::new_inner(line, facts, None, false, Stamp::Ignore)
     }
 
     /// [`Self::new`], with the grid stamp read or ignored.
     fn new_inner(
         line: &'a str,
-        parsed: &'a ParsedLine,
+        facts: RowFacts<'a>,
         caret: Option<usize>,
         force_raw: bool,
         stamp: Stamp,
     ) -> Self {
+        let parsed = facts.parsed;
         let table = parsed.table_row();
-        let stamp = parsed
-            .table_grid()
+        let stamp = facts
+            .stamps
+            .grid()
             .filter(|_| stamp == Stamp::Read && !force_raw && table.is_some_and(|t| !t.nested));
         // A grid row ignores the caret: the display reveals the whole table
         // instead, so a caret on a grid row only happens during a drag.
@@ -313,7 +315,7 @@ impl<'a> RowPlan<'a> {
         };
         let mut plan = RowPlan {
             line,
-            parsed,
+            facts,
             caret,
             kind,
             draws: DrawRule {
@@ -338,21 +340,21 @@ impl<'a> RowPlan<'a> {
                     .unwrap_or(0)
                 },
             },
-            stamped: !parsed.footnote_numbers().is_empty(),
+            stamped: !facts.stamps.footnotes().is_empty(),
             list_sigil_end: parsed.list_sigil_end(),
             reveals_whole: false,
             table,
             grid: None,
         };
         if let (Some(table), Some(stamp)) = (table, stamp) {
-            plan.grid = Some(GridPlan::new(&Self::flat(line, parsed), table, stamp));
+            plan.grid = Some(GridPlan::new(&Self::flat(line, facts), table, stamp));
         }
         // A row the caret is on must never be invisible: when no char of it
         // draws, the whole row reveals instead.
         plan.reveals_whole = kind == RowKind::Markdown
             && caret.is_some()
             && !line.is_empty()
-            && (0..line.chars().count()).all(|pos| !plan.draws.char_draws(parsed, pos));
+            && (0..line.chars().count()).all(|pos| !plan.draws.char_draws(facts, pos));
         plan
     }
 
@@ -387,7 +389,7 @@ impl<'a> RowPlan<'a> {
     /// The blockquote depth when the row draws the `│` gutter: the caret is off the row.
     pub(crate) fn gutter_depth(&self) -> Option<u8> {
         if self.caret.is_none() {
-            self.parsed.blockquote_depth()
+            self.facts.parsed.blockquote_depth()
         } else {
             None
         }
@@ -397,12 +399,12 @@ impl<'a> RowPlan<'a> {
     pub(crate) fn visible(&self) -> Vec<bool> {
         let total = self.line.chars().count();
         if let Some(grid) = &self.grid {
-            let (rule, parsed) = (self.draws, self.parsed);
+            let (rule, facts) = (self.draws, self.facts);
             return (0..total)
                 .map(|pos| match grid.chars[pos] {
                     GridChar::Hidden => false,
                     GridChar::Pipe(_) => true,
-                    GridChar::Text => rule.char_draws(parsed, pos),
+                    GridChar::Text => rule.char_draws(facts, pos),
                 })
                 .collect();
         }
@@ -411,8 +413,8 @@ impl<'a> RowPlan<'a> {
         }
         // A local copy of the rule keeps the loop tight: it runs for every
         // row on each keystroke.
-        let (rule, parsed) = (self.draws, self.parsed);
-        (0..total).map(|pos| rule.char_draws(parsed, pos)).collect()
+        let (rule, facts) = (self.draws, self.facts);
+        (0..total).map(|pos| rule.char_draws(facts, pos)).collect()
     }
 
     /// Every cluster and placeholder from `start_col` to the end of the row, in order.
@@ -566,12 +568,13 @@ impl<'a> RowPlan<'a> {
     /// or the quote, and on a row that reveals in full.
     fn placeholder_at(&self, pos: usize) -> Option<&'a ImagePlaceholder> {
         let img = self
+            .facts
             .parsed
             .image_placeholders
             .iter()
             .find(|p| p.start_char == pos)?;
         let source_draws = self.reveals_whole
-            || (img.start_char..img.end_char).any(|p| self.draws.char_draws(self.parsed, p));
+            || (img.start_char..img.end_char).any(|p| self.draws.char_draws(self.facts, p));
         (!source_draws).then_some(img)
     }
 
@@ -594,12 +597,12 @@ impl<'a> RowPlan<'a> {
             match grid_char {
                 GridChar::Hidden => StepKind::Hidden,
                 GridChar::Pipe(_) => StepKind::Drawn { revealed: false },
-                GridChar::Text if self.draws.char_draws(self.parsed, pos) => {
+                GridChar::Text if self.draws.char_draws(self.facts, pos) => {
                     StepKind::Drawn { revealed: false }
                 }
                 GridChar::Text => StepKind::Hidden,
             }
-        } else if self.reveals_whole || self.draws.char_draws(self.parsed, pos) {
+        } else if self.reveals_whole || self.draws.char_draws(self.facts, pos) {
             StepKind::Drawn {
                 revealed: self.reveals_whole || self.draws.in_expanded(pos),
             }
@@ -630,7 +633,8 @@ impl<'a> RowPlan<'a> {
             StepKind::Placeholder(img) => img.start_char,
             StepKind::Fill { snap, .. } => snap,
             StepKind::Drawn { revealed: false } if self.stamped => self
-                .parsed
+                .facts
+                .stamps
                 .stamp_start_at_slot(step.pos)
                 .unwrap_or(step.pos),
             _ => step.pos,
@@ -676,10 +680,11 @@ impl<'a> RowPlan<'a> {
             };
             return placed(Draw::Glyph(glyph), look);
         }
-        let parsed = self.parsed;
+        let facts = self.facts;
+        let parsed = facts.parsed;
         let mut look = Look {
             elem: parsed.elem_at(pos),
-            sigil: !revealed && self.draws.in_sigil(pos) && !parsed.shows_content(pos),
+            sigil: !revealed && self.draws.in_sigil(pos) && !facts.shows_content(pos),
             revealed,
             mods: parsed.modifiers_at(pos),
             header: false,
@@ -719,7 +724,7 @@ impl<'a> RowPlan<'a> {
         let draw = if bullet {
             Draw::Glyph(LIST_BULLET)
         } else if let Some(glyph) = (self.stamped && !revealed)
-            .then(|| parsed.glyph_at(pos))
+            .then(|| facts.stamps.glyph_at(pos))
             .flatten()
         {
             Draw::Glyph(glyph)
@@ -754,11 +759,11 @@ impl DrawRule {
 
     /// Whether the char at `pos` draws, before the whole-row reveal.
     #[inline(always)]
-    fn char_draws(self, parsed: &ParsedLine, pos: usize) -> bool {
-        parsed.shows_content(pos)
+    fn char_draws(self, facts: RowFacts<'_>, pos: usize) -> bool {
+        facts.shows_content(pos)
             || self.in_sigil(pos)
             || self.in_expanded(pos)
-            || !parsed.in_any_element(pos)
+            || !facts.parsed.in_any_element(pos)
     }
 }
 
@@ -866,7 +871,8 @@ mod tests {
     use super::*;
     use crate::logic::editor::markdown::runs::{Role, render_runs};
     use crate::logic::editor::markdown::{
-        ElementKind, VisualSlice, string_display_width, tab_width_at,
+        ElementKind, ParsedLine, StampedLine, ViewStamps, VisualSlice, string_display_width,
+        tab_width_at,
     };
     use proptest::prelude::*;
     use unicode_segmentation::UnicodeSegmentation;
@@ -888,24 +894,28 @@ mod tests {
         out
     }
 
-    fn stamped(line: &str, numbers: &[(usize, usize)]) -> ParsedLine {
-        let mut parsed = ParsedLine::parse(line);
-        parsed.set_footnote_numbers(line, numbers);
-        parsed
+    fn stamped(line: &str, numbers: &[(usize, usize)]) -> StampedLine {
+        StampedLine::with_numbers(line, numbers)
     }
 
     /// A parsed table with a grid of `widths` stamped on every row.
-    fn grid_buf(lines: &[&str], widths: &[usize]) -> (Vec<String>, Vec<ParsedLine>) {
+    fn grid_buf(lines: &[&str], widths: &[usize]) -> (Vec<String>, Vec<StampedLine>) {
         use crate::logic::editor::markdown::table::TableGrid;
         let owned: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
-        let mut buf = crate::logic::editor::markdown::ParsedBuffer::parse_lines(&owned);
-        for line in &mut buf.lines {
-            line.set_table_grid(Some(TableGrid {
-                widths: widths.into(),
-                offset: 0,
-            }));
-        }
-        (owned, buf.lines)
+        let buf = crate::logic::editor::markdown::ParsedBuffer::parse_lines(&owned);
+        let rows = buf
+            .lines
+            .into_iter()
+            .map(|parsed| {
+                let mut row = StampedLine::of(parsed);
+                row.stamps.set_grid(Some(TableGrid {
+                    widths: widths.into(),
+                    offset: 0,
+                }));
+                row
+            })
+            .collect();
+        (owned, rows)
     }
 
     /// The four walks agree on `plan`, a row with no wrap: the cells of the
@@ -946,11 +956,11 @@ mod tests {
         ];
         let (owned, parsed) = grid_buf(&lines, &[4, 4]);
         for (i, line) in owned.iter().enumerate() {
-            let plan = RowPlan::new(line, &parsed[i], None, false);
+            let plan = RowPlan::new(line, parsed[i].facts(), None, false);
             assert_eq!(plan.kind(), RowKind::Grid);
             walks_agree(&plan, line.chars().count()).unwrap();
             // Only the trimmed spaces and the delimiter cells hide.
-            let table = parsed[i].table_row().unwrap();
+            let table = parsed[i].parsed.table_row().unwrap();
             let expect: Vec<bool> = (0..line.chars().count())
                 .map(|pos| {
                     table.pipes.contains(&pos)
@@ -961,12 +971,12 @@ mod tests {
             assert_eq!(plan.visible(), expect, "row {i}");
         }
         // `| Ana | ed |`: the pipes and the cell text draw.
-        let plan = RowPlan::new(&owned[2], &parsed[2], None, false);
+        let plan = RowPlan::new(&owned[2], parsed[2].facts(), None, false);
         let (t, f) = (true, false);
         assert_eq!(plan.visible(), [t, f, t, t, t, f, t, f, t, t, f, t]);
         // A click on the pad before `Ana` lands on `A`, and one on the pad
         // after it lands on the column after `a`.
-        let plan = RowPlan::new(&owned[2], &parsed[2], None, false);
+        let plan = RowPlan::new(&owned[2], parsed[2].facts(), None, false);
         assert_eq!(plan.col_at(0, 1), 2);
         assert_eq!(plan.col_at(0, 5), 5);
         assert_eq!(plan.col_at(0, 6), 5);
@@ -976,14 +986,14 @@ mod tests {
     #[test]
     fn clicks_follow_the_offset() {
         let (owned, mut parsed) = grid_buf(&["| Name | Role |", "|------|:----:|"], &[4, 4]);
-        let unscrolled = RowPlan::new(&owned[0], &parsed[0], None, false);
+        let unscrolled = RowPlan::new(&owned[0], parsed[0].facts(), None, false);
         assert_eq!(unscrolled.grid_width(), Some(15));
         let (unscrolled_col, unscrolled_cell) = (unscrolled.col_at(0, 5), unscrolled.cell_of(0, 9));
-        parsed[0].set_table_grid(Some(TableGrid {
+        parsed[0].stamps.set_grid(Some(TableGrid {
             widths: [4, 4].into(),
             offset: 4,
         }));
-        let plan = RowPlan::new(&owned[0], &parsed[0], None, false);
+        let plan = RowPlan::new(&owned[0], parsed[0].facts(), None, false);
         // Window cell 1 is grid cell 5, where `e` of `Name` draws.
         assert_eq!(plan.col_at(0, 1), unscrolled_col);
         assert_eq!(plan.col_at(0, 1), 5);
@@ -993,7 +1003,7 @@ mod tests {
         assert_eq!(plan.grid_width(), Some(15));
         let row = ParsedLine::parse("plain text");
         assert_eq!(
-            RowPlan::new("plain text", &row, None, false).grid_width(),
+            RowPlan::new("plain text", RowFacts::unstamped(&row), None, false).grid_width(),
             None
         );
     }
@@ -1008,8 +1018,8 @@ mod tests {
         ];
         let (owned, parsed) = grid_buf(&rows, &[4, 4]);
         for (i, line) in owned.iter().enumerate() {
-            let plan = RowPlan::new(line, &parsed[i], None, false);
-            let grid = parsed[i].table_grid().unwrap();
+            let plan = RowPlan::new(line, parsed[i].facts(), None, false);
+            let grid = parsed[i].stamps.grid().unwrap();
             assert_eq!(
                 plan.grid_width(),
                 Some(super::super::table::grid_width(&grid.widths)),
@@ -1018,7 +1028,7 @@ mod tests {
         }
         let (owned, parsed) = grid_buf(&["a | bb", "--|--:", "cc | d | e"], &[2, 2, 1]);
         for (i, line) in owned.iter().enumerate() {
-            let plan = RowPlan::new(line, &parsed[i], None, false);
+            let plan = RowPlan::new(line, parsed[i].facts(), None, false);
             assert_eq!(plan.grid_width(), Some(15), "row {i}");
         }
     }
@@ -1030,9 +1040,9 @@ mod tests {
             &[4, 4],
         );
         for (i, line) in owned.iter().enumerate() {
-            let off = RowPlan::new(line, &parsed[i], None, false);
+            let off = RowPlan::new(line, parsed[i].facts(), None, false);
             for caret in 0..=line.chars().count() {
-                let on = RowPlan::new(line, &parsed[i], Some(caret), false);
+                let on = RowPlan::new(line, parsed[i].facts(), Some(caret), false);
                 assert_eq!(drawn(&on, 0), drawn(&off, 0), "row {i} caret {caret}");
             }
         }
@@ -1088,7 +1098,7 @@ mod tests {
     fn a_delimiter_row_is_never_a_rule() {
         let owned: Vec<String> = ["a | b", "---|---"].iter().map(|s| s.to_string()).collect();
         let buf = crate::logic::editor::markdown::ParsedBuffer::parse_lines(&owned);
-        let plan = RowPlan::new(&owned[1], &buf.lines[1], None, false);
+        let plan = RowPlan::new(&owned[1], RowFacts::unstamped(&buf.lines[1]), None, false);
         assert_eq!(plan.kind(), RowKind::Markdown);
         assert!(
             plan.placed(0)
@@ -1100,7 +1110,7 @@ mod tests {
     fn a_heading_hides_nothing_and_marks_its_sigil() {
         let line = "# Title";
         let parsed = ParsedLine::parse(line);
-        let plan = RowPlan::new(line, &parsed, None, false);
+        let plan = RowPlan::new(line, RowFacts::unstamped(&parsed), None, false);
         assert_eq!(drawn(&plan, 0), "# Title");
         let sigils: Vec<bool> = plan.placed(0).map(|p| p.look.sigil).collect();
         assert_eq!(sigils, [true, true, false, false, false, false, false]);
@@ -1111,7 +1121,7 @@ mod tests {
     fn bold_hides_its_stars_off_the_caret() {
         let line = "a **b** c";
         let parsed = ParsedLine::parse(line);
-        let plan = RowPlan::new(line, &parsed, None, false);
+        let plan = RowPlan::new(line, RowFacts::unstamped(&parsed), None, false);
         assert_eq!(drawn(&plan, 0), "a b c");
         assert_eq!(
             plan.visible(),
@@ -1123,7 +1133,7 @@ mod tests {
     fn the_caret_reveals_the_element_under_it() {
         let line = "a **b** c";
         let parsed = ParsedLine::parse(line);
-        let plan = RowPlan::new(line, &parsed, Some(4), false);
+        let plan = RowPlan::new(line, RowFacts::unstamped(&parsed), Some(4), false);
         assert_eq!(drawn(&plan, 0), "a **b** c");
         assert!(plan.visible().iter().all(|v| *v));
     }
@@ -1133,11 +1143,17 @@ mod tests {
         let line = "- item";
         let parsed = ParsedLine::parse(line);
         assert_eq!(
-            drawn(&RowPlan::new(line, &parsed, None, false), 0),
+            drawn(
+                &RowPlan::new(line, RowFacts::unstamped(&parsed), None, false),
+                0
+            ),
             "• item"
         );
         assert_eq!(
-            drawn(&RowPlan::new(line, &parsed, Some(0), false), 0),
+            drawn(
+                &RowPlan::new(line, RowFacts::unstamped(&parsed), Some(0), false),
+                0
+            ),
             "- item"
         );
     }
@@ -1146,10 +1162,10 @@ mod tests {
     fn a_blockquote_marker_hides_off_the_caret() {
         let line = "> q";
         let parsed = ParsedLine::parse(line);
-        let off = RowPlan::new(line, &parsed, None, false);
+        let off = RowPlan::new(line, RowFacts::unstamped(&parsed), None, false);
         assert_eq!(drawn(&off, 0), "q");
         assert_eq!(off.gutter_depth(), Some(1));
-        let on = RowPlan::new(line, &parsed, Some(2), false);
+        let on = RowPlan::new(line, RowFacts::unstamped(&parsed), Some(2), false);
         assert_eq!(drawn(&on, 0), "> q");
         assert_eq!(on.gutter_depth(), None);
     }
@@ -1158,7 +1174,7 @@ mod tests {
     fn an_image_draws_its_placeholder() {
         let line = "![a](u) x";
         let parsed = ParsedLine::parse(line);
-        let plan = RowPlan::new(line, &parsed, None, false);
+        let plan = RowPlan::new(line, RowFacts::unstamped(&parsed), None, false);
         let placed: Vec<Placed> = plan.placed(0).collect();
         let holders: Vec<&Placed> = placed
             .iter()
@@ -1175,7 +1191,7 @@ mod tests {
     fn a_stamped_marker_draws_its_digits_and_snaps_to_its_start() {
         let line = "a[^woz]b";
         let parsed = stamped(line, &[(1, 12)]);
-        let plan = RowPlan::new(line, &parsed, None, false);
+        let plan = RowPlan::new(line, parsed.facts(), None, false);
         assert_eq!(drawn(&plan, 0), "a¹²b");
         let snaps: Vec<usize> = plan
             .placed(0)
@@ -1189,7 +1205,7 @@ mod tests {
     fn a_row_revealed_in_full_draws_every_char() {
         let line = "[](u)";
         let parsed = ParsedLine::parse(line);
-        let plan = RowPlan::new(line, &parsed, Some(5), false);
+        let plan = RowPlan::new(line, RowFacts::unstamped(&parsed), Some(5), false);
         assert!(plan.reveals_whole_row());
         assert_eq!(drawn(&plan, 0), "[](u)");
         assert!(plan.visible().iter().all(|v| *v));
@@ -1199,7 +1215,7 @@ mod tests {
     fn a_rule_row_draws_every_char() {
         let line = "---";
         let parsed = ParsedLine::parse(line);
-        let plan = RowPlan::new(line, &parsed, None, false);
+        let plan = RowPlan::new(line, RowFacts::unstamped(&parsed), None, false);
         assert_eq!(plan.kind(), RowKind::Rule);
         assert_eq!(drawn(&plan, 0), "---");
     }
@@ -1208,7 +1224,7 @@ mod tests {
     fn a_raw_row_draws_every_char_and_expands_tabs() {
         let line = "a\tb";
         let parsed = ParsedLine::parse(line);
-        let plan = RowPlan::new(line, &parsed, None, true);
+        let plan = RowPlan::new(line, RowFacts::unstamped(&parsed), None, true);
         assert_eq!(plan.kind(), RowKind::Raw);
         let tab = plan.placed(0).find(|p| p.text == "\t").expect("a tab");
         let tab_width = crate::logic::editor::markdown::tab_width_at(1);
@@ -1222,7 +1238,7 @@ mod tests {
         // column 1: the space after `>` draws, so it takes a cell.
         let line = "> b";
         let parsed = ParsedLine::parse(line);
-        let plan = RowPlan::new(line, &parsed, Some(3), false);
+        let plan = RowPlan::new(line, RowFacts::unstamped(&parsed), Some(3), false);
         assert_eq!(drawn(&plan, 1), " b");
         let cells: Vec<usize> = (1..=3).map(|col| plan.cell_of(1, col)).collect();
         assert_eq!(cells, [0, 1, 2]);
@@ -1234,7 +1250,7 @@ mod tests {
     fn an_image_in_a_revealed_quote_draws_its_source_only() {
         let line = "> word![a](u)";
         let parsed = ParsedLine::parse(line);
-        let plan = RowPlan::new(line, &parsed, Some(0), false);
+        let plan = RowPlan::new(line, RowFacts::unstamped(&parsed), Some(0), false);
         assert_eq!(drawn(&plan, 0), "> word![a](u)");
         assert_eq!(plan.cell_of(0, 6), 6);
         assert_eq!(plan.col_at(0, 6), 6);
@@ -1244,9 +1260,9 @@ mod tests {
     fn an_image_in_a_revealed_heading_draws_its_source_only() {
         let line = "# ![a](u) x";
         let parsed = ParsedLine::parse(line);
-        let plan = RowPlan::new(line, &parsed, Some(0), false);
+        let plan = RowPlan::new(line, RowFacts::unstamped(&parsed), Some(0), false);
         assert_eq!(drawn(&plan, 0), "# ![a](u) x");
-        let off = RowPlan::new(line, &parsed, None, false);
+        let off = RowPlan::new(line, RowFacts::unstamped(&parsed), None, false);
         let holder = parsed.image_placeholders[0].placeholder.clone();
         assert_eq!(drawn(&off, 0), format!("# {holder} x"));
     }
@@ -1321,7 +1337,7 @@ mod tests {
     /// A case made concrete: the parsed and stamped row and its caret.
     struct Row {
         line: String,
-        parsed: ParsedLine,
+        row: StampedLine,
         caret: Option<usize>,
         force_raw: bool,
         len: usize,
@@ -1330,7 +1346,7 @@ mod tests {
     impl Row {
         fn of(case: &RowCase) -> Row {
             let line = case.line.clone();
-            let mut parsed = ParsedLine::parse(&line);
+            let parsed = ParsedLine::parse(&line);
             let numbers: Vec<(usize, usize)> = parsed
                 .elements
                 .iter()
@@ -1343,12 +1359,13 @@ mod tests {
                 .zip(case.numbers.iter().cycle())
                 .map(|(e, n)| (e.start_char, *n))
                 .collect();
-            parsed.set_footnote_numbers(&line, &numbers);
+            let mut row = StampedLine::of(parsed);
+            row.stamps.set_footnotes(&row.parsed, &line, &numbers);
             let len = line.chars().count();
             let caret = case.caret.map(|i| i.index(len + 1));
             Row {
                 line,
-                parsed,
+                row,
                 caret,
                 force_raw: case.force_raw,
                 len,
@@ -1356,7 +1373,7 @@ mod tests {
         }
 
         fn plan(&self) -> RowPlan<'_> {
-            RowPlan::new(&self.line, &self.parsed, self.caret, self.force_raw)
+            RowPlan::new(&self.line, self.row.facts(), self.caret, self.force_raw)
         }
 
         /// Every cluster boundary of the row, as a slice start.
@@ -1401,7 +1418,7 @@ mod tests {
         for start in row.starts() {
             let content = &line[row.byte_of(start)..];
             let slice = row.slice(start, start == 0);
-            let runs = render_runs(content, line, &row.parsed, slice, row.caret, 80);
+            let runs = render_runs(content, line, row.row.facts(), slice, row.caret, 80);
             let text: String = runs
                 .iter()
                 .filter(|r| r.role != Role::BlockquoteBar)
@@ -1507,7 +1524,8 @@ mod tests {
         #[test]
         fn the_walks_agree_on_generated_grid_rows(lines in table_case()) {
             let owned: Vec<String> = lines.clone();
-            let mut buf = crate::logic::editor::markdown::ParsedBuffer::parse_lines(&owned);
+            let buf = crate::logic::editor::markdown::ParsedBuffer::parse_lines(&owned);
+            let mut stamps = vec![ViewStamps::default(); buf.lines.len()];
             prop_assume!(buf.lines[0].table_row().is_some());
             // The widths a display measures: the widest drawn cell text of
             // each column over the header and the body rows.
@@ -1517,7 +1535,7 @@ mod tests {
                 if table.role == TableRowRole::Delimiter {
                     continue;
                 }
-                let plan = RowPlan::flat(line, &buf.lines[i]);
+                let plan = RowPlan::flat(line, RowFacts::unstamped(&buf.lines[i]));
                 for (col, cell) in table.cells.iter().enumerate() {
                     let w = plan.cell_text_width(cell.clone());
                     if widths.len() <= col {
@@ -1527,8 +1545,8 @@ mod tests {
                 }
             }
             let widths: std::sync::Arc<[usize]> = widths.into();
-            for line in &mut buf.lines {
-                line.set_table_grid(Some(crate::logic::editor::markdown::table::TableGrid {
+            for stamp in &mut stamps {
+                stamp.set_grid(Some(crate::logic::editor::markdown::table::TableGrid {
                     widths: widths.clone(),
                     offset: 0,
                 }));
@@ -1538,7 +1556,7 @@ mod tests {
                 if buf.lines[i].table_row().is_none() {
                     continue;
                 }
-                let plan = RowPlan::new(line, &buf.lines[i], None, false);
+                let plan = RowPlan::new(line, RowFacts { parsed: &buf.lines[i], stamps: &stamps[i] }, None, false);
                 walks_agree(&plan, line.chars().count())?;
                 width_of_rows.push(plan.cell_of(0, line.chars().count()));
             }
@@ -1549,17 +1567,17 @@ mod tests {
                     continue;
                 }
                 let unscrolled_walk: Vec<(usize, usize)> = {
-                    let plan = RowPlan::new(line, &buf.lines[i], None, false);
+                    let plan = RowPlan::new(line, RowFacts { parsed: &buf.lines[i], stamps: &stamps[i] }, None, false);
                     let n = line.chars().count();
                     (0..=n.max(width_of_rows[0]))
                         .map(|k| (plan.cell_of(0, k.min(n)), plan.col_at(0, k)))
                         .collect()
                 };
-                buf.lines[i].set_table_grid(Some(crate::logic::editor::markdown::table::TableGrid {
+                stamps[i].set_grid(Some(crate::logic::editor::markdown::table::TableGrid {
                     widths: widths.clone(),
                     offset,
                 }));
-                let plan = RowPlan::new(line, &buf.lines[i], None, false);
+                let plan = RowPlan::new(line, RowFacts { parsed: &buf.lines[i], stamps: &stamps[i] }, None, false);
                 let n = line.chars().count();
                 for (col, &(cell, _)) in unscrolled_walk.iter().enumerate().take(n + 1) {
                     prop_assert_eq!(plan.cell_of(0, col), cell.saturating_sub(offset));

@@ -11,7 +11,7 @@
 
 use std::ops::Range;
 
-use crate::logic::editor::markdown::{ParsedBuffer, blockquote_gutter_width, reveal};
+use crate::logic::editor::markdown::{ParsedBuffer, RowFacts, blockquote_gutter_width, reveal};
 use crate::ropetext::{Column, Layout, Metrics, RowHints, Text, Viewport};
 
 /// A note of this many rows or more parses and lays out in the background:
@@ -521,7 +521,12 @@ impl RowLooks {
                 let force_raw = inputs.fence_ranges.iter().any(|r| r.contains(&row))
                     || inputs.frontmatter.is_some_and(|block| block.contains(&row));
                 let cursor_col = (row == inputs.cursor.0).then_some(inputs.cursor.1);
-                reveal::visible_positions_with(&line, parsed, cursor_col, force_raw)
+                reveal::visible_positions_with(
+                    &line,
+                    RowFacts::of_line(parsed),
+                    cursor_col,
+                    force_raw,
+                )
             }
         };
         let inset = if row == inputs.cursor.0 {
@@ -544,7 +549,7 @@ impl RowLooks {
             inset,
             hidden: inputs.hidden.as_ref().is_some_and(|h| h.contains(&row)),
             reserve,
-            no_wrap: parsed.table_grid().is_some(),
+            no_wrap: parsed.stamps().grid().is_some(),
         }
     }
 

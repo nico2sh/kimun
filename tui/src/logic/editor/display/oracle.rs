@@ -201,7 +201,7 @@ pub(super) fn assert_fresh_view(v: &EditorDisplay, context: &str) {
             .buf()
             .lines
             .iter()
-            .map(|l| l.footnote_numbers().to_vec())
+            .map(|l| l.stamps().footnotes().to_vec())
             .collect()
     };
     first_diff("footnote_numbers", &stamps(v), &stamps(&fresh), context);
@@ -210,7 +210,7 @@ pub(super) fn assert_fresh_view(v: &EditorDisplay, context: &str) {
             .buf()
             .lines
             .iter()
-            .map(|l| l.table_grid().cloned())
+            .map(|l| l.stamps().grid().cloned())
             .collect()
     };
     first_diff("table_grid", &grids(v), &grids(&fresh), context);
@@ -384,7 +384,9 @@ mod tests {
     fn a_wrong_footnote_stamp_fails() {
         let (mut v, _) = settled();
         let line = &mut v.parse_state.buf_mut().lines[11];
-        line.set_footnote_numbers("a marker [^1] here", &[]);
+        let mut stamps = std::mem::take(line.stamps_mut());
+        stamps.set_footnotes(line, "a marker [^1] here", &[]);
+        *line.stamps_mut() = stamps;
         assert_fresh_view(&v, "broken");
     }
 
@@ -392,7 +394,9 @@ mod tests {
     #[should_panic(expected = "table_grid")]
     fn a_missing_grid_stamp_fails() {
         let (mut v, _) = settled();
-        v.parse_state.buf_mut().lines[15].set_table_grid(None);
+        v.parse_state.buf_mut().lines[15]
+            .stamps_mut()
+            .set_grid(None);
         assert_fresh_view(&v, "broken");
     }
 

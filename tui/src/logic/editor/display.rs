@@ -12,7 +12,7 @@ use crate::logic::editor::markdown::runs::{
     frontmatter_summary_runs, mark_overlay, render_runs,
 };
 use crate::logic::editor::markdown::{
-    ElementKind, ParsedBuffer, VisualSlice, opener_shape, reveal,
+    ElementKind, ParsedBuffer, RowFacts, VisualSlice, opener_shape, reveal,
 };
 use crate::logic::editor::overlay::{Overlay, OverlayKind};
 use crate::logic::editor::rope_buffer::RopeBuffer;
@@ -603,7 +603,7 @@ impl EditorDisplay {
                 continue;
             };
             let caret = (self.cursor_snapshot.0 == row).then_some(self.cursor_snapshot.1);
-            if reveal::row_reveals_whole(line, parsed, caret, false) {
+            if reveal::row_reveals_whole(line, RowFacts::of_line(parsed), caret, false) {
                 continue;
             }
             for e in &parsed.elements {
@@ -764,7 +764,7 @@ impl EditorDisplay {
             let spans = line.footnote_spans();
             if spans.is_empty() || frontmatter.as_ref().is_some_and(|f| f.contains(&row)) {
                 // A row stamped before that holds no footnote now: clear it.
-                if !line.footnote_numbers().is_empty() {
+                if !line.stamps().footnotes().is_empty() {
                     pairs_of.push((row, Vec::new()));
                 }
                 continue;
@@ -786,7 +786,10 @@ impl EditorDisplay {
             };
             // A digit change that keeps the cells only draws again: the
             // frame reads the digits from the stamp each time.
-            let change = line.set_footnote_numbers(&line_text, &pairs);
+            // The stamps sit on the parse until the store owns them.
+            let mut stamps = std::mem::take(line.stamps_mut());
+            let change = stamps.set_footnotes(line, &line_text, &pairs);
+            *line.stamps_mut() = stamps;
             if change == StampChange::Slots && !parsed.is_some_and(|range| range.contains(&row)) {
                 far_change = true;
             }
@@ -2102,7 +2105,7 @@ impl EditorDisplay {
                     Some(FrontmatterRow::Property) => as_frontmatter_text(render_runs(
                         content,
                         logical_line,
-                        parsed,
+                        RowFacts::of_line(parsed),
                         VisualSlice {
                             start_col: vl.chars.start,
                             is_first: vl.first,
@@ -2114,7 +2117,7 @@ impl EditorDisplay {
                     _ => render_runs(
                         content,
                         logical_line,
-                        parsed,
+                        RowFacts::of_line(parsed),
                         VisualSlice {
                             start_col: vl.chars.start,
                             is_first: vl.first,
@@ -2163,7 +2166,7 @@ impl EditorDisplay {
                     let to_rendered = |col: usize| {
                         reveal::rendered_col_with_reveal(
                             logical_line,
-                            parsed,
+                            RowFacts::of_line(parsed),
                             VisualSlice {
                                 start_col: effective_start_col,
                                 is_first: vl.first,
@@ -2229,7 +2232,7 @@ impl EditorDisplay {
                 let force_raw = self.is_force_raw(cursor.0);
                 let rendered_col = reveal::rendered_cursor_col_with(
                     logical_line,
-                    parsed,
+                    RowFacts::of_line(parsed),
                     vl.chars.start,
                     cursor.1,
                     vl.first,
@@ -2479,7 +2482,7 @@ impl EditorDisplay {
             (vl.logical_row == self.cursor_snapshot.0).then_some(self.cursor_snapshot.1);
         let logical_col = reveal::rendered_col_to_logical_with(
             logical_line,
-            parsed,
+            RowFacts::of_line(parsed),
             VisualSlice {
                 start_col: effective_start_col,
                 is_first: vl.first,

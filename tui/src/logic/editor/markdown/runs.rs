@@ -9,7 +9,7 @@
 
 use super::cell_plan::{Draw, Look, Placed, RowKind, RowPlan};
 use super::{
-    ElementKind, MOD_BOLD, ParsedLine, VisualSlice, blockquote_gutter, cluster_display_width,
+    ElementKind, MOD_BOLD, RowFacts, VisualSlice, blockquote_gutter, cluster_display_width,
     cluster_width_at, string_display_width,
 };
 use crate::logic::editor::overlay::{OverlayKind, OverlaySet};
@@ -99,12 +99,12 @@ impl Run {
 pub fn render_runs(
     content: &str,
     logical_line: &str,
-    parsed: &ParsedLine,
+    facts: RowFacts<'_>,
     slice: VisualSlice,
     cursor_col: Option<usize>,
     available_width: u16,
 ) -> Vec<Run> {
-    let plan = RowPlan::new(logical_line, parsed, cursor_col, slice.force_raw);
+    let plan = RowPlan::new(logical_line, facts, cursor_col, slice.force_raw);
     // HR
     if slice.is_first && plan.kind() == RowKind::Rule {
         if cursor_col.is_some() {
@@ -131,7 +131,7 @@ pub fn render_runs(
         return vec![Run::new(expanded, Role::CodeText, 0)];
     }
 
-    let elements = &parsed.elements;
+    let elements = &facts.parsed.elements;
     let mut runs: Vec<Run> = Vec::new();
     // Blockquote gutter: with the caret off the row, a `│` bar per nesting
     // depth (in `blockquote_bar`) stands in for the hidden `>` markers, on
@@ -466,7 +466,7 @@ pub fn mark_overlay(runs: Vec<Run>, cols: std::ops::Range<usize>, kind: OverlayK
 mod tests {
     use super::*;
     use crate::logic::editor::markdown::{
-        MOD_BOLD, MOD_ITALIC, MOD_STRIKE, TAB_STOP, tab_width_at,
+        MOD_BOLD, MOD_ITALIC, MOD_STRIKE, ParsedLine, TAB_STOP, ViewStamps, tab_width_at,
     };
     use crate::logic::editor::overlay::{OverlayKind, OverlaySet};
 
@@ -476,7 +476,14 @@ mod tests {
             force_raw,
             ..VisualSlice::first()
         };
-        render_runs(line, line, &parsed, slice, cursor, width)
+        render_runs(
+            line,
+            line,
+            RowFacts::unstamped(&parsed),
+            slice,
+            cursor,
+            width,
+        )
     }
     fn joined(rs: &[Run]) -> String {
         rs.iter().map(|r| r.text.as_str()).collect()
@@ -493,7 +500,7 @@ mod tests {
                 render_runs(
                     lines[i],
                     lines[i],
-                    &buf.lines[i],
+                    RowFacts::unstamped(&buf.lines[i]),
                     VisualSlice::first(),
                     cursor,
                     80,
@@ -524,19 +531,21 @@ mod tests {
     ) -> Vec<Vec<Run>> {
         use crate::logic::editor::markdown::table::TableGrid;
         let owned: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
-        let mut buf = crate::logic::editor::markdown::ParsedBuffer::parse_lines(&owned);
-        for line in &mut buf.lines {
-            line.set_table_grid(Some(TableGrid {
-                widths: widths.into(),
-                offset,
-            }));
-        }
+        let buf = crate::logic::editor::markdown::ParsedBuffer::parse_lines(&owned);
+        let mut stamps = ViewStamps::default();
+        stamps.set_grid(Some(TableGrid {
+            widths: widths.into(),
+            offset,
+        }));
         (0..lines.len())
             .map(|i| {
                 render_runs(
                     lines[i],
                     lines[i],
-                    &buf.lines[i],
+                    RowFacts {
+                        parsed: &buf.lines[i],
+                        stamps: &stamps,
+                    },
                     VisualSlice::first(),
                     None,
                     width,
@@ -703,10 +712,15 @@ mod tests {
                 "|---|".to_string(),
                 format!("| {cell} |"),
             ];
-            let mut buf = crate::logic::editor::markdown::ParsedBuffer::parse_lines(&lines);
-            buf.lines[2].set_footnote_numbers(&lines[2], numbers);
+            let buf = crate::logic::editor::markdown::ParsedBuffer::parse_lines(&lines);
+            let mut stamps = ViewStamps::default();
+            stamps.set_footnotes(&buf.lines[2], &lines[2], numbers);
             let range = buf.lines[2].table_row().unwrap().cells[0].clone();
-            RowPlan::flat(&lines[2], &buf.lines[2]).cell_text_width(range)
+            let facts = RowFacts {
+                parsed: &buf.lines[2],
+                stamps: &stamps,
+            };
+            RowPlan::flat(&lines[2], facts).cell_text_width(range)
         };
         assert_eq!(width("[docs](https://example.com)", &[]), 4);
         // The editor draws a wikilink as its whole target text.
@@ -817,9 +831,23 @@ mod tests {
         let line = "# ![a](u) x";
         let parsed = ParsedLine::parse(line);
         let placeholder = parsed.image_placeholders[0].placeholder.clone();
-        let on = render_runs(line, line, &parsed, VisualSlice::first(), Some(0), 80);
+        let on = render_runs(
+            line,
+            line,
+            RowFacts::unstamped(&parsed),
+            VisualSlice::first(),
+            Some(0),
+            80,
+        );
         assert_eq!(joined(&on), line);
-        let off = render_runs(line, line, &parsed, VisualSlice::first(), None, 80);
+        let off = render_runs(
+            line,
+            line,
+            RowFacts::unstamped(&parsed),
+            VisualSlice::first(),
+            None,
+            80,
+        );
         assert_eq!(joined(&off), format!("# {placeholder} x"));
     }
 
@@ -847,7 +875,14 @@ mod tests {
                 };
                 let content: String = line.chars().skip(start_col).take(width).collect();
                 for cursor in [None, Some(0)] {
-                    let rs = render_runs(&content, line, &parsed, slice, cursor, 12);
+                    let rs = render_runs(
+                        &content,
+                        line,
+                        RowFacts::unstamped(&parsed),
+                        slice,
+                        cursor,
+                        12,
+                    );
                     assert_eq!(
                         rs,
                         vec![Run::new(content.clone(), Role::CodeText, 0)],
@@ -1150,18 +1185,16 @@ mod tests {
 
     // ── footnote numbers (Task 11) ──────────────────────────────────────
 
-    use crate::logic::editor::markdown::StampChange;
+    use crate::logic::editor::markdown::StampedLine;
 
     /// `line` parsed and stamped with `numbers` (element start, number).
-    fn stamped(line: &str, numbers: &[(usize, usize)]) -> ParsedLine {
-        let mut parsed = ParsedLine::parse(line);
-        parsed.set_footnote_numbers(line, numbers);
-        parsed
+    fn stamped(line: &str, numbers: &[(usize, usize)]) -> StampedLine {
+        StampedLine::with_numbers(line, numbers)
     }
 
     fn stamped_runs(line: &str, numbers: &[(usize, usize)], cursor: Option<usize>) -> Vec<Run> {
         let parsed = stamped(line, numbers);
-        render_runs(line, line, &parsed, VisualSlice::first(), cursor, 80)
+        render_runs(line, line, parsed.facts(), VisualSlice::first(), cursor, 80)
     }
 
     #[test]
@@ -1182,7 +1215,10 @@ mod tests {
         assert_eq!(joined(&rs), "by hand¹².");
         let parsed = stamped(line, &[(7, 12)]);
         let visible = crate::logic::editor::markdown::reveal::visible_positions_with(
-            line, &parsed, None, false,
+            line,
+            parsed.facts(),
+            None,
+            false,
         );
         assert_eq!(visible[7..13].iter().filter(|v| **v).count(), 2);
     }
@@ -1200,7 +1236,7 @@ mod tests {
         // `by hand¹.`: the `.` is drawn at cell 8.
         let col = crate::logic::editor::markdown::reveal::rendered_col_to_logical_with(
             line,
-            &parsed,
+            parsed.facts(),
             VisualSlice::first(),
             8,
             None,
@@ -1208,7 +1244,7 @@ mod tests {
         assert_eq!(col, 13);
         let back = crate::logic::editor::markdown::reveal::rendered_col_with_reveal(
             line,
-            &parsed,
+            parsed.facts(),
             VisualSlice::first(),
             13,
             None,
@@ -1222,8 +1258,9 @@ mod tests {
         let line = "a[^woz]b";
         let parsed = stamped(line, &[(1, 12)]);
         // `a¹²b`: both digits map to the `[`, and `b` to itself.
-        let at =
-            |cell| rendered_col_to_logical_with(line, &parsed, VisualSlice::first(), cell, None);
+        let at = |cell| {
+            rendered_col_to_logical_with(line, parsed.facts(), VisualSlice::first(), cell, None)
+        };
         assert_eq!(at(1), 1);
         assert_eq!(at(2), 1, "the second digit is not inside the marker");
         assert_eq!(at(3), 7);
@@ -1245,48 +1282,9 @@ mod tests {
     #[test]
     fn a_number_too_long_for_its_slots_keeps_the_label() {
         let line = "[^é]";
-        let mut parsed = ParsedLine::parse(line);
-        assert_eq!(
-            parsed.set_footnote_numbers(line, &[(0, 1234)]),
-            StampChange::None
-        );
-        assert!(parsed.footnote_numbers().is_empty());
-        let rs = render_runs(line, line, &parsed, VisualSlice::first(), None, 80);
+        let parsed = stamped(line, &[(0, 1234)]);
+        assert!(parsed.stamps.footnotes().is_empty());
+        let rs = render_runs(line, line, parsed.facts(), VisualSlice::first(), None, 80);
         assert_eq!(joined(&rs), "é");
-    }
-
-    #[test]
-    fn set_footnote_numbers_reports_a_change() {
-        let line = "a [^x]";
-        let mut parsed = ParsedLine::parse(line);
-        assert_eq!(
-            parsed.set_footnote_numbers(line, &[(2, 1)]),
-            StampChange::Slots
-        );
-        assert_eq!(
-            parsed.set_footnote_numbers(line, &[(2, 1)]),
-            StampChange::None
-        );
-        assert_eq!(
-            parsed.set_footnote_numbers(line, &[(2, 4)]),
-            StampChange::Glyphs
-        );
-        assert_eq!(
-            parsed.set_footnote_numbers(line, &[(2, 12)]),
-            StampChange::Slots
-        );
-        assert_eq!(parsed.set_footnote_numbers(line, &[]), StampChange::Slots);
-    }
-
-    #[test]
-    fn a_pair_that_starts_no_footnote_gives_no_stamp() {
-        let line = "a [^x] b";
-        let mut parsed = ParsedLine::parse(line);
-        assert_eq!(
-            parsed.set_footnote_numbers(line, &[(0, 1)]),
-            StampChange::None
-        );
-        assert_eq!(parsed.glyph_at(2), None);
-        assert!(parsed.shows_content(4), "the label shows");
     }
 }

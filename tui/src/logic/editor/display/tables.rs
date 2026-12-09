@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use crate::logic::editor::markdown::cell_plan::RowPlan;
 use crate::logic::editor::markdown::table::{TableGrid, TableRowRole};
-use crate::logic::editor::markdown::{ParsedBuffer, ParsedLine};
+use crate::logic::editor::markdown::{ParsedBuffer, ParsedLine, RowFacts};
 use crate::logic::editor::parse_incremental::table_ranges_from_kinds;
 use crate::ropetext::Text;
 
@@ -95,7 +95,7 @@ impl TableState {
             });
             for row in span.rows.clone() {
                 if let Some(line) = lines.get_mut(row)
-                    && line.set_table_grid(grid.clone())
+                    && line.stamps_mut().set_grid(grid.clone())
                 {
                     changed.push(row);
                 }
@@ -228,7 +228,7 @@ fn measure(parsed: &ParsedBuffer, text: &Text, rows: Range<usize>) -> TableSpan 
         if table.role == TableRowRole::Delimiter {
             continue;
         }
-        let plan = RowPlan::flat(&line, parsed);
+        let plan = RowPlan::flat(&line, RowFacts::of_line(parsed));
         for (col, cell) in table.cells.iter().enumerate() {
             let width = plan.cell_text_width(cell.clone());
             match widths.get_mut(col) {
