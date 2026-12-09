@@ -509,4 +509,72 @@ Suggested message: `docs: closing notes of the note parse`.
 
 ## Closing notes
 
-Written after Task 6.
+Written on 2026-12-10, after Task 6. The branch `note-parse` starts at 5d81b2b0, the commit that adds this plan, one commit after aadda5c9. The two commits hold the same code.
+
+### Speed
+
+The speed gate passes: no bench in `tui/benches/editor_parse.rs` is more than 5% slower than the base.
+
+- The base run and the branch run took place one after the other on 2026-12-10, on a quiet machine. The load average stayed between 1.8 and 2.4 on 24 cores.
+- The base run used a copy of 5d81b2b0 with its own target folder. Its results are the criterion baseline `base-quiet`. The branch ran against that baseline.
+- The baseline `note-parse-base` from Task 1 was not used. It gave 0.620 ms for `incremental_paragraph_insert_5000_lines` under a high load. The retake on the base gives 0.300 ms, and the branch gives 0.298 ms, with no change detected.
+- Two benches are slower by a measurable amount: `keystroke_5000_rows/typing` by 3.6% (470 µs to 481 µs) and `wrap_5000_lines` by 3.1% (11.76 ms to 12.12 ms). Both are under the 5% limit. The move did not change the wrap code.
+- Six benches are faster by 1.9% to 5.1%: `keystroke_800_rows/newline`, `compute_damage_range_backspace_5000_lines`, `frame_mixed_markdown_80x40`, `full_view_update_5000_lines_backspace`, `frame_table_80x40`, and `full_view_update_blockquotes_400_typing` (inside the noise limit). The move did not try to make them faster.
+- The other 14 benches show no change, or a change inside criterion's noise limit.
+
+### Tests
+
+- Before the move, `kimun-notes --lib` listed 4890 tests, and `incremental_property` listed 6.
+- After the move, `kimun-notes --lib` lists 4915 tests: 4900 pass and 15 are ignored. `incremental_property` still lists 6.
+- The list after the move has 24 names that the list before it does not have. Most of them are new module tests. The others are the two view halves of the split tests, the view soak, the renamed test and the new limit test.
+- Each name of the list before the move is in the list after it, except one renamed test.
+
+Tests that moved, split or changed their name:
+
+- Into `note_parse/tests.rs`, with their names and asserts: `reported_damage_agrees_with_the_diff_it_replaced`, `a_report_past_the_end_of_the_buffer_falls_back_to_the_diff`, `try_incremental_parse_falls_back_on_indented_code_flip`, `try_incremental_parse_falls_back_when_damaged_row_is_inside_lazy_block`, `try_incremental_parse_falls_back_on_html_block_flip`, `parsed_cache_populated_after_update`, `typing_single_char_in_long_buffer_uses_incremental_path`, `edit_while_placeholder_active_refuses_incremental_and_rearms`, `splice_real_on_placeholder_is_rejected` (in Task 2, because it builds the private `ParseState`), `fence_toggle_triggers_full_rebuild_fallback`, `fence_toggle_on_large_buffer_defers_to_async_fallback`, `incremental_edit_reuses_fence_ranges_without_rescanning`, `try_incremental_parse_uses_heuristic_on_in_list_edit` and `try_incremental_parse_lazy_guard_still_bails_on_marker_removal`.
+- Split: `incremental_falls_back_when_fence_marker_modified` and `incremental_paste_large_block_falls_back` keep their names in the module. The display keeps `incremental_falls_back_when_fence_marker_modified_matches_a_fresh_view` and `incremental_paste_large_block_falls_back_matches_a_fresh_view`.
+- Into the tests of `parse_incremental.rs`: `code_block_detection_cursor_inside` and `code_block_detection_cursor_outside`.
+- Split soak: `an_incremental_splice_agrees_with_a_fresh_parse` in `note_parse/soak.rs`, and `an_incremental_splice_agrees_with_a_fresh_view` in the display.
+- Renamed: `investigate_list_fence_indented_code_interaction` is now `a_space_in_a_blank_fence_row_changes_no_kind`, with an assert and no prints.
+- `tui/tests/incremental_property.rs` drives `NoteParse` directly. This happened in Task 4, not in Task 5, because Task 4 deleted the display accessors that it read.
+- Changed in Task 4: `a_bulk_edit_on_a_placeholder_does_not_outlive_its_update` runs the update that follows an install before it types. That update answers `All`, as `an_install_then_a_keystroke_answers_all_with_the_edit` requires. Its assert stays.
+
+### What left `display.rs`
+
+- Types: `ParseState`, `SplicePath`, `TextChangeKind` and `FrontmatterBox`.
+- Functions: `verify_incremental_enabled`, `try_incremental_parse`, `FrontmatterBox::row`, `FrontmatterBox::locate` (now `FrontmatterRows::locate`), and the public `last_parse_was_incremental`, `parsed_buffer_kinds` and `parsed_buffer_lines`. `rebuild_footnotes` is now `restamp_footnotes`, with no model rebuild.
+- Fields: `parse_state`, `last_seen_generation`, `reported_damage`, `bulk_edit_pending`, `last_parse_was_incremental`, `last_splice_path`, `last_text_change`, `full_rebuild_pending`, `fence_ranges`, `frontmatter`, `footnotes` and `footnotes_revision`.
+- New in the display: the field `parse: NoteParse`, the field `frontmatter_box_width`, `fn frontmatter_row`, and the test-only `parse()` and `last_parse_change`.
+- The production part of `display.rs`, before its first test module, went from 2607 to 1845 lines. The whole file went from 6716 to 5465 lines. `note_parse.rs` has 959 lines, and its tests and soak have 965.
+
+### The parse limits
+
+Three ignored tests in `note_parse/tests.rs` name the known limits. Each one fails as named when it runs with `--ignored`:
+
+- `a_repeated_footnote_label_parses_as_a_full_parse_does`: `row 5 elem_index diverge`.
+- `an_empty_list_item_left_by_a_delete_sets_the_lazy_depth_below`: `lazy_depth differs`.
+- `a_link_reference_definition_changes_a_far_row_as_a_full_parse_does`: `row 0 content_vis diverge`.
+
+The third test has a case, but not the name that Task 5 gives it. A scratch search over footnote and table rows found no `content_vis` case in about 480 000 notes. With link reference definitions in the pool, it found one after 13 notes. The smallest case is `["see [a]", "", "x"]` to `["see [a]", "", "[a]: /y"]`. The splice parses only the rows around row 2, so `see [a]` keeps its plain look. `content_vis` is the first field that the row compare checks, so the message is the same as that of the nine seeds of the view-stamps review. Those seeds were not tied to this case, because the review's fuzz variant was deleted. The search took 6 minutes of its hour.
+
+### Follow-up: a reference link draws with its old look until a full parse
+
+- Likelihood: occasional. A user types `see [a]`, and later types or edits the definition `[a]: url` on a row below it that already exists. Removing a definition fails the same way.
+- Impact: the reference keeps its old look, as text or as a link, until a full parse. A full parse comes with the next change in the row count, such as Enter. It is a wrong drawing for a while, and no text is lost.
+- Cost: one file, `note_parse.rs`. A guard bails to a full parse when the old or the new text of a damaged row looks like a definition: `[label]:` after at most three spaces. That is about 10 lines. The third limit test then drops its precondition and its ignore.
+- Verdict: fix, as the next step after this move.
+
+The same guard does not close the repeated-footnote-label limit. A trial on 2026-12-10 added the guard: the link test passed its compare, and `a_repeated_footnote_label_parses_as_a_full_parse_does` still failed with `row 5 elem_index diverge`. In that case the edit changes the table row `| Ana | ed |*`, not a definition row. The definition `[^1]: the note` on row 5 changes its parse because another definition uses the same label. So that limit needs a guard that looks past the damaged rows.
+
+### What ADR 0079 asks for and the code does not do
+
+Nothing that the ADR decides is left out. Two points differ from the plan text:
+
+- The first update of a one-row note now takes a full parse. Before, the guard "first parse, no snapshot to diff against" tested for an empty parse, but the start parse has one empty row, so the first update spliced. The parse was the same either way, so nothing visible changed.
+- The display still keeps its own `text_snapshot` next to the module's copy of the text. Both are clones of one rope, so they cost no memory. The frame and the layout read the display's copy.
+
+### Other notes
+
+- The plan's front matter test breaks `---` into `--x`. The parse bails there for another reason, because `---` under text is a setext underline, so no test guarded the front matter upgrade. Task 3 added `a_front_matter_fence_typed_in_a_spliced_edit_answers_all_with_the_edit` in the module, which fails without the upgrade. It also added `a_front_matter_fence_typed_in_place_matches_a_fresh_view` in the display. That test passes without the upgrade too, because a `+++` block draws the same cells as box rows or as text.
+- An install, then a keystroke before the next update: that update answers `All` with the edit. So it restamps every footnote row, where before it restamped only the spliced rows. The rows draw the same, because a restamp of an unchanged row gives the same stamp. `an_install_then_a_keystroke_matches_a_fresh_view` covers it.
+- The test seam `NoteParse::fence_ranges_mut` exists for the oracle break test `a_wrong_fence_range_fails`, as `buf_mut` exists for the parse break tests.

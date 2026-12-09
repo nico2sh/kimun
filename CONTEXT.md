@@ -101,7 +101,7 @@ _Avoid_: motion type (too generic), inclusivity flag scattered per call-site (th
 ### Editor parsing
 
 **Parse state**:
-The TUI editor's per-buffer parse cache, which is either a **Real parse** or a **Placeholder parse**. Modelled as the `ParseState` enum in the markdown editor view; the distinction exists only to keep typing responsive on large buffers.
+The TUI editor's per-buffer parse cache, which is either a **Real parse** or a **Placeholder parse**. Modelled as the `ParseState` enum, private to the module `NoteParse` (`tui/src/logic/editor/note_parse.rs`); the distinction exists only to keep typing responsive on large buffers.
 _Avoid_: parse mode, parse status
 
 **Real parse**:
