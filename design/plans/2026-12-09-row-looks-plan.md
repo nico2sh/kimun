@@ -470,7 +470,7 @@ Written on 2026-12-09, at the end of Task 6.
 2. An install that misses the cursor rows that changed after the snapshot: real. The store closed it in Task 5 with the install compare. The test is `an_install_lays_out_the_cursor_rows_that_changed_after_the_snapshot`.
 3. `scroll_table_at` drops the rows that `stamp` returns: not real. A sideways scroll changes the grid stamps but no mask, and a grid row lays out unwrapped whatever its offset. The test was deleted, and the module doc of `row_look_gaps` records why. Since Task 4, `scroll_table_at` hands the stamped rows to the store as candidates all the same.
 
-Gaps 1 and 2 are now visible improvements 2 and 3 of the ADR amendment. Improvement 1, a viewport that keeps its text, came with Task 4.
+Gaps 1 and 2 are now visible improvements 2 and 3 of the ADR amendment. Improvement 1, a viewport that keeps its text, came with Task 4. Improvement 4 is the seed 230 fix below.
 
 ### Bugs found on the way
 
@@ -507,6 +507,8 @@ The typing gain comes from the edit run. Since Task 4, the edit run of an increm
 
 In a debug build, the default fuzz takes 2.1 s, and `KIMUN_FUZZ_SEEDS=500` takes 80 s. The soak with `SOAK_CASES=2000` takes 2.7 s. The skip list `KNOWN_SHARED_FAILURES` still holds the same 12 seeds.
 
+The skip list covers seeds 1 to 500 only. `KIMUN_FUZZ_SEEDS=1500` fails on 29 more seeds past 500: 27 with `elem_index diverge` and 2 with `lazy_depth differ`. Each one fails the same way on the base, so they are the two documented parser limits at more seeds, not faults of the store.
+
 ### What went away
 
 - In `display.rs`: `changed_rows`, `rebuild_gutter_insets`, `patch_gutter_insets`, `row_mask`, the enum `RenderedCacheRebuild`, `full_layout_rebuild`, `relayout_frontmatter`, `relayout_reserved_rows`, `relayout_revealed_tables` and the free function `row_hints`.
@@ -518,6 +520,6 @@ In a debug build, the default fuzz takes 2.1 s, and `KIMUN_FUZZ_SEEDS=500` takes
 
 - Rule 4 said bottom up. The first amendment changed it to the edit run first, then the other runs from the top down.
 - Rule 7 said no visible change. The second amendment lists the three improvements.
-- `set_image_lines` and the test-only `set_image_reserves` add one more source of rows: the rows whose laid pad lines differ from their reserve, from `RowLooks::rows_with_stale_pads`. These rows do not come from the compare. They cover a pad count that the layout lost, for example on a row that the background layout laid out with old reserves. They go through the same apply step.
+- `set_image_lines` and the test-only `set_image_reserves` add one more kind of candidate, `Candidates::stale_pads`. With it, `refresh` also reports the rows whose laid pad lines differ from their reserve, even when their look did not change. These rows cover a pad count that the layout lost, for example after the store resets the reserves on a failed renumbering. After the review, these rows go through `refresh` like every other trigger, and the fields of `Run` are private, so only the store can build a run.
 - `set_image_lines`, `set_image_reserves` and `scroll_table_at` still skip the apply step while a placeholder layout is installed. The apply step itself also lays out nothing then, so the skips change nothing.
 - A text change while a placeholder is installed still installs a new placeholder for the new generation, as before. Only a change with no text change records its rows for the install compare.

@@ -46,20 +46,20 @@ pub enum CursorShape {
 }
 
 /// Describes how `view.update`'s Gate 1 modified the parse caches this
-/// frame. Read by Gate 2 to decide what subset of the masks and
-/// `WordWrapLayout` needs to be rebuilt.
+/// frame. Gate 2 turns it into the candidate rows that the row-look store
+/// compares.
 #[derive(Debug, Clone)]
 enum TextChangeKind {
-    /// No text change this frame (cursor-only update). Gate 2 may keep
-    /// its caches and only refresh the cursor-row entry.
+    /// No text change this frame (cursor-only update). The candidates are
+    /// the cursor rows and the restamped rows.
     None,
     /// Gate 1 took the incremental splice path; only rows in this
-    /// range had their ParsedLine entries replaced. Gate 2 should
-    /// rebuild the masks only for these rows + the cursor rows.
+    /// range had their ParsedLine entries replaced. The reported damage
+    /// is the edit run, and the rest of the range adds candidates.
     Incremental(std::ops::Range<usize>),
     /// Full rebuild (initial parse, line-count change, cap trip,
-    /// structural-marker change, post-slice verification miss). Gate 2
-    /// must rebuild the masks for every row.
+    /// structural-marker change, post-slice verification miss). Every
+    /// row is a candidate, or the edit when the damage is known.
     Full,
 }
 
@@ -218,7 +218,7 @@ pub struct EditorDisplay {
     /// over the whole buffer.
     last_seen_generation: u64,
     /// `text_revision`/width/cursor at which the layout was last computed.
-    /// Used to skip `WordWrapLayout::compute()` when nothing affecting wrap has changed:
+    /// Used to skip the look refresh and the layout when nothing affecting wrap has changed:
     /// horizontal cursor movement within the same element (or plain text) is free.
     last_layout_generation: u64,
     last_layout_width: u16,
@@ -1142,8 +1142,8 @@ impl EditorDisplay {
         // The same content revision means the same content. A replace
         // preview still builds a new `Text` on every frame: drawing that
         // object would leave the layout describing another one, and the
-        // relayouts gated on `describes` (the frontmatter fold, the reserved
-        // rows, the revealed tables) would skip the frame. So the stored text
+        // readers gated on `describes` (vertical motion, clicks) would refuse
+        // the frame. So the stored text
         // stands in for it. The clone shares the rope, and the revision
         // compare costs nothing, where a content compare reads the whole text.
         let stored;
@@ -2256,7 +2256,7 @@ impl EditorDisplay {
     }
 
     /// Test accessor: the rendered-position bitmask cache.
-    /// Used by tests to construct a fresh `WordWrapLayout` from the same
+    /// Used by tests to construct a fresh `Layout` from the same
     /// masks the view is using, for equivalence checks.
     #[cfg(test)]
     pub(crate) fn rendered_cache_for_testing(&self) -> &[Vec<bool>] {
