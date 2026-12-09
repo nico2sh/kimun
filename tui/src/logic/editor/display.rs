@@ -2919,6 +2919,7 @@ fn changed_rows<T: PartialEq>(
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::oracle::{assert_fresh_view, assert_layout_fresh};
     use super::*;
     use std::num::NonZeroU64;
 
@@ -4453,39 +4454,6 @@ pub(crate) mod tests {
         );
     }
 
-    /// Assert the view's cached parse matches a fresh one.
-    ///
-    /// The per-line comparison uses `debug_assert_eq_to`, which is
-    /// `#[cfg(debug_assertions)]` like its one production caller — so the
-    /// *body* is gated, not the function. Gating the whole helper would remove
-    /// a symbol six tests call; leaving it ungated stops the lib-test target
-    /// compiling under any profile with assertions off, which is why
-    /// `cargo bench --no-run` did not build.
-    fn full_rebuild_equals_view_state(v: &EditorDisplay, lines: &[String]) {
-        #[cfg(not(debug_assertions))]
-        let _ = (v, lines);
-        #[cfg(debug_assertions)]
-        {
-            let fresh = ParsedBuffer::parse_lines(lines);
-            assert_eq!(v.parse_state.buf().kinds, fresh.kinds, "kinds diverge");
-            assert_eq!(
-                v.parse_state.buf().lines.len(),
-                fresh.lines.len(),
-                "row count diverge"
-            );
-            for (i, (got, exp)) in v
-                .parse_state
-                .buf()
-                .lines
-                .iter()
-                .zip(fresh.lines.iter())
-                .enumerate()
-            {
-                got.debug_assert_eq_to(exp, i);
-            }
-        }
-    }
-
     #[test]
     fn incremental_falls_back_when_fence_marker_modified() {
         // Regression: editing a row that is currently a FenceMarker can
@@ -4511,7 +4479,8 @@ pub(crate) mod tests {
         );
         // And the resulting state must equal a fresh parse (which the
         // fallback path does anyway, but assert defensively).
-        full_rebuild_equals_view_state(&v, &new_lines);
+        text_is(&v, &new_lines);
+        assert_fresh_view(&v, "new_lines");
     }
 
     #[test]
@@ -4530,7 +4499,8 @@ pub(crate) mod tests {
             !v.last_parse_was_incremental,
             "300-line paste must fall back"
         );
-        full_rebuild_equals_view_state(&v, &lines);
+        text_is(&v, &lines);
+        assert_fresh_view(&v, "lines");
     }
 
     #[test]
@@ -4542,7 +4512,8 @@ pub(crate) mod tests {
         // Press Enter at end of "alpha".
         let new_lines = vec!["alpha".to_string(), "".to_string(), "beta".to_string()];
         update_view(&mut v, &new_lines, (1, 0), rect(40), 2, None);
-        full_rebuild_equals_view_state(&v, &new_lines);
+        text_is(&v, &new_lines);
+        assert_fresh_view(&v, "new_lines");
     }
 
     #[test]
@@ -4554,7 +4525,8 @@ pub(crate) mod tests {
         // Backspace at start of "beta" merges into "alphabeta".
         let new_lines = vec!["alphabeta".to_string()];
         update_view(&mut v, &new_lines, (0, 5), rect(40), 2, None);
-        full_rebuild_equals_view_state(&v, &new_lines);
+        text_is(&v, &new_lines);
+        assert_fresh_view(&v, "new_lines");
     }
 
     #[test]
@@ -4576,7 +4548,8 @@ pub(crate) mod tests {
         let mut new_lines = lines.clone();
         new_lines[3] = "let x = 999;".to_string();
         update_view(&mut v, &new_lines, (3, 8), rect(40), 2, None);
-        full_rebuild_equals_view_state(&v, &new_lines);
+        text_is(&v, &new_lines);
+        assert_fresh_view(&v, "new_lines");
     }
 
     #[test]
@@ -4597,7 +4570,8 @@ pub(crate) mod tests {
         let mut new_lines = lines.clone();
         new_lines[4] = "    body two changed".to_string();
         update_view(&mut v, &new_lines, (4, 10), rect(40), 2, None);
-        full_rebuild_equals_view_state(&v, &new_lines);
+        text_is(&v, &new_lines);
+        assert_fresh_view(&v, "new_lines");
     }
 
     #[test]
@@ -4615,7 +4589,8 @@ pub(crate) mod tests {
         let mut new_lines = lines.clone();
         new_lines[1] = "======".to_string();
         update_view(&mut v, &new_lines, (1, 6), rect(40), 2, None);
-        full_rebuild_equals_view_state(&v, &new_lines);
+        text_is(&v, &new_lines);
+        assert_fresh_view(&v, "new_lines");
     }
 
     #[test]
@@ -4635,7 +4610,8 @@ pub(crate) mod tests {
         let mut new_lines = lines.clone();
         new_lines[3] = "> quoted line TWO".to_string();
         update_view(&mut v, &new_lines, (3, 17), rect(40), 2, None);
-        full_rebuild_equals_view_state(&v, &new_lines);
+        text_is(&v, &new_lines);
+        assert_fresh_view(&v, "new_lines");
     }
 
     #[test]
@@ -4655,7 +4631,8 @@ pub(crate) mod tests {
         let mut new_lines = lines.clone();
         new_lines[3] = "body changed".to_string();
         update_view(&mut v, &new_lines, (3, 12), rect(40), 2, None);
-        full_rebuild_equals_view_state(&v, &new_lines);
+        text_is(&v, &new_lines);
+        assert_fresh_view(&v, "new_lines");
     }
 
     #[test]
@@ -4680,7 +4657,8 @@ pub(crate) mod tests {
         let mut new_lines = lines.clone();
         new_lines[5] = "      continuation at 6 indent EDITED".to_string();
         update_view(&mut v, &new_lines, (5, 30), rect(40), 2, None);
-        full_rebuild_equals_view_state(&v, &new_lines);
+        text_is(&v, &new_lines);
+        assert_fresh_view(&v, "new_lines");
     }
 
     #[test]
@@ -4732,7 +4710,8 @@ pub(crate) mod tests {
                 "row {row} should still have no Label after incremental edit"
             );
         }
-        full_rebuild_equals_view_state(&v, &new_lines);
+        text_is(&v, &new_lines);
+        assert_fresh_view(&v, "new_lines");
     }
 
     #[test]
@@ -4743,15 +4722,18 @@ pub(crate) mod tests {
 
         let one = vec!["h".to_string()];
         update_view(&mut v, &one, (0, 1), rect(40), 2, None);
-        full_rebuild_equals_view_state(&v, &one);
+        text_is(&v, &one);
+        assert_fresh_view(&v, "one");
 
         let two = vec!["he".to_string()];
         update_view(&mut v, &two, (0, 2), rect(40), 3, None);
-        full_rebuild_equals_view_state(&v, &two);
+        text_is(&v, &two);
+        assert_fresh_view(&v, "two");
 
         let many = vec!["hello world".to_string()];
         update_view(&mut v, &many, (0, 11), rect(40), 4, None);
-        full_rebuild_equals_view_state(&v, &many);
+        text_is(&v, &many);
+        assert_fresh_view(&v, "many");
     }
 
     #[test]
@@ -4762,7 +4744,8 @@ pub(crate) mod tests {
 
         let empty = vec!["".to_string()];
         update_view(&mut v, &empty, (0, 0), rect(40), 2, None);
-        full_rebuild_equals_view_state(&v, &empty);
+        text_is(&v, &empty);
+        assert_fresh_view(&v, "empty");
     }
 
     #[test]
@@ -4874,22 +4857,9 @@ pub(crate) mod tests {
             .count()
     }
 
-    /// The layout of `v` matches a fresh layout of its text and hints.
-    fn layout_is_fresh(v: &EditorDisplay, width: u16) {
-        let hints = row_hints(
-            &v.rendered_cache,
-            &v.gutter_insets,
-            &v.image_reserves,
-            v.fm_hidden.as_ref(),
-            v.tables.no_wrap(),
-        );
-        let fresh = Layout::compute(&v.text_snapshot, width as usize, Metrics::default(), &hints);
-        assert_eq!(v.layout.visual_lines(), fresh.visual_lines());
-    }
-
-    /// The table state of `v` matches a rebuild of its own parse, and a
-    /// fresh view of `lines` with the same cursor and width.
-    fn tables_match_a_rebuild(v: &EditorDisplay, lines: &[String], width: u16) {
+    /// The table state of `v` matches a rebuild of its own parse, and the
+    /// whole view matches a fresh view.
+    fn tables_match_a_rebuild(v: &EditorDisplay) {
         let mut rebuilt = v.clone();
         let text = rebuilt.text_snapshot.clone();
         let buf = rebuilt.parse_state.buf().clone();
@@ -4903,12 +4873,18 @@ pub(crate) mod tests {
             None,
         );
         assert_eq!(v.tables, rebuilt.tables, "patched tables diverge");
-        let mut fresh = EditorDisplay::new();
-        fresh.reveal_caret_row = v.reveal_caret_row;
-        update_view(&mut fresh, lines, v.cursor_snapshot, (width, 24), 1, None);
-        assert_eq!(v.tables, fresh.tables, "tables diverge from a fresh view");
-        // The compare above covers the reveal and the no-wrap hints too.
-        assert_eq!(v.layout.visual_lines(), fresh.layout.visual_lines());
+        assert_fresh_view(v, "tables");
+    }
+
+    /// The view shows the text of `lines`.
+    pub(super) fn text_is(v: &EditorDisplay, lines: &[String]) {
+        let shown: Vec<String> = v.text_snapshot.lines().map(|l| l.into_owned()).collect();
+        let want: Vec<String> = if lines.is_empty() {
+            vec![String::new()]
+        } else {
+            lines.to_vec()
+        };
+        assert_eq!(shown, want, "the view shows another text");
     }
 
     #[test]
@@ -4924,7 +4900,7 @@ pub(crate) mod tests {
         assert!(v.last_parse_was_incremental, "expected incremental path");
         assert_eq!(v.revealed_table_for_testing(), Some(at..at + 3));
         assert!(lines_of(&v, at + 2) > 1, "a revealed row wraps");
-        tables_match_a_rebuild(&v, &lines, 10);
+        tables_match_a_rebuild(&v);
     }
 
     #[test]
@@ -4951,43 +4927,7 @@ pub(crate) mod tests {
         for row in 2..5 {
             assert!(lines_of(&v, row) > 1, "row {row} wraps");
         }
-        tables_match_a_rebuild(&v, &lines, 10);
-    }
-
-    /// The view matches a fresh view of `lines` with the same cursor,
-    /// width and table offsets: the table state, the masks, the insets,
-    /// the layout and, at the same viewport, the frame text.
-    pub(super) fn same_as_fresh(v: &EditorDisplay, lines: &[String], width: u16, context: &str) {
-        let mut fresh = EditorDisplay::new();
-        let cursor = v.cursor_snapshot;
-        update_view(&mut fresh, lines, cursor, (width, 24), 1, None);
-        fresh
-            .tables
-            .set_offsets_for_testing(&v.tables.offsets_for_testing());
-        fresh.tables.stamp(
-            &mut fresh.parse_state.buf_mut().lines,
-            cursor.0,
-            false,
-            None,
-        );
-        assert_eq!(v.tables, fresh.tables, "tables: {context}");
-        assert_eq!(v.rendered_cache, fresh.rendered_cache, "masks: {context}");
-        assert_eq!(v.gutter_insets, fresh.gutter_insets, "insets: {context}");
-        assert_eq!(
-            v.layout.visual_lines(),
-            fresh.layout.visual_lines(),
-            "layout: {context}"
-        );
-        if v.viewport.top() == fresh.viewport.top() {
-            let text = |d: &EditorDisplay| -> Vec<String> {
-                d.frame(width, true)
-                    .rows
-                    .iter()
-                    .map(frame_row_text)
-                    .collect()
-            };
-            assert_eq!(text(v), text(&fresh), "frame: {context}");
-        }
+        tables_match_a_rebuild(&v);
     }
 
     #[test]
@@ -5069,12 +5009,7 @@ pub(crate) mod tests {
                         let screen = pick(24);
                         let delta = if pick(2) == 0 { 4 } else { -4 };
                         v.scroll_table_at(screen, 0, delta);
-                        same_as_fresh(
-                            &v,
-                            &lines,
-                            width,
-                            &format!("seed {seed} step {step} scroll"),
-                        );
+                        assert_fresh_view(&v, &format!("seed {seed} step {step} scroll"));
                         continue;
                     }
                     5 => {
@@ -5102,12 +5037,7 @@ pub(crate) mod tests {
                 cursor.0 = cursor.0.min(lines.len() - 1);
                 cursor.1 = cursor.1.min(lines[cursor.0].chars().count());
                 update_view(&mut v, &lines, cursor, (width, 24), revision, None);
-                same_as_fresh(
-                    &v,
-                    &lines,
-                    width,
-                    &format!("seed {seed} step {step} op {op}"),
-                );
+                assert_fresh_view(&v, &format!("seed {seed} step {step} op {op}"));
             }
         }
     }
@@ -5136,7 +5066,7 @@ pub(crate) mod tests {
         update_view(&mut v, &lines, (3, 0), (20, 24), 2, None);
         assert!(v.table_rows_for_testing().is_empty());
         assert!(lines_of(&v, 5) > 1, "the old body row wraps");
-        tables_match_a_rebuild(&v, &lines, 20);
+        tables_match_a_rebuild(&v);
     }
 
     #[test]
@@ -5169,7 +5099,7 @@ pub(crate) mod tests {
         v.install_full_layout(job.generation, layout);
         assert_eq!(v.revealed_table_for_testing(), Some(at..at + 3));
         assert!(lines_of(&v, at) > 1, "a revealed row wraps");
-        layout_is_fresh(&v, 10);
+        assert_layout_fresh(&v);
     }
 
     /// The screen row that draws the first visual line of `row`.
@@ -5200,7 +5130,7 @@ pub(crate) mod tests {
         assert_eq!(v.scroll_table_at(header + 2, 0, -20), Some(true));
         assert_eq!(drawn_rows(&v, 2..3, 10), ["│ Name │ ›"]);
         // A scroll keeps the layout as it is: the rows do not wrap.
-        layout_is_fresh(&v, 10);
+        assert_layout_fresh(&v);
     }
 
     #[test]
@@ -5320,7 +5250,7 @@ pub(crate) mod tests {
         update_view(&mut v, &lines, (7, 0), rect(24), 1, None);
         assert_eq!(v.revealed_table_for_testing(), None);
         assert_eq!(drawn_rows(&v, 2..6, 40), TABLE_GRID);
-        layout_is_fresh(&v, 40);
+        assert_layout_fresh(&v);
     }
 
     #[test]
@@ -5353,7 +5283,7 @@ pub(crate) mod tests {
         update_view(&mut v, &lines, (4, 3), rect(24), 1, None);
         assert_eq!(v.revealed_table_for_testing(), Some(2..6));
         assert_eq!(drawn_rows(&v, 2..6, 40), lines[2..6]);
-        layout_is_fresh(&v, 40);
+        assert_layout_fresh(&v);
     }
 
     #[test]
@@ -5364,10 +5294,10 @@ pub(crate) mod tests {
         assert_eq!(lines_of(&v, 2), 1);
         update_view(&mut v, &lines, (4, 0), (10, 24), 1, None);
         assert!(lines_of(&v, 2) > 1, "a revealed row wraps");
-        layout_is_fresh(&v, 10);
+        assert_layout_fresh(&v);
         update_view(&mut v, &lines, (0, 0), (10, 24), 1, None);
         assert_eq!(lines_of(&v, 2), 1);
-        layout_is_fresh(&v, 10);
+        assert_layout_fresh(&v);
     }
 
     #[test]
@@ -5378,8 +5308,9 @@ pub(crate) mod tests {
         lines[at + 2].insert_str(5, "xxxxxxx");
         update_view(&mut v, &lines, (at + 2, 12), rect(24), 2, None);
         assert!(v.last_parse_was_incremental, "expected incremental path");
-        full_rebuild_equals_view_state(&v, &lines);
-        tables_match_a_rebuild(&v, &lines, 40);
+        text_is(&v, &lines);
+        assert_fresh_view(&v, "lines");
+        tables_match_a_rebuild(&v);
         // Leave the table to the blank row under it.
         update_view(&mut v, &lines, (at + 3, 0), rect(24), 2, None);
         assert_eq!(
@@ -5390,7 +5321,7 @@ pub(crate) mod tests {
                 "│ Anaxxxxxxx │ ed   │"
             ]
         );
-        layout_is_fresh(&v, 40);
+        assert_layout_fresh(&v);
     }
 
     #[test]
@@ -5437,15 +5368,16 @@ pub(crate) mod tests {
                 let col = lines[row].chars().count();
                 update_view(&mut v, &lines, (row, col), rect(24), revision, None);
                 revision += 1;
-                full_rebuild_equals_view_state(&v, &lines);
+                text_is(&v, &lines);
+                assert_fresh_view(&v, "lines");
                 assert!(
                     drawn_rows(&v, 0..lines.len(), 40)
                         .iter()
                         .all(|r| !r.contains('│')),
                     "the table under the cursor stays raw"
                 );
-                layout_is_fresh(&v, 40);
-                tables_match_a_rebuild(&v, &lines, 40);
+                assert_layout_fresh(&v);
+                tables_match_a_rebuild(&v);
             }
         }
         assert_eq!(v.revealed_table_for_testing(), Some(2..4));
@@ -5465,7 +5397,7 @@ pub(crate) mod tests {
         update_view(&mut v, &lines, (6, 0), (10, 24), 2, None);
         assert_eq!(v.revealed_table_for_testing(), None);
         assert_eq!(lines_of(&v, 2), 1);
-        layout_is_fresh(&v, 10);
+        assert_layout_fresh(&v);
     }
 
     #[test]
@@ -5476,12 +5408,14 @@ pub(crate) mod tests {
         for (revision, ch) in (2..).zip(['x', '|', 'y', ' ']) {
             lines[at + 2].insert(5, ch);
             update_view(&mut v, &lines, (at + 2, 6), rect(40), revision, None);
-            full_rebuild_equals_view_state(&v, &lines);
+            text_is(&v, &lines);
+            assert_fresh_view(&v, "lines");
         }
         lines[at].insert(3, 'z');
         update_view(&mut v, &lines, (at, 4), rect(40), 9, None);
         assert!(v.last_parse_was_incremental, "expected incremental path");
-        full_rebuild_equals_view_state(&v, &lines);
+        text_is(&v, &lines);
+        assert_fresh_view(&v, "lines");
     }
 
     #[test]
@@ -5492,12 +5426,14 @@ pub(crate) mod tests {
         update_view(&mut v, &lines, (at, 9), rect(40), 1, None);
         lines.insert(at + 1, String::new());
         update_view(&mut v, &lines, (at + 1, 0), rect(40), 2, None);
-        full_rebuild_equals_view_state(&v, &lines);
+        text_is(&v, &lines);
+        assert_fresh_view(&v, "lines");
         for (revision, ch) in (3..).zip("|---|---|".chars()) {
             lines[at + 1].push(ch);
             let col = lines[at + 1].chars().count();
             update_view(&mut v, &lines, (at + 1, col), rect(40), revision, None);
-            full_rebuild_equals_view_state(&v, &lines);
+            text_is(&v, &lines);
+            assert_fresh_view(&v, "lines");
         }
         assert!(v.last_parse_was_incremental, "expected incremental path");
         assert!(v.parse_state.buf().lines[at].table_row().is_some());
@@ -5511,12 +5447,14 @@ pub(crate) mod tests {
         update_view(&mut v, &lines, (at + 1, 9), rect(40), 1, None);
         lines.insert(at + 2, String::new());
         update_view(&mut v, &lines, (at + 2, 0), rect(40), 2, None);
-        full_rebuild_equals_view_state(&v, &lines);
+        text_is(&v, &lines);
+        assert_fresh_view(&v, "lines");
         for (revision, ch) in (3..).zip("|---|---|".chars()) {
             lines[at + 2].push(ch);
             let col = lines[at + 2].chars().count();
             update_view(&mut v, &lines, (at + 2, col), rect(40), revision, None);
-            full_rebuild_equals_view_state(&v, &lines);
+            text_is(&v, &lines);
+            assert_fresh_view(&v, "lines");
         }
         assert!(v.last_parse_was_incremental, "expected incremental path");
         assert!(v.parse_state.buf().lines[at].table_row().is_none());
@@ -5539,7 +5477,8 @@ pub(crate) mod tests {
             lines[at + 2].push(ch);
             let col = lines[at + 2].chars().count();
             update_view(&mut v, &lines, (at + 2, col), rect(40), revision, None);
-            full_rebuild_equals_view_state(&v, &lines);
+            text_is(&v, &lines);
+            assert_fresh_view(&v, "lines");
             assert!(v.last_parse_was_incremental, "expected incremental path");
         }
         let buf = v.parse_state.buf();
@@ -5558,12 +5497,14 @@ pub(crate) mod tests {
             lines[at + 1].pop();
             let col = lines[at + 1].chars().count();
             update_view(&mut v, &lines, (at + 1, col), rect(40), revision, None);
-            full_rebuild_equals_view_state(&v, &lines);
+            text_is(&v, &lines);
+            assert_fresh_view(&v, "lines");
             revision += 1;
         }
         lines.remove(at + 1);
         update_view(&mut v, &lines, (at, 9), rect(40), revision, None);
-        full_rebuild_equals_view_state(&v, &lines);
+        text_is(&v, &lines);
+        assert_fresh_view(&v, "lines");
         assert!(v.parse_state.buf().lines[at].table_row().is_none());
     }
 
@@ -6437,6 +6378,7 @@ mod frontmatter_fold_tests {
 /// promise that it never gets any.
 #[cfg(test)]
 mod image_reserve_tests {
+    use super::oracle::assert_layout_fresh;
     use super::tests::{rect, update_view};
     use super::*;
     use crate::logic::editor::rope_buffer::RopeBuffer;
@@ -6458,17 +6400,6 @@ mod image_reserve_tests {
             .iter()
             .map(|l| (l.logical_row, l.pad))
             .collect()
-    }
-
-    fn fresh_layout(v: &EditorDisplay) -> Layout {
-        let hints = row_hints(
-            &v.rendered_cache,
-            &v.gutter_insets,
-            &v.image_reserves,
-            v.fm_hidden.as_ref(),
-            v.tables.no_wrap(),
-        );
-        Layout::compute(&v.text_snapshot, 40, Metrics::default(), &hints)
     }
 
     const PADDED: [(usize, bool); 6] = [
@@ -6546,7 +6477,7 @@ mod image_reserve_tests {
         update_view(&mut v, &note(), (2, 0), rect(10), 1, None);
         v.set_image_reserves(vec![(1, 3)]);
         assert_eq!(shape(&v), PADDED);
-        assert_eq!(v.layout.visual_lines(), fresh_layout(&v).visual_lines());
+        assert_layout_fresh(&v);
         v.set_image_reserves(vec![(7, 2)]); // past the last row: ignored
         assert_eq!(shape(&v), [(0, false), (1, false), (2, false)]);
     }
@@ -6562,7 +6493,7 @@ mod image_reserve_tests {
         edited[2].push('x');
         update_view(&mut v, &edited, (2, 6), rect(10), 2, None);
         assert_eq!(shape(&v), PADDED, "an edit on another row");
-        assert_eq!(v.layout.visual_lines(), fresh_layout(&v).visual_lines());
+        assert_layout_fresh(&v);
     }
 
     #[test]
@@ -6643,7 +6574,7 @@ mod image_reserve_tests {
                 .count()
         };
         assert_eq!((pads(10), pads(20)), (2, 3));
-        assert_eq!(v.layout.visual_lines(), fresh_layout(&v).visual_lines());
+        assert_layout_fresh(&v);
     }
 
     #[test]
@@ -6712,7 +6643,7 @@ mod image_reserve_tests {
         assert_eq!(drawn(&v)[1], "", "the embed text is hidden");
         assert!(v.rendered_cache[1].iter().all(|shown| !shown));
         assert_eq!(drawn(&v)[4], "after");
-        assert_eq!(v.layout.visual_lines(), fresh_layout(&v).visual_lines());
+        assert_layout_fresh(&v);
     }
 
     #[test]
@@ -6723,12 +6654,12 @@ mod image_reserve_tests {
         show(&mut v, &text, (1, 0), 1, &IMAGE);
         assert_eq!(shape(&v), PADDED);
         assert_eq!(drawn(&v)[1], "![a](x.png)");
-        assert_eq!(v.layout.visual_lines(), fresh_layout(&v).visual_lines());
+        assert_layout_fresh(&v);
         // And back off it.
         show(&mut v, &text, (2, 0), 1, &IMAGE);
         assert_eq!(drawn(&v)[1], "");
         assert_eq!(shape(&v).len(), 5);
-        assert_eq!(v.layout.visual_lines(), fresh_layout(&v).visual_lines());
+        assert_layout_fresh(&v);
     }
 
     #[test]
@@ -6752,7 +6683,7 @@ mod image_reserve_tests {
         show(&mut v, &text, (0, 0), 1, &[]);
         assert_eq!(shape(&v), [(0, false), (1, false), (2, false)]);
         assert_ne!(drawn(&v)[1], "", "styled, as any image link");
-        assert_eq!(v.layout.visual_lines(), fresh_layout(&v).visual_lines());
+        assert_layout_fresh(&v);
     }
 
     #[test]
@@ -6776,7 +6707,7 @@ mod image_reserve_tests {
         );
         let rows = drawn(&v);
         assert_eq!((rows[1].as_str(), rows[2].as_str()), ("intro", ""));
-        assert_eq!(v.layout.visual_lines(), fresh_layout(&v).visual_lines());
+        assert_layout_fresh(&v);
     }
 
     /// A pad line under an embed row on the cursor row (in a blockquote,
@@ -6910,7 +6841,8 @@ mod image_reserve_tests {
 /// wrap as a fresh view wraps them.
 #[cfg(test)]
 mod stale_wrap_tests {
-    use super::tests::{rows, same_as_fresh, update_view};
+    use super::oracle::assert_fresh_view;
+    use super::tests::{rows, update_view};
     use super::*;
 
     fn para() -> String {
@@ -6935,7 +6867,7 @@ mod stale_wrap_tests {
         update_view(&mut v, before, cursor, (40, 24), 1, None);
         v.note_damage(damage.clone(), delta);
         update_view(&mut v, after, cursor, (40, 24), 2, None);
-        same_as_fresh(&v, after, 40, &format!("damage {damage:?}, delta {delta}"));
+        assert_fresh_view(&v, &format!("damage {damage:?}, delta {delta}"));
     }
 
     #[test]
@@ -7022,6 +6954,7 @@ mod stale_wrap_tests {
 
 #[cfg(test)]
 mod lazy_splice_tests {
+    use super::oracle::assert_fresh_view;
     use super::tests::{rows, update_view};
     use super::*;
 
@@ -7035,19 +6968,6 @@ mod lazy_splice_tests {
         update_view(&mut v, &rows(&["> q", "*", "x"]), (2, 0), (40, 24), 1, None);
         v.note_damage(1..2, 0);
         update_view(&mut v, &after, (2, 0), (40, 24), 2, None);
-        let mut fresh = EditorDisplay::new();
-        update_view(&mut fresh, &after, (2, 0), (40, 24), 1, None);
-        assert_eq!(
-            v.parse_state.buf().lazy_depth,
-            fresh.parse_state.buf().lazy_depth,
-            "lazy depth"
-        );
-        assert_eq!(v.gutter_insets, fresh.gutter_insets, "insets");
-        assert_eq!(v.rendered_cache, fresh.rendered_cache, "masks");
-        assert_eq!(
-            v.layout.visual_lines(),
-            fresh.layout.visual_lines(),
-            "layout"
-        );
+        assert_fresh_view(&v, "lazy star");
     }
 }
