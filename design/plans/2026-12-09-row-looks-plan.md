@@ -462,4 +462,62 @@ Suggested message: `docs: closing notes of the row-look store`.
 
 ## Closing notes
 
-To be filled in by Task 6.
+Written on 2026-12-09, at the end of Task 6.
+
+### The gaps of Task 1
+
+1. A cursor move while a placeholder layout is installed: real. The row was laid out at width 0 and showed no text. The store closed it in Task 5. The test is `a_cursor_move_while_a_stub_is_pending_wraps_nothing_at_width_zero`.
+2. An install that misses the cursor rows that changed after the snapshot: real. The store closed it in Task 5 with the install compare. The test is `an_install_lays_out_the_cursor_rows_that_changed_after_the_snapshot`.
+3. `scroll_table_at` drops the rows that `stamp` returns: not real. A sideways scroll changes the grid stamps but no mask, and a grid row lays out unwrapped whatever its offset. The test was deleted, and the module doc of `row_look_gaps` records why. Since Task 4, `scroll_table_at` hands the stamped rows to the store as candidates all the same.
+
+Gaps 1 and 2 are now visible improvements 2 and 3 of the ADR amendment. Improvement 1, a viewport that keeps its text, came with Task 4.
+
+### Bugs found on the way
+
+- Task 3, seed 33: a key typed in a folded front matter block laid out no row. The edit run now keeps all its rows. The test is `typing_in_a_folded_frontmatter_block_shows_its_rows_with_the_new_text`.
+- Task 4, seed 230: a row deleted right under a front matter block that opens in the same frame kept the closing fence hidden. The old shift of the hidden range moved an end that sat at the edit. The store now renumbers the range with its own rule. The tests are `a_hidden_range_that_ends_at_the_edit_keeps_its_last_row` and `deleting_a_row_under_an_opening_frontmatter_block_shows_its_closing_fence`.
+
+### Speed
+
+The compare ran against `row-looks-base` on a quiet machine, with a load between 1.9 and 6.8. Medians:
+
+| Bench | Base | Now | Change |
+|---|---|---|---|
+| `keystroke_800_rows/typing` | 74.2 µs | 66.6 µs | -10.2% |
+| `keystroke_800_rows/newline` | 1.08 ms | 1.08 ms | +0.3% |
+| `keystroke_5000_rows/typing` | 475.1 µs | 458.6 µs | -3.5% |
+| `keystroke_5000_rows/newline` | 4.57 ms | 4.46 ms | -2.4% |
+| `keystroke_in_table_300_rows` | 3.16 ms | 3.31 ms | +4.7% |
+| `full_view_update_5000_lines_incremental` | 595.9 µs | 581.3 µs | -2.5% |
+| `full_view_update_5000_lines_first_parse` | 5.13 ms | 5.01 ms | -2.3% |
+| `full_view_update_5000_lines_backspace` | 606.1 µs | 575.1 µs | -5.1% |
+| `full_view_update_heavy_lists_571_typing` | 85.0 µs | 70.1 µs | -17.6% |
+| `full_view_update_heavy_lists_571_first_parse` | 1.56 ms | 1.56 ms | +0.2% |
+| `full_view_update_blockquotes_400_typing` | 50.4 µs | 52.7 µs | +4.7% |
+| `footnote_insert_5000_lines` | 1.42 ms | 1.58 ms | +10.9% |
+| `frame_mixed_markdown_80x40` | 62.4 µs | 64.3 µs | +2.9% |
+| `frame_table_80x40` | 499.1 µs | 501.3 µs | +0.4% |
+| `clicks_mixed_markdown_80x40` | 2.39 ms | 2.53 ms | +5.9% |
+
+Two benches passed the 5% line in that run. Two runs of those benches alone, at a load under 4.7, gave +2.9% and +2.2% for `footnote_insert_5000_lines`, and +0.7% and +0.5% for `clicks_mixed_markdown_80x40`. In the same runs, `wrap_5000_lines`, which calls only code that this effort did not change, drifted by +3.9% and +3.7%. So every gated bench is inside the gate. A first full run at a load of 20 gave changes up to +86% on benches this effort did not touch, and it does not count.
+
+The typing gain comes from the edit run. Since Task 4, the edit run of an incremental parse is the reported damage, and the parsed range only adds candidates. The parse can widen its range far past the edit, and before, all those rows laid out again on each keystroke.
+
+### Test times
+
+In a debug build, the default fuzz takes 2.1 s, and `KIMUN_FUZZ_SEEDS=500` takes 80 s. The soak with `SOAK_CASES=2000` takes 2.7 s. The skip list `KNOWN_SHARED_FAILURES` still holds the same 12 seeds.
+
+### What went away
+
+- In `display.rs`: `changed_rows`, `rebuild_gutter_insets`, `patch_gutter_insets`, `row_mask`, the enum `RenderedCacheRebuild`, `full_layout_rebuild`, `relayout_frontmatter`, `relayout_reserved_rows`, `relayout_revealed_tables` and the free function `row_hints`.
+- The display fields `layout`, `layout_pending`, `rendered_cache`, `gutter_insets`, `image_reserves`, `image_lines`, `fm_hidden` and the struct `PendingLayout` moved into the store. The display reads the layout through `layout()`.
+- In `TableState`: the fields `no_wrap` and `row_count`, and the method `is_empty`. `stamp` returns the rows whose stamp changed.
+- The five hint fields of `PendingLayoutJob` became one `LookSnapshot`.
+
+### Where the code differs from the ADR
+
+- Rule 4 said bottom up. The first amendment changed it to the edit run first, then the other runs from the top down.
+- Rule 7 said no visible change. The second amendment lists the three improvements.
+- `set_image_lines` and the test-only `set_image_reserves` add one more source of rows: the rows whose laid pad lines differ from their reserve, from `RowLooks::rows_with_stale_pads`. These rows do not come from the compare. They cover a pad count that the layout lost, for example on a row that the background layout laid out with old reserves. They go through the same apply step.
+- `set_image_lines`, `set_image_reserves` and `scroll_table_at` still skip the apply step while a placeholder layout is installed. The apply step itself also lays out nothing then, so the skips change nothing.
+- A text change while a placeholder is installed still installs a new placeholder for the new generation, as before. Only a change with no text change records its rows for the install compare.
