@@ -68,6 +68,12 @@ The changes so far:
 2. A cursor move keeps the text of its row while a background layout runs. Before, a cursor move onto a link while the placeholder layout was installed laid that row out at width 0, and the row showed no text until the background layout landed. Now the apply step lays out nothing on a placeholder. The test is `a_cursor_move_while_a_stub_is_pending_wraps_nothing_at_width_zero` in `tui/src/logic/editor/display/fuzz_tests.rs`.
 3. A background layout catches up with the cursor. Before, when the cursor moved onto a link while the background layout ran, the landed layout kept the old wrap of that row. The caret's visual row was then off until the cursor left the row. Now the install lays out every row whose look changed after the snapshot. The test is `an_install_lays_out_the_cursor_rows_that_changed_after_the_snapshot` in `tui/src/logic/editor/display/fuzz_tests.rs`.
 4. A deleted row under an opening front matter block no longer hides the closing fence. Before, when a row right under the block was deleted in the same frame that the block opened, the closing fence stayed hidden. The old shift of the hidden range moved a range end that sat at the edit. The store now renumbers the range with its own rule. The tests are `deleting_a_row_under_an_opening_frontmatter_block_shows_its_closing_fence` in `tui/src/logic/editor/display/fuzz_tests.rs` and `a_hidden_range_that_ends_at_the_edit_keeps_its_last_row` in `tui/src/logic/editor/display/row_looks.rs`.
+5. A footnote number refreshes only its own rows. Before, a number that changed width outside the edited rows turned the update into a full change. Every look, the whole layout and every table were then built again. A new footnote source, as a facet chunk hands it over, waited for the next update and then did the same. Now only the rows whose number changed width are laid out again, and only the tables that hold them are measured again. A new source changes those rows at once. On a note with 5000 rows, a renumber of every footnote went from 3.65 ms to 1.53 ms. The tests are in `tui/src/logic/editor/display.rs`:
+   - `a_marker_added_far_above_renumbers_only_the_rows_that_change_width`
+   - `a_digit_of_the_same_width_lays_out_nothing`
+   - `a_number_that_grows_in_a_table_cell_measures_the_table_again`
+   - `a_new_footnote_source_changes_the_rows_at_once`
+   - `the_tenth_label_rewraps_a_far_row`
 
 ## Amendment, 2026-12-09: the store owns the view stamps
 
@@ -88,7 +94,7 @@ The user decided this on 2026-12-09, as candidate 4 of the render architecture r
 ### Consequences
 
 - The gates of this ADR still hold: the oracle, both fuzz variants, `KIMUN_FUZZ_SEEDS=500` and the 5% limit on the `warmed_view` benches. The `footnote_renumber_5000_lines` bench, which renumbers every footnote of a long note, must also get clearly faster. `footnote_insert_5000_lines` only stays inside the 5% limit (fixed on 2026-12-09).
-- Visible changes follow the rule of the amendment "visible changes that improve the editor". Each one is named in this section, tested and reported at its commit point. None is named yet.
+- Visible changes follow the rule of the amendment "visible changes that improve the editor". Each one is named in that amendment, tested and reported at its commit point. This step adds one change, item 5 of that list.
 - Out of scope, for later work:
   - Footnote stamping still walks every row on a change of the content.
   - Table stamping still walks every table row on every frame.

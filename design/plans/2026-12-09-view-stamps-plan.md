@@ -366,4 +366,48 @@ Suggested message: `docs: closing notes of the view stamps`.
 
 ## Closing notes
 
-To be filled in by Task 5.
+Written on 2026-12-09, after Task 5.
+
+### Speed
+
+The benches ran against the baseline `view-stamps-base` of Task 1. The machine load was below 2.0 at the start, but other work raised it to 3.5 during the full run. The benches near the limit ran a second time.
+
+| Bench | Baseline | Now | Change |
+|---|---|---|---|
+| `footnote_renumber_5000_lines` | 3.653 ms | 1.533 ms | -58.0% |
+| `footnote_insert_5000_lines` | 1.404 ms | 1.085 ms | -22.7% |
+| `full_view_update_5000_lines_incremental` | 0.643 ms | 0.589 ms | -8.4% |
+| `full_view_update_blockquotes_400_typing` | 0.061 ms | 0.050 ms | -17.9% |
+| `full_view_update_heavy_lists_571_typing` | 0.081 ms | 0.072 ms | -10.6% |
+| `full_view_update_5000_lines_first_parse` | 4.920 ms | 4.876 ms | -0.9% (second run, +4.2% in the first) |
+| `keystroke_in_table_300_rows` | 3.162 ms | 3.279 ms | +3.7% (second run, +4.3% in the first) |
+
+Every other bench changed by less than 4%. No bench is more than 5% slower. `keystroke_in_table_300_rows` was slower in both runs, but it stayed inside the limit. A likely cause is that a table row now reads its stamps through the store, not from its parse.
+
+### Test times, debug build
+
+- The default fuzz, `random_edits_on_a_mixed_note_match_a_fresh_view`: 1.95 s.
+- `KIMUN_FUZZ_SEEDS=500`: 81.9 s.
+- The deep run, `SOAK_CASES=2000` on `an_incremental_splice_agrees`: 2.78 s.
+
+### What went away
+
+- The fields `footnote_numbers` and `table_grid` of `ParsedLine`, with `footnote_numbers()`, `set_footnote_numbers()`, `table_grid()` and `set_table_grid()`. The stamps live in `RowStamps`, owned by `RowLooks`.
+- The interim field `ParsedLine::stamps`, with `stamps()`, `stamps_mut()` and `RowFacts::of_line`. Task 2 added them and Task 3 removed them.
+- The `std::mem::take` of the stamps in the footnote writer.
+- `ParseState::buf_mut` outside tests. Only the break tests of the oracle use it now.
+- The forced `TextChangeKind::Full` when a far footnote number changes width.
+- `full_rebuild_pending` in `set_footnote_source`. Only `install_full_parse` still sets it.
+- The `&mut [ParsedLine]` argument of `TableState::stamp`. It takes `&mut RowStamps` now.
+
+### What the amendments asked for and the code does not do
+
+- The spanner keeps its `&ParsedLine` interface and passes `RowFacts::unstamped`. The spanner reads no stamp, so its output is the same.
+- Footnote stamping returns only the rows whose stamp changed its slots. A row whose digit changed with the same width is not a candidate. It draws again, because the frame reads the digits from the stamp each time. Decision 4 asks for this.
+- The three items that the amendment names as out of scope stay as they are.
+
+### Other notes
+
+- A placeholder parse clears every footnote stamp and returns those rows as candidates. The plan did not name this case. Before, a placeholder had no stamps, because each parse made new lines.
+- `stamp_footnote_numbers` takes an enum `ChangedText { All, Only(range), Nothing }` in place of `Option<&Range<usize>>`. The source change needs "no row changed text", so that the skip of unchanged rows also works there.
+- The skip of unchanged rows runs in the display, before it reads the row text. The plan put it in `RowStamps::set_footnotes`.
