@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.1](https://github.com/nico2sh/kimun/compare/kimun_core-v0.11.0...kimun_core-v0.11.1) - 2026-12-08
+
+### Added
+
+- footnote markers show a superscript number, and one footnote model per revision
+- render footnotes
+- core foot model
+
 ## [0.11.0](https://github.com/nico2sh/kimun/compare/kimun_core-v0.10.0...kimun_core-v0.11.0) - 2026-12-07
 
 ### Added
