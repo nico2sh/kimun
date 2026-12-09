@@ -111,6 +111,10 @@ A fully-styled `ParsedBuffer` produced synchronously by `pulldown-cmark`. The on
 A structurally-correct but unstyled `ParsedBuffer` installed synchronously when a large-buffer edit trips the incremental cap, so the frame paints immediately; the real parse is deferred to a background task and swapped in when it lands. Splicing into a placeholder is forbidden — its all-`Plain` line kinds would defeat the structural guards and accept a wrong splice.
 _Avoid_: stub parse, fake parse, temp buffer
 
+**Parse change**:
+The one answer the note parse gives after the text changes. It is one of three cases. Nothing changed, some rows were parsed again, or the whole parse changed. The second case names the rows, and every case that changed names the edit. The editor's view acts on this answer alone: it decides which rows to look at again and how to carry its **view stamps** across the edit. The note parse is the module `NoteParse`, which owns the **parse state**.
+_Avoid_: parse signal, parse flags (the old form, which the view read in a fixed order), damage (the input of the parse, not its answer).
+
 ### Editor rendering
 
 The editor is WYSIWYG-ish: it shows styled markdown, not raw source, except on the line currently being edited.
