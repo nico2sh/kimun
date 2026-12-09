@@ -86,6 +86,24 @@ impl TableState {
         self.keep_held(held);
     }
 
+    /// Measure again each table that holds one of `rows`: a footnote
+    /// number there changed its width. Each offset stays.
+    pub(super) fn measure_rows(
+        &mut self,
+        parsed: &ParsedBuffer,
+        stamps: &RowStamps,
+        text: &Text,
+        rows: &[usize],
+    ) {
+        for span in &mut self.spans {
+            if rows.iter().any(|row| span.rows.contains(row)) {
+                let offset = span.offset;
+                *span = measure(parsed, stamps, text, span.rows.clone());
+                span.offset = offset;
+            }
+        }
+    }
+
     /// Decide which table the cursor row reveals, unless the reveal is
     /// held, then stamp each table row in `stamps`: a grid off the revealed
     /// table, none on it. A row that holds a grid but is in no table now

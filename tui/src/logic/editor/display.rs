@@ -39,6 +39,28 @@ pub use row_looks::LookSnapshot;
 use row_looks::{Candidates, LARGE_BUFFER_THRESHOLD, LookInputs, LookReport, RowLooks, ViewKeep};
 use tables::TableState;
 
+/// The rows whose text an update may have changed, for the footnote
+/// stamping: a row outside them keeps a stamp built from the same numbers.
+#[derive(Debug, Clone)]
+enum ChangedText {
+    /// Every row: a full parse, or no known edit.
+    All,
+    /// The rows the incremental parse read again.
+    Only(Range<usize>),
+    /// No row: only the footnote source changed.
+    Nothing,
+}
+
+impl ChangedText {
+    fn holds(&self, row: usize) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only(rows) => rows.contains(&row),
+            Self::Nothing => false,
+        }
+    }
+}
+
 /// Terminal cursor shape the editor requests while focused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CursorShape {
@@ -248,9 +270,12 @@ pub struct EditorDisplay {
     /// and number by, the whole note.
     footnote_source: Option<Arc<Footnotes>>,
     /// The next update rebuilds every mask and the layout although the
-    /// text did not change: the footnote numbers changed out of band
-    /// ([`Self::set_footnote_source`], [`Self::install_full_parse`]).
+    /// text did not change: a placeholder parse became a real one
+    /// ([`Self::install_full_parse`]).
     full_rebuild_pending: bool,
+    /// What the last refresh of the looks reported. Tests only.
+    #[cfg(test)]
+    last_look_report: Option<LookReport>,
     /// Set when the next update follows an edit that touched rows the cursor
     /// does not identify — a **replace all**, not a keystroke. Consumed by the
     /// next `update`, which then skips `compute_damage_range`'s cursor fast
@@ -424,6 +449,8 @@ impl EditorDisplay {
             footnotes_revision: None,
             footnote_source: None,
             full_rebuild_pending: false,
+            #[cfg(test)]
+            last_look_report: None,
             bulk_edit_pending: false,
             last_parse_was_incremental: false,
             last_splice_path: None,
@@ -476,7 +503,7 @@ impl EditorDisplay {
             &self.parse_state.buf().kinds,
         );
         let text = std::mem::take(&mut self.text_snapshot);
-        self.rebuild_footnotes(&text, generation, None);
+        self.rebuild_footnotes(&text, generation, ChangedText::All);
         self.tables
             .rebuild(self.parse_state.buf(), self.looks.stamps(), &text);
         self.text_snapshot = text;
@@ -710,36 +737,51 @@ impl EditorDisplay {
             return false;
         }
         self.footnote_source = source;
-        let text = std::mem::take(&mut self.text_snapshot);
-        let changed = self.stamp_footnote_numbers(&text, None);
-        self.text_snapshot = text;
-        if changed {
-            self.full_rebuild_pending = true;
+        // Before the first update there is nothing to lay out: the update
+        // stamps the numbers.
+        if self.last_seen_generation == u64::MAX {
+            return true;
         }
+        // The rows change at once, as image lines do: stamp the numbers,
+        // measure the tables of the rows whose numbers changed width, stamp
+        // the grids, and lay out the rows whose look changed.
+        let text = self.text_snapshot.clone();
+        let rows = self.stamp_footnote_numbers(&text, ChangedText::Nothing);
+        self.tables
+            .measure_rows(self.parse_state.buf(), self.looks.stamps(), &text, &rows);
+        self.tables.clamp(self.last_layout_width as usize);
+        let cursor_row = self.cursor_snapshot.0;
+        let mut candidates = Candidates::default();
+        for row in rows
+            .into_iter()
+            .chain(self.tables.stamp(self.looks.stamps_mut(), cursor_row))
+        {
+            candidates.row(row);
+        }
+        self.refresh_and_apply_off_frame(candidates);
         true
     }
 
     /// Rebuild the own model from the parse of `text`, the text of content
-    /// revision `generation`, then stamp the numbers on the rows. `parsed`
-    /// holds the rows this update parsed again, and `None` means no range:
-    /// every row counts as outside it. Returns whether a row outside
-    /// `parsed` changed its slots: its mask and wrap must then rebuild too.
+    /// revision `generation`, then stamp the numbers on the rows. `changed`
+    /// names the rows whose text may have changed. Returns the rows whose
+    /// stamp changed its slots: their mask and wrap change.
     fn rebuild_footnotes(
         &mut self,
         text: &crate::ropetext::Text,
         generation: u64,
-        parsed: Option<&std::ops::Range<usize>>,
-    ) -> bool {
+        changed: ChangedText,
+    ) -> Vec<usize> {
         if self.parse_state.is_placeholder() {
             self.footnotes = Arc::default();
             self.footnotes_revision = None;
             // A placeholder parse draws no number.
             let stamped: Vec<usize> = self.looks.stamps().footnote_rows().collect();
             let empty = ParsedLine::parse("");
-            for row in stamped {
+            for &row in &stamped {
                 self.looks.stamps_mut().set_footnotes(row, &empty, "", &[]);
             }
-            return false;
+            return stamped;
         }
         let frontmatter = self.frontmatter.as_ref().map(|f| f.lines.clone());
         self.footnotes = Arc::new(footnotes_from_parse(
@@ -748,22 +790,25 @@ impl EditorDisplay {
             |row| text.line(row).map(std::borrow::Cow::into_owned),
         ));
         self.footnotes_revision = Some(generation);
-        self.stamp_footnote_numbers(text, parsed)
+        self.stamp_footnote_numbers(text, changed)
     }
 
     /// Stamp each row's footnote spans with the numbers of
     /// [`Self::footnote_facts`], and clear the stamp of a row that has none
     /// now. While the parse is a placeholder, no row is stamped. Returns
-    /// whether a row outside `parsed` (`None`: every row counts as outside)
-    /// changed its slots. A change of digits alone draws again and needs no
-    /// rebuild.
+    /// the rows whose stamp changed its slots. A change of digits alone
+    /// draws again and needs no layout.
+    ///
+    /// A row whose text did not change (`changed`) and whose numbers are the
+    /// ones its stamp was built from keeps its stamp: the same text and the
+    /// same numbers build the same stamp, so the row text is not read.
     fn stamp_footnote_numbers(
         &mut self,
         text: &crate::ropetext::Text,
-        parsed: Option<&std::ops::Range<usize>>,
-    ) -> bool {
+        changed: ChangedText,
+    ) -> Vec<usize> {
         if self.parse_state.is_placeholder() {
-            return false;
+            return Vec::new();
         }
         let facts = self
             .footnote_source
@@ -782,13 +827,16 @@ impl EditorDisplay {
                 continue;
             }
             // The parse folded each key, so it reads the numbers as is.
-            let pairs = spans
+            let pairs: Vec<(usize, usize)> = spans
                 .iter()
                 .filter_map(|(span, _)| numbers.get(&span.key).map(|n| (span.start, *n)))
                 .collect();
+            if !changed.holds(row) && self.looks.stamps().holds_numbers(row, &pairs) {
+                continue;
+            }
             pairs_of.push((row, pairs));
         }
-        let mut far_change = false;
+        let mut slots = Vec::new();
         for (row, pairs) in pairs_of {
             let Some(line_text) = text.line(row) else {
                 continue;
@@ -802,11 +850,11 @@ impl EditorDisplay {
                 .looks
                 .stamps_mut()
                 .set_footnotes(row, line, &line_text, &pairs);
-            if change == StampChange::Slots && !parsed.is_some_and(|range| range.contains(&row)) {
-                far_change = true;
+            if change == StampChange::Slots {
+                slots.push(row);
             }
         }
-        far_change
+        slots
     }
 
     /// Vault-search **needles** to emphasise. Sticky across frames, unlike
@@ -890,6 +938,10 @@ impl EditorDisplay {
             },
             candidates,
         );
+        #[cfg(test)]
+        {
+            self.last_look_report = Some(report.clone());
+        }
         if self.looks.pending().is_some() || report == LookReport::Same {
             return;
         }
@@ -1191,6 +1243,7 @@ impl EditorDisplay {
         // so the two must not share a verdict. This carries the report past Gate
         // 1's `take` rather than re-deriving it.
         let mut reported_for_layout: Option<std::ops::Range<usize>> = None;
+        let mut footnote_rows: Vec<usize> = Vec::new();
         if generation != self.last_seen_generation {
             let reported = self.reported_damage.take();
             reported_for_layout = reported.clone();
@@ -1312,18 +1365,15 @@ impl EditorDisplay {
                 box_width,
                 keys,
             });
-            // A marker added or removed renumbers rows far from the edit,
-            // and a spliced row arrives with no stamp. A number of another
-            // width on a far row changes its mask and its wrap.
-            let parsed_rows = match &self.last_text_change {
-                TextChangeKind::Incremental(range) => Some(range.clone()),
-                TextChangeKind::Full | TextChangeKind::None => None,
+            // A marker added or removed renumbers rows far from the edit. A
+            // number of another width on a far row changes its mask, its
+            // wrap and the width of a table cell: those rows become
+            // candidates, and their tables measure again.
+            let changed = match &self.last_text_change {
+                TextChangeKind::Incremental(range) => ChangedText::Only(range.clone()),
+                TextChangeKind::Full | TextChangeKind::None => ChangedText::All,
             };
-            if self.rebuild_footnotes(text, generation, parsed_rows.as_ref())
-                && parsed_rows.is_some()
-            {
-                self.last_text_change = TextChangeKind::Full;
-            }
+            footnote_rows = self.rebuild_footnotes(text, generation, changed);
             // Incremental update of `lines_snapshot` mirrors the parse
             // path: on the splice path only the rows in `range` can
             // have changed (try_incremental_parse already bails when
@@ -1361,6 +1411,13 @@ impl EditorDisplay {
             }
             TextChangeKind::None => {}
         }
+        // A footnote number of another width changes a cell's width.
+        self.tables.measure_rows(
+            self.parse_state.buf(),
+            self.looks.stamps(),
+            text,
+            &footnote_rows,
+        );
         // A pane that grows until a grid fits shows the grid from its
         // first column again.
         self.tables.clamp(width as usize);
@@ -1434,6 +1491,7 @@ impl EditorDisplay {
             let mut cursor_affected_rows: Vec<usize> = cursor_affected_rows
                 .into_iter()
                 .chain(restamped_rows.iter().copied())
+                .chain(footnote_rows.iter().copied())
                 .filter(|&r| r < row_count)
                 .collect();
             cursor_affected_rows.sort_unstable();
@@ -1509,6 +1567,10 @@ impl EditorDisplay {
                 },
                 candidates,
             );
+            #[cfg(test)]
+            {
+                self.last_look_report = Some(report.clone());
+            }
             self.looks.apply(
                 text,
                 &report,
@@ -1638,6 +1700,10 @@ impl EditorDisplay {
                 },
                 candidates,
             );
+            #[cfg(test)]
+            {
+                self.last_look_report = Some(report.clone());
+            }
             if self.looks.pending().is_none() {
                 let text = self.text_snapshot.clone();
                 self.looks.apply(
@@ -3041,8 +3107,9 @@ pub(crate) mod tests {
             v.last_parse_was_incremental,
             "the edit took the splice path"
         );
-        // `⁹` to `¹⁰` widens the far row: a full rebuild.
-        assert!(matches!(v.last_text_change, TextChangeKind::Full));
+        // `⁹` to `¹⁰` widens the far row: it lays out again on its own,
+        // with no full change.
+        assert!(matches!(v.last_text_change, TextChangeKind::Incremental(_)));
         let rows_drawn = drawn(&v, last);
         assert_eq!(rows_drawn.len(), 2, "{rows_drawn:?}");
         assert!(rows_drawn[0].starts_with("¹⁰"), "{rows_drawn:?}");
@@ -5934,6 +6001,111 @@ mod view_stamp_tests {
         update_view(&mut v, &after, (1, 3), (40, 24), 2, None);
         assert_eq!(v.looks.stamps().grid_rows().count(), 0);
         assert_fresh_view(&v, "a fence typed above a table");
+    }
+}
+
+/// A footnote number that changes width lays out only its own rows, not
+/// the whole note (ADR 0078, amendment of 2026-12-09).
+#[cfg(test)]
+mod footnote_row_tests {
+    use super::oracle::assert_fresh_view;
+    use super::tests::update_view;
+    use super::*;
+
+    /// A paragraph per marker `a1` to `a{count}`, then their definitions.
+    fn markers(count: usize) -> Vec<String> {
+        let mut lines = vec!["intro".to_string()];
+        for k in 1..=count {
+            lines.push(String::new());
+            lines.push(format!("marker [^a{k}] here"));
+        }
+        lines.push(String::new());
+        for k in 1..=count {
+            lines.push(format!("[^a{k}]: note {k}"));
+        }
+        lines
+    }
+
+    /// The rows the last update laid out again, or `None` for all.
+    fn laid_rows(v: &EditorDisplay) -> Option<Vec<usize>> {
+        match v.last_look_report.as_ref().expect("an update ran") {
+            LookReport::All => None,
+            LookReport::Same => Some(Vec::new()),
+            LookReport::Runs(runs) => Some(runs.iter().flat_map(|run| run.rows()).collect()),
+        }
+    }
+
+    /// Edit `row` of `lines` to `new`, as one keystroke reports it.
+    fn edit(v: &mut EditorDisplay, lines: &mut [String], row: usize, new: &str) {
+        lines[row] = new.to_string();
+        v.note_damage(row..row + 1, 0);
+        update_view(v, lines, (row, new.len()), (40, 60), 2, None);
+    }
+
+    #[test]
+    fn a_marker_added_far_above_renumbers_only_the_rows_that_change_width() {
+        let mut lines = markers(9);
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (0, 0), (40, 60), 1, None);
+        edit(&mut v, &mut lines, 0, "intro [^a0]");
+        // The old ninth marker, on row 18, and its definition, on row 28,
+        // draw 10 now. Markers 1 to 8 change a digit of the same width.
+        let laid = laid_rows(&v).expect("not a full layout");
+        assert!(laid.contains(&18) && laid.contains(&28), "{laid:?}");
+        assert!(!laid.contains(&2) && !laid.contains(&16), "{laid:?}");
+        assert_fresh_view(&v, "a marker far above");
+    }
+
+    #[test]
+    fn a_digit_of_the_same_width_lays_out_nothing() {
+        let mut lines = markers(5);
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (0, 0), (40, 60), 1, None);
+        // A new marker on row 4 takes number 3: markers 3 to 5 below it
+        // draw 4 to 6, a digit of the same width.
+        edit(&mut v, &mut lines, 4, "marker [^a2] here [^ax]");
+        let laid = laid_rows(&v).expect("not a full layout");
+        assert!(laid.iter().all(|&row| row == 4), "{laid:?}");
+        assert_fresh_view(&v, "a digit of the same width");
+    }
+
+    #[test]
+    fn a_number_that_grows_in_a_table_cell_measures_the_table_again() {
+        let mut lines = vec!["intro".to_string()];
+        for k in 1..=8 {
+            lines.push(String::new());
+            lines.push(format!("marker [^a{k}] here"));
+        }
+        lines.extend(
+            [
+                "",
+                "| a | b |",
+                "|---|---|",
+                "| x [^a9] | y |",
+                "",
+                "[^a9]: nine",
+            ]
+            .map(String::from),
+        );
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (0, 0), (40, 60), 1, None);
+        edit(&mut v, &mut lines, 0, "intro [^a0]");
+        assert!(laid_rows(&v).is_some(), "not a full layout");
+        assert_fresh_view(&v, "a number that grows in a table cell");
+    }
+
+    #[test]
+    fn a_new_footnote_source_changes_the_rows_at_once() {
+        let lines = markers(9);
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (0, 0), (40, 60), 1, None);
+        // A facet chunk's source puts nine other labels first: marker a1
+        // draws 10.
+        let before: String = (1..=9).map(|i| format!("[^o{i}] ")).collect();
+        let text = format!("{before}\n\n{}", lines.join("\n"));
+        let source = crate::logic::editor::footnote::note_footnotes(&text);
+        assert!(v.set_footnote_source(Some(Arc::new(source))));
+        assert_fresh_view(&v, "a new footnote source, no update");
     }
 }
 

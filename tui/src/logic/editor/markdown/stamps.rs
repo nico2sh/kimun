@@ -40,6 +40,8 @@ pub(crate) struct FootnoteNumber {
 pub struct ViewStamps {
     grid: Option<TableGrid>,
     footnotes: Vec<FootnoteNumber>,
+    /// The `(start, number)` pairs the footnote stamp was last built from.
+    numbers: Vec<(usize, usize)>,
 }
 
 /// No grid and no numbers, to borrow for a row with no stamps.
@@ -50,6 +52,7 @@ impl ViewStamps {
     pub const EMPTY: ViewStamps = ViewStamps {
         grid: None,
         footnotes: Vec::new(),
+        numbers: Vec::new(),
     };
 
     /// The grid stamped on this table row, if any.
@@ -105,7 +108,14 @@ impl ViewStamps {
             StampChange::Slots
         };
         self.footnotes = stamps;
+        self.numbers = numbers.to_vec();
         change
+    }
+
+    /// Whether the footnote stamp was last built from `numbers`. On a row
+    /// whose text did not change, the same numbers build the same stamp.
+    pub(crate) fn holds_numbers(&self, numbers: &[(usize, usize)]) -> bool {
+        self.numbers == numbers
     }
 
     /// The stamp whose range holds `pos`.
@@ -302,7 +312,7 @@ mod tests {
     fn a_pair_that_starts_no_footnote_gives_no_stamp() {
         let line = "a [^x] b";
         let (parsed, stamps) = stamped(line, &[(0, 1)]);
-        assert_eq!(stamps, ViewStamps::EMPTY);
+        assert!(stamps.footnotes().is_empty());
         assert_eq!(stamps.glyph_at(2), None);
         assert!(stamps.shows_content(&parsed, 4), "the label shows");
     }

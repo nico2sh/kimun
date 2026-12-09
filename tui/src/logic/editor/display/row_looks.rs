@@ -215,6 +215,14 @@ pub(super) struct Run {
     delta: isize,
 }
 
+impl Run {
+    /// The rows of the run, in the new numbering.
+    #[cfg(test)]
+    pub(super) fn rows(&self) -> Range<usize> {
+        self.rows.clone()
+    }
+}
+
 /// The rows whose look changed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum LookReport {

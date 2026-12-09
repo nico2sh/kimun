@@ -71,6 +71,11 @@ impl RowStamps {
         self.row_mut(row).set_footnotes(parsed, line, numbers)
     }
 
+    /// Whether the footnote stamp of `row` was last built from `numbers`.
+    pub fn holds_numbers(&self, row: usize, numbers: &[(usize, usize)]) -> bool {
+        self.row(row).holds_numbers(numbers)
+    }
+
     /// The rows that hold a grid stamp now, in order.
     pub fn grid_rows(&self) -> impl Iterator<Item = usize> + '_ {
         self.rows
@@ -156,5 +161,20 @@ mod tests {
         stamps.reset(5);
         assert_eq!(stamps.grid_rows().count(), 0);
         assert_eq!(offsets(&stamps, 5), [None; 5]);
+    }
+
+    #[test]
+    fn the_same_numbers_on_a_row_outside_the_parse_skip_the_rebuild() {
+        let line = "a [^x] b";
+        let parsed = ParsedLine::parse(line);
+        let mut stamps = RowStamps::default();
+        stamps.reset(3);
+        stamps.set_footnotes(1, &parsed, line, &[(2, 4)]);
+        assert!(stamps.holds_numbers(1, &[(2, 4)]));
+        assert!(!stamps.holds_numbers(1, &[(2, 5)]));
+        assert!(!stamps.holds_numbers(0, &[(2, 4)]));
+        // The numbers follow their row.
+        stamps.follow_edit(&(0..2), 1, 4);
+        assert!(stamps.holds_numbers(2, &[(2, 4)]));
     }
 }
