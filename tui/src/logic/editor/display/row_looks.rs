@@ -16,12 +16,10 @@ use super::row_stamps::RowStamps;
 use crate::logic::editor::markdown::{ParsedBuffer, RowFacts, blockquote_gutter_width, reveal};
 use crate::ropetext::{Column, Layout, Metrics, RowHints, Text, Viewport};
 
-/// A note of this many rows or more parses and lays out in the background:
-/// a full change installs a placeholder parse, or a `Layout::unwrapped`
-/// stub and a [`PendingLayout`], instead of blocking the typing thread.
-/// Below it, a full parse is fast enough (under 2 ms for 1000 paragraph
-/// rows, per the bench) that blocking beats one frame of unstyled text.
-pub(super) const LARGE_BUFFER_THRESHOLD: usize = 1000;
+/// A note of this many rows or more lays out in the background: a full
+/// change installs a `Layout::unwrapped` stub and a [`PendingLayout`],
+/// instead of blocking the typing thread. The note parse owns the number.
+pub(super) use crate::logic::editor::note_parse::LARGE_BUFFER_THRESHOLD;
 
 /// A `Layout::unwrapped` stub awaiting a background `Layout::compute`, the
 /// layout-side twin of `ParseState::Placeholder`. `generation` is the

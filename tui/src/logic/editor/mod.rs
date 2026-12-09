@@ -17,6 +17,7 @@ pub mod jobs;
 pub mod line_field;
 pub mod markdown;
 pub mod markdown_edits;
+pub mod note_parse;
 pub mod overlay;
 pub mod parse_incremental;
 pub mod plain_keys;

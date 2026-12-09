@@ -62,7 +62,7 @@ pub(super) fn settle(v: &mut EditorDisplay, snap: &EditorSnapshot, width: u16, h
         v.update_sized(snap, width, height);
     }
     assert!(
-        !v.parse_state.is_placeholder() && v.looks.pending().is_none(),
+        !v.parse.is_placeholder() && v.looks.pending().is_none(),
         "settle left deferred work"
     );
 }
@@ -76,7 +76,7 @@ pub(super) fn fresh_view_of(v: &EditorDisplay) -> EditorDisplay {
     fresh.reveal_caret_row = v.reveal_caret_row;
     fresh.fm_reveal = v.fm_reveal.clone();
     fresh.footnote_source = v.footnote_source.clone();
-    let revision = NonZeroU64::new(v.last_seen_generation.max(1)).unwrap();
+    let revision = NonZeroU64::new(v.parse.generation().max(1)).unwrap();
     let snap = EditorSnapshot::of_buffer(v.text_snapshot.clone(), v.cursor_snapshot, revision);
     fresh.update_sized(&snap, v.last_layout_width, v.viewport.height() as u16);
     settle(
@@ -132,7 +132,7 @@ pub(super) fn fresh_view_of(v: &EditorDisplay) -> EditorDisplay {
 /// depths, the reset boundaries, the row count and each row. No stamps,
 /// because a bare parse has none.
 pub(super) fn assert_parse_fresh(v: &EditorDisplay, context: &str) {
-    let got = v.parse_state.buf();
+    let got = v.parse.buf();
     let want = ParsedBuffer::parse(&v.text_snapshot);
     first_diff("kinds", &got.kinds, &want.kinds, context);
     first_diff("lazy_depth", &got.lazy_depth, &want.lazy_depth, context);
@@ -191,7 +191,7 @@ pub(super) fn assert_same_frame(v: &EditorDisplay, fresh: &EditorDisplay, contex
 /// unsettled.
 pub(super) fn assert_fresh_view(v: &EditorDisplay, context: &str) {
     assert!(
-        !v.parse_state.is_placeholder() && v.looks.pending().is_none(),
+        !v.parse.is_placeholder() && v.looks.pending().is_none(),
         "oracle needs a settled view (unsettled): {context}"
     );
     let fresh = fresh_view_of(v);
@@ -376,7 +376,7 @@ mod tests {
     #[should_panic(expected = "kinds")]
     fn a_wrong_kind_fails() {
         let (mut v, _) = settled();
-        let kinds = &mut v.parse_state.buf_mut().kinds;
+        let kinds = &mut v.parse.buf_mut().kinds;
         kinds[11] = kinds[8];
         assert_fresh_view(&v, "broken");
     }
@@ -385,7 +385,7 @@ mod tests {
     #[should_panic(expected = "lazy_depth")]
     fn a_wrong_lazy_depth_fails() {
         let (mut v, _) = settled();
-        v.parse_state.buf_mut().lazy_depth[5] += 1;
+        v.parse.buf_mut().lazy_depth[5] += 1;
         assert_fresh_view(&v, "broken");
     }
 
@@ -393,7 +393,7 @@ mod tests {
     #[should_panic(expected = "footnote_numbers")]
     fn a_wrong_footnote_stamp_fails() {
         let (mut v, _) = settled();
-        let line = v.parse_state.buf().lines[11].clone();
+        let line = v.parse.buf().lines[11].clone();
         v.looks
             .stamps_mut()
             .set_footnotes(11, &line, "a marker [^1] here", &[]);
@@ -489,7 +489,7 @@ mod tests {
     #[should_panic(expected = "unsettled")]
     fn a_placeholder_parse_is_refused() {
         let v = large_with_fallback();
-        assert!(v.parse_state.is_placeholder(), "precondition");
+        assert!(v.parse.is_placeholder(), "precondition");
         assert_fresh_view(&v, "placeholder");
     }
 
