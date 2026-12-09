@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.2](https://github.com/nico2sh/kimun/compare/kimun-notes-v0.26.1...kimun-notes-v0.26.2) - 2026-12-09
+
+### Fixed
+
+- patch the insets of every spliced row
+- sweep the temp folders that tests keep
+- bench warm-up leaves no deferred work
+
+### Other
+
+- Merge branch 'main' into fixes
+
 ## [0.26.1](https://github.com/nico2sh/kimun/compare/kimun-notes-v0.26.0...kimun-notes-v0.26.1) - 2026-12-08
 
 ### Added
