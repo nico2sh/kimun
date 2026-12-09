@@ -6,8 +6,13 @@
 //! with one [`ParseChange`], and the display acts on that answer alone.
 
 use std::ops::Range;
+use std::sync::Arc;
 
+use kimun_core::note::scan::Footnotes;
+
+use crate::logic::editor::footnote::footnotes_from_parse;
 use crate::logic::editor::markdown::{ParsedBuffer, opener_shape};
+use crate::logic::editor::parse_incremental::fence_ranges_from_kinds;
 use crate::ropetext::Text;
 
 #[cfg(test)]
@@ -20,6 +25,47 @@ mod tests;
 /// paragraph rows, per the bench) that blocking beats one frame of
 /// unstyled text.
 pub const LARGE_BUFFER_THRESHOLD: usize = 1000;
+
+/// The front matter block of the text: its rows and its property keys.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FrontmatterRows {
+    /// Buffer rows from the opening fence through the closing fence, as
+    /// `kimun_core::note::scan::frontmatter_lines` reports them.
+    pub lines: Range<usize>,
+    /// The property keys, as written, for the folded summary row.
+    pub keys: Vec<String>,
+}
+
+impl FrontmatterRows {
+    /// The block of `text`, or `None` when it has none. Reads rows only up to
+    /// the first row that repeats the opening fence, so an edit in a long note
+    /// costs the size of its frontmatter and no more. The fence rule itself
+    /// stays in core: the rows read go to `frontmatter_lines`.
+    pub fn locate(text: &Text) -> Option<FrontmatterRows> {
+        let first = text.line(0)?;
+        let opening = first.trim_start_matches('\u{feff}').trim_end_matches('\r');
+        if opening != "---" && opening != "+++" {
+            return None;
+        }
+        let mut head = String::new();
+        for (row, line) in text.lines().enumerate() {
+            head.push_str(&line);
+            head.push('\n');
+            if row > 0 && line.trim_end_matches('\r') == opening {
+                break;
+            }
+        }
+        let block = kimun_core::note::scan::frontmatter_lines(&head)?;
+        let keys = kimun_core::note::NoteDetails::properties_of(&head)
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
+        Some(FrontmatterRows {
+            lines: block.lines,
+            keys,
+        })
+    }
+}
 
 /// What an update of the note parse changed (ADR 0079).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -188,6 +234,21 @@ pub struct NoteParse {
     /// most recent successful incremental splice. `None` when no splice
     /// happened in the last update.
     last_splice_path: Option<SplicePath>,
+    /// Line ranges of every fenced code block. Rebuilt after a full parse
+    /// only: a splice never flips a row into or out of a fence, because the
+    /// structural-marker and opener-shape guards refuse such an edit.
+    fence_ranges: Vec<Range<usize>>,
+    /// The front matter block of the text, or `None`. Located on every text
+    /// change, because it follows the text, not the parse.
+    frontmatter: Option<FrontmatterRows>,
+    /// The **footnote** model of this parse: every marker and definition the
+    /// parse tagged, outside the frontmatter. Rebuilt after every parse
+    /// change, so a marker far from an edit turns broken or back, and takes
+    /// its new number, with no re-parse of its row.
+    footnotes: Arc<Footnotes>,
+    /// The content revision `footnotes` describes. `None` while the parse
+    /// is a placeholder: no marker is followable before the real parse.
+    footnotes_revision: Option<u64>,
 }
 
 impl Default for NoteParse {
@@ -208,6 +269,10 @@ impl NoteParse {
             bulk_edit_pending: false,
             last_was_incremental: false,
             last_splice_path: None,
+            fence_ranges: Vec::new(),
+            frontmatter: None,
+            footnotes: Arc::default(),
+            footnotes_revision: None,
         }
     }
 
@@ -294,15 +359,41 @@ impl NoteParse {
                 got.debug_assert_eq_to(exp, i);
             }
         }
+        if parsed.is_none() {
+            self.fence_ranges = fence_ranges_from_kinds(&self.state.buf().kinds);
+        }
+        // The front matter block follows the text, not the parse. When its
+        // rows change (a fence typed or broken), rows far from the edit flip
+        // between box and plain text, so the whole parse counts as changed.
+        let located = FrontmatterRows::locate(text);
+        let block_moved =
+            located.as_ref().map(|b| &b.lines) != self.frontmatter.as_ref().map(|b| &b.lines);
+        self.frontmatter = located;
+        self.rebuild_footnotes(text, generation);
         // Only a report that fits the new text names the edit.
         let edit = reported.filter(|rows| rows.end <= row_count);
         let line_delta = row_count as isize - self.text.line_count() as isize;
         self.text = text.clone();
         self.generation = generation;
         match parsed {
-            Some(parsed) => ParseChange::Rows { parsed, edit },
-            None => ParseChange::All { edit, line_delta },
+            Some(parsed) if !block_moved => ParseChange::Rows { parsed, edit },
+            _ => ParseChange::All { edit, line_delta },
         }
+    }
+
+    /// Rebuild the footnote model from the parse of `text`, the text of
+    /// content revision `generation`. A placeholder parse has no model.
+    fn rebuild_footnotes(&mut self, text: &Text, generation: u64) {
+        if self.state.is_placeholder() {
+            self.footnotes = Arc::default();
+            self.footnotes_revision = None;
+            return;
+        }
+        let frontmatter = self.frontmatter.as_ref().map(|f| f.lines.clone());
+        self.footnotes = Arc::new(footnotes_from_parse(self.state.buf(), frontmatter, |row| {
+            text.line(row).map(std::borrow::Cow::into_owned)
+        }));
+        self.footnotes_revision = Some(generation);
     }
 
     /// Record which rows an edit changed, for the next `update` to act on.
@@ -369,6 +460,9 @@ impl NoteParse {
             return false;
         }
         self.state = ParseState::Real(buf);
+        self.fence_ranges = fence_ranges_from_kinds(&self.state.buf().kinds);
+        let text = self.text.clone();
+        self.rebuild_footnotes(&text, generation);
         true
     }
 
@@ -388,6 +482,28 @@ impl NoteParse {
         self.generation
     }
 
+    /// Line ranges of every fenced code block.
+    pub fn fence_ranges(&self) -> &[Range<usize>] {
+        &self.fence_ranges
+    }
+
+    /// The front matter block of the text, or `None`.
+    pub fn frontmatter(&self) -> Option<&FrontmatterRows> {
+        self.frontmatter.as_ref()
+    }
+
+    /// The footnote model of the parse. Empty while the parse is a
+    /// placeholder.
+    pub fn footnotes(&self) -> &Arc<Footnotes> {
+        &self.footnotes
+    }
+
+    /// The content revision the footnote model describes, or `None` while
+    /// the parse is a placeholder.
+    pub fn footnotes_revision(&self) -> Option<u64> {
+        self.footnotes_revision
+    }
+
     /// Diagnostic: whether the last update took the incremental splice path.
     pub fn last_was_incremental(&self) -> bool {
         self.last_was_incremental
@@ -402,6 +518,12 @@ impl NoteParse {
     #[cfg(test)]
     pub(crate) fn buf_mut(&mut self) -> &mut ParsedBuffer {
         self.state.buf_mut()
+    }
+
+    /// Mutable fence ranges, for tests that break them on purpose.
+    #[cfg(test)]
+    pub(crate) fn fence_ranges_mut(&mut self) -> &mut Vec<Range<usize>> {
+        &mut self.fence_ranges
     }
 
     /// The damage reported since the last update.
@@ -436,6 +558,18 @@ impl NoteParse {
             got.lines.len(),
             want.lines.len(),
             "row count differs ({context})"
+        );
+        assert_eq!(
+            self.fence_ranges, fresh.fence_ranges,
+            "fence_ranges differ ({context})"
+        );
+        assert_eq!(
+            self.frontmatter, fresh.frontmatter,
+            "frontmatter differs ({context})"
+        );
+        assert_eq!(
+            *self.footnotes, *fresh.footnotes,
+            "footnotes differ ({context})"
         );
         #[cfg(debug_assertions)]
         for (row, (got, want)) in got.lines.iter().zip(&want.lines).enumerate() {

@@ -23,8 +23,6 @@ use kimun_core::note::scan::Footnotes;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
-use crate::logic::editor::footnote::footnotes_from_parse;
-
 use crate::logic::editor::markdown::StampChange;
 use crate::logic::editor::note_parse::{NoteParse, ParseChange};
 use std::ops::Range;
@@ -115,64 +113,11 @@ pub struct ImageSpot {
     pub note: bool,
 }
 
-/// Where a note's frontmatter block sits and how wide its box is.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FrontmatterBox {
-    /// Buffer rows from the opening fence through the closing fence, as
-    /// `kimun_core::note::scan::frontmatter_lines` reports them.
-    lines: Range<usize>,
-    /// Display columns of the property rows' box: the widest row, capped at
-    /// the pane width.
-    box_width: u16,
-    /// The property keys, as written, for the folded summary row.
-    keys: Vec<String>,
-}
-
 /// What a buffer row is within a frontmatter block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FrontmatterRow {
     Fence(FrontmatterFence),
     Property,
-}
-
-impl FrontmatterBox {
-    fn row(&self, row: usize) -> Option<FrontmatterRow> {
-        if !self.lines.contains(&row) {
-            None
-        } else if row == self.lines.start {
-            Some(FrontmatterRow::Fence(FrontmatterFence::Opening))
-        } else if row + 1 == self.lines.end {
-            Some(FrontmatterRow::Fence(FrontmatterFence::Closing))
-        } else {
-            Some(FrontmatterRow::Property)
-        }
-    }
-
-    /// The block of `text`, or `None` when it has none. Reads rows only up to
-    /// the first row that repeats the opening fence, so an edit in a long note
-    /// costs the size of its frontmatter and no more. The fence rule itself
-    /// stays in core: the rows read go to `frontmatter_lines`.
-    fn locate(text: &crate::ropetext::Text) -> Option<(Range<usize>, Vec<String>)> {
-        let first = text.line(0)?;
-        let opening = first.trim_start_matches('\u{feff}').trim_end_matches('\r');
-        if opening != "---" && opening != "+++" {
-            return None;
-        }
-        let mut head = String::new();
-        for (row, line) in text.lines().enumerate() {
-            head.push_str(&line);
-            head.push('\n');
-            if row > 0 && line.trim_end_matches('\r') == opening {
-                break;
-            }
-        }
-        let block = kimun_core::note::scan::frontmatter_lines(&head)?;
-        let keys = kimun_core::note::NoteDetails::properties_of(&head)
-            .into_iter()
-            .map(|(key, _)| key)
-            .collect();
-        Some((block.lines, keys))
-    }
 }
 
 /// Where the viewport sits over the laid-out note, in visual lines: what a
@@ -217,14 +162,9 @@ pub struct EditorDisplay {
     /// read-only view turns it off ([`Self::set_reveal_caret_row`]) so its
     /// text always draws styled.
     reveal_caret_row: bool,
-    /// Line ranges of every fenced code block in the buffer. Text-keyed
-    /// (rebuilt only when `text_revision` changes); `is_in_code_block`
-    /// does a cheap point lookup against this list per row so all fenced
-    /// blocks render `force_raw` regardless of where the cursor is.
-    fence_ranges: Vec<Range<usize>>,
-    /// The note's frontmatter block, drawn as a box. `None` when the note has
-    /// no closed block. Rebuilt whenever the text changes.
-    frontmatter: Option<FrontmatterBox>,
+    /// Display columns of the frontmatter box: the widest property row,
+    /// capped at the pane width. 0 when the note has no block.
+    frontmatter_box_width: u16,
     /// What keeps the frontmatter block open: pointer, cursor, find, pin.
     fm_reveal: FrontmatterReveal,
     /// Per-logical-row code-box width (display cols), or `None` when the row
@@ -251,16 +191,6 @@ pub struct EditorDisplay {
     overlays: Vec<Overlay>,
     /// Vault-search **needles** to emphasise, lower-cased.
     needles: Vec<String>,
-    /// The **footnote** model of this display's own parse: every marker and
-    /// definition the parse tagged, outside the frontmatter. Rebuilt after
-    /// every parse change, so a marker far from an edit turns broken or
-    /// back, and takes its new number, on the next frame with no re-parse
-    /// of its row. The follow, the peek and the jumps read it too, so all
-    /// of them agree with what the rows draw.
-    footnotes: Arc<Footnotes>,
-    /// The content revision `footnotes` describes. `None` while the parse
-    /// is a placeholder: no marker is followable before the real parse.
-    footnotes_revision: Option<u64>,
     /// The model of the whole note a facet chunk comes from, set from
     /// outside. A chunk shows part of a note, but its markers pair with,
     /// and number by, the whole note.
@@ -307,9 +237,8 @@ impl EditorDisplay {
             text_snapshot: crate::ropetext::Text::new(),
             cursor_snapshot: (0, 0),
             reveal_caret_row: true,
-            fence_ranges: Vec::new(),
             looks: RowLooks::default(),
-            frontmatter: None,
+            frontmatter_box_width: 0,
             fm_reveal: FrontmatterReveal::default(),
             code_box_width: Vec::new(),
             parse: NoteParse::new(),
@@ -319,8 +248,6 @@ impl EditorDisplay {
             cursor_vrow: 0,
             overlays: Vec::new(),
             needles: Vec::new(),
-            footnotes: Arc::default(),
-            footnotes_revision: None,
             footnote_source: None,
             full_rebuild_pending: false,
             #[cfg(test)]
@@ -359,11 +286,8 @@ impl EditorDisplay {
         if !self.parse.install_full_parse(generation, buf) {
             return; // stale
         }
-        self.fence_ranges = crate::logic::editor::parse_incremental::fence_ranges_from_kinds(
-            &self.parse.buf().kinds,
-        );
         let text = std::mem::take(&mut self.text_snapshot);
-        self.rebuild_footnotes(&text, generation, ChangedText::All);
+        self.restamp_footnotes(&text, ChangedText::All);
         self.tables
             .rebuild(self.parse.buf(), self.looks.stamps(), &text);
         self.text_snapshot = text;
@@ -540,7 +464,7 @@ impl EditorDisplay {
     fn footnote_defined(&self, key: &str) -> bool {
         match &self.footnote_source {
             Some(source) => source.is_defined(key),
-            None => self.parse.is_placeholder() || self.footnotes.is_defined(key),
+            None => self.parse.is_placeholder() || self.parse.footnotes().is_defined(key),
         }
     }
 
@@ -555,7 +479,8 @@ impl EditorDisplay {
     /// placeholder, and after an edit until `update` runs for it: a follow
     /// then finds no footnote, and never one of the old text.
     pub fn footnotes(&self, revision: NonZeroU64) -> Option<Arc<Footnotes>> {
-        (self.footnotes_revision == Some(revision.get())).then(|| Arc::clone(&self.footnotes))
+        (self.parse.footnotes_revision() == Some(revision.get()))
+            .then(|| Arc::clone(self.parse.footnotes()))
     }
 
     /// The model of the whole note set with [`Self::set_footnote_source`],
@@ -569,14 +494,16 @@ impl EditorDisplay {
     /// when one is set, else the own model. `None` while the own model is
     /// stale or the parse is a placeholder, with a source set or not.
     pub fn footnote_facts_at(&self, revision: NonZeroU64) -> Option<&Footnotes> {
-        (self.footnotes_revision == Some(revision.get())).then(|| self.footnote_facts())
+        (self.parse.footnotes_revision() == Some(revision.get())).then(|| self.footnote_facts())
     }
 
     /// The model that numbers and definedness come from, unchecked: the
     /// rows draw from it. A reader from outside goes through
     /// [`Self::footnote_facts_at`].
     fn footnote_facts(&self) -> &Footnotes {
-        self.footnote_source.as_deref().unwrap_or(&self.footnotes)
+        self.footnote_source
+            .as_deref()
+            .unwrap_or(self.parse.footnotes())
     }
 
     /// Number and pair the markers by `source`, the model of the whole note
@@ -619,19 +546,15 @@ impl EditorDisplay {
         true
     }
 
-    /// Rebuild the own model from the parse of `text`, the text of content
-    /// revision `generation`, then stamp the numbers on the rows. `changed`
+    /// Stamp the numbers of the parse's footnote model on the rows. `changed`
     /// names the rows whose text may have changed. Returns the rows whose
     /// stamp changed its slots: their mask and wrap change.
-    fn rebuild_footnotes(
+    fn restamp_footnotes(
         &mut self,
         text: &crate::ropetext::Text,
-        generation: u64,
         changed: ChangedText,
     ) -> Vec<usize> {
         if self.parse.is_placeholder() {
-            self.footnotes = Arc::default();
-            self.footnotes_revision = None;
             // A placeholder parse draws no number.
             let stamped: Vec<usize> = self.looks.stamps().footnote_rows().collect();
             let empty = ParsedLine::parse("");
@@ -640,11 +563,6 @@ impl EditorDisplay {
             }
             return stamped;
         }
-        let frontmatter = self.frontmatter.as_ref().map(|f| f.lines.clone());
-        self.footnotes = Arc::new(footnotes_from_parse(self.parse.buf(), frontmatter, |row| {
-            text.line(row).map(std::borrow::Cow::into_owned)
-        }));
-        self.footnotes_revision = Some(generation);
         self.stamp_footnote_numbers(text, changed)
     }
 
@@ -668,9 +586,9 @@ impl EditorDisplay {
         let facts = self
             .footnote_source
             .clone()
-            .unwrap_or_else(|| Arc::clone(&self.footnotes));
+            .unwrap_or_else(|| Arc::clone(self.parse.footnotes()));
         let numbers = &facts.index().numbers;
-        let frontmatter = self.frontmatter.as_ref().map(|f| f.lines.clone());
+        let frontmatter = self.parse.frontmatter().map(|f| f.lines.clone());
         let mut pairs_of: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
         for (row, line) in self.parse.buf().lines.iter().enumerate() {
             let spans = line.footnote_spans();
@@ -786,8 +704,8 @@ impl EditorDisplay {
             &LookInputs {
                 text: &self.text_snapshot,
                 parsed: self.parse.buf(),
-                fence_ranges: &self.fence_ranges,
-                frontmatter: self.frontmatter.as_ref().map(|block| &block.lines),
+                fence_ranges: self.parse.fence_ranges(),
+                frontmatter: self.parse.frontmatter().map(|block| &block.lines),
                 hidden,
                 cursor: self.cursor_snapshot,
             },
@@ -989,7 +907,7 @@ impl EditorDisplay {
     /// Whether the visual line on pane row `pane_row` is the first line of a
     /// frontmatter block: its top rule when open, its summary when folded.
     pub fn frontmatter_top_at(&self, pane_row: usize) -> bool {
-        let Some(block) = &self.frontmatter else {
+        let Some(block) = self.parse.frontmatter() else {
             return false;
         };
         self.looks
@@ -1002,7 +920,7 @@ impl EditorDisplay {
     /// The first property row of the frontmatter block, or the closing fence
     /// when the block has no properties.
     pub fn frontmatter_first_property_row(&self) -> Option<usize> {
-        self.frontmatter.as_ref().map(|b| b.lines.start + 1)
+        self.parse.frontmatter().map(|b| b.lines.start + 1)
     }
 
     /// Record which rows an edit changed, for the next `update` to act on.
@@ -1111,35 +1029,6 @@ impl EditorDisplay {
                 None if change.line_delta() != 0 => self.looks.stamps_mut().reset(row_count),
                 None => {}
             }
-            // Skip on a successful incremental splice: `try_incremental_parse`
-            // already refuses to splice any edit that could flip a row into
-            // or out of a fence/indented-code/HTML-block role (the
-            // structural-marker and opener-shape guards bail to a full
-            // rebuild first) — so `fence_ranges` is provably identical to
-            // before, and re-scanning the whole `kinds` array to confirm
-            // that would defeat the point of having taken the fast path.
-            if !matches!(change, ParseChange::Rows { .. }) {
-                self.fence_ranges =
-                    crate::logic::editor::parse_incremental::fence_ranges_from_kinds(
-                        &self.parse.buf().kinds,
-                    );
-            }
-            // The frontmatter block follows the text, not the parse. When its
-            // rows change (a fence typed or broken), rows far from the edit
-            // flip between box and plain text, so the layout and the row cache
-            // rebuild in full.
-            let located = FrontmatterBox::locate(text);
-            if located.as_ref().map(|(lines, _)| lines)
-                != self.frontmatter.as_ref().map(|f| &f.lines)
-            {
-                self.last_text_change = TextChangeKind::Full;
-            }
-            let box_width = self.frontmatter.as_ref().map_or(0, |f| f.box_width);
-            self.frontmatter = located.map(|(lines, keys)| FrontmatterBox {
-                lines,
-                box_width,
-                keys,
-            });
             // A marker added or removed renumbers rows far from the edit. A
             // number of another width on a far row changes its mask, its
             // wrap and the width of a table cell: those rows become
@@ -1148,7 +1037,7 @@ impl EditorDisplay {
                 TextChangeKind::Incremental(range) => ChangedText::Only(range.clone()),
                 TextChangeKind::Full | TextChangeKind::None => ChangedText::All,
             };
-            footnote_rows = self.rebuild_footnotes(text, generation, changed);
+            footnote_rows = self.restamp_footnotes(text, changed);
             // Incremental update of `lines_snapshot` mirrors the parse
             // path: on the splice path only the rows in `range` can
             // have changed (try_incremental_parse already bails when
@@ -1215,7 +1104,7 @@ impl EditorDisplay {
             .and_then(|p| p.elem_at(self.last_layout_cursor.1));
         // Which rows the frontmatter block hides this frame.
         self.fm_reveal.observe(cursor, generation);
-        let hidden = self.frontmatter.as_ref().and_then(|block| {
+        let hidden = self.parse.frontmatter().and_then(|block| {
             let open = self.fm_reveal.is_open(&block.lines, cursor);
             (!open).then(|| block.lines.start + 1..block.lines.end)
         });
@@ -1330,8 +1219,8 @@ impl EditorDisplay {
                 &LookInputs {
                     text,
                     parsed: self.parse.buf(),
-                    fence_ranges: &self.fence_ranges,
-                    frontmatter: self.frontmatter.as_ref().map(|block| &block.lines),
+                    fence_ranges: self.parse.fence_ranges(),
+                    frontmatter: self.parse.frontmatter().map(|block| &block.lines),
                     hidden,
                     cursor,
                 },
@@ -1406,6 +1295,20 @@ impl EditorDisplay {
         self.viewport.clamp(self.looks.layout());
     }
 
+    /// What `row` is within the frontmatter block, or `None` outside it.
+    fn frontmatter_row(&self, row: usize) -> Option<FrontmatterRow> {
+        let lines = &self.parse.frontmatter()?.lines;
+        if !lines.contains(&row) {
+            None
+        } else if row == lines.start {
+            Some(FrontmatterRow::Fence(FrontmatterFence::Opening))
+        } else if row + 1 == lines.end {
+            Some(FrontmatterRow::Fence(FrontmatterFence::Closing))
+        } else {
+            Some(FrontmatterRow::Property)
+        }
+    }
+
     /// What decides the drawing of `row`: its parse and its view stamps.
     fn facts(&self, row: usize) -> RowFacts<'_> {
         RowFacts {
@@ -1463,8 +1366,8 @@ impl EditorDisplay {
                 &LookInputs {
                     text: &self.text_snapshot,
                     parsed: self.parse.buf(),
-                    fence_ranges: &self.fence_ranges,
-                    frontmatter: self.frontmatter.as_ref().map(|block| &block.lines),
+                    fence_ranges: self.parse.fence_ranges(),
+                    frontmatter: self.parse.frontmatter().map(|block| &block.lines),
                     hidden,
                     cursor: self.cursor_snapshot,
                 },
@@ -1585,10 +1488,7 @@ impl EditorDisplay {
                     None
                 };
                 let force_raw = self.is_force_raw(vl.logical_row);
-                let frontmatter_row = self
-                    .frontmatter
-                    .as_ref()
-                    .and_then(|block| block.row(vl.logical_row));
+                let frontmatter_row = self.frontmatter_row(vl.logical_row);
                 // Snapshot invariant: every `vl.logical_row` is < lines.len()
                 // because `layout` and `lines_snapshot` were rebuilt from
                 // the same `EditorSnapshot` in the last `update()`.
@@ -1600,7 +1500,7 @@ impl EditorDisplay {
                     Some(FrontmatterRow::Fence(FrontmatterFence::Opening))
                         if vl.first && self.looks.hidden().is_some() =>
                     {
-                        let keys = self.frontmatter.as_ref().map_or(&[][..], |b| &b.keys);
+                        let keys = self.parse.frontmatter().map_or(&[][..], |b| &b.keys);
                         frontmatter_summary_runs(keys, width)
                     }
                     Some(FrontmatterRow::Fence(fence)) if vl.first => {
@@ -1634,7 +1534,7 @@ impl EditorDisplay {
 
                 // Apply code-block background before selection so selection bg wins on selected text.
                 let runs = if frontmatter_row == Some(FrontmatterRow::Property) {
-                    let box_width = self.frontmatter.as_ref().map_or(0, |b| b.box_width);
+                    let box_width = self.frontmatter_box_width;
                     box_runs(runs, box_width)
                 } else if let Some(bw) = self.code_box_width.get(vl.logical_row).copied().flatten()
                 {
@@ -1787,15 +1687,16 @@ impl EditorDisplay {
     fn is_force_raw(&self, row: usize) -> bool {
         self.is_in_code_block(row)
             || self
-                .frontmatter
-                .as_ref()
+                .parse
+                .frontmatter()
                 .is_some_and(|block| block.lines.contains(&row))
     }
 
     /// Size the frontmatter box to its widest property row, capped at the
     /// pane width, as a code box is sized.
     fn refresh_frontmatter_box_width(&mut self, text: &crate::ropetext::Text, width: u16) {
-        let Some(block) = self.frontmatter.as_mut() else {
+        let Some(block) = self.parse.frontmatter() else {
+            self.frontmatter_box_width = 0;
             return;
         };
         let widest = (block.lines.start + 1..block.lines.end.saturating_sub(1))
@@ -1803,7 +1704,7 @@ impl EditorDisplay {
             .map(|line| crate::logic::editor::markdown::raw_display_width(&line))
             .max()
             .unwrap_or(0);
-        block.box_width = widest.min(width as usize) as u16;
+        self.frontmatter_box_width = widest.min(width as usize) as u16;
     }
 
     pub(crate) fn is_in_code_block(&self, row: usize) -> bool {
@@ -1812,7 +1713,7 @@ impl EditorDisplay {
         // fence the cursor was sitting in, so fenced blocks elsewhere in
         // the buffer looked like plain text until the cursor moved into
         // them.
-        self.fence_ranges.iter().any(|r| r.contains(&row))
+        self.parse.fence_ranges().iter().any(|r| r.contains(&row))
     }
 
     /// Rebuild `code_box_width` from the current parse kinds and snapshot
@@ -4465,7 +4366,7 @@ pub(crate) mod tests {
 
         let fresh = ParsedBuffer::parse_lines(&lines);
         assert_eq!(
-            v.fence_ranges,
+            v.parse.fence_ranges(),
             crate::logic::editor::parse_incremental::fence_ranges_from_kinds(&fresh.kinds),
             "fence_ranges must stay correct after a skipped recompute"
         );
@@ -5374,6 +5275,21 @@ mod view_stamp_tests {
         );
         assert!(v.looks.stamps().row(2).footnotes().is_empty());
         assert_fresh_view(&v, "a row inserted above a footnote");
+    }
+
+    #[test]
+    fn a_front_matter_fence_typed_in_place_matches_a_fresh_view() {
+        // The splice takes the edit, and the block opens far above it.
+        // The blank rows keep the opening fence out of the splice range.
+        let before = rows(&["+++", "", "title = 1", "", "+++x", "", "text"]);
+        let mut v = shown(&before, (6, 0));
+        let mut after = before.clone();
+        after[4] = "+++".into();
+        v.note_damage(4..5, 0);
+        update_view(&mut v, &after, (4, 3), (40, 24), 2, None);
+        assert!(v.parse.last_was_incremental(), "the splice took the edit");
+        assert!(v.parse.frontmatter().is_some(), "the block opened");
+        assert_fresh_view(&v, "a toml fence typed in place");
     }
 
     #[test]

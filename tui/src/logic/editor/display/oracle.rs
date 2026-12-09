@@ -226,11 +226,19 @@ pub(super) fn assert_fresh_view(v: &EditorDisplay, context: &str) {
     );
     first_diff(
         "fence_ranges",
-        &v.fence_ranges,
-        &fresh.fence_ranges,
+        v.parse.fence_ranges(),
+        fresh.parse.fence_ranges(),
         context,
     );
-    assert_eq!(v.frontmatter, fresh.frontmatter, "frontmatter ({context})");
+    assert_eq!(
+        v.parse.frontmatter(),
+        fresh.parse.frontmatter(),
+        "frontmatter ({context})"
+    );
+    assert_eq!(
+        v.frontmatter_box_width, fresh.frontmatter_box_width,
+        "frontmatter_box_width ({context})"
+    );
     assert_eq!(
         v.looks.hidden(),
         fresh.looks.hidden(),
@@ -257,9 +265,14 @@ pub(super) fn assert_fresh_view(v: &EditorDisplay, context: &str) {
     );
     assert_eq!(v.cursor_vrow, fresh.cursor_vrow, "cursor_vrow ({context})");
     first_diff("masks", v.looks.masks(), fresh.looks.masks(), context);
-    assert_eq!(*v.footnotes, *fresh.footnotes, "footnotes ({context})");
     assert_eq!(
-        v.footnotes_revision, fresh.footnotes_revision,
+        **v.parse.footnotes(),
+        **fresh.parse.footnotes(),
+        "footnotes ({context})"
+    );
+    assert_eq!(
+        v.parse.footnotes_revision(),
+        fresh.parse.footnotes_revision(),
         "footnotes_revision ({context})"
     );
     assert_eq!(v.tables, fresh.tables, "tables ({context})");
@@ -437,7 +450,7 @@ mod tests {
     #[should_panic(expected = "fence_ranges")]
     fn a_wrong_fence_range_fails() {
         let (mut v, _) = settled();
-        v.fence_ranges.clear();
+        v.parse.fence_ranges_mut().clear();
         assert_fresh_view(&v, "broken");
     }
 

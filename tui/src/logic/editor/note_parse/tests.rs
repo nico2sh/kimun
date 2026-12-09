@@ -158,3 +158,106 @@ fn a_bulk_edit_on_a_placeholder_does_not_outlive_its_update() {
     assert!(matches!(change, ParseChange::Rows { .. }), "{change:?}");
     parse.assert_matches_fresh("a keystroke after the bulk edit");
 }
+
+fn rows(lines: &[&str]) -> Vec<String> {
+    lines.iter().map(|line| line.to_string()).collect()
+}
+
+const FRONT: [&str; 5] = ["---", "title: a", "tags: b", "---", "text"];
+
+#[test]
+fn a_fence_typed_in_a_spliced_edit_rebuilds_the_fence_ranges() {
+    let mut lines = paragraphs(5);
+    let mut parse = parsed(&lines);
+    assert!(parse.fence_ranges().is_empty(), "precondition: no fence");
+    parse.note_damage(4..5, 0);
+    lines[4] = "```".into();
+    let _ = parse.update(&text_of(&lines), 2, 4);
+    let fresh = ParsedBuffer::parse(&text_of(&lines));
+    assert_eq!(
+        parse.fence_ranges(),
+        crate::logic::editor::parse_incremental::fence_ranges_from_kinds(&fresh.kinds)
+    );
+    assert!(!parse.fence_ranges().is_empty());
+}
+
+#[test]
+fn a_closed_front_matter_block_gives_its_rows_and_keys() {
+    let parse = parsed(&rows(&FRONT));
+    assert_eq!(
+        parse.frontmatter(),
+        Some(&FrontmatterRows {
+            lines: 0..4,
+            keys: vec!["title".to_string(), "tags".to_string()],
+        })
+    );
+}
+
+#[test]
+fn a_front_matter_fence_broken_in_place_answers_all_with_the_edit() {
+    let mut lines = rows(&FRONT);
+    let mut parse = parsed(&lines);
+    parse.note_damage(3..4, 0);
+    lines[3] = "--x".into();
+    assert_eq!(
+        parse.update(&text_of(&lines), 2, 3),
+        ParseChange::All {
+            edit: Some(3..4),
+            line_delta: 0
+        }
+    );
+    assert_eq!(parse.frontmatter(), None);
+}
+
+#[test]
+fn the_footnote_model_follows_each_update() {
+    let mut lines = rows(&["a [^1] b", "", "[^1]: the note"]);
+    let mut parse = parsed(&lines);
+    parse.note_damage(0..1, 0);
+    lines[0] = "a [^2] b".into();
+    let _ = parse.update(&text_of(&lines), 2, 0);
+    assert_eq!(parse.footnotes_revision(), Some(2));
+    let fresh = parsed(&lines);
+    assert_eq!(**parse.footnotes(), **fresh.footnotes());
+    assert!(
+        !parse.footnotes().is_defined("2"),
+        "marker 2 has no definition"
+    );
+}
+
+#[test]
+fn a_placeholder_has_no_footnote_model() {
+    let mut lines = large();
+    lines[0] = "a [^x] marker".into();
+    lines[2] = "[^x]: the note".into();
+    let text = text_of(&lines);
+    let mut parse = NoteParse::new();
+    let _ = parse.update(&text, 1, 0);
+    assert!(parse.is_placeholder(), "precondition: a placeholder");
+    assert_eq!(parse.footnotes_revision(), None);
+    assert!(parse.install_full_parse(1, ParsedBuffer::parse(&text)));
+    assert_eq!(parse.footnotes_revision(), Some(1));
+    assert!(parse.footnotes().is_defined("x"));
+}
+
+#[test]
+fn a_front_matter_fence_typed_in_a_spliced_edit_answers_all_with_the_edit() {
+    // `+++` is plain text to the markdown parser, so the splice takes the
+    // edit. The block opens all the same, and rows far from the edit
+    // change their look.
+    let mut lines = rows(&["+++", "title = 1", "+++x", "", "text"]);
+    let mut parse = parsed(&lines);
+    assert_eq!(parse.frontmatter(), None, "precondition: no closed block");
+    parse.note_damage(2..3, 0);
+    lines[2] = "+++".into();
+    assert_eq!(
+        parse.update(&text_of(&lines), 2, 2),
+        ParseChange::All {
+            edit: Some(2..3),
+            line_delta: 0
+        }
+    );
+    assert!(parse.last_was_incremental(), "the splice took the edit");
+    assert_eq!(parse.frontmatter().map(|b| b.lines.clone()), Some(0..3));
+    parse.assert_matches_fresh("a toml fence typed in place");
+}
