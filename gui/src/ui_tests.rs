@@ -2237,31 +2237,17 @@ fn a_normal_editor_click_on_a_tag_only_places_the_caret(cx: &mut TestAppContext)
 #[gpui_kit::test]
 fn a_read_only_double_click_on_a_tag_follows_once(cx: &mut TestAppContext) {
     let (handle, view, mut rx, events, _sub) = open_read_only(cx, "see #idea here");
-    cx.update(|cx| view.update(cx, |view, _| view.set_clock(editor_view::frozen_clock)));
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        use gpui_kit::InputEvent as _;
         let at = cell_center(&view, 6, 0, cx);
         for click_count in 1..=2 {
-            for event in [
-                gpui_kit::MouseDownEvent {
-                    button: MouseButton::Left,
-                    position: at,
-                    modifiers: gpui_kit::Modifiers::none(),
-                    click_count,
-                    first_mouse: false,
-                }
-                .to_platform_input(),
-                gpui_kit::MouseUpEvent {
-                    button: MouseButton::Left,
-                    position: at,
-                    modifiers: gpui_kit::Modifiers::none(),
-                    click_count,
-                }
-                .to_platform_input(),
-            ] {
-                window.dispatch_event(event, cx);
-            }
+            crate::editor_view::press::press_counted(
+                window,
+                at,
+                click_count,
+                gpui_kit::Modifiers::none(),
+                cx,
+            );
         }
     })
     .unwrap();

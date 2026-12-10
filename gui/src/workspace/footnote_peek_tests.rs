@@ -648,18 +648,7 @@ fn press_counted(s: &Started, at: Point<Pixels>, count: usize, cx: &mut TestAppC
     cx.update_window(s.handle, |_, window, cx| {
         window.render_frame(cx);
         let modifiers = window.modifiers();
-        window.dispatch_event(
-            gpui_kit::MouseDownEvent {
-                button: MouseButton::Left,
-                position: at,
-                modifiers,
-                click_count: count,
-                first_mouse: false,
-            }
-            .to_platform_input(),
-            cx,
-        );
-        window.pointer_up(at, MouseButton::Left, cx);
+        crate::editor_view::press::press_counted(window, at, count, modifiers, cx);
     })
     .unwrap();
     cx.run_until_parked();

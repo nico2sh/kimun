@@ -622,7 +622,7 @@ impl Element for EditorElement {
         // that edits: reading the modifiers makes the view depend on them,
         // and a read-only view shows the hand without them.
         let primary_held = !self.view.read(cx).read_only
-            && crate::input::mods(&window.modifiers()) == crate::keymap::primary(cx);
+            && crate::keymap::is_primary(crate::input::mods(&window.modifiers()), cx);
         let origin = bounds.origin;
         // The part of the window this element shows in: a facet chunk is
         // sized to its whole text and clipped by the facet's scroll area.

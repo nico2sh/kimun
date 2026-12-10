@@ -74,6 +74,12 @@ impl Platform {
             Platform::LinuxWindows => Mods::CTRL,
         }
     }
+
+    /// Whether `mods` is the primary modifier alone. Another modifier held
+    /// with it, such as Shift with Cmd, makes it not primary.
+    pub(crate) fn is_primary(self, mods: Mods) -> bool {
+        mods == self.primary()
+    }
 }
 
 /// Where a key arrives: the focused panel, whether the editor runs vim, and
@@ -765,6 +771,13 @@ pub fn active(cx: &App) -> Rc<Keymap> {
 /// binds.
 pub(crate) fn primary(cx: &App) -> Mods {
     active(cx).platform.primary()
+}
+
+/// Whether `mods` is the primary modifier alone, by the keymap in effect
+/// ([`Platform::is_primary`]). The one test behind the primary-modifier
+/// click, its hand and the root's modifier listener.
+pub(crate) fn is_primary(mods: Mods, cx: &App) -> bool {
+    active(cx).platform.is_primary(mods)
 }
 
 /// The platform of the keymap in effect: the table a Preferences draft of

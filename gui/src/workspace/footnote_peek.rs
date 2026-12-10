@@ -681,10 +681,6 @@ impl Workspace {
     }
 }
 
-/// How far, in pixels, the press after one that acted in the peek may land
-/// from it and still be its double-click's second half.
-const PRESS_SLOP: f32 = 4.0;
-
 /// An invisible element that swallows the next press near `at` when it is
 /// the second press of a double-click whose first press acted in the peek.
 /// Any press ends the wait. A later single click there is not swallowed.
@@ -700,7 +696,7 @@ fn swallow_press_at(at: Point<Pixels>, workspace: WeakEntity<Workspace>) -> impl
                 let dx = f32::from(event.position.x - at.x);
                 let dy = f32::from(event.position.y - at.y);
                 // The platform counts a double-click's second press as 2.
-                if event.click_count >= 2 && dx.hypot(dy) <= PRESS_SLOP {
+                if event.click_count >= 2 && dx.hypot(dy) <= crate::editor_view::press::CLICK_SLOP {
                     cx.stop_propagation();
                 }
                 workspace

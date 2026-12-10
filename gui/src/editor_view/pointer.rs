@@ -11,32 +11,20 @@ use gpui_kit::{
 };
 use kimun_notes::logic::editor::claim::FollowTarget;
 use kimun_notes::logic::editor::find_bar::BarFocus;
-use kimun_notes::logic::input::{Button, Key, KeyInput, Mods, PointerInput, PointerKind};
+use kimun_notes::logic::input::{Button, Key, KeyInput, PointerInput, PointerKind};
 use kimun_notes::logic::message::AppMessage;
 
 use super::follow_map::Follow;
+use super::press::{PressFacts, PressOutcome};
 use super::remote::PlaceholderPress;
 use super::{EditorEvent, EditorView};
-use crate::editor_element::hand_over_targets;
 use crate::grid::CellMetrics;
 use crate::input;
 use crate::keymap;
 
-/// A clock that never moves (tests): every press happens at the same instant.
-#[cfg(test)]
-pub(crate) fn frozen_clock() -> std::time::Instant {
-    static AT: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-    *AT.get_or_init(std::time::Instant::now)
-}
-
 impl EditorView {
-    /// Run the read-only follow guard on `clock` instead of the real one
-    /// (tests).
-    #[cfg(test)]
-    pub(crate) fn set_clock(&mut self, clock: fn() -> std::time::Instant) {
-        self.clock = clock;
-    }
-
+    /// A press: gather its facts, ask the press classifier
+    /// ([`super::press::PressState::press`]) and carry out the one outcome it gives.
     pub(crate) fn pointer_down(
         &mut self,
         event: &MouseDownEvent,
@@ -46,136 +34,145 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) {
         self.focus_on_press(window, cx);
-        self.pressed_at = event.position;
         // A press on the text (the popup's own rows never get here) dismisses
         // the popup.
         if let Some(engine) = self.autocomplete.as_mut() {
             engine.close();
         }
+        // A button the editor ignores (back, forward): no press at all.
         let Some(pointer) = input::pointer_down(event, origin, cells) else {
             return;
         };
-        // The find bar and the mode line are not text: a press on them only
-        // focuses (and, on the bar's other field, moves the keyboard there).
-        // Without either (plain mode) a press below the last full row still
-        // reaches the editor, as in M1.
+        let facts = self.press_facts(&pointer, event, cx);
+        match self.press.press(&facts) {
+            // The find bar and the mode line are not text: a left press on
+            // them only focuses (and, on the bar's other field, moves the
+            // keyboard there).
+            PressOutcome::BarRow(Some(row)) => {
+                self.focus_bar_row(row);
+                self.settle(window, cx);
+            }
+            PressOutcome::BarRow(None) => {}
+            // A placeholder button runs. It does not move the caret or
+            // start a selection.
+            PressOutcome::PlaceholderButton(press) => {
+                if let PlaceholderPress::Button(url, host, action) = press {
+                    self.run_remote_action(url, host, action, cx);
+                }
+                if !self.read_only {
+                    self.settle(window, cx);
+                }
+            }
+            // A press on a placeholder body in an editor that edits, or a
+            // read-only press that is neither left nor a Link menu.
+            PressOutcome::Swallowed => {
+                if !self.read_only {
+                    self.settle(window, cx);
+                }
+            }
+            // The Link menu for the target the last frame drew under the
+            // pointer. The caret stays.
+            PressOutcome::LinkMenu(target) => {
+                if !self.read_only {
+                    // A right press is an action, as in `handle_pointer`: it
+                    // ends the typing run.
+                    self.editor.interrupt_typing();
+                }
+                cx.emit(EditorEvent::LinkMenu {
+                    at: event.position,
+                    target,
+                });
+                if !self.read_only {
+                    self.settle(window, cx);
+                }
+            }
+            // A read-only task box: a click toggles it, and the owner
+            // decides.
+            PressOutcome::TaskToggle { row, line } => {
+                cx.emit(EditorEvent::TaskToggle { row, line });
+            }
+            // The primary modifier (Cmd on macOS, Ctrl elsewhere; Ctrl+click
+            // is a right-click on a Mac) follows in one press: the caret
+            // goes to the press, then what the last frame drew under the
+            // pointer follows. Off every target it follows nothing. The
+            // release still reaches the editor, to end the press
+            // `handle_pointer` started.
+            PressOutcome::FollowNow(follow) => {
+                self.feed_pointer(&pointer, true);
+                if self.read_only {
+                    if let Some(Follow::Target(target)) = follow {
+                        cx.emit(EditorEvent::ReadOnlyFollow { target });
+                    }
+                } else if let Some(follow) = follow {
+                    let anchor = self.cell_bounds(pointer.col, pointer.row);
+                    self.follow_at(&follow, anchor, cx);
+                }
+                self.settle(window, cx);
+            }
+            // A plain left press: a double click selects the word under it,
+            // a triple click the line, and a drag after either grows by
+            // that unit.
+            PressOutcome::Place { count } => {
+                self.editor.press_with_count(&pointer, count, &self.tx);
+                self.settle(window, cx);
+            }
+            PressOutcome::Feed { left } => {
+                self.feed_pointer(&pointer, left);
+                self.settle(window, cx);
+            }
+        }
+    }
+
+    /// What the view knows about `pointer`'s press, for the classifier.
+    fn press_facts(
+        &self,
+        pointer: &PointerInput,
+        event: &MouseDownEvent,
+        cx: &Context<Self>,
+    ) -> PressFacts {
+        let button = match pointer.kind {
+            PointerKind::Down(button) => Some(button),
+            _ => None,
+        };
+        let left = button == Some(Button::Left);
+        let right = button == Some(Button::Right);
+        // Below the last full row, with the find bar or the mode line drawn
+        // there. Without either (plain mode) a press below the last full
+        // row still reaches the editor, as in M1.
         let bar_row = self
             .painted
             .as_ref()
             .filter(|p| (p.mode_line.is_some() || p.find_bar.is_some()) && pointer.row >= p.rows)
             .map(|p| pointer.row - p.rows);
-        if let Some(bar_row) = bar_row {
-            self.plain_count(event.click_count, false);
-            if pointer.kind == PointerKind::Down(Button::Left) {
-                self.focus_bar_row(bar_row);
-                self.settle(window, cx);
-            }
-            return;
+        PressFacts {
+            button,
+            mods: pointer.mods,
+            primary: keymap::is_primary(pointer.mods, cx),
+            click_count: event.click_count,
+            at: event.position,
+            read_only: self.read_only,
+            find_bar_open: self.editor.find_bar().is_some(),
+            has_selection: self.has_selection(),
+            bar_row,
+            // Only a left or a right press acts on a placeholder.
+            placeholder: (left || right)
+                .then(|| self.placeholder_press(event.position, left))
+                .flatten(),
+            follow: self.follow_map.at(event.position).cloned(),
+            link: self.follow_map.link_at(event.position).cloned(),
+            task_box: self
+                .read_only
+                .then(|| self.editor.task_marker_at_screen(pointer.row, pointer.col))
+                .flatten(),
         }
-        let left = pointer.kind == PointerKind::Down(Button::Left);
-        if self.read_only {
-            // A left press on a remote placeholder's button runs it, as in
-            // an editor that edits. It does not move the caret or start a
-            // selection. Any other press keeps its read-only meaning.
-            if left
-                && let Some(PlaceholderPress::Button(url, host, action)) =
-                    self.placeholder_press(event.position, true)
-            {
-                self.plain_count(event.click_count, false);
-                self.clicks_ro.pressed = None;
-                self.dragging = false;
-                self.run_remote_action(url, host, action, cx);
-                return;
-            }
-            self.read_only_press(pointer, left, event.click_count, window, cx);
-            return;
-        }
-        // A press on a remote placeholder's button runs it, and a right
-        // press on a placeholder opens nothing. Neither moves the caret.
-        let right = pointer.kind == PointerKind::Down(Button::Right);
-        if (left || right)
-            && let Some(press) = self.placeholder_press(event.position, left)
-        {
-            self.plain_count(event.click_count, false);
-            self.dragging = false;
-            if let PlaceholderPress::Button(url, host, action) = press {
-                self.run_remote_action(url, host, action, cx);
-            }
-            self.settle(window, cx);
-            return;
-        }
-        // A right press with no selection on a follow target asks for the
-        // Link menu instead of the note menu. The caret stays: the target is
-        // what the last frame drew under the pointer (the follow map), not
-        // what lies under the caret. With a selection, or off any target,
-        // the editor handles it below (copy, or the note menu).
-        if let Some(target) = self.link_menu_target(right, event.position) {
-            self.plain_count(event.click_count, false);
-            // A right press is an action, as in `handle_pointer`: it ends
-            // the typing run.
-            self.editor.interrupt_typing();
-            self.dragging = false;
-            cx.emit(EditorEvent::LinkMenu {
-                at: event.position,
-                target,
-            });
-            self.settle(window, cx);
-            return;
-        }
-        // The primary modifier (Cmd on macOS, Ctrl elsewhere, as the keymap's
-        // `primary`; Ctrl+click is a right-click on a Mac) follows in one
-        // press: it reads what the last frame drew under the pointer (the
-        // follow map, the frame the hand came from), places the caret, then
-        // follows what it read. Off every target it follows nothing. It is the
-        // only mouse follow: a plain press never follows, whatever its count.
-        // The find bar owns the pointer while open, so there it is an
-        // ordinary press.
-        // The same rule decides where the hand shows over a target.
-        if left
-            && hand_over_targets(
-                false,
-                pointer.mods == keymap::primary(cx),
-                self.editor.find_bar().is_some(),
-            )
-        {
-            self.plain_count(event.click_count, false);
-            // What the last frame drew under the pointer, the frame the hand
-            // came from: off every target, the press follows nothing.
-            let follow = self.follow_map.at(event.position).cloned();
-            self.feed_pointer(&pointer, true);
-            // Stay armed even when it follows: the release must still reach
-            // the editor to end the press `handle_pointer` started.
-            let anchor = self.cell_bounds(pointer.col, pointer.row);
-            if let Some(follow) = follow {
-                self.follow_at(&follow, anchor, cx);
-            }
-            self.dragging = true;
-            self.settle(window, cx);
-            return;
-        }
-        // A plain left press counts: a double click selects the word under
-        // it, a triple click the line, and a drag after either grows by that
-        // unit. Any other press starts a new count for the plain presses
-        // after it.
-        if left && pointer.mods == Mods::NONE {
-            let count = self.plain_count(event.click_count, true);
-            self.editor.press_with_count(&pointer, count, &self.tx);
-            self.dragging = true;
-            self.settle(window, cx);
-            return;
-        }
-        self.plain_count(event.click_count, false);
-        self.feed_pointer(&pointer, left);
-        self.dragging = left;
-        self.settle(window, cx);
     }
 
-    /// The count of a press among the plain left presses, from the
-    /// platform's `click_count`. A press that is not `plain` (a modifier
-    /// held, a right press, a placeholder button) starts a new count, so a
-    /// plain press right after a Cmd+click is a single click.
-    pub(super) fn plain_count(&mut self, click_count: usize, plain: bool) -> usize {
-        count_after(&mut self.count_base, click_count, plain)
+    /// Whether the follow map of the last frame holds the armed read-only
+    /// target at `at` (decision 1 of the press-classifier plan).
+    fn on_armed_target(&self, at: Point<Pixels>) -> bool {
+        self.press.armed().is_some_and(|armed| {
+            matches!(self.follow_map.at(at), Some(Follow::Target(target)) if target == armed)
+        })
     }
 
     /// Hand `pointer` to the editor, then settle the editor after it.
@@ -183,21 +180,6 @@ impl EditorView {
     pub(super) fn feed_pointer(&mut self, pointer: &PointerInput, settle: bool) {
         self.editor.handle_pointer(pointer, &self.tx);
         self.editor.settle_pointer(settle);
-    }
-
-    /// The target a right press asks the Link menu for: the one under the
-    /// pointer, when the press is a right press and nothing is selected (an
-    /// empty selection counts as none, as in `Editor::handle_pointer`). The
-    /// find bar owns the pointer while open, so there a press never acts on
-    /// a link: no target, and the right press asks for the note menu.
-    /// The target comes from the last frame's follow map at `at`, a window
-    /// point: a link, a label, a footnote, or the link of an image embed's
-    /// text. A drawn picture offers none.
-    pub(super) fn link_menu_target(&self, right: bool, at: Point<Pixels>) -> Option<FollowTarget> {
-        if !right || self.has_selection() || self.editor.find_bar().is_some() {
-            return None;
-        }
-        self.follow_map.link_at(at).cloned()
     }
 
     /// Follow `follow`, what a primary press found in the follow map: an
@@ -305,13 +287,12 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.dragging {
+        if !self.press.dragging() {
             return;
         }
         // The release happened where we could not see it (outside the window).
         if event.pressed_button != Some(MouseButton::Left) {
-            self.dragging = false;
-            self.clicks_ro.pressed = None;
+            self.press.lost();
             // The press held the table reveal: the next frame reveals the
             // table under the cursor (rule 13a).
             self.editor.session_mut().display.hold_table_reveal(false);
@@ -323,11 +304,10 @@ impl EditorView {
             return;
         };
         self.feed_pointer(&pointer, false);
-        // Off the pressed target, or moved past the slop: a drag, not a
+        // Off the armed target, or moved past the slop: a drag, not a
         // click.
-        if !self.on_pressed_target() || self.moved_past_slop(event.position) {
-            self.clicks_ro.pressed = None;
-        }
+        let on_target = self.on_armed_target(event.position);
+        self.press.moved(event.position, on_target);
         self.settle(window, cx);
     }
 
@@ -339,24 +319,20 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.dragging || event.button != MouseButton::Left {
+        if !self.press.dragging() || event.button != MouseButton::Left {
             return;
         }
-        self.dragging = false;
-        let pressed = self.clicks_ro.pressed.take();
         if let Some(pointer) = input::pointer_up(event, origin, cells) {
+            // A read-only click: released on the target it armed.
+            let on_target = self.on_armed_target(event.position);
+            let followed = self.press.released(on_target);
             self.feed_pointer(&pointer, false);
             self.settle(window, cx);
-            // A read-only click: released on the target it pressed.
-            if let Some(pressed) = pressed
-                && self.caret_on(&pressed)
-            {
-                self.clicks_ro
-                    .followed_at(pressed.col, pressed.row, pressed.at);
-                cx.emit(EditorEvent::ReadOnlyFollow {
-                    target: pressed.target,
-                });
+            if let Some(target) = followed {
+                cx.emit(EditorEvent::ReadOnlyFollow { target });
             }
+        } else {
+            self.press.lost();
         }
         // The keyboard left during the drag: what it selected is out of reach.
         self.drop_unreachable_selection(window, cx);
@@ -412,52 +388,5 @@ impl EditorView {
         }
         self.editor.settle_pointer(false);
         self.settle(window, cx);
-    }
-}
-
-/// The rule of [`EditorView::plain_count`] over `base`, the platform count
-/// of the last press that was not plain. A press that is not `plain` sets
-/// the base and keeps its count. A plain press counts from the base. A
-/// plain press the platform counts at or below the base began a new run,
-/// which drops the base.
-fn count_after(base: &mut usize, click_count: usize, plain: bool) -> usize {
-    if !plain {
-        *base = click_count;
-        click_count
-    } else if click_count > *base {
-        click_count - *base
-    } else {
-        *base = 0;
-        click_count
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn plain_presses_take_the_platform_count() {
-        let mut base = 0;
-        assert_eq!(count_after(&mut base, 1, true), 1);
-        assert_eq!(count_after(&mut base, 2, true), 2);
-        assert_eq!(count_after(&mut base, 3, true), 3);
-    }
-
-    #[test]
-    fn a_plain_press_after_another_press_counts_from_one() {
-        let mut base = 0;
-        assert_eq!(count_after(&mut base, 1, false), 1, "a Cmd+click");
-        assert_eq!(count_after(&mut base, 2, true), 1, "then a single click");
-        assert_eq!(count_after(&mut base, 3, true), 2, "then a double click");
-    }
-
-    #[test]
-    fn a_new_run_after_another_press_drops_the_base() {
-        let mut base = 0;
-        count_after(&mut base, 2, false);
-        assert_eq!(count_after(&mut base, 1, true), 1, "a new run");
-        assert_eq!(base, 0);
-        assert_eq!(count_after(&mut base, 2, true), 2, "its double click");
     }
 }

@@ -14,8 +14,7 @@ use std::rc::Rc;
 
 use gpui_kit::test::{TestEventExt, TestWindowExt};
 use gpui_kit::{
-    AppContext, InputEvent, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point,
-    TestAppContext, point, px,
+    AppContext, InputEvent, Modifiers, MouseButton, Pixels, Point, TestAppContext, point, px,
 };
 use kimun_core::nfs::VaultPath;
 use tokio::runtime::Runtime;
@@ -80,27 +79,7 @@ impl Started {
     ) {
         cx.update_window(self.handle, |_, window, cx| {
             window.render_frame(cx);
-            window.dispatch_event(
-                MouseDownEvent {
-                    button: MouseButton::Left,
-                    position: at,
-                    modifiers: mods,
-                    click_count,
-                    first_mouse: false,
-                }
-                .to_platform_input(),
-                cx,
-            );
-            window.dispatch_event(
-                MouseUpEvent {
-                    button: MouseButton::Left,
-                    position: at,
-                    modifiers: mods,
-                    click_count,
-                }
-                .to_platform_input(),
-                cx,
-            );
+            crate::editor_view::press::press_counted(window, at, click_count, mods, cx);
             window.render_frame(cx);
         })
         .unwrap();

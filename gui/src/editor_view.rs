@@ -56,7 +56,6 @@
 //! chords to the editor (the vim rule, ADR-0050 §6).
 
 use std::num::NonZeroU64;
-use std::time::Instant;
 
 use gpui_kit::base::TestSupportExt;
 use gpui_kit::{
@@ -87,6 +86,7 @@ mod measure;
 mod painted;
 mod pointer;
 mod popup;
+pub(crate) mod press;
 mod read_only;
 mod remote;
 mod scrollbar;
@@ -100,9 +100,7 @@ pub use self::painted::ModeLine;
 pub use self::painted::{CaretShape, Painted};
 #[cfg(test)]
 pub use self::painted::{PaintedImage, PaintedRemote};
-#[cfg(test)]
-pub(crate) use self::pointer::frozen_clock;
-use self::read_only::ReadOnlyClicks;
+use self::press::PressState;
 #[cfg(test)]
 pub(crate) use self::remote::CLEAR_CACHE_ITEM_ID;
 pub(crate) use self::remote::{RemoteHit, RemoteMenu};
@@ -198,21 +196,10 @@ pub struct EditorView {
     /// background parse/layout wake-up rides on.
     tx: AppTx,
     scroll: ScrollAccumulator,
-    /// A left press in this editor is being dragged. Drags that began
-    /// elsewhere are not ours to turn into a selection.
-    dragging: bool,
-    /// Where the last press landed, in window coordinates: the note menu a
-    /// right-press asks for opens there.
-    pressed_at: Point<Pixels>,
-    /// The platform click count of the last press that was not a plain left
-    /// press, so the plain presses after it count from 1 again
-    /// ([`EditorView::plain_count`]).
-    count_base: usize,
-    /// What time it is, for the read-only rule that a press right after a
-    /// click that followed stays plain: the real clock. Tests freeze it: two
-    /// simulated presses are microseconds apart on a calm machine and seconds
-    /// apart on a loaded one, and the rule is about the gap between them.
-    clock: fn() -> Instant,
+    /// The press state: the drag under way, the press point (the note menu
+    /// a right press asks for opens there), the click count and the
+    /// read-only click-follow ([`PressState`]).
+    press: PressState,
     /// IME composition text, shown at the caret but kept out of the buffer
     /// until committed: a preedit is not an edit, so it must not dirty the
     /// note or enter undo history.
@@ -247,9 +234,6 @@ pub struct EditorView {
     /// The text revision and the caret that the last measure laid out.
     /// Prepaint checks them before it skips its own frame preparation.
     pub(crate) measured_stamp: Option<measure::EditStamp>,
-    /// A read-only surface's click state: the press on a follow target
-    /// that waits for its release, and the last click that followed.
-    clicks_ro: ReadOnlyClicks,
     /// A read-only surface's watch on its keyboard: once the keyboard leaves
     /// it, its selection goes ([`Self::drop_unreachable_selection`]).
     /// Subscribed at the first render, which has the window.
@@ -346,7 +330,7 @@ impl EditorView {
     /// holds only because the event comes from a pointer press or its
     /// release, never from a key.
     pub(crate) fn pressed_at(&self) -> Point<Pixels> {
-        self.pressed_at
+        self.press.pressed_at()
     }
 
     /// The caret cell the last frame drew, in window coordinates. `None`
@@ -409,7 +393,7 @@ impl EditorView {
     /// Show `text` in a read-only editor, the caret back at the start.
     pub fn set_text_read_only(&mut self, text: &str, cx: &mut Context<Self>) {
         // A press on the old text follows nothing in the new one.
-        self.clicks_ro.reset();
+        self.press.reset();
         self.editor.set_text(text.to_string());
         self.forget_frame();
         cx.notify();
@@ -436,7 +420,7 @@ impl EditorView {
 
     /// Whether a left press in this editor is being dragged.
     pub(crate) fn dragging(&self) -> bool {
-        self.dragging
+        self.press.dragging()
     }
 
     /// Whether the editor reports on `tx`'s channel (tests).
@@ -496,10 +480,7 @@ impl EditorView {
             focus_handle: cx.focus_handle(),
             tx,
             scroll: ScrollAccumulator::default(),
-            dragging: false,
-            pressed_at: Point::default(),
-            count_base: 0,
-            clock: Instant::now,
+            press: PressState::default(),
             preedit: None,
             input_blocked: false,
             read_only: false,
@@ -508,7 +489,6 @@ impl EditorView {
             measured_rows: None,
             measured_width: None,
             measured_stamp: None,
-            clicks_ro: ReadOnlyClicks::default(),
             takes_focus: true,
             _focus_out: None,
             painted: None,
@@ -541,7 +521,7 @@ impl EditorView {
                 // the window owns. With a selection the editor copies it and
                 // asks for nothing.
                 EditorRequest::ContextMenu => cx.emit(EditorEvent::ContextMenu {
-                    at: self.pressed_at,
+                    at: self.press.pressed_at(),
                 }),
                 // Nothing (no popup) is anchored to the cursor to move yet.
                 EditorRequest::ViewportScrolled => {}

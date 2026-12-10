@@ -3811,7 +3811,7 @@ impl Render for Workspace {
             // editor shows the hand. Other modifiers (Shift while typing)
             // draw nothing again.
             .on_modifiers_changed(move |event, window, cx| {
-                let held = crate::input::mods(&event.modifiers) == crate::keymap::primary(cx);
+                let held = crate::keymap::is_primary(crate::input::mods(&event.modifiers), cx);
                 if primary_held.replace(held) != held {
                     window.refresh();
                 }

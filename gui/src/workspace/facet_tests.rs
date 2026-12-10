@@ -9,9 +9,8 @@ use std::rc::Rc;
 
 use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AppContext as _, Entity, Focusable as _, InputEvent as _, Modifiers, MouseButton,
-    MouseDownEvent, MouseUpEvent, Pixels, Point, SharedString, Subscription, TestAppContext,
-    VisualTestContext, point, px,
+    AppContext as _, Entity, Focusable as _, Modifiers, MouseButton, Pixels, Point, SharedString,
+    Subscription, TestAppContext, VisualTestContext, point, px,
 };
 use kimun_core::nfs::VaultPath;
 use kimun_core::note::{Facet, FacetKind, MAX_RANGES};
@@ -451,30 +450,13 @@ fn press_with(cx: &mut VisualTestContext, at: Point<Pixels>, mods: gpui_kit::Mod
 /// `click_count`-th of a fast run. With `held`, the button stays down
 /// (a drag follows).
 fn press_counted(cx: &mut VisualTestContext, at: Point<Pixels>, click_count: usize, held: bool) {
+    use crate::editor_view::press;
     cx.update(|window, cx| {
         window.render_frame(cx);
-        window.dispatch_event(
-            MouseDownEvent {
-                button: MouseButton::Left,
-                position: at,
-                modifiers: Modifiers::none(),
-                click_count,
-                first_mouse: false,
-            }
-            .to_platform_input(),
-            cx,
-        );
-        if !held {
-            window.dispatch_event(
-                MouseUpEvent {
-                    button: MouseButton::Left,
-                    position: at,
-                    modifiers: Modifiers::none(),
-                    click_count,
-                }
-                .to_platform_input(),
-                cx,
-            );
+        if held {
+            press::press_down_counted(window, at, click_count, Modifiers::none(), cx);
+        } else {
+            press::press_counted(window, at, click_count, Modifiers::none(), cx);
         }
         window.render_frame(cx);
     });
@@ -752,13 +734,6 @@ fn an_alt_press_does_not_change_the_filter_either(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_double_click_on_a_tag_follows_on_the_first_click_only(cx: &mut TestAppContext) {
     let (view, cx, events, _sub) = open(cx, "a #idea b\n", vec![]);
-    let editor = chunk(&view, 0, cx);
-    // The presses are one instant apart, however loaded the machine.
-    cx.update(|_, cx| {
-        editor.update(cx, |editor, _| {
-            editor.set_clock(crate::editor_view::frozen_clock)
-        })
-    });
     let at = cell(&view, 0, 4, 0, cx);
     press_counted(cx, at, 1, false);
     assert_eq!(follows(&events).len(), 1, "the first click follows");
@@ -769,31 +744,16 @@ fn a_double_click_on_a_tag_follows_on_the_first_click_only(cx: &mut TestAppConte
     assert_eq!(selected_text(&view, 0, cx), None, "no word selected");
 }
 
-thread_local! {
-    /// How far the stepping test clock is past its origin.
-    static CLOCK_STEP: std::cell::Cell<std::time::Duration> =
-        const { std::cell::Cell::new(std::time::Duration::ZERO) };
-}
-
-/// A test clock that moves only when the test moves it ([`CLOCK_STEP`]).
-fn stepping_clock() -> std::time::Instant {
-    crate::editor_view::frozen_clock() + CLOCK_STEP.with(|step| step.get())
-}
-
-/// The platform's double-click time can be longer than the follow guard's
-/// 400 ms (about 500 ms on macOS and Windows). A second press that the
-/// platform counts as 2 is still part of the click that followed: it
-/// follows nothing more and selects no word.
+/// The platform's double-click time (about 500 ms on macOS and Windows)
+/// decides the run. A second press that the platform counts as 2 is part
+/// of the click that followed: it follows nothing more and selects no word.
 #[gpui_kit::test]
 fn a_slow_platform_double_click_on_a_tag_follows_once(cx: &mut TestAppContext) {
     let (view, cx, events, _sub) = open(cx, "a #idea b\n", vec![]);
-    let editor = chunk(&view, 0, cx);
-    CLOCK_STEP.with(|step| step.set(std::time::Duration::ZERO));
-    cx.update(|_, cx| editor.update(cx, |editor, _| editor.set_clock(stepping_clock)));
     let at = cell(&view, 0, 4, 0, cx);
     press_counted(cx, at, 1, false);
     assert_eq!(follows(&events).len(), 1, "the first click follows");
-    CLOCK_STEP.with(|step| step.set(std::time::Duration::from_millis(450)));
+    // No clock: the platform's count alone says the press is in the run.
     press_counted(cx, at, 2, false);
     assert_eq!(follows(&events).len(), 1, "{:?}", events.borrow());
     assert_eq!(selected_text(&view, 0, cx), None, "no word selected");

@@ -58,7 +58,8 @@ pub(crate) struct RemoteHit {
 }
 
 /// What a press on a placeholder does.
-pub(super) enum PlaceholderPress {
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum PlaceholderPress {
     /// A left press on a button: run its action.
     Button(String, Option<String>, RemoteAction),
     /// A right press on the placeholder: nothing opens.
