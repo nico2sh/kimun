@@ -1,0 +1,118 @@
+//! UI integration tests for an image pasted in the editor
+//! ([`super::Workspace::paste_image`]): a real `Workspace` on a real temp
+//! vault, with the clipboard of the GPUI test platform (ADR 0080).
+#![cfg(test)]
+
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{AppContext as _, ClipboardItem, Image, ImageFormat, TestAppContext};
+use kimun_core::nfs::VaultPath;
+use tokio::runtime::Runtime;
+
+use super::start_tests::{Started, drive, open_started_with, runtime, vault_start};
+use crate::startup::FirstNote;
+use crate::test_vault::{TestVault, test_vault};
+
+const NOTE: &str = "some text\n";
+
+/// The paste chord in the editor (Cmd-V on macOS, Ctrl-V elsewhere).
+const PASTE: &str = if cfg!(target_os = "macos") {
+    "cmd-v"
+} else {
+    "ctrl-v"
+};
+
+/// A vault holding one note in a folder, open in the editor.
+fn start(cx: &mut TestAppContext, rt: &Runtime) -> (TestVault, Started) {
+    let v = rt.block_on(test_vault(&[("folder/a.md", NOTE)], &[]));
+    let s = open_started_with(
+        cx,
+        vault_start(&v, FirstNote::Note(VaultPath::new("folder/a.md"))),
+        v.settings.clone(),
+        false,
+    );
+    drive(rt, cx, |cx| s.text(cx) == NOTE && !s.indexing(cx));
+    (v, s)
+}
+
+fn press(s: &Started, key: &str, cx: &mut TestAppContext) {
+    cx.update_window(s.handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press(key, cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+/// A 2x3 PNG.
+fn png() -> Vec<u8> {
+    let rgba = image::RgbaImage::from_pixel(2, 3, image::Rgba([10, 20, 30, 255]));
+    let mut out = Vec::new();
+    image::DynamicImage::ImageRgba8(rgba)
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .unwrap();
+    out
+}
+
+fn image_item(format: ImageFormat, bytes: Vec<u8>) -> ClipboardItem {
+    ClipboardItem::new_image(&Image::from_bytes(format, bytes))
+}
+
+/// The attachments that are images, as the vault lists them.
+fn pngs(v: &TestVault) -> Vec<VaultPath> {
+    v.vault
+        .list_attachments()
+        .into_iter()
+        .filter(|p| p.to_string().ends_with(".png"))
+        .collect()
+}
+
+#[gpui_kit::test]
+fn pasting_a_png_inserts_an_image_embed(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (v, s) = start(cx, &rt);
+    cx.write_to_clipboard(image_item(ImageFormat::Png, png()));
+    press(&s, PASTE, cx);
+    drive(&rt, cx, |cx| s.text(cx).contains("![]("));
+    let text = s.text(cx);
+    assert!(
+        text.starts_with("![](../"),
+        "linked from the folder: {text}"
+    );
+    assert_eq!(pngs(&v).len(), 1, "the attachment is in the vault");
+    assert_eq!(s.flash(cx).as_deref(), Some("image pasted"));
+}
+
+/// Review focus 2: an image the GUI cannot decode pastes the text that
+/// came with it, and makes no attachment.
+#[gpui_kit::test]
+fn pasting_an_svg_pastes_its_text_instead(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (v, s) = start(cx, &rt);
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg"/>"#;
+    let mut item = image_item(ImageFormat::Svg, svg.as_bytes().to_vec());
+    item.entries
+        .extend(ClipboardItem::new_string(svg.to_string()).entries);
+    cx.write_to_clipboard(item);
+    press(&s, PASTE, cx);
+    assert!(s.text(cx).starts_with(svg), "{}", s.text(cx));
+    assert!(pngs(&v).is_empty());
+    assert_eq!(s.flash(cx).as_deref(), Some("pasted"));
+}
+
+/// Review focus 4: with nothing on the clipboard the paste says nothing
+/// and changes nothing (spec decision 7).
+#[gpui_kit::test]
+fn pasting_with_an_empty_clipboard_does_nothing(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (v, s) = start(cx, &rt);
+    let before = s.flash(cx);
+    press(&s, PASTE, cx);
+    rt.block_on(tokio::time::sleep(std::time::Duration::from_millis(50)));
+    cx.run_until_parked();
+    assert_eq!(s.text(cx), NOTE);
+    assert_eq!(s.flash(cx), before, "no notice");
+    assert!(pngs(&v).is_empty());
+}

@@ -89,8 +89,6 @@
 //! disabled. The thread lives in memory for the vault session, one at a
 //! time, shown or not.
 
-use crate::clipboard::GpuiClipboard;
-use kimun_notes::logic::clipboard::Clipboard;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
@@ -129,6 +127,7 @@ use kimun_notes::ask::session::{self, AskSession, Effects, Typed};
 use kimun_notes::ask::task::{self, TASK_DRAFT, parse_task};
 use kimun_notes::ask::{AskSource, Thread, Turn, TurnStatus, markdown, paste, save};
 use kimun_notes::logic::clip_flow::read_declaration;
+use kimun_notes::logic::clipboard::Clipboard;
 use kimun_notes::logic::input::{Key, KeyInput, Mods};
 use kimun_notes::logic::layout_tree::{Focus, Leaf};
 use kimun_notes::logic::leader_route::AskStep;
@@ -142,6 +141,7 @@ use super::note::Closing;
 use super::route::NO_WORKSPACE;
 use super::tree_view::{SlotAware, SlotContext};
 use super::{ToastAction, Workspace};
+use crate::clipboard::GpuiClipboard;
 use crate::input;
 use crate::scroll_pane::scroll_frame;
 use crate::tasks;

@@ -65,7 +65,7 @@ use gpui_kit::{
 };
 use kimun_notes::logic::autocomplete::AutocompleteEngine;
 use kimun_notes::logic::editor::Editor;
-use kimun_notes::logic::editor::claim::FollowTarget;
+use kimun_notes::logic::editor::claim::{ClipboardImage, FollowTarget};
 use kimun_notes::logic::editor::request::EditorRequest;
 use kimun_notes::logic::message::{AppTx, redraw_callback};
 
@@ -164,11 +164,18 @@ pub enum EditorEvent {
     /// Not sent again while the selection only grows.
     SelectionShown,
     /// The copy chord in a read-only editor with a selection: the owner
-    /// puts `text` on the clipboard, through the logic clipboard as the
-    /// editing editor does ([`Workspace::copy_to_clipboard`]).
+    /// puts `text` on the window's clipboard
+    /// ([`Workspace::copy_to_clipboard`]).
     ///
     /// [`Workspace::copy_to_clipboard`]: crate::workspace::Workspace::copy_to_clipboard
     Copy { text: String },
+    /// The paste chord in an editing editor found an image on the
+    /// clipboard. The owner saves it as an attachment of the open note
+    /// and pastes its link ([`Workspace::paste_image`]). The editor did not
+    /// take the key.
+    ///
+    /// [`Workspace::paste_image`]: crate::workspace::Workspace::paste_image
+    PasteImage(ClipboardImage),
     /// A right-press with no selection on a **follow target** (a link, a
     /// label), in an editor that edits or a read-only one: open the Link
     /// menu for `target` at `at`, the pointer in window coordinates. It
@@ -518,6 +525,19 @@ impl EditorView {
             follow_map: follow_map::FollowMap::default(),
             _messages: messages,
         }
+    }
+
+    /// Insert `text` at the caret, replacing a selection, as one edit: the
+    /// link of a pasted image once its save is done. The selection was kept
+    /// until now, so a failed save destroys nothing.
+    pub(crate) fn insert_pasted(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editor.insert_at_cursor(text);
+        self.settle(window, cx);
     }
 
     /// After any input the editor handled: serve its requests (the find bar)

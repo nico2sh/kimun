@@ -17,8 +17,6 @@
 //! When a fetch ends, the editor sizes its image lines again and redraws,
 //! once. A fetch that ends never starts another.
 
-use crate::clipboard::GpuiClipboard;
-use kimun_notes::logic::clipboard::Clipboard;
 use std::rc::Rc;
 
 use gpui_kit::base::TestSupportExt as _;
@@ -28,7 +26,10 @@ use gpui_kit::{
     SharedString, StatefulInteractiveElement as _, WeakEntity, Window, div,
 };
 
+use kimun_notes::logic::clipboard::Clipboard;
+
 use super::{EditorEvent, EditorView};
+use crate::clipboard::GpuiClipboard;
 use crate::editor_element::image_tooltip;
 use crate::remote_image::RemoteImages;
 use crate::remote_placeholder::{RemoteAction, action_at, run_action};

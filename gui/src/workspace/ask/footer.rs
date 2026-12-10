@@ -4,7 +4,6 @@
 //! handler selects the turn first, and the commands (which act on the
 //! selected turn) follow.
 
-use crate::clipboard::GpuiClipboard;
 use gpui_kit::base::TextSelection;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
@@ -22,6 +21,7 @@ use super::{
     footer_regenerate_id, footer_save_id, footer_save_wiki_id, has_sources, sources_label,
     sources_toggle_id,
 };
+use crate::clipboard::GpuiClipboard;
 use crate::workspace::chrome::stop_press;
 
 /// The sources button's tooltip: the key that does the same.

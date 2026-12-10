@@ -299,3 +299,11 @@ Files:
 - The Ask footer's Copy selection flashes "copied" (`SELECTION_COPIED`). The plan's `the_ask_selection_copy_shows_a_notice` is an added assertion in the existing test `the_answer_menu_copies_the_selection`.
 - The Ask composer paste reads with `peek_text`, so an empty clipboard text now counts as no text, and the input handles the key itself. Before, an empty text was pasted as nothing.
 - The test `yank_flashes_outcome_on_tx`, which wrote the OS clipboard on every run, is replaced by `the_app_clipboard_is_the_test_fake_under_test`.
+
+## Amendment, 2026-12-10: build notes for Task 5
+
+- `image_paste::prepare` returns `Result<Option<ImagePaste>, String>`. `Ok(None)` is an image with no pixels, which the TUI already treated as no image, so the paste takes the text. The check moved with the rest of the code.
+- The GUI inserts the image link with `Editor::insert_at_cursor`, as the TUI's `InsertAtCursor` message does, not with `paste_text`. `paste_text` can wrap a selected word in a link, which the TUI image paste never does.
+- `ClipboardImage` derives `PartialEq` and `Eq`, because `EditorEvent` compares its variants.
+- The GUI tests are in a new module, `gui/src/workspace/image_paste_tests.rs`. The TUI had no image paste tests to keep green. The four tests of `logic::image_paste` are the first.
+- When the note's group has no note open, the GUI image paste does nothing. The TUI paste always has a note.

@@ -79,6 +79,15 @@ impl EditorView {
             self.settle(window, cx);
             return true;
         }
+        // An image on the clipboard pastes as an attachment, as the
+        // terminal app's Ctrl+V does. Without one the editor pastes text.
+        if Editor::is_paste_chord(key) {
+            let clip: &mut dyn Clipboard = &mut GpuiClipboard::new(cx);
+            if let Some(image) = clip.read_image() {
+                cx.emit(super::EditorEvent::PasteImage(image));
+                return true;
+            }
+        }
         let (handled, _) = self
             .editor
             .handle_key(key, &self.tx, &mut GpuiClipboard::new(cx));

@@ -163,8 +163,6 @@
 //! whose keymap scope shadows `KeyboardHelp` there, rebindable like any
 //! other.
 
-use crate::clipboard::GpuiClipboard;
-use kimun_notes::logic::clipboard::Clipboard;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 #[cfg(test)]
 use std::path::PathBuf;
@@ -190,7 +188,10 @@ use kimun_core::NoteVault;
 use kimun_core::nfs::VaultPath;
 use kimun_notes::logic::actions::ActionShortcuts;
 use kimun_notes::logic::ask_flow::AskFlow;
+use kimun_notes::logic::clipboard::Clipboard;
+use kimun_notes::logic::editor::claim::ClipboardImage;
 use kimun_notes::logic::file_ops::NewEntryKind;
+use kimun_notes::logic::image_paste;
 use kimun_notes::logic::input::{Key, KeyInput, Mods};
 use kimun_notes::logic::layout::{Panel, Side};
 use kimun_notes::logic::layout_tree::spec::ChildSpec;
@@ -213,6 +214,7 @@ use self::drop_zones::{DragFrom, Dragged, LiveDrag, ViewDrag};
 use self::motion::{FocusTarget, MotionKey};
 use self::motion_box::{Clip, MotionBox as _};
 use self::placement::Placement;
+use crate::clipboard::GpuiClipboard;
 use crate::editor_view::{EditorEvent, EditorView};
 use crate::input;
 use crate::keymap::{self, KeyCtx};
@@ -249,6 +251,10 @@ pub(crate) use titlebar::WINDOW_CONTROL_ICONS;
 const KEY_CONTEXT: &str = "KimunWorkspace";
 
 /// Why a slot does not close: it is the last on its side of the editor.
+/// The flash after a clipboard image was saved and its link pasted (the
+/// terminal app's words).
+pub(crate) const IMAGE_PASTED: &str = "image pasted";
+
 pub(crate) const LAST_ON_SIDE: &str = "This is the last slot on this side";
 /// Why the split chord does nothing on the editor while zoomed.
 pub(crate) const ZOOMED_NO_GROUP_SPLIT: &str = "Leave zoom to split the pane";
@@ -1029,6 +1035,7 @@ impl Workspace {
             | EditorEvent::TaskToggle { .. }
             | EditorEvent::SelectionShown => {}
             EditorEvent::Copy { text } => self.copy_to_clipboard(text.clone(), "copied", cx),
+            EditorEvent::PasteImage(image) => self.paste_image(editor.clone(), image.clone(), cx),
             // Right-click on a link or a label: the Link menu at the
             // pointer, for the group whose editor it is.
             EditorEvent::LinkMenu { at, target } => {
@@ -1462,6 +1469,49 @@ impl Workspace {
         let clip: &mut dyn Clipboard = &mut GpuiClipboard::new(cx);
         let notice = clip.copy(text, done);
         self.flash(notice, cx);
+    }
+
+    /// Save `image`, pasted in `editor`, as an attachment of the note that
+    /// editor holds, then paste its link at the caret (the terminal app's
+    /// image paste, `logic::image_paste`). The encode and the save run on
+    /// tokio. A failure flashes as an error and changes no text.
+    pub(crate) fn paste_image(
+        &mut self,
+        editor: Entity<EditorView>,
+        image: ClipboardImage,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(vault) = self.vault_or_flash(cx) else {
+            return;
+        };
+        let note = self
+            .groups
+            .iter()
+            .find(|(_, state)| state.editor == editor)
+            .and_then(|(_, state)| state.notes.as_ref()?.note.clone());
+        let Some(note) = note else {
+            return;
+        };
+        let paste = match image_paste::prepare(&vault, &note, image) {
+            Ok(Some(paste)) => paste,
+            Ok(None) => return,
+            Err(reason) => return self.flash(reason, cx),
+        };
+        let save = tokio::spawn(image_paste::save(vault, paste));
+        cx.spawn(async move |this, cx| {
+            let saved = crate::tasks::joined(save).await;
+            this.update(cx, |workspace, cx| match saved {
+                Ok(markdown) => {
+                    workspace.with_window(cx, move |_, window, cx| {
+                        editor.update(cx, |view, cx| view.insert_pasted(&markdown, window, cx));
+                    });
+                    workspace.flash(IMAGE_PASTED, cx);
+                }
+                Err(reason) => workspace.flash_error(reason, cx),
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Show the notice `text` as an info toast in the window's bottom-right
@@ -4196,6 +4246,8 @@ mod follow_tests;
 mod footer_tests;
 #[cfg(test)]
 mod footnote_peek_tests;
+#[cfg(test)]
+mod image_paste_tests;
 #[cfg(test)]
 mod ingest_entry_tests;
 #[cfg(test)]

@@ -151,7 +151,7 @@ pub(crate) fn char_col_to_byte(line: &str, char_col: usize) -> usize {
 /// Owned RGBA image data lifted from the system clipboard. Returned by
 /// `TextEditorComponent::take_clipboard_image` so the screen layer can
 /// encode + persist without holding the editor's clipboard borrow.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClipboardImage {
     pub width: usize,
     pub height: usize,

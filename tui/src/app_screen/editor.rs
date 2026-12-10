@@ -190,23 +190,6 @@ impl EditorScreen {
     }
 }
 
-/// Encodes raw RGBA pixels as a PNG byte stream.
-fn encode_rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> std::io::Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    {
-        let mut encoder = png::Encoder::new(&mut buf, width, height);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder
-            .write_header()
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        writer
-            .write_image_data(rgba)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    }
-    Ok(buf)
-}
-
 impl EditorScreen {
     /// Pulls an image off the system clipboard, encodes it to PNG, saves it as
     /// an attachment under the vault's `/assets` directory, and inserts a
@@ -220,70 +203,38 @@ impl EditorScreen {
         let Some(editor) = self.panels.editor_mut() else {
             return false;
         };
-        let img = match editor.take_clipboard_image() {
-            Some(i) if !i.rgba.is_empty() && i.width > 0 && i.height > 0 => i,
-            _ => return false,
+        let Some(image) = editor.take_clipboard_image() else {
+            return false;
         };
-        // arboard contract: rgba length == width * height * 4. A mismatch means
-        // a misbehaving clipboard provider — refuse rather than encode garbage.
-        let expected = img
-            .width
-            .checked_mul(img.height)
-            .and_then(|n| n.checked_mul(4));
-        if expected != Some(img.rgba.len()) {
-            self.footer
-                .flash("Clipboard image size mismatch".to_string(), tx);
-            return true;
-        }
-        // The selection is NOT dropped here. Both steps below can fail — the
-        // PNG encode and the attachment save — and a cut done now would destroy
-        // the user's text with nothing to replace it. `insert_at_cursor`, which
-        // runs only on success, does the replacement and reconciles the vim
-        // engine out of Visual in the same breath.
-        let asset_path = self.vault.generate_attachment_path("image", "png");
-        let link_path = asset_path.relative_link_from_note(self.session.path());
-        let markdown = format!("![]({link_path})");
+        let paste =
+            match crate::logic::image_paste::prepare(&self.vault, self.session.path(), image) {
+                Ok(Some(paste)) => paste,
+                Ok(None) => return false,
+                Err(reason) => {
+                    self.footer.flash(reason, tx);
+                    return true;
+                }
+            };
+        // The selection is NOT dropped here. Both steps of the save can fail
+        // (the PNG encode and the attachment save), and a cut done now would
+        // destroy the user's text with nothing to replace it.
+        // `insert_at_cursor`, which runs only on success, does the replacement
+        // and reconciles the vim engine out of Visual in the same breath.
         let vault = self.vault.clone();
         let tx2 = tx.clone();
-        let width = img.width as u32;
-        let height = img.height as u32;
-        let rgba = img.rgba;
         tokio::spawn(async move {
-            // PNG encoding is CPU-bound — keep it off the runtime worker threads.
-            let png_bytes =
-                match tokio::task::spawn_blocking(move || encode_rgba_to_png(width, height, &rgba))
-                    .await
-                {
-                    Ok(Ok(b)) => b,
-                    Ok(Err(e)) => {
-                        tx2.send(AppMessage::OverlayData(OverlayData::Error(format!(
-                            "Image encode failed: {e}"
-                        ))))
-                        .ok();
-                        return;
-                    }
-                    Err(e) => {
-                        tx2.send(AppMessage::OverlayData(OverlayData::Error(format!(
-                            "Image encode task failed: {e}"
-                        ))))
-                        .ok();
-                        return;
-                    }
-                };
-            match vault.save_attachment(&asset_path, &png_bytes).await {
-                Ok(()) => {
+            match crate::logic::image_paste::save(vault, paste).await {
+                Ok(markdown) => {
                     tx2.send(AppMessage::InsertAtCursor(markdown)).ok();
-                    // Only on success — the failure branches below already
-                    // report, and this path is async, so the chord echo would
+                    // Only on success: the failure branch already reports,
+                    // and this path is async, so the chord echo would
                     // otherwise be the last thing the user saw.
                     tx2.send(AppMessage::FlashMessage("image pasted".into()))
                         .ok();
                 }
-                Err(e) => {
-                    tx2.send(AppMessage::OverlayData(OverlayData::Error(format!(
-                        "Image save failed: {e}"
-                    ))))
-                    .ok();
+                Err(reason) => {
+                    tx2.send(AppMessage::OverlayData(OverlayData::Error(reason)))
+                        .ok();
                 }
             }
         });

@@ -7,6 +7,7 @@ pub mod ask_flow;
 pub mod autocomplete;
 pub mod clip_flow;
 pub mod clipboard;
+pub mod image_paste;
 pub mod input;
 pub mod keyboard_help;
 pub mod layout;

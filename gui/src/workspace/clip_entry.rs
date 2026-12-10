@@ -14,8 +14,6 @@
 //! a plain note opens in the editor, a source stays closed and the message
 //! carries an `Open` button.
 
-use crate::clipboard::GpuiClipboard;
-use kimun_notes::logic::clipboard::Clipboard;
 use std::sync::Arc;
 
 use gpui_kit::base::TestSupportExt as _;
@@ -40,6 +38,7 @@ use kimun_notes::logic::clip_flow::{
     ADDRESS_LABEL, CLIP_STOPPED, ClipPrompt, ClipRequest, PLAIN_NOTE_LABEL, Submit,
     WIKI_SOURCE_LABEL, folder_line, read_declaration, result_message, should_open, suggestion_line,
 };
+use kimun_notes::logic::clipboard::Clipboard;
 use kimun_notes::logic::message::{AppMessage, FileOp};
 
 use super::ToastAction;
@@ -49,6 +48,7 @@ use super::file_dialogs::footer;
 use super::files::{ClickPolicy, with_click_cursor};
 use super::modal::{self, ModalKind, Slot};
 use super::route::NO_WORKSPACE;
+use crate::clipboard::GpuiClipboard;
 use crate::theme;
 
 /// Element ids, for tests.
