@@ -130,3 +130,10 @@ A review of the build found three places where the hand and the click did not ag
 31. A link written inside code follows as it does today, by click and by key, in both apps. The hand now shows there with the modifier. Its color does not change.
 
 The keyboard follow (Ctrl+Enter and the other follow keys) does not change: it still acts on the cursor's line.
+
+## Amendment, 2026-12-10: fast presses after a follow
+
+The press classifier changed decision 7 on purpose (`design/plans/2026-12-10-press-classifier-plan.md`, amendment "what Task 2 changed from the plan"). The user accepted the change on 2026-12-10. The rule is in `gui/src/editor_view/press.rs`, rule 5 of the classifier.
+
+32. After a press that followed, every later press of the same run is a plain press that follows nothing. The platform counts these presses as 2 or more. This replaces the sentence "Two fast Cmd+clicks follow once per press and select nothing" in decision 7. Now a fast Cmd double-click follows once, so a web link does not open twice.
+33. A follow can keep the view, for example a web link, a footnote peek or an image. After such a follow, two fast plain presses on the same spot select no word. This is the read-only rule of decision 16, so the editor now matches its sibling.
