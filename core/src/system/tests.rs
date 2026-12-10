@@ -853,3 +853,27 @@ fn looks_like_host_path_reads_the_written_form() {
         assert!(looks_like_host_path(r"~\a.txt"));
     }
 }
+
+#[test]
+fn same_place_resolves_links_and_compares_missing_paths_as_given() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let real = tmp.path().join("real");
+    std::fs::create_dir_all(real.join("sub")).unwrap();
+    assert!(same_place(&real, &real.join("sub").join("..")));
+    assert!(!same_place(&real, tmp.path()));
+    // Missing paths: compared as written.
+    assert!(same_place(
+        &tmp.path().join("gone"),
+        &tmp.path().join("gone")
+    ));
+    assert!(!same_place(
+        &tmp.path().join("gone"),
+        &tmp.path().join("other")
+    ));
+    #[cfg(unix)]
+    {
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(same_place(&link, &real));
+    }
+}

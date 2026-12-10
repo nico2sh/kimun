@@ -250,23 +250,13 @@ pub fn terminal_app_action(
             .exe_dir
             .as_deref()
             .zip(path.parent())
-            .is_some_and(|(exe_dir, found)| same_dir(exe_dir, found)),
+            .is_some_and(|(exe_dir, found)| kimun_core::system::same_place(exe_dir, found)),
     };
     if in_place {
         TerminalAppAction::Takeover { path: path.clone() }
     } else {
         TerminalAppAction::Nothing
     }
-}
-
-/// Whether two folders are the same, with links resolved where they exist.
-fn same_dir(a: &Path, b: &Path) -> bool {
-    let resolve = |p: &Path| {
-        kimun_core::SystemPath::canonical(p)
-            .map(|p| p.into_path_buf())
-            .unwrap_or_else(|_| p.to_path_buf())
-    };
-    resolve(a) == resolve(b)
 }
 
 /// The row's button with no terminal app.

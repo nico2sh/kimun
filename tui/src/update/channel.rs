@@ -174,6 +174,11 @@ fn channel_from_marker(config_dir: &Path, exe_dir: Option<&Path>) -> Option<Inst
     marker.channel
 }
 
+/// The install marker's file in `config_dir`.
+pub(super) fn marker_path(config_dir: &Path) -> PathBuf {
+    config_dir.join(MARKER_FILE)
+}
+
 /// What the install marker says, when it exists and parses.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MarkerInfo {

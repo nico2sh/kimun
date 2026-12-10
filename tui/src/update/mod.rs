@@ -13,11 +13,16 @@
 //! state (throttle, last-known version, dismissals) lives in `update_state.toml`.
 //! The desktop app's dismissal of a terminal app mismatch lives apart, in
 //! `terminal_app_state.toml` (see [`TerminalAppState`] for why).
+//!
+//! The desktop app also installs the terminal app that comes with it, or
+//! takes an existing one over ([`install_owned`], design/adr/0080). That
+//! terminal app is on the `desktop` channel and never updates itself.
 
 mod apply;
 mod channel;
 mod github;
 mod manifest;
+mod owned;
 mod package;
 mod platform;
 mod provider;
@@ -26,6 +31,7 @@ mod terminal_app;
 mod terminal_app_state;
 
 pub use channel::{InstallChannel, classify_path, write_desktop_marker};
+pub use owned::{OwnedDone, OwnedMode, TerminalSource, install_owned, terminal_source};
 pub use package::{Package, download_package};
 pub use platform::{Product, bundle_asset_name, package_asset_name};
 pub use provider::{LatestRelease, ReleaseProvider};

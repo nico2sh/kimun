@@ -191,7 +191,7 @@ pub(crate) fn detect(
 /// The version in `kimun <version>` (the first line `kimun --version` prints).
 /// A pre-release suffix is kept as printed. Anything else, including another
 /// program's output, is `None`.
-fn parse_version_output(output: &str) -> Option<String> {
+pub(super) fn parse_version_output(output: &str) -> Option<String> {
     let mut words = output.split_whitespace();
     if words.next()? != "kimun" {
         return None;

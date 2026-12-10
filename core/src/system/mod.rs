@@ -1086,6 +1086,20 @@ pub fn path_kind(path: &SystemPath) -> Result<Option<PathKind>, SystemError> {
     }
 }
 
+/// Whether two paths name the same place, with links resolved where they
+/// exist. A path that cannot be resolved (it does not exist) is compared as
+/// given. So when only one of the two exists, a resolved form meets a
+/// written one: on Windows `\\?\C:\…` never equals `C:\…`, and missing
+/// paths compare case-sensitively. Callers pass paths that exist.
+pub fn same_place(a: &Path, b: &Path) -> bool {
+    let resolve = |p: &Path| {
+        SystemPath::canonical(p)
+            .map(SystemPath::into_path_buf)
+            .unwrap_or_else(|_| p.to_path_buf())
+    };
+    resolve(a) == resolve(b)
+}
+
 /// Marks a file executable.
 ///
 /// A unix permission bit and nothing at all on Windows, where executability
