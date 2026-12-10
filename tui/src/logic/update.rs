@@ -32,16 +32,8 @@ pub enum Frontend {
     Desktop,
 }
 
-/// Whether a release ships the desktop app's builds: the raw binary
-/// `kimun-gui-<version>-<platform>` and the desktop package (the archive with
-/// both apps, design/adr/0080). `build.yml` uploads both beside the terminal
-/// app's assets. The binary swap in [`crate::update::apply`] takes the asset
-/// of the app that is running ([`update::Product`]): the desktop app only ever
-/// replaces itself with its own. A kill switch: set `false` to make the
-/// desktop app offer the releases page instead of installing (a release train
-/// without desktop assets). It turns off both the binary swap and the package
-/// install (`gui/src/bundle/backend.rs`).
-pub const DESKTOP_BINARY_PUBLISHED: bool = true;
+/// The kill switch for the desktop app's builds: see [`crate::update::DESKTOP_BINARY_PUBLISHED`].
+pub use crate::update::DESKTOP_BINARY_PUBLISHED;
 
 impl Frontend {
     /// The product whose release asset this frontend replaces itself with.

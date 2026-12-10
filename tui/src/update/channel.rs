@@ -80,6 +80,11 @@ struct ExePaths {
     canonical: Option<PathBuf>,
 }
 
+/// The running executable, links resolved when that worked.
+pub(crate) fn running_exe() -> Option<&'static Path> {
+    exe_paths().map(|exe| exe.canonical.as_deref().unwrap_or(&exe.raw))
+}
+
 fn exe_paths() -> Option<&'static ExePaths> {
     static EXE: OnceLock<Option<ExePaths>> = OnceLock::new();
     EXE.get_or_init(|| {
@@ -137,8 +142,7 @@ fn classify(
     let resolved = canonical.unwrap_or(raw);
     // Check the path as given *and* resolved: a link pointing into a bundle
     // still counts as the bundle.
-    if is_app_bundle_path(&raw.to_string_lossy()) || is_app_bundle_path(&resolved.to_string_lossy())
-    {
+    if installed_bundle(raw).is_some() || installed_bundle(resolved).is_some() {
         let terminal = super::Product::Terminal.exe_name();
         return if resolved.file_name() == Some(std::ffi::OsStr::new(&terminal)) {
             InstallChannel::Desktop
@@ -152,9 +156,14 @@ fn classify(
     heuristic()
 }
 
-/// Whether `path` is an executable inside a macOS app bundle.
-fn is_app_bundle_path(path: &str) -> bool {
-    path.contains(".app/Contents/MacOS/")
+/// The macOS app bundle that the executable at `exe` lives in: the first
+/// ancestor ending in `.app`, when the path goes through its `Contents/MacOS`.
+/// `None` for anything else (a raw binary).
+pub fn installed_bundle(exe: &Path) -> Option<PathBuf> {
+    exe.ancestors()
+        .find(|dir| dir.extension() == Some(std::ffi::OsStr::new("app")))
+        .filter(|app| exe.starts_with(app.join("Contents").join("MacOS")))
+        .map(Path::to_path_buf)
 }
 
 /// The channel the marker declares, if it exists and describes the binary
@@ -284,9 +293,10 @@ fn channel_from_path(exe: &Path) -> InstallChannel {
 }
 
 /// Whether a probe file can be created in `dir` (i.e. the current user may
-/// write there). Cleans up the probe. A best-effort check used only to gate
-/// self-update eligibility; on any error it returns false (fail safe).
-fn dir_is_writable(dir: &Path) -> bool {
+/// write there): the only honest test, since permission bits do not say (ACLs,
+/// read-only volumes). Cleans up the probe. On any error it returns false
+/// (fail safe). The one probe for the channel heuristic and the bundle route.
+pub(crate) fn dir_is_writable(dir: &Path) -> bool {
     let probe = dir.join(format!(".kimun-write-probe-{}", std::process::id()));
     match std::fs::File::create(&probe) {
         Ok(_) => {
@@ -303,14 +313,64 @@ mod tests {
 
     #[test]
     fn an_executable_inside_an_app_bundle_is_the_bundle_channel() {
-        assert!(is_app_bundle_path(
-            "/Applications/Kimün.app/Contents/MacOS/kimun-gui"
-        ));
-        assert!(is_app_bundle_path(
-            "/Users/me/Apps/Kimun.app/Contents/MacOS/kimun-gui"
-        ));
-        assert!(!is_app_bundle_path("/Users/me/.local/bin/kimun-gui"));
-        assert!(!is_app_bundle_path("/opt/Kimun.app/bin/kimun"));
+        let bundled = |p: &str| installed_bundle(Path::new(p)).is_some();
+        assert!(bundled("/Applications/Kimün.app/Contents/MacOS/kimun-gui"));
+        assert!(bundled("/Users/me/Apps/Kimun.app/Contents/MacOS/kimun-gui"));
+        assert!(!bundled("/Users/me/.local/bin/kimun-gui"));
+        assert!(!bundled("/opt/Kimun.app/bin/kimun"));
+    }
+
+    #[test]
+    fn the_bundle_is_found_from_the_executable_path() {
+        assert_eq!(
+            installed_bundle(Path::new(
+                "/Users/me/Applications/Kimun.app/Contents/MacOS/kimun-gui"
+            )),
+            Some(PathBuf::from("/Users/me/Applications/Kimun.app"))
+        );
+        assert_eq!(
+            installed_bundle(Path::new("/Users/me/.local/bin/kimun-gui")),
+            None
+        );
+        // `.app` in a parent folder name is not the bundle for a raw binary.
+        assert_eq!(
+            installed_bundle(Path::new("/Users/me/x.app/bin/kimun-gui")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_missing_folder_is_not_writable() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!dir_is_writable(&dir.path().join("nope")));
+    }
+
+    #[test]
+    fn a_writable_folder_is_writable_and_the_probe_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(dir_is_writable(dir.path()));
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_folder_is_not_writable() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let mut perms = std::fs::metadata(dir.path()).unwrap().permissions();
+        perms.set_mode(0o555);
+        std::fs::set_permissions(dir.path(), perms.clone()).unwrap();
+        let writable = dir_is_writable(dir.path());
+        perms.set_mode(0o755);
+        std::fs::set_permissions(dir.path(), perms).unwrap();
+        // Running as root writes anywhere: only assert when the mode held.
+        let root = std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "0");
+        if !root {
+            assert!(!writable);
+        }
     }
 
     #[test]
