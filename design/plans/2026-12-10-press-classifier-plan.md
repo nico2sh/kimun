@@ -234,3 +234,22 @@ Files:
 - Candidate 1 is in Tasks 2 and 3. Candidate 3 is in Task 1. Candidate 5 is in Tasks 2, 3 and 4.
 - Spec decisions 7, 8, 10, 12, 14 and 16 are rules 2, 3, 5, 6 and 7 of `press`. Decision 8 stays in the shared `press_with_count`.
 - Names used across tasks: `is_primary`, `PressFacts`, `PressOutcome`, `PressState`, `CLICK_SLOP`, `press_counted`, `count_after`.
+
+## Amendment, 2026-12-10: what Task 2 changed from the plan
+
+- `PressFacts` has no `on_drawn_image`. The review of the follow-lookup plan removed `EditorView::on_drawn_image`, because the follow map holds no link under a drawn image or its note in a read-only view. Rule 3 reads `link` alone. The test `a_right_press_on_a_drawn_image_in_read_only_opens_no_link_menu` became `a_read_only_right_press_off_a_link_does_nothing`.
+- Rule 8 gives `Swallowed` for a read-only press that is not left, not `Feed`. Today such a press (a middle press, a right press off any target) does nothing in read-only text, and is not fed to the editor.
+- `PressState::armed()` is added. The view needs the armed target to tell `moved` and `released` whether the follow map still holds it (decision 1).
+- `PlaceholderPress` derives `Clone, Debug, PartialEq` and is `pub(crate)`, because the outcome carries it.
+- Named change, from decision 2. Decision 2 says that nothing changes in an editor that edits. That holds only for the second press of a run. In an editor that edits, every press of the run that a follow began, the platform counting it 2 or more, is now a plain press that follows and selects nothing:
+  - The second press of a fast primary-modifier double-click no longer follows a second time, for example opening a web address twice. Test: `a_second_fast_primary_press_after_a_follow_follows_nothing`.
+  - After a follow that keeps the view (a web link, a footnote peek, an image), two fast plain presses on the same spot no longer select a word. Before, the count base made them a single and a double click. Read-only text already behaved this way, so the editor now matches its sibling.
+- A press of a button the editor ignores (`button: None`, back or forward) is `Swallowed` and changes no state, so a drag under way keeps its release. Test: `a_press_of_an_ignored_button_changes_nothing`.
+
+## Amendment, 2026-12-10: what Task 3 changed from the plan
+
+- `press.rs` also has `#[cfg(test)] press_down_counted`, the press without its release. `facet_tests.rs` needs it for its held presses (a drag follows). `press_counted` calls it, then sends the release.
+- The Step 4 grep finds `self.dragging =` three times in `press.rs`. That file owns the press state, and the grep is for the view code. Outside `press.rs` the grep finds nothing.
+- `EditorView::link_menu_target` is gone. Rule 3 of the classifier holds its rule, and nothing else called it.
+- Step 1 and Step 2 ran as one edit, so the build failure of Step 1 was not seen on its own.
+- Decision 1 reads the follow map of the last frame. If the map changes between the press and the release (a remote image finishes its load, a facet scrolls), or if the release lands outside the element within the slop, the click follows nothing. HEAD's caret test could follow there. Following nothing is the safe side, and the user clicks again.

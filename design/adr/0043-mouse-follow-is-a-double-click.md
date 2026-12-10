@@ -213,3 +213,6 @@ Rejected: keep the double-click as follow on a target and select a word
 elsewhere. The user could then not select link text by a double-click, and a
 triple-click on a link line would need a special case, because a fired double
 starts over.
+
+The read-only follow guard also uses only the platform's count: the 400 ms
+same-cell rule is gone from the GUI.
