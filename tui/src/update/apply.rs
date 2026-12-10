@@ -27,9 +27,9 @@ use super::platform::{self, Product};
 /// The caller must ensure that the install route is
 /// [`super::InstallRoute::ReplaceBinary`]: the gate lives there, not here.
 pub fn self_update(version: &str, product: Product) -> Result<(), UpdateError> {
-    let asset_name =
-        platform::binary_asset_name(product, version).ok_or(UpdateError::UnsupportedPlatform)?;
-    let bytes = binary_bytes(&super::assets(), version, product)?;
+    // The name comes back from the check: it names the staging file, so it
+    // must never be built from an unchecked `version`.
+    let (asset_name, bytes) = binary_bytes(&super::assets(), version, product)?;
 
     // Stage the verified binary next to the target so the swap is same-volume,
     // then let self-replace perform the cross-platform live-exe replacement.
@@ -117,15 +117,21 @@ pub(crate) fn package_entries(
 }
 
 /// The checked raw binary of `product` of release `version`, from `source`
-/// ([`verified_asset`]).
+/// ([`verified_asset`]), with its asset name. A `version` that is not a plain
+/// `X.Y.Z` is [`UpdateError::NoRelease`] before the name is built, because
+/// the caller names a file with it.
 pub(crate) fn binary_bytes(
     source: &dyn AssetSource,
     version: &str,
     product: Product,
-) -> Result<Vec<u8>, UpdateError> {
+) -> Result<(String, Vec<u8>), UpdateError> {
+    if super::parse_version(version).is_none() {
+        return Err(UpdateError::NoRelease);
+    }
     let name =
         platform::binary_asset_name(product, version).ok_or(UpdateError::UnsupportedPlatform)?;
-    verified_asset(source, version, &name)
+    let bytes = verified_asset(source, version, &name)?;
+    Ok((name, bytes))
 }
 
 #[cfg(test)]
@@ -325,7 +331,7 @@ mod tests {
         };
         assert_eq!(
             binary_bytes(&src, "1.2.3", Product::Terminal).unwrap(),
-            b"kimun-1.2.3"
+            (name, b"kimun-1.2.3".to_vec())
         );
         // V1: a newer version is not in this release's files, so nothing
         // newer is taken.
@@ -333,5 +339,22 @@ mod tests {
             binary_bytes(&src, "1.2.4", Product::Terminal),
             Err(UpdateError::NoChecksum(_))
         ));
+    }
+
+    /// The staging file is named after the asset: a `version` with `../` must
+    /// stop before any name is built or any file is fetched.
+    #[test]
+    fn a_version_that_is_not_plain_gives_no_binary_name() {
+        let src = crate::update::assets::testing::Recorded::default();
+        for v in ["1.2.3/../../x", "../1.2.3", "1.2.3-beta.1"] {
+            assert!(
+                matches!(
+                    binary_bytes(&src, v, Product::Terminal),
+                    Err(UpdateError::NoRelease)
+                ),
+                "{v}"
+            );
+        }
+        assert!(src.asked().is_empty());
     }
 }

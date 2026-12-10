@@ -78,7 +78,8 @@ impl AssetSource for FolderAssets {
 /// first, so a file that the release lists no digest for is never fetched.
 /// A `version` that is not a plain `X.Y.Z` is [`UpdateError::NoRelease`],
 /// before any fetch: it could change the address of both files, and the
-/// checksum would then prove nothing.
+/// checksum would then prove nothing. A release without a checksums file is
+/// [`UpdateError::ReleaseGone`].
 pub(crate) fn verified_asset(
     source: &dyn AssetSource,
     version: &str,
@@ -87,7 +88,14 @@ pub(crate) fn verified_asset(
     if super::parse_version(version).is_none() {
         return Err(UpdateError::NoRelease);
     }
-    let checksums = source.fetch(version, CHECKSUMS_ASSET)?;
+    // Every release has a checksums file: without one, release `version` was
+    // removed after the check.
+    let checksums = match source.fetch(version, CHECKSUMS_ASSET) {
+        Err(UpdateError::MissingAsset(name)) if name == CHECKSUMS_ASSET => {
+            return Err(UpdateError::ReleaseGone(version.to_string()));
+        }
+        other => other?,
+    };
     let expected = checksum_for(&String::from_utf8_lossy(&checksums), asset)
         .ok_or_else(|| UpdateError::NoChecksum(asset.to_string()))?;
     let bytes = source.fetch(version, asset)?;
@@ -217,14 +225,22 @@ mod tests {
         }
     }
 
+    /// A release removed after the check has no checksums file: say that the
+    /// version is gone and what to do, not which file is missing.
     #[test]
-    fn a_release_without_a_checksums_file_is_a_missing_asset() {
+    fn a_release_without_a_checksums_file_is_gone() {
         let mut src = release_with(NAME, b"bin");
         src.files.remove(CHECKSUMS_ASSET);
-        assert!(matches!(
-            verified_asset(&src, "1.2.3", NAME),
-            Err(UpdateError::MissingAsset(name)) if name == CHECKSUMS_ASSET
-        ));
+        let err = verified_asset(&src, "1.2.3", NAME).unwrap_err();
+        assert!(
+            matches!(&err, UpdateError::ReleaseGone(v) if v == "1.2.3"),
+            "{err}"
+        );
+        assert_eq!(
+            err.to_string(),
+            "release 1.2.3 is no longer available; check for updates again"
+        );
+        assert_eq!(src.asked(), [CHECKSUMS_ASSET]);
     }
 
     #[test]

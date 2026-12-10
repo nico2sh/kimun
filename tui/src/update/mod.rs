@@ -173,7 +173,7 @@ fn build_status(
 
 /// Compute the [`UpdateStatus`] for an already-fetched `latest` release and
 /// persist the check timestamp/version. Lets a caller that already holds a
-/// [`LatestRelease`] (the apply path) avoid a second GitHub round-trip.
+/// [`LatestRelease`] (`kimun update`) avoid a second lookup.
 pub fn status_for(config_dir: &Path, product: Product, latest: &LatestRelease) -> UpdateStatus {
     let mut st = UpdateState::load(config_dir);
     st.last_check = Some(Utc::now());
@@ -299,6 +299,8 @@ pub enum UpdateError {
     Task(String),
     /// The downloaded desktop package cannot be read, or lacks the desktop app.
     BadPackage(String),
+    /// Release `version` has no checksums file: it was removed after the check.
+    ReleaseGone(String),
 }
 
 impl std::fmt::Display for UpdateError {
@@ -319,6 +321,10 @@ impl std::fmt::Display for UpdateError {
             Self::Replace(e) => write!(f, "could not replace the running binary: {e}"),
             Self::Task(e) => write!(f, "update task failed: {e}"),
             Self::BadPackage(e) => write!(f, "the desktop package is damaged: {e}"),
+            Self::ReleaseGone(version) => write!(
+                f,
+                "release {version} is no longer available; check for updates again"
+            ),
         }
     }
 }
