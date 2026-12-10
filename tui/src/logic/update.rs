@@ -2,7 +2,9 @@
 //! offer for a newer release (install it in place, point at the package
 //! manager, point at the releases page, or point at the desktop app that
 //! updates this terminal app), the flow's state machine, the
-//! words it reports in, and the seam to the release backend.
+//! words it reports in, and the seam to the release backend. The offer reads
+//! the status's install route ([`crate::update::InstallRoute`]): [`offer`]
+//! only names what the route allows.
 //!
 //! The release machinery itself is [`crate::update`] (the GitHub query, the
 //! throttle and its `update_state.toml`, the dismissal, the in-place binary

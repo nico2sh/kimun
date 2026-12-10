@@ -1,7 +1,8 @@
-//! Install-channel detection. Decides whether this binary may self-update or
-//! must defer to a package manager. Detection that is ambiguous or fails is
-//! treated as notify-only: the conservative default never risks corrupting a
-//! managed install.
+//! Install-channel detection: how a binary got onto the machine. The install
+//! route ([`super::route`]) turns the channel into the way the binary
+//! updates. Detection that is ambiguous or fails gives
+//! [`InstallChannel::Unknown`], which never updates in place: the
+//! conservative default never risks corrupting a managed install.
 //!
 //! The same rules classify the running executable ([`detect`]) and any other
 //! path ([`classify_path`]: the desktop app asks about the `kimun` it found).
