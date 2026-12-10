@@ -5111,6 +5111,17 @@ mod tests {
         *ORIGIN.get_or_init(std::time::Instant::now) + std::time::Duration::from_millis(millis)
     }
 
+    /// Outside vim, Down on the last drawn row of the note goes to its end
+    /// (spec decision 19), through the screen's own key path.
+    #[tokio::test]
+    async fn down_on_the_last_row_goes_to_the_note_end() {
+        let (mut screen, _vault, tx, _rx, _dir) = screen_on_note().await;
+        lay_out(&mut screen);
+        assert_eq!(screen.panels.editor().unwrap().cursor_pos(), (0, 0));
+        screen.handle_input(&key_event(ratatui::crossterm::event::KeyCode::Down), &tx);
+        assert_eq!(screen.panels.editor().unwrap().cursor_pos(), (0, 2));
+    }
+
     #[tokio::test]
     async fn two_presses_on_the_buffer_are_a_double_click() {
         let (mut screen, _, _, _dir) = test_screen().await;

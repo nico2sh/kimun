@@ -760,6 +760,19 @@ impl EditorDisplay {
         spots
     }
 
+    /// The drawn (wrapped) line the cursor is on, or `None` when the layout
+    /// does not describe the buffer's current text. A ↑ or ↓ that leaves the
+    /// cursor on the same drawn line was on the first or the last one.
+    pub fn cursor_drawn_row(&self, buf: &RopeBuffer) -> Option<usize> {
+        let text = buf.text();
+        if !self.looks.layout().describes(text) {
+            return None;
+        }
+        let (row, col) = buf.cursor();
+        let cursor = text.position(row, Column::new(col))?;
+        Some(self.looks.layout().visual_row_of(cursor))
+    }
+
     /// Forget where a run of ↑/↓ was aiming. Any other cursor movement ends it.
     pub fn clear_visual_goal(&mut self) {
         self.visual_goal = None;

@@ -17,12 +17,13 @@
 //! text input (IME, multi-char text) lands in the bar's focused field, never in
 //! the buffer.
 //!
-//! **Following links.** A single press only places the caret. A double-click
-//! (ADR-0043: two plain left presses on one cell within [`pointer::DOUBLE_CLICK`]) or
-//! a click with the primary modifier (Cmd on macOS, Ctrl elsewhere) on a link
-//! or a label asks the window's owner to follow it, on the app channel; the
-//! `FollowLink` chord bubbles to the owner like any app command. With the find
-//! bar open a press never follows, as in the TUI.
+//! **Following links.** A plain press never follows. It takes the platform's
+//! click count: a single press places the caret, a double press selects a
+//! word, a triple press a line (ADR-0043, amended 2026-12-10). A click with
+//! the primary modifier (Cmd on macOS, Ctrl elsewhere) on a link or a label
+//! asks the window's owner to follow it, on the app channel; the `FollowLink`
+//! chord bubbles to the owner like any app command. With the find bar open a
+//! press never follows.
 //!
 //! **Right-click.** With a selection a right press copies it and asks for
 //! nothing. Without one, a right press on a drawn **Inline image** opens its
@@ -37,8 +38,8 @@
 //! the same way, and does nothing on a right press off a target.
 //!
 //! **Read-only.** A read-only editor (a facet view's piece) is text: a press
-//! places the caret, a drag selects, a double press on text selects a word,
-//! and the copy chord copies. A click on a link or label (a press and its
+//! places the caret, a drag selects, a double press on text selects a word
+//! and a triple press a line, and the copy chord copies. A click on a link or label (a press and its
 //! release with the pointer kept on that target) also asks the owner to
 //! follow it: it emits [`EditorEvent::ReadOnlyFollow`] at the release. A
 //! primary press on a target emits it at the press. The presses right after
@@ -98,7 +99,6 @@ pub use self::painted::ModeLine;
 pub use self::painted::{CaretShape, Painted};
 #[cfg(test)]
 pub use self::painted::{PaintedImage, PaintedRemote};
-use self::pointer::ClickRun;
 #[cfg(test)]
 pub(crate) use self::pointer::frozen_clock;
 use self::read_only::ReadOnlyClicks;
@@ -168,11 +168,11 @@ pub enum EditorEvent {
         at: Point<Pixels>,
         target: FollowTarget,
     },
-    /// "Open in browser" on a loaded **Remote image**, a double-click on a
-    /// remote embed, or the follow from its line: hand `url` to the
+    /// "Open in browser" on a loaded **Remote image**, a primary-modifier
+    /// click on a remote embed, or the follow from its line: hand `url` to the
     /// system's handler.
     OpenRemoteImage { url: String },
-    /// A follow (a double-click, a primary press) on a **footnote** marker
+    /// A follow (a primary-modifier press) on a **footnote** marker
     /// or definition label in an editor that edits. The owner opens the
     /// **footnote peek** at `anchor`, the cell under the press in window
     /// coordinates, or jumps. The `FollowLink` chord does not emit it: the
@@ -203,10 +203,13 @@ pub struct EditorView {
     /// Where the last press landed, in window coordinates: the note menu a
     /// right-press asks for opens there.
     pressed_at: Point<Pixels>,
-    /// The presses that may form a double-click (follow the link there).
-    clicks: ClickRun,
-    /// What time it is, for the double-click rule: the real clock. Tests freeze it:
-    /// two simulated presses are microseconds apart on a calm machine and seconds
+    /// The platform click count of the last press that was not a plain left
+    /// press, so the plain presses after it count from 1 again
+    /// ([`EditorView::plain_count`]).
+    count_base: usize,
+    /// What time it is, for the read-only rule that a press right after a
+    /// click that followed stays plain: the real clock. Tests freeze it: two
+    /// simulated presses are microseconds apart on a calm machine and seconds
     /// apart on a loaded one, and the rule is about the gap between them.
     clock: fn() -> Instant,
     /// IME composition text, shown at the caret but kept out of the buffer
@@ -491,7 +494,7 @@ impl EditorView {
             scroll: ScrollAccumulator::default(),
             dragging: false,
             pressed_at: Point::default(),
-            clicks: ClickRun::default(),
+            count_base: 0,
             clock: Instant::now,
             preedit: None,
             input_blocked: false,

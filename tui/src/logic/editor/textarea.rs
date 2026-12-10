@@ -127,6 +127,25 @@ impl TextareaBackend {
         }
     }
 
+    /// Select a multi-click span under the vim interpreter (see
+    /// `VimEngine::select_span`). `false` where the plain selection stands:
+    /// the direct interpreter, and vim's Insert and Replace.
+    pub fn select_span(
+        &mut self,
+        anchor: (usize, usize),
+        cursor: (usize, usize),
+        linewise: bool,
+    ) -> bool {
+        match self {
+            TextareaBackend {
+                input: InputInterpreter::Vim(e),
+                ta,
+                ..
+            } => e.select_span(ta, anchor, cursor, linewise),
+            _ => false,
+        }
+    }
+
     /// Hand the vim interpreter the selection the host just left (see
     /// `VimEngine::adopt_host_selection`). A no-op for the direct interpreter.
     pub fn adopt_host_selection(&mut self) {

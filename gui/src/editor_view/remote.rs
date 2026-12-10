@@ -11,7 +11,7 @@
 //! placeholder piece's `run_action`, as the read-only views do. "Always
 //! load from" asks the editor's owner, which writes the host to the
 //! settings first ([`EditorEvent::AlwaysLoadFrom`]). "Open in browser", a
-//! double-click and the `FollowLink` chord hand the address to the owner's
+//! primary-modifier click and the `FollowLink` chord hand the address to the owner's
 //! system handler ([`EditorEvent::OpenRemoteImage`]).
 //!
 //! When a fetch ends, the editor sizes its image lines again and redraws,

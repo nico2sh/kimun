@@ -9,8 +9,9 @@ use std::rc::Rc;
 
 use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AppContext as _, Entity, Focusable as _, MouseButton, Pixels, Point, SharedString,
-    Subscription, TestAppContext, VisualTestContext, point, px,
+    AppContext as _, Entity, Focusable as _, InputEvent as _, Modifiers, MouseButton,
+    MouseDownEvent, MouseUpEvent, Pixels, Point, SharedString, Subscription, TestAppContext,
+    VisualTestContext, point, px,
 };
 use kimun_core::nfs::VaultPath;
 use kimun_core::note::{Facet, FacetKind, MAX_RANGES};
@@ -446,6 +447,47 @@ fn press_with(cx: &mut VisualTestContext, at: Point<Pixels>, mods: gpui_kit::Mod
     cx.run_until_parked();
 }
 
+/// A plain press and release at `at` that the platform counts as the
+/// `click_count`-th of a fast run. With `held`, the button stays down
+/// (a drag follows).
+fn press_counted(cx: &mut VisualTestContext, at: Point<Pixels>, click_count: usize, held: bool) {
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        window.dispatch_event(
+            MouseDownEvent {
+                button: MouseButton::Left,
+                position: at,
+                modifiers: Modifiers::none(),
+                click_count,
+                first_mouse: false,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        if !held {
+            window.dispatch_event(
+                MouseUpEvent {
+                    button: MouseButton::Left,
+                    position: at,
+                    modifiers: Modifiers::none(),
+                    click_count,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        }
+        window.render_frame(cx);
+    });
+    cx.run_until_parked();
+}
+
+/// `count` fast plain presses at `at`, the n-th counted n.
+fn clicks(cx: &mut VisualTestContext, at: Point<Pixels>, count: usize) {
+    for click_count in 1..=count {
+        press_counted(cx, at, click_count, false);
+    }
+}
+
 /// A left drag from `from` to `to`.
 fn drag(cx: &mut VisualTestContext, from: Point<Pixels>, to: Point<Pixels>) {
     cx.update(|window, cx| {
@@ -718,30 +760,105 @@ fn a_double_click_on_a_tag_follows_on_the_first_click_only(cx: &mut TestAppConte
         })
     });
     let at = cell(&view, 0, 4, 0, cx);
-    press(cx, at, false);
+    press_counted(cx, at, 1, false);
     assert_eq!(follows(&events).len(), 1, "the first click follows");
-    press(cx, at, false);
-    press(cx, at, false);
+    press_counted(cx, at, 2, false);
+    press_counted(cx, at, 3, false);
     assert_eq!(follows(&events).len(), 1, "{:?}", events.borrow());
     assert!(picks(&view, cx).is_empty());
     assert_eq!(selected_text(&view, 0, cx), None, "no word selected");
+}
+
+thread_local! {
+    /// How far the stepping test clock is past its origin.
+    static CLOCK_STEP: std::cell::Cell<std::time::Duration> =
+        const { std::cell::Cell::new(std::time::Duration::ZERO) };
+}
+
+/// A test clock that moves only when the test moves it ([`CLOCK_STEP`]).
+fn stepping_clock() -> std::time::Instant {
+    crate::editor_view::frozen_clock() + CLOCK_STEP.with(|step| step.get())
+}
+
+/// The platform's double-click time can be longer than the follow guard's
+/// 400 ms (about 500 ms on macOS and Windows). A second press that the
+/// platform counts as 2 is still part of the click that followed: it
+/// follows nothing more and selects no word.
+#[gpui_kit::test]
+fn a_slow_platform_double_click_on_a_tag_follows_once(cx: &mut TestAppContext) {
+    let (view, cx, events, _sub) = open(cx, "a #idea b\n", vec![]);
+    let editor = chunk(&view, 0, cx);
+    CLOCK_STEP.with(|step| step.set(std::time::Duration::ZERO));
+    cx.update(|_, cx| editor.update(cx, |editor, _| editor.set_clock(stepping_clock)));
+    let at = cell(&view, 0, 4, 0, cx);
+    press_counted(cx, at, 1, false);
+    assert_eq!(follows(&events).len(), 1, "the first click follows");
+    CLOCK_STEP.with(|step| step.set(std::time::Duration::from_millis(450)));
+    press_counted(cx, at, 2, false);
+    assert_eq!(follows(&events).len(), 1, "{:?}", events.borrow());
+    assert_eq!(selected_text(&view, 0, cx), None, "no word selected");
+}
+
+/// A drag after a triple click grows by whole lines.
+#[gpui_kit::test]
+fn a_line_drag_in_a_chunk_grows_by_lines(cx: &mut TestAppContext) {
+    let (view, cx, events, _sub) = open(cx, "one\ntwo\nthree\n", vec![]);
+    let on_one = cell(&view, 0, 1, 0, cx);
+    let on_two = cell(&view, 0, 1, 1, cx);
+    press_counted(cx, on_one, 1, false);
+    press_counted(cx, on_one, 2, false);
+    press_counted(cx, on_one, 3, true);
+    cx.update(|window, cx| {
+        window.pointer_move(on_two, Some(MouseButton::Left), cx);
+        window.pointer_up(on_two, MouseButton::Left, cx);
+    });
+    cx.run_until_parked();
+    filter_unchanged(&view, &events, cx);
+    assert_eq!(selected_text(&view, 0, cx).as_deref(), Some("one\ntwo\n"));
 }
 
 /// A double click on plain text still selects the word.
 #[gpui_kit::test]
 fn a_double_click_on_plain_text_selects_the_word(cx: &mut TestAppContext) {
     let (view, cx, events, _sub) = open(cx, "plain words #idea\n", vec![]);
-    let editor = chunk(&view, 0, cx);
-    cx.update(|_, cx| {
-        editor.update(cx, |editor, _| {
-            editor.set_clock(crate::editor_view::frozen_clock)
-        })
-    });
     let at = cell(&view, 0, 8, 0, cx);
-    press(cx, at, false);
-    press(cx, at, false);
+    clicks(cx, at, 2);
     filter_unchanged(&view, &events, cx);
     assert_eq!(selected_text(&view, 0, cx).as_deref(), Some("words"));
+}
+
+/// A triple click on plain text selects the whole line.
+#[gpui_kit::test]
+fn a_triple_click_on_plain_text_selects_the_line(cx: &mut TestAppContext) {
+    let (view, cx, events, _sub) = open(cx, "plain words #idea\n", vec![]);
+    let at = cell(&view, 0, 2, 0, cx);
+    clicks(cx, at, 3);
+    filter_unchanged(&view, &events, cx);
+    let selected = selected_text(&view, 0, cx);
+    assert!(
+        matches!(
+            selected.as_deref(),
+            Some("plain words #idea\n") | Some("plain words #idea")
+        ),
+        "{selected:?}"
+    );
+}
+
+/// A drag after a double click grows by whole words.
+#[gpui_kit::test]
+fn a_word_drag_in_a_chunk_grows_by_words(cx: &mut TestAppContext) {
+    let (view, cx, events, _sub) = open(cx, "one two three\n", vec![]);
+    let on_two = cell(&view, 0, 5, 0, cx);
+    let on_three = cell(&view, 0, 10, 0, cx);
+    press_counted(cx, on_two, 1, false);
+    press_counted(cx, on_two, 2, true);
+    cx.update(|window, cx| {
+        window.pointer_move(on_three, Some(MouseButton::Left), cx);
+        window.pointer_up(on_three, MouseButton::Left, cx);
+    });
+    cx.run_until_parked();
+    filter_unchanged(&view, &events, cx);
+    assert_eq!(selected_text(&view, 0, cx).as_deref(), Some("two three"));
 }
 
 #[gpui_kit::test]
@@ -2598,11 +2715,7 @@ pub(super) mod in_a_group {
     ) {
         use gpui_kit::test::TestEventExt as _;
         let view = facet(s, group, cx).expect("a facet view");
-        // The harness installs the Linux keymap, so the primary key is Ctrl on every OS.
-        let held = gpui_kit::Modifiers {
-            control: true,
-            ..Default::default()
-        };
+        let held = crate::workspace::start_tests::primary();
         cx.update_window(s.handle, |_, window, cx| {
             window.render_frame(cx);
             let chunk = view.read(cx).chunks()[i].clone();

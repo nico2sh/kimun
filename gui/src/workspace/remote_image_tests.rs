@@ -767,7 +767,7 @@ fn the_menu_of_a_loaded_remote_image_has_the_four_items_and_not_the_vault_menu(
 }
 
 #[gpui_kit::test]
-fn open_in_browser_double_click_and_followlink_use_the_handler_with_the_address(
+fn open_in_browser_modifier_click_and_followlink_use_the_handler_with_the_address(
     cx: &mut TestAppContext,
 ) {
     let rt = runtime();
@@ -783,15 +783,26 @@ fn open_in_browser_double_click_and_followlink_use_the_handler_with_the_address(
 
     opened.borrow_mut().clear();
     let view = editor(&s, cx);
-    cx.update(|cx| view.update(cx, |v, _| v.set_clock(crate::editor_view::frozen_clock)));
+    // A plain double-click selects; it opens nothing.
     cx.update_window(s.handle, |_, window, cx| {
         window.render_frame(cx);
         window.double_click(image_hover_id(1), cx);
     })
     .unwrap();
+    let mut rounds = 0;
+    drive(&rt, cx, |_| {
+        rounds += 1;
+        rounds > 20
+    });
+    assert!(opened.borrow().is_empty(), "the double-click opens nothing");
+    cx.update_window(s.handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click_with_modifiers(image_hover_id(1), super::start_tests::primary(), cx);
+    })
+    .unwrap();
     cx.run_until_parked();
     drive(&rt, cx, |_| !opened.borrow().is_empty());
-    assert_eq!(*opened.borrow(), want(), "the double-click");
+    assert_eq!(*opened.borrow(), want(), "the modifier click");
 
     opened.borrow_mut().clear();
     hit(&s, "escape", cx);

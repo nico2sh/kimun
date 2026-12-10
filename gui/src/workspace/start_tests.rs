@@ -129,6 +129,15 @@ pub(super) fn select_all_key() -> &'static str {
     }
 }
 
+/// The primary modifier of the app keymap in tests: the harness installs the
+/// Linux keymap, so it is Ctrl on every OS.
+pub(super) fn primary() -> gpui_kit::Modifiers {
+    gpui_kit::Modifiers {
+        control: true,
+        ..Default::default()
+    }
+}
+
 /// The chord that copies a kit text field's selection (Cmd-C on macOS, Ctrl-C elsewhere).
 pub(super) fn copy_key() -> &'static str {
     if cfg!(target_os = "macos") {

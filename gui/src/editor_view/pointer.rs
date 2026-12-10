@@ -1,9 +1,9 @@
-//! Presses, drags, releases and wheel steps, and the double-click rule that
-//! follows a link (ADR-0043). It also drives the read-only drag and the
-//! release that follows a link. The read-only press itself is in the
+//! Presses, drags, releases and wheel steps. A plain left press takes the
+//! platform's click count: a double click selects a word, a triple click a
+//! line. Only the primary-modifier click follows a link (ADR-0043, amended
+//! 2026-12-10). It also drives the read-only drag and the release that
+//! follows a link. The read-only press itself is in the
 //! [`mod@super::read_only`] module.
-
-use std::time::{Duration, Instant};
 
 use gpui_kit::{
     Bounds, Context, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
@@ -16,54 +16,23 @@ use kimun_notes::logic::message::AppMessage;
 
 use super::remote::PlaceholderPress;
 use super::{EditorEvent, EditorView};
+use crate::editor_element::hand_over_targets;
 use crate::grid::CellMetrics;
 use crate::input;
 use crate::keymap;
 
-/// How close together two presses on a cell must be to follow (ADR-0043;
-/// the TUI's `DOUBLE_CLICK`).
-pub(crate) const DOUBLE_CLICK: Duration = Duration::from_millis(400);
-
-/// The presses forming one double-click (ADR-0043): two plain left presses on
-/// the same cell within [`DOUBLE_CLICK`]. Not a neighbourhood, so two clicks
-/// on adjacent chars never follow; a fired double starts over, so a third
-/// press does not pair with the second. Holds no clock: the caller passes
-/// `now`. GPUI's own `click_count` is not used: its timing and slop are the
-/// platform's, not this rule.
-#[derive(Debug, Default)]
-pub(crate) struct ClickRun {
-    last: Option<(u16, u16, Instant)>,
-}
-
-impl ClickRun {
-    /// Whether a press on (`col`, `row`) at `now` completes a double-click,
-    /// recording it either way.
-    pub(crate) fn completes_double(&mut self, col: u16, row: u16, now: Instant) -> bool {
-        let doubled = self.last.is_some_and(|(c, r, at)| {
-            c == col && r == row && now.saturating_duration_since(at) < DOUBLE_CLICK
-        });
-        self.last = (!doubled).then_some((col, row, now));
-        doubled
-    }
-
-    /// The next press starts a new gesture: a key, a scroll, another
-    /// button, a modifier held, a press off the text.
-    pub(crate) fn end(&mut self) {
-        self.last = None;
-    }
-}
-
 /// A clock that never moves (tests): every press happens at the same instant.
 #[cfg(test)]
-pub(crate) fn frozen_clock() -> Instant {
-    static AT: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-    *AT.get_or_init(Instant::now)
+pub(crate) fn frozen_clock() -> std::time::Instant {
+    static AT: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    *AT.get_or_init(std::time::Instant::now)
 }
 
 impl EditorView {
-    /// Run the double-click rule on `clock` instead of the real one (tests).
+    /// Run the read-only follow guard on `clock` instead of the real one
+    /// (tests).
     #[cfg(test)]
-    pub(crate) fn set_clock(&mut self, clock: fn() -> Instant) {
+    pub(crate) fn set_clock(&mut self, clock: fn() -> std::time::Instant) {
         self.clock = clock;
     }
 
@@ -89,13 +58,15 @@ impl EditorView {
         // focuses (and, on the bar's other field, moves the keyboard there).
         // Without either (plain mode) a press below the last full row still
         // reaches the editor, as in M1.
-        if let Some(p) = &self.painted
-            && (p.mode_line.is_some() || p.find_bar.is_some())
-            && pointer.row >= p.rows
-        {
-            self.clicks.end();
+        let bar_row = self
+            .painted
+            .as_ref()
+            .filter(|p| (p.mode_line.is_some() || p.find_bar.is_some()) && pointer.row >= p.rows)
+            .map(|p| pointer.row - p.rows);
+        if let Some(bar_row) = bar_row {
+            self.plain_count(event.click_count, false);
             if pointer.kind == PointerKind::Down(Button::Left) {
-                self.focus_bar_row(pointer.row - p.rows);
+                self.focus_bar_row(bar_row);
                 self.settle(window, cx);
             }
             return;
@@ -109,13 +80,13 @@ impl EditorView {
                 && let Some(PlaceholderPress::Button(url, host, action)) =
                     self.placeholder_press(event.position, true)
             {
-                self.clicks.end();
+                self.plain_count(event.click_count, false);
                 self.clicks_ro.pressed = None;
                 self.dragging = false;
                 self.run_remote_action(url, host, action, cx);
                 return;
             }
-            self.read_only_press(pointer, left, window, cx);
+            self.read_only_press(pointer, left, event.click_count, window, cx);
             return;
         }
         // A press on a remote placeholder's button runs it, and a right
@@ -124,7 +95,7 @@ impl EditorView {
         if (left || right)
             && let Some(press) = self.placeholder_press(event.position, left)
         {
-            self.clicks.end();
+            self.plain_count(event.click_count, false);
             self.dragging = false;
             if let PlaceholderPress::Button(url, host, action) = press {
                 self.run_remote_action(url, host, action, cx);
@@ -137,7 +108,7 @@ impl EditorView {
         // read from the cell, not from the caret. With a selection, or off
         // any target, the editor handles it below (copy, or the note menu).
         if let Some(target) = self.link_menu_target(&pointer) {
-            self.clicks.end();
+            self.plain_count(event.click_count, false);
             // A right press is an action, as in `handle_pointer`: it ends
             // the typing run.
             self.editor.interrupt_typing();
@@ -149,14 +120,21 @@ impl EditorView {
             self.settle(window, cx);
             return;
         }
-        // A press on a link (the hand cursor) only places the caret, as the
-        // TUI's first press does. The primary modifier (Cmd on macOS, Ctrl
-        // elsewhere, as the keymap's `primary`; Ctrl+click is a right-click on
-        // a Mac) follows in one press: place the caret, then follow what is
-        // under it. The find bar owns the pointer while open, so there it is
-        // an ordinary press.
-        if left && pointer.mods == keymap::primary(cx) && self.editor.find_bar().is_none() {
-            self.clicks.end();
+        // The primary modifier (Cmd on macOS, Ctrl elsewhere, as the keymap's
+        // `primary`; Ctrl+click is a right-click on a Mac) follows in one
+        // press: place the caret, then follow what is under it. It is the
+        // only mouse follow: a plain press never follows, whatever its count.
+        // The find bar owns the pointer while open, so there it is an
+        // ordinary press.
+        // The same rule decides where the hand shows over a target.
+        if left
+            && hand_over_targets(
+                false,
+                pointer.mods == keymap::primary(cx),
+                self.editor.find_bar().is_some(),
+            )
+        {
+            self.plain_count(event.click_count, false);
             self.feed_pointer(&pointer, true);
             // Stay armed even when it follows: the release must still reach
             // the editor to end the press `handle_pointer` started.
@@ -166,26 +144,29 @@ impl EditorView {
             self.settle(window, cx);
             return;
         }
-        // A second plain left press on the same cell soon after follows the
-        // **follow target** the first one put the caret on (ADR-0043): the
-        // workspace does it, as for the chord. With nothing to follow there,
-        // it is an ordinary press.
+        // A plain left press counts: a double click selects the word under
+        // it, a triple click the line, and a drag after either grows by that
+        // unit. Any other press starts a new count for the plain presses
+        // after it.
         if left && pointer.mods == Mods::NONE {
-            if self
-                .clicks
-                .completes_double(pointer.col, pointer.row, (self.clock)())
-                && self.follow_at_caret(self.cell_bounds(pointer.col, pointer.row), cx)
-            {
-                self.dragging = false;
-                self.settle(window, cx);
-                return;
-            }
-        } else {
-            self.clicks.end();
+            let count = self.plain_count(event.click_count, true);
+            self.editor.press_with_count(&pointer, count, &self.tx);
+            self.dragging = true;
+            self.settle(window, cx);
+            return;
         }
+        self.plain_count(event.click_count, false);
         self.feed_pointer(&pointer, left);
         self.dragging = left;
         self.settle(window, cx);
+    }
+
+    /// The count of a press among the plain left presses, from the
+    /// platform's `click_count`. A press that is not `plain` (a modifier
+    /// held, a right press, a placeholder button) starts a new count, so a
+    /// plain press right after a Cmd+click is a single click.
+    pub(super) fn plain_count(&mut self, click_count: usize, plain: bool) -> usize {
+        count_after(&mut self.count_base, click_count, plain)
     }
 
     /// Hand `pointer` to the editor, then settle the editor after it.
@@ -417,8 +398,6 @@ impl EditorView {
         if steps.is_empty() {
             return;
         }
-        // The same cell now shows other text.
-        self.clicks.end();
         for step in steps {
             self.editor.handle_pointer(step, &self.tx);
         }
@@ -427,42 +406,49 @@ impl EditorView {
     }
 }
 
+/// The rule of [`EditorView::plain_count`] over `base`, the platform count
+/// of the last press that was not plain. A press that is not `plain` sets
+/// the base and keeps its count. A plain press counts from the base. A
+/// plain press the platform counts at or below the base began a new run,
+/// which drops the base.
+fn count_after(base: &mut usize, click_count: usize, plain: bool) -> usize {
+    if !plain {
+        *base = click_count;
+        click_count
+    } else if click_count > *base {
+        click_count - *base
+    } else {
+        *base = 0;
+        click_count
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn at(millis: u64) -> Instant {
-        static ORIGIN: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-        *ORIGIN.get_or_init(Instant::now) + Duration::from_millis(millis)
+    #[test]
+    fn plain_presses_take_the_platform_count() {
+        let mut base = 0;
+        assert_eq!(count_after(&mut base, 1, true), 1);
+        assert_eq!(count_after(&mut base, 2, true), 2);
+        assert_eq!(count_after(&mut base, 3, true), 3);
     }
 
     #[test]
-    fn two_quick_presses_on_one_cell_are_a_double_and_end_the_run() {
-        let mut run = ClickRun::default();
-        assert!(!run.completes_double(4, 2, at(0)), "one press is not");
-        assert!(run.completes_double(4, 2, at(399)));
-        // A third press starts over rather than pairing with the second.
-        assert!(!run.completes_double(4, 2, at(450)));
+    fn a_plain_press_after_another_press_counts_from_one() {
+        let mut base = 0;
+        assert_eq!(count_after(&mut base, 1, false), 1, "a Cmd+click");
+        assert_eq!(count_after(&mut base, 2, true), 1, "then a single click");
+        assert_eq!(count_after(&mut base, 3, true), 2, "then a double click");
     }
 
     #[test]
-    fn a_slow_pair_or_another_cell_is_no_double() {
-        let mut run = ClickRun::default();
-        assert!(!run.completes_double(4, 2, at(0)));
-        assert!(
-            !run.completes_double(4, 2, at(400)),
-            "the window is exclusive"
-        );
-        assert!(!run.completes_double(5, 2, at(500)), "a neighbour cell");
-        assert!(!run.completes_double(5, 3, at(600)), "another row");
-        assert!(run.completes_double(5, 3, at(700)));
-    }
-
-    #[test]
-    fn ending_the_run_forgets_the_first_press() {
-        let mut run = ClickRun::default();
-        assert!(!run.completes_double(1, 1, at(0)));
-        run.end();
-        assert!(!run.completes_double(1, 1, at(100)));
+    fn a_new_run_after_another_press_drops_the_base() {
+        let mut base = 0;
+        count_after(&mut base, 2, false);
+        assert_eq!(count_after(&mut base, 1, true), 1, "a new run");
+        assert_eq!(base, 0);
+        assert_eq!(count_after(&mut base, 2, true), 2, "its double click");
     }
 }

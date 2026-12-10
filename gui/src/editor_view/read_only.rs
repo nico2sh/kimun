@@ -1,18 +1,22 @@
 //! How read-only text answers the pointer: a press places the caret, a
-//! drag selects, a double press selects a word, a click on a follow
-//! target follows at its release, and the copy chord copies. This module
-//! does not own key input.
+//! drag selects, a double press selects a word and a triple press a line
+//! (a drag after either grows by that unit), a click on a follow target
+//! follows at its release, and the copy chord copies. This module does not
+//! own key input.
 
-use std::ops::Range;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use gpui_kit::{ClipboardItem, Context, Pixels, Point, Window};
 use kimun_notes::logic::editor::claim::FollowTarget;
 use kimun_notes::logic::input::{Mods, PointerInput};
 
-use super::pointer::DOUBLE_CLICK;
 use super::{EditorEvent, EditorView};
 use crate::keymap;
+
+/// How soon after a click that followed a press on the same cell counts as
+/// part of that click's run, and so stays a plain press, when the platform
+/// does not count it as such already (the TUI's `DOUBLE_CLICK`).
+const FOLLOW_GUARD: Duration = Duration::from_millis(400);
 
 /// How far, in pixels, the pointer may move from a press on a follow target
 /// in read-only text and still click it. A longer drag selects text and
@@ -41,7 +45,7 @@ pub(super) struct ReadOnlyClicks {
     /// leaves the target's span (a drag) drops it.
     pub(super) pressed: Option<PressedTarget>,
     /// The last click that followed: its cell and when the last press of
-    /// that run came. A press on the same cell within [`DOUBLE_CLICK`] of it
+    /// that run came. A press on the same cell within [`FOLLOW_GUARD`] of it
     /// is a plain press: no word, no second follow.
     followed: Option<(u16, u16, Instant)>,
 }
@@ -54,11 +58,20 @@ impl ReadOnlyClicks {
     }
 
     /// Whether a press on (`col`, `row`) at `now` comes right after a click
-    /// that followed, on the same cell, within [`DOUBLE_CLICK`]. For such a
-    /// press the run goes on from `now`. For any other press it ends.
-    pub(super) fn press_after_follow(&mut self, col: u16, row: u16, now: Instant) -> bool {
+    /// that followed: the platform counts it in that click's run
+    /// (`click_count` 2 or more), or it lands on the same cell within
+    /// [`FOLLOW_GUARD`]. For such a press the run goes on from `now`. For
+    /// any other press it ends.
+    pub(super) fn press_after_follow(
+        &mut self,
+        col: u16,
+        row: u16,
+        now: Instant,
+        click_count: usize,
+    ) -> bool {
         let after_follow = self.followed.is_some_and(|(c, r, at)| {
-            (c, r) == (col, row) && now.saturating_duration_since(at) < DOUBLE_CLICK
+            click_count >= 2
+                || ((c, r) == (col, row) && now.saturating_duration_since(at) < FOLLOW_GUARD)
         });
         self.followed = after_follow.then_some((col, row, now));
         after_follow
@@ -81,12 +94,15 @@ impl EditorView {
         &mut self,
         pointer: PointerInput,
         left: bool,
+        click_count: usize,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         // Read-only text: a left press places the caret and may start a
-        // drag selection, and a double press on text selects a word. A
-        // plain press on a follow target arms a click: its release on the
+        // drag selection. A double press selects a word and a triple press
+        // a line, by the platform's `click_count`, and a drag after either
+        // grows by that unit. A single plain press on a follow target arms
+        // a click: its release on the
         // same target follows ([`Self::pointer_up`]), unless the pointer
         // moved more than [`CLICK_SLOP`] pixels. A primary press on
         // a target follows at once. Presses right after a click that
@@ -96,7 +112,7 @@ impl EditorView {
         self.clicks_ro.pressed = None;
         let on_image = self.on_drawn_image(pointer.row);
         if !on_image && let Some(target) = self.link_menu_target(&pointer) {
-            self.clicks.end();
+            self.plain_count(click_count, false);
             cx.emit(EditorEvent::LinkMenu {
                 at: self.pressed_at,
                 target,
@@ -108,31 +124,32 @@ impl EditorView {
             && let Some((row, line)) = self.editor.task_marker_at_screen(pointer.row, pointer.col)
         {
             // A task's checkbox: a click toggles it, and the owner decides.
-            self.clicks.end();
+            self.plain_count(click_count, false);
             cx.emit(EditorEvent::TaskToggle { row, line });
             return;
         }
         if left {
             let now = (self.clock)();
-            let after_follow = self
-                .clicks_ro
-                .press_after_follow(pointer.col, pointer.row, now);
+            let after_follow =
+                self.clicks_ro
+                    .press_after_follow(pointer.col, pointer.row, now, click_count);
             if after_follow {
-                self.clicks.end();
+                // Part of the click that followed: a plain press, and the
+                // presses after it count from 1 again.
+                self.plain_count(click_count, false);
                 self.feed_pointer(&pointer, true);
                 self.dragging = true;
                 self.settle(window, cx);
                 return;
             }
+            let plain = pointer.mods == Mods::NONE;
             let primary = pointer.mods == keymap::primary(cx);
-            let double = pointer.mods == Mods::NONE
-                && self
-                    .clicks
-                    .completes_double(pointer.col, pointer.row, (self.clock)());
-            if pointer.mods != Mods::NONE {
-                self.clicks.end();
+            let count = self.plain_count(click_count, plain);
+            if plain {
+                self.editor.press_with_count(&pointer, count, &self.tx);
+            } else {
+                self.feed_pointer(&pointer, true);
             }
-            self.feed_pointer(&pointer, true);
             let target = if on_image {
                 None
             } else {
@@ -141,7 +158,7 @@ impl EditorView {
             if primary && let Some(target) = target {
                 self.clicks_ro.followed_at(pointer.col, pointer.row, now);
                 cx.emit(EditorEvent::ReadOnlyFollow { target });
-            } else if pointer.mods == Mods::NONE && !double {
+            } else if plain && count < 2 {
                 let buffer_row = self.editor.buffer().cursor().0;
                 self.clicks_ro.pressed = target.map(|target| PressedTarget {
                     col: pointer.col,
@@ -151,12 +168,10 @@ impl EditorView {
                     target,
                 });
             }
-            if double {
-                self.select_word_at_caret();
-            }
-            // A double press is done; any other press stays armed so the
-            // release (or a drag) reaches the editor.
-            self.dragging = !double;
+            // Armed either way, so the release (or a drag) reaches the
+            // editor, and a drag after a double or triple press grows by
+            // words or lines.
+            self.dragging = true;
             self.settle(window, cx);
         }
     }
@@ -185,20 +200,6 @@ impl EditorView {
             && self.editor.follow_target_at_cursor().as_ref() == Some(&pressed.target)
     }
 
-    /// Select the word under the caret (a run of letters, digits and `_`;
-    /// on anything else, the run of that kind of char). Nothing on an empty
-    /// row.
-    fn select_word_at_caret(&mut self) {
-        let (row, col) = self.editor.buffer().cursor();
-        let line = self.editor.buffer().row(row).unwrap_or_default();
-        if let Some(cols) = word_at(&line, col) {
-            self.editor
-                .buffer_mut()
-                .set_selection((row, cols.start), (row, cols.end));
-            self.editor.sync_highlight();
-        }
-    }
-
     /// A read-only surface without the keyboard drops its selection: the copy
     /// chord only reaches the surface that has the keyboard, so a selection
     /// left drawn elsewhere could not be copied. The caret stays where the
@@ -224,49 +225,5 @@ impl EditorView {
         if let Some(text) = self.editor.buffer().selection_text() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
         }
-    }
-}
-
-/// The char columns of the word at char column `col` of `line`: the run of
-/// word chars (letters, digits, `_`) there, else the run of whitespace or of
-/// other chars. A column past the end counts as the last char. `None` on an
-/// empty line.
-fn word_at(line: &str, col: usize) -> Option<Range<usize>> {
-    let chars: Vec<char> = line.chars().collect();
-    let at = col.min(chars.len().checked_sub(1)?);
-    let class = |c: char| {
-        if c.is_alphanumeric() || c == '_' {
-            0
-        } else if c.is_whitespace() {
-            1
-        } else {
-            2
-        }
-    };
-    let kind = class(chars[at]);
-    let start = chars[..at]
-        .iter()
-        .rposition(|&c| class(c) != kind)
-        .map_or(0, |i| i + 1);
-    let end = chars[at..]
-        .iter()
-        .position(|&c| class(c) != kind)
-        .map_or(chars.len(), |i| at + i);
-    Some(start..end)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_word_is_a_run_of_one_kind_of_char() {
-        assert_eq!(word_at("a #idea b", 4), Some(3..7));
-        assert_eq!(word_at("a #idea b", 2), Some(2..3), "the `#` alone");
-        assert_eq!(word_at("a  b", 1), Some(1..3), "the spaces");
-        assert_eq!(word_at("snake_case.rs", 3), Some(0..10));
-        assert_eq!(word_at("été ok", 1), Some(0..3));
-        assert_eq!(word_at("end", 9), Some(0..3), "past the end: the last word");
-        assert_eq!(word_at("", 0), None);
     }
 }

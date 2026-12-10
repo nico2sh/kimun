@@ -108,14 +108,16 @@ To read all the results as one document, click `Open as collection` in the tool 
 ## Write a note
 
 - Type `[[` to link to another note. Type `#` to add a tag. Press `Tab` or `Enter` to accept a suggestion.
-- Double-click a link to open it. You can also hold `Ctrl` (`Cmd` on macOS) and click it.
+- Hold `Ctrl` (`Cmd` on macOS) and click a link to open it. The mouse pointer over a link is a pointing hand only while you hold `Ctrl` (`Cmd` on macOS).
+- A double-click selects a word, and a triple-click selects the whole line. If you drag after a double-click or a triple-click, the selection grows by whole words or whole lines.
+- Outside vim mode, `Down` on the last line moves the cursor to the end of the note, and `Up` on the first line moves it to the start. With `Shift`, the selection grows to the same place.
 - Press `Ctrl+F` to find text in the note.
 
 ### Footnotes
 
 A footnote has two parts. The marker `[^label]` sits in the text. The definition `[^label]: text` sits on its own line. The editor shows each marker as a small raised number, such as ¹, in the link color. The numbers follow the order in which the labels first appear as markers. A second marker with the same label shows the same number. The definition line shows the number of its label before the text. A definition that no marker uses shows its label. If no definition has the label of a marker, the marker shows in red. To see and edit the label as you typed it, move the cursor onto the marker or onto the definition label.
 
-To read a footnote without leaving your place, open the peek on its marker. The peek is a small box under the marker that shows the definition. If there is no room under the marker, the peek opens above it. The peek is as wide as its text, up to 60 characters. Its first line shows the number and the label, such as `¹ woz`. Open it as you follow a link: double-click the marker, hold `Ctrl` (`Cmd` on macOS) and click it, or put the cursor on it and press `Ctrl+Enter` (`Cmd+Enter` on macOS).
+To read a footnote without leaving your place, open the peek on its marker. The peek is a small box under the marker that shows the definition. If there is no room under the marker, the peek opens above it. The peek is as wide as its text, up to 60 characters. Its first line shows the number and the label, such as `¹ woz`. Open it as you follow a link: hold `Ctrl` (`Cmd` on macOS) and click the marker, or put the cursor on it and press `Ctrl+Enter` (`Cmd+Enter` on macOS).
 
 While the peek is open, these keys work:
 
@@ -151,7 +153,7 @@ The desktop app shows an image inside the note. Put the image on a line of its o
 - An image shows at its natural size. It is never wider than the text. It is never taller than 60% of the height of the pane.
 - If the image is missing or Kimün cannot read it, a short note shows in its place.
 - Point at an image to see its alt text.
-- Click an image to put the cursor on its line. Right-click it to open the row menu of the image file. The menu has the items for an attachment, with Reveal in file browser.
+- Click an image to put the cursor on its line. Hold `Ctrl` (`Cmd` on macOS) and click it to show the image file in the attachment view. Right-click it to open the row menu of the image file. The menu has the items for an attachment, with Reveal in file browser.
 - If you rename or move an image, Kimün does not update the notes that use it. Change the path in those notes yourself.
 
 Images also show in other views. They use the same sizes and formats as in the note.
@@ -195,7 +197,7 @@ In the note, right-click a loaded remote image to open its menu.
 - **Reload** fetches the image again. The new image replaces the saved copy. If the fetch fails, Kimün keeps the old saved copy and shows it.
 - **Clear image cache** removes the saved copy of this image only. On an allowed host, the image loads again at once.
 
-Double-click a remote image, or press `Ctrl+Enter` on its line, to open the address in your browser. The facet view and the preview show a loaded image with its tooltip only.
+Hold `Ctrl` (`Cmd` on macOS) and click a remote image, or press `Ctrl+Enter` on its line, to open the address in your browser. The facet view and the preview show a loaded image with its tooltip only.
 
 If a saved copy is damaged, the note shows a failure note and the image has no menu. Use **Clear cached images** in Preferences to remove it.
 

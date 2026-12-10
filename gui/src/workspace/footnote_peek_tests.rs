@@ -31,8 +31,8 @@ fn path(p: &str) -> VaultPath {
     VaultPath::new(p)
 }
 
-/// A vault holding `notes`, started on `first`, the double-click clock
-/// frozen, driven until the note shows and the index is built.
+/// A vault holding `notes`, started on `first`, driven until the note shows
+/// and the index is built.
 fn start(
     cx: &mut TestAppContext,
     rt: &Runtime,
@@ -48,18 +48,7 @@ fn start(
     );
     let want = notes.iter().find(|(p, _)| *p == first).unwrap().1;
     drive(rt, cx, |cx| s.text(cx) == want && !s.indexing(cx));
-    freeze(&s, cx);
     (v, s)
-}
-
-/// Two simulated presses are a double-click by the clock between them.
-fn freeze(s: &Started, cx: &mut TestAppContext) {
-    cx.update(|cx| {
-        let editor = s.workspace.read(cx).active_state().editor.clone();
-        editor.update(cx, |view, _| {
-            view.set_clock(crate::editor_view::frozen_clock)
-        });
-    });
 }
 
 fn active(s: &Started, cx: &TestAppContext) -> GroupId {
@@ -106,15 +95,15 @@ fn click(s: &Started, at: Point<Pixels>, cx: &mut TestAppContext) {
     click_with(s, at, Modifiers::none(), cx);
 }
 
-fn double_click(s: &Started, at: Point<Pixels>, cx: &mut TestAppContext) {
-    click(s, at, cx);
-    click(s, at, cx);
+/// A click with the primary modifier held: the mouse follow.
+fn modifier_click(s: &Started, at: Point<Pixels>, cx: &mut TestAppContext) {
+    click_with(s, at, super::start_tests::primary(), cx);
 }
 
-/// Double-click the first cell of `needle` in the active editor.
-fn double_click_on(s: &Started, needle: &str, cx: &mut TestAppContext) {
+/// Primary-modifier click the first cell of `needle` in the active editor.
+fn modifier_click_on(s: &Started, needle: &str, cx: &mut TestAppContext) {
     let at = cell_of(s, needle, cx);
-    double_click(s, at, cx);
+    modifier_click(s, at, cx);
 }
 
 fn press(s: &Started, key: &str, cx: &mut TestAppContext) {
@@ -215,17 +204,17 @@ fn the_cell_of_a_marker_after_wide_characters_counts_cells(cx: &mut TestAppConte
     let _guard = rt.enter();
     let note = "漢字漢字漢字 [^w] x\n\n[^w]: Woz\n";
     let (_v, s) = start(cx, &rt, &[("a.md", note)], "a.md");
-    double_click_on(&s, "¹", cx);
+    modifier_click_on(&s, "¹", cx);
     assert!(peek_open(&s, cx));
 }
 
 #[gpui_kit::test]
-fn a_double_click_on_a_marker_opens_the_peek_with_the_definition(cx: &mut TestAppContext) {
+fn a_modifier_click_on_a_marker_opens_the_peek_with_the_definition(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
     let (_v, s) = start(cx, &rt, &[("a.md", A), ("beta.md", BETA)], "a.md");
     let marker = cell_of(&s, "¹", cx);
-    double_click(&s, marker, cx);
+    modifier_click(&s, marker, cx);
     assert!(peek_open(&s, cx));
     assert_eq!(peek_content(&s, cx), Some(woz()));
     assert!(drawn(&s, FOOTNOTE_PEEK_BODY_ID, cx));
@@ -272,7 +261,7 @@ fn the_desktop_peek_shows_the_heading(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
     let (_v, s) = start(cx, &rt, &[("a.md", A), ("beta.md", BETA)], "a.md");
-    double_click_on(&s, "¹", cx);
+    modifier_click_on(&s, "¹", cx);
     assert!(peek_open(&s, cx));
     let heading = cx.read(|cx| {
         s.workspace
@@ -295,7 +284,7 @@ fn a_broken_marker_peek_shows_the_heading_above_the_message(cx: &mut TestAppCont
     let rt = runtime();
     let _guard = rt.enter();
     let (_v, s) = start(cx, &rt, &[("a.md", "see [^nope] here")], "a.md");
-    double_click_on(&s, "¹", cx);
+    modifier_click_on(&s, "¹", cx);
     assert!(peek_open(&s, cx));
     let top = bounds_of(&s, FOOTNOTE_PEEK_HEADING_ID, cx);
     let message = bounds_of(&s, FOOTNOTE_PEEK_MISSING_ID, cx);
@@ -314,7 +303,7 @@ fn the_peek_is_sixty_cells_wide_at_most_and_ten_lines_high_at_most(cx: &mut Test
     let wide = format!("[^long]: first {}", "wide ".repeat(20));
     let note = long_note(40).replace("[^long]: first", &wide);
     let (_v, s) = start(cx, &rt, &[("a.md", &note)], "a.md");
-    double_click_on(&s, "¹", cx);
+    modifier_click_on(&s, "¹", cx);
     assert!(peek_open(&s, cx));
     let c = cells(&s, cx);
     let peek = bounds_of(&s, FOOTNOTE_PEEK_ID, cx);
@@ -352,7 +341,7 @@ fn a_short_definition_gets_a_narrow_peek(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
     let (_v, s) = start(cx, &rt, &[("a.md", "see [^w] here\n\n[^w]: Woz\n")], "a.md");
-    double_click_on(&s, "¹", cx);
+    modifier_click_on(&s, "¹", cx);
     assert!(peek_open(&s, cx));
     let c = cells(&s, cx);
     let peek = bounds_of(&s, FOOTNOTE_PEEK_ID, cx);
@@ -412,7 +401,7 @@ fn esc_closes_the_peek_and_page_down_scrolls_it(cx: &mut TestAppContext) {
     let _guard = rt.enter();
     let note = long_note(40);
     let (_v, s) = start(cx, &rt, &[("a.md", &note)], "a.md");
-    double_click_on(&s, "¹", cx);
+    modifier_click_on(&s, "¹", cx);
     assert!(peek_open(&s, cx));
     let at = caret(&s, cx);
     let scrolled = |s: &Started, cx: &TestAppContext| {
@@ -442,7 +431,7 @@ fn a_typed_key_closes_the_peek_and_reaches_the_editor(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
     let (_v, s) = start(cx, &rt, &[("a.md", A), ("beta.md", BETA)], "a.md");
-    double_click_on(&s, "¹", cx);
+    modifier_click_on(&s, "¹", cx);
     assert!(peek_open(&s, cx));
     press(&s, "right", cx);
     assert!(!peek_open(&s, cx), "a key closes it");
@@ -450,7 +439,7 @@ fn a_typed_key_closes_the_peek_and_reaches_the_editor(cx: &mut TestAppContext) {
     assert_eq!(caret(&s, cx), (0, 5), "and acts in the editor");
     // Off the marker, so it draws its number again.
     press(&s, "home", cx);
-    double_click_on(&s, "¹", cx);
+    modifier_click_on(&s, "¹", cx);
     assert!(peek_open(&s, cx));
     cx.update_window(s.handle, |_, window, cx| window.press("x", cx))
         .unwrap();
@@ -464,7 +453,7 @@ fn the_follow_chord_in_the_peek_jumps_to_the_definition(cx: &mut TestAppContext)
     let rt = runtime();
     let _guard = rt.enter();
     let (_v, s) = start(cx, &rt, &[("a.md", A), ("beta.md", BETA)], "a.md");
-    double_click_on(&s, "¹", cx);
+    modifier_click_on(&s, "¹", cx);
     assert!(peek_open(&s, cx));
     press(&s, "ctrl-enter", cx);
     assert!(!peek_open(&s, cx));
@@ -477,7 +466,7 @@ fn a_click_on_go_to_definition_jumps_and_a_follow_on_the_label_jumps_back(cx: &m
     let rt = runtime();
     let _guard = rt.enter();
     let (_v, s) = start(cx, &rt, &[("a.md", A), ("beta.md", BETA)], "a.md");
-    double_click_on(&s, "¹", cx);
+    modifier_click_on(&s, "¹", cx);
     assert!(peek_open(&s, cx));
     cx.update_window(s.handle, |_, window, cx| {
         window.click(GO_TO_DEFINITION_ID, cx)
@@ -499,7 +488,7 @@ fn a_click_on_a_link_in_the_peek_follows_it(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
     let (_v, s) = start(cx, &rt, &[("a.md", A), ("beta.md", BETA)], "a.md");
-    double_click_on(&s, "¹", cx);
+    modifier_click_on(&s, "¹", cx);
     assert!(peek_open(&s, cx));
     let body = cx.read(|cx| {
         s.workspace
@@ -525,13 +514,13 @@ fn a_press_outside_a_wheel_scroll_and_a_group_close_close_the_peek(cx: &mut Test
     let _guard = rt.enter();
     let (_v, s) = start(cx, &rt, &[("a.md", A), ("beta.md", BETA)], "a.md");
     // A press outside.
-    double_click_on(&s, "¹", cx);
+    modifier_click_on(&s, "¹", cx);
     assert!(peek_open(&s, cx));
     let outside = cell_of(&s, "more", cx);
     click(&s, outside, cx);
     assert!(!peek_open(&s, cx), "a press outside closes it");
     // A wheel step in the editor; one in the peek keeps it open.
-    double_click_on(&s, "¹", cx);
+    modifier_click_on(&s, "¹", cx);
     assert!(peek_open(&s, cx));
     let wheel = |at: Point<Pixels>, cx: &mut TestAppContext| {
         cx.update_window(s.handle, |_, window, cx| {
@@ -557,7 +546,7 @@ fn a_press_outside_a_wheel_scroll_and_a_group_close_close_the_peek(cx: &mut Test
     // The group closing. The caret leaves the marker first, so the marker
     // draws its number again.
     click(&s, outside, cx);
-    double_click_on(&s, "¹", cx);
+    modifier_click_on(&s, "¹", cx);
     assert!(peek_open(&s, cx));
     let group = active(&s, cx);
     cx.update(|cx| {
@@ -577,7 +566,7 @@ fn only_one_peek_is_open_in_the_window(cx: &mut TestAppContext) {
     let b = "and [^b] too\n\n[^b]: bee\n";
     let (_v, s) = start(cx, &rt, &[("a.md", A), ("b.md", b)], "a.md");
     let first = active(&s, cx);
-    double_click_on(&s, "¹", cx);
+    modifier_click_on(&s, "¹", cx);
     assert_eq!(peek_group(&s, cx), Some(first));
     cx.update(|cx| {
         s.workspace.update(cx, |w, cx| {
@@ -585,11 +574,10 @@ fn only_one_peek_is_open_in_the_window(cx: &mut TestAppContext) {
         })
     });
     drive(&rt, cx, |cx| s.text(cx) == b);
-    freeze(&s, cx);
     let second = active(&s, cx);
     assert_ne!(first, second);
     // The marker shows as its label while the caret is off its row.
-    double_click_on(&s, "¹ too", cx);
+    modifier_click_on(&s, "¹ too", cx);
     assert_eq!(peek_group(&s, cx), Some(second));
     let drawn = cx
         .update_window(s.handle, |_, window, cx| {
@@ -606,7 +594,7 @@ fn a_broken_marker_peek_says_no_definition(cx: &mut TestAppContext) {
     let _guard = rt.enter();
     let note = "see [^nope] here";
     let (_v, s) = start(cx, &rt, &[("a.md", note)], "a.md");
-    double_click_on(&s, "¹", cx);
+    modifier_click_on(&s, "¹", cx);
     assert!(peek_open(&s, cx));
     assert_eq!(
         peek_content(&s, cx),
@@ -631,7 +619,7 @@ fn a_double_click_on_go_to_definition_lands_on_the_definition_start(cx: &mut Tes
     let _guard = rt.enter();
     let note = "see [^woz] and more\nline two is here and long enough\nline three\n\n[^woz]: [[beta]] Steve here\n";
     let (_v, s) = start(cx, &rt, &[("a.md", note), ("beta.md", BETA)], "a.md");
-    double_click_on(&s, "¹", cx);
+    modifier_click_on(&s, "¹", cx);
     assert!(peek_open(&s, cx));
     let row = bounds_of(&s, GO_TO_DEFINITION_ID, cx).center();
     click(&s, row, cx);
@@ -645,7 +633,7 @@ fn a_double_click_on_go_to_definition_lands_on_the_definition_start(cx: &mut Tes
     click(&s, more, cx);
     assert_eq!(caret(&s, cx), (0, 15));
     // A later single click on the spot of the row is a plain press.
-    double_click_on(&s, "¹", cx);
+    modifier_click_on(&s, "¹", cx);
     assert!(peek_open(&s, cx));
     let row = bounds_of(&s, GO_TO_DEFINITION_ID, cx).center();
     click(&s, row, cx);
@@ -682,7 +670,7 @@ fn a_modal_opening_closes_the_peek(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
     let (_v, s) = start(cx, &rt, &[("a.md", A), ("beta.md", BETA)], "a.md");
-    double_click_on(&s, "¹", cx);
+    modifier_click_on(&s, "¹", cx);
     assert!(peek_open(&s, cx));
     let workspace = s.workspace.clone();
     cx.update_window(s.handle, |_, window, cx| {
@@ -699,7 +687,7 @@ fn the_peek_closes_when_its_group_shows_another_note_or_another_tab_shows(cx: &m
     let rt = runtime();
     let _guard = rt.enter();
     let (_v, s) = start(cx, &rt, &[("a.md", A), ("beta.md", BETA)], "a.md");
-    double_click_on(&s, "¹", cx);
+    modifier_click_on(&s, "¹", cx);
     assert!(peek_open(&s, cx));
     cx.update(|cx| {
         s.workspace
@@ -712,7 +700,7 @@ fn the_peek_closes_when_its_group_shows_another_note_or_another_tab_shows(cx: &m
             .update(cx, |w, cx| w.open_note(path("a.md"), cx))
     });
     drive(&rt, cx, |cx| s.text(cx) == A);
-    double_click_on(&s, "¹", cx);
+    modifier_click_on(&s, "¹", cx);
     assert!(peek_open(&s, cx));
     cx.update(|cx| {
         s.workspace
@@ -727,7 +715,7 @@ fn a_rename_or_move_of_its_note_closes_the_peek(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
     let (_v, s) = start(cx, &rt, &[("a.md", A), ("beta.md", BETA)], "a.md");
-    double_click_on(&s, "¹", cx);
+    modifier_click_on(&s, "¹", cx);
     assert!(peek_open(&s, cx));
     cx.update(|cx| {
         s.workspace.update(cx, |w, cx| {
@@ -747,7 +735,7 @@ fn a_delete_of_its_note_closes_the_peek(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
     let (_v, s) = start(cx, &rt, &[("a.md", A), ("beta.md", BETA)], "a.md");
-    double_click_on(&s, "¹", cx);
+    modifier_click_on(&s, "¹", cx);
     assert!(peek_open(&s, cx));
     cx.update(|cx| {
         s.workspace
@@ -766,7 +754,7 @@ fn a_window_resize_closes_the_peek(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
     let (_v, s) = start(cx, &rt, &[("a.md", A), ("beta.md", BETA)], "a.md");
-    double_click_on(&s, "¹", cx);
+    modifier_click_on(&s, "¹", cx);
     assert!(peek_open(&s, cx));
     cx.simulate_window_resize(s.handle, gpui_kit::size(px(500.), px(400.)));
     cx.run_until_parked();

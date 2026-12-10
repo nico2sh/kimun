@@ -190,9 +190,6 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !event.keystroke.is_modifier_key() {
-            self.clicks.end();
-        }
         if let Some(key) = input::key_down_input(event) {
             // A dead key or compose sequence finishes as a plain key-down
             // (`´` preedit, then `é` as a keystroke): whatever was being

@@ -10,6 +10,7 @@ use crate::logic::editor::claim::{
     ClipboardImage, FollowTarget, WHEEL_SCROLL_ROWS, follow_target_in_line, linkable_url,
     try_build_markdown_link,
 };
+use crate::logic::editor::click_select::{ClickUnit, Pos, drag_span, unit_span};
 use crate::logic::editor::find_bar::{FindBar, MatchPosition};
 use crate::logic::editor::footnote::PeekContent;
 use crate::logic::editor::footnote::follow::{FootnoteFollow, FootnoteTrail};
@@ -36,6 +37,10 @@ pub struct Editor {
     /// Where the current mouse drag started, so each drag event rebuilds the
     /// selection from it rather than from a selection the last event reshaped.
     drag_origin: Option<(usize, usize)>,
+    /// The unit and the first span of a multi-click press
+    /// ([`Editor::press_with_count`]), so a drag after it grows by whole
+    /// words or lines. Cleared by every press and every release.
+    drag_unit: Option<(ClickUnit, (Pos, Pos))>,
     /// Current selection range in logical (row, byte-col) coordinates — what
     /// the renderer paints as the selection.
     selection: Option<((usize, usize), (usize, usize))>,
@@ -118,6 +123,7 @@ impl Editor {
             buf,
             session,
             drag_origin: None,
+            drag_unit: None,
             selection: None,
             footnote_trail: FootnoteTrail::default(),
             last_insert_session: false,
@@ -1477,6 +1483,7 @@ impl Editor {
 
         // Read before the buffer is borrowed below.
         let in_insert_session = self.last_insert_session;
+        let is_vim = self.buf.is_vim();
         let Editor {
             buf,
             session,
@@ -1529,6 +1536,12 @@ impl Editor {
                 }
             }
 
+            // Outside vim, ↑ on the first drawn line goes to the start of the
+            // note and ↓ on the last to its end. Where the cursor was, to
+            // tell after the move whether it was on that edge line.
+            let edge_from = vertical
+                .filter(|_| !is_vim)
+                .map(|_| (ta.cursor().0, session.display.cursor_drawn_row(ta)));
             let changed = match vertical {
                 // A stale layout — an edit landed before the frame that re-lays
                 // it out — falls back to the logical move rather than reading it.
@@ -1537,6 +1550,22 @@ impl Editor {
                 }
                 _ => plain_keys::apply(op, ta),
             };
+            // The vertical move saturates only on the edge line: a cursor
+            // still on its logical row and its drawn line (from a stale
+            // layout, its logical row alone) was on it. A goal column can still shift it along that
+            // line, so the column is no test.
+            if let (Some((down, extend)), Some((row_before, drawn_before))) = (vertical, edge_from)
+            {
+                // The logical row too: a move into a hidden row (a folded
+                // frontmatter block) reports the drawn line below it.
+                let stayed = ta.cursor().0 == row_before
+                    && drawn_before
+                        .is_none_or(|drawn| session.display.cursor_drawn_row(ta) == Some(drawn));
+                if stayed {
+                    ta.move_to_text_edge(down, extend);
+                    session.display.clear_visual_goal();
+                }
+            }
             *selection = ta.selection_range();
             if changed {
                 self.apply_edit_outcome();
@@ -1582,6 +1611,59 @@ impl Editor {
         self.selection = self.buf.ta.selection_range();
     }
 
+    /// A plain left press that is the `count`-th fast click of a run (the
+    /// GUI passes the platform's click count; the TUI never calls this). A
+    /// single click places the caret, as [`Self::handle_pointer`] and
+    /// [`Self::settle_pointer`] do. A double click selects the word under the
+    /// pointer, a triple or later click its whole line, and a drag after it
+    /// grows by that unit. Under vim the selection is Visual (`v` for a word,
+    /// `V` for a line), except in Insert and Replace. A repeated press on the
+    /// frontmatter block's top row does nothing, so a double click there
+    /// toggles the pin only once.
+    pub fn press_with_count(
+        &mut self,
+        pointer: &PointerInput,
+        count: usize,
+        tx: &AppTx,
+    ) -> Handled {
+        let Some(unit) = ClickUnit::from_count(count) else {
+            let handled = self.handle_pointer(pointer, tx);
+            self.settle_pointer(true);
+            return handled;
+        };
+        if self
+            .session
+            .display
+            .frontmatter_top_at(pointer.row as usize)
+        {
+            return Handled::Consumed;
+        }
+        let handled = self.handle_pointer(pointer, tx);
+        self.settle_pointer(true);
+        let span = unit_span(&self.buf.ta, unit, self.buf.ta.cursor());
+        self.drag_unit = Some((unit, span));
+        self.select_unit(span.0, span.1, unit == ClickUnit::Line);
+        self.sync_highlight();
+        handled
+    }
+
+    /// Select the half-open span from `anchor` to `cursor`, with the cursor
+    /// on the `cursor` side: as vim Visual where vim takes it, else as a
+    /// plain selection. An empty span leaves the caret there and no
+    /// selection.
+    fn select_unit(&mut self, anchor: Pos, cursor: Pos, linewise: bool) {
+        if self.buf.select_span(anchor, cursor, linewise) {
+            return;
+        }
+        let ta = &mut self.buf.ta;
+        ta.cancel_selection();
+        ta.jump_to(anchor.0, anchor.1);
+        if anchor != cursor {
+            ta.start_selection();
+            ta.jump_to(cursor.0, cursor.1);
+        }
+    }
+
     /// Handle a pointer event. The host has already checked that it landed
     /// inside the editor; `pointer` is relative to the text area.
     ///
@@ -1593,6 +1675,11 @@ impl Editor {
         // moves the cursor, and even a scroll means attention moved. Placed above
         // the context-menu return below so a right-click counts too.
         self.interrupt_typing();
+        // A press or a release ends any unit drag. A press that selects by
+        // unit sets it again after this ([`Editor::press_with_count`]).
+        if matches!(pointer.kind, PointerKind::Down(_) | PointerKind::Up(_)) {
+            self.drag_unit = None;
+        }
         // Right-click: with a selection it copies (unchanged behavior);
         // without one it asks the host to open the note's context menu
         // (file & note ops).
@@ -1626,6 +1713,21 @@ impl Editor {
                 .frontmatter_top_at(pointer.row as usize)
         {
             self.toggle_frontmatter_pin();
+            return Handled::Consumed;
+        }
+        // A drag after a multi-click grows by whole words or lines, and the
+        // first unit always stays selected.
+        if matches!(pointer.kind, PointerKind::Drag(_))
+            && let Some((unit, first)) = self.drag_unit
+        {
+            let (lrow, lcol) = self
+                .session
+                .display
+                .click_at_screen(pointer.row as usize, pointer.col as usize);
+            let now = unit_span(&self.buf.ta, unit, (lrow as usize, lcol as usize));
+            let (anchor, cursor) = drag_span(first, now);
+            self.select_unit(anchor, cursor, unit == ClickUnit::Line);
+            self.sync_highlight();
             return Handled::Consumed;
         }
         // A drag under vim selects what it covers, rebuilt from where it began.
@@ -3604,5 +3706,323 @@ mod tests {
     fn the_find_bar_current_match_row_is_reported() {
         let ed = frontmatter_editor();
         assert_eq!(ed.find_match_row(), None, "no bar is open");
+    }
+
+    // -- selection by click count ---------------------------------------------
+
+    /// An editor on `text`, laid out 40 x 10.
+    fn click_editor(vim: bool, text: &str) -> Editor {
+        let mut ed = Editor::new(vim);
+        ed.set_text(text.to_string());
+        lay_out(&mut ed, 40, 10);
+        ed
+    }
+
+    /// The `count`-th press of a fast run at (`col`, `row`).
+    fn press_n(ed: &mut Editor, col: u16, row: u16, count: usize) {
+        let down = pointer(PointerKind::Down(Button::Left), col, row);
+        ed.press_with_count(&down, count, &tx());
+    }
+
+    fn drag(ed: &mut Editor, col: u16, row: u16) {
+        ed.handle_pointer(&pointer(PointerKind::Drag(Button::Left), col, row), &tx());
+    }
+
+    #[test]
+    fn a_double_press_selects_the_word_and_a_triple_press_the_line() {
+        let mut ed = click_editor(false, "see #idea now\nnext");
+        press_n(&mut ed, 6, 0, 1);
+        assert_eq!(ed.buffer().selection_text(), None, "a single press");
+        press_n(&mut ed, 6, 0, 2);
+        assert_eq!(ed.buffer().selection_text().as_deref(), Some("idea"));
+        press_n(&mut ed, 6, 0, 3);
+        assert_eq!(
+            ed.buffer().selection_text().as_deref(),
+            Some("see #idea now\n")
+        );
+        press_n(&mut ed, 6, 0, 4);
+        assert_eq!(
+            ed.buffer().selection_text().as_deref(),
+            Some("see #idea now\n"),
+            "a fourth press keeps the line"
+        );
+        assert_eq!(
+            ed.painted_selection(),
+            Some(((0, 0), (1, 0))),
+            "the painted selection follows"
+        );
+    }
+
+    #[test]
+    fn a_triple_press_on_the_last_line_ends_at_the_text_end() {
+        let mut ed = click_editor(false, "a\nlast");
+        press_n(&mut ed, 1, 1, 3);
+        assert_eq!(ed.buffer().selection_text().as_deref(), Some("last"));
+    }
+
+    #[test]
+    fn a_double_press_on_an_empty_line_selects_nothing() {
+        for vim in [false, true] {
+            let mut ed = click_editor(vim, "a\n\nb");
+            press_n(&mut ed, 0, 1, 2);
+            assert_eq!(ed.buffer().selection_text(), None, "vim = {vim}");
+            assert_eq!(ed.cursor(), (1, 0), "vim = {vim}");
+            if vim {
+                assert_eq!(ed.mode_label().as_deref(), Some("NORMAL"));
+            }
+            // A drag from it grows by words from that empty start.
+            drag(&mut ed, 1, 2);
+            assert_eq!(
+                ed.painted_selection().map(|(start, _)| start),
+                Some((1, 0)),
+                "vim = {vim}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_word_drag_grows_by_words_both_ways() {
+        let mut ed = click_editor(false, "one two three four");
+        press_n(&mut ed, 5, 0, 2);
+        drag(&mut ed, 15, 0);
+        assert_eq!(
+            ed.buffer().selection_text().as_deref(),
+            Some("two three four")
+        );
+        assert_eq!(ed.cursor(), (0, 18), "the cursor on the dragged side");
+        drag(&mut ed, 1, 0);
+        assert_eq!(ed.buffer().selection_text().as_deref(), Some("one two"));
+        assert_eq!(ed.cursor(), (0, 0), "the cursor on the dragged side");
+        drag(&mut ed, 5, 0);
+        assert_eq!(ed.buffer().selection_text().as_deref(), Some("two"));
+    }
+
+    #[test]
+    fn a_line_drag_grows_by_lines_both_ways() {
+        let mut ed = click_editor(false, "a\nb\nc\nd");
+        press_n(&mut ed, 0, 1, 3);
+        drag(&mut ed, 0, 2);
+        assert_eq!(ed.buffer().selection_text().as_deref(), Some("b\nc\n"));
+        drag(&mut ed, 0, 0);
+        assert_eq!(ed.buffer().selection_text().as_deref(), Some("a\nb\n"));
+    }
+
+    #[test]
+    fn a_plain_press_ends_the_unit_drag() {
+        let mut ed = click_editor(false, "one two three four");
+        press_n(&mut ed, 5, 0, 2);
+        press_n(&mut ed, 1, 0, 1);
+        drag(&mut ed, 6, 0);
+        assert_eq!(
+            ed.buffer().selection_text().as_deref(),
+            Some("ne tw"),
+            "a char drag again"
+        );
+    }
+
+    #[test]
+    fn a_repeated_press_on_the_frontmatter_row_toggles_the_pin_once() {
+        let mut ed = frontmatter_editor();
+        let top = left_press(0);
+        ed.press_with_count(&top, 1, &tx());
+        ed.prepare_frame(40, 10);
+        assert!(ed.session().display.frontmatter_pinned());
+        for count in [2, 3] {
+            ed.press_with_count(&top, count, &tx());
+            ed.prepare_frame(40, 10);
+            assert!(ed.session().display.frontmatter_pinned(), "count {count}");
+        }
+        assert_eq!(ed.buffer().selection_text(), None);
+    }
+
+    #[test]
+    fn vim_double_press_enters_visual_and_triple_press_visual_line() {
+        let mut ed = click_editor(true, "see #idea now\nnext");
+        press_n(&mut ed, 6, 0, 2);
+        assert_eq!(ed.mode_label().as_deref(), Some("VISUAL"));
+        assert_eq!(ed.painted_selection(), Some(((0, 5), (0, 9))));
+        press_n(&mut ed, 6, 0, 3);
+        assert_eq!(ed.mode_label().as_deref(), Some("V-LINE"));
+        assert_eq!(
+            ed.painted_selection().map(|(start, (er, _))| (start, er)),
+            Some(((0, 0), 0))
+        );
+        // `d` takes what the click selected.
+        ed.handle_key(typed('d'), &tx());
+        assert_eq!(ed.get_text(), "next");
+    }
+
+    #[test]
+    fn vim_word_drag_keeps_visual_on_whole_words() {
+        let mut ed = click_editor(true, "one two three four");
+        press_n(&mut ed, 5, 0, 2);
+        drag(&mut ed, 15, 0);
+        assert_eq!(ed.mode_label().as_deref(), Some("VISUAL"));
+        assert_eq!(ed.painted_selection(), Some(((0, 4), (0, 18))));
+        drag(&mut ed, 1, 0);
+        assert_eq!(ed.painted_selection(), Some(((0, 0), (0, 7))));
+        assert_eq!(ed.cursor(), (0, 0));
+        ed.handle_key(typed('d'), &tx());
+        assert_eq!(ed.get_text(), " three four");
+    }
+
+    #[test]
+    fn vim_insert_keeps_a_plain_selection_on_double_press() {
+        let mut ed = click_editor(true, "see #idea now");
+        ed.handle_key(typed('i'), &tx());
+        press_n(&mut ed, 6, 0, 2);
+        assert_eq!(ed.mode_label().as_deref(), Some("INSERT"));
+        assert_eq!(ed.buffer().selection_text().as_deref(), Some("idea"));
+    }
+
+    // -- Down and Up at the edges ---------------------------------------------
+
+    fn shift_key(key: Key) -> KeyInput {
+        KeyInput::new(
+            key,
+            Mods {
+                shift: true,
+                ..Mods::NONE
+            },
+        )
+    }
+
+    /// Put the caret at (`row`, `col`) with no selection, and forget the
+    /// goal of an earlier ↑/↓ run, as any other caret move does.
+    fn put_caret(ed: &mut Editor, row: usize, col: usize) {
+        ed.buffer_mut().cancel_selection();
+        assert!(ed.buffer_mut().jump_to(row, col));
+        ed.session_mut().display.clear_visual_goal();
+    }
+
+    #[test]
+    fn down_on_the_last_row_goes_to_the_end_and_up_on_the_first_to_the_start() {
+        let mut ed = click_editor(false, "first line\nlast line");
+        put_caret(&mut ed, 1, 2);
+        ed.handle_key(KeyInput::plain(Key::Down), &tx());
+        assert_eq!(ed.cursor(), (1, 9));
+        put_caret(&mut ed, 0, 3);
+        ed.handle_key(KeyInput::plain(Key::Up), &tx());
+        assert_eq!(ed.cursor(), (0, 0));
+    }
+
+    #[test]
+    fn up_after_a_click_on_the_first_row_still_jumps_to_the_start() {
+        let mut ed = click_editor(false, "first line\nlast line");
+        put_caret(&mut ed, 1, 7);
+        ed.handle_key(KeyInput::plain(Key::Up), &tx());
+        assert_eq!(ed.cursor(), (0, 7), "a plain Up, which leaves a goal");
+        press_n(&mut ed, 2, 0, 1);
+        assert_eq!(ed.cursor(), (0, 2));
+        ed.handle_key(KeyInput::plain(Key::Up), &tx());
+        assert_eq!(ed.cursor(), (0, 0));
+    }
+
+    #[test]
+    fn up_from_the_first_body_line_enters_a_folded_frontmatter_block() {
+        let mut ed = Editor::new(false);
+        ed.set_text("---\ntags: [a]\nb: c\n---\nBody\nMore".to_string());
+        put_caret(&mut ed, 4, 2);
+        ed.prepare_frame(40, 10);
+        ed.handle_key(KeyInput::plain(Key::Up), &tx());
+        assert_eq!(
+            ed.cursor(),
+            (3, 0),
+            "on the closing fence, not the note start"
+        );
+    }
+
+    #[test]
+    fn edge_jump_clears_the_goal_column() {
+        let mut ed = click_editor(false, "first line\nlast line");
+        put_caret(&mut ed, 1, 2);
+        ed.handle_key(KeyInput::plain(Key::Down), &tx());
+        ed.handle_key(KeyInput::plain(Key::Up), &tx());
+        assert_eq!(ed.cursor(), (0, 9), "aims at the column the jump landed on");
+    }
+
+    #[test]
+    fn shift_down_and_shift_up_at_the_edges_extend_the_selection() {
+        let mut ed = click_editor(false, "first line\nlast line");
+        put_caret(&mut ed, 1, 2);
+        ed.handle_key(shift_key(Key::Down), &tx());
+        assert_eq!(ed.buffer().selection_text().as_deref(), Some("st line"));
+        assert_eq!(ed.painted_selection(), Some(((1, 2), (1, 9))));
+        put_caret(&mut ed, 0, 3);
+        ed.handle_key(shift_key(Key::Up), &tx());
+        assert_eq!(ed.buffer().selection_text().as_deref(), Some("fir"));
+    }
+
+    #[test]
+    fn shift_down_at_the_edge_keeps_a_selection_it_extends() {
+        let mut ed = click_editor(false, "first line\nlast line");
+        put_caret(&mut ed, 0, 6);
+        ed.handle_key(shift_key(Key::Down), &tx());
+        ed.handle_key(shift_key(Key::Down), &tx());
+        assert_eq!(
+            ed.buffer().selection_text().as_deref(),
+            Some("line\nlast line")
+        );
+    }
+
+    #[test]
+    fn an_edge_key_without_shift_drops_the_selection() {
+        let mut ed = click_editor(false, "first line\nlast line");
+        put_caret(&mut ed, 1, 0);
+        for _ in 0..4 {
+            ed.handle_key(shift_key(Key::Right), &tx());
+        }
+        assert_eq!(ed.buffer().selection_text().as_deref(), Some("last"));
+        ed.handle_key(KeyInput::plain(Key::Down), &tx());
+        assert_eq!(ed.buffer().selection_text(), None);
+        assert_eq!(ed.painted_selection().filter(|(a, b)| a != b), None);
+        assert_eq!(ed.cursor(), (1, 9));
+    }
+
+    #[test]
+    fn down_on_a_wrapped_last_line_moves_by_drawn_row_first() {
+        let long = "abcde ".repeat(4) + "abcd";
+        let mut ed = Editor::new(false);
+        ed.set_text(format!("short\n{long}"));
+        lay_out(&mut ed, 10, 10);
+        put_caret(&mut ed, 1, 0);
+        ed.handle_key(KeyInput::plain(Key::Down), &tx());
+        let after_one = ed.cursor();
+        assert_eq!(after_one.0, 1, "still on the wrapped line");
+        assert!(
+            after_one.1 > 0 && after_one.1 < long.chars().count(),
+            "{after_one:?}"
+        );
+        let mut guard = 0;
+        while ed.cursor() != (1, long.chars().count()) {
+            let before = ed.cursor();
+            ed.handle_key(KeyInput::plain(Key::Down), &tx());
+            assert_ne!(ed.cursor(), before, "Down always moves until the end");
+            guard += 1;
+            assert!(guard < 10, "reaches the end");
+        }
+        assert!(guard >= 2, "drawn rows first, then the jump: {guard}");
+    }
+
+    #[test]
+    fn vim_arrows_and_jk_at_the_edges_do_not_jump() {
+        let mut ed = click_editor(true, "first line\nlast line");
+        put_caret(&mut ed, 1, 2);
+        ed.handle_key(typed('j'), &tx());
+        assert_eq!(ed.cursor(), (1, 2), "normal j");
+        ed.handle_key(KeyInput::plain(Key::Down), &tx());
+        assert_eq!(ed.cursor(), (1, 2), "normal Down");
+        put_caret(&mut ed, 0, 3);
+        ed.handle_key(typed('k'), &tx());
+        assert_eq!(ed.cursor(), (0, 3), "normal k");
+        ed.handle_key(KeyInput::plain(Key::Up), &tx());
+        assert_eq!(ed.cursor(), (0, 3), "normal Up");
+        ed.handle_key(typed('i'), &tx());
+        assert_eq!(ed.mode_label().as_deref(), Some("INSERT"));
+        ed.handle_key(KeyInput::plain(Key::Up), &tx());
+        assert_eq!(ed.cursor(), (0, 3), "insert Up");
+        put_caret(&mut ed, 1, 2);
+        ed.handle_key(KeyInput::plain(Key::Down), &tx());
+        assert_eq!(ed.cursor(), (1, 2), "insert Down");
     }
 }

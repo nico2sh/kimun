@@ -20,7 +20,9 @@ use tokio::runtime::Runtime;
 use super::file_ops::FileDialogView;
 use super::modal::ModalKind;
 use super::row_menu_tests::in_workspace::{menu_labels, pick};
-use super::start_tests::{Started, drive, open_started, runtime, select_all_key, vault_start};
+use super::start_tests::{
+    Started, drive, open_started, primary, runtime, select_all_key, vault_start,
+};
 use crate::editor_element::image_hover_id;
 use crate::editor_view::EditorView;
 use crate::inline_image::ImageStore;
@@ -204,25 +206,42 @@ fn ctrl_enter_on_an_image_line_shows_the_attachment(cx: &mut TestAppContext) {
     assert!(opened.borrow().is_empty(), "not handed to the system");
 }
 
-/// A double-click on an image keeps the editor's double-click: the first
-/// press puts the caret on the embed line, the second follows the link
-/// there, as the chord does.
+/// A primary-modifier click on an image puts the caret on the embed line
+/// and follows the link there, as the chord does.
 #[gpui_kit::test]
-fn a_double_click_on_an_image_follows_its_link(cx: &mut TestAppContext) {
+fn a_modifier_click_on_an_image_shows_it(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
     let (_v, s) = started(cx, &rt);
-    let view = editor(&s, cx);
-    cx.update(|cx| view.update(cx, |v, _| v.set_clock(crate::editor_view::frozen_clock)));
     cx.update_window(s.handle, |_, window, cx| {
         window.render_frame(cx);
-        window.double_click(image_hover_id(1), cx);
+        window.click_with_modifiers(image_hover_id(1), primary(), cx);
     })
     .unwrap();
     cx.run_until_parked();
     drive(&rt, cx, |cx| {
         shown(&s, cx).is_some_and(|p| p.is_like(&path("pic.png")))
     });
+}
+
+/// A plain double-click on an image line selects a word there, as on any
+/// line, and shows nothing (spec decision 5).
+#[gpui_kit::test]
+fn a_double_click_on_an_image_line_shows_nothing(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = started(cx, &rt);
+    cx.update_window(s.handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.double_click(image_hover_id(1), cx);
+    })
+    .unwrap();
+    let mut rounds = 0;
+    drive(&rt, cx, |_| {
+        rounds += 1;
+        rounds > 20
+    });
+    assert_eq!(shown(&s, cx), None);
 }
 
 /// A vault holding `journal/n.md`, which embeds `![[pic.png]]`, and the
@@ -264,17 +283,15 @@ fn ctrl_enter_on_a_bare_embed_shows_the_file_it_draws(cx: &mut TestAppContext) {
     assert!(opened.borrow().is_empty(), "not handed to the system");
 }
 
-/// A double-click on that image shows the same file.
+/// A primary-modifier click on that image shows the same file.
 #[gpui_kit::test]
-fn a_double_click_on_a_bare_embed_shows_the_file_it_draws(cx: &mut TestAppContext) {
+fn a_modifier_click_on_a_bare_embed_shows_the_file_it_draws(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
     let (_v, s) = started_in_journal(cx, &rt);
-    let view = editor(&s, cx);
-    cx.update(|cx| view.update(cx, |v, _| v.set_clock(crate::editor_view::frozen_clock)));
     cx.update_window(s.handle, |_, window, cx| {
         window.render_frame(cx);
-        window.double_click(image_hover_id(1), cx);
+        window.click_with_modifiers(image_hover_id(1), primary(), cx);
     })
     .unwrap();
     cx.run_until_parked();

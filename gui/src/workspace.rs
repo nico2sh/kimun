@@ -51,7 +51,7 @@
 //! and does what its rows ask (open a note, show an attachment).
 //!
 //! **Links (M5b-2 G4).** The `FollowLink` chord and the editor's
-//! double-click follow the link under the caret ([`follow`]).
+//! primary-modifier click follow the link under the caret ([`follow`]).
 //!
 //! **File operations (M6 G3).** Rename, move and delete, from the note menu
 //! (F2, the editor's right-click without a selection), a FILES row's context
@@ -460,6 +460,13 @@ pub(crate) struct Workspace {
     /// The title bar's height in px as last drawn (0 without one): what
     /// the tree's height is fitted against.
     title_bar_height: Rc<std::cell::Cell<f64>>,
+    /// Whether the primary modifier was held at the last modifier change.
+    /// When it flips, the window draws again, so the editor shows the hand
+    /// over a link at once, with no mouse move. It is cleared when the
+    /// window is deactivated, where a key-up can be lost (Cmd+Tab). While a
+    /// modal has the focus the root does not see the change, so the hand can
+    /// wait for the next frame there.
+    primary_held: Rc<std::cell::Cell<bool>>,
     /// The drawn extent of the two cells each divider sits between, keyed
     /// by the divider's leaf ([`tree_view`]), measured as the tree is laid
     /// out: what a drag turns the pointer into a share of.
@@ -819,6 +826,9 @@ impl Workspace {
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.window_activated(cx);
+            } else if this.primary_held.replace(false) {
+                // The release of the modifier may never come: drop the hand.
+                window.refresh();
             }
         });
         let entry_menu = Self::image_entry_menu(cx);
@@ -847,6 +857,7 @@ impl Workspace {
             zoom_frame: Default::default(),
             draw_plan: Default::default(),
             title_bar_height: Default::default(),
+            primary_held: Default::default(),
             divider_cells: Default::default(),
             motion: Default::default(),
             resizing: false,
@@ -1339,7 +1350,7 @@ impl Workspace {
                 },
                 cx,
             ),
-            // The editor's double-click on a link or a label.
+            // The editor's primary-modifier click on a link or a label.
             AppMessage::FollowLink { target, kind } => self.follow_link(target, kind, cx),
             AppMessage::FollowLabel(name) => self.follow_label(&name, cx),
             // A tag's query, in FIND (TAGS runs it directly; this is the
@@ -3783,6 +3794,7 @@ impl Render for Workspace {
         // bar's height (fullscreen, first frame) draws again.
         let has_bar = bar.is_some();
         let bar_height = self.title_bar_height.clone();
+        let primary_held = self.primary_held.clone();
         div()
             .on_children_prepainted(move |bounds, window, _| {
                 let height = match bounds.first() {
@@ -3795,6 +3807,15 @@ impl Render for Workspace {
                 }
             })
             .id("window-frame")
+            // A press or a release of the primary modifier changes where the
+            // editor shows the hand. Other modifiers (Shift while typing)
+            // draw nothing again.
+            .on_modifiers_changed(move |event, window, cx| {
+                let held = crate::input::mods(&event.modifiers) == crate::keymap::primary(cx);
+                if primary_held.replace(held) != held {
+                    window.refresh();
+                }
+            })
             .flex()
             .flex_col()
             .size_full()

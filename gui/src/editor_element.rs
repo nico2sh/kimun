@@ -494,14 +494,22 @@ struct PlacedLine {
     faux_bold: bool,
 }
 
+/// Whether the pointer is the pointing hand over a follow target: where a
+/// click there follows. In read-only text a plain click follows. In an
+/// editor that edits only the primary-modifier click does, and not while the
+/// find bar is open, where it is an ordinary press.
+pub(crate) fn hand_over_targets(read_only: bool, primary_held: bool, find_bar_open: bool) -> bool {
+    read_only || (primary_held && !find_bar_open)
+}
+
 /// Everything `paint` draws, resolved in `prepaint`.
 pub struct EditorPrepaint {
     hitbox: Hitbox,
     /// The text rows only (the pane minus the mode line): where the pointer
     /// is an I-beam. The mode line keeps the default arrow.
     text_hitbox: Option<Hitbox>,
-    /// Cells drawing a follow target: a pointing hand there, in every
-    /// editor, read-only or not.
+    /// Cells drawing a follow target where a click follows now
+    /// ([`hand_over_targets`]): a pointing hand there.
     target_hitboxes: Vec<Hitbox>,
     text_area: Bounds<Pixels>,
     target_areas: Vec<Bounds<Pixels>>,
@@ -608,6 +616,12 @@ impl Element for EditorElement {
         let text_system = window.text_system().clone();
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         let focused = self.view.read(cx).focus_handle.is_focused(window);
+        // Whether the primary modifier is held, the same test as the press
+        // ([`crate::editor_view`]'s `pointer_down`). Read only in an editor
+        // that edits: reading the modifiers makes the view depend on them,
+        // and a read-only view shows the hand without them.
+        let primary_held = !self.view.read(cx).read_only
+            && crate::input::mods(&window.modifiers()) == crate::keymap::primary(cx);
         let origin = bounds.origin;
         // The part of the window this element shows in: a facet chunk is
         // sized to its whole text and clipped by the facet's scroll area.
@@ -1045,6 +1059,13 @@ impl Element for EditorElement {
                     place(hint, col, theme::secondary(theme), false);
                 }
             }
+            // The hand shows over a follow target only where a click there
+            // follows: always in read-only text, and in an editor that edits
+            // only while the primary modifier is held and the find bar is
+            // closed. The remote buttons keep the hand always.
+            if !hand_over_targets(view.read_only, primary_held, bar_open) {
+                target_areas.clear();
+            }
             view.painted = Some(Painted {
                 origin,
                 cells,
@@ -1388,5 +1409,19 @@ mod tests {
             1.0,
         );
         assert_eq!(a.origin.x + a.size.width, c.origin.x);
+    }
+
+    #[test]
+    fn the_hand_shows_over_a_target_only_when_a_click_there_follows() {
+        assert!(
+            !hand_over_targets(false, false, false),
+            "editable, no modifier"
+        );
+        assert!(
+            hand_over_targets(false, true, false),
+            "editable, modifier held"
+        );
+        assert!(!hand_over_targets(false, true, true), "find bar open");
+        assert!(hand_over_targets(true, false, false), "read-only");
     }
 }
