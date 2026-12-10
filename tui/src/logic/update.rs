@@ -16,6 +16,8 @@
 //! manual check bypasses the throttle and always reports (asked for while a
 //! throttled check runs, a forced one follows it and is the report).
 
+use std::path::{Path, PathBuf};
+
 use crate::update::{self, InstallChannel, UpdateStatus};
 
 /// The product's name in the flow's messages.
@@ -149,7 +151,12 @@ pub const TERMINAL_APP_CHECKING_TEXT: &str = "Terminal app: checking…";
 pub fn terminal_app_text(app: &TerminalApp, desktop: &str) -> String {
     match app {
         TerminalApp::NotInstalled => "Terminal app: not installed".to_string(),
-        TerminalApp::Installed { version } => match terminal_app_mismatch(app, desktop) {
+        TerminalApp::Installed {
+            version,
+            channel: InstallChannel::Desktop,
+            ..
+        } => owned_text(version),
+        TerminalApp::Installed { version, .. } => match terminal_app_mismatch(app, desktop) {
             Some(m) if m.terminal_is_older => format!(
                 "Terminal app: {version} (this app is {desktop}). Run `kimun update` to update it."
             ),
@@ -162,6 +169,140 @@ pub fn terminal_app_text(app: &TerminalApp, desktop: &str) -> String {
             format!("Terminal app: found at {path}, version unknown")
         }
     }
+}
+
+/// The row's text for the terminal app that comes with the desktop app.
+pub fn owned_text(version: &str) -> String {
+    format!("Terminal app: comes with the desktop app, version {version}")
+}
+
+/// How the desktop app itself is installed, as far as the terminal app row
+/// needs to know (design/adr/0080).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopInstall {
+    /// The desktop app can replace itself: Script, Direct or Desktop on Linux
+    /// and Windows, a Bundle in a writable folder on macOS.
+    pub can_update: bool,
+    /// The directory of the desktop app's own executable (Linux, Windows).
+    pub exe_dir: Option<PathBuf>,
+    /// The host's rules (Windows takes over only in `exe_dir`).
+    pub host: kimun_core::system::Host,
+}
+
+/// What the terminal app row offers ([`terminal_app_action`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalAppAction {
+    /// The row only reports.
+    Nothing,
+    /// No terminal app: install the one that comes with the desktop app.
+    Install,
+    /// Replace the terminal app at `path` with the one that comes with the
+    /// desktop app, after the user confirms.
+    Takeover { path: PathBuf },
+    /// The terminal app already comes with the desktop app.
+    Owned,
+}
+
+/// What the row offers for `app`, when the desktop app is installed as
+/// `desktop` at version `desktop_version` (the spec's "When the desktop app
+/// offers to install or take over"). A desktop app that cannot update itself
+/// never owns a terminal app. Only a `script` or `direct` terminal app at the
+/// same or an older plain `X.Y.Z` version is taken over, and on Windows only
+/// in the desktop app's own folder. Brew, cargo and anything unknown are
+/// never touched.
+///
+/// Blocking on Windows: the folder check resolves both folders on the
+/// filesystem. A frontend calls it on the blocking pool.
+pub fn terminal_app_action(
+    app: &TerminalApp,
+    desktop: &DesktopInstall,
+    desktop_version: &str,
+) -> TerminalAppAction {
+    if !desktop.can_update {
+        return TerminalAppAction::Nothing;
+    }
+    let (version, path, channel) = match app {
+        TerminalApp::NotInstalled => return TerminalAppAction::Install,
+        TerminalApp::VersionUnknown { .. } => return TerminalAppAction::Nothing,
+        TerminalApp::Installed {
+            version,
+            path,
+            channel,
+        } => (version, path, *channel),
+    };
+    match channel {
+        InstallChannel::Desktop => return TerminalAppAction::Owned,
+        InstallChannel::Script | InstallChannel::Direct => {}
+        InstallChannel::Brew
+        | InstallChannel::Cargo
+        | InstallChannel::Bundle
+        | InstallChannel::Unknown => return TerminalAppAction::Nothing,
+    }
+    let same_or_older = update::parse_version(version)
+        .zip(update::parse_version(desktop_version))
+        .is_some_and(|(terminal, ours)| terminal <= ours);
+    if !same_or_older {
+        return TerminalAppAction::Nothing;
+    }
+    let in_place = match desktop.host {
+        kimun_core::system::Host::Unix => true,
+        kimun_core::system::Host::Windows => desktop
+            .exe_dir
+            .as_deref()
+            .zip(path.parent())
+            .is_some_and(|(exe_dir, found)| same_dir(exe_dir, found)),
+    };
+    if in_place {
+        TerminalAppAction::Takeover { path: path.clone() }
+    } else {
+        TerminalAppAction::Nothing
+    }
+}
+
+/// Whether two folders are the same, with links resolved where they exist.
+fn same_dir(a: &Path, b: &Path) -> bool {
+    let resolve = |p: &Path| {
+        kimun_core::SystemPath::canonical(p)
+            .map(|p| p.into_path_buf())
+            .unwrap_or_else(|_| p.to_path_buf())
+    };
+    resolve(a) == resolve(b)
+}
+
+/// The row's button with no terminal app.
+pub const INSTALL_TERMINAL_APP_LABEL: &str = "Install terminal app";
+/// The row's button for a terminal app the desktop app can take over.
+pub const TAKE_OVER_LABEL: &str = "Update with the desktop app";
+/// The launch warning's first button when a takeover is possible.
+pub const MISMATCH_TAKE_OVER_LABEL: &str = "Update the terminal app";
+/// What the row says while the install or the takeover runs.
+pub const TERMINAL_APP_INSTALLING_TEXT: &str = "Terminal app: installing…";
+
+/// The takeover dialog's title.
+pub fn takeover_title() -> &'static str {
+    "Update the terminal app with the desktop app?"
+}
+
+/// The takeover dialog's text: what replaces which file, and what changes.
+pub fn takeover_text(path: &Path, version: &str) -> String {
+    format!(
+        "The terminal app that comes with the desktop app, version {version}, replaces {}. \
+         After that, `kimun update` tells you to update the desktop app.",
+        path.display()
+    )
+}
+
+/// The install or the takeover worked.
+pub fn owned_installed_text(version: &str, path: &Path) -> String {
+    format!(
+        "The terminal app at {} is now version {version} and updates with the desktop app.",
+        path.display()
+    )
+}
+
+/// The install or the takeover failed.
+pub fn owned_failed_text(reason: &str) -> String {
+    format!("Cannot install the terminal app: {reason}")
 }
 
 // ---- The terminal app mismatch ---------------------------------------------
@@ -185,7 +326,7 @@ pub struct TerminalAppMismatch {
 /// pre-release is no mismatch, so a correct install never warns. Any
 /// difference counts, the patch number included.
 pub fn terminal_app_mismatch(app: &TerminalApp, desktop: &str) -> Option<TerminalAppMismatch> {
-    let TerminalApp::Installed { version } = app else {
+    let TerminalApp::Installed { version, .. } = app else {
         return None;
     };
     let terminal = update::parse_version(version)?;
@@ -1303,9 +1444,191 @@ mod tests {
     // ---- The terminal app row ----------------------------------------------
 
     fn installed(version: &str) -> TerminalApp {
+        installed_as(version, InstallChannel::Script, "/home/me/.local/bin/kimun")
+    }
+
+    fn installed_as(version: &str, channel: InstallChannel, path: &str) -> TerminalApp {
         TerminalApp::Installed {
             version: version.into(),
+            path: path.into(),
+            channel,
         }
+    }
+
+    #[test]
+    fn an_owned_terminal_app_says_it_comes_with_the_desktop_app() {
+        let app = installed_as(
+            "0.25.3",
+            InstallChannel::Desktop,
+            "/home/me/.local/bin/kimun",
+        );
+        assert_eq!(
+            terminal_app_text(&app, "0.25.3"),
+            "Terminal app: comes with the desktop app, version 0.25.3"
+        );
+    }
+
+    // ---- What the row offers (`terminal_app_action`) ---------------------------
+
+    const DESKTOP: &str = "0.25.3";
+
+    fn unix_desktop(can_update: bool) -> DesktopInstall {
+        DesktopInstall {
+            can_update,
+            exe_dir: Some("/home/me/.local/bin".into()),
+            host: kimun_core::system::Host::Unix,
+        }
+    }
+
+    fn windows_desktop() -> DesktopInstall {
+        DesktopInstall {
+            can_update: true,
+            exe_dir: Some(PathBuf::from("/programs/kimun")),
+            host: kimun_core::system::Host::Windows,
+        }
+    }
+
+    fn takeover(path: &str) -> TerminalAppAction {
+        TerminalAppAction::Takeover { path: path.into() }
+    }
+
+    #[test]
+    fn a_desktop_app_that_cannot_update_itself_offers_nothing() {
+        let apps = [
+            TerminalApp::NotInstalled,
+            installed(DESKTOP),
+            installed_as(DESKTOP, InstallChannel::Desktop, "/x/kimun"),
+            TerminalApp::VersionUnknown {
+                path: "/x/kimun".into(),
+            },
+        ];
+        for app in apps {
+            assert_eq!(
+                terminal_app_action(&app, &unix_desktop(false), DESKTOP),
+                TerminalAppAction::Nothing,
+                "{app:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_terminal_app_can_be_installed() {
+        assert_eq!(
+            terminal_app_action(&TerminalApp::NotInstalled, &unix_desktop(true), DESKTOP),
+            TerminalAppAction::Install
+        );
+    }
+
+    #[test]
+    fn a_terminal_app_on_the_desktop_channel_is_owned() {
+        for version in [DESKTOP, "0.1.0", "9.0.0", "garbage"] {
+            let app = installed_as(version, InstallChannel::Desktop, "/x/kimun");
+            for desktop in [unix_desktop(true), windows_desktop()] {
+                assert_eq!(
+                    terminal_app_action(&app, &desktop, DESKTOP),
+                    TerminalAppAction::Owned,
+                    "{version}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_script_or_direct_terminal_app_at_the_same_or_an_older_version_is_taken_over_on_unix() {
+        for channel in [InstallChannel::Script, InstallChannel::Direct] {
+            for version in [DESKTOP, "0.25.0", "0.9.9"] {
+                let app = installed_as(version, channel, "/usr/local/bin/kimun");
+                assert_eq!(
+                    terminal_app_action(&app, &unix_desktop(true), DESKTOP),
+                    takeover("/usr/local/bin/kimun"),
+                    "{channel:?} {version}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_script_or_direct_terminal_app_in_the_install_directory_is_taken_over_on_windows() {
+        let path = PathBuf::from("/programs/kimun").join("kimun.exe");
+        for channel in [InstallChannel::Script, InstallChannel::Direct] {
+            let app = TerminalApp::Installed {
+                version: "0.25.0".into(),
+                path: path.clone(),
+                channel,
+            };
+            assert_eq!(
+                terminal_app_action(&app, &windows_desktop(), DESKTOP),
+                TerminalAppAction::Takeover { path: path.clone() },
+                "{channel:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_script_or_direct_terminal_app_elsewhere_is_not_taken_over_on_windows() {
+        let path = PathBuf::from("/tools").join("kimun.exe");
+        for channel in [InstallChannel::Script, InstallChannel::Direct] {
+            let app = TerminalApp::Installed {
+                version: "0.25.0".into(),
+                path: path.clone(),
+                channel,
+            };
+            assert_eq!(
+                terminal_app_action(&app, &windows_desktop(), DESKTOP),
+                TerminalAppAction::Nothing,
+                "{channel:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_newer_or_unparsable_terminal_app_is_not_taken_over() {
+        for channel in [InstallChannel::Script, InstallChannel::Direct] {
+            for version in ["0.25.4", "1.0.0", "0.25.3-beta.1", "garbage"] {
+                let app = installed_as(version, channel, "/usr/local/bin/kimun");
+                assert_eq!(
+                    terminal_app_action(&app, &unix_desktop(true), DESKTOP),
+                    TerminalAppAction::Nothing,
+                    "{channel:?} {version}"
+                );
+            }
+        }
+        // A desktop version that is not plain X.Y.Z compares with nothing.
+        let app = installed_as("0.25.0", InstallChannel::Script, "/usr/local/bin/kimun");
+        assert_eq!(
+            terminal_app_action(&app, &unix_desktop(true), "0.25.3-beta.1"),
+            TerminalAppAction::Nothing
+        );
+    }
+
+    #[test]
+    fn a_brew_terminal_app_is_never_taken_over() {
+        for channel in [
+            InstallChannel::Brew,
+            InstallChannel::Cargo,
+            InstallChannel::Bundle,
+            InstallChannel::Unknown,
+        ] {
+            let app = installed_as("0.25.0", channel, "/opt/homebrew/bin/kimun");
+            for desktop in [unix_desktop(true), windows_desktop()] {
+                assert_eq!(
+                    terminal_app_action(&app, &desktop, DESKTOP),
+                    TerminalAppAction::Nothing,
+                    "{channel:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_terminal_app_with_an_unknown_version_is_left_alone() {
+        let app = TerminalApp::VersionUnknown {
+            path: "/usr/local/bin/kimun".into(),
+        };
+        assert_eq!(
+            terminal_app_action(&app, &unix_desktop(true), DESKTOP),
+            TerminalAppAction::Nothing
+        );
     }
 
     #[test]

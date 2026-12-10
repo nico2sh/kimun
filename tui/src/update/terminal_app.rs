@@ -1,5 +1,10 @@
-//! Finding the terminal app (`kimun`) from the desktop app, and reading its
-//! version. Read-only: nothing here installs, updates or changes it.
+//! Finding the terminal app (`kimun`) from the desktop app, reading its
+//! version, and telling its install channel ([`super::classify_path`]).
+//! Nothing here installs, updates or changes the terminal app. Installing
+//! it, or taking an existing one over, is `update::owned` (design/adr/0080).
+//! One write happens: without a marker for its folder, the channel check
+//! creates and removes a probe file next to the found `kimun`, because only
+//! a folder the user can write to makes it `direct` and not `unknown`.
 //!
 //! Where it looks, in order: the directory the install marker names (where
 //! `install.sh` puts `kimun` next to `kimun-gui`), then each directory of
@@ -19,6 +24,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+use super::InstallChannel;
+
 /// The terminal app's file name on this platform.
 const EXE_NAME: &str = if cfg!(windows) { "kimun.exe" } else { "kimun" };
 
@@ -30,8 +37,13 @@ const OUTPUT_LIMIT: u64 = 4096;
 pub enum TerminalApp {
     /// No `kimun` in the install directory or on `PATH`.
     NotInstalled,
-    /// `kimun` ran and reported `version`.
-    Installed { version: String },
+    /// `kimun` at `path` ran and reported `version`. `channel` is how it was
+    /// installed, by the rules of [`super::classify_path`].
+    Installed {
+        version: String,
+        path: PathBuf,
+        channel: InstallChannel,
+    },
     /// A `kimun` file exists at `path`, but it did not run in time or did not
     /// print a version. Never reported as not installed.
     VersionUnknown { path: String },
@@ -163,7 +175,11 @@ pub(crate) fn detect(
             .as_deref()
             .and_then(parse_version_output)
         {
-            Some(version) => TerminalApp::Installed { version },
+            Some(version) => TerminalApp::Installed {
+                version,
+                channel: super::classify_path(config_dir, &file),
+                path: file,
+            },
             None => TerminalApp::VersionUnknown {
                 path: file.to_string_lossy().into_owned(),
             },
@@ -245,6 +261,14 @@ mod tests {
         cfg
     }
 
+    /// The version a lookup found, when it found one.
+    fn version_of(app: &TerminalApp) -> Option<&str> {
+        match app {
+            TerminalApp::Installed { version, .. } => Some(version),
+            _ => None,
+        }
+    }
+
     fn path_of(dirs: &[&Path]) -> std::ffi::OsString {
         std::env::join_paths(dirs).unwrap()
     }
@@ -273,12 +297,7 @@ mod tests {
         let cfg = config_with_marker(marked.path());
         let probe = FakeProbe::printing("kimun 0.25.3\n");
         let got = detect(cfg.path(), Some(&path_of(&[on_path.path()])), &[], &probe);
-        assert_eq!(
-            got,
-            TerminalApp::Installed {
-                version: "0.25.3".into()
-            }
-        );
+        assert_eq!(version_of(&got), Some("0.25.3"));
         assert_eq!(
             *probe.asked.borrow(),
             [marked.path().join(exe_name())],
@@ -293,12 +312,7 @@ mod tests {
         let cfg = config_with_marker(marked_empty.path());
         let probe = FakeProbe::printing("kimun 0.24.0");
         let got = detect(cfg.path(), Some(&path_of(&[on_path.path()])), &[], &probe);
-        assert_eq!(
-            got,
-            TerminalApp::Installed {
-                version: "0.24.0".into()
-            }
-        );
+        assert_eq!(version_of(&got), Some("0.24.0"));
         assert_eq!(*probe.asked.borrow(), [on_path.path().join(exe_name())]);
     }
 
@@ -313,12 +327,7 @@ mod tests {
             &[],
             &FakeProbe::printing("kimun 0.1.0"),
         );
-        assert_eq!(
-            got,
-            TerminalApp::Installed {
-                version: "0.1.0".into()
-            }
-        );
+        assert_eq!(version_of(&got), Some("0.1.0"));
     }
 
     #[test]
@@ -334,6 +343,27 @@ mod tests {
             &probe,
         );
         assert_eq!(*probe.asked.borrow(), [first.path().join(exe_name())]);
+    }
+
+    #[test]
+    fn a_found_terminal_app_reports_its_path_and_channel() {
+        let on_path = dir_with_kimun();
+        let cfg = tempfile::tempdir().unwrap();
+        let got = detect(
+            cfg.path(),
+            Some(&path_of(&[on_path.path()])),
+            &[],
+            &FakeProbe::printing("kimun 0.25.3"),
+        );
+        assert_eq!(
+            got,
+            TerminalApp::Installed {
+                version: "0.25.3".into(),
+                path: on_path.path().join(exe_name()),
+                // A folder the user can write to, named by no marker.
+                channel: InstallChannel::Direct,
+            }
+        );
     }
 
     #[test]
@@ -392,12 +422,7 @@ mod tests {
             &[],
             &FakeProbe::printing("kimun 0.26.0-beta.1\n"),
         );
-        assert_eq!(
-            got,
-            TerminalApp::Installed {
-                version: "0.26.0-beta.1".into()
-            }
-        );
+        assert_eq!(version_of(&got), Some("0.26.0-beta.1"));
     }
 
     #[test]
@@ -414,12 +439,7 @@ mod tests {
             &[fallback.path().to_path_buf()],
             &probe,
         );
-        assert_eq!(
-            got,
-            TerminalApp::Installed {
-                version: "0.25.3".into()
-            }
-        );
+        assert_eq!(version_of(&got), Some("0.25.3"));
         assert_eq!(*probe.asked.borrow(), [fallback.path().join(exe_name())]);
     }
 

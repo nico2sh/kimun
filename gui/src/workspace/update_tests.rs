@@ -1497,6 +1497,8 @@ fn preferences_shows_the_terminal_app_after_checking(cx: &mut TestAppContext) {
     let _guard = rt.enter();
     let (fake, release) = FakeTerminalApp::new(vec![TerminalApp::Installed {
         version: "0.0.1".into(),
+        path: "/home/me/.local/bin/kimun".into(),
+        channel: kimun_notes::update::InstallChannel::Script,
     }]);
     let (_v, s) = with_terminal_app(cx, &rt, &fake);
     open_display(&s, &rt, cx);
@@ -1528,6 +1530,8 @@ fn the_terminal_app_row_words_what_was_found(cx: &mut TestAppContext) {
         (
             TerminalApp::Installed {
                 version: current.into(),
+                path: "/home/me/.local/bin/kimun".into(),
+                channel: kimun_notes::update::InstallChannel::Script,
             },
             format!("Terminal app: {current}"),
         ),
@@ -1558,6 +1562,8 @@ fn each_open_of_preferences_looks_again(cx: &mut TestAppContext) {
         TerminalApp::NotInstalled,
         TerminalApp::Installed {
             version: current.into(),
+            path: "/home/me/.local/bin/kimun".into(),
+            channel: kimun_notes::update::InstallChannel::Script,
         },
     ]);
     let (_v, s) = with_terminal_app(cx, &rt, &fake);
@@ -1656,6 +1662,8 @@ fn pair(desktop: &str, terminal: &str) -> VersionPair {
 fn installed(version: &str) -> TerminalApp {
     TerminalApp::Installed {
         version: version.into(),
+        path: "/home/me/.local/bin/kimun".into(),
+        channel: kimun_notes::update::InstallChannel::Script,
     }
 }
 
