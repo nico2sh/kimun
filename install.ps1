@@ -36,6 +36,8 @@
 #                       for testing
 #   KIMUN_RELEASES_API  the GitHub releases list used when the manifest cannot be read
 #                       (default: the repository's api.github.com URL); for testing
+#   KIMUN_TEST_FAIL_MOVE  an app name (kimun or kimun-gui) whose new exe fails to move into
+#                       place, to test that the old one comes back; for testing
 #
 # The desktop app also gets a Start-menu shortcut. The folder is added to your
 # user PATH, so `kimun` and `kimun-gui` work in a new terminal.
@@ -344,7 +346,18 @@ try {
         $exe = Join-Path $dir "$bin.exe"
         Remove-Item -Force "$exe.old" -ErrorAction SilentlyContinue
         if (Test-Path $exe) { Move-Item -Force $exe "$exe.old" }
-        Move-Item -Force "$stage\$bin.exe" $exe
+        # If the new exe cannot move into place, the old one goes back: the command stays.
+        try {
+            if ($env:KIMUN_TEST_FAIL_MOVE -eq $bin) { throw "the move failed (KIMUN_TEST_FAIL_MOVE)" }
+            Move-Item -Force "$stage\$bin.exe" $exe
+        } catch {
+            $why = $_.Exception.Message
+            if (Test-Path "$exe.old") {
+                try { Move-Item -Force "$exe.old" $exe } catch { Fail "could not install $bin to $exe ($why), and could not put the old one back from $exe.old" }
+                Fail "could not install $bin to $exe ($why). The old $bin.exe is back in place"
+            }
+            Fail "could not install $bin to $exe ($why)"
+        }
         Remove-Item -Force "$exe.old" -ErrorAction SilentlyContinue
         Write-Host "Installed $bin to $exe"
         return $exe

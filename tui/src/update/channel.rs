@@ -115,7 +115,7 @@ pub fn detect(config_dir: &Path) -> InstallChannel {
 /// The install channel of the binary at `path`, by the rules that `detect`
 /// uses for the running executable (the module doc). `config_dir` holds the install marker. A path that
 /// cannot be resolved is judged as given.
-pub fn classify_path(config_dir: &Path, path: &Path) -> InstallChannel {
+pub(crate) fn classify_path(config_dir: &Path, path: &Path) -> InstallChannel {
     let canonical = kimun_core::SystemPath::canonical(path)
         .map(|p| p.into_path_buf())
         .ok();
@@ -139,7 +139,7 @@ fn classify(
     // still counts as the bundle.
     if is_app_bundle_path(&raw.to_string_lossy()) || is_app_bundle_path(&resolved.to_string_lossy())
     {
-        let terminal = kimun_core::system::exe_name_for(kimun_core::system::HOST, "kimun");
+        let terminal = super::Product::Terminal.exe_name();
         return if resolved.file_name() == Some(std::ffi::OsStr::new(&terminal)) {
             InstallChannel::Desktop
         } else {
@@ -222,7 +222,7 @@ pub(super) fn marker_install_dir(config_dir: &Path) -> Option<PathBuf> {
 /// Write the install marker of the desktop channel: the terminal app in
 /// `install_dir` comes with the desktop app at `version` (design/adr/0080).
 /// It replaces any marker there, atomically.
-pub fn write_desktop_marker(
+pub(crate) fn write_desktop_marker(
     config_dir: &Path,
     install_dir: &Path,
     version: &str,

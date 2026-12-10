@@ -80,7 +80,7 @@ pub(crate) fn install_owned_with(
     desktop_version: &str,
     probe: &dyn VersionProbe,
 ) -> Result<OwnedDone, String> {
-    let name = system::exe_name_for(system::HOST, "kimun");
+    let name = super::Product::Terminal.exe_name();
     // The swap entries, the folder the marker names, and the path to run.
     let (entries, marker_dir, checked): (Vec<(PathBuf, Content<'_>)>, PathBuf, PathBuf) =
         match (source, mode) {
@@ -246,11 +246,11 @@ fn bundle_source(
     let inner = exe
         .parent()
         .ok_or_else(|| format!("{} has no folder", exe.as_path().display()))?
-        .join(system::exe_name_for(system::HOST, "kimun"))
+        .join(super::Product::Terminal.exe_name())
         .into_path_buf();
     let link_dir = read_marker(config_dir)
         .and_then(|m| m.install_dir)
-        .unwrap_or_else(|| home.join(".local").join("bin"));
+        .unwrap_or_else(|| super::platform::user_bin_dir(home));
     Ok(TerminalSource::Bundle { inner, link_dir })
 }
 
@@ -493,7 +493,7 @@ mod tests {
                 link_dir: home.join(".local").join("bin"),
             }
         );
-        crate::update::write_desktop_marker(&config, &install, VERSION).unwrap();
+        super::write_desktop_marker(&config, &install, VERSION).unwrap();
         assert_eq!(
             bundle_source(&exe, &config, &home).unwrap(),
             TerminalSource::Bundle {

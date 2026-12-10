@@ -25,25 +25,15 @@ pub async fn run(check_only: bool) -> Result<()> {
 
     println!("Update available: {} → {}", status.current, status.latest);
 
-    if check_only {
-        return Ok(());
-    }
-
-    match rules::offer(status.channel, Frontend::Terminal.binary_published()) {
-        UpdateOffer::Install => {}
-        UpdateOffer::WithDesktopApp => {
-            println!("{}", rules::WITH_DESKTOP_APP_TEXT);
-            return Ok(());
-        }
-        UpdateOffer::PackageManager { command: Some(cmd) } => {
-            println!("To upgrade, run: {cmd}");
-            return Ok(());
-        }
-        UpdateOffer::PackageManager { command: None } | UpdateOffer::Download => {
-            println!(
-                "This install cannot self-update. Download the latest release from {}",
-                update::releases_url()
-            );
+    match next_step(
+        check_only,
+        rules::offer(status.channel, Frontend::Terminal.binary_published()),
+    ) {
+        Next::Install => {}
+        Next::Stop(message) => {
+            if let Some(message) = message {
+                println!("{message}");
+            }
             return Ok(());
         }
     }
@@ -55,4 +45,79 @@ pub async fn run(check_only: bool) -> Result<()> {
         status.latest
     );
     Ok(())
+}
+
+/// What `kimun update` does once it knows that a newer release exists.
+#[derive(Debug, PartialEq, Eq)]
+enum Next {
+    /// Download and install the release.
+    Install,
+    /// Stop, after printing the message if there is one.
+    Stop(Option<String>),
+}
+
+/// The step after "Update available" for `offer`. With `check_only` nothing
+/// installs, but the `desktop` channel still says that the desktop app
+/// updates this terminal app.
+fn next_step(check_only: bool, offer: UpdateOffer) -> Next {
+    match offer {
+        UpdateOffer::WithDesktopApp => Next::Stop(Some(rules::WITH_DESKTOP_APP_TEXT.to_string())),
+        _ if check_only => Next::Stop(None),
+        UpdateOffer::Install => Next::Install,
+        UpdateOffer::PackageManager { command: Some(cmd) } => {
+            Next::Stop(Some(format!("To upgrade, run: {cmd}")))
+        }
+        UpdateOffer::PackageManager { command: None } | UpdateOffer::Download => {
+            Next::Stop(Some(format!(
+                "This install cannot self-update. Download the latest release from {}",
+                update::releases_url()
+            )))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_on_the_desktop_channel_says_to_update_the_desktop_app() {
+        assert_eq!(
+            next_step(true, UpdateOffer::WithDesktopApp),
+            Next::Stop(Some(rules::WITH_DESKTOP_APP_TEXT.to_string()))
+        );
+    }
+
+    #[test]
+    fn check_on_other_channels_prints_nothing_more() {
+        assert_eq!(next_step(true, UpdateOffer::Install), Next::Stop(None));
+        assert_eq!(
+            next_step(
+                true,
+                UpdateOffer::PackageManager {
+                    command: Some("brew upgrade kimun")
+                }
+            ),
+            Next::Stop(None)
+        );
+        assert_eq!(next_step(true, UpdateOffer::Download), Next::Stop(None));
+    }
+
+    #[test]
+    fn without_check_the_offer_decides() {
+        assert_eq!(next_step(false, UpdateOffer::Install), Next::Install);
+        assert_eq!(
+            next_step(false, UpdateOffer::WithDesktopApp),
+            Next::Stop(Some(rules::WITH_DESKTOP_APP_TEXT.to_string()))
+        );
+        assert_eq!(
+            next_step(
+                false,
+                UpdateOffer::PackageManager {
+                    command: Some("brew upgrade kimun")
+                }
+            ),
+            Next::Stop(Some("To upgrade, run: brew upgrade kimun".into()))
+        );
+    }
 }

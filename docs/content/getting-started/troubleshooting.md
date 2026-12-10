@@ -81,6 +81,14 @@ On Linux and Windows, the desktop app puts the terminal app in its own folder. T
 
 The desktop app shows a message at start that names two versions. The terminal app comes with the desktop app, but an update did not finish. If you set `KIMUN_INSTALL_DIR` (or `KIMUN_APP_DIR` on macOS) at the first install, set it to the same folder again. Then run the install script again. See [Install folders](@/getting-started/installation.md#install-folders).
 
+## The two-version message shows after an install stopped
+
+If the install script stopped part of the way, for example on a full disk, it can install the desktop app but not the terminal app. The two apps then have different versions. Free some space, then run the install script again.
+
+## A desktop app update fails on Windows
+
+A terminal still runs the `kimun.exe` that an earlier update replaced. Windows keeps that old file while it runs, and the next update cannot remove it. Close every terminal that runs `kimun`. Then update the desktop app again.
+
 ## Uninstall left a kimun command
 
 The uninstall removes the terminal app from the install folder only. If the desktop app replaced a terminal app in another folder, remove that file yourself. Find it with `command -v kimun` or `Get-Command kimun`.

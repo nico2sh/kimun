@@ -62,7 +62,7 @@ function Invoke-Install($home_, $rel, $How, [string[]]$Env = @(), [switch]$Unpin
     $env:KIMUN_INSTALL_DIR = Join-Path $home_ "bin"
     $env:KIMUN_VERSION = $v
     $env:KIMUN_DOWNLOAD_BASE = "file:///" + ($rel -replace "\\", "/")
-    Remove-Item Env:KIMUN_TUI, Env:KIMUN_GUI, Env:KIMUN_UNINSTALL, Env:KIMUN_MANIFEST_URL, Env:KIMUN_RELEASES_API -ErrorAction SilentlyContinue
+    Remove-Item Env:KIMUN_TUI, Env:KIMUN_GUI, Env:KIMUN_UNINSTALL, Env:KIMUN_MANIFEST_URL, Env:KIMUN_RELEASES_API, Env:KIMUN_TEST_FAIL_MOVE -ErrorAction SilentlyContinue
     # Unpinned: the version and the files' urls must come from the manifest (or the API).
     if ($Unpinned) { Remove-Item Env:KIMUN_VERSION, Env:KIMUN_DOWNLOAD_BASE -ErrorAction SilentlyContinue }
     # No KIMUN_INSTALL_DIR: the script finds its folder from the marker (uninstall).
@@ -195,6 +195,14 @@ try {
     if ($r.Code -ne 0) { Fail "the next install exited $($r.Code):`n$($r.Output)" }
     if (Test-Path "$exe.old") { Fail "the old exe was not cleaned up by the next install" }
     Ok "update over an open exe: replaced, old one removed next time"
+
+    # The new exe fails to move into place: the old one goes back, and the error says so.
+    $r = Invoke-Install $h $rel "file" -Env @("KIMUN_TEST_FAIL_MOVE=kimun")
+    if ($r.Code -eq 0) { Fail "a failed move into place exited 0:`n$($r.Output)" }
+    if ((Get-Content -Raw $exe) -ne "kimun rel2") { Fail "a failed move did not put the old exe back" }
+    if (Test-Path "$exe.old") { Fail "a failed move left $exe.old" }
+    if ($r.Output -notmatch "back\s+in\s+place") { Fail "a failed move does not say the old exe is back:`n$($r.Output)" }
+    Ok "a failed move into place puts the old exe back"
 
     # 8. The release manifest (latest.json, built by release_manifest.py) and the API fallback.
     # No network: the manifest and the fake API are files, and the real generator writes the manifest.

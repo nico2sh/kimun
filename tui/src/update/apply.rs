@@ -102,10 +102,7 @@ pub(crate) fn package_entries(
                 .is_some_and(|(marked, dir)| kimun_core::system::same_place(marked, dir))
     });
     if let (true, Some(dir), Some(terminal)) = (owned_here, dir, &package.terminal) {
-        let kimun = dir.join(kimun_core::system::exe_name_for(
-            kimun_core::system::HOST,
-            Product::Terminal.stem(),
-        ));
+        let kimun = dir.join(Product::Terminal.exe_name());
         if kimun.is_file() {
             entries.push((kimun, terminal.clone()));
         }

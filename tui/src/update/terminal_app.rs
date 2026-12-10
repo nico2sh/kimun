@@ -38,7 +38,7 @@ pub enum TerminalApp {
     /// No `kimun` in the install directory or on `PATH`.
     NotInstalled,
     /// `kimun` at `path` ran and reported `version`. `channel` is how it was
-    /// installed, by the rules of [`super::classify_path`].
+    /// installed, by the rules of `classify_path`.
     Installed {
         version: String,
         path: PathBuf,
@@ -133,7 +133,7 @@ fn fallback_dirs(home: Option<&Path>) -> Vec<PathBuf> {
     }
     if let Some(home) = home {
         dirs.push(home.join(".cargo").join("bin"));
-        dirs.push(home.join(".local").join("bin"));
+        dirs.push(super::platform::user_bin_dir(home));
     }
     dirs
 }

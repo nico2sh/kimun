@@ -19,7 +19,7 @@ use super::platform::{self, Product};
 
 /// The two binaries of a desktop package.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Package {
+pub(crate) struct Package {
     /// The desktop app, `kimun-gui[.exe]`.
     pub desktop: Vec<u8>,
     /// The terminal app, `kimun[.exe]`. `None`: the package was released
@@ -33,7 +33,7 @@ pub struct Package {
 /// not only the latest one. A `version` that is not a plain `X.Y.Z` is
 /// [`UpdateError::NoRelease`], before anything is downloaded: it could change
 /// the address of both files, and the checksum would then prove nothing.
-pub fn download_package(version: &str) -> Result<Package, UpdateError> {
+pub(crate) fn download_package(version: &str) -> Result<Package, UpdateError> {
     if super::parse_version(version).is_none() {
         return Err(UpdateError::NoRelease);
     }
@@ -55,8 +55,8 @@ pub fn download_package(version: &str) -> Result<Package, UpdateError> {
 /// archive's root count (a leading `./` is allowed), each at most
 /// `MAX_DOWNLOAD_BYTES`. No desktop app is [`UpdateError::BadPackage`].
 pub(crate) fn read_package(archive: &[u8]) -> Result<Package, UpdateError> {
-    let desktop_name = exe_name(Product::Desktop);
-    let terminal_name = exe_name(Product::Terminal);
+    let desktop_name = Product::Desktop.exe_name();
+    let terminal_name = Product::Terminal.exe_name();
     let mut desktop = None;
     let mut terminal = None;
     for_each_root_file(archive, &mut |name, reader| {
@@ -74,10 +74,6 @@ pub(crate) fn read_package(archive: &[u8]) -> Result<Package, UpdateError> {
         desktop: desktop.ok_or_else(|| bad(format!("it holds no {desktop_name}")))?,
         terminal,
     })
-}
-
-fn exe_name(product: Product) -> String {
-    kimun_core::system::exe_name_for(kimun_core::system::HOST, product.stem())
 }
 
 fn bad(reason: impl Into<String>) -> UpdateError {
@@ -249,7 +245,7 @@ mod tests {
 
     #[test]
     fn an_entry_in_a_subfolder_is_not_a_binary() {
-        let name = kimun_core::system::exe_name_for(kimun_core::system::HOST, "kimun");
+        let name = Product::Terminal.exe_name();
         let bytes = archive(&[
             (&root("kimun-gui"), b"desktop"),
             (&format!("share/{name}"), b"not the terminal app"),
