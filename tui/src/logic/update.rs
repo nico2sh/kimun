@@ -156,30 +156,53 @@ pub fn owned_text(version: &str) -> String {
     format!("Terminal app: comes with the desktop app, version {version}")
 }
 
-/// Whether a desktop app on `channel` updates itself from the desktop
-/// package (design/adr/0080): a `script`, `direct` or `desktop` install,
-/// while releases carry desktop builds. The desktop app's update backend
-/// routes by it, and off macOS the terminal app row offers an owned terminal
-/// app by it, so the row never offers one that no update refreshes.
-pub fn updates_from_package(channel: InstallChannel) -> bool {
-    DESKTOP_BINARY_PUBLISHED
-        && matches!(
-            channel,
-            InstallChannel::Script | InstallChannel::Direct | InstallChannel::Desktop
-        )
-}
-
 /// How the desktop app itself is installed, as far as the terminal app row
 /// needs to know (design/adr/0080).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DesktopInstall {
-    /// The desktop app can replace itself: Script, Direct or Desktop on Linux
-    /// and Windows, a Bundle in a writable folder on macOS.
+    /// The desktop app's own update also refreshes a terminal app: its route
+    /// is the package or the bundle ([`InstallRoute::owns_terminal_app`]).
     pub can_update: bool,
     /// The directory of the desktop app's own executable (Linux, Windows).
     pub exe_dir: Option<PathBuf>,
     /// The host's rules (Windows takes over only in `exe_dir`).
     pub host: kimun_core::system::Host,
+}
+
+impl DesktopInstall {
+    /// The desktop app at `exe` on `route`: `can_update` is the route's
+    /// [`InstallRoute::owns_terminal_app`], so the row offers an owned
+    /// terminal app only where the desktop app's update refreshes it.
+    /// `exe_dir` is the resolved folder of `exe`.
+    pub fn new(route: &InstallRoute, exe: &Path) -> DesktopInstall {
+        let exe_dir = kimun_core::SystemPath::canonical(exe)
+            .ok()
+            .and_then(|exe| exe.parent())
+            .map(kimun_core::SystemPath::into_path_buf);
+        DesktopInstall {
+            can_update: route.owns_terminal_app(),
+            exe_dir,
+            host: kimun_core::system::HOST,
+        }
+    }
+
+    /// The running desktop app, with the install marker in `config_dir`.
+    /// When its executable cannot be worked out, it owns nothing.
+    ///
+    /// Blocking: it resolves paths and may probe a folder.
+    pub fn running(config_dir: &Path) -> DesktopInstall {
+        match std::env::current_exe() {
+            Ok(exe) => DesktopInstall::new(
+                &update::running_route(update::Product::Desktop, config_dir),
+                &exe,
+            ),
+            Err(_) => DesktopInstall {
+                can_update: false,
+                exe_dir: None,
+                host: kimun_core::system::HOST,
+            },
+        }
+    }
 }
 
 /// What the terminal app row offers ([`terminal_app_action`]).
@@ -1858,6 +1881,68 @@ mod tests {
                      updates in Preferences > Display."
                 )
             );
+        }
+    }
+
+    /// The row offers an owned terminal app only where the desktop app's own
+    /// update refreshes it: the same route that `DesktopUpdates` installs by.
+    #[test]
+    fn the_row_offers_only_what_the_update_refreshes() {
+        use crate::update::{Os, Product, install_route};
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path();
+        let exe = tmp.join("kimun-gui");
+        std::fs::write(&exe, b"gui").unwrap();
+
+        // V1: a raw desktop app on macOS replaces only its own binary.
+        let raw_mac = install_route(Product::Desktop, &exe, tmp, Os::MacOs);
+        assert_eq!(raw_mac, InstallRoute::ReplaceBinary);
+        let d = DesktopInstall::new(&raw_mac, &exe);
+        assert!(!d.can_update);
+        assert_eq!(
+            terminal_app_action(&TerminalApp::NotInstalled, &d, "1.0.0"),
+            TerminalAppAction::Nothing
+        );
+
+        // tmp is writable, so the heuristic says Direct, so Package.
+        let linux = install_route(Product::Desktop, &exe, tmp, Os::Linux);
+        assert!(matches!(linux, InstallRoute::Package { .. }), "{linux:?}");
+        let d = DesktopInstall::new(&linux, &exe);
+        assert!(d.can_update);
+        assert_eq!(
+            d.exe_dir.as_deref(),
+            Some(kimun_core::SystemPath::canonical(tmp).unwrap().as_path())
+        );
+        assert_eq!(
+            terminal_app_action(&TerminalApp::NotInstalled, &d, "1.0.0"),
+            TerminalAppAction::Install
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_bundle_owns_nothing() {
+        use crate::update::{Os, Product, install_route};
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let apps = dir.path().join("apps");
+        let macos = apps.join("Kimun.app").join("Contents").join("MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        let exe = macos.join("kimun-gui");
+        std::fs::write(&exe, b"gui").unwrap();
+        let mut perms = std::fs::metadata(&apps).unwrap().permissions();
+        perms.set_mode(0o555);
+        std::fs::set_permissions(&apps, perms.clone()).unwrap();
+        let route = install_route(Product::Desktop, &exe, dir.path(), Os::MacOs);
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&apps, perms).unwrap();
+        let root = std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "0");
+        // Running as root writes anywhere: only assert when the mode held.
+        if !root {
+            assert!(!DesktopInstall::new(&route, &exe).can_update);
         }
     }
 

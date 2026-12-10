@@ -22,7 +22,9 @@
 //!
 //! The lookup is [`kimun_notes::update::detect_terminal_app`]: the install
 //! marker's directory, then `PATH`, then `kimun --version` with a two-second
-//! limit. It also reads how the desktop app is installed. It starts a
+//! limit. It also reads how the desktop app is installed: its install route
+//! (`kimun_notes::update::InstallRoute`) decides whether it can own a
+//! terminal app, the same answer that its own update installs by. It starts a
 //! process, so it runs on tokio's blocking pool with the action rule, never
 //! on the UI thread. The install ([`TerminalAppInstaller`]) downloads and
 //! writes files, so it runs there too. The launch check and the row each
@@ -90,34 +92,8 @@ impl TerminalAppLookup for SystemLookup {
     fn find(&self) -> (TerminalApp, DesktopInstall) {
         (
             kimun_notes::update::detect_terminal_app(&self.config_dir),
-            desktop_install(&self.config_dir),
+            DesktopInstall::running(&self.config_dir),
         )
-    }
-}
-
-/// How the running desktop app is installed: whether it can replace itself
-/// (a bundle in a writable folder on macOS, a `script`, `direct` or
-/// `desktop` install elsewhere), and its resolved folder.
-#[cfg(not(test))]
-fn desktop_install(config_dir: &std::path::Path) -> DesktopInstall {
-    let exe_dir = std::env::current_exe()
-        .ok()
-        .and_then(|exe| kimun_core::SystemPath::canonical(exe).ok())
-        .and_then(|exe| exe.parent())
-        .map(kimun_core::SystemPath::into_path_buf);
-    #[cfg(target_os = "macos")]
-    let can_update = {
-        let _ = config_dir;
-        crate::bundle::system::detect().is_some()
-    };
-    // The same rule as the desktop app's own update: an owned terminal app
-    // is one that update refreshes. A raw macOS desktop app owns none.
-    #[cfg(not(target_os = "macos"))]
-    let can_update = rules::updates_from_package(kimun_notes::update::detect(config_dir));
-    DesktopInstall {
-        can_update,
-        exe_dir,
-        host: kimun_core::system::HOST,
     }
 }
 
