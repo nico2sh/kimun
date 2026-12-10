@@ -67,3 +67,31 @@ The plan `design/plans/2026-12-09-view-stamps-plan.md` closes with three known l
 5. Out of scope: the fix of the three parser limits, the removal of `widen_to_safe`, and every part of the display listed in decision 3.
 6. ADR 0041, ADR 0076, ADR 0077 and ADR 0078 still hold. The parse change feeds the candidates of the row-look store.
 7. If a visible change makes the editor faster, easier to use or more correct, it is allowed. No other visible change is allowed. Each one is named in an amendment to this ADR, covered by a test, and reported at its commit point. None is named yet.
+
+## Amendment, 2026-12-10: a partial parse resolves references against the note's definitions
+
+The user decided this on 2026-12-10. It fixes one of the parser limits that consequence 5 left out of scope. The follow-up section of `design/plans/2026-12-09-note-parse-plan.md` describes the limit.
+
+### Context
+
+A partial parse reads only the rows of its window. A link reference definition outside the window does not exist for it. So a keystroke on the row of a reference, or on another row of its paragraph, can draw the reference as plain text. The reverse also happens. An edit of a definition does the same to references far from it. The wrong look stays until the next full parse, which comes with the next change in the row count, such as Enter. No text is lost. The limit with a repeated footnote label has the same root: the partial parse does not see a `[^label]:` definition outside its window.
+
+### Decision
+
+1. `NoteParse` keeps the set of definition labels of the whole note. A partial parse resolves the references in its window against that set, through the broken-link callback of pulldown-cmark. So a reference draws as it does in a full parse.
+2. An edit that adds, removes or renames a definition label falls back to a full parse. The parse finds such an edit when the definitions of its window differ from the note's definitions on the same rows. pulldown-cmark keeps only the first definition of a label. So a window that defines a label a second time also falls back to a full parse.
+3. The fix also closes the limit with a repeated footnote label. The parser options do not turn on footnotes, so `[^1]:` is a plain link reference definition for pulldown-cmark, and it takes the same path. The test `a_repeated_footnote_label_parses_as_a_full_parse_does` exists in `note_parse/tests.rs` and in `display/fuzz_tests.rs`, and both lost their `#[ignore]` mark. The 11 fuzz seeds of this limit left the skip list. The limit with the lazy depth has a different cause and stays out of scope. Its seed 414 stays on the skip list.
+
+### Considered options
+
+- The reviewer's guard: a full parse whenever the note has a definition and the window holds a `[`. Rejected. In a long note with reference links, most keystrokes then fall back to a full parse.
+
+### Consequences
+
+- A new bench, `reference_link_insert_5000_lines` in `tui/benches/editor_parse.rs`, types in a long note with reference links. The test `typing_among_many_reference_links_splices` guards the same speed: a keystroke in such a note stays a partial parse. The gates of consequence 4 still hold.
+- This is a visible change under consequence 7, because it makes the editor more correct. A reference now keeps the look of a full parse while the user types near it or edits its definition.
+- The tests that cover the fix:
+  - In `tui/src/logic/editor/note_parse/tests.rs`: `typing_on_a_reference_row_resolves_it_against_a_far_definition`, `typing_on_the_next_row_of_a_reference_paragraph_resolves_it_against_a_far_definition`, `a_definition_added_far_from_its_reference_parses_as_a_full_parse_does`, `a_definition_removed_far_from_its_reference_parses_as_a_full_parse_does` and `a_definition_renamed_far_from_its_reference_parses_as_a_full_parse_does`.
+  - In `tui/src/logic/editor/display.rs`, module `parse_change_tests`: `typing_on_a_reference_with_a_far_definition_matches_a_fresh_view`.
+  - These tests lost their `#[ignore]` mark: `a_link_reference_definition_changes_a_far_row_as_a_full_parse_does` in `note_parse/tests.rs`, and both copies of `a_repeated_footnote_label_parses_as_a_full_parse_does` (decision 3).
+- One known gap stays, and it is not fixed. The parse matches labels in lowercase, but pulldown-cmark uses full Unicode case folding. So a reference `[STRASSE]` with the definition `[straße]: url` outside the window draws as plain text until the next full parse. That was also the behavior before the fix. The case is rare, and no text is lost. Whether to fix it is the user's decision.
