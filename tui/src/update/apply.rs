@@ -12,7 +12,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use super::UpdateError;
-use super::assets::{CHECKSUMS_ASSET, MAX_DOWNLOAD_BYTES, checksum_for, hex_sha256};
+use super::assets::{AssetSource, CHECKSUMS_ASSET, MAX_DOWNLOAD_BYTES, checksum_for, hex_sha256};
 use super::channel::{InstallChannel, MarkerInfo, read_marker};
 use super::package::Package;
 use super::platform::{self, Product};
@@ -58,7 +58,17 @@ pub fn apply_package(
     desktop_exe: &Path,
     config_dir: &Path,
 ) -> Result<(), UpdateError> {
-    let package = super::download_package(version)?;
+    apply_package_with(&super::assets(), version, desktop_exe, config_dir)
+}
+
+/// [`apply_package`], with the release files from `source`.
+pub(crate) fn apply_package_with(
+    source: &dyn AssetSource,
+    version: &str,
+    desktop_exe: &Path,
+    config_dir: &Path,
+) -> Result<(), UpdateError> {
+    let package = super::download_package(source, version)?;
     // Replace the real file, not a link to it.
     let exe = kimun_core::SystemPath::canonical(desktop_exe)
         .map(kimun_core::SystemPath::into_path_buf)
@@ -256,5 +266,80 @@ mod tests {
             package_entries(&package(false), &gui, Some(&desktop)),
             only_desktop(&gui)
         );
+    }
+
+    // ---- The package update (`apply_package_with`) --------------------------
+
+    use crate::update::assets::FolderAssets;
+    use crate::update::package::testing::package_release;
+
+    /// `tmp/release` with the package of 1.2.3, `tmp/bin` with the old apps,
+    /// and a `desktop` marker in `tmp/config` that names `tmp/bin`.
+    fn package_update(bad_sum: bool) -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        package_release(
+            &tmp.path().join("release"),
+            "1.2.3",
+            b"gui-2",
+            b"tui-2",
+            bad_sum,
+        );
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let gui = bin.join(exe("kimun-gui"));
+        let tui = bin.join(exe("kimun"));
+        std::fs::write(&gui, b"gui-1").unwrap();
+        std::fs::write(&tui, b"tui-1").unwrap();
+        let config = tmp.path().join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        crate::update::channel::write_desktop_marker(&config, &bin, "1.2.2").unwrap();
+        (tmp, gui, tui, config)
+    }
+
+    fn source(tmp: &tempfile::TempDir) -> FolderAssets {
+        FolderAssets {
+            dir: tmp.path().join("release"),
+        }
+    }
+
+    #[test]
+    fn a_package_update_replaces_the_desktop_app_and_the_owned_terminal_app() {
+        let (tmp, gui, tui, config) = package_update(false);
+        apply_package_with(&source(&tmp), "1.2.3", &gui, &config).unwrap();
+        assert_eq!(std::fs::read(&gui).unwrap(), b"gui-2");
+        assert_eq!(std::fs::read(&tui).unwrap(), b"tui-2");
+    }
+
+    #[test]
+    fn a_package_with_a_bad_checksum_changes_nothing() {
+        let (tmp, gui, tui, config) = package_update(true);
+        let err = apply_package_with(&source(&tmp), "1.2.3", &gui, &config).unwrap_err();
+        assert!(matches!(err, UpdateError::ChecksumMismatch { .. }), "{err}");
+        assert_eq!(std::fs::read(&gui).unwrap(), b"gui-1");
+        assert_eq!(std::fs::read(&tui).unwrap(), b"tui-1");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_package_update_that_cannot_write_keeps_both_old_files() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let (tmp, gui, tui, config) = package_update(false);
+        let bin = gui.parent().unwrap().to_path_buf();
+        let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+        perms.set_mode(0o555);
+        std::fs::set_permissions(&bin, perms.clone()).unwrap();
+        let result = apply_package_with(&source(&tmp), "1.2.3", &gui, &config);
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&bin, perms).unwrap();
+        let root = std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "0");
+        // Running as root writes anywhere: only assert when the mode held.
+        if !root {
+            assert!(result.is_err());
+            assert_eq!(std::fs::read(&gui).unwrap(), b"gui-1");
+            assert_eq!(std::fs::read(&tui).unwrap(), b"tui-1");
+        }
     }
 }

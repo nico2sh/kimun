@@ -13,7 +13,7 @@ use std::io::Read;
 use std::path::{Component, Path};
 
 use super::UpdateError;
-use super::assets::{MAX_DOWNLOAD_BYTES, verified_asset};
+use super::assets::{AssetSource, MAX_DOWNLOAD_BYTES, verified_asset};
 use super::platform::{self, Product};
 
 /// The two binaries of a desktop package.
@@ -32,12 +32,15 @@ pub(crate) struct Package {
 /// not only the latest one. A `version` that is not a plain `X.Y.Z` is
 /// [`UpdateError::NoRelease`], before anything is downloaded: it could change
 /// the address of both files, and the checksum would then prove nothing.
-pub(crate) fn download_package(version: &str) -> Result<Package, UpdateError> {
+pub(crate) fn download_package(
+    source: &dyn AssetSource,
+    version: &str,
+) -> Result<Package, UpdateError> {
     if super::parse_version(version).is_none() {
         return Err(UpdateError::NoRelease);
     }
     let name = platform::package_asset_name(version).ok_or(UpdateError::UnsupportedPlatform)?;
-    let bytes = verified_asset(&super::assets(), version, &name)?;
+    let bytes = verified_asset(source, version, &name)?;
     read_package(&bytes)
 }
 
@@ -145,13 +148,13 @@ fn for_each_root_file(
     Ok(())
 }
 
+/// Test helpers that other modules' tests share: a package archive in the
+/// release's format.
 #[cfg(test)]
-mod tests {
-    use super::*;
-
+pub(crate) mod testing {
     /// An archive in the release's format with `entries` (path, bytes).
     #[cfg(not(windows))]
-    fn archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    pub(crate) fn archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
         use flate2::Compression;
         use flate2::write::GzEncoder;
         let mut builder = tar::Builder::new(GzEncoder::new(Vec::new(), Compression::fast()));
@@ -166,7 +169,7 @@ mod tests {
     }
 
     #[cfg(windows)]
-    fn archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    pub(crate) fn archive(entries: &[(&str, &[u8])]) -> Vec<u8> {
         use std::io::Write as _;
         let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
         let options = zip::write::SimpleFileOptions::default()
@@ -179,7 +182,7 @@ mod tests {
     }
 
     /// The release's names: `./` first on Unix, as `tar -C dir .` writes them.
-    fn root(name: &str) -> String {
+    pub(crate) fn root(name: &str) -> String {
         let name = kimun_core::system::exe_name_for(kimun_core::system::HOST, name);
         if cfg!(windows) {
             name
@@ -187,6 +190,34 @@ mod tests {
             format!("./{name}")
         }
     }
+
+    /// A release folder with the desktop package of `version` holding
+    /// `kimun-gui` and `kimun` with these bytes, and its checksums file.
+    /// With `bad_sum`, the checksums line is for other bytes.
+    pub(crate) fn package_release(
+        dir: &std::path::Path,
+        version: &str,
+        gui: &[u8],
+        tui: &[u8],
+        bad_sum: bool,
+    ) {
+        let name = super::platform::package_asset_name(version).unwrap();
+        let bytes = archive(&[(&root("kimun-gui"), gui), (&root("kimun"), tui)]);
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(&name), &bytes).unwrap();
+        let summed: &[u8] = if bad_sum { b"other" } else { &bytes };
+        std::fs::write(
+            dir.join(crate::update::assets::CHECKSUMS_ASSET),
+            crate::update::assets::testing::checksums_line(&name, summed),
+        )
+        .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::{archive, root};
+    use super::*;
 
     #[test]
     fn a_package_gives_both_binaries() {
@@ -228,8 +259,10 @@ mod tests {
         // Each of these would change the download address. None reaches the
         // network: the check comes first.
         for version in ["1.2.3/../../evil", "1.2.3?x=1", "1.2.3#x", "", "latest"] {
-            let err = download_package(version).map(|_| ()).unwrap_err();
+            let src = crate::update::assets::testing::Recorded::default();
+            let err = download_package(&src, version).map(|_| ()).unwrap_err();
             assert!(matches!(err, UpdateError::NoRelease), "{version:?}: {err}");
+            assert!(src.asked().is_empty(), "{version:?}");
         }
     }
 

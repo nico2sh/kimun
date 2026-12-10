@@ -218,6 +218,16 @@ pub fn terminal_source(
     desktop_version: &str,
     config_dir: &Path,
 ) -> Result<TerminalSource, String> {
+    terminal_source_with(&super::assets(), desktop_exe, desktop_version, config_dir)
+}
+
+/// [`terminal_source`], with the release files from `source`.
+pub(crate) fn terminal_source_with(
+    source: &dyn super::assets::AssetSource,
+    desktop_exe: &Path,
+    desktop_version: &str,
+    config_dir: &Path,
+) -> Result<TerminalSource, String> {
     if cfg!(target_os = "macos") {
         let home = system::home().map_err(|e| e.to_string())?;
         return bundle_source(desktop_exe, config_dir, home.as_path());
@@ -227,7 +237,7 @@ pub fn terminal_source(
         .parent()
         .ok_or_else(|| format!("{} has no folder", exe.as_path().display()))?
         .into_path_buf();
-    let bytes = super::download_package(desktop_version)
+    let bytes = super::download_package(source, desktop_version)
         .map_err(|e| e.to_string())?
         .terminal
         .ok_or("this release has no terminal app in the desktop package")?;
@@ -545,5 +555,28 @@ mod tests {
         assert!(!install.join(kimun()).exists());
         assert!(!config.join("install.toml").exists());
         assert_eq!(fs::read_dir(&install).unwrap().count(), 0);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn the_owned_terminal_app_comes_from_the_package_of_this_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let release = tmp.path().join("release");
+        crate::update::package::testing::package_release(
+            &release, "1.2.3", b"gui-2", b"tui-2", false,
+        );
+        let bin = tmp.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let gui = bin.join(crate::update::Product::Desktop.exe_name());
+        fs::write(&gui, b"gui-1").unwrap();
+        let src = crate::update::assets::FolderAssets { dir: release };
+        let got = terminal_source_with(&src, &gui, "1.2.3", tmp.path()).unwrap();
+        assert_eq!(
+            got,
+            TerminalSource::Bytes {
+                bytes: b"tui-2".to_vec(),
+                install_dir: SystemPath::canonical(&bin).unwrap().into_path_buf(),
+            }
+        );
     }
 }
