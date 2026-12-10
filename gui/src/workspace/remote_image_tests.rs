@@ -191,7 +191,7 @@ fn lines_of(s: &Started, row: usize, cx: &TestAppContext) -> usize {
             .editor
             .session()
             .display
-            .layout
+            .layout()
             .visual_lines()
             .iter()
             .filter(|l| l.logical_row == row)
@@ -362,7 +362,7 @@ fn a_placeholder_reserves_two_lines_and_the_text_below_does_not_move_until_the_l
     assert_eq!(lines_of(&s, 1, cx), 2, "the placeholder takes two lines");
     let view = editor(&s, cx);
     let after = |cx: &TestAppContext| {
-        cx.read(|cx| view.read(cx).editor.session().display.layout.row_start(2))
+        cx.read(|cx| view.read(cx).editor.session().display.layout().row_start(2))
     };
     let before = after(cx);
     for _ in 0..3 {

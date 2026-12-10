@@ -80,6 +80,9 @@ pub(crate) const LINE_HEIGHT: f32 = 1.5;
 const CARET_WIDTH: f32 = 2.0;
 const QUOTE_BAR_WIDTH: f32 = 2.0;
 const RULE_THICKNESS: f32 = 1.0;
+/// A table grid's vertical line: thinner than the quote bar, so the grid
+/// stays light.
+const TABLE_LINE_WIDTH: f32 = 1.0;
 const DECORATION_THICKNESS: f32 = 1.0;
 
 /// Synthetic bold's second copy is offset by this fraction of the font size
@@ -751,14 +754,41 @@ impl Element for EditorElement {
                     fills.push((snap(cell_bounds(f.col, r, f.cells), scale), f.color));
                 }
                 let row_top = origin.y + px(cells.y_of(r));
+                // The top of a horizontal stroke at mid row: rules and grid
+                // lines alike.
+                let mid_y = row_top + line_height / 2.0 - px(RULE_THICKNESS / 2.0);
                 for rule in &paint.rules {
                     let at = cell_bounds(rule.col, r, rule.cells);
-                    let mid = row_top + line_height / 2.0 - px(RULE_THICKNESS / 2.0);
                     let b = Bounds::new(
-                        point(at.origin.x, mid),
+                        point(at.origin.x, mid_y),
                         size(at.size.width, px(RULE_THICKNESS)),
                     );
                     strokes.push((snap(b, scale), rule.color));
+                }
+                // A table grid: a vertical stroke through the cell's middle,
+                // the full row tall, and a horizontal one at mid row over the
+                // halves the joint reaches.
+                for joint in &paint.table_lines {
+                    let left = origin.x + px(cells.x_of(joint.col));
+                    let mid_x = left + px(cells.width() / 2.0);
+                    if joint.vertical {
+                        let b = Bounds::new(
+                            point(mid_x - px(TABLE_LINE_WIDTH / 2.0), row_top),
+                            size(px(TABLE_LINE_WIDTH), line_height),
+                        );
+                        strokes.push((snap(b, scale), joint.color));
+                    }
+                    if joint.left || joint.right {
+                        let from = if joint.left { left } else { mid_x };
+                        let to = if joint.right {
+                            left + px(cells.width())
+                        } else {
+                            mid_x
+                        };
+                        let b =
+                            Bounds::new(point(from, mid_y), size(to - from, px(RULE_THICKNESS)));
+                        strokes.push((snap(b, scale), joint.color));
+                    }
                 }
                 for bar in &paint.bars {
                     let x = origin.x
@@ -1278,15 +1308,24 @@ impl Element for EditorElement {
             let view = self.view.clone();
             let hitbox = prepaint.hitbox.clone();
             move |event: &ScrollEvent, phase, window, cx| {
-                // A read-only editor (a facet view's chunk) is sized to its
-                // text: the wheel scrolls the column it sits in.
-                if phase.bubble() && hitbox.should_handle_scroll(window) && !view.read(cx).read_only
-                {
-                    view.update(cx, |v, cx| {
-                        v.scroll_wheel(event, origin, &cells, window, cx)
-                    });
-                    cx.stop_propagation();
+                if !phase.bubble() || !hitbox.should_handle_scroll(window) {
+                    return;
                 }
+                // A read-only editor (a facet view's chunk) is sized to its
+                // text: the wheel scrolls the column it sits in. Only a
+                // sideways scroll over a wide table grid is its own.
+                if view.read(cx).read_only {
+                    if view.update(cx, |v, cx| {
+                        v.scroll_table_sideways(event, origin, &cells, window, cx)
+                    }) {
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
+                view.update(cx, |v, cx| {
+                    v.scroll_wheel(event, origin, &cells, window, cx)
+                });
+                cx.stop_propagation();
             }
         });
         // After the pane's own listeners: a press bubbles to the last one

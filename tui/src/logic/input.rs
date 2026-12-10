@@ -93,7 +93,18 @@ pub enum PointerKind {
     Up(Button),
     ScrollUp,
     ScrollDown,
+    /// A sideways wheel step to the left.
+    ScrollLeft,
+    /// A sideways wheel step to the right.
+    ScrollRight,
     Moved,
+}
+
+impl PointerKind {
+    /// A sideways wheel step, left or right.
+    pub fn is_sideways(self) -> bool {
+        matches!(self, PointerKind::ScrollLeft | PointerKind::ScrollRight)
+    }
 }
 
 /// A pointer event, in cells relative to the area the widget draws in.

@@ -26,6 +26,9 @@ pub enum LineConstructKind {
     SetextUnderline,
     HtmlBlock,
     Heading,
+    /// A row of a table at the top level of the note. A table row inside a
+    /// list item or a blockquote keeps the kind of its container.
+    Table,
 }
 
 /// Result of widening a damaged range to safe construct boundaries.
@@ -65,7 +68,7 @@ pub(super) const CURSOR_HINT_WINDOW: usize = 4;
 /// `ParsedLine`.
 ///
 /// Callers performing an edit that does not satisfy this must not call it:
-/// `EditorDisplay::note_bulk_edit` forces the slow path
+/// `NoteParse::note_bulk_edit` forces the slow path
 /// for the next update, and every bulk-edit site is expected to use it.
 ///
 /// This used to say distant simultaneous edits "can only happen via
@@ -207,9 +210,9 @@ fn widen_down(kinds: &[LineConstructKind], damaged_end: usize) -> usize {
 /// `FullRebuild` if the expanded range trips either cap (same
 /// semantics as `widen_to_safe`).
 ///
-/// This replaces the heuristic `widen_to_safe`-plus-structural-marker
-/// guard tower. The latter is kept available as a behavioural
-/// comparison source for one release cycle before being deleted.
+/// This is the strict tier of the incremental parse. `widen_to_safe` is the
+/// fallback tier after it. Its removal is a later decision, made with the
+/// widener metrics (ADR 0079, decision 4).
 pub fn expand_to_reset_boundary(
     boundaries: &[usize],
     lines_len: usize,
@@ -259,9 +262,9 @@ pub fn expand_to_reset_boundary(
 /// Returns `Widened(range)` when the widened range fits under the cap,
 /// or `FullRebuild` when the cap is exceeded or the buffer is empty.
 ///
-/// Kept available for one release cycle as a behavioural comparison
-/// source against `expand_to_reset_boundary`. New call sites should use
-/// `expand_to_reset_boundary` instead.
+/// This is the fallback tier of the incremental parse, after the strict
+/// tier `expand_to_reset_boundary`. Its removal is a later decision, made
+/// with the widener metrics (ADR 0079, decision 4).
 pub fn widen_to_safe(kinds: &[LineConstructKind], damaged: Range<usize>) -> WidenResult {
     if kinds.is_empty() {
         return WidenResult::FullRebuild;
@@ -353,6 +356,35 @@ pub fn code_block_ranges_from_kinds(kinds: &[LineConstructKind]) -> Vec<Range<us
     ranges
 }
 
+/// The row range of each top-level table: each run of `Table` rows, split
+/// before every header row, because two tables can touch.
+pub fn table_ranges_from_kinds(
+    kinds: &[LineConstructKind],
+    lines: &[crate::logic::editor::markdown::ParsedLine],
+) -> Vec<Range<usize>> {
+    use crate::logic::editor::markdown::table::TableRowRole;
+    let mut ranges: Vec<Range<usize>> = Vec::new();
+    let mut open: Option<usize> = None;
+    for (row, kind) in kinds.iter().enumerate() {
+        let header = lines
+            .get(row)
+            .and_then(|l| l.table_row())
+            .is_some_and(|t| t.role == TableRowRole::Header);
+        if (*kind != LineConstructKind::Table || header)
+            && let Some(start) = open.take()
+        {
+            ranges.push(start..row);
+        }
+        if *kind == LineConstructKind::Table && open.is_none() {
+            open = Some(row);
+        }
+    }
+    if let Some(start) = open {
+        ranges.push(start..kinds.len());
+    }
+    ranges
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -361,6 +393,33 @@ mod tests {
     fn kinds_of(lines: &[&str]) -> Vec<LineConstructKind> {
         let owned: Vec<String> = lines.iter().map(|s| s.to_string()).collect();
         ParsedBuffer::parse_lines(&owned).kinds
+    }
+
+    #[test]
+    fn table_ranges_split_at_each_header() {
+        let owned: Vec<String> = ["| a |", "|---|", "", "| b |", "|---|", "| c |"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let mut buf = ParsedBuffer::parse_lines(&owned);
+        assert_eq!(
+            table_ranges_from_kinds(&buf.kinds, &buf.lines),
+            vec![0..2, 3..6]
+        );
+        // Two tables that touch still give two ranges.
+        buf.kinds.remove(2);
+        buf.lines.remove(2);
+        assert_eq!(
+            table_ranges_from_kinds(&buf.kinds, &buf.lines),
+            vec![0..2, 2..5]
+        );
+        // A nested table is no range.
+        let nested: Vec<String> = ["> | a |", "> |---|"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let buf = ParsedBuffer::parse_lines(&nested);
+        assert!(table_ranges_from_kinds(&buf.kinds, &buf.lines).is_empty());
     }
 
     #[test]
@@ -467,7 +526,7 @@ mod tests {
     /// buffer edited in two distant places, with the cursor on one of them, is
     /// reported as a one-row change. Callers that can produce this shape — a
     /// **replace all**, a whole-buffer `set_text`, a grouped undo of either — must
-    /// call `EditorDisplay::note_bulk_edit` instead of relying on this.
+    /// call `NoteParse::note_bulk_edit` instead of relying on this.
     #[test]
     fn the_cursor_hint_under_reports_a_two_place_edit() {
         let old: Vec<String> = ["todo", "a", "b", "c", "d", "e", "todo"]
@@ -847,9 +906,10 @@ mod tests {
     }
 
     #[test]
-    fn investigate_list_fence_indented_code_interaction() {
-        // Initial: row 7 "    a" is after "- a" (row 1) with 5 blank lines in between.
-        // After editing row 9 (blank → space inside fence), fresh parse changes row 7.
+    fn a_space_in_a_blank_fence_row_changes_no_kind() {
+        // Row 7 "    a" sits after "- a" (row 1) with 5 blank rows in between,
+        // right above a fence. A space typed into row 9, a blank row inside the
+        // fence, changes no kind of any row.
         let initial: Vec<String> = vec![
             "".to_string(),      // 0: Blank
             "- a".to_string(),   // 1: ListMarker
@@ -876,21 +936,40 @@ mod tests {
             "".to_string(),      // 22: FenceContent (last row → FenceMarker?)
         ];
         let initial_pb = ParsedBuffer::parse_lines(&initial);
-        eprintln!("initial kinds: {:?}", initial_pb.kinds);
-
         let mut edited = initial.clone();
         edited[9].push(' ');
         let edited_pb = ParsedBuffer::parse_lines(&edited);
-        eprintln!("edited  kinds: {:?}", edited_pb.kinds);
+        assert_eq!(initial_pb.kinds, edited_pb.kinds);
+    }
 
-        // Compare just the first 10 rows to see where divergence starts
-        for i in 0..23 {
-            if initial_pb.kinds[i] != edited_pb.kinds[i] {
-                eprintln!(
-                    "Row {} differs: initial={:?}, edited={:?}",
-                    i, initial_pb.kinds[i], edited_pb.kinds[i]
-                );
-            }
-        }
+    #[test]
+    fn code_block_detection_cursor_inside() {
+        let lines = vec![
+            "text".to_string(),
+            "```rust".to_string(),
+            "let x = 1;".to_string(),
+            "```".to_string(),
+            "more".to_string(),
+        ];
+        let pb = ParsedBuffer::parse_lines(&lines);
+        let ranges = fence_ranges_from_kinds(&pb.kinds);
+        let block = ranges.iter().find(|r| r.contains(&2)).cloned();
+        assert!(block.is_some());
+        let r = block.unwrap();
+        assert_eq!(r.start, 1);
+        assert_eq!(r.end, 4);
+    }
+
+    #[test]
+    fn code_block_detection_cursor_outside() {
+        let lines = vec![
+            "text".to_string(),
+            "```".to_string(),
+            "code".to_string(),
+            "```".to_string(),
+        ];
+        let pb = ParsedBuffer::parse_lines(&lines);
+        let ranges = fence_ranges_from_kinds(&pb.kinds);
+        assert!(ranges.iter().find(|r| r.contains(&0)).is_none());
     }
 }

@@ -48,6 +48,10 @@ pub struct RowHints<'a> {
     /// frontend can paint something (an inline image) over them. Zero for
     /// every caller that does not ask for room. A hidden row reserves nothing.
     pub reserve: usize,
+    /// The row lays out as one visual line, whatever its width: a table
+    /// grid row, which the renderer cuts at the pane edge. Its reserve pads
+    /// still follow it. `hidden` wins over it.
+    pub no_wrap: bool,
 }
 
 /// One drawn line: a slice of a logical row that fits the width.
@@ -544,6 +548,17 @@ fn wrap_text(
     let total_chars = chars;
     let total_bytes = source.len();
 
+    if hint.no_wrap {
+        out.push(VisualLine {
+            logical_row: row,
+            chars: 0..total_chars,
+            bytes: 0..total_bytes,
+            first: true,
+            pad: false,
+        });
+        return;
+    }
+
     if scratch.is_empty() || width == 0 {
         out.push(VisualLine {
             logical_row: row,
@@ -742,6 +757,7 @@ mod tests {
             inset: 2,
             hidden: false,
             reserve: 0,
+            no_wrap: false,
         }];
         let layout = Layout::compute(&t, 9, Metrics::default(), &hints);
         assert_eq!(
@@ -764,6 +780,7 @@ mod tests {
             inset: 4,
             hidden: false,
             reserve: 0,
+            no_wrap: false,
         }];
         let layout = Layout::compute(&t, 4, Metrics::default(), &hints);
         assert_eq!(
@@ -786,6 +803,7 @@ mod tests {
             inset: 0,
             hidden: false,
             reserve: 0,
+            no_wrap: false,
         }];
         let layout = Layout::compute(&t, 7, Metrics::default(), &hints);
         assert_eq!(layout.visual_line_count(), 1);
@@ -851,6 +869,7 @@ mod tests {
             inset: 2,
             hidden: false,
             reserve: 0,
+            no_wrap: false,
         }];
         let layout = Layout::compute(&t, 10, Metrics::default(), &hints);
         assert_eq!(
@@ -868,6 +887,7 @@ mod tests {
             inset: 0,
             hidden: false,
             reserve: 0,
+            no_wrap: false,
         }];
         let layout = Layout::compute(&t, 40, Metrics::default(), &hints);
         assert_eq!(
@@ -918,6 +938,7 @@ mod tests {
             inset: 3,
             hidden: false,
             reserve: 0,
+            no_wrap: false,
         }];
         let layout = Layout::compute(&t, 10, Metrics::default(), &hints);
         let landed = layout
@@ -1260,6 +1281,51 @@ mod tests {
                 prop_assert_eq!(seen_rows, t.line_count(), "every row is drawn");
             }
         }
+    }
+
+    // -- no-wrap rows -------------------------------------------------------
+
+    /// A 29-char row with the no-wrap hint over a row that wraps.
+    fn no_wrap_case() -> (Text, Vec<RowHints<'static>>) {
+        let t = text("aaaa bbbb cccc dddd eeee ffff\naaaa bbbb cccc");
+        let hints = vec![
+            RowHints {
+                no_wrap: true,
+                reserve: 1,
+                ..RowHints::default()
+            },
+            RowHints::default(),
+        ];
+        (t, hints)
+    }
+
+    #[test]
+    fn a_no_wrap_row_is_one_visual_line() {
+        let (t, hints) = no_wrap_case();
+        let layout = Layout::compute(&t, 10, Metrics::default(), &hints);
+        let lines = layout.visual_lines();
+        assert_eq!(lines[0].chars, 0..29);
+        assert!(lines[0].first && !lines[0].pad);
+        // Its reserve pad still follows it, and the next row still wraps.
+        assert!(lines[1].pad && lines[1].logical_row == 0);
+        assert_eq!(drawn(&t, &layout)[2..], ["aaaa bbbb", "cccc"]);
+        // A hidden row stays hidden.
+        let hidden = [RowHints {
+            hidden: true,
+            no_wrap: true,
+            ..RowHints::default()
+        }];
+        let layout = Layout::compute(&text("aaaa bbbb cccc"), 10, Metrics::default(), &hidden);
+        assert_eq!(layout.visual_line_count(), 0);
+    }
+
+    #[test]
+    fn relayout_keeps_a_no_wrap_row_whole() {
+        let (t, hints) = no_wrap_case();
+        let mut layout = Layout::compute(&t, 10, Metrics::default(), &[]);
+        layout.relayout_rows(&t, &hints, 0..1, 0);
+        let fresh = Layout::compute(&t, 10, Metrics::default(), &hints);
+        assert_eq!(layout.visual_lines(), fresh.visual_lines());
     }
 
     // -- hidden rows --------------------------------------------------------

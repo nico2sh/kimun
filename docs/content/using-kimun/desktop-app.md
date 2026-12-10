@@ -131,6 +131,16 @@ Right-click a marker to open the link menu with Peek footnote, Go to definition,
 
 In a [facet view](@/using-kimun/facet-view.md), one click on a marker opens the peek. A marker shows the number that it has in the whole note. The peek shows the definition from the whole note, also when the picks hide it. Go to definition opens the note at the definition. A click on a definition label, or Go to marker in its link menu, opens the note at the first marker with that label. A facet view has no cursor. So in a facet view, these close the peek: `Esc`, a click outside the peek, a scroll of the view, and a change of the picks. `Page Up` and `Page Down` scroll the peek. Any other key closes the peek and then acts in the facet view.
 
+### Tables
+
+If the cursor is outside a table, the editor draws the table as a grid. The columns line up, and thin lines separate the cells. The header row is bold. If the cursor is in any row of the table, the whole table shows its text as you typed it, so you can edit it. The pipes stay muted and the header stays bold.
+
+A click in a grid moves the cursor there. The table shows its text when you release the mouse button. A table inside a list item or a blockquote never draws as a grid. It always shows its text. A table of more than 256 rows is slower to edit: each key reparses the whole note. In a long note, a key in such a table can draw one frame without Markdown styling.
+
+A table that is wider than the editor scrolls sideways. A `›` at the right edge or a `‹` at the left edge marks a cut side. An edit to the note, or closing it, scrolls each table back to its first column. To scroll a wide table, point at it and swipe sideways, or hold `Shift` and use the wheel.
+
+In a [facet view](@/using-kimun/facet-view.md), a table row shows under the header of its table. A facet view has no cursor, so its tables always show as a grid. A sideways swipe over a wide table scrolls it, and so does `Shift` with the wheel. A swipe up or down scrolls the view.
+
 ### Images
 
 The desktop app shows an image inside the note. Put the image on a line of its own with `![alt](path)` or with `![[name]]`. The image shows below that line. The terminal app shows no images.

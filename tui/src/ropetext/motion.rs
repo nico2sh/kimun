@@ -1132,12 +1132,14 @@ mod tests {
                     inset: 2,
                     hidden: false,
                     reserve: 0,
+                    no_wrap: false,
                 },
                 RowHints {
                     visible: &[],
                     inset: 2,
                     hidden: false,
                     reserve: 0,
+                    no_wrap: false,
                 },
             ];
             let l = Layout::compute(&t, 10, Metrics::default(), &hints);

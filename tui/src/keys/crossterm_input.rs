@@ -75,11 +75,12 @@ pub fn field_key_input(event: &KeyEvent) -> Option<KeyInput> {
 
 /// Convert a crossterm mouse event to a [`PointerInput`] positioned relative to
 /// `origin` (the `(x, y)` of the widget's area; saturating, so an event left of
-/// or above it reads as 0). `None` for horizontal scrolling, which no widget
-/// uses. Unlike [`key_input`], META and HYPER do not make the event `None`: the
-/// mouse never looked at modifiers, so those bits are simply not copied into
-/// [`Mods`] (which has no field for them) and the click acts as it always did.
-pub fn pointer_input(event: &MouseEvent, origin: (u16, u16)) -> Option<PointerInput> {
+/// or above it reads as 0). Every mouse event converts, the sideways wheel
+/// included: the editor scrolls a table grid with it. Unlike [`key_input`],
+/// META and HYPER drop nothing: the mouse never looked at modifiers, so those
+/// bits are simply not copied into [`Mods`] (which has no field for them) and
+/// the click acts as it always did.
+pub fn pointer_input(event: &MouseEvent, origin: (u16, u16)) -> PointerInput {
     let button = |b: MouseButton| match b {
         MouseButton::Left => Button::Left,
         MouseButton::Right => Button::Right,
@@ -91,11 +92,12 @@ pub fn pointer_input(event: &MouseEvent, origin: (u16, u16)) -> Option<PointerIn
         MouseEventKind::Drag(b) => PointerKind::Drag(button(b)),
         MouseEventKind::ScrollUp => PointerKind::ScrollUp,
         MouseEventKind::ScrollDown => PointerKind::ScrollDown,
+        MouseEventKind::ScrollLeft => PointerKind::ScrollLeft,
+        MouseEventKind::ScrollRight => PointerKind::ScrollRight,
         MouseEventKind::Moved => PointerKind::Moved,
-        MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight => return None,
     };
     let m = event.modifiers;
-    Some(PointerInput {
+    PointerInput {
         kind,
         col: event.column.saturating_sub(origin.0),
         row: event.row.saturating_sub(origin.1),
@@ -105,7 +107,7 @@ pub fn pointer_input(event: &MouseEvent, origin: (u16, u16)) -> Option<PointerIn
             shift: m.contains(KeyModifiers::SHIFT),
             sup: m.contains(KeyModifiers::SUPER),
         },
-    })
+    }
 }
 
 #[cfg(test)]
@@ -232,14 +234,14 @@ mod tests {
             7,
             KeyModifiers::NONE,
         );
-        let p = pointer_input(&e, (10, 5)).unwrap();
+        let p = pointer_input(&e, (10, 5));
         assert_eq!((p.col, p.row), (2, 2));
     }
 
     #[test]
     fn pointer_position_saturates_instead_of_underflowing() {
         let e = mev(MouseEventKind::Moved, 3, 3, KeyModifiers::NONE);
-        let p = pointer_input(&e, (10, 5)).unwrap();
+        let p = pointer_input(&e, (10, 5));
         assert_eq!((p.col, p.row), (0, 0));
     }
 
@@ -250,33 +252,22 @@ mod tests {
             (MouseButton::Right, Button::Right),
             (MouseButton::Middle, Button::Middle),
         ] {
-            let k = |kind| {
-                pointer_input(&mev(kind, 0, 0, KeyModifiers::NONE), (0, 0))
-                    .unwrap()
-                    .kind
-            };
+            let k = |kind| pointer_input(&mev(kind, 0, 0, KeyModifiers::NONE), (0, 0)).kind;
             assert_eq!(k(MouseEventKind::Down(cb)), PointerKind::Down(b));
             assert_eq!(k(MouseEventKind::Up(cb)), PointerKind::Up(b));
             assert_eq!(k(MouseEventKind::Drag(cb)), PointerKind::Drag(b));
         }
-        let k = |kind| {
-            pointer_input(&mev(kind, 0, 0, KeyModifiers::NONE), (0, 0))
-                .unwrap()
-                .kind
-        };
+        let k = |kind| pointer_input(&mev(kind, 0, 0, KeyModifiers::NONE), (0, 0)).kind;
         assert_eq!(k(MouseEventKind::ScrollUp), PointerKind::ScrollUp);
         assert_eq!(k(MouseEventKind::ScrollDown), PointerKind::ScrollDown);
         assert_eq!(k(MouseEventKind::Moved), PointerKind::Moved);
     }
 
     #[test]
-    fn horizontal_scroll_has_no_pointer_input() {
-        for kind in [MouseEventKind::ScrollLeft, MouseEventKind::ScrollRight] {
-            assert_eq!(
-                pointer_input(&mev(kind, 1, 1, KeyModifiers::NONE), (0, 0)),
-                None
-            );
-        }
+    fn sideways_wheel_events_become_pointer_kinds() {
+        let k = |kind| pointer_input(&mev(kind, 1, 1, KeyModifiers::NONE), (0, 0)).kind;
+        assert_eq!(k(MouseEventKind::ScrollLeft), PointerKind::ScrollLeft);
+        assert_eq!(k(MouseEventKind::ScrollRight), PointerKind::ScrollRight);
     }
 
     #[test]
@@ -287,7 +278,7 @@ mod tests {
             (KeyModifiers::META | KeyModifiers::CONTROL, Mods::CTRL),
         ] {
             let e = mev(MouseEventKind::Down(MouseButton::Left), 1, 1, m);
-            let p = pointer_input(&e, (0, 0)).unwrap();
+            let p = pointer_input(&e, (0, 0));
             assert_eq!(p.kind, PointerKind::Down(Button::Left));
             assert_eq!(p.mods, want);
         }
@@ -299,7 +290,7 @@ mod tests {
             KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT | KeyModifiers::SUPER;
         let e = mev(MouseEventKind::ScrollUp, 1, 1, m);
         assert_eq!(
-            pointer_input(&e, (0, 0)).unwrap().mods,
+            pointer_input(&e, (0, 0)).mods,
             Mods {
                 ctrl: true,
                 alt: true,
@@ -308,6 +299,6 @@ mod tests {
             }
         );
         let e = mev(MouseEventKind::ScrollUp, 1, 1, KeyModifiers::NONE);
-        assert_eq!(pointer_input(&e, (0, 0)).unwrap().mods, Mods::NONE);
+        assert_eq!(pointer_input(&e, (0, 0)).mods, Mods::NONE);
     }
 }

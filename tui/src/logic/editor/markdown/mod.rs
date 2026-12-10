@@ -8,11 +8,23 @@ pub(crate) mod detect;
 mod parsed_buffer;
 pub mod reveal;
 pub mod runs;
+mod stamps;
+pub mod style;
+pub(crate) mod table;
 pub(crate) use block_opener::opener_shape;
 pub use parsed_buffer::ParsedBuffer;
+pub(crate) use stamps::StampChange;
+#[cfg(test)]
+pub(crate) use stamps::{FootnoteNumber, StampedLine};
+pub use stamps::{RowFacts, ViewStamps};
 
-/// Shared parser options used by all pulldown-cmark call sites in this module.
-pub(crate) const PARSER_OPTIONS: Options = Options::ENABLE_STRIKETHROUGH;
+/// Parser options of the editor parse: strikethrough and GFM tables.
+pub(crate) const PARSER_OPTIONS: Options =
+    Options::ENABLE_STRIKETHROUGH.union(Options::ENABLE_TABLES);
+
+/// Parser options of an Ask answer. Answers keep their raw pipes, because
+/// their renderer draws no table grid.
+pub(crate) const ASK_PARSER_OPTIONS: Options = Options::ENABLE_STRIKETHROUGH;
 
 /// Visual columns per tab stop, for everything that draws a tab: the renderer's
 /// expansion, the **code box** sizing via [`raw_display_width`], and nvim's own
@@ -210,40 +222,13 @@ pub struct ParsedLine {
     /// prefix) and nested quotes report the correct depth. Set by
     /// `ParsedBuffer::parse`.
     blockquote_depth: Option<u8>,
-    /// The footnote numbers the display stamped on this line
-    /// ([`Self::set_footnote_numbers`]), sorted by `start_char`. A fresh
-    /// parse has none, so the stamp is never part of a parse comparison.
-    footnote_numbers: Vec<FootnoteNumber>,
     /// Each footnote span the parse tagged on this line, with whether it is
     /// a definition, in start order. It follows the footnote elements, so
     /// the parse comparison, which counts the elements, covers it.
     footnote_spans: Vec<(FootnoteSpan, bool)>,
-}
-
-/// What [`ParsedLine::set_footnote_numbers`] changed.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum StampChange {
-    /// The stamp is as it was.
-    None,
-    /// Only the drawn digits changed, such as `³` to `⁴`. The visible
-    /// cells, and so the mask and the wrap, are the same: the row only
-    /// draws again.
-    Glyphs,
-    /// The slots changed, such as `⁹` to `¹⁰`, or a stamp came or went.
-    /// The row's mask and wrap change.
-    Slots,
-}
-
-/// A footnote marker or definition label that draws as a number. The range
-/// is the element's. Each digit draws on one slot: a char of the range that
-/// is ASCII graphic, so the slot and the digit are both one cell wide.
-/// `glyphs` holds each slot and the char it draws, in position order. Every
-/// other char of the range is hidden.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct FootnoteNumber {
-    pub(crate) start_char: usize,
-    pub(crate) end_char: usize,
-    pub(crate) glyphs: Vec<(usize, char)>,
+    /// The table facts of this row, if it is a table row. Boxed, because
+    /// most rows are not.
+    table_row: Option<Box<table::TableRow>>,
 }
 
 impl ParsedLine {
@@ -335,125 +320,11 @@ impl ParsedLine {
         e.end_char
     }
 
-    /// Stamp the footnote numbers of `line`, this parsed line's text. Each
-    /// pair is a footnote element's start char and its number. The stamp
-    /// replaces the old one. A pair whose start is no footnote element, or
-    /// whose number has more digits than the element has slots, gives no
-    /// stamp: that element keeps its label look. Returns what changed.
-    pub(crate) fn set_footnote_numbers(
-        &mut self,
-        line: &str,
-        numbers: &[(usize, usize)],
-    ) -> StampChange {
-        let chars: Vec<char> = line.chars().collect();
-        let mut stamps: Vec<FootnoteNumber> = numbers
-            .iter()
-            .filter_map(|&(start, number)| self.footnote_stamp(&chars, start, number))
-            .collect();
-        stamps.sort_by_key(|stamp| stamp.start_char);
-        stamps.dedup_by_key(|stamp| stamp.start_char);
-        let slots = |stamps: &[FootnoteNumber]| -> Vec<(usize, usize, Vec<usize>)> {
-            stamps
-                .iter()
-                .map(|s| {
-                    let at = s.glyphs.iter().map(|(slot, _)| *slot).collect();
-                    (s.start_char, s.end_char, at)
-                })
-                .collect()
-        };
-        let change = if stamps == self.footnote_numbers {
-            StampChange::None
-        } else if slots(&stamps) == slots(&self.footnote_numbers) {
-            StampChange::Glyphs
-        } else {
-            StampChange::Slots
-        };
-        self.footnote_numbers = stamps;
-        change
-    }
-
-    /// The start of the stamped number whose slot is `pos`: a click on any
-    /// of its digits lands there, before the `[`, as on its first digit.
-    pub(super) fn stamp_start_at_slot(&self, pos: usize) -> Option<usize> {
-        let stamp = self.stamp_at(pos)?;
-        stamp
-            .glyphs
-            .iter()
-            .any(|(slot, _)| *slot == pos)
-            .then_some(stamp.start_char)
-    }
-
-    /// The stamp of the footnote element that starts at `start`, drawing
-    /// `number`. A definition followed by a char that is not whitespace
-    /// takes one more slot, which draws a space.
-    fn footnote_stamp(
-        &self,
-        chars: &[char],
-        start: usize,
-        number: usize,
-    ) -> Option<FootnoteNumber> {
-        let element = self.elements.iter().find(|e| {
-            e.start_char == start
-                && matches!(
-                    e.kind,
-                    ElementKind::FootnoteMarker | ElementKind::FootnoteDefinition
-                )
-        })?;
-        let mut glyphs: Vec<char> = crate::logic::editor::footnote::superscript_number(number)
-            .chars()
-            .collect();
-        let followed = chars
-            .get(element.end_char)
-            .is_some_and(|c| !c.is_whitespace());
-        if element.kind == ElementKind::FootnoteDefinition && followed {
-            glyphs.push(' ');
-        }
-        let slots: Vec<usize> = (element.start_char..element.end_char.min(chars.len()))
-            .filter(|&pos| chars[pos].is_ascii_graphic())
-            .take(glyphs.len())
-            .collect();
-        (slots.len() == glyphs.len()).then(|| FootnoteNumber {
-            start_char: element.start_char,
-            end_char: element.end_char,
-            glyphs: slots.into_iter().zip(glyphs).collect(),
-        })
-    }
-
     /// Each footnote span the parse tagged on this line, with whether it is
     /// a definition, in start order: a marker or a definition that is not
     /// in code. This is the rule for what counts as a footnote.
     pub fn footnote_spans(&self) -> &[(FootnoteSpan, bool)] {
         &self.footnote_spans
-    }
-
-    /// The footnote numbers stamped on this line, by start char.
-    pub(crate) fn footnote_numbers(&self) -> &[FootnoteNumber] {
-        &self.footnote_numbers
-    }
-
-    /// The stamp whose range holds `pos`.
-    fn stamp_at(&self, pos: usize) -> Option<&FootnoteNumber> {
-        self.footnote_numbers
-            .iter()
-            .find(|stamp| stamp.start_char <= pos && pos < stamp.end_char)
-    }
-
-    /// Whether the char at `pos` draws as content off the caret: inside a
-    /// stamped number only its slots do, elsewhere `content_vis` decides.
-    pub(super) fn shows_content(&self, pos: usize) -> bool {
-        match self.stamp_at(pos) {
-            Some(stamp) => stamp.glyphs.iter().any(|(slot, _)| *slot == pos),
-            None => self.content_vis.get(pos).copied().unwrap_or(false),
-        }
-    }
-
-    /// The char a stamped number draws on slot `pos`, else `None`.
-    pub(super) fn glyph_at(&self, pos: usize) -> Option<char> {
-        self.stamp_at(pos)?
-            .glyphs
-            .iter()
-            .find(|(slot, _)| *slot == pos)
-            .map(|(_, glyph)| *glyph)
     }
 
     /// Char offset where the list-item sigil ends on this line, or `None` if this
@@ -476,6 +347,11 @@ impl ParsedLine {
             .iter()
             .position(|e| e.kind == ElementKind::Blockquote)
             .map(|idx| self.first_content_char(idx))
+    }
+
+    /// The table facts of this row, or `None` when it is no table row.
+    pub(crate) fn table_row(&self) -> Option<&table::TableRow> {
+        self.table_row.as_deref()
     }
 
     /// Diagnostic helper: compare every field for byte-identity. Used by
@@ -505,6 +381,10 @@ impl ParsedLine {
             self.elements.len(),
             other.elements.len(),
             "row {row} elements.len() diverge"
+        );
+        assert_eq!(
+            self.table_row, other.table_row,
+            "row {row} table_row diverge"
         );
     }
 }

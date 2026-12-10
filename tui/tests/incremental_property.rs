@@ -2,12 +2,11 @@
 //! when try_incremental_parse takes the incremental splice path the
 //! spliced parsed_buffer must equal a fresh ParsedBuffer::parse.
 
-use kimun_notes::components::text_editor::view::MarkdownEditorView;
 use kimun_notes::logic::editor::markdown::ParsedBuffer;
+use kimun_notes::logic::editor::note_parse::NoteParse;
 use kimun_notes::logic::editor::parse_incremental::{WidenResult, expand_to_reset_boundary};
 use kimun_notes::logic::editor::snapshot::EditorSnapshot;
 use proptest::prelude::*;
-use ratatui::layout::Rect;
 use std::num::NonZeroU64;
 
 fn snap_for(lines: &[String], cursor: (usize, usize), generation: u64) -> EditorSnapshot {
@@ -72,15 +71,6 @@ fn loose_list_item_strategy() -> impl Strategy<Value = (String, bool)> {
     (line, prop::bool::ANY)
 }
 
-fn test_rect() -> Rect {
-    Rect {
-        x: 0,
-        y: 0,
-        width: 80,
-        height: 40,
-    }
-}
-
 proptest! {
     #![proptest_config(ProptestConfig {
         cases: std::env::var("PROPTEST_CASES")
@@ -103,29 +93,31 @@ proptest! {
         let mut edited = initial.clone();
         edited[target_row].push(ch);
 
-        // Drive try_incremental_parse through the real MarkdownEditorView
-        // so the fallback guards in try_incremental_parse are all applied.
-        let mut view = MarkdownEditorView::new();
+        // Drive the note parse, so the fallback guards of
+        // try_incremental_parse are all applied.
+        let mut parse = NoteParse::new();
 
         // Gen 1: populate with the initial buffer.
-        view.update(&snap_for(&initial, (target_row, 0), 1), test_rect());
+        let snap = snap_for(&initial, (target_row, 0), 1);
+        let _ = parse.update(&snap.text, 1, snap.cursor.0);
 
         // Gen 2: apply the single-char edit.
         let col_after = edited[target_row].chars().count();
-        view.update(&snap_for(&edited, (target_row, col_after), 2), test_rect());
+        let snap = snap_for(&edited, (target_row, col_after), 2);
+        let _ = parse.update(&snap.text, 2, snap.cursor.0);
 
         // Only assert equality when the incremental path was actually taken.
         // When try_incremental_parse fell back (last_parse_was_incremental=false)
-        // the view already contains a fresh full parse — no assertion needed.
-        if !view.last_parse_was_incremental() {
+        // the parse already holds a fresh full parse — no assertion needed.
+        if !parse.last_was_incremental() {
             return Ok(());
         }
 
         let fresh = ParsedBuffer::parse_lines(&edited);
-        prop_assert_eq!(view.parsed_buffer_kinds(), &fresh.kinds[..]);
-        prop_assert_eq!(view.parsed_buffer_lines().len(), fresh.lines.len(),
+        prop_assert_eq!(&parse.buf().kinds[..], &fresh.kinds[..]);
+        prop_assert_eq!(parse.buf().lines.len(), fresh.lines.len(),
             "spliced lines.len diverges from fresh");
-        for (i, (g, e)) in view.parsed_buffer_lines().iter().zip(fresh.lines.iter()).enumerate() {
+        for (i, (g, e)) in parse.buf().lines.iter().zip(fresh.lines.iter()).enumerate() {
             prop_assert_eq!(&g.content_vis, &e.content_vis,
                 "row {} content_vis diverges", i);
             prop_assert_eq!(g.elements.len(), e.elements.len(),
@@ -247,20 +239,22 @@ proptest! {
         let mut edited = initial.clone();
         edited[target_row].push(ch);
 
-        let mut view = MarkdownEditorView::new();
-        view.update(&snap_for(&initial, (target_row, 0), 1), test_rect());
+        let mut parse = NoteParse::new();
+        let snap = snap_for(&initial, (target_row, 0), 1);
+        let _ = parse.update(&snap.text, 1, snap.cursor.0);
         let col_after = edited[target_row].chars().count();
-        view.update(&snap_for(&edited, (target_row, col_after), 2), test_rect());
+        let snap = snap_for(&edited, (target_row, col_after), 2);
+        let _ = parse.update(&snap.text, 2, snap.cursor.0);
 
-        if !view.last_parse_was_incremental() {
+        if !parse.last_was_incremental() {
             return Ok(());
         }
 
         let fresh = ParsedBuffer::parse_lines(&edited);
-        prop_assert_eq!(view.parsed_buffer_kinds(), &fresh.kinds[..]);
-        prop_assert_eq!(view.parsed_buffer_lines().len(), fresh.lines.len(),
+        prop_assert_eq!(&parse.buf().kinds[..], &fresh.kinds[..]);
+        prop_assert_eq!(parse.buf().lines.len(), fresh.lines.len(),
             "spliced lines.len diverges from fresh");
-        for (i, (g, e)) in view.parsed_buffer_lines().iter().zip(fresh.lines.iter()).enumerate() {
+        for (i, (g, e)) in parse.buf().lines.iter().zip(fresh.lines.iter()).enumerate() {
             prop_assert_eq!(&g.content_vis, &e.content_vis,
                 "row {} content_vis diverges", i);
             prop_assert_eq!(g.elements.len(), e.elements.len(),
@@ -299,19 +293,21 @@ proptest! {
         let mut edited = initial.clone();
         edited[target_row].push(ch);
 
-        let mut view = MarkdownEditorView::new();
-        view.update(&snap_for(&initial, (target_row, 0), 1), test_rect());
+        let mut parse = NoteParse::new();
+        let snap = snap_for(&initial, (target_row, 0), 1);
+        let _ = parse.update(&snap.text, 1, snap.cursor.0);
         let col_after = edited[target_row].chars().count();
-        view.update(&snap_for(&edited, (target_row, col_after), 2), test_rect());
+        let snap = snap_for(&edited, (target_row, col_after), 2);
+        let _ = parse.update(&snap.text, 2, snap.cursor.0);
 
-        if !view.last_parse_was_incremental() {
+        if !parse.last_was_incremental() {
             return Ok(());
         }
 
         let fresh = ParsedBuffer::parse_lines(&edited);
-        prop_assert_eq!(view.parsed_buffer_kinds(), &fresh.kinds[..]);
-        prop_assert_eq!(view.parsed_buffer_lines().len(), fresh.lines.len());
-        for (i, (g, e)) in view.parsed_buffer_lines().iter().zip(fresh.lines.iter()).enumerate() {
+        prop_assert_eq!(&parse.buf().kinds[..], &fresh.kinds[..]);
+        prop_assert_eq!(parse.buf().lines.len(), fresh.lines.len());
+        for (i, (g, e)) in parse.buf().lines.iter().zip(fresh.lines.iter()).enumerate() {
             prop_assert_eq!(&g.content_vis, &e.content_vis,
                 "row {} content_vis diverges", i);
             prop_assert_eq!(g.elements.len(), e.elements.len(),
@@ -336,19 +332,21 @@ proptest! {
         let mut edited = initial.clone();
         edited[target_row].push(ch);
 
-        let mut view = MarkdownEditorView::new();
-        view.update(&snap_for(&initial, (target_row, 0), 1), test_rect());
+        let mut parse = NoteParse::new();
+        let snap = snap_for(&initial, (target_row, 0), 1);
+        let _ = parse.update(&snap.text, 1, snap.cursor.0);
         let col_after = edited[target_row].chars().count();
-        view.update(&snap_for(&edited, (target_row, col_after), 2), test_rect());
+        let snap = snap_for(&edited, (target_row, col_after), 2);
+        let _ = parse.update(&snap.text, 2, snap.cursor.0);
 
-        if !view.last_parse_was_incremental() {
+        if !parse.last_was_incremental() {
             return Ok(());
         }
 
         let fresh = ParsedBuffer::parse_lines(&edited);
-        prop_assert_eq!(view.parsed_buffer_kinds(), &fresh.kinds[..]);
-        prop_assert_eq!(view.parsed_buffer_lines().len(), fresh.lines.len());
-        for (i, (g, e)) in view.parsed_buffer_lines().iter().zip(fresh.lines.iter()).enumerate() {
+        prop_assert_eq!(&parse.buf().kinds[..], &fresh.kinds[..]);
+        prop_assert_eq!(parse.buf().lines.len(), fresh.lines.len());
+        for (i, (g, e)) in parse.buf().lines.iter().zip(fresh.lines.iter()).enumerate() {
             prop_assert_eq!(&g.content_vis, &e.content_vis,
                 "row {} content_vis diverges", i);
             prop_assert_eq!(g.elements.len(), e.elements.len(),
@@ -377,20 +375,22 @@ proptest! {
         let mut edited = initial.clone();
         edited[target_row].push(ch);
 
-        let mut view = MarkdownEditorView::new();
-        view.update(&snap_for(&initial, (target_row, 0), 1), test_rect());
+        let mut parse = NoteParse::new();
+        let snap = snap_for(&initial, (target_row, 0), 1);
+        let _ = parse.update(&snap.text, 1, snap.cursor.0);
         let col_after = edited[target_row].chars().count();
-        view.update(&snap_for(&edited, (target_row, col_after), 2), test_rect());
+        let snap = snap_for(&edited, (target_row, col_after), 2);
+        let _ = parse.update(&snap.text, 2, snap.cursor.0);
 
-        if !view.last_parse_was_incremental() {
+        if !parse.last_was_incremental() {
             return Ok(());
         }
 
         let fresh = ParsedBuffer::parse_lines(&edited);
-        prop_assert_eq!(view.parsed_buffer_kinds(), &fresh.kinds[..]);
-        prop_assert_eq!(view.parsed_buffer_lines().len(), fresh.lines.len(),
+        prop_assert_eq!(&parse.buf().kinds[..], &fresh.kinds[..]);
+        prop_assert_eq!(parse.buf().lines.len(), fresh.lines.len(),
             "spliced lines.len diverges from fresh");
-        for (i, (g, e)) in view.parsed_buffer_lines().iter().zip(fresh.lines.iter()).enumerate() {
+        for (i, (g, e)) in parse.buf().lines.iter().zip(fresh.lines.iter()).enumerate() {
             prop_assert_eq!(&g.content_vis, &e.content_vis,
                 "row {} content_vis diverges", i);
             prop_assert_eq!(g.elements.len(), e.elements.len(),

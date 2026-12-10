@@ -201,7 +201,11 @@ fn button(b: MouseButton) -> Option<Button> {
 
 /// Window position -> cell relative to `origin` (the widget's top-left in
 /// window space). Positions left of / above the origin read as 0.
-fn cell_at(pos: Point<Pixels>, origin: Point<Pixels>, cells: &CellMetrics) -> (u16, u16) {
+pub(crate) fn cell_at(
+    pos: Point<Pixels>,
+    origin: Point<Pixels>,
+    cells: &CellMetrics,
+) -> (u16, u16) {
     (
         cells.col_at(f32::from(pos.x - origin.x)),
         cells.row_at(f32::from(pos.y - origin.y)),
@@ -267,6 +271,9 @@ pub fn pointer_move(
 pub struct ScrollAccumulator {
     /// Vertical travel not yet turned into a row, in pixels (positive = up).
     pending: f32,
+    /// Sideways travel not yet turned into a table scroll step, in pixels
+    /// (positive = left).
+    sideways: f32,
 }
 
 impl ScrollAccumulator {
@@ -274,24 +281,37 @@ impl ScrollAccumulator {
     /// down, i.e. scrolls up) and return the whole rows it completes, positive
     /// for up. A new gesture or a change of direction drops the old remainder.
     pub fn feed(&mut self, dy: f32, row_height: f32, new_gesture: bool) -> i32 {
-        if new_gesture {
-            self.pending = 0.0;
-        }
-        if !dy.is_finite() || dy == 0.0 || !row_height.is_finite() || row_height <= 0.0 {
-            return 0;
-        }
-        // Only a real move can reverse (`0.0.signum()` is 1.0, so a zero tick
-        // would otherwise drop a downward remainder).
-        if self.pending != 0.0 && dy.signum() != self.pending.signum() {
-            self.pending = 0.0;
-        }
-        self.pending += dy;
-        // The nudge keeps an exact multiple (a 3-line wheel notch) from losing
-        // a row to float rounding (2.9999 -> 2).
-        let rows = (self.pending / row_height + self.pending.signum() * 1e-4).trunc();
-        self.pending -= rows * row_height;
-        rows as i32
+        feed_axis(&mut self.pending, dy, row_height, new_gesture)
     }
+
+    /// [`Self::feed`] for sideways travel `dx` and steps `step_width`
+    /// pixels wide, with its own remainder: positive for left.
+    pub fn feed_sideways(&mut self, dx: f32, step_width: f32, new_gesture: bool) -> i32 {
+        feed_axis(&mut self.sideways, dx, step_width, new_gesture)
+    }
+}
+
+/// Add `delta` pixels to the remainder `pending` and return the whole steps
+/// of `step` pixels it completes. A new gesture or a change of direction
+/// drops the old remainder.
+fn feed_axis(pending: &mut f32, delta: f32, step: f32, new_gesture: bool) -> i32 {
+    if new_gesture {
+        *pending = 0.0;
+    }
+    if !delta.is_finite() || delta == 0.0 || !step.is_finite() || step <= 0.0 {
+        return 0;
+    }
+    // Only a real move can reverse (`0.0.signum()` is 1.0, so a zero tick
+    // would otherwise drop a downward remainder).
+    if *pending != 0.0 && delta.signum() != pending.signum() {
+        *pending = 0.0;
+    }
+    *pending += delta;
+    // The nudge keeps an exact multiple (a 3-line wheel notch) from losing
+    // a step to float rounding (2.9999 -> 2).
+    let steps = (*pending / step + pending.signum() * 1e-4).trunc();
+    *pending -= steps * step;
+    steps as i32
 }
 
 /// One wheel/trackpad event -> the whole rows of `row_height` it completes,
@@ -305,28 +325,72 @@ pub fn wheel_rows(e: &ScrollEvent, row_height: Pixels, acc: &mut ScrollAccumulat
     acc.feed(dy, f32::from(row_height), new_gesture)
 }
 
-/// One wheel/trackpad event -> the `ScrollUp`/`ScrollDown` steps it completes,
-/// one per row ([`wheel_rows`] with `cells.height()` rows).
+/// One wheel/trackpad event -> the sideways table scroll steps of
+/// `step_width` it completes, positive for left (GPUI: positive x moves
+/// content right). A line delta counts as one step per line. Zero for
+/// vertical travel. A new gesture or a change of direction drops the carried
+/// remainder ([`ScrollAccumulator::feed_sideways`]).
+pub fn wheel_cols(e: &ScrollEvent, step_width: Pixels, acc: &mut ScrollAccumulator) -> i32 {
+    let dx = f32::from(e.delta.pixel_delta(step_width).x);
+    let new_gesture = e.touch_phase == TouchPhase::Started;
+    acc.feed_sideways(dx, f32::from(step_width), new_gesture)
+}
+
+/// One sideways step: [`TABLE_SCROLL_CELLS`] cells, so a trackpad swipe
+/// moves a table grid as far as the finger moves.
+///
+/// [`TABLE_SCROLL_CELLS`]: kimun_notes::logic::editor::claim::TABLE_SCROLL_CELLS
+pub fn table_step_width(cells: &CellMetrics) -> Pixels {
+    use kimun_notes::logic::editor::claim::TABLE_SCROLL_CELLS;
+    px(TABLE_SCROLL_CELLS as f32 * cells.width())
+}
+
+/// Whether one wheel/trackpad event travels more sideways than vertically.
+/// A trackpad swipe down drifts a little sideways: only its main axis
+/// counts, so the drift never adds up to a sideways step.
+pub fn sideways_dominant(e: &ScrollEvent, cells: &CellMetrics) -> bool {
+    let d = e.delta.pixel_delta(px(cells.height()));
+    f32::from(d.x).abs() > f32::from(d.y).abs()
+}
+
+/// One wheel/trackpad event -> the steps it completes along its main axis
+/// ([`sideways_dominant`]): `ScrollUp` or `ScrollDown`, one per row
+/// ([`wheel_rows`] with `cells.height()` rows), or `ScrollLeft` or
+/// `ScrollRight`, one per table step ([`wheel_cols`]).
 pub fn pointer_scroll(
     e: &ScrollEvent,
     origin: Point<Pixels>,
     cells: &CellMetrics,
     acc: &mut ScrollAccumulator,
 ) -> Vec<PointerInput> {
-    let rows = wheel_rows(e, px(cells.height()), acc);
-    let kind = if rows > 0 {
-        PointerKind::ScrollUp
+    let (rows, cols) = if sideways_dominant(e, cells) {
+        (0, wheel_cols(e, table_step_width(cells), acc))
     } else {
-        PointerKind::ScrollDown
+        (wheel_rows(e, px(cells.height()), acc), 0)
     };
     let (col, row) = cell_at(e.position, origin, cells);
-    let step = PointerInput {
+    let step = |kind| PointerInput {
         kind,
         col,
         row,
         mods: mods(&e.modifiers),
     };
-    vec![step; rows.unsigned_abs() as usize]
+    let vertical = if rows > 0 {
+        PointerKind::ScrollUp
+    } else {
+        PointerKind::ScrollDown
+    };
+    let sideways = if cols > 0 {
+        PointerKind::ScrollLeft
+    } else {
+        PointerKind::ScrollRight
+    };
+    let mut steps = vec![step(vertical); rows.unsigned_abs() as usize];
+    steps.extend(std::iter::repeat_n(
+        step(sideways),
+        cols.unsigned_abs() as usize,
+    ));
+    steps
 }
 
 #[cfg(test)]
@@ -762,6 +826,7 @@ mod tests {
     #[test]
     fn horizontal_or_zero_scroll_is_ignored() {
         let mut acc = ScrollAccumulator::default();
+        // 9px is less than one sideways step, and no vertical travel.
         let h = scroll(ScrollDelta::Pixels(point(px(9.0), px(0.0))));
         assert!(steps(&h, &mut acc).is_empty());
         let h = scroll(ScrollDelta::Lines(point(1.0, 0.0)));
@@ -861,6 +926,45 @@ mod tests {
             )),
             Some(KeyInput::ctrl('a'))
         );
+    }
+
+    #[test]
+    fn a_sideways_swipe_gives_sideways_steps() {
+        // One step is 4 cells of 10px: 40px. 100px is 2.5 steps: 2 now.
+        let mut acc = ScrollAccumulator::default();
+        let swipe = scroll(ScrollDelta::Pixels(point(px(100.0), px(0.0))));
+        assert_eq!(wheel_cols(&swipe, px(40.0), &mut acc), 2);
+        // The 20px remainder and 20px more complete the third step.
+        let nudge = scroll(ScrollDelta::Pixels(point(px(20.0), px(0.0))));
+        assert_eq!(wheel_cols(&nudge, px(40.0), &mut acc), 1);
+        // Through `pointer_scroll`: a positive x is to the left.
+        let mut acc = ScrollAccumulator::default();
+        assert_eq!(steps(&swipe, &mut acc), vec![PointerKind::ScrollLeft; 2]);
+        let back = scroll(ScrollDelta::Pixels(point(px(-80.0), px(0.0))));
+        assert_eq!(steps(&back, &mut acc), vec![PointerKind::ScrollRight; 2]);
+    }
+
+    #[test]
+    fn a_vertical_scroll_gives_no_sideways_steps() {
+        let mut acc = ScrollAccumulator::default();
+        let down = scroll(ScrollDelta::Lines(point(0.0, -2.0)));
+        assert_eq!(wheel_cols(&down, px(40.0), &mut acc), 0);
+        // A diagonal swipe keeps only its main axis.
+        let mut acc = ScrollAccumulator::default();
+        let wide = scroll(ScrollDelta::Pixels(point(px(-40.0), px(20.0))));
+        assert_eq!(steps(&wide, &mut acc), vec![PointerKind::ScrollRight]);
+        let tall = scroll(ScrollDelta::Pixels(point(px(-40.0), px(60.0))));
+        assert_eq!(steps(&tall, &mut acc), vec![PointerKind::ScrollUp; 3]);
+    }
+
+    #[test]
+    fn sideways_drift_in_a_vertical_swipe_never_adds_up() {
+        // 20 events of 2px drift would make one 40px step if they counted.
+        let mut acc = ScrollAccumulator::default();
+        let swipe = scroll(ScrollDelta::Pixels(point(px(2.0), px(-20.0))));
+        for _ in 0..20 {
+            assert_eq!(steps(&swipe, &mut acc), vec![PointerKind::ScrollDown]);
+        }
     }
 
     #[test]

@@ -57,9 +57,11 @@ impl BackgroundJobs {
         while let Ok((generation, buf)) = self.full_parse_rx.try_recv() {
             display.install_full_parse(generation, buf);
         }
-        // Same drain, for a just-finished background full wrap. Order
-        // relative to the parse drain above does not matter — the two
-        // are staleness-gated independently on `generation`.
+        // Same drain, for a just-finished background full wrap. The order
+        // matters only in one way: a parse installed here asks the next
+        // update for a full rebuild, and a layout installed after it must
+        // not cancel that. The update lays out again on every full change,
+        // so both orders end in the same view.
         while let Ok((generation, layout)) = self.layout_rx.try_recv() {
             display.install_full_layout(generation, layout);
         }
@@ -102,17 +104,12 @@ impl BackgroundJobs {
             });
         }
         // Same shape, for the layout side. The job already carries its own
-        // `Text`/`rendered_cache`/`gutter_insets` clones.
+        // `Text` and looks.
         if let Some(job) = display.take_pending_full_layout() {
             let tx = self.layout_tx.clone();
             let redraw = notifier;
             self.layout_task.spawn(async move {
-                let hints = crate::logic::editor::display::row_hints(
-                    &job.rendered_cache,
-                    &job.gutter_insets,
-                    &job.image_reserves,
-                    job.hidden.as_ref(),
-                );
+                let hints = job.looks.hints();
                 let layout = crate::ropetext::Layout::compute(
                     &job.text,
                     job.width,

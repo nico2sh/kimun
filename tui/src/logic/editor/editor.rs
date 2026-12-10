@@ -1566,15 +1566,6 @@ impl Editor {
         )
     }
 
-    /// A pointer event inside the editor that has no [`PointerInput`]
-    /// (horizontal scroll). It is still ours, so it counts
-    /// as an action, but it does nothing: it is consumed.
-    pub fn ignored_pointer(&mut self) -> Handled {
-        self.interrupt_typing();
-        self.selection = self.buf.ta.selection_range();
-        Handled::Consumed
-    }
-
     /// Pin the frontmatter block open and put the cursor on its first
     /// property row, or release a pin and leave the cursor where it is.
     fn toggle_frontmatter_pin(&mut self) {
@@ -1611,6 +1602,13 @@ impl Editor {
             if !self.requests.contains(&EditorRequest::ContextMenu) {
                 self.requests.push(EditorRequest::ContextMenu);
             }
+            return Handled::Consumed;
+        }
+        // The tables take the press, the release and a sideways scroll over
+        // a grid. Off a grid, the sideways wheel does nothing, and Shift with
+        // the wheel scrolls the note.
+        if self.session.display.table_pointer(pointer) || pointer.kind.is_sideways() {
+            self.selection = self.buf.ta.selection_range();
             return Handled::Consumed;
         }
         // Handle right-click clipboard copy in its own scope to avoid borrow conflicts.
@@ -2584,6 +2582,103 @@ mod tests {
         assert!(
             rx.try_recv().is_err(),
             "the editor no longer messages the app"
+        );
+    }
+
+    /// An editor with a 15-cell table grid in rows 2 to 5 and 100 lines
+    /// under it, laid out 10 cells wide with the cursor on row 0.
+    fn table_editor() -> Editor {
+        let mut ed = Editor::new(false);
+        let mut text =
+            String::from("intro\n\n| Name | Role |\n|------|:----:|\n| Ana | ed |\n| Bo |\n");
+        for i in 0..100 {
+            text.push_str(&format!("\nline {i}"));
+        }
+        ed.set_text(text);
+        lay_out(&mut ed, 10, 10);
+        ed
+    }
+
+    /// The drawn text of screen row `row`.
+    fn screen_text(ed: &Editor, row: usize) -> String {
+        ed.session().display.frame(10, true).rows[row]
+            .runs
+            .iter()
+            .map(|r| r.text.as_str())
+            .collect()
+    }
+
+    fn shifted(kind: PointerKind, col: u16, row: u16) -> PointerInput {
+        PointerInput {
+            mods: Mods {
+                shift: true,
+                ..Mods::NONE
+            },
+            ..pointer(kind, col, row)
+        }
+    }
+
+    #[test]
+    fn a_sideways_wheel_over_a_wide_grid_scrolls_it() {
+        let mut ed = table_editor();
+        assert_eq!(screen_text(&ed, 2), "│ Name │ ›");
+        ed.handle_pointer(&pointer(PointerKind::ScrollRight, 3, 2), &tx());
+        assert_eq!(screen_text(&ed, 2), "‹e │ Role›");
+        ed.handle_pointer(&pointer(PointerKind::ScrollLeft, 3, 2), &tx());
+        assert_eq!(screen_text(&ed, 2), "│ Name │ ›");
+        // Off a grid, a sideways wheel does nothing.
+        ed.handle_pointer(&pointer(PointerKind::ScrollRight, 3, 0), &tx());
+        assert!(ed.take_host_requests().is_empty());
+    }
+
+    #[test]
+    fn shift_wheel_over_a_wide_grid_scrolls_it_sideways() {
+        let mut ed = table_editor();
+        // Shift with the wheel down moves right, up moves left.
+        ed.handle_pointer(&shifted(PointerKind::ScrollDown, 3, 2), &tx());
+        assert_eq!(screen_text(&ed, 2), "‹e │ Role›");
+        assert!(
+            ed.take_host_requests().is_empty(),
+            "the note did not scroll"
+        );
+        ed.handle_pointer(&shifted(PointerKind::ScrollUp, 3, 2), &tx());
+        assert_eq!(screen_text(&ed, 2), "│ Name │ ›");
+    }
+
+    #[test]
+    fn shift_wheel_off_a_grid_scrolls_the_note() {
+        let mut ed = table_editor();
+        ed.handle_pointer(&shifted(PointerKind::ScrollDown, 3, 0), &tx());
+        assert_eq!(
+            ed.take_host_requests(),
+            vec![EditorRequest::ViewportScrolled]
+        );
+    }
+
+    #[test]
+    fn a_plain_wheel_over_a_grid_scrolls_the_note() {
+        let mut ed = table_editor();
+        ed.handle_pointer(&pointer(PointerKind::ScrollDown, 3, 2), &tx());
+        assert_eq!(
+            ed.take_host_requests(),
+            vec![EditorRequest::ViewportScrolled]
+        );
+        // The grid row moved up one screen row and did not scroll sideways.
+        assert_eq!(screen_text(&ed, 1), "│ Name │ ›");
+    }
+
+    #[test]
+    fn a_click_in_a_grid_reveals_the_table_on_release() {
+        let mut ed = table_editor();
+        ed.handle_pointer(&pointer(PointerKind::Down(Button::Left), 3, 4), &tx());
+        lay_out(&mut ed, 10, 10);
+        assert_eq!(ed.cursor().0, 4, "the press places the cursor");
+        assert_eq!(screen_text(&ed, 2), "│ Name │ ›", "the grid holds");
+        ed.handle_pointer(&pointer(PointerKind::Up(Button::Left), 3, 4), &tx());
+        lay_out(&mut ed, 10, 10);
+        assert!(
+            screen_text(&ed, 2).starts_with("| Name"),
+            "the table reveals"
         );
     }
 

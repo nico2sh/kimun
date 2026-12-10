@@ -101,7 +101,7 @@ _Avoid_: motion type (too generic), inclusivity flag scattered per call-site (th
 ### Editor parsing
 
 **Parse state**:
-The TUI editor's per-buffer parse cache, which is either a **Real parse** or a **Placeholder parse**. Modelled as the `ParseState` enum in the markdown editor view; the distinction exists only to keep typing responsive on large buffers.
+The TUI editor's per-buffer parse cache, which is either a **Real parse** or a **Placeholder parse**. Modelled as the `ParseState` enum, private to the module `NoteParse` (`tui/src/logic/editor/note_parse.rs`); the distinction exists only to keep typing responsive on large buffers.
 _Avoid_: parse mode, parse status
 
 **Real parse**:
@@ -111,6 +111,10 @@ A fully-styled `ParsedBuffer` produced synchronously by `pulldown-cmark`. The on
 A structurally-correct but unstyled `ParsedBuffer` installed synchronously when a large-buffer edit trips the incremental cap, so the frame paints immediately; the real parse is deferred to a background task and swapped in when it lands. Splicing into a placeholder is forbidden — its all-`Plain` line kinds would defeat the structural guards and accept a wrong splice.
 _Avoid_: stub parse, fake parse, temp buffer
 
+**Parse change**:
+The one answer the note parse gives after the text changes. It is one of three cases. Nothing changed, some rows were parsed again, or the whole parse changed. The second case names the rows, and every case that changed names the edit. The editor's view acts on this answer alone: it decides which rows to look at again and how to carry its **view stamps** across the edit. The note parse is the module `NoteParse`, which owns the **parse state**.
+_Avoid_: parse signal, parse flags (the old form, which the view read in a fixed order), damage (the input of the parse, not its answer).
+
 ### Editor rendering
 
 The editor is WYSIWYG-ish: it shows styled markdown, not raw source, except on the line currently being edited.
@@ -118,6 +122,18 @@ The editor is WYSIWYG-ish: it shows styled markdown, not raw source, except on t
 **Layout**:
 The visual lines an **edit buffer** wraps into at a given width, together with the viewport over them and the mapping between a logical position, a visual line, and a screen cell. Distinct from the buffer because their lifetimes differ: the buffer survives a resize, a layout does not. Markdown reaches it only as per-row hints — which characters are hidden and how much left inset the row carries — so it wraps the text the reader will actually see without knowing what a **sigil** is.
 _Avoid_: wrap (names one step of it), view (collides with **drawer view**), screen map.
+
+**Row look**:
+Everything the **layout** needs to know about one row of the note. It says which characters draw and how wide the left inset is. It also says if the row is folded away, how many blank lines sit under it for an image, and if it must stay on one visual line. Two rows with the same text and the same look wrap the same way. The editor keeps the looks of all rows in one store, `RowLooks`. A change asks the store to look at some rows again, and the store reports the rows whose look really changed, so that only those rows wrap again. The same store keeps the **view stamps** of every row.
+_Avoid_: row hints (the form the layout reads one row in, not the stored fact), row style (that is the paint, which the layout never sees).
+
+**View stamp**:
+A fact about how one row draws that the parse of the row alone cannot give, because it depends on other rows. A row has two. The first is its **table grid**, with the column widths and the scroll offset. The second is the drawn number of each **footnote** marker in it. The editor writes them after the parse and keeps them beside the **row looks**, never in the parse.
+_Avoid_: annotation, decoration (an **overlay** is a different thing).
+
+**Row facts**:
+Everything the editor reads to decide what each character of one row draws as: the parse of the row and its **view stamps**, taken together.
+_Avoid_: parsed line (that is the parse alone, without the stamps).
 
 **Sigil**:
 The markdown marker characters that signal a construct rather than being read as prose — `#` for headings, `>` for blockquotes, the list bullet/number, the backtick/tilde code fences. The styled view hides or mutes them so the prose reads cleanly. A sigil region runs to the construct's first content character, not to the end of the marker itself, so `>` followed by four spaces is five sigil characters — and on a construct with no content at all it is the whole row, which is why a sigil region can outrun the pane and wrap.
@@ -138,6 +154,14 @@ _Avoid_: tooltip, hover card (it never opens on hover), popup (too generic).
 
 **Blockquote bar**:
 The vertical `│` gutter the editor paints in place of the `>` sigils of a blockquote. One bar per nesting depth, repeated on wrapped continuation rows so the quote reads as a single left-edged block. Replaced by the raw `> ` on the line being edited (see **Reveal**).
+
+**Table grid**:
+The look of a Markdown table in the editor when the cursor is outside it. Each cell is padded on screen to the width of its column and follows the column's alignment. The pipes draw as thin lines, the delimiter row draws as a rule under the header, and the header row is bold. The padding exists only on screen, never in the note text. When the cursor enters the table, the whole table reveals its raw text (see **Reveal**). A table inside a list item or a blockquote keeps its raw text with muted pipes.
+_Avoid_: table view, table mode (it follows the cursor, as **Reveal** does), spreadsheet.
+
+**Table scroll**:
+The sideways offset of one **table grid** that is wider than the pane. A grid row never wraps. A sideways wheel or Shift with the wheel over the table moves the offset, and in the desktop app a sideways trackpad swipe does too. A plain wheel scrolls the note. A muted mark at a cut edge shows that the table continues. A table that fits never scrolls.
+_Avoid_: horizontal scroll of the editor (the editor itself still wraps), pan.
 
 **Overlay**:
 A styled range of logical columns on one row, painted over the rendered line — a **current match**, a selection, a **replace preview** substitution, a search **needle**, a task checkbox. One shape for every such highlight, in logical coordinates, so producers never reason about rendered columns and the mapping happens once. The **overlay kind** declares the paint order, which was previously implicit in statement order across two files. Distinct from the **code box** and the **blockquote bar**, which decorate a whole row rather than a span of one.

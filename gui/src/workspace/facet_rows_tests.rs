@@ -90,7 +90,7 @@ fn assert_rows_match(view: &Entity<FacetView>, cx: &mut VisualTestContext, rem: 
                 .editor
                 .session()
                 .display
-                .layout
+                .layout()
                 .visual_line_count()
                 .max(1)
         });

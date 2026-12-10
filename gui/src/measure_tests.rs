@@ -70,7 +70,7 @@ pub(crate) fn visual_rows(piece: &Entity<EditorView>, cx: &gpui_kit::App) -> usi
         .editor
         .session()
         .display
-        .layout
+        .layout()
         .visual_line_count()
 }
 

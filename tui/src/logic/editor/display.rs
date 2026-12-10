@@ -12,43 +12,59 @@ use crate::logic::editor::markdown::runs::{
     frontmatter_summary_runs, mark_overlay, render_runs,
 };
 use crate::logic::editor::markdown::{
-    ElementKind, ParsedBuffer, VisualSlice, opener_shape, reveal,
+    ElementKind, ParsedBuffer, ParsedLine, RowFacts, VisualSlice, reveal,
 };
 use crate::logic::editor::overlay::{Overlay, OverlayKind};
 use crate::logic::editor::rope_buffer::RopeBuffer;
-use crate::ropetext::{Column, Layout, Metrics, RowHints, Viewport, motion};
+#[cfg(test)]
+use crate::ropetext::Metrics;
+use crate::ropetext::{Column, Layout, Viewport, motion};
 use kimun_core::note::scan::Footnotes;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
-use crate::logic::editor::footnote::footnotes_from_parse;
-
 use crate::logic::editor::markdown::StampChange;
+use crate::logic::editor::note_parse::{NoteParse, ParseChange};
 use std::ops::Range;
+
+#[cfg(test)]
+mod fuzz_tests;
+#[cfg(test)]
+mod oracle;
+mod row_looks;
+mod row_stamps;
+mod tables;
+pub use row_looks::LookSnapshot;
+use row_looks::{Candidates, LookInputs, LookReport, RowLooks, ViewKeep};
+use tables::TableState;
+
+/// The rows whose text an update may have changed, for the footnote
+/// stamping: a row outside them keeps a stamp built from the same numbers.
+#[derive(Debug, Clone)]
+enum ChangedText {
+    /// Every row: a full parse, or no known edit.
+    All,
+    /// The rows the incremental parse read again.
+    Only(Range<usize>),
+    /// No row: only the footnote source changed.
+    Nothing,
+}
+
+impl ChangedText {
+    fn holds(&self, row: usize) -> bool {
+        match self {
+            Self::All => true,
+            Self::Only(rows) => rows.contains(&row),
+            Self::Nothing => false,
+        }
+    }
+}
 
 /// Terminal cursor shape the editor requests while focused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CursorShape {
     Bar,
     Block,
-}
-
-/// Describes how `view.update`'s Gate 1 modified the parse caches this
-/// frame. Read by Gate 2 to decide what subset of `rendered_cache` and
-/// `WordWrapLayout` needs to be rebuilt.
-#[derive(Debug, Clone)]
-enum TextChangeKind {
-    /// No text change this frame (cursor-only update). Gate 2 may keep
-    /// its caches and only refresh the cursor-row entry.
-    None,
-    /// Gate 1 took the incremental splice path; only rows in this
-    /// range had their ParsedLine entries replaced. Gate 2 should
-    /// rebuild rendered_cache only for these rows + the cursor rows.
-    Incremental(std::ops::Range<usize>),
-    /// Full rebuild (initial parse, line-count change, cap trip,
-    /// structural-marker change, post-slice verification miss). Gate 2
-    /// must rebuild rendered_cache for every row.
-    Full,
 }
 
 /// An **Inline image**'s embed line, as a frontend hands it to
@@ -79,70 +95,11 @@ pub struct ImageSpot {
     pub note: bool,
 }
 
-enum RenderedCacheRebuild {
-    Full,
-    Rows(Vec<usize>),
-    None,
-}
-
-/// Where a note's frontmatter block sits and how wide its box is.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FrontmatterBox {
-    /// Buffer rows from the opening fence through the closing fence, as
-    /// `kimun_core::note::scan::frontmatter_lines` reports them.
-    lines: Range<usize>,
-    /// Display columns of the property rows' box: the widest row, capped at
-    /// the pane width.
-    box_width: u16,
-    /// The property keys, as written, for the folded summary row.
-    keys: Vec<String>,
-}
-
 /// What a buffer row is within a frontmatter block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FrontmatterRow {
     Fence(FrontmatterFence),
     Property,
-}
-
-impl FrontmatterBox {
-    fn row(&self, row: usize) -> Option<FrontmatterRow> {
-        if !self.lines.contains(&row) {
-            None
-        } else if row == self.lines.start {
-            Some(FrontmatterRow::Fence(FrontmatterFence::Opening))
-        } else if row + 1 == self.lines.end {
-            Some(FrontmatterRow::Fence(FrontmatterFence::Closing))
-        } else {
-            Some(FrontmatterRow::Property)
-        }
-    }
-
-    /// The block of `text`, or `None` when it has none. Reads rows only up to
-    /// the first row that repeats the opening fence, so an edit in a long note
-    /// costs the size of its frontmatter and no more. The fence rule itself
-    /// stays in core: the rows read go to `frontmatter_lines`.
-    fn locate(text: &crate::ropetext::Text) -> Option<(Range<usize>, Vec<String>)> {
-        let first = text.line(0)?;
-        let opening = first.trim_start_matches('\u{feff}').trim_end_matches('\r');
-        if opening != "---" && opening != "+++" {
-            return None;
-        }
-        let mut head = String::new();
-        for (row, line) in text.lines().enumerate() {
-            head.push_str(&line);
-            head.push('\n');
-            if row > 0 && line.trim_end_matches('\r') == opening {
-                break;
-            }
-        }
-        let block = kimun_core::note::scan::frontmatter_lines(&head)?;
-        let keys = kimun_core::note::NoteDetails::properties_of(&head)
-            .into_iter()
-            .map(|(key, _)| key)
-            .collect();
-        Some((block.lines, keys))
-    }
 }
 
 /// Where the viewport sits over the laid-out note, in visual lines: what a
@@ -159,7 +116,9 @@ pub struct ScrollExtent {
 
 #[derive(Clone)]
 pub struct EditorDisplay {
-    pub layout: Layout,
+    /// The look of every row: masks, insets, reserves, image lines and the
+    /// hidden rows (ADR 0078).
+    looks: RowLooks,
     /// The visible rows. Its height is the last `update`'s, so overlay
     /// derivation can bound itself to what is on screen.
     viewport: Viewport,
@@ -185,53 +144,22 @@ pub struct EditorDisplay {
     /// read-only view turns it off ([`Self::set_reveal_caret_row`]) so its
     /// text always draws styled.
     reveal_caret_row: bool,
-    /// Line ranges of every fenced code block in the buffer. Text-keyed
-    /// (rebuilt only when `text_revision` changes); `is_in_code_block`
-    /// does a cheap point lookup against this list per row so all fenced
-    /// blocks render `force_raw` regardless of where the cursor is.
-    fence_ranges: Vec<Range<usize>>,
-    /// The note's frontmatter block, drawn as a box. `None` when the note has
-    /// no closed block. Rebuilt whenever the text changes.
-    frontmatter: Option<FrontmatterBox>,
+    /// Display columns of the frontmatter box: the widest property row,
+    /// capped at the pane width. 0 when the note has no block.
+    frontmatter_box_width: u16,
     /// What keeps the frontmatter block open: pointer, cursor, find, pin.
     fm_reveal: FrontmatterReveal,
-    /// The rows the layout hides: a folded block's rows after its opening
-    /// fence. `None` while the block is open or absent.
-    fm_hidden: Option<Range<usize>>,
     /// Per-logical-row code-box width (display cols), or `None` when the row
     /// is not in a code block. All rows of one block share the block's
     /// widest-rendered-line width, capped at the editor width. Rebuilt in
     /// `update()` whenever text or width changes.
     code_box_width: Vec<Option<u16>>,
-    /// Per-logical-row left gutter width (display cols) for the blockquote
-    /// bar: `depth + 1` on blockquote rows that are NOT the cursor row, else
-    /// 0. Cursor-dependent (the cursor row reveals raw `> `), so rebuilt with
-    /// the same cursor-affected-row logic as `rendered_cache`.
-    gutter_insets: Vec<usize>,
-    /// Per-logical-row count of blank pad lines the layout reserves under the
-    /// row, for a frontend to paint an inline image over. Empty (no pads
-    /// anywhere) unless a frontend hands image lines in through
-    /// [`Self::set_image_lines`]; the TUI never does.
-    image_reserves: Vec<usize>,
-    /// Per-logical-row image height in lines for an inline image's embed
-    /// row, `None` on every other row. Empty unless a frontend hands lines in
-    /// through [`Self::set_image_lines`]; the TUI never does. Off the cursor
-    /// row an embed row draws nothing (its rendered mask hides every char)
-    /// and reserves one pad line fewer than the image is tall, so the image
-    /// covers the row and its pads. On the cursor row the raw markdown shows
-    /// and the image takes pads below it.
-    image_lines: Vec<Option<usize>>,
-    /// Per-line parse cache built in `update()`. Eliminates redundant pulldown-cmark
-    /// invocations across `render()`, cursor placement, and click mapping.
-    /// Either a Real or Placeholder parse — see [`ParseState`].
-    parse_state: ParseState,
-    /// Last `text_revision` seen — gates the lines clone and parse-cache rebuild.
-    /// Cursor-only moves do not bump `text_revision`, so navigating with the
-    /// arrow keys reuses the parse cache instead of re-running pulldown-cmark
-    /// over the whole buffer.
-    last_seen_generation: u64,
+    /// The parse of the note (ADR 0079). Its generation gates every text
+    /// change: cursor-only moves do not bump the revision, so navigating
+    /// with the arrow keys reuses the parse.
+    parse: NoteParse,
     /// `text_revision`/width/cursor at which the layout was last computed.
-    /// Used to skip `WordWrapLayout::compute()` when nothing affecting wrap has changed:
+    /// Used to skip the look refresh and the layout when nothing affecting wrap has changed:
     /// horizontal cursor movement within the same element (or plain text) is free.
     last_layout_generation: u64,
     last_layout_width: u16,
@@ -239,53 +167,22 @@ pub struct EditorDisplay {
     /// Visual row of the cursor, cached after layout so `render()` doesn't call
     /// `logical_to_visual` a second time.
     cursor_vrow: usize,
-    /// Per-line rendered-position bitmask, cached between layout recomputes.
-    /// Only the two cursor rows (old and new) are rebuilt when just the cursor row changes;
-    /// all rows are rebuilt when content or width changes.
-    rendered_cache: Vec<Vec<bool>>,
     /// Every **overlay** to paint this frame, from outside. The view derives
     /// task and needle overlays itself (they come from the lines it already
     /// holds, and only visible rows are worth scanning).
     overlays: Vec<Overlay>,
     /// Vault-search **needles** to emphasise, lower-cased.
     needles: Vec<String>,
-    /// The **footnote** model of this display's own parse: every marker and
-    /// definition the parse tagged, outside the frontmatter. Rebuilt after
-    /// every parse change, so a marker far from an edit turns broken or
-    /// back, and takes its new number, on the next frame with no re-parse
-    /// of its row. The follow, the peek and the jumps read it too, so all
-    /// of them agree with what the rows draw.
-    footnotes: Arc<Footnotes>,
-    /// The content revision `footnotes` describes. `None` while the parse
-    /// is a placeholder: no marker is followable before the real parse.
-    footnotes_revision: Option<u64>,
     /// The model of the whole note a facet chunk comes from, set from
     /// outside. A chunk shows part of a note, but its markers pair with,
     /// and number by, the whole note.
     footnote_source: Option<Arc<Footnotes>>,
-    /// The next update rebuilds every mask and the layout although the
-    /// text did not change: the footnote numbers changed out of band
-    /// ([`Self::set_footnote_source`], [`Self::install_full_parse`]).
-    full_rebuild_pending: bool,
-    /// Set when the next update follows an edit that touched rows the cursor
-    /// does not identify — a **replace all**, not a keystroke. Consumed by the
-    /// next `update`, which then skips `compute_damage_range`'s cursor fast
-    /// path: that path assumes the cursor row is the only edited row, and a
-    /// bulk edit violates it silently, leaving distant rows with a stale parse.
-    bulk_edit_pending: bool,
-    /// Diagnostic: true when the most recent Gate 1 invocation used the
-    /// incremental splice path, false when it took the full-parse fallback.
-    /// Read by tests; not part of the production observable surface.
-    last_parse_was_incremental: bool,
-    /// Diagnostic: which widener tier (`Strict` / `Heuristic`)
-    /// produced the most recent successful incremental
-    /// splice. `None` when no incremental splice has happened yet
-    /// (first parse or full-rebuild fallbacks). Read by unit tests
-    /// asserting the chosen widener path.
-    last_splice_path: Option<SplicePath>,
-    /// Tracks how Gate 1 changed (or did not change) the parse caches.
-    /// Gate 2 reads this to decide the scope of rendered_cache rebuild.
-    last_text_change: TextChangeKind,
+    /// What the last refresh of the looks reported. Tests only.
+    #[cfg(test)]
+    last_look_report: Option<LookReport>,
+    /// What the note parse answered on the last update. Tests only.
+    #[cfg(test)]
+    last_parse_change: Option<ParseChange>,
     /// The cell a run of ↑/↓ is aiming at.
     ///
     /// Vim calls it `curswant`: without it, passing through a short drawn line
@@ -293,328 +190,114 @@ pub struct EditorDisplay {
     /// lost permanently rather than borrowed. Cleared by any other cursor move —
     /// the component says when, because only it sees the other keys.
     visual_goal: Option<usize>,
-    /// Rows the last edits changed, as the **rope buffer** reported them.
-    ///
-    /// Consumed by the next `update`, which then has no reason to compare the
-    /// buffer against a copy of its previous self. `None` means nobody told us —
-    /// the **nvim** backend hands over lines rather than changes, and whole-buffer
-    /// replacements report nothing — and the diff is the fallback for exactly
-    /// those.
-    reported_damage: Option<std::ops::Range<usize>>,
-    /// Set when Gate 2 installed a cheap `Layout::unwrapped` stub instead of
-    /// blocking on `Layout::compute`, mirroring `ParseState::Placeholder`.
-    /// While this is `Some`, every content-changing edit re-stubs and
-    /// re-arms for the new generation rather than relaying just the edited
-    /// rows — the same discipline Gate 1 applies via `is_placeholder()`, so
-    /// a run of edits can never leave the untouched rows of a large buffer
-    /// permanently unwrapped because one of them happened to parse
-    /// incrementally. Cleared by `install_full_layout`.
-    layout_pending: Option<PendingLayout>,
-}
-
-/// A `Layout::unwrapped` stub awaiting a background `Layout::compute`, the
-/// layout-side twin of `ParseState::Placeholder`. `generation` is the
-/// `content_revision` the stub was installed for; `spawned` flips true once
-/// `take_pending_full_layout` has handed the job out, so it is claimed
-/// exactly once per stub.
-#[derive(Debug, Clone, Copy)]
-struct PendingLayout {
-    generation: u64,
-    spawned: bool,
+    /// The tables of the note and how each draws ([`TableState`]).
+    tables: TableState,
 }
 
 /// Everything a background task needs to compute the real `Layout` for a
 /// stubbed generation, fully owned so it can move into `tokio::spawn`.
-/// `RowHints` borrows, so it is rebuilt from `rendered_cache`/`gutter_insets`
+/// `RowHints` borrows, so it is rebuilt from the masks, the insets
 /// *inside* the task rather than carried across the boundary itself.
 pub struct PendingLayoutJob {
     pub generation: u64,
     pub text: crate::ropetext::Text,
     pub width: usize,
-    pub rendered_cache: Vec<Vec<bool>>,
-    pub gutter_insets: Vec<usize>,
-    /// The pad lines reserved per row, as of capture.
-    pub image_reserves: Vec<usize>,
-    /// The rows a folded frontmatter block hides, as of capture.
-    pub hidden: Option<Range<usize>>,
-}
-
-/// True when `KIMUN_VIEW_VERIFY_INCREMENTAL=1` is set. Reads the
-/// env var once per process and caches. Gates the debug-only
-/// full-kinds assertion in Gate 1 that compares every incremental
-/// splice against a fresh whole-buffer parse. (The per-splice
-/// undamaged-row verify on the heuristic path runs in release
-/// unconditionally — see `try_incremental_parse`.)
-///
-/// `cfg`-gated to match its only caller: without this, the release and bench
-/// profiles compile the function with the assertion it exists for gated out,
-/// and warn it is dead.
-#[cfg(debug_assertions)]
-fn verify_incremental_enabled() -> bool {
-    use std::sync::OnceLock;
-    static VERIFY: OnceLock<bool> = OnceLock::new();
-    *VERIFY.get_or_init(|| {
-        std::env::var("KIMUN_VIEW_VERIFY_INCREMENTAL")
-            .map(|v| !v.is_empty() && v != "0")
-            .unwrap_or(false)
-    })
-}
-
-/// Which widener produced the splice for the most recent successful
-/// incremental parse. Test telemetry — read by `last_splice_path`
-/// in unit tests to assert the chosen path. Mirror of the widener's
-/// own `SuccessPath` but kept separate since callers shouldn't depend
-/// on widener internals.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SplicePath {
-    /// Strict reset-boundary widener (`reset_boundaries`) succeeded.
-    Strict,
-    /// `widen_to_safe` heuristic succeeded after the strict
-    /// reset-boundary widener returned `FullRebuild`.
-    Heuristic,
-}
-
-/// The editor's per-buffer parse cache: either a fully-styled **Real
-/// parse** or an unstyled **Placeholder parse** awaiting a background
-/// full parse (see `CONTEXT.md`). Modelling the distinction as a type
-/// makes the wrong-splice hazard unrepresentable: splicing is only
-/// reachable through [`ParseState::splice_real`], whose `Placeholder`
-/// arm is unreachable because Gate 1 declines the incremental path for
-/// placeholders. The placeholder's all-`Plain` line kinds would
-/// otherwise defeat the structural guards and accept a wrong splice.
-#[derive(Clone)]
-enum ParseState {
-    Real(ParsedBuffer),
-    /// `generation` is the `content_revision` the placeholder was
-    /// installed for — handed to the owning component so it knows which
-    /// buffer to parse on the background task. `spawned` flips true once
-    /// that task has been requested, so `take_pending_full_parse` hands
-    /// the generation out exactly once.
-    Placeholder {
-        buf: ParsedBuffer,
-        generation: u64,
-        spawned: bool,
-    },
-}
-
-impl ParseState {
-    /// State-agnostic buffer access. Render and Gate 2 read the buffer
-    /// in both states — the placeholder has valid row counts, so the
-    /// downstream path stays in-bounds; only the markdown styling is
-    /// missing while it is a placeholder.
-    fn buf(&self) -> &ParsedBuffer {
-        match self {
-            Self::Real(b) | Self::Placeholder { buf: b, .. } => b,
-        }
-    }
-
-    fn is_placeholder(&self) -> bool {
-        matches!(self, Self::Placeholder { .. })
-    }
-
-    /// Mutable buffer access, for the footnote stamps. A stamp never
-    /// changes what a parse compares, so it is safe in both states.
-    fn buf_mut(&mut self) -> &mut ParsedBuffer {
-        match self {
-            Self::Real(b) | Self::Placeholder { buf: b, .. } => b,
-        }
-    }
-
-    /// Splice an incremental slice into a Real parse. Called only after
-    /// the `is_placeholder()` gate in Gate 1 has declined the
-    /// incremental path for placeholders, so the `Placeholder` arm is
-    /// unreachable.
-    fn splice_real(&mut self, range: std::ops::Range<usize>, slice: ParsedBuffer) {
-        match self {
-            Self::Real(b) => b.splice(range, slice),
-            Self::Placeholder { .. } => {
-                debug_assert!(false, "splice on placeholder parse");
-            }
-        }
-    }
+    /// The looks of every row, as of the moment the job was handed out.
+    pub looks: LookSnapshot,
 }
 
 impl EditorDisplay {
     pub fn new() -> Self {
         Self {
-            layout: Layout::compute(&crate::ropetext::Text::new(), 0, Metrics::default(), &[]),
             viewport: Viewport::default(),
             detached: false,
             last_drawn: (0, (0, 0), 0),
             text_snapshot: crate::ropetext::Text::new(),
             cursor_snapshot: (0, 0),
             reveal_caret_row: true,
-            fence_ranges: Vec::new(),
-            frontmatter: None,
+            looks: RowLooks::default(),
+            frontmatter_box_width: 0,
             fm_reveal: FrontmatterReveal::default(),
-            fm_hidden: None,
             code_box_width: Vec::new(),
-            gutter_insets: Vec::new(),
-            image_reserves: Vec::new(),
-            image_lines: Vec::new(),
-            // Empty buffer, spliceable — preserves the previous
-            // `placeholder_active: false` initial state.
-            parse_state: ParseState::Real(ParsedBuffer::placeholder(&crate::ropetext::Text::new())),
-            last_seen_generation: u64::MAX, // force rebuild on first update
+            parse: NoteParse::new(),
             last_layout_generation: u64::MAX,
             last_layout_width: 0,
             last_layout_cursor: (usize::MAX, usize::MAX),
             cursor_vrow: 0,
-            rendered_cache: Vec::new(),
             overlays: Vec::new(),
             needles: Vec::new(),
-            footnotes: Arc::default(),
-            footnotes_revision: None,
             footnote_source: None,
-            full_rebuild_pending: false,
-            bulk_edit_pending: false,
-            last_parse_was_incremental: false,
-            last_splice_path: None,
-            last_text_change: TextChangeKind::Full, // first update is a full rebuild
+            #[cfg(test)]
+            last_look_report: None,
+            #[cfg(test)]
+            last_parse_change: None,
             visual_goal: None,
-            reported_damage: None,
-            layout_pending: None,
+            tables: TableState::default(),
         }
     }
 
-    /// Threshold above which a fallback to full parse runs
-    /// asynchronously instead of blocking the typing thread. On
-    /// buffers below this size the full parse is fast enough
-    /// (<2ms for a paragraph-only 1000-line buffer per bench) that
-    /// blocking is preferable to the one-frame-of-unstyled-text
-    /// the async path imposes.
-    const LARGE_BUFFER_THRESHOLD: usize = 1000;
-
-    /// Returns `Some(generation)` if Gate 1 just installed a
-    /// placeholder `ParsedBuffer` and the owning component should
-    /// spawn a background full parse for this generation. Consumes
-    /// the flag so the owner does not spawn twice; the owner is
-    /// responsible for calling `install_full_parse` when the task
-    /// completes.
-    /// Whether the most recent Gate 1 invocation took the incremental
-    /// splice path. Read-only diagnostic for the incremental-parse
-    /// property tests (`tui/tests/incremental_property.rs`); not part
-    /// of the production render path.
-    pub fn last_parse_was_incremental(&self) -> bool {
-        self.last_parse_was_incremental
+    /// The note parse, for tests that read it.
+    #[cfg(test)]
+    pub(crate) fn parse(&self) -> &NoteParse {
+        &self.parse
     }
 
+    /// See [`NoteParse::take_pending_full_parse`].
     pub fn take_pending_full_parse(&mut self) -> Option<u64> {
-        if let ParseState::Placeholder {
-            generation,
-            spawned,
-            ..
-        } = &mut self.parse_state
-            && !*spawned
-        {
-            *spawned = true;
-            return Some(*generation);
-        }
-        None
+        self.parse.take_pending_full_parse()
     }
 
     /// Install the result of a background full parse. No-op when
     /// the editor has advanced past `generation` — that result is
-    /// stale and a fresh spawn is already in flight. Invalidates the
-    /// layout + rendered_cache so the next `update()` rebuilds Gate
-    /// 2 against the fresh `ParsedBuffer`.
+    /// stale and a fresh spawn is already in flight. The next `update()`
+    /// rebuilds the looks and the layout against the fresh `ParsedBuffer`.
     pub fn install_full_parse(&mut self, generation: u64, buf: ParsedBuffer) {
-        if generation != self.last_seen_generation {
+        if !self.parse.install_full_parse(generation, buf) {
             return; // stale
         }
-        self.parse_state = ParseState::Real(buf);
-        self.fence_ranges = crate::logic::editor::parse_incremental::fence_ranges_from_kinds(
-            &self.parse_state.buf().kinds,
-        );
         let text = std::mem::take(&mut self.text_snapshot);
-        self.rebuild_footnotes(&text, generation, None);
+        self.restamp_footnotes(&text, ChangedText::All);
+        self.tables
+            .rebuild(self.parse.buf(), self.looks.stamps(), &text);
         self.text_snapshot = text;
-        // Force Gate 2 full rebuild on the next update: the
-        // placeholder's all-Plain kinds produced different fence
-        // ranges and rendered masks than the real parse will. That
-        // update has the same generation, so it would take no text
-        // change: the pending flag carries the rebuild through.
-        self.full_rebuild_pending = true;
-        self.last_layout_generation = u64::MAX;
+        // The next update rebuilds every look and the layout: the note
+        // parse answers it with `All`, because the placeholder's all-Plain
+        // kinds drew other fence ranges and masks than the real parse.
     }
 
     /// Returns `Some(job)` if Gate 2 just installed a `Layout::unwrapped`
     /// stub and the owning component should spawn a background
-    /// `Layout::compute` for it. Consumes the flag so the owner does not
-    /// spawn twice; the owner is responsible for calling
-    /// `install_full_layout` when the task completes.
+    /// `Layout::compute` for it. Hands each job out once; the owner is
+    /// responsible for calling `install_full_layout` when the task
+    /// completes.
     pub fn take_pending_full_layout(&mut self) -> Option<PendingLayoutJob> {
-        let pending = self.layout_pending.as_mut()?;
-        if pending.spawned {
-            return None;
-        }
-        pending.spawned = true;
-        Some(PendingLayoutJob {
-            generation: pending.generation,
-            text: self.text_snapshot.clone(),
-            width: self.last_layout_width as usize,
-            rendered_cache: self.rendered_cache.clone(),
-            gutter_insets: self.gutter_insets.clone(),
-            image_reserves: self.image_reserves.clone(),
-            hidden: self.fm_hidden.clone(),
-        })
+        let text = self.text_snapshot.clone();
+        self.looks.take_job(&text, self.last_layout_width as usize)
     }
 
     /// Install the result of a background `Layout::compute`. No-op when the
-    /// editor has advanced past `generation` (a fresh spawn is already in
-    /// flight — mirrors `install_full_parse`'s staleness gate) or when the
-    /// pane was resized since the job was captured (`layout.width()` no
-    /// longer matches `last_layout_width` — a generation match alone
-    /// cannot catch this, since a resize with no content change never
-    /// bumps `content_revision`).
+    /// editor has advanced past `generation` (a fresh stub waits for a new
+    /// job) or when the pane was resized since the job was handed out. The
+    /// rows whose look changed since then lay out again.
     pub fn install_full_layout(&mut self, generation: u64, layout: Layout) {
-        if generation != self.last_seen_generation
-            || layout.width() != self.last_layout_width as usize
-        {
-            return; // stale
-        }
-        self.layout = layout;
-        self.layout_pending = None;
-        // The job was laid out with the block as it stood at capture; the
-        // reader may have opened or folded it since.
         let text = self.text_snapshot.clone();
-        self.relayout_frontmatter(&text);
-        // Likewise the pads: the reserves may have changed since capture.
-        self.relayout_reserved_rows(&text, &[]);
+        let installed = self.looks.install(
+            &text,
+            generation,
+            layout,
+            ViewKeep {
+                viewport: &mut self.viewport,
+                cursor_vrow: &mut self.cursor_vrow,
+                cursor: self.cursor_snapshot,
+            },
+        );
+        if !installed {
+            return;
+        }
         // The wrapped layout numbers visual rows differently from the stub, so
         // a detached top would now point somewhere else in the note.
         self.detached = false;
         self.last_layout_generation = generation;
-    }
-
-    /// Full (non-incremental) layout rebuild: synchronous on a small
-    /// buffer, deferred to a background task on a large one — the
-    /// layout-side twin of Gate 1's placeholder-parse fallback. Called
-    /// from every Gate 2 branch that would otherwise call
-    /// `Layout::compute` unconditionally.
-    fn full_layout_rebuild(
-        &mut self,
-        text: &crate::ropetext::Text,
-        width: u16,
-        row_count: usize,
-        generation: u64,
-    ) {
-        if row_count >= Self::LARGE_BUFFER_THRESHOLD {
-            self.layout = Layout::unwrapped(text);
-            self.layout_pending = Some(PendingLayout {
-                generation,
-                spawned: false,
-            });
-        } else {
-            let hints = row_hints(
-                &self.rendered_cache,
-                &self.gutter_insets,
-                &self.image_reserves,
-                self.fm_hidden.as_ref(),
-            );
-            self.layout = Layout::compute(text, width as usize, Metrics::default(), &hints);
-            self.layout_pending = None;
-        }
     }
 
     /// Hand the view this frame's **overlays**, in logical coordinates. Must be
@@ -640,7 +323,8 @@ impl EditorDisplay {
         let scroll = self.viewport.top();
         let height = self.viewport.height();
         let rows: Vec<usize> = self
-            .layout
+            .looks
+            .layout()
             .visual_lines()
             .iter()
             .skip(scroll)
@@ -694,11 +378,12 @@ impl EditorDisplay {
             if self.is_force_raw(row) {
                 continue;
             }
-            let Some(parsed) = self.parse_state.buf().lines.get(row) else {
+            let Some(parsed) = self.parse.buf().lines.get(row) else {
                 continue;
             };
             let caret = (self.cursor_snapshot.0 == row).then_some(self.cursor_snapshot.1);
-            if reveal::row_reveals_whole(line, parsed, caret, false) {
+            let facts = self.facts(row);
+            if reveal::row_reveals_whole(line, facts, caret, false) {
                 continue;
             }
             for e in &parsed.elements {
@@ -745,7 +430,7 @@ impl EditorDisplay {
     fn footnote_defined(&self, key: &str) -> bool {
         match &self.footnote_source {
             Some(source) => source.is_defined(key),
-            None => self.parse_state.is_placeholder() || self.footnotes.is_defined(key),
+            None => self.parse.is_placeholder() || self.parse.footnotes().is_defined(key),
         }
     }
 
@@ -760,7 +445,8 @@ impl EditorDisplay {
     /// placeholder, and after an edit until `update` runs for it: a follow
     /// then finds no footnote, and never one of the old text.
     pub fn footnotes(&self, revision: NonZeroU64) -> Option<Arc<Footnotes>> {
-        (self.footnotes_revision == Some(revision.get())).then(|| Arc::clone(&self.footnotes))
+        (self.parse.footnotes_revision() == Some(revision.get()))
+            .then(|| Arc::clone(self.parse.footnotes()))
     }
 
     /// The model of the whole note set with [`Self::set_footnote_source`],
@@ -774,14 +460,16 @@ impl EditorDisplay {
     /// when one is set, else the own model. `None` while the own model is
     /// stale or the parse is a placeholder, with a source set or not.
     pub fn footnote_facts_at(&self, revision: NonZeroU64) -> Option<&Footnotes> {
-        (self.footnotes_revision == Some(revision.get())).then(|| self.footnote_facts())
+        (self.parse.footnotes_revision() == Some(revision.get())).then(|| self.footnote_facts())
     }
 
     /// The model that numbers and definedness come from, unchecked: the
     /// rows draw from it. A reader from outside goes through
     /// [`Self::footnote_facts_at`].
     fn footnote_facts(&self) -> &Footnotes {
-        self.footnote_source.as_deref().unwrap_or(&self.footnotes)
+        self.footnote_source
+            .as_deref()
+            .unwrap_or(self.parse.footnotes())
     }
 
     /// Number and pair the markers by `source`, the model of the whole note
@@ -799,95 +487,113 @@ impl EditorDisplay {
             return false;
         }
         self.footnote_source = source;
-        let text = std::mem::take(&mut self.text_snapshot);
-        let changed = self.stamp_footnote_numbers(&text, None);
-        self.text_snapshot = text;
-        if changed {
-            self.full_rebuild_pending = true;
-            self.last_layout_generation = u64::MAX;
+        // Before the first update there is nothing to lay out: the update
+        // stamps the numbers.
+        if self.parse.generation() == u64::MAX {
+            return true;
         }
+        // The rows change at once, as image lines do: stamp the numbers,
+        // measure the tables of the rows whose numbers changed width, stamp
+        // the grids, and lay out the rows whose look changed.
+        let text = self.text_snapshot.clone();
+        let rows = self.stamp_footnote_numbers(&text, ChangedText::Nothing);
+        self.tables
+            .measure_rows(self.parse.buf(), self.looks.stamps(), &text, &rows);
+        self.tables.clamp(self.last_layout_width as usize);
+        let cursor_row = self.cursor_snapshot.0;
+        let mut candidates = Candidates::default();
+        for row in rows
+            .into_iter()
+            .chain(self.tables.stamp(self.looks.stamps_mut(), cursor_row))
+        {
+            candidates.row(row);
+        }
+        self.refresh_and_apply_off_frame(candidates);
         true
     }
 
-    /// Rebuild the own model from the parse of `text`, the text of content
-    /// revision `generation`, then stamp the numbers on the rows. `parsed`
-    /// holds the rows this update parsed again, and `None` means no range:
-    /// every row counts as outside it. Returns whether a row outside
-    /// `parsed` changed its slots: its mask and wrap must then rebuild too.
-    fn rebuild_footnotes(
+    /// Stamp the numbers of the parse's footnote model on the rows. `changed`
+    /// names the rows whose text may have changed. Returns the rows whose
+    /// stamp changed its slots: their mask and wrap change.
+    fn restamp_footnotes(
         &mut self,
         text: &crate::ropetext::Text,
-        generation: u64,
-        parsed: Option<&std::ops::Range<usize>>,
-    ) -> bool {
-        if self.parse_state.is_placeholder() {
-            self.footnotes = Arc::default();
-            self.footnotes_revision = None;
-            return false;
+        changed: ChangedText,
+    ) -> Vec<usize> {
+        if self.parse.is_placeholder() {
+            // A placeholder parse draws no number.
+            let stamped: Vec<usize> = self.looks.stamps().footnote_rows().collect();
+            let empty = ParsedLine::parse("");
+            for &row in &stamped {
+                self.looks.stamps_mut().set_footnotes(row, &empty, "", &[]);
+            }
+            return stamped;
         }
-        let frontmatter = self.frontmatter.as_ref().map(|f| f.lines.clone());
-        self.footnotes = Arc::new(footnotes_from_parse(
-            self.parse_state.buf(),
-            frontmatter,
-            |row| text.line(row).map(std::borrow::Cow::into_owned),
-        ));
-        self.footnotes_revision = Some(generation);
-        self.stamp_footnote_numbers(text, parsed)
+        self.stamp_footnote_numbers(text, changed)
     }
 
     /// Stamp each row's footnote spans with the numbers of
     /// [`Self::footnote_facts`], and clear the stamp of a row that has none
     /// now. While the parse is a placeholder, no row is stamped. Returns
-    /// whether a row outside `parsed` (`None`: every row counts as outside)
-    /// changed its slots. A change of digits alone draws again and needs no
-    /// rebuild.
+    /// the rows whose stamp changed its slots. A change of digits alone
+    /// draws again and needs no layout.
+    ///
+    /// A row whose text did not change (`changed`) and whose numbers are the
+    /// ones its stamp was built from keeps its stamp: the same text and the
+    /// same numbers build the same stamp, so the row text is not read.
     fn stamp_footnote_numbers(
         &mut self,
         text: &crate::ropetext::Text,
-        parsed: Option<&std::ops::Range<usize>>,
-    ) -> bool {
-        if self.parse_state.is_placeholder() {
-            return false;
+        changed: ChangedText,
+    ) -> Vec<usize> {
+        if self.parse.is_placeholder() {
+            return Vec::new();
         }
         let facts = self
             .footnote_source
             .clone()
-            .unwrap_or_else(|| Arc::clone(&self.footnotes));
+            .unwrap_or_else(|| Arc::clone(self.parse.footnotes()));
         let numbers = &facts.index().numbers;
-        let frontmatter = self.frontmatter.as_ref().map(|f| f.lines.clone());
+        let frontmatter = self.parse.frontmatter().map(|f| f.lines.clone());
         let mut pairs_of: Vec<(usize, Vec<(usize, usize)>)> = Vec::new();
-        for (row, line) in self.parse_state.buf().lines.iter().enumerate() {
+        for (row, line) in self.parse.buf().lines.iter().enumerate() {
             let spans = line.footnote_spans();
             if spans.is_empty() || frontmatter.as_ref().is_some_and(|f| f.contains(&row)) {
                 // A row stamped before that holds no footnote now: clear it.
-                if !line.footnote_numbers().is_empty() {
+                if !self.looks.stamps().row(row).footnotes().is_empty() {
                     pairs_of.push((row, Vec::new()));
                 }
                 continue;
             }
             // The parse folded each key, so it reads the numbers as is.
-            let pairs = spans
+            let pairs: Vec<(usize, usize)> = spans
                 .iter()
                 .filter_map(|(span, _)| numbers.get(&span.key).map(|n| (span.start, *n)))
                 .collect();
+            if !changed.holds(row) && self.looks.stamps().holds_numbers(row, &pairs) {
+                continue;
+            }
             pairs_of.push((row, pairs));
         }
-        let mut far_change = false;
+        let mut slots = Vec::new();
         for (row, pairs) in pairs_of {
             let Some(line_text) = text.line(row) else {
                 continue;
             };
-            let Some(line) = self.parse_state.buf_mut().lines.get_mut(row) else {
+            let Some(line) = self.parse.buf().lines.get(row) else {
                 continue;
             };
             // A digit change that keeps the cells only draws again: the
             // frame reads the digits from the stamp each time.
-            let change = line.set_footnote_numbers(&line_text, &pairs);
-            if change == StampChange::Slots && !parsed.is_some_and(|range| range.contains(&row)) {
-                far_change = true;
+            let change = self
+                .looks
+                .stamps_mut()
+                .set_footnotes(row, line, &line_text, &pairs);
+            if change == StampChange::Slots {
+                slots.push(row);
             }
         }
-        far_change
+        slots
     }
 
     /// Vault-search **needles** to emphasise. Sticky across frames, unlike
@@ -905,18 +611,19 @@ impl EditorDisplay {
     /// frontend hands image lines in through [`Self::set_image_lines`].
     #[cfg(test)]
     pub fn set_image_reserves(&mut self, reserves: Vec<(usize, usize)>) {
-        let mut dense = vec![0; self.layout.row_count()];
+        let mut dense = vec![0; self.looks.layout().row_count()];
         for (row, pads) in reserves {
             if let Some(entry) = dense.get_mut(row) {
                 *entry = pads;
             }
         }
-        if dense == self.image_reserves {
+        if dense == self.looks.reserves() {
             return;
         }
-        self.image_reserves = dense;
-        let text = self.text_snapshot.clone();
-        self.relayout_reserved_rows(&text, &[]);
+        self.looks.set_reserves_for_testing(dense);
+        let mut candidates = Candidates::default();
+        candidates.stale_pads();
+        self.refresh_and_apply_off_frame(candidates);
     }
 
     /// Name the rows that embed an **Inline image** and how tall each image
@@ -935,59 +642,72 @@ impl EditorDisplay {
     /// Only rows whose pads or drawn text changed are laid out again; the
     /// same lines again cost one pass over the rows and no layout.
     pub fn set_image_lines(&mut self, lines: &[ImageLine]) {
-        let rows = self.layout.row_count();
+        let rows = self.looks.layout().row_count();
         let mut dense = vec![None; rows];
         for line in lines {
             if let Some(entry) = dense.get_mut(line.row) {
                 *entry = Some(line.rows);
             }
         }
-        // Unchanged lines still go on: `update` may have moved the cursor,
-        // which moves a pad line between the rows it left and entered.
-        let cursor = self.cursor_snapshot;
-        // `update` built every mask with the lines as they stood, so only a
-        // change of lines can flip one.
-        let concealed_before: Vec<bool> = if dense == self.image_lines {
-            Vec::new()
-        } else {
-            (0..rows).map(|row| self.conceals(row)).collect()
-        };
-        self.image_lines = dense;
-        let reserves: Vec<usize> = self
-            .image_lines
-            .iter()
-            .enumerate()
-            .map(|(row, image)| match *image {
-                Some(n) if row == cursor.0 => n,
-                Some(n) => n.saturating_sub(1),
-                None => 0,
-            })
-            .collect();
-        // The rows whose mask flips between drawn and hidden: their mask is
-        // rebuilt here, as `update` builds it, and their wrap is redone.
-        let text = self.text_snapshot.clone();
-        let mut flipped = vec![false; concealed_before.len()];
-        if self.rendered_cache.len() == rows {
-            for (row, was) in concealed_before.into_iter().enumerate() {
-                if was == self.conceals(row) {
-                    continue;
-                }
-                flipped[row] = true;
-                let line = text.line(row).unwrap_or_default();
-                self.rendered_cache[row] = self.row_mask(row, &line, cursor);
-            }
+        // `update` refreshed the looks of the cursor rows with the lines as
+        // they stood: only a row whose line changed can change its look now.
+        let mut candidates = Candidates::default();
+        for row in self.looks.set_image_lines(dense) {
+            candidates.row(row);
         }
-        if reserves == self.image_reserves && !flipped.contains(&true) {
+        // A row whose pads differ from its reserve lays out again too.
+        candidates.stale_pads();
+        self.refresh_and_apply_off_frame(candidates);
+    }
+
+    /// Refresh the looks of `candidates` outside an update, with the text
+    /// and the cursor of the last update, and lay out what the store
+    /// reports. Lays out nothing while a stub is installed: the background
+    /// job captured the looks, and its install compares them.
+    fn refresh_and_apply_off_frame(&mut self, candidates: Candidates) {
+        let hidden = self.looks.hidden().cloned();
+        let report = self.looks.refresh(
+            &LookInputs::new(
+                &self.text_snapshot,
+                &self.parse,
+                hidden,
+                self.cursor_snapshot,
+            ),
+            candidates,
+        );
+        #[cfg(test)]
+        {
+            self.last_look_report = Some(report.clone());
+        }
+        if self.looks.pending().is_some() || report == LookReport::Same {
             return;
         }
-        self.image_reserves = reserves;
-        self.relayout_reserved_rows(&text, &flipped);
+        let text = self.text_snapshot.clone();
+        self.looks.apply(
+            &text,
+            &report,
+            self.last_layout_width,
+            self.last_layout_generation,
+            ViewKeep {
+                viewport: &mut self.viewport,
+                cursor_vrow: &mut self.cursor_vrow,
+                cursor: self.cursor_snapshot,
+            },
+        );
+        if !self.detached {
+            self.viewport.follow_row(self.cursor_vrow);
+        }
     }
 
     /// Whether `row` is an inline image's embed row drawn as nothing: it
     /// embeds an image and is not the cursor row.
     fn conceals(&self, row: usize) -> bool {
-        row != self.cursor_snapshot.0 && self.image_lines.get(row).is_some_and(Option::is_some)
+        row != self.cursor_snapshot.0
+            && self
+                .looks
+                .image_lines()
+                .get(row)
+                .is_some_and(Option::is_some)
     }
 
     /// The image lines that draw something in the pane, top to bottom, and
@@ -995,13 +715,13 @@ impl EditorDisplay {
     /// neither does an image that cannot be drawn on the cursor row (its
     /// markdown shows, no note).
     pub fn image_spots(&self) -> Vec<ImageSpot> {
-        let lines = self.layout.visual_lines();
+        let lines = self.looks.layout().visual_lines();
         let scroll = self.viewport.top();
         let bottom = scroll + self.viewport.height();
         let mut spots = Vec::new();
-        for (row, image) in self.image_lines.iter().enumerate() {
+        for (row, image) in self.looks.image_lines().iter().enumerate() {
             let Some(rows) = *image else { continue };
-            let Some(start) = self.layout.row_start(row) else {
+            let Some(start) = self.looks.layout().row_start(row) else {
                 continue;
             };
             let own: Vec<(usize, bool)> = lines
@@ -1040,28 +760,6 @@ impl EditorDisplay {
         spots
     }
 
-    /// The rendered mask of `row` (its text `line`): which chars draw, by the
-    /// markdown reveal rules, or none at all on a concealed image row.
-    fn row_mask(&self, row: usize, line: &str, cursor: (usize, usize)) -> Vec<bool> {
-        if self.conceals(row) {
-            return vec![false; line.chars().count()];
-        }
-        let cursor_col = (row == cursor.0).then_some(cursor.1);
-        reveal::visible_positions_with(
-            line,
-            &self.parse_state.buf().lines[row],
-            cursor_col,
-            self.is_force_raw(row),
-        )
-    }
-
-    /// Declare that the edit just performed was a *bulk* one — it changed rows
-    /// the cursor does not point at.
-    ///
-    /// `compute_damage_range`'s fast path trusts the cursor row to be the only
-    /// edited row and will otherwise under-report the damage, leaving distant
-    /// rows rendered from a stale parse. Every edit that rewrites more than the
-    /// cursor's neighbourhood must call this.
     /// Forget where a run of ↑/↓ was aiming. Any other cursor movement ends it.
     pub fn clear_visual_goal(&mut self) {
         self.visual_goal = None;
@@ -1083,24 +781,19 @@ impl EditorDisplay {
         // Exactly, not approximately: comparing row counts missed every edit that
         // stayed inside one row, and the stale byte ranges then sliced out of
         // bounds — `end byte index 4 is out of bounds for string of length 1`.
-        if !self.layout.describes(&text) {
+        if !self.looks.layout().describes(&text) {
             return false;
         }
         let Some(cursor) = text.position(buf.cursor().0, Column::new(buf.cursor().1)) else {
             return false;
         };
-        let hints = row_hints(
-            &self.rendered_cache,
-            &self.gutter_insets,
-            &self.image_reserves,
-            self.fm_hidden.as_ref(),
-        );
+        let hints = self.looks.hints();
         let goal = self
             .visual_goal
-            .unwrap_or_else(|| self.layout.cell_of(&text, &hints, cursor).column);
+            .unwrap_or_else(|| self.looks.layout().cell_of(&text, &hints, cursor).column);
         let landed = motion::visual_vertical(
             &text,
-            &self.layout,
+            self.looks.layout(),
             &hints,
             cursor,
             if down { 1 } else { -1 },
@@ -1133,7 +826,7 @@ impl EditorDisplay {
         landed: crate::ropetext::Position,
         down: bool,
     ) -> crate::ropetext::Position {
-        let Some(hidden) = &self.fm_hidden else {
+        let Some(hidden) = self.looks.hidden() else {
             return landed;
         };
         let opening = hidden.start - 1;
@@ -1171,10 +864,11 @@ impl EditorDisplay {
     /// Whether the visual line on pane row `pane_row` is the first line of a
     /// frontmatter block: its top rule when open, its summary when folded.
     pub fn frontmatter_top_at(&self, pane_row: usize) -> bool {
-        let Some(block) = &self.frontmatter else {
+        let Some(block) = self.parse.frontmatter() else {
             return false;
         };
-        self.layout
+        self.looks
+            .layout()
             .visual_lines()
             .get(self.viewport.top() + pane_row)
             .is_some_and(|vl| vl.logical_row == block.lines.start && vl.first)
@@ -1183,41 +877,22 @@ impl EditorDisplay {
     /// The first property row of the frontmatter block, or the closing fence
     /// when the block has no properties.
     pub fn frontmatter_first_property_row(&self) -> Option<usize> {
-        self.frontmatter.as_ref().map(|b| b.lines.start + 1)
+        self.parse.frontmatter().map(|b| b.lines.start + 1)
     }
 
-    /// Record which rows an edit changed, for the next `update` to act on.
-    ///
-    /// `line_delta` is what this edit did to the row count. Several edits can
-    /// land between two frames, and a range recorded before one of them that
-    /// moved rows no longer means what it said — so the accumulated hull is
-    /// brought into the new numbering first. This matters more than it used to:
-    /// the layout now patches across a line-count change rather than rebuilding,
-    /// so an under-reported hull leaves rows wrapped as they used to be.
+    /// See [`NoteParse::note_damage`].
     pub fn note_damage(&mut self, rows: std::ops::Range<usize>, line_delta: isize) {
-        self.reported_damage = Some(match self.reported_damage.take() {
-            Some(seen) => {
-                let seen =
-                    crate::logic::editor::rope_buffer::shift_rows(seen, rows.start, line_delta);
-                seen.start.min(rows.start)..seen.end.max(rows.end)
-            }
-            None => rows,
-        });
+        self.parse.note_damage(rows, line_delta);
     }
 
+    /// See [`NoteParse::note_bulk_edit`].
     pub fn note_bulk_edit(&mut self) {
-        self.bulk_edit_pending = true;
+        self.parse.note_bulk_edit();
     }
 
-    /// The next snapshot is not an edit of the last one: a **replace preview**
-    /// swapping in, changing, or swapping out. Such a swap rewrites every
-    /// matched row at once, wherever the cursor is, so neither the damage the
-    /// buffer reported (rows of the *real* text, against which the display
-    /// may not have been drawing) nor the cursor-row hint describes it: drop
-    /// the report and make the next update find the changed span itself.
+    /// See [`NoteParse::note_swapped_snapshot`].
     pub fn note_swapped_snapshot(&mut self) {
-        self.reported_damage = None;
-        self.bulk_edit_pending = true;
+        self.parse.note_swapped_snapshot();
     }
 
     /// Whether the caret's row shows as raw source (the default). Off for a
@@ -1236,10 +911,24 @@ impl EditorDisplay {
     ) {
         self.viewport.set_height(height as usize);
         // Snapshot owns the (cursor, lines, content_revision) atomicity
-        // — readers below can index `parsed_buffer.lines[cursor.0]`
-        // without `.get()` guards once Gate 1 has rebuilt the parse
-        // cache from these same `lines`.
-        let text = &snap.text;
+        // — readers below can index `self.parse.buf().lines[cursor.0]`
+        // without `.get()` guards once Gate 1 has updated the note parse
+        // from these same `lines`.
+        let generation = snap.content_revision.get();
+        // The same content revision means the same content. A replace
+        // preview still builds a new `Text` on every frame: drawing that
+        // object would leave the layout describing another one, and the
+        // readers gated on `describes` (vertical motion, clicks) would refuse
+        // the frame. So the stored text
+        // stands in for it. The clone shares the rope, and the revision
+        // compare costs nothing, where a content compare reads the whole text.
+        let stored;
+        let text = if generation == self.parse.generation() {
+            stored = self.text_snapshot.clone();
+            &stored
+        } else {
+            &snap.text
+        };
         let row_count = text.line_count();
         // A display that shows no caret row reads the caret as off the
         // buffer, so no row is revealed as raw source.
@@ -1248,7 +937,6 @@ impl EditorDisplay {
         } else {
             (usize::MAX, 0)
         };
-        let generation = snap.content_revision.get();
         // Overlays belong to the snapshot they were built from. Clearing here
         // means a caller that stops previewing (or closes the find bar) cannot
         // leave stale ones painted over real text — it simply stops setting
@@ -1258,156 +946,74 @@ impl EditorDisplay {
             return;
         }
 
-        // Gate 1: content changed — rebuild parse cache and snapshots.
-        //
-        // The layout gate below wants the same report. The parse cache cannot
-        // splice across a line-count change — `ParsedBuffer::splice` requires the
-        // replacement to have as many rows as it replaces — but the layout can,
-        // so the two must not share a verdict. This carries the report past Gate
-        // 1's `take` rather than re-deriving it.
-        let mut reported_for_layout: Option<std::ops::Range<usize>> = None;
-        if generation != self.last_seen_generation {
-            let reported = self.reported_damage.take();
-            reported_for_layout = reported.clone();
-            let incremental = if self.parse_state.is_placeholder() {
-                None
-            } else {
-                self.try_incremental_parse(text, cursor, reported)
+        // Gate 1: the note parse answers what changed (ADR 0079). It also
+        // answers `All` on the update after a background parse landed,
+        // although the text did not change then.
+        let text_changed = generation != self.parse.generation();
+        let change = self.parse.update(text, generation, cursor.0);
+        // The layout gate below reads the same edit. The parse cannot splice
+        // across a line-count change, but the layout can, so the edit
+        // travels with the answer rather than with the parse's verdict.
+        let reported_for_layout = change.edit().cloned();
+        let mut footnote_rows: Vec<usize> = Vec::new();
+        if text_changed {
+            // The stamps follow their rows into the new numbering before
+            // anything writes them. With no reported edit across a line-count
+            // change, no row is known to have moved, and every row starts
+            // with no stamps.
+            match change.edit() {
+                Some(rows) => {
+                    self.looks
+                        .stamps_mut()
+                        .follow_edit(rows, change.line_delta(), row_count)
+                }
+                None if change.line_delta() != 0 => self.looks.stamps_mut().reset(row_count),
+                None => {}
+            }
+            // A marker added or removed renumbers rows far from the edit. A
+            // number of another width on a far row changes its mask, its
+            // wrap and the width of a table cell: those rows become
+            // candidates, and their tables measure again.
+            let changed = match &change {
+                ParseChange::Rows { parsed, .. } => ChangedText::Only(parsed.clone()),
+                ParseChange::All { .. } | ParseChange::Nothing => ChangedText::All,
             };
-            // Consumed here, not inside `try_incremental_parse`: the flag must
-            // clear even on the placeholder path above, or a bulk edit
-            // followed by a keystroke would still be suppressing the hint.
-            self.bulk_edit_pending = false;
-            self.last_text_change = match incremental {
-                Some((range, slice, path)) => {
-                    self.parse_state.splice_real(range.clone(), slice);
-                    self.last_parse_was_incremental = true;
-                    self.last_splice_path = Some(path);
-                    TextChangeKind::Incremental(range)
-                }
-                None => {
-                    if row_count >= Self::LARGE_BUFFER_THRESHOLD {
-                        // Async fallback: install a structurally-
-                        // correct but unstyled placeholder so this
-                        // frame can paint immediately; defer the
-                        // real pulldown parse to a background tokio
-                        // task spawned by the owning component (see
-                        // `take_pending_full_parse` / `install_full_parse`).
-                        // The placeholder has the same row count as
-                        // `lines`, so the downstream Gate 2 / render
-                        // path stays in-bounds; only the markdown
-                        // styling is missing for one frame.
-                        self.parse_state = ParseState::Placeholder {
-                            buf: ParsedBuffer::placeholder(&snap.text),
-                            generation,
-                            spawned: false,
-                        };
-                    } else {
-                        self.parse_state = ParseState::Real(ParsedBuffer::parse(&snap.text));
-                    }
-                    self.last_parse_was_incremental = false;
-                    self.last_splice_path = None;
-                    TextChangeKind::Full
-                }
-            };
-            #[cfg(debug_assertions)]
-            if self.last_parse_was_incremental && verify_incremental_enabled() {
-                let fresh = ParsedBuffer::parse(&snap.text);
-                assert_eq!(
-                    self.parse_state.buf().kinds,
-                    fresh.kinds,
-                    "incremental kinds diverge from full parse at generation={generation}"
-                );
-                assert_eq!(
-                    self.parse_state.buf().lazy_depth,
-                    fresh.lazy_depth,
-                    "incremental lazy_depth diverges from full parse at generation={generation}"
-                );
-                assert_eq!(
-                    self.parse_state.buf().reset_boundaries,
-                    fresh.reset_boundaries,
-                    "incremental reset_boundaries diverge from full parse at generation={generation}"
-                );
-                assert_eq!(
-                    self.parse_state.buf().lines.len(),
-                    fresh.lines.len(),
-                    "incremental lines.len() diverges from full parse at generation={generation}"
-                );
-                for (i, (got, exp)) in self
-                    .parse_state
-                    .buf()
-                    .lines
-                    .iter()
-                    .zip(fresh.lines.iter())
-                    .enumerate()
-                {
-                    got.debug_assert_eq_to(exp, i);
-                }
-            }
-            // Skip on a successful incremental splice: `try_incremental_parse`
-            // already refuses to splice any edit that could flip a row into
-            // or out of a fence/indented-code/HTML-block role (the
-            // structural-marker and opener-shape guards bail to a full
-            // rebuild first) — so `fence_ranges` is provably identical to
-            // before, and re-scanning the whole `kinds` array to confirm
-            // that would defeat the point of having taken the fast path.
-            if !self.last_parse_was_incremental {
-                self.fence_ranges =
-                    crate::logic::editor::parse_incremental::fence_ranges_from_kinds(
-                        &self.parse_state.buf().kinds,
-                    );
-            }
-            // The frontmatter block follows the text, not the parse. When its
-            // rows change (a fence typed or broken), rows far from the edit
-            // flip between box and plain text, so the layout and the row cache
-            // rebuild in full.
-            let located = FrontmatterBox::locate(text);
-            if located.as_ref().map(|(lines, _)| lines)
-                != self.frontmatter.as_ref().map(|f| &f.lines)
-            {
-                self.last_text_change = TextChangeKind::Full;
-            }
-            let box_width = self.frontmatter.as_ref().map_or(0, |f| f.box_width);
-            self.frontmatter = located.map(|(lines, keys)| FrontmatterBox {
-                lines,
-                box_width,
-                keys,
-            });
-            // A marker added or removed renumbers rows far from the edit,
-            // and a spliced row arrives with no stamp. A number of another
-            // width on a far row changes its mask and its wrap.
-            let parsed_rows = match &self.last_text_change {
-                TextChangeKind::Incremental(range) => Some(range.clone()),
-                TextChangeKind::Full | TextChangeKind::None => None,
-            };
-            if self.rebuild_footnotes(text, generation, parsed_rows.as_ref())
-                && parsed_rows.is_some()
-            {
-                self.last_text_change = TextChangeKind::Full;
-            }
-            // Incremental update of `lines_snapshot` mirrors the parse
-            // path: on the splice path only the rows in `range` can
-            // have changed (try_incremental_parse already bails when
-            // line count differs); on the full-parse fallback we lose
-            // damage info, so re-clone everything.
-            //
-            // `String::clone_from` reuses the destination's existing
-            // allocation when capacity permits, so the typical
-            // single-char insert costs one String reallocation
-            // (often zero — capacity stays put) instead of N.
-            match &self.last_text_change {
-                TextChangeKind::Incremental(_) | TextChangeKind::Full | TextChangeKind::None => {
-                    self.text_snapshot = snap.text.clone();
-                }
-            }
-            self.last_seen_generation = generation;
-        } else {
-            self.last_text_change = TextChangeKind::None;
+            footnote_rows = self.restamp_footnotes(text, changed);
+            // A `Text` clone shares its structure: this keeps the text, not a
+            // copy of it.
+            self.text_snapshot = text.clone();
         }
-        // The footnote numbers changed out of band since the last update.
-        if std::mem::take(&mut self.full_rebuild_pending) {
-            self.last_text_change = TextChangeKind::Full;
+        // An install restamped the footnotes and rebuilt the tables itself,
+        // so the update after it, with the same text, stamps no footnote.
+        // The parse answers that update with `All`, so the tables below
+        // rebuild once more.
+        #[cfg(test)]
+        {
+            self.last_parse_change = Some(change.clone());
         }
+        // The table spans follow the parse and the footnote stamps, which
+        // change the drawn width of a cell. A text change resets every
+        // offset to 0 (rule 18).
+        match &change {
+            ParseChange::All { .. } => {
+                self.tables
+                    .rebuild(self.parse.buf(), self.looks.stamps(), text)
+            }
+            ParseChange::Rows { parsed, .. } => {
+                self.tables
+                    .patch(self.parse.buf(), self.looks.stamps(), text, parsed.clone())
+            }
+            ParseChange::Nothing => {}
+        }
+        // A footnote number of another width changes a cell's width.
+        self.tables
+            .measure_rows(self.parse.buf(), self.looks.stamps(), text, &footnote_rows);
+        // A pane that grows until a grid fits shows the grid from its
+        // first column again.
+        self.tables.clamp(width as usize);
+        // Rows whose grid stamp or no-wrap hint changed: their masks and
+        // wrap rebuild.
+        let restamped_rows = self.tables.stamp(self.looks.stamps_mut(), cursor.0);
 
         self.cursor_snapshot = cursor;
 
@@ -1416,30 +1022,34 @@ impl EditorDisplay {
         // Horizontal cursor movement within the same element (or plain text with no elements)
         // does not change any wrap boundary — no recompute needed.
         let new_expanded = self
-            .parse_state
+            .parse
             .buf()
             .lines
             .get(cursor.0)
             .and_then(|p| p.elem_at(cursor.1));
         let old_expanded = self
-            .parse_state
+            .parse
             .buf()
             .lines
             .get(self.last_layout_cursor.0)
             .and_then(|p| p.elem_at(self.last_layout_cursor.1));
         // Which rows the frontmatter block hides this frame.
         self.fm_reveal.observe(cursor, generation);
-        let hidden = self.frontmatter.as_ref().and_then(|block| {
+        let hidden = self.parse.frontmatter().and_then(|block| {
             let open = self.fm_reveal.is_open(&block.lines, cursor);
             (!open).then(|| block.lines.start + 1..block.lines.end)
         });
-        let hidden_changed = hidden != self.fm_hidden;
-        self.fm_hidden = hidden;
-        let need_layout = generation != self.last_layout_generation
+        let hidden_changed = hidden.as_ref() != self.looks.hidden();
+        // A full change lays out again whatever the stamps say: a background
+        // layout installed after the pending rebuild was set stamps its own
+        // generation, and that stamp must not hide the rebuild.
+        let need_layout = matches!(change, ParseChange::All { .. })
+            || generation != self.last_layout_generation
             || width != self.last_layout_width
             || cursor.0 != self.last_layout_cursor.0
             || new_expanded != old_expanded
-            || hidden_changed;
+            || hidden_changed
+            || !restamped_rows.is_empty();
 
         if need_layout {
             let width_changed = width != self.last_layout_width;
@@ -1451,7 +1061,7 @@ impl EditorDisplay {
             // when an inline element (link/bold/etc.) was just expanded
             // or collapsed by a within-row cursor move. Both shapes
             // change `visible_positions_with`'s `expanded` argument,
-            // so both rendered_cache AND wrap need to re-derive that
+            // so both the masks AND wrap need to re-derive that
             // row's mask + visual-line splits.
             let cursor_affected_rows: Vec<usize> = if cursor_changed {
                 let mut rows = vec![self.last_layout_cursor.0, cursor.0];
@@ -1465,169 +1075,96 @@ impl EditorDisplay {
             };
             // Drop any row past the current buffer end — happens when a
             // stale snapshot's cursor row exceeds `lines.len()`. Both
-            // rendered_cache and wrap splices require in-range rows.
-            let cursor_affected_rows: Vec<usize> = cursor_affected_rows
+            // the masks and wrap splices require in-range rows.
+            // A table that reveals or hides changes the mask and the wrap of
+            // each of its rows, as the cursor rows do.
+            let mut cursor_affected_rows: Vec<usize> = cursor_affected_rows
                 .into_iter()
+                .chain(restamped_rows.iter().copied())
+                .chain(footnote_rows.iter().copied())
                 .filter(|&r| r < row_count)
                 .collect();
-            // Determine the set of rows to rebuild in rendered_cache.
-            let rebuild_strategy = if self.rendered_cache.len() != row_count {
-                // Line count differs → full rebuild required.
-                RenderedCacheRebuild::Full
-            } else {
-                match &self.last_text_change {
-                    TextChangeKind::Full => RenderedCacheRebuild::Full,
-                    TextChangeKind::Incremental(range) => {
-                        let mut rows: Vec<usize> = range.clone().collect();
-                        rows.extend(cursor_affected_rows.iter().copied());
-                        rows.sort();
-                        rows.dedup();
-                        RenderedCacheRebuild::Rows(rows)
+            cursor_affected_rows.sort_unstable();
+            cursor_affected_rows.dedup();
+            // The rows whose look may have changed. The store computes their
+            // looks, compares them with the old ones, renumbered across a
+            // change in the line count, and reports the rows that differ.
+            let line_count_changed = self.looks.layout().row_count() != row_count;
+            let delta = row_count as isize - self.looks.layout().row_count() as isize;
+            let mut candidates = if line_count_changed {
+                match reported_for_layout
+                    .clone()
+                    .filter(|rows| rows.end <= row_count)
+                {
+                    // The full reparse of a line-count change can change a
+                    // look anywhere, such as a lazy quote that a blank row
+                    // ends: every row is a candidate, renumbered across the
+                    // edit.
+                    Some(rows) => {
+                        let mut candidates = Candidates::edit(rows, delta);
+                        candidates.rows(0..row_count);
+                        candidates
                     }
-                    TextChangeKind::None => {
-                        if cursor_affected_rows.is_empty() {
-                            RenderedCacheRebuild::None
-                        } else {
-                            RenderedCacheRebuild::Rows(cursor_affected_rows.clone())
+                    None => Candidates::all(),
+                }
+            } else {
+                match &change {
+                    ParseChange::All { .. } => Candidates::all(),
+                    // The parse can widen its range far past the edit. The
+                    // rows whose text changed are the reported damage: they
+                    // form the edit run, and the rest of the parsed range
+                    // only adds candidates.
+                    ParseChange::Rows { parsed: range, .. } => {
+                        match reported_for_layout
+                            .clone()
+                            .filter(|rows| rows.end <= row_count)
+                        {
+                            Some(rows) => {
+                                let mut candidates = Candidates::edit(rows, 0);
+                                candidates.rows(range.clone());
+                                candidates
+                            }
+                            None => Candidates::edit(range.clone(), 0),
                         }
                     }
+                    ParseChange::Nothing => Candidates::default(),
                 }
             };
-
-            // Width-only change: masks are width-independent; skip rendered_cache rebuild.
-            let _ = width_changed; // acknowledged: width doesn't affect rendered_cache
-            match rebuild_strategy {
-                RenderedCacheRebuild::Full => {
-                    self.rendered_cache = text
-                        .lines()
-                        .enumerate()
-                        .map(|(i, l)| self.row_mask(i, &l, cursor))
-                        .collect();
-                }
-                RenderedCacheRebuild::Rows(rows) => {
-                    for row in rows {
-                        if row >= row_count {
-                            continue; // defensive
-                        }
-                        let new_entry =
-                            self.row_mask(row, &text.line(row).unwrap_or_default(), cursor);
-                        if let Some(entry) = self.rendered_cache.get_mut(row) {
-                            *entry = new_entry;
-                        }
-                    }
-                }
-                RenderedCacheRebuild::None => {
-                    // Width-only change or no change: masks are width-independent; nothing to rebuild.
-                }
+            for &row in &cursor_affected_rows {
+                candidates.row(row);
             }
-
-            // Width-aware wrap path:
-            // - Width change or line-count change: full recompute (wrap
-            //   depends on width; visual_lines indexing depends on row count).
-            // - TextChangeKind::Full: full recompute.
-            // - TextChangeKind::Incremental(range): splice the edited
-            //   rows plus any cursor-affected rows whose mask flipped.
-            // - TextChangeKind::None: splice only the cursor-affected
-            //   rows. Wrap depends on the rendered mask
-            //   (`wrap_one_row` reads `rendered_row`), and the mask is
-            //   cursor-position-sensitive whenever the cursor crosses
-            //   an inline element boundary — same row or different
-            //   row.
-            // Full rebuild only on a genuine full-rebuild frame (or a
-            // length mismatch, defensively). Otherwise the rows the cursor
-            // just left or entered need a fresh inset, and so do the spliced
-            // rows: a splice can change a row's quote depth, as when a letter
-            // typed before a lone `*` under a quote makes it a lazy line.
-            if matches!(self.last_text_change, TextChangeKind::Full)
-                || self.gutter_insets.len() != row_count
-            {
-                self.rebuild_gutter_insets(row_count, cursor.0);
-            } else {
-                let mut rows = cursor_affected_rows.clone();
-                if let TextChangeKind::Incremental(range) = &self.last_text_change {
-                    rows.extend(range.clone());
-                }
-                if !rows.is_empty() {
-                    self.patch_gutter_insets(&rows, cursor.0);
-                }
-            }
-            let line_count_changed = self.layout.row_count() != row_count;
             // A stub is still outstanding from an earlier full rebuild and
             // content changed again this frame: re-stub for the new
             // generation rather than let an incremental relayout patch a
             // couple of rows while the rest of the buffer stays permanently
             // unwrapped waiting on a background result that will land too
-            // late (stale-generation) to matter. Mirrors Gate 1's
-            // `is_placeholder()` gate — a cursor-only frame (`None`) leaves
-            // an in-flight job alone rather than aborting it for nothing.
-            let stub_still_pending = self.layout_pending.is_some()
-                && !matches!(self.last_text_change, TextChangeKind::None);
-            // A line-count change used to force a full re-wrap. It does not have
-            // to: `relayout_rows` takes a delta and renumbers the rows after the
-            // edit, and the delta is knowable without plumbing — the layout knows
-            // how many rows it was built for, and the text knows how many it has
-            // now. What was missing is the damaged range, and Gate 1 was handed
-            // one. Only the *parser* is obliged to give up here.
-            let relayout_across_line_change = line_count_changed
-                .then(|| reported_for_layout.clone())
-                .flatten()
-                .filter(|rows| rows.end <= row_count);
+            // late (stale-generation) to matter. A cursor-only frame, which
+            // the note parse answers with `ParseChange::Nothing`, leaves an
+            // in-flight job alone rather than aborting it for nothing.
+            let stub_still_pending =
+                self.looks.pending().is_some() && !matches!(change, ParseChange::Nothing);
             if width_changed || stub_still_pending {
-                self.full_layout_rebuild(&snap.text, width, row_count, generation);
-            } else if let Some(rows) = relayout_across_line_change {
-                let delta = row_count as isize - self.layout.row_count() as isize;
-                let hints = row_hints(
-                    &self.rendered_cache,
-                    &self.gutter_insets,
-                    &self.image_reserves,
-                    self.fm_hidden.as_ref(),
-                );
-                self.layout.relayout_rows(&snap.text, &hints, rows, delta);
-            } else if line_count_changed {
-                self.full_layout_rebuild(&snap.text, width, row_count, generation);
-            } else {
-                match &self.last_text_change {
-                    TextChangeKind::Full => {
-                        self.full_layout_rebuild(&snap.text, width, row_count, generation);
-                    }
-                    TextChangeKind::Incremental(range) => {
-                        let start = range
-                            .start
-                            .min(cursor_affected_rows.first().copied().unwrap_or(range.start));
-                        let end = range.end.max(
-                            cursor_affected_rows
-                                .last()
-                                .copied()
-                                .map(|r| r + 1)
-                                .unwrap_or(range.end),
-                        );
-                        let hints = row_hints(
-                            &self.rendered_cache,
-                            &self.gutter_insets,
-                            &self.image_reserves,
-                            self.fm_hidden.as_ref(),
-                        );
-                        // Line count is unchanged on this path — the caller above
-                        // takes the full-recompute branch when it is not — so the
-                        // relayout shifts nothing.
-                        self.layout.relayout_rows(&snap.text, &hints, start..end, 0);
-                    }
-                    TextChangeKind::None => {
-                        if let (Some(&first), Some(&last)) =
-                            (cursor_affected_rows.first(), cursor_affected_rows.last())
-                        {
-                            let hints = row_hints(
-                                &self.rendered_cache,
-                                &self.gutter_insets,
-                                &self.image_reserves,
-                                self.fm_hidden.as_ref(),
-                            );
-                            self.layout
-                                .relayout_rows(&snap.text, &hints, first..last + 1, 0);
-                        }
-                    }
-                }
+                candidates.relayout_all();
             }
+            let report = self.looks.refresh(
+                &LookInputs::new(text, &self.parse, hidden, cursor),
+                candidates,
+            );
+            #[cfg(test)]
+            {
+                self.last_look_report = Some(report.clone());
+            }
+            self.looks.apply(
+                text,
+                &report,
+                width,
+                generation,
+                ViewKeep {
+                    viewport: &mut self.viewport,
+                    cursor_vrow: &mut self.cursor_vrow,
+                    cursor,
+                },
+            );
             // Code-box widths depend only on text content and the wrap width,
             // not the cursor — so skip the (grapheme-walking) rebuild on
             // cursor-only moves, where neither changed. A width change caps
@@ -1637,17 +1174,14 @@ impl EditorDisplay {
             // structural guards mean any OTHER block's boundaries (and thus
             // whether it needs re-measuring at all) can't have moved.
             if width_changed
-                || matches!(self.last_text_change, TextChangeKind::Full)
+                || matches!(change, ParseChange::All { .. })
                 || self.code_box_width.len() != row_count
             {
                 self.rebuild_code_box_width(text, width);
-            } else if let TextChangeKind::Incremental(range) = &self.last_text_change {
+            } else if let ParseChange::Rows { parsed: range, .. } = &change {
                 self.patch_code_box_width(text, width, range.clone());
             }
-            if hidden_changed {
-                self.relayout_frontmatter(text);
-            }
-            if width_changed || !matches!(self.last_text_change, TextChangeKind::None) {
+            if width_changed || !matches!(change, ParseChange::Nothing) {
                 self.refresh_frontmatter_box_width(text, width);
             }
             self.last_layout_generation = generation;
@@ -1665,10 +1199,9 @@ impl EditorDisplay {
         // the top while the user is still typing in the replace field. The
         // preview cannot place a cursor that does not belong to it, so the honest
         // answer is to leave the viewport where it was.
-        self.cursor_vrow = snap
-            .text
+        self.cursor_vrow = text
             .position(cursor.0, Column::new(cursor.1))
-            .map(|at| self.layout.visual_row_of(at))
+            .map(|at| self.looks.layout().visual_row_of(at))
             .unwrap_or(self.cursor_vrow);
         let drawn = (generation, cursor, width);
         if drawn != self.last_drawn {
@@ -1683,7 +1216,34 @@ impl EditorDisplay {
         // top it had when small, showing only the tail of the note until the
         // cursor moves up. A followed cursor stays visible: it lies below the
         // old top and before the last row.
-        self.viewport.clamp(&self.layout);
+        self.viewport.clamp(self.looks.layout());
+    }
+
+    /// What `row` is within the frontmatter block, or `None` outside it.
+    fn frontmatter_row(&self, row: usize) -> Option<FrontmatterRow> {
+        let lines = &self.parse.frontmatter()?.lines;
+        if !lines.contains(&row) {
+            None
+        } else if row == lines.start {
+            Some(FrontmatterRow::Fence(FrontmatterFence::Opening))
+        } else if row + 1 == lines.end {
+            Some(FrontmatterRow::Fence(FrontmatterFence::Closing))
+        } else {
+            Some(FrontmatterRow::Property)
+        }
+    }
+
+    /// What decides the drawing of `row`: its parse and its view stamps.
+    fn facts(&self, row: usize) -> RowFacts<'_> {
+        RowFacts {
+            parsed: &self.parse.buf().lines[row],
+            stamps: self.looks.stamps().row(row),
+        }
+    }
+
+    /// The layout of the note, as of the last update.
+    pub fn layout(&self) -> &Layout {
+        self.looks.layout()
     }
 
     /// Where the viewport sits over the laid-out note, as of the last
@@ -1692,7 +1252,7 @@ impl EditorDisplay {
         ScrollExtent {
             top: self.viewport.top(),
             rows: self.viewport.height(),
-            lines: self.layout.visual_line_count(),
+            lines: self.looks.layout().visual_line_count(),
         }
     }
 
@@ -1701,9 +1261,75 @@ impl EditorDisplay {
     /// moves the view detaches it — a saturated one must not stop the view
     /// following the cursor. Returns whether the view moved.
     pub fn scroll_by(&mut self, delta: isize) -> bool {
-        let moved = self.viewport.scroll_by(&self.layout, delta);
+        let moved = self.viewport.scroll_by(self.looks.layout(), delta);
         self.detached |= moved;
         moved
+    }
+
+    /// Sideways scroll over a table grid: move the grid under screen cell
+    /// (`screen_row`, `screen_col`) by `delta_cells` cells (rules 16 and
+    /// 17). `None` when the cell is not on a grid row wider than the pane:
+    /// the caller then treats the wheel as it would anywhere else.
+    /// Otherwise `Some(moved)`. The rows do not wrap, so the layout stays.
+    pub fn scroll_table_at(
+        &mut self,
+        screen_row: usize,
+        screen_col: usize,
+        delta_cells: isize,
+    ) -> Option<bool> {
+        let (index, width) = self.grid_at_screen(screen_row, screen_col)?;
+        let moved = self.tables.scroll(index, delta_cells, width);
+        if moved {
+            let cursor_row = self.cursor_snapshot.0;
+            let mut candidates = Candidates::default();
+            for row in self.tables.stamp(self.looks.stamps_mut(), cursor_row) {
+                candidates.row(row);
+            }
+            self.refresh_and_apply_off_frame(candidates);
+        }
+        Some(moved)
+    }
+
+    /// What a pointer event does to the tables, the same for every engine
+    /// and app. A left press holds the reveal and any release ends the hold
+    /// (rule 13a). A sideways wheel, or Shift with the wheel, scrolls the
+    /// grid under the pointer (rule 17). Returns `true` when the event was
+    /// a scroll over a grid, and `false` otherwise: the caller then decides
+    /// what the event does off a grid.
+    pub fn table_pointer(&mut self, pointer: &crate::logic::input::PointerInput) -> bool {
+        use crate::logic::input::{Button, PointerKind};
+        match pointer.kind {
+            PointerKind::Down(Button::Left) => self.hold_table_reveal(true),
+            PointerKind::Up(_) => self.hold_table_reveal(false),
+            _ => {}
+        }
+        let Some(cells) = crate::logic::editor::claim::table_scroll_cells(pointer) else {
+            return false;
+        };
+        self.scroll_table_at(pointer.row as usize, pointer.col as usize, cells)
+            .is_some()
+    }
+
+    /// Whether screen cell (`screen_row`, `screen_col`) is on a grid row
+    /// that [`Self::scroll_table_at`] can move.
+    pub fn table_scrollable_at(&self, screen_row: usize, screen_col: usize) -> bool {
+        self.grid_at_screen(screen_row, screen_col).is_some()
+    }
+
+    /// The table of the grid row under a screen cell, and the pane width,
+    /// when that grid is wider than the pane.
+    fn grid_at_screen(&self, screen_row: usize, screen_col: usize) -> Option<(usize, usize)> {
+        let width = self.last_layout_width as usize;
+        if screen_col >= width {
+            return None;
+        }
+        let vl = self
+            .looks
+            .layout()
+            .visual_lines()
+            .get(screen_row + self.viewport.top())?;
+        let index = self.tables.scrollable_at(vl.logical_row, width)?;
+        Some((index, width))
     }
 
     /// Re-attach the viewport to the cursor: the next `update` scrolls the
@@ -1714,372 +1340,6 @@ impl EditorDisplay {
         self.detached = false;
     }
 
-    /// Attempt an incremental Gate-1 parse.
-    ///
-    /// Returns `Some((range, slice, path))` when the damage can be
-    /// cheaply isolated and widened to safe boundaries; `None` when
-    /// the caller should fall back to a fresh full-buffer
-    /// `ParsedBuffer::parse`. The `path` indicates which widener
-    /// tier produced the splice (see [`SplicePath`]).
-    fn try_incremental_parse(
-        &self,
-        text: &crate::ropetext::Text,
-        cursor: (usize, usize),
-        reported: Option<std::ops::Range<usize>>,
-    ) -> Option<(std::ops::Range<usize>, ParsedBuffer, SplicePath)> {
-        use crate::logic::editor::parse_incremental::{
-            LineConstructKind, WidenResult, compute_damage_range, expand_to_reset_boundary,
-            widen_to_safe,
-        };
-        use crate::logic::editor::widener_metrics::{BailReason, METRICS, SuccessPath};
-
-        if self.parse_state.buf().lines.is_empty() {
-            return None; // First parse — no snapshot to diff against. Uncategorised.
-        }
-        // Line count changes (insertions/deletions) require a full rebuild:
-        // the widened range covers the same number of lines in the new buffer
-        // as in the old kinds array, so a splice cannot reconcile the length
-        // mismatch.
-        if text.line_count() != self.parse_state.buf().lines.len() {
-            return METRICS.bail(BailReason::LineCountChange);
-        }
-        // The row-by-row guards below read the previous content, so it has to
-        // describe the same buffer shape. It does not on the first update, and an
-        // empty text still has one row — so "no previous state" cannot be inferred
-        // from the parse cache being empty.
-        if self.text_snapshot.line_count() != text.line_count() {
-            return METRICS.bail(BailReason::LineCountChange);
-        }
-        // A bulk edit invalidates the cursor hint: pass `usize::MAX` so the
-        // fast path's `cursor_row < old.len()` test fails and the LCP/LCS slow
-        // path computes the real span. The flag is cleared by `update` whether
-        // or not the incremental attempt gets this far.
-        let hint = if self.bulk_edit_pending {
-            usize::MAX
-        } else {
-            cursor.0
-        };
-        // Told, not found: the engine knows which rows its own edit touched, so the
-        // only reason to compare the buffer with a copy of its previous self is
-        // that nobody told us — a whole-buffer replacement, or the **nvim**
-        // backend, which reports lines rather than changes.
-        // Set when the lazy-depth relaxation admits a kind that is only safe
-        // because of the downstream verify after the splice. `ListMarker` never
-        // sets it: it was proven safe without one, and making it pay for the
-        // verify regressed blank-free buffers ~7x, because a sparse boundary set
-        // sends the verify to the end of the note.
-        let mut needs_downstream_verify = false;
-        let damaged = match reported {
-            Some(rows) if rows.end <= text.line_count() => rows,
-            _ => {
-                // Only this path needs the previous content as rows, and only
-                // because it has to compare. Materialising it here keeps that cost
-                // where the comparison is, rather than on every edit.
-                let previous: Vec<String> =
-                    self.text_snapshot.lines().map(|l| l.to_string()).collect();
-                let current: Vec<String> = text.lines().map(|l| l.to_string()).collect();
-                let Some(damaged) = compute_damage_range(&previous, &current, hint) else {
-                    return METRICS.bail(BailReason::NoDamage);
-                };
-                damaged
-            }
-        };
-        if damaged.is_empty() {
-            return METRICS.bail(BailReason::NoDamage);
-        }
-
-        // Structural-marker change guard: any edit that converts a fence
-        // marker line into a non-marker (or vice versa) can shift the
-        // fence's extent beyond the widening window. Same for setext
-        // underlines. Conservative fallback to full parse for correctness.
-        for row in damaged.clone() {
-            let old_kind = self.parse_state.buf().kinds[row];
-            let previous_row = self.text_snapshot.line(row).unwrap_or_default();
-            let old_line = previous_row.as_ref();
-            let current_row = text.line(row).unwrap_or_default();
-            let new_line = current_row.as_ref();
-
-            // Old kind was a structural marker whose role an in-place edit
-            // can change (fence opener↔closer↔content, setext underline
-            // re-heading the line above) or which lazy-extends past the
-            // widening window (indented code / HTML block per CommonMark
-            // §4.4 / §4.6). These read pulldown's real classification, so
-            // any edit on such a row punts to a full parse.
-            if matches!(
-                old_kind,
-                LineConstructKind::FenceMarker
-                    | LineConstructKind::SetextUnderline
-                    | LineConstructKind::IndentedCode
-                    | LineConstructKind::HtmlBlock
-            ) {
-                return METRICS.bail(BailReason::KindGuard);
-            }
-            // Context-free block-opener shape flip: the edit gained or lost
-            // a fence / setext / indented-code / HTML / list / blockquote
-            // opener shape. Any such flip can open or close a (possibly
-            // lazy-continuable) construct that reshapes the document beyond
-            // the widening window — e.g. `"x"` → `"* x"` next to a
-            // blank-separated list leaks a loose-list merge. Comparing the
-            // whole `OpenerShape` catches a flip in any field at once.
-            if opener_shape(new_line) != opener_shape(old_line) {
-                return METRICS.bail(BailReason::KindGuard);
-            }
-
-            // V2 lazy-construct neighbourhood guard: edit at row R
-            // can re-shape a lazy construct open at R-1, R, or R+1.
-            // R-1: blockquote paragraph lazy-continuation across a
-            // former blank (CommonMark §5.1). R: edit inside the construct. R+1:
-            // paragraph eating a would-be IndentedCode start.
-            //
-            // Conditional relaxation (intra-construct reset boundaries):
-            // when the damaged row's old kind is ListMarker AND
-            // lazy_depth[row] == 1 (a top-level list, not nested inside
-            // an outer lazy construct), the bail is skipped. List-marker
-            // content edits are safe by construction: per-row
-            // ListMarker/ListContinuation classification stays identical
-            // across slice-vs-parent, and rows past widened.end are
-            // unaffected by the slice's list-vs-non-list determination.
-            // The widener's heuristic tier (widen_to_safe over the
-            // loose-list blanks; or, on small buffers, the strict tier
-            // widening to the whole buffer) takes the splice. The
-            // post-slice verify backs this. The opener-shape /
-            // blank-transition flips run as
-            // separate guards above and below this check, so the relax
-            // only ever fires on pure content edits.
-            //
-            // Initial relaxation also accepted ListContinuation +
-            // Blockquote + Plain and arbitrary lazy_depth; both unlocks
-            // reverted after the 100k proptest soak exposed downstream-
-            // row-classification flips past widened.end that the
-            // post-slice verify (which only covers rows INSIDE widened)
-            // doesn't catch. The deeper fix is a post-widening sanity
-            // check on `widened.end + 1`; until then those unlocks stay off.
-            let lazy = &self.parse_state.buf().lazy_depth;
-            if lazy.is_empty() {
-                // (see `needs_downstream_verify` below)
-                // Defensive: invariant violation (lazy_depth.len() should
-                // match lines.len()). Count as KindGuard to keep the
-                // attempted-vs-success accounting consistent.
-                return METRICS.bail(BailReason::KindGuard);
-            }
-            let lo = row.saturating_sub(1);
-            let hi = (row + 1).min(lazy.len() - 1);
-            if lazy[lo..=hi].iter().any(|&d| d > 0) {
-                // Conditional relaxation — TIGHT VERSION.
-                // Qualifying conditions (narrowed across two soak
-                // rounds):
-                //   - old_kind == ListMarker (NOT ListContinuation)
-                //   - lazy_depth[row] == 1 (top-level list only)
-                //
-                // ListContinuation rows are excluded after the 100k
-                // soak surfaced a case where an edit on a
-                // ListContinuation row (specifically a `>     ` row
-                // inside a list, lazy_depth=1) caused the row AT
-                // `damaged.end` (a blank, lazy_depth=0 in pre-edit)
-                // to flip to ListContinuation in post-edit fresh
-                // parse. The strict reset boundary at that row was
-                // valid pre-edit but became invalid post-edit, and
-                // the splice chose a widened range based on
-                // pre-edit boundaries that didn't capture the new
-                // row past `widened.end`.
-                //
-                // ListMarker rows are immune: a content edit on
-                // "- a" → "- aX" cannot change row+1's classification
-                // because the row+1 was either (a) Plain → became
-                // ListContinuation via the post-pass regardless of
-                // the edit, or (b) Blank/something-else that's outside
-                // the list and unaffected by item-content changes.
-                //
-                // The depth==1 clause blocks edits on lists nested
-                // inside another lazy construct (a list inside a
-                // blockquote) where the OUTER construct can shift.
-                //
-                // Blockquote / Plain / ListContinuation unlocks remain
-                // deferred. A post-widening sanity check on
-                // `widened.end + 1` was the proposed fix — re-parse one
-                // extra row and compare it against the parent to catch a
-                // downstream flip. It was built and measured against the
-                // soak in `widener_soak` below, and it does NOT work:
-                // with the unlock applied, the soak still diverges on
-                // `lazy_depth` within a few thousand cases, whether the
-                // check compares `kinds` alone or `kinds` and
-                // `lazy_depth` together. The flip lands further out than
-                // one row, so a fixed one-row lookahead cannot see it.
-                // Whatever closes this has to bound how far a
-                // reclassification can travel, or verify to the next
-                // reset boundary rather than to the next row.
-                //
-                // Unlocked kinds and their price. `ListMarker` is safe on its
-                // own — a content edit on `- a` cannot reclassify row+1 — and a
-                // 100k soak backs that, so it pays nothing extra. `Blockquote`
-                // and `ListContinuation` are not safe on their own: they
-                // reclassify rows past `widened.end`, and they are admitted here
-                // only because the downstream verify below covers exactly that
-                // distance. The flag is what keeps that cost on the splices that
-                // need it rather than on every splice.
-                let relaxed_kind = matches!(
-                    old_kind,
-                    LineConstructKind::Blockquote(_) | LineConstructKind::ListContinuation
-                );
-                let kind_qualifies =
-                    matches!(old_kind, LineConstructKind::ListMarker) || relaxed_kind;
-                let depth_qualifies = row < lazy.len() && lazy[row] == 1;
-                if kind_qualifies && depth_qualifies {
-                    // Don't bail — let blank-transition guard run
-                    // and reach the widener stage.
-                    needs_downstream_verify = relaxed_kind;
-                } else {
-                    return METRICS.bail(BailReason::LazyDepth);
-                }
-            }
-
-            // V2 blank-transition guard: a row flipping between blank
-            // and non-blank invalidates the pre-edit reset boundary
-            // at that row in the post-edit world (paragraph lazy-
-            // continuation, empty list-item shapes like `*` that
-            // parse as ListMarker in slice but as paragraph
-            // continuation in full). Use the pre-edit `kinds` for
-            // the "blank" classification instead of `line.trim()` so
-            // the predicate matches the parser's view exactly.
-            let old_blank = matches!(old_kind, LineConstructKind::Blank);
-            let new_blank = new_line.trim().is_empty();
-            if old_blank != new_blank {
-                let above_non_blank = row > 0
-                    && !matches!(
-                        self.parse_state.buf().kinds[row - 1],
-                        LineConstructKind::Blank
-                    );
-                let below_non_blank = row + 1 < self.parse_state.buf().kinds.len()
-                    && !matches!(
-                        self.parse_state.buf().kinds[row + 1],
-                        LineConstructKind::Blank
-                    );
-                if above_non_blank || below_non_blank {
-                    return METRICS.bail(BailReason::BlankTransition);
-                }
-            }
-        }
-
-        // Two-tier widener:
-        //
-        //   1. `expand_to_reset_boundary(reset_boundaries, ...)` —
-        //      strict. Provably equivalent to a fresh parse; no
-        //      post-slice verify needed.
-        //   2. `widen_to_safe` — heuristic fallback. NOT provably
-        //      equivalent; the post-slice verify (below, release-on)
-        //      is the correctness mechanism and bails to a full
-        //      rebuild on any divergence.
-        //
-        // After the relaxation fires the strict widener usually
-        // cap-trips (lazy_depth > 0 around the edit means no nearby
-        // blank-with-depth-0 reset boundary), but we still try strict
-        // first — it costs only a binary search and succeeds in
-        // degenerate cases (e.g. small buffers where strict widens
-        // safely to the whole buffer). On failure we fall to
-        // widen_to_safe.
-        //
-        // A former middle tier (`intra_construct_boundaries`, the V3
-        // "IntraConstruct" path) was removed: it fired only on loose-
-        // list edits and `widen_to_safe` covers every such case with
-        // zero extra full rebuilds (measured), differing only in
-        // reparse span (~11 vs ~2 rows — both far under the 256 cap).
-        let mut splice_path = SplicePath::Strict;
-        let widened = match expand_to_reset_boundary(
-            &self.parse_state.buf().reset_boundaries,
-            self.parse_state.buf().lines.len(),
-            damaged.clone(),
-        ) {
-            WidenResult::Widened(r) => r,
-            WidenResult::FullRebuild => {
-                match widen_to_safe(&self.parse_state.buf().kinds, damaged.clone()) {
-                    WidenResult::Widened(r) => {
-                        splice_path = SplicePath::Heuristic;
-                        r
-                    }
-                    WidenResult::FullRebuild => return METRICS.bail(BailReason::CapTrip),
-                }
-            }
-        };
-        let slice = ParsedBuffer::parse_range(text, widened.clone());
-
-        // Downstream verification, bounded by the next reset boundary.
-        //
-        // Only for the kinds admitted by the relaxation above. The in-window
-        // verify below cannot see a row the splice does not replace, and a
-        // one-row lookahead is not enough — measured, the flip travels further.
-        // `reset_boundaries` is the bound that is not a guess: at such a row
-        // pulldown's state is provably reset, so no reclassification crosses it.
-        //
-        // Evidence: with `Blockquote`/`ListContinuation` admitted and this block
-        // removed, `widener_soak` diverges within a few thousand cases; with it,
-        // 100 000 cases pass.
-        if needs_downstream_verify {
-            let next_boundary = self
-                .parse_state
-                .buf()
-                .reset_boundaries
-                .iter()
-                .copied()
-                .find(|&b| b > widened.end)
-                .unwrap_or_else(|| text.line_count())
-                .min(text.line_count());
-            if next_boundary > widened.end {
-                let probe = ParsedBuffer::parse_range(text, widened.start..next_boundary);
-                let parent = self.parse_state.buf();
-                for row in widened.end..next_boundary {
-                    let idx = row - widened.start;
-                    if probe.kinds[idx] != parent.kinds[row]
-                        || probe.lazy_depth[idx] != parent.lazy_depth[row]
-                    {
-                        return METRICS.bail(BailReason::DownstreamFlip);
-                    }
-                }
-            }
-        }
-
-        // Post-slice undamaged-row verification.
-        //
-        // - Strict path: skipped. Provably equivalent to a fresh
-        //   parse (see `reset_boundaries` docstring).
-        // - Heuristic path: NOT provably equivalent, so this verify
-        //   is the correctness mechanism and runs in release. It is
-        //   cheap: `slice` was already parsed above
-        //   (unconditionally), and the loop only compares
-        //   kinds/elements.len()/content_vis over the `widened` rows —
-        //   bounded by the widen cap (≤256), negligible against the
-        //   parse_range that already ran. A divergence (e.g. a pulldown
-        //   version bump changing tokenisation) bails to a full rebuild
-        //   rather than shipping a corrupt splice. The 600k proptest
-        //   cases (100k × 6 strategies, 0 verify_failed) stay in the
-        //   regression harness; this guard is the release backstop.
-        let verify_eligible_path = matches!(splice_path, SplicePath::Heuristic);
-        if verify_eligible_path {
-            for row in widened.clone() {
-                if damaged.contains(&row) {
-                    continue; // Damaged row: kind change is expected/irrelevant.
-                }
-                let idx = row - widened.start;
-                if slice.kinds[idx] != self.parse_state.buf().kinds[row] {
-                    return METRICS.bail(BailReason::VerifyFailed);
-                }
-                if slice.lines[idx].elements.len()
-                    != self.parse_state.buf().lines[row].elements.len()
-                {
-                    return METRICS.bail(BailReason::VerifyFailed);
-                }
-                if slice.lines[idx].content_vis != self.parse_state.buf().lines[row].content_vis {
-                    return METRICS.bail(BailReason::VerifyFailed);
-                }
-            }
-        }
-
-        METRICS.ok(match splice_path {
-            SplicePath::Strict => SuccessPath::ResetBoundary,
-            SplicePath::Heuristic => SuccessPath::WidenToSafe,
-        });
-        Some((widened, slice, splice_path))
-    }
-
     /// The terminal-free half of drawing: the visible rows as semantic runs and
     /// the pane-relative cursor cell. Reads the state the last `update` left.
     pub fn frame(&self, width: u16, focused: bool) -> EditorFrame {
@@ -2087,9 +1347,9 @@ impl EditorDisplay {
         let cursor = self.cursor_snapshot;
         let scroll = self.viewport.top();
         let height = self.viewport.height();
-        let vlines = self.layout.visual_lines();
+        let vlines = self.looks.layout().visual_lines();
 
-        let parsed_lines = &self.parse_state.buf().lines;
+        let parsed_lines = &self.parse.buf().lines;
 
         // The rows the visible lines draw from, materialised for this frame.
         // Bounded by the pane's height rather than the note's length.
@@ -2123,21 +1383,19 @@ impl EditorDisplay {
                     None
                 };
                 let force_raw = self.is_force_raw(vl.logical_row);
-                let frontmatter_row = self
-                    .frontmatter
-                    .as_ref()
-                    .and_then(|block| block.row(vl.logical_row));
+                let frontmatter_row = self.frontmatter_row(vl.logical_row);
                 // Snapshot invariant: every `vl.logical_row` is < lines.len()
-                // because `layout` and `lines_snapshot` were rebuilt from
-                // the same `EditorSnapshot` in the last `update()`.
+                // because the layout, `text_snapshot` and the note parse were
+                // brought to the same `EditorSnapshot` in the last `update()`.
                 let logical_line = row_text.as_str();
                 let parsed = &parsed_lines[vl.logical_row];
+                let facts = self.facts(vl.logical_row);
                 let content = &logical_line[vl.bytes.clone()];
                 let runs = match frontmatter_row {
                     Some(FrontmatterRow::Fence(FrontmatterFence::Opening))
-                        if vl.first && self.fm_hidden.is_some() =>
+                        if vl.first && self.looks.hidden().is_some() =>
                     {
-                        let keys = self.frontmatter.as_ref().map_or(&[][..], |b| &b.keys);
+                        let keys = self.parse.frontmatter().map_or(&[][..], |b| &b.keys);
                         frontmatter_summary_runs(keys, width)
                     }
                     Some(FrontmatterRow::Fence(fence)) if vl.first => {
@@ -2146,7 +1404,7 @@ impl EditorDisplay {
                     Some(FrontmatterRow::Property) => as_frontmatter_text(render_runs(
                         content,
                         logical_line,
-                        parsed,
+                        facts,
                         VisualSlice {
                             start_col: vl.chars.start,
                             is_first: vl.first,
@@ -2158,7 +1416,7 @@ impl EditorDisplay {
                     _ => render_runs(
                         content,
                         logical_line,
-                        parsed,
+                        facts,
                         VisualSlice {
                             start_col: vl.chars.start,
                             is_first: vl.first,
@@ -2171,7 +1429,7 @@ impl EditorDisplay {
 
                 // Apply code-block background before selection so selection bg wins on selected text.
                 let runs = if frontmatter_row == Some(FrontmatterRow::Property) {
-                    let box_width = self.frontmatter.as_ref().map_or(0, |b| b.box_width);
+                    let box_width = self.frontmatter_box_width;
                     box_runs(runs, box_width)
                 } else if let Some(bw) = self.code_box_width.get(vl.logical_row).copied().flatten()
                 {
@@ -2193,7 +1451,12 @@ impl EditorDisplay {
                     // column, and every overlay at or after it lands short by
                     // the bar. `click_to_logical_u16` already skips rather than
                     // credits — this is the same basis, in the same direction.
-                    let gutter_off = self.gutter_insets.get(vl.logical_row).copied().unwrap_or(0);
+                    let gutter_off = self
+                        .looks
+                        .insets()
+                        .get(vl.logical_row)
+                        .copied()
+                        .unwrap_or(0);
                     let effective_start_col = if gutter_off > 0 && vl.first {
                         parsed.blockquote_sigil_end().unwrap_or(vl.chars.start)
                     } else {
@@ -2202,7 +1465,7 @@ impl EditorDisplay {
                     let to_rendered = |col: usize| {
                         reveal::rendered_col_with_reveal(
                             logical_line,
-                            parsed,
+                            facts,
                             VisualSlice {
                                 start_col: effective_start_col,
                                 is_first: vl.first,
@@ -2244,30 +1507,31 @@ impl EditorDisplay {
             .collect();
 
         // The `EditorSnapshot` the last `update()` consumed guarantees
-        // `cursor.0` is in-bounds for `parsed_buffer.lines` and
+        // `cursor.0` is in-bounds for `self.parse.buf().lines` and
         // `layout.visual_lines()` — both were rebuilt from the same snapshot.
         // The one remaining edge case is an empty buffer (no rows at all).
         let mut cursor_cell = None;
         if focused
-            && !self.parse_state.buf().lines.is_empty()
-            && !self.layout.visual_lines().is_empty()
+            && !self.parse.buf().lines.is_empty()
+            && !self.looks.layout().visual_lines().is_empty()
         {
             let cursor_vrow = self.cursor_vrow;
             // `get`, not an index: a cached row that outlived a layout change
             // must hide the caret for a frame, not panic.
             if let Some(vl) = self
-                .layout
+                .looks
+                .layout()
                 .visual_lines()
                 .get(cursor_vrow)
                 .filter(|_| cursor_vrow >= scroll && cursor_vrow < scroll + height)
             {
-                let parsed = &self.parse_state.buf().lines[cursor.0];
+                let facts = self.facts(cursor.0);
                 let row_text = text.line(cursor.0).unwrap_or_default();
                 let logical_line = row_text.as_ref();
                 let force_raw = self.is_force_raw(cursor.0);
                 let rendered_col = reveal::rendered_cursor_col_with(
                     logical_line,
-                    parsed,
+                    facts,
                     vl.chars.start,
                     cursor.1,
                     vl.first,
@@ -2282,25 +1546,12 @@ impl EditorDisplay {
         }
     }
 
-    /// Test accessor: the kinds vector of the current parsed buffer.
-    /// Used by the proptest harness to assert incremental = full parse.
-    pub fn parsed_buffer_kinds(
-        &self,
-    ) -> &[crate::logic::editor::parse_incremental::LineConstructKind] {
-        &self.parse_state.buf().kinds
-    }
-
-    /// Test accessor: the parsed lines of the current parsed buffer.
-    pub fn parsed_buffer_lines(&self) -> &[crate::logic::editor::markdown::ParsedLine] {
-        &self.parse_state.buf().lines
-    }
-
     /// Test accessor: the rendered-position bitmask cache.
-    /// Used by tests to construct a fresh `WordWrapLayout` from the same
+    /// Used by tests to construct a fresh `Layout` from the same
     /// masks the view is using, for equivalence checks.
     #[cfg(test)]
     pub(crate) fn rendered_cache_for_testing(&self) -> &[Vec<bool>] {
-        &self.rendered_cache
+        self.looks.masks()
     }
 
     #[cfg(test)]
@@ -2310,7 +1561,7 @@ impl EditorDisplay {
 
     #[cfg(test)]
     pub(crate) fn gutter_insets_for_testing(&self) -> &[usize] {
-        &self.gutter_insets
+        self.looks.insets()
     }
 
     /// Whether `row` renders raw, with no markdown styling: a row of a fenced
@@ -2318,117 +1569,16 @@ impl EditorDisplay {
     fn is_force_raw(&self, row: usize) -> bool {
         self.is_in_code_block(row)
             || self
-                .frontmatter
-                .as_ref()
+                .parse
+                .frontmatter()
                 .is_some_and(|block| block.lines.contains(&row))
-    }
-
-    /// Re-lay the frontmatter block's rows with the rows `fm_hidden` names
-    /// hidden, leaving every other row alone. Folding or opening the block
-    /// changes how many visual lines sit above the rest of the note, so a view
-    /// scrolled below the block moves by the difference and keeps showing the
-    /// same text.
-    fn relayout_frontmatter(&mut self, text: &crate::ropetext::Text) {
-        let Some(rows) = self.frontmatter.as_ref().map(|b| b.lines.clone()) else {
-            return;
-        };
-        if rows.end > self.layout.row_count() || !self.layout.describes(text) {
-            return;
-        }
-        let top = self.viewport.top();
-        let below = self.layout.row_start(rows.end);
-        let before = self.layout.visual_line_count();
-        let hints = row_hints(
-            &self.rendered_cache,
-            &self.gutter_insets,
-            &self.image_reserves,
-            self.fm_hidden.as_ref(),
-        );
-        self.layout.relayout_rows(text, &hints, rows, 0);
-        let delta = self.layout.visual_line_count() as isize - before as isize;
-        if delta != 0 && below.is_some_and(|start| top >= start) {
-            self.viewport.scroll_by(&self.layout, delta);
-        }
-    }
-
-    /// Re-lay every row whose pad lines differ from `image_reserves`, and
-    /// every row `flipped` marks (its rendered mask changed), leaving every
-    /// other row alone. Like [`Self::relayout_frontmatter`], a view
-    /// scrolled below a changed row moves by the difference and keeps showing
-    /// the same text.
-    ///
-    /// Skipped while a `Layout::unwrapped` stub is installed: the background
-    /// job captured the reserves, and `install_full_layout` comes back here.
-    fn relayout_reserved_rows(&mut self, text: &crate::ropetext::Text, flipped: &[bool]) {
-        // Never handed reserves (the TUI): no row can hold a pad.
-        if self.image_reserves.is_empty()
-            || self.layout_pending.is_some()
-            || !self.layout.describes(text)
-        {
-            return;
-        }
-        let rows = self.layout.row_count();
-        let mut laid = vec![0; rows];
-        for line in self.layout.visual_lines().iter().filter(|l| l.pad) {
-            if let Some(count) = laid.get_mut(line.logical_row) {
-                *count += 1;
-            }
-        }
-        let hints = row_hints(
-            &self.rendered_cache,
-            &self.gutter_insets,
-            &self.image_reserves,
-            self.fm_hidden.as_ref(),
-        );
-        // A hidden row lays out no pads, whatever it reserves.
-        let wanted = |row: usize| {
-            hints
-                .get(row)
-                .filter(|h| !h.hidden)
-                .map_or(0, |h| h.reserve)
-        };
-        let stale =
-            |row: usize| laid[row] != wanted(row) || flipped.get(row).copied().unwrap_or(false);
-        let mut changed = false;
-        let mut row = 0;
-        while row < rows {
-            if !stale(row) {
-                row += 1;
-                continue;
-            }
-            let start = row;
-            while row < rows && stale(row) {
-                row += 1;
-            }
-            let top = self.viewport.top();
-            let below = self.layout.row_start(row);
-            let before = self.layout.visual_line_count();
-            self.layout.relayout_rows(text, &hints, start..row, 0);
-            changed = true;
-            let delta = self.layout.visual_line_count() as isize - before as isize;
-            if delta != 0 && below.is_some_and(|start| top >= start) {
-                self.viewport.scroll_by(&self.layout, delta);
-            }
-        }
-        if changed {
-            // The caret's visual row was cached by `update` against the
-            // layout before the pads changed: find it again, as `update`
-            // does, and keep it on screen.
-            let (row, col) = self.cursor_snapshot;
-            self.cursor_vrow = text
-                .position(row, Column::new(col))
-                .map(|at| self.layout.visual_row_of(at))
-                .unwrap_or(self.cursor_vrow);
-            if !self.detached {
-                self.viewport.follow_row(self.cursor_vrow);
-            }
-        }
     }
 
     /// Size the frontmatter box to its widest property row, capped at the
     /// pane width, as a code box is sized.
     fn refresh_frontmatter_box_width(&mut self, text: &crate::ropetext::Text, width: u16) {
-        let Some(block) = self.frontmatter.as_mut() else {
+        let Some(block) = self.parse.frontmatter() else {
+            self.frontmatter_box_width = 0;
             return;
         };
         let widest = (block.lines.start + 1..block.lines.end.saturating_sub(1))
@@ -2436,7 +1586,7 @@ impl EditorDisplay {
             .map(|line| crate::logic::editor::markdown::raw_display_width(&line))
             .max()
             .unwrap_or(0);
-        block.box_width = widest.min(width as usize) as u16;
+        self.frontmatter_box_width = widest.min(width as usize) as u16;
     }
 
     pub(crate) fn is_in_code_block(&self, row: usize) -> bool {
@@ -2445,7 +1595,7 @@ impl EditorDisplay {
         // fence the cursor was sitting in, so fenced blocks elsewhere in
         // the buffer looked like plain text until the cursor moved into
         // them.
-        self.fence_ranges.iter().any(|r| r.contains(&row))
+        self.parse.fence_ranges().iter().any(|r| r.contains(&row))
     }
 
     /// Rebuild `code_box_width` from the current parse kinds and snapshot
@@ -2454,7 +1604,7 @@ impl EditorDisplay {
     fn rebuild_code_box_width(&mut self, text: &crate::ropetext::Text, width: u16) {
         let mut out = vec![None; text.line_count()];
         let ranges = crate::logic::editor::parse_incremental::code_block_ranges_from_kinds(
-            &self.parse_state.buf().kinds,
+            &self.parse.buf().kinds,
         );
         for r in ranges {
             let mut max_w = 0usize;
@@ -2488,7 +1638,7 @@ impl EditorDisplay {
         damaged: std::ops::Range<usize>,
     ) {
         let ranges = crate::logic::editor::parse_incremental::code_block_ranges_from_kinds(
-            &self.parse_state.buf().kinds,
+            &self.parse.buf().kinds,
         );
         for r in ranges {
             if r.start >= damaged.end || r.end <= damaged.start {
@@ -2509,61 +1659,32 @@ impl EditorDisplay {
         }
     }
 
-    /// Rebuild `gutter_insets` from parse state + cursor. A blockquote row
-    /// that is not the cursor row reserves `depth + 1` cols for the bar; the
-    /// cursor row reserves 0 (its markers are revealed raw). Full
-    /// `O(row_count)` rebuild — see `patch_gutter_insets` for the
-    /// incremental-path sibling that only touches the rows that can
-    /// plausibly have changed.
-    fn rebuild_gutter_insets(&mut self, row_count: usize, cursor_row: usize) {
-        let parsed = &self.parse_state.buf().lines;
-        self.gutter_insets = (0..row_count)
-            .map(|row| {
-                if row == cursor_row {
-                    return 0;
-                }
-                match parsed.get(row).and_then(|p| p.blockquote_depth()) {
-                    Some(d) => crate::logic::editor::markdown::blockquote_gutter_width(d),
-                    None => 0,
-                }
-            })
-            .collect();
+    /// Hold the table reveal while a drag runs over the note (rule 13a):
+    /// the revealed table stays as it is, and no grid changes its look.
+    /// Releasing it lets the next update decide again.
+    pub fn hold_table_reveal(&mut self, hold: bool) {
+        self.tables.hold(hold);
     }
 
-    /// Update `gutter_insets` for exactly `rows`, in place. Safe whenever
-    /// the parse took the incremental splice path: the structural guards in
-    /// `try_incremental_parse` (opener-shape / lazy-depth) already refuse
-    /// to splice an edit that could change a row's blockquote depth, so the
-    /// only thing that can legitimately change `gutter_insets` between two
-    /// incrementally-linked frames is which row the cursor is on.
-    fn patch_gutter_insets(&mut self, rows: &[usize], cursor_row: usize) {
-        let parsed = &self.parse_state.buf().lines;
-        for &row in rows {
-            let inset = if row == cursor_row {
-                0
-            } else {
-                match parsed.get(row).and_then(|p| p.blockquote_depth()) {
-                    Some(d) => crate::logic::editor::markdown::blockquote_gutter_width(d),
-                    None => 0,
-                }
-            };
-            if let Some(entry) = self.gutter_insets.get_mut(row) {
-                *entry = inset;
-            }
-        }
+    #[cfg(test)]
+    pub(crate) fn table_rows_for_testing(&self) -> Vec<Range<usize>> {
+        self.tables.rows().collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn revealed_table_for_testing(&self) -> Option<Range<usize>> {
+        self.tables.revealed_rows()
     }
 
     /// Markdown-aware mouse click: maps a rendered screen column to
     /// the correct logical column, accounting for hidden markdown
     /// sigils (links, bold markers, etc.).
     ///
-    /// Reads `self`'s view-internal caches (`layout`, `lines_snapshot`,
-    /// `parsed_buffer`), all rebuilt from the same `EditorSnapshot`
-    /// in the last `update()` call. The snapshot invariant guarantees
-    /// `vl.logical_row` is a valid index into both `lines_snapshot`
-    /// and `parsed_buffer.lines`, so direct indexing is safe — the
-    /// previous defensive `(Some, Some) else fallback` block (Fix #2
-    /// in the holistic review) is no longer needed.
+    /// Reads `self`'s view-internal state (the layout, `text_snapshot` and
+    /// the note parse), all brought to the same `EditorSnapshot` in the
+    /// last `update()` call. The snapshot invariant guarantees
+    /// `vl.logical_row` is a valid index into both `text_snapshot` and
+    /// `self.parse.buf().lines`, so direct indexing is safe.
     /// Map a screen-relative click (row/col offset from the editor's
     /// top-left corner) to logical (row, col). Owns the
     /// visual-scroll-offset arithmetic so callers do not reach into
@@ -2581,7 +1702,7 @@ impl EditorDisplay {
     /// the caret.
     pub fn text_at_screen(&self, screen_row: usize, screen_col: usize) -> Option<(usize, usize)> {
         let vrow = screen_row + self.viewport.top();
-        let vl = self.layout.visual_lines().get(vrow)?;
+        let vl = self.looks.layout().visual_lines().get(vrow)?;
         if vl.pad {
             return None;
         }
@@ -2590,14 +1711,14 @@ impl EditorDisplay {
     }
 
     fn click_to_logical_u16(&self, vrow: usize, vcol: usize) -> (u16, u16) {
-        if self.layout.visual_lines().is_empty() {
+        if self.looks.layout().visual_lines().is_empty() {
             return (0, 0);
         }
-        let vrow = vrow.min(self.layout.visual_lines().len() - 1);
+        let vrow = vrow.min(self.looks.layout().visual_lines().len() - 1);
         // A click on a pad line (over an inline image) lands on the start of
         // the row the pads are reserved under, as `Layout::position_at_cell`
         // does.
-        let vl = &self.layout.visual_lines()[vrow];
+        let vl = &self.looks.layout().visual_lines()[vrow];
         if vl.pad {
             return (vl.logical_row.min(u16::MAX as usize) as u16, 0);
         }
@@ -2618,16 +1739,18 @@ impl EditorDisplay {
     /// logical row and its unclamped logical column, with the visual line's
     /// end column and the row's gutter width.
     fn cell_to_logical(&self, vrow: usize, vcol: usize) -> (usize, usize, usize, usize) {
-        let vl = &self.layout.visual_lines()[vrow];
+        let vl = &self.looks.layout().visual_lines()[vrow];
         let row_text = self.text_snapshot.line(vl.logical_row).unwrap_or_default();
         let logical_line = row_text.as_ref();
-        let parsed = &self.parse_state.buf().lines[vl.logical_row];
+        let parsed = &self.parse.buf().lines[vl.logical_row];
+        let facts = self.facts(vl.logical_row);
         let force_raw = self.is_force_raw(vl.logical_row);
         let gutter = self
-            .gutter_insets
+            .looks
+            .insets()
             .get(vl.logical_row)
             .copied()
-            .unwrap_or(self.cursor_vrow);
+            .unwrap_or(0);
         let vcol = vcol.saturating_sub(gutter);
         // When a blockquote gutter is drawn (gutter > 0), the ">" and space
         // sigil chars are hidden and replaced by the "│ " bar. On the first
@@ -2645,7 +1768,7 @@ impl EditorDisplay {
             (vl.logical_row == self.cursor_snapshot.0).then_some(self.cursor_snapshot.1);
         let logical_col = reveal::rendered_col_to_logical_with(
             logical_line,
-            parsed,
+            facts,
             VisualSlice {
                 start_col: effective_start_col,
                 is_first: vl.first,
@@ -2669,35 +1792,9 @@ impl Default for EditorDisplay {
     }
 }
 
-/// Per-row hints for the layout: what the syntax layer draws, how far each
-/// row is inset by its gutter, and how many pad lines it reserves below.
-///
-/// Built per rebuild rather than stored, because both halves already live on the
-/// view and a third copy would be a third thing to keep in step.
-///
-/// `pub(crate)`: the background wrap task spawned by the owning
-/// `TextEditorComponent` (`mod.rs`) rebuilds the same hints from a
-/// [`PendingLayoutJob`]'s owned `rendered_cache`/`gutter_insets`/`image_reserves` clones —
-/// `RowHints` borrows, so it cannot cross the `tokio::spawn` boundary
-/// itself and has to be reconstructed on the other side from owned data.
-pub(crate) fn row_hints<'a>(
-    rendered: &'a [Vec<bool>],
-    insets: &'a [usize],
-    reserves: &[usize],
-    hidden: Option<&Range<usize>>,
-) -> Vec<RowHints<'a>> {
-    let rows = rendered.len().max(insets.len()).max(reserves.len());
-    (0..rows)
-        .map(|row| RowHints {
-            visible: rendered.get(row).map(Vec::as_slice).unwrap_or(&[]),
-            inset: insets.get(row).copied().unwrap_or(0),
-            hidden: hidden.is_some_and(|rows| rows.contains(&row)),
-            reserve: reserves.get(row).copied().unwrap_or(0),
-        })
-        .collect()
-}
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::oracle::{assert_fresh_view, assert_layout_fresh};
     use super::*;
     use std::num::NonZeroU64;
 
@@ -2730,7 +1827,11 @@ pub(crate) mod tests {
         // first edit's row down to 11.
         v.note_damage(10..11, 0);
         v.note_damage(0..2, 1);
-        let hull = v.reported_damage.clone().expect("both edits were reported");
+        let hull = v
+            .parse
+            .pending_damage()
+            .cloned()
+            .expect("both edits were reported");
         assert!(
             hull.contains(&11),
             "row 10 became row 11; the hull reported was {hull:?}"
@@ -2755,7 +1856,7 @@ pub(crate) mod tests {
     /// 1. **Blockquote sigil skip.** On `> quoted ...`, cells 0-2 map to column 2
     ///    in the TUI (it skips the `> ` via `blockquote_sigil_end` on a first
     ///    visual line) and to 0 in the engine, which applies only `inset`. Mark
-    ///    those sigil chars invisible in `rendered_cache` and the engine reaches
+    ///    those sigil chars invisible in the masks and the engine reaches
     ///    2 on its own.
     /// 2. **Tie-breaking at the edge of a concealed run** — which side a click
     ///    between a hidden run and its neighbour falls to. Needs stating as a
@@ -2763,7 +1864,7 @@ pub(crate) mod tests {
     ///
     /// A translation layer between the two mappers is the wrong answer — it adds
     /// the seam this exists to remove. But so, for now, is fixing the hints:
-    /// `row_hints` feeds `Layout::compute`/`relayout_rows` at six sites, so the
+    /// the row-look store feeds the masks to every layout, so the
     /// visibility mask is the **wrapping** input. Marking the sigil chars
     /// invisible would change where every line breaks, editor-wide, to fix where
     /// clicks land. The render snapshots would catch it, but that is a re-wrap,
@@ -2807,16 +1908,11 @@ pub(crate) mod tests {
             let mut v = EditorDisplay::new();
             update_view(&mut v, &lines, (park, 0), rect(20), 1, None);
             let text = v.text_snapshot.clone();
-            let hints = row_hints(
-                &v.rendered_cache,
-                &v.gutter_insets,
-                &v.image_reserves,
-                v.fm_hidden.as_ref(),
-            );
-            for vrow in 0..v.layout.visual_lines().len() {
+            let hints = v.looks.hints();
+            for vrow in 0..v.layout().visual_lines().len() {
                 for vcol in 0..24 {
                     let (tui_row, tui_col) = v.click_to_logical_for_testing(vrow, vcol);
-                    let engine = v.layout.position_at_cell(
+                    let engine = v.layout().position_at_cell(
                         &text,
                         &hints,
                         crate::ropetext::Cell {
@@ -2887,9 +1983,9 @@ pub(crate) mod tests {
         let mut v = EditorDisplay::new();
         update_view(&mut v, &lines, (0, 0), rect(20), 1, None);
 
-        let first = v.layout.visual_lines()[0].clone();
+        let first = v.layout().visual_lines()[0].clone();
         assert!(
-            v.layout.visual_lines().len() > 1,
+            v.layout().visual_lines().len() > 1,
             "fixture must actually wrap"
         );
 
@@ -2931,13 +2027,13 @@ pub(crate) mod tests {
         update_view(&mut fresh, &split, (6, 0), rect(20), 1, None);
 
         let patched_lines: Vec<_> = patched
-            .layout
+            .layout()
             .visual_lines()
             .iter()
             .map(|vl| (vl.logical_row, vl.bytes.clone(), vl.first))
             .collect();
         let fresh_lines: Vec<_> = fresh
-            .layout
+            .layout()
             .visual_lines()
             .iter()
             .map(|vl| (vl.logical_row, vl.bytes.clone(), vl.first))
@@ -3008,7 +2104,7 @@ pub(crate) mod tests {
             .collect()
     }
 
-    fn rows(text: &[&str]) -> Vec<String> {
+    pub(super) fn rows(text: &[&str]) -> Vec<String> {
         text.iter().map(|s| s.to_string()).collect()
     }
 
@@ -3021,14 +2117,23 @@ pub(crate) mod tests {
         // The marker draws its number.
         assert_eq!(marked(&v, 0, OverlayKind::FollowTarget), vec!["¹"]);
 
+        // A definition that goes or comes back changes how every reference
+        // of the note parses, so the update is a full parse (ADR 0079,
+        // amendment on link reference definitions).
         lines[2].clear();
         update_view(&mut v, &lines, (2, 0), (60, 24), 2, None);
-        assert!(v.last_parse_was_incremental, "row 0 is not re-parsed");
+        assert!(
+            !v.parse.last_was_incremental(),
+            "a definition change parses in full"
+        );
         assert_eq!(marked(&v, 0, OverlayKind::BrokenFootnote), vec!["¹"]);
 
         lines[2] = "[^x]: def".to_string();
         update_view(&mut v, &lines, (2, 9), (60, 24), 3, None);
-        assert!(v.last_parse_was_incremental, "row 0 is not re-parsed");
+        assert!(
+            !v.parse.last_was_incremental(),
+            "a definition change parses in full"
+        );
         assert!(marked(&v, 0, OverlayKind::BrokenFootnote).is_empty());
     }
 
@@ -3059,7 +2164,7 @@ pub(crate) mod tests {
         lines.extend((0..1000).map(|i| format!("p {i}")));
         let mut v = EditorDisplay::new();
         update_view(&mut v, &lines, (5, 0), (60, 24), 1, None);
-        assert!(v.parse_state.is_placeholder());
+        assert!(v.parse.is_placeholder());
         assert!(marked(&v, 0, OverlayKind::BrokenFootnote).is_empty());
 
         v.install_full_parse(1, ParsedBuffer::parse_lines(&lines));
@@ -3153,16 +2258,16 @@ pub(crate) mod tests {
         lines[0] = "top[^a]".to_string();
         update_view(&mut v, &lines, (0, 7), (40, 60), 2, None);
         assert!(
-            v.last_parse_was_incremental,
+            v.parse.last_was_incremental(),
             "the edit took the splice path"
         );
         assert_eq!(drawn(&v, last), ["end²"]);
         assert_eq!(drawn(&v, 0), ["top¹"]);
         // `¹` to `²` keeps the far row's width: no full rebuild.
         assert!(
-            matches!(v.last_text_change, TextChangeKind::Incremental(_)),
+            matches!(v.last_parse_change, Some(ParseChange::Rows { .. })),
             "{:?}",
-            v.last_text_change
+            v.last_parse_change
         );
     }
 
@@ -3174,7 +2279,7 @@ pub(crate) mod tests {
         assert_eq!(drawn(&v, 0), ["a ¹ b"]);
         lines[0] = "a [^x] bc".to_string();
         update_view(&mut v, &lines, (0, 9), (40, 24), 2, None);
-        assert!(v.last_parse_was_incremental);
+        assert!(v.parse.last_was_incremental());
         assert_eq!(drawn(&v, 0), ["a ¹ bc"], "the spliced row is stamped again");
     }
 
@@ -3194,11 +2299,15 @@ pub(crate) mod tests {
         let end = lines[0].chars().count();
         update_view(&mut v, &lines, (0, end), (40, 60), 2, None);
         assert!(
-            v.last_parse_was_incremental,
+            v.parse.last_was_incremental(),
             "the edit took the splice path"
         );
-        // `⁹` to `¹⁰` widens the far row: a full rebuild.
-        assert!(matches!(v.last_text_change, TextChangeKind::Full));
+        // `⁹` to `¹⁰` widens the far row: it lays out again on its own,
+        // with no full change.
+        assert!(matches!(
+            v.last_parse_change,
+            Some(ParseChange::Rows { .. })
+        ));
         let rows_drawn = drawn(&v, last);
         assert_eq!(rows_drawn.len(), 2, "{rows_drawn:?}");
         assert!(rows_drawn[0].starts_with("¹⁰"), "{rows_drawn:?}");
@@ -3249,7 +2358,7 @@ pub(crate) mod tests {
         lines.extend((0..1000).map(|i| format!("p {i}")));
         let mut v = EditorDisplay::new();
         update_view(&mut v, &lines, (5, 0), (60, 24), 1, None);
-        assert!(v.parse_state.is_placeholder());
+        assert!(v.parse.is_placeholder());
         assert_eq!(drawn(&v, 0), ["a [^x] b"], "the placeholder draws raw text");
         v.install_full_parse(1, ParsedBuffer::parse_lines(&lines));
         update_view(&mut v, &lines, (5, 0), (60, 24), 1, None);
@@ -3503,50 +2612,19 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn code_block_detection_cursor_inside() {
-        let lines = vec![
-            "text".to_string(),
-            "```rust".to_string(),
-            "let x = 1;".to_string(),
-            "```".to_string(),
-            "more".to_string(),
-        ];
-        let pb = ParsedBuffer::parse_lines(&lines);
-        let ranges = crate::logic::editor::parse_incremental::fence_ranges_from_kinds(&pb.kinds);
-        let block = ranges.iter().find(|r| r.contains(&2)).cloned();
-        assert!(block.is_some());
-        let r = block.unwrap();
-        assert_eq!(r.start, 1);
-        assert_eq!(r.end, 4);
-    }
-
-    #[test]
-    fn code_block_detection_cursor_outside() {
-        let lines = vec![
-            "text".to_string(),
-            "```".to_string(),
-            "code".to_string(),
-            "```".to_string(),
-        ];
-        let pb = ParsedBuffer::parse_lines(&lines);
-        let ranges = crate::logic::editor::parse_incremental::fence_ranges_from_kinds(&pb.kinds);
-        assert!(ranges.iter().find(|r| r.contains(&0)).is_none());
-    }
-
-    #[test]
     fn click_to_logical_does_not_panic_on_stale_layout() {
-        // Regression: click_to_logical_u16 raw-indexed parsed_buffer.lines
+        // Regression: click_to_logical_u16 raw-indexed the parse rows
         // by vl.logical_row. A stale layout whose visual_lines outlive a
-        // shrink of parsed_buffer.lines would panic on mouse click. The
+        // shrink of the parse rows would panic on mouse click. The
         // guard now falls back to a raw visual-col mapping.
         let mut v = EditorDisplay::new();
         let long: Vec<String> = (0..20).map(|i| format!("line{}", i)).collect();
         update_view(&mut v, &long, (0, 0), rect(10), 1, None);
-        // Drive a shrink so layout.visual_lines outruns parsed_buffer.lines
+        // Drive a shrink so layout.visual_lines outruns the parse rows
         // briefly. update() rebuilds layout from the new lines, so the
         // pure shrink shouldn't desynchronize them — but we still want a
         // black-box test that simulates a click against the last vrow.
-        let vrows = v.layout.visual_lines().len();
+        let vrows = v.layout().visual_lines().len();
         if vrows > 0 {
             let _ = v.click_to_logical_u16(vrows.saturating_sub(1), 0);
             let _ = v.click_to_logical_u16(vrows + 5, 0);
@@ -3558,8 +2636,8 @@ pub(crate) mod tests {
         // Regression: when the cursor moves within a row, crossing into
         // or out of an expandable inline element (link/bold/etc.), the
         // rendered mask flips (the element reveals or hides its hidden
-        // sigils). Both rendered_cache and the wrap layout depend on
-        // the mask. Previously Gate 2 took the `TextChangeKind::None`
+        // sigils). Both the masks and the wrap layout depend on
+        // the mask. Previously Gate 2 took the `ParseChange::Nothing`
         // wrap branch and skipped re-splicing, leaving stale visual
         // lines until the next text edit.
         //
@@ -3571,16 +2649,16 @@ pub(crate) mod tests {
             vec!["see [link](http://example.com/very/long/path/to/some/page) more".to_string()];
         // First update: cursor outside the link (col 0).
         update_view(&mut v, &lines, (0, 0), rect(5), 1, None);
-        let n_outside = v.layout.visual_lines().len();
+        let n_outside = v.layout().visual_lines().len();
 
         // Second update: cursor inside the link element.
         update_view(&mut v, &lines, (0, 8), rect(5), 1, None);
-        let layout_inside = v.layout.visual_lines().to_vec();
+        let layout_inside = v.layout().visual_lines().to_vec();
 
         // Fresh view with cursor already inside must produce the same layout.
         let mut fresh = EditorDisplay::new();
         update_view(&mut fresh, &lines, (0, 8), rect(5), 1, None);
-        let layout_fresh = fresh.layout.visual_lines().to_vec();
+        let layout_fresh = fresh.layout().visual_lines().to_vec();
         assert_eq!(
             layout_inside, layout_fresh,
             "post-move layout must match a fresh full-recompute"
@@ -3588,130 +2666,6 @@ pub(crate) mod tests {
         assert!(
             layout_inside.len() > n_outside,
             "expanding the link's hidden URL must produce more visual lines"
-        );
-    }
-
-    #[test]
-    fn reported_damage_agrees_with_the_diff_it_replaced() {
-        // The engine tells the view which rows it changed, so the view no longer
-        // compares the buffer against a copy of its previous self. The two must
-        // reach the same answer, or "told" quietly means something else than
-        // "found" and every parse after an edit is subtly wrong.
-        // Blank lines between blocks, so widening stops at a paragraph boundary
-        // rather than reaching the buffer's edges. Without them every damage range
-        // widens to the whole buffer and this would pass whatever the report says,
-        // proving nothing about it being read.
-        let mut lines: Vec<String> = Vec::new();
-        for block in 0..4 {
-            lines.push(format!("block {block} first line"));
-            lines.push(format!("block {block} second line"));
-            lines.push(String::new());
-        }
-        let mut edited = lines.clone();
-        edited[7].push_str(" more");
-
-        let mut found = EditorDisplay::new();
-        update_view(&mut found, &lines, (7, 0), rect(20), 1, None);
-        let by_diff = found.try_incremental_parse(&text_of(&edited), (7, 0), None);
-
-        let mut told = EditorDisplay::new();
-        update_view(&mut told, &lines, (7, 0), rect(20), 1, None);
-        let by_report = told.try_incremental_parse(&text_of(&edited), (7, 0), Some(7..8));
-
-        assert!(by_diff.is_some(), "the diff finds this edit incrementally");
-        let (diff_range, diff_slice, _) = by_diff.expect("checked");
-        let (report_range, report_slice, _) = by_report.expect("the report must too");
-        assert_eq!(diff_range, report_range, "widened ranges diverge");
-        assert_eq!(diff_slice.kinds, report_slice.kinds, "parsed kinds diverge");
-    }
-
-    #[test]
-    fn a_report_past_the_end_of_the_buffer_falls_back_to_the_diff() {
-        // A stale report — rows that no longer exist — must not be trusted. The
-        // guard is what keeps a report from indexing outside the buffer.
-        let lines = vec!["alpha".to_string(), "beta".to_string()];
-        let mut edited = lines.clone();
-        edited[1].push_str(" more");
-        let mut v = EditorDisplay::new();
-        update_view(&mut v, &lines, (1, 0), rect(20), 1, None);
-        assert!(
-            v.try_incremental_parse(&text_of(&edited), (1, 0), Some(0..99))
-                .is_some(),
-            "an out-of-range report falls back rather than panicking"
-        );
-    }
-
-    #[test]
-    fn try_incremental_parse_falls_back_on_indented_code_flip() {
-        // Regression: a Plain row flipping to IndentedCode (4 leading
-        // spaces) can lazy-extend an indented-code block across the
-        // following Plain rows in the full buffer. The widened slice
-        // can't see that context. Guard must trip fallback.
-        let mut v = EditorDisplay::new();
-        let lines = vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()];
-        update_view(&mut v, &lines, (0, 0), rect(20), 1, None);
-        let new_lines = vec![
-            "alpha".to_string(),
-            "    beta".to_string(),
-            "gamma".to_string(),
-        ];
-        // try_incremental_parse must return None (full-rebuild signal).
-        assert!(
-            v.try_incremental_parse(&text_of(&new_lines), (1, 0), None)
-                .is_none(),
-            "indented-code flip must force a full rebuild"
-        );
-    }
-
-    /// V2 structural guard regression. Buffer `["    code", "",
-    /// "    more"]` has lazy_depth `[1, 1, 1]` (indented code
-    /// multi-chunk per CommonMark §4.4). An edit at row 1 (the blank
-    /// inside the block) must trigger fallback, even though the row
-    /// is itself Blank and would otherwise be a safe-looking
-    /// boundary candidate.
-    #[test]
-    fn try_incremental_parse_falls_back_when_damaged_row_is_inside_lazy_block() {
-        let mut v = EditorDisplay::new();
-        let lines = vec![
-            "    code".to_string(),
-            "".to_string(),
-            "    more".to_string(),
-        ];
-        update_view(&mut v, &lines, (0, 0), rect(20), 1, None);
-        assert_eq!(
-            v.parse_state.buf().lazy_depth,
-            vec![1, 1, 1],
-            "precondition: parsed_buffer.lazy_depth must mark all three rows as inside the block"
-        );
-        let new_lines = vec![
-            "    code".to_string(),
-            "x".to_string(),
-            "    more".to_string(),
-        ];
-        assert!(
-            v.try_incremental_parse(&text_of(&new_lines), (1, 1), None)
-                .is_none(),
-            "edit inside an open lazy-continuable block must force a full rebuild"
-        );
-    }
-
-    #[test]
-    fn try_incremental_parse_falls_back_on_html_block_flip() {
-        // Regression: a Plain row flipping to an HTML-block opener
-        // (`<div>`) starts a block that lazy-extends through subsequent
-        // Plain rows in the full buffer.
-        let mut v = EditorDisplay::new();
-        let lines = vec!["alpha".to_string(), "beta".to_string(), "gamma".to_string()];
-        update_view(&mut v, &lines, (0, 0), rect(20), 1, None);
-        let new_lines = vec![
-            "alpha".to_string(),
-            "<div>".to_string(),
-            "gamma".to_string(),
-        ];
-        assert!(
-            v.try_incremental_parse(&text_of(&new_lines), (1, 0), None)
-                .is_none(),
-            "HTML-block opener flip must force a full rebuild"
         );
     }
 
@@ -3734,14 +2688,6 @@ pub(crate) mod tests {
         assert!(v.is_in_code_block(2), "fence interior is in-block");
         assert!(!v.is_in_code_block(0), "prose line is not in-block");
         assert!(!v.is_in_code_block(4), "trailing prose is not in-block");
-    }
-
-    #[test]
-    fn parsed_cache_populated_after_update() {
-        let mut v = EditorDisplay::new();
-        let lines = vec!["hello".to_string(), "**bold**".to_string()];
-        update_view(&mut v, &lines, (0, 0), rect(10), 1, None);
-        assert_eq!(v.parse_state.buf().lines.len(), 2);
     }
 
     #[test]
@@ -3860,191 +2806,6 @@ pub(crate) mod tests {
         assert!(v.overlays.is_empty());
     }
 
-    #[test]
-    fn typing_single_char_in_long_buffer_uses_incremental_path() {
-        let mut v = EditorDisplay::new();
-        let mut lines: Vec<String> = (0..1000).map(|i| format!("paragraph {i}")).collect();
-        update_view(&mut v, &lines, (500, 0), rect(40), 1, None);
-        // The 1000-line buffer takes the async-parse placeholder path on
-        // first parse. Simulate the background task completing before the
-        // edit so the next update splices against a real (non-placeholder)
-        // buffer; Gate 1 deliberately refuses to incrementally splice the
-        // all-`Plain` placeholder.
-        v.install_full_parse(1, ParsedBuffer::parse_lines(&lines));
-
-        // Single-char insert at row 500.
-        lines[500].push('x');
-        let edited_len = lines[500].len();
-        update_view(&mut v, &lines, (500, edited_len), rect(40), 2, None);
-
-        // The spliced result must equal a fresh full parse.
-        let fresh = ParsedBuffer::parse_lines(&lines);
-        assert_eq!(v.parse_state.buf().lines.len(), fresh.lines.len());
-        assert_eq!(v.parse_state.buf().kinds, fresh.kinds);
-        // Regression: the heuristic widener splices a slice whose
-        // local sentinel boundaries (slice rows 0 and len) are NOT
-        // genuine reset boundaries of the merged buffer. splice must
-        // not promote them — a 1000-line single-paragraph buffer has
-        // reset boundaries only at [0, 1000].
-        assert_eq!(
-            v.parse_state.buf().reset_boundaries,
-            fresh.reset_boundaries,
-            "heuristic splice must not introduce spurious reset boundaries"
-        );
-        // And the incremental path was actually taken.
-        assert!(
-            v.last_parse_was_incremental,
-            "single-char paragraph edit should take incremental path"
-        );
-    }
-
-    #[test]
-    fn edit_while_placeholder_active_refuses_incremental_and_rearms() {
-        // Regression: a large-buffer edit installs an unstyled placeholder
-        // (all-`Plain` kinds) pending a background full parse. If the next
-        // edit lands before the parse completes, Gate 1 must NOT splice the
-        // placeholder — its all-`Plain` kinds defeat the structural guards
-        // and would lock in a wrong parse that install_full_parse then drops
-        // as stale. The edit must re-install a placeholder + re-arm pending.
-        let mut v = EditorDisplay::new();
-        let mut lines: Vec<String> = (0..1000).map(|i| format!("paragraph {i}")).collect();
-        update_view(&mut v, &lines, (0, 0), rect(40), 1, None);
-        assert!(
-            v.parse_state.is_placeholder(),
-            "first parse installs placeholder"
-        );
-        assert_eq!(v.take_pending_full_parse(), Some(1));
-
-        // Edit before the background parse resolves the placeholder.
-        lines[0].push_str("```");
-        update_view(&mut v, &lines, (0, lines[0].len()), rect(40), 2, None);
-        assert!(
-            !v.last_parse_was_incremental,
-            "must not splice the placeholder"
-        );
-        assert!(
-            v.parse_state.is_placeholder(),
-            "still placeholder pending parse"
-        );
-        assert_eq!(
-            v.take_pending_full_parse(),
-            Some(2),
-            "re-armed for new generation"
-        );
-
-        // Background parse for the latest generation completes.
-        v.install_full_parse(2, ParsedBuffer::parse_lines(&lines));
-        assert!(
-            !v.parse_state.is_placeholder(),
-            "placeholder cleared on install"
-        );
-        assert_eq!(
-            v.parse_state.buf().kinds,
-            ParsedBuffer::parse_lines(&lines).kinds
-        );
-    }
-
-    #[test]
-    #[should_panic(expected = "splice on placeholder parse")]
-    fn splice_real_on_placeholder_is_rejected() {
-        // The type makes the wrong-splice hazard unrepresentable on the
-        // Gate 1 path; this guards the `ParseState::splice_real` contract
-        // directly so a future caller can't route a splice into a
-        // placeholder without tripping the assert.
-        let mut state = ParseState::Placeholder {
-            buf: ParsedBuffer::placeholder_lines(&["x".to_string()]),
-            generation: 1,
-            spawned: false,
-        };
-        state.splice_real(0..1, ParsedBuffer::parse_lines(&["y".to_string()]));
-    }
-
-    #[test]
-    fn fence_toggle_triggers_full_rebuild_fallback() {
-        let mut v = EditorDisplay::new();
-        // Use 700 lines so that an unclosed fence at row 350 widens to
-        // end-of-buffer (~351 rows), exceeding the absolute cap (256).
-        // Below the perf #9 LARGE_BUFFER_THRESHOLD (1000), so the
-        // fallback runs synchronously and `parsed_buffer.kinds`
-        // matches a fresh full parse immediately.
-        let mut lines: Vec<String> = (0..700).map(|i| format!("paragraph {i}")).collect();
-        update_view(&mut v, &lines, (350, 0), rect(40), 1, None);
-
-        // Open a fence mid-buffer — structurally invasive, line count changes.
-        lines.insert(350, "```".to_string());
-        update_view(&mut v, &lines, (350, 3), rect(40), 2, None);
-
-        let fresh = ParsedBuffer::parse_lines(&lines);
-        assert_eq!(
-            v.parse_state.buf().kinds,
-            fresh.kinds,
-            "spliced kinds must equal fresh full parse"
-        );
-        // The unclosed fence at row 350 widens to end-of-buffer (~351 lines,
-        // > 256 cap_abs), so the cap trips and the fallback fires.
-        assert!(
-            !v.last_parse_was_incremental,
-            "fence toggle (unclosed fence, 700-line buffer) should fall back to full rebuild"
-        );
-        // Buffer < LARGE_BUFFER_THRESHOLD → sync fallback, no
-        // pending-async signal.
-        assert!(
-            v.take_pending_full_parse().is_none(),
-            "small-buffer fallback must NOT defer to async"
-        );
-    }
-
-    #[test]
-    fn fence_toggle_on_large_buffer_defers_to_async_fallback() {
-        // Regression for perf #9: above LARGE_BUFFER_THRESHOLD, the
-        // fallback installs a placeholder ParsedBuffer + signals
-        // pending instead of blocking the typing thread on
-        // ParsedBuffer::parse. The owning component spawns the real
-        // parse on tokio and calls install_full_parse when done.
-        let mut v = EditorDisplay::new();
-        let mut lines: Vec<String> = (0..1500).map(|i| format!("paragraph {i}")).collect();
-        update_view(&mut v, &lines, (750, 0), rect(40), 1, None);
-
-        // Force a fallback path on a large buffer.
-        lines.insert(750, "```".to_string());
-        update_view(&mut v, &lines, (750, 3), rect(40), 2, None);
-
-        assert!(
-            !v.last_parse_was_incremental,
-            "fence toggle on 1500-line buffer should fall back"
-        );
-        let pending = v.take_pending_full_parse();
-        assert!(
-            pending.is_some(),
-            "large-buffer fallback must signal pending async parse"
-        );
-        // Placeholder kinds: every row is Plain — no fence detection yet.
-        assert!(
-            v.parse_state.buf().kinds.iter().all(|k| matches!(
-                k,
-                crate::logic::editor::parse_incremental::LineConstructKind::Plain
-            )),
-            "placeholder must classify every row as Plain"
-        );
-        assert_eq!(
-            v.parse_state.buf().lines.len(),
-            lines.len(),
-            "placeholder row count must match input"
-        );
-
-        // Caller (TextEditorComponent in production) spawns the real
-        // parse and installs the result. Simulate that here.
-        let real = ParsedBuffer::parse_lines(&lines);
-        let generation = pending.unwrap();
-        v.install_full_parse(generation, real);
-        let fresh = ParsedBuffer::parse_lines(&lines);
-        assert_eq!(
-            v.parse_state.buf().kinds,
-            fresh.kinds,
-            "post-install kinds must match fresh full parse"
-        );
-    }
-
     /// Rows long enough that a real 40-wide wrap would split them into
     /// more than one visual line each — needed to tell a `Layout::unwrapped`
     /// stub (always exactly one visual line per row) apart from a real
@@ -4083,42 +2844,32 @@ pub(crate) mod tests {
             "large-buffer full layout rebuild must signal pending async wrap"
         );
         assert_eq!(
-            v.layout.row_count(),
+            v.layout().row_count(),
             lines.len(),
             "stub row count must match input"
         );
         let real_visual_lines = {
-            let hints = row_hints(
-                &v.rendered_cache,
-                &v.gutter_insets,
-                &v.image_reserves,
-                v.fm_hidden.as_ref(),
-            );
+            let hints = v.looks.hints();
             Layout::compute(&v.text_snapshot, 40, Metrics::default(), &hints).visual_line_count()
         };
         assert!(
-            v.layout.visual_line_count() < real_visual_lines,
+            v.layout().visual_line_count() < real_visual_lines,
             "the installed stub must not have wrapped these long rows yet \
              (stub: {}, real: {})",
-            v.layout.visual_line_count(),
+            v.layout().visual_line_count(),
             real_visual_lines
         );
 
         // Caller (TextEditorComponent in production) spawns the real wrap
         // and installs the result. Simulate that here.
         let job = pending.unwrap();
-        let hints = row_hints(
-            &job.rendered_cache,
-            &job.gutter_insets,
-            &job.image_reserves,
-            job.hidden.as_ref(),
-        );
+        let hints = job.looks.hints();
         let real = Layout::compute(&job.text, job.width, Metrics::default(), &hints);
         let real_count = real.visual_line_count();
         v.install_full_layout(job.generation, real);
-        assert!(v.layout_pending.is_none(), "pending cleared on install");
+        assert!(v.looks.pending().is_none(), "pending cleared on install");
         assert_eq!(
-            v.layout.visual_line_count(),
+            v.layout().visual_line_count(),
             real_count,
             "post-install layout must equal a fresh compute"
         );
@@ -4155,7 +2906,7 @@ pub(crate) mod tests {
         let mut lines = make_long_lines(1500);
         update_view(&mut v, &lines, (750, 0), rect(40), 1, None);
         assert!(
-            v.layout_pending.is_some(),
+            v.looks.pending().is_some(),
             "first layout defers on a large buffer"
         );
         assert_eq!(v.take_pending_full_layout().map(|j| j.generation), Some(1));
@@ -4164,7 +2915,7 @@ pub(crate) mod tests {
         lines[0].push('x');
         update_view(&mut v, &lines, (0, lines[0].len()), rect(40), 2, None);
         assert!(
-            v.layout_pending.is_some(),
+            v.looks.pending().is_some(),
             "still pending — a content-changing edit must not silently keep the stale stub"
         );
         assert_eq!(
@@ -4177,21 +2928,16 @@ pub(crate) mod tests {
         let stale = Layout::compute(&text_of(&lines), 40, Metrics::default(), &[]);
         v.install_full_layout(1, stale);
         assert!(
-            v.layout_pending.is_some(),
+            v.looks.pending().is_some(),
             "stale-generation install must be a no-op"
         );
 
         // The current generation's install lands.
-        let hints = row_hints(
-            &v.rendered_cache,
-            &v.gutter_insets,
-            &v.image_reserves,
-            v.fm_hidden.as_ref(),
-        );
+        let hints = v.looks.hints();
         let real = Layout::compute(&v.text_snapshot, 40, Metrics::default(), &hints);
         v.install_full_layout(2, real);
         assert!(
-            v.layout_pending.is_none(),
+            v.looks.pending().is_none(),
             "pending cleared on matching-generation install"
         );
     }
@@ -4213,59 +2959,19 @@ pub(crate) mod tests {
         // Pane resized before the background wrap for width 40 lands.
         update_view(&mut v, &lines, (0, 0), (80, rect(40).1), 1, None);
 
-        let hints = row_hints(
-            &job.rendered_cache,
-            &job.gutter_insets,
-            &job.image_reserves,
-            job.hidden.as_ref(),
-        );
+        let hints = job.looks.hints();
         let stale_width_layout = Layout::compute(&job.text, job.width, Metrics::default(), &hints);
         v.install_full_layout(job.generation, stale_width_layout);
         assert!(
-            v.layout_pending.is_some(),
+            v.looks.pending().is_some(),
             "width-mismatched install must be rejected even though the generation matches"
         );
     }
 
-    /// Assert the view's cached parse matches a fresh one.
-    ///
-    /// The per-line comparison uses `debug_assert_eq_to`, which is
-    /// `#[cfg(debug_assertions)]` like its one production caller — so the
-    /// *body* is gated, not the function. Gating the whole helper would remove
-    /// a symbol six tests call; leaving it ungated stops the lib-test target
-    /// compiling under any profile with assertions off, which is why
-    /// `cargo bench --no-run` did not build.
-    fn full_rebuild_equals_view_state(v: &EditorDisplay, lines: &[String]) {
-        #[cfg(not(debug_assertions))]
-        let _ = (v, lines);
-        #[cfg(debug_assertions)]
-        {
-            let fresh = ParsedBuffer::parse_lines(lines);
-            assert_eq!(v.parse_state.buf().kinds, fresh.kinds, "kinds diverge");
-            assert_eq!(
-                v.parse_state.buf().lines.len(),
-                fresh.lines.len(),
-                "row count diverge"
-            );
-            for (i, (got, exp)) in v
-                .parse_state
-                .buf()
-                .lines
-                .iter()
-                .zip(fresh.lines.iter())
-                .enumerate()
-            {
-                got.debug_assert_eq_to(exp, i);
-            }
-        }
-    }
-
+    /// The view half of the parse test of the same name in
+    /// `note_parse/tests.rs`.
     #[test]
-    fn incremental_falls_back_when_fence_marker_modified() {
-        // Regression: editing a row that is currently a FenceMarker can
-        // change the fence's extent across the rest of the buffer.
-        // Incremental parsing's window-bounded widening cannot capture
-        // this, so we must fall back to a full parse.
+    fn incremental_falls_back_when_fence_marker_modified_matches_a_fresh_view() {
         let mut v = EditorDisplay::new();
         let mut lines = vec!["```".to_string(), "".to_string(), "```".to_string()];
         // Fill out the buffer with blank lines so the cap doesn't trip first.
@@ -4278,18 +2984,14 @@ pub(crate) mod tests {
         let mut new_lines = lines.clone();
         new_lines[2].push('0');
         update_view(&mut v, &new_lines, (2, 4), rect(40), 2, None);
-
-        assert!(
-            !v.last_parse_was_incremental,
-            "fence-marker edit must trigger full-rebuild fallback"
-        );
-        // And the resulting state must equal a fresh parse (which the
-        // fallback path does anyway, but assert defensively).
-        full_rebuild_equals_view_state(&v, &new_lines);
+        text_is(&v, &new_lines);
+        assert_fresh_view(&v, "new_lines");
     }
 
+    /// The view half of the parse test of the same name in
+    /// `note_parse/tests.rs`.
     #[test]
-    fn incremental_paste_large_block_falls_back() {
+    fn incremental_paste_large_block_falls_back_matches_a_fresh_view() {
         let mut v = EditorDisplay::new();
         let mut lines: Vec<String> = (0..50).map(|i| format!("line {i}")).collect();
         update_view(&mut v, &lines, (25, 0), rect(40), 1, None);
@@ -4300,11 +3002,8 @@ pub(crate) mod tests {
             lines.insert(25 + offset, p);
         }
         update_view(&mut v, &lines, (25, 0), rect(40), 2, None);
-        assert!(
-            !v.last_parse_was_incremental,
-            "300-line paste must fall back"
-        );
-        full_rebuild_equals_view_state(&v, &lines);
+        text_is(&v, &lines);
+        assert_fresh_view(&v, "lines");
     }
 
     #[test]
@@ -4316,7 +3015,8 @@ pub(crate) mod tests {
         // Press Enter at end of "alpha".
         let new_lines = vec!["alpha".to_string(), "".to_string(), "beta".to_string()];
         update_view(&mut v, &new_lines, (1, 0), rect(40), 2, None);
-        full_rebuild_equals_view_state(&v, &new_lines);
+        text_is(&v, &new_lines);
+        assert_fresh_view(&v, "new_lines");
     }
 
     #[test]
@@ -4328,7 +3028,8 @@ pub(crate) mod tests {
         // Backspace at start of "beta" merges into "alphabeta".
         let new_lines = vec!["alphabeta".to_string()];
         update_view(&mut v, &new_lines, (0, 5), rect(40), 2, None);
-        full_rebuild_equals_view_state(&v, &new_lines);
+        text_is(&v, &new_lines);
+        assert_fresh_view(&v, "new_lines");
     }
 
     #[test]
@@ -4350,7 +3051,8 @@ pub(crate) mod tests {
         let mut new_lines = lines.clone();
         new_lines[3] = "let x = 999;".to_string();
         update_view(&mut v, &new_lines, (3, 8), rect(40), 2, None);
-        full_rebuild_equals_view_state(&v, &new_lines);
+        text_is(&v, &new_lines);
+        assert_fresh_view(&v, "new_lines");
     }
 
     #[test]
@@ -4371,7 +3073,8 @@ pub(crate) mod tests {
         let mut new_lines = lines.clone();
         new_lines[4] = "    body two changed".to_string();
         update_view(&mut v, &new_lines, (4, 10), rect(40), 2, None);
-        full_rebuild_equals_view_state(&v, &new_lines);
+        text_is(&v, &new_lines);
+        assert_fresh_view(&v, "new_lines");
     }
 
     #[test]
@@ -4389,7 +3092,8 @@ pub(crate) mod tests {
         let mut new_lines = lines.clone();
         new_lines[1] = "======".to_string();
         update_view(&mut v, &new_lines, (1, 6), rect(40), 2, None);
-        full_rebuild_equals_view_state(&v, &new_lines);
+        text_is(&v, &new_lines);
+        assert_fresh_view(&v, "new_lines");
     }
 
     #[test]
@@ -4409,7 +3113,8 @@ pub(crate) mod tests {
         let mut new_lines = lines.clone();
         new_lines[3] = "> quoted line TWO".to_string();
         update_view(&mut v, &new_lines, (3, 17), rect(40), 2, None);
-        full_rebuild_equals_view_state(&v, &new_lines);
+        text_is(&v, &new_lines);
+        assert_fresh_view(&v, "new_lines");
     }
 
     #[test]
@@ -4429,7 +3134,8 @@ pub(crate) mod tests {
         let mut new_lines = lines.clone();
         new_lines[3] = "body changed".to_string();
         update_view(&mut v, &new_lines, (3, 12), rect(40), 2, None);
-        full_rebuild_equals_view_state(&v, &new_lines);
+        text_is(&v, &new_lines);
+        assert_fresh_view(&v, "new_lines");
     }
 
     #[test]
@@ -4454,7 +3160,8 @@ pub(crate) mod tests {
         let mut new_lines = lines.clone();
         new_lines[5] = "      continuation at 6 indent EDITED".to_string();
         update_view(&mut v, &new_lines, (5, 30), rect(40), 2, None);
-        full_rebuild_equals_view_state(&v, &new_lines);
+        text_is(&v, &new_lines);
+        assert_fresh_view(&v, "new_lines");
     }
 
     #[test]
@@ -4480,7 +3187,7 @@ pub(crate) mod tests {
 
         // Pre-condition: no Label elements in the fence interior.
         for row in 3..5 {
-            let has_label = v.parse_state.buf().lines[row]
+            let has_label = v.parse.buf().lines[row]
                 .elements
                 .iter()
                 .any(|e| matches!(e.kind, ElementKind::Label));
@@ -4497,7 +3204,7 @@ pub(crate) mod tests {
 
         // Post-condition: still no Label elements in the fence interior.
         for row in 3..5 {
-            let has_label = v.parse_state.buf().lines[row]
+            let has_label = v.parse.buf().lines[row]
                 .elements
                 .iter()
                 .any(|e| matches!(e.kind, ElementKind::Label));
@@ -4506,7 +3213,8 @@ pub(crate) mod tests {
                 "row {row} should still have no Label after incremental edit"
             );
         }
-        full_rebuild_equals_view_state(&v, &new_lines);
+        text_is(&v, &new_lines);
+        assert_fresh_view(&v, "new_lines");
     }
 
     #[test]
@@ -4517,15 +3225,18 @@ pub(crate) mod tests {
 
         let one = vec!["h".to_string()];
         update_view(&mut v, &one, (0, 1), rect(40), 2, None);
-        full_rebuild_equals_view_state(&v, &one);
+        text_is(&v, &one);
+        assert_fresh_view(&v, "one");
 
         let two = vec!["he".to_string()];
         update_view(&mut v, &two, (0, 2), rect(40), 3, None);
-        full_rebuild_equals_view_state(&v, &two);
+        text_is(&v, &two);
+        assert_fresh_view(&v, "two");
 
         let many = vec!["hello world".to_string()];
         update_view(&mut v, &many, (0, 11), rect(40), 4, None);
-        full_rebuild_equals_view_state(&v, &many);
+        text_is(&v, &many);
+        assert_fresh_view(&v, "many");
     }
 
     #[test]
@@ -4536,7 +3247,8 @@ pub(crate) mod tests {
 
         let empty = vec!["".to_string()];
         update_view(&mut v, &empty, (0, 0), rect(40), 2, None);
-        full_rebuild_equals_view_state(&v, &empty);
+        text_is(&v, &empty);
+        assert_fresh_view(&v, "empty");
     }
 
     #[test]
@@ -4546,7 +3258,7 @@ pub(crate) mod tests {
             .map(|i| format!("paragraph {i} with some text that may wrap depending on width"))
             .collect();
         update_view(&mut v, &lines, (100, 0), rect(40), 1, None);
-        let baseline_visual_lines = v.layout.visual_lines().to_vec();
+        let baseline_visual_lines = v.layout().visual_lines().to_vec();
 
         // Edit a paragraph mid-buffer (no line count change).
         let mut edited = lines.clone();
@@ -4555,10 +3267,17 @@ pub(crate) mod tests {
 
         // After incremental wrap, layout must equal a fresh compute of the edited buffer.
         let fresh_text = crate::ropetext::Text::from(edited.join("\n").as_str());
-        let fresh_hints = row_hints(v.rendered_cache_for_testing(), &[], &[], None);
+        let fresh_hints: Vec<_> = v
+            .rendered_cache_for_testing()
+            .iter()
+            .map(|visible| crate::ropetext::RowHints {
+                visible,
+                ..Default::default()
+            })
+            .collect();
         let fresh_layout = Layout::compute(&fresh_text, 40, Metrics::default(), &fresh_hints);
 
-        let actual = v.layout.visual_lines();
+        let actual = v.layout().visual_lines();
         let fresh = fresh_layout.visual_lines();
         assert_eq!(actual.len(), fresh.len(), "visual_lines count diverges");
         for (i, (a, f)) in actual.iter().zip(fresh.iter()).enumerate() {
@@ -4571,7 +3290,7 @@ pub(crate) mod tests {
             .filter(|vl| vl.logical_row == 50)
             .count();
         let row_50_after = v
-            .layout
+            .layout()
             .visual_lines()
             .iter()
             .filter(|vl| vl.logical_row == 50)
@@ -4581,35 +3300,617 @@ pub(crate) mod tests {
             "row 50 visual_lines count should be unchanged"
         );
 
-        assert!(v.last_parse_was_incremental, "expected incremental path");
+        assert!(v.parse.last_was_incremental(), "expected incremental path");
+    }
+
+    /// Paragraphs, each followed by a blank row, with `block` in the middle:
+    /// the blanks are reset boundaries, so an edit in `block` can stay on the
+    /// incremental path. Returns the lines and the first row of `block`.
+    fn note_with_block(block: &[&str]) -> (Vec<String>, usize) {
+        let mut lines = Vec::new();
+        for i in 0..60 {
+            lines.push(format!("paragraph {i}"));
+            lines.push(String::new());
+        }
+        let at = lines.len();
+        lines.extend(block.iter().map(|s| s.to_string()));
+        lines.push(String::new());
+        for i in 0..60 {
+            lines.push(format!("tail {i}"));
+            lines.push(String::new());
+        }
+        (lines, at)
+    }
+
+    /// A note with one table in rows 2 to 5, a paragraph above it and one
+    /// below.
+    fn table_note() -> Vec<String> {
+        [
+            "intro",
+            "",
+            "| Name | Role |",
+            "|------|:----:|",
+            "| Ana | ed |",
+            "| Bo |",
+            "",
+            "after",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+    }
+
+    const TABLE_GRID: [&str; 4] = [
+        "│ Name │ Role │",
+        "├──────┼──────┤",
+        "│ Ana  │  ed  │",
+        "│ Bo   │      │",
+    ];
+
+    /// The drawn text of each visual line of the logical rows in `rows`.
+    fn drawn_rows(v: &EditorDisplay, rows: Range<usize>, width: u16) -> Vec<String> {
+        // A read-only view has no caret row, so it draws no caret.
+        v.frame(width, v.reveal_caret_row)
+            .rows
+            .iter()
+            .filter(|r| rows.contains(&r.logical_row))
+            .map(frame_row_text)
+            .collect()
+    }
+
+    /// The visual lines of `row`.
+    fn lines_of(v: &EditorDisplay, row: usize) -> usize {
+        v.layout()
+            .visual_lines()
+            .iter()
+            .filter(|l| l.logical_row == row)
+            .count()
+    }
+
+    /// The table state of `v` matches a rebuild of its own parse, and the
+    /// whole view matches a fresh view.
+    fn tables_match_a_rebuild(v: &EditorDisplay) {
+        let mut rebuilt = v.clone();
+        let text = rebuilt.text_snapshot.clone();
+        let buf = rebuilt.parse.buf().clone();
+        let stamps = rebuilt.looks.stamps().clone();
+        rebuilt.tables.rebuild(&buf, &stamps, &text);
+        // The display stamps after each rebuild: the stamp decides the reveal.
+        let cursor_row = v.cursor_snapshot.0;
+        rebuilt.tables.stamp(rebuilt.looks.stamps_mut(), cursor_row);
+        assert_eq!(v.tables, rebuilt.tables, "patched tables diverge");
+        assert_fresh_view(v, "tables");
+    }
+
+    /// The view shows the text of `lines`.
+    pub(super) fn text_is(v: &EditorDisplay, lines: &[String]) {
+        let shown: Vec<String> = v.text_snapshot.lines().map(|l| l.into_owned()).collect();
+        let want: Vec<String> = if lines.is_empty() {
+            vec![String::new()]
+        } else {
+            lines.to_vec()
+        };
+        assert_eq!(shown, want, "the view shows another text");
     }
 
     #[test]
-    fn incremental_edit_reuses_fence_ranges_without_rescanning() {
-        // A fence block plus plain paragraphs elsewhere. An edit inside a
-        // plain paragraph (not touching the fence) must take the
-        // incremental path — at which point `fence_ranges` is skipped
-        // rather than rescanned, per the structural guards that already
-        // gate the splice. Verify it stays correct anyway.
+    fn an_edit_that_reveals_a_table_lets_its_rows_wrap() {
+        // An undo or a replace: one update makes a cell longer and puts the
+        // cursor in the table.
+        let (mut lines, at) = note_with_block(&["| Name | Role |", "|---|---|", "| Ana | ed |"]);
         let mut v = EditorDisplay::new();
-        let mut lines: Vec<String> = vec![
-            "```".to_string(),
-            "code line".to_string(),
-            "```".to_string(),
-        ];
-        lines.extend((0..200).map(|i| format!("paragraph {i} with some text")));
-        update_view(&mut v, &lines, (100, 0), rect(40), 1, None);
+        update_view(&mut v, &lines, (0, 0), (10, 24), 1, None);
+        assert_eq!(lines_of(&v, at + 2), 1);
+        lines[at + 2].insert_str(5, "xxxx");
+        update_view(&mut v, &lines, (at + 2, 3), (10, 24), 2, None);
+        assert!(v.parse.last_was_incremental(), "expected incremental path");
+        assert_eq!(v.revealed_table_for_testing(), Some(at..at + 3));
+        assert!(lines_of(&v, at + 2) > 1, "a revealed row wraps");
+        tables_match_a_rebuild(&v);
+    }
 
-        lines[100].push('x');
-        update_view(&mut v, &lines, (100, lines[100].len()), rect(40), 2, None);
-        assert!(v.last_parse_was_incremental, "expected incremental path");
+    #[test]
+    fn a_table_that_an_edit_moves_and_reveals_wraps_every_row() {
+        // An undo of a Backspace that joined the blank row above a table:
+        // the row comes back and the cursor lands on the header.
+        let mut lines: Vec<String> = [
+            "intro",
+            "| Name | Role |",
+            "|------|------|",
+            "| Ana | ed |",
+            "",
+            "after",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (5, 0), (10, 24), 1, None);
+        lines.insert(1, String::new());
+        v.note_damage(0..2, 1);
+        update_view(&mut v, &lines, (2, 0), (10, 24), 2, None);
+        assert_eq!(v.revealed_table_for_testing(), Some(2..5));
+        for row in 2..5 {
+            assert!(lines_of(&v, row) > 1, "row {row} wraps");
+        }
+        tables_match_a_rebuild(&v);
+    }
 
-        let fresh = ParsedBuffer::parse_lines(&lines);
-        assert_eq!(
-            v.fence_ranges,
-            crate::logic::editor::parse_incremental::fence_ranges_from_kinds(&fresh.kinds),
-            "fence_ranges must stay correct after a skipped recompute"
+    #[test]
+    fn a_table_that_a_row_insert_breaks_wraps_its_old_rows() {
+        // An undo restores a blank row inside a grid: the rows under it
+        // are no table any more, and they move down one row.
+        let mut lines: Vec<String> = [
+            "intro",
+            "",
+            "| Name | Role | Area |",
+            "|---|---|---|",
+            "| Ana | editor | north |",
+            "",
+            "after",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (6, 0), (20, 24), 1, None);
+        assert_eq!(lines_of(&v, 4), 1);
+        lines.insert(3, String::new());
+        v.note_damage(2..4, 1);
+        update_view(&mut v, &lines, (3, 0), (20, 24), 2, None);
+        assert!(v.table_rows_for_testing().is_empty());
+        assert!(lines_of(&v, 5) > 1, "the old body row wraps");
+        tables_match_a_rebuild(&v);
+    }
+
+    #[test]
+    fn a_background_layout_keeps_a_reveal_made_while_it_ran() {
+        let mut lines = make_long_lines(1200);
+        let at = lines.len() + 1;
+        lines.extend(["", "| Name | Role |", "|---|---|", "| Ana | ed |"].map(String::from));
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (0, 0), (10, 24), 1, None);
+        // The real parse lands first, so the note has its table.
+        let generation = v
+            .take_pending_full_parse()
+            .expect("large buffer defers its parse");
+        v.install_full_parse(generation, ParsedBuffer::parse_lines(&lines));
+        update_view(&mut v, &lines, (0, 0), (10, 24), 1, None);
+        assert_eq!(v.table_rows_for_testing(), vec![(at..at + 3)]);
+        let job = v
+            .take_pending_full_layout()
+            .expect("large buffer defers its layout");
+        // The cursor enters the table while the job runs.
+        update_view(&mut v, &lines, (at + 2, 3), (10, 24), 1, None);
+        let hints = job.looks.hints();
+        let layout = Layout::compute(&job.text, job.width, Metrics::default(), &hints);
+        v.install_full_layout(job.generation, layout);
+        assert_eq!(v.revealed_table_for_testing(), Some(at..at + 3));
+        assert!(lines_of(&v, at) > 1, "a revealed row wraps");
+        assert_layout_fresh(&v);
+    }
+
+    /// The screen row that draws the first visual line of `row`.
+    fn screen_row_of(v: &EditorDisplay, row: usize) -> usize {
+        let vrow = v
+            .layout()
+            .visual_lines()
+            .iter()
+            .position(|l| l.logical_row == row)
+            .expect("row is laid out");
+        vrow - v.viewport.top()
+    }
+
+    #[test]
+    fn a_wide_grid_scrolls_and_clamps() {
+        let lines = table_note();
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (0, 0), (10, 24), 1, None);
+        let header = screen_row_of(&v, 2);
+        assert!(v.table_scrollable_at(header, 3));
+        assert_eq!(v.scroll_table_at(header, 3, 4), Some(true));
+        assert_eq!(drawn_rows(&v, 2..3, 10), ["‹e │ Role›"]);
+        assert_eq!(v.scroll_table_at(header, 3, 4), Some(true));
+        assert_eq!(drawn_rows(&v, 2..3, 10), ["‹ │ Role │"]);
+        assert_eq!(v.scroll_table_at(header, 3, 4), Some(false), "clamped at 5");
+        // Every row of the table scrolls together.
+        assert_eq!(drawn_rows(&v, 4..5, 10), ["‹ │  ed  │"]);
+        assert_eq!(v.scroll_table_at(header + 2, 0, -20), Some(true));
+        assert_eq!(drawn_rows(&v, 2..3, 10), ["│ Name │ ›"]);
+        // A scroll keeps the layout as it is: the rows do not wrap.
+        assert_layout_fresh(&v);
+    }
+
+    #[test]
+    fn a_grid_scroll_keeps_a_scrolled_away_view_where_it_is() {
+        // The cursor on row 0, the table far below it: a wheel scroll
+        // brings the table on screen and leaves the cursor off it.
+        let mut lines: Vec<String> = (0..30).map(|i| format!("line {i}")).collect();
+        lines.extend(table_note());
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (0, 0), (10, 8), 1, None);
+        assert!(v.scroll_by(30));
+        let top = v.viewport.top();
+        let header = screen_row_of(&v, 32);
+        assert_eq!(v.scroll_table_at(header, 3, 4), Some(true));
+        assert_eq!(v.viewport.top(), top, "the view stays off the cursor");
+        assert_eq!(drawn_rows(&v, 32..33, 10), ["‹e │ Role›"]);
+        assert_layout_fresh(&v);
+    }
+
+    #[test]
+    fn a_grid_that_fits_does_not_scroll() {
+        let lines = table_note();
+        let mut v = make_view_for_lines(&lines, (0, 0), 40);
+        let header = screen_row_of(&v, 2);
+        assert!(!v.table_scrollable_at(header, 3));
+        assert_eq!(v.scroll_table_at(header, 3, 4), None);
+    }
+
+    #[test]
+    fn a_paragraph_row_does_not_scroll() {
+        let lines = table_note();
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (7, 0), (10, 24), 1, None);
+        assert_eq!(v.scroll_table_at(screen_row_of(&v, 0), 0, 4), None);
+        // Nor does a revealed table.
+        update_view(&mut v, &lines, (4, 0), (10, 24), 1, None);
+        assert_eq!(v.scroll_table_at(screen_row_of(&v, 2), 0, 4), None);
+    }
+
+    /// Two wide tables with a paragraph between them.
+    fn two_tables() -> Vec<String> {
+        [
+            "| Name | Role |",
+            "|------|------|",
+            "",
+            "middle",
+            "",
+            "| Name | Role |",
+            "|------|------|",
+            "",
+            "end",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+    }
+
+    #[test]
+    fn each_table_keeps_its_own_offset() {
+        let lines = two_tables();
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (3, 0), (10, 24), 1, None);
+        assert_eq!(v.scroll_table_at(screen_row_of(&v, 0), 0, 4), Some(true));
+        assert_eq!(drawn_rows(&v, 0..1, 10), ["‹e │ Role›"]);
+        assert_eq!(drawn_rows(&v, 5..6, 10), ["│ Name │ ›"]);
+        // A cursor move keeps the offsets.
+        update_view(&mut v, &lines, (8, 0), (10, 24), 1, None);
+        assert_eq!(drawn_rows(&v, 0..1, 10), ["‹e │ Role›"]);
+    }
+
+    #[test]
+    fn an_edit_resets_every_offset() {
+        let mut lines = two_tables();
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (3, 0), (10, 24), 1, None);
+        v.scroll_table_at(screen_row_of(&v, 0), 0, 4);
+        v.scroll_table_at(screen_row_of(&v, 5), 0, 4);
+        lines[3].push('x');
+        update_view(&mut v, &lines, (3, 7), (10, 24), 2, None);
+        assert_eq!(drawn_rows(&v, 0..1, 10), ["│ Name │ ›"]);
+        assert_eq!(drawn_rows(&v, 5..6, 10), ["│ Name │ ›"]);
+    }
+
+    #[test]
+    fn a_click_in_a_scrolled_grid_lands_on_the_drawn_char() {
+        let lines = table_note();
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (0, 0), (10, 24), 1, None);
+        let header = screen_row_of(&v, 2);
+        v.scroll_table_at(header, 3, 4);
+        // `‹e │ Role›`: cell 5 draws `R`, column 9 of `| Name | Role |`.
+        assert_eq!(v.click_at_screen(header, 5), (2, 9));
+        assert_eq!(v.text_at_screen(header, 5), Some((2, 9)));
+    }
+
+    #[test]
+    fn a_pane_that_grows_shows_the_first_columns_again() {
+        // Amendment of Task 8: the offset clamps on every layout.
+        let lines = table_note();
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (0, 0), (10, 24), 1, None);
+        v.scroll_table_at(screen_row_of(&v, 2), 3, 4);
+        update_view(&mut v, &lines, (0, 0), (40, 24), 1, None);
+        assert_eq!(drawn_rows(&v, 2..6, 40), TABLE_GRID);
+        // A pane that grows part of the way keeps the scroll it can.
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (0, 0), (10, 24), 1, None);
+        v.scroll_table_at(screen_row_of(&v, 2), 3, 5);
+        update_view(&mut v, &lines, (0, 0), (12, 24), 1, None);
+        assert_eq!(drawn_rows(&v, 2..3, 12), ["‹me │ Role │"]);
+    }
+
+    #[test]
+    fn a_table_off_the_cursor_draws_as_a_grid() {
+        let lines = table_note();
+        let v = make_view_for_lines(&lines, (0, 0), 40);
+        assert_eq!(v.table_rows_for_testing(), vec![(2..6)]);
+        assert_eq!(v.revealed_table_for_testing(), None);
+        assert_eq!(drawn_rows(&v, 2..6, 40), TABLE_GRID);
+    }
+
+    #[test]
+    fn the_cursor_in_any_row_reveals_the_whole_table() {
+        let lines = table_note();
+        let v = make_view_for_lines(&lines, (5, 2), 40);
+        assert_eq!(v.revealed_table_for_testing(), Some(2..6));
+        assert_eq!(drawn_rows(&v, 2..6, 40), lines[2..6]);
+    }
+
+    #[test]
+    fn leaving_the_table_brings_the_grid_back() {
+        let lines = table_note();
+        let mut v = make_view_for_lines(&lines, (5, 2), 40);
+        update_view(&mut v, &lines, (7, 0), rect(24), 1, None);
+        assert_eq!(v.revealed_table_for_testing(), None);
+        assert_eq!(drawn_rows(&v, 2..6, 40), TABLE_GRID);
+        assert_layout_fresh(&v);
+    }
+
+    #[test]
+    fn a_jump_into_a_table_reveals_it() {
+        let (lines, at) = note_with_block(&["| Name | Role |", "|---|---|", "| Ana | ed |"]);
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (0, 0), rect(10), 1, None);
+        assert_eq!(v.revealed_table_for_testing(), None);
+        // The find bar sets the cursor straight onto a cell.
+        update_view(&mut v, &lines, (at + 2, 3), rect(10), 1, None);
+        assert_eq!(v.revealed_table_for_testing(), Some(at..at + 3));
+        let extent = v.scroll_extent();
+        assert!(
+            (extent.top..extent.top + extent.rows).contains(&v.cursor_vrow),
+            "{extent:?} {}",
+            v.cursor_vrow
         );
+        assert_eq!(drawn_rows(&v, at + 2..at + 3, 40), ["| Ana | ed |"]);
+    }
+
+    #[test]
+    fn a_held_reveal_does_not_change_during_a_drag() {
+        let lines = table_note();
+        let mut v = make_view_for_lines(&lines, (0, 0), 40);
+        v.hold_table_reveal(true);
+        update_view(&mut v, &lines, (4, 3), rect(24), 1, None);
+        assert_eq!(v.revealed_table_for_testing(), None);
+        assert_eq!(drawn_rows(&v, 2..6, 40), TABLE_GRID);
+        v.hold_table_reveal(false);
+        update_view(&mut v, &lines, (4, 3), rect(24), 1, None);
+        assert_eq!(v.revealed_table_for_testing(), Some(2..6));
+        assert_eq!(drawn_rows(&v, 2..6, 40), lines[2..6]);
+        assert_layout_fresh(&v);
+    }
+
+    #[test]
+    fn grid_rows_do_not_wrap_but_revealed_rows_do() {
+        let lines = table_note();
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (0, 0), (10, 24), 1, None);
+        assert_eq!(lines_of(&v, 2), 1);
+        update_view(&mut v, &lines, (4, 0), (10, 24), 1, None);
+        assert!(lines_of(&v, 2) > 1, "a revealed row wraps");
+        assert_layout_fresh(&v);
+        update_view(&mut v, &lines, (0, 0), (10, 24), 1, None);
+        assert_eq!(lines_of(&v, 2), 1);
+        assert_layout_fresh(&v);
+    }
+
+    #[test]
+    fn column_widths_follow_an_edit() {
+        let (mut lines, at) = note_with_block(&["| Name | Role |", "|---|---|", "| Ana | ed |"]);
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (at + 2, 5), rect(24), 1, None);
+        lines[at + 2].insert_str(5, "xxxxxxx");
+        update_view(&mut v, &lines, (at + 2, 12), rect(24), 2, None);
+        assert!(v.parse.last_was_incremental(), "expected incremental path");
+        text_is(&v, &lines);
+        assert_fresh_view(&v, "lines");
+        tables_match_a_rebuild(&v);
+        // Leave the table to the blank row under it.
+        update_view(&mut v, &lines, (at + 3, 0), rect(24), 2, None);
+        assert_eq!(
+            drawn_rows(&v, at..at + 3, 40),
+            [
+                "│ Name       │ Role │",
+                "├────────────┼──────┤",
+                "│ Anaxxxxxxx │ ed   │"
+            ]
+        );
+        assert_layout_fresh(&v);
+    }
+
+    #[test]
+    fn a_nested_table_never_gets_a_grid() {
+        let lines: Vec<String> = [
+            "para",
+            "",
+            "- item",
+            "  | a | b |",
+            "  |---|---|",
+            "  | c | d |",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let v = make_view_for_lines(&lines, (0, 0), 40);
+        assert!(v.table_rows_for_testing().is_empty());
+        assert!(drawn_rows(&v, 3..6, 40).iter().all(|r| !r.contains('│')));
+    }
+
+    #[test]
+    fn a_read_only_display_never_reveals() {
+        let lines = table_note();
+        let mut v = EditorDisplay::new();
+        v.set_reveal_caret_row(false);
+        update_view(&mut v, &lines, (4, 3), rect(24), 1, None);
+        assert_eq!(v.revealed_table_for_testing(), None);
+        assert_eq!(drawn_rows(&v, 2..6, 40), TABLE_GRID);
+    }
+
+    #[test]
+    fn typing_a_table_line_by_line() {
+        let mut lines: Vec<String> = ["intro", "", ""].iter().map(|s| s.to_string()).collect();
+        let mut v = make_view_for_lines(&lines, (2, 0), 40);
+        let mut revision = 2;
+        for (row, text) in [(2, "| a | b |"), (3, "|---|---|")] {
+            if row == lines.len() {
+                lines.push(String::new());
+                update_view(&mut v, &lines, (row, 0), rect(24), revision, None);
+                revision += 1;
+            }
+            for ch in text.chars() {
+                lines[row].push(ch);
+                let col = lines[row].chars().count();
+                update_view(&mut v, &lines, (row, col), rect(24), revision, None);
+                revision += 1;
+                text_is(&v, &lines);
+                assert_fresh_view(&v, "lines");
+                assert!(
+                    drawn_rows(&v, 0..lines.len(), 40)
+                        .iter()
+                        .all(|r| !r.contains('│')),
+                    "the table under the cursor stays raw"
+                );
+                assert_layout_fresh(&v);
+                tables_match_a_rebuild(&v);
+            }
+        }
+        assert_eq!(v.revealed_table_for_testing(), Some(2..4));
+        update_view(&mut v, &lines, (0, 0), rect(24), revision, None);
+        assert_eq!(drawn_rows(&v, 2..4, 40), ["│ a │ b │", "├───┼───┤"]);
+    }
+
+    #[test]
+    fn a_reveal_after_a_line_count_change_relayouts_the_table() {
+        // Enter under the table moves the cursor out of it and adds a row.
+        let mut lines = table_note();
+        let mut v = make_view_for_lines(&lines, (5, 6), 10);
+        lines.insert(6, String::new());
+        // The buffer reports the edited rows, so the layout takes the
+        // relayout path across the line count change.
+        v.note_damage(5..7, 0);
+        update_view(&mut v, &lines, (6, 0), (10, 24), 2, None);
+        assert_eq!(v.revealed_table_for_testing(), None);
+        assert_eq!(lines_of(&v, 2), 1);
+        assert_layout_fresh(&v);
+    }
+
+    #[test]
+    fn incremental_edit_inside_a_table() {
+        let (mut lines, at) = note_with_block(&["| Name | Role |", "|---|---|", "| Ana | ed |"]);
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (at + 2, 2), rect(40), 1, None);
+        for (revision, ch) in (2..).zip(['x', '|', 'y', ' ']) {
+            lines[at + 2].insert(5, ch);
+            update_view(&mut v, &lines, (at + 2, 6), rect(40), revision, None);
+            text_is(&v, &lines);
+            assert_fresh_view(&v, "lines");
+        }
+        lines[at].insert(3, 'z');
+        update_view(&mut v, &lines, (at, 4), rect(40), 9, None);
+        assert!(v.parse.last_was_incremental(), "expected incremental path");
+        text_is(&v, &lines);
+        assert_fresh_view(&v, "lines");
+    }
+
+    #[test]
+    fn incremental_edit_that_adds_a_table() {
+        // Type the delimiter row under a pipe line, one key at a time.
+        let (mut lines, at) = note_with_block(&["| a | b |"]);
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (at, 9), rect(40), 1, None);
+        lines.insert(at + 1, String::new());
+        update_view(&mut v, &lines, (at + 1, 0), rect(40), 2, None);
+        text_is(&v, &lines);
+        assert_fresh_view(&v, "lines");
+        for (revision, ch) in (3..).zip("|---|---|".chars()) {
+            lines[at + 1].push(ch);
+            let col = lines[at + 1].chars().count();
+            update_view(&mut v, &lines, (at + 1, col), rect(40), revision, None);
+            text_is(&v, &lines);
+            assert_fresh_view(&v, "lines");
+        }
+        assert!(v.parse.last_was_incremental(), "expected incremental path");
+        assert!(v.parse.buf().lines[at].table_row().is_some());
+    }
+
+    #[test]
+    fn incremental_edit_that_types_a_table_under_a_paragraph() {
+        // No blank row between the paragraph and the table.
+        let (mut lines, at) = note_with_block(&["intro line", "| a | b |"]);
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (at + 1, 9), rect(40), 1, None);
+        lines.insert(at + 2, String::new());
+        update_view(&mut v, &lines, (at + 2, 0), rect(40), 2, None);
+        text_is(&v, &lines);
+        assert_fresh_view(&v, "lines");
+        for (revision, ch) in (3..).zip("|---|---|".chars()) {
+            lines[at + 2].push(ch);
+            let col = lines[at + 2].chars().count();
+            update_view(&mut v, &lines, (at + 2, col), rect(40), revision, None);
+            text_is(&v, &lines);
+            assert_fresh_view(&v, "lines");
+        }
+        assert!(v.parse.last_was_incremental(), "expected incremental path");
+        assert!(v.parse.buf().lines[at].table_row().is_none());
+        assert!(v.parse.buf().lines[at + 1].table_row().is_some());
+    }
+
+    #[test]
+    fn incremental_edit_on_the_last_row_with_text_under_it() {
+        // GFM makes the text line a body row; a heading under it ends the table.
+        let (mut lines, at) = note_with_block(&[
+            "| a | b |",
+            "|---|---|",
+            "| 1 | 2 |",
+            "loose text",
+            "# head",
+        ]);
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (at + 2, 9), rect(40), 1, None);
+        for (revision, ch) in (2..).zip(['x', '|', 'y']) {
+            lines[at + 2].push(ch);
+            let col = lines[at + 2].chars().count();
+            update_view(&mut v, &lines, (at + 2, col), rect(40), revision, None);
+            text_is(&v, &lines);
+            assert_fresh_view(&v, "lines");
+            assert!(v.parse.last_was_incremental(), "expected incremental path");
+        }
+        let buf = v.parse.buf();
+        assert!(buf.lines[at + 3].table_row().is_some());
+        assert!(buf.lines[at + 4].table_row().is_none());
+    }
+
+    #[test]
+    fn incremental_edit_that_removes_a_table() {
+        let (mut lines, at) = note_with_block(&["| a | b |", "|---|---|", "| 1 | 2 |"]);
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (at + 1, 9), rect(40), 1, None);
+        assert!(v.parse.buf().lines[at].table_row().is_some());
+        let mut revision = 2;
+        while !lines[at + 1].is_empty() {
+            lines[at + 1].pop();
+            let col = lines[at + 1].chars().count();
+            update_view(&mut v, &lines, (at + 1, col), rect(40), revision, None);
+            text_is(&v, &lines);
+            assert_fresh_view(&v, "lines");
+            revision += 1;
+        }
+        lines.remove(at + 1);
+        update_view(&mut v, &lines, (at, 9), rect(40), revision, None);
+        text_is(&v, &lines);
+        assert_fresh_view(&v, "lines");
+        assert!(v.parse.buf().lines[at].table_row().is_none());
     }
 
     #[test]
@@ -4617,7 +3918,7 @@ pub(crate) mod tests {
         // Blockquote rows at the top; a content edit far away (row 150)
         // combined with the cursor moving between two blockquote rows in
         // the same frame. The edit alone keeps the parse incremental; the
-        // cursor move is what gutter_insets must still react to correctly
+        // cursor move is what the insets must still react to correctly
         // without re-walking every row.
         let mut v = EditorDisplay::new();
         // Blank line after the blockquote so the paragraph run below gets
@@ -4635,7 +3936,7 @@ pub(crate) mod tests {
 
         lines[151].push('x');
         update_view(&mut v, &lines, (1, 0), rect(40), 2, None);
-        assert!(v.last_parse_was_incremental, "expected incremental path");
+        assert!(v.parse.last_was_incremental(), "expected incremental path");
 
         let mut fresh_view = EditorDisplay::new();
         update_view(&mut fresh_view, &lines, (1, 0), rect(40), 1, None);
@@ -4666,7 +3967,7 @@ pub(crate) mod tests {
 
         lines[5].push_str(" grown considerably wider now");
         update_view(&mut v, &lines, (5, lines[5].len()), rect(40), 2, None);
-        assert!(v.last_parse_was_incremental, "expected incremental path");
+        assert!(v.parse.last_was_incremental(), "expected incremental path");
 
         assert_eq!(
             v.code_box_width_for_testing()[0..3],
@@ -4692,7 +3993,7 @@ pub(crate) mod tests {
 
     #[test]
     fn incremental_text_change_does_not_rebuild_all_of_rendered_cache() {
-        // Verify that after an incremental text edit, rendered_cache rows
+        // Verify that after an incremental text edit, the mask rows
         // outside the widened range are NOT re-derived from scratch. We
         // can't directly observe the rebuild, but we CAN verify the cache
         // contents stay correct (matching a full rebuild's output).
@@ -4702,9 +4003,10 @@ pub(crate) mod tests {
             .collect();
         update_view(&mut v, &lines, (100, 0), rect(40), 1, None);
 
-        // Snapshot rendered_cache before the edit.
+        // Snapshot the masks before the edit.
         let before: Vec<Vec<bool>> = v
-            .rendered_cache
+            .looks
+            .masks()
             .iter()
             .enumerate()
             .filter(|(i, _)| *i < 50 || *i > 150)
@@ -4718,7 +4020,8 @@ pub(crate) mod tests {
 
         // Rows far outside the damaged range must be byte-identical.
         let after: Vec<Vec<bool>> = v
-            .rendered_cache
+            .looks
+            .masks()
             .iter()
             .enumerate()
             .filter(|(i, _)| *i < 50 || *i > 150)
@@ -4730,103 +4033,7 @@ pub(crate) mod tests {
         );
 
         // The incremental path must have been taken.
-        assert!(v.last_parse_was_incremental);
-    }
-
-    // Heuristic widener fires on an in-list content edit.
-    //
-    // Needs a buffer big enough that strict widener (which on a
-    // loose list with no interior reset boundaries expands to
-    // `[0, lines.len()]`) cap-trips, so the edit falls to
-    // widen_to_safe over the loose-list blanks. With
-    // MAX_INCREMENTAL_LINES=256 we use ~500 items.
-
-    fn make_loose_list(n_items: usize) -> Vec<String> {
-        let mut out = Vec::with_capacity(n_items * 2);
-        for i in 0..n_items {
-            out.push(format!("- item {i}"));
-            if i + 1 < n_items {
-                out.push(String::new());
-            }
-        }
-        out
-    }
-
-    #[test]
-    fn try_incremental_parse_uses_heuristic_on_in_list_edit() {
-        let mut v = EditorDisplay::new();
-        let lines = make_loose_list(300);
-        let mid_row = 200;
-        update_view(&mut v, &lines, (mid_row, 0), rect(20), 1, None);
-
-        let mut edited = lines.clone();
-        edited[mid_row].push('x');
-        update_view(
-            &mut v,
-            &edited,
-            (mid_row, edited[mid_row].len()),
-            rect(20),
-            2,
-            None,
-        );
-
-        assert!(
-            v.last_parse_was_incremental,
-            "edit inside large loose list must take incremental path \
-             (lazy-guard relaxation + widen_to_safe over the loose-list blanks)"
-        );
-        assert_eq!(
-            v.last_splice_path,
-            Some(SplicePath::Heuristic),
-            "expected Heuristic path on large loose list edit, got {:?}",
-            v.last_splice_path
-        );
-    }
-
-    // Lazy-guard relaxation must NOT skip when the edit is a
-    // list-marker flip. The marker-flip guard above the lazy guard
-    // should bail first, and even if it didn't, the lazy guard's
-    // kind_qualifies check should also bail since ListMarker is the
-    // OLD kind but the new line is a different marker (still a list
-    // marker, so the `looks_like_list_marker` flip check passes —
-    // both old and new look like list markers; the lazy guard would
-    // relax). However the kinds-comparison test ensures the edit
-    // becomes a divergent classification only via the verify path.
-    //
-    // Actually re-reading: marker-style flip "- a" → "* a" does NOT
-    // change `looks_like_list_marker` (both return true). The lazy
-    // guard relaxation lets it through. The widener attempts splice.
-    // If the slice's per-row kinds match the parent's, no divergence;
-    // splice succeeds. If marker-style switches the classification,
-    // verify catches it.
-    //
-    // The scenario "- a" → "* a" produces ListMarker in
-    // both. Slice parses "* a" alone as a list with `*` marker;
-    // kinds[0] = ListMarker. Parent had ListMarker too. No
-    // divergence. Splice succeeds via the heuristic widener.
-    //
-    // This test instead asserts the negative: a more-aggressive
-    // structural change (e.g. removing the marker entirely, turning
-    // a list row into a Plain row) must bail via the existing
-    // looks_like_list_marker flip guard (KindGuard bail).
-    #[test]
-    fn try_incremental_parse_lazy_guard_still_bails_on_marker_removal() {
-        let mut v = EditorDisplay::new();
-        let lines: Vec<String> = vec!["- a".into(), "".into(), "- b".into()];
-        update_view(&mut v, &lines, (0, 3), rect(20), 1, None);
-
-        let mut edited = lines.clone();
-        edited[0] = "a".into(); // remove marker — `- a` → `a`
-        update_view(&mut v, &edited, (0, 1), rect(20), 2, None);
-
-        // The looks_like_list_marker flip guard above the lazy guard
-        // must bail this case (KindGuard). The lazy-guard relaxation
-        // never sees it.
-        assert!(
-            !v.last_parse_was_incremental,
-            "list-marker removal must NOT take incremental path \
-             — looks_like_list_marker flip guard bails first"
-        );
+        assert!(v.parse.last_was_incremental());
     }
 
     #[test]
@@ -4841,127 +4048,26 @@ pub(crate) mod tests {
     }
 }
 
-/// Differential soak for the incremental parse widener.
+/// Differential soak for the incremental parse widener: the view half.
 ///
-/// The widener's guards were narrowed to `ListMarker` because a 100 000-case run
-/// found `Blockquote`, `Plain` and `ListContinuation` producing classifications
-/// that disagreed with a fresh parse — usually on a row *past* `widened.end`,
-/// where the in-window post-slice verify does not look. Nothing in the ordinary
-/// suite reproduces that: unlocking `Blockquote` leaves every test green. This is
-/// the harness that does not.
-///
-/// Ignored by default because 100k cases is minutes, not milliseconds:
-///
-/// ```text
-/// SOAK_CASES=100000 cargo test -p kimun-notes --lib widener_soak -- --ignored --nocapture
-/// ```
-///
-/// **To evaluate an unlock**, widen `kind_qualifies` in `try_incremental_parse`
-/// to the kind under test and re-run. A green soak is the evidence the guard's
-/// own comment asks for; anything else is a reason the kind stays excluded.
+/// It drives the edits of the parse soak, `an_incremental_splice_agrees_with_a_fresh_parse`
+/// in `note_parse/soak.rs`, through a whole display and checks it with the
+/// fresh-view oracle. That file says how to run both and how to evaluate an
+/// unlock.
 #[cfg(test)]
 mod widener_soak {
+    use super::oracle::assert_fresh_view;
     use super::tests::update_view;
     use super::*;
+    use crate::logic::editor::note_parse::soak::{block, cases, edit};
     use proptest::prelude::*;
-
-    /// Blocks, not independent rows.
-    ///
-    /// The failure this harness exists to reproduce needs a specific
-    /// arrangement — a `>` row nested *inside* a list item (so `lazy_depth == 1`)
-    /// with a blank immediately after it, which is where `damaged.end` lands and
-    /// where the post-edit parse can flip the row to `ListContinuation`. Rows
-    /// drawn independently produce blockquotes and lists constantly and that
-    /// arrangement almost never, which is why the first version of this soak
-    /// passed 20 000 cases of a configuration known to be wrong.
-    fn block() -> impl Strategy<Value = Vec<String>> {
-        prop_oneof![
-            Just(vec!["plain paragraph text".to_string(), String::new()]),
-            Just(vec![
-                "plain paragraph".to_string(),
-                "second line of it".to_string(),
-                String::new(),
-            ]),
-            // A list holding a quote: the nested-lazy shape.
-            Just(vec![
-                "- list item".to_string(),
-                "  > nested quote".to_string(),
-                String::new(),
-            ]),
-            // The same with a marker carrying only whitespace — the exact row the
-            // soak's original finding named.
-            Just(vec![
-                "- list item".to_string(),
-                ">     ".to_string(),
-                String::new(),
-            ]),
-            Just(vec![
-                "- list item".to_string(),
-                "  continuation".to_string(),
-                "  > quote inside".to_string(),
-                String::new(),
-            ]),
-            Just(vec![
-                "> quoted line".to_string(),
-                "lazy continuation".to_string(),
-                String::new(),
-            ]),
-            Just(vec![">     ".to_string(), String::new()]),
-            Just(vec!["# heading".to_string(), String::new()]),
-            Just(vec![
-                "```".to_string(),
-                "fenced".to_string(),
-                "```".to_string(),
-                String::new(),
-            ]),
-            Just(vec!["    indented code".to_string(), String::new()]),
-            Just(vec![
-                "setext".to_string(),
-                "=====".to_string(),
-                String::new()
-            ]),
-        ]
-    }
-
-    /// Edits that keep the row count. Marker-altering ones included: an edit that
-    /// flips a kind is *supposed* to be refused by the guards above the
-    /// relaxation, and a soak that only appends letters never tests that.
-    fn edit(original: &str) -> Vec<String> {
-        let mut out = vec![
-            format!("{original}x"),
-            format!("{original} "),
-            format!("> {original}"),
-            format!("  {original}"),
-        ];
-        if !original.is_empty() {
-            out.push(original[..original.len() - 1].to_string());
-            out.push(original.trim_start().to_string());
-            out.push(original.replacen('>', " ", 1));
-            out.push(original.replacen('-', " ", 1));
-        }
-        // Only variants that actually change the row. Several of these are
-        // no-ops on some inputs — `trim_start` on an already-trimmed row,
-        // `replacen('>')` on a row without one — and filtering here rather than
-        // rejecting in the test is what keeps proptest from aborting on global
-        // rejects long before it has explored anything.
-        out.retain(|candidate| candidate != original);
-        out.dedup();
-        out
-    }
-
-    fn cases() -> u32 {
-        std::env::var("SOAK_CASES")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(256)
-    }
 
     proptest! {
         #![proptest_config(ProptestConfig { cases: cases(), ..ProptestConfig::default() })]
 
         #[test]
         #[ignore = "soak: run explicitly with SOAK_CASES"]
-        fn an_incremental_splice_agrees_with_a_fresh_parse(
+        fn an_incremental_splice_agrees_with_a_fresh_view(
             blocks in prop::collection::vec(block(), 2..8),
             row_pick in any::<prop::sample::Index>(),
             edit_pick in any::<prop::sample::Index>(),
@@ -4979,35 +4085,12 @@ mod widener_soak {
             view.note_damage(target..target + 1, 0);
             update_view(&mut view, &edited, (target, 0), (40, 20), 2, None);
 
-            // A full-parse fallback trivially agrees; only a *wrong splice* fails.
-            let fresh = ParsedBuffer::parse_lines(&edited);
-            prop_assert_eq!(
-                &view.parse_state.buf().kinds,
-                &fresh.kinds,
-                "kinds diverged (incremental={}) for {:?} -> row {} = {:?}",
-                view.last_parse_was_incremental(),
-                lines,
-                target,
-                edited[target]
-            );
-            prop_assert_eq!(
-                &view.parse_state.buf().lazy_depth,
-                &fresh.lazy_depth,
-                "lazy_depth diverged (incremental={})",
-                view.last_parse_was_incremental()
-            );
-            // A right splice can still change a row's quote depth, so the
-            // insets drawn from it must follow.
-            let mut fresh_view = EditorDisplay::new();
-            update_view(&mut fresh_view, &edited, (target, 0), (40, 20), 1, None);
-            prop_assert_eq!(
-                &view.gutter_insets,
-                &fresh_view.gutter_insets,
-                "insets diverged (incremental={}) for {:?} -> row {} = {:?}",
-                view.last_parse_was_incremental(),
-                lines,
-                target,
-                edited[target]
+            // A full-parse fallback trivially agrees; only a *wrong splice*
+            // or a cache it left stale fails. Proptest catches the panic and
+            // shrinks the case.
+            assert_fresh_view(
+                &view,
+                &format!("{lines:?} -> row {target} = {:?}", edited[target]),
             );
         }
     }
@@ -5192,7 +4275,7 @@ mod frontmatter_box_tests {
         update_view(&mut v, &text, (8, 0), rect(12), 1, None);
         text[8].push('x');
         update_view(&mut v, &text, (8, 1), rect(12), 2, None);
-        assert!(v.last_parse_was_incremental, "expected incremental path");
+        assert!(v.parse.last_was_incremental(), "expected incremental path");
         let frame = v.frame(40, true);
         assert!(row_text(&frame, 0).starts_with("─ properties "));
         assert_eq!(roles(&frame, 1)[0], Role::FrontmatterText);
@@ -5428,7 +4511,7 @@ mod frontmatter_fold_tests {
     #[test]
     fn moving_up_into_a_folded_block_lands_on_its_closing_fence() {
         let (mut v, mut buf) = buffer_at(4);
-        assert_eq!(v.fm_hidden, Some(1..4), "folded");
+        assert_eq!(v.looks.hidden(), Some(&(1..4)), "folded");
         assert!(v.move_cursor_visually(&mut buf, false, false));
         assert_eq!(buf.cursor().0, 3, "the closing fence");
     }
@@ -5436,7 +4519,11 @@ mod frontmatter_fold_tests {
     #[test]
     fn moving_down_from_the_folded_block_enters_it_at_the_first_property() {
         let (mut v, mut buf) = buffer_at(0);
-        assert_eq!(v.fm_hidden, Some(1..4), "folded under the fresh-note rule");
+        assert_eq!(
+            v.looks.hidden(),
+            Some(&(1..4)),
+            "folded under the fresh-note rule"
+        );
         assert!(v.move_cursor_visually(&mut buf, true, false));
         assert_eq!(buf.cursor().0, 1, "the first property row, not the body");
     }
@@ -5444,7 +4531,7 @@ mod frontmatter_fold_tests {
     #[test]
     fn moving_down_from_the_closing_fence_of_an_open_block_goes_to_the_body() {
         let (mut v, mut buf) = buffer_at(3);
-        assert_eq!(v.fm_hidden, None, "the cursor inside opens it");
+        assert_eq!(v.looks.hidden(), None, "the cursor inside opens it");
         assert!(v.move_cursor_visually(&mut buf, true, false));
         assert_eq!(buf.cursor().0, 4);
     }
@@ -5452,8 +4539,340 @@ mod frontmatter_fold_tests {
 
 /// Pad lines a frontend reserves under rows (inline images), and the TUI's
 /// promise that it never gets any.
+/// The view keeps its text when a row above it changes (ADR 0078,
+/// amendment of 2026-12-09).
+/// The view stamps live in the row-look store and survive a parse: each
+/// writer corrects every row whose stamp changed, and the stamps follow
+/// their rows across an edit.
+#[cfg(test)]
+mod view_stamp_tests {
+    use super::oracle::assert_fresh_view;
+    use super::tests::{rows, update_view};
+    use super::*;
+
+    const TABLE: [&str; 7] = [
+        "intro",
+        "",
+        "| a | b |",
+        "|---|---|",
+        "| 1 | 2 |",
+        "| 3 | 4 |",
+        "end",
+    ];
+
+    fn shown(lines: &[String], cursor: (usize, usize)) -> EditorDisplay {
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, lines, cursor, (40, 24), 1, None);
+        v
+    }
+
+    #[test]
+    fn a_blank_row_that_splits_a_table_clears_the_grid_of_the_rows_below() {
+        let before = rows(&TABLE);
+        let mut v = shown(&before, (0, 0));
+        assert!(
+            v.looks.stamps().row(5).grid().is_some(),
+            "precondition: a grid"
+        );
+        // A blank row after the first body row: the row below it is plain
+        // text now.
+        let mut after = before.clone();
+        after.insert(5, String::new());
+        v.note_damage(5..6, 1);
+        update_view(&mut v, &after, (0, 0), (40, 24), 2, None);
+        assert_eq!(v.looks.stamps().row(6).grid(), None);
+        assert_fresh_view(&v, "a table split by a blank row");
+    }
+
+    #[test]
+    fn a_row_inserted_above_a_table_keeps_its_grid_on_the_moved_rows() {
+        let before = rows(&TABLE);
+        let mut v = shown(&before, (0, 0));
+        let mut after = before.clone();
+        after.insert(1, "more intro".into());
+        v.note_damage(1..2, 1);
+        update_view(&mut v, &after, (1, 0), (40, 24), 2, None);
+        assert!(
+            v.looks.stamps().row(3).grid().is_some(),
+            "the header moved to row 3"
+        );
+        assert_eq!(v.looks.stamps().row(2).grid(), None);
+        assert_fresh_view(&v, "a row inserted above a table");
+    }
+
+    #[test]
+    fn a_row_inserted_above_a_footnote_keeps_its_number_on_the_moved_row() {
+        let before = rows(&["intro", "", "a marker [^n] here", "", "[^n]: the note"]);
+        let mut v = shown(&before, (0, 0));
+        assert!(
+            !v.looks.stamps().row(2).footnotes().is_empty(),
+            "precondition: a number"
+        );
+        let mut after = before.clone();
+        after.insert(1, "more intro".into());
+        v.note_damage(1..2, 1);
+        update_view(&mut v, &after, (1, 0), (40, 24), 2, None);
+        assert!(
+            !v.looks.stamps().row(3).footnotes().is_empty(),
+            "the marker moved to row 3"
+        );
+        assert!(v.looks.stamps().row(2).footnotes().is_empty());
+        assert_fresh_view(&v, "a row inserted above a footnote");
+    }
+
+    #[test]
+    fn a_front_matter_fence_typed_in_place_matches_a_fresh_view() {
+        // The splice takes the edit, and the block opens far above it.
+        // The blank rows keep the opening fence out of the splice range.
+        let before = rows(&["+++", "", "title = 1", "", "+++x", "", "text"]);
+        let mut v = shown(&before, (6, 0));
+        let mut after = before.clone();
+        after[4] = "+++".into();
+        v.note_damage(4..5, 0);
+        update_view(&mut v, &after, (4, 3), (40, 24), 2, None);
+        assert!(v.parse.last_was_incremental(), "the splice took the edit");
+        assert!(v.parse.frontmatter().is_some(), "the block opened");
+        assert_fresh_view(&v, "a toml fence typed in place");
+    }
+
+    #[test]
+    fn a_fence_typed_above_a_table_clears_its_grid() {
+        let before = rows(&TABLE);
+        let mut v = shown(&before, (0, 0));
+        // A full parse with the same line count: the table rows become code.
+        let mut after = before.clone();
+        after[1] = "```".into();
+        v.note_damage(1..2, 0);
+        update_view(&mut v, &after, (1, 3), (40, 24), 2, None);
+        assert_eq!(v.looks.stamps().grid_rows().count(), 0);
+        assert_fresh_view(&v, "a fence typed above a table");
+    }
+}
+
+/// A footnote number that changes width lays out only its own rows, not
+/// the whole note (ADR 0078, amendment of 2026-12-09).
+#[cfg(test)]
+mod footnote_row_tests {
+    use super::oracle::assert_fresh_view;
+    use super::tests::update_view;
+    use super::*;
+
+    /// A paragraph per marker `a1` to `a{count}`, then their definitions.
+    fn markers(count: usize) -> Vec<String> {
+        let mut lines = vec!["intro".to_string()];
+        for k in 1..=count {
+            lines.push(String::new());
+            lines.push(format!("marker [^a{k}] here"));
+        }
+        lines.push(String::new());
+        for k in 1..=count {
+            lines.push(format!("[^a{k}]: note {k}"));
+        }
+        lines
+    }
+
+    /// The rows the last update laid out again, or `None` for all.
+    fn laid_rows(v: &EditorDisplay) -> Option<Vec<usize>> {
+        match v.last_look_report.as_ref().expect("an update ran") {
+            LookReport::All => None,
+            LookReport::Same => Some(Vec::new()),
+            LookReport::Runs(runs) => Some(runs.iter().flat_map(|run| run.rows()).collect()),
+        }
+    }
+
+    /// Edit `row` of `lines` to `new`, as one keystroke reports it.
+    fn edit(v: &mut EditorDisplay, lines: &mut [String], row: usize, new: &str) {
+        lines[row] = new.to_string();
+        v.note_damage(row..row + 1, 0);
+        update_view(v, lines, (row, new.len()), (40, 60), 2, None);
+    }
+
+    #[test]
+    fn a_marker_added_far_above_renumbers_only_the_rows_that_change_width() {
+        let mut lines = markers(9);
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (0, 0), (40, 60), 1, None);
+        edit(&mut v, &mut lines, 0, "intro [^a0]");
+        // The old ninth marker, on row 18, and its definition, on row 28,
+        // draw 10 now. Markers 1 to 8 change a digit of the same width.
+        let laid = laid_rows(&v).expect("not a full layout");
+        assert!(laid.contains(&18) && laid.contains(&28), "{laid:?}");
+        assert!(!laid.contains(&2) && !laid.contains(&16), "{laid:?}");
+        assert_fresh_view(&v, "a marker far above");
+    }
+
+    #[test]
+    fn a_digit_of_the_same_width_lays_out_nothing() {
+        let mut lines = markers(5);
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (0, 0), (40, 60), 1, None);
+        // A new marker on row 4 takes number 3: markers 3 to 5 below it
+        // draw 4 to 6, a digit of the same width.
+        edit(&mut v, &mut lines, 4, "marker [^a2] here [^ax]");
+        let laid = laid_rows(&v).expect("not a full layout");
+        assert!(laid.iter().all(|&row| row == 4), "{laid:?}");
+        assert_fresh_view(&v, "a digit of the same width");
+    }
+
+    #[test]
+    fn a_number_that_grows_in_a_table_cell_measures_the_table_again() {
+        let mut lines = vec!["intro".to_string()];
+        for k in 1..=8 {
+            lines.push(String::new());
+            lines.push(format!("marker [^a{k}] here"));
+        }
+        lines.extend(
+            [
+                "",
+                "| a | b |",
+                "|---|---|",
+                "| x [^a9] | y |",
+                "",
+                "[^a9]: nine",
+            ]
+            .map(String::from),
+        );
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (0, 0), (40, 60), 1, None);
+        edit(&mut v, &mut lines, 0, "intro [^a0]");
+        assert!(laid_rows(&v).is_some(), "not a full layout");
+        assert_fresh_view(&v, "a number that grows in a table cell");
+    }
+
+    #[test]
+    fn a_new_footnote_source_changes_the_rows_at_once() {
+        let lines = markers(9);
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (0, 0), (40, 60), 1, None);
+        // A facet chunk's source puts nine other labels first: marker a1
+        // draws 10.
+        let before: String = (1..=9).map(|i| format!("[^o{i}] ")).collect();
+        let text = format!("{before}\n\n{}", lines.join("\n"));
+        let source = crate::logic::editor::footnote::note_footnotes(&text);
+        assert!(v.set_footnote_source(Some(Arc::new(source))));
+        assert_fresh_view(&v, "a new footnote source, no update");
+    }
+}
+
+/// The display acts on one parse change (ADR 0079): an install of a
+/// background parse, and what follows it.
+#[cfg(test)]
+mod parse_change_tests {
+    use super::oracle::{assert_fresh_view, settle};
+    use super::*;
+    use crate::logic::editor::note_parse::LARGE_BUFFER_THRESHOLD;
+    use crate::logic::editor::snapshot::EditorSnapshot;
+    use crate::ropetext::Text;
+
+    /// A table, then enough rows for a placeholder parse.
+    fn big_table_note() -> Vec<String> {
+        let mut lines: Vec<String> = ["intro", "", "| a | b |", "|---|---|", "| 1 | 2 |", ""]
+            .map(String::from)
+            .to_vec();
+        lines.extend((0..LARGE_BUFFER_THRESHOLD).map(|i| format!("row {i}")));
+        lines
+    }
+
+    fn snap(lines: &[String], cursor: (usize, usize), generation: u64) -> EditorSnapshot {
+        EditorSnapshot::of_buffer(
+            Text::from(lines.join("\n").as_str()),
+            cursor,
+            NonZeroU64::new(generation).unwrap(),
+        )
+    }
+
+    #[test]
+    fn a_stale_install_asks_for_no_rebuild() {
+        let mut lines = big_table_note();
+        let first = snap(&lines, (0, 0), 1);
+        let mut v = EditorDisplay::new();
+        v.update_sized(&first, 40, 24);
+        assert!(v.parse.is_placeholder(), "precondition: a placeholder");
+        lines[10] = "row 4, changed".into();
+        let second = snap(&lines, (10, 0), 2);
+        v.update_sized(&second, 40, 24);
+        v.install_full_parse(1, ParsedBuffer::parse(&first.text));
+        v.update_sized(&second, 40, 24);
+        assert_eq!(v.last_parse_change, Some(ParseChange::Nothing));
+    }
+
+    /// A reference on row 0 and its definition 60 rows below: typing on
+    /// the reference keeps it a link, as a fresh view draws it.
+    #[test]
+    fn typing_on_a_reference_with_a_far_definition_matches_a_fresh_view() {
+        let mut lines: Vec<String> = vec!["see [a] here".into(), String::new()];
+        lines.extend((0..30).flat_map(|i| [format!("paragraph {i}"), String::new()]));
+        lines.push("[a]: /y".into());
+        let mut v = EditorDisplay::new();
+        super::tests::update_view(&mut v, &lines, (0, 0), (40, 24), 1, None);
+        lines[0].push('x');
+        v.note_damage(0..1, 0);
+        super::tests::update_view(&mut v, &lines, (0, 13), (40, 24), 2, None);
+        assert!(
+            matches!(v.last_parse_change, Some(ParseChange::Rows { .. })),
+            "a keystroke splices: {:?}",
+            v.last_parse_change
+        );
+        assert_fresh_view(&v, "typing on a reference");
+    }
+
+    #[test]
+    fn an_install_then_a_keystroke_matches_a_fresh_view() {
+        let mut lines = big_table_note();
+        let first = snap(&lines, (0, 0), 1);
+        let mut v = EditorDisplay::new();
+        v.update_sized(&first, 40, 24);
+        settle(&mut v, &first, 40, 24);
+        // A new row: the line count changes, so the parse is a placeholder.
+        let r = 10;
+        lines.insert(r + 1, "a new row".into());
+        v.note_damage(r..r + 2, 1);
+        let second = snap(&lines, (r + 1, 0), 2);
+        v.update_sized(&second, 40, 24);
+        let generation = v.take_pending_full_parse().expect("a placeholder");
+        v.install_full_parse(generation, ParsedBuffer::parse(&second.text));
+        // A keystroke before the next update.
+        lines[r].push('x');
+        v.note_damage(r..r + 1, 0);
+        let third = snap(&lines, (r, lines[r].len()), 3);
+        v.update_sized(&third, 40, 24);
+        assert_eq!(
+            v.last_parse_change,
+            Some(ParseChange::All {
+                edit: Some(r..r + 1),
+                line_delta: 0
+            })
+        );
+        settle(&mut v, &third, 40, 24);
+        assert_fresh_view(&v, "an install, then a keystroke");
+    }
+}
+
+#[cfg(test)]
+mod view_keep_tests {
+    use super::tests::{frame_row_text, update_view};
+    use super::*;
+
+    #[test]
+    fn a_detached_view_keeps_its_text_when_a_row_above_it_changes() {
+        let mut lines: Vec<String> = (0..60).map(|i| format!("row {i}")).collect();
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (30, 0), (20, 10), 1, None);
+        // Scroll so that the cursor row sits inside the view, not at an edge.
+        v.scroll_by(3);
+        let first = |v: &EditorDisplay| frame_row_text(&v.frame(20, true).rows[0]);
+        let shown = first(&v);
+        // A replace changes a row far above the view: it now wraps.
+        lines[2] = "a replaced row that wraps over three lines".into();
+        v.note_damage(2..3, 0);
+        update_view(&mut v, &lines, (30, 0), (20, 10), 2, None);
+        assert_eq!(first(&v), shown, "the view shows the same text");
+    }
+}
+
 #[cfg(test)]
 mod image_reserve_tests {
+    use super::oracle::assert_layout_fresh;
     use super::tests::{rect, update_view};
     use super::*;
     use crate::logic::editor::rope_buffer::RopeBuffer;
@@ -5470,21 +4889,11 @@ mod image_reserve_tests {
 
     /// `(logical row, pad)` of every visual line.
     fn shape(v: &EditorDisplay) -> Vec<(usize, bool)> {
-        v.layout
+        v.layout()
             .visual_lines()
             .iter()
             .map(|l| (l.logical_row, l.pad))
             .collect()
-    }
-
-    fn fresh_layout(v: &EditorDisplay) -> Layout {
-        let hints = row_hints(
-            &v.rendered_cache,
-            &v.gutter_insets,
-            &v.image_reserves,
-            v.fm_hidden.as_ref(),
-        );
-        Layout::compute(&v.text_snapshot, 40, Metrics::default(), &hints)
     }
 
     const PADDED: [(usize, bool); 6] = [
@@ -5562,7 +4971,7 @@ mod image_reserve_tests {
         update_view(&mut v, &note(), (2, 0), rect(10), 1, None);
         v.set_image_reserves(vec![(1, 3)]);
         assert_eq!(shape(&v), PADDED);
-        assert_eq!(v.layout.visual_lines(), fresh_layout(&v).visual_lines());
+        assert_layout_fresh(&v);
         v.set_image_reserves(vec![(7, 2)]); // past the last row: ignored
         assert_eq!(shape(&v), [(0, false), (1, false), (2, false)]);
     }
@@ -5578,7 +4987,7 @@ mod image_reserve_tests {
         edited[2].push('x');
         update_view(&mut v, &edited, (2, 6), rect(10), 2, None);
         assert_eq!(shape(&v), PADDED, "an edit on another row");
-        assert_eq!(v.layout.visual_lines(), fresh_layout(&v).visual_lines());
+        assert_layout_fresh(&v);
     }
 
     #[test]
@@ -5639,26 +5048,21 @@ mod image_reserve_tests {
         update_view(&mut v, &lines, (750, 3), rect(40), 2, None);
         v.set_image_reserves(vec![(10, 2)]);
         let job = v.take_pending_full_layout().expect("a stub is pending");
-        assert_eq!(job.image_reserves.get(10), Some(&2));
+        assert_eq!(job.looks.hints()[10].reserve, 2);
         // The reserves change while the job is out.
         v.set_image_reserves(vec![(10, 2), (20, 3)]);
-        let hints = row_hints(
-            &job.rendered_cache,
-            &job.gutter_insets,
-            &job.image_reserves,
-            job.hidden.as_ref(),
-        );
+        let hints = job.looks.hints();
         let real = Layout::compute(&job.text, job.width, Metrics::default(), &hints);
         v.install_full_layout(job.generation, real);
         let pads = |row: usize| {
-            v.layout
+            v.layout()
                 .visual_lines()
                 .iter()
                 .filter(|l| l.pad && l.logical_row == row)
                 .count()
         };
         assert_eq!((pads(10), pads(20)), (2, 3));
-        assert_eq!(v.layout.visual_lines(), fresh_layout(&v).visual_lines());
+        assert_layout_fresh(&v);
     }
 
     #[test]
@@ -5682,7 +5086,7 @@ mod image_reserve_tests {
         assert_eq!(v.cursor_vrow, 2);
         v.set_image_reserves(vec![(1, 3)]);
         assert_eq!(v.cursor_vrow, 5, "row 2's visual line, after the pads");
-        assert!(!v.layout.visual_lines()[v.cursor_vrow].pad);
+        assert!(!v.layout().visual_lines()[v.cursor_vrow].pad);
         assert_eq!(v.frame(40, true).cursor, Some((3, 5)));
     }
 
@@ -5725,9 +5129,9 @@ mod image_reserve_tests {
             [(0, false), (1, false), (1, true), (1, true), (2, false)]
         );
         assert_eq!(drawn(&v)[1], "", "the embed text is hidden");
-        assert!(v.rendered_cache[1].iter().all(|shown| !shown));
+        assert!(v.looks.masks()[1].iter().all(|shown| !shown));
         assert_eq!(drawn(&v)[4], "after");
-        assert_eq!(v.layout.visual_lines(), fresh_layout(&v).visual_lines());
+        assert_layout_fresh(&v);
     }
 
     #[test]
@@ -5738,12 +5142,12 @@ mod image_reserve_tests {
         show(&mut v, &text, (1, 0), 1, &IMAGE);
         assert_eq!(shape(&v), PADDED);
         assert_eq!(drawn(&v)[1], "![a](x.png)");
-        assert_eq!(v.layout.visual_lines(), fresh_layout(&v).visual_lines());
+        assert_layout_fresh(&v);
         // And back off it.
         show(&mut v, &text, (2, 0), 1, &IMAGE);
         assert_eq!(drawn(&v)[1], "");
         assert_eq!(shape(&v).len(), 5);
-        assert_eq!(v.layout.visual_lines(), fresh_layout(&v).visual_lines());
+        assert_layout_fresh(&v);
     }
 
     #[test]
@@ -5767,7 +5171,7 @@ mod image_reserve_tests {
         show(&mut v, &text, (0, 0), 1, &[]);
         assert_eq!(shape(&v), [(0, false), (1, false), (2, false)]);
         assert_ne!(drawn(&v)[1], "", "styled, as any image link");
-        assert_eq!(v.layout.visual_lines(), fresh_layout(&v).visual_lines());
+        assert_layout_fresh(&v);
     }
 
     #[test]
@@ -5791,7 +5195,7 @@ mod image_reserve_tests {
         );
         let rows = drawn(&v);
         assert_eq!((rows[1].as_str(), rows[2].as_str()), ("intro", ""));
-        assert_eq!(v.layout.visual_lines(), fresh_layout(&v).visual_lines());
+        assert_layout_fresh(&v);
     }
 
     /// A pad line under an embed row on the cursor row (in a blockquote,
@@ -5815,7 +5219,7 @@ mod image_reserve_tests {
             ]);
             let frame = v.frame(40, true);
             let pads: Vec<usize> = (0..frame.rows.len())
-                .filter(|&r| v.layout.visual_lines()[r].pad)
+                .filter(|&r| v.layout().visual_lines()[r].pad)
                 .collect();
             assert_eq!(pads, [2, 3, 4], "{src:?}");
             assert!(!frame.rows[1].runs.is_empty(), "the embed row draws");
@@ -5896,7 +5300,7 @@ mod image_reserve_tests {
         // A 10-line pane at the top: only `a`.
         assert_eq!(spots(&v).iter().map(|s| s.row).collect::<Vec<_>>(), [2]);
         // Scrolled three lines: `a` starts above the pane, still in view.
-        v.viewport.scroll_by(&v.layout, 3);
+        v.viewport.scroll_by(v.looks.layout(), 3);
         assert_eq!(
             spots(&v),
             [ImageSpot {
@@ -5907,7 +5311,7 @@ mod image_reserve_tests {
             }]
         );
         // Scrolled past it: nothing.
-        v.viewport.scroll_by(&v.layout, 2);
+        v.viewport.scroll_by(v.looks.layout(), 2);
         assert_eq!(spots(&v), []);
     }
 
@@ -5920,14 +5324,127 @@ mod image_reserve_tests {
     }
 }
 
+/// A full reparse after a line-count change can change the gutter inset or
+/// the rendered mask of rows outside the reported damage. Those rows must
+/// wrap as a fresh view wraps them.
 #[cfg(test)]
-mod lazy_splice_tests {
-    use super::tests::update_view;
+mod stale_wrap_tests {
+    use super::oracle::assert_fresh_view;
+    use super::tests::{rows, update_view};
     use super::*;
 
-    fn rows(rows: &[&str]) -> Vec<String> {
-        rows.iter().map(|s| s.to_string()).collect()
+    fn para() -> String {
+        "word ".repeat(30).trim_end().to_string()
     }
+
+    fn marked() -> String {
+        "**bold** [link](http://example.com/a/long/path) ".repeat(4)
+    }
+
+    /// Lay out `before`, apply the edit to `after` with the reported damage,
+    /// and compare the masks, the insets, the layout, the tables and the
+    /// frame text with a fresh view.
+    fn matches_fresh(
+        before: &[String],
+        after: &[String],
+        damage: std::ops::Range<usize>,
+        delta: isize,
+        cursor: (usize, usize),
+    ) {
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, before, cursor, (40, 24), 1, None);
+        v.note_damage(damage.clone(), delta);
+        update_view(&mut v, after, cursor, (40, 24), 2, None);
+        assert_fresh_view(&v, &format!("damage {damage:?}, delta {delta}"));
+    }
+
+    #[test]
+    fn a_blank_row_that_ends_a_lazy_quote_rewraps_the_paragraph() {
+        let p = para();
+        matches_fresh(
+            &rows(&["> a", &p]),
+            &rows(&["> a", "", &p]),
+            1..2,
+            1,
+            (0, 0),
+        );
+    }
+
+    #[test]
+    fn a_pasted_fence_opener_rewraps_the_rows_it_takes_in() {
+        let q = marked();
+        let before = rows(&["intro", &q]);
+        let after = rows(&["intro", "```", "code", &q]);
+        matches_fresh(&before, &after, 1..3, 2, (2, 4));
+        matches_fresh(&before, &after, 1..3, 2, (0, 0));
+    }
+
+    #[test]
+    fn a_deleted_fence_opener_rewraps_the_rows_it_let_go() {
+        let q = marked();
+        matches_fresh(
+            &rows(&["intro", "```", &q, &q, "```"]),
+            &rows(&["intro", &q, &q, "```"]),
+            1..2,
+            -1,
+            (1, 0),
+        );
+    }
+
+    #[test]
+    fn a_deleted_closing_fence_rewraps_the_rows_after_it() {
+        let q = marked();
+        matches_fresh(
+            &rows(&["```", "code", "```", &q, &q]),
+            &rows(&["```", "code", &q, &q]),
+            2..3,
+            -1,
+            (2, 0),
+        );
+    }
+
+    /// Edits that stayed right before the fix, kept as guards.
+    #[test]
+    fn edits_that_already_matched_still_match() {
+        let p = para();
+        matches_fresh(
+            &rows(&["> a", &p]),
+            &rows(&["> a", "b", "", &p]),
+            1..3,
+            2,
+            (2, 0),
+        );
+        matches_fresh(&rows(&["> a", &p]), &rows(&["a", &p]), 0..1, 0, (0, 0));
+        matches_fresh(&rows(&["a", &p]), &rows(&["> a", &p]), 0..1, 0, (0, 0));
+        matches_fresh(
+            &rows(&["> a", "", &p]),
+            &rows(&["> a", &p]),
+            1..2,
+            -1,
+            (0, 3),
+        );
+        matches_fresh(
+            &rows(&["> a", "", &p]),
+            &rows(&["> a", &p]),
+            1..2,
+            -1,
+            (1, 0),
+        );
+        matches_fresh(
+            &rows(&[">", "x", ">:#", &p]),
+            &rows(&[">", "x", ">:#", "", &p]),
+            3..4,
+            1,
+            (3, 0),
+        );
+    }
+}
+
+#[cfg(test)]
+mod lazy_splice_tests {
+    use super::oracle::assert_fresh_view;
+    use super::tests::{rows, update_view};
+    use super::*;
 
     /// Typing before a lone `*` under a quote turns a thematic break or an
     /// empty list item into a lazy paragraph line: its quote bar and inset
@@ -5939,19 +5456,6 @@ mod lazy_splice_tests {
         update_view(&mut v, &rows(&["> q", "*", "x"]), (2, 0), (40, 24), 1, None);
         v.note_damage(1..2, 0);
         update_view(&mut v, &after, (2, 0), (40, 24), 2, None);
-        let mut fresh = EditorDisplay::new();
-        update_view(&mut fresh, &after, (2, 0), (40, 24), 1, None);
-        assert_eq!(
-            v.parse_state.buf().lazy_depth,
-            fresh.parse_state.buf().lazy_depth,
-            "lazy depth"
-        );
-        assert_eq!(v.gutter_insets, fresh.gutter_insets, "insets");
-        assert_eq!(v.rendered_cache, fresh.rendered_cache, "masks");
-        assert_eq!(
-            v.layout.visual_lines(),
-            fresh.layout.visual_lines(),
-            "layout"
-        );
+        assert_fresh_view(&v, "lazy star");
     }
 }

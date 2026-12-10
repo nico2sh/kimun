@@ -322,6 +322,10 @@ impl EditorView {
         if event.pressed_button != Some(MouseButton::Left) {
             self.dragging = false;
             self.clicks_ro.pressed = None;
+            // The press held the table reveal: the next frame reveals the
+            // table under the cursor (rule 13a).
+            self.editor.session_mut().display.hold_table_reveal(false);
+            cx.notify();
             self.drop_unreachable_selection(window, cx);
             return;
         }
@@ -377,12 +381,45 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) {
         let steps = input::pointer_scroll(event, origin, cells, &mut self.scroll);
+        self.feed_scroll(&steps, window, cx);
+    }
+
+    /// A read-only view (a facet chunk) takes a scroll over a table grid
+    /// wider than the pane when the scroll is mostly sideways, or when Shift
+    /// is held (rule 17). `false` leaves the event to the column the view
+    /// sits in.
+    pub(crate) fn scroll_table_sideways(
+        &mut self,
+        event: &ScrollEvent,
+        origin: Point<Pixels>,
+        cells: &CellMetrics,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (col, row) = input::cell_at(event.position, origin, cells);
+        let wanted = event.modifiers.shift || input::sideways_dominant(event, cells);
+        if !wanted
+            || !self
+                .editor
+                .session()
+                .display
+                .table_scrollable_at(usize::from(row), usize::from(col))
+        {
+            return false;
+        }
+        let steps = input::pointer_scroll(event, origin, cells, &mut self.scroll);
+        self.feed_scroll(&steps, window, cx);
+        true
+    }
+
+    /// Feed the wheel steps of one event to the editor and redraw.
+    fn feed_scroll(&mut self, steps: &[PointerInput], window: &mut Window, cx: &mut Context<Self>) {
         if steps.is_empty() {
             return;
         }
         // The same cell now shows other text.
         self.clicks.end();
-        for step in &steps {
+        for step in steps {
             self.editor.handle_pointer(step, &self.tx);
         }
         self.editor.settle_pointer(false);

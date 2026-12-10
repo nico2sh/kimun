@@ -27,8 +27,7 @@ pub struct ChunkPlan {
     pub blocks: Range<usize>,
     /// Source text of the chunk: the blocks' bytes from the first block's start
     /// to the last block's end. A table row's `lead` (header and delimiter rows)
-    /// is put in front when the first block has one and the range does not
-    /// start at the table's first row.
+    /// is put in front whenever the first block has one.
     pub text: String,
     /// Source line (0-based, in the note as given) of the first line of
     /// `text` after the `lead_lines`. Line `n` of `text`, from `lead_lines`
@@ -135,11 +134,10 @@ pub fn plan_chunks(
         let first = &blocks[range.start];
         let last = &blocks[range.end - 1];
         let mut chunk = String::new();
+        // A table row always draws under its header rows, the first body
+        // row too.
         if let Some(lead) = &first.lead {
-            let first_row = range.start > 0 && blocks[range.start - 1].lead.as_ref() == Some(lead);
-            if first_row {
-                chunk.push_str(&text[lead.clone()]);
-            }
+            chunk.push_str(&text[lead.clone()]);
         }
         let lead_lines = chunk.matches('\n').count();
         let start = code_line_start(text, first).unwrap_or(first.range.start);
@@ -312,8 +310,10 @@ mod tests {
         let f = facets(text);
         let (plans, _) = plan_chunks(&f, text, &[1..2], MAX_RANGES);
         assert_eq!(plans[0].text, "| h1 | h2 |\n|----|----|\n| c | d |");
+        // The first body row carries the header too (spec rule 21).
         let (first, _) = plan_chunks(&f, text, &[0..1], MAX_RANGES);
-        assert_eq!(first[0].text, "| a | b |");
+        assert_eq!(first[0].text, "| h1 | h2 |\n|----|----|\n| a | b |");
+        assert_eq!(first[0].lead_lines, 2);
     }
 
     #[test]

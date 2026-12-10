@@ -9,7 +9,7 @@
 use super::super::markdown_style::{mask_to_modifier, role_style};
 #[cfg(test)]
 use crate::logic::editor::markdown::runs::render_runs;
-use crate::logic::editor::markdown::{ParsedLine, VisualSlice};
+use crate::logic::editor::markdown::{ParsedLine, RowFacts, VisualSlice};
 #[cfg(test)]
 use crate::settings::themes::Theme;
 #[cfg(test)]
@@ -158,7 +158,7 @@ impl MarkdownSpanner {
         render_runs(
             content,
             logical_line,
-            parsed,
+            RowFacts::unstamped(parsed),
             slice,
             cursor_col,
             available_width,
@@ -184,7 +184,7 @@ impl MarkdownSpanner {
     ) -> usize {
         crate::logic::editor::markdown::reveal::rendered_cursor_col_with(
             logical_line,
-            parsed,
+            RowFacts::unstamped(parsed),
             visual_start_col,
             cursor_col,
             is_first_visual_line,
@@ -202,7 +202,7 @@ impl MarkdownSpanner {
     ) -> usize {
         crate::logic::editor::markdown::reveal::rendered_col_with_reveal(
             logical_line,
-            parsed,
+            RowFacts::unstamped(parsed),
             slice,
             cursor_col,
             reveal_col,
@@ -218,7 +218,7 @@ impl MarkdownSpanner {
     ) -> Vec<bool> {
         crate::logic::editor::markdown::reveal::visible_positions_with(
             logical_line,
-            parsed,
+            RowFacts::unstamped(parsed),
             cursor_col,
             force_raw,
         )
@@ -234,7 +234,7 @@ impl MarkdownSpanner {
     ) -> usize {
         crate::logic::editor::markdown::reveal::rendered_col_to_logical_with(
             logical_line,
-            parsed,
+            RowFacts::unstamped(parsed),
             slice,
             rendered_col,
             reveal_col,

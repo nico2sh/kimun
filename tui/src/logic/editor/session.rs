@@ -352,9 +352,11 @@ mod tests {
         assert!(
             session
                 .display
-                .parsed_buffer_kinds()
+                .parse()
+                .buf()
+                .kinds
                 .iter()
-                .all(|k| *k == session.display.parsed_buffer_kinds()[0]),
+                .all(|k| *k == session.display.parse().buf().kinds[0]),
             "the first frame is a placeholder"
         );
         for _ in 0..200 {
@@ -366,7 +368,7 @@ mod tests {
         assert!(woken.load(Ordering::SeqCst) >= 1, "host was never woken");
         // The next frame drains the result first.
         session.prepare_frame(big(&lines));
-        let kinds = session.display.parsed_buffer_kinds();
+        let kinds = &session.display.parse().buf().kinds;
         assert!(
             kinds.iter().any(|k| *k != kinds[0]),
             "the real parse was installed (the heading differs from the paragraphs)"

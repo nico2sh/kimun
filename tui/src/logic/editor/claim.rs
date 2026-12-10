@@ -149,6 +149,23 @@ const LINKABLE_PASTE_SCHEMES: &[&str] = &["http", "https", "ftp", "ftps", "mailt
 /// Visual rows one mouse-wheel notch scrolls the editor.
 pub(crate) const WHEEL_SCROLL_ROWS: isize = 1;
 
+/// The cells one sideways wheel step moves a table grid (ADR 0077).
+pub const TABLE_SCROLL_CELLS: isize = 4;
+
+/// The cells a pointer event asks to scroll a table grid sideways: the
+/// sideways wheel, or Shift with the wheel, where up is left. `None` for
+/// any other event, the plain wheel included.
+pub(crate) fn table_scroll_cells(pointer: &crate::logic::input::PointerInput) -> Option<isize> {
+    use crate::logic::input::PointerKind;
+    match pointer.kind {
+        PointerKind::ScrollLeft => Some(-TABLE_SCROLL_CELLS),
+        PointerKind::ScrollRight => Some(TABLE_SCROLL_CELLS),
+        PointerKind::ScrollUp if pointer.mods.shift => Some(-TABLE_SCROLL_CELLS),
+        PointerKind::ScrollDown if pointer.mods.shift => Some(TABLE_SCROLL_CELLS),
+        _ => None,
+    }
+}
+
 pub(crate) fn linkable_url(s: &str) -> Option<&str> {
     kimun_core::note::scan::url_with_allowed_scheme(s, LINKABLE_PASTE_SCHEMES)
 }

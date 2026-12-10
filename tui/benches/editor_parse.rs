@@ -162,6 +162,7 @@ fn bench_wrap_5000_lines(c: &mut Criterion) {
                     inset: 0,
                     hidden: false,
                     reserve: 0,
+                    no_wrap: false,
                 })
                 .collect();
             let layout = Layout::compute(black_box(&text), 80, Metrics::default(), &hints);
@@ -198,6 +199,59 @@ fn bench_full_view_update_5000_lines_incremental(c: &mut Criterion) {
                 v.note_damage(2500..2501, 0);
                 v.update(
                     &snap_for(black_box(&edited), (2500, edited[2500].len()), 2),
+                    rect,
+                );
+                black_box(v);
+            },
+            BatchSize::SmallInput,
+        );
+    });
+}
+
+/// 5000 rows of short paragraphs split by blank rows. Every tenth row cites
+/// a reference link `[refK]`, with K from 0 to 399, and the last 400 rows
+/// hold their definitions, as a note with reference-style links keeps them.
+fn make_reference_buffer() -> Vec<String> {
+    let mut lines: Vec<String> = (0..4600)
+        .map(|i| match (i % 2, i % 10) {
+            (1, _) => String::new(),
+            (_, 2) => format!("paragraph {i} cites [ref{}] in its text", (i / 10) % 400),
+            _ => format!("paragraph number {i} with some sample text"),
+        })
+        .collect();
+    lines.extend((0..400).map(|k| format!("[ref{k}]: https://example.com/{k}")));
+    lines
+}
+
+/// One typed character on a row with a reference link near the middle of a
+/// note whose 400 definitions sit at its end, through the public `update`
+/// path. The definitions lie far outside the window that the splice parses.
+fn bench_reference_link_insert_5000_lines(c: &mut Criterion) {
+    use ratatui::layout::Rect;
+
+    let lines = make_reference_buffer();
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        width: 80,
+        height: 40,
+    };
+    let row = 2502;
+    assert!(
+        lines[row].contains("[ref"),
+        "the edited row cites a reference"
+    );
+    let warmed = warmed_view(&lines, (row, 0), rect);
+    let mut edited = lines.clone();
+    edited[row].push('x');
+
+    c.bench_function("reference_link_insert_5000_lines", |b| {
+        b.iter_batched(
+            || warmed.clone(),
+            |mut v| {
+                v.note_damage(row..row + 1, 0);
+                v.update(
+                    &snap_for(black_box(&edited), (row, edited[row].len()), 2),
                     rect,
                 );
                 black_box(v);
@@ -254,6 +308,38 @@ fn bench_footnote_insert_5000_lines(c: &mut Criterion) {
                     &snap_for(black_box(&edited), (row, edited[row].len()), 2),
                     rect,
                 );
+                black_box(v);
+            },
+            BatchSize::SmallInput,
+        );
+    });
+}
+
+/// A new footnote marker typed on the first row of a note with 400
+/// footnotes, through the public `update` path. The new marker comes first,
+/// so every later number grows by one. The numbers 9 and 99 then grow a
+/// digit on rows far from the edit. Only those rows lay out again, and no
+/// full rebuild runs (ADR 0078, item 5 of the visible changes).
+fn bench_footnote_renumber_5000_lines(c: &mut Criterion) {
+    use ratatui::layout::Rect;
+
+    let lines = make_footnote_buffer();
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        width: 80,
+        height: 40,
+    };
+    let warmed = warmed_view(&lines, (0, 0), rect);
+    let mut edited = lines.clone();
+    edited[0].push_str(" [^new]");
+
+    c.bench_function("footnote_renumber_5000_lines", |b| {
+        b.iter_batched(
+            || warmed.clone(),
+            |mut v| {
+                v.note_damage(0..1, 0);
+                v.update(&snap_for(black_box(&edited), (0, edited[0].len()), 2), rect);
                 black_box(v);
             },
             BatchSize::SmallInput,
@@ -673,6 +759,81 @@ fn bench_newline_vs_typing(c: &mut Criterion) {
     }
 }
 
+/// A note of a heading, a blank row, and one table of 3 columns and
+/// `body_rows` body rows. The last column is wide, so the grid is wider than
+/// 80 cells and scrolls.
+fn make_table_note(body_rows: usize) -> Vec<String> {
+    let mut lines = vec!["# Tables".to_string(), String::new()];
+    lines.push("| Name | Role | Notes |".to_string());
+    lines.push("|------|:----:|-------|".to_string());
+    for i in 0..body_rows {
+        lines.push(format!(
+            "| person {i} | **lead** | a long note about row {i} that runs well past the pane edge, with [a link](u) |"
+        ));
+    }
+    lines
+}
+
+/// One frame of a note whose table draws as a wide grid, the cursor above
+/// the table.
+fn bench_frame_table_80x40(c: &mut Criterion) {
+    use ratatui::layout::Rect;
+    let mut lines = make_table_note(30);
+    while lines.len() < 40 {
+        lines.push("tail".to_string());
+    }
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        width: 80,
+        height: 40,
+    };
+    let view = warmed_view(&lines, (0, 0), rect);
+    let drawn: String = view.frame(80, true).rows[2]
+        .runs
+        .iter()
+        .map(|run| run.text.as_str())
+        .collect();
+    assert!(
+        drawn.starts_with('│') && drawn.ends_with('›'),
+        "a wide grid: {drawn}"
+    );
+    c.bench_function("frame_table_80x40", |b| {
+        b.iter(|| black_box(view.frame(80, true)));
+    });
+}
+
+/// One char typed in a cell of a 300-row table: the update after the key.
+fn bench_keystroke_in_table_300_rows(c: &mut Criterion) {
+    use ratatui::layout::Rect;
+    let lines = make_table_note(296);
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        width: 80,
+        height: 40,
+    };
+    let target_row = 150;
+    let col = lines[target_row].find(" |").expect("a cell end");
+    let warmed = warmed_view(&lines, (target_row, col), rect);
+    let mut edited = lines.clone();
+    edited[target_row].insert(col, 'x');
+    c.bench_function("keystroke_in_table_300_rows", |b| {
+        b.iter_batched(
+            || warmed.clone(),
+            |mut v| {
+                v.note_damage(target_row..target_row + 1, 0);
+                v.update(
+                    &snap_for(black_box(&edited), (target_row, col + 1), 2),
+                    rect,
+                );
+                black_box(v);
+            },
+            BatchSize::SmallInput,
+        );
+    });
+}
+
 criterion_group!(
     benches,
     bench_newline_vs_typing,
@@ -684,6 +845,7 @@ criterion_group!(
     bench_wrap_5000_lines,
     bench_full_view_update_5000_lines_incremental,
     bench_footnote_insert_5000_lines,
+    bench_footnote_renumber_5000_lines,
     bench_frame_mixed_markdown_80x40,
     bench_clicks_mixed_markdown_80x40,
     bench_full_view_update_5000_lines_first_parse,
@@ -691,5 +853,8 @@ criterion_group!(
     bench_full_view_update_heavy_lists_typing,
     bench_full_view_update_heavy_lists_first_parse,
     bench_full_view_update_blockquotes_typing,
+    bench_frame_table_80x40,
+    bench_keystroke_in_table_300_rows,
+    bench_reference_link_insert_5000_lines,
 );
 criterion_main!(benches);

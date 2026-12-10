@@ -1,5 +1,6 @@
 use crate::logic::editor::markdown::runs::Role;
-use crate::logic::editor::markdown::{ElementKind, MOD_BOLD, MOD_ITALIC, MOD_STRIKE};
+use crate::logic::editor::markdown::style::{self, App, MarkStyle};
+use crate::logic::editor::markdown::{MOD_BOLD, MOD_ITALIC, MOD_STRIKE};
 use crate::settings::themes::Theme;
 use ratatui::style::{Modifier, Style};
 
@@ -18,59 +19,35 @@ pub(super) fn mask_to_modifier(mask: u8) -> Modifier {
     m
 }
 
-/// The style a [`Role`] paints with. Single owner of the role -> colour table.
-pub(super) fn role_style(role: Role, theme: &Theme) -> Style {
-    match role {
-        Role::Plain | Role::CodeText => Style::default().fg(theme.fg.to_ratatui()),
-        Role::Sigil | Role::Revealed | Role::Rule | Role::ElementSigil(_) => {
-            Style::default().fg(theme.gray.to_ratatui())
-        }
-        Role::CodeBoxPad => Style::default(),
-        Role::FrontmatterTitle => Style::default().fg(theme.fg_secondary.to_ratatui()),
-        Role::FrontmatterText => Style::default().fg(theme.fg_secondary.to_ratatui()),
-        Role::BlockquoteBar => Style::default().fg(theme.blockquote_bar.to_ratatui()),
-        Role::Element(kind) => match kind {
-            ElementKind::Bold => Style::default()
-                .fg(theme.accent.to_ratatui())
-                .add_modifier(Modifier::BOLD),
-            ElementKind::Italic => Style::default()
-                .fg(theme.fg_secondary.to_ratatui())
-                .add_modifier(Modifier::ITALIC),
-            ElementKind::Strikethrough => Style::default()
-                .fg(theme.fg_secondary.to_ratatui())
-                .add_modifier(Modifier::CROSSED_OUT),
-            ElementKind::InlineCode => Style::default()
-                .fg(theme.code_color().to_ratatui())
-                .bg(theme.bg_soft.to_ratatui()),
-            ElementKind::Link => Style::default()
-                .fg(theme.link_color().to_ratatui())
-                .add_modifier(Modifier::UNDERLINED),
-            ElementKind::Image => Style::default()
-                .fg(theme.link_color().to_ratatui())
-                .add_modifier(Modifier::ITALIC),
-            // H1 heading colour + bold, H2 heading colour at normal weight,
-            // H3 yellow + bold.
-            ElementKind::HeadingH1 => Style::default()
-                .fg(theme.heading_color().to_ratatui())
-                .add_modifier(Modifier::BOLD),
-            ElementKind::HeadingH2 => Style::default().fg(theme.heading_color().to_ratatui()),
-            ElementKind::HeadingH3 => Style::default()
-                .fg(theme.yellow.to_ratatui())
-                .add_modifier(Modifier::BOLD),
-            ElementKind::Blockquote => Style::default().fg(theme.fg_secondary.to_ratatui()),
-            // Wikilink targets are blue + underlined.
-            ElementKind::WikiLink => Style::default()
-                .fg(theme.blue.to_ratatui())
-                .add_modifier(Modifier::UNDERLINED),
-            ElementKind::Label => Style::default()
-                .fg(theme.color_tag.to_ratatui())
-                .add_modifier(Modifier::BOLD),
-            // A footnote reads as a quiet label: link colour, no underline.
-            ElementKind::FootnoteMarker | ElementKind::FootnoteDefinition => {
-                Style::default().fg(theme.link_color().to_ratatui())
-            }
-        },
+/// A shared [`MarkStyle`] as a ratatui [`Style`]. A slot that is `None`
+/// leaves the color unset, so [`Style::patch`] keeps the color below.
+pub(super) fn to_style(mark: MarkStyle, theme: &Theme) -> Style {
+    let mut s = Style::default();
+    if let Some(fg) = mark.fg {
+        s = s.fg(fg.color(theme).to_ratatui());
     }
+    if let Some(bg) = mark.bg {
+        s = s.bg(bg.color(theme).to_ratatui());
+    }
+    let mut m = Modifier::empty();
+    for (on, flag) in [
+        (mark.bold, Modifier::BOLD),
+        (mark.italic, Modifier::ITALIC),
+        (mark.underline, Modifier::UNDERLINED),
+        (mark.strike, Modifier::CROSSED_OUT),
+        (mark.dim, Modifier::DIM),
+    ] {
+        if on {
+            m |= flag;
+        }
+    }
+    s.add_modifier(m)
+}
+
+/// The style a [`Role`] paints with in the terminal app, from the shared
+/// table.
+pub(super) fn role_style(role: Role, theme: &Theme) -> Style {
+    to_style(style::role_style(role, App::Terminal), theme)
 }
 
 #[cfg(test)]
@@ -78,6 +55,7 @@ mod tests {
     use super::*;
     use crate::components::text_editor::markdown::MarkdownSpanner;
     use crate::logic::editor::markdown::*;
+    use crate::settings::themes::ThemeColor;
     use ratatui::text::Span;
     fn t() -> Theme {
         Theme::default()
@@ -85,6 +63,28 @@ mod tests {
     fn text(spans: &[Span]) -> String {
         spans.iter().map(|s| s.content.as_ref()).collect()
     }
+
+    #[test]
+    fn the_adapter_keeps_the_terminal_look() {
+        let theme = Theme {
+            accent: ThemeColor::Rgb(10, 20, 250),
+            link: Some(ThemeColor::Rgb(4, 5, 6)),
+            ..Theme::default()
+        };
+        assert_eq!(
+            role_style(Role::Element(ElementKind::Bold), &theme),
+            Style::default()
+                .fg(theme.accent.to_ratatui())
+                .add_modifier(Modifier::BOLD)
+        );
+        assert_eq!(
+            role_style(Role::Element(ElementKind::Link), &theme),
+            Style::default()
+                .fg(theme.link_color().to_ratatui())
+                .add_modifier(Modifier::UNDERLINED)
+        );
+    }
+
     #[test]
     fn parse_bold_range() {
         let e = MarkdownSpanner::parse_elements("**bold**");

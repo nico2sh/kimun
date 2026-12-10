@@ -5,7 +5,7 @@
 //! prints the snapshot to stderr at app exit.
 //!
 //! Categories are exclusive — each call to
-//! `EditorDisplay::try_incremental_parse` increments exactly one
+//! `NoteParse::try_incremental_parse` increments exactly one
 //! of {`incremental_reset`, `incremental_fallback`,
 //! `full_line_count_change`, `full_kind_guard`, `full_lazy_depth`,
 //! `full_blank_transition`, `full_cap_trip`, `full_verify_failed`,
@@ -64,6 +64,11 @@ pub enum BailReason {
     /// the second gates the `Blockquote`/`ListContinuation` relaxation, so
     /// conflating them hides whether that relaxation is paying for itself.
     DownstreamFlip,
+    /// The window defines other link reference labels on its rows than the
+    /// parent does: a definition was added, removed or renamed, or a label
+    /// that the note defines earlier is defined again. A reference anywhere
+    /// in the note can change, so only a full parse is right.
+    DefinitionChange,
 }
 
 /// Which widener produced the splice that succeeded.
@@ -90,6 +95,7 @@ pub struct WidenerMetrics {
     pub full_cap_trip: AtomicU64,
     pub full_verify_failed: AtomicU64,
     pub full_downstream_flip: AtomicU64,
+    pub full_definition_change: AtomicU64,
 }
 
 impl WidenerMetrics {
@@ -105,6 +111,7 @@ impl WidenerMetrics {
             full_cap_trip: AtomicU64::new(0),
             full_verify_failed: AtomicU64::new(0),
             full_downstream_flip: AtomicU64::new(0),
+            full_definition_change: AtomicU64::new(0),
         }
     }
 
@@ -120,6 +127,7 @@ impl WidenerMetrics {
             BailReason::CapTrip => &self.full_cap_trip,
             BailReason::VerifyFailed => &self.full_verify_failed,
             BailReason::DownstreamFlip => &self.full_downstream_flip,
+            BailReason::DefinitionChange => &self.full_definition_change,
         };
         counter.fetch_add(1, Ordering::Relaxed);
         None
@@ -147,6 +155,7 @@ impl WidenerMetrics {
             full_cap_trip: self.full_cap_trip.load(Ordering::Relaxed),
             full_verify_failed: self.full_verify_failed.load(Ordering::Relaxed),
             full_downstream_flip: self.full_downstream_flip.load(Ordering::Relaxed),
+            full_definition_change: self.full_definition_change.load(Ordering::Relaxed),
         }
     }
 }
@@ -165,6 +174,7 @@ pub struct Snapshot {
     pub full_cap_trip: u64,
     pub full_verify_failed: u64,
     pub full_downstream_flip: u64,
+    pub full_definition_change: u64,
 }
 
 impl Snapshot {
@@ -179,6 +189,7 @@ impl Snapshot {
             + self.full_cap_trip
             + self.full_verify_failed
             + self.full_downstream_flip
+            + self.full_definition_change
     }
 
     pub fn successful_incremental(&self) -> u64 {
