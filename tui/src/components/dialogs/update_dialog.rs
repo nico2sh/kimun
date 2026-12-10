@@ -11,7 +11,7 @@ use crate::components::event_state::EventState;
 use crate::components::hint_row::HintRow;
 use crate::components::panel::{ModalSpec, modal_chrome};
 use crate::logic::message::{AppMessage, AppTx, UpdateFlow};
-use crate::logic::update::{self, Frontend, UpdateOffer};
+use crate::logic::update::{self, UpdateOffer};
 use crate::settings::themes::Theme;
 use crate::update::UpdateStatus;
 use unicode_width::UnicodeWidthStr;
@@ -66,7 +66,7 @@ pub struct UpdateAvailableDialog {
 impl UpdateAvailableDialog {
     pub fn new(status: &UpdateStatus) -> Self {
         // The offer rules are the logic's, shared with the desktop app.
-        let offer = update::offer(status.channel, Frontend::Terminal.binary_published());
+        let offer = update::offer(&status.route);
         Self {
             current: status.current.clone(),
             latest: status.latest.clone(),
@@ -285,15 +285,15 @@ impl_dialog!(UpdateAvailableDialog);
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::update::InstallChannel;
+    use crate::update::InstallRoute;
     use ratatui::crossterm::event::{KeyEvent, KeyModifiers};
     use tokio::sync::mpsc;
 
-    fn status(channel: InstallChannel) -> UpdateStatus {
+    fn status(route: InstallRoute) -> UpdateStatus {
         UpdateStatus {
             current: "0.17.0".into(),
             latest: "0.18.0".into(),
-            channel,
+            route,
             update_available: true,
             dismissed: false,
         }
@@ -302,7 +302,7 @@ mod tests {
     #[test]
     fn skip_sends_dismiss_and_close() {
         let (tx, mut rx) = mpsc::unbounded_channel::<AppMessage>();
-        let mut d = UpdateAvailableDialog::new(&status(InstallChannel::Direct));
+        let mut d = UpdateAvailableDialog::new(&status(InstallRoute::ReplaceBinary));
         let state = d.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE), &tx);
         assert_eq!(state, EventState::Consumed);
         assert!(
@@ -331,7 +331,7 @@ mod tests {
     #[test]
     fn the_desktop_channel_says_to_update_the_desktop_app() {
         let (tx, mut rx) = mpsc::unbounded_channel::<AppMessage>();
-        let mut d = UpdateAvailableDialog::new(&status(InstallChannel::Desktop));
+        let mut d = UpdateAvailableDialog::new(&status(InstallRoute::WithDesktopApp));
         let text = drawn(&mut d);
         // The sentence wraps nowhere: the dialog draws it on one line or as
         // its two sentences.
@@ -349,7 +349,7 @@ mod tests {
     fn update_now_only_on_eligible_channel() {
         let (tx, mut rx) = mpsc::unbounded_channel::<AppMessage>();
         // Eligible: 'u' applies.
-        let mut d = UpdateAvailableDialog::new(&status(InstallChannel::Script));
+        let mut d = UpdateAvailableDialog::new(&status(InstallRoute::ReplaceBinary));
         d.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE), &tx);
         assert!(matches!(
             rx.try_recv(),
@@ -358,7 +358,9 @@ mod tests {
 
         // Not eligible: 'u' is swallowed, no apply.
         let (tx2, mut rx2) = mpsc::unbounded_channel::<AppMessage>();
-        let mut d2 = UpdateAvailableDialog::new(&status(InstallChannel::Brew));
+        let mut d2 = UpdateAvailableDialog::new(&status(InstallRoute::PackageManager {
+            command: Some("brew upgrade kimun"),
+        }));
         let state = d2.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE), &tx2);
         assert_eq!(state, EventState::Consumed);
         assert!(rx2.try_recv().is_err());

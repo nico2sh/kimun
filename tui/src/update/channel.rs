@@ -48,11 +48,6 @@ pub enum InstallChannel {
 }
 
 impl InstallChannel {
-    /// Whether kimün may replace its own binary on this channel.
-    pub fn self_update_eligible(self) -> bool {
-        matches!(self, Self::Script | Self::Direct)
-    }
-
     /// The command a user should run to upgrade on a package-manager channel,
     /// or `None` where self-update applies (or the channel is unknown).
     pub fn upgrade_hint(self) -> Option<&'static str> {
@@ -374,8 +369,7 @@ mod tests {
     }
 
     #[test]
-    fn a_bundle_is_never_self_update_eligible() {
-        assert!(!InstallChannel::Bundle.self_update_eligible());
+    fn a_bundle_has_no_upgrade_command() {
         assert_eq!(InstallChannel::Bundle.upgrade_hint(), None);
     }
 
@@ -488,8 +482,7 @@ mod tests {
     }
 
     #[test]
-    fn the_desktop_channel_never_updates_itself() {
-        assert!(!InstallChannel::Desktop.self_update_eligible());
+    fn the_desktop_channel_has_no_upgrade_command() {
         assert_eq!(InstallChannel::Desktop.upgrade_hint(), None);
     }
 

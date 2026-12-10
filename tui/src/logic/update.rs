@@ -18,7 +18,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::update::{self, InstallChannel, UpdateStatus};
+use crate::update::{self, InstallChannel, InstallRoute, UpdateStatus};
 
 /// The product's name in the flow's messages.
 pub const PRODUCT: &str = "Kimün";
@@ -43,15 +43,6 @@ impl Frontend {
             Self::Desktop => update::Product::Desktop,
         }
     }
-
-    /// Whether the release publishes this frontend's binary, so that it can
-    /// replace itself.
-    pub fn binary_published(self) -> bool {
-        match self {
-            Self::Terminal => true,
-            Self::Desktop => DESKTOP_BINARY_PUBLISHED,
-        }
-    }
 }
 
 /// What a frontend offers for a newer release.
@@ -63,8 +54,8 @@ pub enum UpdateOffer {
     /// was installed): the user updates with it. `command` is the upgrade
     /// command when one is known.
     PackageManager { command: Option<&'static str> },
-    /// Self-update is allowed but this frontend's binary is not published:
-    /// the user downloads it from the releases page.
+    /// Nothing can update this install in place: the user downloads the
+    /// release from the releases page.
     Download,
     /// The terminal app comes with the desktop app, which updates it
     /// (design/adr/0080): the user updates the desktop app
@@ -76,25 +67,19 @@ pub enum UpdateOffer {
 pub const WITH_DESKTOP_APP_TEXT: &str =
     "This terminal app comes with the desktop app. Update the desktop app to update it.";
 
-/// What can be offered on `channel` for a frontend whose binary is
-/// `binary_published` ([`Frontend::binary_published`]). The channel rules
-/// are [`InstallChannel`]'s: the `desktop` channel is the desktop app's, a
-/// macOS bundle is a new download, and anything else not self-update
-/// eligible is the package manager's.
-pub fn offer(channel: InstallChannel, binary_published: bool) -> UpdateOffer {
-    if channel == InstallChannel::Desktop {
-        UpdateOffer::WithDesktopApp
-    } else if channel == InstallChannel::Bundle {
-        // Not a package manager's: a whole new download replaces the bundle.
-        UpdateOffer::Download
-    } else if !channel.self_update_eligible() {
-        UpdateOffer::PackageManager {
-            command: channel.upgrade_hint(),
+/// What can be offered on `route`: the route ([`InstallRoute`]) decides.
+/// A binary, a desktop package or a bundle installs. The others say who
+/// updates the app.
+pub fn offer(route: &InstallRoute) -> UpdateOffer {
+    match route {
+        InstallRoute::ReplaceBinary
+        | InstallRoute::Package { .. }
+        | InstallRoute::Bundle { .. } => UpdateOffer::Install,
+        InstallRoute::PackageManager { command } => {
+            UpdateOffer::PackageManager { command: *command }
         }
-    } else if binary_published {
-        UpdateOffer::Install
-    } else {
-        UpdateOffer::Download
+        InstallRoute::WithDesktopApp => UpdateOffer::WithDesktopApp,
+        InstallRoute::Download => UpdateOffer::Download,
     }
 }
 
@@ -691,11 +676,9 @@ pub trait UpdateBackend: Send + Sync {
     fn dismiss(&self, version: &str) -> Result<(), String>;
     /// The human releases page.
     fn releases_url(&self) -> String;
-    /// Whether this frontend's binary is published ([`Frontend`]).
-    fn binary_published(&self) -> bool;
-    /// What to offer for `status`.
+    /// What to offer for `status`: its route decides.
     fn offer(&self, status: &UpdateStatus) -> UpdateOffer {
-        offer(status.channel, self.binary_published())
+        offer(&status.route)
     }
 }
 
@@ -737,13 +720,13 @@ fn config_dir() -> Result<std::path::PathBuf, String> {
 
 impl UpdateBackend for SystemUpdates {
     fn check(&self, force: bool) -> Result<Option<UpdateStatus>, String> {
-        update::check(&config_dir()?, force).map_err(|e| e.to_string())
+        update::check(&config_dir()?, self.frontend.product(), force).map_err(|e| e.to_string())
     }
 
     fn install(&self, status: &UpdateStatus) -> Result<String, String> {
-        // Never swap in a binary that is not this frontend's (see
-        // `DESKTOP_BINARY_PUBLISHED`), whatever a caller decided.
-        if offer(status.channel, self.binary_published()) != UpdateOffer::Install {
+        // Only a binary replacement installs here: the package and the bundle
+        // are the desktop app's own installers, and no other route installs.
+        if status.route != InstallRoute::ReplaceBinary {
             return Err("this install can't update itself".to_string());
         }
         let latest = update::fetch_latest().map_err(|e| e.to_string())?;
@@ -758,10 +741,6 @@ impl UpdateBackend for SystemUpdates {
 
     fn releases_url(&self) -> String {
         update::releases_url().to_string()
-    }
-
-    fn binary_published(&self) -> bool {
-        self.frontend.binary_published()
     }
 }
 
@@ -788,8 +767,7 @@ mod scripted {
         /// The newest release (`None`: nothing newer than the running version),
         /// or the check's error.
         latest: Result<Option<String>, String>,
-        channel: InstallChannel,
-        published: bool,
+        route: InstallRoute,
         install: Result<(), String>,
         install_delay: Duration,
         dismissed: Option<String>,
@@ -817,8 +795,7 @@ mod scripted {
             Self {
                 script: Mutex::new(Script {
                     latest: Ok(None),
-                    channel: InstallChannel::Direct,
-                    published: true,
+                    route: InstallRoute::ReplaceBinary,
                     install: Ok(()),
                     install_delay: Duration::ZERO,
                     dismissed: None,
@@ -872,8 +849,12 @@ mod scripted {
                 "fail" => {
                     this.edit(|s| s.install = Err("checksum mismatch (simulated)".to_string()))
                 }
-                "managed" => this.edit(|s| s.channel = InstallChannel::Brew),
-                "download" => this.edit(|s| s.published = false),
+                "managed" => this.edit(|s| {
+                    s.route = InstallRoute::PackageManager {
+                        command: Some("brew upgrade kimun"),
+                    }
+                }),
+                "download" => this.edit(|s| s.route = InstallRoute::Download),
                 _ => return None,
             }
             Some(this)
@@ -887,15 +868,9 @@ mod scripted {
             f(&self.script.lock().unwrap_or_else(|e| e.into_inner()))
         }
 
-        /// The install channel the statuses report.
-        pub fn channel(self, channel: InstallChannel) -> Self {
-            self.edit(|s| s.channel = channel);
-            self
-        }
-
-        /// Whether this frontend's binary is published.
-        pub fn published(self, published: bool) -> Self {
-            self.edit(|s| s.published = published);
+        /// The install route the statuses report.
+        pub fn route(self, route: InstallRoute) -> Self {
+            self.edit(|s| s.route = route);
             self
         }
 
@@ -973,13 +948,13 @@ mod scripted {
                         dismissed: s.dismissed.as_deref() == Some(latest.as_str()),
                         current,
                         latest,
-                        channel: s.channel,
+                        route: s.route.clone(),
                         update_available: true,
                     },
                     None => UpdateStatus {
                         latest: current.clone(),
                         current,
-                        channel: s.channel,
+                        route: s.route.clone(),
                         update_available: false,
                         dismissed: false,
                     },
@@ -1002,10 +977,6 @@ mod scripted {
         fn releases_url(&self) -> String {
             SCRIPTED_RELEASES_URL.to_string()
         }
-
-        fn binary_published(&self) -> bool {
-            self.read(|s| s.published)
-        }
     }
 }
 #[cfg(any(test, feature = "scripted-updates"))]
@@ -1014,16 +985,24 @@ pub use scripted::*;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::update::InstallRoute;
     use crate::update::UpdateState;
+    use std::path::PathBuf;
     use std::time::Duration;
 
-    fn status(latest: &str, channel: InstallChannel, dismissed: bool) -> UpdateStatus {
+    fn status(latest: &str, route: InstallRoute, dismissed: bool) -> UpdateStatus {
         UpdateStatus {
             current: "0.1.0".into(),
             latest: latest.into(),
-            channel,
+            route,
             update_available: true,
             dismissed,
+        }
+    }
+
+    fn brew() -> InstallRoute {
+        InstallRoute::PackageManager {
+            command: Some("brew upgrade kimun"),
         }
     }
 
@@ -1031,55 +1010,69 @@ mod tests {
         UpdateStatus {
             current: "0.1.0".into(),
             latest: "0.1.0".into(),
-            channel: InstallChannel::Direct,
+            route: InstallRoute::ReplaceBinary,
             update_available: false,
             dismissed: false,
         }
     }
 
     #[test]
-    fn the_desktop_channel_offers_the_desktop_app() {
+    fn the_offer_follows_the_route() {
+        use InstallRoute as R;
+        assert_eq!(offer(&R::ReplaceBinary), UpdateOffer::Install);
         assert_eq!(
-            offer(InstallChannel::Desktop, true),
-            UpdateOffer::WithDesktopApp
+            offer(&R::Package {
+                exe: PathBuf::from("/x/kimun-gui")
+            }),
+            UpdateOffer::Install
         );
         assert_eq!(
-            offer(InstallChannel::Desktop, false),
-            UpdateOffer::WithDesktopApp
+            offer(&R::Bundle {
+                app: PathBuf::from("/A/Kimun.app")
+            }),
+            UpdateOffer::Install
         );
-    }
-
-    #[test]
-    fn the_offer_follows_the_channel_and_the_published_binary() {
-        use InstallChannel as C;
-        assert_eq!(offer(C::Script, true), UpdateOffer::Install);
-        assert_eq!(offer(C::Direct, true), UpdateOffer::Install);
-        assert_eq!(offer(C::Direct, false), UpdateOffer::Download);
         assert_eq!(
-            offer(C::Brew, true),
+            offer(&R::PackageManager {
+                command: Some("brew upgrade kimun")
+            }),
             UpdateOffer::PackageManager {
                 command: Some("brew upgrade kimun")
             }
         );
-        assert_eq!(
-            offer(C::Cargo, true),
-            UpdateOffer::PackageManager {
-                command: Some("cargo install kimun-notes")
-            }
-        );
-        assert_eq!(
-            offer(C::Unknown, true),
-            UpdateOffer::PackageManager { command: None }
-        );
-        // A macOS bundle is replaced whole: the releases page, whatever ships.
-        assert_eq!(offer(C::Bundle, true), UpdateOffer::Download);
-        assert_eq!(offer(C::Bundle, false), UpdateOffer::Download);
-        // Both apps' binaries ship.
-        assert!(Frontend::Terminal.binary_published());
-        assert_eq!(
-            Frontend::Desktop.binary_published(),
-            DESKTOP_BINARY_PUBLISHED
-        );
+        assert_eq!(offer(&R::WithDesktopApp), UpdateOffer::WithDesktopApp);
+        assert_eq!(offer(&R::Download), UpdateOffer::Download);
+    }
+
+    /// The real backend replaces only a binary. The package and the bundle
+    /// are the desktop app's own installers (`gui/src/bundle/backend.rs`), and
+    /// every other route installs nothing. Each refusal comes before any
+    /// network call.
+    #[test]
+    fn the_system_backend_installs_only_a_binary_replacement() {
+        use InstallRoute as R;
+        let real = SystemUpdates::new(Frontend::Desktop);
+        for route in [
+            R::Package {
+                exe: PathBuf::from("/x/kimun-gui"),
+            },
+            R::Bundle {
+                app: PathBuf::from("/A/Kimun.app"),
+            },
+            R::PackageManager {
+                command: Some("brew upgrade kimun"),
+            },
+            R::PackageManager { command: None },
+            R::WithDesktopApp,
+            R::Download,
+        ] {
+            let s = status("999.0.0", route.clone(), false);
+            assert_eq!(
+                real.install(&s),
+                Err("this install can't update itself".to_string()),
+                "{route:?}"
+            );
+        }
     }
 
     #[test]
@@ -1087,7 +1080,7 @@ mod tests {
         let mut m = UpdateMachine::new();
         assert_eq!(m.begin_check(false), CheckStart::Run { force: false });
         assert!(m.is_checking());
-        let s = status("0.2.0", InstallChannel::Direct, false);
+        let s = status("0.2.0", InstallRoute::ReplaceBinary, false);
         assert!(matches!(
             m.check_landed(Ok(Some(s.clone()))),
             CheckReport::Available(found) if found.latest == "0.2.0"
@@ -1098,7 +1091,7 @@ mod tests {
         assert!(matches!(m.check_landed(Ok(Some(s))), CheckReport::Silent));
         // A manual check says it anyway.
         assert_eq!(m.begin_check(true), CheckStart::Run { force: true });
-        let s = status("0.2.0", InstallChannel::Direct, false);
+        let s = status("0.2.0", InstallRoute::ReplaceBinary, false);
         assert!(matches!(
             m.check_landed(Ok(Some(s))),
             CheckReport::Available(_)
@@ -1122,7 +1115,7 @@ mod tests {
         m.begin_check(false);
         assert!(matches!(m.check_landed(Ok(None)), CheckReport::Silent));
         m.begin_check(false);
-        let skipped = status("0.2.0", InstallChannel::Direct, true);
+        let skipped = status("0.2.0", InstallRoute::ReplaceBinary, true);
         assert!(matches!(
             m.check_landed(Ok(Some(skipped))),
             CheckReport::Silent
@@ -1145,7 +1138,7 @@ mod tests {
         ));
         // Even a skipped version: the user asked.
         m.begin_check(true);
-        let skipped = status("0.2.0", InstallChannel::Direct, true);
+        let skipped = status("0.2.0", InstallRoute::ReplaceBinary, true);
         assert!(matches!(
             m.check_landed(Ok(Some(skipped))),
             CheckReport::Available(_)
@@ -1185,7 +1178,7 @@ mod tests {
         assert!(matches!(m.check_landed(Ok(None)), CheckReport::RunForced));
         assert!(m.is_checking(), "the forced check runs now");
         assert!(matches!(
-            m.check_landed(Ok(Some(status("0.2.0", InstallChannel::Direct, false)))),
+            m.check_landed(Ok(Some(status("0.2.0", InstallRoute::ReplaceBinary, false)))),
             CheckReport::Available(found) if found.latest == "0.2.0"
         ));
         assert!(!m.is_checking());
@@ -1237,7 +1230,11 @@ mod tests {
     fn nothing_acts_while_a_check_runs() {
         let mut m = UpdateMachine::new();
         m.begin_check(true);
-        m.check_landed(Ok(Some(status("0.2.0", InstallChannel::Direct, false))));
+        m.check_landed(Ok(Some(status(
+            "0.2.0",
+            InstallRoute::ReplaceBinary,
+            false,
+        ))));
         m.begin_check(true);
         assert!(m.is_checking());
         assert!(m.shown().is_some(), "still shown");
@@ -1256,7 +1253,11 @@ mod tests {
     fn later_on_a_failure_cleans_up_while_a_check_runs() {
         let mut m = UpdateMachine::new();
         m.begin_check(true);
-        m.check_landed(Ok(Some(status("0.2.0", InstallChannel::Direct, false))));
+        m.check_landed(Ok(Some(status(
+            "0.2.0",
+            InstallRoute::ReplaceBinary,
+            false,
+        ))));
         m.begin_install(&UpdateOffer::Install);
         m.install_landed(Err("checksum mismatch".into()));
         m.begin_check(true);
@@ -1272,7 +1273,11 @@ mod tests {
     fn a_failed_check_keeps_what_was_known() {
         let mut m = UpdateMachine::new();
         m.begin_check(false);
-        m.check_landed(Ok(Some(status("0.2.0", InstallChannel::Direct, false))));
+        m.check_landed(Ok(Some(status(
+            "0.2.0",
+            InstallRoute::ReplaceBinary,
+            false,
+        ))));
         m.begin_check(true);
         m.check_landed(Err("offline".into()));
         assert_eq!(m.known().map(|s| s.latest.as_str()), Some("0.2.0"));
@@ -1282,7 +1287,11 @@ mod tests {
     fn a_running_check_keeps_showing_what_was_known() {
         let mut m = UpdateMachine::new();
         m.begin_check(false);
-        m.check_landed(Ok(Some(status("0.2.0", InstallChannel::Direct, false))));
+        m.check_landed(Ok(Some(status(
+            "0.2.0",
+            InstallRoute::ReplaceBinary,
+            false,
+        ))));
         m.begin_check(true);
         assert!(m.is_checking());
         assert!(matches!(m.shown_phase(), UpdatePhase::Available(_)));
@@ -1296,9 +1305,9 @@ mod tests {
         let mut m = UpdateMachine::new();
         assert!(m.begin_install(&UpdateOffer::Install).is_none());
         m.begin_check(false);
-        m.check_landed(Ok(Some(status("0.2.0", InstallChannel::Brew, false))));
+        m.check_landed(Ok(Some(status("0.2.0", brew(), false))));
         // A managed install has nothing to install.
-        let managed = offer(InstallChannel::Brew, true);
+        let managed = offer(&brew());
         assert!(m.begin_install(&managed).is_none());
         assert!(m.begin_install(&UpdateOffer::Download).is_none());
         let s = m.begin_install(&UpdateOffer::Install).expect("installs");
@@ -1322,7 +1331,11 @@ mod tests {
     fn a_refused_install_is_a_failure_and_later_offers_it_again() {
         let mut m = UpdateMachine::new();
         m.begin_check(true);
-        m.check_landed(Ok(Some(status("0.2.0", InstallChannel::Direct, false))));
+        m.check_landed(Ok(Some(status(
+            "0.2.0",
+            InstallRoute::ReplaceBinary,
+            false,
+        ))));
         m.install_refused("the note could not be saved".into());
         assert!(matches!(m.phase(), UpdatePhase::Failed { .. }));
         m.later();
@@ -1334,7 +1347,11 @@ mod tests {
         let mut m = UpdateMachine::new();
         assert_eq!(m.dismiss(), None);
         m.begin_check(true);
-        m.check_landed(Ok(Some(status("0.2.0", InstallChannel::Direct, false))));
+        m.check_landed(Ok(Some(status(
+            "0.2.0",
+            InstallRoute::ReplaceBinary,
+            false,
+        ))));
         assert_eq!(m.dismiss().as_deref(), Some("0.2.0"));
         assert!(matches!(m.phase(), UpdatePhase::Skipped(v) if v == "0.2.0"));
     }
@@ -1351,7 +1368,7 @@ mod tests {
             dismissed_version: Some("999.0.0".into()),
         };
         state.save(dir.path()).unwrap();
-        let status = update::check(dir.path(), false)
+        let status = update::check(dir.path(), update::Product::Terminal, false)
             .expect("no network needed")
             .expect("the cached version");
         assert_eq!(status.latest, "999.0.0");
@@ -1365,7 +1382,11 @@ mod tests {
         }
         .save(empty.path())
         .unwrap();
-        assert!(update::check(empty.path(), false).unwrap().is_none());
+        assert!(
+            update::check(empty.path(), update::Product::Terminal, false)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -1418,7 +1439,7 @@ mod tests {
     #[test]
     fn a_bundled_desktop_app_never_installs_in_place() {
         let real = SystemUpdates::new(Frontend::Desktop);
-        let s = status("999.0.0", InstallChannel::Bundle, false);
+        let s = status("999.0.0", InstallRoute::Download, false);
         assert_eq!(real.offer(&s), UpdateOffer::Download);
         assert!(real.install(&s).is_err());
     }
@@ -1428,7 +1449,7 @@ mod tests {
     fn a_managed_install_never_installs_in_place() {
         for frontend in [Frontend::Terminal, Frontend::Desktop] {
             let real = SystemUpdates::new(frontend);
-            let s = status("999.0.0", InstallChannel::Brew, false);
+            let s = status("999.0.0", brew(), false);
             assert!(matches!(real.offer(&s), UpdateOffer::PackageManager { .. }));
             assert!(real.install(&s).is_err());
         }
@@ -1828,21 +1849,6 @@ mod tests {
                      updates in Preferences > Display."
                 )
             );
-        }
-    }
-
-    #[test]
-    fn only_script_direct_and_desktop_installs_update_from_the_package() {
-        for (channel, expected) in [
-            (InstallChannel::Script, DESKTOP_BINARY_PUBLISHED),
-            (InstallChannel::Direct, DESKTOP_BINARY_PUBLISHED),
-            (InstallChannel::Desktop, DESKTOP_BINARY_PUBLISHED),
-            (InstallChannel::Bundle, false),
-            (InstallChannel::Brew, false),
-            (InstallChannel::Cargo, false),
-            (InstallChannel::Unknown, false),
-        ] {
-            assert_eq!(updates_from_package(channel), expected, "{channel:?}");
         }
     }
 

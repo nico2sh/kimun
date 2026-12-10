@@ -5030,7 +5030,9 @@ mod tests {
         screen.update = Some(crate::update::UpdateStatus {
             current: "0.1.0".into(),
             latest: "9.9.9".into(),
-            channel: crate::update::InstallChannel::Cargo,
+            route: crate::update::InstallRoute::PackageManager {
+                command: Some("cargo install kimun-notes"),
+            },
             update_available: true,
             dismissed: false,
         });

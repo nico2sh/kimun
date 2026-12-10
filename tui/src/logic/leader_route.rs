@@ -361,7 +361,7 @@ pub mod jobs {
         let Ok(config_dir) = crate::settings::config_dir() else {
             return;
         };
-        match crate::update::check_now(config_dir, true).await {
+        match crate::update::check_now(config_dir, crate::update::Product::Terminal, true).await {
             Ok(Some(status)) if status.update_available => {
                 tx.send(AppMessage::Update(UpdateFlow::Available(status)))
                     .ok();

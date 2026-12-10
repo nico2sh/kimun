@@ -93,8 +93,8 @@ pub struct UpdateStatus {
     pub current: String,
     /// The newest stable version available.
     pub latest: String,
-    /// How this binary was installed (decides notify vs self-update).
-    pub channel: InstallChannel,
+    /// How this binary updates ([`InstallRoute`]).
+    pub route: InstallRoute,
     /// Whether `latest` is newer than `current`.
     pub update_available: bool,
     /// Whether the user has dismissed this exact `latest` version.
@@ -115,34 +115,45 @@ impl UpdateStatus {
 /// (< `CHECK_INTERVAL_HOURS`) no network call is made and the cached version
 /// is reused. `force` (manual check / `kimun update`) always queries GitHub.
 ///
+/// `product` is the app that is running: its route goes into the status.
+///
 /// Returns `Ok(None)` only when throttled with no cached version yet.
-pub fn check(config_dir: &Path, force: bool) -> Result<Option<UpdateStatus>, UpdateError> {
+pub fn check(
+    config_dir: &Path,
+    product: Product,
+    force: bool,
+) -> Result<Option<UpdateStatus>, UpdateError> {
     // Force path queries immediately — no state load needed here (status_for
     // loads + persists it).
     if force {
         let release = provider().latest_stable()?;
-        return Ok(Some(status_for(config_dir, &release)));
+        return Ok(Some(status_for(config_dir, product, &release)));
     }
     let st = UpdateState::load(config_dir);
     if st.is_stale(Utc::now(), Duration::hours(CHECK_INTERVAL_HOURS)) {
         let release = provider().latest_stable()?;
-        Ok(Some(status_for(config_dir, &release)))
+        Ok(Some(status_for(config_dir, product, &release)))
     } else {
         Ok(st
             .latest_version
             .as_deref()
-            .map(|v| build_status(config_dir, &st, v)))
+            .map(|v| build_status(config_dir, product, &st, v)))
     }
 }
 
 /// Build an [`UpdateStatus`] for an already-known `version` using cached state —
 /// no network, no writes.
-fn build_status(config_dir: &Path, st: &UpdateState, version: &str) -> UpdateStatus {
+fn build_status(
+    config_dir: &Path,
+    product: Product,
+    st: &UpdateState,
+    version: &str,
+) -> UpdateStatus {
     UpdateStatus {
         current: CURRENT_VERSION.to_string(),
         update_available: is_newer(version, CURRENT_VERSION),
         dismissed: st.dismissed_version.as_deref() == Some(version),
-        channel: channel::detect(config_dir),
+        route: running_route(product, config_dir),
         latest: version.to_string(),
     }
 }
@@ -150,7 +161,7 @@ fn build_status(config_dir: &Path, st: &UpdateState, version: &str) -> UpdateSta
 /// Compute the [`UpdateStatus`] for an already-fetched `latest` release and
 /// persist the check timestamp/version. Lets a caller that already holds a
 /// [`LatestRelease`] (the apply path) avoid a second GitHub round-trip.
-pub fn status_for(config_dir: &Path, latest: &LatestRelease) -> UpdateStatus {
+pub fn status_for(config_dir: &Path, product: Product, latest: &LatestRelease) -> UpdateStatus {
     let mut st = UpdateState::load(config_dir);
     st.last_check = Some(Utc::now());
     st.latest_version = Some(latest.version.clone());
@@ -158,7 +169,7 @@ pub fn status_for(config_dir: &Path, latest: &LatestRelease) -> UpdateStatus {
     if let Err(e) = st.save(config_dir) {
         tracing::warn!("could not save update state: {e}");
     }
-    build_status(config_dir, &st, &latest.version)
+    build_status(config_dir, product, &st, &latest.version)
 }
 
 /// Fetch the full latest release (with downloadable assets), needed before
@@ -172,7 +183,7 @@ pub fn fetch_latest() -> Result<LatestRelease, UpdateError> {
 ///
 /// `product` is the app that is running: it fetches its own asset.
 ///
-/// The caller must gate on [`InstallChannel::self_update_eligible`] first.
+/// The caller must gate on [`InstallRoute::ReplaceBinary`] first.
 pub fn apply(latest: &LatestRelease, product: Product) -> Result<(), UpdateError> {
     apply::self_update(latest, product)
 }
@@ -202,9 +213,10 @@ where
 /// stalled.
 pub async fn check_now(
     config_dir: std::path::PathBuf,
+    product: Product,
     force: bool,
 ) -> Result<Option<UpdateStatus>, UpdateError> {
-    run_blocking(move || check(&config_dir, force)).await
+    run_blocking(move || check(&config_dir, product, force)).await
 }
 
 /// Async [`fetch_latest`].

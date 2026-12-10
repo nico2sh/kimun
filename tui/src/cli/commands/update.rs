@@ -3,7 +3,7 @@
 
 use color_eyre::eyre::Result;
 
-use crate::logic::update::{self as rules, Frontend, UpdateOffer};
+use crate::logic::update::{self as rules, UpdateOffer};
 use crate::update;
 
 /// Run the update command. `check_only` reports without downloading.
@@ -13,7 +13,7 @@ pub async fn run(check_only: bool) -> Result<()> {
     // One GitHub round-trip: fetch the release once, derive the status from it,
     // and (if applying) reuse the very same release — no second fetch.
     let latest = update::latest_release().await?;
-    let status = update::status_for(&config_dir, &latest);
+    let status = update::status_for(&config_dir, update::Product::Terminal, &latest);
 
     println!("Current version: {}", status.current);
     println!("Latest version:  {}", status.latest);
@@ -25,10 +25,7 @@ pub async fn run(check_only: bool) -> Result<()> {
 
     println!("Update available: {} → {}", status.current, status.latest);
 
-    match next_step(
-        check_only,
-        rules::offer(status.channel, Frontend::Terminal.binary_published()),
-    ) {
+    match next_step(check_only, rules::offer(&status.route)) {
         Next::Install => {}
         Next::Stop(message) => {
             if let Some(message) = message {
