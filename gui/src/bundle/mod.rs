@@ -11,7 +11,10 @@
 //!   in, and undo on failure.
 //! - `system`: the real installer over those two, for the running app.
 //! - [`backend`]: the desktop app's update backend with the bundle's install
-//!   added to the shared one.
+//!   and the desktop package's install added to the shared one.
+//! - `package`: the real desktop package installer (design/adr/0080), on
+//!   every platform. It replaces the desktop app and the terminal app that
+//!   comes with it from one download.
 //! - [`relaunch`]: starting the app again once an update replaced it (a bundle
 //!   through `open`, a plain binary as it started).
 
@@ -35,6 +38,8 @@ pub(crate) mod signature;
 pub(crate) mod swap;
 
 pub(crate) mod backend;
+#[cfg(not(test))]
+pub(crate) mod package;
 pub(crate) mod relaunch;
 
 #[cfg(any(target_os = "macos", test))]

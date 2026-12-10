@@ -30,6 +30,7 @@ mod state;
 mod terminal_app;
 mod terminal_app_state;
 
+pub use apply::apply_package;
 pub use channel::{InstallChannel, classify_path, write_desktop_marker};
 pub use owned::{OwnedDone, OwnedMode, TerminalSource, install_owned, terminal_source};
 pub use package::{Package, download_package};

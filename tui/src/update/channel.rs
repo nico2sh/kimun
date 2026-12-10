@@ -396,6 +396,22 @@ mod tests {
     }
 
     #[test]
+    fn the_desktop_app_in_the_marker_directory_is_on_the_desktop_channel_too() {
+        // The marker names the folder of both apps: the desktop app there
+        // updates both, through the desktop package.
+        let tmp = tempfile::TempDir::new().unwrap();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let gui = bin.join(kimun_core::system::exe_name_for(
+            kimun_core::system::HOST,
+            "kimun-gui",
+        ));
+        std::fs::write(&gui, b"bin").unwrap();
+        desktop_marker_for(tmp.path(), &bin);
+        assert_eq!(classify_path(tmp.path(), &gui), InstallChannel::Desktop);
+    }
+
+    #[test]
     fn a_path_in_another_directory_ignores_the_marker() {
         let tmp = tempfile::TempDir::new().unwrap();
         let (bin, other) = (tmp.path().join("bin"), tmp.path().join("other"));

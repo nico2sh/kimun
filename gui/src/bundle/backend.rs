@@ -1,18 +1,25 @@
 //! The desktop app's update backend: the shared one (`SystemUpdates`), plus the
-//! macOS bundle's own install (ADR-0056).
+//! macOS bundle's own install (ADR-0056) and the desktop package install
+//! (design/adr/0080).
 //!
 //! The shared backend knows two ways to install: swap a raw binary, or hand the
 //! user to the releases page (what it says for the `Bundle` channel). This
 //! wrapper keeps everything else (checks, dismissing, the releases page, the
-//! package-manager words) and answers `Install` for a bundle that can replace
-//! itself, installing through a [`BundleInstaller`].
+//! package-manager words) and routes the install by channel:
+//!
+//! - `Bundle`, when the bundle can replace itself: a [`BundleInstaller`].
+//! - `Script`, `Direct` and `Desktop`: a [`PackageInstaller`], which installs
+//!   the desktop package of the confirmed version. It replaces the desktop app
+//!   and the terminal app that comes with it in one step. The desktop app
+//!   itself is on the `desktop` channel when the marker names its folder.
+//! - Anything else: the shared backend (the package manager's words).
 
 // `default_backend` builds none under `cfg(test)`.
 #![cfg_attr(test, allow(dead_code))]
 
 use std::sync::Arc;
 
-use kimun_notes::logic::update::{UpdateBackend, UpdateOffer};
+use kimun_notes::logic::update::{DESKTOP_BINARY_PUBLISHED, UpdateBackend, UpdateOffer};
 use kimun_notes::update::{InstallChannel, UpdateStatus};
 
 /// Replaces the installed `Kimun.app` with the newest release's.
@@ -23,26 +30,54 @@ pub(crate) trait BundleInstaller: Send + Sync {
     fn install(&self, version: &str) -> Result<String, String>;
 }
 
+/// Replaces the desktop app (and the terminal app that comes with it) with
+/// the desktop package of a release.
+pub(crate) trait PackageInstaller: Send + Sync {
+    /// Download, check and swap in the package of release `version` (the one
+    /// the user confirmed): the version installed.
+    fn install(&self, version: &str) -> Result<String, String>;
+}
+
 /// `inner`'s backend, with the bundle's install added when `bundle` is there
-/// (the running app sits in a bundle whose folder can be written to).
+/// (the running app sits in a bundle whose folder can be written to), and the
+/// package's install when `package` is there.
 pub(crate) struct DesktopUpdates {
     inner: Arc<dyn UpdateBackend>,
     bundle: Option<Arc<dyn BundleInstaller>>,
+    package: Option<Arc<dyn PackageInstaller>>,
+}
+
+/// Who installs an update for one status.
+enum Installer<'a> {
+    Bundle(&'a Arc<dyn BundleInstaller>),
+    Package(&'a Arc<dyn PackageInstaller>),
+    Shared,
 }
 
 impl DesktopUpdates {
     pub(crate) fn new(
         inner: Arc<dyn UpdateBackend>,
         bundle: Option<Arc<dyn BundleInstaller>>,
+        package: Option<Arc<dyn PackageInstaller>>,
     ) -> Self {
-        Self { inner, bundle }
+        Self {
+            inner,
+            bundle,
+            package,
+        }
     }
 
-    /// The bundle installer, when this status is for the bundle channel.
-    fn bundle_for(&self, status: &UpdateStatus) -> Option<&Arc<dyn BundleInstaller>> {
-        self.bundle
-            .as_ref()
-            .filter(|_| status.channel == InstallChannel::Bundle)
+    /// The installer for this status's channel.
+    fn installer_for(&self, status: &UpdateStatus) -> Installer<'_> {
+        match (status.channel, &self.bundle, &self.package) {
+            (InstallChannel::Bundle, Some(bundle), _) => Installer::Bundle(bundle),
+            (
+                InstallChannel::Script | InstallChannel::Direct | InstallChannel::Desktop,
+                _,
+                Some(package),
+            ) if DESKTOP_BINARY_PUBLISHED => Installer::Package(package),
+            _ => Installer::Shared,
+        }
     }
 }
 
@@ -52,9 +87,10 @@ impl UpdateBackend for DesktopUpdates {
     }
 
     fn install(&self, status: &UpdateStatus) -> Result<String, String> {
-        match self.bundle_for(status) {
-            Some(bundle) => bundle.install(&status.latest),
-            None => self.inner.install(status),
+        match self.installer_for(status) {
+            Installer::Bundle(bundle) => bundle.install(&status.latest),
+            Installer::Package(package) => package.install(&status.latest),
+            Installer::Shared => self.inner.install(status),
         }
     }
 
@@ -71,9 +107,9 @@ impl UpdateBackend for DesktopUpdates {
     }
 
     fn offer(&self, status: &UpdateStatus) -> UpdateOffer {
-        match self.bundle_for(status) {
-            Some(_) => UpdateOffer::Install,
-            None => self.inner.offer(status),
+        match self.installer_for(status) {
+            Installer::Bundle(_) | Installer::Package(_) => UpdateOffer::Install,
+            Installer::Shared => self.inner.offer(status),
         }
     }
 }
@@ -107,14 +143,99 @@ mod tests {
         }
     }
 
+    #[derive(Default)]
+    struct FakePackage {
+        asked_for: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl PackageInstaller for FakePackage {
+        fn install(&self, version: &str) -> Result<String, String> {
+            self.asked_for.lock().unwrap().push(version.to_string());
+            Ok(version.to_string())
+        }
+    }
+
     fn backend(
         channel: InstallChannel,
         bundle: Option<Arc<FakeBundle>>,
     ) -> (DesktopUpdates, Arc<ScriptedUpdates>) {
+        with_package(channel, bundle, None)
+    }
+
+    fn with_package(
+        channel: InstallChannel,
+        bundle: Option<Arc<FakeBundle>>,
+        package: Option<Arc<FakePackage>>,
+    ) -> (DesktopUpdates, Arc<ScriptedUpdates>) {
         let inner = Arc::new(ScriptedUpdates::with_release(NEW).channel(channel));
-        let desktop =
-            DesktopUpdates::new(inner.clone(), bundle.map(|b| b as Arc<dyn BundleInstaller>));
+        let desktop = DesktopUpdates::new(
+            inner.clone(),
+            bundle.map(|b| b as Arc<dyn BundleInstaller>),
+            package.map(|p| p as Arc<dyn PackageInstaller>),
+        );
         (desktop, inner)
+    }
+
+    /// The channel installs through the package installer, for the version
+    /// the user confirmed, and never through the shared binary swap.
+    fn installs_through_the_package(channel: InstallChannel) {
+        let package = Arc::<FakePackage>::default();
+        let (desktop, inner) = with_package(channel, None, Some(package.clone()));
+        let s = status(&desktop);
+        assert_eq!(desktop.offer(&s), UpdateOffer::Install, "{channel:?}");
+        assert_eq!(desktop.install(&s), Ok(s.latest.clone()));
+        assert_eq!(*package.asked_for.lock().unwrap(), [s.latest]);
+        assert_eq!(
+            inner.installs(),
+            0,
+            "{channel:?}: the binary swap never ran"
+        );
+    }
+
+    #[test]
+    fn the_desktop_channel_installs_through_the_package() {
+        installs_through_the_package(InstallChannel::Desktop);
+    }
+
+    #[test]
+    fn a_script_install_installs_through_the_package() {
+        installs_through_the_package(InstallChannel::Script);
+        installs_through_the_package(InstallChannel::Direct);
+    }
+
+    #[test]
+    fn a_brew_install_never_uses_the_package() {
+        for channel in [
+            InstallChannel::Brew,
+            InstallChannel::Cargo,
+            InstallChannel::Unknown,
+        ] {
+            let package = Arc::<FakePackage>::default();
+            let (desktop, _) = with_package(channel, None, Some(package.clone()));
+            let s = status(&desktop);
+            assert!(
+                matches!(desktop.offer(&s), UpdateOffer::PackageManager { .. }),
+                "{channel:?}"
+            );
+            let _ = desktop.install(&s);
+            assert!(package.asked_for.lock().unwrap().is_empty(), "{channel:?}");
+        }
+    }
+
+    #[test]
+    fn a_bundle_still_uses_the_bundle_installer() {
+        let bundle = Arc::<FakeBundle>::default();
+        let package = Arc::<FakePackage>::default();
+        let (desktop, _) = with_package(
+            InstallChannel::Bundle,
+            Some(bundle.clone()),
+            Some(package.clone()),
+        );
+        let s = status(&desktop);
+        assert_eq!(desktop.offer(&s), UpdateOffer::Install);
+        desktop.install(&s).unwrap();
+        assert_eq!(bundle.installs.load(Ordering::SeqCst), 1);
+        assert!(package.asked_for.lock().unwrap().is_empty());
     }
 
     fn status(desktop: &DesktopUpdates) -> UpdateStatus {

@@ -183,6 +183,7 @@ pub(crate) fn default_backend() -> Option<Arc<dyn UpdateBackend>> {
         Some(Arc::new(crate::bundle::backend::DesktopUpdates::new(
             Arc::new(rules::SystemUpdates::new(rules::Frontend::Desktop)),
             bundle_installer(),
+            crate::bundle::package::detect(),
         )))
     }
 }
@@ -414,8 +415,9 @@ impl Render for UpdateDialog {
             (UpdatePhase::Installing(_), _) => rules::INSTALLING_TEXT.into(),
             _ if state.checking => rules::CHECKING_TEXT.into(),
             (_, Some(UpdateOffer::PackageManager { .. })) => rules::PACKAGE_MANAGER_TEXT.into(),
-            // The desktop app never meets `WithDesktopApp`: its own
-            // `desktop` channel goes to the package installer.
+            // The desktop app meets `WithDesktopApp` only without a package
+            // installer: its own `desktop` channel goes to the package
+            // installer (`bundle::backend`).
             (_, Some(UpdateOffer::Download | UpdateOffer::WithDesktopApp)) => {
                 rules::DOWNLOAD_TEXT.into()
             }

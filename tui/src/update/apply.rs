@@ -2,12 +2,20 @@
 //! running executable in place. Blocking (ureq) — call on `spawn_blocking`.
 //! The release ships a raw, uncompressed binary asset precisely so this step
 //! never has to decompress anything.
+//!
+//! The desktop app on Linux and Windows updates from its package instead
+//! ([`apply_package`], design/adr/0080): one download holds both apps, so the
+//! terminal app that comes with it changes in the same step.
 
 use std::io::Read;
 
 use sha2::{Digest, Sha256};
 
+use std::path::{Path, PathBuf};
+
 use super::UpdateError;
+use super::channel::{InstallChannel, MarkerInfo, read_marker};
+use super::package::Package;
 use super::platform::{self, Product};
 use super::provider::{Asset, LatestRelease};
 
@@ -41,6 +49,68 @@ pub fn self_update(latest: &LatestRelease, product: Product) -> Result<(), Updat
     // Clean up the staging file regardless of outcome.
     let _ = kimun_core::system::remove_file(&staged);
     result
+}
+
+/// Update the desktop app at `desktop_exe` to the release `version` from its
+/// desktop package, and the terminal app that comes with it in the same swap
+/// (`package_entries`). `config_dir` holds the install marker. Both files
+/// change or neither does. The running executable is renamed aside, which
+/// every platform allows, and the new one runs from the next start.
+pub fn apply_package(
+    version: &str,
+    desktop_exe: &Path,
+    config_dir: &Path,
+) -> Result<(), UpdateError> {
+    let package = super::download_package(version)?;
+    // Replace the real file, not a link to it.
+    let exe = kimun_core::SystemPath::canonical(desktop_exe)
+        .map(kimun_core::SystemPath::into_path_buf)
+        .map_err(|e| UpdateError::Replace(std::io::Error::other(e)))?;
+    let entries = package_entries(&package, &exe, read_marker(config_dir).as_ref());
+    let swap_entries: Vec<_> = entries
+        .iter()
+        .map(|(path, bytes)| {
+            (
+                path.as_path(),
+                kimun_core::system::SwapContent::Bytes(bytes),
+            )
+        })
+        .collect();
+    kimun_core::system::swap_files(&swap_entries)
+        .map_err(|e| UpdateError::Replace(std::io::Error::other(e)))?
+        .commit();
+    Ok(())
+}
+
+/// What a package update replaces: always the desktop app, and the terminal
+/// app next to it only when it comes with the desktop app. That needs a
+/// `desktop` marker whose folder is the desktop app's, a `kimun` there, and a
+/// package that carries one. Anything else (a `script` terminal app in the
+/// same folder, a marker for another folder) is left alone.
+pub(crate) fn package_entries(
+    package: &Package,
+    desktop_exe: &Path,
+    marker: Option<&MarkerInfo>,
+) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut entries = vec![(desktop_exe.to_path_buf(), package.desktop.clone())];
+    let dir = desktop_exe.parent();
+    let owned_here = marker.is_some_and(|m| {
+        m.channel == Some(InstallChannel::Desktop)
+            && m.install_dir
+                .as_deref()
+                .zip(dir)
+                .is_some_and(|(marked, dir)| kimun_core::system::same_place(marked, dir))
+    });
+    if let (true, Some(dir), Some(terminal)) = (owned_here, dir, &package.terminal) {
+        let kimun = dir.join(kimun_core::system::exe_name_for(
+            kimun_core::system::HOST,
+            Product::Terminal.stem(),
+        ));
+        if kimun.is_file() {
+            entries.push((kimun, terminal.clone()));
+        }
+    }
+    entries
 }
 
 /// Download the asset `asset_name` of `latest` and check it against its
@@ -134,6 +204,105 @@ mod tests {
             version: "1.2.3".to_string(),
             assets,
         }
+    }
+
+    // ---- The desktop package (`package_entries`) ----------------------------
+
+    use crate::update::InstallChannel;
+    use crate::update::channel::MarkerInfo;
+    use crate::update::package::Package;
+    use std::path::{Path, PathBuf};
+
+    fn exe(stem: &str) -> String {
+        kimun_core::system::exe_name_for(kimun_core::system::HOST, stem)
+    }
+
+    /// A folder holding the desktop app and, when `with_kimun`, a terminal app.
+    fn install_dir(with_kimun: bool) -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let gui = tmp.path().join(exe("kimun-gui"));
+        std::fs::write(&gui, b"old gui").unwrap();
+        if with_kimun {
+            std::fs::write(tmp.path().join(exe("kimun")), b"old tui").unwrap();
+        }
+        (tmp, gui)
+    }
+
+    fn package(terminal: bool) -> Package {
+        Package {
+            desktop: b"new gui".to_vec(),
+            terminal: terminal.then(|| b"new tui".to_vec()),
+        }
+    }
+
+    fn marker(channel: InstallChannel, dir: &Path) -> MarkerInfo {
+        MarkerInfo {
+            channel: Some(channel),
+            install_dir: Some(dir.to_path_buf()),
+        }
+    }
+
+    fn only_desktop(gui: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        vec![(gui.to_path_buf(), b"new gui".to_vec())]
+    }
+
+    #[test]
+    fn only_the_desktop_app_is_replaced_without_a_desktop_marker() {
+        let (tmp, gui) = install_dir(true);
+        assert_eq!(
+            package_entries(&package(true), &gui, None),
+            only_desktop(&gui)
+        );
+        let script = marker(InstallChannel::Script, tmp.path());
+        assert_eq!(
+            package_entries(&package(true), &gui, Some(&script)),
+            only_desktop(&gui)
+        );
+    }
+
+    #[test]
+    fn both_apps_are_replaced_with_a_desktop_marker_for_this_dir() {
+        let (tmp, gui) = install_dir(true);
+        let desktop = marker(InstallChannel::Desktop, tmp.path());
+        assert_eq!(
+            package_entries(&package(true), &gui, Some(&desktop)),
+            vec![
+                (gui.clone(), b"new gui".to_vec()),
+                (tmp.path().join(exe("kimun")), b"new tui".to_vec()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_desktop_marker_for_another_dir_replaces_only_the_desktop_app() {
+        let (_tmp, gui) = install_dir(true);
+        let other = tempfile::tempdir().unwrap();
+        std::fs::write(other.path().join(exe("kimun")), b"elsewhere").unwrap();
+        let desktop = marker(InstallChannel::Desktop, other.path());
+        assert_eq!(
+            package_entries(&package(true), &gui, Some(&desktop)),
+            only_desktop(&gui)
+        );
+    }
+
+    #[test]
+    fn a_desktop_marker_without_kimun_in_the_dir_replaces_only_the_desktop_app() {
+        let (tmp, gui) = install_dir(false);
+        let desktop = marker(InstallChannel::Desktop, tmp.path());
+        assert_eq!(
+            package_entries(&package(true), &gui, Some(&desktop)),
+            only_desktop(&gui)
+        );
+    }
+
+    #[test]
+    fn a_package_without_the_terminal_app_replaces_only_the_desktop_app() {
+        let (tmp, gui) = install_dir(true);
+        let desktop = marker(InstallChannel::Desktop, tmp.path());
+        assert_eq!(
+            package_entries(&package(false), &gui, Some(&desktop)),
+            only_desktop(&gui)
+        );
     }
 
     #[test]
