@@ -14,6 +14,8 @@
 //! a plain note opens in the editor, a source stays closed and the message
 //! carries an `Open` button.
 
+use crate::clipboard::GpuiClipboard;
+use kimun_notes::logic::clipboard::Clipboard;
 use std::sync::Arc;
 
 use gpui_kit::base::TestSupportExt as _;
@@ -91,7 +93,10 @@ impl ClipEntryDialog {
     ) -> Self {
         let mut prompt = ClipPrompt::new(folder.clone());
         // Read once. Empty or not text: nothing is offered.
-        let clipboard = cx.read_from_clipboard().and_then(|item| item.text());
+        let clipboard = {
+            let clip: &mut dyn Clipboard = &mut GpuiClipboard::new(cx);
+            clip.peek_text()
+        };
         prompt.set_clipboard(clipboard.as_deref());
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("https://"));
         let events = cx.subscribe(&input, |this, _, event: &InputEvent, cx| {

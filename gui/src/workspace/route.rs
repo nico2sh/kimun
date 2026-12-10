@@ -9,7 +9,7 @@
 //! why, the leader flashes the reason, and [`Workspace::perform_route`] never
 //! runs them.
 
-use gpui_kit::{App, ClipboardItem, Context, Window};
+use gpui_kit::{App, Context, Window};
 use kimun_core::nfs::VaultPath;
 use kimun_notes::keys::leader::LeaderAction;
 use kimun_notes::logic::file_ops::NewEntryKind;
@@ -220,8 +220,7 @@ impl Workspace {
             LeaderRoute::ClipWebPage if self.files.is_some() => self.open_clip_entry(window, cx),
             LeaderRoute::Quit => self.request_quit(window, cx),
             LeaderRoute::Yank { text, label } => {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
-                self.flash(label, cx);
+                self.copy_to_clipboard(text, label, cx);
             }
             LeaderRoute::Text(action) => {
                 self.active_state().editor.update(cx, |editor, cx| {

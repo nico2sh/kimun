@@ -3889,7 +3889,6 @@ mod footnotes {
     fn the_copy_chord_in_a_piece_copies_through_the_window(cx: &mut TestAppContext) {
         let rt = runtime();
         let _guard = rt.enter();
-        let writes = kimun_notes::logic::clipboard::capture_clipboard_writes();
         let (_v, s, group) = in_a_facet(cx, &rt, NOTE, vec![tag("x")]);
         let word = piece_cell(&s, group, 0, "alpha", cx);
         for count in 1..=2 {
@@ -3907,7 +3906,8 @@ mod footnotes {
             cx.run_until_parked();
         }
         key(&s, "ctrl-c", cx);
-        assert_eq!(writes.texts(), vec!["alpha".to_string()]);
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(copied.as_deref(), Some("alpha"));
         assert_eq!(s.flash(cx).as_deref(), Some("copied"));
     }
 

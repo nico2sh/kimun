@@ -959,7 +959,6 @@ fn a_selection_in_the_peek_does_not_swallow_the_next_press(cx: &mut TestAppConte
 fn the_copy_chord_copies_the_peek_selection_and_keeps_it_open(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let writes = kimun_notes::logic::clipboard::capture_clipboard_writes();
     let (_v, s) = start(cx, &rt, &[("a.md", A), ("beta.md", BETA)], "a.md");
     // A selection in the editor before the peek opens.
     let marker = cell_of(&s, "¹", cx);
@@ -968,7 +967,8 @@ fn the_copy_chord_copies_the_peek_selection_and_keeps_it_open(cx: &mut TestAppCo
     open_peek_by_key(&s, cx);
     double_click_in_peek(&s, cx);
     press(&s, "ctrl-c", cx);
-    assert_eq!(writes.texts(), vec!["Steve".to_string()]);
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied.as_deref(), Some("Steve"));
     assert_eq!(s.flash(cx).as_deref(), Some("copied"), "the copy says so");
     assert!(peek_open(&s, cx), "the copy keeps the peek");
     assert_eq!(peek_selection(&s, cx).as_deref(), Some("Steve"));

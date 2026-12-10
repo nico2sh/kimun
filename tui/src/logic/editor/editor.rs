@@ -979,7 +979,7 @@ impl Editor {
 
     /// Copy selected text to the OS clipboard, flashing the outcome.
     ///
-    /// Routed through the shared [`crate::logic::clipboard::yank`] seam so a clipboard
+    /// Routed through the lent clipboard's `yank` so a clipboard
     /// failure is reported rather than swallowed, and so "nothing was selected"
     /// is distinguishable from "the copy failed".
     pub fn copy_selection_to_clipboard(&mut self, tx: &AppTx, clip: &mut dyn Clipboard) {

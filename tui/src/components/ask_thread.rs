@@ -979,13 +979,15 @@ impl ThreadPanel {
     }
 
     /// Copy the selected turn's answer (citation markers stripped) to the OS
-    /// clipboard, reusing the shared [`crate::logic::clipboard::yank`] seam.
+    /// clipboard, reusing the shared clipboard `yank` seam.
     /// Leader `a y`.
     pub(crate) fn copy_selected(&self, tx: &AppTx) {
         let Some(turn) = self.session.thread().selected() else {
             return;
         };
-        crate::logic::clipboard::yank(save::copy_text(turn), "answer copied", tx);
+        crate::logic::clipboard::with_app_clipboard(|clip| {
+            clip.yank(save::copy_text(turn), "answer copied", tx)
+        });
     }
 
     /// The save keys of the hint: `e`, and `E` in a vault with a wiki.

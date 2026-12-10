@@ -2120,7 +2120,9 @@ impl EditorScreen {
                 tx.send(AppMessage::FlashMessage("no note open".into()))
                     .ok();
             }
-            LeaderRoute::Yank { text, label } => crate::logic::clipboard::yank(text, label, tx),
+            LeaderRoute::Yank { text, label } => {
+                crate::logic::clipboard::with_app_clipboard(|clip| clip.yank(text, label, tx))
+            }
             // +text — markdown formatting, the only route to it. Gated on the
             // editor having focus for the same reason the shortcut tier gates
             // `ActionShortcuts::Text` on `editor_active`: the action reads the

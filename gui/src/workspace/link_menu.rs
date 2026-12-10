@@ -29,9 +29,9 @@
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, Entity, EventEmitter,
-    FocusHandle, Focusable, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels,
-    Point, Render, Role, StatefulInteractiveElement, Styled, Subscription, Window, div,
+    AnyElement, App, AppContext as _, ClickEvent, Context, Entity, EventEmitter, FocusHandle,
+    Focusable, InteractiveElement, IntoElement, KeyDownEvent, ParentElement, Pixels, Point, Render,
+    Role, StatefulInteractiveElement, Styled, Subscription, Window, div,
 };
 use kimun_core::nfs::VaultPath;
 use kimun_notes::logic::editor::claim::FollowTarget;
@@ -596,8 +596,7 @@ impl Workspace {
                     (format!("[^{label}]"), LABEL_COPIED)
                 }
             };
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
-            self.flash(flash, cx);
+            self.copy_to_clipboard(text, flash, cx);
             return;
         }
         // A right-click in a facet piece leaves its group as it was.

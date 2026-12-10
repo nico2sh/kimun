@@ -17,15 +17,16 @@
 //! When a fetch ends, the editor sizes its image lines again and redraws,
 //! once. A fetch that ends never starts another.
 
+use crate::clipboard::GpuiClipboard;
+use kimun_notes::logic::clipboard::Clipboard;
 use std::rc::Rc;
 
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::{
-    App, Bounds, ClipboardItem, Context, InteractiveElement as _, ParentElement as _, Pixels,
-    Point, Role, SharedString, StatefulInteractiveElement as _, WeakEntity, Window, div,
+    App, Bounds, Context, InteractiveElement as _, ParentElement as _, Pixels, Point, Role,
+    SharedString, StatefulInteractiveElement as _, WeakEntity, Window, div,
 };
-use kimun_notes::logic::message::AppMessage;
 
 use super::{EditorEvent, EditorView};
 use crate::editor_element::image_tooltip;
@@ -192,10 +193,8 @@ impl EditorView {
                 url: url.to_string(),
             }),
             RemotePick::CopyAddress => {
-                cx.write_to_clipboard(ClipboardItem::new_string(url.to_string()));
-                self.tx
-                    .send(AppMessage::FlashMessage(ADDRESS_COPIED.to_string()))
-                    .ok();
+                let clip: &mut dyn Clipboard = &mut GpuiClipboard::new(cx);
+                clip.yank(url.to_string(), ADDRESS_COPIED, &self.tx);
             }
             RemotePick::Reload => self.reload_remote(url, cx),
             RemotePick::ClearCache => self.clear_remote(url, cx),

@@ -4,20 +4,23 @@
 //! handler selects the turn first, and the commands (which act on the
 //! selected turn) follow.
 
+use crate::clipboard::GpuiClipboard;
 use gpui_kit::base::TextSelection;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, ClickEvent, ClipboardItem, Context, InteractiveElement as _, IntoElement as _,
-    MouseButton, ParentElement as _, Styled as _, WeakEntity, Window, div,
+    AnyElement, ClickEvent, Context, InteractiveElement as _, IntoElement as _, MouseButton,
+    ParentElement as _, Styled as _, WeakEntity, Window, div,
 };
 use kimun_notes::ask::Turn;
+use kimun_notes::logic::clipboard::Clipboard;
 
 use super::{
-    AskEvent, AskView, COPY_ANSWER, COPY_SELECTION, footer_copy_id, footer_regenerate_id,
-    footer_save_id, footer_save_wiki_id, has_sources, sources_label, sources_toggle_id,
+    AskEvent, AskView, COPY_ANSWER, COPY_SELECTION, SELECTION_COPIED, footer_copy_id,
+    footer_regenerate_id, footer_save_id, footer_save_wiki_id, has_sources, sources_label,
+    sources_toggle_id,
 };
 use crate::workspace::chrome::stop_press;
 
@@ -143,8 +146,17 @@ pub(super) fn answer_menu(
         menu.item(
             PopupMenuItem::new(COPY_SELECTION)
                 .disabled(empty)
-                .on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(selection.clone()));
+                .on_click({
+                    let view = view.clone();
+                    move |_, _, cx| {
+                        let text = selection.clone();
+                        view.update(cx, |_, cx| {
+                            let clip: &mut dyn Clipboard = &mut GpuiClipboard::new(cx);
+                            let notice = clip.copy(text, SELECTION_COPIED);
+                            cx.emit(AskEvent::Notice(notice));
+                        })
+                        .ok();
+                    }
                 }),
         )
         .item(PopupMenuItem::new(COPY_ANSWER).on_click(on_turn(|_, cx| cx.emit(AskEvent::Copy))))

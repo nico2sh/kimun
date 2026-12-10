@@ -576,7 +576,7 @@ impl Workspace {
         if key == KeyInput::new(Key::Char('c'), keymap::primary(cx))
             && let Some(text) = open.view.read(cx).selected_text(cx)
         {
-            self.copy_to_clipboard(text, cx);
+            self.copy_to_clipboard(text, "copied", cx);
             cx.stop_propagation();
             return;
         }

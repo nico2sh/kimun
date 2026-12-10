@@ -281,7 +281,7 @@ impl Workspace {
             FacetEvent::AlwaysLoadFrom { chunk, host, url } => {
                 self.always_load_in_editor(chunk.clone(), host.clone(), url.clone(), cx)
             }
-            FacetEvent::Copy { text } => self.copy_to_clipboard(text.clone(), cx),
+            FacetEvent::Copy { text } => self.copy_to_clipboard(text.clone(), "copied", cx),
         }
     }
 

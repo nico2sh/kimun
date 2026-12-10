@@ -163,6 +163,8 @@
 //! whose keymap scope shadows `KeyboardHelp` there, rebindable like any
 //! other.
 
+use crate::clipboard::GpuiClipboard;
+use kimun_notes::logic::clipboard::Clipboard;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 #[cfg(test)]
 use std::path::PathBuf;
@@ -179,11 +181,10 @@ use gpui_kit::component::notification::{Notification, NotificationType};
 use gpui_kit::component::{Icon, WindowExt as _, tooltip::Tooltip};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Anchor, AnyElement, AnyWindowHandle, App, AppContext, ClickEvent, ClipboardItem, Context,
-    Entity, FocusHandle, Focusable, InputPreference, InteractiveElement, IntoElement, KeyDownEvent,
-    KeystrokeEvent, MouseButton, MouseDownEvent, ParentElement, Render, Role, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window, div,
-    rems,
+    Anchor, AnyElement, AnyWindowHandle, App, AppContext, ClickEvent, Context, Entity, FocusHandle,
+    Focusable, InputPreference, InteractiveElement, IntoElement, KeyDownEvent, KeystrokeEvent,
+    MouseButton, MouseDownEvent, ParentElement, Render, Role, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window, div, rems,
 };
 use kimun_core::NoteVault;
 use kimun_core::nfs::VaultPath;
@@ -1027,7 +1028,7 @@ impl Workspace {
             EditorEvent::ReadOnlyFollow { .. }
             | EditorEvent::TaskToggle { .. }
             | EditorEvent::SelectionShown => {}
-            EditorEvent::Copy { text } => self.copy_to_clipboard(text.clone(), cx),
+            EditorEvent::Copy { text } => self.copy_to_clipboard(text.clone(), "copied", cx),
             // Right-click on a link or a label: the Link menu at the
             // pointer, for the group whose editor it is.
             EditorEvent::LinkMenu { at, target } => {
@@ -1449,16 +1450,18 @@ impl Workspace {
         vault
     }
 
-    /// Put `text` on the clipboard through the logic clipboard, the route
-    /// the editing editor's copy and paste take, and flash its outcome. A
-    /// GPUI write would make this process the clipboard's owner on Wayland,
-    /// and the editor's next paste would then wait on itself.
-    pub(crate) fn copy_to_clipboard(&mut self, text: String, cx: &mut Context<Self>) {
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        kimun_notes::logic::clipboard::yank(text, "copied", &tx);
-        if let Ok(AppMessage::FlashMessage(notice)) = rx.try_recv() {
-            self.flash(notice, cx);
-        }
+    /// Put `text` on the window's one clipboard (ADR 0080) and flash the
+    /// outcome: `done`, or the reason the write failed. Every copy of the
+    /// workspace goes here.
+    pub(crate) fn copy_to_clipboard(
+        &mut self,
+        text: String,
+        done: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let clip: &mut dyn Clipboard = &mut GpuiClipboard::new(cx);
+        let notice = clip.copy(text, done);
+        self.flash(notice, cx);
     }
 
     /// Show the notice `text` as an info toast in the window's bottom-right
@@ -1818,8 +1821,7 @@ impl Workspace {
         };
         match target.flatten() {
             Some(target) => {
-                cx.write_to_clipboard(ClipboardItem::new_string(target.text));
-                self.flash(format!("{} copied", target.noun), cx);
+                self.copy_to_clipboard(target.text, format!("{} copied", target.noun), cx);
             }
             None => self.flash("Nothing to copy", cx),
         }

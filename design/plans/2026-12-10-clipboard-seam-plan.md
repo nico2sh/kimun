@@ -290,3 +290,12 @@ Files:
 - The clip dialog tests keep `set_test_clipboard_text` until Task 4, because the dialog still reads through `read_text_quiet`.
 - The GUI test `a_paste_after_a_gpui_write_pastes_that_text` is in `footnote_peek_tests.rs`, next to the peek copy that caused the Wayland freeze. The decision 36 test there now reads the GPUI test clipboard.
 - Three rustdoc links that Task 1 added did not resolve under `cargo doc -D warnings`. They are plain code text now.
+
+## Amendment, 2026-12-10: build notes for Task 4
+
+- The TUI copies that are not editor calls (the list row yank, the Ask copies, the leader yank) and the clip dialog's probe get their clipboard from `logic::clipboard::with_app_clipboard`. It lends arboard in the app and a per-thread `FakeClipboard` under test, which tests set and read with `test_clipboard`. A lent argument through every TUI component's key method would change many signatures for no gain.
+- `ArboardClipboard` and its shared handle are compiled out of test builds (`cfg(not(test))`), so the compiler proves decision 13 for the TUI.
+- `Workspace::copy_to_clipboard` takes the notice word. Every workspace copy calls it: Copy path, the list row yank, the link menu, the leader yank, the Ask answer copy, and the read-only and peek copies. The remote image menu and the Ask footer's Copy selection, which live in their own views, call `GpuiClipboard` themselves.
+- The Ask footer's Copy selection flashes "copied" (`SELECTION_COPIED`). The plan's `the_ask_selection_copy_shows_a_notice` is an added assertion in the existing test `the_answer_menu_copies_the_selection`.
+- The Ask composer paste reads with `peek_text`, so an empty clipboard text now counts as no text, and the input handles the key itself. Before, an empty text was pasted as nothing.
+- The test `yank_flashes_outcome_on_tx`, which wrote the OS clipboard on every run, is replaced by `the_app_clipboard_is_the_test_fake_under_test`.

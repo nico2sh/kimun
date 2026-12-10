@@ -592,13 +592,15 @@ impl SourcesPanel {
     }
 
     /// Copy the selected source's path to the OS clipboard, reusing the
-    /// shared [`crate::logic::clipboard::yank`] seam `ThreadPanel` and the FIND
+    /// shared clipboard `yank` seam `ThreadPanel` and the FIND
     /// drawer use.
     fn yank_selected_path(&self, tx: &AppTx) {
         let Some(source) = self.selected_source() else {
             return;
         };
-        crate::logic::clipboard::yank(source.path.to_string(), "path copied", tx);
+        crate::logic::clipboard::with_app_clipboard(|clip| {
+            clip.yank(source.path.to_string(), "path copied", tx)
+        });
     }
 
     pub fn render(&mut self, f: &mut Frame, rect: Rect, theme: &Theme, focused: bool) {

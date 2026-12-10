@@ -89,6 +89,8 @@
 //! disabled. The thread lives in memory for the vault session, one at a
 //! time, shown or not.
 
+use crate::clipboard::GpuiClipboard;
+use kimun_notes::logic::clipboard::Clipboard;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
@@ -106,9 +108,9 @@ use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AnyElement, App, AppContext as _, ClickEvent, ClipboardItem, Context, DragMoveEvent, ElementId,
-    Entity, EntityInputHandler as _, EventEmitter, ExternalPaths, FocusHandle, Focusable,
-    FontStyle, FontWeight, HighlightStyle, InteractiveElement as _, InteractiveText, IntoElement,
+    AnyElement, App, AppContext as _, ClickEvent, Context, DragMoveEvent, ElementId, Entity,
+    EntityInputHandler as _, EventEmitter, ExternalPaths, FocusHandle, Focusable, FontStyle,
+    FontWeight, HighlightStyle, InteractiveElement as _, InteractiveText, IntoElement,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseUpEvent, ParentElement as _, Render, Role,
     ScrollHandle, SharedString, StatefulInteractiveElement as _, StrikethroughStyle, Styled as _,
     StyledText, Subscription, Task, Window, div, point, px, rems,
@@ -411,6 +413,8 @@ const RETRY_TIP: &str = "Retry (r)";
 const BACK_LABEL: &str = "Back to answers";
 /// The flash after a copy (the TUI's).
 pub(crate) const COPIED: &str = "answer copied";
+/// The flash after the answer menu copies the mouse selection.
+pub(crate) const SELECTION_COPIED: &str = "copied";
 
 /// The turn list's accessible name (the TUI's hint word for it).
 const TURNS_LABEL: &str = "Turns";
@@ -973,7 +977,8 @@ impl AskView {
     /// endings made LF; a long text as a chip. `false` for a clipboard
     /// with no text (an image, files), which the input handles itself.
     fn paste_clipboard(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+        let clip: &mut dyn Clipboard = &mut GpuiClipboard::new(cx);
+        let Some(text) = clip.peek_text() else {
             return false;
         };
         let text = paste::normalize(&text);
@@ -3093,8 +3098,7 @@ impl Workspace {
         let Some(text) = self.ask.as_ref().and_then(|v| v.read(cx).copy_text()) else {
             return;
         };
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
-        self.flash(COPIED, cx);
+        self.copy_to_clipboard(text, COPIED, cx);
     }
 
     /// Save the selected turn as a note (the TUI's `save_selected`): the
