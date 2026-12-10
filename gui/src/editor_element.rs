@@ -495,14 +495,6 @@ struct PlacedLine {
     faux_bold: bool,
 }
 
-/// Whether the pointer is the pointing hand over a follow target: where a
-/// click there follows. In read-only text a plain click follows. In an
-/// editor that edits only the primary-modifier click does, and not while the
-/// find bar is open, where it is an ordinary press.
-pub(crate) fn hand_over_targets(read_only: bool, primary_held: bool, find_bar_open: bool) -> bool {
-    read_only || (primary_held && !find_bar_open)
-}
-
 /// Everything `paint` draws, resolved in `prepaint`.
 pub struct EditorPrepaint {
     hitbox: Hitbox,
@@ -510,7 +502,8 @@ pub struct EditorPrepaint {
     /// is an I-beam. The mode line keeps the default arrow.
     text_hitbox: Option<Hitbox>,
     /// Cells drawing a follow target where a click follows now
-    /// ([`hand_over_targets`]): a pointing hand there.
+    /// ([`hand_over_targets`](crate::editor_view::press::hand_over_targets)):
+    /// a pointing hand there.
     target_hitboxes: Vec<Hitbox>,
     text_area: Bounds<Pixels>,
     target_areas: Vec<Bounds<Pixels>>,
@@ -1088,7 +1081,8 @@ impl Element for EditorElement {
                 covered: &view.follow_covered_rows(),
                 read_only: view.read_only,
             });
-            if hand_over_targets(view.read_only, primary_held, bar_open) {
+            if crate::editor_view::press::hand_over_targets(view.read_only, primary_held, bar_open)
+            {
                 target_areas.extend(follow_map.areas().copied());
             }
             view.follow_map = follow_map;
@@ -1435,19 +1429,5 @@ mod tests {
             1.0,
         );
         assert_eq!(a.origin.x + a.size.width, c.origin.x);
-    }
-
-    #[test]
-    fn the_hand_shows_over_a_target_only_when_a_click_there_follows() {
-        assert!(
-            !hand_over_targets(false, false, false),
-            "editable, no modifier"
-        );
-        assert!(
-            hand_over_targets(false, true, false),
-            "editable, modifier held"
-        );
-        assert!(!hand_over_targets(false, true, true), "find bar open");
-        assert!(hand_over_targets(true, false, false), "read-only");
     }
 }

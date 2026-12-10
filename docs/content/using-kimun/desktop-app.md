@@ -153,7 +153,7 @@ The desktop app shows an image inside the note. Put the image on a line of its o
 - An image shows at its natural size. It is never wider than the text. It is never taller than 60% of the height of the pane.
 - If the image is missing or Kimün cannot read it, a short note shows in its place.
 - Point at an image to see its alt text.
-- Click an image to put the cursor on its line. Hold `Ctrl` (`Cmd` on macOS) and click the image to show the image file in the attachment view. When the cursor is on the line, you can also hold `Ctrl` (`Cmd` on macOS) and click the embed text, such as `![alt](path)`. The pointer shows a hand where such a click opens the image. Right-click it to open the row menu of the image file. The menu has the items for an attachment, with Reveal in file browser.
+- Click an image to put the cursor on its line. Hold `Ctrl` (`Cmd` on macOS) and click the image to show the image file in the attachment view. When the cursor is on the line, you can also hold `Ctrl` (`Cmd` on macOS) and click the embed text, such as `![alt](path)`. The pointer shows a hand where such a click opens the image. Right-click the image to open the row menu of the image file. The menu has the items for an attachment, with Reveal in file browser.
 - If you rename or move an image, Kimün does not update the notes that use it. Change the path in those notes yourself.
 
 Images also show in other views. They use the same sizes and formats as in the note.

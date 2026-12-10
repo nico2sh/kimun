@@ -827,7 +827,10 @@ impl Workspace {
             if window.is_window_active() {
                 this.window_activated(cx);
             } else if this.primary_held.replace(false) {
-                // The release of the modifier may never come: drop the hand.
+                // The release of the modifier may never come to an inactive
+                // window: forget the held modifier and repaint. The paint
+                // reads the hand from `window.modifiers()`, so the hand goes
+                // only if GPUI reports the modifier released by then.
                 window.refresh();
             }
         });

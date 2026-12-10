@@ -933,8 +933,9 @@ fn painted_row(view: &Entity<EditorView>, row: usize, cx: &gpui_kit::App) -> Row
 fn target_cells(view: &Entity<EditorView>, row: u16, cx: &gpui_kit::App) -> Vec<(u16, u16)> {
     view.read(cx)
         .editor
-        .follow_spans_at_screen(row)
+        .follow_spans_on_screen(row..row + 1)
         .into_iter()
+        .flat_map(|(_, spans)| spans)
         .map(|span| (span.cols.start, span.cols.end - span.cols.start))
         .collect()
 }

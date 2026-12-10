@@ -565,9 +565,11 @@ impl VimEngine {
     /// the highlight and what `d`/`y`/a wrap take agree with what was dragged
     /// over. Rebuilt from `origin` on every drag event, so it cannot drift.
     ///
-    /// Keeps Visual-line when already in it. A drag back onto its origin
-    /// selects nothing and returns to Normal. `false`, touching nothing, in
-    /// Insert or Replace, where the host's plain drag selection stands.
+    /// From Normal or Visual it gives charwise Visual. It keeps Visual-line
+    /// when already in it. A drag back onto its origin selects nothing and
+    /// returns to Normal. In any other mode (Insert, Replace, Command, a
+    /// host's own) it returns `false` and touches nothing: in Insert and
+    /// Replace the host's plain drag selection stands.
     pub fn select_dragged(
         &mut self,
         ta: &mut RopeBuffer,

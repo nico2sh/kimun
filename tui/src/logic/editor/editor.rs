@@ -29,7 +29,7 @@ use std::num::NonZeroU64;
 use std::sync::Arc;
 
 /// A run of cells on one screen row that draws one follow target
-/// ([`Editor::follow_spans_at_screen`]).
+/// ([`Editor::follow_spans_on_screen`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScreenFollow {
     /// The screen columns of the run, end exclusive.
@@ -395,7 +395,7 @@ impl Editor {
     /// labels in line order. Where a footnote and a link share a column,
     /// the footnote comes first and so wins a lookup by column. The one
     /// per-row rule behind every follow lookup.
-    pub fn follow_targets_on_row(&self, row: usize) -> RowTargets {
+    fn follow_targets_on_row(&self, row: usize) -> RowTargets {
         let Some(line) = self.buf.ta.row(row) else {
             return Vec::new();
         };
@@ -456,11 +456,9 @@ impl Editor {
         markers.chain(definitions).collect()
     }
 
-    /// The follow targets drawn on screen row `row` of the text area: each
-    /// run of cells that draws one target, with the buffer row it is on.
-    /// A target that wraps has a run on each drawn row. Empty on the
-    /// frontmatter block's top row. Reads the last layout and moves
-    /// nothing. Agrees cell by cell with [`Self::follow_target_at_screen`].
+    /// [`Self::follow_spans_on_screen`] for the one screen row `row`
+    /// (tests).
+    #[cfg(test)]
     pub fn follow_spans_at_screen(&self, row: u16) -> Vec<ScreenFollow> {
         self.follow_spans_on_screen(row..row.saturating_add(1))
             .pop()
@@ -468,10 +466,14 @@ impl Editor {
             .unwrap_or_default()
     }
 
-    /// [`Self::follow_spans_at_screen`] for each screen row of `rows` that
-    /// draws a follow target, in order. Rows with none are left out. Reads
-    /// the targets and the cell plan of each buffer row once, however many
-    /// screen rows it wraps over, so a frame can ask for every drawn row.
+    /// The follow targets drawn on each screen row of `rows` of the text
+    /// area, in order: each run of cells that draws one target, with the
+    /// buffer row it is on. A target that wraps has a run on each drawn row.
+    /// Rows with none are left out, and so is the frontmatter block's top
+    /// row. Reads the last layout and moves nothing. Agrees cell by cell
+    /// with [`Self::follow_target_at_screen`]. Reads the targets and the
+    /// cell plan of each buffer row once, however many screen rows it wraps
+    /// over, so a frame can ask for every drawn row.
     pub fn follow_spans_on_screen(
         &self,
         rows: std::ops::Range<u16>,
@@ -3868,6 +3870,23 @@ mod tests {
             ed.painted_selection(),
             Some(((0, 0), (1, 0))),
             "the painted selection follows"
+        );
+    }
+
+    /// Spec decision 4: in a drawn table, a double press selects the word
+    /// of the source row under the pointer, and a triple press that whole
+    /// source row.
+    #[test]
+    fn a_double_press_in_a_grid_selects_a_source_word_and_a_triple_its_row() {
+        let mut ed = table_editor();
+        assert_eq!(screen_text(&ed, 4), "│ Ana  │ ›", "the grid is drawn");
+        press_n(&mut ed, 3, 4, 1);
+        press_n(&mut ed, 3, 4, 2);
+        assert_eq!(ed.buffer().selection_text().as_deref(), Some("Ana"));
+        press_n(&mut ed, 3, 4, 3);
+        assert_eq!(
+            ed.buffer().selection_text().as_deref(),
+            Some("| Ana | ed |\n")
         );
     }
 

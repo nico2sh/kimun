@@ -28,6 +28,15 @@ pub(crate) fn within_slop(from: Point<Pixels>, to: Point<Pixels>) -> bool {
     dx.hypot(dy) <= CLICK_SLOP
 }
 
+/// Whether the pointer is the pointing hand over a follow target: where a
+/// click there follows. The press follows by the same rule (rule 6 of
+/// [`PressState::press`]), so the hand and the click agree. In read-only text a plain click follows. In an
+/// editor that edits only the primary-modifier click does, and not while the
+/// find bar is open, where it is an ordinary press.
+pub(crate) fn hand_over_targets(read_only: bool, primary_held: bool, find_bar_open: bool) -> bool {
+    read_only || (primary_held && !find_bar_open)
+}
+
 /// What the view knows about a press, gathered before it acts.
 #[derive(Clone, Debug)]
 pub(crate) struct PressFacts {
@@ -178,7 +187,9 @@ impl PressState {
         if left && self.followed && facts.click_count >= 2 {
             return PressOutcome::Feed { left: true };
         }
-        if left && facts.primary && !facts.find_bar_open {
+        // The hand rule of an editor that edits: read-only text also
+        // follows a plain click, at its release (rule 7).
+        if left && hand_over_targets(false, facts.primary, facts.find_bar_open) {
             if !facts.read_only {
                 self.followed = facts.follow.is_some();
                 return PressOutcome::FollowNow(facts.follow.clone());
@@ -565,6 +576,20 @@ mod tests {
         assert_eq!(s.press(&press), PressOutcome::Place { count: 1 });
         assert_eq!(s.armed(), Some(&tag()));
         assert_eq!(s.released(true), Some(tag()));
+    }
+
+    #[test]
+    fn the_hand_shows_over_a_target_only_when_a_click_there_follows() {
+        assert!(
+            !hand_over_targets(false, false, false),
+            "editable, no modifier"
+        );
+        assert!(
+            hand_over_targets(false, true, false),
+            "editable, modifier held"
+        );
+        assert!(!hand_over_targets(false, true, true), "find bar open");
+        assert!(hand_over_targets(true, false, false), "read-only");
     }
 
     #[test]
