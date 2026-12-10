@@ -25,7 +25,7 @@ use kimun_notes::logic::update::{
 };
 use kimun_notes::settings::SharedSettings;
 use kimun_notes::settings::themes::Theme;
-use kimun_notes::update::InstallChannel;
+use kimun_notes::update::InstallRoute;
 use tokio::runtime::Runtime;
 
 use crate::bundle::relaunch::RecordingRelauncher;
@@ -462,7 +462,11 @@ fn a_manual_check_that_finds_one_offers_view(cx: &mut TestAppContext) {
     let _guard = rt.enter();
     let v = vault(&rt);
     set_update_check(&v, false);
-    let fake = Arc::new(ScriptedUpdates::with_release(NEW).channel(InstallChannel::Brew));
+    let fake = Arc::new(
+        ScriptedUpdates::with_release(NEW).route(InstallRoute::PackageManager {
+            command: Some("brew upgrade kimun"),
+        }),
+    );
     let s = on_vault(cx, &rt, &v, Some(fake.clone()));
     s.up_found(&rt, cx);
     assert!(s.up_toasts(cx).contains(&rules::available_text(NEW)));
@@ -1143,7 +1147,11 @@ fn a_managed_install_has_no_install_button(cx: &mut TestAppContext) {
     let _guard = rt.enter();
     let v = vault(&rt);
     set_update_check(&v, false);
-    let fake = Arc::new(ScriptedUpdates::with_release(NEW).channel(InstallChannel::Brew));
+    let fake = Arc::new(
+        ScriptedUpdates::with_release(NEW).route(InstallRoute::PackageManager {
+            command: Some("brew upgrade kimun"),
+        }),
+    );
     let s = on_vault(cx, &rt, &v, Some(fake.clone()));
     s.up_found(&rt, cx);
     assert_eq!(s.up_action_label(cx).as_deref(), Some(VIEW_LABEL));
@@ -1174,7 +1182,7 @@ fn a_managed_install_has_no_install_button(cx: &mut TestAppContext) {
     // The desktop app's own binary unpublished: the releases page's words.
     let v = vault(&rt);
     set_update_check(&v, false);
-    let fake = Arc::new(ScriptedUpdates::with_release(NEW).published(false));
+    let fake = Arc::new(ScriptedUpdates::with_release(NEW).route(InstallRoute::Download));
     let s = on_vault(cx, &rt, &v, Some(fake));
     s.up_found(&rt, cx);
     assert_eq!(s.up_action_label(cx).as_deref(), Some(VIEW_LABEL));

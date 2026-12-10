@@ -682,6 +682,10 @@ pub trait UpdateBackend: Send + Sync {
     }
 }
 
+/// What a backend says when asked to install on a route that it does not
+/// install (only [`InstallRoute::ReplaceBinary`] installs in the shared one).
+pub const REFUSED_INSTALL_TEXT: &str = "this install can't update itself";
+
 /// The real backend: [`crate::update`] (GitHub, `update_state.toml` in
 /// kimün's config directory).
 #[derive(Debug, Clone, Copy)]
@@ -727,7 +731,7 @@ impl UpdateBackend for SystemUpdates {
         // Only a binary replacement installs here: the package and the bundle
         // are the desktop app's own installers, and no other route installs.
         if status.route != InstallRoute::ReplaceBinary {
-            return Err("this install can't update itself".to_string());
+            return Err(REFUSED_INSTALL_TEXT.to_string());
         }
         let latest = update::fetch_latest().map_err(|e| e.to_string())?;
         update::apply(&latest, self.frontend.product())
@@ -963,6 +967,11 @@ mod scripted {
         }
 
         fn install(&self, status: &UpdateStatus) -> Result<String, String> {
+            // The same contract as the real backend: only a binary
+            // replacement installs here.
+            if status.route != InstallRoute::ReplaceBinary {
+                return Err(REFUSED_INSTALL_TEXT.to_string());
+            }
             let (delay, result) = self.read(|s| (s.install_delay, s.install.clone()));
             self.edit(|s| s.installs += 1);
             std::thread::sleep(delay);
@@ -1069,7 +1078,7 @@ mod tests {
             let s = status("999.0.0", route.clone(), false);
             assert_eq!(
                 real.install(&s),
-                Err("this install can't update itself".to_string()),
+                Err(REFUSED_INSTALL_TEXT.to_string()),
                 "{route:?}"
             );
         }

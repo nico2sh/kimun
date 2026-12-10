@@ -2,56 +2,49 @@
 //! macOS bundle's own install (ADR-0056) and the desktop package install
 //! (design/adr/0080).
 //!
-//! The shared backend knows two ways to install: swap a raw binary, or hand the
-//! user to the releases page (what it says for the `Bundle` channel). This
-//! wrapper keeps everything else (checks, dismissing, the releases page, the
-//! package-manager words) and routes the install by channel:
+//! The status's install route (`kimun_notes::update::InstallRoute`) decides
+//! who installs. This wrapper keeps everything else (checks, dismissing, the
+//! releases page, the offer) from the shared backend, and routes the install:
 //!
-//! - `Bundle`, when the bundle can replace itself: a [`BundleInstaller`].
-//! - `Script`, `Direct` and `Desktop`: a [`PackageInstaller`], which installs
-//!   the desktop package of the confirmed version. It replaces the desktop app
-//!   and the terminal app that comes with it in one step. The desktop app
-//!   itself is on the `desktop` channel when the marker names its folder.
-//! - Anything else: the shared backend (the package manager's words).
+//! - `Bundle { app }`: a [`BundleInstaller`] swaps the `Kimun.app` at `app`.
+//! - `Package { exe }`: a [`PackageInstaller`] installs the desktop package of
+//!   the confirmed version over `exe`. It replaces the desktop app and the
+//!   terminal app that comes with it in one step.
+//! - `ReplaceBinary`, and a route without its installer: the shared backend,
+//!   which replaces the binary or refuses.
 
 // `default_backend` builds none under `cfg(test)`.
 #![cfg_attr(test, allow(dead_code))]
 
+use std::path::Path;
 use std::sync::Arc;
 
-use kimun_notes::logic::update::{UpdateBackend, UpdateOffer, updates_from_package};
-use kimun_notes::update::{InstallChannel, UpdateStatus};
+use kimun_notes::logic::update::UpdateBackend;
+use kimun_notes::update::{InstallRoute, UpdateStatus};
 
-/// Replaces the installed `Kimun.app` with the newest release's.
+/// Replaces an installed `Kimun.app` with the newest release's.
 pub(crate) trait BundleInstaller: Send + Sync {
-    /// Download, check and swap in the app of release `version` (the one the
-    /// user confirmed): the version installed. Refuses when the newest release
-    /// is no longer that one.
-    fn install(&self, version: &str) -> Result<String, String>;
+    /// Download, check and swap in, at `app`, the app of release `version`
+    /// (the one the user confirmed): the version installed. Refuses when the
+    /// newest release is no longer that one.
+    fn install(&self, app: &Path, version: &str) -> Result<String, String>;
 }
 
 /// Replaces the desktop app (and the terminal app that comes with it) with
 /// the desktop package of a release.
 pub(crate) trait PackageInstaller: Send + Sync {
-    /// Download, check and swap in the package of release `version` (the one
-    /// the user confirmed): the version installed.
-    fn install(&self, version: &str) -> Result<String, String>;
+    /// Download, check and swap in, over the desktop app at `exe`, the package
+    /// of release `version` (the one the user confirmed): the version
+    /// installed.
+    fn install(&self, exe: &Path, version: &str) -> Result<String, String>;
 }
 
-/// `inner`'s backend, with the bundle's install added when `bundle` is there
-/// (the running app sits in a bundle whose folder can be written to), and the
-/// package's install when `package` is there.
+/// `inner`'s backend, with the bundle's install when `bundle` is there (macOS)
+/// and the package's install when `package` is there.
 pub(crate) struct DesktopUpdates {
     inner: Arc<dyn UpdateBackend>,
     bundle: Option<Arc<dyn BundleInstaller>>,
     package: Option<Arc<dyn PackageInstaller>>,
-}
-
-/// Who installs an update for one status.
-enum Installer<'a> {
-    Bundle(&'a Arc<dyn BundleInstaller>),
-    Package(&'a Arc<dyn PackageInstaller>),
-    Shared,
 }
 
 impl DesktopUpdates {
@@ -66,17 +59,6 @@ impl DesktopUpdates {
             package,
         }
     }
-
-    /// The installer for this status's channel.
-    fn installer_for(&self, status: &UpdateStatus) -> Installer<'_> {
-        match (status.channel, &self.bundle, &self.package) {
-            (InstallChannel::Bundle, Some(bundle), _) => Installer::Bundle(bundle),
-            (channel, _, Some(package)) if updates_from_package(channel) => {
-                Installer::Package(package)
-            }
-            _ => Installer::Shared,
-        }
-    }
 }
 
 impl UpdateBackend for DesktopUpdates {
@@ -85,10 +67,12 @@ impl UpdateBackend for DesktopUpdates {
     }
 
     fn install(&self, status: &UpdateStatus) -> Result<String, String> {
-        match self.installer_for(status) {
-            Installer::Bundle(bundle) => bundle.install(&status.latest),
-            Installer::Package(package) => package.install(&status.latest),
-            Installer::Shared => self.inner.install(status),
+        match (&status.route, &self.bundle, &self.package) {
+            (InstallRoute::Bundle { app }, Some(bundle), _) => bundle.install(app, &status.latest),
+            (InstallRoute::Package { exe }, _, Some(package)) => {
+                package.install(exe, &status.latest)
+            }
+            _ => self.inner.install(status),
         }
     }
 
@@ -99,24 +83,14 @@ impl UpdateBackend for DesktopUpdates {
     fn releases_url(&self) -> String {
         self.inner.releases_url()
     }
-
-    fn binary_published(&self) -> bool {
-        self.inner.binary_published()
-    }
-
-    fn offer(&self, status: &UpdateStatus) -> UpdateOffer {
-        match self.installer_for(status) {
-            Installer::Bundle(_) | Installer::Package(_) => UpdateOffer::Install,
-            Installer::Shared => self.inner.offer(status),
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::path::PathBuf;
+    use std::sync::Mutex;
 
-    use kimun_notes::logic::update::ScriptedUpdates;
+    use kimun_notes::logic::update::{self as rules, REFUSED_INSTALL_TEXT, ScriptedUpdates};
 
     use super::*;
 
@@ -124,195 +98,257 @@ mod tests {
 
     #[derive(Default)]
     struct FakeBundle {
-        installs: AtomicUsize,
         fails: bool,
-        asked_for: std::sync::Mutex<Vec<String>>,
+        asked_for: Mutex<Vec<(PathBuf, String)>>,
     }
 
     impl BundleInstaller for FakeBundle {
-        fn install(&self, version: &str) -> Result<String, String> {
-            self.installs.fetch_add(1, Ordering::SeqCst);
-            self.asked_for.lock().unwrap().push(version.to_string());
+        fn install(&self, app: &Path, version: &str) -> Result<String, String> {
+            self.asked_for
+                .lock()
+                .unwrap()
+                .push((app.to_path_buf(), version.to_string()));
             if self.fails {
                 Err("signature refused".into())
             } else {
-                Ok(NEW.into())
+                Ok(version.into())
             }
         }
     }
 
     #[derive(Default)]
     struct FakePackage {
-        asked_for: std::sync::Mutex<Vec<String>>,
+        fails: bool,
+        asked_for: Mutex<Vec<(PathBuf, String)>>,
     }
 
     impl PackageInstaller for FakePackage {
-        fn install(&self, version: &str) -> Result<String, String> {
-            self.asked_for.lock().unwrap().push(version.to_string());
-            Ok(version.to_string())
+        fn install(&self, exe: &Path, version: &str) -> Result<String, String> {
+            self.asked_for
+                .lock()
+                .unwrap()
+                .push((exe.to_path_buf(), version.to_string()));
+            if self.fails {
+                Err("checksum mismatch".into())
+            } else {
+                Ok(version.into())
+            }
         }
     }
 
-    fn backend(
-        channel: InstallChannel,
-        bundle: Option<Arc<FakeBundle>>,
-    ) -> (DesktopUpdates, Arc<ScriptedUpdates>) {
-        with_package(channel, bundle, None)
+    struct Setup {
+        desktop: DesktopUpdates,
+        inner: Arc<ScriptedUpdates>,
+        bundle: Arc<FakeBundle>,
+        package: Arc<FakePackage>,
     }
 
-    fn with_package(
-        channel: InstallChannel,
-        bundle: Option<Arc<FakeBundle>>,
-        package: Option<Arc<FakePackage>>,
-    ) -> (DesktopUpdates, Arc<ScriptedUpdates>) {
-        let inner = Arc::new(ScriptedUpdates::with_release(NEW).channel(channel));
+    impl Setup {
+        fn status(&self) -> UpdateStatus {
+            self.desktop.check(true).unwrap().expect("a status")
+        }
+
+        fn bundle_calls(&self) -> Vec<(PathBuf, String)> {
+            self.bundle.asked_for.lock().unwrap().clone()
+        }
+
+        fn package_calls(&self) -> Vec<(PathBuf, String)> {
+            self.package.asked_for.lock().unwrap().clone()
+        }
+    }
+
+    fn setup(route: InstallRoute) -> Setup {
+        with(route, FakeBundle::default(), FakePackage::default(), true)
+    }
+
+    fn with(
+        route: InstallRoute,
+        bundle: FakeBundle,
+        package: FakePackage,
+        installers: bool,
+    ) -> Setup {
+        let inner = Arc::new(ScriptedUpdates::with_release(NEW).route(route));
+        let bundle = Arc::new(bundle);
+        let package = Arc::new(package);
         let desktop = DesktopUpdates::new(
             inner.clone(),
-            bundle.map(|b| b as Arc<dyn BundleInstaller>),
-            package.map(|p| p as Arc<dyn PackageInstaller>),
+            installers.then(|| bundle.clone() as Arc<dyn BundleInstaller>),
+            installers.then(|| package.clone() as Arc<dyn PackageInstaller>),
         );
-        (desktop, inner)
+        Setup {
+            desktop,
+            inner,
+            bundle,
+            package,
+        }
     }
 
-    /// The channel installs through the package installer, for the version
-    /// the user confirmed, and never through the shared binary swap.
-    fn installs_through_the_package(channel: InstallChannel) {
-        let package = Arc::<FakePackage>::default();
-        let (desktop, inner) = with_package(channel, None, Some(package.clone()));
-        let s = status(&desktop);
-        assert_eq!(desktop.offer(&s), UpdateOffer::Install, "{channel:?}");
-        assert_eq!(desktop.install(&s), Ok(s.latest.clone()));
-        assert_eq!(*package.asked_for.lock().unwrap(), [s.latest]);
-        assert_eq!(
-            inner.installs(),
-            0,
-            "{channel:?}: the binary swap never ran"
-        );
+    fn bundle_route() -> InstallRoute {
+        InstallRoute::Bundle {
+            app: PathBuf::from("/A/Kimun.app"),
+        }
     }
 
-    #[test]
-    fn the_desktop_channel_installs_through_the_package() {
-        installs_through_the_package(InstallChannel::Desktop);
-    }
-
-    #[test]
-    fn a_script_install_installs_through_the_package() {
-        installs_through_the_package(InstallChannel::Script);
-        installs_through_the_package(InstallChannel::Direct);
-    }
-
-    #[test]
-    fn a_brew_install_never_uses_the_package() {
-        for channel in [
-            InstallChannel::Brew,
-            InstallChannel::Cargo,
-            InstallChannel::Unknown,
-        ] {
-            let package = Arc::<FakePackage>::default();
-            let (desktop, _) = with_package(channel, None, Some(package.clone()));
-            let s = status(&desktop);
-            assert!(
-                matches!(desktop.offer(&s), UpdateOffer::PackageManager { .. }),
-                "{channel:?}"
-            );
-            let _ = desktop.install(&s);
-            assert!(package.asked_for.lock().unwrap().is_empty(), "{channel:?}");
+    fn package_route() -> InstallRoute {
+        InstallRoute::Package {
+            exe: PathBuf::from("/x/kimun-gui"),
         }
     }
 
     #[test]
-    fn a_bundle_still_uses_the_bundle_installer() {
-        let bundle = Arc::<FakeBundle>::default();
-        let package = Arc::<FakePackage>::default();
-        let (desktop, _) = with_package(
-            InstallChannel::Bundle,
-            Some(bundle.clone()),
-            Some(package.clone()),
+    fn a_bundle_route_installs_through_the_bundle_with_its_path() {
+        let s = setup(bundle_route());
+        let status = s.status();
+        assert_eq!(s.desktop.install(&status), Ok(NEW.to_string()));
+        assert_eq!(
+            s.bundle_calls(),
+            [(PathBuf::from("/A/Kimun.app"), NEW.to_string())]
         );
-        let s = status(&desktop);
-        assert_eq!(desktop.offer(&s), UpdateOffer::Install);
-        desktop.install(&s).unwrap();
-        assert_eq!(bundle.installs.load(Ordering::SeqCst), 1);
-        assert!(package.asked_for.lock().unwrap().is_empty());
-    }
-
-    fn status(desktop: &DesktopUpdates) -> UpdateStatus {
-        desktop.check(true).unwrap().expect("a status")
+        assert!(s.package_calls().is_empty());
+        assert_eq!(s.inner.installs(), 0, "the shared backend never ran");
     }
 
     #[test]
-    fn a_bundle_that_can_replace_itself_is_offered_the_install() {
-        let (desktop, _) = backend(InstallChannel::Bundle, Some(Arc::default()));
-        let s = status(&desktop);
-        assert_eq!(desktop.offer(&s), UpdateOffer::Install);
+    fn a_package_route_installs_through_the_package_with_its_exe() {
+        let s = setup(package_route());
+        let status = s.status();
+        assert_eq!(s.desktop.install(&status), Ok(NEW.to_string()));
+        assert_eq!(
+            s.package_calls(),
+            [(PathBuf::from("/x/kimun-gui"), NEW.to_string())]
+        );
+        assert!(s.bundle_calls().is_empty());
+        assert_eq!(s.inner.installs(), 0, "the shared backend never ran");
     }
 
     #[test]
-    fn a_bundle_that_cannot_stays_on_the_releases_page() {
-        let (desktop, _) = backend(InstallChannel::Bundle, None);
-        let s = status(&desktop);
-        assert_eq!(desktop.offer(&s), UpdateOffer::Download);
+    fn a_binary_replacement_goes_to_the_shared_backend() {
+        let s = setup(InstallRoute::ReplaceBinary);
+        let status = s.status();
+        assert_eq!(s.desktop.install(&status), Ok(NEW.to_string()));
+        assert_eq!(s.inner.installs(), 1);
+        assert!(s.bundle_calls().is_empty());
+        assert!(s.package_calls().is_empty());
     }
 
     #[test]
-    fn other_channels_keep_the_shared_rules() {
-        let bundle = Some(Arc::<FakeBundle>::default());
-        let (brew, _) = backend(InstallChannel::Brew, bundle.clone());
-        let s = status(&brew);
-        assert!(matches!(brew.offer(&s), UpdateOffer::PackageManager { .. }));
-        let (script, _) = backend(InstallChannel::Script, bundle);
-        let s = status(&script);
-        assert_eq!(script.offer(&s), UpdateOffer::Install);
+    fn the_offer_is_the_routes() {
+        for route in [
+            InstallRoute::ReplaceBinary,
+            package_route(),
+            bundle_route(),
+            InstallRoute::PackageManager {
+                command: Some("brew upgrade kimun"),
+            },
+            InstallRoute::PackageManager { command: None },
+            InstallRoute::WithDesktopApp,
+            InstallRoute::Download,
+        ] {
+            let s = setup(route.clone());
+            let status = s.status();
+            assert_eq!(
+                s.desktop.offer(&status),
+                rules::offer(&status.route),
+                "{route:?}"
+            );
+        }
     }
 
     #[test]
-    fn a_bundle_install_goes_through_the_bundle_installer_only() {
-        let bundle = Arc::<FakeBundle>::default();
-        let (desktop, inner) = backend(InstallChannel::Bundle, Some(bundle.clone()));
-        let s = status(&desktop);
-        assert_eq!(desktop.install(&s), Ok(NEW.to_string()));
-        assert_eq!(bundle.installs.load(Ordering::SeqCst), 1);
-        assert_eq!(inner.installs(), 0, "the binary swap never ran");
+    fn a_route_without_its_installer_falls_back_to_the_shared_refusal() {
+        for route in [bundle_route(), package_route()] {
+            let s = with(
+                route.clone(),
+                FakeBundle::default(),
+                FakePackage::default(),
+                false,
+            );
+            let status = s.status();
+            assert_eq!(
+                s.desktop.install(&status),
+                Err(REFUSED_INSTALL_TEXT.to_string()),
+                "{route:?}"
+            );
+            assert_eq!(s.inner.installs(), 0, "{route:?}");
+        }
     }
 
     #[test]
-    fn a_bundle_install_is_for_the_version_the_user_confirmed() {
-        let bundle = Arc::<FakeBundle>::default();
-        let (desktop, _) = backend(InstallChannel::Bundle, Some(bundle.clone()));
-        let s = status(&desktop);
-        desktop.install(&s).unwrap();
-        assert_eq!(*bundle.asked_for.lock().unwrap(), [s.latest]);
+    fn other_routes_never_reach_an_installer() {
+        for route in [
+            InstallRoute::PackageManager {
+                command: Some("brew upgrade kimun"),
+            },
+            InstallRoute::WithDesktopApp,
+            InstallRoute::Download,
+        ] {
+            let s = setup(route.clone());
+            let status = s.status();
+            assert_eq!(
+                s.desktop.install(&status),
+                Err(REFUSED_INSTALL_TEXT.to_string()),
+                "{route:?}"
+            );
+            assert!(s.bundle_calls().is_empty(), "{route:?}");
+            assert!(s.package_calls().is_empty(), "{route:?}");
+        }
     }
 
     #[test]
-    fn a_bundle_install_failure_is_the_installers_words() {
-        let bundle = Arc::new(FakeBundle {
-            fails: true,
-            ..FakeBundle::default()
-        });
-        let (desktop, _) = backend(InstallChannel::Bundle, Some(bundle));
-        let s = status(&desktop);
-        assert_eq!(desktop.install(&s), Err("signature refused".to_string()));
+    fn an_install_is_for_the_version_the_user_confirmed() {
+        for route in [bundle_route(), package_route()] {
+            let s = setup(route.clone());
+            let status = s.status();
+            s.desktop.install(&status).unwrap();
+            let asked: Vec<String> = s
+                .bundle_calls()
+                .into_iter()
+                .chain(s.package_calls())
+                .map(|(_, v)| v)
+                .collect();
+            assert_eq!(asked, std::slice::from_ref(&status.latest), "{route:?}");
+        }
     }
 
     #[test]
-    fn a_binary_install_goes_through_the_shared_backend() {
-        let bundle = Arc::<FakeBundle>::default();
-        let (desktop, inner) = backend(InstallChannel::Script, Some(bundle.clone()));
-        let s = status(&desktop);
-        assert!(desktop.install(&s).is_ok());
-        assert_eq!(inner.installs(), 1);
-        assert_eq!(bundle.installs.load(Ordering::SeqCst), 0);
+    fn an_install_failure_is_the_installers_words() {
+        let s = with(
+            bundle_route(),
+            FakeBundle {
+                fails: true,
+                ..FakeBundle::default()
+            },
+            FakePackage::default(),
+            true,
+        );
+        let status = s.status();
+        assert_eq!(
+            s.desktop.install(&status),
+            Err("signature refused".to_string())
+        );
+        let s = with(
+            package_route(),
+            FakeBundle::default(),
+            FakePackage {
+                fails: true,
+                ..FakePackage::default()
+            },
+            true,
+        );
+        let status = s.status();
+        assert_eq!(
+            s.desktop.install(&status),
+            Err("checksum mismatch".to_string())
+        );
     }
 
     #[test]
     fn checks_and_the_rest_pass_through() {
-        let (desktop, inner) = backend(InstallChannel::Bundle, Some(Arc::default()));
-        desktop.check(true).unwrap();
-        desktop.dismiss(NEW).unwrap();
-        assert_eq!(inner.checks(), [true]);
-        assert_eq!(inner.dismissed().as_deref(), Some(NEW));
-        assert_eq!(desktop.releases_url(), inner.releases_url());
-        assert_eq!(desktop.binary_published(), inner.binary_published());
+        let s = setup(bundle_route());
+        s.desktop.check(true).unwrap();
+        s.desktop.dismiss(NEW).unwrap();
+        assert_eq!(s.inner.checks(), [true]);
+        assert_eq!(s.inner.dismissed().as_deref(), Some(NEW));
+        assert_eq!(s.desktop.releases_url(), s.inner.releases_url());
     }
 }

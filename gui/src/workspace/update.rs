@@ -171,8 +171,8 @@ fn default_relauncher() -> Arc<dyn Relauncher> {
     }
 }
 
-/// The backend a window gets: the real one (the desktop app's, see
-/// `logic::update::DESKTOP_BINARY_PUBLISHED`), or none under `cfg(test)`.
+/// The backend a window gets: the real one, which routes the install by the
+/// status's install route, or none under `cfg(test)`.
 pub(crate) fn default_backend() -> Option<Arc<dyn UpdateBackend>> {
     #[cfg(test)]
     {
@@ -183,18 +183,18 @@ pub(crate) fn default_backend() -> Option<Arc<dyn UpdateBackend>> {
         Some(Arc::new(crate::bundle::backend::DesktopUpdates::new(
             Arc::new(rules::SystemUpdates::new(rules::Frontend::Desktop)),
             bundle_installer(),
-            crate::bundle::package::detect(),
+            crate::bundle::package::installer(),
         )))
     }
 }
 
-/// How the macOS app bundle replaces itself, when it can (see
-/// [`crate::bundle`]); no other platform has one.
+/// How the macOS app bundle replaces itself (see [`crate::bundle`]): no other
+/// platform has one. The route says whether this app's bundle can.
 #[cfg(not(test))]
 fn bundle_installer() -> Option<Arc<dyn crate::bundle::backend::BundleInstaller>> {
     #[cfg(target_os = "macos")]
     {
-        crate::bundle::system::detect()
+        Some(crate::bundle::system::installer())
     }
     #[cfg(not(target_os = "macos"))]
     {

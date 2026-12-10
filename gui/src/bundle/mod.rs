@@ -9,27 +9,18 @@
 //!   (valid Developer ID signature, same Team ID).
 //! - `swap`: mount the release image, stage and check the new app, swap it
 //!   in, and undo on failure.
-//! - `system`: the real installer over those two, for the running app.
-//! - [`backend`]: the desktop app's update backend with the bundle's install
-//!   and the desktop package's install added to the shared one.
+//! - `system`: the real installer over those two, for the bundle that the
+//!   install route names.
+//! - [`backend`]: the desktop app's update backend, which routes the install
+//!   by the install route (`kimun_notes::update::InstallRoute`).
 //! - `package`: the real desktop package installer (design/adr/0080), for a
-//!   desktop app outside a macOS bundle. It replaces the desktop app and the terminal app that
-//!   comes with it from one download.
+//!   desktop app outside a macOS bundle. It replaces the desktop app and the
+//!   terminal app that comes with it from one download.
+//!
+//! Which bundle the app lives in, and whether its folder can be written to,
+//! is the route's question: `kimun_notes::update::installed_bundle`.
 //! - [`relaunch`]: starting the app again once an update replaced it (a bundle
 //!   through `open`, a plain binary as it started).
-
-use std::ffi::OsStr;
-use std::path::{Path, PathBuf};
-
-/// The app bundle the running executable lives in: the first ancestor ending in
-/// `.app` when the path goes through `Contents/MacOS`. `None` for anything else
-/// (a raw binary).
-pub(crate) fn installed_bundle(exe: &Path) -> Option<PathBuf> {
-    exe.ancestors()
-        .find(|dir| dir.extension() == Some(OsStr::new("app")))
-        .filter(|app| exe.starts_with(app.join("Contents").join("MacOS")))
-        .map(Path::to_path_buf)
-}
 
 #[cfg(any(target_os = "macos", test))]
 pub(crate) mod signature;
@@ -44,27 +35,3 @@ pub(crate) mod relaunch;
 
 #[cfg(any(target_os = "macos", test))]
 pub(crate) mod system;
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_bundle_is_found_from_the_executable_path() {
-        assert_eq!(
-            installed_bundle(Path::new(
-                "/Users/me/Applications/Kimun.app/Contents/MacOS/kimun-gui"
-            )),
-            Some(PathBuf::from("/Users/me/Applications/Kimun.app"))
-        );
-        assert_eq!(
-            installed_bundle(Path::new("/Users/me/.local/bin/kimun-gui")),
-            None
-        );
-        // `.app` in a parent folder name is not the bundle for a raw binary.
-        assert_eq!(
-            installed_bundle(Path::new("/Users/me/x.app/bin/kimun-gui")),
-            None
-        );
-    }
-}
