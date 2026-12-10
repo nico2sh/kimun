@@ -19,6 +19,7 @@
 //! terminal app is on the `desktop` channel and never updates itself.
 
 mod apply;
+mod assets;
 mod channel;
 mod github;
 mod manifest;
@@ -57,6 +58,12 @@ pub use terminal_app_state::{TerminalAppState, VersionPair};
 /// adjust those.
 fn provider() -> impl ReleaseProvider {
     manifest::ManifestProvider
+}
+
+/// The single switch point for where release files come from: the release's
+/// fixed GitHub address. [`provider()`] is the one for the release lookup.
+pub(crate) fn assets() -> assets::GitHubAssets {
+    assets::GitHubAssets
 }
 
 /// Human-facing releases page for the active provider (shown when self-update

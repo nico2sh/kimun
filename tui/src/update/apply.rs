@@ -9,17 +9,14 @@
 
 use std::io::Read;
 
-use sha2::{Digest, Sha256};
-
 use std::path::{Path, PathBuf};
 
 use super::UpdateError;
+use super::assets::{CHECKSUMS_ASSET, MAX_DOWNLOAD_BYTES, checksum_for, hex_sha256};
 use super::channel::{InstallChannel, MarkerInfo, read_marker};
 use super::package::Package;
 use super::platform::{self, Product};
 use super::provider::{Asset, LatestRelease};
-
-pub(super) const CHECKSUMS_ASSET: &str = "checksums-sha256.txt";
 
 /// Download the raw binary for `latest`, verify it against
 /// `checksums-sha256.txt`, and replace the currently running executable.
@@ -149,11 +146,6 @@ fn expected_digest(
         .ok_or_else(|| UpdateError::NoChecksum(binary_asset.name.clone()))
 }
 
-/// Upper bound on any single download, guarding against an unbounded read from
-/// a rogue redirect or misconfigured asset. A truncated body simply fails the
-/// later checksum comparison and is rejected.
-pub(super) const MAX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
-
 pub(super) fn download_bytes(url: &str) -> Result<Vec<u8>, UpdateError> {
     let mut buf = Vec::new();
     super::http_get(url)?
@@ -163,45 +155,9 @@ pub(super) fn download_bytes(url: &str) -> Result<Vec<u8>, UpdateError> {
     Ok(buf)
 }
 
-/// Look up the digest for `asset_name` in a `sha256sum`-format file
-/// (`<hex>  <filename>` per line).
-pub(super) fn checksum_for(checksums: &str, asset_name: &str) -> Option<String> {
-    checksums.lines().find_map(|line| {
-        let (digest, name) = line.split_once(char::is_whitespace)?;
-        (name.trim() == asset_name).then(|| digest.trim().to_string())
-    })
-}
-
-pub(super) fn hex_sha256(bytes: &[u8]) -> String {
-    let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write;
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    const HASH: &str = "ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12ab12";
-
-    fn asset(name: &str, sha256: Option<&str>) -> Asset {
-        Asset {
-            name: name.to_string(),
-            url: format!("https://dl.example/{name}"),
-            sha256: sha256.map(str::to_string),
-        }
-    }
-
-    fn release(assets: Vec<Asset>) -> LatestRelease {
-        LatestRelease {
-            version: "1.2.3".to_string(),
-            assets,
-        }
-    }
 
     // ---- The desktop package (`package_entries`) ----------------------------
 
@@ -300,41 +256,5 @@ mod tests {
             package_entries(&package(false), &gui, Some(&desktop)),
             only_desktop(&gui)
         );
-    }
-
-    #[test]
-    fn a_digest_the_provider_knows_is_used_without_any_download() {
-        let bin = asset("kimun-1.2.3-linux-x64", Some(HASH));
-        let latest = release(vec![bin.clone()]);
-        let got = expected_digest(&latest, &bin, |_| panic!("nothing should be downloaded"));
-        assert_eq!(got.unwrap(), HASH);
-    }
-
-    #[test]
-    fn without_one_it_reads_the_checksums_file() {
-        let bin = asset("kimun-1.2.3-linux-x64", None);
-        let sums = asset(CHECKSUMS_ASSET, None);
-        let latest = release(vec![bin.clone(), sums]);
-        let got = expected_digest(&latest, &bin, |url| {
-            assert_eq!(url, "https://dl.example/checksums-sha256.txt");
-            Ok(format!("{HASH}  kimun-1.2.3-linux-x64\nffff  other\n").into_bytes())
-        });
-        assert_eq!(got.unwrap(), HASH);
-    }
-
-    #[test]
-    fn no_known_digest_and_no_checksums_file_is_a_missing_asset() {
-        let bin = asset("kimun-1.2.3-linux-x64", None);
-        let latest = release(vec![bin.clone()]);
-        let got = expected_digest(&latest, &bin, |_| panic!("no checksums asset to download"));
-        assert!(matches!(got, Err(UpdateError::MissingAsset(n)) if n == CHECKSUMS_ASSET));
-    }
-
-    #[test]
-    fn a_checksums_file_without_the_binary_is_no_checksum() {
-        let bin = asset("kimun-1.2.3-linux-x64", None);
-        let latest = release(vec![bin.clone(), asset(CHECKSUMS_ASSET, None)]);
-        let got = expected_digest(&latest, &bin, |_| Ok(b"ffff  something-else\n".to_vec()));
-        assert!(matches!(got, Err(UpdateError::NoChecksum(n)) if n == "kimun-1.2.3-linux-x64"));
     }
 }

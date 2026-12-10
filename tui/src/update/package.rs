@@ -13,8 +13,7 @@ use std::io::Read;
 use std::path::{Component, Path};
 
 use super::UpdateError;
-use super::apply::{CHECKSUMS_ASSET, MAX_DOWNLOAD_BYTES, checksum_for, download_bytes, hex_sha256};
-use super::github::download_url;
+use super::assets::{MAX_DOWNLOAD_BYTES, verified_asset};
 use super::platform::{self, Product};
 
 /// The two binaries of a desktop package.
@@ -38,16 +37,7 @@ pub(crate) fn download_package(version: &str) -> Result<Package, UpdateError> {
         return Err(UpdateError::NoRelease);
     }
     let name = platform::package_asset_name(version).ok_or(UpdateError::UnsupportedPlatform)?;
-    // The digest first: the (larger) package is only fetched when the
-    // release lists one for it.
-    let checksums = download_bytes(&download_url(version, CHECKSUMS_ASSET))?;
-    let expected = checksum_for(&String::from_utf8_lossy(&checksums), &name)
-        .ok_or_else(|| UpdateError::NoChecksum(name.clone()))?;
-    let bytes = download_bytes(&download_url(version, &name))?;
-    let actual = hex_sha256(&bytes);
-    if !actual.eq_ignore_ascii_case(&expected) {
-        return Err(UpdateError::ChecksumMismatch { expected, actual });
-    }
+    let bytes = verified_asset(&super::assets(), version, &name)?;
     read_package(&bytes)
 }
 
