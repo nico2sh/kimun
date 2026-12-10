@@ -14,6 +14,11 @@
 //! The desktop app's dismissal of a terminal app mismatch lives apart, in
 //! `terminal_app_state.toml` (see [`TerminalAppState`] for why).
 //!
+//! Two seams split the work. `provider()` finds the newest release (the
+//! lookup). `assets()` is where the files of a release come from: every
+//! installer gets checked bytes of release `V`, the version the user saw,
+//! from `assets::verified_asset`.
+//!
 //! The desktop app also installs the terminal app that comes with it, or
 //! takes an existing one over ([`install_owned`], design/adr/0080). That
 //! terminal app is on the `desktop` channel and never updates itself.
@@ -44,15 +49,16 @@ pub use state::UpdateState;
 pub use terminal_app::{TerminalApp, detect_terminal_app};
 pub use terminal_app_state::{TerminalAppState, VersionPair};
 
-/// The active release backend. **Single switch point** for *where* releases are
-/// fetched from: implement [`ReleaseProvider`] elsewhere and return it here.
+/// The active release backend. **Single switch point** for the release lookup
+/// (which version is the newest): implement [`ReleaseProvider`] elsewhere and
+/// return it here. The files of a release come from [`assets()`] instead.
 ///
 /// Today: the static release manifest (`latest.json` on the docs site), and the GitHub
 /// releases API whenever the manifest cannot be used.
 ///
 /// Scope: the trait covers release discovery and the human releases URL only.
 /// Asset *naming* — the raw-binary filename ([`platform::binary_asset_name`])
-/// and the `checksums-sha256.txt` name in [`apply()`] — is a property of this
+/// and the `checksums-sha256.txt` name in `assets` — is a property of this
 /// project's CI (`build.yml`), constant across providers, and is intentionally
 /// not part of the trait. A provider for a different repo layout would also
 /// adjust those.

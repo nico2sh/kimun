@@ -2,9 +2,9 @@
 //! and the terminal app of the same version (design/adr/0080).
 //!
 //! One download gives both binaries, so an update can never leave the two
-//! apps at different versions. The package is fetched from the release's
-//! fixed download address, checked against its `checksums-sha256.txt`, and
-//! read in memory: a `.tar.gz` on Linux and macOS, a `.zip` on Windows. No
+//! apps at different versions. The package comes from
+//! `super::assets::verified_asset` (the release's files, checked against its
+//! `checksums-sha256.txt`) and is read in memory: a `.tar.gz` on Linux and macOS, a `.zip` on Windows. No
 //! program is started and nothing is unpacked to disk.
 //!
 //! Blocking (ureq): call it on the blocking pool.

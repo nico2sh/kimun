@@ -1,5 +1,7 @@
-//! The real bundle installer (ADR-0056): installs the newest release over the
-//! bundle that the install route names.
+//! The real bundle installer (ADR-0056): installs the version that the user
+//! saw over the bundle that the install route names. The image comes from
+//! `kimun_notes::update::download_asset`, checked against that release's
+//! checksums file.
 //!
 //! Compiled under `cfg(test)` on every platform so its glue is type-checked
 //! off macOS; only macOS builds call it ([`installer`]).

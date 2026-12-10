@@ -812,6 +812,10 @@ _Avoid_: install method (interchangeable, but pick one — the glossary term is 
 How one kimün binary updates, worked out from its product, its install channel, its path and the operating system. Six routes: replace the binary, install the desktop package, swap the macOS bundle, use the package manager, update with the desktop app, or download from the releases page. A desktop app whose route is the package or the bundle can own a terminal app. The route lives in `tui/src/update/route.rs`, and every update offer and the terminal app row read it.
 _Avoid_: update method, update path (the glossary term is _route_)
 
+**Release assets**:
+The files of one release version, such as the raw binaries, the desktop packages, the macOS image and `checksums-sha256.txt`. Every installer gets them from one module (`tui/src/update/assets.rs`). It fetches a file through an **asset source** (GitHub, or a folder in tests) and returns it only when it matches the line in that release's checksums file. An installer always asks for the version that the user saw, never for "the newest".
+_Avoid_: download, artifact (for the files of a release)
+
 **Owned terminal app**:
 A terminal app that the desktop app installed from its own release package, or took over from a `script` or `direct` install. The desktop app updates it in the same step as itself, so both always have the same version. Its install channel is **desktop**: it never updates itself, and `kimun update` tells the user to update the desktop app. In text for end users it is "the terminal app that comes with the desktop app".
 _Avoid_: bundled terminal app (collides with the **bundle** channel), managed CLI

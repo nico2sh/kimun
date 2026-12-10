@@ -22,11 +22,11 @@ use std::sync::Arc;
 use kimun_notes::logic::update::UpdateBackend;
 use kimun_notes::update::{InstallRoute, UpdateStatus};
 
-/// Replaces an installed `Kimun.app` with the newest release's.
+/// Replaces an installed `Kimun.app` with the one of a given release.
 pub(crate) trait BundleInstaller: Send + Sync {
     /// Download, check and swap in, at `app`, the app of release `version`
-    /// (the one the user confirmed): the version installed. Refuses when the
-    /// newest release is no longer that one.
+    /// (the one the user confirmed): the version installed. A newer release
+    /// that came out since the check does not change it.
     fn install(&self, app: &Path, version: &str) -> Result<String, String>;
 }
 

@@ -1,5 +1,6 @@
-//! Self-update: download the raw binary, verify its checksum, and swap the
-//! running executable in place. Blocking (ureq) — call on `spawn_blocking`.
+//! Self-update: download the raw binary of release `V` through
+//! `super::assets::verified_asset` (checked against that release's
+//! `checksums-sha256.txt`), and swap the running executable in place. Blocking (ureq) — call on `spawn_blocking`.
 //! The release ships a raw, uncompressed binary asset precisely so this step
 //! never has to decompress anything.
 //!
