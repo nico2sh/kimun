@@ -158,6 +158,17 @@ pub enum EditorEvent {
     /// line and `line` its text, which the owner checks against the note
     /// before it writes. The press places no caret and starts no selection.
     TaskToggle { row: usize, line: String },
+    /// A view that never takes the keyboard (the **footnote peek**'s body)
+    /// got a selection after it had none, by a press, a drag or a release.
+    /// Its owner clears the selection of the view below, so only one shows.
+    /// Not sent again while the selection only grows.
+    SelectionShown,
+    /// The copy chord in a read-only editor with a selection: the owner
+    /// puts `text` on the clipboard, through the logic clipboard as the
+    /// editing editor does ([`Workspace::copy_to_clipboard`]).
+    ///
+    /// [`Workspace::copy_to_clipboard`]: crate::workspace::Workspace::copy_to_clipboard
+    Copy { text: String },
     /// A right-press with no selection on a **follow target** (a link, a
     /// label), in an editor that edits or a read-only one: open the Link
     /// menu for `target` at `at`, the pointer in window coordinates. It
@@ -222,6 +233,9 @@ pub struct EditorView {
     /// **footnote peek**, which leaves the keyboard to the editor below it
     /// ([`Self::new_peek_body`]).
     takes_focus: bool,
+    /// Whether the last pointer action left a selection in a view that never
+    /// takes the keyboard ([`EditorEvent::SelectionShown`]).
+    selection_shown: bool,
     /// The columns the last measure laid the text out at. Prepaint of a
     /// text-sized editor draws at these columns.
     pub(crate) measured_cols: Option<u16>,
@@ -490,6 +504,7 @@ impl EditorView {
             measured_width: None,
             measured_stamp: None,
             takes_focus: true,
+            selection_shown: false,
             _focus_out: None,
             painted: None,
             fonts: None,

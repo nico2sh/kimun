@@ -1,9 +1,10 @@
 //! Two duties of read-only text outside the pointer: its selection goes
-//! when the keyboard leaves it, and its copy chord copies the selection.
+//! when the keyboard leaves it, and its copy chord gives the selected text
+//! to the owner, which copies it.
 //! Its presses, drags and releases go through the press classifier
 //! ([`mod@super::press`]).
 
-use gpui_kit::{ClipboardItem, Context, Window};
+use gpui_kit::{Context, Window};
 
 use super::EditorView;
 
@@ -13,25 +14,27 @@ impl EditorView {
     /// left drawn elsewhere could not be copied. The caret stays where the
     /// selection ended and the text is untouched. Nothing while a drag is
     /// still selecting (its release checks again), nor in an editor that
-    /// edits.
+    /// edits. Nothing in a view that never takes the keyboard (the footnote
+    /// peek's body): it could never have it, and its owner copies for it.
     pub(super) fn drop_unreachable_selection(&mut self, window: &Window, cx: &mut Context<Self>) {
         if !self.read_only
+            || !self.takes_focus
             || self.press.dragging()
             || self.focus_handle.contains_focused(window, cx)
-            || self.editor.selection().is_none()
         {
             return;
         }
-        self.editor.buffer_mut().cancel_selection();
-        self.editor.sync_highlight();
-        cx.notify();
+        if self.editor.clear_selection() {
+            cx.notify();
+        }
     }
 
-    /// Put the selected text on the clipboard (a read-only surface's copy
-    /// chord). Nothing when nothing is selected.
-    pub(super) fn copy_selection(&self, cx: &mut Context<Self>) {
-        if let Some(text) = self.editor.buffer().selection_text() {
-            cx.write_to_clipboard(ClipboardItem::new_string(text));
+    /// The selected text that the copy chord copies. `None` when nothing
+    /// or an empty range is selected: the chord then copies nothing.
+    pub(crate) fn selected_text(&self) -> Option<String> {
+        if !self.editor.has_selection() {
+            return None;
         }
+        self.editor.buffer().selection_text()
     }
 }

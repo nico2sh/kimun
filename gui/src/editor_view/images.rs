@@ -335,17 +335,10 @@ impl EditorView {
         self.entry_menu.clone().filter(|_| self.menu_free())
     }
 
-    /// Whether the editor holds a selection that is not empty.
-    pub(super) fn has_selection(&self) -> bool {
-        self.editor
-            .selection()
-            .is_some_and(|(start, end)| start != end)
-    }
-
     /// Whether a right press on an image opens its menu now: nothing
     /// selected, the find bar shut, and an editor that edits.
     pub(super) fn menu_free(&self) -> bool {
-        let unselected = !self.has_selection();
+        let unselected = !self.editor.has_selection();
         !self.read_only && unselected && self.editor.find_bar().is_none()
     }
 

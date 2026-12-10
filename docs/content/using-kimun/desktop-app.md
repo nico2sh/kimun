@@ -123,6 +123,7 @@ While the peek is open, these keys work:
 
 - `Ctrl+Enter` (`Cmd+Enter` on macOS) moves the cursor to the definition. A click on Go to definition in the peek does the same.
 - `Page Up` and `Page Down` scroll a long definition. The mouse wheel over the peek also scrolls it.
+- `Ctrl+C` (`Cmd+C` on macOS) copies the text you selected in the peek. The peek stays open. Drag, double-click, or triple-click in the peek to select text. If nothing is selected in the peek, the key closes the peek and copies in the editor.
 - `Esc` closes the peek.
 
 Any other key closes the peek and then acts in the editor. A click outside the peek, a cursor move, or a scroll of the note outside the peek also closes it. Click a link in the peek to follow it.

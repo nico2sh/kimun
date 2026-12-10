@@ -28,7 +28,7 @@ use std::rc::Rc;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::ThemeStyled as _;
 use gpui_kit::{
-    Anchor, AnyElement, AppContext as _, Bounds, ClickEvent, Context, DispatchPhase, Entity,
+    Anchor, AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, DispatchPhase, Entity,
     EventEmitter, InteractiveElement as _, IntoElement, KeyDownEvent, MouseDownEvent,
     ParentElement as _, Pixels, Point, Render, Role, ScrollEvent, ScrollHandle, Size,
     StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window, anchored,
@@ -74,6 +74,8 @@ pub(crate) enum FootnotePeekEvent {
     GoToDefinition,
     /// A click on a link or a label in the definition.
     Follow(FollowTarget),
+    /// A selection appeared in the definition. The peek stays open.
+    Selected,
 }
 
 /// The peek's view: the definition in a read-only editor that never takes
@@ -106,10 +108,12 @@ impl FootnotePeekView {
             PeekContent::Missing { .. } => None,
         };
         let events = body.as_ref().map(|body| {
-            cx.subscribe(body, |_, _, event: &EditorEvent, cx| {
-                if let EditorEvent::ReadOnlyFollow { target } = event {
-                    cx.emit(FootnotePeekEvent::Follow(target.clone()));
+            cx.subscribe(body, |_, _, event: &EditorEvent, cx| match event {
+                EditorEvent::ReadOnlyFollow { target } => {
+                    cx.emit(FootnotePeekEvent::Follow(target.clone()))
                 }
+                EditorEvent::SelectionShown => cx.emit(FootnotePeekEvent::Selected),
+                _ => {}
             })
         });
         Self {
@@ -131,6 +135,12 @@ impl FootnotePeekView {
     #[cfg(test)]
     pub(crate) fn body(&self) -> Option<&Entity<EditorView>> {
         self.body.as_ref()
+    }
+
+    /// The definition's selected text, for the copy chord. `None` when
+    /// nothing is selected there.
+    pub(crate) fn selected_text(&self, cx: &App) -> Option<String> {
+        self.body.as_ref()?.read(cx).selected_text()
     }
 
     /// How far the definition is scrolled down, in pixels.
@@ -450,6 +460,20 @@ impl Workspace {
         let Some(open) = self.footnote_peek.as_ref().filter(|open| open.view == view) else {
             return;
         };
+        // A selection in the peek: the one below goes, so only one shows.
+        // The peek stays open, so the press closed nothing, and the next
+        // press is not swallowed.
+        if *event == FootnotePeekEvent::Selected {
+            let facet = matches!(open.rules.origin(), PeekOrigin::Facet { .. });
+            if let Some(state) = self.state(open.group) {
+                match (&state.facet, facet) {
+                    (Some(view), true) => view.update(cx, |view, cx| view.clear_selections(cx)),
+                    (_, false) => state.editor.update(cx, |view, cx| view.clear_selection(cx)),
+                    (None, true) => {}
+                }
+            }
+            return;
+        }
         // A press in the peek acted and closes it. The press that follows
         // at the same spot (the second half of a double-click) must not
         // reach the text that the peek covered.
@@ -458,6 +482,8 @@ impl Workspace {
             FootnotePeekEvent::GoToDefinition => {
                 self.footnote_peek_jump(cx);
             }
+            // Handled above, before the press guard.
+            FootnotePeekEvent::Selected => {}
             FootnotePeekEvent::Follow(target) => {
                 let note = open.note.clone();
                 let group = open.group;
@@ -545,6 +571,15 @@ impl Workspace {
         let Some(key) = input::key_down_input(event) else {
             return;
         };
+        // The copy chord copies the peek's selection, and the peek stays.
+        // With none there, it closes the peek and copies below, as any key.
+        if key == KeyInput::new(Key::Char('c'), keymap::primary(cx))
+            && let Some(text) = open.view.read(cx).selected_text(cx)
+        {
+            self.copy_to_clipboard(text, cx);
+            cx.stop_propagation();
+            return;
+        }
         let peek_key = if key == KeyInput::plain(Key::Esc) {
             PeekKey::Esc
         } else if key == KeyInput::plain(Key::PageUp) {

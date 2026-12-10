@@ -158,6 +158,8 @@ pub enum FacetEvent {
     /// A click on a **footnote** marker in a piece: the host opens the
     /// **footnote peek** it describes.
     FootnotePeek(FacetPeek),
+    /// The copy chord in a piece with a selection: the host copies `text`.
+    Copy { text: String },
     /// A click on a link or tag in a piece of `from`, the note a relative
     /// link resolves against.
     Follow {

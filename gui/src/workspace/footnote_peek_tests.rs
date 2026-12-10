@@ -749,3 +749,282 @@ fn a_window_resize_closes_the_peek(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(!peek_open(&s, cx));
 }
+
+// ── selection in the peek (spec decisions 34 to 40) ──
+
+/// The open peek's body, the definition's read-only editor.
+fn peek_body(s: &Started, cx: &TestAppContext) -> Entity<EditorView> {
+    cx.read(|cx| {
+        let open = s.workspace.read(cx).footnote_peek.as_ref().expect("open");
+        open.view.read(cx).body().expect("a definition").clone()
+    })
+}
+
+/// The selected text of the open peek's body.
+fn peek_selection(s: &Started, cx: &TestAppContext) -> Option<String> {
+    let body = peek_body(s, cx);
+    cx.read(|cx| body.read(cx).editor.buffer().selection_text())
+}
+
+/// The first cell of `needle` in the open peek's body.
+fn peek_cell(s: &Started, needle: &str, cx: &mut TestAppContext) -> Point<Pixels> {
+    let body = peek_body(s, cx);
+    cell_in(s, &body, needle, cx).expect("painted in the peek")
+}
+
+/// A left drag from `from` to `to`, released at `to`.
+fn drag(s: &Started, from: Point<Pixels>, to: Point<Pixels>, cx: &mut TestAppContext) {
+    cx.update_window(s.handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.pointer_down(from, MouseButton::Left, cx);
+        window.pointer_move(to, Some(MouseButton::Left), cx);
+        window.pointer_up(to, MouseButton::Left, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+/// A peek open on `A`'s marker, the definition "Steve [[beta]] here".
+fn open_woz_peek(cx: &mut TestAppContext) -> (Runtime, TestVault, Started) {
+    let rt = runtime();
+    let (v, s) = {
+        let _guard = rt.enter();
+        start(cx, &rt, &[("a.md", A), ("beta.md", BETA)], "a.md")
+    };
+    modifier_click_on(&s, "¹", cx);
+    assert!(peek_open(&s, cx));
+    (rt, v, s)
+}
+
+#[gpui_kit::test]
+fn a_drag_in_the_peek_keeps_its_selection(cx: &mut TestAppContext) {
+    let (rt, _v, s) = open_woz_peek(cx);
+    let _guard = rt.enter();
+    let from = peek_cell(&s, "Steve", cx);
+    let to = peek_cell(&s, "here", cx);
+    drag(&s, from, to, cx);
+    assert!(peek_open(&s, cx));
+    assert_eq!(peek_selection(&s, cx).as_deref(), Some("Steve [[beta]] "));
+}
+
+#[gpui_kit::test]
+fn a_drag_that_ends_outside_the_peek_keeps_its_selection(cx: &mut TestAppContext) {
+    let (rt, _v, s) = open_woz_peek(cx);
+    let _guard = rt.enter();
+    let from = peek_cell(&s, "Steve", cx);
+    // Below the peek, in the column of "here": below the last row, the drag
+    // takes that column of the last row.
+    let here = peek_cell(&s, "here", cx);
+    let peek = bounds_of(&s, FOOTNOTE_PEEK_ID, cx);
+    let below = point(here.x, peek.origin.y + peek.size.height + px(20.));
+    drag(&s, from, below, cx);
+    assert!(peek_open(&s, cx));
+    assert_eq!(peek_selection(&s, cx).as_deref(), Some("Steve [[beta]] "));
+}
+
+#[gpui_kit::test]
+fn a_double_click_in_the_peek_selects_a_word_and_keeps_it_open(cx: &mut TestAppContext) {
+    let (rt, _v, s) = open_woz_peek(cx);
+    let _guard = rt.enter();
+    let at = caret(&s, cx);
+    let word = peek_cell(&s, "Steve", cx);
+    press_counted(&s, word, 1, cx);
+    press_counted(&s, word, 2, cx);
+    assert!(peek_open(&s, cx));
+    assert_eq!(peek_selection(&s, cx).as_deref(), Some("Steve"));
+    assert_eq!(caret(&s, cx), at, "the editor below did not move");
+}
+
+#[gpui_kit::test]
+fn a_triple_click_in_the_peek_selects_the_line(cx: &mut TestAppContext) {
+    let (rt, _v, s) = open_woz_peek(cx);
+    let _guard = rt.enter();
+    let word = peek_cell(&s, "Steve", cx);
+    for count in 1..=3 {
+        press_counted(&s, word, count, cx);
+    }
+    assert!(peek_open(&s, cx));
+    assert_eq!(
+        peek_selection(&s, cx).as_deref(),
+        Some("Steve [[beta]] here")
+    );
+}
+
+/// [`start`] with a vim editor.
+fn start_vim(cx: &mut TestAppContext, rt: &Runtime, note: &str) -> (TestVault, Started) {
+    let notes = [("a.md", note), ("beta.md", BETA)];
+    let v = rt.block_on(test_vault(&notes, &[]));
+    let s = open_started_with(
+        cx,
+        vault_start(&v, FirstNote::Note(path("a.md"))),
+        v.settings.clone(),
+        true,
+    );
+    drive(rt, cx, |cx| s.text(cx) == note && !s.indexing(cx));
+    (v, s)
+}
+
+/// The active editor's selection.
+fn editor_selection(s: &Started, cx: &TestAppContext) -> Option<((usize, usize), (usize, usize))> {
+    let editor = active_editor(s, cx);
+    cx.read(|cx| editor.read(cx).editor.selection())
+}
+
+fn mode_label(s: &Started, cx: &TestAppContext) -> Option<String> {
+    let editor = active_editor(s, cx);
+    cx.read(|cx| editor.read(cx).editor.mode_label())
+}
+
+/// With the caret on the marker, the follow chord opens the peek and keeps
+/// the editor's selection (a click would drop it).
+fn open_peek_by_key(s: &Started, cx: &mut TestAppContext) {
+    press(s, "ctrl-enter", cx);
+    assert!(peek_open(s, cx), "the follow chord opens the peek");
+}
+
+/// A double-click on "Steve" in the peek body.
+fn double_click_in_peek(s: &Started, cx: &mut TestAppContext) {
+    let word = peek_cell(s, "Steve", cx);
+    press_counted(s, word, 1, cx);
+    press_counted(s, word, 2, cx);
+}
+
+#[gpui_kit::test]
+fn a_selection_in_the_peek_clears_the_editor_selection(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = start(cx, &rt, &[("a.md", A), ("beta.md", BETA)], "a.md");
+    let marker = cell_of(&s, "¹", cx);
+    click(&s, marker, cx);
+    press(&s, "shift-right", cx);
+    open_peek_by_key(&s, cx);
+    assert!(editor_selection(&s, cx).is_some(), "selected below");
+    let from = peek_cell(&s, "Steve", cx);
+    let to = peek_cell(&s, "here", cx);
+    drag(&s, from, to, cx);
+    assert_eq!(editor_selection(&s, cx), None);
+    assert_eq!(peek_selection(&s, cx).as_deref(), Some("Steve [[beta]] "));
+    assert!(peek_open(&s, cx));
+}
+
+#[gpui_kit::test]
+fn a_selection_in_the_peek_ends_vim_visual(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = start_vim(cx, &rt, A);
+    let marker = cell_of(&s, "¹", cx);
+    click(&s, marker, cx);
+    press(&s, "v", cx);
+    press(&s, "l", cx);
+    assert_eq!(mode_label(&s, cx).as_deref(), Some("VISUAL"));
+    open_peek_by_key(&s, cx);
+    double_click_in_peek(&s, cx);
+    assert_eq!(peek_selection(&s, cx).as_deref(), Some("Steve"));
+    assert_eq!(mode_label(&s, cx).as_deref(), Some("NORMAL"));
+    assert_eq!(editor_selection(&s, cx), None);
+}
+
+#[gpui_kit::test]
+fn a_selection_in_the_peek_keeps_vim_insert(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = start_vim(cx, &rt, A);
+    let marker = cell_of(&s, "¹", cx);
+    click(&s, marker, cx);
+    press(&s, "i", cx);
+    press(&s, "shift-right", cx);
+    assert_eq!(mode_label(&s, cx).as_deref(), Some("INSERT"));
+    open_peek_by_key(&s, cx);
+    assert!(editor_selection(&s, cx).is_some(), "selected below");
+    let from = peek_cell(&s, "Steve", cx);
+    let to = peek_cell(&s, "here", cx);
+    drag(&s, from, to, cx);
+    assert_eq!(editor_selection(&s, cx), None);
+    assert_eq!(mode_label(&s, cx).as_deref(), Some("INSERT"));
+}
+
+#[gpui_kit::test]
+fn a_selection_in_the_peek_does_not_swallow_the_next_press(cx: &mut TestAppContext) {
+    let (rt, _v, s) = open_woz_peek(cx);
+    let _guard = rt.enter();
+    double_click_in_peek(&s, cx);
+    assert!(peek_open(&s, cx));
+    let more = cell_of(&s, "more", cx);
+    click(&s, more, cx);
+    assert!(!peek_open(&s, cx));
+    assert_eq!(caret(&s, cx), (0, 15), "the press placed the caret");
+}
+
+#[gpui_kit::test]
+fn the_copy_chord_copies_the_peek_selection_and_keeps_it_open(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let writes = kimun_notes::logic::clipboard::capture_clipboard_writes();
+    let (_v, s) = start(cx, &rt, &[("a.md", A), ("beta.md", BETA)], "a.md");
+    // A selection in the editor before the peek opens.
+    let marker = cell_of(&s, "¹", cx);
+    click(&s, marker, cx);
+    press(&s, "shift-right", cx);
+    open_peek_by_key(&s, cx);
+    double_click_in_peek(&s, cx);
+    press(&s, "ctrl-c", cx);
+    assert_eq!(writes.texts(), vec!["Steve".to_string()]);
+    assert_eq!(s.flash(cx).as_deref(), Some("copied"), "the copy says so");
+    assert!(peek_open(&s, cx), "the copy keeps the peek");
+    assert_eq!(peek_selection(&s, cx).as_deref(), Some("Steve"));
+    assert_eq!(s.text(cx), A, "the editor text is unchanged");
+}
+
+#[gpui_kit::test]
+fn the_copy_chord_with_no_peek_selection_closes_the_peek(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let writes = kimun_notes::logic::clipboard::capture_clipboard_writes();
+    let (_v, s) = start(cx, &rt, &[("a.md", A), ("beta.md", BETA)], "a.md");
+    // A selection in the editor below: the first char of the marker.
+    let marker = cell_of(&s, "¹", cx);
+    click(&s, marker, cx);
+    press(&s, "shift-right", cx);
+    open_peek_by_key(&s, cx);
+    assert_eq!(peek_selection(&s, cx), None);
+    press(&s, "ctrl-c", cx);
+    assert!(!peek_open(&s, cx));
+    assert_eq!(writes.texts(), vec!["[".to_string()], "the editor copied");
+}
+
+#[gpui_kit::test]
+fn cut_and_select_all_close_the_peek_with_a_selection(cx: &mut TestAppContext) {
+    let (rt, _v, s) = open_woz_peek(cx);
+    let _guard = rt.enter();
+    double_click_in_peek(&s, cx);
+    press(&s, "ctrl-x", cx);
+    assert!(!peek_open(&s, cx), "cut closes it");
+    assert_eq!(s.text(cx), A, "nothing was cut below");
+    // A press on another cell ends the click run of the first follow.
+    let more = cell_of(&s, "more", cx);
+    click(&s, more, cx);
+    modifier_click_on(&s, "¹", cx);
+    assert!(peek_open(&s, cx));
+    double_click_in_peek(&s, cx);
+    press(&s, "ctrl-a", cx);
+    assert!(!peek_open(&s, cx), "select all closes it");
+}
+
+#[gpui_kit::test]
+fn typing_with_a_peek_selection_closes_it_and_types_below(cx: &mut TestAppContext) {
+    let (rt, _v, s) = open_woz_peek(cx);
+    let _guard = rt.enter();
+    double_click_in_peek(&s, cx);
+    let (row, col) = caret(&s, cx);
+    assert_eq!(row, 0);
+    cx.update_window(s.handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.input("x", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(!peek_open(&s, cx));
+    let mut want: Vec<char> = A.chars().collect();
+    want.insert(col, 'x');
+    assert_eq!(s.text(cx), want.into_iter().collect::<String>());
+}

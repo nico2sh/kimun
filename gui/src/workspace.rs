@@ -1024,7 +1024,10 @@ impl Workspace {
                 }
             }
             // Only a read-only editor emits this; the note editors are not.
-            EditorEvent::ReadOnlyFollow { .. } | EditorEvent::TaskToggle { .. } => {}
+            EditorEvent::ReadOnlyFollow { .. }
+            | EditorEvent::TaskToggle { .. }
+            | EditorEvent::SelectionShown => {}
+            EditorEvent::Copy { text } => self.copy_to_clipboard(text.clone(), cx),
             // Right-click on a link or a label: the Link menu at the
             // pointer, for the group whose editor it is.
             EditorEvent::LinkMenu { at, target } => {
@@ -1444,6 +1447,18 @@ impl Workspace {
             self.flash(route::NO_WORKSPACE, cx);
         }
         vault
+    }
+
+    /// Put `text` on the clipboard through the logic clipboard, the route
+    /// the editing editor's copy and paste take, and flash its outcome. A
+    /// GPUI write would make this process the clipboard's owner on Wayland,
+    /// and the editor's next paste would then wait on itself.
+    pub(crate) fn copy_to_clipboard(&mut self, text: String, cx: &mut Context<Self>) {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        kimun_notes::logic::clipboard::yank(text, "copied", &tx);
+        if let Ok(AppMessage::FlashMessage(notice)) = rx.try_recv() {
+            self.flash(notice, cx);
+        }
     }
 
     /// Show the notice `text` as an info toast in the window's bottom-right

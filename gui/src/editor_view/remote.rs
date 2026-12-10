@@ -85,7 +85,7 @@ impl EditorView {
             ));
         }
         // A right press with a selection copies it, as on any line.
-        let unselected = !self.has_selection();
+        let unselected = !self.editor.has_selection();
         unselected.then_some(PlaceholderPress::Swallow)
     }
 

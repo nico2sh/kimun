@@ -214,6 +214,27 @@ impl Editor {
         self.selection
     }
 
+    /// Whether a selection shows that is not empty. An empty range (a
+    /// press with no drag) is no selection: a right press there opens the
+    /// note menu, and there is nothing to copy.
+    pub fn has_selection(&self) -> bool {
+        self.selection.is_some_and(|(start, end)| start != end)
+    }
+
+    /// Drop the selection, as a left press does: vim's Visual modes end in
+    /// Normal, Insert stays Insert, and the caret stays where it is.
+    /// Nothing, and `false`, when no selection shows. An empty one still
+    /// goes, so a Visual over an empty row ends too. `true` when it dropped
+    /// one: the host repaints.
+    pub fn clear_selection(&mut self) -> bool {
+        if self.selection.is_none() {
+            return false;
+        }
+        self.buf.ta.cancel_selection();
+        self.settle_pointer(true);
+        true
+    }
+
     /// Paint `selection` as the selection — for a host layer that moved the
     /// cursor onto something it wants shown (a search match), or cleared it.
     pub fn set_selection(&mut self, selection: Option<((usize, usize), (usize, usize))>) {
@@ -3888,6 +3909,41 @@ mod tests {
             ed.buffer().selection_text().as_deref(),
             Some("| Ana | ed |\n")
         );
+    }
+
+    #[test]
+    fn clear_selection_ends_vim_visual_and_the_highlight() {
+        let mut ed = click_editor(true, "see #idea now");
+        press_n(&mut ed, 6, 0, 2);
+        assert_eq!(ed.mode_label().as_deref(), Some("VISUAL"));
+        assert!(ed.has_selection());
+        assert!(ed.clear_selection());
+        assert_eq!(ed.mode_label().as_deref(), Some("NORMAL"));
+        assert_eq!(ed.selection(), None);
+        assert!(!ed.has_selection());
+        assert!(!ed.clear_selection(), "nothing left to clear");
+    }
+
+    #[test]
+    fn clear_selection_keeps_vim_insert_and_the_caret() {
+        let mut ed = click_editor(true, "see #idea now");
+        ed.handle_key(KeyInput::plain(Key::Char('i')), &tx());
+        ed.buffer_mut().set_selection((0, 0), (0, 3));
+        ed.sync_highlight();
+        let caret = ed.cursor();
+        assert!(ed.clear_selection());
+        assert_eq!(ed.mode_label().as_deref(), Some("INSERT"));
+        assert_eq!(ed.selection(), None);
+        assert_eq!(ed.cursor(), caret);
+    }
+
+    #[test]
+    fn an_empty_range_is_no_selection() {
+        let mut ed = click_editor(false, "see #idea now");
+        ed.set_selection(Some(((0, 2), (0, 2))));
+        assert!(!ed.has_selection());
+        ed.set_selection(Some(((0, 2), (0, 3))));
+        assert!(ed.has_selection());
     }
 
     #[test]

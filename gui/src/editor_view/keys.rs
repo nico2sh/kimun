@@ -63,8 +63,11 @@ impl EditorView {
         self.preedit = None;
         if self.input_blocked {
             // A read-only surface still copies what is selected in it.
-            if self.read_only && key == KeyInput::new(Key::Char('c'), keymap::primary(cx)) {
-                self.copy_selection(cx);
+            if self.read_only
+                && key == KeyInput::new(Key::Char('c'), keymap::primary(cx))
+                && let Some(text) = self.selected_text()
+            {
+                cx.emit(super::EditorEvent::Copy { text });
             }
             // Taken, so it reaches nothing else either.
             return true;

@@ -89,11 +89,67 @@ impl Drop for TestClipboardGuard {
 /// write in the TUI — list-row yanks, ask answers and sources, and the editor's
 /// own Ctrl+C/Ctrl+X.
 pub fn yank(text: String, done_msg: impl Into<String>, tx: &AppTx) {
+    #[cfg(any(test, feature = "test-support"))]
+    let Some(text) = captured(text) else {
+        tx.send(AppMessage::FlashMessage(done_msg.into())).ok();
+        return;
+    };
     let msg = match with_clipboard(|c| c.set_text(text)) {
         Ok(()) => done_msg.into(),
         Err(e) => format!("clipboard: {e}"),
     };
     tx.send(AppMessage::FlashMessage(msg)).ok();
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// The texts [`yank`] wrote on this thread while a
+    /// [`capture_clipboard_writes`] guard lives. `None`: no capture.
+    static CAPTURED: std::cell::RefCell<Option<Vec<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// `text` back when no capture is on, or `None` once the capture took it.
+#[cfg(any(test, feature = "test-support"))]
+fn captured(text: String) -> Option<String> {
+    CAPTURED.with(|c| match c.borrow_mut().as_mut() {
+        Some(writes) => {
+            writes.push(text);
+            None
+        }
+        None => Some(text),
+    })
+}
+
+/// Test seam: while the guard lives, [`yank`] on this thread writes a list
+/// in place of the OS clipboard, and flashes its done message. A test must
+/// not write the clipboard of the machine that runs it.
+#[cfg(any(test, feature = "test-support"))]
+pub fn capture_clipboard_writes() -> CapturedWrites {
+    CAPTURED.with(|c| *c.borrow_mut() = Some(Vec::new()));
+    CapturedWrites { _private: () }
+}
+
+/// The writes a [`capture_clipboard_writes`] guard holds. The capture ends
+/// when it drops.
+#[cfg(any(test, feature = "test-support"))]
+pub struct CapturedWrites {
+    _private: (),
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl CapturedWrites {
+    /// The texts written so far, oldest first.
+    pub fn texts(&self) -> Vec<String> {
+        CAPTURED.with(|c| c.borrow().clone().unwrap_or_default())
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl Drop for CapturedWrites {
+    fn drop(&mut self) {
+        CAPTURED.with(|c| *c.borrow_mut() = None);
+    }
 }
 
 /// Read the OS clipboard's text for a paste. An empty clipboard and a failed
@@ -152,6 +208,21 @@ pub(crate) fn read_image() -> Option<crate::logic::editor::claim::ClipboardImage
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_captured_yank_writes_the_list_and_flashes_done() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let writes = capture_clipboard_writes();
+        yank("hello".to_string(), "copied", &tx);
+        assert_eq!(writes.texts(), vec!["hello".to_string()]);
+        match rx.try_recv().expect("one event") {
+            AppMessage::FlashMessage(msg) => assert_eq!(msg, "copied"),
+            other => panic!("expected FlashMessage, got {other:?}"),
+        }
+        drop(writes);
+        let again = capture_clipboard_writes();
+        assert!(again.texts().is_empty(), "a new capture starts empty");
+    }
 
     #[test]
     fn yank_flashes_outcome_on_tx() {

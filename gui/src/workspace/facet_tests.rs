@@ -26,6 +26,18 @@ use crate::keymap::{self, Keymap, Platform};
 
 pub(super) type Events = Rc<RefCell<Vec<FacetEvent>>>;
 
+/// The texts the view asked its host to copy, oldest first.
+pub(super) fn copies(events: &Events) -> Vec<String> {
+    events
+        .borrow()
+        .iter()
+        .filter_map(|e| match e {
+            FacetEvent::Copy { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
 /// A facet view of `text` (a note at `/notes/n.md`) with `picks`, in its own
 /// window, drawn once, and the events it emits.
 pub(super) fn open<'a>(
@@ -908,17 +920,14 @@ fn dragging_across_a_tag_selects_text(cx: &mut TestAppContext) {
 /// A drag across a link drawn as its text copies the link as written.
 #[gpui_kit::test]
 fn copy_across_a_concealed_link_copies_its_markdown(cx: &mut TestAppContext) {
-    let (view, cx, _events, _sub) = open(cx, "see [text](note.md) end\n", vec![]);
+    let (view, cx, events, _sub) = open(cx, "see [text](note.md) end\n", vec![]);
     let from = cell(&view, 0, 0, 0, cx);
     let to = cell(&view, 0, 30, 0, cx);
     drag(cx, from, to);
-    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("before".into()));
     key(cx, "ctrl-c");
-    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    let copied = copies(&events);
     assert!(
-        copied
-            .as_deref()
-            .is_some_and(|c| c.contains("[text](note.md)")),
+        copied.len() == 1 && copied[0].contains("[text](note.md)"),
         "{copied:?}"
     );
 }
@@ -927,22 +936,15 @@ fn copy_across_a_concealed_link_copies_its_markdown(cx: &mut TestAppContext) {
 /// whatever OS runs the test.
 #[gpui_kit::test]
 fn the_macos_table_copies_on_cmd_c(cx: &mut TestAppContext) {
-    let (view, cx, _events, _sub) = open(cx, "see #idea here\n", vec![]);
+    let (view, cx, events, _sub) = open(cx, "see #idea here\n", vec![]);
     cx.update(|_, cx| keymap::init(cx, Keymap::defaults(Platform::MacOs)));
     let from = cell(&view, 0, 4, 0, cx);
     let to = cell(&view, 0, 9, 0, cx);
     drag(cx, from, to);
-    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("before".into()));
     key(cx, "ctrl-c");
-    let copied = cx.read_from_clipboard().and_then(|item| item.text());
-    assert_eq!(
-        copied.as_deref(),
-        Some("before"),
-        "Ctrl+C is not the Mac copy"
-    );
+    assert!(copies(&events).is_empty(), "Ctrl+C is not the Mac copy");
     key(cx, "cmd-c");
-    let copied = cx.read_from_clipboard().and_then(|item| item.text());
-    assert_eq!(copied.as_deref(), Some("#idea"));
+    assert_eq!(copies(&events), vec!["#idea".to_string()]);
 }
 
 #[gpui_kit::test]
@@ -951,10 +953,10 @@ fn copy_copies_the_selected_text_of_a_piece(cx: &mut TestAppContext) {
     let from = cell(&view, 0, 4, 0, cx);
     let to = cell(&view, 0, 9, 0, cx);
     drag(cx, from, to);
-    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("before".into()));
     key(cx, "ctrl-c");
-    let copied = cx.read_from_clipboard().and_then(|item| item.text());
-    assert_eq!(copied.as_deref(), Some("#idea"));
+    assert_eq!(copies(&events), vec!["#idea".to_string()]);
+    // The copy asked the host and changed nothing else.
+    events.borrow_mut().clear();
     filter_unchanged(&view, &events, cx);
     assert_eq!(
         selected_text(&view, 0, cx).as_deref(),
@@ -1038,7 +1040,7 @@ fn a_click_on_a_pill_clears_a_pieces_selection(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_selection_in_another_piece_clears_the_first(cx: &mut TestAppContext) {
     let text = "one #a here\n\nmiddle\n\ntwo #a there\n";
-    let (view, cx, _events, _sub) = open(cx, text, vec![tag("a")]);
+    let (view, cx, events, _sub) = open(cx, text, vec![tag("a")]);
     activate(cx);
     assert_eq!(chunk_texts(&view, cx).len(), 2, "two pieces");
     let from = cell(&view, 0, 0, 0, cx);
@@ -1052,10 +1054,8 @@ fn a_selection_in_another_piece_clears_the_first(cx: &mut TestAppContext) {
     assert_eq!(drawn_selection(&view, 0, cx), None);
     assert_eq!(selected_text(&view, 1, cx).as_deref(), Some("two"));
     assert!(drawn_selection(&view, 1, cx).is_some(), "B's is drawn");
-    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("before".into()));
     key(cx, "ctrl-c");
-    let copied = cx.read_from_clipboard().and_then(|item| item.text());
-    assert_eq!(copied.as_deref(), Some("two"));
+    assert_eq!(copies(&events), vec!["two".to_string()]);
 }
 
 /// A second drag inside the same piece keeps the keyboard there: it selects
@@ -3881,6 +3881,85 @@ mod footnotes {
                 .editor
                 .cursor()
         })
+    }
+
+    /// The copy chord in a piece goes through the logic clipboard, the
+    /// editing editor's route, and says so.
+    #[gpui_kit::test]
+    fn the_copy_chord_in_a_piece_copies_through_the_window(cx: &mut TestAppContext) {
+        let rt = runtime();
+        let _guard = rt.enter();
+        let writes = kimun_notes::logic::clipboard::capture_clipboard_writes();
+        let (_v, s, group) = in_a_facet(cx, &rt, NOTE, vec![tag("x")]);
+        let word = piece_cell(&s, group, 0, "alpha", cx);
+        for count in 1..=2 {
+            cx.update_window(s.handle, |_, window, cx| {
+                window.render_frame(cx);
+                crate::editor_view::press::press_counted(
+                    window,
+                    word,
+                    count,
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+        key(&s, "ctrl-c", cx);
+        assert_eq!(writes.texts(), vec!["alpha".to_string()]);
+        assert_eq!(s.flash(cx).as_deref(), Some("copied"));
+    }
+
+    /// Spec decision 35, from a facet view: a selection in the peek clears
+    /// the chunks' selection. The chunk keeps the keyboard while the peek is
+    /// open, so the test sets its selection directly.
+    #[gpui_kit::test]
+    fn a_selection_in_a_facet_peek_clears_the_chunk_selection(cx: &mut TestAppContext) {
+        let rt = runtime();
+        let _guard = rt.enter();
+        let (_v, s, group) = in_a_facet(cx, &rt, NOTE, vec![tag("x")]);
+        open_peek(&s, group, cx);
+        let view = view_of(&s, group, cx);
+        let chunk = cx.read(|cx| view.read(cx).chunks()[0].clone());
+        cx.update(|cx| {
+            chunk.update(cx, |view, cx| {
+                view.editor.buffer_mut().set_selection((0, 0), (0, 5));
+                view.editor.sync_highlight();
+                cx.notify();
+            })
+        });
+        let selected = |cx: &TestAppContext| cx.read(|cx| chunk.read(cx).editor.selection());
+        assert!(selected(cx).is_some(), "selected in the chunk");
+        let body = cx.read(|cx| {
+            let open = s.workspace.read(cx).footnote_peek.as_ref().expect("open");
+            open.view.read(cx).body().expect("a definition").clone()
+        });
+        let word = cx
+            .update_window(s.handle, |_, window, cx| {
+                window.render_frame(cx);
+                needle_in(&body, "Wozniak", cx)
+            })
+            .unwrap()
+            .expect("drawn in the peek");
+        for count in 1..=2 {
+            cx.update_window(s.handle, |_, window, cx| {
+                window.render_frame(cx);
+                crate::editor_view::press::press_counted(
+                    window,
+                    word,
+                    count,
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+        assert!(peek_open(&s, cx));
+        let peek_selection = cx.read(|cx| body.read(cx).editor.buffer().selection_text());
+        assert_eq!(peek_selection.as_deref(), Some("Wozniak"));
+        assert_eq!(selected(cx), None, "the chunk's selection went");
     }
 
     #[gpui_kit::test]

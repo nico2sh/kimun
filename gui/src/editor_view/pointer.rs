@@ -121,6 +121,7 @@ impl EditorView {
                 self.settle(window, cx);
             }
         }
+        self.report_selection(cx);
     }
 
     /// What the view knows about `pointer`'s press, for the classifier.
@@ -152,7 +153,7 @@ impl EditorView {
             at: event.position,
             read_only: self.read_only,
             find_bar_open: self.editor.find_bar().is_some(),
-            has_selection: self.has_selection(),
+            has_selection: self.editor.has_selection(),
             bar_row,
             // Only a left or a right press acts on a placeholder.
             placeholder: (left || right)
@@ -164,6 +165,29 @@ impl EditorView {
                 .read_only
                 .then(|| self.editor.task_marker_at_screen(pointer.row, pointer.col))
                 .flatten(),
+        }
+    }
+
+    /// After a pointer action in a view that never takes the keyboard: send
+    /// [`EditorEvent::SelectionShown`] when a selection appeared.
+    fn report_selection(&mut self, cx: &mut Context<Self>) {
+        if self.takes_focus {
+            return;
+        }
+        let shown = self.editor.has_selection();
+        if shown && !self.selection_shown {
+            cx.emit(EditorEvent::SelectionShown);
+        }
+        self.selection_shown = shown;
+    }
+
+    /// Drop the selection, as a left press does: it ends vim's Visual mode
+    /// and keeps Insert. The owner calls it when another view shows a
+    /// selection ([`EditorEvent::SelectionShown`]).
+    pub(crate) fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        self.selection_shown = false;
+        if self.editor.clear_selection() {
+            cx.notify();
         }
     }
 
@@ -309,6 +333,7 @@ impl EditorView {
         let on_target = self.on_armed_target(event.position);
         self.press.moved(event.position, on_target);
         self.settle(window, cx);
+        self.report_selection(cx);
     }
 
     pub(crate) fn pointer_up(
@@ -336,6 +361,7 @@ impl EditorView {
         }
         // The keyboard left during the drag: what it selected is out of reach.
         self.drop_unreachable_selection(window, cx);
+        self.report_selection(cx);
     }
 
     pub(crate) fn scroll_wheel(

@@ -137,3 +137,18 @@ The press classifier changed decision 7 on purpose (`design/plans/2026-12-10-pre
 
 32. After a press that followed, every later press of the same run is a plain press that follows nothing. The platform counts these presses as 2 or more. This replaces the sentence "Two fast Cmd+clicks follow once per press and select nothing" in decision 7. Now a fast Cmd double-click follows once, so a web link does not open twice.
 33. A follow can keep the view, for example a web link, a footnote peek or an image. After such a follow, two fast plain presses on the same spot select no word. This is the read-only rule of decision 16, so the editor now matches its sibling.
+
+## Amendment, 2026-12-10: copy from the footnote peek
+
+In the hand check, a selection in the GUI footnote peek went away at once, after a double-click and after a drag. So the user could not copy footnote text from the peek. The peek body is a read-only view that never takes the keyboard, so the user can keep typing in the editor below. A read-only view without the keyboard drops its selection (`drop_unreachable_selection` in `gui/src/editor_view/read_only.rs`), because the copy chord reaches only the view with the keyboard. The drag case was the same on main.
+
+The user settled these decisions on 2026-12-10. The rejected alternative was a press in the peek that gives it the keyboard, as a facet chunk does. It was rejected because the peek must keep the "keep typing" behavior.
+
+34. The peek keeps its selection, although the keyboard stays in the editor below. Typing still goes to the editor.
+35. There is only one selection at a time. When a selection appears in the peek, by a drag or by a double-click or a triple-click, the selection of the editor below goes away. In vim mode, the editor then leaves Visual mode.
+36. While the peek has a selection, the copy chord (Cmd+C on macOS, Ctrl+C elsewhere) copies it. The peek stays open, and the chord does not reach the editor. With no selection in the peek, the copy chord closes the peek and copies in the editor, as today.
+37. The peek selection lives only as long as the peek. It goes when the peek closes, for each reason that closes it today: another key, a press outside, a caret move, an edit. A new press or drag in the peek body replaces it.
+38. Only the copy chord gets this rule. Cut, Select all and every other key close the peek as today.
+39. The change applies only to the GUI footnote peek, opened from an editor or from a facet view. Facet chunks take the keyboard on a press, so they keep the drop rule. The TUI does not change, because a press on its peek body selects nothing.
+40. The user docs list the copy chord among the peek keys in `docs/content/using-kimun/desktop-app.md`.
+41. In every GUI read-only view (facet chunks and the footnote peek), the copy chord with an empty selection leaves the clipboard as it was. Before, it wrote empty text there. The peek needs this for decision 36: after a single click, the peek body holds an empty selection, and the chord must still close the peek and copy in the editor. The user approved this change on 2026-12-10.
