@@ -31,7 +31,7 @@ mod terminal_app;
 mod terminal_app_state;
 
 pub use apply::apply_package;
-pub use channel::{InstallChannel, classify_path, write_desktop_marker};
+pub use channel::{InstallChannel, classify_path, detect, write_desktop_marker};
 pub use owned::{OwnedDone, OwnedMode, TerminalSource, install_owned, terminal_source};
 pub use package::{Package, download_package};
 pub use platform::{Product, bundle_asset_name, package_asset_name};

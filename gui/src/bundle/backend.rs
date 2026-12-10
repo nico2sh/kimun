@@ -19,7 +19,7 @@
 
 use std::sync::Arc;
 
-use kimun_notes::logic::update::{DESKTOP_BINARY_PUBLISHED, UpdateBackend, UpdateOffer};
+use kimun_notes::logic::update::{UpdateBackend, UpdateOffer, updates_from_package};
 use kimun_notes::update::{InstallChannel, UpdateStatus};
 
 /// Replaces the installed `Kimun.app` with the newest release's.
@@ -71,11 +71,9 @@ impl DesktopUpdates {
     fn installer_for(&self, status: &UpdateStatus) -> Installer<'_> {
         match (status.channel, &self.bundle, &self.package) {
             (InstallChannel::Bundle, Some(bundle), _) => Installer::Bundle(bundle),
-            (
-                InstallChannel::Script | InstallChannel::Direct | InstallChannel::Desktop,
-                _,
-                Some(package),
-            ) if DESKTOP_BINARY_PUBLISHED => Installer::Package(package),
+            (channel, _, Some(package)) if updates_from_package(channel) => {
+                Installer::Package(package)
+            }
             _ => Installer::Shared,
         }
     }

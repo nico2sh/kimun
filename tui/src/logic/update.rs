@@ -179,6 +179,19 @@ pub fn owned_text(version: &str) -> String {
     format!("Terminal app: comes with the desktop app, version {version}")
 }
 
+/// Whether a desktop app on `channel` updates itself from the desktop
+/// package (design/adr/0080): a `script`, `direct` or `desktop` install,
+/// while releases carry desktop builds. The desktop app's update backend
+/// routes by it, and off macOS the terminal app row offers an owned terminal
+/// app by it, so the row never offers one that no update refreshes.
+pub fn updates_from_package(channel: InstallChannel) -> bool {
+    DESKTOP_BINARY_PUBLISHED
+        && matches!(
+            channel,
+            InstallChannel::Script | InstallChannel::Direct | InstallChannel::Desktop
+        )
+}
+
 /// How the desktop app itself is installed, as far as the terminal app row
 /// needs to know (design/adr/0080).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -265,9 +278,9 @@ pub fn terminal_app_action(
 /// The row's button with no terminal app.
 pub const INSTALL_TERMINAL_APP_LABEL: &str = "Install terminal app";
 /// The row's button for a terminal app the desktop app can take over.
-pub const TAKE_OVER_LABEL: &str = "Update with the desktop app";
+pub const TAKE_OVER_LABEL: &str = "Update with the desktop app…";
 /// The launch warning's first button when a takeover is possible.
-pub const MISMATCH_TAKE_OVER_LABEL: &str = "Update the terminal app";
+pub const MISMATCH_TAKE_OVER_LABEL: &str = "Update the terminal app…";
 /// What the row says while the install or the takeover runs.
 pub const TERMINAL_APP_INSTALLING_TEXT: &str = "Terminal app: installing…";
 
@@ -311,6 +324,9 @@ pub struct TerminalAppMismatch {
     pub pair: VersionPair,
     /// Whether the terminal app is the older of the two.
     pub terminal_is_older: bool,
+    /// Whether the terminal app comes with the desktop app (the `desktop`
+    /// channel): then only a desktop app update changes it.
+    pub owned: bool,
 }
 
 /// The mismatch between `app` and the desktop app's version `desktop`, if
@@ -319,7 +335,10 @@ pub struct TerminalAppMismatch {
 /// pre-release is no mismatch, so a correct install never warns. Any
 /// difference counts, the patch number included.
 pub fn terminal_app_mismatch(app: &TerminalApp, desktop: &str) -> Option<TerminalAppMismatch> {
-    let TerminalApp::Installed { version, .. } = app else {
+    let TerminalApp::Installed {
+        version, channel, ..
+    } = app
+    else {
         return None;
     };
     let terminal = update::parse_version(version)?;
@@ -330,6 +349,7 @@ pub fn terminal_app_mismatch(app: &TerminalApp, desktop: &str) -> Option<Termina
             terminal: version.clone(),
         },
         terminal_is_older: terminal < ours,
+        owned: *channel == InstallChannel::Desktop,
     })
 }
 
@@ -341,10 +361,15 @@ impl TerminalAppMismatch {
     }
 }
 
-/// The launch warning: the cause, then the fix for the direction.
+/// The launch warning: the cause, then the fix. A terminal app that comes
+/// with the desktop app changes only with a desktop app update, whatever the
+/// direction (`kimun update` says so too). Any other terminal app: the fix
+/// for the direction.
 pub fn mismatch_text(m: &TerminalAppMismatch) -> String {
     let VersionPair { desktop, terminal } = &m.pair;
-    let fix = if m.terminal_is_older {
+    let fix = if m.owned {
+        "The terminal app comes with this app: check for updates in Preferences > Display."
+    } else if m.terminal_is_older {
         "Run `kimun update` in a terminal."
     } else {
         "Check for updates in Preferences > Display."
@@ -1717,6 +1742,7 @@ mod tests {
             Some(TerminalAppMismatch {
                 pair: pair("0.26.0", "0.24.8"),
                 terminal_is_older: true,
+                owned: false,
             })
         );
     }
@@ -1791,6 +1817,41 @@ mod tests {
             "The terminal app is 0.27.0, but this app is 0.26.0. Different versions can \
              break the notes index. Check for updates in Preferences > Display."
         );
+    }
+
+    #[test]
+    fn the_warning_for_a_terminal_app_that_comes_with_the_desktop_app_says_to_update_it() {
+        let owned = |version: &str| TerminalApp::Installed {
+            version: version.into(),
+            path: "/home/me/.local/bin/kimun".into(),
+            channel: InstallChannel::Desktop,
+        };
+        for terminal in ["0.24.8", "0.27.0"] {
+            let m = terminal_app_mismatch(&owned(terminal), "0.26.0").unwrap();
+            assert_eq!(
+                mismatch_text(&m),
+                format!(
+                    "The terminal app is {terminal}, but this app is 0.26.0. Different versions \
+                     can break the notes index. The terminal app comes with this app: check for \
+                     updates in Preferences > Display."
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn only_script_direct_and_desktop_installs_update_from_the_package() {
+        for (channel, expected) in [
+            (InstallChannel::Script, DESKTOP_BINARY_PUBLISHED),
+            (InstallChannel::Direct, DESKTOP_BINARY_PUBLISHED),
+            (InstallChannel::Desktop, DESKTOP_BINARY_PUBLISHED),
+            (InstallChannel::Bundle, false),
+            (InstallChannel::Brew, false),
+            (InstallChannel::Cargo, false),
+            (InstallChannel::Unknown, false),
+        ] {
+            assert_eq!(updates_from_package(channel), expected, "{channel:?}");
+        }
     }
 
     #[test]
