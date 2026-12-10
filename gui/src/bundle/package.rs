@@ -22,8 +22,12 @@ struct SystemPackageInstaller {
 
 impl PackageInstaller for SystemPackageInstaller {
     fn install(&self, version: &str) -> Result<String, String> {
-        kimun_notes::update::apply_package(version, &self.exe, &self.config_dir)
-            .map_err(|e| e.to_string())?;
+        kimun_notes::update::apply_package(version, &self.exe, &self.config_dir).map_err(|e| {
+            kimun_notes::logic::update::install_error(
+                kimun_notes::logic::update::Frontend::Desktop,
+                &e,
+            )
+        })?;
         Ok(version.to_string())
     }
 }

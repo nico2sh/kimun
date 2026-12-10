@@ -55,10 +55,11 @@ package() {
       platform="${d%/}"
       platform="${platform#"$prefix"-}"
       base="$app-${version}-${platform}"
-      # The raw, uncompressed binary is what the terminal app's self-update
-      # downloads: checksum-verified and swapped in place, no archive to unpack.
-      # The desktop app on Linux and Windows updates from the archive instead,
-      # because the archive also carries the terminal app (design/adr/0080).
+      # The raw, uncompressed binary is what a self-update downloads: checksum-
+      # verified and swapped in place, no archive to unpack. The terminal app
+      # uses it, and older desktop apps too. A current desktop app outside a
+      # macOS bundle updates from the archive, because the archive also
+      # carries the terminal app (design/adr/0080).
       if [[ "$platform" == windows-* ]]; then
         (cd "$d" && zip -qr "../${base}.zip" .)
         cp "${d}${app}.exe" "${base}.exe"

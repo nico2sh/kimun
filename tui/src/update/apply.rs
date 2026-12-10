@@ -3,7 +3,7 @@
 //! The release ships a raw, uncompressed binary asset precisely so this step
 //! never has to decompress anything.
 //!
-//! The desktop app on Linux and Windows updates from its package instead
+//! A desktop app outside a macOS bundle updates from its package instead
 //! ([`apply_package`], design/adr/0080): one download holds both apps, so the
 //! terminal app that comes with it changes in the same step.
 

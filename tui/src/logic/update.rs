@@ -32,12 +32,15 @@ pub enum Frontend {
     Desktop,
 }
 
-/// Whether a release ships the desktop app's binary. `build.yml` uploads
-/// `kimun-gui-<version>-<platform>` beside the terminal app's, and
-/// [`crate::update::apply`] takes the asset of the app that is running
-/// ([`update::Product`]): the desktop app only ever replaces itself with its
-/// own. A kill switch: set `false` to make the desktop app offer the releases
-/// page instead of installing (a release train without desktop assets).
+/// Whether a release ships the desktop app's builds: the raw binary
+/// `kimun-gui-<version>-<platform>` and the desktop package (the archive with
+/// both apps, design/adr/0080). `build.yml` uploads both beside the terminal
+/// app's assets. The binary swap in [`crate::update::apply`] takes the asset
+/// of the app that is running ([`update::Product`]): the desktop app only ever
+/// replaces itself with its own. A kill switch: set `false` to make the
+/// desktop app offer the releases page instead of installing (a release train
+/// without desktop assets). It turns off both the binary swap and the package
+/// install (`gui/src/bundle/backend.rs`).
 pub const DESKTOP_BINARY_PUBLISHED: bool = true;
 
 impl Frontend {
@@ -693,13 +696,16 @@ impl SystemUpdates {
 }
 
 /// An install error, in words. A release without the desktop app's asset
-/// (cut before desktop builds were published) is not the user's problem to
-/// decode: say what it is.
-fn install_error(frontend: Frontend, error: &update::UpdateError) -> String {
+/// (cut before desktop builds were published, or no build for this system)
+/// is not the user's problem to decode: say what it is. The desktop package
+/// download fetches the checksum first, so there a missing package is a
+/// missing checksum.
+pub fn install_error(frontend: Frontend, error: &update::UpdateError) -> String {
     match (frontend, error) {
-        (Frontend::Desktop, update::UpdateError::MissingAsset(name))
-            if name.starts_with("kimun-gui-") =>
-        {
+        (
+            Frontend::Desktop,
+            update::UpdateError::MissingAsset(name) | update::UpdateError::NoChecksum(name),
+        ) if name.starts_with("kimun-gui-") => {
             format!(
                 "this release has no desktop build for this system ({name}); see the releases page"
             )
@@ -1422,6 +1428,17 @@ mod tests {
             missing.to_string()
         );
         let other = update::UpdateError::MissingAsset("checksums-sha256.txt".into());
+        assert_eq!(install_error(Frontend::Desktop, &other), other.to_string());
+    }
+
+    #[test]
+    fn a_release_without_a_desktop_package_says_so() {
+        // The package download fetches the checksum first, so a missing
+        // package shows up as a missing checksum.
+        let missing = update::UpdateError::NoChecksum("kimun-gui-9.9.9-linux-arm64.tar.gz".into());
+        let said = install_error(Frontend::Desktop, &missing);
+        assert!(said.contains("no desktop build"), "{said}");
+        let other = update::UpdateError::NoChecksum("kimun-9.9.9-linux-arm64".into());
         assert_eq!(install_error(Frontend::Desktop, &other), other.to_string());
     }
 
