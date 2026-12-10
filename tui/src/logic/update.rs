@@ -1,6 +1,7 @@
 //! The **update flow**'s rules, shared by both frontends: what a frontend may
 //! offer for a newer release (install it in place, point at the package
-//! manager, or point at the releases page), the flow's state machine, the
+//! manager, point at the releases page, or point at the desktop app that
+//! updates this terminal app), the flow's state machine, the
 //! words it reports in, and the seam to the release backend.
 //!
 //! The release machinery itself is [`crate::update`] (the GitHub query, the
@@ -68,14 +69,25 @@ pub enum UpdateOffer {
     /// Self-update is allowed but this frontend's binary is not published:
     /// the user downloads it from the releases page.
     Download,
+    /// The terminal app comes with the desktop app, which updates it
+    /// (design/adr/0080): the user updates the desktop app
+    /// ([`WITH_DESKTOP_APP_TEXT`]).
+    WithDesktopApp,
 }
+
+/// What the terminal app on the `desktop` channel says instead of installing.
+pub const WITH_DESKTOP_APP_TEXT: &str =
+    "This terminal app comes with the desktop app. Update the desktop app to update it.";
 
 /// What can be offered on `channel` for a frontend whose binary is
 /// `binary_published` ([`Frontend::binary_published`]). The channel rules
-/// are [`InstallChannel`]'s: anything not self-update eligible is the
-/// package manager's.
+/// are [`InstallChannel`]'s: the `desktop` channel is the desktop app's, a
+/// macOS bundle is a new download, and anything else not self-update
+/// eligible is the package manager's.
 pub fn offer(channel: InstallChannel, binary_published: bool) -> UpdateOffer {
-    if channel == InstallChannel::Bundle {
+    if channel == InstallChannel::Desktop {
+        UpdateOffer::WithDesktopApp
+    } else if channel == InstallChannel::Bundle {
         // Not a package manager's: a whole new download replaces the bundle.
         UpdateOffer::Download
     } else if !channel.self_update_eligible() {
@@ -869,6 +881,18 @@ mod tests {
             update_available: false,
             dismissed: false,
         }
+    }
+
+    #[test]
+    fn the_desktop_channel_offers_the_desktop_app() {
+        assert_eq!(
+            offer(InstallChannel::Desktop, true),
+            UpdateOffer::WithDesktopApp
+        );
+        assert_eq!(
+            offer(InstallChannel::Desktop, false),
+            UpdateOffer::WithDesktopApp
+        );
     }
 
     #[test]

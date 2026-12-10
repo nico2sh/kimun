@@ -17,19 +17,34 @@ use crate::update::UpdateStatus;
 use unicode_width::UnicodeWidthStr;
 
 /// Dialog shown when a newer release is available. On self-update-eligible
-/// channels it offers an in-place update; otherwise it shows the package
-/// manager's upgrade command. Either way the user can skip the version.
+/// channels it offers an in-place update. On the `desktop` channel it says
+/// that the desktop app updates this terminal app. Otherwise it shows the
+/// package manager's upgrade command. Either way the user can skip the
+/// version.
 ///
 /// ```text
-/// ┌─ Update Available ───────────────────────────────────┐
-/// │                                                      │
-/// │  kimün 0.17.0  →  0.18.0                             │
-/// │                                                      │
-/// │  [U] Update now      [S] Skip this version           │
-/// │                                                      │
-/// │  Release notes: https://github.com/nico2sh/kimun/... │
-/// │  [Esc] Close                                          │
-/// └──────────────────────────────────────────────────────┘
+/// ┌─ Update Available ─────────────────────────────────────┐
+/// │                                                        │
+/// │  kimün 0.17.0  →  0.18.0                               │
+/// │────────────────────────────────────────────────────────│
+/// │  [U] Update now         [S] Skip this version          │
+/// │                                                        │
+/// │  Releases: https://github.com/nico2sh/kimun/releases   │
+/// │  [Esc] Close                                           │
+/// └────────────────────────────────────────────────────────┘
+/// ```
+///
+/// On the `desktop` channel the note takes the action row, one sentence per
+/// line, and the dialog is one row taller:
+///
+/// ```text
+/// │  kimün 0.17.0  →  0.18.0                               │
+/// │────────────────────────────────────────────────────────│
+/// │  This terminal app comes with the desktop app.         │
+/// │  Update the desktop app to update it.                  │
+/// │  [S] Skip this version                                 │
+/// │  Releases: https://github.com/nico2sh/kimun/releases   │
+/// │  [Esc] Close                                           │
 /// ```
 pub struct UpdateAvailableDialog {
     current: String,
@@ -38,6 +53,9 @@ pub struct UpdateAvailableDialog {
     eligible: bool,
     /// Upgrade command for package-manager channels (e.g. `brew upgrade kimun`).
     upgrade_hint: Option<String>,
+    /// A note in place of the upgrade command: on the `desktop` channel,
+    /// [`update::WITH_DESKTOP_APP_TEXT`].
+    note: Option<&'static str>,
     /// Dismiss-on-outside-press and hint-chip clicks (see [`ModalShell`]).
     shell: ModalShell,
     /// Each drawn `[U]`/`[S]` action with its key, from the last render.
@@ -55,8 +73,9 @@ impl UpdateAvailableDialog {
             eligible: offer == UpdateOffer::Install,
             upgrade_hint: match offer {
                 UpdateOffer::PackageManager { command } => command.map(str::to_string),
-                UpdateOffer::Install | UpdateOffer::Download => None,
+                UpdateOffer::Install | UpdateOffer::Download | UpdateOffer::WithDesktopApp => None,
             },
+            note: (offer == UpdateOffer::WithDesktopApp).then_some(update::WITH_DESKTOP_APP_TEXT),
             shell: ModalShell::default(),
             action_rects: Vec::new(),
             close_hint: HintRow::new(&[(KeyCode::Esc, "Esc", "Close")]),
@@ -103,7 +122,9 @@ impl UpdateAvailableDialog {
 
 impl Component for UpdateAvailableDialog {
     fn render(&mut self, f: &mut Frame, rect: Rect, theme: &Theme, _focused: bool) {
-        let popup_area = super::fixed_centered_rect(58, 11, rect);
+        // The note needs one row more than the other layouts.
+        let height = if self.note.is_some() { 12 } else { 11 };
+        let popup_area = super::fixed_centered_rect(58, height, rect);
         self.shell.set(popup_area);
         self.action_rects.clear();
 
@@ -124,11 +145,12 @@ impl Component for UpdateAvailableDialog {
                 Constraint::Length(1), // 0: spacer
                 Constraint::Length(1), // 1: version line
                 Constraint::Length(1), // 2: separator
-                Constraint::Length(1), // 3: action row
-                Constraint::Length(1), // 4: spacer
-                Constraint::Length(1), // 5: release notes / hint
-                Constraint::Length(1), // 6: Esc hint
-                Constraint::Min(0),    // 7: remainder
+                Constraint::Length(1), // 3: action row, hint or note
+                Constraint::Length(1), // 4: spacer, Skip, or the note's second line
+                Constraint::Length(1), // 5: releases (Skip after a note)
+                Constraint::Length(1), // 6: Esc hint (releases after a note)
+                Constraint::Length(1), // 7: Esc hint after a note
+                Constraint::Min(0),    // 8: remainder
             ])
             .split(inner);
 
@@ -173,6 +195,24 @@ impl Component for UpdateAvailableDialog {
                 label_style,
             );
             self.action_rects.push((r, KeyCode::Char('s')));
+        } else if let Some(note) = self.note {
+            // The desktop app updates this terminal app: its note, one
+            // sentence per line, then Skip.
+            let mut lines = note.split_inclusive(". ").map(str::trim_end);
+            for row in [rows[3], rows[4]] {
+                if let Some(line) = lines.next() {
+                    f.render_widget(Paragraph::new(format!("  {line}")).style(label_style), row);
+                }
+            }
+            let r = render_action(
+                f,
+                rows[5],
+                "  [S]",
+                " Skip this version",
+                key_style,
+                label_style,
+            );
+            self.action_rects.push((r, KeyCode::Char('s')));
         } else {
             // Package-manager channel: show the upgrade command instead.
             let hint = self
@@ -198,16 +238,15 @@ impl Component for UpdateAvailableDialog {
             crate::components::clickable::register(*r);
         }
 
-        // Row 5: release notes URL.
+        // The releases URL and the close hint, one row lower after a note.
+        let below = if self.note.is_some() { 6 } else { 5 };
         f.render_widget(
             Paragraph::new(format!("  Releases: {}", crate::update::releases_url()))
                 .style(Style::default().fg(gray).bg(bg)),
-            rows[5],
+            rows[below],
         );
-
-        // Row 6: close hint.
         self.close_hint
-            .render(f, rows[6], Style::default().fg(gray).bg(bg), theme);
+            .render(f, rows[below + 1], Style::default().fg(gray).bg(bg), theme);
     }
 }
 
@@ -270,6 +309,40 @@ mod tests {
             matches!(rx.try_recv(), Ok(AppMessage::Update(UpdateFlow::Dismiss(v))) if v == "0.18.0")
         );
         assert!(matches!(rx.try_recv(), Ok(AppMessage::CloseOverlay)));
+    }
+
+    /// The dialog drawn on a test terminal, as text.
+    fn drawn(d: &mut UpdateAvailableDialog) -> String {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut t = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        let theme = Theme::default();
+        t.draw(|f| d.render(f, f.area(), &theme, true)).unwrap();
+        let buf = t.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn the_desktop_channel_says_to_update_the_desktop_app() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<AppMessage>();
+        let mut d = UpdateAvailableDialog::new(&status(InstallChannel::Desktop));
+        let text = drawn(&mut d);
+        // The sentence wraps nowhere: the dialog draws it on one line or as
+        // its two sentences.
+        let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+        for sentence in update::WITH_DESKTOP_APP_TEXT.split_inclusive(". ") {
+            assert!(flat.contains(sentence.trim()), "{sentence:?} in:\n{text}");
+        }
+        assert!(!text.contains("Update now"), "no install action:\n{text}");
+        assert!(!text.contains("Run:"), "no command:\n{text}");
+        d.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE), &tx);
+        assert!(rx.try_recv().is_err(), "U installs nothing");
     }
 
     #[test]

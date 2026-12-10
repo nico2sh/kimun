@@ -3,6 +3,7 @@
 
 use color_eyre::eyre::Result;
 
+use crate::logic::update::{self as rules, Frontend, UpdateOffer};
 use crate::update;
 
 /// Run the update command. `check_only` reports without downloading.
@@ -28,15 +29,23 @@ pub async fn run(check_only: bool) -> Result<()> {
         return Ok(());
     }
 
-    if !status.channel.self_update_eligible() {
-        match status.channel.upgrade_hint() {
-            Some(cmd) => println!("To upgrade, run: {cmd}"),
-            None => println!(
+    match rules::offer(status.channel, Frontend::Terminal.binary_published()) {
+        UpdateOffer::Install => {}
+        UpdateOffer::WithDesktopApp => {
+            println!("{}", rules::WITH_DESKTOP_APP_TEXT);
+            return Ok(());
+        }
+        UpdateOffer::PackageManager { command: Some(cmd) } => {
+            println!("To upgrade, run: {cmd}");
+            return Ok(());
+        }
+        UpdateOffer::PackageManager { command: None } | UpdateOffer::Download => {
+            println!(
                 "This install cannot self-update. Download the latest release from {}",
                 update::releases_url()
-            ),
+            );
+            return Ok(());
         }
-        return Ok(());
     }
 
     println!("Downloading and installing {}...", status.latest);

@@ -414,7 +414,11 @@ impl Render for UpdateDialog {
             (UpdatePhase::Installing(_), _) => rules::INSTALLING_TEXT.into(),
             _ if state.checking => rules::CHECKING_TEXT.into(),
             (_, Some(UpdateOffer::PackageManager { .. })) => rules::PACKAGE_MANAGER_TEXT.into(),
-            (_, Some(UpdateOffer::Download)) => rules::DOWNLOAD_TEXT.into(),
+            // The desktop app never meets `WithDesktopApp`: its own
+            // `desktop` channel goes to the package installer.
+            (_, Some(UpdateOffer::Download | UpdateOffer::WithDesktopApp)) => {
+                rules::DOWNLOAD_TEXT.into()
+            }
             (UpdatePhase::Available(_) | UpdatePhase::Failed { .. }, _) => {
                 "Installs in place of this copy. You choose when to restart.".into()
             }
