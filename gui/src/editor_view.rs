@@ -33,8 +33,8 @@
 //! on a link or a label it asks the owner
 //! for the Link menu ([`EditorEvent::LinkMenu`]), and anywhere else for the
 //! note menu ([`EditorEvent::ContextMenu`]). Neither moves the caret: the
-//! target is read from the cell under the pointer
-//! ([`EditorView::target_under`]). A read-only editor asks for the Link menu
+//! target is read from the last frame's follow map
+//! ([`follow_map::FollowMap::link_at`]). A read-only editor asks for the Link menu
 //! the same way, and does nothing on a right press off a target.
 //!
 //! **Read-only.** A read-only editor (a facet view's piece) is text: a press
@@ -79,6 +79,7 @@ use crate::theme;
 use gpui_kit::component::scroll::ScrollableElement as _;
 
 mod faces;
+pub(crate) mod follow_map;
 mod images;
 mod ime;
 mod keys;
@@ -277,6 +278,9 @@ pub struct EditorView {
     /// The placeholders of **Remote image**s the last frame painted, and
     /// their buttons: where a press acts.
     pub(crate) remote_hits: Vec<RemoteHit>,
+    /// What a click at each point of the last frame follows: the hand, the
+    /// primary press, the read-only press and the Link menu all read it.
+    pub(crate) follow_map: follow_map::FollowMap,
     /// Drains the editor's own channel, when it has one (the tests'
     /// stand-alone `EditorView::new`).
     _messages: Option<Task<()>>,
@@ -516,6 +520,7 @@ impl EditorView {
             images: None,
             entry_menu: None,
             remote_hits: Vec::new(),
+            follow_map: follow_map::FollowMap::default(),
             _messages: messages,
         }
     }

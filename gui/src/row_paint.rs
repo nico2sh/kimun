@@ -180,9 +180,6 @@ pub struct RowPaint {
     /// Table grid lines: one joint per line cell, in place of its glyph,
     /// so the lines of consecutive rows meet.
     pub table_lines: Vec<TableJoint>,
-    /// Cells that draw a follow target (link, wikilink, image, label): the
-    /// pointer is a hand over them.
-    pub targets: Vec<(u16, u16)>,
     /// Cells that draw a task checkbox. A host that ticks it on a click
     /// ([`OverlayKind::TaskBox`]) shows a hand over them.
     pub boxes: Vec<(u16, u16)>,
@@ -236,18 +233,10 @@ impl RowPaint {
                 }
                 _ => {}
             }
-            // The logic marks the whole drawn link, emphasis in its label
-            // included (`OverlayKind::FollowTarget`).
             if run.overlays.contains(OverlayKind::TaskBox) {
                 match out.boxes.last_mut() {
                     Some((c, n)) if *c + *n == col => *n += cells,
                     _ => out.boxes.push((col, cells)),
-                }
-            }
-            if run.overlays.contains(OverlayKind::FollowTarget) {
-                match out.targets.last_mut() {
-                    Some((c, n)) if *c + *n == col => *n += cells,
-                    _ => out.targets.push((col, cells)),
                 }
             }
         }
@@ -580,11 +569,10 @@ mod tests {
         boxed.overlays.insert(OverlayKind::TaskBox);
         let row = RowPaint::new(&[plain("- "), boxed, plain(" text")], &t);
         assert_eq!(row.boxes, vec![(2, 3)]);
-        assert!(row.targets.is_empty());
     }
 
     #[test]
-    fn follow_targets_come_from_the_overlay_and_links_are_underlined() {
+    fn links_are_underlined() {
         let t = theme();
         let target = |text: &str, role: Role| {
             let mut r = Run::new(text, role, 0);
@@ -605,8 +593,6 @@ mod tests {
             ],
             &t,
         );
-        // Adjacent targets merge into one hand-cursor span.
-        assert_eq!(row.targets, vec![(2, 4), (7, 8)]);
         let link = row.pieces.iter().find(|p| p.text == "link").unwrap();
         assert!(link.style.underline && !link.style.strike);
     }

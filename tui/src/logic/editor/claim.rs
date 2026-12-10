@@ -64,40 +64,57 @@ pub enum EditorClaim {
     Autocomplete,
 }
 
+/// The follow targets of one line, each with its char columns, end
+/// exclusive.
+pub type RowTargets = Vec<(std::ops::Range<usize>, FollowTarget)>;
+
+/// Every follow target of `line`, in char columns, in line order: each
+/// wikilink, markdown link and image link, and each hashtag label that is
+/// not inside a link. A link wins over a label in the same place, so a
+/// `#` inside `[[a #b]]` is part of the link. A label never overlaps a link
+/// only in part: a label holds no `[`, `]`, `(` or `)`, and a link starts
+/// and ends with one of them.
+pub(crate) fn follow_targets_in_line(line: &str) -> RowTargets {
+    let mut spans: RowTargets = kimun_core::note::scan::link_char_spans(line)
+        .into_iter()
+        .map(|span| {
+            (
+                span.start..span.end,
+                FollowTarget::Link {
+                    target: span.target,
+                    kind: span.kind,
+                },
+            )
+        })
+        .collect();
+    let links: Vec<std::ops::Range<usize>> = spans.iter().map(|(cols, _)| cols.clone()).collect();
+    let parsed = crate::logic::editor::markdown::ParsedLine::parse(line);
+    for e in &parsed.elements {
+        if e.kind != crate::logic::editor::markdown::ElementKind::Label {
+            continue;
+        }
+        let cols = e.start_char..e.end_char;
+        if links
+            .iter()
+            .any(|link| link.start < cols.end && cols.start < link.end)
+        {
+            continue;
+        }
+        let span: String = line.chars().skip(cols.start).take(cols.len()).collect();
+        let name = span.trim_start_matches('#').to_string();
+        spans.push((cols, FollowTarget::Label(name)));
+    }
+    spans.sort_by_key(|(cols, _)| cols.start);
+    spans
+}
+
 /// The link or label target at char column `col` of `line`, if the column is
 /// inside a wikilink, markdown link, or hashtag span.
 pub(crate) fn follow_target_in_line(line: &str, col: usize) -> Option<FollowTarget> {
-    // F5: Check wiki-link / markdown-link spans first; Link wins over Label
-    // even if a future edit accidentally lets a Label slip through a Link range.
-    if let Some(span) = kimun_core::note::scan::link_char_spans(line)
+    follow_targets_in_line(line)
         .into_iter()
-        .find(|s| s.start <= col && col < s.end)
-    {
-        return Some(FollowTarget::Link {
-            target: span.target,
-            kind: span.kind,
-        });
-    }
-
-    // Fallback: check for a hashtag label (via the markdown parser).
-    let parsed = crate::logic::editor::markdown::ParsedLine::parse(line);
-    parsed
-        .elements
-        .iter()
-        .find(|e| {
-            e.kind == crate::logic::editor::markdown::ElementKind::Label
-                && col >= e.start_char
-                && col < e.end_char
-        })
-        .map(|e| {
-            let span: String = line
-                .chars()
-                .skip(e.start_char)
-                .take(e.end_char - e.start_char)
-                .collect();
-            let name = span.trim_start_matches('#').to_string();
-            FollowTarget::Label(name)
-        })
+        .find(|(cols, _)| cols.contains(&col))
+        .map(|(_, target)| target)
 }
 
 /// Returns true if any autocomplete trigger char (`[` for `[[wikilink`,
@@ -183,6 +200,41 @@ pub(crate) fn try_build_markdown_link(clip: &str, selection: Option<&str>) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn follow_targets_in_line_lists_links_then_labels_in_order() {
+        use kimun_core::note::scan::LinkSpanKind;
+        let line = "[[w]] [m](p.md) ![i](img.png) #lab [[a #b]]";
+        let link = |target: &str, kind| FollowTarget::Link {
+            target: target.to_string(),
+            kind,
+        };
+        let spans = follow_targets_in_line(line);
+        let targets: Vec<FollowTarget> = spans.iter().map(|(_, t)| t.clone()).collect();
+        assert_eq!(
+            targets,
+            vec![
+                link("w", LinkSpanKind::WikiLink),
+                link("p.md", LinkSpanKind::Markdown),
+                link("img.png", LinkSpanKind::Image),
+                FollowTarget::Label("lab".to_string()),
+                link("a #b", LinkSpanKind::WikiLink),
+            ],
+            "the label inside the last link is not listed"
+        );
+        assert!(
+            spans.windows(2).all(|w| w[0].0.end <= w[1].0.start),
+            "in line order, apart: {spans:?}"
+        );
+        // The point lookup is a find over the list.
+        for col in 0..=line.chars().count() {
+            let found = spans
+                .iter()
+                .find(|(cols, _)| cols.contains(&col))
+                .map(|(_, t)| t.clone());
+            assert_eq!(follow_target_in_line(line, col), found, "col {col}");
+        }
+    }
 
     #[test]
     fn has_trigger_before_cursor_finds_bracket() {

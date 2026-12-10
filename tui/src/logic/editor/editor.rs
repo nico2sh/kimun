@@ -7,8 +7,8 @@
 //! `session.display`. See ADR-0049.
 
 use crate::logic::editor::claim::{
-    ClipboardImage, FollowTarget, WHEEL_SCROLL_ROWS, follow_target_in_line, linkable_url,
-    try_build_markdown_link,
+    ClipboardImage, FollowTarget, RowTargets, WHEEL_SCROLL_ROWS, follow_targets_in_line,
+    linkable_url, try_build_markdown_link,
 };
 use crate::logic::editor::click_select::{ClickUnit, Pos, drag_span, unit_span};
 use crate::logic::editor::find_bar::{FindBar, MatchPosition};
@@ -27,6 +27,56 @@ use crate::logic::text_action::TextAction;
 use kimun_core::note::scan::Footnotes;
 use std::num::NonZeroU64;
 use std::sync::Arc;
+
+/// A run of cells on one screen row that draws one follow target
+/// ([`Editor::follow_spans_at_screen`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ScreenFollow {
+    /// The screen columns of the run, end exclusive.
+    pub cols: std::ops::Range<u16>,
+    /// The buffer row the target is on.
+    pub buffer_row: usize,
+    pub target: FollowTarget,
+}
+
+/// The runs of cells of one drawn row that draw a target of `targets`.
+/// `cols` holds the logical column under each cell of the row.
+fn spans_of_row(
+    cols: &[Option<usize>],
+    buffer_row: usize,
+    targets: &[(std::ops::Range<usize>, FollowTarget)],
+) -> Vec<ScreenFollow> {
+    let mut spans: Vec<ScreenFollow> = Vec::new();
+    let mut last: Option<usize> = None;
+    for (cell, lcol) in cols.iter().enumerate() {
+        let col = cell as u16;
+        let index = lcol.and_then(|lcol| targets.iter().position(|(cols, _)| cols.contains(&lcol)));
+        match (index, spans.last_mut()) {
+            (Some(index), Some(span)) if last == Some(index) && span.cols.end == col => {
+                span.cols.end = col + 1;
+            }
+            (Some(index), _) => spans.push(ScreenFollow {
+                cols: col..col + 1,
+                buffer_row,
+                target: targets[index].1.clone(),
+            }),
+            (None, _) => {}
+        }
+        last = index;
+    }
+    spans
+}
+
+/// The first target of `targets` that holds char column `col`.
+fn target_at_col(
+    targets: &[(std::ops::Range<usize>, FollowTarget)],
+    col: usize,
+) -> Option<FollowTarget> {
+    targets
+        .iter()
+        .find(|(cols, _)| cols.contains(&col))
+        .map(|(_, target)| target.clone())
+}
 
 /// The textarea editor: buffer, interpreter, session and textarea-only state.
 pub struct Editor {
@@ -337,43 +387,115 @@ impl Editor {
     /// cursor is not inside a wikilink, markdown link, or hashtag span.
     pub fn follow_target_at_cursor(&self) -> Option<FollowTarget> {
         let (row, col) = self.buf.ta.cursor();
-        if let Some(target) = self.footnote_target_at(row, col) {
-            return Some(target);
-        }
-        let line = self.buf.ta.row(row)?.into_owned();
-        follow_target_in_line(&line, col)
+        target_at_col(&self.follow_targets_on_row(row), col)
     }
 
-    /// The footnote marker or definition start at (`row`, `col`), from the
-    /// display's model of the current text: the spans its parse tagged, so
-    /// code and the frontmatter hold none. `None` while that model is of an
-    /// older text or the parse is a placeholder.
-    fn footnote_target_at(&self, row: usize, col: usize) -> Option<FollowTarget> {
+    /// Every follow target of buffer row `row`, in char columns: its
+    /// footnote markers and definition start first, then its links and
+    /// labels in line order. Where a footnote and a link share a column,
+    /// the footnote comes first and so wins a lookup by column. The one
+    /// per-row rule behind every follow lookup.
+    pub fn follow_targets_on_row(&self, row: usize) -> RowTargets {
+        let Some(line) = self.buf.ta.row(row) else {
+            return Vec::new();
+        };
+        let mut targets = self.footnote_targets_on_row(row, &line);
+        targets.extend(follow_targets_in_line(&line));
+        targets
+    }
+
+    /// The footnote markers and the definition start on buffer row `row`
+    /// (whose text is `line`), from the display's model of the current text:
+    /// the spans its parse tagged, so code and the frontmatter hold none.
+    /// Empty while that model is of an older text or the parse is a
+    /// placeholder.
+    fn footnote_targets_on_row(&self, row: usize, line: &str) -> RowTargets {
         let display = &self.session.display;
         let revision = self.content_revision();
-        let footnotes = display.footnotes(revision)?;
-        let facts = display.footnote_facts_at(revision)?;
-        let line = self.buf.ta.row(row)?;
+        let (Some(footnotes), Some(facts)) = (
+            display.footnotes(revision),
+            display.footnote_facts_at(revision),
+        ) else {
+            return Vec::new();
+        };
         let label_of = |span: &kimun_core::note::scan::FootnoteSpan| -> String {
             line.chars()
                 .skip(span.label.start)
                 .take(span.label.len())
                 .collect()
         };
-        if let Some(m) = footnotes.marker_at(row, col) {
-            return Some(FollowTarget::FootnoteMarker {
-                label: label_of(&m.span),
-                row,
-                col: m.span.start,
-                defined: facts.is_defined(&m.span.key),
+        let markers = footnotes
+            .markers()
+            .iter()
+            .filter(|m| m.line == row)
+            .map(|m| {
+                (
+                    m.span.start..m.span.end,
+                    FollowTarget::FootnoteMarker {
+                        label: label_of(&m.span),
+                        row,
+                        col: m.span.start,
+                        defined: facts.is_defined(&m.span.key),
+                    },
+                )
             });
+        let definitions = footnotes
+            .definitions()
+            .iter()
+            .filter(|d| d.line == row)
+            .map(|d| {
+                (
+                    d.span.start..d.span.end,
+                    FollowTarget::FootnoteDefinition {
+                        label: label_of(&d.span),
+                        row,
+                        col: d.span.start,
+                    },
+                )
+            });
+        markers.chain(definitions).collect()
+    }
+
+    /// The follow targets drawn on screen row `row` of the text area: each
+    /// run of cells that draws one target, with the buffer row it is on.
+    /// A target that wraps has a run on each drawn row. Empty on the
+    /// frontmatter block's top row. Reads the last layout and moves
+    /// nothing. Agrees cell by cell with [`Self::follow_target_at_screen`].
+    pub fn follow_spans_at_screen(&self, row: u16) -> Vec<ScreenFollow> {
+        self.follow_spans_on_screen(row..row.saturating_add(1))
+            .pop()
+            .map(|(_, spans)| spans)
+            .unwrap_or_default()
+    }
+
+    /// [`Self::follow_spans_at_screen`] for each screen row of `rows` that
+    /// draws a follow target, in order. Rows with none are left out. Reads
+    /// the targets and the cell plan of each buffer row once, however many
+    /// screen rows it wraps over, so a frame can ask for every drawn row.
+    pub fn follow_spans_on_screen(
+        &self,
+        rows: std::ops::Range<u16>,
+    ) -> Vec<(u16, Vec<ScreenFollow>)> {
+        let display = &self.session.display;
+        let mut targets: std::collections::HashMap<usize, RowTargets> = Default::default();
+        let drawn = display.text_cols_on_screen(rows.start as usize..rows.end as usize, |row| {
+            let row_targets = self.follow_targets_on_row(row);
+            let any = !row_targets.is_empty();
+            targets.insert(row, row_targets);
+            any
+        });
+        let mut out = Vec::new();
+        for (screen_row, buffer_row, cols) in drawn {
+            if display.frontmatter_top_at(screen_row) {
+                continue;
+            }
+            let row_targets = &targets[&buffer_row];
+            let spans = spans_of_row(&cols, buffer_row, row_targets);
+            if !spans.is_empty() {
+                out.push((screen_row as u16, spans));
+            }
         }
-        let d = footnotes.definition_at(row, col)?;
-        Some(FollowTarget::FootnoteDefinition {
-            label: label_of(&d.span),
-            row,
-            col: d.span.start,
-        })
+        out
     }
 
     /// What a **footnote peek** on the marker labelled `label` shows: the
@@ -478,11 +600,7 @@ impl Editor {
             return None;
         }
         let (lrow, lcol) = display.text_at_screen(row as usize, col as usize)?;
-        if let Some(target) = self.footnote_target_at(lrow, lcol) {
-            return Some(target);
-        }
-        let line = self.buf.ta.row(lrow)?.into_owned();
-        follow_target_in_line(&line, lcol)
+        target_at_col(&self.follow_targets_on_row(lrow), lcol)
     }
 
     /// The task checkbox drawn in screen cell (`row`, `col`) of the text
@@ -4024,5 +4142,202 @@ mod tests {
         put_caret(&mut ed, 1, 2);
         ed.handle_key(KeyInput::plain(Key::Down), &tx());
         assert_eq!(ed.cursor(), (1, 2), "insert Down");
+    }
+
+    // -- follow spans on the screen -------------------------------------------
+
+    /// `text` with a last row `end` that holds the caret, so no row above
+    /// shows raw, drawn `width` wide.
+    fn spans_editor(text: &str, width: u16) -> Editor {
+        let mut ed = Editor::new(false);
+        ed.set_text(format!("{text}\nend"));
+        let last = ed.get_text().lines().count() - 1;
+        assert!(ed.buf.ta.jump_to(last, 0));
+        ed.prepare_frame(width, 20);
+        ed
+    }
+
+    /// The target of the span in `spans` that holds screen column `col`.
+    fn span_target(spans: &[ScreenFollow], col: u16) -> Option<FollowTarget> {
+        spans
+            .iter()
+            .find(|s| s.cols.contains(&col))
+            .map(|s| s.target.clone())
+    }
+
+    /// Every cell of the first `rows` screen rows: the spans and the point
+    /// lookup agree.
+    fn assert_spans_agree(ed: &Editor, rows: u16, width: u16) {
+        for row in 0..rows {
+            let spans = ed.follow_spans_at_screen(row);
+            for col in 0..width {
+                assert_eq!(
+                    span_target(&spans, col),
+                    ed.follow_target_at_screen(row, col),
+                    "cell ({row}, {col}), spans {spans:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_screen_spans_agree_with_the_point_lookup() {
+        let ed = spans_editor("see [[bravo]] #tag x[^1]\n\n[^1]: note", 40);
+        assert_spans_agree(&ed, 4, 40);
+        let kinds: Vec<FollowTarget> = (0..4)
+            .flat_map(|row| ed.follow_spans_at_screen(row))
+            .map(|s| s.target)
+            .collect();
+        assert!(kinds.iter().any(|t| matches!(t, FollowTarget::Link { .. })));
+        assert!(kinds.iter().any(|t| matches!(t, FollowTarget::Label(_))));
+        assert!(
+            kinds
+                .iter()
+                .any(|t| matches!(t, FollowTarget::FootnoteMarker { .. }))
+        );
+        assert!(
+            kinds
+                .iter()
+                .any(|t| matches!(t, FollowTarget::FootnoteDefinition { .. }))
+        );
+    }
+
+    #[test]
+    fn a_link_under_the_caret_still_has_its_span() {
+        let mut ed = Editor::new(false);
+        ed.set_text("see [[bravo]] x".to_string());
+        assert!(ed.buf.ta.jump_to(0, 7));
+        ed.prepare_frame(40, 10);
+        let spans = ed.follow_spans_at_screen(0);
+        assert_eq!(spans.len(), 1, "{spans:?}");
+        assert_eq!(spans[0].cols, 4..13, "the raw [[bravo]]");
+        assert_eq!(spans[0].buffer_row, 0);
+        assert_spans_agree(&ed, 1, 40);
+    }
+
+    #[test]
+    fn a_wrapped_link_has_a_span_on_each_drawn_row() {
+        let ed = spans_editor("abcdefgh [[a long name]]", 12);
+        let first = ed.follow_spans_at_screen(0);
+        let second = ed.follow_spans_at_screen(1);
+        assert_eq!(first.len(), 1, "{first:?}");
+        assert_eq!(second.len(), 1, "{second:?}");
+        assert_eq!(first[0].target, second[0].target);
+        assert_spans_agree(&ed, 3, 12);
+    }
+
+    #[test]
+    fn a_wide_char_before_a_link_shifts_its_cells() {
+        let ed = spans_editor("表 [[x]]", 40);
+        let spans = ed.follow_spans_at_screen(0);
+        assert_eq!(spans.len(), 1, "{spans:?}");
+        assert_eq!(spans[0].cols.start, 3);
+        assert_spans_agree(&ed, 1, 40);
+    }
+
+    #[test]
+    fn a_link_in_code_has_a_span() {
+        let ed = spans_editor("`[[x]]`\n```\n[[y]]\n```", 40);
+        let targets: Vec<String> = (0..5)
+            .flat_map(|row| ed.follow_spans_at_screen(row))
+            .filter_map(|s| match s.target {
+                FollowTarget::Link { target, .. } => Some(target),
+                _ => None,
+            })
+            .collect();
+        assert!(targets.contains(&"x".to_string()), "{targets:?}");
+        assert!(targets.contains(&"y".to_string()), "{targets:?}");
+        assert_spans_agree(&ed, 5, 40);
+    }
+
+    #[test]
+    fn the_frontmatter_top_row_has_no_span() {
+        let ed = spans_editor("---\ntags: [[a]]\n---\n[[x]]", 40);
+        assert!(ed.session().display.frontmatter_top_at(0), "precondition");
+        assert_eq!(ed.follow_spans_at_screen(0), Vec::new());
+        assert_spans_agree(&ed, 3, 40);
+    }
+
+    #[test]
+    fn the_cell_columns_of_a_range_agree_with_the_point_lookup() {
+        let notes = [
+            "plain words that wrap over a few rows of the narrow pane here",
+            "a **bold** and *it* and `code` and [text](url) and [[wiki|shown]] end",
+            "> a quote that wraps over more than one row of the pane\n> second",
+            "| a | b |\n|---|---|\n| [[x]] | #t |\n| long cell text | y |",
+            "表表 emoji 😀 and [[link]] after wide chars that wrap",
+            "---\n\n- [ ] task [[t]]\n    indented [^1]\n\n[^1]: d",
+        ];
+        for text in notes {
+            for caret_row in [0, 1, 2] {
+                let mut ed = Editor::new(false);
+                ed.set_text(format!("{text}\nend"));
+                let rows = ed.get_text().lines().count();
+                assert!(ed.buf.ta.jump_to(caret_row.min(rows - 1), 0));
+                ed.prepare_frame(24, 20);
+                let display = &ed.session().display;
+                let drawn = display.text_cols_on_screen(0..20, |_| true);
+                assert!(!drawn.is_empty(), "{text:?}");
+                for (screen_row, buffer_row, cols) in drawn {
+                    assert_eq!(cols.len(), 24);
+                    for (cell, col) in cols.into_iter().enumerate() {
+                        assert_eq!(
+                            col.map(|col| (buffer_row, col)),
+                            display.text_at_screen(screen_row, cell),
+                            "{text:?}, caret row {caret_row}, cell ({screen_row}, {cell})"
+                        );
+                    }
+                }
+                let ranged = ed.follow_spans_on_screen(0..20);
+                for row in 0..20u16 {
+                    let one = ed.follow_spans_at_screen(row);
+                    let from_range = ranged
+                        .iter()
+                        .find(|(r, _)| *r == row)
+                        .map(|(_, spans)| spans.clone())
+                        .unwrap_or_default();
+                    assert_eq!(one, from_range, "{text:?}, row {row}");
+                }
+                assert_spans_agree(&ed, 20, 24);
+            }
+        }
+    }
+
+    #[test]
+    fn the_cell_columns_agree_on_image_rows() {
+        use crate::logic::editor::display::ImageLine;
+        let text = "a [[x]]\n![a](pic.png)\n![[pic.png]]\nb [[y]]\nend";
+        for rows in [3, 0] {
+            for caret_row in [0, 1, 2] {
+                let mut ed = Editor::new(false);
+                ed.set_text(text.to_string());
+                assert!(ed.buf.ta.jump_to(caret_row, 0));
+                ed.session
+                    .set_image_lines(vec![ImageLine { row: 1, rows }, ImageLine { row: 2, rows }]);
+                ed.prepare_frame(30, 20);
+                let display = &ed.session().display;
+                assert!(!display.image_spots().is_empty(), "precondition");
+                for (screen_row, buffer_row, cols) in display.text_cols_on_screen(0..20, |_| true) {
+                    for (cell, col) in cols.into_iter().enumerate() {
+                        assert_eq!(
+                            col.map(|col| (buffer_row, col)),
+                            display.text_at_screen(screen_row, cell),
+                            "rows {rows}, caret {caret_row}, cell ({screen_row}, {cell})"
+                        );
+                    }
+                }
+                let ranged = ed.follow_spans_on_screen(0..20);
+                for row in 0..20u16 {
+                    let one = ed.follow_spans_at_screen(row);
+                    let from_range = ranged
+                        .iter()
+                        .find(|(r, _)| *r == row)
+                        .map(|(_, spans)| spans.clone())
+                        .unwrap_or_default();
+                    assert_eq!(one, from_range, "rows {rows}, caret {caret_row}, row {row}");
+                }
+                assert_spans_agree(&ed, 20, 30);
+            }
+        }
     }
 }

@@ -118,3 +118,15 @@ The user chose B. ADR 0043 has a dated amendment for it.
 - GUI cursor: the I-beam over a target without the modifier, and the hand with it. No hand with the find bar open. The hand in a read-only view.
 - Existing tests that follow by double-click (for example `gui/src/workspace/footnote_peek_tests.rs`) change to the primary-modifier click.
 - TUI: the double-click still follows, and Down and Up at the edges follow decision 19.
+
+## Amendment, 2026-12-10: where a primary-modifier click follows
+
+A review of the build found three places where the hand and the click did not agree, which breaks decision 11. The user settled each case on 2026-12-10. The rule is now one rule: in the GUI editor, the hand shows with the primary modifier exactly where a primary-modifier click follows, and nowhere else.
+
+27. A link under the cursor shows its raw text. With the modifier held, that raw text shows the hand, and a click on it follows.
+28. A drawn inline image shows the hand with the modifier, and a click on it opens the Attachment view. A drawn remote image shows the hand and opens the browser.
+29. On an image line with the cursor on it, a click opens the image only on the embed text, such as `![alt](pic.png)`. A click elsewhere on that row is a plain press.
+30. The body of a remote image placeholder shows no hand and follows nothing. Only its buttons act, as in decision 14.
+31. A link written inside code follows as it does today, by click and by key, in both apps. The hand now shows there with the modifier. Its color does not change.
+
+The keyboard follow (Ctrl+Enter and the other follow keys) does not change: it still acts on the cursor's line.

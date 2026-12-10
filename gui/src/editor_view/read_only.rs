@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::{ClipboardItem, Context, Pixels, Point, Window};
 use kimun_notes::logic::editor::claim::FollowTarget;
-use kimun_notes::logic::input::{Mods, PointerInput};
+use kimun_notes::logic::input::{Button, Mods, PointerInput, PointerKind};
 
+use super::follow_map::Follow;
 use super::{EditorEvent, EditorView};
 use crate::keymap;
 
@@ -110,8 +111,9 @@ impl EditorView {
         // edit. A right press on a target, with nothing selected, asks for
         // the Link menu; any other right press does nothing.
         self.clicks_ro.pressed = None;
-        let on_image = self.on_drawn_image(pointer.row);
-        if !on_image && let Some(target) = self.link_menu_target(&pointer) {
+        // The map holds no target under a drawn image or its note.
+        let right = pointer.kind == PointerKind::Down(Button::Right);
+        if let Some(target) = self.link_menu_target(right, self.pressed_at) {
             self.plain_count(click_count, false);
             cx.emit(EditorEvent::LinkMenu {
                 at: self.pressed_at,
@@ -150,10 +152,11 @@ impl EditorView {
             } else {
                 self.feed_pointer(&pointer, true);
             }
-            let target = if on_image {
-                None
-            } else {
-                self.editor.follow_target_at_cursor()
+            // What the last frame drew under the pointer: a read-only map
+            // holds text targets only, none under a drawn image.
+            let target = match self.follow_map.at(self.pressed_at) {
+                Some(Follow::Target(target)) => Some(target.clone()),
+                _ => None,
             };
             if primary && let Some(target) = target {
                 self.clicks_ro.followed_at(pointer.col, pointer.row, now);

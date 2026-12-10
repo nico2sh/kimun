@@ -20,7 +20,9 @@ use gpui_kit::{
 use kimun_core::nfs::VaultPath;
 use tokio::runtime::Runtime;
 
-use super::start_tests::{Started, drive, open_started_with, primary, runtime, vault_start};
+use super::start_tests::{
+    Started, drive, link_to, open_started_with, primary, runtime, vault_start,
+};
 use crate::startup::FirstNote;
 use crate::test_vault::{TestVault, test_vault};
 
@@ -577,6 +579,266 @@ fn no_hand_with_the_find_bar_open(cx: &mut TestAppContext) {
         assert!(!painted.hand_at(on_link));
     })
     .unwrap();
+}
+
+// ── the hand and the click agree ─────────────────────────────────────────
+
+/// What a primary-modifier click on a point is expected to do.
+#[derive(Clone, Copy, Debug)]
+enum Expect {
+    /// The note at this path opens.
+    Note(&'static str),
+    /// The search browser opens on a label.
+    Search,
+    /// The footnote peek opens.
+    Peek,
+    /// The caret jumps to this buffer row (a definition back to its marker).
+    CaretRow(usize),
+    /// Nothing follows.
+    Nothing,
+}
+
+impl Started {
+    /// The buffer row of the active editor's caret.
+    fn caret_row(&self, cx: &TestAppContext) -> usize {
+        cx.read(|cx| {
+            let editor = self.workspace.read(cx).active_state().editor.clone();
+            editor.read(cx).editor.cursor().0
+        })
+    }
+}
+
+/// The note of the hand table: a line for the caret, then each kind of
+/// follow target, a link in code, a link that wraps, and a line that ends in
+/// a link.
+const HAND_NOTE: &str = "top\nsee [[bravo]] and [m](mike.md) end\ntag #rust here x[^1]\n`[[code]]` z\nw [[longnote|a display text that is long enough to wrap over the right edge of the pane for sure, and then some more words after that, and more and more words until it wraps twice]] after\nend [[bravo]]\n\n[^1]: note";
+
+/// Start on `HAND_NOTE`, run `prep`, hold the primary modifier, then check
+/// that `at` shows the hand exactly when `expect` follows, and that a
+/// click there does what `expect` says.
+fn hand_case(
+    cx: &mut TestAppContext,
+    name: &str,
+    prep: impl Fn(&Started, &mut TestAppContext),
+    at: impl Fn(&Started, &mut TestAppContext) -> Point<Pixels>,
+    expect: Expect,
+) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let notes = [
+        ("a.md", HAND_NOTE),
+        ("bravo.md", "Bravo"),
+        ("mike.md", "Mike"),
+        ("code.md", "Code"),
+        ("longnote.md", "Long"),
+    ];
+    let (_v, started) = started_on(cx, &rt, &notes, "a.md", false);
+    prep(&started, cx);
+    let at = at(&started, cx);
+    started.hold_primary(cx);
+    let follows = !matches!(expect, Expect::Nothing);
+    assert_eq!(started.hand_at(at, cx), follows, "{name}: the hand");
+    started.press_at(at, cx);
+    match expect {
+        Expect::Note(p) => {
+            drive(&rt, cx, |cx| started.on(p, cx) && !started.indexing(cx));
+        }
+        Expect::Search => drive(&rt, cx, |cx| {
+            started.shown_modal(cx) == Some(super::modal::ModalKind::Search)
+        }),
+        Expect::Peek => drive(&rt, cx, |cx| {
+            cx.read(|cx| started.workspace.read(cx).footnote_peek.is_some())
+        }),
+        Expect::CaretRow(row) => drive(&rt, cx, |cx| started.caret_row(cx) == row),
+        Expect::Nothing => {
+            settle(&rt, cx);
+            assert!(started.on("a.md", cx), "{name}: no note opens");
+            assert_eq!(started.shown_modal(cx), None, "{name}: no modal");
+            assert!(
+                cx.read(|cx| started.workspace.read(cx).footnote_peek.is_none()),
+                "{name}: no peek"
+            );
+        }
+    }
+}
+
+/// The first drawn cell of `pick`'s target, or the cell after it.
+fn first_of(
+    pick: impl Fn(&kimun_notes::logic::editor::claim::FollowTarget) -> bool + Copy + 'static,
+    after: bool,
+) -> impl Fn(&Started, &mut TestAppContext) -> Point<Pixels> {
+    move |s, cx| {
+        let (mid, next) = *s
+            .target_points(pick, cx)
+            .first()
+            .expect("the target is drawn");
+        if after { next } else { mid }
+    }
+}
+
+fn no_prep(_: &Started, _: &mut TestAppContext) {}
+
+#[gpui_kit::test]
+fn the_hand_shows_on_a_wikilink_and_a_click_follows(cx: &mut TestAppContext) {
+    hand_case(
+        cx,
+        "wikilink",
+        no_prep,
+        first_of(link_to("bravo"), false),
+        Expect::Note("bravo.md"),
+    );
+}
+
+#[gpui_kit::test]
+fn the_hand_shows_on_a_markdown_link_and_a_click_follows(cx: &mut TestAppContext) {
+    hand_case(
+        cx,
+        "markdown",
+        no_prep,
+        first_of(link_to("mike.md"), false),
+        Expect::Note("mike.md"),
+    );
+}
+
+#[gpui_kit::test]
+fn the_hand_shows_on_a_label_and_a_click_follows(cx: &mut TestAppContext) {
+    let label = |t: &kimun_notes::logic::editor::claim::FollowTarget| {
+        matches!(t, kimun_notes::logic::editor::claim::FollowTarget::Label(_))
+    };
+    hand_case(cx, "label", no_prep, first_of(label, false), Expect::Search);
+}
+
+#[gpui_kit::test]
+fn the_hand_shows_on_a_footnote_marker_and_a_click_peeks(cx: &mut TestAppContext) {
+    let marker = |t: &kimun_notes::logic::editor::claim::FollowTarget| {
+        t.is_footnote()
+            && matches!(
+                t,
+                kimun_notes::logic::editor::claim::FollowTarget::FootnoteMarker { .. }
+            )
+    };
+    hand_case(cx, "marker", no_prep, first_of(marker, false), Expect::Peek);
+}
+
+#[gpui_kit::test]
+fn the_hand_shows_on_a_footnote_definition_and_a_click_jumps_back(cx: &mut TestAppContext) {
+    let definition = |t: &kimun_notes::logic::editor::claim::FollowTarget| {
+        matches!(
+            t,
+            kimun_notes::logic::editor::claim::FollowTarget::FootnoteDefinition { .. }
+        )
+    };
+    hand_case(
+        cx,
+        "definition",
+        no_prep,
+        first_of(definition, false),
+        Expect::CaretRow(2),
+    );
+}
+
+#[gpui_kit::test]
+fn no_hand_right_after_a_target(cx: &mut TestAppContext) {
+    for (name, pick) in [
+        ("bravo", link_to("bravo")),
+        ("mike", link_to("mike.md")),
+        ("code", link_to("code")),
+    ] {
+        hand_case(cx, name, no_prep, first_of(pick, true), Expect::Nothing);
+    }
+}
+
+/// Decision 27: the link under the caret shows its raw text, which shows
+/// the hand and follows.
+#[gpui_kit::test]
+fn the_hand_shows_on_the_raw_link_under_the_caret(cx: &mut TestAppContext) {
+    let caret_in_link = |s: &Started, cx: &mut TestAppContext| {
+        let at = first_of(link_to("bravo"), false)(s, cx);
+        s.click(at, cx);
+        let row = s.caret_row(cx);
+        assert_eq!(row, 1, "the caret is on the link's line");
+    };
+    hand_case(
+        cx,
+        "raw",
+        caret_in_link,
+        first_of(link_to("bravo"), false),
+        Expect::Note("bravo.md"),
+    );
+}
+
+/// Decision 31: a link in code follows, and shows the hand.
+#[gpui_kit::test]
+fn the_hand_shows_on_a_link_in_code(cx: &mut TestAppContext) {
+    hand_case(
+        cx,
+        "code",
+        no_prep,
+        first_of(link_to("code"), false),
+        Expect::Note("code.md"),
+    );
+}
+
+#[gpui_kit::test]
+fn the_hand_shows_on_both_rows_of_a_wrapped_link(cx: &mut TestAppContext) {
+    for nth in [0, 1] {
+        let at = move |s: &Started, cx: &mut TestAppContext| {
+            let points = s.target_points(link_to("longnote"), cx);
+            assert!(points.len() >= 2, "the link wraps: {points:?}");
+            points[nth].0
+        };
+        hand_case(cx, "wrapped", no_prep, at, Expect::Note("longnote.md"));
+    }
+}
+
+#[gpui_kit::test]
+fn no_hand_past_the_end_of_a_line_that_ends_in_a_link(cx: &mut TestAppContext) {
+    let past_end = |s: &Started, cx: &mut TestAppContext| {
+        let points = s.target_points(link_to("bravo"), cx);
+        let (mid, _) = *points.last().expect("the last line's link");
+        point(mid.x + px(400.0), mid.y)
+    };
+    hand_case(cx, "past end", no_prep, past_end, Expect::Nothing);
+}
+
+#[gpui_kit::test]
+fn no_hand_and_no_follow_with_the_find_bar_open(cx: &mut TestAppContext) {
+    let open_bar = |s: &Started, cx: &mut TestAppContext| s.chord("ctrl-f", cx);
+    hand_case(
+        cx,
+        "find bar",
+        open_bar,
+        first_of(link_to("mike.md"), false),
+        Expect::Nothing,
+    );
+}
+
+/// A right press on an image embed's text opens the Link menu for its link.
+#[gpui_kit::test]
+fn a_right_press_on_an_embed_text_opens_the_link_menu(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, started) = started_on(
+        cx,
+        &rt,
+        &[("a.md", "top\n![a](pic.png)\nend")],
+        "a.md",
+        false,
+    );
+    // The caret on the embed line shows its text.
+    let line = started.cell(0, 1, cx);
+    started.click(line, cx);
+    let at = first_of(link_to("pic.png"), false)(&started, cx);
+    cx.update_window(started.handle, |_, window, cx| {
+        window.pointer_down(at, MouseButton::Right, cx);
+        window.pointer_up(at, MouseButton::Right, cx);
+    })
+    .unwrap();
+    settle(&rt, cx);
+    assert!(
+        cx.read(|cx| started.workspace.read(cx).link_menu.is_some()),
+        "the Link menu opens"
+    );
 }
 
 // ── outcomes ─────────────────────────────────────────────────────────────

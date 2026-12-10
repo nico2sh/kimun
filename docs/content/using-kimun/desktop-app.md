@@ -153,7 +153,7 @@ The desktop app shows an image inside the note. Put the image on a line of its o
 - An image shows at its natural size. It is never wider than the text. It is never taller than 60% of the height of the pane.
 - If the image is missing or Kimün cannot read it, a short note shows in its place.
 - Point at an image to see its alt text.
-- Click an image to put the cursor on its line. Hold `Ctrl` (`Cmd` on macOS) and click it to show the image file in the attachment view. Right-click it to open the row menu of the image file. The menu has the items for an attachment, with Reveal in file browser.
+- Click an image to put the cursor on its line. Hold `Ctrl` (`Cmd` on macOS) and click the image to show the image file in the attachment view. When the cursor is on the line, you can also hold `Ctrl` (`Cmd` on macOS) and click the embed text, such as `![alt](path)`. The pointer shows a hand where such a click opens the image. Right-click it to open the row menu of the image file. The menu has the items for an attachment, with Reveal in file browser.
 - If you rename or move an image, Kimün does not update the notes that use it. Change the path in those notes yourself.
 
 Images also show in other views. They use the same sizes and formats as in the note.
@@ -197,7 +197,7 @@ In the note, right-click a loaded remote image to open its menu.
 - **Reload** fetches the image again. The new image replaces the saved copy. If the fetch fails, Kimün keeps the old saved copy and shows it.
 - **Clear image cache** removes the saved copy of this image only. On an allowed host, the image loads again at once.
 
-Hold `Ctrl` (`Cmd` on macOS) and click a remote image, or press `Ctrl+Enter` on its line, to open the address in your browser. The facet view and the preview show a loaded image with its tooltip only.
+Hold `Ctrl` (`Cmd` on macOS) and click a loaded remote image, or press `Ctrl+Enter` on its line, to open the address in your browser. A placeholder acts only through its buttons. The facet view and the preview show a loaded image with its tooltip only.
 
 If a saved copy is damaged, the note shows a failure note and the image has no menu. Use **Clear cached images** in Preferences to remove it.
 

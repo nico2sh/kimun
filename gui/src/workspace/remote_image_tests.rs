@@ -766,6 +766,75 @@ fn the_menu_of_a_loaded_remote_image_has_the_four_items_and_not_the_vault_menu(
     );
 }
 
+/// With the primary modifier held, the hand shows exactly where a click
+/// opens a remote image: the loaded picture opens the browser (spec
+/// decision 28). The body of a placeholder shows no hand and opens nothing,
+/// and its buttons keep the hand without the modifier (decisions 14 and 30).
+#[gpui_kit::test]
+fn the_hand_shows_exactly_where_a_modifier_click_opens_a_remote_image(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let idle = |cx: &mut TestAppContext| {
+        let mut rounds = 0;
+        drive(&rt, cx, |_| {
+            rounds += 1;
+            rounds > 20
+        });
+    };
+    // The loaded picture.
+    {
+        let (_env, _v, s) = opened_with_copy(cx, &rt);
+        let opened = record_opens(&s, cx);
+        render(&s, cx);
+        let view = editor(&s, cx);
+        let at = cx.read(|cx| {
+            let painted = view.read(cx).painted.clone().expect("a frame");
+            let image = painted
+                .images
+                .iter()
+                .find(|i| i.row == 1)
+                .expect("a picture");
+            image.rect.intersect(&image.clip).center()
+        });
+        s.hold_primary(cx);
+        assert!(s.hand_at(at, cx), "the loaded picture: the hand");
+        s.press_at(at, cx);
+        drive(&rt, cx, |_| !opened.borrow().is_empty());
+        assert_eq!(*opened.borrow(), vec![OsString::from(URL)]);
+    }
+    // The body of a placeholder, and its buttons.
+    {
+        let _env = install(cx, &[]);
+        let (_v, s) = open(cx, &rt, NOTE, &[]);
+        let opened = record_opens(&s, cx);
+        render(&s, cx);
+        let view = editor(&s, cx);
+        let body = cx.read(|cx| {
+            let painted = view.read(cx).painted.clone().expect("a frame");
+            let look = painted
+                .remote_looks
+                .iter()
+                .find(|l| l.row == 1)
+                .expect("a placeholder");
+            look.rect.origin + point(px(2.), px(2.))
+        });
+        s.hold_primary(cx);
+        assert!(!s.hand_at(body, cx), "the placeholder body: no hand");
+        s.press_at(body, cx);
+        idle(cx);
+        assert!(
+            opened.borrow().is_empty(),
+            "the placeholder body opens nothing"
+        );
+        s.set_modifiers(gpui_kit::Modifiers::default(), cx);
+        assert_eq!(
+            hands_over_buttons(&s, URL, cx),
+            [(RemoteAction::Load, true), (RemoteAction::AlwaysLoad, true)],
+            "the buttons keep the hand"
+        );
+    }
+}
+
 #[gpui_kit::test]
 fn open_in_browser_modifier_click_and_followlink_use_the_handler_with_the_address(
     cx: &mut TestAppContext,

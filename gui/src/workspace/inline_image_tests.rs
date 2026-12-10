@@ -21,7 +21,7 @@ use super::file_ops::FileDialogView;
 use super::modal::ModalKind;
 use super::row_menu_tests::in_workspace::{menu_labels, pick};
 use super::start_tests::{
-    Started, drive, open_started, primary, runtime, select_all_key, vault_start,
+    Started, drive, link_to, open_started, primary, runtime, select_all_key, vault_start,
 };
 use crate::editor_element::image_hover_id;
 use crate::editor_view::EditorView;
@@ -221,6 +221,103 @@ fn a_modifier_click_on_an_image_shows_it(cx: &mut TestAppContext) {
     cx.run_until_parked();
     drive(&rt, cx, |cx| {
         shown(&s, cx).is_some_and(|p| p.is_like(&path("pic.png")))
+    });
+}
+
+/// The middle of the drawn picture of row `row`, in the window.
+fn picture_center(
+    s: &Started,
+    row: usize,
+    cx: &mut TestAppContext,
+) -> gpui_kit::Point<gpui_kit::Pixels> {
+    render(s, cx);
+    let view = editor(s, cx);
+    cx.read(|cx| {
+        let painted = view.read(cx).painted.clone().expect("a frame");
+        let image = painted
+            .images
+            .iter()
+            .find(|i| i.row == row)
+            .expect("a picture");
+        image.rect.intersect(&image.clip).center()
+    })
+}
+
+/// Let tokio and GPUI run a while, for "nothing happens" checks.
+fn idle(rt: &Runtime, cx: &mut TestAppContext) {
+    let mut rounds = 0;
+    drive(rt, cx, |_| {
+        rounds += 1;
+        rounds > 20
+    });
+}
+
+/// With the primary modifier held, the hand shows exactly where a click
+/// opens the image (spec decisions 28 and 29): the drawn picture, and the
+/// embed text when the caret is on its line, but not the rest of that row.
+#[gpui_kit::test]
+fn the_hand_shows_exactly_where_a_modifier_click_opens_an_image(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    // The drawn picture.
+    {
+        let (_v, s) = started(cx, &rt);
+        let at = picture_center(&s, 1, cx);
+        s.hold_primary(cx);
+        assert!(s.hand_at(at, cx), "the picture: the hand");
+        s.press_at(at, cx);
+        drive(&rt, cx, |cx| {
+            shown(&s, cx).is_some_and(|p| p.is_like(&path("pic.png")))
+        });
+    }
+    // The embed text, the caret on its line.
+    {
+        let (_v, s) = started(cx, &rt);
+        hit(&s, "down", cx);
+        let (text, _) = s.target_points(link_to("pic.png"), cx)[0];
+        s.hold_primary(cx);
+        assert!(s.hand_at(text, cx), "the embed text: the hand");
+        s.press_at(text, cx);
+        drive(&rt, cx, |cx| {
+            shown(&s, cx).is_some_and(|p| p.is_like(&path("pic.png")))
+        });
+    }
+    // The same row, beside the embed text.
+    {
+        let (_v, s) = started(cx, &rt);
+        hit(&s, "down", cx);
+        let (text, _) = s.target_points(link_to("pic.png"), cx)[0];
+        let beside = gpui_kit::point(text.x + gpui_kit::px(400.0), text.y);
+        s.hold_primary(cx);
+        assert!(!s.hand_at(beside, cx), "beside the embed: no hand");
+        s.press_at(beside, cx);
+        idle(&rt, cx);
+        assert_eq!(shown(&s, cx), None, "beside the embed: nothing opens");
+    }
+}
+
+/// An embed whose file is missing shows the hand on its text with the
+/// modifier, and a click follows its link, as before.
+#[gpui_kit::test]
+fn an_embed_with_a_missing_file_follows_its_link(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    const TEXT: &str = "intro\n![a](gone.png)\nafter";
+    let v = rt.block_on(test_vault(&[("a.md", TEXT)], &[]));
+    let s = open_started(
+        cx,
+        vault_start(&v, FirstNote::Note(path("a.md"))),
+        v.settings.clone(),
+    );
+    drive(&rt, cx, |cx| s.text(cx) == TEXT && !s.indexing(cx));
+    hit(&s, "down", cx);
+    let (text, _) = s.target_points(link_to("gone.png"), cx)[0];
+    s.hold_primary(cx);
+    assert!(s.hand_at(text, cx), "the embed text: the hand");
+    s.press_at(text, cx);
+    // The link of a missing image names a file that is not there.
+    drive(&rt, cx, |cx| {
+        s.flash(cx).is_some() || s.shown_modal(cx).is_some()
     });
 }
 

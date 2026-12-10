@@ -799,6 +799,80 @@ fn a_slow_platform_double_click_on_a_tag_follows_once(cx: &mut TestAppContext) {
     assert_eq!(selected_text(&view, 0, cx), None, "no word selected");
 }
 
+/// Only a right press on a tag asks for the Link menu: a middle press
+/// (paste, on Linux) asks for nothing.
+#[gpui_kit::test]
+fn a_middle_press_on_a_tag_opens_no_link_menu(cx: &mut TestAppContext) {
+    let (view, cx, events, _sub) = open(cx, "a #idea b\n", vec![]);
+    let at = cell(&view, 0, 4, 0, cx);
+    let menus = |events: &Events| {
+        events
+            .borrow()
+            .iter()
+            .filter(|e| matches!(e, FacetEvent::LinkMenu { .. }))
+            .count()
+    };
+    for (button, want) in [(MouseButton::Middle, 0), (MouseButton::Right, 1)] {
+        cx.update(|window, cx| {
+            window.pointer_down(at, button, cx);
+            window.pointer_up(at, button, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(menus(&events), want, "{button:?}");
+    }
+    assert!(follows(&events).is_empty(), "neither press follows");
+}
+
+/// A long chunk scrolled inside its column keeps the hand on its tags, and
+/// a plain click there follows (the follow map is in window points, from
+/// the frame the chunk was drawn in).
+#[gpui_kit::test]
+fn the_hand_stays_on_tags_in_a_scrolled_chunk(cx: &mut TestAppContext) {
+    let mut text = String::from("#top\n");
+    text.extend((1..80).map(|i| format!("line {i}\n")));
+    text.push_str("end #deep\n");
+    let (view, cx, events, _sub) = open(cx, &text, vec![]);
+    to_bottom(&view, cx);
+    let column = cx.update(|_, cx| f32::from(view.read(cx).scroll.offset().y));
+    assert!(column < 0.0, "the column scrolled: {column}");
+    // "end #deep" is row 80; col 6 is the `d` of the tag.
+    let at = cell(&view, 0, 6, 80, cx);
+    let editor = chunk(&view, 0, cx);
+    let hand = cx.update(|window, cx| {
+        window.render_frame(cx);
+        editor
+            .read(cx)
+            .painted
+            .clone()
+            .expect("a frame")
+            .hand_at(at)
+    });
+    assert!(hand, "the hand on the tag");
+    // The map holds only the rows in view: the tag scrolled out above has
+    // no area.
+    let top = cell(&view, 0, 1, 0, cx);
+    let areas = cx.update(|_, cx| {
+        editor
+            .read(cx)
+            .follow_map
+            .areas()
+            .copied()
+            .collect::<Vec<_>>()
+    });
+    assert!(
+        !areas.iter().any(|area| area.contains(&top)),
+        "no area for the scrolled-out tag: {areas:?}"
+    );
+    press(cx, at, false);
+    assert_eq!(
+        follows(&events),
+        [FacetEvent::Follow {
+            from: VaultPath::new("/notes/n.md"),
+            target: FollowTarget::Label("deep".into())
+        }]
+    );
+}
+
 /// A drag after a triple click grows by whole lines.
 #[gpui_kit::test]
 fn a_line_drag_in_a_chunk_grows_by_lines(cx: &mut TestAppContext) {

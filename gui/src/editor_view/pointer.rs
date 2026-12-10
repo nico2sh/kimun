@@ -14,6 +14,7 @@ use kimun_notes::logic::editor::find_bar::BarFocus;
 use kimun_notes::logic::input::{Button, Key, KeyInput, Mods, PointerInput, PointerKind};
 use kimun_notes::logic::message::AppMessage;
 
+use super::follow_map::Follow;
 use super::remote::PlaceholderPress;
 use super::{EditorEvent, EditorView};
 use crate::editor_element::hand_over_targets;
@@ -105,9 +106,10 @@ impl EditorView {
         }
         // A right press with no selection on a follow target asks for the
         // Link menu instead of the note menu. The caret stays: the target is
-        // read from the cell, not from the caret. With a selection, or off
-        // any target, the editor handles it below (copy, or the note menu).
-        if let Some(target) = self.link_menu_target(&pointer) {
+        // what the last frame drew under the pointer (the follow map), not
+        // what lies under the caret. With a selection, or off any target,
+        // the editor handles it below (copy, or the note menu).
+        if let Some(target) = self.link_menu_target(right, event.position) {
             self.plain_count(event.click_count, false);
             // A right press is an action, as in `handle_pointer`: it ends
             // the typing run.
@@ -122,7 +124,9 @@ impl EditorView {
         }
         // The primary modifier (Cmd on macOS, Ctrl elsewhere, as the keymap's
         // `primary`; Ctrl+click is a right-click on a Mac) follows in one
-        // press: place the caret, then follow what is under it. It is the
+        // press: it reads what the last frame drew under the pointer (the
+        // follow map, the frame the hand came from), places the caret, then
+        // follows what it read. Off every target it follows nothing. It is the
         // only mouse follow: a plain press never follows, whatever its count.
         // The find bar owns the pointer while open, so there it is an
         // ordinary press.
@@ -135,11 +139,16 @@ impl EditorView {
             )
         {
             self.plain_count(event.click_count, false);
+            // What the last frame drew under the pointer, the frame the hand
+            // came from: off every target, the press follows nothing.
+            let follow = self.follow_map.at(event.position).cloned();
             self.feed_pointer(&pointer, true);
             // Stay armed even when it follows: the release must still reach
             // the editor to end the press `handle_pointer` started.
             let anchor = self.cell_bounds(pointer.col, pointer.row);
-            self.follow_at_caret(anchor, cx);
+            if let Some(follow) = follow {
+                self.follow_at(&follow, anchor, cx);
+            }
             self.dragging = true;
             self.settle(window, cx);
             return;
@@ -176,52 +185,49 @@ impl EditorView {
         self.editor.settle_pointer(settle);
     }
 
-    /// The follow target (a link, a label) drawn in `pointer`'s cell, or
-    /// `None`. It reads the editor's last layout: the caret and the
-    /// selection stay where they are, target or not.
-    pub(crate) fn target_under(&mut self, pointer: &PointerInput) -> Option<FollowTarget> {
-        self.editor
-            .follow_target_at_screen(pointer.row, pointer.col)
-    }
-
     /// The target a right press asks the Link menu for: the one under the
     /// pointer, when the press is a right press and nothing is selected (an
     /// empty selection counts as none, as in `Editor::handle_pointer`). The
     /// find bar owns the pointer while open, so there a press never acts on
     /// a link: no target, and the right press asks for the note menu.
-    pub(super) fn link_menu_target(&mut self, pointer: &PointerInput) -> Option<FollowTarget> {
-        let unselected = !self.has_selection();
-        if pointer.kind != PointerKind::Down(Button::Right)
-            || !unselected
-            || self.editor.find_bar().is_some()
-        {
+    /// The target comes from the last frame's follow map at `at`, a window
+    /// point: a link, a label, a footnote, or the link of an image embed's
+    /// text. A drawn picture offers none.
+    pub(super) fn link_menu_target(&self, right: bool, at: Point<Pixels>) -> Option<FollowTarget> {
+        if !right || self.has_selection() || self.editor.find_bar().is_some() {
             return None;
         }
-        self.target_under(pointer)
+        self.follow_map.link_at(at).cloned()
     }
 
-    /// Ask the window's owner to follow the follow target under the caret
-    /// (a link, a label). False when there is none. On an **Inline image**'s
-    /// line it asks to open the file the image draws: a bare `![[name]]`
-    /// finds it by the closest-file rule, which the link lookup does not
-    /// know. On a **Remote image**'s line it asks to open the address in
-    /// the browser. On a **footnote** it asks for the peek or the jump
+    /// Follow `follow`, what a primary press found in the follow map: an
+    /// **Inline image** opens in the Attachment view (a bare `![[name]]` by
+    /// the file it draws, found by the closest-file rule), a **Remote
+    /// image** in the browser, a link or a label through the window's
+    /// owner, and a **footnote** asks for the peek or the jump
     /// ([`EditorEvent::FootnoteFollow`]) at `anchor`, the pressed cell. A
-    /// follow on a link or a label forgets the footnote jump back.
-    fn follow_at_caret(&mut self, anchor: Option<Bounds<Pixels>>, cx: &mut Context<Self>) -> bool {
-        if let Some(path) = self.image_at_cursor() {
-            self.tx.send(AppMessage::OpenAttachment(path)).ok();
-            return true;
-        }
-        if let Some(url) = self.remote_image_at_cursor() {
-            cx.emit(EditorEvent::OpenRemoteImage { url });
-            return true;
-        }
-        let Some(target) = self.editor.follow_target_at_cursor() else {
-            return false;
+    /// follow on a link or a label forgets the footnote jump back. False
+    /// when nothing followed: a footnote with no anchor. The `FollowLink`
+    /// chord acts on the caret instead, in `Workspace::follow_at_cursor`.
+    pub(super) fn follow_at(
+        &mut self,
+        follow: &Follow,
+        anchor: Option<Bounds<Pixels>>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let target = match follow {
+            Follow::Image { path, .. } => {
+                self.tx.send(AppMessage::OpenAttachment(path.clone())).ok();
+                return true;
+            }
+            Follow::Remote { url, .. } => {
+                cx.emit(EditorEvent::OpenRemoteImage { url: url.clone() });
+                return true;
+            }
+            Follow::Target(target) => target,
         };
         // A link or a label follows, and forgets the footnote jump back.
-        if let Some(message) = AppMessage::follow(&target) {
+        if let Some(message) = AppMessage::follow(target) {
             self.editor.forget_footnote_trail();
             self.tx.send(message).ok();
             return true;
@@ -229,7 +235,10 @@ impl EditorView {
         let Some(anchor) = anchor else {
             return false;
         };
-        cx.emit(EditorEvent::FootnoteFollow { target, anchor });
+        cx.emit(EditorEvent::FootnoteFollow {
+            target: target.clone(),
+            anchor,
+        });
         true
     }
 
