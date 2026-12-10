@@ -10,6 +10,13 @@ const RELEASES_API: &str = "https://api.github.com/repos/nico2sh/kimun/releases?
 const RELEASES_PAGE: &str = "https://github.com/nico2sh/kimun/releases";
 const TAG_PREFIX: &str = "kimun-notes-v";
 
+/// The fixed download address of the asset `asset` of the release `version`:
+/// any released version, not only the latest. The caller makes sure that
+/// `version` is a plain `X.Y.Z`, so it cannot change the path.
+pub(super) fn download_url(version: &str, asset: &str) -> String {
+    format!("{RELEASES_PAGE}/download/{TAG_PREFIX}{version}/{asset}")
+}
+
 /// GitHub-side JSON shapes (private — never leak past this module).
 #[derive(Debug, Deserialize)]
 struct GhRelease {

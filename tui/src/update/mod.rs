@@ -18,6 +18,7 @@ mod apply;
 mod channel;
 mod github;
 mod manifest;
+mod package;
 mod platform;
 mod provider;
 mod state;
@@ -25,7 +26,8 @@ mod terminal_app;
 mod terminal_app_state;
 
 pub use channel::{InstallChannel, classify_path, write_desktop_marker};
-pub use platform::{Product, bundle_asset_name};
+pub use package::{Package, download_package};
+pub use platform::{Product, bundle_asset_name, package_asset_name};
 pub use provider::{LatestRelease, ReleaseProvider};
 pub use state::UpdateState;
 pub use terminal_app::{TerminalApp, detect_terminal_app};
@@ -259,6 +261,8 @@ pub enum UpdateError {
     Replace(std::io::Error),
     /// The blocking update task panicked or was cancelled.
     Task(String),
+    /// The downloaded desktop package cannot be read, or lacks the desktop app.
+    BadPackage(String),
 }
 
 impl std::fmt::Display for UpdateError {
@@ -278,6 +282,7 @@ impl std::fmt::Display for UpdateError {
             }
             Self::Replace(e) => write!(f, "could not replace the running binary: {e}"),
             Self::Task(e) => write!(f, "update task failed: {e}"),
+            Self::BadPackage(e) => write!(f, "the desktop package is damaged: {e}"),
         }
     }
 }

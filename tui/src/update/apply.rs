@@ -11,7 +11,7 @@ use super::UpdateError;
 use super::platform::{self, Product};
 use super::provider::{Asset, LatestRelease};
 
-const CHECKSUMS_ASSET: &str = "checksums-sha256.txt";
+pub(super) const CHECKSUMS_ASSET: &str = "checksums-sha256.txt";
 
 /// Download the raw binary for `latest`, verify it against
 /// `checksums-sha256.txt`, and replace the currently running executable.
@@ -85,9 +85,9 @@ fn expected_digest(
 /// Upper bound on any single download, guarding against an unbounded read from
 /// a rogue redirect or misconfigured asset. A truncated body simply fails the
 /// later checksum comparison and is rejected.
-const MAX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
+pub(super) const MAX_DOWNLOAD_BYTES: u64 = 256 * 1024 * 1024;
 
-fn download_bytes(url: &str) -> Result<Vec<u8>, UpdateError> {
+pub(super) fn download_bytes(url: &str) -> Result<Vec<u8>, UpdateError> {
     let mut buf = Vec::new();
     super::http_get(url)?
         .into_reader()
@@ -98,14 +98,14 @@ fn download_bytes(url: &str) -> Result<Vec<u8>, UpdateError> {
 
 /// Look up the digest for `asset_name` in a `sha256sum`-format file
 /// (`<hex>  <filename>` per line).
-fn checksum_for(checksums: &str, asset_name: &str) -> Option<String> {
+pub(super) fn checksum_for(checksums: &str, asset_name: &str) -> Option<String> {
     checksums.lines().find_map(|line| {
         let (digest, name) = line.split_once(char::is_whitespace)?;
         (name.trim() == asset_name).then(|| digest.trim().to_string())
     })
 }
 
-fn hex_sha256(bytes: &[u8]) -> String {
+pub(super) fn hex_sha256(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(digest.len() * 2);
     for byte in digest {

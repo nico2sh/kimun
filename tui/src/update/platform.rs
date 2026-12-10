@@ -67,9 +67,43 @@ pub fn bundle_asset_name(version: &str) -> Option<String> {
     ))
 }
 
+/// Name of the desktop package release asset for `version` on this platform:
+/// `kimun-gui-<version>-<platform>.tar.gz`, or `.zip` on Windows. It holds
+/// both apps (design/adr/0080). `None` on unsupported platforms. Must match
+/// what `release-dist.sh` packages (and `verify-release-assets.sh` checks).
+pub fn package_asset_name(version: &str) -> Option<String> {
+    let platform = platform()?;
+    let ext = if cfg!(target_os = "windows") {
+        "zip"
+    } else {
+        "tar.gz"
+    };
+    Some(format!(
+        "{}-{version}-{platform}.{ext}",
+        Product::Desktop.stem()
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_package_asset_is_the_desktop_archive() {
+        let Some(platform) = platform() else {
+            assert_eq!(package_asset_name("1.2.3"), None);
+            return;
+        };
+        let ext = if cfg!(target_os = "windows") {
+            "zip"
+        } else {
+            "tar.gz"
+        };
+        assert_eq!(
+            package_asset_name("1.2.3").as_deref(),
+            Some(format!("kimun-gui-1.2.3-{platform}.{ext}").as_str())
+        );
+    }
 
     #[test]
     fn each_app_has_its_own_asset_name() {

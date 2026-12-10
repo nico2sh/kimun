@@ -531,3 +531,9 @@ bash .github/scripts/test-sign-release.sh
   - the signed and notarized macOS `.dmg` with the inner `kimun`: install, takeover, and a bundle update
   - a takeover on Linux of a script install
   - a desktop update on Windows while `kimun.exe` runs in a terminal
+
+## Amendment, 2026-12-10: the launch warning for an owned terminal app at another version
+
+The Task 5 review found a gap. A terminal app on the `desktop` channel can end up at another version than the desktop app, for example after a failed update. The Preferences row then says that the terminal app comes with the desktop app. But the launch warning said "Run `kimun update` in a terminal", and on that channel `kimun update` tells the user to update the desktop app.
+
+The user decided: on the `desktop` channel, the launch warning tells the user to update the desktop app. Task 9 builds this. `mismatch_text` takes the channel into account, and a test covers the `desktop` channel. A row action that installs the matching copy again is not part of this plan.
