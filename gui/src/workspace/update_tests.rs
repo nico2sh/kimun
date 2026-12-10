@@ -1294,6 +1294,48 @@ fn an_error_toast_until_closed_outlives_the_action_lifetime(cx: &mut TestAppCont
     assert_eq!(s.up_flashes(cx).last(), Some(&("left up".into(), true)));
 }
 
+/// A toast's button sits on its own row under the message, at the start of
+/// the text column, so a long label does not squeeze the text: beside it,
+/// the message wrapped at a few characters per line.
+#[gpui_kit::test]
+fn a_toast_action_sits_under_its_message(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let v = vault(&rt);
+    set_update_check(&v, false);
+    let s = on_vault(cx, &rt, &v, None);
+    s.up_on_window(cx, |w, _, cx| {
+        let action = ToastAction::new("Do not warn for these versions", |_, _, _| {});
+        w.flash_error_until_closed(
+            "The terminal app is 0.26.0, but this app is 0.26.1.",
+            action,
+            cx,
+        );
+    });
+    s.age_toasts(Duration::from_millis(500), cx);
+    let (message, button) = cx
+        .update_window(s.handle, |_, window, cx| {
+            window.render_frame(cx);
+            (
+                window.find(FLASH_MESSAGE_ID).bounds(),
+                window.find(TOAST_ACTION_ID).bounds(),
+            )
+        })
+        .unwrap();
+    assert!(
+        button.origin.y >= message.origin.y + message.size.height,
+        "the button is under the message: {message:?} {button:?}"
+    );
+    assert_eq!(
+        button.origin.x, message.origin.x,
+        "aligned to the text column"
+    );
+    assert!(
+        f32::from(message.size.width) > 200.,
+        "the message keeps the toast's width: {message:?}"
+    );
+}
+
 /// Install never starts while the window closes, even with no open note to
 /// flush (where `flush_block` is not consulted).
 #[gpui_kit::test]
