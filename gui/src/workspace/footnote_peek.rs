@@ -693,10 +693,10 @@ fn swallow_press_at(at: Point<Pixels>, workspace: WeakEntity<Workspace>) -> impl
                 if phase != DispatchPhase::Capture {
                     return;
                 }
-                let dx = f32::from(event.position.x - at.x);
-                let dy = f32::from(event.position.y - at.y);
                 // The platform counts a double-click's second press as 2.
-                if event.click_count >= 2 && dx.hypot(dy) <= crate::editor_view::press::CLICK_SLOP {
+                if event.click_count >= 2
+                    && crate::editor_view::press::within_slop(at, event.position)
+                {
                     cx.stop_propagation();
                 }
                 workspace

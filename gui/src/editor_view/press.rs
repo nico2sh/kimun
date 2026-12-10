@@ -17,7 +17,16 @@ use super::remote::PlaceholderPress;
 
 /// How far, in pixels, the pointer may move between the press and the
 /// release of a read-only click before it is a drag and follows nothing.
-pub(crate) const CLICK_SLOP: f32 = 4.0;
+const CLICK_SLOP: f32 = 4.0;
+
+/// Whether `to` lies within [`CLICK_SLOP`] pixels of `from`, the edge
+/// included: a press or a release there still belongs to the click at
+/// `from`.
+pub(crate) fn within_slop(from: Point<Pixels>, to: Point<Pixels>) -> bool {
+    let dx = f32::from(to.x - from.x);
+    let dy = f32::from(to.y - from.y);
+    dx.hypot(dy) <= CLICK_SLOP
+}
 
 /// What the view knows about a press, gathered before it acts.
 #[derive(Clone, Debug)]
@@ -202,9 +211,7 @@ impl PressState {
     /// armed target at `at`. Off it, or past [`CLICK_SLOP`] from the press,
     /// the drag is no click: the armed target is dropped for good.
     pub(crate) fn moved(&mut self, at: Point<Pixels>, on_target: bool) {
-        let dx = f32::from(at.x - self.at.x);
-        let dy = f32::from(at.y - self.at.y);
-        if !on_target || dx.hypot(dy) > CLICK_SLOP {
+        if !on_target || !within_slop(self.at, at) {
             self.armed = None;
         }
     }
@@ -558,6 +565,17 @@ mod tests {
         assert_eq!(s.press(&press), PressOutcome::Place { count: 1 });
         assert_eq!(s.armed(), Some(&tag()));
         assert_eq!(s.released(true), Some(tag()));
+    }
+
+    #[test]
+    fn a_point_exactly_at_the_slop_is_within_it() {
+        let from = point(px(10.), px(10.));
+        assert!(within_slop(from, from));
+        assert!(within_slop(from, point(px(14.), px(10.))), "4 px across");
+        assert!(within_slop(from, point(px(10.), px(6.))), "4 px up");
+        assert!(!within_slop(from, point(px(14.01), px(10.))), "just over");
+        // The distance, not each axis: 3 px and 3 px is 4.24 px.
+        assert!(!within_slop(from, point(px(13.), px(13.))));
     }
 
     #[test]
