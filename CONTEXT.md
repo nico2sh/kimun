@@ -160,7 +160,7 @@ The look of a Markdown table in the editor when the cursor is outside it. Each c
 _Avoid_: table view, table mode (it follows the cursor, as **Reveal** does), spreadsheet.
 
 **Table scroll**:
-The sideways offset of one **table grid** that is wider than the pane. A grid row never wraps. The wheel or the trackpad over the table moves the offset, and a muted mark at a cut edge shows that the table continues. A table that fits never scrolls.
+The sideways offset of one **table grid** that is wider than the pane. A grid row never wraps. A sideways wheel or Shift with the wheel over the table moves the offset, and in the desktop app a sideways trackpad swipe does too. A plain wheel scrolls the note. A muted mark at a cut edge shows that the table continues. A table that fits never scrolls.
 _Avoid_: horizontal scroll of the editor (the editor itself still wraps), pan.
 
 **Overlay**:

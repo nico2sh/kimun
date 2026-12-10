@@ -14,6 +14,7 @@ use std::ops::Range;
 use super::row_stamps::RowStamps;
 
 use crate::logic::editor::markdown::{ParsedBuffer, RowFacts, blockquote_gutter_width, reveal};
+use crate::logic::editor::note_parse::NoteParse;
 use crate::ropetext::{Column, Layout, Metrics, RowHints, Text, Viewport};
 
 /// A note of this many rows or more lays out in the background: a full
@@ -153,6 +154,26 @@ pub(super) struct LookInputs<'a> {
     pub cursor: (usize, usize),
 }
 
+impl<'a> LookInputs<'a> {
+    /// The inputs of `text` and `cursor`, with the parse fields read from
+    /// `parse`, and `hidden`, the rows that this frame hides.
+    pub fn new(
+        text: &'a Text,
+        parse: &'a NoteParse,
+        hidden: Option<Range<usize>>,
+        cursor: (usize, usize),
+    ) -> Self {
+        Self {
+            text,
+            parsed: parse.buf(),
+            fence_ranges: parse.fence_ranges(),
+            frontmatter: parse.frontmatter().map(|block| &block.lines),
+            hidden,
+            cursor,
+        }
+    }
+}
+
 /// The rows whose look may have changed, as a trigger knows them.
 #[derive(Debug, Default)]
 pub(super) struct Candidates {
@@ -208,12 +229,12 @@ impl Candidates {
 /// A run of rows to lay out again, in the new numbering, with the change
 /// in the line count that it carries.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) struct Run {
+pub(super) struct RelayoutRun {
     rows: Range<usize>,
     delta: isize,
 }
 
-impl Run {
+impl RelayoutRun {
     /// The rows of the run, in the new numbering.
     #[cfg(test)]
     pub(super) fn rows(&self) -> Range<usize> {
@@ -227,7 +248,7 @@ pub(super) enum LookReport {
     Same,
     /// The edit run first when there is one, with the line delta. Then
     /// the other runs, top down, each with delta 0. New numbering.
-    Runs(Vec<Run>),
+    Runs(Vec<RelayoutRun>),
     All,
 }
 
@@ -243,8 +264,14 @@ struct Look {
 
 /// Renumber `list` in place across an edit of `rows` (new numbering) with
 /// `delta` more rows: the rows of the edit get `fill`. Returns `false`,
-/// and leaves `list` alone, when the numbers do not fit it.
-fn renumber<T: Clone>(list: &mut Vec<T>, rows: &Range<usize>, delta: isize, fill: T) -> bool {
+/// and leaves `list` alone, when the numbers do not fit it. Every list of
+/// the store renumbers here, the view stamps too (ADR 0078 decision 3).
+pub(super) fn renumber<T: Clone>(
+    list: &mut Vec<T>,
+    rows: &Range<usize>,
+    delta: isize,
+    fill: T,
+) -> bool {
     let Some(old_end) = rows.end.checked_add_signed(-delta) else {
         return false;
     };
@@ -732,7 +759,7 @@ fn runs_of(changed: &[usize], edit: Option<(Range<usize>, isize)>) -> LookReport
         } else {
             LookReport::Runs(
                 runs.into_iter()
-                    .map(|rows| Run { rows, delta: 0 })
+                    .map(|rows| RelayoutRun { rows, delta: 0 })
                     .collect(),
             )
         };
@@ -744,13 +771,13 @@ fn runs_of(changed: &[usize], edit: Option<(Range<usize>, isize)>) -> LookReport
         if run.start <= edit_run.end && run.end >= edit_run.start {
             edit_run = edit_run.start.min(run.start)..edit_run.end.max(run.end);
         } else {
-            others.push(Run {
+            others.push(RelayoutRun {
                 rows: run,
                 delta: 0,
             });
         }
     }
-    let mut out = vec![Run {
+    let mut out = vec![RelayoutRun {
         rows: edit_run,
         delta,
     }];
@@ -808,7 +835,7 @@ mod tests {
         looks
     }
 
-    fn runs(report: LookReport) -> Vec<Run> {
+    fn runs(report: LookReport) -> Vec<RelayoutRun> {
         match report {
             LookReport::Runs(runs) => runs,
             other => panic!("expected runs, got {other:?}"),
@@ -845,7 +872,7 @@ mod tests {
         candidates.row(1);
         assert_eq!(
             looks.refresh(&inputs(&n, None, (1, 4)), candidates),
-            LookReport::Runs(vec![Run {
+            LookReport::Runs(vec![RelayoutRun {
                 rows: 1..2,
                 delta: 0
             }])
@@ -861,7 +888,7 @@ mod tests {
         let n = note(&strs(&after));
         assert_eq!(
             looks.refresh(&inputs(&n, None, (0, 0)), Candidates::edit(2..3, 1)),
-            LookReport::Runs(vec![Run {
+            LookReport::Runs(vec![RelayoutRun {
                 rows: 2..3,
                 delta: 1
             }])
@@ -877,7 +904,7 @@ mod tests {
         candidates.row(2);
         assert_eq!(
             looks.refresh(&inputs(&n, None, (0, 0)), candidates),
-            LookReport::Runs(vec![Run {
+            LookReport::Runs(vec![RelayoutRun {
                 rows: 1..3,
                 delta: 1
             }])
@@ -900,11 +927,11 @@ mod tests {
         assert_eq!(
             runs,
             vec![
-                Run {
+                RelayoutRun {
                     rows: 8..9,
                     delta: 1
                 },
-                Run {
+                RelayoutRun {
                     rows: 2..4,
                     delta: 0
                 }
@@ -925,11 +952,11 @@ mod tests {
         assert_eq!(
             runs(looks.refresh(&inputs(&n, None, (40, 4)), candidates)),
             vec![
-                Run {
+                RelayoutRun {
                     rows: 1..2,
                     delta: 0
                 },
-                Run {
+                RelayoutRun {
                     rows: 40..41,
                     delta: 0
                 }
@@ -944,7 +971,7 @@ mod tests {
         let runs = runs(looks.refresh(&inputs(&n, None, (0, 0)), Candidates::edit(2..2, -1)));
         assert_eq!(
             runs[0],
-            Run {
+            RelayoutRun {
                 rows: 2..2,
                 delta: -1
             }
@@ -972,7 +999,7 @@ mod tests {
         looks.refresh(&inputs(&n, Some(1..3), (0, 0)), Candidates::all());
         assert_eq!(
             looks.refresh(&inputs(&n, None, (0, 0)), Candidates::default()),
-            LookReport::Runs(vec![Run {
+            LookReport::Runs(vec![RelayoutRun {
                 rows: 1..3,
                 delta: 0
             }])
@@ -1307,11 +1334,11 @@ mod tests {
         assert_eq!(
             runs(report),
             vec![
-                Run {
+                RelayoutRun {
                     rows: 1..2,
                     delta: 0
                 },
-                Run {
+                RelayoutRun {
                     rows: 3..4,
                     delta: 0
                 },

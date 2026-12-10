@@ -7,6 +7,7 @@
 
 use std::ops::Range;
 
+use super::row_looks::renumber;
 use crate::logic::editor::markdown::table::TableGrid;
 use crate::logic::editor::markdown::{ParsedLine, StampChange, ViewStamps};
 
@@ -24,16 +25,21 @@ impl RowStamps {
 
     /// Follow an edit of `rows` (new numbering) with `delta` more rows. The
     /// new rows of the edit get empty stamps. With delta 0 nothing moves.
+    /// An edit that does not fit the stamps resets them: the two writers
+    /// walk every row, so they stamp each row again on the same update.
     pub fn follow_edit(&mut self, rows: &Range<usize>, delta: isize, row_count: usize) {
         if delta != 0 {
-            let old_end = rows.end.saturating_add_signed(-delta);
-            let start = rows.start.min(self.rows.len());
-            let end = old_end.clamp(start, self.rows.len());
-            let fresh = rows.end.saturating_sub(rows.start);
-            self.rows.splice(
-                start..end,
-                std::iter::repeat_n(ViewStamps::default(), fresh),
-            );
+            // A row past the end holds no stamp, the same as an empty one:
+            // pad to the old row count so that the edit fits.
+            if let Some(old_count) = row_count.checked_add_signed(-delta)
+                && self.rows.len() < old_count
+            {
+                self.rows.resize(old_count, ViewStamps::default());
+            }
+            if !renumber(&mut self.rows, rows, delta, ViewStamps::default()) {
+                self.reset(row_count);
+                return;
+            }
         }
         self.rows.resize(row_count, ViewStamps::default());
     }
@@ -150,6 +156,25 @@ mod tests {
         let mut stamps = five();
         stamps.follow_edit(&(2..3), 0, 5);
         assert_eq!(stamps, five());
+    }
+
+    #[test]
+    fn an_edit_that_does_not_fit_resets_every_stamp() {
+        let mut stamps = five();
+        // Rows 2..3 with 3 more rows: the old end, row 0, falls before the
+        // edit start. The shared renumber refuses it, and no stamp is kept.
+        stamps.follow_edit(&(2..3), 3, 8);
+        assert_eq!(stamps.grid_rows().count(), 0);
+        assert_eq!(offsets(&stamps, 8), [None; 8]);
+    }
+
+    #[test]
+    fn stamps_shorter_than_the_old_text_follow_an_edit() {
+        let mut stamps = RowStamps::default();
+        stamps.set_grid(1, grid(1));
+        // Two rows stamped of an old text of five: row 3 splits in two.
+        stamps.follow_edit(&(3..5), 1, 6);
+        assert_eq!(offsets(&stamps, 6), [None, Some(1), None, None, None, None]);
     }
 
     #[test]

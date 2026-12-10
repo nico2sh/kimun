@@ -667,14 +667,12 @@ impl EditorDisplay {
     fn refresh_and_apply_off_frame(&mut self, candidates: Candidates) {
         let hidden = self.looks.hidden().cloned();
         let report = self.looks.refresh(
-            &LookInputs {
-                text: &self.text_snapshot,
-                parsed: self.parse.buf(),
-                fence_ranges: self.parse.fence_ranges(),
-                frontmatter: self.parse.frontmatter().map(|block| &block.lines),
+            &LookInputs::new(
+                &self.text_snapshot,
+                &self.parse,
                 hidden,
-                cursor: self.cursor_snapshot,
-            },
+                self.cursor_snapshot,
+            ),
             candidates,
         );
         #[cfg(test)]
@@ -913,9 +911,9 @@ impl EditorDisplay {
     ) {
         self.viewport.set_height(height as usize);
         // Snapshot owns the (cursor, lines, content_revision) atomicity
-        // — readers below can index `parsed_buffer.lines[cursor.0]`
-        // without `.get()` guards once Gate 1 has rebuilt the parse
-        // cache from these same `lines`.
+        // — readers below can index `self.parse.buf().lines[cursor.0]`
+        // without `.get()` guards once Gate 1 has updated the note parse
+        // from these same `lines`.
         let generation = snap.content_revision.get();
         // The same content revision means the same content. A replace
         // preview still builds a new `Text` on every frame: drawing that
@@ -986,7 +984,9 @@ impl EditorDisplay {
             self.text_snapshot = text.clone();
         }
         // An install restamped the footnotes and rebuilt the tables itself,
-        // so the update after it, with the same text, does no text work.
+        // so the update after it, with the same text, stamps no footnote.
+        // The parse answers that update with `All`, so the tables below
+        // rebuild once more.
         #[cfg(test)]
         {
             self.last_parse_change = Some(change.clone());
@@ -1138,23 +1138,16 @@ impl EditorDisplay {
             // generation rather than let an incremental relayout patch a
             // couple of rows while the rest of the buffer stays permanently
             // unwrapped waiting on a background result that will land too
-            // late (stale-generation) to matter. Mirrors Gate 1's
-            // `is_placeholder()` gate — a cursor-only frame (`None`) leaves
-            // an in-flight job alone rather than aborting it for nothing.
+            // late (stale-generation) to matter. A cursor-only frame, which
+            // the note parse answers with `ParseChange::Nothing`, leaves an
+            // in-flight job alone rather than aborting it for nothing.
             let stub_still_pending =
                 self.looks.pending().is_some() && !matches!(change, ParseChange::Nothing);
             if width_changed || stub_still_pending {
                 candidates.relayout_all();
             }
             let report = self.looks.refresh(
-                &LookInputs {
-                    text,
-                    parsed: self.parse.buf(),
-                    fence_ranges: self.parse.fence_ranges(),
-                    frontmatter: self.parse.frontmatter().map(|block| &block.lines),
-                    hidden,
-                    cursor,
-                },
+                &LookInputs::new(text, &self.parse, hidden, cursor),
                 candidates,
             );
             #[cfg(test)]
@@ -1292,36 +1285,7 @@ impl EditorDisplay {
             for row in self.tables.stamp(self.looks.stamps_mut(), cursor_row) {
                 candidates.row(row);
             }
-            let hidden = self.looks.hidden().cloned();
-            let report = self.looks.refresh(
-                &LookInputs {
-                    text: &self.text_snapshot,
-                    parsed: self.parse.buf(),
-                    fence_ranges: self.parse.fence_ranges(),
-                    frontmatter: self.parse.frontmatter().map(|block| &block.lines),
-                    hidden,
-                    cursor: self.cursor_snapshot,
-                },
-                candidates,
-            );
-            #[cfg(test)]
-            {
-                self.last_look_report = Some(report.clone());
-            }
-            if self.looks.pending().is_none() {
-                let text = self.text_snapshot.clone();
-                self.looks.apply(
-                    &text,
-                    &report,
-                    self.last_layout_width,
-                    self.last_layout_generation,
-                    ViewKeep {
-                        viewport: &mut self.viewport,
-                        cursor_vrow: &mut self.cursor_vrow,
-                        cursor: self.cursor_snapshot,
-                    },
-                );
-            }
+            self.refresh_and_apply_off_frame(candidates);
         }
         Some(moved)
     }
@@ -1421,8 +1385,8 @@ impl EditorDisplay {
                 let force_raw = self.is_force_raw(vl.logical_row);
                 let frontmatter_row = self.frontmatter_row(vl.logical_row);
                 // Snapshot invariant: every `vl.logical_row` is < lines.len()
-                // because `layout` and `lines_snapshot` were rebuilt from
-                // the same `EditorSnapshot` in the last `update()`.
+                // because the layout, `text_snapshot` and the note parse were
+                // brought to the same `EditorSnapshot` in the last `update()`.
                 let logical_line = row_text.as_str();
                 let parsed = &parsed_lines[vl.logical_row];
                 let facts = self.facts(vl.logical_row);
@@ -1543,7 +1507,7 @@ impl EditorDisplay {
             .collect();
 
         // The `EditorSnapshot` the last `update()` consumed guarantees
-        // `cursor.0` is in-bounds for `parsed_buffer.lines` and
+        // `cursor.0` is in-bounds for `self.parse.buf().lines` and
         // `layout.visual_lines()` — both were rebuilt from the same snapshot.
         // The one remaining edge case is an empty buffer (no rows at all).
         let mut cursor_cell = None;
@@ -1716,13 +1680,11 @@ impl EditorDisplay {
     /// the correct logical column, accounting for hidden markdown
     /// sigils (links, bold markers, etc.).
     ///
-    /// Reads `self`'s view-internal caches (`layout`, `lines_snapshot`,
-    /// `parsed_buffer`), all rebuilt from the same `EditorSnapshot`
-    /// in the last `update()` call. The snapshot invariant guarantees
-    /// `vl.logical_row` is a valid index into both `lines_snapshot`
-    /// and `parsed_buffer.lines`, so direct indexing is safe — the
-    /// previous defensive `(Some, Some) else fallback` block (Fix #2
-    /// in the holistic review) is no longer needed.
+    /// Reads `self`'s view-internal state (the layout, `text_snapshot` and
+    /// the note parse), all brought to the same `EditorSnapshot` in the
+    /// last `update()` call. The snapshot invariant guarantees
+    /// `vl.logical_row` is a valid index into both `text_snapshot` and
+    /// `self.parse.buf().lines`, so direct indexing is safe.
     /// Map a screen-relative click (row/col offset from the editor's
     /// top-left corner) to logical (row, col). Owns the
     /// visual-scroll-offset arithmetic so callers do not reach into
@@ -1788,7 +1750,7 @@ impl EditorDisplay {
             .insets()
             .get(vl.logical_row)
             .copied()
-            .unwrap_or(self.cursor_vrow);
+            .unwrap_or(0);
         let vcol = vcol.saturating_sub(gutter);
         // When a blockquote gutter is drawn (gutter > 0), the ">" and space
         // sigil chars are hidden and replaced by the "│ " bar. On the first
@@ -2651,14 +2613,14 @@ pub(crate) mod tests {
 
     #[test]
     fn click_to_logical_does_not_panic_on_stale_layout() {
-        // Regression: click_to_logical_u16 raw-indexed parsed_buffer.lines
+        // Regression: click_to_logical_u16 raw-indexed the parse rows
         // by vl.logical_row. A stale layout whose visual_lines outlive a
-        // shrink of parsed_buffer.lines would panic on mouse click. The
+        // shrink of the parse rows would panic on mouse click. The
         // guard now falls back to a raw visual-col mapping.
         let mut v = EditorDisplay::new();
         let long: Vec<String> = (0..20).map(|i| format!("line{}", i)).collect();
         update_view(&mut v, &long, (0, 0), rect(10), 1, None);
-        // Drive a shrink so layout.visual_lines outruns parsed_buffer.lines
+        // Drive a shrink so layout.visual_lines outruns the parse rows
         // briefly. update() rebuilds layout from the new lines, so the
         // pure shrink shouldn't desynchronize them — but we still want a
         // black-box test that simulates a click against the last vrow.
@@ -3556,6 +3518,23 @@ pub(crate) mod tests {
         assert_eq!(v.scroll_table_at(header + 2, 0, -20), Some(true));
         assert_eq!(drawn_rows(&v, 2..3, 10), ["│ Name │ ›"]);
         // A scroll keeps the layout as it is: the rows do not wrap.
+        assert_layout_fresh(&v);
+    }
+
+    #[test]
+    fn a_grid_scroll_keeps_a_scrolled_away_view_where_it_is() {
+        // The cursor on row 0, the table far below it: a wheel scroll
+        // brings the table on screen and leaves the cursor off it.
+        let mut lines: Vec<String> = (0..30).map(|i| format!("line {i}")).collect();
+        lines.extend(table_note());
+        let mut v = EditorDisplay::new();
+        update_view(&mut v, &lines, (0, 0), (10, 8), 1, None);
+        assert!(v.scroll_by(30));
+        let top = v.viewport.top();
+        let header = screen_row_of(&v, 32);
+        assert_eq!(v.scroll_table_at(header, 3, 4), Some(true));
+        assert_eq!(v.viewport.top(), top, "the view stays off the cursor");
+        assert_eq!(drawn_rows(&v, 32..33, 10), ["‹e │ Role›"]);
         assert_layout_fresh(&v);
     }
 
