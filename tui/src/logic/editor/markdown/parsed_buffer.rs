@@ -62,11 +62,11 @@ pub struct ParsedBuffer {
     pub lazy_depth: Vec<u32>,
     /// The link reference definitions that pulldown-cmark kept, as
     /// `(row, label)`, sorted by row. The row is where the definition
-    /// starts, and the label is normalized by [`definition_label`].
+    /// starts, and the label is normalized by `definition_label`.
     /// pulldown-cmark keeps only the first definition of a label, so a
     /// later one with the same label is not here.
     ///
-    /// Footnotes are off in [`PARSER_OPTIONS`], so `[^1]: text` is a link
+    /// Footnotes are off in `PARSER_OPTIONS`, so `[^1]: text` is a link
     /// reference definition with the label `^1`, and it is here too.
     ///
     /// A splice keeps the parent's list. `NoteParse` refuses a splice
