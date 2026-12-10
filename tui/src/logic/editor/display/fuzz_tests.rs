@@ -16,22 +16,8 @@ use crate::ropetext::Text;
 /// regression test: a documented limit, or a failure that waits for a
 /// shared fix such as the row-look store. Every run skips them unless
 /// `KIMUN_FUZZ_ALL=1` is set.
-const KNOWN_SHARED_FAILURES: &[(u64, &str)] = &[
-    (40, REPEATED_LABEL),
-    (106, REPEATED_LABEL),
-    (113, REPEATED_LABEL),
-    (146, REPEATED_LABEL),
-    (284, REPEATED_LABEL),
-    (312, REPEATED_LABEL),
-    (327, REPEATED_LABEL),
-    (332, REPEATED_LABEL),
-    (377, REPEATED_LABEL),
-    (412, REPEATED_LABEL),
-    (414, EMPTY_LIST_ITEM),
-    (428, REPEATED_LABEL),
-];
+const KNOWN_SHARED_FAILURES: &[(u64, &str)] = &[(414, EMPTY_LIST_ITEM)];
 
-const REPEATED_LABEL: &str = "a_repeated_footnote_label_parses_as_a_full_parse_does";
 const EMPTY_LIST_ITEM: &str = "an_empty_list_item_left_by_a_delete_sets_the_lazy_depth_below";
 
 /// The default seed count. A debug run of all of them takes about 2 s.
@@ -328,9 +314,9 @@ mod regressions {
 
     /// Fuzz seeds 40, 106, 113, 146, 327 and others of 500: a replace
     /// or an edit near a footnote definition whose label another
-    /// definition also uses. The splice parses it without the other one.
+    /// definition also uses. The window parse saw the later definition as
+    /// the first one. Such a window now takes a full parse.
     #[test]
-    #[ignore = "known, documented incremental-parse limit: a repeated footnote label"]
     fn a_repeated_footnote_label_parses_as_a_full_parse_does() {
         let before = rows(&[
             "```",

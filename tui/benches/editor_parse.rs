@@ -208,6 +208,59 @@ fn bench_full_view_update_5000_lines_incremental(c: &mut Criterion) {
     });
 }
 
+/// 5000 rows of short paragraphs split by blank rows. Every tenth row cites
+/// a reference link `[refK]`, with K from 0 to 399, and the last 400 rows
+/// hold their definitions, as a note with reference-style links keeps them.
+fn make_reference_buffer() -> Vec<String> {
+    let mut lines: Vec<String> = (0..4600)
+        .map(|i| match (i % 2, i % 10) {
+            (1, _) => String::new(),
+            (_, 2) => format!("paragraph {i} cites [ref{}] in its text", (i / 10) % 400),
+            _ => format!("paragraph number {i} with some sample text"),
+        })
+        .collect();
+    lines.extend((0..400).map(|k| format!("[ref{k}]: https://example.com/{k}")));
+    lines
+}
+
+/// One typed character on a row with a reference link near the middle of a
+/// note whose 400 definitions sit at its end, through the public `update`
+/// path. The definitions lie far outside the window that the splice parses.
+fn bench_reference_link_insert_5000_lines(c: &mut Criterion) {
+    use ratatui::layout::Rect;
+
+    let lines = make_reference_buffer();
+    let rect = Rect {
+        x: 0,
+        y: 0,
+        width: 80,
+        height: 40,
+    };
+    let row = 2502;
+    assert!(
+        lines[row].contains("[ref"),
+        "the edited row cites a reference"
+    );
+    let warmed = warmed_view(&lines, (row, 0), rect);
+    let mut edited = lines.clone();
+    edited[row].push('x');
+
+    c.bench_function("reference_link_insert_5000_lines", |b| {
+        b.iter_batched(
+            || warmed.clone(),
+            |mut v| {
+                v.note_damage(row..row + 1, 0);
+                v.update(
+                    &snap_for(black_box(&edited), (row, edited[row].len()), 2),
+                    rect,
+                );
+                black_box(v);
+            },
+            BatchSize::SmallInput,
+        );
+    });
+}
+
 /// 5000 rows of short paragraphs split by blank rows. Every tenth row holds
 /// a marker `[^nK]`, and every tenth row at another offset holds its
 /// definition, with K from 0 to 399. One fence in every fifty rows holds a
@@ -802,5 +855,6 @@ criterion_group!(
     bench_full_view_update_blockquotes_typing,
     bench_frame_table_80x40,
     bench_keystroke_in_table_300_rows,
+    bench_reference_link_insert_5000_lines,
 );
 criterion_main!(benches);

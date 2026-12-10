@@ -2155,14 +2155,23 @@ pub(crate) mod tests {
         // The marker draws its number.
         assert_eq!(marked(&v, 0, OverlayKind::FollowTarget), vec!["¹"]);
 
+        // A definition that goes or comes back changes how every reference
+        // of the note parses, so the update is a full parse (ADR 0079,
+        // amendment on link reference definitions).
         lines[2].clear();
         update_view(&mut v, &lines, (2, 0), (60, 24), 2, None);
-        assert!(v.parse.last_was_incremental(), "row 0 is not re-parsed");
+        assert!(
+            !v.parse.last_was_incremental(),
+            "a definition change parses in full"
+        );
         assert_eq!(marked(&v, 0, OverlayKind::BrokenFootnote), vec!["¹"]);
 
         lines[2] = "[^x]: def".to_string();
         update_view(&mut v, &lines, (2, 9), (60, 24), 3, None);
-        assert!(v.parse.last_was_incremental(), "row 0 is not re-parsed");
+        assert!(
+            !v.parse.last_was_incremental(),
+            "a definition change parses in full"
+        );
         assert!(marked(&v, 0, OverlayKind::BrokenFootnote).is_empty());
     }
 
@@ -4806,6 +4815,26 @@ mod parse_change_tests {
         v.install_full_parse(1, ParsedBuffer::parse(&first.text));
         v.update_sized(&second, 40, 24);
         assert_eq!(v.last_parse_change, Some(ParseChange::Nothing));
+    }
+
+    /// A reference on row 0 and its definition 60 rows below: typing on
+    /// the reference keeps it a link, as a fresh view draws it.
+    #[test]
+    fn typing_on_a_reference_with_a_far_definition_matches_a_fresh_view() {
+        let mut lines: Vec<String> = vec!["see [a] here".into(), String::new()];
+        lines.extend((0..30).flat_map(|i| [format!("paragraph {i}"), String::new()]));
+        lines.push("[a]: /y".into());
+        let mut v = EditorDisplay::new();
+        super::tests::update_view(&mut v, &lines, (0, 0), (40, 24), 1, None);
+        lines[0].push('x');
+        v.note_damage(0..1, 0);
+        super::tests::update_view(&mut v, &lines, (0, 13), (40, 24), 2, None);
+        assert!(
+            matches!(v.last_parse_change, Some(ParseChange::Rows { .. })),
+            "a keystroke splices: {:?}",
+            v.last_parse_change
+        );
+        assert_fresh_view(&v, "typing on a reference");
     }
 
     #[test]

@@ -602,6 +602,10 @@ impl NoteParse {
         for (row, (got, want)) in got.lines.iter().zip(&want.lines).enumerate() {
             got.debug_assert_eq_to(want, row);
         }
+        assert_eq!(
+            got.definitions, want.definitions,
+            "definitions differ ({context})"
+        );
     }
 
     /// Attempt an incremental parse.
@@ -886,7 +890,26 @@ impl NoteParse {
                 }
             }
         };
-        let slice = ParsedBuffer::parse_range(text, widened.clone());
+        let known = Arc::clone(&self.state.buf().definition_labels);
+        let slice = ParsedBuffer::parse_range_resolving(text, widened.clone(), &known);
+
+        // A definition reaches every reference of the note, wherever it is.
+        // The window must define the same labels on the same rows as the
+        // parent: else a definition was added, removed or renamed, or a
+        // label the note defines earlier is defined again in the window.
+        let parent_defs = &self.state.buf().definitions;
+        let first = parent_defs.partition_point(|(row, _)| *row < widened.start);
+        let last = parent_defs.partition_point(|(row, _)| *row < widened.end);
+        let window_defs = slice
+            .definitions
+            .iter()
+            .map(|(row, label)| (row + widened.start, label));
+        if !window_defs.eq(parent_defs[first..last]
+            .iter()
+            .map(|(row, label)| (*row, label)))
+        {
+            return METRICS.bail(BailReason::DefinitionChange);
+        }
 
         // Downstream verification, bounded by the next reset boundary.
         //
@@ -910,7 +933,8 @@ impl NoteParse {
                 .unwrap_or_else(|| text.line_count())
                 .min(text.line_count());
             if next_boundary > widened.end {
-                let probe = ParsedBuffer::parse_range(text, widened.start..next_boundary);
+                let probe =
+                    ParsedBuffer::parse_range_resolving(text, widened.start..next_boundary, &known);
                 let parent = self.state.buf();
                 for row in widened.end..next_boundary {
                     let idx = row - widened.start;

@@ -767,10 +767,11 @@ fn incremental_paste_large_block_falls_back() {
 }
 
 // The known limits of the incremental parse (ADR 0079, decision 5). Each
-// one ends with `assert_matches_fresh`, and fails until the limit is fixed.
+// one ends with `assert_matches_fresh`. An ignored one fails until its
+// limit is fixed. The repeated label and the far definition pass since
+// the window parse knows the note's definitions.
 
 #[test]
-#[ignore = "known parse limit: a repeated footnote label"]
 fn a_repeated_footnote_label_parses_as_a_full_parse_does() {
     let before = rows(&[
         "```",
@@ -805,21 +806,107 @@ fn an_empty_list_item_left_by_a_delete_sets_the_lazy_depth_below() {
     parse.assert_matches_fresh("empty list item");
 }
 
-/// A definition decides how a reference far above it draws. The splice
-/// parses the rows around the edit only, so `see [a]` keeps the look it had
-/// before its definition appeared. Found by a scratch search on 2026-12-10.
-/// It fails with `row 0 content_vis diverge`, the message of the third limit
-/// that the view-stamps review found in its footnote-heavy fuzz.
+/// A definition decides how a reference far above it draws. A splice
+/// parses the rows around the edit only, so before the fix `see [a]` kept
+/// the look it had before its definition appeared. A new definition now
+/// takes a full parse. Found by a scratch search on 2026-12-10.
 #[test]
-#[ignore = "known parse limit: content_vis of a row that a link reference definition reaches"]
 fn a_link_reference_definition_changes_a_far_row_as_a_full_parse_does() {
     let mut parse = NoteParse::new();
     let _ = update(&mut parse, &rows(&["see [a]", "", "x"]), 2, 1);
     parse.note_damage(2..3, 0);
     let _ = update(&mut parse, &rows(&["see [a]", "", "[a]: /y"]), 2, 2);
     assert!(
-        parse.last_was_incremental(),
-        "precondition: the splice took it"
+        !parse.last_was_incremental(),
+        "a new definition parses in full"
     );
     parse.assert_matches_fresh("a link reference definition");
+}
+
+// References resolve against the definitions of the whole note (ADR 0079,
+// amendment on link reference definitions). A range parse reads only its
+// window, so before the fix a reference whose definition sits outside the
+// window parsed as plain text.
+
+/// A paragraph with a reference on row 0, 60 rows of other paragraphs,
+/// then the definition on the last row.
+fn reference_note() -> Vec<String> {
+    let mut lines = rows(&["see [a] here", "more of the paragraph", ""]);
+    lines.extend(paragraphs(30));
+    lines.push("[a]: /y".into());
+    lines
+}
+
+/// One keystroke at the end of `row` of `lines`, as the editor reports it.
+fn type_on(lines: &[String], row: usize) -> NoteParse {
+    let mut parse = parsed(lines);
+    let mut edited = lines.to_vec();
+    edited[row].push('x');
+    parse.note_damage(row..row + 1, 0);
+    let _ = update(&mut parse, &edited, row, 2);
+    parse
+}
+
+/// Replace the last row of `lines`, as the editor reports it.
+fn replace_last(lines: &[String], new: &str) -> NoteParse {
+    let mut parse = parsed(lines);
+    let mut edited = lines.to_vec();
+    let last = edited.len() - 1;
+    edited[last] = new.into();
+    parse.note_damage(last..last + 1, 0);
+    let _ = update(&mut parse, &edited, last, 2);
+    parse
+}
+
+#[test]
+fn typing_on_a_reference_row_resolves_it_against_a_far_definition() {
+    let parse = type_on(&reference_note(), 0);
+    assert!(parse.last_was_incremental(), "a keystroke splices");
+    parse.assert_matches_fresh("typing on the reference row");
+}
+
+#[test]
+fn typing_on_the_next_row_of_a_reference_paragraph_resolves_it_against_a_far_definition() {
+    let parse = type_on(&reference_note(), 1);
+    assert!(parse.last_was_incremental(), "a keystroke splices");
+    parse.assert_matches_fresh("typing on the next row of the paragraph");
+}
+
+#[test]
+fn a_definition_added_far_from_its_reference_parses_as_a_full_parse_does() {
+    let mut lines = reference_note();
+    *lines.last_mut().unwrap() = "plain".into();
+    replace_last(&lines, "[a]: /y").assert_matches_fresh("an added definition");
+}
+
+#[test]
+fn a_definition_removed_far_from_its_reference_parses_as_a_full_parse_does() {
+    replace_last(&reference_note(), "plain").assert_matches_fresh("a removed definition");
+}
+
+#[test]
+fn a_definition_renamed_far_from_its_reference_parses_as_a_full_parse_does() {
+    replace_last(&reference_note(), "[b]: /y").assert_matches_fresh("a renamed definition");
+}
+
+/// The shape of the bench `reference_link_insert_5000_lines`, under the
+/// placeholder threshold: references on every tenth row, and 400
+/// definitions at the end. A keystroke on a reference row still splices.
+#[test]
+fn typing_among_many_reference_links_splices() {
+    let mut lines: Vec<String> = (0..500)
+        .map(|i| match (i % 2, i % 10) {
+            (1, _) => String::new(),
+            (_, 2) => format!("paragraph {i} cites [ref{}] in its text", i / 10),
+            _ => format!("paragraph number {i}"),
+        })
+        .collect();
+    lines.extend((0..400).map(|k| format!("[ref{k}]: https://example.com/{k}")));
+    assert!(
+        lines.len() < LARGE_BUFFER_THRESHOLD,
+        "precondition: a real parse"
+    );
+    let parse = type_on(&lines, 252);
+    assert!(parse.last_was_incremental(), "a keystroke splices");
+    parse.assert_matches_fresh("typing among many references");
 }

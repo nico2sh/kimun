@@ -11,7 +11,8 @@ use super::{
 };
 use crate::logic::editor::parse_incremental::LineConstructKind;
 use crate::logic::editor::text_coords::byte_col_to_char_col;
-use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{BrokenLink, CodeBlockKind, CowStr, Event, Options, Parser, Tag, TagEnd};
+use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -59,6 +60,32 @@ pub struct ParsedBuffer {
     /// lazy-extendable construct that a fresh parser starting at `r`
     /// could miss.
     pub lazy_depth: Vec<u32>,
+    /// The link reference definitions that pulldown-cmark kept, as
+    /// `(row, label)`, sorted by row. The row is where the definition
+    /// starts, and the label is normalized by [`definition_label`].
+    /// pulldown-cmark keeps only the first definition of a label, so a
+    /// later one with the same label is not here.
+    ///
+    /// Footnotes are off in [`PARSER_OPTIONS`], so `[^1]: text` is a link
+    /// reference definition with the label `^1`, and it is here too.
+    ///
+    /// A splice keeps the parent's list. `NoteParse` refuses a splice
+    /// whose window defines other labels on its rows than the parent does,
+    /// so the list stays true.
+    pub definitions: Vec<(usize, String)>,
+    /// The labels of [`Self::definitions`], for a window parse to resolve
+    /// references whose definition lies outside its window.
+    pub definition_labels: Arc<HashSet<String>>,
+}
+
+/// A link label as CommonMark matches it: case-insensitive, with each run
+/// of whitespace as one space, and no whitespace at the ends.
+pub(crate) fn definition_label(label: &str) -> String {
+    label
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
 }
 
 impl ParsedBuffer {
@@ -89,6 +116,18 @@ impl ParsedBuffer {
     /// [`Self::parse_lines`] with the pulldown-cmark `options` of the caller.
     /// An Ask answer parses without tables, so its pipes stay text.
     pub fn parse_lines_with(lines: &[String], options: Options) -> ParsedBuffer {
+        Self::parse_lines_resolving(lines, options, None)
+    }
+
+    /// [`Self::parse_lines_with`], where a reference that has no definition
+    /// in `lines` resolves when `known` holds its label. A window parse
+    /// passes the labels of the whole note, so a reference parses as a full
+    /// parse reads it. With `None` it is the plain parse.
+    fn parse_lines_resolving(
+        lines: &[String],
+        options: Options,
+        known: Option<&HashSet<String>>,
+    ) -> ParsedBuffer {
         // Build joined buffer and per-line byte-offset table.
         let total_bytes: usize =
             lines.iter().map(|l| l.len()).sum::<usize>() + lines.len().saturating_sub(1);
@@ -236,8 +275,25 @@ impl ParsedBuffer {
         let mut table_marks: Vec<TableMark> = Vec::new();
         let mut table_cells: Vec<Vec<Range<usize>>> = vec![Vec::new(); lines.len()];
 
-        let parser = Parser::new_ext(&joined, options);
-        for (event, range) in parser.into_offset_iter() {
+        // A link element keeps no destination, so an empty one draws the
+        // same as the real one.
+        let resolve = |link: BrokenLink<'_>| {
+            known
+                .filter(|labels| labels.contains(&definition_label(&link.reference)))
+                .map(|_| (CowStr::Borrowed(""), CowStr::Borrowed("")))
+        };
+        let parser = Parser::new_with_broken_link_callback(&joined, options, Some(resolve));
+        let mut events = parser.into_offset_iter();
+        let mut definitions: Vec<(usize, String)> = events
+            .reference_definitions()
+            .iter()
+            .map(|(label, def)| {
+                let (row, _) = byte_to_row_col(def.span.start, lines, &line_starts);
+                (row, definition_label(label))
+            })
+            .collect();
+        definitions.sort_unstable();
+        for (event, range) in events.by_ref() {
             let (sr, sc) = byte_to_row_col(range.start, lines, &line_starts);
             let (er, ec) = byte_to_row_col(range.end, lines, &line_starts);
 
@@ -801,11 +857,14 @@ impl ParsedBuffer {
         reset_boundaries.sort_unstable();
         reset_boundaries.dedup();
 
+        let definition_labels = Arc::new(definitions.iter().map(|(_, l)| l.clone()).collect());
         ParsedBuffer {
             lines: out,
             kinds,
             reset_boundaries,
             lazy_depth,
+            definitions,
+            definition_labels,
         }
     }
 
@@ -851,6 +910,8 @@ impl ParsedBuffer {
             kinds,
             reset_boundaries,
             lazy_depth,
+            definitions: Vec::new(),
+            definition_labels: Arc::default(),
         }
     }
 
@@ -881,6 +942,25 @@ impl ParsedBuffer {
             })
             .collect();
         Self::parse_lines(&rows)
+    }
+
+    /// [`Self::parse_range`], where a reference whose definition lies
+    /// outside `range` resolves through `known`, the labels of the whole
+    /// note. The incremental parse uses this, so a window parses its
+    /// references as a full parse does.
+    pub fn parse_range_resolving(
+        text: &crate::ropetext::Text,
+        range: Range<usize>,
+        known: &HashSet<String>,
+    ) -> ParsedBuffer {
+        let rows: Vec<String> = range
+            .map(|row| {
+                text.line(row)
+                    .expect("parse_range_resolving: the caller's range is inside the text")
+                    .into_owned()
+            })
+            .collect();
+        Self::parse_lines_resolving(&rows, PARSER_OPTIONS, Some(known))
     }
 
     /// [`Self::parse_range`] over rows.
