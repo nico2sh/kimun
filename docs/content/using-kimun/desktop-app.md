@@ -432,11 +432,30 @@ NewTab = []
 
 ## Updates
 
-The app checks for a new version when it starts. If you installed with the install script, click `Update now` in the message. Your open note is saved first. When the update is installed, click `Restart now` to start the new version, or `Later` to keep working. For other installs, the message shows how to update.
+The app checks for a new version when it starts. If you installed with the install script, click `Update now` in the message. Your open note is saved first. When the update is installed, click `Restart now` to start the new version, or `Later` to keep working. For other installs, the message shows how to update. An update of the desktop app also updates the terminal app that comes with it.
 
 To turn off the check, clear `Check for updates on startup` in Preferences, in the Display section. Click `Check now` to look right away.
 
-When the desktop app starts, it compares its version with the version of the terminal app. If the two versions differ, a red message names both versions. Two versions can break the notes index, so update the older app. If the terminal app is older, run `kimun update` in a terminal. If the desktop app is older, click `Check now` in Preferences, in the Display section. If you keep two versions on purpose, click `Do not warn for these versions` in the message. If either version changes and the two versions still differ, the message shows again. This check runs even when the update check is off.
+When the desktop app starts, it compares its version with the version of the terminal app. If the two versions differ, a red message names both versions. Two versions can break the notes index, so update the older app:
+
+- If the desktop app is older, click `Check now` in Preferences, in the Display section.
+- If the terminal app comes with the desktop app, the message tells you to check for updates in Preferences. See [The terminal app that comes with the desktop app](#the-terminal-app-that-comes-with-the-desktop-app).
+- If the terminal app is from the install script and is older, the message has the button `Update the terminal app…`. Click it to replace the terminal app with the one that comes with the desktop app.
+- If the terminal app is older in another case, run `kimun update` in a terminal.
+
+If you keep two versions on purpose, click `Do not warn for these versions` in the message. If either version changes and the two versions still differ, the message shows again. This check runs even when the update check is off.
+
+### The terminal app that comes with the desktop app
+
+The desktop app can install the terminal app and keep it at the same version as the desktop app. Such a terminal app "comes with the desktop app": each update of the desktop app also updates it. The install script sets this up when you run it with no option. Preferences shows the state in the Display section, in the row that starts with `Terminal app:`:
+
+- `Terminal app: comes with the desktop app, version X.Y.Z`: the desktop app updates the terminal app.
+- `Terminal app: not installed`, with the button `Install terminal app`: click it to install the terminal app that comes with the desktop app. On Linux and Windows, it goes next to the desktop app. On macOS, it is a link to the terminal app inside `Kimun.app`, in the folder of the install script (usually `~/.local/bin`).
+- `Terminal app: X.Y.Z`, with the button `Update with the desktop app…`: a terminal app from the install script is installed, at the same version or older. Click the button to replace it with the one that comes with the desktop app.
+
+While the install runs, the row says `Terminal app: installing…`. Before the desktop app replaces a terminal app, it asks you in a dialog titled `Update the terminal app with the desktop app?`. The dialog names the file that it replaces. After the replacement, `kimun update` tells you to update the desktop app when a new version is out.
+
+The desktop app never changes a terminal app that you installed with Homebrew or Cargo. Update that one with its own command. If the install fails, the old terminal app stays as it was, and a message gives the reason.
 
 ## Not available yet
 

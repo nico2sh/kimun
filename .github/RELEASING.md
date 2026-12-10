@@ -23,11 +23,8 @@ users run). The follow-ups are in `design/plans/m11/follow-ups.md`.
 `docs.yml` copies `install.sh` and `install.ps1` from `main` to the site at each push to `main` that touches `docs/`, and after each
 release build. From the terminal-app-update plan on, a run with no option takes the terminal app from the desktop package. A desktop
 package from an older release has no terminal app, and that run fails. The release that carries the terminal app comes from `main`, so
-the new installers reach `main` first. Keep them off the site until that release is published:
-
-1. Merge the code and the installers with no change under `docs/`.
-2. Push nothing under `docs/` until the next app release is published. The deploy after its build publishes the new installers.
-3. Merge the documentation changes after that release.
+the new installers reach `main` first, and the site can serve them until that release build finishes and the release is published: tens of minutes, with the release PR and the signed macOS build. In that time a run
+with no option fails and names `--tui`. Cut the release right after the merge, so that the time stays short.
 
 ## A draft until its assets exist
 
