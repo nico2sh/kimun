@@ -1,26 +1,28 @@
 #!/bin/sh
 # Kimün installer — downloads the latest stable release, verifies its checksum,
-# installs the binary into a user-writable directory, and records an install
-# marker so the app knows it may self-update (the "script" channel).
+# installs the apps into a user-writable directory, and records an install
+# marker so the app knows how it may update itself.
 #
 #   curl -fsSL https://kimun.2co.dev/install.sh | sh                 # both apps
 #   curl -fsSL https://kimun.2co.dev/install.sh | sh -s -- --tui     # the terminal app only
 #   curl -fsSL https://kimun.2co.dev/install.sh | sh -s -- --gui     # the desktop app only
 #
-# With no option the script installs both apps, or updates the one that is already there when only
-# one is installed. The desktop app is best effort then: when
-# it cannot be installed the terminal app stays installed, the script prints a warning and
-# exits 0. On a Linux machine with no display (no DISPLAY or WAYLAND_DISPLAY, such as a
-# server) the desktop app is skipped, with a note. Name an app with --tui or --gui and
-# that app must install, or the script fails. Both apps record their install dir in one
-# shared marker.
+# With no option (or with both --tui and --gui) the script installs the desktop app with
+# the terminal app that comes with it, from the desktop package. The terminal app is then
+# owned by the desktop app: it updates when the desktop app updates (the "desktop"
+# channel). On Linux both binaries go into the install dir. On macOS kimun is a link into
+# Kimun.app. If the desktop package cannot be installed, the script fails: run it with
+# --tui for the terminal app alone. If another kimun comes first on your PATH, the script
+# says so and leaves it alone. On a Linux machine with no display (no DISPLAY or
+# WAYLAND_DISPLAY, such as a server), no option means the terminal app alone, as --tui.
 #
 # Options:
-#   --tui               install only the terminal app (kimun)
-#   --gui               install only the desktop app (kimun-gui). With both --tui and --gui
-#                       both apps are installed and both must succeed
+#   --tui               install only the standalone terminal app (kimun). It updates itself
+#                       (the "script" channel)
+#   --gui               install only the desktop app (kimun-gui), with no kimun command
 #   --uninstall         remove what this script installed: both apps, or only the one that
-#                       --tui or --gui names. Your notes and configuration are not touched
+#                       --tui or --gui names. With --gui, a terminal app that comes with the
+#                       desktop app goes too. Your notes and configuration are not touched
 #   -h, --help          show this help
 #
 # Env overrides:
@@ -39,8 +41,8 @@
 # $XDG_DATA_HOME (default: $HOME/.local/share). On macOS it is the signed Kimun.app,
 # taken from the release's kimun-gui-<version>-<platform>.dmg and copied to
 # $HOME/Applications (open it from Launchpad or Spotlight). With --gui alone, a release with
-# no .dmg gets the raw kimun-gui binary instead, like the terminal app. Without it the app
-# is skipped with a warning.
+# no .dmg gets the raw kimun-gui binary instead, like the terminal app. Without an option,
+# a release with no .dmg is an error.
 #
 # Unix only (Linux, macOS). Windows users: install.ps1, or the release archive.
 
@@ -56,7 +58,7 @@ MARKER="$CONFIG_DIR/install.toml"
 UNINSTALL=0
 WANT_TUI=0
 WANT_GUI=0
-GUI_RETRY="curl -fsSL https://kimun.2co.dev/install.sh | sh -s -- --gui"
+TUI_RETRY="curl -fsSL https://kimun.2co.dev/install.sh | sh -s -- --tui"
 # Launch Services tool: install registers the app with it, uninstall unregisters it.
 LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 
@@ -247,6 +249,28 @@ marker_dir() {
   fi
 }
 
+# The channel the install marker records ("" when there is none).
+marker_channel() {
+  if [ -f "$MARKER" ]; then
+    sed -n 's/^channel = "\(.*\)"$/\1/p' "$MARKER" | head -n1
+  fi
+}
+
+# write_marker CHANNEL: the install marker for INSTALL_DIR and VERSION (the contract the
+# app reads). "script": a binary that updates itself. "desktop": the desktop app with the
+# terminal app that comes with it, both updated by the desktop app.
+write_marker() {
+  mkdir -p "$CONFIG_DIR" || err "could not create config dir: $CONFIG_DIR"
+  cat > "$MARKER" <<EOF
+# Kimün install marker — written by install.sh. Safe to delete; the app will
+# then fall back to detecting the install channel from the binary path.
+channel = "$1"
+install_dir = "$INSTALL_DIR"
+version = "$VERSION"
+EOF
+  info "Wrote install marker: $MARKER"
+}
+
 # resolve_uninstall_dir: sets UDIR (the dir to remove from) and UMARKER_DIR (the dir the marker
 # records, if any), once, before the first app goes: removing the terminal app can remove the
 # marker, and the desktop app's pass must still see the same dir.
@@ -333,6 +357,11 @@ install_macos_app() {
     || err "could not mount $ARCHIVE"
   MOUNT="$mnt"
   [ -d "$MOUNT/Kimun.app" ] || err "Kimun.app not found in $ARCHIVE"
+  # The desktop package must carry the terminal app: checked before the swap, so a refused
+  # .dmg leaves the installed app and the marker as they were.
+  if [ "${NEED_INNER_KIMUN:-0}" = 1 ] && [ ! -f "$MOUNT/Kimun.app/Contents/MacOS/kimun" ]; then
+    err "Kimun.app of release $VERSION has no terminal app. To install the terminal app alone, run: $TUI_RETRY"
+  fi
   # The staging folder keeps the name Kimun.app inside it, so codesign sees a real bundle name.
   stagedir="$apps/.Kimun.new"
   staged="$stagedir/Kimun.app"
@@ -405,56 +434,10 @@ release_lists() {
   awk -v f="$1" '$2 == f { found = 1 } END { exit !found }' "$tmp/listing.txt"
 }
 
-# Install one app (BIN is kimun or kimun-gui) from the release main resolved. main runs it
-# in a subshell, so an err exits only this install and the temp dir and mount are cleaned
-# up here. install_one NAME [soft]: with soft, the release having no macOS .dmg is an error
-# (no raw-binary fallback), and main reports a failed install as a warning.
-install_one() {
-  set -e
-  BIN="$1"
-  SOFT_APP="${2:-}"
-  tmp="$(mktemp -d)"
-  # cleanup runs on every exit. INT and TERM must exit, or the script would keep running
-  # after cleanup removed the temp dir and detached the .dmg.
-  trap cleanup EXIT
-  trap 'exit 130' INT
-  trap 'exit 143' TERM
-
-  MAC_APP=0
-  if [ "$BIN" = "kimun-gui" ] && [ "$(uname -s)" = "Darwin" ]; then
-    if fetch_archive "${BIN}-${VERSION}-${PLATFORM}.dmg" quiet; then
-      MAC_APP=1
-    else
-      # Fall back to the raw binary only when the release is confirmed to have no .dmg.
-      # Any other failure (network, a 5xx, a rate limit) must not change the install type.
-      rc=0; release_lists "$ARCHIVE" || rc=$?
-      case "$rc" in
-        1)
-          # Only a named --gui falls back to the raw binary: in a default run it would be a
-          # half-installed app, with no icon and no bundle.
-          [ "$SOFT_APP" != soft ] || err "release $VERSION has no macOS app (.dmg) for $PLATFORM"
-          warn "release $VERSION has no macOS app (.dmg): installing the raw binary instead" ;;
-        0) err "failed to download $ARCHIVE (it is listed in release $VERSION). Try again" ;;
-        *) err "failed to download $ARCHIVE, and could not check whether release $VERSION has one. Try again" ;;
-      esac
-    fi
-  fi
-
-  if [ "$MAC_APP" = 0 ] && ! fetch_archive "${BIN}-${VERSION}-${PLATFORM}.tar.gz"; then
-    # When the release is there (its checksums are) but this app's build for this system
-    # is not, say so, rather than a bare failed download.
-    rc=0; release_lists "$ARCHIVE" || rc=$?
-    if [ "$rc" = 1 ]; then
-      if [ "$BIN" = "kimun-gui" ]; then
-        err "release $VERSION has no desktop app build for $PLATFORM. Not every release has one yet: see https://github.com/$REPO/releases, or pin a release that does with KIMUN_VERSION"
-      fi
-      err "release $VERSION has no $BIN build for $PLATFORM (see https://github.com/$REPO/releases)"
-    fi
-    err "failed to download $ARCHIVE (is $VERSION a release?)"
-  fi
-
-  # Verify the checksum: the signed list when minisign can check it, else the manifest's,
-  # else the release's published checksums file. main fetched and checked that file once.
+# Verify the checksum of $tmp/$ARCHIVE: the signed list when minisign can check it, else the
+# manifest's (EXPECTED), else the release's published checksums file. main fetched and
+# checked that file once.
+verify_archive() {
   info "Verifying checksum..."
   expected="$EXPECTED"
   if [ -n "$SIGNED_LIST" ]; then
@@ -474,15 +457,122 @@ install_one() {
   actual="$(sha256_of "$tmp/$ARCHIVE")"
   [ "$expected" = "$actual" ] \
     || err "checksum mismatch for $ARCHIVE (expected $expected, got $actual)"
+}
+
+# Set up the temp dir of one install, and its cleanup on every exit. INT and TERM must
+# exit, or the script would keep running after cleanup removed the temp dir and detached
+# the .dmg.
+start_install() {
+  set -e
+  tmp="$(mktemp -d)"
+  trap cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+}
+
+# A macOS raw kimun-gui from an older install is replaced by Kimun.app: left in place it
+# would be a second, diverging copy that still updates itself. Fails when there was none.
+remove_old_raw_gui() {
+  if [ -e "$INSTALL_DIR/kimun-gui" ] || [ -L "$INSTALL_DIR/kimun-gui" ]; then
+    rm -f "$INSTALL_DIR/kimun-gui" && info "Removed the old binary $INSTALL_DIR/kimun-gui: Kimun.app replaces it"
+    return 0
+  fi
+  return 1
+}
+
+# Install the desktop package of the release main resolved, with the terminal app that comes
+# with it, and write the "desktop" marker. main runs it in a subshell, like install_one.
+install_package() {
+  start_install
+  BIN=kimun-gui
+  if [ "$(uname -s)" = "Darwin" ]; then
+    if ! fetch_archive "kimun-gui-${VERSION}-${PLATFORM}.dmg" quiet; then
+      rc=0; release_lists "$ARCHIVE" || rc=$?
+      case "$rc" in
+        1) err "release $VERSION has no macOS app (.dmg) for $PLATFORM. To install the terminal app alone, run: $TUI_RETRY" ;;
+        0) err "failed to download $ARCHIVE (it is listed in release $VERSION). Try again" ;;
+        *) err "failed to download $ARCHIVE, and could not check whether release $VERSION has one. Try again" ;;
+      esac
+    fi
+    verify_archive
+    NEED_INNER_KIMUN=1 install_macos_app
+    inner="$apps/Kimun.app/Contents/MacOS/kimun"
+    remove_old_raw_gui || true
+    mkdir -p "$INSTALL_DIR" || err "could not create install dir: $INSTALL_DIR"
+    ln -sfn "$inner" "$INSTALL_DIR/kimun" || err "could not link $INSTALL_DIR/kimun to $inner"
+    info "Linked $INSTALL_DIR/kimun to the terminal app in Kimun.app"
+    write_marker desktop
+    info "Open Kimun from Launchpad or Spotlight, or run: open -a Kimun"
+    return 0
+  fi
+
+  if ! fetch_archive "kimun-gui-${VERSION}-${PLATFORM}.tar.gz"; then
+    rc=0; release_lists "$ARCHIVE" || rc=$?
+    if [ "$rc" = 1 ]; then
+      err "release $VERSION has no desktop app build for $PLATFORM. To install the terminal app alone, run: $TUI_RETRY"
+    fi
+    err "failed to download $ARCHIVE (is $VERSION a release?)"
+  fi
+  verify_archive
+  info "Extracting..."
+  tar -xzf "$tmp/$ARCHIVE" -C "$tmp" || err "failed to extract $ARCHIVE"
+  [ -f "$tmp/kimun-gui" ] || err "binary 'kimun-gui' not found in $ARCHIVE"
+  [ -f "$tmp/kimun" ] || err "$ARCHIVE has no terminal app (kimun). To install the terminal app alone, run: $TUI_RETRY"
+  chmod +x "$tmp/kimun-gui" "$tmp/kimun"
+  mkdir -p "$INSTALL_DIR" || err "could not create install dir: $INSTALL_DIR"
+  for b in kimun-gui kimun; do
+    mv -f "$tmp/$b" "$INSTALL_DIR/$b" || err "could not install to $INSTALL_DIR (is it writable?)"
+    info "Installed $b to $INSTALL_DIR/$b"
+  done
+  install_desktop_files
+  write_marker desktop
+  info "Open Kimün from your application menu, or run: kimun-gui. The terminal app is: kimun"
+}
+
+# Install one app (BIN is kimun or kimun-gui) from the release main resolved. main runs it
+# in a subshell, so an err exits only this install and the temp dir and mount are cleaned
+# up here.
+install_one() {
+  start_install
+  BIN="$1"
+
+  MAC_APP=0
+  if [ "$BIN" = "kimun-gui" ] && [ "$(uname -s)" = "Darwin" ]; then
+    if fetch_archive "${BIN}-${VERSION}-${PLATFORM}.dmg" quiet; then
+      MAC_APP=1
+    else
+      # Fall back to the raw binary only when the release is confirmed to have no .dmg.
+      # Any other failure (network, a 5xx, a rate limit) must not change the install type.
+      rc=0; release_lists "$ARCHIVE" || rc=$?
+      case "$rc" in
+        1) warn "release $VERSION has no macOS app (.dmg): installing the raw binary instead" ;;
+        0) err "failed to download $ARCHIVE (it is listed in release $VERSION). Try again" ;;
+        *) err "failed to download $ARCHIVE, and could not check whether release $VERSION has one. Try again" ;;
+      esac
+    fi
+  fi
+
+  if [ "$MAC_APP" = 0 ] && ! fetch_archive "${BIN}-${VERSION}-${PLATFORM}.tar.gz"; then
+    # When the release is there (its checksums are) but this app's build for this system
+    # is not, say so, rather than a bare failed download.
+    rc=0; release_lists "$ARCHIVE" || rc=$?
+    if [ "$rc" = 1 ]; then
+      if [ "$BIN" = "kimun-gui" ]; then
+        err "release $VERSION has no desktop app build for $PLATFORM. Not every release has one yet: see https://github.com/$REPO/releases, or pin a release that does with KIMUN_VERSION"
+      fi
+      err "release $VERSION has no $BIN build for $PLATFORM (see https://github.com/$REPO/releases)"
+    fi
+    err "failed to download $ARCHIVE (is $VERSION a release?)"
+  fi
+
+  verify_archive
 
   if [ "$MAC_APP" = 1 ]; then
     install_macos_app
     # No install marker: a binary inside Kimun.app is the Bundle channel, found from its
     # path. A marker would also overwrite the terminal app's.
-    # An older install put a raw kimun-gui in $INSTALL_DIR (and wrote the marker). Left in
-    # place it would be a second, diverging copy that still updates itself.
-    if [ -e "$INSTALL_DIR/kimun-gui" ] || [ -L "$INSTALL_DIR/kimun-gui" ]; then
-      rm -f "$INSTALL_DIR/kimun-gui" && info "Removed the old binary $INSTALL_DIR/kimun-gui: Kimun.app replaces it"
+    # An older install put a raw kimun-gui in $INSTALL_DIR (and wrote the marker).
+    if remove_old_raw_gui; then
       # The marker goes with it unless the terminal app is still there or it names another dir.
       old_mdir="$(marker_dir)"; old_mdir="${old_mdir%/}"
       if [ -f "$MARKER" ] && [ ! -e "$INSTALL_DIR/kimun" ] \
@@ -507,16 +597,14 @@ install_one() {
   info "Installed $BIN to $INSTALL_DIR/$BIN"
   install_desktop_files
 
-  # Write the install marker (the "script" channel contract read by the app).
-  mkdir -p "$CONFIG_DIR" || err "could not create config dir: $CONFIG_DIR"
-  cat > "$MARKER" <<EOF
-# Kimün install marker — written by install.sh. Safe to delete; the app will
-# then fall back to detecting the install channel from the binary path.
-channel = "script"
-install_dir = "$INSTALL_DIR"
-version = "$VERSION"
-EOF
-  info "Wrote install marker: $MARKER"
+  # The install marker. The desktop app alone keeps a "desktop" marker for this dir: the
+  # terminal app there still comes with it.
+  channel=script
+  old_mdir="$(marker_dir)"
+  if [ "$BIN" = "kimun-gui" ] && [ "$(marker_channel)" = desktop ] && [ "${old_mdir%/}" = "${INSTALL_DIR%/}" ]; then
+    channel=desktop
+  fi
+  write_marker "$channel"
 
   if [ "$BIN" = "kimun-gui" ]; then
     if [ "$(uname -s)" = "Darwin" ]; then
@@ -541,37 +629,33 @@ main() {
     shift
   done
 
-  # No option: both apps on a new install. When only one app is already installed, only that
-  # one is updated: a re-run of the update command must not add an app nobody asked for.
-  # Naming an app makes it required.
-  GUI_NAMED=$WANT_GUI
-  if [ "$WANT_TUI" = 0 ] && [ "$WANT_GUI" = 0 ] && [ "$UNINSTALL" = 0 ]; then
-    have_tui=0; have_gui=0
-    [ -e "$INSTALL_DIR/kimun" ] && have_tui=1
-    if [ -e "$INSTALL_DIR/kimun-gui" ] || [ -d "${KIMUN_APP_DIR:-$HOME/Applications}/Kimun.app" ]; then have_gui=1; fi
-    if [ "$have_tui" = 1 ] && [ "$have_gui" = 0 ]; then
-      WANT_TUI=1
-      info "Updating the terminal app only: the desktop app is not installed."
-      ADD_HINT="==> The desktop app (kimun-gui) is NOT installed. To add it, run:
-    $GUI_RETRY"
-      info "$ADD_HINT"
-    elif [ "$have_gui" = 1 ] && [ "$have_tui" = 0 ]; then
-      WANT_GUI=1
-      GUI_NAMED=1
-      info "Updating the desktop app only: the terminal app is not installed."
-      ADD_HINT="==> The terminal app (kimun) is NOT installed. To add it, run:
-    ${GUI_RETRY%--gui}--tui"
-      info "$ADD_HINT"
-    fi
-  fi
-  if [ "$WANT_TUI" = 0 ] && [ "$WANT_GUI" = 0 ]; then
+  # No option, or both: the desktop package with the terminal app that comes with it.
+  # --tui or --gui alone: that app only.
+  NAMED_APP=0
+  if [ "$WANT_TUI" = 1 ] || [ "$WANT_GUI" = 1 ]; then NAMED_APP=1; fi
+  if [ "$WANT_TUI" = "$WANT_GUI" ]; then
     WANT_TUI=1
     WANT_GUI=1
+  fi
+
+  # With no option, a Linux machine with neither an X nor a Wayland display (a server, an
+  # SSH session) gets the terminal app alone, which updates itself. The desktop app could not
+  # run there, so it could not update the terminal app that comes with it.
+  if [ "$NAMED_APP" = 0 ] && [ "$UNINSTALL" = 0 ] && [ "$(uname -s)" = Linux ] \
+    && [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
+    WANT_GUI=0
+    info "No display found (DISPLAY and WAYLAND_DISPLAY are empty): installing the terminal app alone."
+    info "To install the desktop app with it anyway: curl -fsSL https://kimun.2co.dev/install.sh | sh -s -- --tui --gui"
   fi
 
   if [ "$UNINSTALL" = 1 ]; then
     ANY_REMOVED=0
     resolve_uninstall_dir
+    # The terminal app that comes with the desktop app goes with it.
+    if [ "$WANT_GUI" = 1 ] && [ "$WANT_TUI" = 0 ] && [ "$(marker_channel)" = desktop ] \
+      && [ "$UMARKER_DIR" = "${UDIR%/}" ]; then
+      WANT_TUI=1
+    fi
     if [ "$WANT_TUI" = 1 ]; then BIN=kimun; uninstall; fi
     if [ "$WANT_GUI" = 1 ]; then BIN=kimun-gui; uninstall; fi
     if [ "$ANY_REMOVED" = 0 ]; then
@@ -584,15 +668,6 @@ main() {
       info "Done. Your notes and configuration in $CONFIG_DIR were not touched."
     fi
     exit 0
-  fi
-
-  # A default run skips the desktop app where there is no desktop to open it: a Linux
-  # machine with neither an X nor a Wayland display (a server, an SSH session).
-  if [ "$GUI_NAMED" = 0 ] && [ "$WANT_GUI" = 1 ] && [ "$(uname -s)" = Linux ] \
-    && [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
-    WANT_GUI=0
-    info "No display found (DISPLAY and WAYLAND_DISPLAY are empty): skipping the desktop app."
-    info "To install it anyway: $GUI_RETRY"
   fi
 
   check_tools
@@ -647,27 +722,20 @@ main() {
   trap 'exit 143' TERM
   verify_signature "$BASE_URL" "$RELTMP" "$([ -n "${KIMUN_VERSION:-}" ] && echo 1 || echo 0)"
 
-  # The terminal app first, and it must install. The desktop app is best effort in a
-  # default run: a failure is a warning and the terminal app stays. --gui names it: then
-  # it must install.
-  GUI_FAILED=0
-  if [ "$WANT_TUI" = 1 ]; then
-    ( install_one kimun )
-  fi
-  if [ "$WANT_GUI" = 1 ]; then
-    if [ "$GUI_NAMED" = 1 ]; then
-      ( install_one kimun-gui )
-    else
-      # No -e around it: a failed subshell must not stop the script. Any failure counts,
-      # also one that printed nothing (a signal, a missing tool).
-      rc=0
-      ( install_one kimun-gui soft ) || rc=$?
-      if [ "$rc" != 0 ]; then
-        GUI_FAILED=1
-        warn "the desktop app was not installed (see the message above)."
-        info "To try it again: $GUI_RETRY"
-      fi
+  # The desktop package with its terminal app, or the one app named. Each must install.
+  if [ "$WANT_TUI" = 1 ] && [ "$WANT_GUI" = 1 ]; then
+    ( install_package )
+    # Another kimun earlier on PATH hides the one that comes with the desktop app: say so,
+    # and leave it alone.
+    other="$(command -v kimun 2>/dev/null || true)"
+    if [ -n "$other" ] && [ "$other" != "$INSTALL_DIR/kimun" ]; then
+      info ""
+      info "Note: another kimun comes first on your PATH: $other. The terminal app that comes with the desktop app is $INSTALL_DIR/kimun."
     fi
+  elif [ "$WANT_TUI" = 1 ]; then
+    ( install_one kimun )
+  else
+    ( install_one kimun-gui )
   fi
 
   # PATH check, once, when a binary went into the install dir.
@@ -682,18 +750,8 @@ main() {
     esac
   fi
 
-  # Said again at the end, where the eye lands, so a re-run that added nothing is not missed.
-  if [ -n "${ADD_HINT:-}" ]; then
-    info ""
-    info "$ADD_HINT"
-  fi
-
   info ""
-  if [ "$GUI_FAILED" = 1 ]; then
-    info "Done, without the desktop app."
-  else
-    info "Done."
-  fi
+  info "Done."
 }
 
 main "$@"

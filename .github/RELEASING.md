@@ -18,6 +18,17 @@ users run). The follow-ups are in `design/plans/m11/follow-ups.md`.
 5. Look at the release page (the release stays a draft, visible only to you, until step 4 succeeds): the 20 assets (+2 `.dmg` when signed) and `checksums-sha256.txt`, the body is your notes, the app's release
    wears "Latest". Then `curl -fsSL https://kimun.2co.dev/install.sh | sh` (both apps) and `... | sh -s -- --gui` (the strict desktop path) on a clean machine.
 
+### Installers that expect the terminal app in the desktop package
+
+`docs.yml` copies `install.sh` and `install.ps1` from `main` to the site at each push to `main` that touches `docs/`, and after each
+release build. From the terminal-app-update plan on, a run with no option takes the terminal app from the desktop package. A desktop
+package from an older release has no terminal app, and that run fails. The release that carries the terminal app comes from `main`, so
+the new installers reach `main` first. Keep them off the site until that release is published:
+
+1. Merge the code and the installers with no change under `docs/`.
+2. Push nothing under `docs/` until the next app release is published. The deploy after its build publishes the new installers.
+3. Merge the documentation changes after that release.
+
 ## A draft until its assets exist
 
 release-plz creates the app's release as a draft (`git_release_draft` in `release-plz.toml`). The tag exists at once, so

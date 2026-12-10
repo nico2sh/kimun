@@ -537,3 +537,11 @@ bash .github/scripts/test-sign-release.sh
 The Task 5 review found a gap. A terminal app on the `desktop` channel can end up at another version than the desktop app, for example after a failed update. The Preferences row then says that the terminal app comes with the desktop app. But the launch warning said "Run `kimun update` in a terminal", and on that channel `kimun update` tells the user to update the desktop app.
 
 The user decided: on the `desktop` channel, the launch warning tells the user to update the desktop app. Task 9 builds this. `mismatch_text` takes the channel into account, and a test covers the `desktop` channel. A row action that installs the matching copy again is not part of this plan.
+
+## Amendment, 2026-12-10: release order and Linux machines with no display
+
+The Task 10 review found two results that the plan did not name.
+
+First, `docs.yml` publishes the installers from `main`. Until a release carries the terminal app in the desktop package, every run with no option fails. The user decided: a release-order rule, with no fallback in the scripts. The release with the terminal app comes from `main`, so the installers reach `main` first. `.github/RELEASING.md` says to merge the code and installers with no change under `docs/`, to push nothing under `docs/` until the next app release is published, and to merge the documentation (Task 11) after it. The deploy after that release build publishes the new installers.
+
+Second, the plan removed the Linux "no display" skip. A run with no option on a server then installs the desktop app and the `desktop` channel, and `kimun update` there tells the user to update a desktop app that cannot run. The user decided to keep the skip. On Linux with neither `DISPLAY` nor `WAYLAND_DISPLAY`, a run with no option installs the terminal app alone, on the `script` channel, with a plain note that names `--tui --gui`. Named options do not skip. `install.ps1` is not changed. `test-install.sh` covers the skip.
