@@ -104,8 +104,9 @@ jobs:
         run: cargo build --release --target ${{ matrix.target }} --bin kimun --bin kimun-gui
 
       # dist/ is the terminal app's distribution, dist-gui/ the desktop app's: the
-      # binary, and on Linux the launcher entry and the icons as a `share/` tree that
-      # mirrors an install prefix (the installer and packagers copy it as it is).
+      # binary, the terminal app's binary that it carries (ADR-0080), and on Linux
+      # the launcher entry and the icons as a `share/` tree that mirrors an install
+      # prefix (the installer and packagers copy it as it is).
       # macOS gets its signed .app below; its raw binary is what self-update
       # replaces. Windows has the icon built in. The script is shared with the local
       # rehearsal (.github/scripts/rehearse-release.sh).
@@ -135,7 +136,7 @@ jobs:
           VERSION: ${{ steps.appver.outputs.version }}
           # The Tahoe icon is a committed file (assets/packaging/macos/make-icon.sh).
           REQUIRE_ICON_CAR: "1"
-        run: bash .github/scripts/macos-bundle.sh target/${{ matrix.target }}/release/kimun-gui "$VERSION" bundle
+        run: bash .github/scripts/macos-bundle.sh target/${{ matrix.target }}/release/kimun-gui target/${{ matrix.target }}/release/kimun "$VERSION" bundle
 
       - name: Apple signing configured?
         if: runner.os == 'macOS'

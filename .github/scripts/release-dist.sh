@@ -4,7 +4,8 @@
 #
 #   release-dist.sh assemble PLATFORM BIN_DIR OUT
 #       Lay out one platform's build as the build job uploads it: OUT/dist (the
-#       terminal app) and OUT/dist-gui (the desktop app: its binary, and on Linux a
+#       terminal app) and OUT/dist-gui (the desktop app: its binary, the terminal
+#       app's binary that the desktop package carries (ADR-0080), and on Linux a
 #       share/ tree with the launcher entry and icons, mirroring an install prefix).
 #       BIN_DIR holds the built kimun[.exe] and kimun-gui[.exe].
 #
@@ -26,6 +27,7 @@ assemble() {
   mkdir -p "$out/dist" "$out/dist-gui"
   cp "$bin_dir/kimun$ext" "$out/dist/"
   cp "$bin_dir/kimun-gui$ext" "$out/dist-gui/"
+  cp "$bin_dir/kimun$ext" "$out/dist-gui/"
   case "$platform" in
     linux-*)
       mkdir -p "$out/dist-gui/share/applications"
