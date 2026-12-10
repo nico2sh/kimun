@@ -755,10 +755,11 @@ impl UpdateBackend for SystemUpdates {
         if status.route != InstallRoute::ReplaceBinary {
             return Err(REFUSED_INSTALL_TEXT.to_string());
         }
-        let latest = update::fetch_latest().map_err(|e| e.to_string())?;
-        update::apply(&latest, self.frontend.product())
+        // The version the user saw: a release that came out since the check
+        // does not change the install.
+        update::apply(&status.latest, self.frontend.product())
             .map_err(|e| install_error(self.frontend, &e))?;
-        Ok(latest.version)
+        Ok(status.latest.clone())
     }
 
     fn dismiss(&self, version: &str) -> Result<(), String> {

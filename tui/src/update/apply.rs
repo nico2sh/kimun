@@ -7,19 +7,17 @@
 //! ([`apply_package`], design/adr/0080): one download holds both apps, so the
 //! terminal app that comes with it changes in the same step.
 
-use std::io::Read;
-
 use std::path::{Path, PathBuf};
 
 use super::UpdateError;
-use super::assets::{AssetSource, CHECKSUMS_ASSET, MAX_DOWNLOAD_BYTES, checksum_for, hex_sha256};
+use super::assets::{AssetSource, verified_asset};
 use super::channel::{InstallChannel, MarkerInfo, read_marker};
 use super::package::Package;
 use super::platform::{self, Product};
-use super::provider::{Asset, LatestRelease};
 
-/// Download the raw binary for `latest`, verify it against
-/// `checksums-sha256.txt`, and replace the currently running executable.
+/// Download the raw binary of release `version`, verify it against that
+/// release's `checksums-sha256.txt` ([`binary_bytes`]), and replace the
+/// currently running executable.
 ///
 /// `product` names whose binary to fetch: an app only ever replaces itself with
 /// its own asset (the terminal app's asset swapped into the desktop app would
@@ -27,10 +25,10 @@ use super::provider::{Asset, LatestRelease};
 ///
 /// The caller must ensure that the install route is
 /// [`super::InstallRoute::ReplaceBinary`]: the gate lives there, not here.
-pub fn self_update(latest: &LatestRelease, product: Product) -> Result<(), UpdateError> {
-    let asset_name = platform::binary_asset_name(product, &latest.version)
-        .ok_or(UpdateError::UnsupportedPlatform)?;
-    let bytes = download_verified(latest, &asset_name)?;
+pub fn self_update(version: &str, product: Product) -> Result<(), UpdateError> {
+    let asset_name =
+        platform::binary_asset_name(product, version).ok_or(UpdateError::UnsupportedPlatform)?;
+    let bytes = binary_bytes(&super::assets(), version, product)?;
 
     // Stage the verified binary next to the target so the swap is same-volume,
     // then let self-replace perform the cross-platform live-exe replacement.
@@ -117,52 +115,16 @@ pub(crate) fn package_entries(
     entries
 }
 
-/// Download the asset `asset_name` of `latest` and check it against its
-/// digest (the manifest's, else `checksums-sha256.txt`). The bytes are only
-/// returned when they match: nothing unverified leaves this function.
-pub fn download_verified(latest: &LatestRelease, asset_name: &str) -> Result<Vec<u8>, UpdateError> {
-    let asset = latest
-        .asset(asset_name)
-        .ok_or_else(|| UpdateError::MissingAsset(asset_name.to_string()))?;
-
-    // Resolve the expected digest before downloading the (larger) file.
-    let expected = expected_digest(latest, asset, download_bytes)?;
-
-    let bytes = download_bytes(&asset.url)?;
-    let actual = hex_sha256(&bytes);
-    if !actual.eq_ignore_ascii_case(&expected) {
-        return Err(UpdateError::ChecksumMismatch { expected, actual });
-    }
-    Ok(bytes)
-}
-
-/// The digest `binary_asset` must have: the one the provider already knows (the release
-/// manifest lists it), else the one in the release's `checksums-sha256.txt`, which is
-/// fetched with `download`.
-fn expected_digest(
-    latest: &LatestRelease,
-    binary_asset: &Asset,
-    download: impl FnOnce(&str) -> Result<Vec<u8>, UpdateError>,
-) -> Result<String, UpdateError> {
-    if let Some(digest) = &binary_asset.sha256 {
-        return Ok(digest.clone());
-    }
-    let checksums_asset = latest
-        .asset(CHECKSUMS_ASSET)
-        .ok_or_else(|| UpdateError::MissingAsset(CHECKSUMS_ASSET.to_string()))?;
-    let checksums_bytes = download(&checksums_asset.url)?;
-    let checksums = String::from_utf8_lossy(&checksums_bytes);
-    checksum_for(&checksums, &binary_asset.name)
-        .ok_or_else(|| UpdateError::NoChecksum(binary_asset.name.clone()))
-}
-
-pub(super) fn download_bytes(url: &str) -> Result<Vec<u8>, UpdateError> {
-    let mut buf = Vec::new();
-    super::http_get(url)?
-        .into_reader()
-        .take(MAX_DOWNLOAD_BYTES)
-        .read_to_end(&mut buf)?;
-    Ok(buf)
+/// The checked raw binary of `product` of release `version`, from `source`
+/// ([`verified_asset`]).
+pub(crate) fn binary_bytes(
+    source: &dyn AssetSource,
+    version: &str,
+    product: Product,
+) -> Result<Vec<u8>, UpdateError> {
+    let name =
+        platform::binary_asset_name(product, version).ok_or(UpdateError::UnsupportedPlatform)?;
+    verified_asset(source, version, &name)
 }
 
 #[cfg(test)]
@@ -341,5 +303,34 @@ mod tests {
             assert_eq!(std::fs::read(&gui).unwrap(), b"gui-1");
             assert_eq!(std::fs::read(&tui).unwrap(), b"tui-1");
         }
+    }
+
+    // ---- The raw binary (`binary_bytes`) ------------------------------------
+
+    #[test]
+    fn the_raw_binary_is_the_one_of_the_version_asked_for() {
+        let tmp = tempfile::tempdir().unwrap();
+        let Some(name) = platform::binary_asset_name(Product::Terminal, "1.2.3") else {
+            return; // no release build for this platform
+        };
+        std::fs::write(tmp.path().join(&name), b"kimun-1.2.3").unwrap();
+        std::fs::write(
+            tmp.path().join(crate::update::assets::CHECKSUMS_ASSET),
+            crate::update::assets::testing::checksums_line(&name, b"kimun-1.2.3"),
+        )
+        .unwrap();
+        let src = FolderAssets {
+            dir: tmp.path().to_path_buf(),
+        };
+        assert_eq!(
+            binary_bytes(&src, "1.2.3", Product::Terminal).unwrap(),
+            b"kimun-1.2.3"
+        );
+        // V1: a newer version is not in this release's files, so nothing
+        // newer is taken.
+        assert!(matches!(
+            binary_bytes(&src, "1.2.4", Product::Terminal),
+            Err(UpdateError::NoChecksum(_))
+        ));
     }
 }

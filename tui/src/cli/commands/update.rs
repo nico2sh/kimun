@@ -36,7 +36,7 @@ pub async fn run(check_only: bool) -> Result<()> {
     }
 
     println!("Downloading and installing {}...", status.latest);
-    update::install(latest, update::Product::Terminal).await?;
+    update::install(status.latest.clone(), update::Product::Terminal).await?;
     println!(
         "Updated to {}. Restart kimün to use the new version.",
         status.latest

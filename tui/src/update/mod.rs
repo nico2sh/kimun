@@ -179,27 +179,28 @@ pub fn status_for(config_dir: &Path, product: Product, latest: &LatestRelease) -
     build_status(config_dir, product, &st, &latest.version)
 }
 
-/// Fetch the full latest release (with downloadable assets), needed before
-/// [`apply()`]. Blocking — prefer the async [`latest_release`].
+/// Fetch the latest release: its version, and the files the provider lists.
+/// Blocking — prefer the async [`latest_release`].
 pub fn fetch_latest() -> Result<LatestRelease, UpdateError> {
     provider().latest_stable()
 }
 
-/// Download, verify, and install `latest`, replacing the running binary.
-/// Blocking — prefer the async [`install`].
+/// Download, verify, and install release `version` (the one the user saw),
+/// replacing the running binary. Blocking — prefer the async [`install`].
 ///
 /// `product` is the app that is running: it fetches its own asset.
 ///
 /// The caller must gate on [`InstallRoute::ReplaceBinary`] first.
-pub fn apply(latest: &LatestRelease, product: Product) -> Result<(), UpdateError> {
-    apply::self_update(latest, product)
+pub fn apply(version: &str, product: Product) -> Result<(), UpdateError> {
+    apply::self_update(version, product)
 }
 
-/// Download the release asset `asset_name` of `latest`, verified against its
-/// published digest. Blocking. For installers that handle their own file (the
-/// desktop app's macOS bundle); the raw binary goes through [`apply()`].
-pub fn download_asset(latest: &LatestRelease, asset_name: &str) -> Result<Vec<u8>, UpdateError> {
-    apply::download_verified(latest, asset_name)
+/// The file `asset_name` of release `version`, checked against that
+/// release's checksums file. Blocking. For installers that handle their own
+/// file (the desktop app's macOS bundle); the raw binary goes through
+/// [`apply()`].
+pub fn download_asset(version: &str, asset_name: &str) -> Result<Vec<u8>, UpdateError> {
+    assets::verified_asset(&assets(), version, asset_name)
 }
 
 /// Run a blocking update operation on the blocking pool, flattening the
@@ -231,9 +232,9 @@ pub async fn latest_release() -> Result<LatestRelease, UpdateError> {
     run_blocking(fetch_latest).await
 }
 
-/// Async [`apply()`] — consumes `latest` so it can move onto the blocking pool.
-pub async fn install(latest: LatestRelease, product: Product) -> Result<(), UpdateError> {
-    run_blocking(move || apply(&latest, product)).await
+/// Async [`apply()`] — owns `version` so it can move onto the blocking pool.
+pub async fn install(version: String, product: Product) -> Result<(), UpdateError> {
+    run_blocking(move || apply(&version, product)).await
 }
 
 /// Record that the user dismissed `version`, suppressing the notification until

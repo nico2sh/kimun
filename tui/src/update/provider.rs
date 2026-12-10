@@ -1,10 +1,12 @@
 //! Provider-agnostic release model and the [`ReleaseProvider`] trait.
 //!
-//! The self-updater talks to a release backend only through this trait. To use
-//! a different source (GitLab, a self-hosted index, a mirror), implement
-//! `ReleaseProvider` and swap the constructor in `super::provider()`. Everything
-//! downstream (status computation, download, checksum, swap) is backend-neutral
-//! — it only consumes [`LatestRelease`]/[`Asset`] and their plain URLs.
+//! The provider covers the release lookup only: which version is the newest.
+//! To use a different source (GitLab, a self-hosted index, a mirror),
+//! implement `ReleaseProvider` and swap the constructor in `super::provider()`.
+//! The release files come from the asset module (`super::assets`), through
+//! `super::assets()`, for the version the user saw. No installer reads
+//! [`LatestRelease::assets`] or [`Asset`]: the provider still fills them, and
+//! the status uses only the version.
 
 use super::UpdateError;
 

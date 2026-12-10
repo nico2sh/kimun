@@ -22,39 +22,33 @@ pub(crate) fn installer() -> Arc<dyn BundleInstaller> {
     Arc::new(SystemBundleInstaller)
 }
 
-/// The release to install is the one the user confirmed. A newer one may have
-/// come out since the check: installing it unasked would also leave the
-/// offered, skipped and dismissed records pointing at another version.
-fn confirm_version(confirmed: &str, newest: &str) -> Result<(), String> {
-    if confirmed == newest {
-        Ok(())
-    } else {
-        Err(format!(
-            "version {confirmed} was announced, but {newest} is the newest now; check for updates again"
-        ))
-    }
-}
-
 struct SystemBundleInstaller;
 
 impl BundleInstaller for SystemBundleInstaller {
     fn install(&self, app: &Path, version: &str) -> Result<String, String> {
-        let latest = update::fetch_latest().map_err(|e| e.to_string())?;
-        confirm_version(version, &latest.version)?;
-        let name = update::bundle_asset_name(&latest.version)
+        // The version the user saw: a release that came out since the check
+        // does not change the install.
+        let name = update::bundle_asset_name(version)
             .ok_or("this system has no desktop app to update to")?;
-        // A release cut without Apple signing has no `.dmg`: say what to do
-        // rather than a bare missing-asset error.
-        if latest.asset(&name).is_none() {
-            return Err(format!(
-                "this release has no macOS app image ({name}); see the releases page"
-            ));
-        }
-        let image = update::download_asset(&latest, &name).map_err(|e| e.to_string())?;
+        let image = update::download_asset(version, &name).map_err(|e| image_error(&name, &e))?;
         BundleSwap::new(&SystemRunner, app.to_path_buf())
             .install_image(&image, &std::env::temp_dir())
             .map_err(|e| e.to_string())?;
-        Ok(latest.version)
+        Ok(version.to_string())
+    }
+}
+
+/// A download error of the image `name`, in words. A release cut without
+/// Apple signing has no `.dmg`: say what to do rather than a bare
+/// missing-asset error.
+fn image_error(name: &str, error: &update::UpdateError) -> String {
+    match error {
+        update::UpdateError::MissingAsset(missing) | update::UpdateError::NoChecksum(missing)
+            if missing == name =>
+        {
+            format!("this release has no macOS app image ({name}); see the releases page")
+        }
+        _ => error.to_string(),
     }
 }
 
@@ -63,10 +57,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_the_confirmed_version_is_installed() {
-        assert_eq!(confirm_version("1.2.0", "1.2.0"), Ok(()));
-        let err = confirm_version("1.2.0", "1.3.0").unwrap_err();
-        assert!(err.contains("1.2.0") && err.contains("1.3.0"), "{err}");
-        assert!(err.contains("check for updates"), "{err}");
+    fn a_release_without_the_image_says_so() {
+        let name = "kimun-gui-1.2.3-macos-arm64.dmg";
+        for error in [
+            update::UpdateError::MissingAsset(name.into()),
+            update::UpdateError::NoChecksum(name.into()),
+        ] {
+            assert_eq!(
+                image_error(name, &error),
+                format!("this release has no macOS app image ({name}); see the releases page")
+            );
+        }
+        // The checksums file itself missing is another problem.
+        let other = update::UpdateError::MissingAsset("checksums-sha256.txt".into());
+        assert_eq!(image_error(name, &other), other.to_string());
     }
 }
