@@ -7,7 +7,8 @@
 //!
 //! Self-update is offered only on the `script` and `direct` channels; on
 //! `brew` and `cargo` a newer version is surfaced as the right upgrade command
-//! rather than an in-app binary swap.
+//! rather than an in-app binary swap. On the `desktop` channel the terminal
+//! app comes with the desktop app, which updates it (design/adr/0080).
 //! User-owned config (`update_check`) lives in `config.toml`; machine-managed
 //! state (throttle, last-known version, dismissals) lives in `update_state.toml`.
 //! The desktop app's dismissal of a terminal app mismatch lives apart, in
@@ -23,7 +24,7 @@ mod state;
 mod terminal_app;
 mod terminal_app_state;
 
-pub use channel::InstallChannel;
+pub use channel::{InstallChannel, classify_path, write_desktop_marker};
 pub use platform::{Product, bundle_asset_name};
 pub use provider::{LatestRelease, ReleaseProvider};
 pub use state::UpdateState;
