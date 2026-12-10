@@ -2,9 +2,11 @@
 //! keymap, the find bar or the editor. It also holds the text gate that
 //! the IME reads. This module does not own pointer input or IME text.
 
+use crate::clipboard::GpuiClipboard;
 use gpui_kit::{App, Context, KeyDownEvent, Window};
 use kimun_notes::logic::actions::ActionShortcuts;
 use kimun_notes::logic::autocomplete::key_command;
+use kimun_notes::logic::clipboard::Clipboard;
 use kimun_notes::logic::editor::Editor;
 use kimun_notes::logic::editor::handled::Handled;
 use kimun_notes::logic::input::{Key, KeyInput};
@@ -77,7 +79,9 @@ impl EditorView {
             self.settle(window, cx);
             return true;
         }
-        let (handled, _) = self.editor.handle_key(key, &self.tx);
+        let (handled, _) = self
+            .editor
+            .handle_key(key, &self.tx, &mut GpuiClipboard::new(cx));
         self.settle(window, cx);
         handled == Handled::Consumed
     }
@@ -174,8 +178,9 @@ impl EditorView {
     /// go through the GUI keymap (ADR-0050 §6).
     fn find_key(&mut self, key: KeyInput, cx: &mut Context<Self>) {
         if Editor::is_paste_chord(key) {
-            match cx.read_from_clipboard().and_then(|item| item.text()) {
-                Some(text) if !text.is_empty() => {
+            let clip: &mut dyn Clipboard = &mut GpuiClipboard::new(cx);
+            match clip.peek_text() {
+                Some(text) => {
                     self.editor.paste_into_find(&text);
                 }
                 _ => {

@@ -5,6 +5,7 @@
 //! follows a link. The read-only press itself is in the
 //! [`mod@super::read_only`] module.
 
+use crate::clipboard::GpuiClipboard;
 use gpui_kit::{
     Bounds, Context, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
     ScrollEvent, Window, point, px, size,
@@ -98,7 +99,7 @@ impl EditorView {
             // release still reaches the editor, to end the press
             // `handle_pointer` started.
             PressOutcome::FollowNow(follow) => {
-                self.feed_pointer(&pointer, true);
+                self.feed_pointer(&pointer, true, cx);
                 if self.read_only {
                     if let Some(Follow::Target(target)) = follow {
                         cx.emit(EditorEvent::ReadOnlyFollow { target });
@@ -113,11 +114,16 @@ impl EditorView {
             // a triple click the line, and a drag after either grows by
             // that unit.
             PressOutcome::Place { count } => {
-                self.editor.press_with_count(&pointer, count, &self.tx);
+                self.editor.press_with_count(
+                    &pointer,
+                    count,
+                    &self.tx,
+                    &mut GpuiClipboard::new(cx),
+                );
                 self.settle(window, cx);
             }
             PressOutcome::Feed { left } => {
-                self.feed_pointer(&pointer, left);
+                self.feed_pointer(&pointer, left, cx);
                 self.settle(window, cx);
             }
         }
@@ -201,8 +207,14 @@ impl EditorView {
 
     /// Hand `pointer` to the editor, then settle the editor after it.
     /// `settle` is true for a left press: it ends vim's Visual mode.
-    pub(super) fn feed_pointer(&mut self, pointer: &PointerInput, settle: bool) {
-        self.editor.handle_pointer(pointer, &self.tx);
+    pub(super) fn feed_pointer(
+        &mut self,
+        pointer: &PointerInput,
+        settle: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.editor
+            .handle_pointer(pointer, &self.tx, &mut GpuiClipboard::new(cx));
         self.editor.settle_pointer(settle);
     }
 
@@ -327,7 +339,7 @@ impl EditorView {
         let Some(pointer) = input::pointer_move(event, origin, cells) else {
             return;
         };
-        self.feed_pointer(&pointer, false);
+        self.feed_pointer(&pointer, false, cx);
         // Off the armed target, or moved past the slop: a drag, not a
         // click.
         let on_target = self.on_armed_target(event.position);
@@ -351,7 +363,7 @@ impl EditorView {
             // A read-only click: released on the target it armed.
             let on_target = self.on_armed_target(event.position);
             let followed = self.press.released(on_target);
-            self.feed_pointer(&pointer, false);
+            self.feed_pointer(&pointer, false, cx);
             self.settle(window, cx);
             if let Some(target) = followed {
                 cx.emit(EditorEvent::ReadOnlyFollow { target });
@@ -410,7 +422,8 @@ impl EditorView {
             return;
         }
         for step in steps {
-            self.editor.handle_pointer(step, &self.tx);
+            self.editor
+                .handle_pointer(step, &self.tx, &mut GpuiClipboard::new(cx));
         }
         self.editor.settle_pointer(false);
         self.settle(window, cx);

@@ -979,7 +979,6 @@ fn the_copy_chord_copies_the_peek_selection_and_keeps_it_open(cx: &mut TestAppCo
 fn the_copy_chord_with_no_peek_selection_closes_the_peek(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let writes = kimun_notes::logic::clipboard::capture_clipboard_writes();
     let (_v, s) = start(cx, &rt, &[("a.md", A), ("beta.md", BETA)], "a.md");
     // A selection in the editor below: the first char of the marker.
     let marker = cell_of(&s, "¹", cx);
@@ -989,7 +988,8 @@ fn the_copy_chord_with_no_peek_selection_closes_the_peek(cx: &mut TestAppContext
     assert_eq!(peek_selection(&s, cx), None);
     press(&s, "ctrl-c", cx);
     assert!(!peek_open(&s, cx));
-    assert_eq!(writes.texts(), vec!["[".to_string()], "the editor copied");
+    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    assert_eq!(copied.as_deref(), Some("["), "the editor copied");
 }
 
 #[gpui_kit::test]
@@ -1027,4 +1027,26 @@ fn typing_with_a_peek_selection_closes_it_and_types_below(cx: &mut TestAppContex
     let mut want: Vec<char> = A.chars().collect();
     want.insert(col, 'x');
     assert_eq!(s.text(cx), want.into_iter().collect::<String>());
+}
+
+/// The paste chord in the editor (Cmd-V on macOS, Ctrl-V elsewhere).
+const PASTE: &str = if cfg!(target_os = "macos") {
+    "cmd-v"
+} else {
+    "ctrl-v"
+};
+
+/// ADR 0080: the editor pastes through GPUI, the stack every GUI copy
+/// writes to, so a paste after a GPUI write takes that text. On Wayland
+/// the old arboard read waited forever on the window's own copy.
+#[gpui_kit::test]
+fn a_paste_after_a_gpui_write_pastes_that_text(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = start(cx, &rt, &[("a.md", A), ("beta.md", BETA)], "a.md");
+    assert!(!s.text(cx).contains("PASTED"));
+    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("PASTED".into()));
+    press(&s, PASTE, cx);
+    assert!(s.text(cx).contains("PASTED"), "{}", s.text(cx));
+    assert_eq!(s.flash(cx).as_deref(), Some("pasted"));
 }

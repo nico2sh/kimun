@@ -281,3 +281,12 @@ Files:
 - Task 1: the old free functions (`yank`, `read_text`, `read_image`) now call `ArboardClipboard`, so the adapter has users at once and the TUI keeps its behavior. `FakeClipboard::with_text` is a small extra constructor for the tests.
 - Task 2: GPUI already turns on the `bmp` and `tiff` features of `image`, so those formats decoded before the change to `gui/Cargo.toml`. The GUI now names them itself, so it does not depend on GPUI's choice.
 - Task 2: `GpuiClipboard` has no caller until Task 3, and clippy refuses dead code. It carries `allow(dead_code)` outside tests until Task 3 removes it.
+
+## Amendment, 2026-12-10: build notes for Task 3
+
+- The TUI editor component keeps its clipboard in a field and lends it to each editor call. Its input methods keep their signatures. Under `cfg(test)` the field defaults to a `FakeClipboard`, so no TUI editor test reaches the OS clipboard, and a test sets the text by replacing the field.
+- Plain `Ctrl+X` keeps today's notice "copied", because it copies through `copy_selection_to_clipboard` before it cuts. Only the vim cut says "cut". The test `ctrl_x_writes_and_cuts` pins both words. The plan's test list said "cut" for both, which would change the TUI.
+- `logic::clipboard::read_text` and `read_image` lost their last callers in this task, so this task deletes them, not Task 4.
+- The clip dialog tests keep `set_test_clipboard_text` until Task 4, because the dialog still reads through `read_text_quiet`.
+- The GUI test `a_paste_after_a_gpui_write_pastes_that_text` is in `footnote_peek_tests.rs`, next to the peek copy that caused the Wayland freeze. The decision 36 test there now reads the GPUI test clipboard.
+- Three rustdoc links that Task 1 added did not resolve under `cargo doc -D warnings`. They are plain code text now.

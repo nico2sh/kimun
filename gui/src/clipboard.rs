@@ -8,12 +8,8 @@ use kimun_notes::logic::editor::claim::ClipboardImage;
 
 /// The GPUI clipboard, lent for one call. Built around the app context and
 /// dropped after the call, because nothing may keep that context.
-// Task 3 of the clipboard-seam plan gives the adapter its callers and
-// removes these two allows.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) struct GpuiClipboard<'a>(&'a mut App);
 
-#[cfg_attr(not(test), allow(dead_code))]
 impl<'a> GpuiClipboard<'a> {
     pub(crate) fn new(cx: &'a mut App) -> Self {
         Self(cx)

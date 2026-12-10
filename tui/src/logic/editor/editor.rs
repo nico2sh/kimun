@@ -6,6 +6,7 @@
 //! A front end owns one `Editor` per open editor pane and draws it through
 //! `session.display`. See ADR-0049.
 
+use crate::logic::clipboard::Clipboard;
 use crate::logic::editor::claim::{
     ClipboardImage, FollowTarget, RowTargets, WHEEL_SCROLL_ROWS, follow_targets_in_line,
     linkable_url, try_build_markdown_link,
@@ -981,11 +982,11 @@ impl Editor {
     /// Routed through the shared [`crate::logic::clipboard::yank`] seam so a clipboard
     /// failure is reported rather than swallowed, and so "nothing was selected"
     /// is distinguishable from "the copy failed".
-    pub fn copy_selection_to_clipboard(&mut self, tx: &AppTx) {
+    pub fn copy_selection_to_clipboard(&mut self, tx: &AppTx, clip: &mut dyn Clipboard) {
         // A vim Visual selection copies exactly as the Ctrl-C chord does —
         // one path for both gestures.
         if let Some(text) = self.buf.copy_visual() {
-            crate::logic::clipboard::yank(text, "copied", tx);
+            clip.yank(text, "copied", tx);
             return;
         }
         let text = {
@@ -1010,7 +1011,7 @@ impl Editor {
                 }
             }
         };
-        crate::logic::clipboard::yank(text, "copied", tx);
+        clip.yank(text, "copied", tx);
     }
 
     /// The textarea-only clipboard paste: no find-bar routing and no
@@ -1023,8 +1024,8 @@ impl Editor {
     ///
     /// Returns whether clipboard text arrived and was inserted, so a host that
     /// follows the text (an autocomplete popup) can re-sync after it.
-    pub fn paste_from_clipboard(&mut self, tx: &AppTx) -> bool {
-        let Some(text) = crate::logic::clipboard::read_text(tx) else {
+    pub fn paste_from_clipboard(&mut self, tx: &AppTx, clip: &mut dyn Clipboard) -> bool {
+        let Some(text) = clip.paste_text(tx) else {
             return false;
         };
         self.paste_text(&text);
@@ -1141,8 +1142,8 @@ impl Editor {
     /// Snapshot of the system clipboard image, if any. Returns owned RGBA bytes
     /// plus the image dimensions. The screen layer is responsible for encoding
     /// (e.g. PNG) and persisting via the vault.
-    pub fn take_clipboard_image(&mut self) -> Option<ClipboardImage> {
-        crate::logic::clipboard::read_image()
+    pub fn take_clipboard_image(&mut self, clip: &mut dyn Clipboard) -> Option<ClipboardImage> {
+        clip.read_image()
     }
 
     /// Prepare the buffer for content arriving from *outside* the editor's own
@@ -1401,7 +1402,12 @@ impl Editor {
     /// What the editor does not own is queued: vim `/`, `?`, `n`, `N` as
     /// [`EditorRequest`]s the host drains with [`Self::take_host_requests`]
     /// before the input call returns.
-    pub fn handle_key(&mut self, key: KeyInput, tx: &AppTx) -> (Handled, KeyPath) {
+    pub fn handle_key(
+        &mut self,
+        key: KeyInput,
+        tx: &AppTx,
+        clip: &mut dyn Clipboard,
+    ) -> (Handled, KeyPath) {
         let key = cmd_as_ctrl(key, CmdTarget::Editor);
         // Every key acts at the cursor, so a wheel-scrolled view comes back to
         // it — even when the key leaves the cursor where it was (find-next onto
@@ -1462,11 +1468,11 @@ impl Editor {
                         // left is the I/O and reporting it.
                         VimHostAction::ClipboardCopy(text) => {
                             self.selection = None;
-                            crate::logic::clipboard::yank(text, "copied", tx);
+                            clip.yank(text, "copied", tx);
                         }
                         VimHostAction::ClipboardCut(text) => {
                             self.selection = None;
-                            crate::logic::clipboard::yank(text, "cut", tx);
+                            clip.yank(text, "cut", tx);
                         }
                         // Paste is different: the engine deliberately
                         // left the range SELECTED rather than cutting
@@ -1475,7 +1481,7 @@ impl Editor {
                         // a failed/empty read must leave it untouched.
                         VimHostAction::ClipboardPaste => {
                             self.selection = self.buf.ta.selection_range();
-                            if self.paste_from_clipboard(tx) {
+                            if self.paste_from_clipboard(tx, clip) {
                                 path = KeyPath::VimPasted;
                             }
                         }
@@ -1484,16 +1490,21 @@ impl Editor {
                 }
             }
         }
-        self.handle_direct_key(key, tx)
+        self.handle_direct_key(key, tx, clip)
     }
 
     /// The direct-edit path alone, skipping the vim stage: what plain mode and
     /// vim's `PassThrough` keys get. Production enters through
     /// [`Self::handle_key`]; tests that pin the direct path call this.
-    pub(crate) fn handle_direct_key(&mut self, key: KeyInput, tx: &AppTx) -> (Handled, KeyPath) {
+    pub(crate) fn handle_direct_key(
+        &mut self,
+        key: KeyInput,
+        tx: &AppTx,
+        clip: &mut dyn Clipboard,
+    ) -> (Handled, KeyPath) {
         let rev_before = self.revision();
         let cursor_before = self.cursor();
-        let (handled, pasted) = self.direct_key(key, tx);
+        let (handled, pasted) = self.direct_key(key, tx, clip);
         let path = KeyPath::Direct {
             text_changed: self.revision() != rev_before,
             cursor_moved: self.cursor() != cursor_before,
@@ -1504,7 +1515,12 @@ impl Editor {
 
     /// The direct path's body. The `bool` is whether `Ctrl+V` inserted
     /// clipboard text.
-    fn direct_key(&mut self, key: KeyInput, tx: &AppTx) -> (Handled, bool) {
+    fn direct_key(
+        &mut self,
+        key: KeyInput,
+        tx: &AppTx,
+        clip: &mut dyn Clipboard,
+    ) -> (Handled, bool) {
         // No find-bar check here: the host routes keys to its find bar before
         // the editor ever sees them.
 
@@ -1528,15 +1544,15 @@ impl Editor {
         if key.mods == Mods::CTRL {
             match key.key {
                 Key::Char('c') => {
-                    self.copy_selection_to_clipboard(tx);
+                    self.copy_selection_to_clipboard(tx, clip);
                     return (Handled::Consumed, false);
                 }
                 Key::Char('v') => {
-                    let pasted = self.paste_from_clipboard(tx);
+                    let pasted = self.paste_from_clipboard(tx, clip);
                     return (Handled::Consumed, pasted);
                 }
                 Key::Char('x') => {
-                    self.copy_selection_to_clipboard(tx);
+                    self.copy_selection_to_clipboard(tx, clip);
                     let ta = &mut self.buf.ta;
                     // `ta.cut()` returns `false` when the selection was
                     // empty / nothing to remove. Use its return value
@@ -1766,9 +1782,10 @@ impl Editor {
         pointer: &PointerInput,
         count: usize,
         tx: &AppTx,
+        clip: &mut dyn Clipboard,
     ) -> Handled {
         let Some(unit) = ClickUnit::from_count(count) else {
-            let handled = self.handle_pointer(pointer, tx);
+            let handled = self.handle_pointer(pointer, tx, clip);
             self.settle_pointer(true);
             return handled;
         };
@@ -1779,7 +1796,7 @@ impl Editor {
         {
             return Handled::Consumed;
         }
-        let handled = self.handle_pointer(pointer, tx);
+        let handled = self.handle_pointer(pointer, tx, clip);
         self.settle_pointer(true);
         let span = unit_span(&self.buf.ta, unit, self.buf.ta.cursor());
         self.drag_unit = Some((unit, span));
@@ -1811,7 +1828,12 @@ impl Editor {
     /// A right-press with no selection queues [`EditorRequest::ContextMenu`];
     /// a wheel scroll that moved the viewport queues
     /// [`EditorRequest::ViewportScrolled`].
-    pub fn handle_pointer(&mut self, pointer: &PointerInput, tx: &AppTx) -> Handled {
+    pub fn handle_pointer(
+        &mut self,
+        pointer: &PointerInput,
+        tx: &AppTx,
+        clip: &mut dyn Clipboard,
+    ) -> Handled {
         // Past the bounds check the event is ours, so it is an action: a click
         // moves the cursor, and even a scroll means attention moved. Placed above
         // the context-menu return below so a right-click counts too.
@@ -1841,7 +1863,7 @@ impl Editor {
         }
         // Handle right-click clipboard copy in its own scope to avoid borrow conflicts.
         if matches!(pointer.kind, PointerKind::Down(Button::Right)) {
-            self.copy_selection_to_clipboard(tx);
+            self.copy_selection_to_clipboard(tx, clip);
             self.sync_highlight();
             return Handled::Consumed;
         }
@@ -2015,6 +2037,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::logic::clipboard::FakeClipboard;
     use crate::logic::editor::rope_buffer::CursorMove;
     use crate::logic::editor::snapshot::EditorMode;
 
@@ -2280,14 +2303,14 @@ mod tests {
             } else {
                 typed(c)
             };
-            ed.handle_key(key, &tx());
+            ed.handle_key(key, &tx(), &mut clip());
         }
         // The cursor stays on the definition row, far from the marker.
         ed.prepare_frame(60, 30);
         assert_eq!(assert_numbers_agree(&ed, "added"), 1);
         assert!(!drawn_numbers(&ed, 60)[0].3, "not red once defined");
         for _ in 0.."[^x]: d".len() {
-            ed.handle_key(KeyInput::plain(Key::Backspace), &tx());
+            ed.handle_key(KeyInput::plain(Key::Backspace), &tx(), &mut clip());
         }
         assert_eq!(ed.get_text(), "a [^x] b\n\n\n\nend");
         ed.prepare_frame(60, 30);
@@ -2305,7 +2328,7 @@ mod tests {
             Some(FollowTarget::FootnoteMarker { col: 0, .. })
         ));
         for c in "ab ".chars() {
-            ed.handle_key(typed(c), &tx());
+            ed.handle_key(typed(c), &tx(), &mut clip());
         }
         // The marker now starts at column 3, under the cursor. The display
         // has not run `update` for this text: its model is of the old one.
@@ -2488,8 +2511,8 @@ mod tests {
         assert_eq!((ed.get_text().as_str(), ed.revision()), ("abcd", rev));
         // Visual over "ab": neither the text nor the selection moves (before
         // the guard, a ranged commit here cut one char more than its range).
-        ed.handle_key(key('v'), &tx);
-        ed.handle_key(key('l'), &tx);
+        ed.handle_key(key('v'), &tx, &mut clip());
+        ed.handle_key(key('l'), &tx, &mut clip());
         let shown = ed.selection();
         assert!(!ed.commit_text(Some((0, 0..1)), "Z"));
         assert!(!ed.commit_text(None, ""));
@@ -2497,9 +2520,9 @@ mod tests {
         assert_eq!(ed.selection(), shown);
         assert_eq!(ed.mode_label().as_deref(), Some("VISUAL"));
         // Insert: text input types as usual.
-        ed.handle_key(KeyInput::plain(Key::Esc), &tx);
-        ed.handle_key(key('0'), &tx);
-        ed.handle_key(key('i'), &tx);
+        ed.handle_key(KeyInput::plain(Key::Esc), &tx, &mut clip());
+        ed.handle_key(key('0'), &tx, &mut clip());
+        ed.handle_key(key('i'), &tx, &mut clip());
         assert!(ed.commit_text(None, "é"));
         assert_eq!(ed.get_text(), "éabcd");
         assert!(ed.commit_text(Some((0, 1..2)), "X"));
@@ -2512,25 +2535,25 @@ mod tests {
         let key = |c| KeyInput::plain(Key::Char(c));
         let mut ed = Editor::new(true);
         ed.set_text("xy".into());
-        ed.handle_key(key('i'), &tx);
-        ed.handle_key(key('a'), &tx);
-        ed.handle_key(key('b'), &tx);
+        ed.handle_key(key('i'), &tx, &mut clip());
+        ed.handle_key(key('a'), &tx, &mut clip());
+        ed.handle_key(key('b'), &tx, &mut clip());
         assert!(ed.commit_text(None, "é"));
-        ed.handle_key(key('c'), &tx);
-        ed.handle_key(key('d'), &tx);
-        ed.handle_key(KeyInput::plain(Key::Esc), &tx);
+        ed.handle_key(key('c'), &tx, &mut clip());
+        ed.handle_key(key('d'), &tx, &mut clip());
+        ed.handle_key(KeyInput::plain(Key::Esc), &tx, &mut clip());
         assert_eq!(ed.get_text(), "abécdxy");
         // One `u` takes back the whole Insert session, IME text included.
-        ed.handle_key(key('u'), &tx);
+        ed.handle_key(key('u'), &tx, &mut clip());
         assert_eq!(ed.get_text(), "xy");
         // Committed text opening the session, then typing: still one group,
         // and the session before it stays its own.
-        ed.handle_key(key('i'), &tx);
+        ed.handle_key(key('i'), &tx, &mut clip());
         assert!(ed.commit_text(None, "日"));
-        ed.handle_key(key('z'), &tx);
-        ed.handle_key(KeyInput::plain(Key::Esc), &tx);
+        ed.handle_key(key('z'), &tx, &mut clip());
+        ed.handle_key(KeyInput::plain(Key::Esc), &tx, &mut clip());
         assert_eq!(ed.get_text(), "日zxy");
-        ed.handle_key(key('u'), &tx);
+        ed.handle_key(key('u'), &tx, &mut clip());
         assert_eq!(ed.get_text(), "xy");
     }
 
@@ -2574,7 +2597,7 @@ mod tests {
         ed.prepare_frame(20, 3);
         assert_eq!(ed.session().display.click_at_screen(0, 0).0, 6, "detached");
         // Left at the buffer start leaves the cursor exactly where it was.
-        ed.handle_key(KeyInput::plain(Key::Left), &tx);
+        ed.handle_key(KeyInput::plain(Key::Left), &tx, &mut clip());
         ed.prepare_frame(20, 3);
         assert_eq!(ed.session().display.click_at_screen(0, 0).0, 0);
     }
@@ -2602,10 +2625,10 @@ mod tests {
         assert!(vim.is_vim());
         assert_eq!(vim.mode_label().as_deref(), Some("NORMAL"));
         assert_eq!(vim.modal_is_insert(), Some(false));
-        vim.handle_key(KeyInput::plain(Key::Char('2')), &tx());
+        vim.handle_key(KeyInput::plain(Key::Char('2')), &tx(), &mut clip());
         assert_eq!(vim.pending_input_hint().as_deref(), Some("2"));
-        vim.handle_key(KeyInput::plain(Key::Esc), &tx());
-        vim.handle_key(KeyInput::plain(Key::Char('i')), &tx());
+        vim.handle_key(KeyInput::plain(Key::Esc), &tx(), &mut clip());
+        vim.handle_key(KeyInput::plain(Key::Char('i')), &tx(), &mut clip());
         assert_eq!(vim.modal_is_insert(), Some(true));
     }
 
@@ -2719,9 +2742,9 @@ mod tests {
         let cmd = |c| KeyInput::new(Key::Char(c), Mods::SUPER);
         let mut ed = Editor::new(false);
         for c in "abc".chars() {
-            ed.handle_key(typed(c), &tx());
+            ed.handle_key(typed(c), &tx(), &mut clip());
         }
-        ed.handle_key(cmd('z'), &tx());
+        ed.handle_key(cmd('z'), &tx(), &mut clip());
         assert_eq!(ed.get_text(), "", "undo");
         let shift_cmd_z = KeyInput::new(
             Key::Char('z'),
@@ -2730,10 +2753,10 @@ mod tests {
                 ..Mods::SUPER
             },
         );
-        ed.handle_key(shift_cmd_z, &tx());
+        ed.handle_key(shift_cmd_z, &tx(), &mut clip());
         assert_eq!(ed.get_text(), "abc", "redo");
-        ed.handle_key(cmd('a'), &tx());
-        ed.handle_key(typed('Q'), &tx());
+        ed.handle_key(cmd('a'), &tx(), &mut clip());
+        ed.handle_key(typed('Q'), &tx(), &mut clip());
         assert_eq!(ed.get_text(), "Q", "select all replaced by typing");
     }
 
@@ -2753,15 +2776,168 @@ mod tests {
         assert!(ed.handle_find_key(KeyInput::new(Key::Char('z'), Mods::SUPER)));
     }
 
+    fn clip() -> FakeClipboard {
+        FakeClipboard::default()
+    }
+
+    /// A sender and the flashes it carried so far.
+    fn flash_tx() -> (AppTx, tokio::sync::mpsc::UnboundedReceiver<AppMessage>) {
+        tokio::sync::mpsc::unbounded_channel()
+    }
+
+    fn flashes(rx: &mut tokio::sync::mpsc::UnboundedReceiver<AppMessage>) -> Vec<String> {
+        let mut out = Vec::new();
+        while let Ok(message) = rx.try_recv() {
+            if let AppMessage::FlashMessage(text) = message {
+                out.push(text);
+            }
+        }
+        out
+    }
+
+    fn ctrl(c: char) -> KeyInput {
+        KeyInput::new(Key::Char(c), Mods::CTRL)
+    }
+
+    /// An editor holding "hello world" with "hello" selected.
+    fn hello_selected(vim: bool) -> Editor {
+        let mut ed = Editor::new(vim);
+        ed.set_text("hello world".to_string());
+        if vim {
+            ed.handle_key(typed('v'), &tx(), &mut clip());
+            for _ in 0..4 {
+                ed.handle_key(typed('l'), &tx(), &mut clip());
+            }
+        } else {
+            ed.set_selection(Some(((0, 0), (0, 5))));
+            ed.buf.ta.set_selection((0, 0), (0, 5));
+        }
+        ed
+    }
+
+    #[test]
+    fn ctrl_c_writes_the_selection_to_the_lent_clipboard() {
+        let mut ed = hello_selected(false);
+        let (tx, mut rx) = flash_tx();
+        let mut fake = clip();
+        ed.handle_key(ctrl('c'), &tx, &mut fake);
+        assert_eq!(fake.writes, vec!["hello".to_string()]);
+        assert_eq!(flashes(&mut rx), vec!["copied".to_string()]);
+    }
+
+    /// Ctrl+X keeps today's words: plain mode copies first ("copied"),
+    /// vim's cut says "cut".
+    #[test]
+    fn ctrl_x_writes_and_cuts() {
+        for (vim, word) in [(false, "copied"), (true, "cut")] {
+            let mut ed = hello_selected(vim);
+            let (tx, mut rx) = flash_tx();
+            let mut fake = clip();
+            ed.handle_key(ctrl('x'), &tx, &mut fake);
+            assert_eq!(fake.writes, vec!["hello".to_string()], "vim = {vim}");
+            assert_eq!(flashes(&mut rx), vec![word.to_string()], "vim = {vim}");
+            assert_eq!(ed.get_text(), " world", "vim = {vim}");
+        }
+    }
+
+    #[test]
+    fn vim_yank_to_the_clipboard_writes_it() {
+        let mut ed = hello_selected(true);
+        let (tx, mut rx) = flash_tx();
+        let mut fake = clip();
+        ed.handle_key(ctrl('c'), &tx, &mut fake);
+        assert_eq!(fake.writes, vec!["hello".to_string()]);
+        assert_eq!(flashes(&mut rx), vec!["copied".to_string()]);
+        assert_eq!(ed.get_text(), "hello world");
+    }
+
+    #[test]
+    fn a_right_press_with_a_selection_copies() {
+        let mut ed = hello_selected(false);
+        lay_out(&mut ed, 40, 5);
+        let (tx, mut rx) = flash_tx();
+        let mut fake = clip();
+        ed.handle_pointer(
+            &pointer(PointerKind::Down(Button::Right), 2, 0),
+            &tx,
+            &mut fake,
+        );
+        assert_eq!(fake.writes, vec!["hello".to_string()]);
+        assert_eq!(flashes(&mut rx), vec!["copied".to_string()]);
+    }
+
+    #[test]
+    fn ctrl_v_pastes_the_lent_text_and_reads_once() {
+        for vim in [false, true] {
+            let mut ed = Editor::new(vim);
+            let (tx, mut rx) = flash_tx();
+            let mut fake = FakeClipboard::with_text("pasted");
+            ed.handle_key(ctrl('v'), &tx, &mut fake);
+            assert_eq!(ed.get_text(), "pasted", "vim = {vim}");
+            assert_eq!(fake.reads, 1, "vim = {vim}");
+            assert_eq!(flashes(&mut rx), vec!["pasted".to_string()], "vim = {vim}");
+        }
+    }
+
+    /// A count before vim's clipboard paste does not repeat the read, and
+    /// `p` pastes the register without a clipboard read.
+    #[test]
+    fn a_vim_paste_with_a_count_reads_once() {
+        let mut ed = Editor::new(true);
+        let mut fake = FakeClipboard::with_text("x");
+        ed.handle_key(typed('3'), &tx(), &mut fake);
+        ed.handle_key(ctrl('v'), &tx(), &mut fake);
+        assert_eq!(fake.reads, 1);
+        ed.handle_key(typed('y'), &tx(), &mut fake);
+        ed.handle_key(typed('y'), &tx(), &mut fake);
+        ed.handle_key(typed('3'), &tx(), &mut fake);
+        ed.handle_key(typed('p'), &tx(), &mut fake);
+        ed.handle_key(typed('.'), &tx(), &mut fake);
+        assert_eq!(fake.reads, 1, "p and its repeat read the register");
+    }
+
+    #[test]
+    fn an_empty_paste_says_so_in_the_tui_shape() {
+        let mut ed = Editor::new(false);
+        let (tx, mut rx) = flash_tx();
+        let mut fake = FakeClipboard::with_text("");
+        ed.handle_key(ctrl('v'), &tx, &mut fake);
+        assert_eq!(flashes(&mut rx), vec!["clipboard is empty".to_string()]);
+        // No reason known (GPUI): no notice, nothing pasted.
+        let mut fake = clip();
+        ed.handle_key(ctrl('v'), &tx, &mut fake);
+        assert!(flashes(&mut rx).is_empty());
+        assert_eq!(ed.get_text(), "");
+    }
+
+    #[test]
+    fn take_clipboard_image_reads_the_lent_image() {
+        let mut ed = Editor::new(false);
+        let mut fake = FakeClipboard {
+            image: Some(ClipboardImage {
+                width: 1,
+                height: 1,
+                rgba: vec![1, 2, 3, 4],
+            }),
+            ..FakeClipboard::default()
+        };
+        let image = ed.take_clipboard_image(&mut fake).expect("an image");
+        assert_eq!(
+            (image.width, image.height, image.rgba),
+            (1, 1, vec![1, 2, 3, 4])
+        );
+        assert!(ed.take_clipboard_image(&mut clip()).is_none());
+    }
+
     #[test]
     fn cmd_v_pastes_like_ctrl_v() {
         for vim in [false, true] {
-            let _clip = crate::logic::clipboard::set_test_clipboard_text(Ok("pasted".into()));
+            let mut fake = FakeClipboard::with_text("pasted");
             let mut ed = Editor::new(vim);
             if vim {
-                ed.handle_key(typed('i'), &tx());
+                ed.handle_key(typed('i'), &tx(), &mut clip());
             }
-            ed.handle_key(KeyInput::new(Key::Char('v'), Mods::SUPER), &tx());
+            ed.handle_key(KeyInput::new(Key::Char('v'), Mods::SUPER), &tx(), &mut fake);
             assert_eq!(ed.get_text(), "pasted", "vim = {vim}");
         }
     }
@@ -2787,7 +2963,7 @@ mod tests {
         let mut ed = Editor::new(false);
         let tx = tx();
         for c in ['a', 'b'] {
-            let (handled, path) = ed.handle_key(typed(c), &tx);
+            let (handled, path) = ed.handle_key(typed(c), &tx, &mut clip());
             assert_eq!(handled, Handled::Consumed);
             assert_eq!(
                 path,
@@ -2800,14 +2976,14 @@ mod tests {
         }
         assert_eq!(ed.get_text(), "ab");
         assert!(ed.is_dirty());
-        ed.handle_key(KeyInput::ctrl('z'), &tx);
+        ed.handle_key(KeyInput::ctrl('z'), &tx, &mut clip());
         assert_eq!(ed.get_text(), "", "one undo takes the typing run back");
     }
 
     #[test]
     fn editor_vim_slash_queues_open_search() {
         let mut ed = Editor::new(true);
-        let (handled, path) = ed.handle_key(typed('/'), &tx());
+        let (handled, path) = ed.handle_key(typed('/'), &tx(), &mut clip());
         assert_eq!(handled, Handled::Consumed);
         assert_eq!(path, KeyPath::VimOther);
         assert_eq!(ed.take_host_requests(), vec![EditorRequest::OpenSearch]);
@@ -2818,7 +2994,7 @@ mod tests {
     fn editor_vim_colon_queues_open_palette_and_sends_no_message() {
         let mut ed = Editor::new(true);
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-        let (handled, path) = ed.handle_key(typed(':'), &tx);
+        let (handled, path) = ed.handle_key(typed(':'), &tx, &mut clip());
         assert_eq!(handled, Handled::Consumed);
         assert_eq!(path, KeyPath::VimOther);
         assert_eq!(ed.take_host_requests(), vec![EditorRequest::OpenPalette]);
@@ -2865,12 +3041,12 @@ mod tests {
     fn a_sideways_wheel_over_a_wide_grid_scrolls_it() {
         let mut ed = table_editor();
         assert_eq!(screen_text(&ed, 2), "│ Name │ ›");
-        ed.handle_pointer(&pointer(PointerKind::ScrollRight, 3, 2), &tx());
+        ed.handle_pointer(&pointer(PointerKind::ScrollRight, 3, 2), &tx(), &mut clip());
         assert_eq!(screen_text(&ed, 2), "‹e │ Role›");
-        ed.handle_pointer(&pointer(PointerKind::ScrollLeft, 3, 2), &tx());
+        ed.handle_pointer(&pointer(PointerKind::ScrollLeft, 3, 2), &tx(), &mut clip());
         assert_eq!(screen_text(&ed, 2), "│ Name │ ›");
         // Off a grid, a sideways wheel does nothing.
-        ed.handle_pointer(&pointer(PointerKind::ScrollRight, 3, 0), &tx());
+        ed.handle_pointer(&pointer(PointerKind::ScrollRight, 3, 0), &tx(), &mut clip());
         assert!(ed.take_host_requests().is_empty());
     }
 
@@ -2878,20 +3054,20 @@ mod tests {
     fn shift_wheel_over_a_wide_grid_scrolls_it_sideways() {
         let mut ed = table_editor();
         // Shift with the wheel down moves right, up moves left.
-        ed.handle_pointer(&shifted(PointerKind::ScrollDown, 3, 2), &tx());
+        ed.handle_pointer(&shifted(PointerKind::ScrollDown, 3, 2), &tx(), &mut clip());
         assert_eq!(screen_text(&ed, 2), "‹e │ Role›");
         assert!(
             ed.take_host_requests().is_empty(),
             "the note did not scroll"
         );
-        ed.handle_pointer(&shifted(PointerKind::ScrollUp, 3, 2), &tx());
+        ed.handle_pointer(&shifted(PointerKind::ScrollUp, 3, 2), &tx(), &mut clip());
         assert_eq!(screen_text(&ed, 2), "│ Name │ ›");
     }
 
     #[test]
     fn shift_wheel_off_a_grid_scrolls_the_note() {
         let mut ed = table_editor();
-        ed.handle_pointer(&shifted(PointerKind::ScrollDown, 3, 0), &tx());
+        ed.handle_pointer(&shifted(PointerKind::ScrollDown, 3, 0), &tx(), &mut clip());
         assert_eq!(
             ed.take_host_requests(),
             vec![EditorRequest::ViewportScrolled]
@@ -2901,7 +3077,7 @@ mod tests {
     #[test]
     fn a_plain_wheel_over_a_grid_scrolls_the_note() {
         let mut ed = table_editor();
-        ed.handle_pointer(&pointer(PointerKind::ScrollDown, 3, 2), &tx());
+        ed.handle_pointer(&pointer(PointerKind::ScrollDown, 3, 2), &tx(), &mut clip());
         assert_eq!(
             ed.take_host_requests(),
             vec![EditorRequest::ViewportScrolled]
@@ -2913,11 +3089,19 @@ mod tests {
     #[test]
     fn a_click_in_a_grid_reveals_the_table_on_release() {
         let mut ed = table_editor();
-        ed.handle_pointer(&pointer(PointerKind::Down(Button::Left), 3, 4), &tx());
+        ed.handle_pointer(
+            &pointer(PointerKind::Down(Button::Left), 3, 4),
+            &tx(),
+            &mut clip(),
+        );
         lay_out(&mut ed, 10, 10);
         assert_eq!(ed.cursor().0, 4, "the press places the cursor");
         assert_eq!(screen_text(&ed, 2), "│ Name │ ›", "the grid holds");
-        ed.handle_pointer(&pointer(PointerKind::Up(Button::Left), 3, 4), &tx());
+        ed.handle_pointer(
+            &pointer(PointerKind::Up(Button::Left), 3, 4),
+            &tx(),
+            &mut clip(),
+        );
         lay_out(&mut ed, 10, 10);
         assert!(
             screen_text(&ed, 2).starts_with("| Name"),
@@ -2935,7 +3119,8 @@ mod tests {
         ed.set_text(text);
         lay_out(&mut ed, 40, 10);
         let cursor = ed.cursor();
-        let handled = ed.handle_pointer(&pointer(PointerKind::ScrollDown, 5, 5), &tx());
+        let handled =
+            ed.handle_pointer(&pointer(PointerKind::ScrollDown, 5, 5), &tx(), &mut clip());
         assert_eq!(handled, Handled::Consumed);
         assert_eq!(
             ed.take_host_requests(),
@@ -2981,7 +3166,7 @@ mod tests {
     fn editor_unmapped_key_ends_the_run_and_is_consumed() {
         let mut ed = Editor::new(false);
         let tx = tx();
-        ed.handle_key(typed('a'), &tx);
+        ed.handle_key(typed('a'), &tx, &mut clip());
         assert_eq!(
             ed.ignore_unmapped_key(),
             (
@@ -2993,9 +3178,9 @@ mod tests {
                 }
             )
         );
-        ed.handle_key(typed('b'), &tx);
+        ed.handle_key(typed('b'), &tx, &mut clip());
         assert_eq!(ed.get_text(), "ab");
-        ed.handle_key(KeyInput::ctrl('z'), &tx);
+        ed.handle_key(KeyInput::ctrl('z'), &tx, &mut clip());
         assert_eq!(
             ed.get_text(),
             "a",
@@ -3008,7 +3193,11 @@ mod tests {
         let mut ed = Editor::new(false);
         ed.set_text("hello world\nsecond line".to_string());
         lay_out(&mut ed, 40, 10);
-        let handled = ed.handle_pointer(&pointer(PointerKind::Down(Button::Left), 3, 1), &tx());
+        let handled = ed.handle_pointer(
+            &pointer(PointerKind::Down(Button::Left), 3, 1),
+            &tx(),
+            &mut clip(),
+        );
         assert_eq!(handled, Handled::Consumed);
         assert_eq!(ed.cursor(), (1, 3));
         assert!(
@@ -3025,9 +3214,17 @@ mod tests {
             ed.set_text("one\ntwo\nthree\nfour".to_string());
             lay_out(&mut ed, 40, 10);
             let tx = tx();
-            ed.handle_pointer(&pointer(PointerKind::Down(Button::Left), 1, 2), &tx);
+            ed.handle_pointer(
+                &pointer(PointerKind::Down(Button::Left), 1, 2),
+                &tx,
+                &mut clip(),
+            );
             ed.settle_pointer(true);
-            ed.handle_pointer(&pointer(PointerKind::Up(Button::Left), 1, 2), &tx);
+            ed.handle_pointer(
+                &pointer(PointerKind::Up(Button::Left), 1, 2),
+                &tx,
+                &mut clip(),
+            );
             ed.settle_pointer(false);
             if vim {
                 assert_eq!(ed.mode_label().as_deref(), Some("NORMAL"));
@@ -3039,6 +3236,7 @@ mod tests {
                     KeyInput::plain(Key::Up)
                 },
                 &tx,
+                &mut clip(),
             );
             assert_eq!(ed.cursor(), (1, 1));
             assert!(
@@ -3055,7 +3253,11 @@ mod tests {
         let mut ed = Editor::new(false);
         ed.set_text("hello".to_string());
         lay_out(&mut ed, 40, 10);
-        let handled = ed.handle_pointer(&pointer(PointerKind::Down(Button::Right), 1, 0), &tx());
+        let handled = ed.handle_pointer(
+            &pointer(PointerKind::Down(Button::Right), 1, 0),
+            &tx(),
+            &mut clip(),
+        );
         assert_eq!(handled, Handled::Consumed);
         assert!(ed.take_host_requests().is_empty());
         assert_eq!(ed.take_requests(), vec![EditorRequest::ContextMenu]);
@@ -3090,13 +3292,13 @@ mod tests {
     }
 
     fn send_char(editor: &mut Editor, c: char) {
-        let _ = editor.handle_key(typed(c), &dummy_tx());
+        let _ = editor.handle_key(typed(c), &dummy_tx(), &mut clip());
     }
 
     fn press(editor: &mut Editor, keys: &str) {
         let tx = dummy_tx();
         for c in keys.chars() {
-            editor.handle_key(typed(c), &tx);
+            editor.handle_key(typed(c), &tx, &mut clip());
         }
     }
 
@@ -3785,7 +3987,7 @@ mod tests {
             [0, 3],
             "folded under the cursor on Body"
         );
-        ed.handle_pointer(&left_press(0), &tx());
+        ed.handle_pointer(&left_press(0), &tx(), &mut clip());
         ed.prepare_frame(40, 10);
         assert!(ed.session().display.frontmatter_pinned());
         assert_eq!(ed.cursor(), (1, 0), "the first property row");
@@ -3795,9 +3997,9 @@ mod tests {
     #[test]
     fn a_second_click_on_the_top_rule_unpins_without_moving_the_cursor() {
         let mut ed = frontmatter_editor();
-        ed.handle_pointer(&left_press(0), &tx());
+        ed.handle_pointer(&left_press(0), &tx(), &mut clip());
         ed.prepare_frame(40, 10);
-        ed.handle_pointer(&left_press(0), &tx());
+        ed.handle_pointer(&left_press(0), &tx(), &mut clip());
         ed.prepare_frame(40, 10);
         assert!(!ed.session().display.frontmatter_pinned());
         assert_eq!(ed.cursor(), (1, 0));
@@ -3806,11 +4008,11 @@ mod tests {
     #[test]
     fn unpinned_with_the_cursor_away_the_block_folds_again() {
         let mut ed = frontmatter_editor();
-        ed.handle_pointer(&left_press(0), &tx());
+        ed.handle_pointer(&left_press(0), &tx(), &mut clip());
         ed.prepare_frame(40, 10);
-        ed.handle_pointer(&left_press(0), &tx());
+        ed.handle_pointer(&left_press(0), &tx(), &mut clip());
         // Click `Body`, the last drawn row.
-        ed.handle_pointer(&left_press(3), &tx());
+        ed.handle_pointer(&left_press(3), &tx(), &mut clip());
         ed.prepare_frame(40, 10);
         assert_eq!(drawn_logical_rows(&ed), [0, 3]);
     }
@@ -3818,7 +4020,7 @@ mod tests {
     #[test]
     fn a_click_on_the_body_does_not_pin() {
         let mut ed = frontmatter_editor();
-        ed.handle_pointer(&left_press(1), &tx());
+        ed.handle_pointer(&left_press(1), &tx(), &mut clip());
         ed.prepare_frame(40, 10);
         assert!(!ed.session().display.frontmatter_pinned());
         assert_eq!(ed.cursor().0, 3);
@@ -3829,7 +4031,7 @@ mod tests {
         let mut ed = Editor::new(false);
         ed.buffer_mut().insert_str("one\ntwo");
         ed.prepare_frame(40, 10);
-        ed.handle_pointer(&left_press(0), &tx());
+        ed.handle_pointer(&left_press(0), &tx(), &mut clip());
         assert_eq!(ed.cursor().0, 0);
         assert!(!ed.session().display.frontmatter_pinned());
     }
@@ -3837,7 +4039,7 @@ mod tests {
     #[test]
     fn loading_another_note_drops_the_pin() {
         let mut ed = frontmatter_editor();
-        ed.handle_pointer(&left_press(0), &tx());
+        ed.handle_pointer(&left_press(0), &tx(), &mut clip());
         assert!(ed.session().display.frontmatter_pinned());
         ed.set_text("---\na: b\n---\nOther".to_string());
         assert!(!ed.session().display.frontmatter_pinned());
@@ -3862,11 +4064,15 @@ mod tests {
     /// The `count`-th press of a fast run at (`col`, `row`).
     fn press_n(ed: &mut Editor, col: u16, row: u16, count: usize) {
         let down = pointer(PointerKind::Down(Button::Left), col, row);
-        ed.press_with_count(&down, count, &tx());
+        ed.press_with_count(&down, count, &tx(), &mut clip());
     }
 
     fn drag(ed: &mut Editor, col: u16, row: u16) {
-        ed.handle_pointer(&pointer(PointerKind::Drag(Button::Left), col, row), &tx());
+        ed.handle_pointer(
+            &pointer(PointerKind::Drag(Button::Left), col, row),
+            &tx(),
+            &mut clip(),
+        );
     }
 
     #[test]
@@ -3927,7 +4133,7 @@ mod tests {
     #[test]
     fn clear_selection_keeps_vim_insert_and_the_caret() {
         let mut ed = click_editor(true, "see #idea now");
-        ed.handle_key(KeyInput::plain(Key::Char('i')), &tx());
+        ed.handle_key(KeyInput::plain(Key::Char('i')), &tx(), &mut clip());
         ed.buffer_mut().set_selection((0, 0), (0, 3));
         ed.sync_highlight();
         let caret = ed.cursor();
@@ -4017,11 +4223,11 @@ mod tests {
     fn a_repeated_press_on_the_frontmatter_row_toggles_the_pin_once() {
         let mut ed = frontmatter_editor();
         let top = left_press(0);
-        ed.press_with_count(&top, 1, &tx());
+        ed.press_with_count(&top, 1, &tx(), &mut clip());
         ed.prepare_frame(40, 10);
         assert!(ed.session().display.frontmatter_pinned());
         for count in [2, 3] {
-            ed.press_with_count(&top, count, &tx());
+            ed.press_with_count(&top, count, &tx(), &mut clip());
             ed.prepare_frame(40, 10);
             assert!(ed.session().display.frontmatter_pinned(), "count {count}");
         }
@@ -4041,7 +4247,7 @@ mod tests {
             Some(((0, 0), 0))
         );
         // `d` takes what the click selected.
-        ed.handle_key(typed('d'), &tx());
+        ed.handle_key(typed('d'), &tx(), &mut clip());
         assert_eq!(ed.get_text(), "next");
     }
 
@@ -4055,14 +4261,14 @@ mod tests {
         drag(&mut ed, 1, 0);
         assert_eq!(ed.painted_selection(), Some(((0, 0), (0, 7))));
         assert_eq!(ed.cursor(), (0, 0));
-        ed.handle_key(typed('d'), &tx());
+        ed.handle_key(typed('d'), &tx(), &mut clip());
         assert_eq!(ed.get_text(), " three four");
     }
 
     #[test]
     fn vim_insert_keeps_a_plain_selection_on_double_press() {
         let mut ed = click_editor(true, "see #idea now");
-        ed.handle_key(typed('i'), &tx());
+        ed.handle_key(typed('i'), &tx(), &mut clip());
         press_n(&mut ed, 6, 0, 2);
         assert_eq!(ed.mode_label().as_deref(), Some("INSERT"));
         assert_eq!(ed.buffer().selection_text().as_deref(), Some("idea"));
@@ -4092,10 +4298,10 @@ mod tests {
     fn down_on_the_last_row_goes_to_the_end_and_up_on_the_first_to_the_start() {
         let mut ed = click_editor(false, "first line\nlast line");
         put_caret(&mut ed, 1, 2);
-        ed.handle_key(KeyInput::plain(Key::Down), &tx());
+        ed.handle_key(KeyInput::plain(Key::Down), &tx(), &mut clip());
         assert_eq!(ed.cursor(), (1, 9));
         put_caret(&mut ed, 0, 3);
-        ed.handle_key(KeyInput::plain(Key::Up), &tx());
+        ed.handle_key(KeyInput::plain(Key::Up), &tx(), &mut clip());
         assert_eq!(ed.cursor(), (0, 0));
     }
 
@@ -4103,11 +4309,11 @@ mod tests {
     fn up_after_a_click_on_the_first_row_still_jumps_to_the_start() {
         let mut ed = click_editor(false, "first line\nlast line");
         put_caret(&mut ed, 1, 7);
-        ed.handle_key(KeyInput::plain(Key::Up), &tx());
+        ed.handle_key(KeyInput::plain(Key::Up), &tx(), &mut clip());
         assert_eq!(ed.cursor(), (0, 7), "a plain Up, which leaves a goal");
         press_n(&mut ed, 2, 0, 1);
         assert_eq!(ed.cursor(), (0, 2));
-        ed.handle_key(KeyInput::plain(Key::Up), &tx());
+        ed.handle_key(KeyInput::plain(Key::Up), &tx(), &mut clip());
         assert_eq!(ed.cursor(), (0, 0));
     }
 
@@ -4117,7 +4323,7 @@ mod tests {
         ed.set_text("---\ntags: [a]\nb: c\n---\nBody\nMore".to_string());
         put_caret(&mut ed, 4, 2);
         ed.prepare_frame(40, 10);
-        ed.handle_key(KeyInput::plain(Key::Up), &tx());
+        ed.handle_key(KeyInput::plain(Key::Up), &tx(), &mut clip());
         assert_eq!(
             ed.cursor(),
             (3, 0),
@@ -4129,8 +4335,8 @@ mod tests {
     fn edge_jump_clears_the_goal_column() {
         let mut ed = click_editor(false, "first line\nlast line");
         put_caret(&mut ed, 1, 2);
-        ed.handle_key(KeyInput::plain(Key::Down), &tx());
-        ed.handle_key(KeyInput::plain(Key::Up), &tx());
+        ed.handle_key(KeyInput::plain(Key::Down), &tx(), &mut clip());
+        ed.handle_key(KeyInput::plain(Key::Up), &tx(), &mut clip());
         assert_eq!(ed.cursor(), (0, 9), "aims at the column the jump landed on");
     }
 
@@ -4138,11 +4344,11 @@ mod tests {
     fn shift_down_and_shift_up_at_the_edges_extend_the_selection() {
         let mut ed = click_editor(false, "first line\nlast line");
         put_caret(&mut ed, 1, 2);
-        ed.handle_key(shift_key(Key::Down), &tx());
+        ed.handle_key(shift_key(Key::Down), &tx(), &mut clip());
         assert_eq!(ed.buffer().selection_text().as_deref(), Some("st line"));
         assert_eq!(ed.painted_selection(), Some(((1, 2), (1, 9))));
         put_caret(&mut ed, 0, 3);
-        ed.handle_key(shift_key(Key::Up), &tx());
+        ed.handle_key(shift_key(Key::Up), &tx(), &mut clip());
         assert_eq!(ed.buffer().selection_text().as_deref(), Some("fir"));
     }
 
@@ -4150,8 +4356,8 @@ mod tests {
     fn shift_down_at_the_edge_keeps_a_selection_it_extends() {
         let mut ed = click_editor(false, "first line\nlast line");
         put_caret(&mut ed, 0, 6);
-        ed.handle_key(shift_key(Key::Down), &tx());
-        ed.handle_key(shift_key(Key::Down), &tx());
+        ed.handle_key(shift_key(Key::Down), &tx(), &mut clip());
+        ed.handle_key(shift_key(Key::Down), &tx(), &mut clip());
         assert_eq!(
             ed.buffer().selection_text().as_deref(),
             Some("line\nlast line")
@@ -4163,10 +4369,10 @@ mod tests {
         let mut ed = click_editor(false, "first line\nlast line");
         put_caret(&mut ed, 1, 0);
         for _ in 0..4 {
-            ed.handle_key(shift_key(Key::Right), &tx());
+            ed.handle_key(shift_key(Key::Right), &tx(), &mut clip());
         }
         assert_eq!(ed.buffer().selection_text().as_deref(), Some("last"));
-        ed.handle_key(KeyInput::plain(Key::Down), &tx());
+        ed.handle_key(KeyInput::plain(Key::Down), &tx(), &mut clip());
         assert_eq!(ed.buffer().selection_text(), None);
         assert_eq!(ed.painted_selection().filter(|(a, b)| a != b), None);
         assert_eq!(ed.cursor(), (1, 9));
@@ -4179,7 +4385,7 @@ mod tests {
         ed.set_text(format!("short\n{long}"));
         lay_out(&mut ed, 10, 10);
         put_caret(&mut ed, 1, 0);
-        ed.handle_key(KeyInput::plain(Key::Down), &tx());
+        ed.handle_key(KeyInput::plain(Key::Down), &tx(), &mut clip());
         let after_one = ed.cursor();
         assert_eq!(after_one.0, 1, "still on the wrapped line");
         assert!(
@@ -4189,7 +4395,7 @@ mod tests {
         let mut guard = 0;
         while ed.cursor() != (1, long.chars().count()) {
             let before = ed.cursor();
-            ed.handle_key(KeyInput::plain(Key::Down), &tx());
+            ed.handle_key(KeyInput::plain(Key::Down), &tx(), &mut clip());
             assert_ne!(ed.cursor(), before, "Down always moves until the end");
             guard += 1;
             assert!(guard < 10, "reaches the end");
@@ -4201,21 +4407,21 @@ mod tests {
     fn vim_arrows_and_jk_at_the_edges_do_not_jump() {
         let mut ed = click_editor(true, "first line\nlast line");
         put_caret(&mut ed, 1, 2);
-        ed.handle_key(typed('j'), &tx());
+        ed.handle_key(typed('j'), &tx(), &mut clip());
         assert_eq!(ed.cursor(), (1, 2), "normal j");
-        ed.handle_key(KeyInput::plain(Key::Down), &tx());
+        ed.handle_key(KeyInput::plain(Key::Down), &tx(), &mut clip());
         assert_eq!(ed.cursor(), (1, 2), "normal Down");
         put_caret(&mut ed, 0, 3);
-        ed.handle_key(typed('k'), &tx());
+        ed.handle_key(typed('k'), &tx(), &mut clip());
         assert_eq!(ed.cursor(), (0, 3), "normal k");
-        ed.handle_key(KeyInput::plain(Key::Up), &tx());
+        ed.handle_key(KeyInput::plain(Key::Up), &tx(), &mut clip());
         assert_eq!(ed.cursor(), (0, 3), "normal Up");
-        ed.handle_key(typed('i'), &tx());
+        ed.handle_key(typed('i'), &tx(), &mut clip());
         assert_eq!(ed.mode_label().as_deref(), Some("INSERT"));
-        ed.handle_key(KeyInput::plain(Key::Up), &tx());
+        ed.handle_key(KeyInput::plain(Key::Up), &tx(), &mut clip());
         assert_eq!(ed.cursor(), (0, 3), "insert Up");
         put_caret(&mut ed, 1, 2);
-        ed.handle_key(KeyInput::plain(Key::Down), &tx());
+        ed.handle_key(KeyInput::plain(Key::Down), &tx(), &mut clip());
         assert_eq!(ed.cursor(), (1, 2), "insert Down");
     }
 

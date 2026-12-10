@@ -2,8 +2,8 @@ use crate::logic::editor::claim::ClipboardImage;
 use crate::logic::message::{AppMessage, AppTx};
 
 /// One app's clipboard, lent to each call that can copy or paste
-/// (ADR 0080). The TUI lends [`ArboardClipboard`], the GUI an adapter on
-/// GPUI, and tests [`FakeClipboard`]. The logic never names either stack.
+/// (ADR 0080). The TUI lends `ArboardClipboard`, the GUI an adapter on
+/// GPUI, and tests `FakeClipboard`. The logic never names either stack.
 pub trait Clipboard {
     /// The clipboard's text. `Err(Some(reason))`: the read failed, and the
     /// reason is worth a notice. `Err(None)`: nothing to read, and no
@@ -24,7 +24,7 @@ impl dyn Clipboard + '_ {
         }
     }
 
-    /// [`copy`](Self::copy), and send its notice on `tx` as a
+    /// `copy`, and send its notice on `tx` as a
     /// `FlashMessage`. Every copy of the logic and the TUI goes here.
     pub fn yank(&mut self, text: String, done: impl Into<String>, tx: &AppTx) {
         let notice = self.copy(text, done);
@@ -269,25 +269,6 @@ impl Drop for CapturedWrites {
     }
 }
 
-/// Read the OS clipboard's text for a paste. An empty clipboard and a failed
-/// read are both reported on `tx` and yield `None` — silence here is what made
-/// the vim-mode paste bug so hard to place.
-pub(crate) fn read_text(tx: &AppTx) -> Option<String> {
-    match read_raw() {
-        Ok(t) if !t.is_empty() => Some(t),
-        Ok(_) => {
-            tx.send(AppMessage::FlashMessage("clipboard is empty".into()))
-                .ok();
-            None
-        }
-        Err(e) => {
-            tx.send(AppMessage::FlashMessage(format!("clipboard: {e}")))
-                .ok();
-            None
-        }
-    }
-}
-
 /// The clipboard's text, or `None` when it is empty or cannot be read. No
 /// flash: this is a probe for a suggestion (the clip dialog asks when it
 /// opens), where "nothing there" is the ordinary case and not a failure.
@@ -307,16 +288,6 @@ fn read_raw() -> Result<String, String> {
     ArboardClipboard
         .read_text()
         .map_err(|reason| reason.unwrap_or_default())
-}
-
-/// Snapshot of the clipboard image, if any: owned RGBA bytes plus dimensions.
-///
-/// Reads go through the same shared handle as writes — not for ownership (only
-/// writes need that) but so there is one connection and one reconnect policy.
-/// No flash: this is a *probe* run ahead of every Ctrl+V, and "no image on the
-/// clipboard" is the ordinary case, not a failure to report.
-pub(crate) fn read_image() -> Option<ClipboardImage> {
-    ArboardClipboard.read_image()
 }
 
 #[cfg(test)]
