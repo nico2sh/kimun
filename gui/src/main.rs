@@ -24,6 +24,7 @@ mod autocomplete;
 #[cfg(test)]
 mod autocomplete_tests;
 mod bundle;
+mod clipboard;
 mod dock;
 mod editor_element;
 mod editor_font;

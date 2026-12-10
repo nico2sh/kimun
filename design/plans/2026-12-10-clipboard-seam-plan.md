@@ -275,3 +275,9 @@ Files:
 
 - Decisions 1 to 3 are in Tasks 1 and 3. Decisions 4 to 8 are in Tasks 2 to 5. Decisions 9 and 10 are in Tasks 1, 3 and 4. Decision 11 is in Task 4. Decisions 12 to 14 are in Tasks 1 to 4. Decision 15 is in Task 5.
 - Names used across tasks: `Clipboard`, `copy`, `yank`, `paste_text`, `peek_text`, `ArboardClipboard`, `FakeClipboard`, `GpuiClipboard`, `image_paste::prepare`, `image_paste::save`, `ImagePaste`, `EditorEvent::PasteImage`.
+
+## Amendment, 2026-12-10: build notes for Tasks 1 and 2
+
+- Task 1: the old free functions (`yank`, `read_text`, `read_image`) now call `ArboardClipboard`, so the adapter has users at once and the TUI keeps its behavior. `FakeClipboard::with_text` is a small extra constructor for the tests.
+- Task 2: GPUI already turns on the `bmp` and `tiff` features of `image`, so those formats decoded before the change to `gui/Cargo.toml`. The GUI now names them itself, so it does not depend on GPUI's choice.
+- Task 2: `GpuiClipboard` has no caller until Task 3, and clippy refuses dead code. It carries `allow(dead_code)` outside tests until Task 3 removes it.
