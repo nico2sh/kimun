@@ -23,6 +23,8 @@
 //!   OS itself — `std::path` parses per target — stay behind `cfg` and are
 //!   verified on that OS's CI leg.
 
+mod file_swap;
+pub use file_swap::{swap_files, FileSwap, SwapContent};
 mod folder_install;
 pub use folder_install::{install_files, FolderInstall};
 mod image_cache;
