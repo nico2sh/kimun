@@ -489,3 +489,11 @@ Expected: every gate passes.
 - [ ] **Step 4: Stop and report to the user, with V1 and V2 named. Do not commit.**
 
 The macOS hand check stays open: nobody can run a raw `kimun-gui` or a bundle on a Mac from this machine. Say so in the report.
+
+## Amendment, 2026-12-10: a third visible change, V3
+
+The whole-plan review found a visible change that the plan did not name.
+
+- V3: a desktop app started through a link into `Kimun.app/Contents/MacOS/kimun-gui` is now the bundle. `running_route` reads the link's target, as the channel does. Before, the GUI's bundle check read the link itself, so the offer was `Download` and the terminal app row offered nothing. Now the offer is `Install`, and the row can offer a terminal app. Users usually open the app from Finder, so this is rare. The new answer is the one the channel already gave.
+
+The test `a_link_into_the_bundle_is_the_bundle` in `tui/src/update/route.rs` pins V3. The review also added `the_kill_switch_leaves_the_terminal_app_alone`, because the table's terminal rows had no test with the kill switch off.

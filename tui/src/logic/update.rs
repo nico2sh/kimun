@@ -34,9 +34,6 @@ pub enum Frontend {
     Desktop,
 }
 
-/// The kill switch for the desktop app's builds: see [`crate::update::DESKTOP_BINARY_PUBLISHED`].
-pub use crate::update::DESKTOP_BINARY_PUBLISHED;
-
 impl Frontend {
     /// The product whose release asset this frontend replaces itself with.
     pub fn product(self) -> update::Product {

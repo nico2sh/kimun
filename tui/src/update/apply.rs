@@ -28,8 +28,8 @@ pub(super) const CHECKSUMS_ASSET: &str = "checksums-sha256.txt";
 /// its own asset (the terminal app's asset swapped into the desktop app would
 /// turn it into the other app).
 ///
-/// The caller must ensure self-update is permitted for the install channel; the
-/// channel gate lives in [`super::InstallChannel`], not here.
+/// The caller must ensure that the install route is
+/// [`super::InstallRoute::ReplaceBinary`]: the gate lives there, not here.
 pub fn self_update(latest: &LatestRelease, product: Product) -> Result<(), UpdateError> {
     let asset_name = platform::binary_asset_name(product, &latest.version)
         .ok_or(UpdateError::UnsupportedPlatform)?;

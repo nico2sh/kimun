@@ -805,7 +805,7 @@ _Avoid_: snapshot, version (those imply the TUI's own history, which is separate
 ### Updates
 
 **Install channel**:
-How a running kimün binary got onto the machine, which decides whether it may self-update. Six channels: **brew** (Homebrew tap), **cargo** (`cargo install`, built from source), **script** (the official `install.sh`), **direct** (a manually downloaded release archive), **bundle** (the desktop app's signed `Kimun.app` on macOS, whatever put it there), and **desktop** (an **owned terminal app**, updated only with the desktop app, see ADR-0080). brew and cargo are package-manager-owned — kimün never replaces those binaries, only notifies. script and direct are self-update eligible. bundle is eligible for the desktop app only, and only when the folder holding the app is writable; it replaces the whole app after checking that the new one is validly signed by the same developer team as the running one (see ADR-0056). The channel is read from an **install marker** when present, otherwise inferred from the canonicalised executable path.
+How a running kimün binary got onto the machine. With the product, the path and the operating system, it gives the **install route**, which decides how the binary updates. Six channels: **brew** (Homebrew tap), **cargo** (`cargo install`, built from source), **script** (the official `install.sh`), **direct** (a manually downloaded release archive), **bundle** (the desktop app's signed `Kimun.app` on macOS, whatever put it there), and **desktop** (an **owned terminal app**, updated only with the desktop app, see ADR-0080). brew and cargo are package-manager-owned — kimün never replaces those binaries, only notifies. script and direct update in place. bundle updates in place for the desktop app only, and only when the folder holding the app is writable; it replaces the whole app after checking that the new one is validly signed by the same developer team as the running one (see ADR-0056). The channel is read from an **install marker** when present, otherwise inferred from the canonicalised executable path.
 _Avoid_: install method (interchangeable, but pick one — the glossary term is _channel_), distribution
 
 **Install route**:
@@ -824,11 +824,11 @@ A query to the GitHub releases API comparing the latest non-prerelease `kimun-no
 _Avoid_: version check (too narrow — the check also resolves the downloadable asset)
 
 **Self-update**:
-Replacing the running binary in place with a newer release: download the platform archive, verify it against `checksums-sha256.txt`, swap the executable, then restart into it. Only ever offered on self-update-eligible channels (script, direct) and, for the desktop app, the **bundle** channel, where the whole `Kimun.app` is replaced instead of a single executable. Always started by the user's confirmation, including a one-click confirmation from the **update notification**.
+Replacing the running binary in place with a newer release: download the platform archive, verify it against `checksums-sha256.txt`, swap the executable, then restart into it. Only ever offered where the **install route** installs: a script or direct binary, the desktop package, and, for the desktop app, the **bundle**, where the whole `Kimun.app` is replaced instead of a single executable. Always started by the user's confirmation, including a one-click confirmation from the **update notification**.
 _Avoid_: auto-update (reserve that for the unattended variant, if it ever exists — today self-update is always user-confirmed)
 
 **Update notification**:
-The non-blocking signal that an **update check** found a newer release, surfaced in the TUI. On package-manager channels it carries the upgrade command to run; on self-update-eligible channels it offers to **self-update**.
+The non-blocking signal that an **update check** found a newer release, surfaced in the TUI. On package-manager channels it carries the upgrade command to run; where the **install route** installs, it offers to **self-update**.
 _Avoid_: update prompt (notification is passive; it does not steal focus)
 
 **Stable download**:

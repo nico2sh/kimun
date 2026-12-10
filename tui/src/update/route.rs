@@ -96,7 +96,10 @@ pub fn install_route(product: Product, exe: &Path, config_dir: &Path, os: Os) ->
 /// executable it is the answer for an unknown channel.
 ///
 /// Blocking, like [`install_route`]. The bundle folder probe runs once per
-/// process: the running bundle's folder does not change.
+/// process, and its memo ignores the folder after the first call. That holds
+/// because this is the only caller and it always asks about the folder of the
+/// running bundle, which does not change. A folder that was not writable stays
+/// so until the app restarts, as before the route.
 pub fn running_route(product: Product, config_dir: &Path) -> InstallRoute {
     static BUNDLE_WRITABLE: OnceLock<bool> = OnceLock::new();
     let Some(exe) = channel::running_exe() else {
@@ -193,6 +196,52 @@ mod tests {
             assert_eq!(t(InstallChannel::Bundle), InstallRoute::Download);
             assert_eq!(t(InstallChannel::Script), InstallRoute::ReplaceBinary);
             assert_eq!(t(InstallChannel::Direct), InstallRoute::ReplaceBinary);
+        }
+    }
+
+    /// The kill switch is about the desktop app's builds: the terminal app
+    /// and the package managers route the same with it off.
+    #[test]
+    fn the_kill_switch_leaves_the_terminal_app_alone() {
+        for os in ALL_OS {
+            for channel in [
+                InstallChannel::Script,
+                InstallChannel::Direct,
+                InstallChannel::Desktop,
+                InstallChannel::Bundle,
+                InstallChannel::Brew,
+                InstallChannel::Cargo,
+                InstallChannel::Unknown,
+            ] {
+                let r = |published| {
+                    route_for(
+                        Product::Terminal,
+                        channel,
+                        Path::new("/x/kimun"),
+                        os,
+                        published,
+                        &yes,
+                    )
+                };
+                assert_eq!(r(false), r(true), "{channel:?} {os:?}");
+            }
+            for channel in [
+                InstallChannel::Brew,
+                InstallChannel::Cargo,
+                InstallChannel::Unknown,
+            ] {
+                let r = |published| {
+                    route_for(
+                        Product::Desktop,
+                        channel,
+                        Path::new("/x/kimun-gui"),
+                        os,
+                        published,
+                        &yes,
+                    )
+                };
+                assert_eq!(r(false), r(true), "{channel:?} {os:?}");
+            }
         }
     }
 
@@ -320,6 +369,30 @@ mod tests {
             install_route(Product::Terminal, &link, tmp.path(), Os::MacOs),
             InstallRoute::WithDesktopApp
         );
+    }
+
+    /// A desktop app started through a link into `Kimun.app` is the bundle:
+    /// the route reads the link's target, as the channel does. Before the
+    /// route, the GUI read the link itself and offered the releases page.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_into_the_bundle_is_the_bundle() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = tmp.path().join("apps").join("Kimun.app");
+        let macos = app.join("Contents").join("MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        let inner = macos.join("kimun-gui");
+        std::fs::write(&inner, b"gui").unwrap();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let link = bin.join("kimun-gui");
+        std::os::unix::fs::symlink(&inner, &link).unwrap();
+        let app = kimun_core::SystemPath::canonical(&app)
+            .unwrap()
+            .into_path_buf();
+        let route = install_route(Product::Desktop, &link, tmp.path(), Os::MacOs);
+        assert_eq!(route, InstallRoute::Bundle { app });
+        assert!(route.owns_terminal_app());
     }
 
     #[cfg(unix)]
