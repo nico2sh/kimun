@@ -98,11 +98,11 @@ pub struct AutocompleteEngine {
     /// plus its `ExclusionZones` computed LAZILY (`None` until the
     /// trigger veto first needs them). The text is rebuilt only when the
     /// revision moves; cursor moves reuse it. The zones — a full-buffer
-    /// pulldown-cmark + regex scan — are computed only when a `[[`/`#`
-    /// opener is found, then memoized here so a later cursor move at the
-    /// same revision reuses them. Hosts with no stable revision identity
-    /// (search-box modal) return `None` from `content_revision` and never
-    /// populate this slot.
+    /// pulldown-cmark parse with the tag placement fold — are computed only
+    /// when a `[[`/`#` opener is found, then memoized here so a later
+    /// cursor move at the same revision reuses them. Hosts with no stable
+    /// revision identity (search-box modal) return `None` from
+    /// `content_revision` and never populate this slot.
     cached_text: Option<(NonZeroU64, String, Option<ExclusionZones>)>,
     /// Optional callback used to wake the host's render loop after an
     /// async query posts its result. Decoupled from any specific event
@@ -333,7 +333,8 @@ impl AutocompleteEngine {
         let cache_key = host.cache_key();
         // Rebuild the joined buffer text only when the host's cache key
         // has moved on; cursor moves reuse it. The expensive
-        // `ExclusionZones` scan (full-buffer pulldown-cmark + regex)
+        // `ExclusionZones` scan (one pulldown-cmark parse of the buffer
+        // with the core tag placement fold, adr/0082)
         // stays LAZY — the oracle below computes it only if the local
         // trigger scan finds a `[[`/`#` opener that needs the exclusion
         // veto, and memoizes it into the cache slot so a later cursor

@@ -11,6 +11,7 @@ pub(crate) mod properties;
 mod property_links;
 mod rendered_match;
 pub(crate) mod stemming;
+mod tag_placement;
 pub(crate) mod tasks;
 mod walk;
 
@@ -72,6 +73,7 @@ pub mod scan {
         footnote_definition_span, footnote_label_key, footnote_marker_spans, FootnoteDefinition,
         FootnoteIndex, FootnoteMarker, FootnoteSpan, Footnotes,
     };
+    pub use super::tag_placement::{PlacedTags, TagPlacement};
 
     /// A label token detected in note text, with byte-offset range and the
     /// label name (without leading `#`).

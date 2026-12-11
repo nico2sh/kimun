@@ -62,7 +62,7 @@ The terminal app has no query builder. It has the same signs, so you can still t
 
 ## Tags
 
-A tag is a word with `#` in front, written in a note: `#finance`. A tag name holds letters and digits of any alphabet, and `_`. It can also hold a single `-` or `/` between them: `#my-tag`, `#sub/tag`, `#café`. A `-` or `/` at the end is not part of the tag. `#Finance` and `#finance` are the same tag. Tags in the `tags` property of a note count too.
+A tag is a word with `#` in front, written in a note: `#finance`. A tag name holds letters and digits of any alphabet, and `_`. It can also hold a single `-` or `/` between them: `#my-tag`, `#sub/tag`, `#café`. A `-` or `/` at the end is not part of the tag. `#Finance` and `#finance` are the same tag. Tags in the `tags` property of a note count too. A `#name` in code, HTML, link text or a wikilink is not a tag, and neither is one written after a backslash (`\#name`).
 
 Tags are flat. `#sub` finds only the tag `sub`, never `sub/tag`. To find a group of tags, use `*`, which stands for any text:
 

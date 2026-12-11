@@ -17533,19 +17533,17 @@ A code span in a label [a `]` b](/folder/sub/x.md).
 -- headings
 1 0 "Images and entities"
 -- chunks
-[Images and entities] "See ![shot](assets/my image.png) and ![a t](my pic.png) end.\n* a\n* \n<Screen to the terminal>\n\n* b\na <!-- [[x]] --> b <a title=\"[[y]]\">t</a>\nSee DEM Platform.\nesc ok\nit's Title  a tag &x tag2"
+[Images and entities] "See ![shot](assets/my image.png) and ![a t](my pic.png) end.\n* a\n* \n<Screen to the terminal>\n\n* b\na <!-- [[x]] --> b <a title=\"[[y]]\">t</a>\nSee DEM Platform.\n#esc ok\nit's Title  a tag &x tag2"
 -- index chunks
-[Images and entities] "See ![shot](assets/my image.png) and ![a t](my pic.png) end.\n* a\n* \n<Screen to the terminal>\n\n* b\na <!-- [[x]] --> b <a title=\"[[y]]\">t</a>\nSee DEM Platform.\nesc ok\nit's Title  a tag &x tag2"
+[Images and entities] "See ![shot](assets/my image.png) and ![a t](my pic.png) end.\n* a\n* \n<Screen to the terminal>\n\n* b\na <!-- [[x]] --> b <a title=\"[[y]]\">t</a>\nSee DEM Platform.\n#esc ok\nit's Title  a tag &x tag2"
 -- index links (sorted)
-Hashtag "#esc" "esc"
 Hashtag "#ok" "ok"
 Hashtag "#tag" "tag"
 Hashtag "#tag2" "tag2"
 Note(Name(VaultPath { absolute: false, slices: [PathSlice("dem platform.md")] })) "DEM Platform" "DEM Platform"
--- tags ["esc", "ok", "tag", "tag2"]
+-- tags ["ok", "tag", "tag2"]
 -- markdown links
 Note(Name(VaultPath { absolute: false, slices: [PathSlice("dem platform.md")] })) "DEM Platform" "DEM Platform"
-Hashtag "#esc" "esc"
 Hashtag "#ok" "ok"
 Hashtag "#tag" "tag"
 Hashtag "#tag2" "tag2"
@@ -17564,7 +17562,7 @@ a <!-- [[x]] --> b <a title="[[y]]">t</a>
 
 See [DEM Platform](<dem platform.md>).
 
-\[#esc](#esc) [#ok](#ok)
+\#esc [#ok](#ok)
 
 it&#39;s Title&#32; a [#tag](#tag) &x [#tag2](#tag2)
 

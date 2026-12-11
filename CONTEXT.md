@@ -766,6 +766,10 @@ _Avoid_: span helpers / zone helpers (each names a part), parser utilities
 A tag a note carries: an inline `#name` in the body, or an item of the frontmatter `tags` property. An inline `#name` holds letters, numbers and marks of any script, `_`, and single separators between them: `-`, `/`, or a zero-width joiner or non-joiner, which Persian and some Indic scripts write inside a word. A name of digits only is still a label. A frontmatter item can hold any text, for example `big project`. Labels are flat: `sub/tag` is one label, not a child of `sub`, and a search for `#sub` never finds it. A wildcard search (`#sub/*`) gives the hierarchy on request.
 _Avoid_: hashtag (only the inline form), nested tag, tag hierarchy, parent tag.
 
+**Tag placement**:
+The core rule that decides where a `#name` in note text counts as a tag: in prose, and not in code, an HTML block or the inside of an HTML tag, a link, a wikilink, a link reference definition, a footnote marker or frontmatter, and not after a backslash. The index walk, the editor highlight, the autocomplete and the image embed finder use it. It is separate from the tag-name rule, which decides what a name holds (ADR 0081).
+_Avoid_: hashtag exclusion, exclusion zones (one output of the rule, not the rule).
+
 **Property**:
 A typed key/value pair in a note's frontmatter block (`+++` TOML or `---` YAML): text, number, bool, date, date-time or list of text. Keys are matched case-insensitively but spelled as written (in the note, and in what `get_properties` returns); the index stores them lowercase. Indexed in the `properties` table and queried with `prop:`/`%`. The `tags` property also feeds **Labels**. Read leniently (a malformed block yields none); written strictly (a malformed block refuses the write).
 

@@ -13,14 +13,15 @@ use log::debug;
 use pulldown_cmark::{CodeBlockKind, CowStr, Event, LinkType, Options, Parser, Tag, TagEnd};
 
 use super::content_extractor::{
-    frontmatter_bounds, frontmatter_delimiter, label_matches_inner, md_link_matches, split_bom,
-    split_link_fragment, target_looks_like_image, wikilink_matches, wikilink_parts,
+    frontmatter_bounds, frontmatter_delimiter, md_link_matches, split_bom, split_link_fragment,
+    target_looks_like_image, wikilink_matches, wikilink_parts,
 };
 use super::ContentChunk;
 use crate::nfs::{VaultPath, PATH_SEPARATOR};
 
 use super::content_extractor::is_remote_url;
 use super::link_target::{decoded_written, is_percent_encoded, percent_encode, unique_wikilink};
+use super::tag_placement::{definition_body, TagPlacement};
 use super::{NoteHeading, NoteLink, NoteTarget};
 
 /// What kind of link a [`WalkLink`] is.
@@ -240,8 +241,8 @@ impl<'s> LinkRecorder<'s> {
     }
 
     /// Takes one event (`range` in `src`), recording any link it starts or
-    /// labels; whether the event is link or image text.
-    fn step(&mut self, event: &Event, range: &Range<usize>, links: &mut Vec<WalkLink>) -> bool {
+    /// labels.
+    fn step(&mut self, event: &Event, range: &Range<usize>, links: &mut Vec<WalkLink>) {
         if matches!(event, Event::End(TagEnd::Link | TagEnd::Image)) {
             if let Some(open) = self.open.pop() {
                 open.close(links, self.src);
@@ -268,7 +269,6 @@ impl<'s> LinkRecorder<'s> {
                 label_end: None,
             });
         }
-        !self.open.is_empty()
     }
 }
 
@@ -324,45 +324,55 @@ fn md_link(event: &Event, range: Range<usize>) -> Option<WalkLink> {
     })
 }
 
-/// A prose text event's line text. Hashtag candidates lying wholly inside
-/// it become tags and lose their `#`, unless it is link text (kept as
-/// written, not tags). When the source and decoded text differ in length
-/// (HTML entities) the tags are recorded but the `#` stays.
+/// A prose text event's line text: the tags lying wholly inside it lose
+/// their `#`. When the source and decoded text differ in length (HTML
+/// entities) the `#` stays. `tags` come from [`TagPlacement`], so none lies
+/// in link text.
 fn prose_text(
     decoded: &str,
     range: Range<usize>,
     body: &str,
-    body_start: usize,
-    candidates: &[(Range<usize>, &str)],
-    in_link: bool,
-    tags: &mut Vec<WalkTag>,
+    tags: &[(Range<usize>, &str)],
 ) -> String {
-    let first = candidates.partition_point(|(r, _)| r.start < range.start);
-    let inside: Vec<&(Range<usize>, &str)> = candidates[first..]
+    let first = tags.partition_point(|(r, _)| r.start < range.start);
+    let inside = &tags[first..];
+    let count = inside
         .iter()
         .take_while(|(r, _)| r.end <= range.end)
-        .collect();
-    if inside.is_empty() || in_link {
-        return decoded.to_string();
-    }
-    for (r, name) in &inside {
-        tags.push(WalkTag {
-            name: name.to_string(),
-            range: body_start + r.start..body_start + r.end,
-        });
-    }
+        .count();
     let source = &body[range.clone()];
-    if source.len() != decoded.len() {
+    if count == 0 || source.len() != decoded.len() {
         return decoded.to_string();
     }
     let mut out = String::with_capacity(source.len());
     let mut last = range.start;
-    for (r, _) in &inside {
+    for (r, _) in &inside[..count] {
         out.push_str(&body[last..r.start]);
         out.push_str(&body[r.start + 1..r.end]);
         last = r.end;
     }
     out.push_str(&body[last..range.end]);
+    out
+}
+
+/// The byte ranges of the footnote markers (`[^label]`) in `body`, in order.
+/// Only a line that holds `[^` is scanned.
+pub(in crate::note) fn footnote_marker_ranges(body: &str) -> Vec<Range<usize>> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    for line in body.split_inclusive('\n') {
+        if line.contains("[^") {
+            let byte_of = |col: usize| {
+                line.char_indices()
+                    .nth(col)
+                    .map_or(line.len(), |(byte, _)| byte)
+            };
+            for span in super::footnotes::footnote_marker_spans(line) {
+                out.push(at + byte_of(span.start)..at + byte_of(span.end));
+            }
+        }
+        at += line.len();
+    }
     out
 }
 
@@ -380,8 +390,9 @@ fn escaped(before: &str) -> bool {
 
 /// A wikilink the walk found: its source in the walked body (an embed's `!`
 /// included), its display text's, and its record.
-struct Wiki {
-    range: Range<usize>,
+#[derive(Debug)]
+pub(in crate::note) struct Wiki {
+    pub(in crate::note) range: Range<usize>,
     display: Range<usize>,
     link: WalkLink,
 }
@@ -390,6 +401,7 @@ struct Wiki {
 /// inside — a block of text, where wikilinks, and markdown links pulldown
 /// did not read, are looked for when it ends (see [`TextBlocks::end`]).
 /// Ranges are bytes of the walked body, each list in document order.
+#[derive(Debug)]
 struct TextBlock {
     range: Range<usize>,
     /// An indented code block — in practice a Logseq-style outline indented
@@ -409,8 +421,11 @@ struct TextBlock {
 /// What pulldown does not read, found per text block: wikilinks (the
 /// editor's pattern, [`wikilink_matches`]) and markdown links whose
 /// destination has spaces (the editor's link pattern, [`md_link_matches`]).
-#[derive(Default)]
-struct TextBlocks {
+#[derive(Debug, Default)]
+pub(in crate::note) struct TextBlocks {
+    /// The byte of the walked text in the note: the found links count
+    /// from it.
+    offset: usize,
     /// The text blocks the walk is inside, innermost last.
     open: Vec<TextBlock>,
     /// How many links and images the walk is inside.
@@ -425,9 +440,29 @@ struct TextBlocks {
 }
 
 impl TextBlocks {
-    /// Takes one event (`range` in `body`, the walked text, which starts at
-    /// byte `body_start` of the note); a block it ends is looked through.
-    fn step(&mut self, event: &Event, range: &Range<usize>, body: &str, body_start: usize) {
+    /// Blocks over a walked text that starts at byte `offset` of the note.
+    pub(in crate::note) fn new(offset: usize) -> Self {
+        Self {
+            offset,
+            ..Self::default()
+        }
+    }
+
+    /// The wikilinks and the found links, each in document order and
+    /// found once (a nested block ends before the one around it).
+    pub(in crate::note) fn into_results(self) -> (Vec<Wiki>, Vec<WalkLink>) {
+        let (mut wikis, mut found) = (self.wikis, self.found);
+        wikis.sort_by_key(|w| w.range.start);
+        wikis.dedup_by(|w, before| w.range.start < before.range.end);
+        found.sort_by_key(|l| l.range.start);
+        found.dedup_by(|l, before| l.range.start < before.range.end);
+        (wikis, found)
+    }
+
+    /// Takes one event (`range` in `body`, the walked text); a block it
+    /// ends is looked through.
+    pub(in crate::note) fn step(&mut self, event: &Event, range: &Range<usize>, body: &str) {
+        let body_start = self.offset;
         match event {
             Event::Start(Tag::Emphasis | Tag::Strong | Tag::Strikethrough) => {}
             Event::Start(Tag::Link { .. } | Tag::Image { .. }) => {
@@ -725,9 +760,38 @@ fn lf(text: &str) -> std::borrow::Cow<'_, str> {
 /// keeps it in inline HTML over lines (and in the odd text event); a code
 /// span over a CRLF it reads as two line endings (see [`crlf_code_span`]).
 pub(in crate::note) fn events(body: &str) -> impl Iterator<Item = (Event<'_>, Range<usize>)> {
-    let mut parser = Parser::new_ext(body, Options::empty())
-        .into_offset_iter()
-        .peekable();
+    wrap_events(
+        body,
+        Parser::new_ext(body, Options::empty()).into_offset_iter(),
+    )
+}
+
+/// [`events`], and each reference definition the parser kept: its label
+/// (without brackets) and its bytes in `body`. With no options pulldown
+/// reads a footnote definition (`[^1]: text`) as a reference definition, so
+/// no event holds its text (adr/0082).
+pub(in crate::note) fn events_and_definitions(
+    body: &str,
+) -> (Definitions, impl Iterator<Item = (Event<'_>, Range<usize>)>) {
+    let parser = Parser::new_ext(body, Options::empty()).into_offset_iter();
+    let definitions = parser
+        .reference_definitions()
+        .iter()
+        .map(|(label, def)| (label.to_string(), def.span.clone()))
+        .collect();
+    (definitions, wrap_events(body, parser))
+}
+
+/// The reference definitions of a parse: each label and its bytes.
+pub(in crate::note) type Definitions = Vec<(String, Range<usize>)>;
+
+/// The events of `parser` over `body`, joined and cleaned as [`events`]
+/// says.
+fn wrap_events<'a>(
+    body: &'a str,
+    parser: pulldown_cmark::OffsetIter<'a, pulldown_cmark::DefaultBrokenLinkCallback>,
+) -> impl Iterator<Item = (Event<'a>, Range<usize>)> {
+    let mut parser = parser.peekable();
     let crlf = body.contains('\r');
     std::iter::from_fn(move || {
         let (event, range) = parser.next()?;
@@ -799,31 +863,35 @@ pub(in crate::note) fn source_text(
 pub(in crate::note) fn walk(note: &str) -> NoteWalk {
     let (body_start, frontmatter) = body_start(note);
     let body = &note[body_start..];
-    let candidates: Vec<(Range<usize>, &str)> = label_matches_inner(body)
+    let (definitions, events) = events_and_definitions(body);
+    let events: Vec<(Event, Range<usize>)> = events.collect();
+
+    // Tag placement (adr/0082) drives the text blocks too: their wikilinks
+    // and found links come back with the tags.
+    let mut fold = TagPlacement::for_walk(body, body_start);
+    for (label, span) in definitions {
+        fold.reference_definition(&label, span);
+    }
+    for (event, range) in &events {
+        fold.step(event, range);
+    }
+    let placed = fold.finish_for_walk();
+    let (mut wikis, mut found) = (placed.wikis, placed.found);
+    // The text loses the `#` of each tag, and of each match in a found
+    // link's text (see `TextBlocks::scan`).
+    let mut candidates: Vec<(Range<usize>, &str)> = (placed.tags.iter())
+        .chain(&placed.link_text)
         .map(|m| (m.byte_start..m.byte_end, m.name))
         .collect();
-    let events: Vec<(Event, Range<usize>)> = events(body).collect();
-
-    let mut blocks = TextBlocks::default();
-    // No `[[` or `](` in the body: nothing for the blocks to find.
-    if body.contains("[[") || body.contains("](") {
-        for (event, range) in &events {
-            blocks.step(event, range, body, body_start);
-        }
+    if !placed.link_text.is_empty() {
+        candidates.sort_by_key(|(r, _)| r.start);
     }
-    let TextBlocks {
-        mut wikis,
-        mut found,
-        ..
-    } = blocks;
-    // In document order (a nested block ends before the one around it),
-    // each found once.
-    wikis.sort_by_key(|w| w.range.start);
-    wikis.dedup_by(|w, before| w.range.start < before.range.end);
-    found.sort_by_key(|l| l.range.start);
-    found.dedup_by(|l, before| l.range.start < before.range.end);
-    // A hashtag in a found link's text is link text (see `TextBlocks::scan`).
-    let found_ranges: Vec<Range<usize>> = found.iter().map(|l| l.range.clone()).collect();
+    let tags: Vec<WalkTag> = (placed.tags.iter())
+        .map(|m| WalkTag {
+            name: m.name.to_string(),
+            range: body_start + m.byte_start..body_start + m.byte_end,
+        })
+        .collect();
     let sort_links = !wikis.is_empty() || !found.is_empty();
     let mut links: Vec<WalkLink> = wikis.iter().map(|w| w.link.clone()).collect();
     links.append(&mut found);
@@ -832,13 +900,12 @@ pub(in crate::note) fn walk(note: &str) -> NoteWalk {
     wikis.retain(|w| !w.link.as_written);
 
     let mut lines = TextLines::default();
-    let mut tags = Vec::new();
     let mut code_depth = 0u32;
     let mut recorder = LinkRecorder::new(body, body_start);
     // The first wikilink not passed yet, and how many have been shown.
     let (mut next, mut shown) = (0, 0);
     for (event, range) in events {
-        let in_link = recorder.step(&event, &range, &mut links);
+        recorder.step(&event, &range, &mut links);
         let is_text = matches!(event, Event::Text(_));
         let is_leaf = matches!(
             event,
@@ -850,18 +917,10 @@ pub(in crate::note) fn walk(note: &str) -> NoteWalk {
             }
             if wikis.get(next).is_some_and(|w| w.range.start < range.end) {
                 let mut at = range.start;
-                let mut prose = |piece: Range<usize>, lines: &mut TextLines| {
+                let prose = |piece: Range<usize>, lines: &mut TextLines| {
                     let text: CowStr = lf(&body[piece.clone()]).into_owned().into();
                     lines.push(Event::Text(text), body_start + piece.start, |decoded| {
-                        prose_text(
-                            decoded,
-                            piece,
-                            body,
-                            body_start,
-                            &candidates,
-                            in_link,
-                            &mut tags,
-                        )
+                        prose_text(decoded, piece, body, &candidates)
                     });
                 };
                 while let Some(w) = wikis.get(next).filter(|w| w.range.start < range.end) {
@@ -900,24 +959,8 @@ pub(in crate::note) fn walk(note: &str) -> NoteWalk {
             if in_code {
                 decoded.to_string()
             } else {
-                prose_text(
-                    decoded,
-                    range.clone(),
-                    body,
-                    body_start,
-                    &candidates,
-                    in_link,
-                    &mut tags,
-                )
+                prose_text(decoded, range.clone(), body, &candidates)
             }
-        });
-    }
-    if !found_ranges.is_empty() {
-        tags.retain(|t| {
-            let i = found_ranges.partition_point(|r| r.end <= t.range.start);
-            !found_ranges
-                .get(i)
-                .is_some_and(|r| r.start <= t.range.start && t.range.end <= r.end)
         });
     }
     // What pulldown read inside a wikilink — an autolink — is its text, not
@@ -949,9 +992,9 @@ pub(in crate::note) fn walk(note: &str) -> NoteWalk {
 #[cfg(test)]
 fn scanned_bytes(note: &str) -> usize {
     let body = &note[body_start(note).0..];
-    let mut blocks = TextBlocks::default();
+    let mut blocks = TextBlocks::new(0);
     for (event, range) in events(body) {
-        blocks.step(&event, &range, body, 0);
+        blocks.step(&event, &range, body);
     }
     blocks.scanned
 }
@@ -1134,11 +1177,11 @@ pub(in crate::note) fn retarget_links(
     let parser = Parser::new_ext(&note[body_start..], Options::empty());
     for (_, def) in parser.reference_definitions().iter() {
         let span = body_start + def.span.start..body_start + def.span.end;
-        let Some(colon) = note[span.clone()].find("]:") else {
+        let Some(after) = definition_body(note, span) else {
             continue;
         };
-        let from_colon = span.start + colon + "]:".len();
-        let Some(at) = note[from_colon..span.end].find(def.dest.as_ref()) else {
+        let from_colon = after.start;
+        let Some(at) = note[after].find(def.dest.as_ref()) else {
             continue;
         };
         let start = from_colon + at;
@@ -2300,6 +2343,38 @@ mod tests {
     }
 
     #[test]
+    fn a_tag_in_a_footnote_definition_counts() {
+        assert_eq!(crate::note::extract_labels("[^1]: #footdef"), ["footdef"]);
+        assert_eq!(crate::note::extract_labels("x\n\n[^n]: see #a\n"), ["a"]);
+    }
+
+    #[test]
+    fn a_footnote_body_follows_the_placement_rules_at_the_right_bytes() {
+        let note = "---\nt: x\n---\nü\r\n\r\n[^1]: `#c` [^#m] é #a [[#w]]\r\n";
+        let w = walk(note);
+        let ranges: Vec<&str> = w.tags.iter().map(|t| &note[t.range.clone()]).collect();
+        assert_eq!(ranges, ["#a"]);
+    }
+
+    #[test]
+    fn a_footnote_marker_label_is_not_a_tag() {
+        assert!(crate::note::extract_labels("see [^#fn] x").is_empty());
+        assert_eq!(crate::note::extract_labels("see [^#fn] #real"), ["real"]);
+    }
+
+    #[test]
+    fn a_footnote_definition_tag_renders_as_a_tag_in_order() {
+        // The rendered note rewrites each tag where it stands: the tags
+        // stay in document order, the definition's included.
+        let note = "#b first\n\n[^1]: #a\n";
+        let w = walk(note);
+        let ranges: Vec<&str> = w.tags.iter().map(|t| &note[t.range.clone()]).collect();
+        assert_eq!(ranges, ["#b", "#a"]);
+        let (md, _) = w.render_markdown(note, &VaultPath::new("n.md"));
+        assert!(md.contains("[^1]: [#a](#a)"), "{md}");
+    }
+
+    #[test]
     fn tag_names_are_lowercased_sorted_and_distinct() {
         assert_eq!(walk("#B #a #b `#c` [x #d](y.md)").tag_names(), ["a", "b"]);
     }
@@ -2458,12 +2533,12 @@ mod tests {
     }
 
     #[test]
-    fn an_escaped_hashtag_is_a_tag_and_loses_its_hash() {
-        // Per event: pulldown's text event starts after the `\`, its source
-        // and decoded text match, so the `#` goes as for any tag.
+    fn an_escaped_hashtag_is_no_tag_and_keeps_its_hash() {
+        // An escaped `#` is no tag (adr/0082): the text shows it as written,
+        // without the backslash, as pulldown decodes it.
         let w = walk("x \\#tag y");
-        assert_eq!(tag_list(&w), ["tag"]);
-        assert_eq!(text(&w), "x tag y");
+        assert!(tag_list(&w).is_empty());
+        assert_eq!(text(&w), "x #tag y");
     }
 
     // Item 3: one test per Behaviour-changes row added in the final review.
@@ -3510,13 +3585,13 @@ mod tests {
     }
 
     // An escaped hashtag loses its backslash
-    // in the plain chunk text and is still a tag.
+    // in the plain chunk text and is no tag (adr/0082).
     #[test]
-    fn an_escaped_hashtag_is_plain_text_and_still_a_tag() {
+    fn an_escaped_hashtag_is_plain_text_and_no_tag() {
         let note = "\\#esc #ok";
         let chunks = crate::note::content_extractor::get_content_chunks(note);
-        assert_eq!(chunks[0].text, "esc ok");
-        assert_eq!(crate::note::note_tags(note), ["esc", "ok"]);
+        assert_eq!(chunks[0].text, "#esc ok");
+        assert_eq!(crate::note::note_tags(note), ["ok"]);
     }
 
     // Pulldown-cmark 0.13.4's wikilink extension panicked on these (an `![[`

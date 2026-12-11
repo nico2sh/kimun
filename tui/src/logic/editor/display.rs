@@ -4690,15 +4690,20 @@ mod view_stamp_tests {
 
     #[test]
     fn a_front_matter_fence_typed_in_place_matches_a_fresh_view() {
-        // The splice takes the edit, and the block opens far above it.
-        // The blank rows keep the opening fence out of the splice range.
+        // The block opens far above the edit. The blank rows would keep the
+        // opening fence out of a splice range, but a moved block takes the
+        // full parse (adr/0082), because rows outside the window change
+        // between frontmatter and body.
         let before = rows(&["+++", "", "title = 1", "", "+++x", "", "text"]);
         let mut v = shown(&before, (6, 0));
         let mut after = before.clone();
         after[4] = "+++".into();
         v.note_damage(4..5, 0);
         update_view(&mut v, &after, (4, 3), (40, 24), 2, None);
-        assert!(v.parse.last_was_incremental(), "the splice took the edit");
+        assert!(
+            !v.parse.last_was_incremental(),
+            "a moved block takes the full parse"
+        );
         assert!(v.parse.frontmatter().is_some(), "the block opened");
         assert_fresh_view(&v, "a toml fence typed in place");
     }

@@ -1,4 +1,3 @@
-use pulldown_cmark::{Event, Parser, Tag, TagEnd};
 use regex::{Captures, Regex};
 use std::ops::Range;
 use std::sync::LazyLock;
@@ -79,7 +78,9 @@ pub fn tag_name_end(text: &str, start: usize) -> usize {
 /// Whether the tag whose `#` sits at byte `hash` and whose name ends at byte
 /// `name_end` stands on its own. A tag-name char, a `#` or an `&` (an HTML
 /// entity such as `&#39;`) right before the `#` blocks it, and so does a
-/// tag-name char or a `#` right after the name.
+/// tag-name char or a `#` right after the name. An escaped `#` (an odd run
+/// of backslashes right before it, `\#x`) is no tag either; `\\#x` is a
+/// literal backslash and then a tag (adr/0082).
 ///
 /// The function does not look at the char at `hash`, and it treats an
 /// offset that is past the end of `text` or off a char boundary as no
@@ -87,10 +88,13 @@ pub fn tag_name_end(text: &str, start: usize) -> usize {
 /// of a [`label_matches`](crate::note::scan::label_matches) match or of
 /// [`tag_name_end`].
 pub fn is_tag_at_word_boundary(text: &str, hash: usize, name_end: usize) -> bool {
-    let before = text
-        .get(..hash)
-        .and_then(|s| s.chars().next_back())
-        .is_some_and(|c| is_tag_name_char(c) || c == '#' || c == '&');
+    let before_text = text.get(..hash).unwrap_or("");
+    let escaped = (before_text.len() - before_text.trim_end_matches('\\').len()) % 2 == 1;
+    let before = escaped
+        || before_text
+            .chars()
+            .next_back()
+            .is_some_and(|c| is_tag_name_char(c) || c == '#' || c == '&');
     let after = text
         .get(name_end..)
         .and_then(|s| s.chars().next())
@@ -428,87 +432,31 @@ pub fn get_content_chunks<S: AsRef<str>>(md_text: S) -> Vec<ContentChunk> {
     walk(md_text.as_ref()).into_chunks()
 }
 
-/// Returns byte-offset ranges (start, end) within `md_text` covering every
-/// inline code span and fenced/indented code block. Used to exclude these
-/// regions from hashtag extraction so `#tag` inside code is not promoted to
-/// a label.
-pub(crate) fn code_char_ranges(md_text: &str) -> Vec<(usize, usize)> {
-    let parser = Parser::new(md_text).into_offset_iter();
-    let mut ranges = Vec::new();
-    let mut depth = 0u32;
-    let mut current_start: Option<usize> = None;
-    for (event, range) in parser {
-        match event {
-            Event::Start(Tag::CodeBlock(_)) => {
-                if depth == 0 {
-                    current_start = Some(range.start);
-                }
-                depth += 1;
-            }
-            Event::End(TagEnd::CodeBlock) => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    if let Some(start) = current_start.take() {
-                        ranges.push((start, range.end));
-                    }
-                }
-            }
-            Event::Code(_) => {
-                ranges.push((range.start, range.end));
-            }
-            Event::Html(_) | Event::InlineHtml(_) => {
-                ranges.push((range.start, range.end));
-            }
-            _ => {}
-        }
-    }
-    ranges
-}
-
-/// Returns byte-offset ranges (start, end) within `md_text` covering every
-/// markdown link `[text](href)` (full span including the `[]` brackets and
-/// the `()` around the href). Used to exclude hashtag extraction inside
-/// link bodies — particularly URL fragments like `https://example.com#section`.
-pub(crate) fn md_link_char_ranges(md_text: &str) -> Vec<(usize, usize)> {
-    MD_LINK_RX
-        .find_iter(md_text)
-        .map(|m| (m.start(), m.end()))
-        .collect()
-}
-
-/// Returns byte-offset ranges (start, end) within `md_text` covering every
-/// `[[wikilink]]` form, including invalid wikilinks (those that were not
-/// rewritten to standard markdown links earlier in the pipeline, e.g.
-/// `[[#tag]]`). Used to exclude hashtag extraction inside wikilink spans so
-/// that `[[#wiki_tag]]` is not indexed as a label.
-pub(crate) fn md_wikilink_char_ranges(md_text: &str) -> Vec<(usize, usize)> {
-    WIKILINK_RX
-        .find_iter(md_text)
-        .map(|m| (m.start(), m.end()))
-        .collect()
-}
-
 /// Returns `true` if `byte_offset` (a cursor position) falls inside a region
 /// where hashtag/wikilink autocomplete should be suppressed:
 ///
 /// - the YAML/TOML frontmatter block,
-/// - an inline code span or fenced/indented code block,
-/// - the body of a standard markdown link `[text](href)`,
-/// - the body of an already-closed `[[wikilink]]`.
+/// - a code span, a fenced or indented code block, an HTML block or inline
+///   HTML,
+/// - a link or image (inline, reference or autolink), a link with a space
+///   in its destination, or a link reference definition that is not a
+///   footnote definition,
+/// - an already-closed `[[wikilink]]`,
+/// - a footnote marker (`[^label]`).
 ///
 /// Used by the TUI autocomplete to decide whether a `#` or `[[` keystroke
-/// should open the suggestion popup, so the same hashtag-exclusion truth
-/// that the indexer applies (see `index_note_chunks_and_links`) governs the
-/// editing-time popup too.
+/// should open the suggestion popup. The zones come from tag placement
+/// (adr/0082), the rule that the index walk follows, so the popup and the
+/// index agree on where a tag counts.
 ///
 /// Containment uses **strict** bounds (`> start && < end`): a cursor sitting
 /// exactly at the start or end of a zone is treated as outside, so the user
 /// can place the caret right before or right after `` `code` `` or `[[foo]]`
 /// and still trigger autocomplete from that position.
 ///
-/// Note: open / unterminated wikilinks (e.g. mid-typing `[[foo`) are not
-/// matched by the wikilink regex and therefore do not suppress the popup —
-/// which is exactly what the editor needs.
+/// Note: an open, unterminated wikilink (mid-typing `[[foo`) is no
+/// wikilink yet, so it does not suppress the popup, which is what the
+/// editor needs.
 pub fn is_inside_exclusion_zone(text: &str, byte_offset: usize) -> bool {
     ExclusionZones::from_text(text).contains(byte_offset)
 }
@@ -516,8 +464,9 @@ pub fn is_inside_exclusion_zone(text: &str, byte_offset: usize) -> bool {
 /// Like `is_inside_exclusion_zone` but does NOT include already-closed
 /// `[[wikilink]]` spans. Wikilink autocomplete uses this so the user
 /// can reopen the popup with the cursor inside a closed wikilink's
-/// target to edit it. Code spans, frontmatter, and standard markdown
-/// link bodies still suppress.
+/// target to edit it. Footnote markers do not suppress either. The
+/// frontmatter, code, HTML, links and link reference definitions still
+/// suppress.
 pub fn is_inside_code_link_or_frontmatter(text: &str, byte_offset: usize) -> bool {
     ExclusionZones::from_text(text).contains_code_link_or_frontmatter(byte_offset)
 }
@@ -649,12 +598,13 @@ fn atx_heading_text(line: &str) -> Option<&str> {
     Some(text)
 }
 
-/// Cached set of byte ranges that suppress autocomplete: frontmatter,
-/// fenced/inline code, markdown link bodies, closed wikilink spans.
+/// Cached set of byte ranges that suppress autocomplete: the frontmatter,
+/// code and HTML, links and link reference definitions, closed wikilinks
+/// and footnote markers (see [`is_inside_exclusion_zone`]).
 ///
-/// Builds once via `from_text` (the expensive step — runs a pulldown-cmark
-/// parse plus two regex scans over the full buffer), then answers any
-/// number of `contains*` point queries in O(ranges) time.
+/// Builds once via `from_text` (the expensive step: one pulldown-cmark
+/// parse of the body with the tag placement fold, adr/0082), then answers
+/// any number of `contains*` point queries in O(ranges) time.
 ///
 /// The TUI autocomplete caches one instance per buffer revision so that
 /// cursor moves never repay the full-buffer parse.
@@ -666,33 +616,49 @@ pub struct ExclusionZones {
     /// random answer for an out-of-range query.
     text_len: usize,
     frontmatter_end: usize,
+    /// Code blocks, code spans, HTML blocks and inline HTML.
     code: Vec<(usize, usize)>,
-    md_links: Vec<(usize, usize)>,
+    /// Links and images, found links and non-footnote reference
+    /// definitions.
+    links: Vec<(usize, usize)>,
     wikilinks: Vec<(usize, usize)>,
+    footnote_markers: Vec<(usize, usize)>,
 }
 
 impl ExclusionZones {
-    /// Computes every zone for `text` in a single sweep. Mirrors
-    /// `is_inside_exclusion_zone` / `is_inside_code_link_or_frontmatter`
-    /// internally so the contains-checks stay in lock-step with the
-    /// indexer's exclusion rules.
+    /// Computes every zone for `text` in one parse of its body, with the
+    /// tag placement fold (adr/0082). The index walk uses the same fold, so
+    /// the contains-checks follow the index's rules.
     ///
     /// Callers must query `contains*` only with byte offsets into the
     /// same `text` (or a longer text whose prefix matches it byte-for-byte
     /// up to that offset). Cached zones held past a text mutation are
     /// invalid; consult the caller's revision before reuse.
     pub fn from_text(text: &str) -> Self {
+        crate::note::tag_placement::note_zones(text)
+    }
+
+    /// Zones from the tag placement fold (adr/0082), as byte ranges of one
+    /// text of `text_len` bytes whose frontmatter ends at `frontmatter_end`.
+    pub(in crate::note) fn from_parts(
+        text_len: usize,
+        frontmatter_end: usize,
+        lists: crate::note::tag_placement::ZoneLists,
+    ) -> Self {
+        let pairs = |v: Vec<Range<usize>>| v.into_iter().map(|r| (r.start, r.end)).collect();
         Self {
-            text_len: text.len(),
-            frontmatter_end: frontmatter_end_byte(text),
-            code: code_char_ranges(text),
-            md_links: md_link_char_ranges(text),
-            wikilinks: md_wikilink_char_ranges(text),
+            text_len,
+            frontmatter_end,
+            code: pairs(lists.code),
+            links: pairs(lists.links),
+            wikilinks: pairs(lists.wikilinks),
+            footnote_markers: pairs(lists.footnote_markers),
         }
     }
 
-    /// True when `byte_offset` falls inside any zone (frontmatter, code,
-    /// markdown link body, or closed wikilink). Matches the boolean of
+    /// True when `byte_offset` falls inside any zone (frontmatter, code or
+    /// HTML, a link or link reference definition, a closed wikilink or a
+    /// footnote marker). Matches the boolean of
     /// `is_inside_exclusion_zone(text, byte_offset)` for the same `text`.
     /// Returns `false` for offsets past the source text length (defensive
     /// guard against using a stale cache against a shortened buffer).
@@ -704,12 +670,14 @@ impl ExclusionZones {
             return true;
         }
         Self::in_any(byte_offset, &self.code)
-            || Self::in_any(byte_offset, &self.md_links)
+            || Self::in_any(byte_offset, &self.links)
             || Self::in_any(byte_offset, &self.wikilinks)
+            || Self::in_any(byte_offset, &self.footnote_markers)
     }
 
-    /// True when `byte_offset` falls inside frontmatter, code, or a
-    /// markdown link body — but NOT inside a closed wikilink span. Matches
+    /// True when `byte_offset` falls inside frontmatter, code or HTML, or a
+    /// link or link reference definition, but not inside a closed wikilink
+    /// or a footnote marker. Matches
     /// `is_inside_code_link_or_frontmatter(text, byte_offset)`. Returns
     /// `false` for offsets past the source text length.
     pub fn contains_code_link_or_frontmatter(&self, byte_offset: usize) -> bool {
@@ -719,7 +687,7 @@ impl ExclusionZones {
         if byte_offset < self.frontmatter_end {
             return true;
         }
-        Self::in_any(byte_offset, &self.code) || Self::in_any(byte_offset, &self.md_links)
+        Self::in_any(byte_offset, &self.code) || Self::in_any(byte_offset, &self.links)
     }
 
     fn in_any(byte_offset: usize, ranges: &[(usize, usize)]) -> bool {
@@ -965,6 +933,28 @@ pub(in crate::note) fn split_bom(text: &str) -> (&str, &str) {
 #[cfg(test)]
 mod test {
     use log::debug;
+
+    use super::ExclusionZones;
+
+    #[test]
+    fn zones_cover_what_the_walk_drops() {
+        let at = |text: &str, needle: &str| text.find(needle).unwrap() + 1;
+        let z = |t: &str| ExclusionZones::from_text(t);
+        let t = "[#r][r]\n\n[r]: http://x\n";
+        assert!(z(t).contains(at(t, "#r")));
+        let t = "<https://x.com/#a>";
+        assert!(z(t).contains(at(t, "#a")));
+        let t = "see [^#fn] x";
+        assert!(z(t).contains(at(t, "#fn")));
+        assert!(!z(t).contains_code_link_or_frontmatter(at(t, "#fn")));
+        let t = "[r]: #anchor\n";
+        assert!(z(t).contains_code_link_or_frontmatter(at(t, "#anchor")));
+        // In frontmatter, and in the body after it.
+        let t = "---\na: [r]\n---\n`#c` #p\n";
+        assert!(z(t).contains(at(t, "a:")));
+        assert!(z(t).contains(at(t, "#c")));
+        assert!(!z(t).contains(at(t, "#p")));
+    }
 
     use crate::{
         nfs::VaultPath,
@@ -2236,41 +2226,6 @@ ls -la ./test
     }
 
     #[test]
-    fn code_char_ranges_inline_code() {
-        let md = "hello `#notalabel` and #real";
-        let ranges = super::code_char_ranges(md);
-        assert!(
-            ranges.iter().any(|(s, e)| md[*s..*e].contains("notalabel")),
-            "inline code span must be reported"
-        );
-        assert!(
-            ranges.iter().all(|(s, e)| !md[*s..*e].contains("#real")),
-            "non-code text must not be reported"
-        );
-    }
-
-    #[test]
-    fn code_char_ranges_fenced_block() {
-        let md = "before\n```\n#inside\n```\nafter #outside";
-        let ranges = super::code_char_ranges(md);
-        assert!(
-            ranges.iter().any(|(s, e)| md[*s..*e].contains("#inside")),
-            "fenced block content must be reported"
-        );
-        assert!(
-            ranges.iter().all(|(s, e)| !md[*s..*e].contains("#outside")),
-            "text after fence must not be reported"
-        );
-    }
-
-    #[test]
-    fn code_char_ranges_none_for_plain_text() {
-        let md = "no code here, just #tags";
-        let ranges = super::code_char_ranges(md);
-        assert!(ranges.is_empty(), "plain text yields no code ranges");
-    }
-
-    #[test]
     fn hashtag_in_inline_code_is_not_extracted() {
         let path = crate::nfs::VaultPath::note_path_from("/n.md");
         let (text, links) = super::get_markdown_and_links(&path, "use `#notalabel` and tag #real");
@@ -2368,6 +2323,13 @@ ls -la ./test
         assert_eq!(tag_name_end(&format!("#a{ZWNJ}"), 1), 2);
         assert!(crate::note::is_hashtag_label(&format!("a{ZWNJ}b")));
         assert!(!crate::note::is_hashtag_label(&format!("a{ZWNJ}")));
+    }
+
+    #[test]
+    fn an_escaped_hash_is_not_a_tag() {
+        assert!(names("a\\#x b").is_empty());
+        assert_eq!(names("a\\\\#x b"), ["x"]);
+        assert!(!crate::note::scan::is_tag_at_word_boundary("\\#x", 1, 3));
     }
 
     #[test]
@@ -2635,9 +2597,8 @@ ls -la ./test
         // `[[#wiki_tag]]` — `#` is not a valid vault-path character, so
         // the wikilink doesn't produce a Note link. The display text
         // `#wiki_tag` ends up in `body_stripped`, but the indexer must
-        // not treat it as a hashtag — it originated from a wikilink and
-        // the previous `get_markdown_and_links` pipeline excluded it via
-        // `md_wikilink_char_ranges`.
+        // not treat it as a hashtag: tag placement drops a tag inside a
+        // wikilink (adr/0082).
         let path = crate::nfs::VaultPath::note_path_from("/n.md");
         let body = "see [[#wiki_tag]] for context and a real #real_tag";
         let (_chunks, links) = super::get_chunks_and_links(&path, body);
@@ -2957,8 +2918,11 @@ ls -la ./test
         assert_eq!(md("[a [b] c](u)"), ["[a [b] c](u)"]);
         // A wikilink right before `(` stays a wikilink, not link text.
         assert!(md("in [[Meeting]](notes)").is_empty());
+        // The index reads the whole text as a link to `notes` with the text
+        // `[Meeting]`. The zones follow the index (adr/0082), so the cursor
+        // there is in a link.
         let cursor = "in [[Mee".len();
-        assert!(!super::is_inside_code_link_or_frontmatter(
+        assert!(super::is_inside_code_link_or_frontmatter(
             "in [[Meeting]](notes)",
             cursor
         ));

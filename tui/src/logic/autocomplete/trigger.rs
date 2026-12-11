@@ -102,7 +102,8 @@ pub fn detect_trigger_with(
 /// Lazily answers the two exclusion-zone queries the trigger veto
 /// needs. Consulted ONLY after a wikilink/hashtag opener is found in the
 /// local backward scan, so a keystroke with no trigger candidate never
-/// pays for the full-buffer `ExclusionZones` scan (pulldown + regex).
+/// pays for the full-buffer `ExclusionZones` scan (one pulldown parse with
+/// the core tag placement fold, adr/0082, so the vetoes follow the index).
 /// Implementors decide whether to precompute, recompute, or memoize.
 pub trait ZoneOracle {
     /// Mirror of `ExclusionZones::contains` — the hashtag veto.
@@ -982,6 +983,20 @@ mod tests {
         assert!(ctx(mixed, mixed.len()).is_none());
         let leading = "x #\u{200C}";
         assert!(ctx(leading, leading.len()).is_none());
+    }
+
+    #[test]
+    fn no_hashtag_popup_where_the_walk_drops_tags() {
+        let text = "[#re][r]\n\n[r]: http://x";
+        assert!(ctx(text, "[#re".len()).is_none());
+        let text = "<https://x.com/#au>";
+        assert!(ctx(text, "<https://x.com/#au".len()).is_none());
+    }
+
+    #[test]
+    fn escaped_hash_opens_no_popup() {
+        assert!(ctx("a \\#ta", 6).is_none());
+        assert_eq!(ctx("a \\\\#ta", 7).unwrap().query, "ta");
     }
 
     #[test]
