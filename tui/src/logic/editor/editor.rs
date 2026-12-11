@@ -92,6 +92,11 @@ pub struct Editor {
     /// ([`Editor::press_with_count`]), so a drag after it grows by whole
     /// words or lines. Cleared by every press and every release.
     drag_unit: Option<(ClickUnit, (Pos, Pos))>,
+    /// Where the first press of a click run placed the caret, and the
+    /// content revision then. The later presses of the run select around
+    /// it, not around the pointer: after the first release a table draws
+    /// as source, and the same pixel then lies on other text.
+    run_origin: Option<(NonZeroU64, Pos)>,
     /// Current selection range in logical (row, byte-col) coordinates — what
     /// the renderer paints as the selection.
     selection: Option<((usize, usize), (usize, usize))>,
@@ -175,6 +180,7 @@ impl Editor {
             session,
             drag_origin: None,
             drag_unit: None,
+            run_origin: None,
             selection: None,
             footnote_trail: FootnoteTrail::default(),
             last_insert_session: false,
@@ -1766,7 +1772,10 @@ impl Editor {
     /// single click places the caret, as [`Self::handle_pointer`] and
     /// [`Self::settle_pointer`] do. A double click selects the word under the
     /// pointer, a triple or later click its whole line, and a drag after it
-    /// grows by that unit. Under vim the selection is Visual (`v` for a word,
+    /// grows by that unit. Every press of a run after the first selects
+    /// around the caret the first press placed, so a layout that changed
+    /// between the presses (a table drawn as source) does not move it.
+    /// Under vim the selection is Visual (`v` for a word,
     /// `V` for a line), except in Insert and Replace. A repeated press on the
     /// frontmatter block's top row does nothing, so a double click there
     /// toggles the pin only once.
@@ -1780,6 +1789,7 @@ impl Editor {
         let Some(unit) = ClickUnit::from_count(count) else {
             let handled = self.handle_pointer(pointer, tx, clip);
             self.settle_pointer(true);
+            self.run_origin = Some((self.revision(), self.buf.ta.cursor()));
             return handled;
         };
         if self
@@ -1789,9 +1799,15 @@ impl Editor {
         {
             return Handled::Consumed;
         }
+        let origin = self.run_origin;
         let handled = self.handle_pointer(pointer, tx, clip);
         self.settle_pointer(true);
-        let span = unit_span(&self.buf.ta, unit, self.buf.ta.cursor());
+        self.run_origin = origin;
+        let at = match origin {
+            Some((revision, at)) if revision == self.revision() => at,
+            _ => self.buf.ta.cursor(),
+        };
+        let span = unit_span(&self.buf.ta, unit, at);
         self.drag_unit = Some((unit, span));
         self.select_unit(span.0, span.1, unit == ClickUnit::Line);
         self.sync_highlight();
@@ -1835,6 +1851,11 @@ impl Editor {
         // unit sets it again after this ([`Editor::press_with_count`]).
         if matches!(pointer.kind, PointerKind::Down(_) | PointerKind::Up(_)) {
             self.drag_unit = None;
+        }
+        // Only a press through [`Editor::press_with_count`] starts a click
+        // run, and it sets the origin again after this.
+        if matches!(pointer.kind, PointerKind::Down(_)) {
+            self.run_origin = None;
         }
         // Right-click: with a selection it copies (unchanged behavior);
         // without one it asks the host to open the note's context menu
@@ -4081,9 +4102,22 @@ mod tests {
     fn a_double_press_in_a_grid_selects_a_source_word_and_a_triple_its_row() {
         let mut ed = table_editor();
         assert_eq!(screen_text(&ed, 4), "│ Ana  │ ›", "the grid is drawn");
+        // The real gesture: each release ends the reveal hold, and the
+        // frame between presses draws the table as source, whose wide rows
+        // wrap. The later presses still act on the word the first one hit.
+        let release = |ed: &mut Editor| {
+            ed.handle_pointer(
+                &pointer(PointerKind::Up(Button::Left), 3, 4),
+                &tx(),
+                &mut clip(),
+            );
+            lay_out(ed, 10, 10);
+        };
         press_n(&mut ed, 3, 4, 1);
+        release(&mut ed);
         press_n(&mut ed, 3, 4, 2);
         assert_eq!(ed.buffer().selection_text().as_deref(), Some("Ana"));
+        release(&mut ed);
         press_n(&mut ed, 3, 4, 3);
         assert_eq!(
             ed.buffer().selection_text().as_deref(),
