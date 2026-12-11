@@ -1,7 +1,10 @@
 //! The **update flow**'s rules, shared by both frontends: what a frontend may
 //! offer for a newer release (install it in place, point at the package
-//! manager, or point at the releases page), the flow's state machine, the
-//! words it reports in, and the seam to the release backend.
+//! manager, point at the releases page, or point at the desktop app that
+//! updates this terminal app), the flow's state machine, the
+//! words it reports in, and the seam to the release backend. The offer reads
+//! the status's install route ([`crate::update::InstallRoute`]): [`offer`]
+//! only names what the route allows.
 //!
 //! The release machinery itself is [`crate::update`] (the GitHub query, the
 //! throttle and its `update_state.toml`, the dismissal, the in-place binary
@@ -15,7 +18,9 @@
 //! manual check bypasses the throttle and always reports (asked for while a
 //! throttled check runs, a forced one follows it and is the report).
 
-use crate::update::{self, InstallChannel, UpdateStatus};
+use std::path::{Path, PathBuf};
+
+use crate::update::{self, InstallChannel, InstallRoute, UpdateStatus};
 
 /// The product's name in the flow's messages.
 pub const PRODUCT: &str = "Kimün";
@@ -29,29 +34,12 @@ pub enum Frontend {
     Desktop,
 }
 
-/// Whether a release ships the desktop app's binary. `build.yml` uploads
-/// `kimun-gui-<version>-<platform>` beside the terminal app's, and
-/// [`crate::update::apply`] takes the asset of the app that is running
-/// ([`update::Product`]): the desktop app only ever replaces itself with its
-/// own. A kill switch: set `false` to make the desktop app offer the releases
-/// page instead of installing (a release train without desktop assets).
-pub const DESKTOP_BINARY_PUBLISHED: bool = true;
-
 impl Frontend {
     /// The product whose release asset this frontend replaces itself with.
     pub fn product(self) -> update::Product {
         match self {
             Self::Terminal => update::Product::Terminal,
             Self::Desktop => update::Product::Desktop,
-        }
-    }
-
-    /// Whether the release publishes this frontend's binary, so that it can
-    /// replace itself.
-    pub fn binary_published(self) -> bool {
-        match self {
-            Self::Terminal => true,
-            Self::Desktop => DESKTOP_BINARY_PUBLISHED,
         }
     }
 }
@@ -65,27 +53,32 @@ pub enum UpdateOffer {
     /// was installed): the user updates with it. `command` is the upgrade
     /// command when one is known.
     PackageManager { command: Option<&'static str> },
-    /// Self-update is allowed but this frontend's binary is not published:
-    /// the user downloads it from the releases page.
+    /// Nothing can update this install in place: the user downloads the
+    /// release from the releases page.
     Download,
+    /// The terminal app comes with the desktop app, which updates it
+    /// (design/adr/0080): the user updates the desktop app
+    /// ([`WITH_DESKTOP_APP_TEXT`]).
+    WithDesktopApp,
 }
 
-/// What can be offered on `channel` for a frontend whose binary is
-/// `binary_published` ([`Frontend::binary_published`]). The channel rules
-/// are [`InstallChannel`]'s: anything not self-update eligible is the
-/// package manager's.
-pub fn offer(channel: InstallChannel, binary_published: bool) -> UpdateOffer {
-    if channel == InstallChannel::Bundle {
-        // Not a package manager's: a whole new download replaces the bundle.
-        UpdateOffer::Download
-    } else if !channel.self_update_eligible() {
-        UpdateOffer::PackageManager {
-            command: channel.upgrade_hint(),
+/// What the terminal app on the `desktop` channel says instead of installing.
+pub const WITH_DESKTOP_APP_TEXT: &str =
+    "This terminal app comes with the desktop app. Update the desktop app to update it.";
+
+/// What can be offered on `route`: the route ([`InstallRoute`]) decides.
+/// A binary, a desktop package or a bundle installs. The others say who
+/// updates the app.
+pub fn offer(route: &InstallRoute) -> UpdateOffer {
+    match route {
+        InstallRoute::ReplaceBinary
+        | InstallRoute::Package { .. }
+        | InstallRoute::Bundle { .. } => UpdateOffer::Install,
+        InstallRoute::PackageManager { command } => {
+            UpdateOffer::PackageManager { command: *command }
         }
-    } else if binary_published {
-        UpdateOffer::Install
-    } else {
-        UpdateOffer::Download
+        InstallRoute::WithDesktopApp => UpdateOffer::WithDesktopApp,
+        InstallRoute::Download => UpdateOffer::Download,
     }
 }
 
@@ -137,7 +130,12 @@ pub const TERMINAL_APP_CHECKING_TEXT: &str = "Terminal app: checking…";
 pub fn terminal_app_text(app: &TerminalApp, desktop: &str) -> String {
     match app {
         TerminalApp::NotInstalled => "Terminal app: not installed".to_string(),
-        TerminalApp::Installed { version } => match terminal_app_mismatch(app, desktop) {
+        TerminalApp::Installed {
+            version,
+            channel: InstallChannel::Desktop,
+            ..
+        } => owned_text(version),
+        TerminalApp::Installed { version, .. } => match terminal_app_mismatch(app, desktop) {
             Some(m) if m.terminal_is_older => format!(
                 "Terminal app: {version} (this app is {desktop}). Run `kimun update` to update it."
             ),
@@ -150,6 +148,175 @@ pub fn terminal_app_text(app: &TerminalApp, desktop: &str) -> String {
             format!("Terminal app: found at {path}, version unknown")
         }
     }
+}
+
+/// The row's text for the terminal app that comes with the desktop app.
+pub fn owned_text(version: &str) -> String {
+    format!("Terminal app: comes with the desktop app, version {version}")
+}
+
+/// How the desktop app itself is installed, as far as the terminal app row
+/// needs to know (design/adr/0080).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopInstall {
+    /// The desktop app's own update also refreshes a terminal app: its route
+    /// is the package or the bundle ([`InstallRoute::owns_terminal_app`]).
+    pub can_update: bool,
+    /// The directory of the desktop app's own executable (Linux, Windows).
+    pub exe_dir: Option<PathBuf>,
+    /// The host's rules (Windows takes over only in `exe_dir`).
+    pub host: kimun_core::system::Host,
+}
+
+impl DesktopInstall {
+    /// The desktop app at `exe` on `route`: `can_update` is the route's
+    /// [`InstallRoute::owns_terminal_app`], so the row offers an owned
+    /// terminal app only where the desktop app's update refreshes it.
+    /// `exe_dir` is the resolved folder of `exe`.
+    pub fn new(route: &InstallRoute, exe: &Path) -> DesktopInstall {
+        let exe_dir = kimun_core::SystemPath::canonical(exe)
+            .ok()
+            .and_then(|exe| exe.parent())
+            .map(kimun_core::SystemPath::into_path_buf);
+        DesktopInstall {
+            can_update: route.owns_terminal_app(),
+            exe_dir,
+            host: kimun_core::system::HOST,
+        }
+    }
+
+    /// The running desktop app, with the install marker in `config_dir`.
+    /// When its executable cannot be worked out, it owns nothing.
+    ///
+    /// Blocking: it resolves paths and may probe a folder.
+    pub fn running(config_dir: &Path) -> DesktopInstall {
+        match std::env::current_exe() {
+            Ok(exe) => DesktopInstall::new(
+                &update::running_route(update::Product::Desktop, config_dir),
+                &exe,
+            ),
+            Err(_) => DesktopInstall {
+                can_update: false,
+                exe_dir: None,
+                host: kimun_core::system::HOST,
+            },
+        }
+    }
+}
+
+/// What the terminal app row offers ([`terminal_app_action`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TerminalAppAction {
+    /// The row only reports.
+    Nothing,
+    /// No terminal app: install the one that comes with the desktop app.
+    Install,
+    /// Replace the terminal app at `path` with the one that comes with the
+    /// desktop app, after the user confirms.
+    Takeover { path: PathBuf },
+    /// The terminal app already comes with the desktop app.
+    Owned,
+}
+
+/// What the row offers for `app`, when the desktop app is installed as
+/// `desktop` at version `desktop_version` (the spec's "When the desktop app
+/// offers to install or take over"). A desktop app that cannot update itself
+/// never owns a terminal app. Only a `script` or `direct` terminal app at the
+/// same or an older plain `X.Y.Z` version is taken over, and on Windows only
+/// in the desktop app's own folder. Brew, cargo and anything unknown are
+/// never touched.
+///
+/// Blocking on Windows: the folder check resolves both folders on the
+/// filesystem. A frontend calls it on the blocking pool.
+pub fn terminal_app_action(
+    app: &TerminalApp,
+    desktop: &DesktopInstall,
+    desktop_version: &str,
+) -> TerminalAppAction {
+    if !desktop.can_update {
+        return TerminalAppAction::Nothing;
+    }
+    let (version, path, channel) = match app {
+        TerminalApp::NotInstalled => return TerminalAppAction::Install,
+        TerminalApp::VersionUnknown { .. } => return TerminalAppAction::Nothing,
+        TerminalApp::Installed {
+            version,
+            path,
+            channel,
+        } => (version, path, *channel),
+    };
+    // The terminal app's own route says whether the desktop app may touch
+    // it: one that comes with a desktop app is owned, one that replaces its
+    // own binary can be taken over, and any other is left alone.
+    match update::terminal_route(channel) {
+        InstallRoute::WithDesktopApp => return TerminalAppAction::Owned,
+        InstallRoute::ReplaceBinary => {}
+        InstallRoute::PackageManager { .. }
+        | InstallRoute::Download
+        | InstallRoute::Package { .. }
+        | InstallRoute::Bundle { .. } => return TerminalAppAction::Nothing,
+    }
+    let same_or_older = update::parse_version(version)
+        .zip(update::parse_version(desktop_version))
+        .is_some_and(|(terminal, ours)| terminal <= ours);
+    if !same_or_older {
+        return TerminalAppAction::Nothing;
+    }
+    let in_place = match desktop.host {
+        kimun_core::system::Host::Unix => true,
+        kimun_core::system::Host::Windows => desktop
+            .exe_dir
+            .as_deref()
+            .zip(path.parent())
+            .is_some_and(|(exe_dir, found)| kimun_core::system::same_place(exe_dir, found)),
+    };
+    if in_place {
+        TerminalAppAction::Takeover { path: path.clone() }
+    } else {
+        TerminalAppAction::Nothing
+    }
+}
+
+/// The row's button with no terminal app.
+pub const INSTALL_TERMINAL_APP_LABEL: &str = "Install terminal app";
+/// The row's button for a terminal app the desktop app can take over.
+pub const TAKE_OVER_LABEL: &str = "Update with the desktop app…";
+/// The launch warning's first button when a takeover is possible.
+pub const MISMATCH_TAKE_OVER_LABEL: &str = "Update the terminal app…";
+/// What the row says while the install or the takeover runs.
+pub const TERMINAL_APP_INSTALLING_TEXT: &str = "Terminal app: installing…";
+/// Why the install or the takeover does not start while the desktop app's
+/// own update installs or waits for a restart: the running desktop app is
+/// then not the version on disk, so the terminal app it would install is
+/// the wrong one.
+pub const TERMINAL_APP_WAITS_FOR_UPDATE_TEXT: &str =
+    "Restart Kimün to finish the update first, then install the terminal app.";
+
+/// The takeover dialog's title.
+pub fn takeover_title() -> &'static str {
+    "Update the terminal app with the desktop app?"
+}
+
+/// The takeover dialog's text: what replaces which file, and what changes.
+pub fn takeover_text(path: &Path, version: &str) -> String {
+    format!(
+        "The terminal app that comes with the desktop app, version {version}, replaces {}. \
+         After that, `kimun update` tells you to update the desktop app.",
+        path.display()
+    )
+}
+
+/// The install or the takeover worked.
+pub fn owned_installed_text(version: &str, path: &Path) -> String {
+    format!(
+        "The terminal app at {} is now version {version} and updates with the desktop app.",
+        path.display()
+    )
+}
+
+/// The install or the takeover failed.
+pub fn owned_failed_text(reason: &str) -> String {
+    format!("Cannot install the terminal app: {reason}")
 }
 
 // ---- The terminal app mismatch ---------------------------------------------
@@ -165,6 +332,9 @@ pub struct TerminalAppMismatch {
     pub pair: VersionPair,
     /// Whether the terminal app is the older of the two.
     pub terminal_is_older: bool,
+    /// Whether the terminal app comes with the desktop app (the `desktop`
+    /// channel): then only a desktop app update changes it.
+    pub owned: bool,
 }
 
 /// The mismatch between `app` and the desktop app's version `desktop`, if
@@ -173,7 +343,10 @@ pub struct TerminalAppMismatch {
 /// pre-release is no mismatch, so a correct install never warns. Any
 /// difference counts, the patch number included.
 pub fn terminal_app_mismatch(app: &TerminalApp, desktop: &str) -> Option<TerminalAppMismatch> {
-    let TerminalApp::Installed { version } = app else {
+    let TerminalApp::Installed {
+        version, channel, ..
+    } = app
+    else {
         return None;
     };
     let terminal = update::parse_version(version)?;
@@ -184,6 +357,7 @@ pub fn terminal_app_mismatch(app: &TerminalApp, desktop: &str) -> Option<Termina
             terminal: version.clone(),
         },
         terminal_is_older: terminal < ours,
+        owned: *channel == InstallChannel::Desktop,
     })
 }
 
@@ -195,10 +369,15 @@ impl TerminalAppMismatch {
     }
 }
 
-/// The launch warning: the cause, then the fix for the direction.
+/// The launch warning: the cause, then the fix. A terminal app that comes
+/// with the desktop app changes only with a desktop app update, whatever the
+/// direction (`kimun update` says so too). Any other terminal app: the fix
+/// for the direction.
 pub fn mismatch_text(m: &TerminalAppMismatch) -> String {
     let VersionPair { desktop, terminal } = &m.pair;
-    let fix = if m.terminal_is_older {
+    let fix = if m.owned {
+        "The terminal app comes with this app: check for updates in Preferences > Display."
+    } else if m.terminal_is_older {
         "Run `kimun update` in a terminal."
     } else {
         "Check for updates in Preferences > Display."
@@ -521,20 +700,23 @@ pub trait UpdateBackend: Send + Sync {
     /// Check for a newer release; `force` bypasses the throttle
     /// ([`crate::update::check`]). `Ok(None)`: throttled with nothing known.
     fn check(&self, force: bool) -> Result<Option<UpdateStatus>, String>;
-    /// Download and install the newest release in place of the running
-    /// binary: the version installed.
+    /// Download and install release `status.latest`, the version the user
+    /// saw, in place of the running binary: the version installed. A newer
+    /// release that came out since the check does not change it.
     fn install(&self, status: &UpdateStatus) -> Result<String, String>;
     /// Persist that `version` was skipped.
     fn dismiss(&self, version: &str) -> Result<(), String>;
     /// The human releases page.
     fn releases_url(&self) -> String;
-    /// Whether this frontend's binary is published ([`Frontend`]).
-    fn binary_published(&self) -> bool;
-    /// What to offer for `status`.
+    /// What to offer for `status`: its route decides.
     fn offer(&self, status: &UpdateStatus) -> UpdateOffer {
-        offer(status.channel, self.binary_published())
+        offer(&status.route)
     }
 }
+
+/// What a backend says when asked to install on a route that it does not
+/// install (only [`InstallRoute::ReplaceBinary`] installs in the shared one).
+pub const REFUSED_INSTALL_TEXT: &str = "this install can't update itself";
 
 /// The real backend: [`crate::update`] (GitHub, `update_state.toml` in
 /// kimün's config directory).
@@ -550,13 +732,16 @@ impl SystemUpdates {
 }
 
 /// An install error, in words. A release without the desktop app's asset
-/// (cut before desktop builds were published) is not the user's problem to
-/// decode: say what it is.
-fn install_error(frontend: Frontend, error: &update::UpdateError) -> String {
+/// (cut before desktop builds were published, or no build for this system)
+/// is not the user's problem to decode: say what it is. The desktop package
+/// download fetches the checksum first, so there a missing package is a
+/// missing checksum.
+pub fn install_error(frontend: Frontend, error: &update::UpdateError) -> String {
     match (frontend, error) {
-        (Frontend::Desktop, update::UpdateError::MissingAsset(name))
-            if name.starts_with("kimun-gui-") =>
-        {
+        (
+            Frontend::Desktop,
+            update::UpdateError::MissingAsset(name) | update::UpdateError::NoChecksum(name),
+        ) if name.starts_with("kimun-gui-") => {
             format!(
                 "this release has no desktop build for this system ({name}); see the releases page"
             )
@@ -571,19 +756,20 @@ fn config_dir() -> Result<std::path::PathBuf, String> {
 
 impl UpdateBackend for SystemUpdates {
     fn check(&self, force: bool) -> Result<Option<UpdateStatus>, String> {
-        update::check(&config_dir()?, force).map_err(|e| e.to_string())
+        update::check(&config_dir()?, self.frontend.product(), force).map_err(|e| e.to_string())
     }
 
     fn install(&self, status: &UpdateStatus) -> Result<String, String> {
-        // Never swap in a binary that is not this frontend's (see
-        // `DESKTOP_BINARY_PUBLISHED`), whatever a caller decided.
-        if offer(status.channel, self.binary_published()) != UpdateOffer::Install {
-            return Err("this install can't update itself".to_string());
+        // Only a binary replacement installs here: the package and the bundle
+        // are the desktop app's own installers, and no other route installs.
+        if status.route != InstallRoute::ReplaceBinary {
+            return Err(REFUSED_INSTALL_TEXT.to_string());
         }
-        let latest = update::fetch_latest().map_err(|e| e.to_string())?;
-        update::apply(&latest, self.frontend.product())
+        // The version the user saw: a release that came out since the check
+        // does not change the install.
+        update::apply(&status.latest, self.frontend.product())
             .map_err(|e| install_error(self.frontend, &e))?;
-        Ok(latest.version)
+        Ok(status.latest.clone())
     }
 
     fn dismiss(&self, version: &str) -> Result<(), String> {
@@ -592,10 +778,6 @@ impl UpdateBackend for SystemUpdates {
 
     fn releases_url(&self) -> String {
         update::releases_url().to_string()
-    }
-
-    fn binary_published(&self) -> bool {
-        self.frontend.binary_published()
     }
 }
 
@@ -622,8 +804,7 @@ mod scripted {
         /// The newest release (`None`: nothing newer than the running version),
         /// or the check's error.
         latest: Result<Option<String>, String>,
-        channel: InstallChannel,
-        published: bool,
+        route: InstallRoute,
         install: Result<(), String>,
         install_delay: Duration,
         dismissed: Option<String>,
@@ -651,8 +832,7 @@ mod scripted {
             Self {
                 script: Mutex::new(Script {
                     latest: Ok(None),
-                    channel: InstallChannel::Direct,
-                    published: true,
+                    route: InstallRoute::ReplaceBinary,
                     install: Ok(()),
                     install_delay: Duration::ZERO,
                     dismissed: None,
@@ -706,8 +886,12 @@ mod scripted {
                 "fail" => {
                     this.edit(|s| s.install = Err("checksum mismatch (simulated)".to_string()))
                 }
-                "managed" => this.edit(|s| s.channel = InstallChannel::Brew),
-                "download" => this.edit(|s| s.published = false),
+                "managed" => this.edit(|s| {
+                    s.route = InstallRoute::PackageManager {
+                        command: Some("brew upgrade kimun"),
+                    }
+                }),
+                "download" => this.edit(|s| s.route = InstallRoute::Download),
                 _ => return None,
             }
             Some(this)
@@ -721,15 +905,9 @@ mod scripted {
             f(&self.script.lock().unwrap_or_else(|e| e.into_inner()))
         }
 
-        /// The install channel the statuses report.
-        pub fn channel(self, channel: InstallChannel) -> Self {
-            self.edit(|s| s.channel = channel);
-            self
-        }
-
-        /// Whether this frontend's binary is published.
-        pub fn published(self, published: bool) -> Self {
-            self.edit(|s| s.published = published);
+        /// The install route the statuses report.
+        pub fn route(self, route: InstallRoute) -> Self {
+            self.edit(|s| s.route = route);
             self
         }
 
@@ -807,13 +985,13 @@ mod scripted {
                         dismissed: s.dismissed.as_deref() == Some(latest.as_str()),
                         current,
                         latest,
-                        channel: s.channel,
+                        route: s.route.clone(),
                         update_available: true,
                     },
                     None => UpdateStatus {
                         latest: current.clone(),
                         current,
-                        channel: s.channel,
+                        route: s.route.clone(),
                         update_available: false,
                         dismissed: false,
                     },
@@ -822,6 +1000,11 @@ mod scripted {
         }
 
         fn install(&self, status: &UpdateStatus) -> Result<String, String> {
+            // The same contract as the real backend: only a binary
+            // replacement installs here.
+            if status.route != InstallRoute::ReplaceBinary {
+                return Err(REFUSED_INSTALL_TEXT.to_string());
+            }
             let (delay, result) = self.read(|s| (s.install_delay, s.install.clone()));
             self.edit(|s| s.installs += 1);
             std::thread::sleep(delay);
@@ -836,10 +1019,6 @@ mod scripted {
         fn releases_url(&self) -> String {
             SCRIPTED_RELEASES_URL.to_string()
         }
-
-        fn binary_published(&self) -> bool {
-            self.read(|s| s.published)
-        }
     }
 }
 #[cfg(any(test, feature = "scripted-updates"))]
@@ -848,16 +1027,24 @@ pub use scripted::*;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::update::InstallRoute;
     use crate::update::UpdateState;
+    use std::path::PathBuf;
     use std::time::Duration;
 
-    fn status(latest: &str, channel: InstallChannel, dismissed: bool) -> UpdateStatus {
+    fn status(latest: &str, route: InstallRoute, dismissed: bool) -> UpdateStatus {
         UpdateStatus {
             current: "0.1.0".into(),
             latest: latest.into(),
-            channel,
+            route,
             update_available: true,
             dismissed,
+        }
+    }
+
+    fn brew() -> InstallRoute {
+        InstallRoute::PackageManager {
+            command: Some("brew upgrade kimun"),
         }
     }
 
@@ -865,43 +1052,69 @@ mod tests {
         UpdateStatus {
             current: "0.1.0".into(),
             latest: "0.1.0".into(),
-            channel: InstallChannel::Direct,
+            route: InstallRoute::ReplaceBinary,
             update_available: false,
             dismissed: false,
         }
     }
 
     #[test]
-    fn the_offer_follows_the_channel_and_the_published_binary() {
-        use InstallChannel as C;
-        assert_eq!(offer(C::Script, true), UpdateOffer::Install);
-        assert_eq!(offer(C::Direct, true), UpdateOffer::Install);
-        assert_eq!(offer(C::Direct, false), UpdateOffer::Download);
+    fn the_offer_follows_the_route() {
+        use InstallRoute as R;
+        assert_eq!(offer(&R::ReplaceBinary), UpdateOffer::Install);
         assert_eq!(
-            offer(C::Brew, true),
+            offer(&R::Package {
+                exe: PathBuf::from("/x/kimun-gui")
+            }),
+            UpdateOffer::Install
+        );
+        assert_eq!(
+            offer(&R::Bundle {
+                app: PathBuf::from("/A/Kimun.app")
+            }),
+            UpdateOffer::Install
+        );
+        assert_eq!(
+            offer(&R::PackageManager {
+                command: Some("brew upgrade kimun")
+            }),
             UpdateOffer::PackageManager {
                 command: Some("brew upgrade kimun")
             }
         );
-        assert_eq!(
-            offer(C::Cargo, true),
-            UpdateOffer::PackageManager {
-                command: Some("cargo install kimun-notes")
-            }
-        );
-        assert_eq!(
-            offer(C::Unknown, true),
-            UpdateOffer::PackageManager { command: None }
-        );
-        // A macOS bundle is replaced whole: the releases page, whatever ships.
-        assert_eq!(offer(C::Bundle, true), UpdateOffer::Download);
-        assert_eq!(offer(C::Bundle, false), UpdateOffer::Download);
-        // Both apps' binaries ship.
-        assert!(Frontend::Terminal.binary_published());
-        assert_eq!(
-            Frontend::Desktop.binary_published(),
-            DESKTOP_BINARY_PUBLISHED
-        );
+        assert_eq!(offer(&R::WithDesktopApp), UpdateOffer::WithDesktopApp);
+        assert_eq!(offer(&R::Download), UpdateOffer::Download);
+    }
+
+    /// The real backend replaces only a binary. The package and the bundle
+    /// are the desktop app's own installers (`gui/src/bundle/backend.rs`), and
+    /// every other route installs nothing. Each refusal comes before any
+    /// network call.
+    #[test]
+    fn the_system_backend_installs_only_a_binary_replacement() {
+        use InstallRoute as R;
+        let real = SystemUpdates::new(Frontend::Desktop);
+        for route in [
+            R::Package {
+                exe: PathBuf::from("/x/kimun-gui"),
+            },
+            R::Bundle {
+                app: PathBuf::from("/A/Kimun.app"),
+            },
+            R::PackageManager {
+                command: Some("brew upgrade kimun"),
+            },
+            R::PackageManager { command: None },
+            R::WithDesktopApp,
+            R::Download,
+        ] {
+            let s = status("999.0.0", route.clone(), false);
+            assert_eq!(
+                real.install(&s),
+                Err(REFUSED_INSTALL_TEXT.to_string()),
+                "{route:?}"
+            );
+        }
     }
 
     #[test]
@@ -909,7 +1122,7 @@ mod tests {
         let mut m = UpdateMachine::new();
         assert_eq!(m.begin_check(false), CheckStart::Run { force: false });
         assert!(m.is_checking());
-        let s = status("0.2.0", InstallChannel::Direct, false);
+        let s = status("0.2.0", InstallRoute::ReplaceBinary, false);
         assert!(matches!(
             m.check_landed(Ok(Some(s.clone()))),
             CheckReport::Available(found) if found.latest == "0.2.0"
@@ -920,7 +1133,7 @@ mod tests {
         assert!(matches!(m.check_landed(Ok(Some(s))), CheckReport::Silent));
         // A manual check says it anyway.
         assert_eq!(m.begin_check(true), CheckStart::Run { force: true });
-        let s = status("0.2.0", InstallChannel::Direct, false);
+        let s = status("0.2.0", InstallRoute::ReplaceBinary, false);
         assert!(matches!(
             m.check_landed(Ok(Some(s))),
             CheckReport::Available(_)
@@ -944,7 +1157,7 @@ mod tests {
         m.begin_check(false);
         assert!(matches!(m.check_landed(Ok(None)), CheckReport::Silent));
         m.begin_check(false);
-        let skipped = status("0.2.0", InstallChannel::Direct, true);
+        let skipped = status("0.2.0", InstallRoute::ReplaceBinary, true);
         assert!(matches!(
             m.check_landed(Ok(Some(skipped))),
             CheckReport::Silent
@@ -967,7 +1180,7 @@ mod tests {
         ));
         // Even a skipped version: the user asked.
         m.begin_check(true);
-        let skipped = status("0.2.0", InstallChannel::Direct, true);
+        let skipped = status("0.2.0", InstallRoute::ReplaceBinary, true);
         assert!(matches!(
             m.check_landed(Ok(Some(skipped))),
             CheckReport::Available(_)
@@ -1007,7 +1220,7 @@ mod tests {
         assert!(matches!(m.check_landed(Ok(None)), CheckReport::RunForced));
         assert!(m.is_checking(), "the forced check runs now");
         assert!(matches!(
-            m.check_landed(Ok(Some(status("0.2.0", InstallChannel::Direct, false)))),
+            m.check_landed(Ok(Some(status("0.2.0", InstallRoute::ReplaceBinary, false)))),
             CheckReport::Available(found) if found.latest == "0.2.0"
         ));
         assert!(!m.is_checking());
@@ -1059,7 +1272,11 @@ mod tests {
     fn nothing_acts_while_a_check_runs() {
         let mut m = UpdateMachine::new();
         m.begin_check(true);
-        m.check_landed(Ok(Some(status("0.2.0", InstallChannel::Direct, false))));
+        m.check_landed(Ok(Some(status(
+            "0.2.0",
+            InstallRoute::ReplaceBinary,
+            false,
+        ))));
         m.begin_check(true);
         assert!(m.is_checking());
         assert!(m.shown().is_some(), "still shown");
@@ -1078,7 +1295,11 @@ mod tests {
     fn later_on_a_failure_cleans_up_while_a_check_runs() {
         let mut m = UpdateMachine::new();
         m.begin_check(true);
-        m.check_landed(Ok(Some(status("0.2.0", InstallChannel::Direct, false))));
+        m.check_landed(Ok(Some(status(
+            "0.2.0",
+            InstallRoute::ReplaceBinary,
+            false,
+        ))));
         m.begin_install(&UpdateOffer::Install);
         m.install_landed(Err("checksum mismatch".into()));
         m.begin_check(true);
@@ -1094,7 +1315,11 @@ mod tests {
     fn a_failed_check_keeps_what_was_known() {
         let mut m = UpdateMachine::new();
         m.begin_check(false);
-        m.check_landed(Ok(Some(status("0.2.0", InstallChannel::Direct, false))));
+        m.check_landed(Ok(Some(status(
+            "0.2.0",
+            InstallRoute::ReplaceBinary,
+            false,
+        ))));
         m.begin_check(true);
         m.check_landed(Err("offline".into()));
         assert_eq!(m.known().map(|s| s.latest.as_str()), Some("0.2.0"));
@@ -1104,7 +1329,11 @@ mod tests {
     fn a_running_check_keeps_showing_what_was_known() {
         let mut m = UpdateMachine::new();
         m.begin_check(false);
-        m.check_landed(Ok(Some(status("0.2.0", InstallChannel::Direct, false))));
+        m.check_landed(Ok(Some(status(
+            "0.2.0",
+            InstallRoute::ReplaceBinary,
+            false,
+        ))));
         m.begin_check(true);
         assert!(m.is_checking());
         assert!(matches!(m.shown_phase(), UpdatePhase::Available(_)));
@@ -1118,9 +1347,9 @@ mod tests {
         let mut m = UpdateMachine::new();
         assert!(m.begin_install(&UpdateOffer::Install).is_none());
         m.begin_check(false);
-        m.check_landed(Ok(Some(status("0.2.0", InstallChannel::Brew, false))));
+        m.check_landed(Ok(Some(status("0.2.0", brew(), false))));
         // A managed install has nothing to install.
-        let managed = offer(InstallChannel::Brew, true);
+        let managed = offer(&brew());
         assert!(m.begin_install(&managed).is_none());
         assert!(m.begin_install(&UpdateOffer::Download).is_none());
         let s = m.begin_install(&UpdateOffer::Install).expect("installs");
@@ -1144,7 +1373,11 @@ mod tests {
     fn a_refused_install_is_a_failure_and_later_offers_it_again() {
         let mut m = UpdateMachine::new();
         m.begin_check(true);
-        m.check_landed(Ok(Some(status("0.2.0", InstallChannel::Direct, false))));
+        m.check_landed(Ok(Some(status(
+            "0.2.0",
+            InstallRoute::ReplaceBinary,
+            false,
+        ))));
         m.install_refused("the note could not be saved".into());
         assert!(matches!(m.phase(), UpdatePhase::Failed { .. }));
         m.later();
@@ -1156,7 +1389,11 @@ mod tests {
         let mut m = UpdateMachine::new();
         assert_eq!(m.dismiss(), None);
         m.begin_check(true);
-        m.check_landed(Ok(Some(status("0.2.0", InstallChannel::Direct, false))));
+        m.check_landed(Ok(Some(status(
+            "0.2.0",
+            InstallRoute::ReplaceBinary,
+            false,
+        ))));
         assert_eq!(m.dismiss().as_deref(), Some("0.2.0"));
         assert!(matches!(m.phase(), UpdatePhase::Skipped(v) if v == "0.2.0"));
     }
@@ -1173,7 +1410,7 @@ mod tests {
             dismissed_version: Some("999.0.0".into()),
         };
         state.save(dir.path()).unwrap();
-        let status = update::check(dir.path(), false)
+        let status = update::check(dir.path(), update::Product::Terminal, false)
             .expect("no network needed")
             .expect("the cached version");
         assert_eq!(status.latest, "999.0.0");
@@ -1187,7 +1424,11 @@ mod tests {
         }
         .save(empty.path())
         .unwrap();
-        assert!(update::check(empty.path(), false).unwrap().is_none());
+        assert!(
+            update::check(empty.path(), update::Product::Terminal, false)
+                .unwrap()
+                .is_none()
+        );
     }
 
     #[test]
@@ -1240,7 +1481,7 @@ mod tests {
     #[test]
     fn a_bundled_desktop_app_never_installs_in_place() {
         let real = SystemUpdates::new(Frontend::Desktop);
-        let s = status("999.0.0", InstallChannel::Bundle, false);
+        let s = status("999.0.0", InstallRoute::Download, false);
         assert_eq!(real.offer(&s), UpdateOffer::Download);
         assert!(real.install(&s).is_err());
     }
@@ -1250,7 +1491,7 @@ mod tests {
     fn a_managed_install_never_installs_in_place() {
         for frontend in [Frontend::Terminal, Frontend::Desktop] {
             let real = SystemUpdates::new(frontend);
-            let s = status("999.0.0", InstallChannel::Brew, false);
+            let s = status("999.0.0", brew(), false);
             assert!(matches!(real.offer(&s), UpdateOffer::PackageManager { .. }));
             assert!(real.install(&s).is_err());
         }
@@ -1271,6 +1512,17 @@ mod tests {
     }
 
     #[test]
+    fn a_release_without_a_desktop_package_says_so() {
+        // The package download fetches the checksum first, so a missing
+        // package shows up as a missing checksum.
+        let missing = update::UpdateError::NoChecksum("kimun-gui-9.9.9-linux-arm64.tar.gz".into());
+        let said = install_error(Frontend::Desktop, &missing);
+        assert!(said.contains("no desktop build"), "{said}");
+        let other = update::UpdateError::NoChecksum("kimun-9.9.9-linux-arm64".into());
+        assert_eq!(install_error(Frontend::Desktop, &other), other.to_string());
+    }
+
+    #[test]
     fn each_frontend_updates_to_its_own_product() {
         assert_eq!(Frontend::Terminal.product(), update::Product::Terminal);
         assert_eq!(Frontend::Desktop.product(), update::Product::Desktop);
@@ -1279,9 +1531,191 @@ mod tests {
     // ---- The terminal app row ----------------------------------------------
 
     fn installed(version: &str) -> TerminalApp {
+        installed_as(version, InstallChannel::Script, "/home/me/.local/bin/kimun")
+    }
+
+    fn installed_as(version: &str, channel: InstallChannel, path: &str) -> TerminalApp {
         TerminalApp::Installed {
             version: version.into(),
+            path: path.into(),
+            channel,
         }
+    }
+
+    #[test]
+    fn an_owned_terminal_app_says_it_comes_with_the_desktop_app() {
+        let app = installed_as(
+            "0.25.3",
+            InstallChannel::Desktop,
+            "/home/me/.local/bin/kimun",
+        );
+        assert_eq!(
+            terminal_app_text(&app, "0.25.3"),
+            "Terminal app: comes with the desktop app, version 0.25.3"
+        );
+    }
+
+    // ---- What the row offers (`terminal_app_action`) ---------------------------
+
+    const DESKTOP: &str = "0.25.3";
+
+    fn unix_desktop(can_update: bool) -> DesktopInstall {
+        DesktopInstall {
+            can_update,
+            exe_dir: Some("/home/me/.local/bin".into()),
+            host: kimun_core::system::Host::Unix,
+        }
+    }
+
+    fn windows_desktop() -> DesktopInstall {
+        DesktopInstall {
+            can_update: true,
+            exe_dir: Some(PathBuf::from("/programs/kimun")),
+            host: kimun_core::system::Host::Windows,
+        }
+    }
+
+    fn takeover(path: &str) -> TerminalAppAction {
+        TerminalAppAction::Takeover { path: path.into() }
+    }
+
+    #[test]
+    fn a_desktop_app_that_cannot_update_itself_offers_nothing() {
+        let apps = [
+            TerminalApp::NotInstalled,
+            installed(DESKTOP),
+            installed_as(DESKTOP, InstallChannel::Desktop, "/x/kimun"),
+            TerminalApp::VersionUnknown {
+                path: "/x/kimun".into(),
+            },
+        ];
+        for app in apps {
+            assert_eq!(
+                terminal_app_action(&app, &unix_desktop(false), DESKTOP),
+                TerminalAppAction::Nothing,
+                "{app:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_missing_terminal_app_can_be_installed() {
+        assert_eq!(
+            terminal_app_action(&TerminalApp::NotInstalled, &unix_desktop(true), DESKTOP),
+            TerminalAppAction::Install
+        );
+    }
+
+    #[test]
+    fn a_terminal_app_on_the_desktop_channel_is_owned() {
+        for version in [DESKTOP, "0.1.0", "9.0.0", "garbage"] {
+            let app = installed_as(version, InstallChannel::Desktop, "/x/kimun");
+            for desktop in [unix_desktop(true), windows_desktop()] {
+                assert_eq!(
+                    terminal_app_action(&app, &desktop, DESKTOP),
+                    TerminalAppAction::Owned,
+                    "{version}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_script_or_direct_terminal_app_at_the_same_or_an_older_version_is_taken_over_on_unix() {
+        for channel in [InstallChannel::Script, InstallChannel::Direct] {
+            for version in [DESKTOP, "0.25.0", "0.9.9"] {
+                let app = installed_as(version, channel, "/usr/local/bin/kimun");
+                assert_eq!(
+                    terminal_app_action(&app, &unix_desktop(true), DESKTOP),
+                    takeover("/usr/local/bin/kimun"),
+                    "{channel:?} {version}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_script_or_direct_terminal_app_in_the_install_directory_is_taken_over_on_windows() {
+        let path = PathBuf::from("/programs/kimun").join("kimun.exe");
+        for channel in [InstallChannel::Script, InstallChannel::Direct] {
+            let app = TerminalApp::Installed {
+                version: "0.25.0".into(),
+                path: path.clone(),
+                channel,
+            };
+            assert_eq!(
+                terminal_app_action(&app, &windows_desktop(), DESKTOP),
+                TerminalAppAction::Takeover { path: path.clone() },
+                "{channel:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_script_or_direct_terminal_app_elsewhere_is_not_taken_over_on_windows() {
+        let path = PathBuf::from("/tools").join("kimun.exe");
+        for channel in [InstallChannel::Script, InstallChannel::Direct] {
+            let app = TerminalApp::Installed {
+                version: "0.25.0".into(),
+                path: path.clone(),
+                channel,
+            };
+            assert_eq!(
+                terminal_app_action(&app, &windows_desktop(), DESKTOP),
+                TerminalAppAction::Nothing,
+                "{channel:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_newer_or_unparsable_terminal_app_is_not_taken_over() {
+        for channel in [InstallChannel::Script, InstallChannel::Direct] {
+            for version in ["0.25.4", "1.0.0", "0.25.3-beta.1", "garbage"] {
+                let app = installed_as(version, channel, "/usr/local/bin/kimun");
+                assert_eq!(
+                    terminal_app_action(&app, &unix_desktop(true), DESKTOP),
+                    TerminalAppAction::Nothing,
+                    "{channel:?} {version}"
+                );
+            }
+        }
+        // A desktop version that is not plain X.Y.Z compares with nothing.
+        let app = installed_as("0.25.0", InstallChannel::Script, "/usr/local/bin/kimun");
+        assert_eq!(
+            terminal_app_action(&app, &unix_desktop(true), "0.25.3-beta.1"),
+            TerminalAppAction::Nothing
+        );
+    }
+
+    #[test]
+    fn a_brew_terminal_app_is_never_taken_over() {
+        for channel in [
+            InstallChannel::Brew,
+            InstallChannel::Cargo,
+            InstallChannel::Bundle,
+            InstallChannel::Unknown,
+        ] {
+            let app = installed_as("0.25.0", channel, "/opt/homebrew/bin/kimun");
+            for desktop in [unix_desktop(true), windows_desktop()] {
+                assert_eq!(
+                    terminal_app_action(&app, &desktop, DESKTOP),
+                    TerminalAppAction::Nothing,
+                    "{channel:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_terminal_app_with_an_unknown_version_is_left_alone() {
+        let app = TerminalApp::VersionUnknown {
+            path: "/usr/local/bin/kimun".into(),
+        };
+        assert_eq!(
+            terminal_app_action(&app, &unix_desktop(true), DESKTOP),
+            TerminalAppAction::Nothing
+        );
     }
 
     #[test]
@@ -1363,6 +1797,7 @@ mod tests {
             Some(TerminalAppMismatch {
                 pair: pair("0.26.0", "0.24.8"),
                 terminal_is_older: true,
+                owned: false,
             })
         );
     }
@@ -1437,6 +1872,88 @@ mod tests {
             "The terminal app is 0.27.0, but this app is 0.26.0. Different versions can \
              break the notes index. Check for updates in Preferences > Display."
         );
+    }
+
+    #[test]
+    fn the_warning_for_a_terminal_app_that_comes_with_the_desktop_app_says_to_update_it() {
+        let owned = |version: &str| TerminalApp::Installed {
+            version: version.into(),
+            path: "/home/me/.local/bin/kimun".into(),
+            channel: InstallChannel::Desktop,
+        };
+        for terminal in ["0.24.8", "0.27.0"] {
+            let m = terminal_app_mismatch(&owned(terminal), "0.26.0").unwrap();
+            assert_eq!(
+                mismatch_text(&m),
+                format!(
+                    "The terminal app is {terminal}, but this app is 0.26.0. Different versions \
+                     can break the notes index. The terminal app comes with this app: check for \
+                     updates in Preferences > Display."
+                )
+            );
+        }
+    }
+
+    /// The row offers an owned terminal app only where the desktop app's own
+    /// update refreshes it: the same route that `DesktopUpdates` installs by.
+    #[test]
+    fn the_row_offers_only_what_the_update_refreshes() {
+        use crate::update::{Os, Product, install_route};
+        let dir = tempfile::tempdir().unwrap();
+        let tmp = dir.path();
+        let exe = tmp.join("kimun-gui");
+        std::fs::write(&exe, b"gui").unwrap();
+
+        // V1: a raw desktop app on macOS replaces only its own binary.
+        let raw_mac = install_route(Product::Desktop, &exe, tmp, Os::MacOs);
+        assert_eq!(raw_mac, InstallRoute::ReplaceBinary);
+        let d = DesktopInstall::new(&raw_mac, &exe);
+        assert!(!d.can_update);
+        assert_eq!(
+            terminal_app_action(&TerminalApp::NotInstalled, &d, "1.0.0"),
+            TerminalAppAction::Nothing
+        );
+
+        // tmp is writable, so the heuristic says Direct, so Package.
+        let linux = install_route(Product::Desktop, &exe, tmp, Os::Linux);
+        assert!(matches!(linux, InstallRoute::Package { .. }), "{linux:?}");
+        let d = DesktopInstall::new(&linux, &exe);
+        assert!(d.can_update);
+        assert_eq!(
+            d.exe_dir.as_deref(),
+            Some(kimun_core::SystemPath::canonical(tmp).unwrap().as_path())
+        );
+        assert_eq!(
+            terminal_app_action(&TerminalApp::NotInstalled, &d, "1.0.0"),
+            TerminalAppAction::Install
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_read_only_bundle_owns_nothing() {
+        use crate::update::{Os, Product, install_route};
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let apps = dir.path().join("apps");
+        let macos = apps.join("Kimun.app").join("Contents").join("MacOS");
+        std::fs::create_dir_all(&macos).unwrap();
+        let exe = macos.join("kimun-gui");
+        std::fs::write(&exe, b"gui").unwrap();
+        let mut perms = std::fs::metadata(&apps).unwrap().permissions();
+        perms.set_mode(0o555);
+        std::fs::set_permissions(&apps, perms.clone()).unwrap();
+        let route = install_route(Product::Desktop, &exe, dir.path(), Os::MacOs);
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&apps, perms).unwrap();
+        let root = std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == "0");
+        // Running as root writes anywhere: only assert when the mode held.
+        if !root {
+            assert!(!DesktopInstall::new(&route, &exe).can_update);
+        }
     }
 
     #[test]

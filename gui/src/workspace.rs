@@ -176,7 +176,7 @@ use gpui_kit::component::empty::{
     Empty, EmptyContent, EmptyDescription, EmptyHeader, EmptyMedia, EmptyMediaVariant, EmptyTitle,
 };
 use gpui_kit::component::notification::{Notification, NotificationType};
-use gpui_kit::component::{Icon, WindowExt as _, tooltip::Tooltip};
+use gpui_kit::component::{Icon, Sizable as _, WindowExt as _, tooltip::Tooltip};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     Anchor, AnyElement, AnyWindowHandle, App, AppContext, ClickEvent, Context, Entity, FocusHandle,
@@ -909,6 +909,7 @@ impl Workspace {
             terminal_app: terminal_app::TerminalAppHost::new(
                 terminal_app::default_lookup(),
                 terminal_app::default_store(),
+                terminal_app::default_installer(),
             ),
             caps: Caps::default(),
             following: None,
@@ -1537,14 +1538,15 @@ impl Workspace {
     /// corner ([`flash_toast`]); it hides itself after the kit's autohide
     /// (five seconds, paused while the pointer is over the stack).
     pub(crate) fn flash(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.show_flash(text.into(), false, None, cx);
+        self.show_flash(text.into(), false, Vec::new(), cx);
     }
 
     /// Show the notice `text` as an info toast with `action`'s button (the
     /// update flow's `View`). Clicking it closes the toast and runs the
-    /// action on the window. The kit never hides a toast with an action on
-    /// its own, so the window takes it down after
-    /// [`update::ACTION_TOAST_LIFETIME`] unless it was dismissed before.
+    /// action on the window. A toast with a button is not left to the kit's
+    /// five-second autohide ([`flash_toast`]), so the window takes it down
+    /// after [`update::ACTION_TOAST_LIFETIME`] unless it was dismissed
+    /// before.
     pub(crate) fn flash_with_action(
         &mut self,
         text: impl Into<SharedString>,
@@ -1565,21 +1567,22 @@ impl Workspace {
         self.flash_actionable(text.into(), true, action, cx);
     }
 
-    /// An error toast with `action`'s button and no timer (the terminal app
-    /// mismatch warning). The kit never hides a toast with an action on its
-    /// own, so this one stays until the user clicks its close button or its
-    /// action. A timer that an earlier timed toast with the same text started
-    /// is dropped, so it does not take this one down. Like every flash, it
-    /// leaves the stack after [`MAX_FLASH_TOASTS`] newer toasts.
+    /// An error toast with the `actions`' buttons, in order, and no timer
+    /// (the terminal app mismatch warning). A toast with a button is not left
+    /// to the kit's autohide ([`flash_toast`]), so this one stays until the
+    /// user clicks its close button or an action. A timer that an earlier timed toast
+    /// with the same text started is dropped, so it does not take this one
+    /// down. Like every flash, it leaves the stack after
+    /// [`MAX_FLASH_TOASTS`] newer toasts.
     pub(crate) fn flash_error_until_closed(
         &mut self,
         text: impl Into<SharedString>,
-        action: ToastAction,
+        actions: Vec<ToastAction>,
         cx: &mut Context<Self>,
     ) {
         let text = text.into();
         self.action_timers.remove(&text);
-        self.show_flash(text, true, Some(action), cx);
+        self.show_flash(text, true, actions, cx);
     }
 
     fn flash_actionable(
@@ -1589,7 +1592,7 @@ impl Workspace {
         action: ToastAction,
         cx: &mut Context<Self>,
     ) {
-        self.show_flash(text.clone(), error, Some(action), cx);
+        self.show_flash(text.clone(), error, vec![action], cx);
         let key = text.clone();
         let timer = cx.spawn(async move |this, cx| {
             cx.background_executor()
@@ -1618,7 +1621,7 @@ impl Workspace {
     /// Show the problem `text` as an error toast, like [`Self::flash`]. A
     /// later notice no longer displaces it: toasts stack.
     pub(crate) fn flash_error(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.show_flash(text.into(), true, None, cx);
+        self.show_flash(text.into(), true, Vec::new(), cx);
     }
 
     /// Push the toast once the current update is done: callers hold only
@@ -1626,12 +1629,13 @@ impl Workspace {
     /// kit's notification layer is the window's (its `Root`). A flash with
     /// no window or no `Root` to show it in is logged and dropped. At most
     /// [`MAX_FLASH_TOASTS`] are up: a new one past that takes the oldest's
-    /// place.
+    /// place. `actions` are the toast's buttons, in order (none: a plain
+    /// notice).
     fn show_flash(
         &mut self,
         text: SharedString,
         error: bool,
-        action: Option<ToastAction>,
+        actions: Vec<ToastAction>,
         cx: &mut Context<Self>,
     ) {
         #[cfg(test)]
@@ -1648,12 +1652,10 @@ impl Workspace {
                     if let Some(oldest) = evicted {
                         window.remove_notification1::<FlashId>(oldest, cx);
                     }
-                    let toast = flash_toast(text.clone(), error);
-                    let toast = match action {
-                        Some(action) => action.attach(toast, workspace),
-                        None => toast,
-                    };
-                    window.push_notification(toast, cx);
+                    window.push_notification(
+                        flash_toast(text.clone(), error, actions, workspace),
+                        cx,
+                    );
                     true
                 } else {
                     false
@@ -4031,27 +4033,35 @@ impl ToastAction {
         }
     }
 
-    /// `toast` with this action's button: a click closes the toast, then
-    /// runs the action on `workspace` (gone: nothing).
-    fn attach(self, toast: Notification, workspace: WeakEntity<Workspace>) -> Notification {
-        toast.action(move |_, _, cx| {
-            let note = cx.entity().downgrade();
-            let run = self.run.clone();
-            let workspace = workspace.clone();
-            Button::new(TOAST_ACTION_ID)
-                .label(self.label.clone())
-                .on_click(move |_, window, cx| {
-                    note.update(cx, |note, cx| note.dismiss(window, cx)).ok();
-                    workspace
-                        .update(cx, |workspace, cx| (run)(workspace, window, cx))
-                        .ok();
-                })
-        })
+    /// This action's button with the element id `id`: a click closes the
+    /// toast `note`, then runs the action on `workspace` (gone: nothing).
+    fn button(
+        &self,
+        id: &'static str,
+        note: WeakEntity<Notification>,
+        workspace: WeakEntity<Workspace>,
+    ) -> Button {
+        let run = self.run.clone();
+        Button::new(id)
+            .label(self.label.clone())
+            .small()
+            .on_click(move |_, window, cx| {
+                note.update(cx, |note, cx| note.dismiss(window, cx)).ok();
+                workspace
+                    .update(cx, |workspace, cx| (run)(workspace, window, cx))
+                    .ok();
+            })
     }
 }
 
-/// The element id of a flash toast's action button.
+/// The element id of a flash toast's action button (its first, when it has
+/// two).
 pub(crate) const TOAST_ACTION_ID: &str = "toast-action";
+/// The element id of a flash toast's second action button.
+pub(crate) const TOAST_SECOND_ACTION_ID: &str = "toast-action-2";
+/// The element ids of a toast's buttons, in order. A toast has at most this
+/// many.
+const TOAST_ACTION_IDS: [&str; 2] = [TOAST_ACTION_ID, TOAST_SECOND_ACTION_ID];
 
 /// The kit notification id type of the flashes: keyed by the message, so a
 /// repeated flash replaces its toast instead of stacking a second one.
@@ -4069,24 +4079,61 @@ fn toast_kind(error: bool) -> NotificationType {
 /// The toast for the flash `text`: its kind's icon, the message, in the
 /// bottom-right corner (away from the editor's caret and the dialogs,
 /// which sit high and centred), hiding itself after the kit's autohide.
+/// With `actions`, their buttons sit on one row under the message, in order,
+/// and the kit does not hide the toast. A click runs the action on
+/// `workspace`.
 ///
 /// The kit's toast is an accessibility `Alert`, but its `message` is a bare
 /// text child with no node of its own, so the alert would be announced
 /// without its words. The message is drawn here instead, as the kit draws
 /// it (`text_sm` in the toast's column), named by its text.
-fn flash_toast(text: SharedString, error: bool) -> Notification {
+fn flash_toast(
+    text: SharedString,
+    error: bool,
+    mut actions: Vec<ToastAction>,
+    workspace: WeakEntity<Workspace>,
+) -> Notification {
     let message = text.clone();
+    debug_assert!(
+        actions.len() <= TOAST_ACTION_IDS.len(),
+        "too many toast actions"
+    );
+    actions.truncate(TOAST_ACTION_IDS.len());
+    let has_action = !actions.is_empty();
     Notification::new()
-        .content(move |_, _, _| {
-            div()
+        .content(move |_, _, cx| {
+            let message = div()
                 .id(FLASH_MESSAGE_ID)
                 .test_support()
                 .role(Role::Label)
                 .aria_label(message.clone())
                 .text_sm()
-                .child(message.clone())
+                .child(message.clone());
+            if actions.is_empty() {
+                return message.into_any_element();
+            }
+            // The buttons get their own row under the message, at the start
+            // of the text column: beside the message, a long label leaves the
+            // text a few characters per line.
+            let note = cx.entity().downgrade();
+            let buttons = actions
+                .iter()
+                .zip(TOAST_ACTION_IDS)
+                .map(|(action, id)| action.button(id, note.clone(), workspace.clone()));
+            div()
+                .flex()
+                .flex_col()
+                .items_start()
+                .gap_2()
+                .child(message)
+                .child(div().flex().flex_wrap().gap_2().children(buttons))
                 .into_any_element()
         })
+        // The kit hides a toast after five seconds unless told not to (its
+        // own `action` slot sets this, the content slot does not). A toast
+        // with a button stays until the window takes it down
+        // ([`Workspace::flash_with_action`]) or the user closes it.
+        .autohide(!has_action)
         .with_type(toast_kind(error))
         .id1::<FlashId>(text)
         .placement(Anchor::BottomRight)
@@ -4349,6 +4396,8 @@ mod switcher_tests;
 mod tab_strip_tests;
 #[cfg(test)]
 mod tabs_tests;
+#[cfg(test)]
+mod terminal_app_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

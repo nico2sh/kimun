@@ -12,9 +12,12 @@ ok() { echo "ok: $*"; }
 
 # --- the bundle -------------------------------------------------------------------
 printf '#!/bin/sh\n' >"$work/kimun-gui"
-bash .github/scripts/macos-bundle.sh "$work/kimun-gui" 1.2.3 "$work/out" >/dev/null
+printf '#!/bin/sh\necho terminal\n' >"$work/kimun"
+bash .github/scripts/macos-bundle.sh "$work/kimun-gui" "$work/kimun" 1.2.3 "$work/out" >/dev/null
 app="$work/out/Kimun.app"
 [ -x "$app/Contents/MacOS/kimun-gui" ] || fail "the executable is missing or not executable"
+[ -x "$app/Contents/MacOS/kimun" ] || fail "the terminal app is missing or not executable"
+cmp -s "$work/kimun" "$app/Contents/MacOS/kimun" || fail "the bundle's terminal app is not the given binary"
 [ -f "$app/Contents/Resources/kimun.icns" ] || fail "the icon is missing"
 [ -f "$app/Contents/PkgInfo" ] || fail "PkgInfo"
 python3 - "$app/Contents/Info.plist" <<'P' || fail "Info.plist"
@@ -27,7 +30,7 @@ assert p["CFBundleShortVersionString"] == "1.2.3" and p["CFBundleVersion"] == "1
 assert p["CFBundlePackageType"] == "APPL" and p["NSHighResolutionCapable"] is True
 assert "@" not in repr(p), "an unfilled placeholder"
 P
-ok "the bundle: executable, icon, a valid Info.plist"
+ok "the bundle: executable, terminal app, icon, a valid Info.plist"
 
 # The Icon Composer file: its json parses and every image it names is there.
 python3 - assets/packaging/macos/kimun.icon <<'P' || fail "kimun.icon"
@@ -55,12 +58,12 @@ else
 fi
 if [ ! -f "$pkg/Assets.car" ]; then
   # No car: a release bundle must be refused.
-  REQUIRE_ICON_CAR=1 bash .github/scripts/macos-bundle.sh "$work/kimun-gui" 1.2.3 "$work/req" >/dev/null 2>&1 \
+  REQUIRE_ICON_CAR=1 bash .github/scripts/macos-bundle.sh "$work/kimun-gui" "$work/kimun" 1.2.3 "$work/req" >/dev/null 2>&1 \
     && fail "a release bundle without Assets.car was accepted"
   ok "a release bundle needs Assets.car"
 fi
 
-bash .github/scripts/macos-bundle.sh "$work/kimun-gui" 1.2.3-beta.4 "$work/pre" >/dev/null
+bash .github/scripts/macos-bundle.sh "$work/kimun-gui" "$work/kimun" 1.2.3-beta.4 "$work/pre" >/dev/null
 python3 - "$work/pre/Kimun.app/Contents/Info.plist" <<'P' || fail "pre-release version"
 import plistlib, sys
 p = plistlib.load(open(sys.argv[1], "rb"))
@@ -68,9 +71,11 @@ assert p["CFBundleShortVersionString"] == "1.2.3-beta.4"
 assert p["CFBundleVersion"] == "1.2.3", "the build number is three integers"
 P
 ok "a pre-release keeps its suffix in the short version only"
-if bash .github/scripts/macos-bundle.sh "$work/kimun-gui" dryrun "$work/bad" >/dev/null 2>&1; then fail "a non-numeric version made a bundle"; fi
-if bash .github/scripts/macos-bundle.sh "$work/missing" 1.2.3 "$work/bad" >/dev/null 2>&1; then fail "a missing binary made a bundle"; fi
-ok "a bad version or a missing binary is refused"
+if bash .github/scripts/macos-bundle.sh "$work/kimun-gui" "$work/kimun" dryrun "$work/bad" >/dev/null 2>&1; then fail "a non-numeric version made a bundle"; fi
+if bash .github/scripts/macos-bundle.sh "$work/missing" "$work/kimun" 1.2.3 "$work/bad" >/dev/null 2>&1; then fail "a missing binary made a bundle"; fi
+if bash .github/scripts/macos-bundle.sh "$work/kimun-gui" "$work/missing" 1.2.3 "$work/bad" >/dev/null 2>&1; then fail "a missing terminal binary made a bundle"; fi
+[ ! -e "$work/bad/Kimun.app" ] || fail "a refused bundle left a Kimun.app"
+ok "a bad version, a missing binary or a missing terminal binary is refused"
 
 # --- the signing sequence (dry run) -----------------------------------------------
 export SIGN_DRY_RUN=1
@@ -92,13 +97,14 @@ in_order() { # every pattern appears, each after the one before
   done
 }
 in_order "security create-keychain" "security import" "set-key-partition-list" \
-  "codesign --force --options runtime --timestamp" "codesign --verify --strict" \
+  "codesign --force --options runtime --timestamp .*Contents/MacOS/kimun\$" \
+  "codesign --force --options runtime --timestamp .*Kimun.app\$" "codesign --verify --strict" \
   "notarytool submit .*app.zip" "stapler staple .*Kimun.app" \
   "hdiutil create" "codesign --force --timestamp .*out.dmg" \
   "notarytool submit .*out.dmg" "stapler staple .*out.dmg" "spctl --assess"
 [ "$(echo "$log" | grep -c "notarytool submit")" = 2 ] || fail "the app and the dmg are both notarized"
 echo "$log" | grep -q -- "--sign Developer ID Application: Test (ABCDE12345)" || fail "the signing identity is not passed"
-ok "signing: keychain, sign app, notarize + staple, dmg, sign, notarize + staple, assess"
+ok "signing: keychain, sign the inner terminal app, sign app, notarize + staple, dmg, sign, notarize + staple, assess"
 
 echo "$log" | grep -q "s3cret-pass" && fail "the certificate password was printed"
 echo "$log" | grep -q "\*\*\*" || fail "nothing was masked where the password goes"

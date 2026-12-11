@@ -51,6 +51,58 @@ Update the older app. In the terminal app, run `kimun update`. In the desktop ap
 
 The desktop app shows a red message at start when the two versions differ. It also shows the version of the terminal app in Preferences, in the Display section.
 
+## The kimun command says "no such file" or "command not found" on macOS
+
+You moved `Kimun.app` or put it in the Trash. `~/.local/bin/kimun` is a link to the terminal app inside `Kimun.app`, and the link now points to nothing.
+
+If you removed the desktop app, remove the link:
+
+```sh
+rm ~/.local/bin/kimun
+```
+
+If you moved `Kimun.app`, make the link again. This example uses `~/Applications`, where the install script puts it. Use the folder where `Kimun.app` is now:
+
+```sh
+ln -sfn ~/Applications/Kimun.app/Contents/MacOS/kimun ~/.local/bin/kimun
+```
+
+## The kimun command runs a Homebrew or Cargo copy
+
+The install script or the desktop app installed the terminal app, but the `kimun` command runs another copy, for example one from Homebrew or Cargo. That copy comes first on your `PATH`. To see which file runs, use `command -v kimun` on macOS and Linux, or `Get-Command kimun` in PowerShell.
+
+Remove the other copy with its own command, such as `brew uninstall kimun` or `cargo uninstall kimun-notes`. Or put the folder of the terminal app first on your `PATH`: `~/.local/bin` on macOS and Linux, `%LOCALAPPDATA%\Programs\kimun` on Windows.
+
+## kimun is not found after you install it from Preferences
+
+On Linux and Windows, the desktop app puts the terminal app in its own folder. That is `~/.local/bin` on Linux and `%LOCALAPPDATA%\Programs\kimun` on Windows, if you used the install script. If that folder is not on your `PATH`, the `kimun` command is not found. Add that folder to your `PATH`, or install both apps with the install script. See [Installation](@/getting-started/installation.md).
+
+## The two-version message stays after a desktop app update
+
+The desktop app shows a message at start that names two versions. The terminal app comes with the desktop app, but an update did not finish. If you set `KIMUN_INSTALL_DIR` (or `KIMUN_APP_DIR` on macOS) at the first install, set it to the same folder again. Then run the install script again. See [Install folders](@/getting-started/installation.md#install-folders).
+
+## The two-version message shows after an install stopped
+
+If the install script stopped part of the way, for example on a full disk, it can install the desktop app but not the terminal app. The two apps then have different versions. Free some space, then run the install script again.
+
+## A desktop app update fails on Windows
+
+A terminal still runs the `kimun.exe` that an earlier update replaced. This happens when a terminal session stays open across two desktop app updates. The first update renames the running file to `kimun.exe.old`. Windows keeps that old file while it runs, and the next update cannot remove it. The error names `kimun.exe.old`.
+
+Close every terminal that runs `kimun`. Then update the desktop app again.
+
+## kimun update says to update the desktop app, but the desktop app is gone
+
+You deleted the desktop app (`kimun-gui`) by hand, without the uninstall. The install marker still says that the terminal app comes with the desktop app. The install marker is the file `install.toml`, which records how Kimün was installed. So `kimun update` always says `This terminal app comes with the desktop app. Update the desktop app to update it.`
+
+Delete `install.toml`. It is in `~/.config/kimun/` on Linux and macOS, and in `%USERPROFILE%\kimun\` on Windows. The terminal app then finds out from its own path how it updates. To get a terminal app that updates itself, run the install script again with `--tui` (`-Tui` on Windows).
+
+## Uninstall left a kimun command
+
+The uninstall removes the terminal app from the install folder only. If the desktop app replaced a terminal app in another folder, remove that file yourself. Find it with `command -v kimun` or `Get-Command kimun`.
+
+If you removed only the terminal app with `--uninstall --tui` (or `-Uninstall -Tui`), it stays removed. Preferences then shows the button `Install terminal app`.
+
 ## Ask and AI assistants
 
 These entries cover [Ask](@/using-kimun/ai.md#ask) and the [MCP server](@/using-kimun/ai-mcp-server.md). Ask shows an error in place of the answer, or in the title of the question box.

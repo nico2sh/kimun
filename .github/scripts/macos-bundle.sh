@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
-# Assemble the desktop app's macOS bundle: Kimun.app, from the release binary.
+# Assemble the desktop app's macOS bundle: Kimun.app, from the release binaries.
 #
-#   macos-bundle.sh BINARY VERSION OUT_DIR      -> OUT_DIR/Kimun.app
+#   macos-bundle.sh GUI_BINARY TERMINAL_BINARY VERSION OUT_DIR   -> OUT_DIR/Kimun.app
 #
-# The bundle holds the binary, the icon and an Info.plist made from
+# The bundle holds the desktop binary (Contents/MacOS/kimun-gui), the terminal app of the
+# same release (Contents/MacOS/kimun, ADR-0080), the icon and an Info.plist made from
 # assets/packaging/macos/Info.plist.in. The icon is two files: kimun.icns, which every macOS
 # reads, and Assets.car, the Tahoe (macOS 26) glass icon, compiled on a Mac by make-icon.sh from
 # kimun.icon and committed. Without the .car, Tahoe puts the .icns in a gray frame, so the
@@ -12,13 +13,16 @@
 # so it runs (and is tested) anywhere.
 set -euo pipefail
 
-binary="${1:?usage: macos-bundle.sh BINARY VERSION OUT_DIR}"
-version="${2:?usage: macos-bundle.sh BINARY VERSION OUT_DIR}"
-out="${3:?usage: macos-bundle.sh BINARY VERSION OUT_DIR}"
+usage="usage: macos-bundle.sh GUI_BINARY TERMINAL_BINARY VERSION OUT_DIR"
+binary="${1:?$usage}"
+terminal="${2:?$usage}"
+version="${3:?$usage}"
+out="${4:?$usage}"
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 pkg="$root/assets/packaging/macos"
 
 [ -f "$binary" ] || { echo "no binary at $binary" >&2; exit 1; }
+[ -f "$terminal" ] || { echo "no terminal binary at $terminal" >&2; exit 1; }
 
 # CFBundleVersion is three integers; a pre-release suffix (0.25.0-beta.1) lives only in
 # the short version string.
@@ -33,6 +37,8 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$binary" "$app/Contents/MacOS/kimun-gui"
 chmod +x "$app/Contents/MacOS/kimun-gui"
+cp "$terminal" "$app/Contents/MacOS/kimun"
+chmod +x "$app/Contents/MacOS/kimun"
 cp "$pkg/kimun.icns" "$app/Contents/Resources/kimun.icns"
 if [ -f "$pkg/Assets.car" ]; then
   cp "$pkg/Assets.car" "$app/Contents/Resources/Assets.car"

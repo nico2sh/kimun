@@ -866,7 +866,7 @@ mod tests {
         let status = crate::update::UpdateStatus {
             current: "0.1.0".into(),
             latest: "9.9.9".into(),
-            channel: crate::update::InstallChannel::Script,
+            route: crate::update::InstallRoute::ReplaceBinary,
             update_available: true,
             dismissed: false,
         };

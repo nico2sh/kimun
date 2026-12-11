@@ -406,7 +406,7 @@ _Avoid_: dialog event (the RAG answer overlay is not a dialog), validation resul
 **GUI**:
 The native desktop frontend built on GPUI (the `gpui-kit` crate), a sibling of the TUI over the same core and the same shared editor and app logic. It has the TUI's layout and functionality (rail, drawers or slots, editor, footer, command palette, leader, overlays); the one deliberate difference is **Preferences**, regrouped for a graphical layout. Reads and writes the same `config.toml` as the TUI.
 In text for end users, the GUI is the **desktop app** and the TUI is the **terminal app**. Installer output and the docs use these names for readers who do not know the acronyms. Code, ADRs and this glossary say GUI and TUI.
-The desktop app reports the installed terminal app and never changes it. Preferences shows whether the terminal app is installed and which version it is. If the terminal app is older than the desktop app, Preferences also says to run `kimun update`. If it is newer, Preferences says to update the desktop app. The desktop app never installs or updates the terminal app.
+The desktop app package also carries the terminal app of the same version. The desktop app installs it, or takes over a `script` or `direct` install, only when the user asks, and it then keeps it at its own version as an **owned terminal app** (ADR-0080). It never changes a terminal app that brew or cargo installed. Preferences shows whether the terminal app is installed and which version it is. For a terminal app that the desktop app does not own, a mismatch still gets today's notice: run `kimun update`, or update the desktop app if the terminal app is newer.
 _Avoid_: egui app, GPUI app, GUI TUI (it is not a terminal emulator hosting the TUI).
 
 **Terminal app mismatch**:
@@ -809,22 +809,34 @@ _Avoid_: snapshot, version (those imply the TUI's own history, which is separate
 ### Updates
 
 **Install channel**:
-How a running kimün binary got onto the machine, which decides whether it may self-update. Five channels: **brew** (Homebrew tap), **cargo** (`cargo install`, built from source), **script** (the official `install.sh`), **direct** (a manually downloaded release archive), and **bundle** (the desktop app's signed `Kimun.app` on macOS, whatever put it there). brew and cargo are package-manager-owned — kimün never replaces those binaries, only notifies. script and direct are self-update eligible. bundle is eligible for the desktop app only, and only when the folder holding the app is writable; it replaces the whole app after checking that the new one is validly signed by the same developer team as the running one (see ADR-0056). The channel is read from an **install marker** when present, otherwise inferred from the canonicalised executable path.
+How a running kimün binary got onto the machine. With the product, the path and the operating system, it gives the **install route**, which decides how the binary updates. Six channels: **brew** (Homebrew tap), **cargo** (`cargo install`, built from source), **script** (the official `install.sh`), **direct** (a manually downloaded release archive), **bundle** (the desktop app's signed `Kimun.app` on macOS, whatever put it there), and **desktop** (an **owned terminal app**, updated only with the desktop app, see ADR-0080). brew and cargo are package-manager-owned — kimün never replaces those binaries, only notifies. script and direct update in place. bundle updates in place for the desktop app only, and only when the folder holding the app is writable; it replaces the whole app after checking that the new one is validly signed by the same developer team as the running one (see ADR-0056). The channel is read from an **install marker** when present, otherwise inferred from the canonicalised executable path.
 _Avoid_: install method (interchangeable, but pick one — the glossary term is _channel_), distribution
+
+**Install route**:
+How one kimün binary updates, worked out from its product, its install channel, its path and the operating system. Six routes: replace the binary, install the desktop package, swap the macOS bundle, use the package manager, update with the desktop app, or download from the releases page. A desktop app whose route is the package or the bundle can own a terminal app. The route lives in `tui/src/update/route.rs`, and every update offer and the terminal app row read it.
+_Avoid_: update method, update path (the glossary term is _route_)
+
+**Release assets**:
+The files of one release version, such as the raw binaries, the desktop packages, the macOS image and `checksums-sha256.txt`. Every installer gets them from one module (`tui/src/update/assets.rs`). It fetches a file through an **asset source** (GitHub, or a folder in tests) and returns it only when it matches the line in that release's checksums file. An installer always asks for the version that the user saw, never for "the newest".
+_Avoid_: download, artifact (for the files of a release)
+
+**Owned terminal app**:
+A terminal app that the desktop app installed from its own release package, or took over from a `script` or `direct` install. The desktop app updates it in the same step as itself, so both always have the same version. Its install channel is **desktop**: it never updates itself, and `kimun update` tells the user to update the desktop app. In text for end users it is "the terminal app that comes with the desktop app".
+_Avoid_: bundled terminal app (collides with the **bundle** channel), managed CLI
 
 **Install marker**:
 A small file written by `install.sh` recording the install channel and install directory, so channel detection is deterministic for script installs rather than path-guessing. Absent for brew, cargo, and manual direct downloads, where the path heuristic decides.
 
 **Update check**:
 A query to the GitHub releases API comparing the latest non-prerelease `kimun-notes-v{version}` tag against the compiled-in version. Read-only and side-effect-free — it never modifies the binary; it only yields "up to date" or "update available".
-_Avoid_: version check (too narrow — the check also resolves the downloadable asset)
+_Avoid_: version check (the glossary term is _update check_). The check finds only the version: an install fetches the files of that version from the **release assets**
 
 **Self-update**:
-Replacing the running binary in place with a newer release: download the platform archive, verify it against `checksums-sha256.txt`, swap the executable, then restart into it. Only ever offered on self-update-eligible channels (script, direct) and, for the desktop app, the **bundle** channel, where the whole `Kimun.app` is replaced instead of a single executable. Always started by the user's confirmation, including a one-click confirmation from the **update notification**.
+Replacing the running binary in place with a newer release: download the raw binary of the version the user saw (on the package route, the desktop package), verify it against that release's `checksums-sha256.txt`, swap the executable, then restart into it. Only ever offered where the **install route** installs: a script or direct binary, the desktop package, and, for the desktop app, the **bundle**, where the whole `Kimun.app` is replaced instead of a single executable. Always started by the user's confirmation, including a one-click confirmation from the **update notification**.
 _Avoid_: auto-update (reserve that for the unattended variant, if it ever exists — today self-update is always user-confirmed)
 
 **Update notification**:
-The non-blocking signal that an **update check** found a newer release, surfaced in the TUI. On package-manager channels it carries the upgrade command to run; on self-update-eligible channels it offers to **self-update**.
+The non-blocking signal that an **update check** found a newer release, surfaced in the TUI. On package-manager channels it carries the upgrade command to run; where the **install route** installs, it offers to **self-update**.
 _Avoid_: update prompt (notification is passive; it does not steal focus)
 
 **Stable download**:

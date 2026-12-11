@@ -16,6 +16,8 @@ make_release() { # DIR: the assets as create-release makes them
     for app in kimun kimun-gui; do
       stage="$(mktemp -d)"
       echo "bin $app $p" >"$stage/$app$ext"
+      # The desktop archive carries the terminal app of the same release.
+      [ "$app" = kimun-gui ] && echo "bin kimun $p" >"$stage/kimun$ext"
       if [ "$app" = kimun-gui ]; then case "$p" in linux-*)
         mkdir -p "$stage/share/applications" "$stage/share/icons/hicolor/512x512/apps" "$stage/share/icons/hicolor/16x16/apps"
         : >"$stage/share/applications/kimun.desktop"
@@ -47,6 +49,19 @@ d="$work/bad-digest"; cp -r "$good" "$d"; echo tampered >"$d/kimun-$v-windows-x6
 d="$work/stray"; cp -r "$good" "$d"; echo x >"$d/kimun-gui-$v-linux-x64.deb"; (cd "$d" && sha256sum kimun-* >checksums-sha256.txt); expect_fail "an unexpected asset" "$d"
 d="$work/no-desktop-files"; cp -r "$good" "$d"; s="$(mktemp -d)"; echo bin >"$s/kimun-gui"; tar -czf "$d/kimun-gui-$v-linux-x64.tar.gz" -C "$s" .; cp "$d/kimun-gui-$v-linux-x64.tar.gz" "$d/kimun-gui-linux-x64.tar.gz"; (cd "$d" && sha256sum kimun-* >checksums-sha256.txt); expect_fail "a Linux desktop archive without the launcher files" "$d"
 d="$work/wrong-root"; cp -r "$good" "$d"; s="$(mktemp -d)"; mkdir "$s/sub"; echo bin >"$s/sub/kimun"; tar -czf "$d/kimun-$v-macos-arm64.tar.gz" -C "$s" .; cp "$d/kimun-$v-macos-arm64.tar.gz" "$d/kimun-macos-arm64.tar.gz"; (cd "$d" && sha256sum kimun-* >checksums-sha256.txt); expect_fail "a binary not at the archive root" "$d"
+# The desktop archive carries the terminal app, and it is this release's (ADR-0080).
+expect_msg() { # NAME DIR TEXT: verification fails and says TEXT
+  local out
+  if out="$(bash "$here/verify-release-assets.sh" "$2" "$v" 2>&1)"; then
+    echo "FAIL: damage not caught: $1"; exit 1
+  fi
+  echo "$out" | grep -q -- "$3" || { echo "FAIL: $1: no '$3' in: $out"; exit 1; }
+  echo "ok: caught: $1"
+}
+d="$work/no-terminal"; cp -r "$good" "$d"; s="$(mktemp -d)"; echo "bin kimun-gui linux-arm64" >"$s/kimun-gui"; mkdir -p "$s/share/applications" "$s/share/icons/hicolor/512x512/apps" "$s/share/icons/hicolor/16x16/apps"; : >"$s/share/applications/kimun.desktop"; echo png >"$s/share/icons/hicolor/512x512/apps/kimun.png"; echo png >"$s/share/icons/hicolor/16x16/apps/kimun.png"; tar -czf "$d/kimun-gui-$v-linux-arm64.tar.gz" -C "$s" .; cp "$d/kimun-gui-$v-linux-arm64.tar.gz" "$d/kimun-gui-linux-arm64.tar.gz"; (cd "$d" && sha256sum kimun-* >checksums-sha256.txt)
+expect_msg "a desktop archive without the terminal app" "$d" "does not hold kimun at its root"
+d="$work/other-terminal"; cp -r "$good" "$d"; s="$(mktemp -d)"; echo "bin kimun-gui windows-x64" >"$s/kimun-gui.exe"; echo "another kimun" >"$s/kimun.exe"; (cd "$s" && zip -qr "$d/kimun-gui-$v-windows-x64.zip" .); cp "$d/kimun-gui-$v-windows-x64.zip" "$d/kimun-gui-windows-x64.zip"; (cd "$d" && sha256sum kimun-* >checksums-sha256.txt)
+expect_msg "a desktop archive with another terminal app" "$d" "is not the terminal app of this release"
 # The stable downloads (ADR-0057): present, and the same file as the versioned archive.
 d="$work/no-stable"; cp -r "$good" "$d"; rm "$d/kimun-gui-windows-x64.zip"; (cd "$d" && sha256sum kimun-* >checksums-sha256.txt); expect_fail "a missing stable download" "$d"
 d="$work/stable-no-sum"; cp -r "$good" "$d"; grep -v "  kimun-linux-arm64.tar.gz\$" "$good/checksums-sha256.txt" >"$d/checksums-sha256.txt"; expect_fail "a stable download without a checksum line" "$d"

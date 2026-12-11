@@ -20,6 +20,7 @@ for p in linux-x64 linux-arm64 macos-x64 macos-arm64 windows-x64; do
   out="$work/out-$p"
   bash "$here/release-dist.sh" assemble "$p" "$bin" "$out"
   [ -f "$out/dist/kimun$ext" ] && [ -f "$out/dist-gui/kimun-gui$ext" ] || fail "$p: the binaries are not in dist/ and dist-gui/"
+  cmp -s "$bin/kimun$ext" "$out/dist-gui/kimun$ext" || fail "$p: dist-gui/ does not hold the terminal app"
   case "$p" in
     linux-*) [ -f "$out/dist-gui/share/applications/kimun.desktop" ] && [ -f "$out/dist-gui/share/icons/hicolor/512x512/apps/kimun.png" ] || fail "$p: no launcher files" ;;
     *) [ ! -e "$out/dist-gui/share" ] || fail "$p: launcher files outside Linux" ;;
@@ -27,11 +28,14 @@ for p in linux-x64 linux-arm64 macos-x64 macos-arm64 windows-x64; do
   [ ! -e "$out/dist/share" ] || fail "$p: the terminal app got launcher files"
   mv "$out/dist" "$art/dist-$p"; mv "$out/dist-gui" "$art/distgui-$p"
 done
-ok "assemble: dist/ and dist-gui/ per platform, launcher files on Linux only"
+ok "assemble: dist/ and dist-gui/ per platform, the terminal app in both, launcher files on Linux only"
 
 bash "$here/release-dist.sh" package "$art" "$v" >/dev/null
 EXPECT_DMG=0 bash "$here/verify-release-assets.sh" "$art" "$v" >/dev/null || fail "the packaged release does not verify"
 ok "package: both apps, five platforms, checksums; the verifier is satisfied"
+tar -tzf "$art/kimun-gui-$v-linux-x64.tar.gz" | sed 's|^\./||' | grep -qx kimun || fail "the Linux desktop archive does not hold kimun"
+unzip -Z1 "$art/kimun-gui-$v-windows-x64.zip" | grep -qx kimun.exe || fail "the Windows desktop archive does not hold kimun.exe"
+ok "package: each desktop archive carries the terminal app"
 
 # With signed macOS apps among the artifacts.
 for p in macos-x64 macos-arm64; do mkdir -p "$art/dmg-$p"; echo "dmg $p" >"$art/dmg-$p/kimun-gui-$v-$p.dmg"; done

@@ -9,7 +9,9 @@
 # build, so a wrong secret fails in a minute and not after the Rust build.
 #
 # What it does, in order: import the Developer ID certificate into a throw-away
-# keychain; sign the app with the hardened runtime; notarize the app and staple the
+# keychain; sign the terminal app inside the bundle (Contents/MacOS/kimun, ADR-0080), then
+# the app, both with the hardened runtime (the app signature does not use --deep, so the
+# inner binary needs its own); notarize the app and staple the
 # ticket; wrap it in a .dmg (with an Applications shortcut); sign the .dmg; notarize
 # it and staple that too. Any failure stops it, and a rejected notarization prints
 # Apple's log.
@@ -186,6 +188,8 @@ notarize() {
 }
 
 # --- the app --------------------------------------------------------------------
+say "signing the terminal app inside the bundle"
+run with_timeout 300 codesign --force --options runtime --timestamp --verbose --keychain "$keychain" --sign "$identity" "$app/Contents/MacOS/kimun"
 say "signing the app"
 run with_timeout 300 codesign --force --options runtime --timestamp --verbose --keychain "$keychain" --sign "$identity" "$app"
 say "checking the app's signature"
