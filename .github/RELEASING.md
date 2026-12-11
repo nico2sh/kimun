@@ -16,7 +16,9 @@ users run). The follow-ups are in `design/plans/m11/follow-ups.md`.
    before anything is attached; your notes become the release body; then the draft is **published**, and the Homebrew formula is
    pushed (stable only).
 5. Look at the release page (the release stays a draft, visible only to you, until step 4 succeeds): the 20 assets (+2 `.dmg` when signed) and `checksums-sha256.txt`, the body is your notes, the app's release
-   wears "Latest". Then `curl -fsSL https://kimun.2co.dev/install.sh | sh` (both apps) and `... | sh -s -- --gui` (the strict desktop path) on a clean machine.
+   wears "Latest". Then, on a clean machine, run `curl -fsSL https://kimun.2co.dev/install.sh | sh`. It installs both apps from the
+   desktop package and fails when that package cannot install: it is the strict desktop path. Also run `... | sh -s -- --gui`
+   (the desktop app alone).
 
 ### Installers that expect the terminal app in the desktop package
 

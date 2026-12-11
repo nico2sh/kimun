@@ -87,7 +87,15 @@ If the install script stopped part of the way, for example on a full disk, it ca
 
 ## A desktop app update fails on Windows
 
-A terminal still runs the `kimun.exe` that an earlier update replaced. Windows keeps that old file while it runs, and the next update cannot remove it. Close every terminal that runs `kimun`. Then update the desktop app again.
+A terminal still runs the `kimun.exe` that an earlier update replaced. This happens when a terminal session stays open across two desktop app updates. The first update renames the running file to `kimun.exe.old`. Windows keeps that old file while it runs, and the next update cannot remove it. The error names `kimun.exe.old`.
+
+Close every terminal that runs `kimun`. Then update the desktop app again.
+
+## kimun update says to update the desktop app, but the desktop app is gone
+
+You deleted the desktop app (`kimun-gui`) by hand, without the uninstall. The install marker still says that the terminal app comes with the desktop app. The install marker is the file `install.toml`, which records how Kimün was installed. So `kimun update` always says `This terminal app comes with the desktop app. Update the desktop app to update it.`
+
+Delete `install.toml`. It is in `~/.config/kimun/` on Linux and macOS, and in `%USERPROFILE%\kimun\` on Windows. The terminal app then finds out from its own path how it updates. To get a terminal app that updates itself, run the install script again with `--tui` (`-Tui` on Windows).
 
 ## Uninstall left a kimun command
 

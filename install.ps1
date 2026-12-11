@@ -13,7 +13,9 @@
 # (the "desktop" channel). If the desktop package cannot be installed, the script fails:
 # run it with -Tui for the terminal app alone. If another kimun comes first on your PATH,
 # the script says so and leaves it alone. No admin needed. Running it again updates the
-# apps (an open one keeps running until it quits).
+# apps (an open one keeps running until it quits). If you installed the terminal app alone
+# with -Tui, pass -Tui again: a run with no option also installs the desktop app, and kimun
+# then moves to the "desktop" channel.
 #
 # Options:
 #   -Tui                install only the standalone terminal app (kimun). It updates itself

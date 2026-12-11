@@ -74,6 +74,8 @@ Kimün saves your choices only at the end. Press `Esc` at any step to cancel. To
 
 If you used the install script, Kimün tells you when a new version is ready. Click `Update now` in the message. You can also run the install command again.
 
+If you installed only the terminal app with `--tui` (`-Tui` on Windows), add the same option when you run the install command again. A run with no option installs the desktop app too. The terminal app then comes with the desktop app and updates only with it.
+
 If the terminal app comes with the desktop app, update the desktop app. One update of the desktop app updates both apps. When a new version is out, `kimun update` prints `This terminal app comes with the desktop app. Update the desktop app to update it.`
 
 If you used Homebrew, run `brew upgrade kimun`. If you used Cargo, run `cargo install kimun-notes` again.

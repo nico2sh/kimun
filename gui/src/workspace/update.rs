@@ -415,9 +415,10 @@ impl Render for UpdateDialog {
             (UpdatePhase::Installing(_), _) => rules::INSTALLING_TEXT.into(),
             _ if state.checking => rules::CHECKING_TEXT.into(),
             (_, Some(UpdateOffer::PackageManager { .. })) => rules::PACKAGE_MANAGER_TEXT.into(),
-            // The desktop app meets `WithDesktopApp` only without a package
-            // installer: its own `desktop` channel goes to the package
-            // installer (`bundle::backend`).
+            // Only `Download` reaches the desktop app here: the route of
+            // `Product::Desktop` is never `WithDesktopApp` (that route is the
+            // terminal app's, `route::terminal_route`). The arm names it so
+            // that the match stays exhaustive.
             (_, Some(UpdateOffer::Download | UpdateOffer::WithDesktopApp)) => {
                 rules::DOWNLOAD_TEXT.into()
             }
