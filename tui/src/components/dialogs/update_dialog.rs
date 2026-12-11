@@ -34,15 +34,16 @@ use unicode_width::UnicodeWidthStr;
 /// └────────────────────────────────────────────────────────┘
 /// ```
 ///
-/// On the `desktop` channel the note takes the action row, one sentence per
-/// line, and the dialog is one row taller:
+/// On the `desktop` channel the note takes the action row and the spacer, one
+/// sentence per line. It offers no Skip: the skipped version is shared with
+/// the desktop app (`update_state.toml`), so a skip here would silence the
+/// desktop app's own prompt too.
 ///
 /// ```text
 /// │  kimün 0.17.0  →  0.18.0                               │
 /// │────────────────────────────────────────────────────────│
 /// │  This terminal app comes with the desktop app.         │
 /// │  Update the desktop app to update it.                  │
-/// │  [S] Skip this version                                 │
 /// │  Releases: https://github.com/nico2sh/kimun/releases   │
 /// │  [Esc] Close                                           │
 /// ```
@@ -105,7 +106,8 @@ impl UpdateAvailableDialog {
                 tx.send(AppMessage::CloseOverlay).ok();
                 EventState::Consumed
             }
-            KeyCode::Char('s') | KeyCode::Char('S') => {
+            // No Skip under the desktop channel's note (the type doc).
+            KeyCode::Char('s') | KeyCode::Char('S') if self.note.is_none() => {
                 tx.send(AppMessage::Update(UpdateFlow::Dismiss(self.latest.clone())))
                     .ok();
                 tx.send(AppMessage::CloseOverlay).ok();
@@ -122,9 +124,7 @@ impl UpdateAvailableDialog {
 
 impl Component for UpdateAvailableDialog {
     fn render(&mut self, f: &mut Frame, rect: Rect, theme: &Theme, _focused: bool) {
-        // The note needs one row more than the other layouts.
-        let height = if self.note.is_some() { 12 } else { 11 };
-        let popup_area = super::fixed_centered_rect(58, height, rect);
+        let popup_area = super::fixed_centered_rect(58, 11, rect);
         self.shell.set(popup_area);
         self.action_rects.clear();
 
@@ -147,10 +147,9 @@ impl Component for UpdateAvailableDialog {
                 Constraint::Length(1), // 2: separator
                 Constraint::Length(1), // 3: action row, hint or note
                 Constraint::Length(1), // 4: spacer, Skip, or the note's second line
-                Constraint::Length(1), // 5: releases (Skip after a note)
-                Constraint::Length(1), // 6: Esc hint (releases after a note)
-                Constraint::Length(1), // 7: Esc hint after a note
-                Constraint::Min(0),    // 8: remainder
+                Constraint::Length(1), // 5: releases
+                Constraint::Length(1), // 6: Esc hint
+                Constraint::Min(0),    // 7: remainder
             ])
             .split(inner);
 
@@ -197,22 +196,13 @@ impl Component for UpdateAvailableDialog {
             self.action_rects.push((r, KeyCode::Char('s')));
         } else if let Some(note) = self.note {
             // The desktop app updates this terminal app: its note, one
-            // sentence per line, then Skip.
+            // sentence per line, and no Skip (the type doc).
             let mut lines = note.split_inclusive(". ").map(str::trim_end);
             for row in [rows[3], rows[4]] {
                 if let Some(line) = lines.next() {
                     f.render_widget(Paragraph::new(format!("  {line}")).style(label_style), row);
                 }
             }
-            let r = render_action(
-                f,
-                rows[5],
-                "  [S]",
-                " Skip this version",
-                key_style,
-                label_style,
-            );
-            self.action_rects.push((r, KeyCode::Char('s')));
         } else {
             // Package-manager channel: show the upgrade command instead.
             let hint = self
@@ -238,15 +228,13 @@ impl Component for UpdateAvailableDialog {
             crate::components::clickable::register(*r);
         }
 
-        // The releases URL and the close hint, one row lower after a note.
-        let below = if self.note.is_some() { 6 } else { 5 };
         f.render_widget(
             Paragraph::new(format!("  Releases: {}", crate::update::releases_url()))
                 .style(Style::default().fg(gray).bg(bg)),
-            rows[below],
+            rows[5],
         );
         self.close_hint
-            .render(f, rows[below + 1], Style::default().fg(gray).bg(bg), theme);
+            .render(f, rows[6], Style::default().fg(gray).bg(bg), theme);
     }
 }
 
@@ -343,6 +331,14 @@ mod tests {
         assert!(!text.contains("Run:"), "no command:\n{text}");
         d.handle_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::NONE), &tx);
         assert!(rx.try_recv().is_err(), "U installs nothing");
+        // The skipped version is shared with the desktop app: no Skip here.
+        assert!(!text.contains("Skip"), "no Skip action:\n{text}");
+        d.handle_key(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE), &tx);
+        assert!(rx.try_recv().is_err(), "S skips nothing");
+        assert!(
+            text.contains("Releases:"),
+            "the releases row stays:\n{text}"
+        );
     }
 
     #[test]
