@@ -285,6 +285,12 @@ pub const TAKE_OVER_LABEL: &str = "Update with the desktop app…";
 pub const MISMATCH_TAKE_OVER_LABEL: &str = "Update the terminal app…";
 /// What the row says while the install or the takeover runs.
 pub const TERMINAL_APP_INSTALLING_TEXT: &str = "Terminal app: installing…";
+/// Why the install or the takeover does not start while the desktop app's
+/// own update installs or waits for a restart: the running desktop app is
+/// then not the version on disk, so the terminal app it would install is
+/// the wrong one.
+pub const TERMINAL_APP_WAITS_FOR_UPDATE_TEXT: &str =
+    "Restart Kimün to finish the update first, then install the terminal app.";
 
 /// The takeover dialog's title.
 pub fn takeover_title() -> &'static str {

@@ -874,3 +874,56 @@ fn the_launch_warning_without_a_takeover_keeps_one_button(cx: &mut TestAppContex
     );
     assert_eq!(s.up_label(TOAST_SECOND_ACTION_ID, cx), None);
 }
+
+/// While the desktop app's own update installs, and after it until the
+/// restart, the running desktop app is the old version: the install and the
+/// takeover say to restart first and start nothing.
+#[gpui_kit::test]
+fn the_install_waits_for_the_desktop_update_restart(cx: &mut TestAppContext) {
+    use kimun_notes::logic::update::UpdateOffer;
+    use kimun_notes::update::{InstallRoute, UpdateStatus};
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (fake, release) = FakeTerminalApp::updating(vec![TerminalApp::NotInstalled]);
+    let (installer, _let_install) = FakeInstaller::answering(Ok(done()));
+    let (_v, s) = with_installer(cx, &rt, &fake, &installer);
+    row_landed(&s, &rt, &release, "Terminal app: not installed", cx);
+    let refused = (rules::TERMINAL_APP_WAITS_FOR_UPDATE_TEXT.to_string(), true);
+
+    // The update installs.
+    s.up_on_window(cx, |w, _, _| {
+        let machine = &mut w.updates.machine;
+        machine.begin_check(true);
+        machine.check_landed(Ok(Some(UpdateStatus {
+            current: CURRENT_VERSION.into(),
+            latest: "999.0.0".into(),
+            route: InstallRoute::ReplaceBinary,
+            update_available: true,
+            dismissed: false,
+        })));
+        assert!(machine.begin_install(&UpdateOffer::Install).is_some());
+    });
+    s.up_click(TERMINAL_APP_BUTTON_ID, cx);
+    assert_eq!(s.up_flashes(cx), std::slice::from_ref(&refused));
+
+    // The update is installed and waits for the restart: the takeover too.
+    s.up_on_window(cx, |w, _, _| {
+        w.updates.machine.install_landed(Ok("999.0.0".into()));
+    });
+    s.up_on_window(cx, |w, _, cx| {
+        w.start_owned_install(
+            OwnedMode::Takeover {
+                found: SCRIPT_PATH.into(),
+            },
+            cx,
+        )
+    });
+    assert_eq!(s.up_flashes(cx), [refused.clone(), refused]);
+    cx.run_until_parked();
+    assert!(installer.modes().is_empty(), "no install started");
+    assert_eq!(
+        s.up_label(TERMINAL_APP_BUTTON_ID, cx).as_deref(),
+        Some(rules::INSTALL_TERMINAL_APP_LABEL),
+        "the row still offers the install"
+    );
+}

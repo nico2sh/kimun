@@ -394,9 +394,17 @@ impl Workspace {
     /// over, off the UI thread. A notice and the row say "installing…"
     /// meanwhile (the launch toast's takeover has no row to show it). A
     /// second request while one runs shows the notice again and starts
-    /// nothing. Without an installer it does nothing. Needs the tokio runtime
-    /// entered.
+    /// nothing. While the desktop app's own update installs or waits for a
+    /// restart, an error toast says to restart first. Without an installer
+    /// it does nothing. Needs the tokio runtime entered.
     pub(crate) fn start_owned_install(&mut self, mode: OwnedMode, cx: &mut Context<Self>) {
+        // The desktop app's own update is installing or waits for a restart:
+        // this process is the old version, so its terminal app and its
+        // executable path are the old ones too.
+        if self.updates.machine.is_installing() || self.updates.machine.is_installed() {
+            self.flash_error(rules::TERMINAL_APP_WAITS_FOR_UPDATE_TEXT, cx);
+            return;
+        }
         if self.terminal_app.install_task.is_some() {
             self.flash(rules::TERMINAL_APP_INSTALLING_TEXT, cx);
             return;
