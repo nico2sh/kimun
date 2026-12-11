@@ -496,19 +496,42 @@ impl<'a> RowPlan<'a> {
         let cell = cell + self.grid_offset();
         by_mode!(self, M => {
             for step in self.steps::<M>(start_col) {
-                let hit = match step.kind {
-                    StepKind::Hidden => false,
-                    StepKind::Placeholder(_) | StepKind::Fill { .. } => {
-                        step.cell + step.width > cell
-                    }
-                    StepKind::Raw | StepKind::Drawn { .. } => step.cell >= cell,
-                };
-                if hit {
+                if covers(&step, cell) {
                     return self.snap(&step);
                 }
             }
         });
         self.line.chars().count()
+    }
+
+    /// [`Self::col_at`] for every cell of `0..cells`, in one walk. The cells
+    /// a step covers ([`covers`]) are closed downward: every cell left of a
+    /// covered cell is covered too. So the first step that covers a cell
+    /// never comes before the first step that covers the cell to its left,
+    /// and the walk only moves forward.
+    pub(crate) fn cols_at(&self, start_col: usize, cells: usize) -> Vec<usize> {
+        if self.one_cell_per_char(start_col) {
+            return (0..cells).collect();
+        }
+        // On a scrolled grid, a cell counts from the left pane edge.
+        let offset = self.grid_offset();
+        let mut out = Vec::with_capacity(cells);
+        by_mode!(self, M => {
+            for step in self.steps::<M>(start_col) {
+                while out.len() < cells {
+                    let cell = out.len() + offset;
+                    if !covers(&step, cell) {
+                        break;
+                    }
+                    out.push(self.snap(&step));
+                }
+                if out.len() == cells {
+                    break;
+                }
+            }
+        });
+        out.resize(cells, self.line.chars().count());
+        out
     }
 
     /// The walk of the slice from `start_col`: whether each item draws, and
@@ -764,6 +787,17 @@ impl DrawRule {
             || self.in_sigil(pos)
             || self.in_expanded(pos)
             || !facts.parsed.in_any_element(pos)
+    }
+}
+
+/// Whether `step` answers a click on `cell`: a placeholder or a fill
+/// answers for every cell it spans, a drawn or raw char for every cell up
+/// to its own, and a hidden char for none.
+fn covers(step: &Step, cell: usize) -> bool {
+    match step.kind {
+        StepKind::Hidden => false,
+        StepKind::Placeholder(_) | StepKind::Fill { .. } => step.cell + step.width > cell,
+        StepKind::Raw | StepKind::Drawn { .. } => step.cell >= cell,
     }
 }
 

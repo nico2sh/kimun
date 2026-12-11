@@ -3091,6 +3091,11 @@ fn the_answer_menu_copies_the_selection(cx: &mut TestAppContext) {
         copied.as_deref(),
         Some("First line of the answer.\nSecond line [1].")
     );
+    assert_eq!(
+        started.flash(cx).as_deref(),
+        Some("copied"),
+        "the_ask_selection_copy_shows_a_notice"
+    );
 }
 
 /// The answer menu's Copy copies what the copy chord copies. A selection

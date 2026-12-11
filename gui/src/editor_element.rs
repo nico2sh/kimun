@@ -55,6 +55,7 @@ use kimun_notes::settings::themes::Theme;
 
 use crate::autocomplete::{PopupStyle, place, popup_cells, popup_element, popup_size};
 use crate::editor_font;
+use crate::editor_view::follow_map::{FollowInputs, FollowMap};
 use crate::editor_view::{
     CaretShape, EditorView, ImageDraw, ImageLook, ImagePane, Painted, RemoteHit, RemoteMenu,
 };
@@ -500,8 +501,9 @@ pub struct EditorPrepaint {
     /// The text rows only (the pane minus the mode line): where the pointer
     /// is an I-beam. The mode line keeps the default arrow.
     text_hitbox: Option<Hitbox>,
-    /// Cells drawing a follow target: a pointing hand there, in every
-    /// editor, read-only or not.
+    /// Cells drawing a follow target where a click follows now
+    /// ([`hand_over_targets`](crate::editor_view::press::hand_over_targets)):
+    /// a pointing hand there.
     target_hitboxes: Vec<Hitbox>,
     text_area: Bounds<Pixels>,
     target_areas: Vec<Bounds<Pixels>>,
@@ -608,6 +610,12 @@ impl Element for EditorElement {
         let text_system = window.text_system().clone();
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
         let focused = self.view.read(cx).focus_handle.is_focused(window);
+        // Whether the primary modifier is held, the same test as the press
+        // ([`crate::editor_view`]'s `pointer_down`). Read only in an editor
+        // that edits: reading the modifiers makes the view depend on them,
+        // and a read-only view shows the hand without them.
+        let primary_held = !self.view.read(cx).read_only
+            && crate::keymap::is_primary(crate::input::mods(&window.modifiers()), cx);
         let origin = bounds.origin;
         // The part of the window this element shows in: a facet chunk is
         // sized to its whole text and clipped by the facet's scroll area.
@@ -795,9 +803,6 @@ impl Element for EditorElement {
                         + px(cells.x_of(bar.col) + cells.width() / 2.0 - QUOTE_BAR_WIDTH / 2.0);
                     let b = Bounds::new(point(x, row_top), size(px(QUOTE_BAR_WIDTH), line_height));
                     strokes.push((snap(b, scale), bar.color));
-                }
-                for &(col, n) in &paint.targets {
-                    target_areas.push(cell_bounds(col, r, n));
                 }
                 // A read-only piece ticks a task box on a click, so the box
                 // is a target too. The editor's own check keeps a look-alike
@@ -1045,6 +1050,42 @@ impl Element for EditorElement {
                     place(hint, col, theme::secondary(theme), false);
                 }
             }
+            // The follow map of this frame: what a click at each point
+            // follows. Built in every frame, with or without the modifier,
+            // so a press finds it even when no frame was drawn with the
+            // modifier held. The hand shows over its areas only where a
+            // click there follows: always in read-only text, and in an
+            // editor that edits only while the primary modifier is held and
+            // the find bar is closed. The task boxes of a read-only view and
+            // the remote buttons keep the hand always.
+            let pictures: Vec<(Bounds<Pixels>, usize)> = images
+                .iter()
+                .map(|paint| (paint.rect.intersect(&paint.clip), paint.row))
+                .collect();
+            // Only the rows in view: a facet chunk is laid out at its full
+            // height and clipped by its column, and a press outside the
+            // clip never reaches it. The map is built again in every frame,
+            // with no cache.
+            let in_view = {
+                let top = f32::from(visible.top() - origin.y) / cells.height();
+                let bottom = f32::from(visible.bottom() - origin.y) / cells.height();
+                let clamp = |row: f32| (row.max(0.0) as u16).min(rows);
+                clamp(top.floor())..clamp(bottom.ceil())
+            };
+            let follow_map = FollowMap::build(&FollowInputs {
+                origin,
+                cells: &cells,
+                text: &view.editor.follow_spans_on_screen(in_view),
+                embeds: &view.follow_embeds(),
+                pictures: &pictures,
+                covered: &view.follow_covered_rows(),
+                read_only: view.read_only,
+            });
+            if crate::editor_view::press::hand_over_targets(view.read_only, primary_held, bar_open)
+            {
+                target_areas.extend(follow_map.areas().copied());
+            }
+            view.follow_map = follow_map;
             view.painted = Some(Painted {
                 origin,
                 cells,

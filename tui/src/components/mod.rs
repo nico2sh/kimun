@@ -67,7 +67,9 @@ use crate::settings::themes::Theme;
 /// note-browser yank stayed invisible.
 pub fn yank_row(target: Option<search_list::YankTarget>, tx: &AppTx) {
     match target {
-        Some(t) => crate::logic::clipboard::yank(t.text, format!("{} copied", t.noun), tx),
+        Some(t) => crate::clipboard::with_app_clipboard(|clip| {
+            clip.yank(t.text, format!("{} copied", t.noun), tx)
+        }),
         None => {
             tx.send(AppMessage::FlashMessage("nothing to copy".into()))
                 .ok();

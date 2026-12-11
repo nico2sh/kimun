@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use gpui_kit::test::{TestEventExt as _, TestWindowExt as _};
 use gpui_kit::{
-    AppContext as _, Entity, Focusable as _, MouseButton, Pixels, Point, SharedString,
+    AppContext as _, Entity, Focusable as _, Modifiers, MouseButton, Pixels, Point, SharedString,
     Subscription, TestAppContext, VisualTestContext, point, px,
 };
 use kimun_core::nfs::VaultPath;
@@ -25,6 +25,18 @@ use crate::editor_view::{self, EditorView};
 use crate::keymap::{self, Keymap, Platform};
 
 pub(super) type Events = Rc<RefCell<Vec<FacetEvent>>>;
+
+/// The texts the view asked its host to copy, oldest first.
+pub(super) fn copies(events: &Events) -> Vec<String> {
+    events
+        .borrow()
+        .iter()
+        .filter_map(|e| match e {
+            FacetEvent::Copy { text } => Some(text.clone()),
+            _ => None,
+        })
+        .collect()
+}
 
 /// A facet view of `text` (a note at `/notes/n.md`) with `picks`, in its own
 /// window, drawn once, and the events it emits.
@@ -446,6 +458,30 @@ fn press_with(cx: &mut VisualTestContext, at: Point<Pixels>, mods: gpui_kit::Mod
     cx.run_until_parked();
 }
 
+/// A plain press and release at `at` that the platform counts as the
+/// `click_count`-th of a fast run. With `held`, the button stays down
+/// (a drag follows).
+fn press_counted(cx: &mut VisualTestContext, at: Point<Pixels>, click_count: usize, held: bool) {
+    use crate::editor_view::press;
+    cx.update(|window, cx| {
+        window.render_frame(cx);
+        if held {
+            press::press_down_counted(window, at, click_count, Modifiers::none(), cx);
+        } else {
+            press::press_counted(window, at, click_count, Modifiers::none(), cx);
+        }
+        window.render_frame(cx);
+    });
+    cx.run_until_parked();
+}
+
+/// `count` fast plain presses at `at`, the n-th counted n.
+fn clicks(cx: &mut VisualTestContext, at: Point<Pixels>, count: usize) {
+    for click_count in 1..=count {
+        press_counted(cx, at, click_count, false);
+    }
+}
+
 /// A left drag from `from` to `to`.
 fn drag(cx: &mut VisualTestContext, from: Point<Pixels>, to: Point<Pixels>) {
     cx.update(|window, cx| {
@@ -710,38 +746,165 @@ fn an_alt_press_does_not_change_the_filter_either(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_double_click_on_a_tag_follows_on_the_first_click_only(cx: &mut TestAppContext) {
     let (view, cx, events, _sub) = open(cx, "a #idea b\n", vec![]);
-    let editor = chunk(&view, 0, cx);
-    // The presses are one instant apart, however loaded the machine.
-    cx.update(|_, cx| {
-        editor.update(cx, |editor, _| {
-            editor.set_clock(crate::editor_view::frozen_clock)
-        })
-    });
     let at = cell(&view, 0, 4, 0, cx);
-    press(cx, at, false);
+    press_counted(cx, at, 1, false);
     assert_eq!(follows(&events).len(), 1, "the first click follows");
-    press(cx, at, false);
-    press(cx, at, false);
+    press_counted(cx, at, 2, false);
+    press_counted(cx, at, 3, false);
     assert_eq!(follows(&events).len(), 1, "{:?}", events.borrow());
     assert!(picks(&view, cx).is_empty());
     assert_eq!(selected_text(&view, 0, cx), None, "no word selected");
+}
+
+/// The platform's double-click time (about 500 ms on macOS and Windows)
+/// decides the run. A second press that the platform counts as 2 is part
+/// of the click that followed: it follows nothing more and selects no word.
+#[gpui_kit::test]
+fn a_slow_platform_double_click_on_a_tag_follows_once(cx: &mut TestAppContext) {
+    let (view, cx, events, _sub) = open(cx, "a #idea b\n", vec![]);
+    let at = cell(&view, 0, 4, 0, cx);
+    press_counted(cx, at, 1, false);
+    assert_eq!(follows(&events).len(), 1, "the first click follows");
+    // No clock: the platform's count alone says the press is in the run.
+    press_counted(cx, at, 2, false);
+    assert_eq!(follows(&events).len(), 1, "{:?}", events.borrow());
+    assert_eq!(selected_text(&view, 0, cx), None, "no word selected");
+}
+
+/// Only a right press on a tag asks for the Link menu: a middle press
+/// (paste, on Linux) asks for nothing.
+#[gpui_kit::test]
+fn a_middle_press_on_a_tag_opens_no_link_menu(cx: &mut TestAppContext) {
+    let (view, cx, events, _sub) = open(cx, "a #idea b\n", vec![]);
+    let at = cell(&view, 0, 4, 0, cx);
+    let menus = |events: &Events| {
+        events
+            .borrow()
+            .iter()
+            .filter(|e| matches!(e, FacetEvent::LinkMenu { .. }))
+            .count()
+    };
+    for (button, want) in [(MouseButton::Middle, 0), (MouseButton::Right, 1)] {
+        cx.update(|window, cx| {
+            window.pointer_down(at, button, cx);
+            window.pointer_up(at, button, cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(menus(&events), want, "{button:?}");
+    }
+    assert!(follows(&events).is_empty(), "neither press follows");
+}
+
+/// A long chunk scrolled inside its column keeps the hand on its tags, and
+/// a plain click there follows (the follow map is in window points, from
+/// the frame the chunk was drawn in).
+#[gpui_kit::test]
+fn the_hand_stays_on_tags_in_a_scrolled_chunk(cx: &mut TestAppContext) {
+    let mut text = String::from("#top\n");
+    text.extend((1..80).map(|i| format!("line {i}\n")));
+    text.push_str("end #deep\n");
+    let (view, cx, events, _sub) = open(cx, &text, vec![]);
+    to_bottom(&view, cx);
+    let column = cx.update(|_, cx| f32::from(view.read(cx).scroll.offset().y));
+    assert!(column < 0.0, "the column scrolled: {column}");
+    // "end #deep" is row 80; col 6 is the `d` of the tag.
+    let at = cell(&view, 0, 6, 80, cx);
+    let editor = chunk(&view, 0, cx);
+    let hand = cx.update(|window, cx| {
+        window.render_frame(cx);
+        editor
+            .read(cx)
+            .painted
+            .clone()
+            .expect("a frame")
+            .hand_at(at)
+    });
+    assert!(hand, "the hand on the tag");
+    // The map holds only the rows in view: the tag scrolled out above has
+    // no area.
+    let top = cell(&view, 0, 1, 0, cx);
+    let areas = cx.update(|_, cx| {
+        editor
+            .read(cx)
+            .follow_map
+            .areas()
+            .copied()
+            .collect::<Vec<_>>()
+    });
+    assert!(
+        !areas.iter().any(|area| area.contains(&top)),
+        "no area for the scrolled-out tag: {areas:?}"
+    );
+    press(cx, at, false);
+    assert_eq!(
+        follows(&events),
+        [FacetEvent::Follow {
+            from: VaultPath::new("/notes/n.md"),
+            target: FollowTarget::Label("deep".into())
+        }]
+    );
+}
+
+/// A drag after a triple click grows by whole lines.
+#[gpui_kit::test]
+fn a_line_drag_in_a_chunk_grows_by_lines(cx: &mut TestAppContext) {
+    let (view, cx, events, _sub) = open(cx, "one\ntwo\nthree\n", vec![]);
+    let on_one = cell(&view, 0, 1, 0, cx);
+    let on_two = cell(&view, 0, 1, 1, cx);
+    press_counted(cx, on_one, 1, false);
+    press_counted(cx, on_one, 2, false);
+    press_counted(cx, on_one, 3, true);
+    cx.update(|window, cx| {
+        window.pointer_move(on_two, Some(MouseButton::Left), cx);
+        window.pointer_up(on_two, MouseButton::Left, cx);
+    });
+    cx.run_until_parked();
+    filter_unchanged(&view, &events, cx);
+    assert_eq!(selected_text(&view, 0, cx).as_deref(), Some("one\ntwo\n"));
 }
 
 /// A double click on plain text still selects the word.
 #[gpui_kit::test]
 fn a_double_click_on_plain_text_selects_the_word(cx: &mut TestAppContext) {
     let (view, cx, events, _sub) = open(cx, "plain words #idea\n", vec![]);
-    let editor = chunk(&view, 0, cx);
-    cx.update(|_, cx| {
-        editor.update(cx, |editor, _| {
-            editor.set_clock(crate::editor_view::frozen_clock)
-        })
-    });
     let at = cell(&view, 0, 8, 0, cx);
-    press(cx, at, false);
-    press(cx, at, false);
+    clicks(cx, at, 2);
     filter_unchanged(&view, &events, cx);
     assert_eq!(selected_text(&view, 0, cx).as_deref(), Some("words"));
+}
+
+/// A triple click on plain text selects the whole line.
+#[gpui_kit::test]
+fn a_triple_click_on_plain_text_selects_the_line(cx: &mut TestAppContext) {
+    let (view, cx, events, _sub) = open(cx, "plain words #idea\n", vec![]);
+    let at = cell(&view, 0, 2, 0, cx);
+    clicks(cx, at, 3);
+    filter_unchanged(&view, &events, cx);
+    let selected = selected_text(&view, 0, cx);
+    assert!(
+        matches!(
+            selected.as_deref(),
+            Some("plain words #idea\n") | Some("plain words #idea")
+        ),
+        "{selected:?}"
+    );
+}
+
+/// A drag after a double click grows by whole words.
+#[gpui_kit::test]
+fn a_word_drag_in_a_chunk_grows_by_words(cx: &mut TestAppContext) {
+    let (view, cx, events, _sub) = open(cx, "one two three\n", vec![]);
+    let on_two = cell(&view, 0, 5, 0, cx);
+    let on_three = cell(&view, 0, 10, 0, cx);
+    press_counted(cx, on_two, 1, false);
+    press_counted(cx, on_two, 2, true);
+    cx.update(|window, cx| {
+        window.pointer_move(on_three, Some(MouseButton::Left), cx);
+        window.pointer_up(on_three, MouseButton::Left, cx);
+    });
+    cx.run_until_parked();
+    filter_unchanged(&view, &events, cx);
+    assert_eq!(selected_text(&view, 0, cx).as_deref(), Some("two three"));
 }
 
 #[gpui_kit::test]
@@ -757,17 +920,14 @@ fn dragging_across_a_tag_selects_text(cx: &mut TestAppContext) {
 /// A drag across a link drawn as its text copies the link as written.
 #[gpui_kit::test]
 fn copy_across_a_concealed_link_copies_its_markdown(cx: &mut TestAppContext) {
-    let (view, cx, _events, _sub) = open(cx, "see [text](note.md) end\n", vec![]);
+    let (view, cx, events, _sub) = open(cx, "see [text](note.md) end\n", vec![]);
     let from = cell(&view, 0, 0, 0, cx);
     let to = cell(&view, 0, 30, 0, cx);
     drag(cx, from, to);
-    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("before".into()));
     key(cx, "ctrl-c");
-    let copied = cx.read_from_clipboard().and_then(|item| item.text());
+    let copied = copies(&events);
     assert!(
-        copied
-            .as_deref()
-            .is_some_and(|c| c.contains("[text](note.md)")),
+        copied.len() == 1 && copied[0].contains("[text](note.md)"),
         "{copied:?}"
     );
 }
@@ -776,22 +936,15 @@ fn copy_across_a_concealed_link_copies_its_markdown(cx: &mut TestAppContext) {
 /// whatever OS runs the test.
 #[gpui_kit::test]
 fn the_macos_table_copies_on_cmd_c(cx: &mut TestAppContext) {
-    let (view, cx, _events, _sub) = open(cx, "see #idea here\n", vec![]);
+    let (view, cx, events, _sub) = open(cx, "see #idea here\n", vec![]);
     cx.update(|_, cx| keymap::init(cx, Keymap::defaults(Platform::MacOs)));
     let from = cell(&view, 0, 4, 0, cx);
     let to = cell(&view, 0, 9, 0, cx);
     drag(cx, from, to);
-    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("before".into()));
     key(cx, "ctrl-c");
-    let copied = cx.read_from_clipboard().and_then(|item| item.text());
-    assert_eq!(
-        copied.as_deref(),
-        Some("before"),
-        "Ctrl+C is not the Mac copy"
-    );
+    assert!(copies(&events).is_empty(), "Ctrl+C is not the Mac copy");
     key(cx, "cmd-c");
-    let copied = cx.read_from_clipboard().and_then(|item| item.text());
-    assert_eq!(copied.as_deref(), Some("#idea"));
+    assert_eq!(copies(&events), vec!["#idea".to_string()]);
 }
 
 #[gpui_kit::test]
@@ -800,10 +953,10 @@ fn copy_copies_the_selected_text_of_a_piece(cx: &mut TestAppContext) {
     let from = cell(&view, 0, 4, 0, cx);
     let to = cell(&view, 0, 9, 0, cx);
     drag(cx, from, to);
-    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("before".into()));
     key(cx, "ctrl-c");
-    let copied = cx.read_from_clipboard().and_then(|item| item.text());
-    assert_eq!(copied.as_deref(), Some("#idea"));
+    assert_eq!(copies(&events), vec!["#idea".to_string()]);
+    // The copy asked the host and changed nothing else.
+    events.borrow_mut().clear();
     filter_unchanged(&view, &events, cx);
     assert_eq!(
         selected_text(&view, 0, cx).as_deref(),
@@ -887,7 +1040,7 @@ fn a_click_on_a_pill_clears_a_pieces_selection(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_selection_in_another_piece_clears_the_first(cx: &mut TestAppContext) {
     let text = "one #a here\n\nmiddle\n\ntwo #a there\n";
-    let (view, cx, _events, _sub) = open(cx, text, vec![tag("a")]);
+    let (view, cx, events, _sub) = open(cx, text, vec![tag("a")]);
     activate(cx);
     assert_eq!(chunk_texts(&view, cx).len(), 2, "two pieces");
     let from = cell(&view, 0, 0, 0, cx);
@@ -901,10 +1054,8 @@ fn a_selection_in_another_piece_clears_the_first(cx: &mut TestAppContext) {
     assert_eq!(drawn_selection(&view, 0, cx), None);
     assert_eq!(selected_text(&view, 1, cx).as_deref(), Some("two"));
     assert!(drawn_selection(&view, 1, cx).is_some(), "B's is drawn");
-    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("before".into()));
     key(cx, "ctrl-c");
-    let copied = cx.read_from_clipboard().and_then(|item| item.text());
-    assert_eq!(copied.as_deref(), Some("two"));
+    assert_eq!(copies(&events), vec!["two".to_string()]);
 }
 
 /// A second drag inside the same piece keeps the keyboard there: it selects
@@ -2598,11 +2749,7 @@ pub(super) mod in_a_group {
     ) {
         use gpui_kit::test::TestEventExt as _;
         let view = facet(s, group, cx).expect("a facet view");
-        // The harness installs the Linux keymap, so the primary key is Ctrl on every OS.
-        let held = gpui_kit::Modifiers {
-            control: true,
-            ..Default::default()
-        };
+        let held = crate::workspace::start_tests::primary();
         cx.update_window(s.handle, |_, window, cx| {
             window.render_frame(cx);
             let chunk = view.read(cx).chunks()[i].clone();
@@ -2652,6 +2799,68 @@ pub(super) mod in_a_group {
             picks(&s, facet_group, cx).is_empty(),
             "the filter is unchanged"
         );
+    }
+
+    /// Spec decision 16: a double-click on a link in a piece follows once
+    /// and selects nothing. The second press lands on the note the first
+    /// one opened in the same place, and is swallowed there.
+    #[gpui_kit::test]
+    fn a_double_click_on_a_link_in_a_piece_follows_once_and_selects_nothing(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::test::TestEventExt as _;
+        let rt = super::super::start_tests::runtime();
+        let _guard = rt.enter();
+        let notes = [
+            ("dir/src.md", "see [t](t.md)"),
+            ("dir/t.md", "inner words"),
+            ("t.md", "outer"),
+        ];
+        let (_v, s) = started(cx, &rt, &notes, "t.md");
+        drive(&rt, cx, |cx| !s.indexing(cx));
+        let facet_group = new_tab(&s, cx);
+        open_facet(&s, &rt, facet_group, "dir/src.md", vec![], cx);
+        let view = facet(&s, facet_group, cx).expect("a facet view");
+        // `see [t](t.md)` reads `see t`: col 4 is the link text.
+        let at = cx
+            .update_window(s.handle, |_, window, cx| {
+                window.render_frame(cx);
+                let chunk = view.read(cx).chunks()[0].clone();
+                let painted = chunk.read(cx).painted.clone().expect("painted");
+                let c = painted.cells;
+                gpui_kit::point(
+                    painted.origin.x + gpui_kit::px(c.x_of(4) + c.width() / 2.0),
+                    painted.origin.y + gpui_kit::px(c.y_of(0) + c.height() / 2.0),
+                )
+            })
+            .unwrap();
+        cx.update_window(s.handle, |_, window, cx| {
+            window.pointer_down(at, gpui_kit::MouseButton::Left, cx);
+            window.pointer_up(at, gpui_kit::MouseButton::Left, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        drive(&rt, cx, |cx| s.text(cx) == "inner words");
+        assert_eq!(tabs(&s, cx), 3, "followed once, in a new tab");
+        cx.update_window(s.handle, |_, window, cx| {
+            window.render_frame(cx);
+            crate::editor_view::press::press_counted(
+                window,
+                at,
+                2,
+                gpui_kit::Modifiers::none(),
+                cx,
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let group = active(&s, cx);
+        let selected = cx.read(|cx| {
+            let editor = s.workspace.read(cx).state(group).unwrap().editor.clone();
+            editor.read(cx).editor.has_selection()
+        });
+        assert!(!selected, "the second press selects no word");
+        assert_eq!(tabs(&s, cx), 3, "and follows nothing");
     }
 
     #[gpui_kit::test]
@@ -3734,6 +3943,85 @@ mod footnotes {
                 .editor
                 .cursor()
         })
+    }
+
+    /// The copy chord in a piece goes through the logic clipboard, the
+    /// editing editor's route, and says so.
+    #[gpui_kit::test]
+    fn the_copy_chord_in_a_piece_copies_through_the_window(cx: &mut TestAppContext) {
+        let rt = runtime();
+        let _guard = rt.enter();
+        let (_v, s, group) = in_a_facet(cx, &rt, NOTE, vec![tag("x")]);
+        let word = piece_cell(&s, group, 0, "alpha", cx);
+        for count in 1..=2 {
+            cx.update_window(s.handle, |_, window, cx| {
+                window.render_frame(cx);
+                crate::editor_view::press::press_counted(
+                    window,
+                    word,
+                    count,
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+        key(&s, "ctrl-c", cx);
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(copied.as_deref(), Some("alpha"));
+        assert_eq!(s.flash(cx).as_deref(), Some("copied"));
+    }
+
+    /// Spec decision 35, from a facet view: a selection in the peek clears
+    /// the chunks' selection. The chunk keeps the keyboard while the peek is
+    /// open, so the test sets its selection directly.
+    #[gpui_kit::test]
+    fn a_selection_in_a_facet_peek_clears_the_chunk_selection(cx: &mut TestAppContext) {
+        let rt = runtime();
+        let _guard = rt.enter();
+        let (_v, s, group) = in_a_facet(cx, &rt, NOTE, vec![tag("x")]);
+        open_peek(&s, group, cx);
+        let view = view_of(&s, group, cx);
+        let chunk = cx.read(|cx| view.read(cx).chunks()[0].clone());
+        cx.update(|cx| {
+            chunk.update(cx, |view, cx| {
+                view.editor.buffer_mut().set_selection((0, 0), (0, 5));
+                view.editor.sync_highlight();
+                cx.notify();
+            })
+        });
+        let selected = |cx: &TestAppContext| cx.read(|cx| chunk.read(cx).editor.selection());
+        assert!(selected(cx).is_some(), "selected in the chunk");
+        let body = cx.read(|cx| {
+            let open = s.workspace.read(cx).footnote_peek.as_ref().expect("open");
+            open.view.read(cx).body().expect("a definition").clone()
+        });
+        let word = cx
+            .update_window(s.handle, |_, window, cx| {
+                window.render_frame(cx);
+                needle_in(&body, "Wozniak", cx)
+            })
+            .unwrap()
+            .expect("drawn in the peek");
+        for count in 1..=2 {
+            cx.update_window(s.handle, |_, window, cx| {
+                window.render_frame(cx);
+                crate::editor_view::press::press_counted(
+                    window,
+                    word,
+                    count,
+                    gpui_kit::Modifiers::none(),
+                    cx,
+                );
+            })
+            .unwrap();
+            cx.run_until_parked();
+        }
+        assert!(peek_open(&s, cx));
+        let peek_selection = cx.read(|cx| body.read(cx).editor.buffer().selection_text());
+        assert_eq!(peek_selection.as_deref(), Some("Wozniak"));
+        assert_eq!(selected(cx), None, "the chunk's selection went");
     }
 
     #[gpui_kit::test]

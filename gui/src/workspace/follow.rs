@@ -1,5 +1,6 @@
 //! Following links (M5b-2 G4): the `FollowLink` chord and the editor's
-//! double-click (ADR-0043) follow the **follow target** under the caret.
+//! primary-modifier click (ADR-0043) follow the **follow target** under the
+//! caret.
 //!
 //! The rules are the logic's ([`resolve`], shared with the TUI); this file
 //! runs the lookup on tokio, applies the outcome on the main thread (the
@@ -19,8 +20,8 @@
 //!   ([`super::search`], M7b G4).
 //!
 //! A follow takes an [`OpenAt`]: where the note or attachment it leads to
-//! opens ([`Workspace::follow_link_from`]). The chord and the double-click
-//! open it in place; a follow that starts in a facet view (ADR-0061)
+//! opens ([`Workspace::follow_link_from`]). The chord and the
+//! primary-modifier click open it in place; a follow that starts in a facet view (ADR-0061)
 //! resolves from the view's source note and opens in a new tab; the Link
 //! menu ([`super::link_menu`]) passes the place its item names.
 //!

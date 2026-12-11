@@ -2,9 +2,11 @@
 //! keymap, the find bar or the editor. It also holds the text gate that
 //! the IME reads. This module does not own pointer input or IME text.
 
+use crate::clipboard::GpuiClipboard;
 use gpui_kit::{App, Context, KeyDownEvent, Window};
 use kimun_notes::logic::actions::ActionShortcuts;
 use kimun_notes::logic::autocomplete::key_command;
+use kimun_notes::logic::clipboard::Clipboard;
 use kimun_notes::logic::editor::Editor;
 use kimun_notes::logic::editor::handled::Handled;
 use kimun_notes::logic::input::{Key, KeyInput};
@@ -63,8 +65,11 @@ impl EditorView {
         self.preedit = None;
         if self.input_blocked {
             // A read-only surface still copies what is selected in it.
-            if self.read_only && key == KeyInput::new(Key::Char('c'), keymap::primary(cx)) {
-                self.copy_selection(cx);
+            if self.read_only
+                && key == KeyInput::new(Key::Char('c'), keymap::primary(cx))
+                && let Some(text) = self.selected_text()
+            {
+                cx.emit(super::EditorEvent::Copy { text });
             }
             // Taken, so it reaches nothing else either.
             return true;
@@ -74,7 +79,18 @@ impl EditorView {
             self.settle(window, cx);
             return true;
         }
-        let (handled, _) = self.editor.handle_key(key, &self.tx);
+        // An image on the clipboard pastes as an attachment, as the
+        // terminal app's Ctrl+V does. Without one the editor pastes text.
+        if Editor::is_paste_chord(key) {
+            let clip: &mut dyn Clipboard = &mut GpuiClipboard::new(cx);
+            if let Some(image) = clip.read_image() {
+                cx.emit(super::EditorEvent::PasteImage(image));
+                return true;
+            }
+        }
+        let (handled, _) = self
+            .editor
+            .handle_key(key, &self.tx, &mut GpuiClipboard::new(cx));
         self.settle(window, cx);
         handled == Handled::Consumed
     }
@@ -171,8 +187,9 @@ impl EditorView {
     /// go through the GUI keymap (ADR-0050 §6).
     fn find_key(&mut self, key: KeyInput, cx: &mut Context<Self>) {
         if Editor::is_paste_chord(key) {
-            match cx.read_from_clipboard().and_then(|item| item.text()) {
-                Some(text) if !text.is_empty() => {
+            let clip: &mut dyn Clipboard = &mut GpuiClipboard::new(cx);
+            match clip.peek_text() {
+                Some(text) => {
                     self.editor.paste_into_find(&text);
                 }
                 _ => {
@@ -190,9 +207,6 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !event.keystroke.is_modifier_key() {
-            self.clicks.end();
-        }
         if let Some(key) = input::key_down_input(event) {
             // A dead key or compose sequence finishes as a plain key-down
             // (`´` preedit, then `é` as a keystroke): whatever was being

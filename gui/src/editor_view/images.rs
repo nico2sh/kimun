@@ -281,24 +281,29 @@ impl EditorView {
         })
     }
 
-    /// Whether screen row `row` draws an image or a failed image's note.
-    /// The embed line there hides its link: a press in a read-only editor
-    /// reaches no target on it.
-    pub(crate) fn on_drawn_image(&self, row: u16) -> bool {
-        if self
-            .images
+    /// The image lines of the text, as the follow map reads them.
+    pub(crate) fn follow_embeds(&self) -> Vec<super::follow_map::EmbedFollow> {
+        self.images
             .as_ref()
-            .is_none_or(|images| images.embeds.is_empty())
-        {
-            return false;
-        }
-        let row = row as isize;
+            .map(|images| images.embeds.iter().map(Into::into).collect())
+            .unwrap_or_default()
+    }
+
+    /// The screen rows whose text an image spot hides, for the follow map:
+    /// the spots that draw a picture or a remote placeholder. A failed
+    /// image's note is left out in an editor that edits, where its embed
+    /// text acts as before images were drawn (the Link menu, a modifier
+    /// click). A read-only view leaves it in: no press there reaches the
+    /// link its embed line hides.
+    pub(crate) fn follow_covered_rows(&self) -> Vec<std::ops::Range<isize>> {
         self.editor
             .session()
             .display
             .image_spots()
             .iter()
-            .any(|spot| (spot.top..spot.top + spot.lines as isize).contains(&row))
+            .filter(|spot| self.read_only || !spot.note)
+            .map(|spot| spot.top..spot.top + spot.lines as isize)
+            .collect()
     }
 
     /// How many times this editor found its image lines (tests).
@@ -330,17 +335,10 @@ impl EditorView {
         self.entry_menu.clone().filter(|_| self.menu_free())
     }
 
-    /// Whether the editor holds a selection that is not empty.
-    pub(super) fn has_selection(&self) -> bool {
-        self.editor
-            .selection()
-            .is_some_and(|(start, end)| start != end)
-    }
-
     /// Whether a right press on an image opens its menu now: nothing
     /// selected, the find bar shut, and an editor that edits.
     pub(super) fn menu_free(&self) -> bool {
-        let unselected = !self.has_selection();
+        let unselected = !self.editor.has_selection();
         !self.read_only && unselected && self.editor.find_bar().is_none()
     }
 

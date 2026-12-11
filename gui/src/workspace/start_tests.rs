@@ -11,7 +11,7 @@
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-use gpui_kit::test::TestWindowExt;
+use gpui_kit::test::{TestEventExt as _, TestWindowExt};
 use gpui_kit::{AnyWindowHandle, AppContext, Entity, TestAppContext, WindowOptions};
 use kimun_core::nfs::VaultPath;
 use kimun_notes::logic::message::AppMessage;
@@ -126,6 +126,110 @@ pub(super) fn select_all_key() -> &'static str {
         "cmd-a"
     } else {
         "ctrl-a"
+    }
+}
+
+/// What a test reads and does to find where a click follows: the hand
+/// of the last frame, the modifier, a press at a window point, and the
+/// cells the shared editor draws a follow target in.
+impl Started {
+    /// Hold the primary modifier (`primary`) in the window.
+    pub(super) fn hold_primary(&self, cx: &mut TestAppContext) {
+        self.set_modifiers(primary(), cx);
+    }
+
+    /// Hold `mods` in the window, with no mouse move.
+    pub(super) fn set_modifiers(&self, mods: gpui_kit::Modifiers, cx: &mut TestAppContext) {
+        cx.update_window(self.handle, |_, window, cx| {
+            window.change_modifiers(mods, cx)
+        })
+        .unwrap();
+    }
+
+    /// Whether a fresh frame of the active editor shows the hand at `at`.
+    pub(super) fn hand_at(
+        &self,
+        at: gpui_kit::Point<gpui_kit::Pixels>,
+        cx: &mut TestAppContext,
+    ) -> bool {
+        cx.update_window(self.handle, |_, window, cx| {
+            window.refresh();
+            window.render_frame(cx);
+            let editor = self.workspace.read(cx).active_state().editor.clone();
+            let painted = editor.read(cx).painted.clone().expect("a frame");
+            painted.hand_at(at)
+        })
+        .unwrap()
+    }
+
+    /// A left press and release at window point `at`, with the modifiers
+    /// the window holds.
+    pub(super) fn press_at(&self, at: gpui_kit::Point<gpui_kit::Pixels>, cx: &mut TestAppContext) {
+        cx.update_window(self.handle, |_, window, cx| {
+            window.pointer_down(at, gpui_kit::MouseButton::Left, cx);
+            window.pointer_up(at, gpui_kit::MouseButton::Left, cx);
+        })
+        .unwrap();
+    }
+
+    /// Window points of the cells the active editor draws `pick`'s target
+    /// in: for each drawn row of it, the middle cell and the cell right
+    /// after it. Read from the shared editor's span lookup on a fresh
+    /// frame.
+    pub(super) fn target_points(
+        &self,
+        pick: impl Fn(&kimun_notes::logic::editor::claim::FollowTarget) -> bool,
+        cx: &mut TestAppContext,
+    ) -> Vec<(
+        gpui_kit::Point<gpui_kit::Pixels>,
+        gpui_kit::Point<gpui_kit::Pixels>,
+    )> {
+        cx.update_window(self.handle, |_, window, cx| {
+            window.refresh();
+            window.render_frame(cx);
+            let editor = self.workspace.read(cx).active_state().editor.clone();
+            let view = editor.read(cx);
+            let painted = view.painted.clone().expect("a frame");
+            let c = painted.cells;
+            let at = |col: u16, row: u16| {
+                gpui_kit::point(
+                    painted.origin.x + gpui_kit::px(c.x_of(col) + c.width() / 2.0),
+                    painted.origin.y + gpui_kit::px(c.y_of(row) + c.height() / 2.0),
+                )
+            };
+            view.editor
+                .follow_spans_on_screen(0..painted.rows)
+                .into_iter()
+                .flat_map(|(row, spans)| {
+                    spans
+                        .into_iter()
+                        .filter(|span| pick(&span.target))
+                        .map(move |span| (row, span.cols))
+                })
+                .map(|(row, cols)| (at((cols.start + cols.end) / 2, row), at(cols.end, row)))
+                .collect()
+        })
+        .unwrap()
+    }
+}
+
+/// Whether a follow target is the link (wikilink, markdown link or image)
+/// to `name`, as written.
+pub(super) fn link_to(
+    name: &'static str,
+) -> impl Fn(&kimun_notes::logic::editor::claim::FollowTarget) -> bool + Copy {
+    move |target| {
+        matches!(target, kimun_notes::logic::editor::claim::FollowTarget::Link { target, .. }
+            if target == name)
+    }
+}
+
+/// The primary modifier of the app keymap in tests: the harness installs the
+/// Linux keymap, so it is Ctrl on every OS.
+pub(super) fn primary() -> gpui_kit::Modifiers {
+    gpui_kit::Modifiers {
+        control: true,
+        ..Default::default()
     }
 }
 

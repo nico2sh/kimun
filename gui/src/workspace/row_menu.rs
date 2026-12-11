@@ -30,8 +30,8 @@ use std::rc::Rc;
 
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::{
-    AnyElement, App, ClipboardItem, Context, EventEmitter, Global, InteractiveElement, IntoElement,
-    ParentElement, Styled, WeakEntity, Window,
+    AnyElement, App, Context, EventEmitter, Global, InteractiveElement, IntoElement, ParentElement,
+    Styled, WeakEntity, Window,
 };
 use kimun_core::error::{FSError, VaultError};
 use kimun_core::nfs::VaultPath;
@@ -318,8 +318,7 @@ impl Workspace {
                 // file dialogs, the index's paths). A row's path may or may
                 // not be rooted.
                 let shown = path.flatten().absolute();
-                cx.write_to_clipboard(ClipboardItem::new_string(shown.to_string()));
-                self.flash(PATH_COPIED, cx);
+                self.copy_to_clipboard(shown.to_string(), PATH_COPIED, cx);
             }
             // Explicit, never a toggle: the label came from `PinnedPaths`,
             // which can be stale. A pin of a note gone from disk can still

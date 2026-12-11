@@ -28,7 +28,7 @@ use std::rc::Rc;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::ThemeStyled as _;
 use gpui_kit::{
-    Anchor, AnyElement, AppContext as _, Bounds, ClickEvent, Context, DispatchPhase, Entity,
+    Anchor, AnyElement, App, AppContext as _, Bounds, ClickEvent, Context, DispatchPhase, Entity,
     EventEmitter, InteractiveElement as _, IntoElement, KeyDownEvent, MouseDownEvent,
     ParentElement as _, Pixels, Point, Render, Role, ScrollEvent, ScrollHandle, Size,
     StatefulInteractiveElement as _, Styled as _, Subscription, WeakEntity, Window, anchored,
@@ -74,6 +74,8 @@ pub(crate) enum FootnotePeekEvent {
     GoToDefinition,
     /// A click on a link or a label in the definition.
     Follow(FollowTarget),
+    /// A selection appeared in the definition. The peek stays open.
+    Selected,
 }
 
 /// The peek's view: the definition in a read-only editor that never takes
@@ -106,10 +108,12 @@ impl FootnotePeekView {
             PeekContent::Missing { .. } => None,
         };
         let events = body.as_ref().map(|body| {
-            cx.subscribe(body, |_, _, event: &EditorEvent, cx| {
-                if let EditorEvent::ReadOnlyFollow { target } = event {
-                    cx.emit(FootnotePeekEvent::Follow(target.clone()));
+            cx.subscribe(body, |_, _, event: &EditorEvent, cx| match event {
+                EditorEvent::ReadOnlyFollow { target } => {
+                    cx.emit(FootnotePeekEvent::Follow(target.clone()))
                 }
+                EditorEvent::SelectionShown => cx.emit(FootnotePeekEvent::Selected),
+                _ => {}
             })
         });
         Self {
@@ -131,6 +135,12 @@ impl FootnotePeekView {
     #[cfg(test)]
     pub(crate) fn body(&self) -> Option<&Entity<EditorView>> {
         self.body.as_ref()
+    }
+
+    /// The definition's selected text, for the copy chord. `None` when
+    /// nothing is selected there.
+    pub(crate) fn selected_text(&self, cx: &App) -> Option<String> {
+        self.body.as_ref()?.read(cx).selected_text()
     }
 
     /// How far the definition is scrolled down, in pixels.
@@ -450,14 +460,30 @@ impl Workspace {
         let Some(open) = self.footnote_peek.as_ref().filter(|open| open.view == view) else {
             return;
         };
+        // A selection in the peek: the one below goes, so only one shows.
+        // The peek stays open, so the press closed nothing, and the next
+        // press is not swallowed.
+        if *event == FootnotePeekEvent::Selected {
+            let facet = matches!(open.rules.origin(), PeekOrigin::Facet { .. });
+            if let Some(state) = self.state(open.group) {
+                match (&state.facet, facet) {
+                    (Some(view), true) => view.update(cx, |view, cx| view.clear_selections(cx)),
+                    (_, false) => state.editor.update(cx, |view, cx| view.clear_selection(cx)),
+                    (None, true) => {}
+                }
+            }
+            return;
+        }
         // A press in the peek acted and closes it. The press that follows
         // at the same spot (the second half of a double-click) must not
         // reach the text that the peek covered.
-        self.footnote_peek_press = open.pressed.get();
+        self.swallow_press = open.pressed.get();
         match event {
             FootnotePeekEvent::GoToDefinition => {
                 self.footnote_peek_jump(cx);
             }
+            // Handled above, before the press guard.
+            FootnotePeekEvent::Selected => {}
             FootnotePeekEvent::Follow(target) => {
                 let note = open.note.clone();
                 let group = open.group;
@@ -538,13 +564,22 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         // A key ends the double-click that a press in the peek began.
-        self.footnote_peek_press = None;
+        self.swallow_press = None;
         let Some(open) = self.footnote_peek.as_ref() else {
             return;
         };
         let Some(key) = input::key_down_input(event) else {
             return;
         };
+        // The copy chord copies the peek's selection, and the peek stays.
+        // With none there, it closes the peek and copies below, as any key.
+        if key == KeyInput::new(Key::Char('c'), keymap::primary(cx))
+            && let Some(text) = open.view.read(cx).selected_text(cx)
+        {
+            self.copy_to_clipboard(text, "copied", cx);
+            cx.stop_propagation();
+            return;
+        }
         let peek_key = if key == KeyInput::plain(Key::Esc) {
             PeekKey::Esc
         } else if key == KeyInput::plain(Key::PageUp) {
@@ -591,7 +626,7 @@ impl Workspace {
     /// when it does not fit below. It does not take presses from outside
     /// itself: a press or a wheel scroll outside closes it and goes on.
     /// After a press in the peek closed it, the element only swallows the
-    /// next press at the same spot ([`Self::footnote_peek_press`]).
+    /// next press at the same spot ([`Self::swallow_press`]).
     pub(super) fn render_footnote_peek(
         &self,
         window: &Window,
@@ -600,7 +635,7 @@ impl Workspace {
         let workspace = cx.entity().downgrade();
         let Some(open) = self.footnote_peek.as_ref() else {
             return self
-                .footnote_peek_press
+                .swallow_press
                 .map(|at| swallow_press_at(at, workspace).into_any_element());
         };
         // D3: it fits its content, at most 60 editor cells.
@@ -681,10 +716,6 @@ impl Workspace {
     }
 }
 
-/// How far, in pixels, the press after one that acted in the peek may land
-/// from it and still be its double-click's second half.
-const PRESS_SLOP: f32 = 4.0;
-
 /// An invisible element that swallows the next press near `at` when it is
 /// the second press of a double-click whose first press acted in the peek.
 /// Any press ends the wait. A later single click there is not swallowed.
@@ -697,15 +728,15 @@ fn swallow_press_at(at: Point<Pixels>, workspace: WeakEntity<Workspace>) -> impl
                 if phase != DispatchPhase::Capture {
                     return;
                 }
-                let dx = f32::from(event.position.x - at.x);
-                let dy = f32::from(event.position.y - at.y);
                 // The platform counts a double-click's second press as 2.
-                if event.click_count >= 2 && dx.hypot(dy) <= PRESS_SLOP {
+                if event.click_count >= 2
+                    && crate::editor_view::press::within_slop(at, event.position)
+                {
                     cx.stop_propagation();
                 }
                 workspace
                     .update(cx, |this, cx| {
-                        this.footnote_peek_press = None;
+                        this.swallow_press = None;
                         cx.notify();
                     })
                     .ok();

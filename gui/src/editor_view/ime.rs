@@ -5,6 +5,7 @@
 
 use std::ops::Range;
 
+use crate::clipboard::GpuiClipboard;
 use gpui_kit::{Bounds, Context, EntityInputHandler, Pixels, Point, UTF16Selection, Window};
 use kimun_notes::logic::editor::Editor;
 use kimun_notes::logic::input::{Key, KeyInput};
@@ -265,8 +266,11 @@ impl EntityInputHandler for EditorView {
             self.preedit = None;
             let mut chars = text.chars();
             if let (Some(c), None) = (chars.next(), chars.next()) {
-                self.editor
-                    .handle_key(KeyInput::plain(Key::Char(c)), &self.tx);
+                self.editor.handle_key(
+                    KeyInput::plain(Key::Char(c)),
+                    &self.tx,
+                    &mut GpuiClipboard::new(cx),
+                );
             }
         }
         self.settle(window, cx);

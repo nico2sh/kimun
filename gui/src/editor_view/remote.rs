@@ -11,7 +11,7 @@
 //! placeholder piece's `run_action`, as the read-only views do. "Always
 //! load from" asks the editor's owner, which writes the host to the
 //! settings first ([`EditorEvent::AlwaysLoadFrom`]). "Open in browser", a
-//! double-click and the `FollowLink` chord hand the address to the owner's
+//! primary-modifier click and the `FollowLink` chord hand the address to the owner's
 //! system handler ([`EditorEvent::OpenRemoteImage`]).
 //!
 //! When a fetch ends, the editor sizes its image lines again and redraws,
@@ -22,12 +22,14 @@ use std::rc::Rc;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::{
-    App, Bounds, ClipboardItem, Context, InteractiveElement as _, ParentElement as _, Pixels,
-    Point, Role, SharedString, StatefulInteractiveElement as _, WeakEntity, Window, div,
+    App, Bounds, Context, InteractiveElement as _, ParentElement as _, Pixels, Point, Role,
+    SharedString, StatefulInteractiveElement as _, WeakEntity, Window, div,
 };
-use kimun_notes::logic::message::AppMessage;
+
+use kimun_notes::logic::clipboard::Clipboard;
 
 use super::{EditorEvent, EditorView};
+use crate::clipboard::GpuiClipboard;
 use crate::editor_element::image_tooltip;
 use crate::remote_image::RemoteImages;
 use crate::remote_placeholder::{RemoteAction, action_at, run_action};
@@ -58,7 +60,8 @@ pub(crate) struct RemoteHit {
 }
 
 /// What a press on a placeholder does.
-pub(super) enum PlaceholderPress {
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum PlaceholderPress {
     /// A left press on a button: run its action.
     Button(String, Option<String>, RemoteAction),
     /// A right press on the placeholder: nothing opens.
@@ -84,7 +87,7 @@ impl EditorView {
             ));
         }
         // A right press with a selection copies it, as on any line.
-        let unselected = !self.has_selection();
+        let unselected = !self.editor.has_selection();
         unselected.then_some(PlaceholderPress::Swallow)
     }
 
@@ -191,10 +194,8 @@ impl EditorView {
                 url: url.to_string(),
             }),
             RemotePick::CopyAddress => {
-                cx.write_to_clipboard(ClipboardItem::new_string(url.to_string()));
-                self.tx
-                    .send(AppMessage::FlashMessage(ADDRESS_COPIED.to_string()))
-                    .ok();
+                let clip: &mut dyn Clipboard = &mut GpuiClipboard::new(cx);
+                clip.yank(url.to_string(), ADDRESS_COPIED, &self.tx);
             }
             RemotePick::Reload => self.reload_remote(url, cx),
             RemotePick::ClearCache => self.clear_remote(url, cx),

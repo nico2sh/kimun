@@ -7,6 +7,7 @@
 
 use crate::logic::editor::frame::{EditorFrame, FrameRow};
 use crate::logic::editor::frontmatter_reveal::FrontmatterReveal;
+use crate::logic::editor::markdown::cell_plan::RowPlan;
 use crate::logic::editor::markdown::runs::{
     FrontmatterFence, as_frontmatter_text, box_runs, frontmatter_fence_runs,
     frontmatter_summary_runs, mark_overlay, render_runs,
@@ -18,7 +19,7 @@ use crate::logic::editor::overlay::{Overlay, OverlayKind};
 use crate::logic::editor::rope_buffer::RopeBuffer;
 #[cfg(test)]
 use crate::ropetext::Metrics;
-use crate::ropetext::{Column, Layout, Viewport, motion};
+use crate::ropetext::{Column, Layout, Viewport, VisualLine, motion};
 use kimun_core::note::scan::Footnotes;
 use std::num::NonZeroU64;
 use std::sync::Arc;
@@ -758,6 +759,19 @@ impl EditorDisplay {
             });
         }
         spots
+    }
+
+    /// The drawn (wrapped) line the cursor is on, or `None` when the layout
+    /// does not describe the buffer's current text. A ↑ or ↓ that leaves the
+    /// cursor on the same drawn line was on the first or the last one.
+    pub fn cursor_drawn_row(&self, buf: &RopeBuffer) -> Option<usize> {
+        let text = buf.text();
+        if !self.looks.layout().describes(text) {
+            return None;
+        }
+        let (row, col) = buf.cursor();
+        let cursor = text.position(row, Column::new(col))?;
+        Some(self.looks.layout().visual_row_of(cursor))
     }
 
     /// Forget where a run of ↑/↓ was aiming. Any other cursor movement ends it.
@@ -1710,6 +1724,64 @@ impl EditorDisplay {
         (screen_col >= gutter && col < end).then_some((row, col))
     }
 
+    /// [`Self::text_at_screen`] for every cell of the screen rows `rows`:
+    /// for each screen row that draws text, the screen row, the buffer row
+    /// it draws, and the logical column under each of its cells (as wide
+    /// as the last layout), `None` where a cell draws no text. Rows
+    /// below the last row and pad lines are left out, and so are the rows
+    /// of a buffer row that `want` turns down. The cell plan of a buffer
+    /// row is built once for all the screen rows it wraps over.
+    pub fn text_cols_on_screen(
+        &self,
+        rows: Range<usize>,
+        mut want: impl FnMut(usize) -> bool,
+    ) -> Vec<(usize, usize, Vec<Option<usize>>)> {
+        let top = self.viewport.top();
+        let lines = self.looks.layout().visual_lines();
+        let width = self.last_layout_width as usize;
+        let mut out = Vec::new();
+        let mut screen_row = rows.start;
+        while screen_row < rows.end {
+            let Some(vl) = lines.get(screen_row + top) else {
+                break;
+            };
+            if vl.pad {
+                screen_row += 1;
+                continue;
+            }
+            // The screen rows of `rows` that draw the same buffer row.
+            let row = vl.logical_row;
+            let mut group_end = screen_row + 1;
+            while group_end < rows.end
+                && lines
+                    .get(group_end + top)
+                    .is_some_and(|next| !next.pad && next.logical_row == row)
+            {
+                group_end += 1;
+            }
+            if !want(row) {
+                screen_row = group_end;
+                continue;
+            }
+            self.with_row_plan(row, |plan, gutter, parsed| {
+                for at in screen_row..group_end {
+                    let vl = &lines[at + top];
+                    let start = Self::slice_start(vl, gutter, parsed);
+                    let drawn = plan.cols_at(start, width.saturating_sub(gutter));
+                    let cols = (0..width)
+                        .map(|cell| {
+                            let col = *drawn.get(cell.checked_sub(gutter)?)?;
+                            (col < vl.chars.end).then_some(col)
+                        })
+                        .collect();
+                    out.push((at, row, cols));
+                }
+            });
+            screen_row = group_end;
+        }
+        out
+    }
+
     fn click_to_logical_u16(&self, vrow: usize, vcol: usize) -> (u16, u16) {
         if self.looks.layout().visual_lines().is_empty() {
             return (0, 0);
@@ -1740,44 +1812,40 @@ impl EditorDisplay {
     /// end column and the row's gutter width.
     fn cell_to_logical(&self, vrow: usize, vcol: usize) -> (usize, usize, usize, usize) {
         let vl = &self.looks.layout().visual_lines()[vrow];
-        let row_text = self.text_snapshot.line(vl.logical_row).unwrap_or_default();
-        let logical_line = row_text.as_ref();
-        let parsed = &self.parse.buf().lines[vl.logical_row];
-        let facts = self.facts(vl.logical_row);
-        let force_raw = self.is_force_raw(vl.logical_row);
-        let gutter = self
-            .looks
-            .insets()
-            .get(vl.logical_row)
-            .copied()
-            .unwrap_or(0);
-        let vcol = vcol.saturating_sub(gutter);
-        // When a blockquote gutter is drawn (gutter > 0), the ">" and space
-        // sigil chars are hidden and replaced by the "│ " bar. On the first
-        // visual line, skip those hidden sigil chars so that rendered_col 0
-        // maps to the first content char, not to the hidden ">".
-        let effective_start_col = if gutter > 0 && vl.first {
-            parsed.blockquote_sigil_end().unwrap_or(vl.chars.start)
-        } else {
-            vl.chars.start
-        };
+        let (col, gutter) = self.with_row_plan(vl.logical_row, |plan, gutter, parsed| {
+            let start = Self::slice_start(vl, gutter, parsed);
+            (plan.col_at(start, vcol.saturating_sub(gutter)), gutter)
+        });
+        (vl.logical_row, col, vl.chars.end, gutter)
+    }
+
+    /// Runs `f` with the cell plan of buffer row `row`, its gutter width and
+    /// its parse. The plan maps a drawn cell of the row to a logical column.
+    fn with_row_plan<R>(&self, row: usize, f: impl FnOnce(&RowPlan, usize, &ParsedLine) -> R) -> R {
+        let row_text = self.text_snapshot.line(row).unwrap_or_default();
+        let parsed = &self.parse.buf().lines[row];
+        let facts = self.facts(row);
+        let force_raw = self.is_force_raw(row);
+        let gutter = self.looks.insets().get(row).copied().unwrap_or(0);
         // The same rule the render loop uses to decide `cursor_col`: only the
         // caret's own row is revealed, so only there does the mapping have to
         // account for a revealed element's sigils occupying cells.
-        let reveal_col =
-            (vl.logical_row == self.cursor_snapshot.0).then_some(self.cursor_snapshot.1);
-        let logical_col = reveal::rendered_col_to_logical_with(
-            logical_line,
-            facts,
-            VisualSlice {
-                start_col: effective_start_col,
-                is_first: vl.first,
-                force_raw,
-            },
-            vcol,
-            reveal_col,
-        );
-        (vl.logical_row, logical_col, vl.chars.end, gutter)
+        let reveal_col = (row == self.cursor_snapshot.0).then_some(self.cursor_snapshot.1);
+        let plan = RowPlan::new(row_text.as_ref(), facts, reveal_col, force_raw);
+        f(&plan, gutter, parsed)
+    }
+
+    /// The first logical column that visual line `vl` draws, for the cell
+    /// plan. When a blockquote gutter is drawn (gutter > 0), the ">" and
+    /// space sigil chars are hidden and replaced by the "│ " bar. On the
+    /// first visual line, skip those hidden sigil chars so that rendered
+    /// col 0 maps to the first content char, not to the hidden ">".
+    fn slice_start(vl: &VisualLine, gutter: usize, parsed: &ParsedLine) -> usize {
+        if gutter > 0 && vl.first {
+            parsed.blockquote_sigil_end().unwrap_or(vl.chars.start)
+        } else {
+            vl.chars.start
+        }
     }
 
     #[cfg(test)]
