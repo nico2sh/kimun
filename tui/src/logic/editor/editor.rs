@@ -8,8 +8,8 @@
 
 use crate::logic::clipboard::Clipboard;
 use crate::logic::editor::claim::{
-    ClipboardImage, FollowTarget, RowTargets, WHEEL_SCROLL_ROWS, follow_targets_in_line,
-    linkable_url, try_build_markdown_link,
+    FollowTarget, RowTargets, WHEEL_SCROLL_ROWS, follow_targets_in_line, linkable_url,
+    try_build_markdown_link,
 };
 use crate::logic::editor::click_select::{ClickUnit, Pos, drag_span, unit_span};
 use crate::logic::editor::find_bar::{FindBar, MatchPosition};
@@ -1137,13 +1137,6 @@ impl Editor {
         self.take_selection_for_external_paste();
         self.buf.ta.insert_str(text);
         self.after_edit();
-    }
-
-    /// Snapshot of the system clipboard image, if any. Returns owned RGBA bytes
-    /// plus the image dimensions. The screen layer is responsible for encoding
-    /// (e.g. PNG) and persisting via the vault.
-    pub fn take_clipboard_image(&mut self, clip: &mut dyn Clipboard) -> Option<ClipboardImage> {
-        clip.read_image()
     }
 
     /// Prepare the buffer for content arriving from *outside* the editor's own
@@ -2908,25 +2901,6 @@ mod tests {
         ed.handle_key(ctrl('v'), &tx, &mut fake);
         assert!(flashes(&mut rx).is_empty());
         assert_eq!(ed.get_text(), "");
-    }
-
-    #[test]
-    fn take_clipboard_image_reads_the_lent_image() {
-        let mut ed = Editor::new(false);
-        let mut fake = FakeClipboard {
-            image: Some(ClipboardImage {
-                width: 1,
-                height: 1,
-                rgba: vec![1, 2, 3, 4],
-            }),
-            ..FakeClipboard::default()
-        };
-        let image = ed.take_clipboard_image(&mut fake).expect("an image");
-        assert_eq!(
-            (image.width, image.height, image.rgba),
-            (1, 1, vec![1, 2, 3, 4])
-        );
-        assert!(ed.take_clipboard_image(&mut clip()).is_none());
     }
 
     #[test]

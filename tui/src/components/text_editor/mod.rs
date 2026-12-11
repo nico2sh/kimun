@@ -55,7 +55,7 @@ use self::backend::BackendState;
 use self::nvim_host::NvimHost;
 use self::view::PainterState;
 use crate::logic::editor::Editor;
-use crate::logic::editor::claim::{ClipboardImage, EditorClaim, FollowTarget, WHEEL_SCROLL_ROWS};
+use crate::logic::editor::claim::{EditorClaim, FollowTarget, WHEEL_SCROLL_ROWS};
 #[cfg(test)]
 use crate::logic::editor::find_bar::{BarFocus, SearchStatus};
 use crate::logic::editor::footnote::PeekContent;
@@ -737,19 +737,6 @@ impl TextEditorComponent {
         // re-reconcile the popup state.
         self.ensure_notifier(tx);
         self.sync_autocomplete();
-    }
-
-    /// Snapshot of the system clipboard image, if any. Returns owned RGBA bytes
-    /// plus the image dimensions. The screen layer is responsible for encoding
-    /// (e.g. PNG) and persisting via the vault.
-    ///
-    /// Reads go through the same shared handle as writes — not for
-    /// ownership (only writes need that) but so there is one connection and one
-    /// reconnect policy. No flash here: this is a *probe* run ahead of every
-    /// Ctrl+V, and "no image on the clipboard" is the ordinary case, not a
-    /// failure to report.
-    pub fn take_clipboard_image(&mut self) -> Option<ClipboardImage> {
-        with_app_clipboard(|clip| clip.read_image())
     }
 
     /// Prepare the buffer for content arriving from *outside* the editor's own

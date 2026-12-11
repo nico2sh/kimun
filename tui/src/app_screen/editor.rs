@@ -200,10 +200,12 @@ impl EditorScreen {
     /// `false` if the clipboard contained no image, so the caller can fall
     /// through to a regular text paste.
     fn try_paste_image(&mut self, tx: &AppTx) -> bool {
-        let Some(editor) = self.panels.editor_mut() else {
+        if self.panels.editor_mut().is_none() {
             return false;
-        };
-        let Some(image) = editor.take_clipboard_image() else {
+        }
+        // A probe run ahead of every Ctrl+V: no image is the ordinary
+        // answer, so it says nothing.
+        let Some(image) = crate::clipboard::with_app_clipboard(|clip| clip.read_image()) else {
             return false;
         };
         let paste =

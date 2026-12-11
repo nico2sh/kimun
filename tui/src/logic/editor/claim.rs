@@ -148,9 +148,9 @@ pub(crate) fn char_col_to_byte(line: &str, char_col: usize) -> usize {
         .unwrap_or(line.len())
 }
 
-/// Owned RGBA image data lifted from the system clipboard. Returned by
-/// `TextEditorComponent::take_clipboard_image` so the screen layer can
-/// encode + persist without holding the editor's clipboard borrow.
+/// Owned RGBA image data read from the clipboard, as each app's lent
+/// clipboard gives it (`Clipboard::read_image`, ADR 0080). The image paste
+/// (`logic::image_paste`) encodes it as PNG and saves it in the vault.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClipboardImage {
     pub width: usize,

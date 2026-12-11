@@ -203,6 +203,23 @@ mod tests {
     }
 
     #[test]
+    fn the_fake_gives_its_set_image() {
+        let image = ClipboardImage {
+            width: 1,
+            height: 1,
+            rgba: vec![1, 2, 3, 4],
+        };
+        let mut fake = FakeClipboard {
+            image: Some(image.clone()),
+            ..FakeClipboard::default()
+        };
+        let clip: &mut dyn Clipboard = &mut fake;
+        assert_eq!(clip.read_image(), Some(image));
+        let clip: &mut dyn Clipboard = &mut FakeClipboard::default();
+        assert_eq!(clip.read_image(), None);
+    }
+
+    #[test]
     fn peek_text_is_silent() {
         for (text, want) in [
             (None, None),
