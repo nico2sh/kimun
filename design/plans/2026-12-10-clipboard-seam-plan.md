@@ -320,3 +320,9 @@ Files:
 - `Workspace::paste_image` flashes `NO_NOTE_OPEN` when the editor's group has no open note. The review expected this case after a note is closed or deleted, but then the group shows its "No note open" empty state and does not draw the editor, so no paste key reaches it. The flash is a guard. The test `an_image_paste_with_no_note_open_makes_nothing` pins both: no file and no text through the window, and the notice on a direct call.
 - On X11, GPUI offers the image formats before text and gives one entry, so a clipboard with an SVG and its text can come back as the SVG alone, and then nothing pastes. On Wayland the text comes too. This is read from the GPUI source, not run. The desktop app docs say that the text pastes "when your system offers that text".
 - Two doc comments that the build moved onto the wrong items are back on `LAST_ON_SIDE` and `TextEditorComponent`.
+
+## Amendment, 2026-12-11: a pasted image showed "image not found"
+
+The user's hand check found that the link of a pasted image showed "image not found" in the GUI until the note was opened again. Cause: each editor lists the vault's attachments once for its note (`prepare_images` in `gui/src/editor_view/images.rs`), and the pasted file was saved after that listing, so the new link did not resolve. After a successful save, `Workspace::paste_image` now calls `relist_inline_images`, the route that file operations already use when they add, rename or delete an entry. The test `a_pasted_image_draws_without_a_reopen` failed with the user's message before the fix.
+
+The terminal app draws no images, so its image paste does not have this bug.

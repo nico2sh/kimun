@@ -1498,6 +1498,9 @@ impl Workspace {
             let saved = crate::tasks::joined(save).await;
             this.update(cx, |workspace, cx| match saved {
                 Ok(markdown) => {
+                    // The editors listed the attachments before the file
+                    // existed: list again, or the new link says "not found".
+                    workspace.relist_inline_images(cx);
                     workspace.with_window(cx, move |_, window, cx| {
                         editor.update(cx, |view, cx| view.insert_pasted(&markdown, window, cx));
                     });

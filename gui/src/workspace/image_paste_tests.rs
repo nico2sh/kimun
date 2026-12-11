@@ -116,12 +116,14 @@ fn pasting_a_png_inserts_an_image_embed(cx: &mut TestAppContext) {
 fn a_pasted_image_draws_without_a_reopen(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
-    let (_v, s) = start_on(cx, &rt, "\n");
+    let (_v, s) = start_on(cx, &rt, "\nend\n");
     // The editor listed the attachments for the note before the paste.
     painted(&s, cx);
     cx.write_to_clipboard(image_item(ImageFormat::Png, png()));
     press(&s, PASTE, cx);
     drive(&rt, cx, |cx| s.text(cx).starts_with("![]("));
+    // The caret leaves the line, so the line gives way to the image.
+    press(&s, "down", cx);
     drive(&rt, cx, |cx| {
         let (ready, notes) = painted(&s, cx);
         ready || !notes.is_empty()
