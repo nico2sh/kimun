@@ -2801,6 +2801,68 @@ pub(super) mod in_a_group {
         );
     }
 
+    /// Spec decision 16: a double-click on a link in a piece follows once
+    /// and selects nothing. The second press lands on the note the first
+    /// one opened in the same place, and is swallowed there.
+    #[gpui_kit::test]
+    fn a_double_click_on_a_link_in_a_piece_follows_once_and_selects_nothing(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui_kit::test::TestEventExt as _;
+        let rt = super::super::start_tests::runtime();
+        let _guard = rt.enter();
+        let notes = [
+            ("dir/src.md", "see [t](t.md)"),
+            ("dir/t.md", "inner words"),
+            ("t.md", "outer"),
+        ];
+        let (_v, s) = started(cx, &rt, &notes, "t.md");
+        drive(&rt, cx, |cx| !s.indexing(cx));
+        let facet_group = new_tab(&s, cx);
+        open_facet(&s, &rt, facet_group, "dir/src.md", vec![], cx);
+        let view = facet(&s, facet_group, cx).expect("a facet view");
+        // `see [t](t.md)` reads `see t`: col 4 is the link text.
+        let at = cx
+            .update_window(s.handle, |_, window, cx| {
+                window.render_frame(cx);
+                let chunk = view.read(cx).chunks()[0].clone();
+                let painted = chunk.read(cx).painted.clone().expect("painted");
+                let c = painted.cells;
+                gpui_kit::point(
+                    painted.origin.x + gpui_kit::px(c.x_of(4) + c.width() / 2.0),
+                    painted.origin.y + gpui_kit::px(c.y_of(0) + c.height() / 2.0),
+                )
+            })
+            .unwrap();
+        cx.update_window(s.handle, |_, window, cx| {
+            window.pointer_down(at, gpui_kit::MouseButton::Left, cx);
+            window.pointer_up(at, gpui_kit::MouseButton::Left, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        drive(&rt, cx, |cx| s.text(cx) == "inner words");
+        assert_eq!(tabs(&s, cx), 3, "followed once, in a new tab");
+        cx.update_window(s.handle, |_, window, cx| {
+            window.render_frame(cx);
+            crate::editor_view::press::press_counted(
+                window,
+                at,
+                2,
+                gpui_kit::Modifiers::none(),
+                cx,
+            );
+        })
+        .unwrap();
+        cx.run_until_parked();
+        let group = active(&s, cx);
+        let selected = cx.read(|cx| {
+            let editor = s.workspace.read(cx).state(group).unwrap().editor.clone();
+            editor.read(cx).editor.has_selection()
+        });
+        assert!(!selected, "the second press selects no word");
+        assert_eq!(tabs(&s, cx), 3, "and follows nothing");
+    }
+
     #[gpui_kit::test]
     fn primary_click_on_a_tag_still_searches(cx: &mut TestAppContext) {
         let rt = super::super::start_tests::runtime();

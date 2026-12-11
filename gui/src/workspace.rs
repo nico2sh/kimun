@@ -596,10 +596,11 @@ pub(crate) struct Workspace {
     pub(crate) link_menu: Option<link_menu::OpenLinkMenu>,
     /// The **footnote peek**, while one is open ([`footnote_peek`]).
     pub(crate) footnote_peek: Option<footnote_peek::OpenFootnotePeek>,
-    /// Where a press in the footnote peek acted and closed it, until the
-    /// next press or key: a press there is the second half of its
+    /// Where a press acted and put other content under the pointer (a press
+    /// in the footnote peek that closed it, a follow out of a facet piece),
+    /// until the next press or key: a press there is the second half of its
     /// double-click, and is swallowed.
-    footnote_peek_press: Option<gpui_kit::Point<gpui_kit::Pixels>>,
+    swallow_press: Option<gpui_kit::Point<gpui_kit::Pixels>>,
     /// Where each drawn group was last laid out ([`note_menu::GroupBounds`]).
     group_bounds: note_menu::GroupBounds,
     /// The command palette's view while it is open (tests read its rows).
@@ -924,7 +925,7 @@ impl Workspace {
             note_menu: None,
             link_menu: None,
             footnote_peek: None,
-            footnote_peek_press: None,
+            swallow_press: None,
             group_bounds: Default::default(),
             palette: None,
             view_chooser: None,

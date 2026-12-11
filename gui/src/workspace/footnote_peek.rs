@@ -477,7 +477,7 @@ impl Workspace {
         // A press in the peek acted and closes it. The press that follows
         // at the same spot (the second half of a double-click) must not
         // reach the text that the peek covered.
-        self.footnote_peek_press = open.pressed.get();
+        self.swallow_press = open.pressed.get();
         match event {
             FootnotePeekEvent::GoToDefinition => {
                 self.footnote_peek_jump(cx);
@@ -564,7 +564,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         // A key ends the double-click that a press in the peek began.
-        self.footnote_peek_press = None;
+        self.swallow_press = None;
         let Some(open) = self.footnote_peek.as_ref() else {
             return;
         };
@@ -626,7 +626,7 @@ impl Workspace {
     /// when it does not fit below. It does not take presses from outside
     /// itself: a press or a wheel scroll outside closes it and goes on.
     /// After a press in the peek closed it, the element only swallows the
-    /// next press at the same spot ([`Self::footnote_peek_press`]).
+    /// next press at the same spot ([`Self::swallow_press`]).
     pub(super) fn render_footnote_peek(
         &self,
         window: &Window,
@@ -635,7 +635,7 @@ impl Workspace {
         let workspace = cx.entity().downgrade();
         let Some(open) = self.footnote_peek.as_ref() else {
             return self
-                .footnote_peek_press
+                .swallow_press
                 .map(|at| swallow_press_at(at, workspace).into_any_element());
         };
         // D3: it fits its content, at most 60 editor cells.
@@ -736,7 +736,7 @@ fn swallow_press_at(at: Point<Pixels>, workspace: WeakEntity<Workspace>) -> impl
                 }
                 workspace
                     .update(cx, |this, cx| {
-                        this.footnote_peek_press = None;
+                        this.swallow_press = None;
                         cx.notify();
                     })
                     .ok();

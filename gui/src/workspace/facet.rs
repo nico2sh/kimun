@@ -262,6 +262,9 @@ pub struct FacetView {
     /// One read-only editor per drawn chunk, reused in place.
     chunks: Vec<Entity<EditorView>>,
     _chunk_events: Vec<Subscription>,
+    /// Where the press of the last follow out of a piece landed, in window
+    /// points, until the host takes it ([`Self::take_followed_at`]).
+    followed_at: Option<Point<Pixels>>,
     /// The vault the chunks draw their **Inline image**s from, once the
     /// host hands it ([`Self::set_image_vault`]).
     image_vault: Option<Arc<NoteVault>>,
@@ -368,6 +371,7 @@ impl FacetView {
             limit: MAX_RANGES,
             chunks: Vec::new(),
             _chunk_events: Vec::new(),
+            followed_at: None,
             image_vault: None,
             image_viewport_px: 0.0,
             more: None,
@@ -517,6 +521,12 @@ impl FacetView {
         let Some(note) = self.members.member_of(i).map(|m| m.path.clone()) else {
             return;
         };
+        // A follow that opens a note or a search puts other content under
+        // the pointer: the host swallows the second press of a double-click
+        // there (spec decision 16). A peek guards its own press.
+        if !matches!(target, FollowTarget::FootnoteMarker { .. }) {
+            self.followed_at = self.chunks.get(i).map(|c| c.read(cx).pressed_at());
+        }
         match &target {
             FollowTarget::FootnoteMarker { .. } => {
                 let Some(chunk) = self.chunks.get(i) else {
@@ -536,6 +546,12 @@ impl FacetView {
                 cx.emit(FacetEvent::Follow { from: note, target });
             }
         }
+    }
+
+    /// Where the press of the last follow out of a piece landed, once: the
+    /// host guards the next press there.
+    pub(crate) fn take_followed_at(&mut self) -> Option<Point<Pixels>> {
+        self.followed_at.take()
     }
 
     /// The footnote model of the whole `note`, when the view shows it.

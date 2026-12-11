@@ -220,6 +220,12 @@ impl Workspace {
         if !shown {
             return;
         }
+        // A follow out of a piece opens other content where it was: the
+        // second press of a double-click there selects nothing in it.
+        if let Some(at) = view.update(cx, |view, _| view.take_followed_at()) {
+            self.swallow_press = Some(at);
+            cx.notify();
+        }
         match event {
             FacetEvent::OpenNote { note, line } => self.open_note_at_line(note.clone(), *line, cx),
             FacetEvent::Follow {
