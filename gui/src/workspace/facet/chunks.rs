@@ -67,12 +67,12 @@ impl FacetView {
                             EditorEvent::LinkMenu { at, target } => {
                                 this.link_menu(i, *at, target.clone(), cx)
                             }
-                            // "Always load from" on a placeholder in the
-                            // chunk: the host writes the setting, then the
-                            // chunk loads the image.
                             EditorEvent::Copy { text } => {
                                 cx.emit(FacetEvent::Copy { text: text.clone() })
                             }
+                            // "Always load from" on a placeholder in the
+                            // chunk: the host writes the setting, then the
+                            // chunk loads the image.
                             EditorEvent::AlwaysLoadFrom { host, url } => {
                                 cx.emit(FacetEvent::AlwaysLoadFrom {
                                     chunk: editor.clone(),

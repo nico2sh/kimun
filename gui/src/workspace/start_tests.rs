@@ -129,8 +129,6 @@ pub(super) fn select_all_key() -> &'static str {
     }
 }
 
-/// The primary modifier of the app keymap in tests: the harness installs the
-/// Linux keymap, so it is Ctrl on every OS.
 /// What a test reads and does to find where a click follows: the hand
 /// of the last frame, the modifier, a press at a window point, and the
 /// cells the shared editor draws a follow target in.
@@ -226,6 +224,8 @@ pub(super) fn link_to(
     }
 }
 
+/// The primary modifier of the app keymap in tests: the harness installs the
+/// Linux keymap, so it is Ctrl on every OS.
 pub(super) fn primary() -> gpui_kit::Modifiers {
     gpui_kit::Modifiers {
         control: true,
