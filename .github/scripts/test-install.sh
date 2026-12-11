@@ -420,6 +420,18 @@ echo "$out" | grep -q "No display found" || fail "headless: no note: $out"
 echo "$out" | grep -q -- "--gui" || fail "headless: the note does not name --gui: $out"
 echo "$out" | grep -qi "^warning" && fail "headless: the skip was a warning: $out"
 ok "default on a Linux machine with no display: the terminal app alone, script channel, a plain note"
+# A desktop install already there (an SSH session into a desktop machine): a headless default
+# rerun updates both apps and keeps the desktop marker.
+h="$work/d2b"; mkdir -p "$h"
+install_in "$h" "$rel" >/dev/null || fail "d2b: the first default install failed"
+printf 'old\n' > "$h/bin/kimun-gui"; chmod +x "$h/bin/kimun-gui"
+out="$(headless_in "$h" "$rel" 2>&1)" || fail "a headless rerun over a desktop install failed: $out"
+grep -q 'channel = "desktop"' "$h/.config/kimun/install.toml" \
+  || fail "headless rerun over a desktop install: the marker is not desktop: $(cat "$h/.config/kimun/install.toml")"
+grep -q old "$h/bin/kimun-gui" && fail "headless rerun over a desktop install: the desktop app was not updated"
+"$h/bin/kimun" | grep -q "packaged" || fail "headless rerun over a desktop install: kimun is not the packaged one"
+echo "$out" | grep -q "No display found" && fail "headless rerun over a desktop install: it switched to the terminal app alone: $out"
+ok "default with no display over a desktop install: both apps updated, marker stays desktop"
 h="$work/d3"; mkdir -p "$h"
 if ! headless_in "$h" "$rel" --gui >/dev/null 2>&1; then
   fail "--gui with no display must still install the desktop app"

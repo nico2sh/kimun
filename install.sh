@@ -14,7 +14,10 @@
 # Kimun.app. If the desktop package cannot be installed, the script fails: run it with
 # --tui for the terminal app alone. If another kimun comes first on your PATH, the script
 # says so and leaves it alone. On a Linux machine with no display (no DISPLAY or
-# WAYLAND_DISPLAY, such as a server), no option means the terminal app alone, as --tui.
+# WAYLAND_DISPLAY, such as a server), no option means the terminal app alone, as --tui,
+# unless the install dir already holds a desktop install: then both apps update. If you
+# installed the terminal app alone with --tui, pass --tui again: a run with no option also
+# installs the desktop app, and kimun then moves to the "desktop" channel.
 #
 # Options:
 #   --tui               install only the standalone terminal app (kimun). It updates itself
@@ -640,8 +643,16 @@ main() {
 
   # With no option, a Linux machine with neither an X nor a Wayland display (a server, an
   # SSH session) gets the terminal app alone, which updates itself. The desktop app could not
-  # run there, so it could not update the terminal app that comes with it.
-  if [ "$NAMED_APP" = 0 ] && [ "$UNINSTALL" = 0 ] && [ "$(uname -s)" = Linux ] \
+  # run there, so it could not update the terminal app that comes with it. A desktop install
+  # already in INSTALL_DIR (an SSH session into a desktop machine) is updated as it is: both
+  # apps, and the desktop marker stays.
+  HAS_DESKTOP=0
+  old_mdir="$(marker_dir)"
+  if [ -x "$INSTALL_DIR/kimun-gui" ] && [ "$(marker_channel)" = desktop ] \
+    && [ "${old_mdir%/}" = "${INSTALL_DIR%/}" ]; then
+    HAS_DESKTOP=1
+  fi
+  if [ "$NAMED_APP" = 0 ] && [ "$UNINSTALL" = 0 ] && [ "$HAS_DESKTOP" = 0 ] && [ "$(uname -s)" = Linux ] \
     && [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
     WANT_GUI=0
     info "No display found (DISPLAY and WAYLAND_DISPLAY are empty): installing the terminal app alone."
