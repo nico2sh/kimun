@@ -200,7 +200,7 @@ impl EditorScreen {
     /// `false` if the clipboard contained no image, so the caller can fall
     /// through to a regular text paste.
     fn try_paste_image(&mut self, tx: &AppTx) -> bool {
-        if self.panels.editor_mut().is_none() {
+        if self.panels.editor().is_none() {
             return false;
         }
         // A probe run ahead of every Ctrl+V: no image is the ordinary
