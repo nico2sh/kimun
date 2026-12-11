@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.2](https://github.com/nico2sh/kimun/compare/kimun_core-v0.11.1...kimun_core-v0.11.2) - 2026-12-11
+
+### Added
+
+- tables rendering
+
+### Other
+
+- Merge branch 'main' into tables
+
 ## [0.11.1](https://github.com/nico2sh/kimun/compare/kimun_core-v0.11.0...kimun_core-v0.11.1) - 2026-12-08
 
 ### Added
