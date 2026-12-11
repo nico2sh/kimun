@@ -333,8 +333,9 @@ mod tests {
             binary_bytes(&src, "1.2.3", Product::Terminal).unwrap(),
             (name, b"kimun-1.2.3".to_vec())
         );
-        // V1: a newer version is not in this release's files, so nothing
-        // newer is taken.
+        // A newer version names another file, which this release's checksums
+        // file does not list. The folder source ignores the version: the
+        // address test in `github.rs` pins the version for GitHub.
         assert!(matches!(
             binary_bytes(&src, "1.2.4", Product::Terminal),
             Err(UpdateError::NoChecksum(_))

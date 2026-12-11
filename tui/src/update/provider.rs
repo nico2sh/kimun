@@ -18,8 +18,8 @@ pub struct Asset {
     /// Direct download URL.
     pub url: String,
     /// The file's sha256 (lowercase hex) when the provider knows it, as the release
-    /// manifest does. Without one the downloader reads the release's
-    /// `checksums-sha256.txt` instead (the GitHub provider's way).
+    /// manifest does. No installer reads it: every install checks its file
+    /// against the release's `checksums-sha256.txt` (`super::assets`).
     pub sha256: Option<String>,
 }
 

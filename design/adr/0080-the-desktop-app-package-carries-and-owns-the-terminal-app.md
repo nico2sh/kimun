@@ -42,3 +42,13 @@ The user wants the desktop app to keep the terminal app at its own version, so t
 - On macOS the `kimun` binary inside `Kimun.app` needs its own signature before the app is signed, because the signing script does not use `--deep`.
 - The desktop self-update on Linux and Windows downloads the package, not the raw `kimun-gui` binary, so that both binaries come from one download.
 - The raw `kimun-gui` asset stays, so that desktop apps released before this change can still update.
+
+## Amendment, 2026-12-11: a raw macOS desktop app
+
+Items 9 and 11 do not name one case: a `kimun-gui` binary on macOS that is outside `Kimun.app`. The user ruled on it in decision 1 of `design/plans/2026-12-10-install-route-plan.md`.
+
+- A raw `kimun-gui` on macOS outside `Kimun.app` has the install route `ReplaceBinary`. It replaces only its own binary from the raw `kimun-gui` asset, as before this ADR.
+- It never owns a terminal app, because item 9 grants ownership only to a desktop app that updates from the package or the bundle.
+- Item 11 therefore applies to a desktop app on Linux and Windows outside a bundle. The macOS bundle updates from its `.dmg` image (item 10), and a raw macOS binary from the raw `kimun-gui` asset.
+
+The install route lives in `tui/src/update/route.rs` (see "Install route" in `CONTEXT.md`).

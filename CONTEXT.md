@@ -825,10 +825,10 @@ A small file written by `install.sh` recording the install channel and install d
 
 **Update check**:
 A query to the GitHub releases API comparing the latest non-prerelease `kimun-notes-v{version}` tag against the compiled-in version. Read-only and side-effect-free — it never modifies the binary; it only yields "up to date" or "update available".
-_Avoid_: version check (too narrow — the check also resolves the downloadable asset)
+_Avoid_: version check (the glossary term is _update check_). The check finds only the version: an install fetches the files of that version from the **release assets**
 
 **Self-update**:
-Replacing the running binary in place with a newer release: download the platform archive, verify it against `checksums-sha256.txt`, swap the executable, then restart into it. Only ever offered where the **install route** installs: a script or direct binary, the desktop package, and, for the desktop app, the **bundle**, where the whole `Kimun.app` is replaced instead of a single executable. Always started by the user's confirmation, including a one-click confirmation from the **update notification**.
+Replacing the running binary in place with a newer release: download the raw binary of the version the user saw (on the package route, the desktop package), verify it against that release's `checksums-sha256.txt`, swap the executable, then restart into it. Only ever offered where the **install route** installs: a script or direct binary, the desktop package, and, for the desktop app, the **bundle**, where the whole `Kimun.app` is replaced instead of a single executable. Always started by the user's confirmation, including a one-click confirmation from the **update notification**.
 _Avoid_: auto-update (reserve that for the unattended variant, if it ever exists — today self-update is always user-confirmed)
 
 **Update notification**:

@@ -115,6 +115,21 @@ pub fn running_route(product: Product, config_dir: &Path) -> InstallRoute {
     )
 }
 
+/// The route of a terminal app on `channel`. It needs no path and no
+/// operating system: the terminal app's half of the rule table, and what the
+/// desktop app reads for a terminal app it found.
+pub fn terminal_route(channel: InstallChannel) -> InstallRoute {
+    use InstallChannel as C;
+    match channel {
+        C::Brew | C::Cargo | C::Unknown => InstallRoute::PackageManager {
+            command: channel.upgrade_hint(),
+        },
+        C::Desktop => InstallRoute::WithDesktopApp,
+        C::Bundle => InstallRoute::Download,
+        C::Script | C::Direct => InstallRoute::ReplaceBinary,
+    }
+}
+
 /// The rule table. `exe` is resolved when resolving worked. `published` is
 /// [`DESKTOP_BINARY_PUBLISHED`] in real calls. `writable` probes a folder.
 fn route_for(
@@ -127,12 +142,10 @@ fn route_for(
 ) -> InstallRoute {
     use InstallChannel as C;
     match (product, channel) {
-        (_, C::Brew | C::Cargo | C::Unknown) => InstallRoute::PackageManager {
+        (Product::Terminal, _) => terminal_route(channel),
+        (Product::Desktop, C::Brew | C::Cargo | C::Unknown) => InstallRoute::PackageManager {
             command: channel.upgrade_hint(),
         },
-        (Product::Terminal, C::Desktop) => InstallRoute::WithDesktopApp,
-        (Product::Terminal, C::Bundle) => InstallRoute::Download,
-        (Product::Terminal, C::Script | C::Direct) => InstallRoute::ReplaceBinary,
         (Product::Desktop, C::Bundle) => match os {
             Os::MacOs => installed_bundle(exe)
                 .filter(|app| app.parent().is_some_and(writable))
@@ -161,6 +174,39 @@ mod tests {
     }
     fn no(_: &Path) -> bool {
         false
+    }
+
+    /// The terminal app's route depends on its channel only: the rule that
+    /// the desktop app's terminal app row reads is the one `route_for` uses.
+    #[test]
+    fn the_terminal_route_is_the_route_of_a_terminal_app() {
+        use InstallChannel as C;
+        for os in ALL_OS {
+            for channel in [
+                C::Script,
+                C::Direct,
+                C::Brew,
+                C::Cargo,
+                C::Bundle,
+                C::Desktop,
+                C::Unknown,
+            ] {
+                for writable in [yes as fn(&Path) -> bool, no] {
+                    assert_eq!(
+                        terminal_route(channel),
+                        route_for(
+                            Product::Terminal,
+                            channel,
+                            Path::new("/x/kimun"),
+                            os,
+                            true,
+                            &writable
+                        ),
+                        "{channel:?} {os:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

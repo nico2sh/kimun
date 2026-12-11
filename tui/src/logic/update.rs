@@ -245,13 +245,16 @@ pub fn terminal_app_action(
             channel,
         } => (version, path, *channel),
     };
-    match channel {
-        InstallChannel::Desktop => return TerminalAppAction::Owned,
-        InstallChannel::Script | InstallChannel::Direct => {}
-        InstallChannel::Brew
-        | InstallChannel::Cargo
-        | InstallChannel::Bundle
-        | InstallChannel::Unknown => return TerminalAppAction::Nothing,
+    // The terminal app's own route says whether the desktop app may touch
+    // it: one that comes with a desktop app is owned, one that replaces its
+    // own binary can be taken over, and any other is left alone.
+    match update::terminal_route(channel) {
+        InstallRoute::WithDesktopApp => return TerminalAppAction::Owned,
+        InstallRoute::ReplaceBinary => {}
+        InstallRoute::PackageManager { .. }
+        | InstallRoute::Download
+        | InstallRoute::Package { .. }
+        | InstallRoute::Bundle { .. } => return TerminalAppAction::Nothing,
     }
     let same_or_older = update::parse_version(version)
         .zip(update::parse_version(desktop_version))
@@ -691,8 +694,9 @@ pub trait UpdateBackend: Send + Sync {
     /// Check for a newer release; `force` bypasses the throttle
     /// ([`crate::update::check`]). `Ok(None)`: throttled with nothing known.
     fn check(&self, force: bool) -> Result<Option<UpdateStatus>, String>;
-    /// Download and install the newest release in place of the running
-    /// binary: the version installed.
+    /// Download and install release `status.latest`, the version the user
+    /// saw, in place of the running binary: the version installed. A newer
+    /// release that came out since the check does not change it.
     fn install(&self, status: &UpdateStatus) -> Result<String, String>;
     /// Persist that `version` was skipped.
     fn dismiss(&self, version: &str) -> Result<(), String>;

@@ -81,3 +81,22 @@ impl ReleaseProvider for GitHubProvider {
         RELEASES_PAGE
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The address names the version's tag, so `GitHubAssets` fetches the
+    /// files of the version asked for, never the newest release's.
+    #[test]
+    fn the_download_address_names_the_version_tag_and_the_asset() {
+        assert_eq!(
+            download_url("1.2.3", "kimun-1.2.3-linux-x64"),
+            "https://github.com/nico2sh/kimun/releases/download/kimun-notes-v1.2.3/kimun-1.2.3-linux-x64"
+        );
+        assert_eq!(
+            download_url("1.2.3", "checksums-sha256.txt"),
+            "https://github.com/nico2sh/kimun/releases/download/kimun-notes-v1.2.3/checksums-sha256.txt"
+        );
+    }
+}

@@ -44,7 +44,9 @@ pub use owned::{OwnedDone, OwnedMode, TerminalSource, install_owned, terminal_so
 pub(crate) use package::download_package;
 pub use platform::{Product, bundle_asset_name};
 pub use provider::{LatestRelease, ReleaseProvider};
-pub use route::{DESKTOP_BINARY_PUBLISHED, InstallRoute, Os, install_route, running_route};
+pub use route::{
+    DESKTOP_BINARY_PUBLISHED, InstallRoute, Os, install_route, running_route, terminal_route,
+};
 pub use state::UpdateState;
 pub use terminal_app::{TerminalApp, detect_terminal_app};
 pub use terminal_app_state::{TerminalAppState, VersionPair};
