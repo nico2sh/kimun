@@ -1467,10 +1467,25 @@ impl Workspace {
         self.flash(notice, cx);
     }
 
+    /// Whether `editor` belongs to a group that shows `note` now. A group
+    /// reuses its editor for every note it opens.
+    fn editor_shows(&self, editor: &Entity<EditorView>, note: &VaultPath) -> bool {
+        self.groups.iter().any(|(_, state)| {
+            state.editor == *editor
+                && state
+                    .notes
+                    .as_ref()
+                    .and_then(|h| h.note.as_ref())
+                    .is_some_and(|n| n == note)
+        })
+    }
+
     /// Save `image`, pasted in `editor`, as an attachment of the note that
     /// editor holds, then paste its link at the caret (the terminal app's
     /// image paste, `logic::image_paste`). The encode and the save run on
-    /// tokio. A failure flashes as an error and changes no text.
+    /// tokio. A failure flashes as an error and changes no text. When the
+    /// editor shows another note by the end of the save, the link goes
+    /// nowhere and a flash says so.
     pub(crate) fn paste_image(
         &mut self,
         editor: Entity<EditorView>,
@@ -1497,6 +1512,10 @@ impl Workspace {
         cx.spawn(async move |this, cx| {
             let saved = crate::tasks::joined(save).await;
             this.update(cx, |workspace, cx| match saved {
+                Ok(_) if !workspace.editor_shows(&editor, &note) => {
+                    workspace.relist_inline_images(cx);
+                    workspace.flash(image_paste::NOTE_CHANGED, cx);
+                }
                 Ok(markdown) => {
                     // The editors listed the attachments before the file
                     // existed: list again, or the new link says "not found".

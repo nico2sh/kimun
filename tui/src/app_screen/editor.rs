@@ -223,18 +223,16 @@ impl EditorScreen {
         // `insert_at_cursor`, which runs only on success, does the replacement
         // and reconciles the vim engine out of Visual in the same breath.
         let vault = self.vault.clone();
+        let note = self.session.path().clone();
         let tx2 = tx.clone();
         tokio::spawn(async move {
             match crate::logic::image_paste::save(vault, paste).await {
-                Ok(markdown) => {
-                    tx2.send(AppMessage::InsertAtCursor(markdown)).ok();
-                    // Only on success: the failure branch already reports,
-                    // and this path is async, so the chord echo would
-                    // otherwise be the last thing the user saw.
-                    tx2.send(AppMessage::FlashMessage(
-                        crate::logic::image_paste::IMAGE_PASTED.into(),
-                    ))
-                    .ok();
+                // The handler flashes the outcome, only on success: the
+                // failure branch already reports, and this path is async,
+                // so the chord echo would otherwise be the last thing the
+                // user saw.
+                Ok(text) => {
+                    tx2.send(AppMessage::InsertAtCursor { note, text }).ok();
                 }
                 Err(reason) => {
                     tx2.send(AppMessage::OverlayData(OverlayData::Error(reason)))
@@ -1684,10 +1682,19 @@ impl EditorScreen {
                 drop(s);
                 self.present_overlay(Box::new(modal));
             }
-            AppMessage::InsertAtCursor(text) if self.panels.focused() == PanelKind::Editor => {
-                if let Some(ed) = self.panels.editor_mut() {
+            // The link goes only into the note it was saved for.
+            AppMessage::InsertAtCursor { note, .. } if *self.session.path() != note => {
+                self.footer
+                    .flash(crate::logic::image_paste::NOTE_CHANGED.into(), tx);
+            }
+            AppMessage::InsertAtCursor { text, .. } => {
+                if self.panels.focused() == PanelKind::Editor
+                    && let Some(ed) = self.panels.editor_mut()
+                {
                     ed.insert_at_cursor(&text, tx);
                 }
+                self.footer
+                    .flash(crate::logic::image_paste::IMAGE_PASTED.into(), tx);
             }
             _ => {}
         }
@@ -2745,6 +2752,42 @@ mod tests {
             .unwrap();
         wc.global.current_workspace = "main".to_string();
         settings.write().unwrap().workspace_config = Some(wc);
+    }
+
+    /// An image link saved for a note that is no longer open goes into no
+    /// note, and the flash says so. For the open note it is inserted.
+    #[tokio::test]
+    async fn an_image_link_for_another_note_is_not_inserted() {
+        let (mut screen, vault, tx, _rx, _dir) = screen_on_note().await;
+        vault
+            .create_note(&VaultPath::new("m.md"), "other")
+            .await
+            .unwrap();
+        screen.open_path(VaultPath::new("m.md"), None, &tx).await;
+        screen.focus_editor();
+        let link = |note: &str| AppMessage::InsertAtCursor {
+            note: VaultPath::new(note),
+            text: "![](x.png)".to_string(),
+        };
+        screen.handle_app_message(link("n.md"), &tx).await;
+        assert_eq!(screen.panels.editor().unwrap().get_text(), "other");
+        assert_eq!(
+            screen.footer.flash_text(),
+            Some(crate::logic::image_paste::NOTE_CHANGED)
+        );
+        screen.handle_app_message(link("m.md"), &tx).await;
+        assert!(
+            screen
+                .panels
+                .editor()
+                .unwrap()
+                .get_text()
+                .contains("![](x.png)")
+        );
+        assert_eq!(
+            screen.footer.flash_text(),
+            Some(crate::logic::image_paste::IMAGE_PASTED)
+        );
     }
 
     /// The notice that `.kimun/wiki.toml` followed a move stays as long as a

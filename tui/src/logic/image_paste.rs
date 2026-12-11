@@ -12,6 +12,10 @@ use crate::logic::editor::claim::ClipboardImage;
 /// The notice after an image was saved and its link pasted, in both apps.
 pub const IMAGE_PASTED: &str = "image pasted";
 
+/// The notice when the note changed while its pasted image was saved: the
+/// attachment exists, but its link goes into no other note.
+pub const NOTE_CHANGED: &str = "image saved, link not pasted: another note is open";
+
 /// The notice when an image is pasted where no note is open to hold it.
 /// The terminal app's words for a note action with no note.
 pub const NO_NOTE_OPEN: &str = "no note open";

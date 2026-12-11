@@ -11,6 +11,7 @@ use tokio::runtime::Runtime;
 use super::start_tests::{Started, drive, open_started_with, runtime, vault_start};
 use crate::startup::FirstNote;
 use crate::test_vault::{TestVault, test_vault};
+use kimun_notes::logic::image_paste;
 
 const NOTE: &str = "some text\n";
 
@@ -199,4 +200,37 @@ fn an_image_paste_with_no_note_open_makes_nothing(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(s.flash(cx).as_deref(), Some("no note open"));
     assert!(pngs(&v).is_empty());
+}
+
+/// Review finding 3: the group's editor is reused for every note it opens.
+/// When the user moves to another note while the image is saved, the link
+/// goes into neither note, and a flash says so. The attachment stays.
+#[gpui_kit::test]
+fn a_note_switch_during_the_save_pastes_no_link(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (v, s) = start(cx, &rt);
+    rt.block_on(
+        v.vault
+            .create_note(&VaultPath::new("folder/b.md"), "other\n"),
+    )
+    .unwrap();
+    cx.write_to_clipboard(image_item(ImageFormat::Png, png()));
+    // The save waits for the runtime, which runs only in `drive`: the note
+    // changes before it ends. Leaving the note empties the group at once.
+    press(&s, PASTE, cx);
+    s.workspace.update(cx, |workspace, cx| {
+        let group = workspace.layout.active_group();
+        workspace.empty_group(group, cx);
+        workspace.open_note(VaultPath::new("folder/b.md"), cx);
+    });
+    drive(&rt, cx, |cx| {
+        s.text(cx) == "other\n" && s.flash(cx).as_deref() == Some(image_paste::NOTE_CHANGED)
+    });
+    assert_eq!(s.text(cx), "other\n", "no link in the note shown now");
+    let a = rt
+        .block_on(v.vault.get_note_text(&VaultPath::new("folder/a.md")))
+        .unwrap();
+    assert_eq!(a, NOTE, "no link in the note of the paste");
+    assert_eq!(pngs(&v).len(), 1, "the attachment is saved");
 }
