@@ -307,3 +307,16 @@ Files:
 - `ClipboardImage` derives `PartialEq` and `Eq`, because `EditorEvent` compares its variants.
 - The GUI tests are in a new module, `gui/src/workspace/image_paste_tests.rs`. The TUI had no image paste tests to keep green. The four tests of `logic::image_paste` are the first.
 - When the note's group has no note open, the GUI image paste does nothing. The TUI paste always has a note.
+
+## Amendment, 2026-12-10: build notes for Task 6
+
+- `CONTEXT.md` names neither arboard nor a GUI clipboard rule, so it is unchanged.
+- The Linux gates of `.github/workflows/check.yml` pass on 2026-12-11. The PowerShell install test and the cross-target `cargo check` need Windows and other targets, and did not run here.
+- The hand checks are open. The user runs them.
+
+## Amendment, 2026-12-11: review fixes
+
+- The flash words of the image paste are shared constants in `logic::image_paste`: `IMAGE_PASTED` ("image pasted"), which both apps use, and `NO_NOTE_OPEN` ("no note open"), the terminal app's words for a note action with no note.
+- `Workspace::paste_image` flashes `NO_NOTE_OPEN` when the editor's group has no open note. The review expected this case after a note is closed or deleted, but then the group shows its "No note open" empty state and does not draw the editor, so no paste key reaches it. The flash is a guard. The test `an_image_paste_with_no_note_open_makes_nothing` pins both: no file and no text through the window, and the notice on a direct call.
+- On X11, GPUI offers the image formats before text and gives one entry, so a clipboard with an SVG and its text can come back as the SVG alone, and then nothing pastes. On Wayland the text comes too. This is read from the GPUI source, not run. The desktop app docs say that the text pastes "when your system offers that text".
+- Two doc comments that the build moved onto the wrong items are back on `LAST_ON_SIDE` and `TextEditorComponent`.

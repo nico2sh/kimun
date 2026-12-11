@@ -251,10 +251,6 @@ pub(crate) use titlebar::WINDOW_CONTROL_ICONS;
 const KEY_CONTEXT: &str = "KimunWorkspace";
 
 /// Why a slot does not close: it is the last on its side of the editor.
-/// The flash after a clipboard image was saved and its link pasted (the
-/// terminal app's words).
-pub(crate) const IMAGE_PASTED: &str = "image pasted";
-
 pub(crate) const LAST_ON_SIDE: &str = "This is the last slot on this side";
 /// Why the split chord does nothing on the editor while zoomed.
 pub(crate) const ZOOMED_NO_GROUP_SPLIT: &str = "Leave zoom to split the pane";
@@ -1490,7 +1486,7 @@ impl Workspace {
             .find(|(_, state)| state.editor == editor)
             .and_then(|(_, state)| state.notes.as_ref()?.note.clone());
         let Some(note) = note else {
-            return;
+            return self.flash(image_paste::NO_NOTE_OPEN, cx);
         };
         let paste = match image_paste::prepare(&vault, &note, image) {
             Ok(Some(paste)) => paste,
@@ -1505,7 +1501,7 @@ impl Workspace {
                     workspace.with_window(cx, move |_, window, cx| {
                         editor.update(cx, |view, cx| view.insert_pasted(&markdown, window, cx));
                     });
-                    workspace.flash(IMAGE_PASTED, cx);
+                    workspace.flash(image_paste::IMAGE_PASTED, cx);
                 }
                 Err(reason) => workspace.flash_error(reason, cx),
             })

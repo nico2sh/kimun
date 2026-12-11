@@ -229,8 +229,10 @@ impl EditorScreen {
                     // Only on success: the failure branch already reports,
                     // and this path is async, so the chord echo would
                     // otherwise be the last thing the user saw.
-                    tx2.send(AppMessage::FlashMessage("image pasted".into()))
-                        .ok();
+                    tx2.send(AppMessage::FlashMessage(
+                        crate::logic::image_paste::IMAGE_PASTED.into(),
+                    ))
+                    .ok();
                 }
                 Err(reason) => {
                     tx2.send(AppMessage::OverlayData(OverlayData::Error(reason)))

@@ -9,6 +9,13 @@ use kimun_core::nfs::VaultPath;
 
 use crate::logic::editor::claim::ClipboardImage;
 
+/// The notice after an image was saved and its link pasted, in both apps.
+pub const IMAGE_PASTED: &str = "image pasted";
+
+/// The notice when an image is pasted where no note is open to hold it.
+/// The terminal app's words for a note action with no note.
+pub const NO_NOTE_OPEN: &str = "no note open";
+
 /// A checked clipboard image, with the attachment it becomes and the
 /// markdown that links to it from the note.
 #[derive(Debug)]

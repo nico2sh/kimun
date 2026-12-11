@@ -154,9 +154,6 @@ fn build_editor_host_snapshot(
     })
 }
 
-/// Snapshot of the textarea backend used to classify a key event as a
-/// text edit (text differs) vs. a pure cursor move (text same, cursor
-/// moved) vs. a no-op (both same).
 /// The app's clipboard, or a fake one under test.
 fn default_clipboard() -> Box<dyn Clipboard + Send> {
     #[cfg(test)]
@@ -169,6 +166,9 @@ fn default_clipboard() -> Box<dyn Clipboard + Send> {
     }
 }
 
+/// Snapshot of the textarea backend used to classify a key event as a
+/// text edit (text differs) vs. a pure cursor move (text same, cursor
+/// moved) vs. a no-op (both same).
 pub struct TextEditorComponent {
     /// The editing engine. The textarea arm is a [`Editor`], which owns its
     /// buffer, its [`EditorSession`] and its textarea-only state (selection,
@@ -1776,11 +1776,11 @@ mod tests {
     use crate::keys::KeyBindings;
     use crate::logic::clipboard::FakeClipboard;
     use crate::logic::editor::snapshot::EditorMode;
+    use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 
     fn clip() -> FakeClipboard {
         FakeClipboard::default()
     }
-    use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 
     fn make_editor() -> TextEditorComponent {
         TextEditorComponent::new(

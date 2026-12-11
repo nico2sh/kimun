@@ -23,15 +23,41 @@ const PASTE: &str = if cfg!(target_os = "macos") {
 
 /// A vault holding one note in a folder, open in the editor.
 fn start(cx: &mut TestAppContext, rt: &Runtime) -> (TestVault, Started) {
-    let v = rt.block_on(test_vault(&[("folder/a.md", NOTE)], &[]));
+    start_on(cx, rt, NOTE)
+}
+
+/// [`start`] with the note holding `text`.
+fn start_on(cx: &mut TestAppContext, rt: &Runtime, text: &str) -> (TestVault, Started) {
+    let v = rt.block_on(test_vault(&[("folder/a.md", text)], &[]));
     let s = open_started_with(
         cx,
         vault_start(&v, FirstNote::Note(VaultPath::new("folder/a.md"))),
         v.settings.clone(),
         false,
     );
-    drive(rt, cx, |cx| s.text(cx) == NOTE && !s.indexing(cx));
+    drive(rt, cx, |cx| s.text(cx) == text && !s.indexing(cx));
     (v, s)
+}
+
+/// Draw a frame: whether an image is painted ready, and the notes of the
+/// images that failed.
+fn painted(s: &Started, cx: &mut TestAppContext) -> (bool, Vec<String>) {
+    cx.update_window(s.handle, |_, window, cx| {
+        window.refresh();
+        window.render_frame(cx);
+    })
+    .unwrap();
+    let view = cx.read(|cx| s.workspace.read(cx).active_state().editor.clone());
+    cx.read(|cx| {
+        let painted = view.read(cx).painted.clone();
+        let painted = painted.as_ref();
+        (
+            painted.is_some_and(|p| p.images.iter().any(|i| i.ready)),
+            painted
+                .map(|p| p.image_notes.iter().map(|(_, n)| n.clone()).collect())
+                .unwrap_or_default(),
+        )
+    })
 }
 
 fn press(s: &Started, key: &str, cx: &mut TestAppContext) {
@@ -83,6 +109,28 @@ fn pasting_a_png_inserts_an_image_embed(cx: &mut TestAppContext) {
     assert_eq!(s.flash(cx).as_deref(), Some("image pasted"));
 }
 
+/// The pasted image draws at once: the editor lists the vault's
+/// attachments again after the save, so the new file resolves without a
+/// reopen of the note.
+#[gpui_kit::test]
+fn a_pasted_image_draws_without_a_reopen(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = start_on(cx, &rt, "\n");
+    // The editor listed the attachments for the note before the paste.
+    painted(&s, cx);
+    cx.write_to_clipboard(image_item(ImageFormat::Png, png()));
+    press(&s, PASTE, cx);
+    drive(&rt, cx, |cx| s.text(cx).starts_with("![]("));
+    drive(&rt, cx, |cx| {
+        let (ready, notes) = painted(&s, cx);
+        ready || !notes.is_empty()
+    });
+    let (ready, notes) = painted(&s, cx);
+    assert!(notes.is_empty(), "{notes:?}");
+    assert!(ready);
+}
+
 /// Review focus 2: an image the GUI cannot decode pastes the text that
 /// came with it, and makes no attachment.
 #[gpui_kit::test]
@@ -114,5 +162,39 @@ fn pasting_with_an_empty_clipboard_does_nothing(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(s.text(cx), NOTE);
     assert_eq!(s.flash(cx), before, "no notice");
+    assert!(pngs(&v).is_empty());
+}
+
+/// After the open note is closed or deleted, the group shows its "No note
+/// open" empty state and does not draw the editor, so a paste there reaches
+/// no editor: nothing is pasted and no file is made. A paste that reached
+/// `paste_image` with no note anyway says so in the terminal app's words.
+#[gpui_kit::test]
+fn an_image_paste_with_no_note_open_makes_nothing(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (v, s) = start(cx, &rt);
+    s.workspace.update(cx, |workspace, cx| {
+        let group = workspace.layout.active_group();
+        workspace.empty_group(group, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(s.placeholder(cx).as_deref(), Some("No note open"));
+    cx.write_to_clipboard(image_item(ImageFormat::Png, png()));
+    press(&s, PASTE, cx);
+    assert_eq!(s.text(cx), "");
+    assert!(pngs(&v).is_empty());
+    let image = kimun_notes::logic::editor::claim::ClipboardImage {
+        width: 1,
+        height: 1,
+        rgba: vec![1, 2, 3, 4],
+    };
+    s.workspace.update(cx, |workspace, cx| {
+        let group = workspace.layout.active_group();
+        let editor = workspace.state(group).unwrap().editor.clone();
+        workspace.paste_image(editor, image, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(s.flash(cx).as_deref(), Some("no note open"));
     assert!(pngs(&v).is_empty());
 }
