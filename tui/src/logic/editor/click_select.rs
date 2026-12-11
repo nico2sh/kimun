@@ -5,6 +5,8 @@
 
 use std::ops::Range;
 
+use unicode_segmentation::UnicodeSegmentation;
+
 use super::rope_buffer::RopeBuffer;
 use crate::ropetext::motion::Words;
 
@@ -34,22 +36,34 @@ impl ClickUnit {
 /// The char columns of the word at char column `col` of `line`: the run of
 /// word chars (letters, digits, `_`) there, else the run of whitespace or of
 /// other chars. This is the `w` and Ctrl+Right word of the editor
-/// ([`Words::Small`]). A column past the end counts as the last char. `None`
-/// on an empty line.
+/// ([`Words::Small`]). The run is made of whole grapheme clusters, each
+/// classed by its first char, so a combining mark (a virama, a decomposed
+/// accent) stays in the word of its base char. A column past the end counts
+/// as the last char. `None` on an empty line.
 pub fn word_at(line: &str, col: usize) -> Option<Range<usize>> {
-    let chars: Vec<char> = line.chars().collect();
-    let at = col.min(chars.len().checked_sub(1)?);
-    let class = |c: char| Words::Small.class_of(c);
-    let kind = class(chars[at]);
-    let start = chars[..at]
+    // Each cluster as (first char column, char count, class).
+    let mut clusters = Vec::new();
+    let mut start_col = 0;
+    for g in line.graphemes(true) {
+        let len = g.chars().count();
+        let first = g.chars().next()?;
+        clusters.push((start_col, len, Words::Small.class_of(first)));
+        start_col += len;
+    }
+    let total = start_col;
+    let col = col.min(total.checked_sub(1)?);
+    let at = clusters.iter().rposition(|&(c, _, _)| c <= col)?;
+    let kind = clusters[at].2;
+    let first = clusters[..at]
         .iter()
-        .rposition(|&c| class(c) != kind)
+        .rposition(|&(_, _, k)| k != kind)
         .map_or(0, |i| i + 1);
-    let end = chars[at..]
+    let last = clusters[at..]
         .iter()
-        .position(|&c| class(c) != kind)
-        .map_or(chars.len(), |i| at + i);
-    Some(start..end)
+        .position(|&(_, _, k)| k != kind)
+        .map_or(clusters.len(), |i| at + i);
+    let end = clusters.get(last).map_or(total, |&(c, _, _)| c);
+    Some(clusters[first].0..end)
 }
 
 /// The half-open span of `unit` at `at`. A word on an empty row is the empty
@@ -102,6 +116,17 @@ mod tests {
         assert_eq!(word_at("été ok", 1), Some(0..3));
         assert_eq!(word_at("end", 9), Some(0..3), "past the end: the last word");
         assert_eq!(word_at("", 0), None);
+    }
+
+    #[test]
+    fn a_combining_mark_stays_in_the_word_of_its_base_char() {
+        // नमस्ते: न म स ् त े, the virama U+094D and the vowel sign U+0947
+        // are combining marks.
+        assert_eq!(word_at("नमस्ते x", 0), Some(0..6));
+        assert_eq!(word_at("नमस्ते x", 3), Some(0..6), "on the virama");
+        assert_eq!(word_at("cafe\u{301} x", 1), Some(0..5));
+        assert_eq!(word_at("cafe\u{301} x", 4), Some(0..5), "on the accent");
+        assert_eq!(word_at("cafe\u{301} x", 6), Some(6..7));
     }
 
     #[test]
