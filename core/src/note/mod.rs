@@ -11,6 +11,7 @@ pub(crate) mod properties;
 mod property_links;
 mod rendered_match;
 pub(crate) mod stemming;
+mod tag_placement;
 pub(crate) mod tasks;
 mod walk;
 
@@ -63,7 +64,8 @@ pub mod scan {
     pub use super::content_extractor::{
         frontmatter_lines, heading_display_text, heading_section_range,
         is_inside_code_link_or_frontmatter, is_inside_exclusion_zone, is_remote_url,
-        link_char_spans, link_target_filename, split_link_fragment, target_looks_like_image,
+        is_tag_at_word_boundary, is_tag_name_char, is_tag_name_separator, link_char_spans,
+        link_target_filename, split_link_fragment, tag_name_end, target_looks_like_image,
         url_with_allowed_scheme, wikilink_char_spans, ExclusionZones, FrontmatterLines, LinkSpan,
         LinkSpanKind,
     };
@@ -71,6 +73,7 @@ pub mod scan {
         footnote_definition_span, footnote_label_key, footnote_marker_spans, FootnoteDefinition,
         FootnoteIndex, FootnoteMarker, FootnoteSpan, Footnotes,
     };
+    pub use super::tag_placement::{PlacedTags, TagPlacement};
 
     /// A label token detected in note text, with byte-offset range and the
     /// label name (without leading `#`).
@@ -102,15 +105,20 @@ pub fn extract_labels(text: &str) -> Vec<String> {
 }
 
 /// Whether `label` can be written as an inline `#label` hashtag that reads
-/// back as exactly this label. Frontmatter `tags` may hold labels that can't
-/// (`big project`, `my-tag`): those are searched with `#"big project"` and
-/// can't be typed into a note as a hashtag.
+/// back as exactly this label. Frontmatter `tags` can hold labels that
+/// cannot: a label with a space (`big project`), or with a doubled or
+/// trailing `-` or `/` (`a//b`, `a-`). Those are searched with
+/// `#"big project"` and cannot be typed into a note as a hashtag.
 ///
 /// ```
 /// use kimun_core::note::is_hashtag_label;
 /// assert!(is_hashtag_label("rust_2024"));
+/// assert!(is_hashtag_label("my-tag"));
+/// assert!(is_hashtag_label("sub/tag"));
+/// assert!(is_hashtag_label("café"));
+/// assert!(!is_hashtag_label("a-"));
+/// assert!(!is_hashtag_label("a//b"));
 /// assert!(!is_hashtag_label("big project"));
-/// assert!(!is_hashtag_label("my-tag"));
 /// ```
 pub fn is_hashtag_label(label: &str) -> bool {
     let tag = format!("#{label}");

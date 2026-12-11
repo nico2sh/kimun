@@ -156,7 +156,10 @@ use super::{
 //       settings. Markdown link destinations are percent-decoded
 //       (`my%20page.md` is stored as `/…/my page.md`). Bump forces a clean
 //       reindex.
-const VERSION: &str = "0.20";
+// 0.21: Tag names take `-`, `/` and Unicode letters, digits and marks
+//       (adr/0081). Bump forces a clean reindex so `#foo-bar` is stored as
+//       the label `foo-bar`, not `foo`.
+const VERSION: &str = "0.21";
 
 /// `bm25()` column weights, in table order: path, breadcrumb, text, stemmed,
 /// keywords, kind. The kind is unindexed. The path is indexed so a plain
@@ -1496,7 +1499,8 @@ fn add_labels_query(
     params: &mut Vec<String>,
     queries: &mut Vec<String>,
 ) {
-    // Each label is matched via the labels PK autoindex.
+    // An exact label is matched via the labels PK autoindex; a wildcard
+    // one with `LIKE`, its own `%`, `_` and `\` literal.
     add_membership_query(
         &s.labels,
         &s.excluded_labels,
@@ -1504,8 +1508,13 @@ fn add_labels_query(
         params,
         queries,
         |label, var_num, params| {
-            let sub = format!("SELECT path FROM labels WHERE name = ?{}", var_num);
-            params.push(label.to_string());
+            let sub = if label.wildcard {
+                params.push(like_pattern(&label.name));
+                format!("SELECT path FROM labels WHERE name LIKE ?{var_num} ESCAPE '\\'")
+            } else {
+                params.push(label.name.clone());
+                format!("SELECT path FROM labels WHERE name = ?{var_num}")
+            };
             *var_num += 1;
             Some(sub)
         },

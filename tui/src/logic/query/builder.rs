@@ -9,7 +9,7 @@
 //! The sort is the query's own order directive, read and written with the
 //! helpers of [`crate::logic::sort`] — the same ones the sort dialog uses.
 
-use kimun_core::{PropertyFilter, PropertyOp, PropertyTest, SearchTerms};
+use kimun_core::{LabelFilter, PropertyFilter, PropertyOp, PropertyTest, SearchTerms};
 
 use crate::logic::sort::{SortField, SortOrder, directive_of_terms, query_with_sort};
 
@@ -122,6 +122,14 @@ impl BuilderRow {
             value: value.into(),
             ..Self::new(kind)
         }
+    }
+
+    /// The row for the stored label `label`, picked from a list of the
+    /// vault's tags: a Tag row, or a raw row when the label holds a `*`,
+    /// which a Tag row would read as a wildcard. The row finds only that
+    /// label.
+    pub fn for_label(label: &str, exclude: bool) -> Self {
+        label_row(&LabelFilter::exact(label), exclude)
     }
 
     /// Whether the user started the row and the query leaves it out: it is
@@ -268,37 +276,49 @@ pub struct BuilderModel {
 
 impl BuilderModel {
     /// The rows of `query`. Every part of it is kept: what has no row of its
-    /// own (a token the parser can't use, a second sort, a property value with
-    /// a literal `*`) becomes a raw row.
+    /// own (a token the parser can't use, a second sort, a property value or
+    /// a label with a literal `*`) becomes a raw row.
     pub fn from_query(query: &str) -> Self {
         let terms = SearchTerms::from_query_string(query);
         let mut rows = Vec::new();
-        let mut valued = |kind: RowKind, include: &[String], exclude: &[String]| {
-            for (values, exclude) in [(include, false), (exclude, true)] {
-                rows.extend(values.iter().map(|v| BuilderRow {
-                    exclude,
-                    ..BuilderRow::with_value(kind, v.clone())
-                }));
-            }
-        };
         {
             let shown = |v: &[String]| v.iter().map(|t| text_row_value(t)).collect::<Vec<_>>();
             valued(
+                &mut rows,
                 RowKind::Text,
                 &shown(&terms.terms),
                 &shown(&terms.excluded_terms),
             );
         }
-        valued(RowKind::Name, &terms.filename, &terms.excluded_filename);
         valued(
+            &mut rows,
+            RowKind::Name,
+            &terms.filename,
+            &terms.excluded_filename,
+        );
+        valued(
+            &mut rows,
             RowKind::Heading,
             &terms.breadcrumb,
             &terms.excluded_breadcrumb,
         );
-        valued(RowKind::Folder, &terms.path, &terms.excluded_path);
-        valued(RowKind::Tag, &terms.labels, &terms.excluded_labels);
-        valued(RowKind::LinksTo, &terms.links, &terms.excluded_links);
         valued(
+            &mut rows,
+            RowKind::Folder,
+            &terms.path,
+            &terms.excluded_path,
+        );
+        for (filters, exclude) in [(&terms.labels, false), (&terms.excluded_labels, true)] {
+            rows.extend(filters.iter().map(|filter| label_row(filter, exclude)));
+        }
+        valued(
+            &mut rows,
+            RowKind::LinksTo,
+            &terms.links,
+            &terms.excluded_links,
+        );
+        valued(
+            &mut rows,
             RowKind::LinkedFrom,
             &terms.forward_links,
             &terms.excluded_forward_links,
@@ -345,21 +365,27 @@ impl BuilderModel {
                 }
                 continue;
             }
+            if row.kind == RowKind::Tag {
+                let filter = LabelFilter::from_term(&tag_name(&row.value));
+                if row.exclude {
+                    t.excluded_labels.push(filter);
+                } else {
+                    t.labels.push(filter);
+                }
+                continue;
+            }
             let (include, exclude) = match row.kind {
                 RowKind::Text => (&mut t.terms, &mut t.excluded_terms),
                 RowKind::Name => (&mut t.filename, &mut t.excluded_filename),
                 RowKind::Heading => (&mut t.breadcrumb, &mut t.excluded_breadcrumb),
                 RowKind::Folder => (&mut t.path, &mut t.excluded_path),
-                RowKind::Tag => (&mut t.labels, &mut t.excluded_labels),
                 RowKind::LinksTo => (&mut t.links, &mut t.excluded_links),
                 RowKind::LinkedFrom => (&mut t.forward_links, &mut t.excluded_forward_links),
                 // Written after the sort, as they were (see `to_query`).
-                RowKind::Property | RowKind::Raw => continue,
+                RowKind::Tag | RowKind::Property | RowKind::Raw => continue,
             };
             let values = if row.kind == RowKind::Text {
                 text_terms(&row.value).unwrap_or_default()
-            } else if row.kind == RowKind::Tag {
-                vec![tag_name(&row.value)]
             } else {
                 vec![row.value.trim().to_string()]
             };
@@ -408,9 +434,42 @@ impl BuilderModel {
     }
 }
 
+/// Pushes one row of `kind` for each value: the `include` ones, then the
+/// `exclude` ones as excluded rows.
+fn valued(rows: &mut Vec<BuilderRow>, kind: RowKind, include: &[String], exclude: &[String]) {
+    for (values, exclude) in [(include, false), (exclude, true)] {
+        rows.extend(values.iter().map(|v| BuilderRow {
+            exclude,
+            ..BuilderRow::with_value(kind, v.clone())
+        }));
+    }
+}
+
 /// A raw row holding `terms` as the query writes them.
 fn raw_row(terms: SearchTerms) -> BuilderRow {
     BuilderRow::with_value(RowKind::Raw, terms.to_query_string())
+}
+
+/// The row for a label filter. A literal `*` in a label (a quoted one) is
+/// not a form value — a form's `*` is a wildcard — so that filter stays raw.
+fn label_row(filter: &LabelFilter, exclude: bool) -> BuilderRow {
+    if filter.wildcard || !filter.name.contains('*') {
+        return BuilderRow {
+            exclude,
+            ..BuilderRow::with_value(RowKind::Tag, filter.name.clone())
+        };
+    }
+    raw_row(if exclude {
+        SearchTerms {
+            excluded_labels: vec![filter.clone()],
+            ..SearchTerms::default()
+        }
+    } else {
+        SearchTerms {
+            labels: vec![filter.clone()],
+            ..SearchTerms::default()
+        }
+    })
 }
 
 /// The row for a property filter. A literal `*` in a value (a quoted one) is
@@ -556,6 +615,37 @@ mod tests {
         let m = BuilderModel::from_query(q);
         assert_eq!(m.rows[0].kind, RowKind::Property, "the wildcard one");
         assert_eq!(m.rows[1].kind, RowKind::Raw, "the literal one");
+        assert_keeps_meaning(q);
+    }
+
+    #[test]
+    fn a_picked_label_with_a_star_finds_only_that_label() {
+        let row = BuilderRow::for_label("a*b", true);
+        assert_eq!((row.kind, row.exclude), (RowKind::Raw, false));
+        let model = BuilderModel {
+            rows: vec![row],
+            sort: None,
+        };
+        let terms = SearchTerms::from_query_string(model.to_query());
+        assert_eq!(terms.excluded_labels, vec![LabelFilter::exact("a*b")]);
+
+        let row = BuilderRow::for_label("sub/tag", false);
+        assert_eq!((row.kind, row.value.as_str()), (RowKind::Tag, "sub/tag"));
+    }
+
+    #[test]
+    fn a_literal_star_label_stays_raw_and_a_wildcard_one_is_a_tag_row() {
+        // The raw row is written after the other filters (they are ANDed, so
+        // the order between them means nothing): the query puts it last too.
+        let q = "#sub/* #\"a*b\"";
+        let m = BuilderModel::from_query(q);
+        assert_eq!(
+            kinds(&m),
+            vec![
+                (RowKind::Tag, false, "sub/*"),
+                (RowKind::Raw, false, "#\"a*b\"")
+            ]
+        );
         assert_keeps_meaning(q);
     }
 

@@ -28,9 +28,16 @@ Also #project-related stuff.
 "#;
 
     let tags = extract_tags(content);
-    // `#project-related` → only `project` is extracted; dash is not a valid
-    // label character per core rules, so the match stops before the `-`.
-    let mut expected = vec!["project", "urgent", "meeting", "important", "todo"];
+    // `#project-related` is one tag: a single `-` between name chars is
+    // part of the tag name (adr/0081).
+    let mut expected = vec![
+        "project",
+        "urgent",
+        "meeting",
+        "important",
+        "todo",
+        "project-related",
+    ];
     expected.sort();
     let mut actual = tags;
     actual.sort();

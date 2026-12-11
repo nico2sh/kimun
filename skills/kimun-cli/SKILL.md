@@ -244,7 +244,7 @@ kimu*          # starts with "kimu"
 | `=term` | `name:term` | note name contains term |
 | `@term` | `in:term` | Markdown section heading contains term |
 | `/term` | `pt:term` | note path (directory) contains term |
-| `#label` | `lb:label` | note carries that label (`#label` in the body, or in the frontmatter `tags` property) |
+| `#label` | `lb:label` | note carries that label (`#label` in the body, or in the frontmatter `tags` property). Labels are flat: `#sub` does not find `sub/tag`. `*` is a wildcard: `#sub/*` (labels under `sub/`), `#*` (any label), `-#*` (no label); quote a label that holds `*`: `#"a*b"` |
 | `<note` | `lk:note` | notes that link **to** `note` (its backlinks) |
 | `>note` | `fwd:note` | notes that `note` links **to** (its forward links) |
 | `%key<op>value` | `prop:key<op>value` | frontmatter property compares true; op is `= != < <= > >=` (`%status=done`, `%priority>=2`, `%due<2026-05-01`, `%status="in progress"`, `%"due date"<2026-05-01`, `%status=d*` wildcard) |

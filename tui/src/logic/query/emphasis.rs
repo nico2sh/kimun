@@ -12,10 +12,12 @@ pub fn emphasis_needles(query: &str) -> Vec<String> {
         .iter()
         .map(|t| t.to_lowercase())
         .chain(
+            // A wildcard label names no text to find, so it gives no needle.
             terms
                 .labels
                 .iter()
-                .map(|l| format!("#{}", l.to_lowercase())),
+                .filter(|l| !l.wildcard)
+                .map(|l| format!("#{}", l.name)),
         )
         .chain(terms.links.iter().map(|l| l.to_lowercase()))
         .chain(terms.forward_links.iter().map(|l| l.to_lowercase()))
@@ -41,5 +43,13 @@ mod tests {
     fn error_reason_only_for_unterminated() {
         assert_eq!(error_reason(r#"a "open"#), Some("open quote"));
         assert_eq!(error_reason(r#"a "closed""#), None);
+    }
+
+    #[test]
+    fn only_an_exact_label_gives_a_needle() {
+        assert_eq!(
+            emphasis_needles(r#"#Sub #sub/* #"a*b""#),
+            vec!["#a*b", "#sub"]
+        );
     }
 }

@@ -98,11 +98,11 @@ pub struct AutocompleteEngine {
     /// plus its `ExclusionZones` computed LAZILY (`None` until the
     /// trigger veto first needs them). The text is rebuilt only when the
     /// revision moves; cursor moves reuse it. The zones — a full-buffer
-    /// pulldown-cmark + regex scan — are computed only when a `[[`/`#`
-    /// opener is found, then memoized here so a later cursor move at the
-    /// same revision reuses them. Hosts with no stable revision identity
-    /// (search-box modal) return `None` from `content_revision` and never
-    /// populate this slot.
+    /// pulldown-cmark parse with the tag placement fold — are computed only
+    /// when a `[[`/`#` opener is found, then memoized here so a later
+    /// cursor move at the same revision reuses them. Hosts with no stable
+    /// revision identity (search-box modal) return `None` from
+    /// `content_revision` and never populate this slot.
     cached_text: Option<(NonZeroU64, String, Option<ExclusionZones>)>,
     /// Optional callback used to wake the host's render loop after an
     /// async query posts its result. Decoupled from any specific event
@@ -333,7 +333,8 @@ impl AutocompleteEngine {
         let cache_key = host.cache_key();
         // Rebuild the joined buffer text only when the host's cache key
         // has moved on; cursor moves reuse it. The expensive
-        // `ExclusionZones` scan (full-buffer pulldown-cmark + regex)
+        // `ExclusionZones` scan (one pulldown-cmark parse of the buffer
+        // with the core tag placement fold, adr/0082)
         // stays LAZY — the oracle below computes it only if the local
         // trigger scan finds a `[[`/`#` opener that needs the exclusion
         // veto, and memoizes it into the cache slot so a later cursor
@@ -606,11 +607,18 @@ impl AutocompleteEngine {
                 })
             }
             TriggerKind::Hashtag | TriggerKind::LinkFilter => {
-                // A label or note name with spaces is one quoted query term.
-                let new_text = if matches!(self.mode, AutocompleteMode::SearchQuery) {
-                    kimun_core::quote_query_term(&suggestion.display)
-                } else {
-                    suggestion.display
+                // A label or note name with spaces is one quoted query term,
+                // and so is a label with a `*`, which unquoted would be a
+                // wildcard. The `#` is already typed.
+                let new_text = match (self.mode, kind) {
+                    (AutocompleteMode::SearchQuery, TriggerKind::Hashtag) => {
+                        let term = kimun_core::label_query_term(&suggestion.display);
+                        term.strip_prefix('#').unwrap_or(&term).to_string()
+                    }
+                    (AutocompleteMode::SearchQuery, _) => {
+                        kimun_core::quote_query_term(&suggestion.display)
+                    }
+                    _ => suggestion.display,
                 };
                 let new_cursor_byte = range.start.saturating_add(new_text.len());
                 Some(AcceptAction {
@@ -1389,6 +1397,36 @@ mod tests {
         };
         host.apply(&action);
         assert_eq!(host.buffer, "#\"big project\"");
+    }
+
+    #[tokio::test]
+    async fn search_field_quotes_a_label_with_a_star_on_accept() {
+        // Unquoted, the `*` would be a wildcard and find other labels too.
+        let (_tmp, vault) = new_vault_with(&[], &[("a", "---\ntags: [\"a*b\"]\n---\nbody")]).await;
+        let mut c = make_controller(vault, AutocompleteMode::SearchQuery);
+        let host_text = "#a";
+        let mut host = FakeHost::new(host_text, host_text.len());
+        c.sync(&host);
+        drain_results(&mut c).await;
+        let st = c.state().unwrap();
+        let index = st
+            .items
+            .iter()
+            .position(|s| s.display == "a*b")
+            .expect("the label a*b is suggested");
+        for _ in 0..index {
+            c.handle_command(PopupCommand::Down, &host);
+        }
+        let outcome = c.handle_command(PopupCommand::Accept, &host);
+        let HandleKeyOutcome::Accepted(action) = outcome else {
+            panic!("expected Accepted, got {:?}", outcome);
+        };
+        host.apply(&action);
+        assert_eq!(host.buffer, "#\"a*b\"");
+        assert_eq!(
+            kimun_core::SearchTerms::from_query_string(&host.buffer).labels,
+            vec![kimun_core::LabelFilter::exact("a*b")]
+        );
     }
 
     #[tokio::test]

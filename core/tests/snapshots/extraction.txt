@@ -16848,23 +16848,23 @@ Done.
 [Snippets] "Random code spans mixed with prose. Lots of `#define` and `#[derive]` to stress the exclusion-zone logic.\nInline: use `#[derive(Debug)]` on structs and `#include <stdio.h>` in C headers. Also `# header` is markdown but `#tag` inside `\\`` becomes a `code-span`.\n```rust\n#[derive(Debug, Clone)]\nstruct Event {\n    id: u64,\n    payload: Vec<u8>,\n    // #internal marker — not a real tag\n}\n\nimpl Event {\n    fn new() -> Self {\n        // #constructor\n        Self { id: 0, payload: vec![] }\n    }\n}\n```\nSome prose between blocks. The above struct is used by the ingestion layer.\n```python\n# This is a Python comment, not a hashtag\ndef process(event):\n    # #another comment\n    return event[\"payload\"]\n\nclass Handler:\n    \"\"\"Handles #events from the bus.\"\"\"\n    pass\n```\n```c\n#define MAX_BUFFER 4096\n#define MIN_BUFFER 128\n\n#include <stdio.h>\n#include <stdlib.h>\n\nint main(int argc, char **argv) {\n    // #main entry point\n    printf(\"Hello, #world\\n\");\n    return 0;\n}\n```\nBack to prose. Real tags: real-tag and another.\n```sql\n-- #sql comment\nSELECT * FROM events WHERE tag = '#urgent';\nSELECT count(*) FROM notes WHERE body LIKE '%#hashtag%';\n```\n```yaml\n# YAML comment\ntags:\n  - \"#urgent\"\n  - \"#review\"\n  - \"##draft\"  # this should not be a label\n```\nReal tag at end: wrap-up"
 -- index links (sorted)
 Hashtag "#another" "another"
-Hashtag "#code" "code"
+Hashtag "#code-span" "code-span"
 Hashtag "#ingestion" "ingestion"
-Hashtag "#real" "real"
-Hashtag "#wrap" "wrap"
--- tags ["another", "code", "ingestion", "real", "wrap"]
+Hashtag "#real-tag" "real-tag"
+Hashtag "#wrap-up" "wrap-up"
+-- tags ["another", "code-span", "ingestion", "real-tag", "wrap-up"]
 -- markdown links
-Hashtag "#code" "code"
+Hashtag "#code-span" "code-span"
 Hashtag "#ingestion" "ingestion"
-Hashtag "#real" "real"
+Hashtag "#real-tag" "real-tag"
 Hashtag "#another" "another"
-Hashtag "#wrap" "wrap"
+Hashtag "#wrap-up" "wrap-up"
 -- markdown
 # Snippets
 
 Random code spans mixed with prose. Lots of `#define` and `#[derive]` to stress the exclusion-zone logic.
 
-Inline: use `#[derive(Debug)]` on structs and `#include <stdio.h>` in C headers. Also `# header` is markdown but `#tag` inside `\`` becomes a `[#code](#code)-span`.
+Inline: use `#[derive(Debug)]` on structs and `#include <stdio.h>` in C headers. Also `# header` is markdown but `#tag` inside `\`` becomes a `[#code-span](#code-span)`.
 
 ```rust
 #[derive(Debug, Clone)]
@@ -16909,7 +16909,7 @@ int main(int argc, char **argv) {
 }
 ```
 
-Back to prose. Real tags: [#real](#real)-tag and [#another](#another).
+Back to prose. Real tags: [#real-tag](#real-tag) and [#another](#another).
 
 ```sql
 -- #sql comment
@@ -16925,7 +16925,7 @@ tags:
   - "##draft"  # this should not be a label
 ```
 
-Real tag at end: [#wrap](#wrap)-up
+Real tag at end: [#wrap-up](#wrap-up)
 
 
 === benches/fixtures/hashtag_heavy.md
@@ -16937,8 +16937,8 @@ Real tag at end: [#wrap](#wrap)-up
 -- index chunks
 [Tagged dump] "A note with many hashtag occurrences across the body to exercise the label scanner and the new word-boundary guards.\nMixed labels: urgent review beta infra design qa release blocked stale archived\nInline mid-prose: We finished task-1, started task-2, and task-3 is waiting on upstream. The frontend team owns component-a, while backend owns component-b and component-c.\nEdge cases that should NOT be labels per the new rule:\n* ##draft (header territory)\n* ###section (deeper header)\n* #tag#more (adjacent)\n* hello#world (mid-word)\n* code: `#inside-backticks`\n* link: docs\nReal labels surrounded by punctuation: ,after-comma. ;after-semi. (in-parens) \"in-quotes\"\nA run of unique tags to fill the index:\nalpha bravo charlie delta echo foxtrot golf hotel india juliet\nkilo lima mike november oscar papa quebec romeo sierra tango\nuniform victor whiskey xray yankee zulu\nRepeat tags: urgent urgent urgent urgent urgent\nMore repeats: review review review review review\nMixed with wikilinks: see topic-a for context and topic-b for background.\nTrailing line with one last tag: end"
 -- index links (sorted)
-Hashtag "#after" "after"
-Hashtag "#after" "after"
+Hashtag "#after-comma" "after-comma"
+Hashtag "#after-semi" "after-semi"
 Hashtag "#alpha" "alpha"
 Hashtag "#archived" "archived"
 Hashtag "#backend" "backend"
@@ -16947,9 +16947,9 @@ Hashtag "#beta" "beta"
 Hashtag "#blocked" "blocked"
 Hashtag "#bravo" "bravo"
 Hashtag "#charlie" "charlie"
-Hashtag "#component" "component"
-Hashtag "#component" "component"
-Hashtag "#component" "component"
+Hashtag "#component-a" "component-a"
+Hashtag "#component-b" "component-b"
+Hashtag "#component-c" "component-c"
 Hashtag "#context" "context"
 Hashtag "#delta" "delta"
 Hashtag "#design" "design"
@@ -16960,8 +16960,8 @@ Hashtag "#frontend" "frontend"
 Hashtag "#golf" "golf"
 Hashtag "#hashtag" "hashtag"
 Hashtag "#hotel" "hotel"
-Hashtag "#in" "in"
-Hashtag "#in" "in"
+Hashtag "#in-parens" "in-parens"
+Hashtag "#in-quotes" "in-quotes"
 Hashtag "#india" "india"
 Hashtag "#infra" "infra"
 Hashtag "#juliet" "juliet"
@@ -16984,9 +16984,9 @@ Hashtag "#romeo" "romeo"
 Hashtag "#sierra" "sierra"
 Hashtag "#stale" "stale"
 Hashtag "#tango" "tango"
-Hashtag "#task" "task"
-Hashtag "#task" "task"
-Hashtag "#task" "task"
+Hashtag "#task-1" "task-1"
+Hashtag "#task-2" "task-2"
+Hashtag "#task-3" "task-3"
 Hashtag "#uniform" "uniform"
 Hashtag "#upstream" "upstream"
 Hashtag "#urgent" "urgent"
@@ -17003,7 +17003,7 @@ Hashtag "#zulu" "zulu"
 Note(Name(VaultPath { absolute: false, slices: [PathSlice("topic-a.md")] })) "topic-a" "topic-a"
 Note(Name(VaultPath { absolute: false, slices: [PathSlice("topic-b.md")] })) "topic-b" "topic-b"
 Note(Path(VaultPath { absolute: true, slices: [PathSlice("folder"), PathSlice("page.md")] })) "page.md#section" ""
--- tags ["after", "alpha", "archived", "backend", "background", "beta", "blocked", "bravo", "charlie", "component", "context", "delta", "design", "echo", "end", "foxtrot", "frontend", "golf", "hashtag", "hotel", "in", "india", "infra", "juliet", "kilo", "lima", "mike", "november", "oscar", "papa", "qa", "quebec", "release", "review", "romeo", "sierra", "stale", "tango", "task", "uniform", "upstream", "urgent", "victor", "whiskey", "xray", "yankee", "zulu"]
+-- tags ["after-comma", "after-semi", "alpha", "archived", "backend", "background", "beta", "blocked", "bravo", "charlie", "component-a", "component-b", "component-c", "context", "delta", "design", "echo", "end", "foxtrot", "frontend", "golf", "hashtag", "hotel", "in-parens", "in-quotes", "india", "infra", "juliet", "kilo", "lima", "mike", "november", "oscar", "papa", "qa", "quebec", "release", "review", "romeo", "sierra", "stale", "tango", "task-1", "task-2", "task-3", "uniform", "upstream", "urgent", "victor", "whiskey", "xray", "yankee", "zulu"]
 -- markdown links
 Note(Path(VaultPath { absolute: true, slices: [PathSlice("folder"), PathSlice("page.md")] })) "page.md#section" "docs"
 Note(Name(VaultPath { absolute: false, slices: [PathSlice("topic-a.md")] })) "topic-a" "topic-a"
@@ -17019,19 +17019,19 @@ Hashtag "#release" "release"
 Hashtag "#blocked" "blocked"
 Hashtag "#stale" "stale"
 Hashtag "#archived" "archived"
-Hashtag "#task" "task"
-Hashtag "#task" "task"
-Hashtag "#task" "task"
+Hashtag "#task-1" "task-1"
+Hashtag "#task-2" "task-2"
+Hashtag "#task-3" "task-3"
 Hashtag "#upstream" "upstream"
 Hashtag "#frontend" "frontend"
-Hashtag "#component" "component"
+Hashtag "#component-a" "component-a"
 Hashtag "#backend" "backend"
-Hashtag "#component" "component"
-Hashtag "#component" "component"
-Hashtag "#after" "after"
-Hashtag "#after" "after"
-Hashtag "#in" "in"
-Hashtag "#in" "in"
+Hashtag "#component-b" "component-b"
+Hashtag "#component-c" "component-c"
+Hashtag "#after-comma" "after-comma"
+Hashtag "#after-semi" "after-semi"
+Hashtag "#in-parens" "in-parens"
+Hashtag "#in-quotes" "in-quotes"
 Hashtag "#alpha" "alpha"
 Hashtag "#bravo" "bravo"
 Hashtag "#charlie" "charlie"
@@ -17078,7 +17078,7 @@ A note with many [#hashtag](#hashtag) occurrences across the body to exercise th
 
 Mixed labels: [#urgent](#urgent) [#review](#review) [#beta](#beta) [#infra](#infra) [#design](#design) [#qa](#qa) [#release](#release) [#blocked](#blocked) [#stale](#stale) [#archived](#archived)
 
-Inline mid-prose: We finished [#task](#task)-1, started [#task](#task)-2, and [#task](#task)-3 is waiting on [#upstream](#upstream). The [#frontend](#frontend) team owns [#component](#component)-a, while [#backend](#backend) owns [#component](#component)-b and [#component](#component)-c.
+Inline mid-prose: We finished [#task-1](#task-1), started [#task-2](#task-2), and [#task-3](#task-3) is waiting on [#upstream](#upstream). The [#frontend](#frontend) team owns [#component-a](#component-a), while [#backend](#backend) owns [#component-b](#component-b) and [#component-c](#component-c).
 
 Edge cases that should NOT be labels per the new rule:
 - ##draft (header territory)
@@ -17088,7 +17088,7 @@ Edge cases that should NOT be labels per the new rule:
 - code: `#inside-backticks`
 - link: [docs](/folder/page.md#section)
 
-Real labels surrounded by punctuation: ,[#after](#after)-comma. ;[#after](#after)-semi. ([#in](#in)-parens) "[#in](#in)-quotes"
+Real labels surrounded by punctuation: ,[#after-comma](#after-comma). ;[#after-semi](#after-semi). ([#in-parens](#in-parens)) "[#in-quotes](#in-quotes)"
 
 A run of unique tags to fill the index:
 [#alpha](#alpha) [#bravo](#bravo) [#charlie](#charlie) [#delta](#delta) [#echo](#echo) [#foxtrot](#foxtrot) [#golf](#golf) [#hotel](#hotel) [#india](#india) [#juliet](#juliet)
@@ -17134,7 +17134,7 @@ Trailing line with one last tag: [#end](#end)
 -- index links (sorted)
 Hashtag "#batch" "batch"
 Hashtag "#batch" "batch"
-Hashtag "#disaster" "disaster"
+Hashtag "#disaster-recovery" "disaster-recovery"
 Hashtag "#eventbus" "eventbus"
 Hashtag "#eventbus" "eventbus"
 Hashtag "#perf" "perf"
@@ -17151,7 +17151,7 @@ Note(Name(VaultPath { absolute: false, slices: [PathSlice("lib"), PathSlice("tra
 Note(Name(VaultPath { absolute: false, slices: [PathSlice("schemas"), PathSlice("event.md")] })) "schemas/event" "schemas/event"
 Note(Name(VaultPath { absolute: false, slices: [PathSlice("security"), PathSlice("auth.md")] })) "security/auth" "security/auth"
 Note(Name(VaultPath { absolute: false, slices: [PathSlice("ui"), PathSlice("web.md")] })) "ui/web" "ui/web"
--- tags ["architecture", "batch", "disaster", "draft", "eventbus", "perf", "streaming"]
+-- tags ["architecture", "batch", "disaster-recovery", "draft", "eventbus", "perf", "streaming"]
 -- markdown links
 Note(Name(VaultPath { absolute: false, slices: [PathSlice("schemas"), PathSlice("event.md")] })) "schemas/event" "schemas/event"
 Note(Name(VaultPath { absolute: false, slices: [PathSlice("decisions"), PathSlice("serde-vs-custom.md")] })) "decisions/serde-vs-custom" "decisions/serde-vs-custom"
@@ -17169,7 +17169,7 @@ Hashtag "#eventbus" "eventbus"
 Hashtag "#batch" "batch"
 Hashtag "#streaming" "streaming"
 Hashtag "#perf" "perf"
-Hashtag "#disaster" "disaster"
+Hashtag "#disaster-recovery" "disaster-recovery"
 Hashtag "#eventbus" "eventbus"
 Hashtag "#batch" "batch"
 -- markdown
@@ -17223,7 +17223,7 @@ Current measurements ([#perf](#perf) 2026-04):
 
 Backfill walks a date range and re-emits events into the processing pipeline. It uses the same transformation code but bypasses the streaming buffer. See `processing/backfill.rs` for the entry point.
 
-The backfill job is idempotent: re-running over an already-processed range produces the same output (modulo timestamps). This is important for the [#disaster](#disaster)-recovery story — we can rebuild any window from raw events.
+The backfill job is idempotent: re-running over an already-processed range produces the same output (modulo timestamps). This is important for the [#disaster-recovery](#disaster-recovery) story — we can rebuild any window from raw events.
 
 ## Presentation
 
@@ -17533,19 +17533,17 @@ A code span in a label [a `]` b](/folder/sub/x.md).
 -- headings
 1 0 "Images and entities"
 -- chunks
-[Images and entities] "See ![shot](assets/my image.png) and ![a t](my pic.png) end.\n* a\n* \n<Screen to the terminal>\n\n* b\na <!-- [[x]] --> b <a title=\"[[y]]\">t</a>\nSee DEM Platform.\nesc ok\nit's Title  a tag &x tag2"
+[Images and entities] "See ![shot](assets/my image.png) and ![a t](my pic.png) end.\n* a\n* \n<Screen to the terminal>\n\n* b\na <!-- [[x]] --> b <a title=\"[[y]]\">t</a>\nSee DEM Platform.\n#esc ok\nit's Title  a tag &x tag2"
 -- index chunks
-[Images and entities] "See ![shot](assets/my image.png) and ![a t](my pic.png) end.\n* a\n* \n<Screen to the terminal>\n\n* b\na <!-- [[x]] --> b <a title=\"[[y]]\">t</a>\nSee DEM Platform.\nesc ok\nit's Title  a tag &x tag2"
+[Images and entities] "See ![shot](assets/my image.png) and ![a t](my pic.png) end.\n* a\n* \n<Screen to the terminal>\n\n* b\na <!-- [[x]] --> b <a title=\"[[y]]\">t</a>\nSee DEM Platform.\n#esc ok\nit's Title  a tag &x tag2"
 -- index links (sorted)
-Hashtag "#esc" "esc"
 Hashtag "#ok" "ok"
 Hashtag "#tag" "tag"
 Hashtag "#tag2" "tag2"
 Note(Name(VaultPath { absolute: false, slices: [PathSlice("dem platform.md")] })) "DEM Platform" "DEM Platform"
--- tags ["esc", "ok", "tag", "tag2"]
+-- tags ["ok", "tag", "tag2"]
 -- markdown links
 Note(Name(VaultPath { absolute: false, slices: [PathSlice("dem platform.md")] })) "DEM Platform" "DEM Platform"
-Hashtag "#esc" "esc"
 Hashtag "#ok" "ok"
 Hashtag "#tag" "tag"
 Hashtag "#tag2" "tag2"
@@ -17564,7 +17562,7 @@ a <!-- [[x]] --> b <a title="[[y]]">t</a>
 
 See [DEM Platform](<dem platform.md>).
 
-\[#esc](#esc) [#ok](#ok)
+\#esc [#ok](#ok)
 
 it&#39;s Title&#32; a [#tag](#tag) &x [#tag2](#tag2)
 

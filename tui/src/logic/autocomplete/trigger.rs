@@ -2,6 +2,7 @@ use std::ops::Range;
 
 use kimun_core::note::scan::{
     ExclusionZones, is_inside_code_link_or_frontmatter, is_inside_exclusion_zone,
+    is_tag_at_word_boundary, is_tag_name_char, is_tag_name_separator, tag_name_end,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,7 +102,8 @@ pub fn detect_trigger_with(
 /// Lazily answers the two exclusion-zone queries the trigger veto
 /// needs. Consulted ONLY after a wikilink/hashtag opener is found in the
 /// local backward scan, so a keystroke with no trigger candidate never
-/// pays for the full-buffer `ExclusionZones` scan (pulldown + regex).
+/// pays for the full-buffer `ExclusionZones` scan (one pulldown parse with
+/// the core tag placement fold, adr/0082, so the vetoes follow the index).
 /// Implementors decide whether to precompute, recompute, or memoize.
 pub trait ZoneOracle {
     /// Mirror of `ExclusionZones::contains` — the hashtag veto.
@@ -198,10 +200,12 @@ pub fn detect_trigger_with_oracle(
     // Walk backwards from the cursor, tracking the two possible trigger
     // contexts in parallel:
     //
-    // - **hashtag**: only word chars `[A-Za-z0-9_]` may sit between the
-    //   `#` and the cursor (matches the hashtag regex in
-    //   `core::note::scan`). Any other char before we hit
-    //   `#` makes a hashtag impossible.
+    // - **hashtag**: only tag-name chars and separators (`core::note::
+    //   scan::is_tag_name_char`, `is_tag_name_separator`) may sit between
+    //   the `#` and the cursor. Any other char before we hit `#`, `*`
+    //   included, makes a hashtag impossible. Whether the text is a tag
+    //   name in progress is decided once the `#` is found, by the core
+    //   rule.
     // - **wikilink**: any char except `]`, `\n`, `\r`, or a `|` already
     //   seen on the way back. A `]` closes a prior wikilink so we are not
     //   inside one; a `|` means the cursor is in the alias portion, which
@@ -243,7 +247,7 @@ pub fn detect_trigger_with_oracle(
         if hash_possible && hash_pos.is_none() {
             if c == '#' {
                 hash_pos = Some(prev);
-            } else if !(c.is_ascii_alphanumeric() || c == '_') {
+            } else if !(is_tag_name_char(c) || is_tag_name_separator(c)) {
                 hash_possible = false;
             }
         }
@@ -312,40 +316,34 @@ pub fn detect_trigger_with_oracle(
             return None;
         }
 
-        // Word-boundary guard — mirrors `core::note::scan::
-        // label_matches_inner`. The tag region runs from `#` through the
-        // contiguous `[A-Za-z0-9_]+` word that follows it; reject if the
-        // character on EITHER side of that region is alphanumeric, `_`, or
-        // another `#`. Both sides are required because the popup may open
-        // when the cursor is inside an existing tag (e.g. `#tag#more`
-        // cursor between `g` and the second `#`) — checking only the
-        // preceding char would suggest a label the indexer then rejects.
-        if hash > 0 {
-            let preceding_blocks_label = text[..hash]
-                .chars()
-                .next_back()
-                .map(|c| c.is_alphanumeric() || c == '_' || c == '#')
-                .unwrap_or(false);
-            if preceding_blocks_label {
-                return None;
-            }
+        // The text from the `#` to the cursor must be a tag name in
+        // progress, by the core rule (`tag_name_end`): nothing typed yet,
+        // the cursor inside or at the end of a name, or one separator
+        // (`is_tag_name_separator`: `-`, `/` or a zero-width joiner) typed
+        // after a name. A doubled or leading separator is no tag the
+        // indexer reads, so the popup closes.
+        let name_end = tag_name_end(text, inner_start);
+        // Exactly one char after the name, and it is a separator.
+        let mut after_name = text.get(name_end..cursor).unwrap_or("").chars();
+        let one_separator_typed = name_end > inner_start
+            && matches!(
+                (after_name.next(), after_name.next()),
+                (Some(c), None) if is_tag_name_separator(c)
+            );
+        let in_progress = cursor == inner_start || name_end >= cursor || one_separator_typed;
+        if !in_progress {
+            return None;
         }
-        let bytes = text.as_bytes();
-        let mut word_end = inner_start;
-        while word_end < bytes.len() {
-            let b = bytes[word_end];
-            if b.is_ascii_alphanumeric() || b == b'_' {
-                word_end += 1;
-            } else {
-                break;
-            }
-        }
-        let following_blocks_label = text[word_end..]
-            .chars()
-            .next()
-            .map(|c| c.is_alphanumeric() || c == '_' || c == '#')
-            .unwrap_or(false);
-        if following_blocks_label {
+
+        // Word-boundary guard: the core one (`is_tag_at_word_boundary`),
+        // which the indexer applies. A tag-name char, `#` or `&` before the
+        // `#` blocks the tag, and so does a tag-name char or `#` after the
+        // name. Both sides are needed because the popup may open with the
+        // cursor inside an existing tag (`#tag#more`, cursor after `g`):
+        // checking only the preceding char would suggest a label the
+        // indexer then rejects. With no name yet, the char after it can
+        // only block as a `#` (`##`, a Markdown header).
+        if !is_tag_at_word_boundary(text, hash, name_end) {
             return None;
         }
 
@@ -951,6 +949,104 @@ mod tests {
     fn crlf_just_after_hash_at_start_of_line_defers() {
         let text = "para\r\n#";
         assert!(ctx(text, text.len()).is_none());
+    }
+
+    // ---- Tag names with separators and any script (adr/0081) ----
+
+    #[test]
+    fn hashtag_popup_stays_open_through_separators() {
+        assert_eq!(ctx("x #sub/", 7).unwrap().query, "sub/");
+        assert_eq!(ctx("x #my-", 6).unwrap().query, "my-");
+        assert_eq!(ctx("x #sub/ta", 9).unwrap().query, "sub/ta");
+        assert_eq!(ctx("x #café", "x #café".len()).unwrap().query, "café");
+    }
+
+    #[test]
+    fn hashtag_popup_closes_on_a_wildcard_or_a_doubled_separator() {
+        assert!(ctx("x #sub*", 7).is_none());
+        assert!(ctx("x #sub//", 8).is_none());
+        assert!(ctx("x #a--", 6).is_none());
+        assert!(ctx("x #-", 4).is_none());
+    }
+
+    #[test]
+    fn hashtag_popup_takes_a_zero_width_joiner_like_a_separator() {
+        // One joiner after a name keeps the popup open, as `-` does.
+        let typed = "x #نیم\u{200C}";
+        assert_eq!(ctx(typed, typed.len()).unwrap().query, "نیم\u{200C}");
+        let word = "x #نیم\u{200C}فا";
+        assert_eq!(ctx(word, word.len()).unwrap().query, "نیم\u{200C}فا");
+        // Doubled, next to `-`, or right after `#`: closed.
+        let doubled = "x #a\u{200C}\u{200C}";
+        assert!(ctx(doubled, doubled.len()).is_none());
+        let mixed = "x #a-\u{200D}";
+        assert!(ctx(mixed, mixed.len()).is_none());
+        let leading = "x #\u{200C}";
+        assert!(ctx(leading, leading.len()).is_none());
+    }
+
+    #[test]
+    fn no_hashtag_popup_where_the_walk_drops_tags() {
+        let text = "[#re][r]\n\n[r]: http://x";
+        assert!(ctx(text, "[#re".len()).is_none());
+        let text = "<https://x.com/#au>";
+        assert!(ctx(text, "<https://x.com/#au".len()).is_none());
+    }
+
+    #[test]
+    fn escaped_hash_opens_no_popup() {
+        assert!(ctx("a \\#ta", 6).is_none());
+        assert_eq!(ctx("a \\\\#ta", 7).unwrap().query, "ta");
+    }
+
+    #[test]
+    fn hashtag_guard_matches_the_core_guard() {
+        assert!(ctx("é#tag", "é#tag".len()).is_none());
+        assert!(ctx("&#tag", 5).is_none());
+        assert!(ctx("x-#tag", 6).is_some());
+    }
+
+    #[test]
+    fn an_open_hashtag_popup_names_a_tag_the_indexer_reads() {
+        // For every input and every cursor where the trigger opens with a
+        // non-empty query that does not end in a separator, the core scanner
+        // reads a tag that starts at the same `#` and covers the query.
+        for text in [
+            "x #sub/tag-a y",
+            "#café-x",
+            "a #b//c",
+            "é#x #y\u{301}z",
+            "x #2024 #t-",
+            "x #نیم\u{200C}فاصله #a\u{200D}\u{200D}b",
+        ] {
+            for cursor in boundaries(text) {
+                let Some(c) = ctx(text, cursor) else { continue };
+                if c.kind != TriggerKind::Hashtag
+                    || c.query.is_empty()
+                    || c.query
+                        .ends_with(kimun_core::note::scan::is_tag_name_separator)
+                {
+                    continue;
+                }
+                let hash = c.replace_range.start - 1;
+                let m = kimun_core::note::scan::label_matches(text)
+                    .find(|m| m.byte_start == hash)
+                    .unwrap_or_else(|| panic!("{text:?} at {cursor}: popup open but no tag"));
+                assert!(m.name.starts_with(&c.query), "{text:?} at {cursor}");
+            }
+        }
+    }
+
+    #[test]
+    fn query_box_hashtag_takes_separators_and_closes_on_a_wildcard() {
+        let opts = TriggerOptions {
+            disambiguate_header: false,
+            apply_exclusion_zone: false,
+            allow_saved_search: true,
+        };
+        let t = detect_trigger_with("-#sub/", 6, opts).unwrap();
+        assert_eq!((t.kind, t.query.as_str()), (TriggerKind::Hashtag, "sub/"));
+        assert!(detect_trigger_with("#sub/*", 6, opts).is_none());
     }
 
     // ---- TriggerOptions: header disambiguation disabled (search-box) ----
