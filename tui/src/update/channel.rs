@@ -399,17 +399,19 @@ mod tests {
     #[test]
     fn a_terminal_binary_inside_an_app_bundle_is_the_desktop_channel() {
         let config = tempfile::TempDir::new().unwrap();
+        // The names the host gives the apps (`kimun.exe` on Windows).
+        let macos = Path::new("/x/Kimun.app/Contents/MacOS");
         assert_eq!(
             classify_path(
                 config.path(),
-                Path::new("/x/Kimun.app/Contents/MacOS/kimun")
+                &macos.join(crate::update::Product::Terminal.exe_name())
             ),
             InstallChannel::Desktop
         );
         assert_eq!(
             classify_path(
                 config.path(),
-                Path::new("/x/Kimun.app/Contents/MacOS/kimun-gui")
+                &macos.join(crate::update::Product::Desktop.exe_name())
             ),
             InstallChannel::Bundle
         );
