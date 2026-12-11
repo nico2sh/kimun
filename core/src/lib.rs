@@ -99,9 +99,10 @@ pub use card::{
 pub use extract::{source_file_content_type, ExtractError};
 pub use index::file::IndexFile;
 pub use index::search_terms::{
-    expand_bare_note_prefixes, query_has_unterminated_quote, query_token_spans, quote_query_term,
-    strip_order_directive, with_order_directive, OrderBy, OrderField, PropertyFilter, PropertyOp,
-    PropertyTest, QueryTokenClass, QueryTokenSpan, SearchTerms, MAX_QUERY_LEN,
+    expand_bare_note_prefixes, label_query_term, query_has_unterminated_quote, query_token_spans,
+    quote_query_term, strip_order_directive, with_order_directive, LabelFilter, OrderBy,
+    OrderField, PropertyFilter, PropertyOp, PropertyTest, QueryTokenClass, QueryTokenSpan,
+    SearchTerms, MAX_QUERY_LEN,
 };
 pub use index::{NoteSuggestion, PropertySortValue, TagSuggestion};
 pub use nfs::pinned_notes::{PinOutcome, PinToggle, PINNED_NOTES_CAP};

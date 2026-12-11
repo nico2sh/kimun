@@ -758,6 +758,11 @@ impl QueryBuilderDialog {
             return;
         };
         let Some(active) = self.active else { return };
+        if let Active::Value(id) = active
+            && self.take_label_with_a_star(id, &text, window, cx)
+        {
+            return;
+        }
         let input = match active {
             Active::SortKey => self.sort_key.clone(),
             Active::Key(id) | Active::Value(id) => {
@@ -788,6 +793,43 @@ impl QueryBuilderDialog {
         self.suggestions = KeySuggestions::default();
         self.schedule_count(cx);
         cx.notify();
+    }
+
+    /// A tag picked into Tag row `id` that holds a `*`: a Tag row would read
+    /// the `*` as a wildcard, so the row becomes the raw query that finds
+    /// only that tag. Whether it did.
+    fn take_label_with_a_star(
+        &mut self,
+        id: u64,
+        label: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(ix) = self.index_of(id) else {
+            return false;
+        };
+        let current = &self.model.rows[ix];
+        if current.kind != RowKind::Tag {
+            return false;
+        }
+        let row = BuilderRow::for_label(label, current.exclude);
+        if row.kind == RowKind::Tag {
+            return false;
+        }
+        let (kind, value) = (row.kind, row.value.clone());
+        self.model.rows[ix] = row;
+        let view = &self.rows[ix];
+        view.value.update(cx, |input, cx| {
+            input.set_value(value, window, cx);
+            input.set_placeholder(kind.hint(), window, cx);
+        });
+        view.kind.update(cx, |select, cx| {
+            select.set_selected_value(&kind.label(), window, cx)
+        });
+        self.suggestions = KeySuggestions::default();
+        self.schedule_count(cx);
+        cx.notify();
+        true
     }
 
     // ---- The count ---------------------------------------------------------------------

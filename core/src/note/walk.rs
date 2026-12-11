@@ -2760,10 +2760,10 @@ mod tests {
     fn note_metadata_tags_follow_the_label_rules() {
         let note =
             "---\ntags: [yaml_tag]\n---\nplain #body and #tag-with-dash\n```\n#code_tag\n```";
-        // A dash ends a label; a tag in code is none.
+        // An inner dash is part of a label; a tag in code is none.
         assert_eq!(
             crate::note::NoteMetadata::of(note).tags,
-            ["body", "tag", "yaml_tag"]
+            ["body", "tag-with-dash", "yaml_tag"]
         );
     }
 

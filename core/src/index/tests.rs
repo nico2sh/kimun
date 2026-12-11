@@ -1052,6 +1052,67 @@ async fn search_by_label_returns_matching_notes() {
     db.close().await;
 }
 
+#[tokio::test]
+async fn label_wildcards_select_a_group_and_exact_stays_exact() {
+    let (_tmp, db) = open_temp().await;
+    db.apply(added(vec![
+        note("/a.md", "a #sub"),
+        note("/b.md", "b #sub/tag"),
+        note("/c.md", "c #subway"),
+        note("/d.md", "d #sub/x-y"),
+        note("/e.md", "plain"),
+        note("/f.md", "---\ntags: [\"a_b\", \"50%\"]\n---\nf"),
+        note("/g.md", "g #axb"),
+        note("/h.md", "---\ntags: [\"a*b\"]\n---\nh #axyb"),
+    ]))
+    .await
+    .unwrap();
+
+    let all_but = |out: &[&str]| -> Vec<String> {
+        [
+            "/a.md", "/b.md", "/c.md", "/d.md", "/e.md", "/f.md", "/g.md", "/h.md",
+        ]
+        .into_iter()
+        .filter(|p| !out.contains(p))
+        .map(str::to_string)
+        .collect()
+    };
+    let cases: Vec<(&str, Vec<String>)> = vec![
+        ("#sub", vec!["/a.md".into()]),
+        ("#sub/*", vec!["/b.md".into(), "/d.md".into()]),
+        (
+            "#sub*",
+            vec![
+                "/a.md".into(),
+                "/b.md".into(),
+                "/c.md".into(),
+                "/d.md".into(),
+            ],
+        ),
+        ("#*", all_but(&["/e.md"])),
+        ("-#*", vec!["/e.md".into()]),
+        ("-#sub/*", all_but(&["/b.md", "/d.md"])),
+        // `_` is literal: `axb` is not found.
+        ("#a_b", vec!["/f.md".into()]),
+        ("#\"50%\"", vec!["/f.md".into()]),
+        ("lb:sub/*", vec!["/b.md".into(), "/d.md".into()]),
+        // A quoted `*` is literal.
+        ("#\"sub/*\"", vec![]),
+        // In a wildcard, `_` stays literal: `a_*` does not find `axb`.
+        ("#a_*", vec!["/f.md".into()]),
+        // A quoted `*` finds the label `a*b` only, not `axyb`.
+        ("#\"a*b\"", vec!["/h.md".into()]),
+        // Unquoted, it is a wildcard and finds all three.
+        ("#a*b", vec!["/f.md".into(), "/g.md".into(), "/h.md".into()]),
+    ];
+    for (query, expected) in cases {
+        let results = db.search(query, &Synonyms::default()).await.unwrap();
+        assert_eq!(paths(&results), expected, "{query}");
+    }
+
+    db.close().await;
+}
+
 /// The `or:`/`-or:` directive is applied in Rust after the SQL — the one
 /// piece of query logic behind the door that no SQL-shape test exercises.
 /// Paths and titles are chosen so title order ≠ path order, and `apple`
@@ -3156,7 +3217,7 @@ async fn an_0_18_index_self_heals_with_link_forms() {
         .await
         .unwrap();
     assert_eq!(version, VERSION);
-    assert_eq!(VERSION, "0.20");
+    assert_eq!(VERSION, "0.21");
     let stale: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM links")
         .fetch_one(db.pool())
         .await
@@ -3188,9 +3249,9 @@ async fn accented_query_matches_unaccented_text() {
 }
 
 #[tokio::test]
-async fn schema_version_is_0_20() {
+async fn schema_version_is_0_21() {
     let (_d, index) = open_temp().await;
-    assert_eq!(index.stored_version().await.unwrap(), "0.20");
+    assert_eq!(index.stored_version().await.unwrap(), "0.21");
 }
 
 #[tokio::test]

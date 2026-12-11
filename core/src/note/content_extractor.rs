@@ -19,8 +19,84 @@ const _MAX_TITLE_LENGTH: usize = 40;
 static WIKILINK_RX: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"(?:\[\[(?P<link_text>[^\]]+)\]\])"#).unwrap());
 
+/// The chars a tag name is made of: letters, numbers and marks of any
+/// script, or `_` (adr/0081).
+const TAG_NAME_CLASS: &str = r"[\p{L}\p{N}\p{M}_]";
+
+/// The chars that can join two runs of tag-name chars, one at a time: `-`,
+/// `/`, and the zero-width non-joiner and joiner (U+200C, U+200D) that
+/// Persian and some Indic scripts write inside a word (adr/0081).
+const TAG_NAME_SEPARATORS: [char; 4] = ['-', '/', '\u{200C}', '\u{200D}'];
+
+/// A whole tag name: runs of [`TAG_NAME_CLASS`] chars, joined by a single
+/// separator ([`TAG_NAME_SEPARATORS`]). The one definition the scanner and
+/// [`tag_name_end`] share.
+static TAG_NAME: LazyLock<String> = LazyLock::new(|| {
+    let separators: String = TAG_NAME_SEPARATORS
+        .iter()
+        .map(|c| regex::escape(c.encode_utf8(&mut [0; 4])))
+        .collect();
+    format!(r"{TAG_NAME_CLASS}+(?:[{separators}]{TAG_NAME_CLASS}+)*")
+});
+
 pub(crate) static HASHTAG_RX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r#"#(?P<ht_text>[A-Za-z0-9_]+)"#).unwrap());
+    LazyLock::new(|| Regex::new(&format!(r"#(?P<ht_text>{})", *TAG_NAME)).unwrap());
+
+/// A tag name anchored at the start of the haystack.
+static TAG_NAME_RX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r"^{}", *TAG_NAME)).unwrap());
+
+/// Exactly one tag-name char.
+static TAG_NAME_CHAR_RX: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!(r"^{TAG_NAME_CLASS}$")).unwrap());
+
+/// Whether `c` is a tag-name char: a letter, number or mark of any script,
+/// or `_`. The separators that join two runs of name chars
+/// ([`is_tag_name_separator`]) are not name chars.
+pub fn is_tag_name_char(c: char) -> bool {
+    TAG_NAME_CHAR_RX.is_match(c.encode_utf8(&mut [0; 4]))
+}
+
+/// Whether `c` can join two runs of tag-name chars: `-`, `/`, or a
+/// zero-width non-joiner or joiner (U+200C, U+200D). A tag name holds one
+/// only between two name chars, never at its start or end, and never two
+/// in a row.
+pub fn is_tag_name_separator(c: char) -> bool {
+    TAG_NAME_SEPARATORS.contains(&c)
+}
+
+/// The byte end of the longest tag name that starts at byte `start` of
+/// `text` (the byte after the `#`). Returns `start` when no name starts
+/// there, when `start` is past the end of `text`, or when `start` is not on
+/// a char boundary.
+pub fn tag_name_end(text: &str, start: usize) -> usize {
+    match text.get(start..) {
+        Some(rest) => start + TAG_NAME_RX.find(rest).map_or(0, |m| m.end()),
+        None => start,
+    }
+}
+
+/// Whether the tag whose `#` sits at byte `hash` and whose name ends at byte
+/// `name_end` stands on its own. A tag-name char, a `#` or an `&` (an HTML
+/// entity such as `&#39;`) right before the `#` blocks it, and so does a
+/// tag-name char or a `#` right after the name.
+///
+/// The function does not look at the char at `hash`, and it treats an
+/// offset that is past the end of `text` or off a char boundary as no
+/// blocking char. Pass offsets of a real `#` and name end, such as those
+/// of a [`label_matches`](crate::note::scan::label_matches) match or of
+/// [`tag_name_end`].
+pub fn is_tag_at_word_boundary(text: &str, hash: usize, name_end: usize) -> bool {
+    let before = text
+        .get(..hash)
+        .and_then(|s| s.chars().next_back())
+        .is_some_and(|c| is_tag_name_char(c) || c == '#' || c == '&');
+    let after = text
+        .get(name_end..)
+        .and_then(|s| s.chars().next())
+        .is_some_and(|c| is_tag_name_char(c) || c == '#');
+    !before && !after
+}
 
 static MD_LINK_RX: LazyLock<Regex> = LazyLock::new(|| {
     // `text` accepts an empty match so empty-alt image links like `![](path)`
@@ -655,33 +731,20 @@ impl ExclusionZones {
 
 /// Internal label iterator that powers [`crate::note::label_matches`].
 ///
-/// Encapsulates the regex match + the word-boundary guard. A `#tag` is
-/// rejected when the preceding or following character is alphanumeric, `_`,
-/// or another `#` — so mid-word (`hello#tag`), stacked-hash (`##tag`,
-/// Markdown header territory), and adjacent-hash (`#tag#more`) cases are
-/// all skipped — or when it follows an `&`, as in an HTML entity
-/// (`it&#39;s`). Code-span / HTML / link overlap suppression is left to the
-/// caller because those checks are context-specific.
+/// Encapsulates the regex match + the word-boundary guard
+/// ([`is_tag_at_word_boundary`]). A `#tag` is rejected when the preceding or
+/// following character is a tag-name char (a letter, number or mark of any
+/// script, or `_`) or another `#` — so mid-word (`hello#tag`, `é#tag`),
+/// stacked-hash (`##tag`, Markdown header territory), and adjacent-hash
+/// (`#tag#more`) cases are all skipped — or when it follows an `&`, as in an
+/// HTML entity (`it&#39;s`). Code-span / HTML / link overlap suppression is
+/// left to the caller because those checks are context-specific.
 pub(crate) fn label_matches_inner(
     text: &str,
 ) -> impl Iterator<Item = crate::note::scan::LabelMatch<'_>> + '_ {
     HASHTAG_RX.captures_iter(text).filter_map(move |caps| {
         let m = caps.get(0)?;
-        let preceding_blocks_label = m.start() != 0
-            && text[..m.start()]
-                .chars()
-                .next_back()
-                .map(|c| c.is_alphanumeric() || c == '_' || c == '#' || c == '&')
-                .unwrap_or(false);
-        if preceding_blocks_label {
-            return None;
-        }
-        let following_blocks_label = text[m.end()..]
-            .chars()
-            .next()
-            .map(|c| c.is_alphanumeric() || c == '_' || c == '#')
-            .unwrap_or(false);
-        if following_blocks_label {
+        if !is_tag_at_word_boundary(text, m.start(), m.end()) {
             return None;
         }
         let name = caps.name("ht_text")?.as_str();
@@ -2246,11 +2309,82 @@ ls -la ./test
         assert_eq!(hashtag_names, vec!["outside"]);
     }
 
+    fn names(text: &str) -> Vec<&str> {
+        crate::note::scan::label_matches(text)
+            .map(|m| m.name)
+            .collect()
+    }
+
     #[test]
-    fn hashtag_terminates_at_non_label_char() {
-        // `#tag-with-dash` yields the label `tag` and the rest
-        // (`-with-dash`) is treated as following text. `HASHTAG_RX` already
-        // enforces this because `[A-Za-z0-9_]+` stops at `-`.
+    fn tag_names_take_hyphens_slashes_and_unicode() {
+        assert_eq!(names("x #my-tag y"), ["my-tag"]);
+        assert_eq!(names("x #sub/tag-name y"), ["sub/tag-name"]);
+        assert_eq!(names("#café #日本 #नमस्ते"), ["café", "日本", "नमस्ते"]);
+        assert_eq!(names("year #2024"), ["2024"]);
+    }
+
+    #[test]
+    fn tag_name_separators_at_the_edges_stay_text() {
+        assert_eq!(names("see #todo- later"), ["todo"]);
+        assert_eq!(names("#a/b/ end"), ["a/b"]);
+        assert_eq!(names("#a//b #c--d"), ["a", "c"]);
+        assert!(names("#-x #/route").is_empty());
+    }
+
+    #[test]
+    fn tag_guard_uses_the_unicode_name_class() {
+        assert!(names("é#tag").is_empty());
+        // A mark is a name char: it continues the tag, and it blocks a tag after it.
+        assert_eq!(names("#tag\u{0301}x"), ["tag\u{0301}x"]);
+        assert!(names("a\u{0301}#tag").is_empty());
+        assert!(names("&#39;").is_empty());
+        assert_eq!(names("x-#tag well-#known"), ["tag", "known"]);
+        assert_eq!(names("site.com/#section"), ["section"]);
+        // A `#` right after the name blocks the tag, so no tag `a` either.
+        assert!(names("#a-b#c").is_empty());
+    }
+
+    #[test]
+    fn a_zero_width_joiner_joins_a_tag_only_between_name_chars() {
+        const ZWNJ: char = '\u{200C}';
+        const ZWJ: char = '\u{200D}';
+        // Between two letters: one tag (Persian `نیم‌فاصله`).
+        let persian = format!("x #نیم{ZWNJ}فاصله y");
+        assert_eq!(names(&persian), [format!("نیم{ZWNJ}فاصله")]);
+        let joined = format!("#a{ZWJ}b");
+        assert_eq!(names(&joined), [format!("a{ZWJ}b")]);
+        // At the end: the tag stops before it.
+        assert_eq!(names(&format!("#tag{ZWNJ} x")), ["tag"]);
+        // Right after `#`: no tag.
+        assert!(names(&format!("#{ZWNJ}tag")).is_empty());
+        // Doubled, or next to `-`: like `--`, the tag stops at the first one.
+        assert_eq!(names(&format!("#a{ZWNJ}{ZWNJ}b")), ["a"]);
+        assert_eq!(names(&format!("#a-{ZWJ}b #c{ZWJ}-d")), ["a", "c"]);
+        // The core helpers agree.
+        use crate::note::scan::{is_tag_name_char, is_tag_name_separator, tag_name_end};
+        assert!(!is_tag_name_char(ZWNJ) && is_tag_name_separator(ZWNJ));
+        assert!(is_tag_name_separator(ZWJ) && is_tag_name_separator('-'));
+        assert!(!is_tag_name_separator('*'));
+        assert_eq!(tag_name_end(&format!("#a{ZWNJ}"), 1), 2);
+        assert!(crate::note::is_hashtag_label(&format!("a{ZWNJ}b")));
+        assert!(!crate::note::is_hashtag_label(&format!("a{ZWNJ}")));
+    }
+
+    #[test]
+    fn tag_name_end_follows_the_rule() {
+        use crate::note::scan::tag_name_end;
+        assert_eq!(tag_name_end("#a-b c", 1), 4);
+        assert_eq!(tag_name_end("#a-", 1), 2);
+        assert_eq!(tag_name_end("#-a", 1), 1);
+        assert_eq!(tag_name_end("#é", 1), 3);
+        assert_eq!(tag_name_end("#é", 2), 2); // not a char boundary
+        assert_eq!(tag_name_end("#", 5), 5);
+    }
+
+    #[test]
+    fn hashtag_keeps_inner_hyphens() {
+        // `#tag-with-dash` yields the label `tag-with-dash`: a single `-`
+        // between name chars is part of the tag name (adr/0081).
         let path = crate::nfs::VaultPath::note_path_from("/n.md");
         let (_text, links) = super::get_markdown_and_links(&path, "x #tag-with-dash y");
         let hashtag_names: Vec<&str> = links
@@ -2260,7 +2394,7 @@ ls -la ./test
                 _ => None,
             })
             .collect();
-        assert_eq!(hashtag_names, vec!["tag"]);
+        assert_eq!(hashtag_names, vec!["tag-with-dash"]);
     }
 
     #[test]
@@ -2634,7 +2768,7 @@ ls -la ./test
     }
 
     #[test]
-    fn hashtag_followed_by_unicode_letter_is_not_extracted() {
+    fn hashtag_takes_non_ascii_letters() {
         let path = crate::nfs::VaultPath::note_path_from("/n.md");
         let (_text, links) = super::get_markdown_and_links(&path, "#naïve and plain #real");
         let names: Vec<&str> = links
@@ -2646,16 +2780,16 @@ ls -la ./test
             .collect();
         assert_eq!(
             names,
-            vec!["real"],
-            "non-ASCII letter immediately after match must suppress label"
+            vec!["naïve", "real"],
+            "a non-ASCII letter is a tag-name char (adr/0081)"
         );
     }
 
     #[test]
     fn hashtag_followed_by_dash_still_extracted() {
-        // Confirms #tag-with-dash still produces label `tag`.
+        // A trailing dash is text after the tag, not part of its name.
         let path = crate::nfs::VaultPath::note_path_from("/n.md");
-        let (_text, links) = super::get_markdown_and_links(&path, "#tag-with-dash");
+        let (_text, links) = super::get_markdown_and_links(&path, "#tag-with-dash- x");
         let names: Vec<&str> = links
             .iter()
             .filter_map(|l| match &l.ltype {
@@ -2665,8 +2799,8 @@ ls -la ./test
             .collect();
         assert_eq!(
             names,
-            vec!["tag"],
-            "ASCII non-alphanumeric (dash) after match still allows extraction"
+            vec!["tag-with-dash"],
+            "a trailing dash after the name still allows extraction"
         );
     }
 

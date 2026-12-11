@@ -32,6 +32,8 @@ struct QueryTermExtractor {
     el_type: ElementType,
     term: String,
     remainder: String,
+    /// Whether the term was read between quote characters (`#"a*b"`).
+    quoted: bool,
 }
 
 // Table of (long_prefix, short_prefix, element_type_tag) for non-special prefix types.
@@ -95,6 +97,7 @@ impl QueryTermExtractor {
                     el_type: element_type,
                     term: remaining[..end].to_string(),
                     remainder: remaining[end..].trim().to_string(),
+                    quoted: false,
                 };
             }
             Some(None) => {
@@ -102,6 +105,7 @@ impl QueryTermExtractor {
                     el_type: ElementType::Invalid,
                     term: String::new(),
                     remainder: String::new(),
+                    quoted: false,
                 };
             }
             None => {}
@@ -127,6 +131,7 @@ impl QueryTermExtractor {
                     el_type: element_type,
                     term,
                     remainder: remaining,
+                    quoted: sep_char != ' ',
                 }
             }
             None => {
@@ -138,12 +143,14 @@ impl QueryTermExtractor {
                         el_type: element_type,
                         term,
                         remainder: String::new(),
+                        quoted: false,
                     }
                 } else {
                     QueryTermExtractor {
                         el_type: ElementType::Invalid,
                         term: String::new(),
                         remainder: String::new(),
+                        quoted: false,
                     }
                 }
             }
@@ -339,6 +346,66 @@ pub enum PropertyTest {
         /// unquoted value; a quoted one is matched literally (`"***"`).
         wildcard: bool,
     },
+}
+
+/// One `lb:` / `#` filter: a label name, matched exactly or, when
+/// `wildcard` is set, with each `*` matching any run of characters
+/// (`#sub/*`, `#*`). Labels are stored lowercased, so `name` is too.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct LabelFilter {
+    /// The label name, lowercased, without the `#`.
+    pub name: String,
+    /// Whether `*` in `name` is a wildcard: true when the term was written
+    /// unquoted and holds a `*`. A quoted `*` is literal (`#"a*b"`).
+    pub wildcard: bool,
+}
+
+impl LabelFilter {
+    /// The filter that finds exactly the label `name`, a `*` in it
+    /// included.
+    pub fn exact(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into().to_lowercase(),
+            wildcard: false,
+        }
+    }
+
+    /// The filter for an unquoted term typed by a person, as in a form:
+    /// a `*` in it is a wildcard. A term with whitespace cannot be written
+    /// as an unquoted label, so it stays exact (`big project*`).
+    pub fn from_term(term: &str) -> Self {
+        let term = term.trim();
+        Self {
+            name: term.to_lowercase(),
+            wildcard: term.contains('*') && !term.contains(char::is_whitespace),
+        }
+    }
+
+    /// The filter for a term as the query parser read it.
+    fn parsed(term: &str, quoted: bool) -> Self {
+        if quoted {
+            Self::exact(term)
+        } else {
+            Self::from_term(term)
+        }
+    }
+}
+
+/// The query text that finds exactly the stored label `label`: `#label`,
+/// with the name in quotes when it holds whitespace, starts with a quote,
+/// or holds a `*` (which unquoted would be a wildcard).
+///
+/// ```
+/// use kimun_core::label_query_term;
+/// assert_eq!(label_query_term("sub/tag"), "#sub/tag");
+/// assert_eq!(label_query_term("a*b"), "#\"a*b\"");
+/// ```
+pub fn label_query_term(label: &str) -> String {
+    if value_needs_quotes(label) || label.contains('*') {
+        format!("#{}", wrap_in_quotes(label))
+    } else {
+        format!("#{label}")
+    }
 }
 
 /// One `prop:` / `%` filter: `key<op>value`, or a bare `key` (has the
@@ -642,7 +709,7 @@ pub struct SearchTerms {
     /// `pt:` / `/` values: matched against the full vault path.
     pub path: Vec<String>,
     /// `lb:` / `#` values: matched against labels. Lowercased and deduped.
-    pub labels: Vec<String>,
+    pub labels: Vec<LabelFilter>,
     /// `lk:` / `<` values: notes that link *to* the named target (backlinks).
     /// Deduped, order preserved.
     pub links: Vec<String>,
@@ -658,7 +725,7 @@ pub struct SearchTerms {
     /// Negated `pt:` / `/` values (`-pt:`, `-/`).
     pub excluded_path: Vec<String>,
     /// Negated `lb:` / `#` values (`-lb:`, `-#`). Lowercased and deduped.
-    pub excluded_labels: Vec<String>,
+    pub excluded_labels: Vec<LabelFilter>,
     /// Negated `lk:` / `<` values (`-lk:`, `-<`). Deduped, order preserved.
     pub excluded_links: Vec<String>,
     /// Negated `fwd:` / `>` values (`-fwd:`, `->`). Deduped, order preserved.
@@ -692,12 +759,12 @@ impl SearchTerms {
     /// over `MAX_QUERY_LEN` are truncated on a char boundary.
     ///
     /// ```
-    /// use kimun_core::SearchTerms;
+    /// use kimun_core::{LabelFilter, SearchTerms};
     ///
     /// let st = SearchTerms::from_query_string("meeting #urgent -#draft @work");
     /// assert_eq!(st.terms, vec!["meeting"]);
-    /// assert_eq!(st.labels, vec!["urgent"]);
-    /// assert_eq!(st.excluded_labels, vec!["draft"]);
+    /// assert_eq!(st.labels, vec![LabelFilter::exact("urgent")]);
+    /// assert_eq!(st.excluded_labels, vec![LabelFilter::exact("draft")]);
     /// assert_eq!(st.breadcrumb, vec!["work"]);
     /// ```
     pub fn from_query_string<S: AsRef<str>>(query: S) -> Self {
@@ -749,14 +816,12 @@ impl SearchTerms {
                 },
                 ElementType::Invalid => false,
                 ElementType::Path => push_nonempty(&mut path, qp.term),
-                ElementType::Label => push_nonempty(&mut labels, qp.term.to_lowercase()),
+                ElementType::Label => push_label(&mut labels, &qp.term, qp.quoted),
                 ElementType::ExcludedTerm => push_nonempty(&mut excluded_terms, qp.term),
                 ElementType::ExcludedIn => push_nonempty(&mut excluded_breadcrumb, qp.term),
                 ElementType::ExcludedAt => push_nonempty(&mut excluded_filename, qp.term),
                 ElementType::ExcludedPath => push_nonempty(&mut excluded_path, qp.term),
-                ElementType::ExcludedLabel => {
-                    push_nonempty(&mut excluded_labels, qp.term.to_lowercase())
-                }
+                ElementType::ExcludedLabel => push_label(&mut excluded_labels, &qp.term, qp.quoted),
                 ElementType::Links => push_nonempty(&mut links, qp.term),
                 ElementType::ExcludedLinks => push_nonempty(&mut excluded_links, qp.term),
                 ElementType::ForwardLinks => push_nonempty(&mut forward_links, qp.term),
@@ -833,13 +898,10 @@ impl SearchTerms {
     pub fn to_query_string(&self) -> String {
         let mut out: Vec<String> = Vec::new();
         out.extend(self.terms.iter().map(|v| bare_term_token("", v)));
-        let valued: [(&str, &Vec<String>); 6] = [
+        let valued: [(&str, &Vec<String>); 3] = [
             ("@", &self.breadcrumb),
             ("=", &self.filename),
             ("/", &self.path),
-            ("#", &self.labels),
-            ("<", &self.links),
-            (">", &self.forward_links),
         ];
         for (prefix, values) in valued {
             out.extend(
@@ -848,12 +910,34 @@ impl SearchTerms {
                     .map(|v| format!("{prefix}{}", quote_query_term(v))),
             );
         }
+        out.extend(self.labels.iter().map(label_token));
+        let valued: [(&str, &Vec<String>); 2] = [("<", &self.links), (">", &self.forward_links)];
+        for (prefix, values) in valued {
+            out.extend(
+                values
+                    .iter()
+                    .map(|v| format!("{prefix}{}", quote_query_term(v))),
+            );
+        }
         out.extend(self.excluded_terms.iter().map(|v| bare_term_token("-", v)));
-        let excluded: [(&str, &Vec<String>); 6] = [
+        let excluded: [(&str, &Vec<String>); 3] = [
             ("-@", &self.excluded_breadcrumb),
             ("-=", &self.excluded_filename),
             ("-/", &self.excluded_path),
-            ("-#", &self.excluded_labels),
+        ];
+        for (prefix, values) in excluded {
+            out.extend(
+                values
+                    .iter()
+                    .map(|v| format!("{prefix}{}", quote_query_term(v))),
+            );
+        }
+        out.extend(
+            self.excluded_labels
+                .iter()
+                .map(|f| format!("-{}", label_token(f))),
+        );
+        let excluded: [(&str, &Vec<String>); 2] = [
             ("-<", &self.excluded_links),
             ("->", &self.excluded_forward_links),
         ];
@@ -888,6 +972,16 @@ fn push_nonempty(into: &mut Vec<String>, value: String) -> bool {
     let keep = !value.is_empty();
     if keep {
         into.push(value);
+    }
+    keep
+}
+
+/// Pushes the label filter for `term` unless it is empty; whether it was
+/// pushed.
+fn push_label(into: &mut Vec<LabelFilter>, term: &str, quoted: bool) -> bool {
+    let keep = !term.is_empty();
+    if keep {
+        into.push(LabelFilter::parsed(term, quoted));
     }
     keep
 }
@@ -932,6 +1026,16 @@ fn bare_term_token(lead: &str, term: &str) -> String {
         term.to_string()
     };
     format!("{lead}{token}")
+}
+
+/// A label filter as a `#` token: a wildcard one bare (`#sub/*`), since a
+/// quoted `*` is literal; an exact one as [`label_query_term`] writes it.
+fn label_token(filter: &LabelFilter) -> String {
+    if filter.wildcard {
+        format!("#{}", filter.name)
+    } else {
+        label_query_term(&filter.name)
+    }
 }
 
 /// A property filter after its `%` / `-%`: `key`, or `key<op>value`. The key
@@ -1369,8 +1473,8 @@ mod lexer_tests {
         for term in terms
             .terms
             .iter()
-            .chain(terms.labels.iter())
-            .chain(terms.excluded_labels.iter())
+            .chain(terms.labels.iter().map(|l| &l.name))
+            .chain(terms.excluded_labels.iter().map(|l| &l.name))
             .chain(terms.links.iter())
             .chain(terms.path.iter())
         {
@@ -1386,7 +1490,76 @@ mod lexer_tests {
 mod tests {
     use super::expand_bare_note_prefixes;
     use super::SearchTerms;
+    use super::{label_query_term, LabelFilter};
     use super::{OrderBy, PropertyFilter, PropertyOp, PropertyTest};
+
+    #[test]
+    fn label_terms_carry_their_wildcard() {
+        let st = SearchTerms::from_query_string("#sub/* #Sub lb:a*b -#x/* #\"q*\"");
+        assert_eq!(
+            st.labels,
+            vec![
+                LabelFilter {
+                    name: "sub/*".into(),
+                    wildcard: true
+                },
+                LabelFilter::exact("sub"),
+                LabelFilter {
+                    name: "a*b".into(),
+                    wildcard: true
+                },
+                LabelFilter::exact("q*"),
+            ]
+        );
+        assert_eq!(
+            st.excluded_labels,
+            vec![LabelFilter {
+                name: "x/*".into(),
+                wildcard: true
+            }]
+        );
+    }
+
+    #[test]
+    fn a_hyphen_inside_a_label_term_is_part_of_the_name() {
+        let st = SearchTerms::from_query_string("#foo-bar -#baz-qux");
+        assert_eq!(st.labels, vec![LabelFilter::exact("foo-bar")]);
+        assert_eq!(st.excluded_labels, vec![LabelFilter::exact("baz-qux")]);
+    }
+
+    #[test]
+    fn label_wildcards_and_literals_survive_a_round_trip() {
+        for q in ["#sub/*", "#\"a*b\"", "-#*", "#\"big project\"", "#café"] {
+            let st = SearchTerms::from_query_string(q);
+            assert_eq!(
+                SearchTerms::from_query_string(st.to_query_string()),
+                st,
+                "{q}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_form_label_with_whitespace_stays_exact() {
+        assert_eq!(
+            LabelFilter::from_term(" big project* "),
+            LabelFilter::exact("big project*")
+        );
+        let st = SearchTerms {
+            labels: vec![LabelFilter::from_term("big project*")],
+            ..SearchTerms::default()
+        };
+        assert_eq!(SearchTerms::from_query_string(st.to_query_string()), st);
+    }
+
+    #[test]
+    fn label_query_term_finds_only_that_label() {
+        assert_eq!(label_query_term("sub/tag"), "#sub/tag");
+        assert_eq!(label_query_term("a*b"), "#\"a*b\"");
+        assert_eq!(label_query_term("big project"), "#\"big project\"");
+        let st = SearchTerms::from_query_string(label_query_term("a*b"));
+        assert_eq!(st.labels, vec![LabelFilter::exact("a*b")]);
+    }
 
     fn pf(key: &str, op: PropertyOp, value: &str) -> PropertyFilter {
         PropertyFilter {
@@ -1979,35 +2152,35 @@ mod tests {
     #[test]
     fn search_label_short() {
         let s = SearchTerms::from_query_string("#important");
-        assert_eq!(s.labels, vec!["important".to_string()]);
+        assert_eq!(s.labels, vec![LabelFilter::exact("important")]);
         assert!(s.terms.is_empty());
     }
 
     #[test]
     fn search_label_long() {
         let s = SearchTerms::from_query_string("lb:important");
-        assert_eq!(s.labels, vec!["important".to_string()]);
+        assert_eq!(s.labels, vec![LabelFilter::exact("important")]);
     }
 
     #[test]
     fn search_label_case_normalized() {
         let s = SearchTerms::from_query_string("#Important");
-        assert_eq!(s.labels, vec!["important".to_string()]);
+        assert_eq!(s.labels, vec![LabelFilter::exact("important")]);
     }
 
     #[test]
     fn search_label_excluded_short() {
         // Canonical excluded forms are `-#draft` and `-lb:draft`.
         let s2 = SearchTerms::from_query_string("-#draft");
-        assert_eq!(s2.excluded_labels, vec!["draft".to_string()]);
+        assert_eq!(s2.excluded_labels, vec![LabelFilter::exact("draft")]);
         let s3 = SearchTerms::from_query_string("-lb:draft");
-        assert_eq!(s3.excluded_labels, vec!["draft".to_string()]);
+        assert_eq!(s3.excluded_labels, vec![LabelFilter::exact("draft")]);
     }
 
     #[test]
     fn search_multiple_labels() {
         let s = SearchTerms::from_query_string("#a #b lb:c");
-        let mut labels = s.labels.clone();
+        let mut labels: Vec<&str> = s.labels.iter().map(|l| l.name.as_str()).collect();
         labels.sort();
         assert_eq!(labels, vec!["a", "b", "c"]);
     }
@@ -2015,7 +2188,7 @@ mod tests {
     #[test]
     fn search_label_mixed_with_term() {
         let s = SearchTerms::from_query_string("meeting #important");
-        assert_eq!(s.labels, vec!["important".to_string()]);
+        assert_eq!(s.labels, vec![LabelFilter::exact("important")]);
         assert_eq!(s.terms, vec!["meeting".to_string()]);
     }
 
@@ -2029,7 +2202,10 @@ mod tests {
     #[test]
     fn search_labels_are_deduped() {
         let s = SearchTerms::from_query_string("#foo #foo lb:foo #bar");
-        assert_eq!(s.labels, vec!["foo".to_string(), "bar".to_string()]);
+        assert_eq!(
+            s.labels,
+            vec![LabelFilter::exact("foo"), LabelFilter::exact("bar")]
+        );
     }
 
     #[test]
@@ -2037,7 +2213,7 @@ mod tests {
         let s = SearchTerms::from_query_string("-#draft -lb:draft -#old");
         assert_eq!(
             s.excluded_labels,
-            vec!["draft".to_string(), "old".to_string()]
+            vec![LabelFilter::exact("draft"), LabelFilter::exact("old")]
         );
     }
 
@@ -2068,7 +2244,7 @@ mod tests {
         );
         assert_eq!(
             SearchTerms::from_query_string("-#foo").excluded_labels,
-            vec!["foo"]
+            vec![LabelFilter::exact("foo")]
         );
     }
 
@@ -2086,7 +2262,10 @@ mod tests {
             vec!["foo"]
         );
         assert_eq!(SearchTerms::from_query_string("/foo").path, vec!["foo"]);
-        assert_eq!(SearchTerms::from_query_string("#foo").labels, vec!["foo"]);
+        assert_eq!(
+            SearchTerms::from_query_string("#foo").labels,
+            vec![LabelFilter::exact("foo")]
+        );
     }
 
     #[test]
@@ -2402,7 +2581,7 @@ mod tests {
     fn unterminated_quote_runs_to_the_end_and_is_kept() {
         let st = SearchTerms::from_query_string("a #t \"open quote #x");
         assert_eq!(st.terms, vec!["a"]);
-        assert_eq!(st.labels, vec!["t"]);
+        assert_eq!(st.labels, vec![LabelFilter::exact("t")]);
         assert_eq!(st.unparsed, vec!["\"open quote #x"]);
         assert_eq!(st.to_query_string(), "a #t \"open quote #x");
         assert_round_trips("a #t \"open quote #x");
