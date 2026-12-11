@@ -7,8 +7,8 @@ mod markdown_style;
 pub mod nvim_decode;
 pub mod nvim_host;
 pub mod nvim_rpc;
+use crate::clipboard::with_app_clipboard;
 use crate::keys::crossterm_input::pointer_input;
-use crate::logic::clipboard::Clipboard;
 use crate::logic::editor::revisions::Revisions;
 #[cfg(test)]
 use crate::logic::editor::rope_buffer::CursorMove;
@@ -154,18 +154,6 @@ fn build_editor_host_snapshot(
     })
 }
 
-/// The app's clipboard, or a fake one under test.
-fn default_clipboard() -> Box<dyn Clipboard + Send> {
-    #[cfg(test)]
-    {
-        Box::new(crate::logic::clipboard::FakeClipboard::default())
-    }
-    #[cfg(not(test))]
-    {
-        Box::new(crate::logic::clipboard::ArboardClipboard)
-    }
-}
-
 /// Snapshot of the textarea backend used to classify a key event as a
 /// text edit (text differs) vs. a pure cursor move (text same, cursor
 /// moved) vs. a no-op (both same).
@@ -185,10 +173,6 @@ pub struct TextEditorComponent {
     /// The nvim arm's queued asks (a right-click wants the note's context
     /// menu); drained by `take_requests` together with the editor's.
     nvim_requests: Vec<EditorRequest>,
-    /// The clipboard lent to each editor call that can copy or paste
-    /// (ADR 0080): arboard in the app, a `FakeClipboard` in tests, so no
-    /// test reaches the OS clipboard.
-    clipboard: Box<dyn Clipboard + Send>,
     /// What the painter remembers between frames (cursor anchor and shape).
     painter: PainterState,
     /// Host-side state and policy for the Nvim backend (pending-Z intercept,
@@ -227,7 +211,6 @@ impl TextEditorComponent {
             key_bindings,
             nvim_session: EditorSession::new(),
             nvim_requests: Vec::new(),
-            clipboard: default_clipboard(),
             painter: PainterState::default(),
             nvim_host: NvimHost::new(),
             find_paint: find_bar::FindBarPaint::default(),
@@ -690,7 +673,9 @@ impl TextEditorComponent {
     #[cfg(test)]
     fn copy_selection_to_clipboard(&mut self, tx: &AppTx) {
         match &mut self.backend {
-            BackendState::Textarea(ed) => ed.copy_selection_to_clipboard(tx, &mut *self.clipboard),
+            BackendState::Textarea(ed) => {
+                with_app_clipboard(|clip| ed.copy_selection_to_clipboard(tx, clip))
+            }
             // Nvim has no vim-Visual or textarea selection to read from here.
             BackendState::Nvim(_) => {
                 tx.send(AppMessage::FlashMessage("nothing to copy".into()))
@@ -764,7 +749,7 @@ impl TextEditorComponent {
     /// Ctrl+V, and "no image on the clipboard" is the ordinary case, not a
     /// failure to report.
     pub fn take_clipboard_image(&mut self) -> Option<ClipboardImage> {
-        self.clipboard.read_image()
+        with_app_clipboard(|clip| clip.read_image())
     }
 
     /// Prepare the buffer for content arriving from *outside* the editor's own
@@ -1172,7 +1157,7 @@ impl TextEditorComponent {
         let Some(ed) = self.backend.as_editor_mut() else {
             unreachable!("handle_textarea_key called with non-Textarea backend")
         };
-        event_state(ed.handle_direct_key(key, tx, &mut *self.clipboard).0)
+        event_state(with_app_clipboard(|clip| ed.handle_direct_key(key, tx, clip)).0)
     }
 
     /// Act on what the autocomplete popup did with a key or a click — one
@@ -1396,7 +1381,7 @@ impl Component for TextEditorComponent {
                 // A key with no `KeyInput` (e.g. `Null`, media keys) is one vim
                 // can't use: it takes the direct path's "unmapped" branch.
                 let (handled, path) = match input {
-                    Some(i) => ed.handle_key(i, tx, &mut *self.clipboard),
+                    Some(i) => with_app_clipboard(|clip| ed.handle_key(i, tx, clip)),
                     None => ed.ignore_unmapped_key(),
                 };
                 // Vim's `/`, `?`, `n`, `N` act in this same call.
@@ -1463,7 +1448,8 @@ impl Component for TextEditorComponent {
                     let pointer = pointer_input(mouse, (self.rect.x, self.rect.y));
                     match self.backend.as_editor_mut() {
                         Some(ed) => {
-                            let handled = ed.handle_pointer(&pointer, tx, &mut *self.clipboard);
+                            let handled =
+                                with_app_clipboard(|clip| ed.handle_pointer(&pointer, tx, clip));
                             // A wheel scroll that moved the view closes the
                             // popup, before the diff below.
                             self.drain_host_requests(tx);
@@ -1773,6 +1759,7 @@ fn follow_without_editor(target: &FollowTarget) -> Option<FootnoteFollow> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::clipboard::test_clipboard;
     use crate::keys::KeyBindings;
     use crate::logic::clipboard::FakeClipboard;
     use crate::logic::editor::snapshot::EditorMode;
@@ -5396,10 +5383,7 @@ cccccccc"
             let mut failing = make_vim_editor();
             failing.set_text("hello world".to_string());
             press(&mut failing, "ve");
-            failing.clipboard = Box::new(FakeClipboard {
-                text: Some(Err(Some("no clipboard".into()))),
-                ..FakeClipboard::default()
-            });
+            test_clipboard(|fake| fake.text = Some(Err(Some("no clipboard".into()))));
             send(&mut failing, &tx, KeyCode::Char('v'), KeyModifiers::CONTROL);
             assert_eq!(
                 failing.get_text(),
@@ -5407,7 +5391,7 @@ cccccccc"
                 "a failed read destroys nothing"
             );
         }
-        editor.clipboard = Box::new(FakeClipboard::with_text("pasted"));
+        test_clipboard(|fake| fake.text = Some(Ok("pasted".into())));
         send(&mut editor, &tx, KeyCode::Char('v'), KeyModifiers::CONTROL);
         assert_eq!(
             editor.get_text(),
@@ -5434,7 +5418,7 @@ cccccccc"
         press(&mut editor, "ve");
         assert_eq!(vim_mode(&editor), EditorMode::Visual);
         assert!(!editor.autocomplete.as_ref().unwrap().is_open());
-        editor.clipboard = Box::new(FakeClipboard::with_text("#pro"));
+        test_clipboard(|fake| fake.text = Some(Ok("#pro".into())));
         send(&mut editor, &tx, KeyCode::Char('v'), KeyModifiers::CONTROL);
         assert_eq!(editor.get_text(), "#pro world");
         draw_until_popup_open(&mut editor, &mut t).await;
@@ -5455,7 +5439,7 @@ cccccccc"
         t.draw(|f| editor.render(f, f.area(), &Theme::default(), true))
             .unwrap();
         assert!(!editor.autocomplete.as_ref().unwrap().is_open());
-        editor.clipboard = Box::new(FakeClipboard::with_text("#pro"));
+        test_clipboard(|fake| fake.text = Some(Ok("#pro".into())));
         send(&mut editor, &tx, KeyCode::Char('v'), KeyModifiers::CONTROL);
         assert_eq!(editor.get_text(), "#pro");
         draw_until_popup_open(&mut editor, &mut t).await;

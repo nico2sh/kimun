@@ -12,10 +12,19 @@ if [ -n "$leaks" ]; then
   echo "$leaks"
   fail=1
 fi
-back=$(grep -rn --include='*.rs' -E 'crate::(components|app::|app_screen)' tui/src/logic \
+# Nor a clipboard stack (ADR 0080): the logic has the `Clipboard` trait, and
+# each app lends its own adapter. The TUI's arboard one is `tui/src/clipboard.rs`.
+clip=$(grep -rn --include='*.rs' -E '\barboard\b' tui/src/logic \
+          | grep -vE '^[^:]+:[0-9]+: *//' || true)
+if [ -n "$clip" ]; then
+  echo "::error::tui/src/logic must not name arboard (ADR 0080):"
+  echo "$clip"
+  fail=1
+fi
+back=$(grep -rn --include='*.rs' -E 'crate::(components|app::|app_screen|clipboard)' tui/src/logic \
           | grep -vE '^[^:]+:[0-9]+: *//' || true)
 if [ -n "$back" ]; then
-  echo "::error::tui/src/logic must not depend on the TUI layers (components, app, app_screen):"
+  echo "::error::tui/src/logic must not depend on the TUI layers (components, app, app_screen, clipboard):"
   echo "$back"
   fail=1
 fi
@@ -26,7 +35,7 @@ brace=$(find tui/src/logic -name '*.rs' -print0 | xargs -0 perl -0777 -ne '
   s{^\s*//.*$}{}mg;
   while (/use\s+crate::\{(.*?)\};/sg) {
     my $b = $1;
-    print "$ARGV: use crate::{...} names a TUI layer\n" if $b =~ /(?:^|,)\s*(?:components|app|app_screen)\b/;
+    print "$ARGV: use crate::{...} names a TUI layer\n" if $b =~ /(?:^|,)\s*(?:components|app|app_screen|clipboard)\b/;
   }' || true)
 if [ -n "$brace" ]; then
   echo "::error::tui/src/logic must not depend on the TUI layers (brace import):"

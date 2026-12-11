@@ -2074,7 +2074,7 @@ impl EditorScreen {
                     .ok();
             }
             LeaderRoute::Yank { text, label } => {
-                crate::logic::clipboard::with_app_clipboard(|clip| clip.yank(text, label, tx))
+                crate::clipboard::with_app_clipboard(|clip| clip.yank(text, label, tx))
             }
             // +text — markdown formatting, the only route to it. Gated on the
             // editor having focus for the same reason the shortcut tier gates

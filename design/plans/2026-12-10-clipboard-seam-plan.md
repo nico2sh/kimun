@@ -326,3 +326,13 @@ Files:
 The user's hand check found that the link of a pasted image showed "image not found" in the GUI until the note was opened again. Cause: each editor lists the vault's attachments once for its note (`prepare_images` in `gui/src/editor_view/images.rs`), and the pasted file was saved after that listing, so the new link did not resolve. After a successful save, `Workspace::paste_image` now calls `relist_inline_images`, the route that file operations already use when they add, rename or delete an entry. The test `a_pasted_image_draws_without_a_reopen` failed with the user's message before the fix.
 
 The terminal app draws no images, so its image paste does not have this bug.
+
+## Amendment, 2026-12-11: the arboard adapter leaves the logic
+
+Reviewer findings 5 and 6, approved by the user.
+
+- `ArboardClipboard`, the shared `arboard` handle and its reconnect rule (now `with_arboard`), `with_app_clipboard` and the per-thread test fake moved from `tui/src/logic/clipboard.rs` to `tui/src/clipboard.rs`. `ArboardClipboard` is private there.
+- The TUI editor component no longer keeps its own clipboard field. It borrows through `with_app_clipboard` for each editor call, so the TUI has one test fake. The test `an_address_copied_in_the_editor_is_the_suggestion` (clip dialog) copies in the editor and sees the address offered by the clip dialog. It fails when the editor uses a separate fake.
+- `FakeClipboard` now holds what was last written, like a real clipboard. The test `the_fake_holds_what_was_written` pins it.
+- `.github/scripts/check-logic-layer.sh` fails when code under `tui/src/logic/` names `arboard` or reaches `crate::clipboard`. Comment lines are skipped, so the note in `vim.rs` stays. Each of three temporary violations made the script fail.
+- ADR 0080 has a dated amendment on where the adapter lives.

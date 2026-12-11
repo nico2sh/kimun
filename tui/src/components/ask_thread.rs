@@ -985,7 +985,7 @@ impl ThreadPanel {
         let Some(turn) = self.session.thread().selected() else {
             return;
         };
-        crate::logic::clipboard::with_app_clipboard(|clip| {
+        crate::clipboard::with_app_clipboard(|clip| {
             clip.yank(save::copy_text(turn), "answer copied", tx)
         });
     }

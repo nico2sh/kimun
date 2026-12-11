@@ -598,7 +598,7 @@ impl SourcesPanel {
         let Some(source) = self.selected_source() else {
             return;
         };
-        crate::logic::clipboard::with_app_clipboard(|clip| {
+        crate::clipboard::with_app_clipboard(|clip| {
             clip.yank(source.path.to_string(), "path copied", tx)
         });
     }

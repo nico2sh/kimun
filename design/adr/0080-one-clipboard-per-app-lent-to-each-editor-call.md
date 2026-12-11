@@ -37,3 +37,9 @@ The logic reads the clipboard in the middle of a key or a press, for example on 
 - No test can reach the real OS clipboard, because tests never build a real adapter. The fake replaces `capture_clipboard_writes` and `set_test_clipboard_text`.
 - The GPUI image read was never run on Linux or Windows before this decision. The manual test by hand must cover a pasted image on each platform.
 - The Linux primary selection (middle-click) stays out of both apps.
+
+## Amendment, 2026-12-11: where the terminal app's adapter lives
+
+The first build kept the arboard adapter in `tui/src/logic/clipboard.rs`, which broke decision 1. It now lives in `tui/src/clipboard.rs`, outside the logic. The logic keeps the `Clipboard` trait, its helpers and the test fake. `.github/scripts/check-logic-layer.sh` fails when code under `tui/src/logic/` names `arboard` or reaches `crate::clipboard`.
+
+In the terminal app, every copy and paste borrows the clipboard through one function, `with_app_clipboard`, the editor component included. Under test that function lends one fake per thread, so a test can follow a copy in one part of the app into a read in another.

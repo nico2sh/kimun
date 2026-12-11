@@ -71,7 +71,7 @@ impl ClipDialog {
         let folder = base.absolute();
         let mut prompt = ClipPrompt::new(folder.clone());
         prompt.set_clipboard(
-            crate::logic::clipboard::with_app_clipboard(|clip| clip.peek_text()).as_deref(),
+            crate::clipboard::with_app_clipboard(|clip| clip.peek_text()).as_deref(),
         );
         spawn_declaration_check(&vault, tx);
         super::new_entry_dialog::spawn_directory_load(&vault, tx);
@@ -443,8 +443,8 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
+    use crate::clipboard::test_clipboard;
     use crate::components::Component;
-    use crate::logic::clipboard::test_clipboard;
     use crate::logic::message::{AppMessage, AppTx};
     use crate::settings::themes::Theme;
 
@@ -485,6 +485,34 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    /// The editor and the clip dialog share the app's one clipboard: an
+    /// address copied in the editor is the dialog's suggestion.
+    #[tokio::test]
+    async fn an_address_copied_in_the_editor_is_the_suggestion() {
+        use crate::components::events::InputEvent;
+        use crate::components::text_editor::TextEditorComponent;
+        let (tx, _editor_rx) = mpsc::unbounded_channel();
+        let mut editor = TextEditorComponent::new(
+            crate::keys::KeyBindings::empty(),
+            &crate::settings::AppSettings::default(),
+        );
+        editor.set_text(ADDRESS.to_string());
+        for (code, mods) in [
+            (KeyCode::End, KeyModifiers::SHIFT),
+            (KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ] {
+            editor.handle_input(&InputEvent::Key(KeyEvent::new(code, mods)), &tx);
+        }
+        assert_eq!(test_clipboard(|fake| fake.writes.clone()), vec![ADDRESS]);
+        let vault = crate::test_support::temp_vault("clip-dialog").await;
+        let (mut d, _tx, _rx) = open(vault).await;
+        let text = screen(&mut d);
+        assert!(
+            text.contains(&format!("Paste from clipboard: {ADDRESS} (Tab)")),
+            "{text}"
+        );
     }
 
     #[tokio::test]
