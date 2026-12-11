@@ -1100,6 +1100,25 @@ pub fn same_place(a: &Path, b: &Path) -> bool {
     resolve(a) == resolve(b)
 }
 
+/// `path` without the Windows verbatim prefix that [`SystemPath::canonical`]
+/// gives there: `\\?\C:\x` becomes `C:\x` and `\\?\UNC\host\share` becomes
+/// `\\host\share`. Any other path comes back as given. For a path that a
+/// person reads, or that a script compares as text (the install marker's
+/// folder). Works on the text, so it behaves the same on every host.
+pub fn plain_path(path: &Path) -> PathBuf {
+    let Some(text) = path.to_str() else {
+        return path.to_path_buf();
+    };
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    match text.strip_prefix(r"\\?\") {
+        // Only a drive path: `\\?\GLOBALROOT\…` and the like have no plain form.
+        Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
+        _ => path.to_path_buf(),
+    }
+}
+
 /// Marks a file executable.
 ///
 /// A unix permission bit and nothing at all on Windows, where executability

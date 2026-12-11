@@ -233,15 +233,36 @@ pub(crate) fn terminal_source_with(
         return bundle_source(desktop_exe, config_dir, home.as_path());
     }
     let exe = SystemPath::canonical(desktop_exe).map_err(|e| e.to_string())?;
-    let install_dir = exe
+    let resolved_dir = exe
         .parent()
-        .ok_or_else(|| format!("{} has no folder", exe.as_path().display()))?
-        .into_path_buf();
+        .ok_or_else(|| format!("{} has no folder", exe.as_path().display()))?;
+    let home = system::home().ok();
+    let install_dir = written_install_dir(
+        resolved_dir.as_path(),
+        config_dir,
+        home.as_ref().map(SystemPath::as_path),
+    );
     let bytes = super::download_package(source, desktop_version)
         .map_err(|e| e.to_string())?
         .terminal
         .ok_or("this release has no terminal app in the desktop package")?;
     Ok(TerminalSource::Bytes { bytes, install_dir })
+}
+
+/// The form of the desktop app's folder `dir` (links resolved) that the
+/// install goes to and the marker names. `install.sh` and `install.ps1`
+/// compare the marker's folder with their own as text, so the folder is
+/// named as they write it: the marker's folder or `~/.local/bin` under
+/// `home`, when either is the same place as `dir`. Otherwise `dir` without
+/// the Windows verbatim prefix (`\\?\`), which no script writes and no
+/// person expects to read.
+fn written_install_dir(dir: &Path, config_dir: &Path, home: Option<&Path>) -> PathBuf {
+    read_marker(config_dir)
+        .and_then(|m| m.install_dir)
+        .into_iter()
+        .chain(home.map(super::platform::user_bin_dir))
+        .find(|written| written.is_absolute() && system::same_place(written, dir))
+        .unwrap_or_else(|| system::plain_path(dir))
 }
 
 /// The macOS source: `kimun` next to the resolved desktop binary in the
@@ -575,8 +596,61 @@ mod tests {
             got,
             TerminalSource::Bytes {
                 bytes: b"tui-2".to_vec(),
-                install_dir: SystemPath::canonical(&bin).unwrap().into_path_buf(),
+                install_dir: system::plain_path(SystemPath::canonical(&bin).unwrap().as_path()),
             }
+        );
+    }
+
+    /// The marker names the folder in the form the install scripts write,
+    /// which they compare as text: through the link to home, not resolved.
+    #[cfg(unix)]
+    #[test]
+    fn the_marker_folder_is_local_bin_as_written_when_home_is_a_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        let bin = real.join(".local").join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let home = tmp.path().join("home");
+        std::os::unix::fs::symlink(&real, &home).unwrap();
+        let config = tmp.path().join("config");
+        fs::create_dir_all(&config).unwrap();
+        let resolved = SystemPath::canonical(&bin).unwrap().into_path_buf();
+        assert_eq!(
+            written_install_dir(&resolved, &config, Some(&home)),
+            home.join(".local").join("bin")
+        );
+    }
+
+    /// A folder the marker already names keeps the marker's spelling.
+    #[cfg(unix)]
+    #[test]
+    fn the_marker_folder_keeps_the_spelling_of_the_old_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        fs::create_dir_all(&real).unwrap();
+        let link = tmp.path().join("apps");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let config = tmp.path().join("config");
+        fs::create_dir_all(&config).unwrap();
+        crate::update::channel::write_desktop_marker(&config, &link, "1.0.0").unwrap();
+        let resolved = SystemPath::canonical(&real).unwrap().into_path_buf();
+        assert_eq!(
+            written_install_dir(&resolved, &config, Some(&tmp.path().join("nohome"))),
+            link
+        );
+    }
+
+    /// Elsewhere the folder is the resolved one, without a verbatim prefix.
+    #[test]
+    fn the_marker_folder_has_no_verbatim_prefix() {
+        let config = tempfile::tempdir().unwrap();
+        assert_eq!(
+            written_install_dir(
+                Path::new(r"\\?\C:\Users\me\AppData\Local\Programs\kimun"),
+                config.path(),
+                None
+            ),
+            PathBuf::from(r"C:\Users\me\AppData\Local\Programs\kimun")
         );
     }
 }
