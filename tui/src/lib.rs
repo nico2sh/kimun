@@ -15,6 +15,7 @@ pub mod logic;
 // their own subtree (enforced in .github/workflows/check.yml).
 pub mod agent;
 pub mod clip;
+pub(crate) mod clipboard;
 pub mod ropetext;
 pub mod settings;
 pub mod update;

@@ -9,7 +9,9 @@ use gpui_kit::{
 };
 use kimun_core::nfs::VaultPath;
 
-use super::facet::{EMPTY_ID, FacetView, MemberInit, SHOW_MORE_ID, chunk_id, gap_down_id, open_id};
+use super::facet::{
+    EMPTY_ID, FacetEvent, FacetView, MemberInit, SHOW_MORE_ID, chunk_id, gap_down_id, open_id,
+};
 use super::facet_tests::{cell, chunk, focus_view, has_focus, open_with, settle, tab_to, tag};
 use crate::editor_font::EditorFontSetting;
 use crate::editor_view::measure_probe;
@@ -266,10 +268,18 @@ fn ctrl_c_copies_the_selection_of_a_far_pinned_piece(cx: &mut TestAppContext) {
     cx.run_until_parked();
     let max = max_offset(&view, cx);
     scroll_to(&view, max, cx);
+    let copied = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+    let sink = copied.clone();
+    let _sub = cx.update(|_, cx| {
+        cx.subscribe(&view, move |_, event: &FacetEvent, _| {
+            if let FacetEvent::Copy { text } = event {
+                sink.borrow_mut().push(text.clone());
+            }
+        })
+    });
     cx.simulate_keystrokes("ctrl-c");
-    let clip = cx.update(|_, cx| cx.read_from_clipboard().and_then(|c| c.text()));
     let want: String = member_text(0).chars().skip(3).take(7).collect();
-    assert_eq!(clip, Some(want), "the far piece copies");
+    assert_eq!(*copied.borrow(), vec![want], "the far piece copies");
 }
 
 #[gpui_kit::test]

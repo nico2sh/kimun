@@ -70,7 +70,9 @@ impl ClipDialog {
     pub fn new(base: VaultPath, vault: Arc<NoteVault>, tx: &AppTx) -> Self {
         let folder = base.absolute();
         let mut prompt = ClipPrompt::new(folder.clone());
-        prompt.set_clipboard(crate::logic::clipboard::read_text_quiet().as_deref());
+        prompt.set_clipboard(
+            crate::clipboard::with_app_clipboard(|clip| clip.peek_text()).as_deref(),
+        );
         spawn_declaration_check(&vault, tx);
         super::new_entry_dialog::spawn_directory_load(&vault, tx);
         let mut dialog = Self {
@@ -441,10 +443,20 @@ mod tests {
     use tokio::sync::mpsc;
 
     use super::*;
+    use crate::clipboard::test_clipboard;
     use crate::components::Component;
-    use crate::logic::clipboard::{set_test_clipboard_text, test_clipboard_reads};
     use crate::logic::message::{AppMessage, AppTx};
     use crate::settings::themes::Theme;
+
+    /// Set what this thread's test clipboard holds: a text, or a read
+    /// that fails with a reason.
+    fn hold(text: Result<String, String>) {
+        test_clipboard(|fake| fake.text = Some(text.map_err(Some)));
+    }
+
+    fn clipboard_reads() -> usize {
+        test_clipboard(|fake| fake.reads)
+    }
 
     const ADDRESS: &str = "https://example.com/a";
 
@@ -475,9 +487,37 @@ mod tests {
             .join("\n")
     }
 
+    /// The editor and the clip dialog share the app's one clipboard: an
+    /// address copied in the editor is the dialog's suggestion.
+    #[tokio::test]
+    async fn an_address_copied_in_the_editor_is_the_suggestion() {
+        use crate::components::events::InputEvent;
+        use crate::components::text_editor::TextEditorComponent;
+        let (tx, _editor_rx) = mpsc::unbounded_channel();
+        let mut editor = TextEditorComponent::new(
+            crate::keys::KeyBindings::empty(),
+            &crate::settings::AppSettings::default(),
+        );
+        editor.set_text(ADDRESS.to_string());
+        for (code, mods) in [
+            (KeyCode::End, KeyModifiers::SHIFT),
+            (KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ] {
+            editor.handle_input(&InputEvent::Key(KeyEvent::new(code, mods)), &tx);
+        }
+        assert_eq!(test_clipboard(|fake| fake.writes.clone()), vec![ADDRESS]);
+        let vault = crate::test_support::temp_vault("clip-dialog").await;
+        let (mut d, _tx, _rx) = open(vault).await;
+        let text = screen(&mut d);
+        assert!(
+            text.contains(&format!("Paste from clipboard: {ADDRESS} (Tab)")),
+            "{text}"
+        );
+    }
+
     #[tokio::test]
     async fn the_suggestion_shows_and_tab_fills_the_field() {
-        let _clip = set_test_clipboard_text(Ok(ADDRESS.to_string()));
+        hold(Ok(ADDRESS.to_string()));
         let vault = crate::test_support::temp_vault("clip-dialog").await;
         let (mut d, tx, _rx) = open(vault).await;
         assert!(d.field().is_empty());
@@ -498,7 +538,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_suggestion_renders_below_the_field_and_the_caption_is_shared() {
-        let _clip = set_test_clipboard_text(Ok(ADDRESS.to_string()));
+        hold(Ok(ADDRESS.to_string()));
         let vault = crate::test_support::temp_vault("clip-dialog").await;
         let (mut d, tx, _rx) = open(vault).await;
         let text = screen(&mut d);
@@ -523,7 +563,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_click_on_the_suggestion_fills_the_field() {
-        let _clip = set_test_clipboard_text(Ok(ADDRESS.to_string()));
+        hold(Ok(ADDRESS.to_string()));
         let vault = crate::test_support::temp_vault("clip-dialog").await;
         let (mut d, tx, _rx) = open(vault).await;
         let theme = Theme::gruvbox_dark();
@@ -543,7 +583,7 @@ mod tests {
     #[tokio::test]
     async fn a_long_address_is_cut_to_the_line() {
         let long = format!("https://example.com/{}", "a".repeat(300));
-        let _clip = set_test_clipboard_text(Ok(long));
+        hold(Ok(long));
         let vault = crate::test_support::temp_vault("clip-dialog").await;
         let (mut d, _tx, _rx) = open(vault).await;
         let text = screen(&mut d);
@@ -553,7 +593,7 @@ mod tests {
 
     #[tokio::test]
     async fn enter_on_an_empty_field_does_nothing() {
-        let _clip = set_test_clipboard_text(Err("no clipboard".into()));
+        hold(Err("no clipboard".into()));
         let vault = crate::test_support::temp_vault("clip-dialog").await;
         let (mut d, tx, mut rx) = open(vault).await;
         press(&mut d, KeyCode::Enter, &tx);
@@ -579,7 +619,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_bad_address_stays_in_the_dialog_with_its_reason_and_the_text() {
-        let _clip = set_test_clipboard_text(Err("none".into()));
+        hold(Err("none".into()));
         let vault = crate::test_support::temp_vault("clip-dialog").await;
         let (mut d, tx, mut rx) = open(vault).await;
         d.on_declaration(Ok(false));
@@ -607,7 +647,7 @@ mod tests {
 
     #[tokio::test]
     async fn enter_before_the_declaration_is_known_does_nothing() {
-        let _clip = set_test_clipboard_text(Err("none".into()));
+        hold(Err("none".into()));
         let vault = crate::test_support::temp_vault("clip-dialog").await;
         let (mut d, tx, mut rx) = open(vault).await;
         type_text(&mut d, ADDRESS, &tx).await;
@@ -626,7 +666,7 @@ mod tests {
 
     #[tokio::test]
     async fn in_a_wiki_vault_enter_after_the_declaration_asks_for_a_source() {
-        let _clip = set_test_clipboard_text(Err("none".into()));
+        hold(Err("none".into()));
         let vault = crate::test_support::temp_vault("clip-dialog").await;
         let (mut d, tx, _rx) = open(vault).await;
         type_text(&mut d, ADDRESS, &tx).await;
@@ -638,7 +678,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_vault_without_a_declaration_shows_no_toggle_and_no_wiki() {
-        let _clip = set_test_clipboard_text(Ok(ADDRESS.to_string()));
+        hold(Ok(ADDRESS.to_string()));
         let vault = crate::test_support::temp_vault("clip-dialog").await;
         let (mut d, tx, mut rx) = open(vault).await;
         // The declaration check reports back through the overlay data.
@@ -665,7 +705,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_wiki_vault_offers_the_toggle() {
-        let _clip = set_test_clipboard_text(Err("none".into()));
+        hold(Err("none".into()));
         let vault = crate::test_support::temp_vault("clip-dialog").await;
         let (mut d, tx, _rx) = open(vault).await;
         d.on_declaration(Ok(true));
@@ -684,20 +724,20 @@ mod tests {
 
     #[tokio::test]
     async fn the_clipboard_is_read_once_at_open() {
-        let _clip = set_test_clipboard_text(Ok(ADDRESS.to_string()));
-        let before = test_clipboard_reads();
+        hold(Ok(ADDRESS.to_string()));
+        let before = clipboard_reads();
         let vault = crate::test_support::temp_vault("clip-dialog").await;
         let (mut d, tx, _rx) = open(vault).await;
         press(&mut d, KeyCode::Char('x'), &tx);
         screen(&mut d);
         d.on_declaration(Ok(true));
         screen(&mut d);
-        assert_eq!(test_clipboard_reads() - before, 1);
+        assert_eq!(clipboard_reads() - before, 1);
     }
 
     #[tokio::test]
     async fn enter_closes_flashes_the_host_and_clips_in_the_background() {
-        let _clip = set_test_clipboard_text(Err("none".into()));
+        hold(Err("none".into()));
         let vault = crate::test_support::temp_vault("clip-dialog").await;
         let (mut d, tx, mut rx) = open(vault).await;
         // A host name passes the address check and the resolver refuses it
@@ -749,7 +789,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_broken_wiki_declaration_shows_its_message_and_still_clips_a_plain_note() {
-        let _clip = set_test_clipboard_text(Err("none".into()));
+        hold(Err("none".into()));
         let vault = broken_wiki_vault().await;
         let (mut d, tx, mut rx) = open(vault).await;
         let read = loop {

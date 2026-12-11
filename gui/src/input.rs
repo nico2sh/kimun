@@ -195,9 +195,9 @@ fn button(b: MouseButton) -> Option<Button> {
     }
 }
 
-// Mouse `click_count` is intentionally ignored by every pointer conversion
-// below: `PointerKind` has no double/triple click, and multi-click selection is
-// out of M1 scope.
+// Mouse `click_count` is not part of any pointer conversion below:
+// `PointerKind` has no multi-click. The editor view reads the count from the
+// raw event and passes it to `Editor::press_with_count`.
 
 /// Window position -> cell relative to `origin` (the widget's top-left in
 /// window space). Positions left of / above the origin read as 0.
@@ -212,7 +212,7 @@ pub(crate) fn cell_at(
     )
 }
 
-/// A button press. `click_count` is ignored (no multi-click in `PointerKind`).
+/// A button press. The editor view reads `click_count` from the raw event.
 pub fn pointer_down(
     e: &MouseDownEvent,
     origin: Point<Pixels>,
@@ -227,7 +227,7 @@ pub fn pointer_down(
     })
 }
 
-/// A button release. `click_count` is ignored (no multi-click in `PointerKind`).
+/// A button release. Its `click_count` is not used.
 pub fn pointer_up(
     e: &MouseUpEvent,
     origin: Point<Pixels>,

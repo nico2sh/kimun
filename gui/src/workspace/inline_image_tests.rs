@@ -20,7 +20,9 @@ use tokio::runtime::Runtime;
 use super::file_ops::FileDialogView;
 use super::modal::ModalKind;
 use super::row_menu_tests::in_workspace::{menu_labels, pick};
-use super::start_tests::{Started, drive, open_started, runtime, select_all_key, vault_start};
+use super::start_tests::{
+    Started, drive, link_to, open_started, primary, runtime, select_all_key, vault_start,
+};
 use crate::editor_element::image_hover_id;
 use crate::editor_view::EditorView;
 use crate::inline_image::ImageStore;
@@ -204,25 +206,139 @@ fn ctrl_enter_on_an_image_line_shows_the_attachment(cx: &mut TestAppContext) {
     assert!(opened.borrow().is_empty(), "not handed to the system");
 }
 
-/// A double-click on an image keeps the editor's double-click: the first
-/// press puts the caret on the embed line, the second follows the link
-/// there, as the chord does.
+/// A primary-modifier click on an image puts the caret on the embed line
+/// and follows the link there, as the chord does.
 #[gpui_kit::test]
-fn a_double_click_on_an_image_follows_its_link(cx: &mut TestAppContext) {
+fn a_modifier_click_on_an_image_shows_it(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
     let (_v, s) = started(cx, &rt);
-    let view = editor(&s, cx);
-    cx.update(|cx| view.update(cx, |v, _| v.set_clock(crate::editor_view::frozen_clock)));
     cx.update_window(s.handle, |_, window, cx| {
         window.render_frame(cx);
-        window.double_click(image_hover_id(1), cx);
+        window.click_with_modifiers(image_hover_id(1), primary(), cx);
     })
     .unwrap();
     cx.run_until_parked();
     drive(&rt, cx, |cx| {
         shown(&s, cx).is_some_and(|p| p.is_like(&path("pic.png")))
     });
+}
+
+/// The middle of the drawn picture of row `row`, in the window.
+fn picture_center(
+    s: &Started,
+    row: usize,
+    cx: &mut TestAppContext,
+) -> gpui_kit::Point<gpui_kit::Pixels> {
+    render(s, cx);
+    let view = editor(s, cx);
+    cx.read(|cx| {
+        let painted = view.read(cx).painted.clone().expect("a frame");
+        let image = painted
+            .images
+            .iter()
+            .find(|i| i.row == row)
+            .expect("a picture");
+        image.rect.intersect(&image.clip).center()
+    })
+}
+
+/// Let tokio and GPUI run a while, for "nothing happens" checks.
+fn idle(rt: &Runtime, cx: &mut TestAppContext) {
+    let mut rounds = 0;
+    drive(rt, cx, |_| {
+        rounds += 1;
+        rounds > 20
+    });
+}
+
+/// With the primary modifier held, the hand shows exactly where a click
+/// opens the image (spec decisions 28 and 29): the drawn picture, and the
+/// embed text when the caret is on its line, but not the rest of that row.
+#[gpui_kit::test]
+fn the_hand_shows_exactly_where_a_modifier_click_opens_an_image(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    // The drawn picture.
+    {
+        let (_v, s) = started(cx, &rt);
+        let at = picture_center(&s, 1, cx);
+        s.hold_primary(cx);
+        assert!(s.hand_at(at, cx), "the picture: the hand");
+        s.press_at(at, cx);
+        drive(&rt, cx, |cx| {
+            shown(&s, cx).is_some_and(|p| p.is_like(&path("pic.png")))
+        });
+    }
+    // The embed text, the caret on its line.
+    {
+        let (_v, s) = started(cx, &rt);
+        hit(&s, "down", cx);
+        let (text, _) = s.target_points(link_to("pic.png"), cx)[0];
+        s.hold_primary(cx);
+        assert!(s.hand_at(text, cx), "the embed text: the hand");
+        s.press_at(text, cx);
+        drive(&rt, cx, |cx| {
+            shown(&s, cx).is_some_and(|p| p.is_like(&path("pic.png")))
+        });
+    }
+    // The same row, beside the embed text.
+    {
+        let (_v, s) = started(cx, &rt);
+        hit(&s, "down", cx);
+        let (text, _) = s.target_points(link_to("pic.png"), cx)[0];
+        let beside = gpui_kit::point(text.x + gpui_kit::px(400.0), text.y);
+        s.hold_primary(cx);
+        assert!(!s.hand_at(beside, cx), "beside the embed: no hand");
+        s.press_at(beside, cx);
+        idle(&rt, cx);
+        assert_eq!(shown(&s, cx), None, "beside the embed: nothing opens");
+    }
+}
+
+/// An embed whose file is missing shows the hand on its text with the
+/// modifier, and a click follows its link, as before.
+#[gpui_kit::test]
+fn an_embed_with_a_missing_file_follows_its_link(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    const TEXT: &str = "intro\n![a](gone.png)\nafter";
+    let v = rt.block_on(test_vault(&[("a.md", TEXT)], &[]));
+    let s = open_started(
+        cx,
+        vault_start(&v, FirstNote::Note(path("a.md"))),
+        v.settings.clone(),
+    );
+    drive(&rt, cx, |cx| s.text(cx) == TEXT && !s.indexing(cx));
+    hit(&s, "down", cx);
+    let (text, _) = s.target_points(link_to("gone.png"), cx)[0];
+    s.hold_primary(cx);
+    assert!(s.hand_at(text, cx), "the embed text: the hand");
+    s.press_at(text, cx);
+    // The link of a missing image names a file that is not there.
+    drive(&rt, cx, |cx| {
+        s.flash(cx).is_some() || s.shown_modal(cx).is_some()
+    });
+}
+
+/// A plain double-click on an image line selects a word there, as on any
+/// line, and shows nothing (spec decision 5).
+#[gpui_kit::test]
+fn a_double_click_on_an_image_line_shows_nothing(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = started(cx, &rt);
+    cx.update_window(s.handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.double_click(image_hover_id(1), cx);
+    })
+    .unwrap();
+    let mut rounds = 0;
+    drive(&rt, cx, |_| {
+        rounds += 1;
+        rounds > 20
+    });
+    assert_eq!(shown(&s, cx), None);
 }
 
 /// A vault holding `journal/n.md`, which embeds `![[pic.png]]`, and the
@@ -264,17 +380,15 @@ fn ctrl_enter_on_a_bare_embed_shows_the_file_it_draws(cx: &mut TestAppContext) {
     assert!(opened.borrow().is_empty(), "not handed to the system");
 }
 
-/// A double-click on that image shows the same file.
+/// A primary-modifier click on that image shows the same file.
 #[gpui_kit::test]
-fn a_double_click_on_a_bare_embed_shows_the_file_it_draws(cx: &mut TestAppContext) {
+fn a_modifier_click_on_a_bare_embed_shows_the_file_it_draws(cx: &mut TestAppContext) {
     let rt = runtime();
     let _guard = rt.enter();
     let (_v, s) = started_in_journal(cx, &rt);
-    let view = editor(&s, cx);
-    cx.update(|cx| view.update(cx, |v, _| v.set_clock(crate::editor_view::frozen_clock)));
     cx.update_window(s.handle, |_, window, cx| {
         window.render_frame(cx);
-        window.double_click(image_hover_id(1), cx);
+        window.click_with_modifiers(image_hover_id(1), primary(), cx);
     })
     .unwrap();
     cx.run_until_parked();

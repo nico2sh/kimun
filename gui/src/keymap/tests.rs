@@ -2726,3 +2726,16 @@ fn a_chord_the_plain_editor_edits_with_is_flagged_for_editor_actions() {
     );
     assert!(!draft::takes_editing_key(&A::QueryBuilder, chord("ctrl+z")));
 }
+
+#[test]
+fn only_the_bare_primary_modifier_is_primary() {
+    assert!(MacOs.is_primary(Mods::SUPER));
+    assert!(!MacOs.is_primary(Mods::CTRL));
+    assert!(!MacOs.is_primary(Mods {
+        shift: true,
+        ..Mods::SUPER
+    }));
+    assert!(LinuxWindows.is_primary(Mods::CTRL));
+    assert!(!LinuxWindows.is_primary(Mods::SUPER));
+    assert!(!LinuxWindows.is_primary(Mods::NONE));
+}

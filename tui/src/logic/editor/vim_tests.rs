@@ -3460,3 +3460,36 @@ fn undo_keeps_a_selection_made_after_the_change() {
     let ((sr, _), (er, _)) = t.selection_range().expect("gv selected");
     assert_eq!((sr, er), (1, 2));
 }
+
+/// A drag selects only from Normal, Visual and Visual-line. Normal and
+/// Visual give charwise Visual, Visual-line stays linewise. Every other mode
+/// (Insert, Replace, Command, the host's own) touches nothing.
+#[test]
+fn a_drag_selects_from_normal_and_visual_modes_only() {
+    for (mode, after) in [
+        (EditorMode::Normal, Some(EditorMode::Visual)),
+        (EditorMode::Visual, Some(EditorMode::Visual)),
+        (EditorMode::VisualLine, Some(EditorMode::VisualLine)),
+        (EditorMode::Insert, None),
+        (EditorMode::Replace, None),
+        (EditorMode::Command, None),
+        (EditorMode::Other("x".to_string()), None),
+    ] {
+        let mut e = VimEngine::default();
+        let mut t = ta();
+        e.mode = mode.clone();
+        let selected = e.select_dragged(&mut t, (0, 0), (0, 5));
+        match after {
+            Some(after) => {
+                assert!(selected, "{mode:?}");
+                assert_eq!(e.mode, after, "{mode:?}");
+                assert!(t.selection_range().is_some(), "{mode:?}");
+            }
+            None => {
+                assert!(!selected, "{mode:?}");
+                assert_eq!(e.mode, mode, "{mode:?}: the mode stays");
+                assert_eq!(t.selection_range(), None, "{mode:?}: nothing selected");
+            }
+        }
+    }
+}

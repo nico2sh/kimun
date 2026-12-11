@@ -51,7 +51,7 @@
 //! and does what its rows ask (open a note, show an attachment).
 //!
 //! **Links (M5b-2 G4).** The `FollowLink` chord and the editor's
-//! double-click follow the link under the caret ([`follow`]).
+//! primary-modifier click follow the link under the caret ([`follow`]).
 //!
 //! **File operations (M6 G3).** Rename, move and delete, from the note menu
 //! (F2, the editor's right-click without a selection), a FILES row's context
@@ -179,17 +179,19 @@ use gpui_kit::component::notification::{Notification, NotificationType};
 use gpui_kit::component::{Icon, WindowExt as _, tooltip::Tooltip};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    Anchor, AnyElement, AnyWindowHandle, App, AppContext, ClickEvent, ClipboardItem, Context,
-    Entity, FocusHandle, Focusable, InputPreference, InteractiveElement, IntoElement, KeyDownEvent,
-    KeystrokeEvent, MouseButton, MouseDownEvent, ParentElement, Render, Role, ScrollHandle,
-    SharedString, StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window, div,
-    rems,
+    Anchor, AnyElement, AnyWindowHandle, App, AppContext, ClickEvent, Context, Entity, FocusHandle,
+    Focusable, InputPreference, InteractiveElement, IntoElement, KeyDownEvent, KeystrokeEvent,
+    MouseButton, MouseDownEvent, ParentElement, Render, Role, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Task, WeakEntity, Window, div, rems,
 };
 use kimun_core::NoteVault;
 use kimun_core::nfs::VaultPath;
 use kimun_notes::logic::actions::ActionShortcuts;
 use kimun_notes::logic::ask_flow::AskFlow;
+use kimun_notes::logic::clipboard::Clipboard;
+use kimun_notes::logic::editor::claim::ClipboardImage;
 use kimun_notes::logic::file_ops::NewEntryKind;
+use kimun_notes::logic::image_paste;
 use kimun_notes::logic::input::{Key, KeyInput, Mods};
 use kimun_notes::logic::layout::{Panel, Side};
 use kimun_notes::logic::layout_tree::spec::ChildSpec;
@@ -212,6 +214,7 @@ use self::drop_zones::{DragFrom, Dragged, LiveDrag, ViewDrag};
 use self::motion::{FocusTarget, MotionKey};
 use self::motion_box::{Clip, MotionBox as _};
 use self::placement::Placement;
+use crate::clipboard::GpuiClipboard;
 use crate::editor_view::{EditorEvent, EditorView};
 use crate::input;
 use crate::keymap::{self, KeyCtx};
@@ -460,6 +463,13 @@ pub(crate) struct Workspace {
     /// The title bar's height in px as last drawn (0 without one): what
     /// the tree's height is fitted against.
     title_bar_height: Rc<std::cell::Cell<f64>>,
+    /// Whether the primary modifier was held at the last modifier change.
+    /// When it flips, the window draws again, so the editor shows the hand
+    /// over a link at once, with no mouse move. It is cleared when the
+    /// window is deactivated, where a key-up can be lost (Cmd+Tab). While a
+    /// modal has the focus the root does not see the change, so the hand can
+    /// wait for the next frame there.
+    primary_held: Rc<std::cell::Cell<bool>>,
     /// The drawn extent of the two cells each divider sits between, keyed
     /// by the divider's leaf ([`tree_view`]), measured as the tree is laid
     /// out: what a drag turns the pointer into a share of.
@@ -586,10 +596,11 @@ pub(crate) struct Workspace {
     pub(crate) link_menu: Option<link_menu::OpenLinkMenu>,
     /// The **footnote peek**, while one is open ([`footnote_peek`]).
     pub(crate) footnote_peek: Option<footnote_peek::OpenFootnotePeek>,
-    /// Where a press in the footnote peek acted and closed it, until the
-    /// next press or key: a press there is the second half of its
+    /// Where a press acted and put other content under the pointer (a press
+    /// in the footnote peek that closed it, a follow out of a facet piece),
+    /// until the next press or key: a press there is the second half of its
     /// double-click, and is swallowed.
-    footnote_peek_press: Option<gpui_kit::Point<gpui_kit::Pixels>>,
+    swallow_press: Option<gpui_kit::Point<gpui_kit::Pixels>>,
     /// Where each drawn group was last laid out ([`note_menu::GroupBounds`]).
     group_bounds: note_menu::GroupBounds,
     /// The command palette's view while it is open (tests read its rows).
@@ -819,6 +830,12 @@ impl Workspace {
         let activation = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.window_activated(cx);
+            } else if this.primary_held.replace(false) {
+                // The release of the modifier may never come to an inactive
+                // window: forget the held modifier and repaint. The paint
+                // reads the hand from `window.modifiers()`, so the hand goes
+                // only if GPUI reports the modifier released by then.
+                window.refresh();
             }
         });
         let entry_menu = Self::image_entry_menu(cx);
@@ -847,6 +864,7 @@ impl Workspace {
             zoom_frame: Default::default(),
             draw_plan: Default::default(),
             title_bar_height: Default::default(),
+            primary_held: Default::default(),
             divider_cells: Default::default(),
             motion: Default::default(),
             resizing: false,
@@ -907,7 +925,7 @@ impl Workspace {
             note_menu: None,
             link_menu: None,
             footnote_peek: None,
-            footnote_peek_press: None,
+            swallow_press: None,
             group_bounds: Default::default(),
             palette: None,
             view_chooser: None,
@@ -1010,7 +1028,11 @@ impl Workspace {
                 }
             }
             // Only a read-only editor emits this; the note editors are not.
-            EditorEvent::ReadOnlyFollow { .. } | EditorEvent::TaskToggle { .. } => {}
+            EditorEvent::ReadOnlyFollow { .. }
+            | EditorEvent::TaskToggle { .. }
+            | EditorEvent::SelectionShown => {}
+            EditorEvent::Copy { text } => self.copy_to_clipboard(text.clone(), "copied", cx),
+            EditorEvent::PasteImage(image) => self.paste_image(editor.clone(), image.clone(), cx),
             // Right-click on a link or a label: the Link menu at the
             // pointer, for the group whose editor it is.
             EditorEvent::LinkMenu { at, target } => {
@@ -1339,7 +1361,7 @@ impl Workspace {
                 },
                 cx,
             ),
-            // The editor's double-click on a link or a label.
+            // The editor's primary-modifier click on a link or a label.
             AppMessage::FollowLink { target, kind } => self.follow_link(target, kind, cx),
             AppMessage::FollowLabel(name) => self.follow_label(&name, cx),
             // A tag's query, in FIND (TAGS runs it directly; this is the
@@ -1430,6 +1452,85 @@ impl Workspace {
             self.flash(route::NO_WORKSPACE, cx);
         }
         vault
+    }
+
+    /// Put `text` on the window's one clipboard (ADR 0080) and flash the
+    /// outcome: `done`, or the reason the write failed. Every copy of the
+    /// workspace goes here.
+    pub(crate) fn copy_to_clipboard(
+        &mut self,
+        text: String,
+        done: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let clip: &mut dyn Clipboard = &mut GpuiClipboard::new(cx);
+        let notice = clip.copy(text, done);
+        self.flash(notice, cx);
+    }
+
+    /// Whether `editor` belongs to a group that shows `note` now. A group
+    /// reuses its editor for every note it opens.
+    fn editor_shows(&self, editor: &Entity<EditorView>, note: &VaultPath) -> bool {
+        self.groups.iter().any(|(_, state)| {
+            state.editor == *editor
+                && state
+                    .notes
+                    .as_ref()
+                    .and_then(|h| h.note.as_ref())
+                    .is_some_and(|n| n == note)
+        })
+    }
+
+    /// Save `image`, pasted in `editor`, as an attachment of the note that
+    /// editor holds, then paste its link at the caret (the terminal app's
+    /// image paste, `logic::image_paste`). The encode and the save run on
+    /// tokio. A failure flashes as an error and changes no text. When the
+    /// editor shows another note by the end of the save, the link goes
+    /// nowhere and a flash says so.
+    pub(crate) fn paste_image(
+        &mut self,
+        editor: Entity<EditorView>,
+        image: ClipboardImage,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(vault) = self.vault_or_flash(cx) else {
+            return;
+        };
+        let note = self
+            .groups
+            .iter()
+            .find(|(_, state)| state.editor == editor)
+            .and_then(|(_, state)| state.notes.as_ref()?.note.clone());
+        let Some(note) = note else {
+            return self.flash(image_paste::NO_NOTE_OPEN, cx);
+        };
+        let paste = match image_paste::prepare(&vault, &note, image) {
+            Ok(Some(paste)) => paste,
+            Ok(None) => return,
+            Err(reason) => return self.flash(reason, cx),
+        };
+        let save = tokio::spawn(image_paste::save(vault, paste));
+        cx.spawn(async move |this, cx| {
+            let saved = crate::tasks::joined(save).await;
+            this.update(cx, |workspace, cx| match saved {
+                Ok(_) if !workspace.editor_shows(&editor, &note) => {
+                    workspace.relist_inline_images(cx);
+                    workspace.flash(image_paste::NOTE_CHANGED, cx);
+                }
+                Ok(markdown) => {
+                    // The editors listed the attachments before the file
+                    // existed: list again, or the new link says "not found".
+                    workspace.relist_inline_images(cx);
+                    workspace.with_window(cx, move |_, window, cx| {
+                        editor.update(cx, |view, cx| view.insert_pasted(&markdown, window, cx));
+                    });
+                    workspace.flash(image_paste::IMAGE_PASTED, cx);
+                }
+                Err(reason) => workspace.flash_error(reason, cx),
+            })
+            .ok();
+        })
+        .detach();
     }
 
     /// Show the notice `text` as an info toast in the window's bottom-right
@@ -1789,8 +1890,7 @@ impl Workspace {
         };
         match target.flatten() {
             Some(target) => {
-                cx.write_to_clipboard(ClipboardItem::new_string(target.text));
-                self.flash(format!("{} copied", target.noun), cx);
+                self.copy_to_clipboard(target.text, format!("{} copied", target.noun), cx);
             }
             None => self.flash("Nothing to copy", cx),
         }
@@ -3783,6 +3883,7 @@ impl Render for Workspace {
         // bar's height (fullscreen, first frame) draws again.
         let has_bar = bar.is_some();
         let bar_height = self.title_bar_height.clone();
+        let primary_held = self.primary_held.clone();
         div()
             .on_children_prepainted(move |bounds, window, _| {
                 let height = match bounds.first() {
@@ -3795,6 +3896,15 @@ impl Render for Workspace {
                 }
             })
             .id("window-frame")
+            // A press or a release of the primary modifier changes where the
+            // editor shows the hand. Other modifiers (Shift while typing)
+            // draw nothing again.
+            .on_modifiers_changed(move |event, window, cx| {
+                let held = crate::keymap::is_primary(crate::input::mods(&event.modifiers), cx);
+                if primary_held.replace(held) != held {
+                    window.refresh();
+                }
+            })
             .flex()
             .flex_col()
             .size_full()
@@ -4155,6 +4265,8 @@ mod follow_tests;
 mod footer_tests;
 #[cfg(test)]
 mod footnote_peek_tests;
+#[cfg(test)]
+mod image_paste_tests;
 #[cfg(test)]
 mod ingest_entry_tests;
 #[cfg(test)]

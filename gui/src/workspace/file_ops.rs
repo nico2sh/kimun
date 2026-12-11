@@ -616,12 +616,13 @@ impl Workspace {
         active_gone
     }
 
-    /// An operation renamed, moved or deleted entries: every open note's
-    /// editor lists the vault's attachments again, so an **Inline image**
-    /// whose file went shows its "not found" note, and one whose file came
-    /// is drawn. The note's text is left alone (an operation never rewrites
-    /// the embeds that name its entry).
-    fn relist_inline_images(&mut self, cx: &mut Context<Self>) {
+    /// An operation renamed, moved or deleted entries, or a pasted image
+    /// saved a new one: every open note's editor lists the vault's
+    /// attachments again, so an **Inline image** whose file went shows its
+    /// "not found" note, and one whose file came is drawn. The note's text
+    /// is left alone (an operation never rewrites the embeds that name its
+    /// entry).
+    pub(super) fn relist_inline_images(&mut self, cx: &mut Context<Self>) {
         for state in self.groups.values() {
             let Some(host) = state.notes.as_ref().filter(|h| h.note.is_some()) else {
                 continue;

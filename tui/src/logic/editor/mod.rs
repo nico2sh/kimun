@@ -2,6 +2,7 @@
 //! move in) the buffer and its policy. See ADR-0049.
 
 pub mod claim;
+pub mod click_select;
 pub mod display;
 // `logic::editor::editor` is the plan's name for the `Editor` type's home;
 // callers use the `Editor` re-export below.

@@ -928,6 +928,18 @@ fn painted_row(view: &Entity<EditorView>, row: usize, cx: &gpui_kit::App) -> Row
     (*painted(view, cx).row_paint[row]).clone()
 }
 
+/// The follow spans of screen row `row`, as (first cell, cells): where the
+/// follow map puts the hand and the click.
+fn target_cells(view: &Entity<EditorView>, row: u16, cx: &gpui_kit::App) -> Vec<(u16, u16)> {
+    view.read(cx)
+        .editor
+        .follow_spans_on_screen(row..row + 1)
+        .into_iter()
+        .flat_map(|(_, spans)| spans)
+        .map(|span| (span.cols.start, span.cols.end - span.cols.start))
+        .collect()
+}
+
 fn piece<'a>(row: &'a RowPaint, text: &str) -> &'a PaintPiece {
     row.pieces
         .iter()
@@ -1088,7 +1100,7 @@ fn links_wikilinks_images_and_labels_are_hand_cursor_targets_and_links_underline
         window.render_frame(cx);
         let row = painted_row(&view, 18, cx);
         assert_eq!(row.text(), "A link and Wiki Note and #label here");
-        assert_eq!(row.targets, vec![(2, 4), (11, 9), (25, 6)]);
+        assert_eq!(target_cells(&view, 18, cx), vec![(2, 4), (11, 9), (25, 6)]);
         assert_eq!(piece(&row, "link").style.fg, fg(&t.accent, &t));
         assert_eq!(piece(&row, "Wiki Note").style.fg, fg(&t.blue, &t));
         // Underlined as in the TUI editor; the label is not.
@@ -1100,18 +1112,18 @@ fn links_wikilinks_images_and_labels_are_hand_cursor_targets_and_links_underline
         assert_eq!(label.fg, fg(&t.color_tag, &t));
         let image = painted_row(&view, 19, cx);
         assert_eq!(image.text(), "An image [pic.png] inline");
-        assert_eq!(image.targets, vec![(9, 9)]);
+        assert_eq!(target_cells(&view, 19, cx), vec![(9, 9)]);
         assert!(piece(&image, "[pic.png]").style.italic);
     })
     .unwrap();
 }
 
 #[gpui_kit::test]
-fn a_link_under_the_caret_is_raw_source_and_no_target(cx: &mut TestAppContext) {
+fn a_link_under_the_caret_is_raw_source_and_still_a_target(cx: &mut TestAppContext) {
     let (handle, view) = open(cx, "x\nA [link](u) end");
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        assert_eq!(painted_row(&view, 1, cx).targets, vec![(2, 4)]);
+        assert_eq!(target_cells(&view, 1, cx), vec![(2, 4)]);
         // A press on the link (under its hand-cursor hitbox) still reaches
         // the editor and only places the caret: on the 'i', buffer col 4.
         let at = cell_center(&view, 3, 1, cx);
@@ -1121,7 +1133,8 @@ fn a_link_under_the_caret_is_raw_source_and_no_target(cx: &mut TestAppContext) {
         window.render_frame(cx);
         let row = painted_row(&view, 1, cx);
         assert_eq!(row.text(), "A [link](u) end");
-        assert!(row.targets.is_empty());
+        // The raw link still follows with the modifier (spec decision 27).
+        assert_eq!(target_cells(&view, 1, cx), vec![(2, 9)]);
     })
     .unwrap();
 }
@@ -1330,7 +1343,7 @@ fn emphasis_inside_a_link_label_is_part_of_its_hand_cursor_target(cx: &mut TestA
         assert_eq!(row.text(), "A bold text end");
         // The bold run's role is Bold, yet the whole label is one target.
         assert!(piece(&row, "bold").style.bold);
-        assert_eq!(row.targets, vec![(2, 9)]);
+        assert_eq!(target_cells(&view, 1, cx), vec![(2, 9)]);
     })
     .unwrap();
 }
@@ -2225,13 +2238,17 @@ fn a_normal_editor_click_on_a_tag_only_places_the_caret(cx: &mut TestAppContext)
 #[gpui_kit::test]
 fn a_read_only_double_click_on_a_tag_follows_once(cx: &mut TestAppContext) {
     let (handle, view, mut rx, events, _sub) = open_read_only(cx, "see #idea here");
-    cx.update(|cx| view.update(cx, |view, _| view.set_clock(editor_view::frozen_clock)));
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         let at = cell_center(&view, 6, 0, cx);
-        for _ in 0..2 {
-            window.pointer_down(at, MouseButton::Left, cx);
-            window.pointer_up(at, MouseButton::Left, cx);
+        for click_count in 1..=2 {
+            crate::editor_view::press::press_counted(
+                window,
+                at,
+                click_count,
+                gpui_kit::Modifiers::none(),
+                cx,
+            );
         }
     })
     .unwrap();

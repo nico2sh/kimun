@@ -12,6 +12,14 @@ use super::{FacetEvent, FacetView};
 use crate::editor_view::{EditorEvent, EditorView};
 
 impl FacetView {
+    /// Drop the selection of every chunk: a selection appeared in the
+    /// footnote peek, and only one selection shows at a time.
+    pub(crate) fn clear_selections(&mut self, cx: &mut Context<Self>) {
+        for chunk in &self.chunks {
+            chunk.update(cx, |view, cx| view.clear_selection(cx));
+        }
+    }
+
     /// Show what the picks select, nothing revealed.
     pub(super) fn select(&mut self, cx: &mut Context<Self>) {
         self.members.select(self.bar.picks());
@@ -58,6 +66,9 @@ impl FacetView {
                             }
                             EditorEvent::LinkMenu { at, target } => {
                                 this.link_menu(i, *at, target.clone(), cx)
+                            }
+                            EditorEvent::Copy { text } => {
+                                cx.emit(FacetEvent::Copy { text: text.clone() })
                             }
                             // "Always load from" on a placeholder in the
                             // chunk: the host writes the setting, then the

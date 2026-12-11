@@ -565,14 +565,58 @@ impl VimEngine {
     /// the highlight and what `d`/`y`/a wrap take agree with what was dragged
     /// over. Rebuilt from `origin` on every drag event, so it cannot drift.
     ///
-    /// Keeps Visual-line when already in it. A drag back onto its origin
-    /// selects nothing and returns to Normal. `false`, touching nothing, in
-    /// Insert or Replace, where the host's plain drag selection stands.
+    /// From Normal or Visual it gives charwise Visual. It keeps Visual-line
+    /// when already in it. A drag back onto its origin selects nothing and
+    /// returns to Normal. In any other mode (Insert, Replace, Command, a
+    /// host's own) it returns `false` and touches nothing: in Insert and
+    /// Replace the host's plain drag selection stands.
     pub fn select_dragged(
         &mut self,
         ta: &mut RopeBuffer,
         origin: (usize, usize),
         pos: (usize, usize),
+    ) -> bool {
+        let mode = if self.mode == EditorMode::VisualLine {
+            EditorMode::VisualLine
+        } else {
+            EditorMode::Visual
+        };
+        self.select_between(ta, origin, pos, mode)
+    }
+
+    /// Select the half-open span from `anchor` to `cursor` that a multi-click
+    /// or its drag picked (a word or a line), as Visual with the cursor on
+    /// the `cursor` side: charwise Visual, or Visual-line when `linewise`.
+    /// The span's last char is the last one Visual covers. An empty span
+    /// selects nothing and returns to Normal. `false`, touching nothing, in
+    /// Insert or Replace, where the host's plain selection stands.
+    pub fn select_span(
+        &mut self,
+        ta: &mut RopeBuffer,
+        anchor: (usize, usize),
+        cursor: (usize, usize),
+        linewise: bool,
+    ) -> bool {
+        let mode = if linewise {
+            EditorMode::VisualLine
+        } else {
+            EditorMode::Visual
+        };
+        self.select_between(ta, anchor, cursor, mode)
+    }
+
+    /// The one mouse selection rule of [`Self::select_dragged`] and
+    /// [`Self::select_span`]: the text between `anchor` and `cursor`, the
+    /// char at the far end left out, as `mode` with the cursor on the
+    /// `cursor` side. Visual-line covers the rows of that text. An empty
+    /// span selects nothing and returns to Normal. `false`, touching
+    /// nothing, in Insert or Replace.
+    fn select_between(
+        &mut self,
+        ta: &mut RopeBuffer,
+        anchor: (usize, usize),
+        cursor: (usize, usize),
+        mode: EditorMode,
     ) -> bool {
         if !matches!(
             self.mode,
@@ -580,25 +624,23 @@ impl VimEngine {
         ) {
             return false;
         }
-        if origin == pos {
+        if anchor == cursor {
             ta.cancel_selection();
-            ta.jump_to(pos.0, pos.1);
+            ta.jump_to(cursor.0, cursor.1);
             self.mode = EditorMode::Normal;
         } else {
-            let (start, end) = if origin < pos {
-                (origin, pos)
+            let (start, end) = if anchor < cursor {
+                (anchor, cursor)
             } else {
-                (pos, origin)
+                (cursor, anchor)
             };
             let last = Self::char_before(ta, end).max(start);
-            if origin < pos {
+            if anchor < cursor {
                 Self::select_inclusive(ta, start, last);
             } else {
                 Self::select_inclusive(ta, last, start);
             }
-            if self.mode == EditorMode::Normal {
-                self.mode = EditorMode::Visual;
-            }
+            self.mode = mode;
         }
         self.track_visual(ta);
         true

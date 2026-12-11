@@ -6,6 +6,8 @@ Date: 2026-08-05
 
 Accepted. Amended 2026-11-19: Ctrl+click and Alt+click now also follow in the
 TUI, and the GUI follows on the primary modifier (see **Amendment** at the end).
+Amended 2026-12-10: in the GUI editor a double-click selects a word, and only
+the primary-modifier click follows (see the second amendment).
 
 ## Context
 
@@ -180,3 +182,37 @@ to it because it works where the terminal delivers it, and users expect it:
   elsewhere) follows in one press. The GUI gets real modifier flags from the OS,
   so Cmd+click works there. The press is a normal press that is also followed,
   and with the find bar open it is an ordinary press, as in the TUI.
+
+## Amendment, 2026-12-10: the GUI double-click selects a word
+
+In the GUI editor, a double-click no longer follows. It selects a **word**, and
+a triple-click selects the whole line with its line break, as in other desktop
+editors and in the GUI's own text fields. The primary-modifier click (Cmd+click
+on macOS, Ctrl+click elsewhere, added by the 2026-11-19 amendment) is now the
+only mouse gesture that follows in the GUI editor. This covers links, labels,
+footnote markers, inline images and remote images.
+
+- **Why the GUI can drop the double-click.** This ADR chose the double-click
+  because a terminal cannot deliver Cmd+click and delivers Ctrl+click as a
+  right-click on macOS. The GUI receives real modifier flags from the OS, so
+  the reason does not apply there. The GUI also had no users at this date, so
+  the change breaks no habit.
+- **The hand cursor shows only while the modifier is held.** Over a follow
+  target, the GUI editor shows the I-beam, and the hand only while the primary
+  modifier is down. The hand tells the user what a click does. With the find
+  bar open, Cmd+click is an ordinary press, so no hand shows. The read-only
+  views keep the hand without a modifier, because a plain click follows there.
+- **The GUI uses the platform's click count, not `ClickRun`.** The same-cell,
+  400 ms rule above protected a follow from two nearby clicks. Word selection
+  needs no such guard, and the platform count uses the user's own
+  double-click time and movement tolerance, as the text fields do.
+- **The TUI is unchanged.** Its double-click still follows, for the reasons
+  in the Context section, and it has no word or line selection by click.
+
+Rejected: keep the double-click as follow on a target and select a word
+elsewhere. The user could then not select link text by a double-click, and a
+triple-click on a link line would need a special case, because a fired double
+starts over.
+
+The read-only follow guard also uses only the platform's count: the 400 ms
+same-cell rule is gone from the GUI.

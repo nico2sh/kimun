@@ -793,6 +793,26 @@ impl RopeBuffer {
         true
     }
 
+    /// Jump to the start of the text, or to its end when `end`. With
+    /// `extend`, the selection grows to there (one starts at the cursor when
+    /// none is live). Without it, any selection is dropped first.
+    pub fn move_to_text_edge(&mut self, end: bool, extend: bool) {
+        if extend {
+            if self.selection_range().is_none() {
+                self.start_selection();
+            }
+        } else {
+            self.cancel_selection();
+        }
+        let text = self.inner.text();
+        let to = if end {
+            motion::text_end(text)
+        } else {
+            motion::text_start(text)
+        };
+        self.move_to(to);
+    }
+
     /// Move to a position the caller worked out itself — a visual-line motion,
     /// which needs a layout the buffer does not have.
     pub fn move_to(&mut self, to: Position) {

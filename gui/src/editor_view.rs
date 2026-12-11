@@ -17,12 +17,13 @@
 //! text input (IME, multi-char text) lands in the bar's focused field, never in
 //! the buffer.
 //!
-//! **Following links.** A single press only places the caret. A double-click
-//! (ADR-0043: two plain left presses on one cell within [`pointer::DOUBLE_CLICK`]) or
-//! a click with the primary modifier (Cmd on macOS, Ctrl elsewhere) on a link
-//! or a label asks the window's owner to follow it, on the app channel; the
-//! `FollowLink` chord bubbles to the owner like any app command. With the find
-//! bar open a press never follows, as in the TUI.
+//! **Following links.** A plain press never follows. It takes the platform's
+//! click count: a single press places the caret, a double press selects a
+//! word, a triple press a line (ADR-0043, amended 2026-12-10). A click with
+//! the primary modifier (Cmd on macOS, Ctrl elsewhere) on a link or a label
+//! asks the window's owner to follow it, on the app channel; the `FollowLink`
+//! chord bubbles to the owner like any app command. With the find bar open a
+//! press never follows.
 //!
 //! **Right-click.** With a selection a right press copies it and asks for
 //! nothing. Without one, a right press on a drawn **Inline image** opens its
@@ -32,13 +33,13 @@
 //! on a link or a label it asks the owner
 //! for the Link menu ([`EditorEvent::LinkMenu`]), and anywhere else for the
 //! note menu ([`EditorEvent::ContextMenu`]). Neither moves the caret: the
-//! target is read from the cell under the pointer
-//! ([`EditorView::target_under`]). A read-only editor asks for the Link menu
+//! target is read from the last frame's follow map
+//! ([`follow_map::FollowMap::link_at`]). A read-only editor asks for the Link menu
 //! the same way, and does nothing on a right press off a target.
 //!
 //! **Read-only.** A read-only editor (a facet view's piece) is text: a press
-//! places the caret, a drag selects, a double press on text selects a word,
-//! and the copy chord copies. A click on a link or label (a press and its
+//! places the caret, a drag selects, a double press on text selects a word
+//! and a triple press a line, and the copy chord copies. A click on a link or label (a press and its
 //! release with the pointer kept on that target) also asks the owner to
 //! follow it: it emits [`EditorEvent::ReadOnlyFollow`] at the release. A
 //! primary press on a target emits it at the press. The presses right after
@@ -55,7 +56,6 @@
 //! chords to the editor (the vim rule, ADR-0050 §6).
 
 use std::num::NonZeroU64;
-use std::time::Instant;
 
 use gpui_kit::base::TestSupportExt;
 use gpui_kit::{
@@ -65,7 +65,7 @@ use gpui_kit::{
 };
 use kimun_notes::logic::autocomplete::AutocompleteEngine;
 use kimun_notes::logic::editor::Editor;
-use kimun_notes::logic::editor::claim::FollowTarget;
+use kimun_notes::logic::editor::claim::{ClipboardImage, FollowTarget};
 use kimun_notes::logic::editor::request::EditorRequest;
 use kimun_notes::logic::message::{AppTx, redraw_callback};
 
@@ -78,6 +78,7 @@ use crate::theme;
 use gpui_kit::component::scroll::ScrollableElement as _;
 
 mod faces;
+pub(crate) mod follow_map;
 mod images;
 mod ime;
 mod keys;
@@ -85,6 +86,7 @@ mod measure;
 mod painted;
 mod pointer;
 mod popup;
+pub(crate) mod press;
 mod read_only;
 mod remote;
 mod scrollbar;
@@ -98,10 +100,7 @@ pub use self::painted::ModeLine;
 pub use self::painted::{CaretShape, Painted};
 #[cfg(test)]
 pub use self::painted::{PaintedImage, PaintedRemote};
-use self::pointer::ClickRun;
-#[cfg(test)]
-pub(crate) use self::pointer::frozen_clock;
-use self::read_only::ReadOnlyClicks;
+use self::press::PressState;
 #[cfg(test)]
 pub(crate) use self::remote::CLEAR_CACHE_ITEM_ID;
 pub(crate) use self::remote::{RemoteHit, RemoteMenu};
@@ -159,6 +158,24 @@ pub enum EditorEvent {
     /// line and `line` its text, which the owner checks against the note
     /// before it writes. The press places no caret and starts no selection.
     TaskToggle { row: usize, line: String },
+    /// A view that never takes the keyboard (the **footnote peek**'s body)
+    /// got a selection after it had none, by a press, a drag or a release.
+    /// Its owner clears the selection of the view below, so only one shows.
+    /// Not sent again while the selection only grows.
+    SelectionShown,
+    /// The copy chord in a read-only editor with a selection: the owner
+    /// puts `text` on the window's clipboard
+    /// ([`Workspace::copy_to_clipboard`]).
+    ///
+    /// [`Workspace::copy_to_clipboard`]: crate::workspace::Workspace::copy_to_clipboard
+    Copy { text: String },
+    /// The paste chord in an editing editor found an image on the
+    /// clipboard. The owner saves it as an attachment of the open note
+    /// and pastes its link ([`Workspace::paste_image`]). The editor did not
+    /// take the key.
+    ///
+    /// [`Workspace::paste_image`]: crate::workspace::Workspace::paste_image
+    PasteImage(ClipboardImage),
     /// A right-press with no selection on a **follow target** (a link, a
     /// label), in an editor that edits or a read-only one: open the Link
     /// menu for `target` at `at`, the pointer in window coordinates. It
@@ -168,11 +185,11 @@ pub enum EditorEvent {
         at: Point<Pixels>,
         target: FollowTarget,
     },
-    /// "Open in browser" on a loaded **Remote image**, a double-click on a
-    /// remote embed, or the follow from its line: hand `url` to the
+    /// "Open in browser" on a loaded **Remote image**, a primary-modifier
+    /// click on a remote embed, or the follow from its line: hand `url` to the
     /// system's handler.
     OpenRemoteImage { url: String },
-    /// A follow (a double-click, a primary press) on a **footnote** marker
+    /// A follow (a primary-modifier press) on a **footnote** marker
     /// or definition label in an editor that edits. The owner opens the
     /// **footnote peek** at `anchor`, the cell under the press in window
     /// coordinates, or jumps. The `FollowLink` chord does not emit it: the
@@ -197,18 +214,10 @@ pub struct EditorView {
     /// background parse/layout wake-up rides on.
     tx: AppTx,
     scroll: ScrollAccumulator,
-    /// A left press in this editor is being dragged. Drags that began
-    /// elsewhere are not ours to turn into a selection.
-    dragging: bool,
-    /// Where the last press landed, in window coordinates: the note menu a
-    /// right-press asks for opens there.
-    pressed_at: Point<Pixels>,
-    /// The presses that may form a double-click (follow the link there).
-    clicks: ClickRun,
-    /// What time it is, for the double-click rule: the real clock. Tests freeze it:
-    /// two simulated presses are microseconds apart on a calm machine and seconds
-    /// apart on a loaded one, and the rule is about the gap between them.
-    clock: fn() -> Instant,
+    /// The press state: the drag under way, the press point (the note menu
+    /// a right press asks for opens there), the click count and the
+    /// read-only click-follow ([`PressState`]).
+    press: PressState,
     /// IME composition text, shown at the caret but kept out of the buffer
     /// until committed: a preedit is not an edit, so it must not dirty the
     /// note or enter undo history.
@@ -231,6 +240,9 @@ pub struct EditorView {
     /// **footnote peek**, which leaves the keyboard to the editor below it
     /// ([`Self::new_peek_body`]).
     takes_focus: bool,
+    /// Whether the last pointer action left a selection in a view that never
+    /// takes the keyboard ([`EditorEvent::SelectionShown`]).
+    selection_shown: bool,
     /// The columns the last measure laid the text out at. Prepaint of a
     /// text-sized editor draws at these columns.
     pub(crate) measured_cols: Option<u16>,
@@ -243,9 +255,6 @@ pub struct EditorView {
     /// The text revision and the caret that the last measure laid out.
     /// Prepaint checks them before it skips its own frame preparation.
     pub(crate) measured_stamp: Option<measure::EditStamp>,
-    /// A read-only surface's click state: the press on a follow target
-    /// that waits for its release, and the last click that followed.
-    clicks_ro: ReadOnlyClicks,
     /// A read-only surface's watch on its keyboard: once the keyboard leaves
     /// it, its selection goes ([`Self::drop_unreachable_selection`]).
     /// Subscribed at the first render, which has the window.
@@ -274,6 +283,9 @@ pub struct EditorView {
     /// The placeholders of **Remote image**s the last frame painted, and
     /// their buttons: where a press acts.
     pub(crate) remote_hits: Vec<RemoteHit>,
+    /// What a click at each point of the last frame follows: the hand, the
+    /// primary press, the read-only press and the Link menu all read it.
+    pub(crate) follow_map: follow_map::FollowMap,
     /// Drains the editor's own channel, when it has one (the tests'
     /// stand-alone `EditorView::new`).
     _messages: Option<Task<()>>,
@@ -339,7 +351,7 @@ impl EditorView {
     /// holds only because the event comes from a pointer press or its
     /// release, never from a key.
     pub(crate) fn pressed_at(&self) -> Point<Pixels> {
-        self.pressed_at
+        self.press.pressed_at()
     }
 
     /// The caret cell the last frame drew, in window coordinates. `None`
@@ -402,7 +414,7 @@ impl EditorView {
     /// Show `text` in a read-only editor, the caret back at the start.
     pub fn set_text_read_only(&mut self, text: &str, cx: &mut Context<Self>) {
         // A press on the old text follows nothing in the new one.
-        self.clicks_ro.reset();
+        self.press.reset();
         self.editor.set_text(text.to_string());
         self.forget_frame();
         cx.notify();
@@ -429,7 +441,7 @@ impl EditorView {
 
     /// Whether a left press in this editor is being dragged.
     pub(crate) fn dragging(&self) -> bool {
-        self.dragging
+        self.press.dragging()
     }
 
     /// Whether the editor reports on `tx`'s channel (tests).
@@ -489,10 +501,7 @@ impl EditorView {
             focus_handle: cx.focus_handle(),
             tx,
             scroll: ScrollAccumulator::default(),
-            dragging: false,
-            pressed_at: Point::default(),
-            clicks: ClickRun::default(),
-            clock: Instant::now,
+            press: PressState::default(),
             preedit: None,
             input_blocked: false,
             read_only: false,
@@ -501,8 +510,8 @@ impl EditorView {
             measured_rows: None,
             measured_width: None,
             measured_stamp: None,
-            clicks_ro: ReadOnlyClicks::default(),
             takes_focus: true,
+            selection_shown: false,
             _focus_out: None,
             painted: None,
             fonts: None,
@@ -513,8 +522,22 @@ impl EditorView {
             images: None,
             entry_menu: None,
             remote_hits: Vec::new(),
+            follow_map: follow_map::FollowMap::default(),
             _messages: messages,
         }
+    }
+
+    /// Insert `text` at the caret, replacing a selection, as one edit: the
+    /// link of a pasted image once its save is done. The selection was kept
+    /// until now, so a failed save destroys nothing.
+    pub(crate) fn insert_pasted(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.editor.insert_at_cursor(text);
+        self.settle(window, cx);
     }
 
     /// After any input the editor handled: serve its requests (the find bar)
@@ -533,7 +556,7 @@ impl EditorView {
                 // the window owns. With a selection the editor copies it and
                 // asks for nothing.
                 EditorRequest::ContextMenu => cx.emit(EditorEvent::ContextMenu {
-                    at: self.pressed_at,
+                    at: self.press.pressed_at(),
                 }),
                 // Nothing (no popup) is anchored to the cursor to move yet.
                 EditorRequest::ViewportScrolled => {}
