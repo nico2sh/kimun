@@ -157,6 +157,7 @@ The desktop app shows an image inside the note. Put the image on a line of its o
 - Click an image to put the cursor on its line. Hold `Ctrl` (`Cmd` on macOS) and click the image to show the image file in the attachment view. When the cursor is on the line, you can also hold `Ctrl` (`Cmd` on macOS) and click the embed text, such as `![alt](path)`. The pointer shows a hand where such a click opens the image. Right-click the image to open the row menu of the image file. The menu has the items for an attachment, with Reveal in file browser.
 - If you rename or move an image, Kimün does not update the notes that use it. Change the path in those notes yourself.
 - Paste an image with `Ctrl+V` (`Cmd+V` on macOS), as in the terminal app. Kimün saves it as a PNG file in `/assets/` and adds the link at the cursor. A pasted image can be PNG, JPEG, GIF, WebP, BMP or TIFF. If the clipboard holds another kind of image, such as SVG, Kimün pastes the text that came with it, when your system offers that text.
+- The clipboard can hold an image and text together. In that case, `Ctrl+V` pastes the image on Windows and on Linux with X11. On macOS and on Linux with Wayland, `Cmd+V` or `Ctrl+V` pastes the text.
 
 Images also show in other views. They use the same sizes and formats as in the note.
 
