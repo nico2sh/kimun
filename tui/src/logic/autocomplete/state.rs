@@ -53,6 +53,10 @@ pub struct AutocompleteState {
     /// `>`, or `=`) so the title renders the matching sigil. `None` for
     /// `Wikilink`/`Hashtag` (fixed sigils) and until set from the trigger.
     pub opener: Option<char>,
+    /// The quote that opens the value being completed (query box only).
+    pub quote: Option<char>,
+    /// That quote is still open, so accepting closes it.
+    pub quote_open: bool,
 }
 
 impl AutocompleteState {
@@ -67,6 +71,8 @@ impl AutocompleteState {
             max_visible_rows: DEFAULT_MAX_VISIBLE_ROWS,
             anchor,
             opener: None,
+            quote: None,
+            quote_open: false,
         }
     }
 

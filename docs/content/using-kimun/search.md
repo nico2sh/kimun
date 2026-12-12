@@ -14,7 +14,7 @@ To search, press `Ctrl+K` (or `Ctrl+E` for the FIND panel). In a terminal, you c
 ![The Find view with the query "<carlos or:title"](/img/gui-find.png)
 
 
-Type words to find notes that contain all of them. Case and accents do not matter. Use `*` as a wildcard: `kimu*` finds `kimun`.
+Type words to find notes that contain all of them. Case and accents do not matter. Use `*` as a wildcard: `kimu*` finds `kimun`. In quotes, a `*` is a plain character: `"kimu*"` finds only the word `kimu`.
 
 Plain words also match other forms of the same word, in English and Spanish. For example, `cafe` also finds `cafes`.
 
@@ -62,13 +62,21 @@ The terminal app has no query builder. It has the same signs, so you can still t
 
 ## Tags
 
-A tag is a word with `#` in front, written in a note: `#finance`. Tags use letters, digits, and `_`. `#Finance` and `#finance` are the same tag. Tags in the `tags` property of a note count too.
+A tag is a word with `#` in front, written in a note: `#finance`. A tag name holds letters, digits and accent marks of any alphabet, and `_`. A name of digits only is a tag too: `#2024`. A name can also hold a single separator between two of those characters: `#my-tag`, `#sub/tag`, `#café`. The separators are `-`, `/`, and the zero-width joiner and non-joiner (U+200D and U+200C), which Persian and some Indic scripts write inside a word. A name cannot start with a separator, and a separator at the end is not part of the tag. Two separators in a row end the name. `#Finance` and `#finance` are the same tag. Tags in the `tags` property of a note count too. A `#name` in code, HTML, link text or a wikilink is not a tag. A `#name` in frontmatter, a footnote marker (`[^#name]`) or a link reference definition (`[r]: #name`) is not a tag either, and neither is one written after a backslash (`\#name`).
+
+Tags are flat. `#sub` finds only the tag `sub`, never `sub/tag`. To find a group of tags, use `*`, which stands for any text:
 
 ```
 #finance             notes with the tag finance
 #finance #q2         notes with both tags
 #project -#archived  tagged project, but not archived
+#sub/*               tags under sub/, such as sub/tag
+#sub*                also finds subway
+#*                   every note with a tag
+-#*                  notes with no tag
 ```
+
+To search for a tag that holds a `*`, put it in quotes: `#"a*b"`.
 
 ## Properties
 

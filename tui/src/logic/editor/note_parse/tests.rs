@@ -1,4 +1,5 @@
 use super::*;
+use crate::logic::editor::markdown::ElementKind;
 
 #[test]
 #[should_panic(expected = "splice on placeholder parse")]
@@ -261,9 +262,9 @@ fn a_placeholder_has_no_footnote_model() {
 
 #[test]
 fn a_front_matter_fence_typed_in_a_spliced_edit_answers_all_with_the_edit() {
-    // `+++` is plain text to the markdown parser, so the splice takes the
-    // edit. The block opens all the same, and rows far from the edit
-    // change their look.
+    // `+++` is plain text to the markdown parser, but the block opens, and
+    // rows far from the edit change their look and their Labels. So the
+    // whole note is parsed again (adr/0082), and the answer keeps the edit.
     let mut lines = rows(&["+++", "title = 1", "+++x", "", "text"]);
     let mut parse = parsed(&lines);
     assert_eq!(parse.frontmatter(), None, "precondition: no closed block");
@@ -276,7 +277,10 @@ fn a_front_matter_fence_typed_in_a_spliced_edit_answers_all_with_the_edit() {
             line_delta: 0
         }
     );
-    assert!(parse.last_was_incremental(), "the splice took the edit");
+    assert!(
+        !parse.last_was_incremental(),
+        "a moved block takes the full parse"
+    );
     assert_eq!(parse.frontmatter().map(|b| b.lines.clone()), Some(0..3));
     parse.assert_matches_fresh("a toml fence typed in place");
 }
@@ -359,11 +363,11 @@ fn reported_damage_agrees_with_the_diff_it_replaced() {
 
     let mut found = NoteParse::new();
     let _ = update(&mut found, &lines, 7, 1);
-    let by_diff = found.try_incremental_parse(&text_of(&edited), 7, None);
+    let by_diff = found.try_incremental_parse(&text_of(&edited), 7, None, 0);
 
     let mut told = NoteParse::new();
     let _ = update(&mut told, &lines, 7, 1);
-    let by_report = told.try_incremental_parse(&text_of(&edited), 7, Some(7..8));
+    let by_report = told.try_incremental_parse(&text_of(&edited), 7, Some(7..8), 0);
 
     assert!(by_diff.is_some(), "the diff finds this edit incrementally");
     let (diff_range, diff_slice, _) = by_diff.expect("checked");
@@ -382,7 +386,7 @@ fn a_report_past_the_end_of_the_buffer_falls_back_to_the_diff() {
     let mut v = NoteParse::new();
     let _ = update(&mut v, &lines, 1, 1);
     assert!(
-        v.try_incremental_parse(&text_of(&edited), 1, Some(0..99))
+        v.try_incremental_parse(&text_of(&edited), 1, Some(0..99), 0)
             .is_some(),
         "an out-of-range report falls back rather than panicking"
     );
@@ -404,7 +408,7 @@ fn try_incremental_parse_falls_back_on_indented_code_flip() {
     ];
     // try_incremental_parse must return None (full-rebuild signal).
     assert!(
-        v.try_incremental_parse(&text_of(&new_lines), 1, None)
+        v.try_incremental_parse(&text_of(&new_lines), 1, None, 0)
             .is_none(),
         "indented-code flip must force a full rebuild"
     );
@@ -436,7 +440,7 @@ fn try_incremental_parse_falls_back_when_damaged_row_is_inside_lazy_block() {
         "    more".to_string(),
     ];
     assert!(
-        v.try_incremental_parse(&text_of(&new_lines), 1, None)
+        v.try_incremental_parse(&text_of(&new_lines), 1, None, 0)
             .is_none(),
         "edit inside an open lazy-continuable block must force a full rebuild"
     );
@@ -456,7 +460,7 @@ fn try_incremental_parse_falls_back_on_html_block_flip() {
         "gamma".to_string(),
     ];
     assert!(
-        v.try_incremental_parse(&text_of(&new_lines), 1, None)
+        v.try_incremental_parse(&text_of(&new_lines), 1, None, 0)
             .is_none(),
         "HTML-block opener flip must force a full rebuild"
     );
@@ -909,4 +913,55 @@ fn typing_among_many_reference_links_splices() {
     let parse = type_on(&lines, 252);
     assert!(parse.last_was_incremental(), "a keystroke splices");
     parse.assert_matches_fresh("typing among many references");
+}
+
+#[test]
+fn typing_a_frontmatter_fence_reparses_the_rows_it_moves() {
+    let labels = |parsed: &ParsedBuffer| -> Vec<Vec<(usize, usize)>> {
+        parsed
+            .lines
+            .iter()
+            .map(|l| {
+                l.elements
+                    .iter()
+                    .filter(|e| e.kind == ElementKind::Label)
+                    .map(|e| (e.start_char, e.end_char))
+                    .collect()
+            })
+            .collect()
+    };
+    let before: Vec<String> = ["title: #a", "---", "#b"].map(String::from).to_vec();
+    let after: Vec<String> = ["---", "title: #a", "---", "#b"].map(String::from).to_vec();
+    let mut parse = NoteParse::new();
+    update(&mut parse, &before, 0, 1);
+    parse.note_damage(0..1, 1);
+    update(&mut parse, &after, 0, 2);
+    let want = ParsedBuffer::parse(&text_of(&after));
+    assert_eq!(labels(parse.buf()), labels(&want));
+    assert_eq!(labels(&want), [vec![], vec![], vec![], vec![(0, 2)]]);
+}
+
+#[test]
+fn typing_inside_the_frontmatter_of_a_large_note_stays_incremental() {
+    // The block keeps its rows, so the window parse takes the keystroke and
+    // a large note keeps its styles (no placeholder). Enter or a join
+    // changes the row count, which always takes the full parse.
+    let mut lines: Vec<String> = ["---", "title: a #fm", "---", "#body"]
+        .map(String::from)
+        .to_vec();
+    lines.extend(large());
+    let text = text_of(&lines);
+    let mut parse = NoteParse::new();
+    let _ = parse.update(&text, 1, 0);
+    assert!(parse.install_full_parse(1, ParsedBuffer::parse(&text)));
+    let _ = parse.update(&text, 1, 0);
+    lines[1] = "title: ab #fm".into();
+    parse.note_damage(1..2, 0);
+    let _ = parse.update(&text_of(&lines), 2, 1);
+    assert!(
+        parse.last_was_incremental(),
+        "the window parse took the edit"
+    );
+    assert_eq!(parse.frontmatter().map(|b| b.lines.clone()), Some(0..3));
+    parse.assert_matches_fresh("typing inside the frontmatter");
 }

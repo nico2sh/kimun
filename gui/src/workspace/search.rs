@@ -2322,10 +2322,10 @@ fn query_help_body(t: &Theme) -> AnyElement {
 /// The query-syntax dialog's width, in rems.
 const HELP_REMS: f32 = 30.;
 
-/// The search query for a label: `#label`, quoted as one term (a
-/// frontmatter label may hold spaces).
+/// The search query that finds only `label`: `#label`, quoted as one term
+/// when it needs it (a frontmatter label may hold spaces or a `*`).
 pub(crate) fn label_query(label: &str) -> String {
-    format!("#{}", kimun_core::quote_query_term(label))
+    kimun_core::label_query_term(label)
 }
 
 impl Workspace {

@@ -14,7 +14,7 @@ use ratatui::layout::Rect;
 use super::popup::{self, key_command, mouse_command};
 use crate::logic::autocomplete::{
     AutocompleteEngine, AutocompleteHost, AutocompleteMode, AutocompleteState, HandleKeyOutcome,
-    RedrawCallback, SuggestionSource, TriggerOptions,
+    RedrawCallback, SuggestionSource,
 };
 use crate::settings::themes::Theme;
 
@@ -31,11 +31,6 @@ impl AutocompleteController {
             engine: AutocompleteEngine::new(suggestions, mode),
             rows_rect: Rect::default(),
         }
-    }
-
-    pub fn with_trigger_opts(mut self, opts: TriggerOptions) -> Self {
-        self.engine = self.engine.with_trigger_opts(opts);
-        self
     }
 
     pub fn with_debounce(mut self, debounce: Duration) -> Self {

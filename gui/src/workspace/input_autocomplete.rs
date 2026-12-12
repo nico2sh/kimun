@@ -39,7 +39,7 @@ use gpui_kit::{
 use kimun_core::NoteVault;
 use kimun_notes::logic::autocomplete::{
     AutocompleteEngine, AutocompleteHost, AutocompleteMode, AutocompleteState, HandleKeyOutcome,
-    PopupCommand, TriggerKind, TriggerOptions, VaultSuggestions,
+    PopupCommand, TriggerKind, VaultSuggestions,
 };
 use kimun_notes::logic::editor::snapshot::EditorSnapshot;
 use kimun_notes::logic::message::Notifier;
@@ -118,13 +118,7 @@ impl InputAutocomplete {
         let mut engine = AutocompleteEngine::new(
             Arc::new(VaultSuggestions { vault }),
             AutocompleteMode::SearchQuery,
-        )
-        .with_trigger_opts(TriggerOptions {
-            // A query field has no Markdown headers, code spans or links.
-            disambiguate_header: false,
-            apply_exclusion_zone: false,
-            ..TriggerOptions::default()
-        });
+        );
         engine.set_redraw_callback(redraw);
         Self {
             engine,

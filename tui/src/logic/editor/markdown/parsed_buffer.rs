@@ -11,6 +11,7 @@ use super::{
 };
 use crate::logic::editor::parse_incremental::LineConstructKind;
 use crate::logic::editor::text_coords::byte_col_to_char_col;
+use kimun_core::note::scan::TagPlacement;
 use pulldown_cmark::{BrokenLink, CodeBlockKind, CowStr, Event, Options, Parser, Tag, TagEnd};
 use std::collections::HashSet;
 use std::ops::Range;
@@ -101,7 +102,16 @@ impl ParsedBuffer {
     /// blockquote-depth, setext-underline) refine the result. No second
     /// invocation of the pulldown parser.
     pub fn parse(text: &crate::ropetext::Text) -> ParsedBuffer {
-        Self::parse_lines(&rows_of(text))
+        use crate::logic::editor::note_parse::FrontmatterRows;
+        let body_row = FrontmatterRows::body_row(FrontmatterRows::locate(text).as_ref());
+        Self::parse_with_body(text, body_row)
+    }
+
+    /// [`Self::parse`] where the body starts at row `body_row`, the first
+    /// row after the frontmatter block (0 without one). No Label lies on a
+    /// row before it (tag placement, adr/0082).
+    pub fn parse_with_body(text: &crate::ropetext::Text, body_row: usize) -> ParsedBuffer {
+        Self::parse_lines_resolving(&rows_of(text), PARSER_OPTIONS, None, body_row)
     }
 
     /// The parse itself, over rows.
@@ -109,24 +119,30 @@ impl ParsedBuffer {
     /// Line-shaped because pulldown-cmark is: the walk indexes rows, and the
     /// post-passes classify them. [`Self::parse`] is the door the editor uses —
     /// this is what it does once the rows exist.
+    ///
+    /// No frontmatter: every row is body, so a `#name` on any row can be a
+    /// Label. A note with frontmatter goes through [`Self::parse`].
     pub fn parse_lines(lines: &[String]) -> ParsedBuffer {
         Self::parse_lines_with(lines, PARSER_OPTIONS)
     }
 
     /// [`Self::parse_lines`] with the pulldown-cmark `options` of the caller.
-    /// An Ask answer parses without tables, so its pipes stay text.
+    /// An Ask answer parses without tables, so its pipes stay text. No
+    /// frontmatter: every row is body.
     pub fn parse_lines_with(lines: &[String], options: Options) -> ParsedBuffer {
-        Self::parse_lines_resolving(lines, options, None)
+        Self::parse_lines_resolving(lines, options, None, 0)
     }
 
     /// [`Self::parse_lines_with`], where a reference that has no definition
     /// in `lines` resolves when `known` holds its label. A window parse
     /// passes the labels of the whole note, so a reference parses as a full
-    /// parse reads it. With `None` it is the plain parse.
+    /// parse reads it. With `None` it is the plain parse. The body starts at
+    /// row `body_row` of `lines`: no Label lies on a row before it.
     fn parse_lines_resolving(
         lines: &[String],
         options: Options,
         known: Option<&HashSet<String>>,
+        body_row: usize,
     ) -> ParsedBuffer {
         // Build joined buffer and per-line byte-offset table.
         let total_bytes: usize =
@@ -284,6 +300,15 @@ impl ParsedBuffer {
         };
         let parser = Parser::new_with_broken_link_callback(&joined, options, Some(resolve));
         let mut events = parser.into_offset_iter();
+        // Tag placement (adr/0082): the core rule decides which `#name` is a
+        // Label, over the same events, with no second parse.
+        let body_start = line_starts
+            .get(body_row)
+            .map_or(joined.len(), |&b| b.min(joined.len()));
+        let mut placement = TagPlacement::new(&joined, body_start);
+        for (label, def) in events.reference_definitions().iter() {
+            placement.reference_definition(label, def.span.clone());
+        }
         let mut definitions: Vec<(usize, String)> = events
             .reference_definitions()
             .iter()
@@ -294,6 +319,7 @@ impl ParsedBuffer {
             .collect();
         definitions.sort_unstable();
         for (event, range) in events.by_ref() {
+            placement.step(&event, &range);
             let (sr, sc) = byte_to_row_col(range.start, lines, &line_starts);
             let (er, ec) = byte_to_row_col(range.end, lines, &line_starts);
 
@@ -620,6 +646,19 @@ impl ParsedBuffer {
             flags
         };
 
+        // The Labels of each row, from tag placement. A tag lies inside one
+        // text event, so on one row.
+        let mut labels: Vec<Vec<Element>> = vec![Vec::new(); lines.len()];
+        for tag in placement.finish().tags {
+            let (row, start_char) = byte_to_row_col(tag.byte_start, lines, &line_starts);
+            let end_char = start_char + joined[tag.byte_start..tag.byte_end].chars().count();
+            labels[row].push(Element {
+                start_char,
+                end_char,
+                kind: ElementKind::Label,
+            });
+        }
+
         // Per-line post-processing: heading trailing whitespace, wikilinks, bitmasks.
         let mut out: Vec<ParsedLine> = Vec::with_capacity(lines.len());
         for (row, line) in lines.iter().enumerate() {
@@ -661,40 +700,7 @@ impl ParsedBuffer {
             detect_wikilinks(line, &mut cv, &mut els);
             let image_placeholders = detect_image_placeholders(line, &mut cv, &mut els);
 
-            // Scan for #hashtag spans and emit Label elements.
-            // Guards (all must pass):
-            //   F4: skip if this line is inside a fenced code block
-            //   F2: word-boundary guard (handled inside label_matches)
-            //   F3: skip if the span overlaps InlineCode, Link, WikiLink, Image or
-            //       a footnote
-            if !line_in_code_block[row] {
-                let line_str = line.as_str();
-                for lm in kimun_core::note::scan::label_matches(line_str) {
-                    // Convert byte offsets to char offsets for Element storage.
-                    let start_char = line_str[..lm.byte_start].chars().count();
-                    let end_char =
-                        start_char + line_str[lm.byte_start..lm.byte_end].chars().count();
-                    // F3: overlap guard (InlineCode + Link + WikiLink + Image)
-                    let overlaps_existing = els.iter().any(|e| {
-                        matches!(
-                            e.kind,
-                            ElementKind::InlineCode
-                                | ElementKind::Link
-                                | ElementKind::WikiLink
-                                | ElementKind::Image
-                                | ElementKind::FootnoteMarker
-                                | ElementKind::FootnoteDefinition
-                        ) && !(end_char <= e.start_char || start_char >= e.end_char)
-                    });
-                    if !overlaps_existing {
-                        els.push(Element {
-                            start_char,
-                            end_char,
-                            kind: ElementKind::Label,
-                        });
-                    }
-                }
-            }
+            els.append(&mut labels[row]);
             // Re-sort so elem_vis / elem_index precomputation sees elements in line order.
             els.sort_by_key(|e| e.start_char);
 
@@ -928,6 +934,9 @@ impl ParsedBuffer {
     /// The returned `reset_boundaries` are in slice-local index space
     /// (`0..range.len()`); `splice` shifts them by `range.start` when
     /// merging into the parent buffer's boundary set.
+    ///
+    /// No frontmatter: every row of the window is body. The editor's window
+    /// parse is [`Self::parse_range_resolving`], which takes the body row.
     pub fn parse_range(text: &crate::ropetext::Text, range: Range<usize>) -> ParsedBuffer {
         // Only the range's rows. This built every row of the note and then threw
         // all but `range` away — on the incremental path, which runs per
@@ -948,11 +957,16 @@ impl ParsedBuffer {
     /// outside `range` resolves through `known`, the labels of the whole
     /// note. The incremental parse uses this, so a window parses its
     /// references as a full parse does.
+    ///
+    /// `body_row` is the note's first row after the frontmatter block. In
+    /// the window, rows before it hold no Label.
     pub fn parse_range_resolving(
         text: &crate::ropetext::Text,
         range: Range<usize>,
         known: &HashSet<String>,
+        body_row: usize,
     ) -> ParsedBuffer {
+        let window_body_row = body_row.saturating_sub(range.start).min(range.len());
         let rows: Vec<String> = range
             .map(|row| {
                 text.line(row)
@@ -960,7 +974,7 @@ impl ParsedBuffer {
                     .into_owned()
             })
             .collect();
-        Self::parse_lines_resolving(&rows, PARSER_OPTIONS, Some(known))
+        Self::parse_lines_resolving(&rows, PARSER_OPTIONS, Some(known), window_body_row)
     }
 
     /// [`Self::parse_range`] over rows.

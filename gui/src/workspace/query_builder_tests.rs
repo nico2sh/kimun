@@ -37,13 +37,22 @@ const NOTES: &[(&str, &str)] = &[
 ];
 
 fn started(cx: &mut TestAppContext, rt: &Runtime) -> (TestVault, Started) {
-    let v = rt.block_on(test_vault(NOTES, &[]));
+    started_with(NOTES, cx, rt)
+}
+
+/// The workspace open on a vault of `notes`, the first of them shown.
+fn started_with(
+    notes: &[(&str, &str)],
+    cx: &mut TestAppContext,
+    rt: &Runtime,
+) -> (TestVault, Started) {
+    let v = rt.block_on(test_vault(notes, &[]));
     let started = open_started(
         cx,
-        vault_start(&v, FirstNote::Note(VaultPath::new("alpha.md"))),
+        vault_start(&v, FirstNote::Note(VaultPath::new(notes[0].0))),
         v.settings.clone(),
     );
-    let want = NOTES[0].1;
+    let want = notes[0].1;
     drive(rt, cx, |cx| {
         started.text(cx) == want && !started.indexing(cx)
     });
@@ -352,6 +361,37 @@ fn a_tag_row_suggests_the_vaults_tags(cx: &mut TestAppContext) {
         !s.shows(BUILDER_SUGGESTIONS_ID, cx),
         "a taken suggestion closes the list"
     );
+}
+
+/// A picked tag that holds a `*` becomes the raw query that finds only it:
+/// a tag row would read the `*` as a wildcard and find `axb` too.
+#[gpui_kit::test]
+fn a_picked_tag_with_a_star_finds_only_that_tag(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (_v, s) = started_with(
+        &[
+            ("starred.md", "---\ntags: [\"a*b\"]\n---\nstarred"),
+            ("other.md", "other #axb"),
+        ],
+        cx,
+        &rt,
+    );
+    builder_on(&s, &rt, "", cx);
+    let id = with_dialog(&s, cx, |d, _, _| d.row_id(0));
+    with_dialog(&s, cx, |d, window, cx| d.pick_kind(id, "Tag", window, cx));
+    with_dialog(&s, cx, |d, _, cx| d.set_exclude(id, true, cx));
+    type_in(&s, "a*", cx);
+    let d = dialog(&s, cx);
+    drive(&rt, cx, |cx| {
+        cx.read(|cx| d.read(cx).suggested()) == ["a*b".to_string()]
+    });
+    with_dialog(&s, cx, |d, window, cx| d.take_suggestion(0, window, cx));
+    assert_eq!(
+        rows_of(&s, cx),
+        [(RowKind::Raw, false, "-#\"a*b\"".to_string())]
+    );
+    assert_eq!(query_of(&s, cx), "-#\"a*b\"");
 }
 
 /// A tag row lists the vault's tags before anything is typed: the builder is

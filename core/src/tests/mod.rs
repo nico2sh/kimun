@@ -9,6 +9,7 @@ mod link_resolution;
 mod modify_backup;
 mod property_api;
 mod saved_search;
+mod search_pinning;
 mod suggest_api;
 mod vault;
 mod vault_actions;

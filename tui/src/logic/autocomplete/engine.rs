@@ -8,12 +8,14 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use super::command::{PopupAction, PopupCommand, PopupOutcome, apply_command};
 use super::host::AutocompleteHost;
+use super::query_trigger::detect_query_trigger;
 use super::source::{SuggestionItem, SuggestionSource};
 use super::state::{AutocompleteState, DEFAULT_MAX_VISIBLE_ROWS, Suggestion};
-use super::trigger::{TriggerKind, TriggerOptions, ZoneOracle, detect_trigger_with_oracle};
+use super::trigger::{TriggerKind, ZoneOracle, detect_trigger_with_oracle};
 use crate::logic::editor::claim::has_trigger_before_cursor;
 #[cfg(test)]
 use crate::logic::editor::snapshot::EditorSnapshot;
+use crate::logic::query::VAR_NOTE;
 use crate::util::single_slot_task::SingleSlotTask;
 
 /// Whether the open-note option is offered for what is typed after a note
@@ -53,14 +55,16 @@ const DEFAULT_FETCH_LIMIT: usize = 50;
 /// debounce entirely so the popup feels instant on open.
 const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(80);
 
-/// Whether wikilink triggers are honoured. The editor uses
-/// `Both`; the search box uses `HashtagOnly` because the search syntax has
-/// no `[[…]]` operator.
+/// Which triggers a host takes. The note editor uses `Both` (wikilinks and
+/// hashtags, by the note trigger). A search-query box uses `SearchQuery`,
+/// which reads the query with core's lexer (the query trigger).
+/// `HashtagOnly` takes the note trigger's hashtags only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AutocompleteMode {
     Both,
     HashtagOnly,
-    /// Search-query box: hashtags (labels) + note-name operators (`<`, `>`, `=`).
+    /// Search-query box: labels, note-name operators (`<`, `>`, `=` and
+    /// their long forms) and saved searches after a leading `?`.
     SearchQuery,
 }
 
@@ -71,10 +75,6 @@ pub struct AutocompleteEngine {
     state: Option<AutocompleteState>,
     suggestions: Arc<dyn SuggestionSource>,
     mode: AutocompleteMode,
-    /// Trigger-detection options passed to `detect_trigger_with` on every
-    /// `sync`. The editor leaves header disambiguation on; the search box
-    /// switches it off because its input has no Markdown headers.
-    trigger_opts: TriggerOptions,
     /// Monotonic counter incremented on every fired query. Responses that
     /// arrive with a stale generation are discarded.
     generation: u64,
@@ -98,11 +98,11 @@ pub struct AutocompleteEngine {
     /// plus its `ExclusionZones` computed LAZILY (`None` until the
     /// trigger veto first needs them). The text is rebuilt only when the
     /// revision moves; cursor moves reuse it. The zones — a full-buffer
-    /// pulldown-cmark + regex scan — are computed only when a `[[`/`#`
-    /// opener is found, then memoized here so a later cursor move at the
-    /// same revision reuses them. Hosts with no stable revision identity
-    /// (search-box modal) return `None` from `content_revision` and never
-    /// populate this slot.
+    /// pulldown-cmark parse with the tag placement fold — are computed only
+    /// when a `[[`/`#` opener is found, then memoized here so a later
+    /// cursor move at the same revision reuses them. Hosts with no stable
+    /// revision identity (search-box modal) return `None` from
+    /// `content_revision` and never populate this slot.
     cached_text: Option<(NonZeroU64, String, Option<ExclusionZones>)>,
     /// Optional callback used to wake the host's render loop after an
     /// async query posts its result. Decoupled from any specific event
@@ -155,7 +155,6 @@ impl AutocompleteEngine {
             state: None,
             suggestions,
             mode,
-            trigger_opts: TriggerOptions::default(),
             generation: 0,
             result_tx,
             result_rx,
@@ -166,14 +165,6 @@ impl AutocompleteEngine {
             cached_text: None,
             redraw_cb: None,
         }
-    }
-
-    /// Override the trigger-detection options. Used by the search-box
-    /// controller to disable the column-0 header disambiguation rule
-    /// (Markdown headers don't exist in a search input).
-    pub fn with_trigger_opts(mut self, opts: TriggerOptions) -> Self {
-        self.trigger_opts = opts;
-        self
     }
 
     /// Override the per-refinement debounce window. Tests pass
@@ -333,46 +324,45 @@ impl AutocompleteEngine {
         let cache_key = host.cache_key();
         // Rebuild the joined buffer text only when the host's cache key
         // has moved on; cursor moves reuse it. The expensive
-        // `ExclusionZones` scan (full-buffer pulldown-cmark + regex)
+        // `ExclusionZones` scan (one pulldown-cmark parse of the buffer
+        // with the core tag placement fold, adr/0082)
         // stays LAZY — the oracle below computes it only if the local
         // trigger scan finds a `[[`/`#` opener that needs the exclusion
         // veto, and memoizes it into the cache slot so a later cursor
         // move at the same revision reuses it. Normal prose keystrokes
         // (no opener at the caret) never pay the scan at all.
-        //
-        // The leading-`?` SavedSearch trigger is enabled only in the
-        // search-query box (`mode == SearchQuery`); the editor leaves it off
-        // so a note opening with `?` can't shadow `#`/`[[`. Deriving it from
-        // the mode here keeps the controller the single authority on the gate.
-        let opts = TriggerOptions {
-            allow_saved_search: matches!(self.mode, AutocompleteMode::SearchQuery),
-            ..self.trigger_opts
-        };
 
+        // A search-query box reads its query with core's lexer (the query
+        // trigger): no Markdown, so no zones and no header rule.
+        //
         // `cache_key == None` opts the host out (search-box modal): join
         // locally, use a throwaway lazy memo, and never touch the cache.
-        let trigger = match cache_key {
-            Some(rev) => {
-                let hit = matches!(&self.cached_text, Some((r, _, _)) if *r == rev);
-                if !hit {
-                    self.cached_text = Some((rev, snap.text.to_string(), None));
+        let trigger = if matches!(self.mode, AutocompleteMode::SearchQuery) {
+            detect_query_trigger(&snap.text.to_string(), cursor)
+        } else {
+            match cache_key {
+                Some(rev) => {
+                    let hit = matches!(&self.cached_text, Some((r, _, _)) if *r == rev);
+                    if !hit {
+                        self.cached_text = Some((rev, snap.text.to_string(), None));
+                    }
+                    let (_, text, zones_slot) = self.cached_text.as_mut().expect("just populated");
+                    let text: &str = text;
+                    let mut oracle = LazyZoneOracle {
+                        text,
+                        zones: zones_slot,
+                    };
+                    detect_trigger_with_oracle(text, cursor, &mut oracle)
                 }
-                let (_, text, zones_slot) = self.cached_text.as_mut().expect("just populated");
-                let text: &str = text;
-                let mut oracle = LazyZoneOracle {
-                    text,
-                    zones: zones_slot,
-                };
-                detect_trigger_with_oracle(text, cursor, opts, &mut oracle)
-            }
-            None => {
-                let text = snap.text.to_string();
-                let mut zones: Option<ExclusionZones> = None;
-                let mut oracle = LazyZoneOracle {
-                    text: &text,
-                    zones: &mut zones,
-                };
-                detect_trigger_with_oracle(&text, cursor, opts, &mut oracle)
+                None => {
+                    let text = snap.text.to_string();
+                    let mut zones: Option<ExclusionZones> = None;
+                    let mut oracle = LazyZoneOracle {
+                        text: &text,
+                        zones: &mut zones,
+                    };
+                    detect_trigger_with_oracle(&text, cursor, &mut oracle)
+                }
             }
         };
 
@@ -386,9 +376,7 @@ impl AutocompleteEngine {
             }
             (AutocompleteMode::SearchQuery, TriggerKind::Hashtag | TriggerKind::LinkFilter) => true,
             (AutocompleteMode::SearchQuery, TriggerKind::Wikilink) => false,
-            // SavedSearch detection is already gated by mode above (only
-            // `SearchQuery` sets `allow_saved_search`), so reaching here in any
-            // other mode is impossible; accept it wherever it was detected.
+            // Only the query trigger (`SearchQuery`) detects a saved search.
             (_, TriggerKind::SavedSearch) => true,
         });
 
@@ -435,6 +423,8 @@ impl AutocompleteEngine {
         if let Some(state) = self.state.as_mut() {
             state.kind = trigger.kind;
             state.opener = trigger.opener;
+            state.quote = trigger.quote;
+            state.quote_open = trigger.quote_open;
             state.query = trigger.query.clone();
             state.replace_range = trigger.replace_range.clone();
             state.anchor = anchor;
@@ -605,12 +595,61 @@ impl AutocompleteEngine {
                     saved_search_name: None,
                 })
             }
+            TriggerKind::Hashtag | TriggerKind::LinkFilter
+                if self.mode == AutocompleteMode::SearchQuery
+                    && state.quote.is_some_and(|q| !suggestion.display.contains(q))
+                    && suggestion.display != VAR_NOTE =>
+            {
+                // Inside a quote the user opened: the raw name goes in. An
+                // open quote is closed. The cursor lands after the closing
+                // quote when the cursor is at the value end. `{note}` is not
+                // a raw name: it resolves to a quoted name, so it takes the
+                // branch below, which drops the user's quotes.
+                let quote = state.quote.expect("guarded");
+                let mut new_text = suggestion.display.clone();
+                let mut new_cursor_byte = range.start + new_text.len();
+                if state.quote_open {
+                    new_text.push(quote);
+                    new_cursor_byte += quote.len_utf8();
+                } else if buffer[range.end..].starts_with(quote) {
+                    new_cursor_byte += quote.len_utf8();
+                }
+                Some(AcceptAction {
+                    range,
+                    new_text,
+                    new_cursor_byte,
+                    saved_search_name: None,
+                })
+            }
             TriggerKind::Hashtag | TriggerKind::LinkFilter => {
-                // A label or note name with spaces is one quoted query term.
-                let new_text = if matches!(self.mode, AutocompleteMode::SearchQuery) {
-                    kimun_core::quote_query_term(&suggestion.display)
-                } else {
-                    suggestion.display
+                // A label or note name with spaces is one quoted query term,
+                // and so is a label with a `*`, which unquoted would be a
+                // wildcard. The `#` is already typed.
+                //
+                // A name that holds the quote the user opened (`<'it` and
+                // `it's a plan`) cannot go inside that quote: the user's
+                // quotes go, and core writes the term with its own quoting.
+                let range = match state.quote {
+                    Some(quote) if self.mode == AutocompleteMode::SearchQuery => {
+                        let start = range.start.saturating_sub(quote.len_utf8());
+                        let end = if !state.quote_open && buffer[range.end..].starts_with(quote) {
+                            range.end + quote.len_utf8()
+                        } else {
+                            range.end
+                        };
+                        start..end
+                    }
+                    _ => range,
+                };
+                let new_text = match (self.mode, kind) {
+                    (AutocompleteMode::SearchQuery, TriggerKind::Hashtag) => {
+                        let term = kimun_core::label_query_term(&suggestion.display);
+                        term.strip_prefix('#').unwrap_or(&term).to_string()
+                    }
+                    (AutocompleteMode::SearchQuery, _) => {
+                        kimun_core::quote_query_term(&suggestion.display)
+                    }
+                    _ => suggestion.display,
                 };
                 let new_cursor_byte = range.start.saturating_add(new_text.len());
                 Some(AcceptAction {
@@ -1392,6 +1431,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn search_field_quotes_a_label_with_a_star_on_accept() {
+        // Unquoted, the `*` would be a wildcard and find other labels too.
+        let (_tmp, vault) = new_vault_with(&[], &[("a", "---\ntags: [\"a*b\"]\n---\nbody")]).await;
+        let mut c = make_controller(vault, AutocompleteMode::SearchQuery);
+        let host_text = "#a";
+        let mut host = FakeHost::new(host_text, host_text.len());
+        c.sync(&host);
+        drain_results(&mut c).await;
+        let st = c.state().unwrap();
+        let index = st
+            .items
+            .iter()
+            .position(|s| s.display == "a*b")
+            .expect("the label a*b is suggested");
+        for _ in 0..index {
+            c.handle_command(PopupCommand::Down, &host);
+        }
+        let outcome = c.handle_command(PopupCommand::Accept, &host);
+        let HandleKeyOutcome::Accepted(action) = outcome else {
+            panic!("expected Accepted, got {:?}", outcome);
+        };
+        host.apply(&action);
+        assert_eq!(host.buffer, "#\"a*b\"");
+        assert_eq!(
+            kimun_core::SearchTerms::from_query_string(&host.buffer).filters(),
+            [kimun_core::Filter::label(
+                kimun_core::LabelFilter::exact("a*b"),
+                false
+            )]
+        );
+    }
+
+    #[tokio::test]
     async fn search_field_quotes_a_note_name_with_spaces_on_accept() {
         let (_tmp, vault) = new_vault_with(&["my note"], &[]).await;
         let mut c = make_controller(vault, AutocompleteMode::SearchQuery);
@@ -1404,6 +1476,123 @@ mod tests {
         };
         host.apply(&action);
         assert_eq!(host.buffer, ">\"my note\"");
+    }
+
+    /// Accept the suggestion "my note" for `text` with the cursor at
+    /// `cursor`, in a query box over a vault with that note.
+    async fn accept_in_query_box(text: &str, cursor: usize) -> (String, usize) {
+        accept_named_in_query_box(&["my note"], &[], text, cursor, "my note").await
+    }
+
+    /// Accept the suggestion `pick` for `text` with the cursor at `cursor`,
+    /// in a query box over a vault with `notes` and `tagged` notes.
+    async fn accept_named_in_query_box(
+        notes: &[&str],
+        tagged: &[(&str, &str)],
+        text: &str,
+        cursor: usize,
+        pick: &str,
+    ) -> (String, usize) {
+        let (_tmp, vault) = new_vault_with(notes, tagged).await;
+        let mut c = make_controller(vault, AutocompleteMode::SearchQuery);
+        let mut host = FakeHost::new(text, cursor);
+        c.sync(&host);
+        drain_results(&mut c).await;
+        let st = c.state().expect("the popup is open");
+        let index = st
+            .items
+            .iter()
+            .position(|s| s.display == pick)
+            .unwrap_or_else(|| panic!("{pick} is suggested"));
+        for _ in 0..index {
+            c.handle_command(PopupCommand::Down, &host);
+        }
+        let outcome = c.handle_command(PopupCommand::Accept, &host);
+        let HandleKeyOutcome::Accepted(action) = outcome else {
+            panic!("expected Accepted, got {:?}", outcome);
+        };
+        host.apply(&action);
+        (host.buffer, host.cursor)
+    }
+
+    #[tokio::test]
+    async fn accepting_inside_an_open_quote_closes_it() {
+        let (buffer, cursor) = accept_in_query_box("<\"my no", 7).await;
+        assert_eq!(buffer, "<\"my note\"");
+        assert_eq!(cursor, buffer.len());
+    }
+
+    #[tokio::test]
+    async fn accepting_inside_a_closed_quote_keeps_one_closing_quote() {
+        let (buffer, cursor) = accept_in_query_box("<\"my no\"", 7).await;
+        assert_eq!(buffer, "<\"my note\"");
+        assert_eq!(cursor, buffer.len());
+    }
+
+    #[tokio::test]
+    async fn a_name_with_the_opening_quote_is_quoted_by_core() {
+        // `<'it's a plan'` would read as `<'it'` and stray terms, so the
+        // user's quote goes and core quotes the name with the other quote.
+        let (buffer, cursor) =
+            accept_named_in_query_box(&["it's a plan"], &[], "<'it", 4, "it's a plan").await;
+        assert_eq!(buffer, "<\"it's a plan\"");
+        assert_eq!(cursor, buffer.len());
+        let st = kimun_core::SearchTerms::from_query_string(&buffer);
+        let links: Vec<&str> = st
+            .of_kind(kimun_core::FilterKind::LinksTo, false)
+            .filter_map(|f| f.text())
+            .collect();
+        assert_eq!(links, ["it's a plan"]);
+        let (buffer, _) =
+            accept_named_in_query_box(&["it's a plan"], &[], "<'it'", 4, "it's a plan").await;
+        assert_eq!(buffer, "<\"it's a plan\"");
+    }
+
+    #[tokio::test]
+    async fn a_label_with_the_opening_quote_is_written_by_core() {
+        let tagged = [("a", "---\ntags: [\"it's\"]\n---\nbody")];
+        let (buffer, _) = accept_named_in_query_box(&[], &tagged, "#'it", 4, "it's").await;
+        assert_eq!(buffer, "#it's");
+        assert_eq!(
+            kimun_core::SearchTerms::from_query_string(&buffer).filters(),
+            [kimun_core::Filter::label(
+                kimun_core::LabelFilter::exact("it's"),
+                false
+            )]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_open_note_inside_a_quote_resolves_to_a_link_filter() {
+        // `{note}` resolves to a quoted name, so it cannot sit inside the
+        // user's quote: `<"{note}"` resolved to `<""meeting notes""`, a
+        // full-text search. The user's quotes go.
+        let note = kimun_core::nfs::VaultPath::note_path_from("work/meeting notes.md");
+        let ctx = crate::logic::query::QueryContext::with_note(Some(note));
+        for (text, cursor) in [("<\"", 2), ("<\"no", 4), ("<\"no\"", 4), ("-<'", 3)] {
+            let (buffer, cursor) =
+                accept_named_in_query_box(&[], &[], text, cursor, "{note}").await;
+            assert_eq!(cursor, buffer.len(), "{text}");
+            let resolved = crate::logic::query::resolve_query(&buffer, &ctx);
+            let st = kimun_core::SearchTerms::from_query_string(&resolved);
+            let links: Vec<&str> = st
+                .of_kind(kimun_core::FilterKind::LinksTo, text.starts_with('-'))
+                .filter_map(|f| f.text())
+                .collect();
+            assert_eq!(links, ["meeting notes"], "{text} gave {buffer}");
+            assert!(
+                st.of_kind(kimun_core::FilterKind::Text, false)
+                    .next()
+                    .is_none(),
+                "{text} gave {buffer}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_long_form_completes_in_the_query_box() {
+        let (buffer, _) = accept_in_query_box("-lk:my", 6).await;
+        assert_eq!(buffer, "-lk:\"my note\"");
     }
 
     #[tokio::test]

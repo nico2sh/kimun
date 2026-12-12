@@ -6,19 +6,25 @@
 /// content actually matched on. Shared by the telescope preview and the
 /// editor's arrive-from-query emphasis.
 pub fn emphasis_needles(query: &str) -> Vec<String> {
+    use kimun_core::FilterKind;
     let terms = kimun_core::SearchTerms::from_query_string(query);
-    let mut needles: Vec<String> = terms
-        .terms
-        .iter()
-        .map(|t| t.to_lowercase())
+    let lowered = |kind| {
+        terms
+            .of_kind(kind, false)
+            .filter_map(|f| f.text())
+            .map(str::to_lowercase)
+    };
+    let mut needles: Vec<String> = lowered(FilterKind::Text)
         .chain(
+            // A wildcard label names no text to find, so it gives no needle.
             terms
-                .labels
-                .iter()
-                .map(|l| format!("#{}", l.to_lowercase())),
+                .of_kind(FilterKind::Label, false)
+                .filter_map(|f| f.as_label())
+                .filter(|l| !l.wildcard)
+                .map(|l| format!("#{}", l.name)),
         )
-        .chain(terms.links.iter().map(|l| l.to_lowercase()))
-        .chain(terms.forward_links.iter().map(|l| l.to_lowercase()))
+        .chain(lowered(FilterKind::LinksTo))
+        .chain(lowered(FilterKind::LinkedFrom))
         .filter(|t| !t.is_empty() && !t.contains('{'))
         .collect();
     needles.sort_unstable();
@@ -41,5 +47,13 @@ mod tests {
     fn error_reason_only_for_unterminated() {
         assert_eq!(error_reason(r#"a "open"#), Some("open quote"));
         assert_eq!(error_reason(r#"a "closed""#), None);
+    }
+
+    #[test]
+    fn only_an_exact_label_gives_a_needle() {
+        assert_eq!(
+            emphasis_needles(r#"#Sub #sub/* #"a*b""#),
+            vec!["#a*b", "#sub"]
+        );
     }
 }

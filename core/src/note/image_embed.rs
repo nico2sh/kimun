@@ -382,6 +382,12 @@ mod tests {
     }
 
     #[test]
+    fn an_embed_line_in_an_html_block_is_no_embed() {
+        assert!(image_embeds("<div>\n![x](a.png)\n</div>").is_empty());
+        assert_eq!(image_embeds("<div>\n\n![x](a.png)\n").len(), 1);
+    }
+
+    #[test]
     fn whole_line_markdown_image_is_an_embed() {
         let embeds = image_embeds("![a](pic.png)");
         assert_eq!(embeds.len(), 1);

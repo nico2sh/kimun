@@ -14,9 +14,7 @@ pub use crate::logic::list::{
 pub use crate::logic::list::{ResolvingRowSource, Unresolvable};
 pub use seams::{SearchRow, SuggestionItem, SuggestionSource, VaultSuggestions};
 
-use crate::components::autocomplete::{
-    AutocompleteController, AutocompleteMode, HandleKeyOutcome, TriggerOptions,
-};
+use crate::components::autocomplete::{AutocompleteController, AutocompleteMode, HandleKeyOutcome};
 use crate::components::single_line_input::{InputOutcome, SingleLineInput};
 use crate::keys::key_combo::KeyCombo;
 use crate::logic::list::{ListHolder, ListSetup, Polled};
@@ -231,14 +229,9 @@ impl<R: SearchRow> SearchList<R> {
         let input = SingleLineInput::with_value(&b.initial_query);
         let debounce = b.debounce;
         let autocomplete = b.autocomplete.map(|(suggestions, mode)| {
-            let mut ac =
-                AutocompleteController::new(suggestions, mode).with_trigger_opts(TriggerOptions {
-                    disambiguate_header: false,
-                    apply_exclusion_zone: false,
-                    // The controller derives `allow_saved_search` from its mode
-                    // at detect time, so this seed value is not load-bearing.
-                    ..TriggerOptions::default()
-                });
+            // The engine picks the trigger by mode: a `SearchQuery` box reads
+            // its query with core's lexer, with no Markdown rules.
+            let mut ac = AutocompleteController::new(suggestions, mode);
             if let Some(d) = debounce {
                 ac = ac.with_debounce(d);
             }
