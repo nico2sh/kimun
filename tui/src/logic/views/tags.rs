@@ -21,8 +21,9 @@ impl ListRow for TagEntry {
 
     fn yank_target(&self) -> Option<YankTarget> {
         // With the `#` sigil, so the copied text is usable as-is in a note —
-        // unless the label can't be a hashtag (a frontmatter tag with spaces
-        // or dashes): then the label itself.
+        // unless the label breaks the tag-name rule of ADR 0081 (a
+        // frontmatter tag with spaces, or one that starts or ends with a
+        // separator): then the label itself.
         let text = if kimun_core::note::is_hashtag_label(&self.label) {
             format!("#{}", self.label)
         } else {

@@ -98,6 +98,7 @@ pub use card::{
 };
 pub use extract::{source_file_content_type, ExtractError};
 pub use index::file::IndexFile;
+pub use index::query_lexer::{lex_query, query_token_at, QueryField, QueryToken, QueryTokenAt};
 pub use index::search_terms::{
     expand_bare_note_prefixes, label_query_term, query_has_unterminated_quote, query_token_spans,
     quote_query_term, strip_order_directive, with_order_directive, LabelFilter, OrderBy,

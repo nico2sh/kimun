@@ -252,7 +252,7 @@ kimu*          # starts with "kimu"
 | `^%key` | `or:prop:key` | sort by a property (`-^%key` descending; notes without it last) |
 | `-term` | | exclude notes containing term |
 
-**Hashtag labels** — any `#name` token in a note body (letters/digits/underscore) is indexed as a label and is case-insensitive. Hashtags inside frontmatter, code spans, fenced blocks, HTML, link bodies, and wikilinks are NOT indexed. Multiple `#` filters AND together.
+**Hashtag labels** — any `#name` token in a note body is indexed as a label and is case-insensitive. A name holds letters, digits and combining marks of any script and `_` (a digits-only name such as `#2024` is a label), with single separators between them: `-`, `/`, U+200C or U+200D; a name cannot start with a separator, and a separator at the end is not part of the label. Hashtags inside frontmatter, code spans, fenced blocks, HTML, link bodies, wikilinks, footnote markers (`[^#x]`) and link reference definitions (`[r]: #x`) are NOT indexed, and neither is an escaped `\#name`. Multiple `#` filters AND together.
 
 **Link filters** — `<note` (or `lk:note`) matches notes that link **to** `note` (its backlinks); `>note` (or `fwd:note`) matches the notes that `note` links **to** (its forward links). Both match by note name (`.md` optional, case-insensitive); a bare name matches in any folder, `<dir/note` / `>dir/note` disambiguates, and `*` wildcards work (`<proj*`). Only links to other notes count, not attachments or URLs.
 

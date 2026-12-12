@@ -220,9 +220,13 @@ A search operator that selects notes by the note links between them, in one of t
 `X` is read as a **wikilink** typed at the vault root: a bare name matches by note name in any folder, a name with folder parts matches as a path ending, a leading `/` is an exact path (extension optional, case-insensitive, `*` wildcards). A link and `X` match when they can point at the same note, so `<work/plan` also finds the notes whose `[[plan]]` is ambiguous.
 _Avoid_: backlink search (names only one direction), `>`/`@` (the superseded chars).
 
+**Query token**:
+One unit of a query as the core query lexer reads it. A token has an optional `-` and an optional field prefix, such as `#`, `lb:`, `<`, `or:` or another prefix of the operator alphabet. Then it has a value that is plain, quoted, or an unterminated quote. Each token knows its field, its negation, its value, whether the value is quoted, and its place in the query text. The parser, the rewriters, the highlighter and the query-box completion all read query tokens.
+_Avoid_: term (only a bare full-text token), word, chunk.
+
 **Query variable**:
 A `{name}` placeholder inside a query that the TUI resolves to a runtime value before handing a plain query string to core. Core's query language has no notion of these — substitution happens entirely in the presentation layer. The first variable is `{note}`, the **clean name** of the note currently open in the editor; a bare `<` typed in the query panel is sugar that expands to `<{note}`. Backlinks of the current note are therefore just the query `<{note}`.
-_Avoid_: macro, token (too generic), current-note placeholder (only describes one variable)
+_Avoid_: macro, current-note placeholder (only describes one variable)
 
 **Query context**:
 The runtime values a query template resolves a **query variable** against, as `QueryContext` — today just the open note, but the single place future variables (`{date}`, `{selection}`, …) extend. `resolve_query`/`query_is_unresolvable` take a `&QueryContext`, and a **resolving row source** reads a fresh one per load, so adding a variable touches this struct and the resolver only — never the row sources or call sites.
@@ -764,7 +768,8 @@ _Avoid_: span helpers / zone helpers (each names a part), parser utilities
 
 **Label**:
 A tag a note carries: an inline `#name` in the body, or an item of the frontmatter `tags` property. An inline `#name` holds letters, numbers and marks of any script, `_`, and single separators between them: `-`, `/`, or a zero-width joiner or non-joiner, which Persian and some Indic scripts write inside a word. A name of digits only is still a label. A frontmatter item can hold any text, for example `big project`. Labels are flat: `sub/tag` is one label, not a child of `sub`, and a search for `#sub` never finds it. A wildcard search (`#sub/*`) gives the hierarchy on request.
-_Avoid_: hashtag (only the inline form), nested tag, tag hierarchy, parent tag.
+"Tag" is the accepted word for the inline `#name` form and for the name rule. Existing code names keep "hashtag" (`is_hashtag_label`, `TriggerKind::Hashtag`).
+_Avoid_: hashtag in new text (code names excepted), nested tag, tag hierarchy, parent tag.
 
 **Tag placement**:
 The core rule that decides where a `#name` in note text counts as a tag: in prose, and not in code, an HTML block or the inside of an HTML tag, a link, a wikilink, a link reference definition, a footnote marker or frontmatter, and not after a backslash. The index walk, the editor highlight, the autocomplete and the image embed finder use it. It is separate from the tag-name rule, which decides what a name holds (ADR 0081).

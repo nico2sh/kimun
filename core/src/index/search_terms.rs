@@ -1,184 +1,10 @@
 use std::vec;
 
-use log::debug;
-
+use super::query_lexer::{
+    lex_query, quoted_len, token_head, QueryField, QueryToken, OPERATOR_CHARS, ORDER_CHAR,
+    ORDER_LETTER,
+};
 use crate::note::properties::{search_form, search_key};
-
-const ORDER_CHAR: &str = "^";
-const ORDER_LETTER: &str = "or";
-
-enum ElementType {
-    Invalid,
-    Term,
-    In,
-    At,
-    Path,
-    OrderBy { asc: bool },
-    ExcludedTerm,
-    ExcludedIn,
-    ExcludedAt,
-    ExcludedPath,
-    Label,
-    ExcludedLabel,
-    Links,
-    ExcludedLinks,
-    ForwardLinks,
-    ExcludedForwardLinks,
-    Property,
-    ExcludedProperty,
-}
-
-struct QueryTermExtractor {
-    el_type: ElementType,
-    term: String,
-    remainder: String,
-    /// Whether the term was read between quote characters (`#"a*b"`).
-    quoted: bool,
-}
-
-// Table of (long_prefix, short_prefix, element_type_tag) for non-special prefix types.
-// Excluded variants must come before their positive counterparts so longer prefixes match first.
-type PrefixEntry = (&'static str, &'static str, fn() -> ElementType);
-
-fn prefix_table() -> [PrefixEntry; 14] {
-    [
-        ("-name:", "-=", || ElementType::ExcludedAt),
-        ("-lk:", "-<", || ElementType::ExcludedLinks),
-        ("-fwd:", "->", || ElementType::ExcludedForwardLinks),
-        ("-in:", "-@", || ElementType::ExcludedIn),
-        ("-pt:", "-/", || ElementType::ExcludedPath),
-        ("-lb:", "-#", || ElementType::ExcludedLabel),
-        ("-prop:", "-%", || ElementType::ExcludedProperty),
-        ("name:", "=", || ElementType::At),
-        ("lk:", "<", || ElementType::Links),
-        ("fwd:", ">", || ElementType::ForwardLinks),
-        ("in:", "@", || ElementType::In),
-        ("pt:", "/", || ElementType::Path),
-        ("lb:", "#", || ElementType::Label),
-        ("prop:", "%", || ElementType::Property),
-    ]
-}
-
-fn detect_prefix(query: &str) -> Option<(ElementType, &str)> {
-    for (long, short, make_type) in prefix_table() {
-        if let Some(remaining) = query
-            .strip_prefix(long)
-            .or_else(|| query.strip_prefix(short))
-        {
-            return Some((make_type(), remaining));
-        }
-    }
-    None
-}
-
-impl QueryTermExtractor {
-    fn extract_and_consume<S: AsRef<str>>(query: S) -> QueryTermExtractor {
-        let query = query.as_ref().trim();
-
-        let (element_type, remaining) = if let Some((el_type, remaining)) = detect_prefix(query) {
-            (el_type, remaining.to_string())
-        } else {
-            // OrderBy must be checked before bare `-` so `-or:foo` and `-^foo`
-            // are recognized as descending sorts, not excluded terms.
-            if let Some((order, prefix_len)) = order_prefix(query) {
-                (order, query[prefix_len..].to_string())
-            } else if let Some(rest) = query.strip_prefix('-') {
-                (ElementType::ExcludedTerm, rest.to_string())
-            } else {
-                (ElementType::Term, query.to_string())
-            }
-        };
-
-        // A term quoting carries past a space (`%"due date"<x`,
-        // `%k="in progress"`, `^%"due date"`) ends at its closing quote.
-        match quoted_term_len(&element_type, &remaining) {
-            Some(Some(end)) => {
-                return QueryTermExtractor {
-                    el_type: element_type,
-                    term: remaining[..end].to_string(),
-                    remainder: remaining[end..].trim().to_string(),
-                    quoted: false,
-                };
-            }
-            Some(None) => {
-                return QueryTermExtractor {
-                    el_type: ElementType::Invalid,
-                    term: String::new(),
-                    remainder: String::new(),
-                    quoted: false,
-                };
-            }
-            None => {}
-        }
-
-        let (sep_char, mut term) = if remaining.starts_with('"') {
-            ('"', remaining.chars().skip(1).collect())
-        } else if remaining.starts_with("'") {
-            ('\'', remaining.chars().skip(1).collect())
-        } else {
-            (' ', remaining)
-        };
-
-        match term.find(sep_char) {
-            Some(pos) => {
-                let mut remaining = term.split_off(pos);
-                remaining = remaining
-                    .strip_prefix(sep_char)
-                    .map_or_else(|| remaining.trim().to_owned(), |s| s.trim().to_string());
-                debug!("TERM: {}", term);
-                debug!("REMAINING: {}", remaining);
-                QueryTermExtractor {
-                    el_type: element_type,
-                    term,
-                    remainder: remaining,
-                    quoted: sep_char != ' ',
-                }
-            }
-            None => {
-                if sep_char == ' ' {
-                    let term = term
-                        .strip_suffix(sep_char)
-                        .map_or_else(|| term.clone(), |s| s.to_string());
-                    QueryTermExtractor {
-                        el_type: element_type,
-                        term,
-                        remainder: String::new(),
-                        quoted: false,
-                    }
-                } else {
-                    QueryTermExtractor {
-                        el_type: ElementType::Invalid,
-                        term: String::new(),
-                        remainder: String::new(),
-                        quoted: false,
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// The quoted span a token of kind `el` carries past spaces, if any: a
-/// property term ([`property_term_len`]) or a quoted sort key
-/// ([`quoted_sort_key_len`]).
-fn quoted_term_len(el: &ElementType, term: &str) -> Option<Option<usize>> {
-    match el {
-        ElementType::Property | ElementType::ExcludedProperty => property_term_len(term),
-        ElementType::OrderBy { .. } => quoted_sort_key_len(term),
-        _ => None,
-    }
-}
-
-/// The characters a property operator is made of.
-const OPERATOR_CHARS: [char; 4] = ['=', '!', '<', '>'];
-
-/// When `s` opens with a quote: `Some(Some(len))`, the byte length through
-/// the matching closing quote, or `Some(None)` when it is never closed.
-/// `None` when `s` doesn't start with a quote.
-fn quoted_len(s: &str) -> Option<Option<usize>> {
-    let quote = s.chars().next().filter(|c| *c == '"' || *c == '\'')?;
-    Some(s[1..].find(quote).map(|close| close + 2))
-}
 
 /// `s` without one pair of matching surrounding quotes.
 fn unquote(s: &str) -> &str {
@@ -186,47 +12,6 @@ fn unquote(s: &str) -> &str {
         .into_iter()
         .find_map(|q| s.strip_prefix(q).and_then(|r| r.strip_suffix(q)))
         .unwrap_or(s)
-}
-
-/// The byte length of a property term that quoting carries past a space: a
-/// quoted key directly followed by an operator (`"due date"<2025-01-01`,
-/// `"due date"="in progress"`), or a plain key whose value is quoted right
-/// after the operator (`status="in progress"`). `Some(None)` when such a
-/// quote is never closed; `None` when the term has neither shape, so the
-/// ordinary token rules apply (that includes whole-term quoting,
-/// `"status=in progress"`). Shared by the parser, the lexer and the bare-
-/// prefix expander so they can't disagree.
-fn property_term_len(term: &str) -> Option<Option<usize>> {
-    let op_len = |s: &str| s.chars().take_while(|c| OPERATOR_CHARS.contains(c)).count();
-    if let Some(Some(key_len)) = quoted_len(term) {
-        let rest = &term[key_len..];
-        let ops = op_len(rest);
-        if ops == 0 {
-            return None;
-        }
-        let value = &rest[ops..];
-        let value_len = match quoted_len(value) {
-            Some(Some(n)) => n,
-            Some(None) => return Some(None),
-            None => value.find(' ').unwrap_or(value.len()),
-        };
-        return Some(Some(key_len + ops + value_len));
-    }
-    let token_end = term.find(' ').unwrap_or(term.len());
-    let op_at = term[..token_end].find(OPERATOR_CHARS)?;
-    let after_op = op_at + op_len(&term[op_at..]);
-    quoted_len(&term[after_op..]).map(|len| len.map(|n| after_op + n))
-}
-
-/// The byte length of a sort term whose property key is quoted
-/// (`%"due date"`, `prop:'due date'`); `Some(None)` when the quote is never
-/// closed, `None` for any other sort term.
-fn quoted_sort_key_len(term: &str) -> Option<Option<usize>> {
-    let key = term
-        .strip_prefix("prop:")
-        .or_else(|| term.strip_prefix('%'))?;
-    let prefix = term.len() - key.len();
-    quoted_len(key).map(|len| len.map(|n| prefix + n))
 }
 
 /// A parsed `or:`/`^` order directive: the column to sort by together with
@@ -495,76 +280,6 @@ impl PropertyFilter {
     }
 }
 
-/// The order directive `token` starts with, in any of its four forms —
-/// `-or:`, `or:`, `-^`, `^` — and the directive's length.
-fn order_prefix(token: &str) -> Option<(ElementType, usize)> {
-    let (desc, rest) = match token.strip_prefix('-') {
-        Some(rest) => (true, rest),
-        None => (false, token),
-    };
-    let directive_len = if rest.starts_with(ORDER_CHAR) {
-        ORDER_CHAR.len()
-    } else if rest
-        .strip_prefix(ORDER_LETTER)
-        .is_some_and(|after| after.starts_with(':'))
-    {
-        ORDER_LETTER.len() + 1
-    } else {
-        return None;
-    };
-    Some((
-        ElementType::OrderBy { asc: !desc },
-        usize::from(desc) + directive_len,
-    ))
-}
-
-/// The query token at the start of `rest` (which has no leading
-/// whitespace), exactly as the parser reads it: its byte length, its kind
-/// (a field prefix or an order directive, `None` for a bare term) and the
-/// length of that prefix. A quoted value — or a term quoting carries past a
-/// space (`%"due date"<x`, `^%"due date"`) — ends at its closing quote, or
-/// takes the rest of the query when unterminated; anything else ends at the
-/// next ASCII space. The one tokenizer the bare-prefix expander and the
-/// order-directive helpers share with the parser's grammar.
-fn next_token(rest: &str) -> (usize, Option<ElementType>, usize) {
-    let (kind, prefix_len) = match detect_prefix(rest) {
-        Some((el, remaining)) => (Some(el), rest.len() - remaining.len()),
-        None => match order_prefix(rest) {
-            Some((el, prefix_len)) => (Some(el), prefix_len),
-            None => (None, 0),
-        },
-    };
-    let value = &rest[prefix_len..];
-    let quoted = kind
-        .as_ref()
-        .and_then(|el| quoted_term_len(el, value))
-        .or_else(|| quoted_len(value));
-    let len = match quoted {
-        Some(Some(n)) => prefix_len + n,
-        Some(None) => rest.len(),
-        None => rest.find(' ').unwrap_or(rest.len()),
-    };
-    (len, kind, prefix_len)
-}
-
-/// The tokens of `query` (see [`next_token`]) with their kinds and whether
-/// the token is an unclosed quote running to the end, whitespace between them
-/// dropped.
-fn query_tokens(query: &str) -> impl Iterator<Item = (&str, Option<ElementType>, bool)> {
-    let mut rest = query;
-    std::iter::from_fn(move || {
-        rest = rest.trim_start();
-        if rest.is_empty() {
-            return None;
-        }
-        let (len, kind, _) = next_token(rest);
-        let token = &rest[..len];
-        rest = &rest[len..];
-        let unterminated = rest.is_empty() && query_has_unterminated_quote(token);
-        Some((token, kind, unterminated))
-    })
-}
-
 /// Wrap `term` in the search DSL's quote characters when it needs them, so a
 /// multi-word value (e.g. a note name with spaces) is parsed as a single token
 /// instead of being split across terms: when it contains whitespace or starts
@@ -579,100 +294,89 @@ pub fn quote_query_term(term: &str) -> String {
     }
 }
 
-/// True if `el` is a note-targeting element: backlinks, forward links, or
-/// name match (including their excluded variants). These are the prefixes
-/// whose bare form (no target) callers may expand to a current-note target.
-fn is_note_element(el: &ElementType) -> bool {
+/// True if `token` is a bare note-targeting prefix: backlinks, forward
+/// links or name match (`<`, `lk:`, `>`, `fwd:`, `=`, `name:`, and their `-`
+/// forms) with an empty, unquoted value. Callers may expand it to a
+/// current-note target.
+fn is_bare_note_prefix(token: &QueryToken) -> bool {
     matches!(
-        el,
-        ElementType::Links
-            | ElementType::ExcludedLinks
-            | ElementType::ForwardLinks
-            | ElementType::ExcludedForwardLinks
-            | ElementType::At
-            | ElementType::ExcludedAt
-    )
+        token.field,
+        QueryField::LinksTo | QueryField::LinkedFrom | QueryField::Name
+    ) && token.value.is_empty()
+        && !token.quoted
 }
 
 /// Return `query` with every bare note-targeting prefix — `<` / `>` / `=`,
 /// their long forms `lk:` / `fwd:` / `name:`, and the `-` exclusion variants —
 /// expanded to `<prefix><target>`. A prefix is bare when the whole token is
-/// exactly the prefix. Tokenization follows the parser's grammar: an unquoted
-/// token ends at an ASCII space (only — a tab or NBSP is part of the token,
-/// exactly as the parser reads it), a quote is honored only at a value start
-/// (the start of a token or right after a prefix), and a quoted value may
-/// span spaces. Everything else, including whitespace, is preserved verbatim,
-/// so the result is the same query with only the bare prefixes rewritten.
+/// exactly the prefix. The tokens are the query lexer's (`lex_query`), so a
+/// `<` inside a quoted phrase (`-"x < y"`) is part of that phrase. Everything
+/// else, including whitespace, is preserved verbatim, so the result is the
+/// same query with only the bare prefixes rewritten.
 ///
 /// This lives in core so the TUI's input-layer sugar (a bare `<` standing for
 /// "backlinks of the current note") never re-implements the DSL's
 /// tokenization.
 pub fn expand_bare_note_prefixes(query: &str, target: &str) -> String {
-    let mut out = String::with_capacity(query.len());
-    let mut rest = query;
-    while !rest.is_empty() {
-        // Copy inter-token whitespace verbatim.
-        let token_start = match rest.find(|c: char| !c.is_whitespace()) {
-            Some(pos) => pos,
-            None => {
-                out.push_str(rest);
-                break;
-            }
-        };
-        out.push_str(&rest[..token_start]);
-        rest = &rest[token_start..];
-
-        // A prefix is only meaningful at the token start; the token ends
-        // where the parser ends it (`next_token`).
-        let (token_len, kind, prefix_len) = next_token(rest);
-        out.push_str(&rest[..token_len]);
-        // Bare prefix: the whole token is the prefix itself.
-        if prefix_len == token_len && kind.as_ref().is_some_and(is_note_element) {
+    let mut out = String::with_capacity(query.len() + target.len());
+    let mut copied = 0;
+    for token in lex_query(query) {
+        out.push_str(&query[copied..token.span.end]);
+        copied = token.span.end;
+        if is_bare_note_prefix(&token) {
             out.push_str(target);
         }
-        rest = &rest[token_len..];
     }
+    out.push_str(&query[copied..]);
     out
+}
+
+/// The tokens of `query` without its order directives, as written, joined
+/// with one space. An unterminated token is kept whole. With `directive`,
+/// the directive goes at the end, or before the last token when that token
+/// is unterminated, so the parser still reads it.
+fn without_order_directive(query: &str, directive: Option<&str>) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut open_last = false;
+    for token in lex_query(query) {
+        // An unterminated token stays whole, even one that opens a sort
+        // key: the parser drops it, and the user's text is kept.
+        if token.field != QueryField::Order || token.unterminated {
+            kept.push(&query[token.span]);
+            open_last = token.unterminated;
+        }
+    }
+    if let Some(directive) = directive {
+        let at = if open_last {
+            kept.len() - 1
+        } else {
+            kept.len()
+        };
+        kept.insert(at, directive);
+    }
+    kept.join(" ")
 }
 
 /// Return `query` with any order directive (`or:`/`-or:`/`^`/`-^`, in any
 /// position) removed. Other tokens keep their order and their text (a quoted
 /// value keeps its inner spaces); the whitespace between tokens becomes a
-/// single space. Tokens are read as the parser reads them, so a quoted sort
-/// key (`^%"due date"`) is removed whole. The DSL knowledge lives here in core
-/// so the TUI never hardcodes the directive syntax.
+/// single space. Tokens are the query lexer's, so a quoted sort key
+/// (`^%"due date"`) is removed whole, and a `^` inside a quoted phrase
+/// (`-"a ^title b"`) is not a directive. An unterminated token is kept whole. The
+/// DSL knowledge lives here in core so the TUI never hardcodes the directive
+/// syntax.
 pub fn strip_order_directive(query: &str) -> String {
-    let mut kept = Vec::new();
-    for (token, kind, unterminated) in query_tokens(query) {
-        if unterminated {
-            // The parser drops everything from an unclosed quote on; strip
-            // directives word by word there, so a sort set after it replaces
-            // rather than piles up.
-            kept.extend(
-                token
-                    .split_whitespace()
-                    .filter(|w| order_prefix(w).is_none()),
-            );
-        } else if !matches!(kind, Some(ElementType::OrderBy { .. })) {
-            kept.push(token);
-        }
-    }
-    kept.join(" ")
+    without_order_directive(query, None)
 }
 
 /// Return `query` with its order directive replaced by `field`/`asc`.
 ///
 /// Any existing order directive is stripped (see [`strip_order_directive`]),
 /// then the canonical `or:<field>` (ascending) / `-or:<field>` (descending)
-/// directive is appended.
+/// directive is added: at the end, or before an unterminated token that ends the
+/// query, so the parser reads it.
 pub fn with_order_directive(query: &str, field: OrderField, asc: bool) -> String {
-    let base = strip_order_directive(query);
-    let directive = order_directive(&field, asc, false);
-    if base.is_empty() {
-        directive
-    } else {
-        format!("{} {}", base, directive)
-    }
+    without_order_directive(query, Some(&order_directive(&field, asc, false)))
 }
 
 /// A search query string decomposed into the typed buckets the index turns
@@ -778,7 +482,7 @@ impl SearchTerms {
         } else {
             query_ref
         };
-        let mut query = query_ref.to_string();
+        let query = query_ref;
         let mut breadcrumb = vec![];
         let mut terms = vec![];
         let mut filename = vec![];
@@ -797,54 +501,44 @@ impl SearchTerms {
         let mut properties = vec![];
         let mut excluded_properties = vec![];
         let mut unparsed = vec![];
-        while !query.is_empty() {
-            let before = query;
-            let qp = QueryTermExtractor::extract_and_consume(&before);
-            query = qp.remainder;
+        for token in lex_query(query) {
+            let text = query[token.span.clone()].trim_end();
             // Each arm reports whether the token was usable; the others are
-            // kept verbatim in `unparsed`.
-            let usable = match qp.el_type {
-                ElementType::Term => push_nonempty(&mut terms, qp.term),
-                ElementType::In => push_nonempty(&mut breadcrumb, qp.term),
-                ElementType::At => push_nonempty(&mut filename, qp.term),
-                ElementType::OrderBy { asc } => match OrderBy::from_term(&qp.term, asc) {
-                    Some(o) => {
-                        order_by.push(o);
-                        true
+            // kept verbatim in `unparsed`. An unterminated quote is never
+            // usable.
+            let term = query[token.value].to_string();
+            let usable = !token.unterminated
+                && match (token.field, token.negated) {
+                    (QueryField::Term, false) => push_nonempty(&mut terms, term),
+                    (QueryField::Term, true) => push_nonempty(&mut excluded_terms, term),
+                    (QueryField::Heading, false) => push_nonempty(&mut breadcrumb, term),
+                    (QueryField::Heading, true) => push_nonempty(&mut excluded_breadcrumb, term),
+                    (QueryField::Name, false) => push_nonempty(&mut filename, term),
+                    (QueryField::Name, true) => push_nonempty(&mut excluded_filename, term),
+                    (QueryField::Path, false) => push_nonempty(&mut path, term),
+                    (QueryField::Path, true) => push_nonempty(&mut excluded_path, term),
+                    (QueryField::Label, false) => push_label(&mut labels, &term, token.quoted),
+                    (QueryField::Label, true) => {
+                        push_label(&mut excluded_labels, &term, token.quoted)
                     }
-                    None => false,
-                },
-                ElementType::Invalid => false,
-                ElementType::Path => push_nonempty(&mut path, qp.term),
-                ElementType::Label => push_label(&mut labels, &qp.term, qp.quoted),
-                ElementType::ExcludedTerm => push_nonempty(&mut excluded_terms, qp.term),
-                ElementType::ExcludedIn => push_nonempty(&mut excluded_breadcrumb, qp.term),
-                ElementType::ExcludedAt => push_nonempty(&mut excluded_filename, qp.term),
-                ElementType::ExcludedPath => push_nonempty(&mut excluded_path, qp.term),
-                ElementType::ExcludedLabel => push_label(&mut excluded_labels, &qp.term, qp.quoted),
-                ElementType::Links => push_nonempty(&mut links, qp.term),
-                ElementType::ExcludedLinks => push_nonempty(&mut excluded_links, qp.term),
-                ElementType::ForwardLinks => push_nonempty(&mut forward_links, qp.term),
-                ElementType::ExcludedForwardLinks => {
-                    push_nonempty(&mut excluded_forward_links, qp.term)
-                }
-                ElementType::Property => {
-                    push_some(&mut properties, PropertyFilter::parse(&qp.term))
-                }
-                ElementType::ExcludedProperty => {
-                    push_some(&mut excluded_properties, PropertyFilter::parse(&qp.term))
-                }
-            };
-            if !usable {
-                // What the extractor consumed, as written. Not a second
-                // tokenizer pass: it can end a token earlier than the lexer
-                // does (an empty quote pair after a prefix), and the rest is
-                // then a token of its own.
-                let trimmed = before.trim();
-                let consumed = trimmed[..trimmed.len() - query.len()].trim_end();
-                if !consumed.is_empty() {
-                    unparsed.push(consumed.to_string());
-                }
+                    (QueryField::LinksTo, false) => push_nonempty(&mut links, term),
+                    (QueryField::LinksTo, true) => push_nonempty(&mut excluded_links, term),
+                    (QueryField::LinkedFrom, false) => push_nonempty(&mut forward_links, term),
+                    (QueryField::LinkedFrom, true) => {
+                        push_nonempty(&mut excluded_forward_links, term)
+                    }
+                    (QueryField::Property, false) => {
+                        push_some(&mut properties, PropertyFilter::parse(&term))
+                    }
+                    (QueryField::Property, true) => {
+                        push_some(&mut excluded_properties, PropertyFilter::parse(&term))
+                    }
+                    (QueryField::Order, negated) => {
+                        push_some(&mut order_by, OrderBy::from_term(&term, !negated))
+                    }
+                };
+            if !usable && !text.is_empty() {
+                unparsed.push(text.to_string());
             }
         }
 
@@ -1017,9 +711,8 @@ fn value_needs_quotes(value: &str) -> bool {
 /// is quoted too (`"#draft"`, `-"#draft"`).
 fn bare_term_token(lead: &str, term: &str) -> String {
     let written = format!("{lead}{term}");
-    let reads_as_syntax = (lead.is_empty() && term.starts_with('-'))
-        || detect_prefix(&written).is_some()
-        || order_prefix(&written).is_some();
+    let reads_as_syntax =
+        (lead.is_empty() && term.starts_with('-')) || token_head(&written).0 != QueryField::Term;
     let token = if reads_as_syntax || value_needs_quotes(term) {
         wrap_in_quotes(term)
     } else {
@@ -1103,12 +796,12 @@ fn dedup_preserving_order<T: Eq + std::hash::Hash + Clone>(v: &mut Vec<T>) {
 }
 
 // ---------------------------------------------------------------------------
-// Query lexer — token spans for presentation (syntax highlighting)
+// Query highlight — token spans for presentation (syntax highlighting)
 // ---------------------------------------------------------------------------
 
-/// Token class of a span in a query string, for syntax highlighting. Mirrors
-/// the grammar `QueryTermExtractor::extract_and_consume` consumes — the two
-/// must stay in step (see the `lexer_agrees_with_parser_*` tests).
+/// Token class of a span in a query string, for syntax highlighting. The
+/// spans come from the query lexer (`lex_query`), so they follow the
+/// parser's tokens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueryTokenClass {
     /// A leading `-` (exclusion).
@@ -1155,16 +848,13 @@ fn is_date_like(term: &str) -> bool {
 }
 
 /// Value class for the span after a field prefix (or a bare term).
-fn value_class(el: &ElementType, term: &str) -> QueryTokenClass {
-    match el {
-        ElementType::Label | ElementType::ExcludedLabel => QueryTokenClass::TagValue,
-        ElementType::Links
-        | ElementType::ExcludedLinks
-        | ElementType::ForwardLinks
-        | ElementType::ExcludedForwardLinks
-        | ElementType::At
-        | ElementType::ExcludedAt => QueryTokenClass::LinkValue,
-        ElementType::Term | ElementType::ExcludedTerm => {
+fn value_class(field: QueryField, term: &str) -> QueryTokenClass {
+    match field {
+        QueryField::Label => QueryTokenClass::TagValue,
+        QueryField::LinksTo | QueryField::LinkedFrom | QueryField::Name => {
+            QueryTokenClass::LinkValue
+        }
+        QueryField::Term => {
             if is_date_like(term) {
                 QueryTokenClass::Date
             } else if !term.is_empty() && term.chars().all(|c| c.is_ascii_digit()) {
@@ -1177,137 +867,47 @@ fn value_class(el: &ElementType, term: &str) -> QueryTokenClass {
     }
 }
 
-/// Lex `query` into classified spans for syntax highlighting. Whitespace is
-/// not covered by any span. The lexer follows the parser's grammar exactly:
-/// tokens split on ASCII space, a prefix is recognized at a token start, a
-/// quote is honored only at a value start, and an unterminated quote swallows
-/// the rest of the string (classified [`QueryTokenClass::Unterminated`]).
+/// Classified spans of `query` for syntax highlighting, from the query
+/// tokens (`lex_query`). Whitespace is not covered by any span. Each token
+/// gives a span for its `-`, one for its prefix, and one for its value with
+/// its quotes. An unterminated token runs to the end of the query and is
+/// classified [`QueryTokenClass::Unterminated`]. An empty unquoted value
+/// (a bare prefix) gets no span; an empty quoted value (`""`) is `Quoted`.
 pub fn query_token_spans(query: &str) -> Vec<QueryTokenSpan> {
     let mut spans = Vec::new();
-    let mut pos = 0usize;
-    let len = query.len();
-
-    while pos < len {
-        // Skip whitespace at a token boundary. The parser splits on ASCII
-        // space and then `trim()`s each round, so any Unicode whitespace at
-        // a token START is discarded — while whitespace *inside* an unquoted
-        // token (e.g. a tab between letters) stays part of it, which this
-        // loop preserves because it only runs at boundaries.
-        let c = query[pos..].chars().next().expect("pos < len");
-        if c.is_whitespace() {
-            pos += c.len_utf8();
-            continue;
-        }
-        let token_start = pos;
-        let rest = &query[pos..];
-
-        // Leading `-`: exclusion for prefixes, order, or bare terms. The
-        // prefix table folds `-` into its entries; the lexer emits it as its
-        // own span so it can be styled red.
-        let (neg, after_neg) = match rest.strip_prefix('-') {
-            Some(r) => (true, r),
-            None => (false, rest),
-        };
-
-        // Field prefix (long form first, then sigil), then order forms.
-        let prefixed = prefix_table()
-            .into_iter()
-            .find_map(|(long, short, make_type)| {
-                let long = long.strip_prefix('-').unwrap_or(long);
-                let short = short.strip_prefix('-').unwrap_or(short);
-                // Only the matching polarity exists in the table twice; the
-                // stripped forms are identical, so dedupe by polarity here.
-                after_neg
-                    .strip_prefix(long)
-                    .map(|r| (make_type(), long.len(), r))
-                    .or_else(|| {
-                        after_neg
-                            .strip_prefix(short)
-                            .map(|r| (make_type(), short.len(), r))
-                    })
-            })
-            .or_else(|| {
-                let order_letter = format!("{ORDER_LETTER}:");
-                after_neg
-                    .strip_prefix(&order_letter)
-                    .map(|r| (ElementType::OrderBy { asc: !neg }, order_letter.len(), r))
-                    .or_else(|| {
-                        after_neg
-                            .strip_prefix(ORDER_CHAR)
-                            .map(|r| (ElementType::OrderBy { asc: !neg }, ORDER_CHAR.len(), r))
-                    })
-            });
-
-        let (el, prefix_len, value) = match prefixed {
-            Some((el, plen, value)) => (el, plen, value),
-            None => (
-                if neg {
-                    ElementType::ExcludedTerm
-                } else {
-                    ElementType::Term
-                },
-                0,
-                after_neg,
-            ),
-        };
-
-        let mut cursor = token_start;
-        if neg {
+    for token in lex_query(query) {
+        let start = token.span.start;
+        if token.negated {
             spans.push(QueryTokenSpan {
-                range: cursor..cursor + 1,
+                range: start..start + 1,
                 class: QueryTokenClass::Negation,
             });
-            cursor += 1;
         }
-        if prefix_len > 0 {
+        if !token.prefix.is_empty() {
             spans.push(QueryTokenSpan {
-                range: cursor..cursor + prefix_len,
+                range: token.prefix.clone(),
                 class: QueryTokenClass::FieldKey,
             });
-            cursor += prefix_len;
         }
-
-        // Value: quoted (at a value start, or right after a property
-        // operator) or up to the next space.
-        let property_quoted = quoted_term_len(&el, value);
-        if let Some(quoted) = property_quoted {
-            let end = quoted.map_or(len, |n| cursor + n);
-            spans.push(QueryTokenSpan {
-                range: cursor..end,
-                class: if quoted.is_some() {
-                    QueryTokenClass::Quoted
-                } else {
-                    QueryTokenClass::Unterminated
-                },
-            });
-            pos = end;
-        } else if let Some(q) = value.chars().next().filter(|c| *c == '"' || *c == '\'') {
-            match value[1..].find(q) {
-                Some(close_rel) => {
-                    let end = cursor + 1 + close_rel + 1;
-                    spans.push(QueryTokenSpan {
-                        range: cursor..end,
-                        class: QueryTokenClass::Quoted,
-                    });
-                    pos = end;
-                }
-                None => {
-                    spans.push(QueryTokenSpan {
-                        range: cursor..len,
-                        class: QueryTokenClass::Unterminated,
-                    });
-                    pos = len;
-                }
-            }
+        // A quoted value, or one that quoting carries past a space (rule 3),
+        // is one span from the value start to the token end, quotes included.
+        let class = if token.unterminated {
+            Some(QueryTokenClass::Unterminated)
+        } else if token.quoted || token.carried {
+            Some(QueryTokenClass::Quoted)
         } else {
-            let value_end = value.find(' ').map_or(len, |i| cursor + i);
-            if value_end > cursor {
-                spans.push(QueryTokenSpan {
-                    range: cursor..value_end,
-                    class: value_class(&el, &query[cursor..value_end]),
-                });
-            }
-            pos = value_end.max(cursor + usize::from(value_end == cursor));
+            None
+        };
+        match class {
+            Some(class) => spans.push(QueryTokenSpan {
+                range: token.prefix.end..token.span.end,
+                class,
+            }),
+            None if !token.value.is_empty() => spans.push(QueryTokenSpan {
+                class: value_class(token.field, &query[token.value.clone()]),
+                range: token.value,
+            }),
+            None => {}
         }
     }
     spans
@@ -1317,13 +917,11 @@ pub fn query_token_spans(query: &str) -> Vec<QueryTokenSpan> {
 /// parse error the lenient grammar produces (the parser silently drops the
 /// rest of the string).
 pub fn query_has_unterminated_quote(query: &str) -> bool {
-    query_token_spans(query)
-        .last()
-        .is_some_and(|s| s.class == QueryTokenClass::Unterminated)
+    lex_query(query).last().is_some_and(|t| t.unterminated)
 }
 
 #[cfg(test)]
-mod lexer_tests {
+mod highlight_tests {
     use super::*;
 
     fn classes(q: &str) -> Vec<(QueryTokenClass, String)> {
@@ -1334,7 +932,7 @@ mod lexer_tests {
     }
 
     #[test]
-    fn lexes_property_prefixes() {
+    fn highlights_property_prefixes() {
         use QueryTokenClass as C;
         assert_eq!(
             classes("prop:status=done -%n>2"),
@@ -1349,7 +947,7 @@ mod lexer_tests {
     }
 
     #[test]
-    fn lexes_quoted_keys_as_one_span() {
+    fn highlights_quoted_keys_as_one_span() {
         use QueryTokenClass as C;
         assert_eq!(
             classes("%\"due date\"<x y ^%\"due date\""),
@@ -1364,7 +962,7 @@ mod lexer_tests {
     }
 
     #[test]
-    fn lexes_quoted_property_value_as_one_span() {
+    fn highlights_quoted_property_value_as_one_span() {
         use QueryTokenClass as C;
         assert_eq!(
             classes("%status=\"in progress\" x"),
@@ -1378,7 +976,7 @@ mod lexer_tests {
     }
 
     #[test]
-    fn lexes_field_prefixes_and_values() {
+    fn highlights_field_prefixes_and_values() {
         use QueryTokenClass as C;
         assert_eq!(
             classes("#meeting <maria fwd:plan"),
@@ -1394,7 +992,7 @@ mod lexer_tests {
     }
 
     #[test]
-    fn lexes_negation_quotes_dates_numbers() {
+    fn highlights_negation_quotes_dates_numbers() {
         use QueryTokenClass as C;
         assert_eq!(
             classes(r#"-#wip "refresh token" 2026-04-01 42"#),
@@ -1410,7 +1008,7 @@ mod lexer_tests {
     }
 
     #[test]
-    fn lexes_order_directive_and_bare_negated_term() {
+    fn highlights_order_directive_and_bare_negated_term() {
         use QueryTokenClass as C;
         assert_eq!(
             classes("or:title -^file -draft"),
@@ -1453,10 +1051,11 @@ mod lexer_tests {
         assert!(!query_has_unterminated_quote(r#"plan #"closed""#));
     }
 
-    /// The lexer and the parser must agree on tokenization: every value the
-    /// parser extracts appears verbatim as a value span (not a key/negation).
+    /// The highlight and the parser must agree on tokenization: every value
+    /// the parser extracts appears verbatim as a value span (not a
+    /// key/negation).
     #[test]
-    fn lexer_agrees_with_parser_on_values() {
+    fn highlight_agrees_with_parser_on_values() {
         let q = r#"alpha -#wip <maria "two words" pt:proj/sub or:title"#;
         let terms = SearchTerms::from_query_string(q);
         let spans = query_token_spans(q);
@@ -1824,7 +1423,13 @@ mod tests {
         use super::{with_order_directive, OrderField};
         let once = with_order_directive("x\"y '", OrderField::Title, true);
         let twice = with_order_directive(&once, OrderField::Title, false);
-        assert_eq!(twice, "x\"y ' -or:title");
+        // The directive goes before the unclosed quote, so the parser reads
+        // it (design/plans/2026-12-11-query-lexer-plan.md, Task 4).
+        assert_eq!(twice, "x\"y -or:title '");
+        assert_eq!(
+            SearchTerms::from_query_string(&twice).order_by,
+            vec![super::OrderBy::Title { asc: false }]
+        );
     }
 
     #[test]
@@ -2219,9 +1824,9 @@ mod tests {
 
     #[test]
     fn exclusion_short_forms_parse_to_excluded_fields() {
-        // Locks the `prefix_table` ordering invariant (excluded-before-positive,
-        // longer-before-prefix): each excluded short form must land in its own
-        // field. A mis-ordered insert would mis-parse one of these.
+        // Locks the lexer's head rule (`token_head` in `query_lexer`): a `-`
+        // before a field prefix negates that field, so each excluded short
+        // form must land in its own field.
         assert_eq!(
             SearchTerms::from_query_string("-=foo").excluded_filename,
             vec!["foo"]
@@ -2476,54 +2081,56 @@ mod tests {
         assert_eq!(reparsed.to_query_string(), written, "unstable for {q:?}");
     }
 
+    const ROUND_TRIP_CORPUS: &[&str] = &[
+        "",
+        "meeting",
+        "meeting notes",
+        "\"two words\" other",
+        "'it has \"quotes\"' x",
+        "-cancelled",
+        "-\"two words\"",
+        "\"-dash first\"",
+        "\"#notatag\" -\"#nottag\"",
+        "\"name:literal\"",
+        "\"or:literal\"",
+        "kimu*",
+        "@meeting -@temp",
+        "in:meeting",
+        "=tasks -=drafts",
+        "name:\"my note\"",
+        "/journal/2024 -/archive",
+        "pt:\"my folder/sub\"",
+        "#finance #Finance -#draft",
+        "lb:\"my tag\"",
+        "<projects >projects <work/projects",
+        "lk:spec -lk:old fwd:index -fwd:gone",
+        "<\"my note\" ->\"my note\"",
+        "<{note} >{note} ={note}",
+        "%due",
+        "-%due",
+        "%priority>=2 %priority<9 %status!=done %rank>1 %rank<=7",
+        "%status=\"in progress\"",
+        "%\"due date\"<2025-01-01",
+        "%\"due date\"=\"end of year\"",
+        "%\"due date\"",
+        "%tags=proj*",
+        "%tags=\"proj*\"",
+        "%title=\"=x\"",
+        "prop:status=done -prop:status=wip",
+        "x ^title",
+        "x -^title",
+        "x ^file",
+        "x ^%due",
+        "x -^%due",
+        "x ^%\"due date\"",
+        "x or:title -or:prop:rank",
+        "meeting #urgent -#draft @work =tasks /journal <a >b %p>1 ^file",
+        "caf\u{e9} #T\u{e9}l\u{e9}",
+    ];
+
     #[test]
     fn round_trip_corpus() {
-        for q in [
-            "",
-            "meeting",
-            "meeting notes",
-            "\"two words\" other",
-            "'it has \"quotes\"' x",
-            "-cancelled",
-            "-\"two words\"",
-            "\"-dash first\"",
-            "\"#notatag\" -\"#nottag\"",
-            "\"name:literal\"",
-            "\"or:literal\"",
-            "kimu*",
-            "@meeting -@temp",
-            "in:meeting",
-            "=tasks -=drafts",
-            "name:\"my note\"",
-            "/journal/2024 -/archive",
-            "pt:\"my folder/sub\"",
-            "#finance #Finance -#draft",
-            "lb:\"my tag\"",
-            "<projects >projects <work/projects",
-            "lk:spec -lk:old fwd:index -fwd:gone",
-            "<\"my note\" ->\"my note\"",
-            "<{note} >{note} ={note}",
-            "%due",
-            "-%due",
-            "%priority>=2 %priority<9 %status!=done %rank>1 %rank<=7",
-            "%status=\"in progress\"",
-            "%\"due date\"<2025-01-01",
-            "%\"due date\"=\"end of year\"",
-            "%\"due date\"",
-            "%tags=proj*",
-            "%tags=\"proj*\"",
-            "%title=\"=x\"",
-            "prop:status=done -prop:status=wip",
-            "x ^title",
-            "x -^title",
-            "x ^file",
-            "x ^%due",
-            "x -^%due",
-            "x ^%\"due date\"",
-            "x or:title -or:prop:rank",
-            "meeting #urgent -#draft @work =tasks /journal <a >b %p>1 ^file",
-            "caf\u{e9} #T\u{e9}l\u{e9}",
-        ] {
+        for q in ROUND_TRIP_CORPUS {
             assert_round_trips(q);
         }
     }
@@ -2665,5 +2272,176 @@ mod tests {
         assert_eq!(PropertyFilter::compare("k", PropertyOp::Eq, "  "), None);
         assert_eq!(PropertyFilter::compare("", PropertyOp::Eq, "v"), None);
         assert_eq!(PropertyFilter::exists("  "), None);
+    }
+
+    // ---- query lexer agreement (design/plans/2026-12-11-query-lexer-plan.md) ----
+
+    const AGREEMENT_INPUTS: &[&str] = &[
+        "-\"foo bar\" baz",
+        "-\"x < y\"",
+        "-\"a ^title b\"",
+        "a #t \"open quote #x",
+        "%\"due date\"<2025-01-01 ^%\"due date\" %k=\"in progress\"",
+        "-\"\"q w\"",
+        "a\tb c\u{a0}d",
+        "#\"big project\" -lb:'x y' <\"my note\" name:z",
+    ];
+
+    /// The token spans the parser reads: those of the query lexer, which
+    /// `from_query_string` loops over. `the_parser_spans_of_the_agreement_inputs`
+    /// pins them to what the old parser loop consumed.
+    fn parser_token_spans(query: &str) -> Vec<std::ops::Range<usize>> {
+        super::lex_query(query)
+            .into_iter()
+            .map(|t| t.span)
+            .collect()
+    }
+
+    /// Scanner C: the spans of `query_token_spans`, grouped into tokens. A
+    /// token is `-`, prefix and value spans in a row. A new token starts
+    /// after whitespace, and after a value span, because C ends a token at
+    /// its value (a closing quote ends it with no space after it: `-""q`).
+    fn scanner_c_spans(query: &str) -> Vec<std::ops::Range<usize>> {
+        use super::QueryTokenClass as C;
+        let mut tokens: Vec<std::ops::Range<usize>> = Vec::new();
+        let mut open = false;
+        for span in super::query_token_spans(query) {
+            match tokens.last_mut() {
+                Some(last) if open && last.end == span.range.start => last.end = span.range.end,
+                _ => tokens.push(span.range.clone()),
+            }
+            open = matches!(span.class, C::Negation | C::FieldKey);
+        }
+        tokens
+    }
+
+    #[test]
+    fn strip_keeps_the_parser_tokens() {
+        // The lexed tokens of the stripped query are the parser's tokens of
+        // the query, without the order directives: strip never glues two
+        // tokens together or splits one.
+        for q in AGREEMENT_INPUTS.iter().chain(ROUND_TRIP_CORPUS) {
+            let kept: Vec<&str> = super::lex_query(q)
+                .into_iter()
+                .filter(|t| t.field != super::QueryField::Order || t.unterminated)
+                .map(|t| &q[t.span])
+                .collect();
+            let stripped = super::strip_order_directive(q);
+            let got: Vec<&str> = parser_token_spans(&stripped)
+                .into_iter()
+                .map(|r| &stripped[r])
+                .collect();
+            assert_eq!(got, kept, "{q:?}");
+        }
+    }
+
+    #[test]
+    fn rewriters_keep_an_excluded_phrase_whole() {
+        use super::{strip_order_directive, with_order_directive, OrderField};
+        assert_eq!(expand_bare_note_prefixes("-\"x < y\"", "T"), "-\"x < y\"");
+        assert_eq!(
+            with_order_directive("-\"a ^title b\"", OrderField::FileName, true),
+            "-\"a ^title b\" or:file"
+        );
+        assert_eq!(
+            strip_order_directive("-\"foo bar\" baz"),
+            "-\"foo bar\" baz"
+        );
+    }
+
+    #[test]
+    fn a_sort_set_after_an_open_quote_takes_effect() {
+        use super::{with_order_directive, OrderField};
+        let q = with_order_directive("foo \"bar", OrderField::Title, true);
+        assert_eq!(q, "foo or:title \"bar");
+        assert_eq!(SearchTerms::from_query_string(&q).order_by.len(), 1);
+    }
+
+    #[test]
+    fn a_sort_set_replaces_the_directive_before_an_open_quote() {
+        use super::{with_order_directive, OrderField};
+        let q = with_order_directive("foo or:title \"bar", OrderField::FileName, false);
+        assert_eq!(q, "foo -or:file \"bar");
+    }
+
+    #[test]
+    fn strip_keeps_an_unterminated_token_as_written() {
+        // The old strip split the words of an open quote, dropped the ones
+        // that looked like a sort, and joined the rest with single spaces.
+        assert_eq!(
+            super::strip_order_directive("foo \"bar ^title"),
+            "foo \"bar ^title"
+        );
+        assert_eq!(super::strip_order_directive("\"open  two"), "\"open  two");
+    }
+
+    #[test]
+    fn strip_keeps_an_unterminated_sort_key_whole() {
+        // The parser drops the unterminated token; strip keeps the user's
+        // text. The old strip turned `-^"b c` into `c`.
+        assert_eq!(super::strip_order_directive("x -^\"b c"), "x -^\"b c");
+        let q = super::with_order_directive("x -^\"b c", super::OrderField::Title, true);
+        assert_eq!(q, "x or:title -^\"b c");
+    }
+
+    #[test]
+    fn strip_removes_a_sort_glued_after_an_excluded_phrase() {
+        // The parser reads `or:file` after `-"a b"` as a sort of its own.
+        // The old strip kept it, so a sort set afterwards lost to it.
+        use super::{strip_order_directive, with_order_directive, OrderField};
+        assert_eq!(strip_order_directive("-\"a b\"or:file x"), "-\"a b\" x");
+        assert_eq!(
+            with_order_directive("-\"a b\"or:file x", OrderField::Title, true),
+            "-\"a b\" x or:title"
+        );
+        assert_eq!(strip_order_directive("-\"\"^file"), "-\"\"");
+        // A pin, no change: the old strip removed this one too.
+        assert_eq!(strip_order_directive("\"a b\"or:file x"), "\"a b\" x");
+    }
+
+    #[test]
+    fn a_bare_prefix_before_trailing_whitespace_expands() {
+        // Trailing whitespace belongs to no token, so `<` is bare, as the
+        // parser reads it.
+        assert_eq!(expand_bare_note_prefixes("<\t", "T"), "<T\t");
+        assert_eq!(expand_bare_note_prefixes("x =\u{a0}", "T"), "x =T\u{a0}");
+    }
+
+    #[test]
+    fn highlight_spans_follow_the_lexer() {
+        for q in AGREEMENT_INPUTS.iter().chain(ROUND_TRIP_CORPUS) {
+            assert_eq!(scanner_c_spans(q), parser_token_spans(q), "{q:?}");
+        }
+    }
+
+    #[test]
+    fn agreement_inputs_round_trip() {
+        for q in AGREEMENT_INPUTS {
+            assert_round_trips(q);
+        }
+    }
+
+    #[test]
+    fn the_parser_spans_of_the_agreement_inputs() {
+        // What the old parser loop (`extract_and_consume`) consumed for each
+        // input, recorded before the loop moved onto the lexer.
+        let want: [&[&str]; 8] = [
+            &["-\"foo bar\"", "baz"],
+            &["-\"x < y\""],
+            &["-\"a ^title b\""],
+            &["a", "#t", "\"open quote #x"],
+            &[
+                "%\"due date\"<2025-01-01",
+                "^%\"due date\"",
+                "%k=\"in progress\"",
+            ],
+            &["-\"\"", "q", "w\""],
+            &["a\tb", "c\u{a0}d"],
+            &["#\"big project\"", "-lb:'x y'", "<\"my note\"", "name:z"],
+        ];
+        for (q, want) in AGREEMENT_INPUTS.iter().zip(want) {
+            let got: Vec<&str> = parser_token_spans(q).into_iter().map(|r| &q[r]).collect();
+            assert_eq!(got, want, "{q:?}");
+        }
     }
 }

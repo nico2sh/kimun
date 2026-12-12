@@ -62,7 +62,7 @@ The terminal app has no query builder. It has the same signs, so you can still t
 
 ## Tags
 
-A tag is a word with `#` in front, written in a note: `#finance`. A tag name holds letters and digits of any alphabet, and `_`. It can also hold a single `-` or `/` between them: `#my-tag`, `#sub/tag`, `#café`. A `-` or `/` at the end is not part of the tag. `#Finance` and `#finance` are the same tag. Tags in the `tags` property of a note count too. A `#name` in code, HTML, link text or a wikilink is not a tag, and neither is one written after a backslash (`\#name`).
+A tag is a word with `#` in front, written in a note: `#finance`. A tag name holds letters, digits and accent marks of any alphabet, and `_`. A name of digits only is a tag too: `#2024`. A name can also hold a single separator between two of those characters: `#my-tag`, `#sub/tag`, `#café`. The separators are `-`, `/`, and the zero-width joiner and non-joiner (U+200D and U+200C), which Persian and some Indic scripts write inside a word. A name cannot start with a separator, and a separator at the end is not part of the tag. Two separators in a row end the name. `#Finance` and `#finance` are the same tag. Tags in the `tags` property of a note count too. A `#name` in code, HTML, link text or a wikilink is not a tag. A `#name` in frontmatter, a footnote marker (`[^#name]`) or a link reference definition (`[r]: #name`) is not a tag either, and neither is one written after a backslash (`\#name`).
 
 Tags are flat. `#sub` finds only the tag `sub`, never `sub/tag`. To find a group of tags, use `*`, which stands for any text:
 

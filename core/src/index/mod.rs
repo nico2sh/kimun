@@ -3,6 +3,7 @@ pub(crate) mod file;
 mod filters;
 mod implicit;
 mod match_expr;
+pub(crate) mod query_lexer;
 pub(crate) mod search_terms;
 
 use std::collections::HashMap;

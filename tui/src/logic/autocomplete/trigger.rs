@@ -7,11 +7,15 @@ use kimun_core::note::scan::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TriggerKind {
+    /// `[[` in a note (note trigger only).
     Wikilink,
+    /// A `#` tag in a note, or a label value in a query.
     Hashtag,
+    /// A note-name value in a query: `<`, `>`, `=` or a long form (query
+    /// trigger only).
     LinkFilter,
     /// A leading `?` in a query input: autocompletes saved-search names.
-    /// Accepting expands to the search's stored query.
+    /// Accepting expands to the search's stored query (query trigger only).
     SavedSearch,
 }
 
@@ -31,41 +35,11 @@ pub struct TriggerContext {
     /// `>`, or `=`) so the popup can render the correct sigil. `None` for
     /// `Wikilink` and `Hashtag` triggers, which have fixed sigils.
     pub opener: Option<char>,
-}
-
-/// Per-call knobs for `detect_trigger_with`.
-#[derive(Debug, Clone, Copy)]
-pub struct TriggerOptions {
-    /// When `true`, a `#` at the start of a line defers (and is
-    /// suppressed when followed by a space) so Markdown headers don't
-    /// inadvertently open the hashtag popup. Editor uses `true`; the
-    /// search box uses `false` because its input has no Markdown
-    /// headers.
-    pub disambiguate_header: bool,
-    /// When `true`, suppress hashtag triggers inside code spans,
-    /// fenced blocks, frontmatter, link bodies, or closed wikilinks
-    /// (via `core::note::scan::is_inside_exclusion_zone`). Editor uses
-    /// `true`; the search box uses `false` because its input is plain
-    /// text and the markdown parser would falsely classify literal
-    /// backticks / brackets as code or link spans.
-    pub apply_exclusion_zone: bool,
-    /// When `true`, a leading `?` opens a [`TriggerKind::SavedSearch`]
-    /// trigger. Only the search-query box enables it; the editor leaves it
-    /// `false` so a note that opens with `?` cannot shadow the `#`/`[[`
-    /// triggers the backward scan would otherwise find. Gating here (rather
-    /// than dropping the trigger after the fact) keeps detection the single
-    /// authority on whether `?` is special.
-    pub allow_saved_search: bool,
-}
-
-impl Default for TriggerOptions {
-    fn default() -> Self {
-        Self {
-            disambiguate_header: true,
-            apply_exclusion_zone: true,
-            allow_saved_search: false,
-        }
-    }
+    /// The quote that opens the value being completed, in a query box
+    /// (`<"my n`). `None` for an unquoted value and in the note editor.
+    pub quote: Option<char>,
+    /// The quote is still open, so accepting a suggestion closes it.
+    pub quote_open: bool,
 }
 
 /// Inspect `text` at `cursor` (a byte offset) and decide whether an
@@ -84,19 +58,11 @@ impl Default for TriggerOptions {
 /// - **Wikilink target vs. alias**: in `[[target|alias]]`, only the
 ///   `target` portion triggers; the cursor crossing the `|` deactivates
 ///   the popup.
+///
+/// This is the note trigger, for Markdown text. A search-query box uses
+/// [`super::query_trigger::detect_query_trigger`].
 pub fn detect_trigger(text: &str, cursor: usize) -> Option<TriggerContext> {
-    detect_trigger_with(text, cursor, TriggerOptions::default())
-}
-
-/// Variant of [`detect_trigger`] that takes explicit options. Used by
-/// the search-box controller to suppress the column-0 `#` header
-/// disambiguation, which only matters in the Markdown editor.
-pub fn detect_trigger_with(
-    text: &str,
-    cursor: usize,
-    opts: TriggerOptions,
-) -> Option<TriggerContext> {
-    detect_trigger_with_zones(text, cursor, opts, None)
+    detect_trigger_with_zones(text, cursor, None)
 }
 
 /// Lazily answers the two exclusion-zone queries the trigger veto
@@ -125,7 +91,7 @@ impl ZoneOracle for PrecomputedOracle<'_> {
 }
 
 /// Oracle that recomputes per query from `text`. Used by the no-cache
-/// convenience paths (`detect_trigger`, `detect_trigger_with`) and
+/// convenience path (`detect_trigger`) and
 /// tests; at most one veto query runs per call, so the recompute is
 /// paid only when a candidate opener is actually present.
 struct RecomputeOracle<'t>(&'t str);
@@ -138,19 +104,18 @@ impl ZoneOracle for RecomputeOracle<'_> {
     }
 }
 
-/// Variant of [`detect_trigger_with`] that accepts a precomputed
+/// Variant of [`detect_trigger`] that accepts a precomputed
 /// `ExclusionZones` for the same `text`. When `zones` is `None`, the
 /// exclusion check recomputes per call (used by tests and the no-cache
 /// convenience function). Thin wrapper over [`detect_trigger_with_oracle`].
 pub fn detect_trigger_with_zones(
     text: &str,
     cursor: usize,
-    opts: TriggerOptions,
     zones: Option<&ExclusionZones>,
 ) -> Option<TriggerContext> {
     match zones {
-        Some(z) => detect_trigger_with_oracle(text, cursor, opts, &mut PrecomputedOracle(z)),
-        None => detect_trigger_with_oracle(text, cursor, opts, &mut RecomputeOracle(text)),
+        Some(z) => detect_trigger_with_oracle(text, cursor, &mut PrecomputedOracle(z)),
+        None => detect_trigger_with_oracle(text, cursor, &mut RecomputeOracle(text)),
     }
 }
 
@@ -161,34 +126,10 @@ pub fn detect_trigger_with_zones(
 pub fn detect_trigger_with_oracle(
     text: &str,
     cursor: usize,
-    opts: TriggerOptions,
     oracle: &mut dyn ZoneOracle,
 ) -> Option<TriggerContext> {
     if cursor > text.len() || !text.is_char_boundary(cursor) {
         return None;
-    }
-
-    // SavedSearch: a leading `?` (only blanks before it, on the first line)
-    // owns the whole query. Checked before the backward scan because `?` is
-    // not an opener for any other trigger. A saved-search name may contain
-    // spaces, so the prefix runs from just after `?` to the cursor. Only the
-    // search-query box opts in (`allow_saved_search`).
-    if opts.allow_saved_search
-        && let Some(q_pos) = text.find('?')
-        && text[..q_pos].bytes().all(|b| b == b' ' || b == b'\t')
-    {
-        let inner_start = q_pos + 1;
-        // `inner_start > cursor` when the caret sits on/before the `?`
-        // (e.g. text "?x", cursor 0) — no prefix yet, so don't trigger.
-        if inner_start <= cursor {
-            return Some(TriggerContext {
-                kind: TriggerKind::SavedSearch,
-                query: text[inner_start..cursor].to_string(),
-                replace_range: inner_start..cursor,
-                anchor_col: inner_start,
-                opener: None,
-            });
-        }
     }
 
     // The exclusion-zone check is applied selectively below — only for
@@ -220,11 +161,9 @@ pub fn detect_trigger_with_oracle(
     let mut wikilink_possible = true;
     let mut pipe_seen = false;
     let mut prev_was_bracket = false;
-    let mut link_filter_pos: Option<usize> = None;
-    let mut link_filter_possible = true;
 
     let mut i = cursor;
-    while i > 0 && (hash_possible || wikilink_possible || link_filter_possible) {
+    while i > 0 && (hash_possible || wikilink_possible) {
         let prev = prev_char_boundary(text, i);
         let c = text[prev..i].chars().next()?;
 
@@ -252,20 +191,6 @@ pub fn detect_trigger_with_oracle(
             }
         }
 
-        if link_filter_possible && link_filter_pos.is_none() {
-            if is_link_filter_opener(c) {
-                link_filter_pos = Some(prev);
-                // Opener found: the link-filter state is resolved, so stop
-                // scanning for it. The loop continues only if another state
-                // machine (wikilink/hashtag) is still live — mirroring how
-                // `wikilink_possible` / `hash_possible` stop driving the loop
-                // once their openers/stoppers are hit.
-                link_filter_possible = false;
-            } else if !is_link_filter_target_char(c) {
-                link_filter_possible = false;
-            }
-        }
-
         prev_was_bracket = c == '[';
         i = prev;
     }
@@ -283,10 +208,8 @@ pub fn detect_trigger_with_oracle(
         }
         // Suppress inside code, markdown link bodies, frontmatter —
         // but NOT inside an already-closed `[[…]]` (that is the
-        // reopen-mid-target case that is supported). Only
-        // applied when the caller is editing Markdown (search box
-        // disables this).
-        if opts.apply_exclusion_zone && oracle.contains_code_link_or_frontmatter(cursor) {
+        // reopen-mid-target case that is supported).
+        if oracle.contains_code_link_or_frontmatter(cursor) {
             return None;
         }
         let query = text[inner_start..cursor].to_string();
@@ -296,6 +219,8 @@ pub fn detect_trigger_with_oracle(
             replace_range: inner_start..cursor,
             anchor_col: inner_start,
             opener: None,
+            quote: None,
+            quote_open: false,
         });
     }
 
@@ -307,12 +232,10 @@ pub fn detect_trigger_with_oracle(
 
         // Hashtag-only: suppress inside code spans, fenced blocks,
         // frontmatter, markdown links, or already-closed wikilinks /
-        // markdown link bodies — but only when the caller is editing
-        // Markdown. The search box turns this off because its input is
-        // plain text. Checked before the word-boundary guard so a future
+        // markdown link bodies. Checked before the word-boundary guard so a future
         // relaxation of the boundary rule cannot accidentally let popups
         // leak into excluded regions.
-        if opts.apply_exclusion_zone && oracle.contains(cursor) {
+        if oracle.contains(cursor) {
             return None;
         }
 
@@ -350,19 +273,15 @@ pub fn detect_trigger_with_oracle(
         // Column-0 disambiguation: defer the trigger when the user has
         // just typed `#` at the start of a line, since the next keystroke
         // tells us whether this is a hashtag (anything non-space) or a
-        // Markdown header (space). Only active in contexts that actually
-        // support Markdown headers (the editor); the search box turns
-        // this off via `TriggerOptions`.
-        if opts.disambiguate_header {
-            let at_line_start = hash == 0 || text.as_bytes().get(hash - 1) == Some(&b'\n');
-            if at_line_start {
-                if cursor == inner_start {
-                    return None;
-                }
-                let next_char = text[inner_start..].chars().next();
-                if next_char == Some(' ') {
-                    return None;
-                }
+        // Markdown header (space).
+        let at_line_start = hash == 0 || text.as_bytes().get(hash - 1) == Some(&b'\n');
+        if at_line_start {
+            if cursor == inner_start {
+                return None;
+            }
+            let next_char = text[inner_start..].chars().next();
+            if next_char == Some(' ') {
+                return None;
             }
         }
 
@@ -373,84 +292,12 @@ pub fn detect_trigger_with_oracle(
             replace_range: inner_start..cursor,
             anchor_col: inner_start,
             opener: None,
-        });
-    }
-
-    // LinkFilter trigger: a note-name operator (`<`, `>`, `=`) followed by
-    // a target, optionally in its exclusion form (`-<`, `->`, `-=`). All
-    // three operators take a note-name argument (backlinks / forward links
-    // / note name) and share the same suggestion list.
-    // The opener must be at a token start — i.e. preceded by nothing,
-    // whitespace, or a `-` that is itself at string-start or preceded by
-    // whitespace (the exclusion form).
-    if let Some(gt) = link_filter_pos {
-        let inner_start = gt + 1; // byte just after the opener
-        if inner_start > cursor {
-            return None;
-        }
-
-        // Token-start guard: what sits immediately before the opener?
-        let token_start = if gt == 0 {
-            true // `>` at string start
-        } else {
-            let before_gt = text[..gt].chars().next_back().unwrap();
-            if before_gt.is_whitespace() {
-                true // `>` after whitespace
-            } else if before_gt == '-' {
-                // Allow only `->` where `-` itself is at string-start or
-                // preceded by whitespace.
-                let dash_pos = gt - before_gt.len_utf8();
-                dash_pos == 0
-                    || text[..dash_pos]
-                        .chars()
-                        .next_back()
-                        .map(|c| c.is_whitespace())
-                        .unwrap_or(false)
-            } else {
-                false
-            }
-        };
-        if !token_start {
-            return None;
-        }
-
-        if opts.apply_exclusion_zone && oracle.contains(cursor) {
-            return None;
-        }
-
-        // The opener char sits at byte `gt`; capture it so the popup can
-        // render the matching sigil (`<`, `>`, or `=`).
-        let opener = text[gt..inner_start].chars().next();
-
-        let query = text[inner_start..cursor].to_string();
-        return Some(TriggerContext {
-            kind: TriggerKind::LinkFilter,
-            query,
-            replace_range: inner_start..cursor,
-            anchor_col: inner_start,
-            opener,
+            quote: None,
+            quote_open: false,
         });
     }
 
     None
-}
-
-/// Returns `true` for the note-name operators that open a link-filter
-/// trigger: `<` (backlinks), `>` (forward links), `=` (note name) — the
-/// alphabet operators that take a note-name argument. `@`
-/// (section), `#` (label) and `/` (path) are intentionally excluded.
-fn is_link_filter_opener(c: char) -> bool {
-    matches!(c, '<' | '>' | '=')
-}
-
-/// Returns `true` for characters that may appear in a link-filter target
-/// prefix (everything between the opener and the cursor). Mirrors the valid
-/// characters for note names / paths: letters, digits, `_`, `-`, `.`, `/`,
-/// `*`, `{`, `}`. Spaces are intentionally excluded because they are
-/// query-token separators — the scan stops at a space, so a `>` preceded
-/// only by a space is considered a valid token-start.
-fn is_link_filter_target_char(c: char) -> bool {
-    c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '*' | '{' | '}')
 }
 
 fn prev_char_boundary(text: &str, i: usize) -> usize {
@@ -466,18 +313,6 @@ mod tests {
 
     fn ctx(text: &str, cursor: usize) -> Option<TriggerContext> {
         detect_trigger(text, cursor)
-    }
-
-    /// `ctx` with the search-box opt-in for the leading-`?` SavedSearch trigger.
-    fn ctx_ss(text: &str, cursor: usize) -> Option<TriggerContext> {
-        detect_trigger_with(
-            text,
-            cursor,
-            TriggerOptions {
-                allow_saved_search: true,
-                ..TriggerOptions::default()
-            },
-        )
     }
 
     /// Records how many times the exclusion veto consulted the oracle.
@@ -558,29 +393,21 @@ mod tests {
             /// well-formed char-boundary slices that end at the cursor.
             #[test]
             fn detection_is_total_and_ranges_are_well_formed(
-                text in "[ a-z#\\[\\]|`\\n>=<?é-]{0,40}",
+                text in "[ a-z#\\[\\]|`\\n>=<?é\"':-]{0,40}",
                 pick in 0usize..64,
             ) {
                 let offsets: Vec<usize> = boundaries(&text).collect();
                 let cursor = offsets[pick % offsets.len()];
-                for opts in [
-                    TriggerOptions::default(),
-                    TriggerOptions { allow_saved_search: true, ..TriggerOptions::default() },
-                    TriggerOptions {
-                        disambiguate_header: false,
-                        apply_exclusion_zone: false,
-                        allow_saved_search: true,
-                    },
-                ] {
-                    if let Some(t) = detect_trigger_with(&text, cursor, opts) {
-                        prop_assert!(t.replace_range.start <= t.replace_range.end);
-                        prop_assert!(t.replace_range.end <= text.len());
-                        prop_assert!(text.is_char_boundary(t.replace_range.start));
-                        prop_assert!(text.is_char_boundary(t.replace_range.end));
-                        prop_assert_eq!(t.replace_range.end, cursor);
-                        prop_assert_eq!(t.anchor_col, t.replace_range.start);
-                        prop_assert_eq!(&text[t.replace_range.clone()], t.query.as_str());
-                    }
+                let note = detect_trigger(&text, cursor);
+                let query = crate::logic::autocomplete::query_trigger::detect_query_trigger(&text, cursor);
+                for t in [note, query].into_iter().flatten() {
+                    prop_assert!(t.replace_range.start <= t.replace_range.end);
+                    prop_assert!(t.replace_range.end <= text.len());
+                    prop_assert!(text.is_char_boundary(t.replace_range.start));
+                    prop_assert!(text.is_char_boundary(t.replace_range.end));
+                    prop_assert_eq!(t.replace_range.end, cursor);
+                    prop_assert_eq!(t.anchor_col, t.replace_range.start);
+                    prop_assert_eq!(&text[t.replace_range.clone()], t.query.as_str());
                 }
             }
         }
@@ -594,7 +421,7 @@ mod tests {
         // `[[`/`#` opener, so the veto is never reached and the
         // (expensive in the real impl) zone query must not run.
         let mut o = CountingOracle { calls: 0 };
-        let r = detect_trigger_with_oracle("hello world", 11, TriggerOptions::default(), &mut o);
+        let r = detect_trigger_with_oracle("hello world", 11, &mut o);
         assert!(r.is_none());
         assert_eq!(o.calls, 0, "no opener must not consult the zone oracle");
     }
@@ -602,31 +429,15 @@ mod tests {
     #[test]
     fn oracle_consulted_for_hashtag_candidate() {
         let mut o = CountingOracle { calls: 0 };
-        let _ = detect_trigger_with_oracle("#tag", 4, TriggerOptions::default(), &mut o);
+        let _ = detect_trigger_with_oracle("#tag", 4, &mut o);
         assert!(o.calls >= 1, "a # candidate must consult the veto oracle");
     }
 
     #[test]
     fn oracle_consulted_for_wikilink_candidate() {
         let mut o = CountingOracle { calls: 0 };
-        let _ = detect_trigger_with_oracle("[[me", 4, TriggerOptions::default(), &mut o);
+        let _ = detect_trigger_with_oracle("[[me", 4, &mut o);
         assert!(o.calls >= 1, "a [[ candidate must consult the veto oracle");
-    }
-
-    #[test]
-    fn oracle_untouched_when_exclusion_disabled() {
-        // Search box (apply_exclusion_zone = false) must never consult
-        // the oracle even with an opener present.
-        let opts = TriggerOptions {
-            apply_exclusion_zone: false,
-            ..TriggerOptions::default()
-        };
-        let mut o = CountingOracle { calls: 0 };
-        let _ = detect_trigger_with_oracle("#tag", 4, opts, &mut o);
-        assert_eq!(
-            o.calls, 0,
-            "apply_exclusion_zone=false must skip the oracle entirely"
-        );
     }
 
     // ---- Wikilink trigger ----
@@ -688,43 +499,15 @@ mod tests {
         assert_eq!(t.anchor_col, 7);
     }
 
-    // ---- SavedSearch trigger ----
-
     #[test]
-    fn saved_search_opens_on_leading_question_mark() {
-        let t = ctx_ss("?to", 3).unwrap();
-        assert_eq!(t.kind, TriggerKind::SavedSearch);
-        assert_eq!(t.query, "to");
-        assert_eq!(t.replace_range, 1..3);
-        assert_eq!(t.anchor_col, 1);
-    }
-
-    #[test]
-    fn saved_search_opens_with_empty_query() {
-        let t = ctx_ss("?", 1).unwrap();
-        assert_eq!(t.kind, TriggerKind::SavedSearch);
-        assert_eq!(t.query, "");
-        assert_eq!(t.replace_range, 1..1);
-    }
-
-    #[test]
-    fn saved_search_not_triggered_when_not_leading() {
-        // `?` is only special as the leading (blank-prefixed) char.
-        assert_ne!(
-            ctx_ss("#a ?to", 6).map(|t| t.kind),
-            Some(TriggerKind::SavedSearch)
-        );
-        assert_ne!(
-            ctx_ss("note ?x", 7).map(|t| t.kind),
-            Some(TriggerKind::SavedSearch)
-        );
-    }
-
-    #[test]
-    fn saved_search_off_by_default() {
-        // Without the opt-in (the editor's default), a leading `?` is inert,
-        // so it can't shadow the hashtag/wikilink scan.
+    fn a_note_has_no_saved_search_or_link_filter_trigger() {
+        // Those are query-box triggers (`query_trigger`). In a note, a
+        // leading `?` cannot shadow the hashtag/wikilink scan, and `<pro`
+        // is prose.
         assert_eq!(ctx("?to", 3), None);
+        for text in ["<pro", ">pro", "=pro", "-<dra"] {
+            assert_eq!(ctx(text, text.len()), None, "{text}");
+        }
     }
 
     #[test]
@@ -796,20 +579,6 @@ mod tests {
     fn trailing_hash_after_tag_does_not_trigger() {
         // `#draft#` cursor between `t` and trailing `#`.
         assert!(ctx("#draft#", 6).is_none());
-    }
-
-    #[test]
-    fn search_box_double_hash_at_start_does_not_trigger() {
-        // Same column-0 `##` case under search-box opts — the guard now
-        // catches it via the following-char check (the original gate
-        // skipped it when `disambiguate_header=false`).
-        let opts = TriggerOptions {
-            disambiguate_header: false,
-            apply_exclusion_zone: false,
-            allow_saved_search: false,
-        };
-        assert!(detect_trigger_with("##tag", 1, opts).is_none());
-        assert!(detect_trigger_with("##", 1, opts).is_none());
     }
 
     #[test]
@@ -1038,59 +807,6 @@ mod tests {
     }
 
     #[test]
-    fn query_box_hashtag_takes_separators_and_closes_on_a_wildcard() {
-        let opts = TriggerOptions {
-            disambiguate_header: false,
-            apply_exclusion_zone: false,
-            allow_saved_search: true,
-        };
-        let t = detect_trigger_with("-#sub/", 6, opts).unwrap();
-        assert_eq!((t.kind, t.query.as_str()), (TriggerKind::Hashtag, "sub/"));
-        assert!(detect_trigger_with("#sub/*", 6, opts).is_none());
-    }
-
-    // ---- TriggerOptions: header disambiguation disabled (search-box) ----
-
-    #[test]
-    fn search_box_opts_hash_alone_at_start_opens_immediately() {
-        let opts = TriggerOptions {
-            disambiguate_header: false,
-            apply_exclusion_zone: true,
-            allow_saved_search: false,
-        };
-        let t = detect_trigger_with("#", 1, opts).unwrap();
-        assert_eq!(t.kind, TriggerKind::Hashtag);
-        assert_eq!(t.query, "");
-    }
-
-    #[test]
-    fn search_box_opts_hash_then_space_at_start_still_opens() {
-        // No Markdown headers in the search input, so `# ` is a no-op
-        // hashtag-with-empty-query — but the rule lets it through, and
-        // the popup will close on the next typed char if no match.
-        let opts = TriggerOptions {
-            disambiguate_header: false,
-            apply_exclusion_zone: true,
-            allow_saved_search: false,
-        };
-        let t = detect_trigger_with("#", 1, opts);
-        assert!(t.is_some());
-    }
-
-    #[test]
-    fn search_box_opts_mid_line_unchanged() {
-        // The disambiguation flag has no effect on mid-line `#`.
-        let opts = TriggerOptions {
-            disambiguate_header: false,
-            apply_exclusion_zone: true,
-            allow_saved_search: false,
-        };
-        let t = detect_trigger_with("foo #pro", 8, opts).unwrap();
-        assert_eq!(t.kind, TriggerKind::Hashtag);
-        assert_eq!(t.query, "pro");
-    }
-
-    #[test]
     fn wikilink_inside_fenced_code_does_not_trigger() {
         let text = "para\n\n```\n[[note\n```\nafter";
         let cursor = text.find("[[note").unwrap() + 6;
@@ -1116,99 +832,8 @@ mod tests {
     }
 
     #[test]
-    fn search_box_opts_backtick_does_not_suppress_hashtag() {
-        // With apply_exclusion_zone=false (search-box mode), a literal
-        // backtick in the query does not falsely classify the cursor
-        // as being inside a code span.
-        let opts = TriggerOptions {
-            disambiguate_header: false,
-            apply_exclusion_zone: false,
-            allow_saved_search: false,
-        };
-        let t = detect_trigger_with("`#abc", 5, opts).unwrap();
-        assert_eq!(t.kind, TriggerKind::Hashtag);
-        assert_eq!(t.query, "abc");
-    }
-
-    // ---- LinkFilter trigger (`>` / `->`) ----
-
-    #[test]
-    fn detects_link_filter_trigger() {
-        // `>` at the start of a query token opens a LinkFilter trigger.
-        let t = detect_trigger(">pro", 4).expect("should detect");
-        assert_eq!(t.kind, TriggerKind::LinkFilter);
-        assert_eq!(t.query, "pro");
-    }
-
-    #[test]
-    fn detects_excluded_link_filter_trigger() {
-        let t = detect_trigger("->dra", 5).expect("should detect");
-        assert_eq!(t.kind, TriggerKind::LinkFilter);
-        assert_eq!(t.query, "dra");
-    }
-
-    #[test]
-    fn link_filter_only_at_token_start() {
-        // A `>` that is not at a token boundary (e.g. inside a word) must NOT
-        // trigger. Here `a>b` — the `>` is preceded by a non-space word char.
-        let t = detect_trigger("a>b", 3);
-        assert!(t.is_none() || t.unwrap().kind != TriggerKind::LinkFilter);
-    }
-
-    #[test]
-    fn detects_backlink_filter_trigger() {
-        let t = detect_trigger("<pro", 4).expect("should detect");
-        assert_eq!(t.kind, TriggerKind::LinkFilter);
-        assert_eq!(t.query, "pro");
-        assert_eq!(t.opener, Some('<'));
-    }
-
-    #[test]
-    fn detects_forward_link_filter_trigger() {
-        let t = detect_trigger(">pro", 4).expect("should detect");
-        assert_eq!(t.kind, TriggerKind::LinkFilter);
-        assert_eq!(t.query, "pro");
-        assert_eq!(t.opener, Some('>'));
-    }
-
-    #[test]
-    fn detects_note_name_filter_trigger() {
-        let t = detect_trigger("=pro", 4).expect("should detect");
-        assert_eq!(t.kind, TriggerKind::LinkFilter);
-        assert_eq!(t.query, "pro");
-        assert_eq!(t.opener, Some('='));
-    }
-
-    #[test]
-    fn excluded_link_filter_captures_inner_opener() {
-        // The exclusion form `-<` / `->` / `-=` must capture the operator
-        // char (not the `-`) so the popup renders the right sigil.
-        for (q, op) in [("-<dra", '<'), ("->dra", '>'), ("-=dra", '=')] {
-            let t = detect_trigger(q, q.len()).expect("should detect");
-            assert_eq!(t.kind, TriggerKind::LinkFilter, "{q}");
-            assert_eq!(t.opener, Some(op), "{q}");
-        }
-    }
-
-    #[test]
     fn wikilink_and_hashtag_have_no_opener() {
         assert_eq!(ctx("[[foo", 5).unwrap().opener, None);
         assert_eq!(ctx("a #foo", 6).unwrap().opener, None);
-    }
-
-    #[test]
-    fn detects_excluded_forms() {
-        for q in ["-<dra", "->dra", "-=dra"] {
-            let t = detect_trigger(q, q.len()).expect("should detect");
-            assert_eq!(t.kind, TriggerKind::LinkFilter, "{q}");
-            assert_eq!(t.query, "dra", "{q}");
-        }
-    }
-
-    #[test]
-    fn link_filter_new_openers_only_at_token_start() {
-        // not at a token boundary -> no LinkFilter trigger
-        let t = detect_trigger("a<b", 3);
-        assert!(t.is_none() || t.unwrap().kind != TriggerKind::LinkFilter);
     }
 }

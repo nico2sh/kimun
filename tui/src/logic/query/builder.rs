@@ -173,37 +173,36 @@ impl BuilderRow {
     }
 }
 
-/// The full-text terms a Text row's `value` says, read as the query's own
-/// grammar reads them: tokens split on a space, a quote at a token's start
-/// opens a phrase that runs to its twin (quotes not part of it), and the
-/// token's other characters are literal (`#draft` here is text, not a tag).
-/// `None` for a quote that never closes: the parser would drop what follows.
+/// The full-text terms a Text row's `value` says, read with the query's own
+/// lexer (`lex_query`): a quoted bare term gives the phrase inside its
+/// quotes, as written (an empty phrase gives nothing). Any other token gives
+/// its whole text, because a Text row's prefixes are literal (`#draft` here
+/// is text, not a tag). `None` for a quote that never closes: the parser
+/// would drop what follows.
 fn text_terms(value: &str) -> Option<Vec<String>> {
     let mut terms = Vec::new();
-    let mut rest = value.trim_start();
-    while let Some(first) = rest.chars().next() {
-        if first == '"' || first == '\'' {
-            let body = &rest[1..];
-            let end = body.find(first)?;
-            let phrase = body[..end].trim();
-            if !phrase.is_empty() {
-                terms.push(phrase.to_string());
+    for token in kimun_core::lex_query(value) {
+        if token.unterminated {
+            return None;
+        }
+        if token.field == kimun_core::QueryField::Term && !token.negated && token.quoted {
+            if !token.value.is_empty() {
+                terms.push(value[token.value].to_string());
             }
-            rest = body[end + 1..].trim_start();
         } else {
-            let end = rest.find(' ').unwrap_or(rest.len());
-            terms.push(rest[..end].to_string());
-            rest = rest[end..].trim_start();
+            terms.push(value[token.span].to_string());
         }
     }
     Some(terms)
 }
 
-/// A term as a Text row shows it: quoted when reading it back would give
-/// something else, which is a phrase (it holds whitespace) or a term that
-/// starts with a quote of its own.
+/// A term as a Text row shows it: quoted when [`text_terms`] would not read
+/// it back as itself. That is a phrase (it holds whitespace), a term that
+/// starts with a quote of its own, and a term that the lexer cuts in a
+/// different way, such as a prefix with an open quote (`#"abc`) or a quoted
+/// value with text after it (`#"x"y`).
 fn text_row_value(term: &str) -> String {
-    if term.chars().any(char::is_whitespace) || term.starts_with(['"', '\'']) {
+    if text_terms(term).is_none_or(|terms| terms != [term]) {
         let q = if term.contains('"') { '\'' } else { '"' };
         format!("{q}{term}{q}")
     } else {
@@ -512,6 +511,21 @@ mod tests {
     use super::*;
     use crate::logic::sort::directive_of_query;
 
+    #[test]
+    fn a_text_row_reads_tokens_as_the_parser_does() {
+        let terms = |v: &str| text_terms(v);
+        assert_eq!(
+            terms("#\"a b\" c"),
+            Some(vec!["#\"a b\"".to_string(), "c".to_string()])
+        );
+        assert_eq!(terms("\" a \""), Some(vec![" a ".to_string()]));
+        // A prefix is literal in a Text row, so an excluded phrase stays
+        // one term, as written.
+        assert_eq!(terms("-\"a b\""), Some(vec!["-\"a b\"".to_string()]));
+        assert_eq!(terms("\"open"), None);
+        assert_eq!(terms("\"\" x"), Some(vec!["x".to_string()]));
+    }
+
     fn kinds(m: &BuilderModel) -> Vec<(RowKind, bool, &str)> {
         m.rows
             .iter()
@@ -690,6 +704,36 @@ mod tests {
         let back = BuilderModel::from_query("\"budget meeting\" -\"old plan\"");
         assert_eq!(back.rows[0].value, "\"budget meeting\"");
         assert_eq!(back.to_query(), "\"budget meeting\" -\"old plan\"");
+    }
+
+    #[test]
+    fn a_term_with_a_prefix_and_a_quote_survives_the_builder() {
+        // Unquoted in the row, these lexed as a filter with an open quote
+        // (the row wrote nothing) or as two tokens (`#"x"` and `y`).
+        for (query, row) in [
+            ("'#\"abc'", "'#\"abc'"),
+            ("'-\"abc'", "'-\"abc'"),
+            ("\"-'cause\"", "\"-'cause\""),
+            ("'%k=\"open'", "'%k=\"open'"),
+            ("'#\"x\"y'", "'#\"x\"y'"),
+        ] {
+            let m = BuilderModel::from_query(query);
+            assert_eq!(kinds(&m), vec![(RowKind::Text, false, row)], "{query}");
+            assert_keeps_meaning(query);
+        }
+        // Excluded, the same.
+        assert_keeps_meaning("-'#\"abc'");
+        // A term that reads back as itself stays unquoted.
+        let m = BuilderModel::from_query("'#\"a b\"' -'it\"s' don't");
+        assert_eq!(
+            kinds(&m),
+            vec![
+                (RowKind::Text, false, "#\"a b\""),
+                (RowKind::Text, false, "don't"),
+                (RowKind::Text, true, "it\"s"),
+            ]
+        );
+        assert_keeps_meaning("'#\"a b\"' -'it\"s' don't");
     }
 
     #[test]
