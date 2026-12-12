@@ -196,11 +196,13 @@ fn text_terms(value: &str) -> Option<Vec<String>> {
     Some(terms)
 }
 
-/// A term as a Text row shows it: quoted when reading it back would give
-/// something else, which is a phrase (it holds whitespace) or a term that
-/// starts with a quote of its own.
+/// A term as a Text row shows it: quoted when [`text_terms`] would not read
+/// it back as itself. That is a phrase (it holds whitespace), a term that
+/// starts with a quote of its own, and a term that the lexer cuts in a
+/// different way, such as a prefix with an open quote (`#"abc`) or a quoted
+/// value with text after it (`#"x"y`).
 fn text_row_value(term: &str) -> String {
-    if term.chars().any(char::is_whitespace) || term.starts_with(['"', '\'']) {
+    if text_terms(term).is_none_or(|terms| terms != [term]) {
         let q = if term.contains('"') { '\'' } else { '"' };
         format!("{q}{term}{q}")
     } else {
@@ -702,6 +704,36 @@ mod tests {
         let back = BuilderModel::from_query("\"budget meeting\" -\"old plan\"");
         assert_eq!(back.rows[0].value, "\"budget meeting\"");
         assert_eq!(back.to_query(), "\"budget meeting\" -\"old plan\"");
+    }
+
+    #[test]
+    fn a_term_with_a_prefix_and_a_quote_survives_the_builder() {
+        // Unquoted in the row, these lexed as a filter with an open quote
+        // (the row wrote nothing) or as two tokens (`#"x"` and `y`).
+        for (query, row) in [
+            ("'#\"abc'", "'#\"abc'"),
+            ("'-\"abc'", "'-\"abc'"),
+            ("\"-'cause\"", "\"-'cause\""),
+            ("'%k=\"open'", "'%k=\"open'"),
+            ("'#\"x\"y'", "'#\"x\"y'"),
+        ] {
+            let m = BuilderModel::from_query(query);
+            assert_eq!(kinds(&m), vec![(RowKind::Text, false, row)], "{query}");
+            assert_keeps_meaning(query);
+        }
+        // Excluded, the same.
+        assert_keeps_meaning("-'#\"abc'");
+        // A term that reads back as itself stays unquoted.
+        let m = BuilderModel::from_query("'#\"a b\"' -'it\"s' don't");
+        assert_eq!(
+            kinds(&m),
+            vec![
+                (RowKind::Text, false, "#\"a b\""),
+                (RowKind::Text, false, "don't"),
+                (RowKind::Text, true, "it\"s"),
+            ]
+        );
+        assert_keeps_meaning("'#\"a b\"' -'it\"s' don't");
     }
 
     #[test]
