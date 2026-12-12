@@ -78,3 +78,16 @@ The plan adds choices of its own:
 A holistic code review found one visible change that the Consequences list missed. In the query box, the label popup stays open after any character except a space, as in `#foo.` or `#a--`. Before, a character outside the tag-name rule closed it. Suggestions still insert exact labels.
 
 The Consequences list also names a change that did not happen. It says that the query panel and the note browser no longer defer `#` and no longer use Markdown zones. Those hosts already had both turned off at `a6f5bbaa`, so their behavior did not change.
+
+The review found more visible changes that the Consequences list missed:
+
+- A Text row `-"a b"` in the query builder is one term, not two. A prefix is literal in a Text row, so the excluded phrase stays as written.
+- Strip sort no longer removes a sort that is inside an open quote. `strip_order_directive("^%\"due")` keeps the text, and `foo "bar ^title` is not stripped. So the search picker runs an empty search for a moment while the user types a quoted sort key.
+- In the query box, `##tag` with the cursor after the first `#` opens the label popup. This matches the parser, which reads `##tag` as the label `#tag`.
+- A bare `<`, `>` or `=` before trailing whitespace, such as a tab, now expands. `expand_bare_note_prefixes("<\t", "T")` gives `<T\t`. This matches the parser.
+- The red underline of an open quote stops before trailing spaces, because `query_lexer.rs` trims the end of the query. While the user types `foo "big `, the underline no longer runs to the end of the line.
+
+The review also found two bugs, and the fixes change what the user sees:
+
+- If the user accepts the current open note inside a quote, as in `<"`, the query box writes `<{note}`. The user's quote goes. Before the fix, it wrote `<"{note}"`. The note name is quoted again when the query runs, so a name with a space gave a full-text search.
+- A Text row that the builder reads from a query quotes any term that the lexer does not read back as itself. For example, the query `'#"abc'` gives the row `'#"abc'`, and `'#"x"y'` gives `'#"x"y'`. Before the fix, these rows showed the term without quotes. The row `#"abc` then wrote nothing, and `#"x"y` split into two terms. A row that the user types as `#"x"y` still gives the two terms `#"x"` and `y`, as the lexer reads them.
