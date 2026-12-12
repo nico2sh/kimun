@@ -14,7 +14,7 @@ To search, press `Ctrl+K` (or `Ctrl+E` for the FIND panel). In a terminal, you c
 ![The Find view with the query "<carlos or:title"](/img/gui-find.png)
 
 
-Type words to find notes that contain all of them. Case and accents do not matter. Use `*` as a wildcard: `kimu*` finds `kimun`.
+Type words to find notes that contain all of them. Case and accents do not matter. Use `*` as a wildcard: `kimu*` finds `kimun`. In quotes, a `*` is a plain character: `"kimu*"` finds only the word `kimu`.
 
 Plain words also match other forms of the same word, in English and Spanish. For example, `cafe` also finds `cafes`.
 

@@ -4,6 +4,7 @@ mod filters;
 mod implicit;
 mod match_expr;
 pub(crate) mod query_lexer;
+pub(crate) mod search_filter;
 pub(crate) mod search_terms;
 
 use std::collections::HashMap;
@@ -22,7 +23,8 @@ use implicit::rederive_implicit;
 pub(crate) use implicit::ImplicitProps;
 use log::{debug, error};
 use match_expr::{add_fts_query, scoring_match_expression};
-use search_terms::{OrderBy, SearchTerms};
+use search_filter::{Filter, FilterKind, MatchMode};
+use search_terms::{LabelFilter, OrderBy, SearchTerms};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
 use sqlx::{Row, Sqlite, Transaction};
 
@@ -524,7 +526,7 @@ impl NoteIndex {
         let search_query = search_query.as_ref();
         let search_terms = SearchTerms::from_query_string(search_query);
         let (query, params) = build_search_sql_query_inner(&search_terms, synonyms);
-        let order_by = search_terms.order_by.clone();
+        let order_by = search_terms.order_by().to_vec();
 
         if query.is_empty() {
             debug!("No query provided");
@@ -1313,31 +1315,29 @@ fn combine_conditions(positive: Vec<String>, negative: Vec<String>) -> Option<St
 }
 
 fn build_like_conditions(
-    positive_terms: &[String],
-    negative_terms: &[String],
+    positive_terms: &[&Filter],
+    negative_terms: &[&Filter],
     pos_condition_fn: impl Fn(usize) -> String,
     neg_condition_fn: impl Fn(usize) -> String,
     var_num: &mut usize,
     params: &mut Vec<String>,
-    push_term_fn: impl Fn(&String) -> String,
+    push_term_fn: impl Fn(&Filter) -> String,
 ) -> Option<String> {
     let mut positive_conditions = vec![];
     let mut negative_conditions = vec![];
 
+    // A filter is never empty (`Filter::parse` gives none for an empty
+    // value).
     for term in positive_terms {
-        if !term.is_empty() {
-            positive_conditions.push(pos_condition_fn(*var_num));
-            params.push(push_term_fn(term));
-            *var_num += 1;
-        }
+        positive_conditions.push(pos_condition_fn(*var_num));
+        params.push(push_term_fn(term));
+        *var_num += 1;
     }
 
     for term in negative_terms {
-        if !term.is_empty() {
-            negative_conditions.push(neg_condition_fn(*var_num));
-            params.push(push_term_fn(term));
-            *var_num += 1;
-        }
+        negative_conditions.push(neg_condition_fn(*var_num));
+        params.push(push_term_fn(term));
+        *var_num += 1;
     }
 
     combine_conditions(positive_conditions, negative_conditions)
@@ -1393,18 +1393,21 @@ fn add_filename_query(
     params: &mut Vec<String>,
     queries: &mut Vec<String>,
 ) {
-    if s.filename.is_empty() && s.excluded_filename.is_empty() {
+    let positives: Vec<&Filter> = s.of_kind(FilterKind::Name, false).collect();
+    let negatives: Vec<&Filter> = s.of_kind(FilterKind::Name, true).collect();
+    if positives.is_empty() && negatives.is_empty() {
         return;
     }
     if let Some(final_where) = build_like_conditions(
-        &s.filename,
-        &s.excluded_filename,
+        &positives,
+        &negatives,
         |n| format!("notes.noteName LIKE ?{} ESCAPE '\\'", n),
         |n| format!("notes.noteName NOT LIKE ?{} ESCAPE '\\'", n),
         var_num,
         params,
-        |t: &String| {
-            if t.contains('*') {
+        |f: &Filter| {
+            let t = f.text().unwrap_or_default();
+            if f.mode() == Some(MatchMode::Wildcard) {
                 // Explicit wildcard: extension-aware whole-name match, * → %.
                 // Escape first (so literal % / _ stay escaped), then * → %.
                 like_pattern(&with_note_extension(t))
@@ -1424,11 +1427,13 @@ fn add_path_query(
     params: &mut Vec<String>,
     queries: &mut Vec<String>,
 ) {
-    if s.path.is_empty() && s.excluded_path.is_empty() {
+    let positives: Vec<&Filter> = s.of_kind(FilterKind::Path, false).collect();
+    let negatives: Vec<&Filter> = s.of_kind(FilterKind::Path, true).collect();
+    if positives.is_empty() && negatives.is_empty() {
         return;
     }
-    let positive_conditions = path_term_conditions(&s.path, var_num, params, true);
-    let negative_conditions = path_term_conditions(&s.excluded_path, var_num, params, false);
+    let positive_conditions = path_term_conditions(&positives, var_num, params, true);
+    let negative_conditions = path_term_conditions(&negatives, var_num, params, false);
     if let Some(final_where) = combine_conditions(positive_conditions, negative_conditions) {
         queries.push(format!("{} WHERE {}", search_base_sql(), final_where));
     }
@@ -1502,9 +1507,14 @@ fn add_labels_query(
 ) {
     // An exact label is matched via the labels PK autoindex; a wildcard
     // one with `LIKE`, its own `%`, `_` and `\` literal.
+    let labels = |negated| -> Vec<&LabelFilter> {
+        s.of_kind(FilterKind::Label, negated)
+            .filter_map(Filter::as_label)
+            .collect()
+    };
     add_membership_query(
-        &s.labels,
-        &s.excluded_labels,
+        &labels(false),
+        &labels(true),
         var_num,
         params,
         queries,
@@ -1527,17 +1537,16 @@ fn add_labels_query(
 /// prefix. `positive` selects the operator family (`=` / `LIKE` vs.
 /// `!=` / `NOT LIKE`).
 fn path_term_conditions(
-    terms: &[String],
+    terms: &[&Filter],
     var_num: &mut usize,
     params: &mut Vec<String>,
     positive: bool,
 ) -> Vec<String> {
     let mut out = vec![];
-    for term in terms {
-        if term.is_empty() {
-            continue;
-        }
-        let (cond, value) = if term.contains('*') {
+    for filter in terms {
+        let term = filter.text().unwrap_or_default();
+        let mode = filter.mode();
+        let (cond, value) = if mode == Some(MatchMode::Wildcard) {
             // Explicit wildcard: anchor at the leading separator, translate the
             // user's `*` into the SQL `%` wildcard (escape first so any literal
             // `%`/`_` stays literal). No auto-appended `%` — the `*` placement
@@ -1548,12 +1557,18 @@ fn path_term_conditions(
                 like_pattern(term),
             )
         } else {
-            match term.strip_suffix(PATH_SEPARATOR) {
+            match term
+                .strip_suffix(PATH_SEPARATOR)
+                .filter(|_| mode == Some(MatchMode::Directory))
+            {
                 Some(absolute) => {
                     let op = if positive { "=" } else { "!=" };
+                    // `basePath` is stored in lowercase (each `VaultPath`
+                    // slice is lowercased), and `=` compares case. So
+                    // `/Work/` matches `work` (ADR 0084, decision 7).
                     (
                         format!("notes.basePath {} ('/' || ?{})", op, var_num),
-                        absolute.to_string(),
+                        absolute.to_lowercase(),
                     )
                 }
                 None => {

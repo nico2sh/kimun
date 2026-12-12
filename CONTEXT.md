@@ -224,6 +224,10 @@ _Avoid_: backlink search (names only one direction), `>`/`@` (the superseded cha
 One unit of a query as the core query lexer reads it. A token has an optional `-` and an optional field prefix, such as `#`, `lb:`, `<`, `or:` or another prefix of the operator alphabet. Then it has a value that is plain, quoted, or an unterminated quote. Each token knows its field, its negation, its value, whether the value is quoted, and its place in the query text. The parser, the rewriters, the highlighter and the query-box completion all read query tokens.
 _Avoid_: term (only a bare full-text token), word, chunk.
 
+**Search filter**:
+One condition of a search, as the parser reads it from a query token: a kind (text, heading, name, path, links to, linked from, label or property), whether it is negated, and a value with its match mode (literal, prefix, substring, directory or wildcard). The parser decides the match mode once. The index, the writer and the query builder read search filters. Sort directives and unparsed tokens are not search filters.
+_Avoid_: term (only a bare full-text token), field, bucket.
+
 **Query variable**:
 A `{name}` placeholder inside a query that the TUI resolves to a runtime value before handing a plain query string to core. Core's query language has no notion of these — substitution happens entirely in the presentation layer. The first variable is `{note}`, the **clean name** of the note currently open in the editor; a bare `<` typed in the query panel is sugar that expands to `<{note}`. Backlinks of the current note are therefore just the query `<{note}`.
 _Avoid_: macro, current-note placeholder (only describes one variable)

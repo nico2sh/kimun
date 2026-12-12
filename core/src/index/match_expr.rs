@@ -1,6 +1,7 @@
 //! The FTS5 `MATCH` expressions of a search: the result-set branches for
 //! plain and `@` terms, and the scoring expression ranked by `bm25()`.
 
+use super::search_filter::{Filter, FilterKind, MatchMode};
 use super::search_terms::SearchTerms;
 use super::{search_base_sql, RowKind};
 use crate::nfs::synonyms::Synonyms;
@@ -19,16 +20,26 @@ pub(super) fn add_fts_query(
     queries: &mut Vec<String>,
 ) {
     add_fts_field_query(
-        positive_match(&s.terms, TERMS_TARGET, true, synonyms),
-        &s.excluded_terms,
+        positive_match(
+            &filters_of(s, FilterKind::Text, false),
+            TERMS_TARGET,
+            true,
+            synonyms,
+        ),
+        &filters_of(s, FilterKind::Text, true),
         EXCLUDED_TERMS_TARGET,
         var_num,
         params,
         queries,
     );
     add_fts_field_query(
-        positive_match(&s.breadcrumb, BREADCRUMB_TARGET, false, synonyms),
-        &s.excluded_breadcrumb,
+        positive_match(
+            &filters_of(s, FilterKind::Heading, false),
+            BREADCRUMB_TARGET,
+            false,
+            synonyms,
+        ),
+        &filters_of(s, FilterKind::Heading, true),
         BREADCRUMB_TARGET,
         var_num,
         params,
@@ -39,7 +50,7 @@ pub(super) fn add_fts_query(
 /// The positive `MATCH` expression of one FTS branch: all terms space-joined
 /// (an implicit AND) under a column filter. `None` without positive terms.
 fn positive_match(
-    positives: &[String],
+    positives: &[&Filter],
     match_target: &str,
     stems: bool,
     synonyms: &Synonyms,
@@ -53,7 +64,7 @@ fn positive_match(
             match_target,
             positives
                 .iter()
-                .map(|t| fts5_quote(t))
+                .map(|f| fts5_filter(f))
                 .collect::<Vec<_>>()
                 .join(" ")
         ));
@@ -66,9 +77,11 @@ fn positive_match(
     Some(
         positives
             .iter()
-            .map(|t| {
-                let mut group = format!("{} : {}", match_target, fts5_quote(t));
-                if !t.ends_with('*') {
+            .map(|f| {
+                let t = f.text().unwrap_or_default();
+                let mut group = format!("{} : {}", match_target, fts5_filter(f));
+                // A lone `*` is `Literal`, but it never had stems either.
+                if f.mode() != Some(MatchMode::Prefix) && t != "*" {
                     let mut stems: Vec<String> = Vec::new();
                     let mut add_stems = |word: &str| {
                         for stem in stem_term(word) {
@@ -79,13 +92,17 @@ fn positive_match(
                     };
                     add_stems(t);
                     for synonym in synonyms.expand(t).iter().skip(1) {
-                        group.push_str(&format!(" OR {} : {}", match_target, fts5_quote(synonym)));
+                        group.push_str(&format!(
+                            " OR {} : {}",
+                            match_target,
+                            fts5_quote(synonym, false)
+                        ));
                         if synonym.split_whitespace().nth(1).is_none() {
                             add_stems(synonym);
                         }
                     }
                     for stem in stems {
-                        group.push_str(&format!(" OR stemmed : {}", fts5_quote(&stem)));
+                        group.push_str(&format!(" OR stemmed : {}", fts5_quote(&stem, false)));
                     }
                 }
                 format!("({group})")
@@ -104,17 +121,24 @@ const EXCLUDED_TERMS_TARGET: &str = "{path breadcrumb text}";
 /// Column filter of the `@` branch.
 const BREADCRUMB_TARGET: &str = "breadcrumb";
 
+/// The search filters that BM25 scores, each with its column filter and
+/// whether its terms also match through their stems. Positive filters only.
+/// [`scoring_match_expression`] and [`SearchTerms::is_ranked`] both read it.
+pub(super) const SCORED_FILTERS: [(FilterKind, &str, bool); 2] = [
+    (FilterKind::Text, TERMS_TARGET, true),
+    (FilterKind::Heading, BREADCRUMB_TARGET, false),
+];
+
 /// The scoring expression: the positive expressions of the plain-term and
 /// `@` branches, built by the same [`positive_match`] as the result set.
 pub(super) fn scoring_match_expression(s: &SearchTerms, synonyms: &Synonyms) -> Option<String> {
-    let groups: Vec<String> = [
-        positive_match(&s.terms, TERMS_TARGET, true, synonyms),
-        positive_match(&s.breadcrumb, BREADCRUMB_TARGET, false, synonyms),
-    ]
-    .into_iter()
-    .flatten()
-    .map(|g| format!("({g})"))
-    .collect();
+    let groups: Vec<String> = SCORED_FILTERS
+        .iter()
+        .filter_map(|&(kind, target, stems)| {
+            positive_match(&filters_of(s, kind, false), target, stems, synonyms)
+        })
+        .map(|g| format!("({g})"))
+        .collect();
     if groups.is_empty() {
         None
     } else {
@@ -131,7 +155,7 @@ pub(super) fn scoring_match_expression(s: &SearchTerms, synonyms: &Synonyms) -> 
 /// positives) drops the leading `MATCH`.
 fn add_fts_field_query(
     positive: Option<String>,
-    excludeds: &[String],
+    excludeds: &[&Filter],
     match_target: &str,
     var_num: &mut usize,
     params: &mut Vec<String>,
@@ -155,7 +179,7 @@ fn add_fts_field_query(
             var_num,
             section = RowKind::Section.as_str(),
         ));
-        params.push(format!("{} : ({})", match_target, fts5_quote(term)));
+        params.push(format!("{} : ({})", match_target, fts5_filter(term)));
         *var_num += 1;
     }
 
@@ -169,14 +193,64 @@ fn add_fts_field_query(
 /// Wraps a user-supplied FTS5 term in double quotes so SQLite treats it
 /// as a literal phrase, neutralising any FTS5 metacharacters the user
 /// may have typed (`(`, `)`, `"`, `:`, etc.) that would otherwise cause
-/// SQLite to reject the query at runtime. A single trailing `*` is the
-/// exception: it passes through as the FTS5 prefix operator (`"foo"*`).
-fn fts5_quote(term: &str) -> String {
-    // FTS5 prefix syntax is `"foo"*`; a `*` inside the quotes is a literal.
-    let (body, prefix) = match term.strip_suffix('*') {
-        Some(b) if !b.is_empty() => (b, "*"),
+/// SQLite to reject the query at runtime. A `*` inside the quotes is
+/// literal. Only a prefix term (`prefix`, from [`MatchMode::Prefix`])
+/// passes its one trailing `*` through as the FTS5 prefix operator
+/// (`"foo"*`).
+fn fts5_quote(term: &str, prefix: bool) -> String {
+    let (body, star) = match term.strip_suffix('*') {
+        Some(b) if prefix => (b, "*"),
         _ => (term, ""),
     };
     let escaped = body.replace('"', "\"\"");
-    format!("\"{}\"{}", escaped, prefix)
+    format!("\"{}\"{}", escaped, star)
+}
+
+/// A full-text or `@` filter as an FTS5 term: its text, a prefix only in
+/// [`MatchMode::Prefix`].
+fn fts5_filter(f: &Filter) -> String {
+    fts5_quote(
+        f.text().unwrap_or_default(),
+        f.mode() == Some(MatchMode::Prefix),
+    )
+}
+
+/// The full-text or `@` filters of `s` that are negated or not.
+fn filters_of(s: &SearchTerms, kind: FilterKind, negated: bool) -> Vec<&Filter> {
+    s.of_kind(kind, negated).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_ranked_agrees_with_the_scoring_expression() {
+        for q in [
+            "widget",
+            "#work widget",
+            "@heading",
+            "#work",
+            "<plan %due",
+            "widget or:title",
+            "-foo",
+            "-@x",
+            "a \"open",
+            "\"foo*\"",
+            "^title",
+            "=plan /work",
+            "",
+            "%k=v widget",
+        ] {
+            let st = SearchTerms::from_query_string(q);
+            let scored = scoring_match_expression(&st, &Synonyms::default()).is_some();
+            assert_eq!(st.is_ranked(), st.order_by().is_empty() && scored, "{q:?}");
+        }
+    }
+
+    #[test]
+    fn only_positive_text_and_heading_filters_are_ranked() {
+        assert!(!SearchTerms::from_query_string("-foo").is_ranked());
+        assert!(SearchTerms::from_query_string("a \"open").is_ranked());
+    }
 }
