@@ -4947,7 +4947,7 @@ dependencies = [
 
 [[package]]
 name = "kimun-notes"
-version = "0.26.1"
+version = "0.26.2"
 dependencies = [
  "arboard",
  "async-trait",
@@ -5002,7 +5002,7 @@ dependencies = [
 
 [[package]]
 name = "kimun_core"
-version = "0.11.1"
+version = "0.12.0"
 dependencies = [
  "chrono",
  "criterion 0.5.1",
