@@ -26,6 +26,14 @@ pub enum FilterKind {
     Property,
 }
 
+/// The filter kinds that BM25 scores, each with whether its terms also match
+/// through their stems. Positive filters only (ADR 0070). The scoring
+/// expression and [`SearchTerms::is_ranked`](crate::SearchTerms::is_ranked)
+/// both read this list, so they cannot disagree. The FTS column of each kind
+/// stays with the SQL builder.
+pub(crate) const SCORED_KINDS: [(FilterKind, bool); 2] =
+    [(FilterKind::Text, true), (FilterKind::Heading, false)];
+
 /// How a pattern value matches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MatchMode {

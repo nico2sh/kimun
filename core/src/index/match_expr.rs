@@ -1,7 +1,7 @@
 //! The FTS5 `MATCH` expressions of a search: the result-set branches for
 //! plain and `@` terms, and the scoring expression ranked by `bm25()`.
 
-use super::search_filter::{Filter, FilterKind, MatchMode};
+use super::search_filter::{Filter, FilterKind, MatchMode, SCORED_KINDS};
 use super::search_terms::SearchTerms;
 use super::{search_base_sql, RowKind};
 use crate::nfs::synonyms::Synonyms;
@@ -90,8 +90,12 @@ fn positive_match(
                             }
                         }
                     };
-                    add_stems(t);
-                    for synonym in synonyms.expand(t).iter().skip(1) {
+                    // A literal `"foo*"` searches the word `foo` (the tokenizer
+                    // drops the `*`), so its stems and synonyms are those of
+                    // `foo`.
+                    let word = t.trim_end_matches('*');
+                    add_stems(word);
+                    for synonym in synonyms.expand(word).iter().skip(1) {
                         group.push_str(&format!(
                             " OR {} : {}",
                             match_target,
@@ -121,21 +125,27 @@ const EXCLUDED_TERMS_TARGET: &str = "{path breadcrumb text}";
 /// Column filter of the `@` branch.
 const BREADCRUMB_TARGET: &str = "breadcrumb";
 
-/// The search filters that BM25 scores, each with its column filter and
-/// whether its terms also match through their stems. Positive filters only.
-/// [`scoring_match_expression`] and [`SearchTerms::is_ranked`] both read it.
-pub(super) const SCORED_FILTERS: [(FilterKind, &str, bool); 2] = [
-    (FilterKind::Text, TERMS_TARGET, true),
-    (FilterKind::Heading, BREADCRUMB_TARGET, false),
-];
+/// The FTS column filter of a scored filter kind (see [`SCORED_KINDS`]).
+fn scored_target(kind: FilterKind) -> &'static str {
+    match kind {
+        FilterKind::Text => TERMS_TARGET,
+        FilterKind::Heading => BREADCRUMB_TARGET,
+        _ => unreachable!("{kind:?} is not a scored kind"),
+    }
+}
 
 /// The scoring expression: the positive expressions of the plain-term and
 /// `@` branches, built by the same [`positive_match`] as the result set.
 pub(super) fn scoring_match_expression(s: &SearchTerms, synonyms: &Synonyms) -> Option<String> {
-    let groups: Vec<String> = SCORED_FILTERS
+    let groups: Vec<String> = SCORED_KINDS
         .iter()
-        .filter_map(|&(kind, target, stems)| {
-            positive_match(&filters_of(s, kind, false), target, stems, synonyms)
+        .filter_map(|&(kind, stems)| {
+            positive_match(
+                &filters_of(s, kind, false),
+                scored_target(kind),
+                stems,
+                synonyms,
+            )
         })
         .map(|g| format!("({g})"))
         .collect();

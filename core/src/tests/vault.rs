@@ -2451,6 +2451,21 @@ async fn sorted_names(vault: &NoteVault, query: &str) -> Vec<String> {
 const BACKPRESSURE: &str = r#"backpressure = ["throttling", "flow control"]"#;
 
 #[tokio::test]
+async fn a_quoted_trailing_star_gets_the_synonyms_of_its_word() {
+    // `"backpressure*"` searches the word `backpressure` (ADR 0084), so it
+    // also gets that word's synonyms.
+    let (_d, vault) = synonym_vault(Some(BACKPRESSURE)).await;
+    assert_eq!(
+        sorted_names(&vault, "\"backpressure*\"").await,
+        sorted_names(&vault, "backpressure").await
+    );
+    assert_eq!(
+        sorted_names(&vault, "\"throttling*\" rabbit").await,
+        vec!["/b.md", "/d.md"]
+    );
+}
+
+#[tokio::test]
 async fn synonym_keeps_and_semantics() {
     let (_d, vault) = synonym_vault(Some(BACKPRESSURE)).await;
     assert_eq!(

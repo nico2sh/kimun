@@ -76,3 +76,11 @@ The case and accent rules differ between kinds, and this change keeps them:
 ## Amendment, 2026-12-12: core says whether a query is ranked
 
 `SearchTerms::is_ranked` answers whether the index orders a query by relevance. It reads the same list of scored filters as the BM25 scoring expression, so the two cannot disagree. The TUI function `ranks_by_relevance` is now a wrapper over it, and the sort chip of the TUI and the GUI reads it. This is candidate 4 of the architecture review of 2026-12-11. Nothing visible changes.
+
+## Amendment, 2026-12-12: review notes
+
+A code review of the branch added three notes.
+
+- Visible change: a literal `"foo*"` gets the stems and the synonyms of the word `foo`, as `foo` does. Before, the synonym lookup got the text with its `*`, so no synonym matched.
+- The match mode is not the only place that reads the `*` of a text term. `positive_match` in `core/src/index/match_expr.rs` also checks for a lone `*` (`t != "*"`), because a lone `*` is `Literal` but never had stems. It also drops a trailing `*` before the stem and synonym lookups. If the mode rule for text changes, change these two checks too.
+- The list of scored kinds and their stem flags is `SCORED_KINDS` in `core/src/index/search_filter.rs`. So `SearchTerms` does not depend on the SQL builder. The FTS column of each kind stays in `match_expr.rs`.

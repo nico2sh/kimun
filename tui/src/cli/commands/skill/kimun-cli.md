@@ -229,7 +229,7 @@ kimun search "query" --format paths # Bare paths, one per line (pipeable)
 
 Free text is case-insensitive, diacritics-ignored. Multiple terms = AND.
 
-**Wildcards** — `*` matches any sequence of characters. In free text and in `@` headings, it works only at the end of a word: `*report` searches the word `report`, and `*meeting*` is the same as `meeting*`. With `=`, `/`, `<` and `>`, a `*` works at any place. In quotes, a `*` is a plain character:
+**Wildcards** — `*` matches any sequence of characters. In free text and in `@` headings, it works only at the end of a word: `*report` searches the word `report`, and `*meeting*` is the same as `meeting*`. With `=`, `/`, `<` and `>`, a `*` works at any place, also in quotes. In quotes, a `*` in free text or in an `@` heading is a plain character:
 
 ```
 kimu*          # a word that starts with "kimu"

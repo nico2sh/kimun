@@ -1,11 +1,10 @@
 use std::vec;
 
-use super::match_expr::SCORED_FILTERS;
 use super::query_lexer::{
     lex_query, quoted_len, token_head, QueryField, QueryToken, OPERATOR_CHARS, ORDER_CHAR,
     ORDER_LETTER,
 };
-use super::search_filter::{Filter, FilterKind, FilterValue};
+use super::search_filter::{Filter, FilterKind, FilterValue, SCORED_KINDS};
 use crate::note::properties::{search_form, search_key};
 
 /// `s` without one pair of matching surrounding quotes.
@@ -538,9 +537,9 @@ impl SearchTerms {
     /// ```
     pub fn is_ranked(&self) -> bool {
         self.order_by.is_empty()
-            && SCORED_FILTERS
+            && SCORED_KINDS
                 .iter()
-                .any(|&(kind, _, _)| self.of_kind(kind, false).next().is_some())
+                .any(|&(kind, _)| self.of_kind(kind, false).next().is_some())
     }
 
     /// Parse a raw query string into [`SearchTerms`].
