@@ -1,8 +1,9 @@
 # Self-test for install.ps1 against a fake release served from a local directory
-# (file:// URLs, a pinned version): the terminal app, the desktop app and its
-# Start-menu shortcut, the one shared folder and marker, the user PATH, a bad
-# checksum, a missing desktop build, replacing an exe that is open, and the three
-# ways the script is invoked (file, script block, `irm | iex`).
+# (file:// URLs, a pinned version): the desktop package with its terminal app, the
+# terminal app alone, the desktop app alone and its Start-menu shortcut, the one
+# shared folder and marker, the user PATH, a bad checksum, a missing desktop build,
+# replacing an exe that is open, and the three ways the script is invoked (file,
+# script block, `irm | iex`).
 #
 # It touches what the installer touches on the machine it runs on: the user PATH in
 # the registry and the Start-menu shortcut. So it runs only on CI (or with
@@ -35,7 +36,8 @@ function Sha256($path) {
 }
 
 # A release: both apps' Windows archives (the exe at the archive's root, as
-# release-dist.sh packs them) and the checksums file, in sha256sum's format.
+# release-dist.sh packs them) and the checksums file, in sha256sum's format. The
+# desktop archive holds both apps, as the real desktop package does.
 function New-Release($name, [switch]$NoGui) {
     $out = Join-Path $work $name
     New-Item -ItemType Directory -Force $out | Out-Null
@@ -44,6 +46,7 @@ function New-Release($name, [switch]$NoGui) {
         $stage = Join-Path $work "stage-$name-$app"
         New-Item -ItemType Directory -Force $stage | Out-Null
         [IO.File]::WriteAllText((Join-Path $stage "$app.exe"), "$app $name")
+        if ($app -eq "kimun-gui") { [IO.File]::WriteAllText((Join-Path $stage "kimun.exe"), "kimun packaged $name") }
         Compress-Archive -Path (Join-Path $stage "*") -DestinationPath (Join-Path $out "$app-$v-windows-x64.zip")
     }
     $lines = Get-ChildItem $out -Filter "*.zip" | ForEach-Object { "$(Sha256 $_.FullName)  $($_.Name)" }
@@ -59,7 +62,7 @@ function Invoke-Install($home_, $rel, $How, [string[]]$Env = @(), [switch]$Unpin
     $env:KIMUN_INSTALL_DIR = Join-Path $home_ "bin"
     $env:KIMUN_VERSION = $v
     $env:KIMUN_DOWNLOAD_BASE = "file:///" + ($rel -replace "\\", "/")
-    Remove-Item Env:KIMUN_TUI, Env:KIMUN_GUI, Env:KIMUN_UNINSTALL, Env:KIMUN_MANIFEST_URL, Env:KIMUN_RELEASES_API -ErrorAction SilentlyContinue
+    Remove-Item Env:KIMUN_TUI, Env:KIMUN_GUI, Env:KIMUN_UNINSTALL, Env:KIMUN_MANIFEST_URL, Env:KIMUN_RELEASES_API, Env:KIMUN_TEST_FAIL_MOVE -ErrorAction SilentlyContinue
     # Unpinned: the version and the files' urls must come from the manifest (or the API).
     if ($Unpinned) { Remove-Item Env:KIMUN_VERSION, Env:KIMUN_DOWNLOAD_BASE -ErrorAction SilentlyContinue }
     # No KIMUN_INSTALL_DIR: the script finds its folder from the marker (uninstall).
@@ -125,7 +128,8 @@ try {
     if ($m -notmatch "version = `"$v`"") { Fail "marker version: $m" }
     if ($m -notmatch [regex]::Escape("install_dir = '$dir'")) { Fail "marker install_dir: $m" }
     if (-not $shortcutBefore -and (Test-Path $shortcut)) { Fail "the terminal install made a Start-menu shortcut" }
-    Ok "terminal app: exe + marker, no shortcut"
+    if ($r.Output -match "kimun-gui-$v") { Fail "-Tui downloaded the desktop archive:`n$($r.Output)" }
+    Ok "terminal app: exe + marker, no shortcut, no desktop archive"
 
     # 2. The desktop app, by file switch: into the same folder, same marker, with a shortcut.
     $r = Invoke-Install $h $rel "file-gui"
@@ -191,6 +195,14 @@ try {
     if ($r.Code -ne 0) { Fail "the next install exited $($r.Code):`n$($r.Output)" }
     if (Test-Path "$exe.old") { Fail "the old exe was not cleaned up by the next install" }
     Ok "update over an open exe: replaced, old one removed next time"
+
+    # The new exe fails to move into place: the old one goes back, and the error says so.
+    $r = Invoke-Install $h $rel "file" -Env @("KIMUN_TEST_FAIL_MOVE=kimun")
+    if ($r.Code -eq 0) { Fail "a failed move into place exited 0:`n$($r.Output)" }
+    if ((Get-Content -Raw $exe) -ne "kimun rel2") { Fail "a failed move did not put the old exe back" }
+    if (Test-Path "$exe.old") { Fail "a failed move left $exe.old" }
+    if ($r.Output -notmatch "back\s+in\s+place") { Fail "a failed move does not say the old exe is back:`n$($r.Output)" }
+    Ok "a failed move into place puts the old exe back"
 
     # 8. The release manifest (latest.json, built by release_manifest.py) and the API fallback.
     # No network: the manifest and the fake API are files, and the real generator writes the manifest.
@@ -324,21 +336,23 @@ try {
     Ok "-Uninstall: the marker of an install in another folder stays"
     $r = Invoke-Install $hm $rel "uninstall-gui" -NoDir
     if ($r.Code -ne 0 -or (Test-Path (Join-Path $mcustom "kimun-gui.exe"))) { Fail "uninstall from the marker's folder: exit $($r.Code):`n$($r.Output)" }
-    # 14. The default run installs both apps; the desktop app is best effort; -Tui / -Gui select.
+    # 14. The default run installs the desktop package with its terminal app; -Tui / -Gui select.
     $hd = Join-Path $work "d1"
     $r = Invoke-Install $hd $rel "file-both"
     if ($r.Code -ne 0) { Fail "a default install exited $($r.Code):`n$($r.Output)" }
     if (-not (Test-Path "$hd\bin\kimun.exe") -or -not (Test-Path "$hd\bin\kimun-gui.exe")) { Fail "a default install did not install both apps:`n$($r.Output)" }
     if (-not (Test-Path $shortcut)) { Fail "a default install made no Start-menu shortcut" }
-    Ok "default: both apps installed, with the shortcut"
+    if ((Get-Content -Raw "$hd\bin\kimun.exe") -notmatch "packaged") { Fail "a default install took kimun.exe from elsewhere than the desktop archive" }
+    if ($r.Output -match "Downloading kimun-$v") { Fail "a default install downloaded the terminal archive:`n$($r.Output)" }
+    $m = Get-Content -Raw (Join-Path $hd "kimun\install.toml")
+    if ($m -notmatch 'channel = "desktop"') { Fail "a default install did not write channel desktop: $m" }
+    Ok "default: both apps from the desktop archive, marker desktop, with the shortcut"
     $hd = Join-Path $work "d2"
     $r = Invoke-Install $hd $nogui "file-both"
-    if ($r.Code -ne 0) { Fail "a default install failed when the desktop app has no build (exit $($r.Code)):`n$($r.Output)" }
-    if (-not (Test-Path "$hd\bin\kimun.exe")) { Fail "best effort: the terminal app was not installed" }
-    if (Test-Path "$hd\bin\kimun-gui.exe") { Fail "best effort: a desktop exe appeared" }
-    if ($r.Output -notmatch "the desktop app was not installed") { Fail "best effort: no warning:`n$($r.Output)" }
-    if ($r.Output -notmatch "-Gui") { Fail "best effort: the warning does not say how to retry:`n$($r.Output)" }
-    Ok "default with no desktop build: terminal app installed, a warning, exit 0"
+    if ($r.Code -eq 0) { Fail "a default install succeeded with no desktop build:`n$($r.Output)" }
+    if ((Test-Path "$hd\bin\kimun.exe") -or (Test-Path "$hd\bin\kimun-gui.exe")) { Fail "no desktop build: something was installed" }
+    if ($r.Output -notmatch "-Tui") { Fail "no desktop build: the error does not name -Tui:`n$($r.Output)" }
+    Ok "default with no desktop build: an error that names -Tui, nothing installed"
     $r = Invoke-Install (Join-Path $work "d3") $nogui "file-tui-gui"
     if ($r.Code -eq 0) { Fail "-Tui -Gui succeeded without a desktop build" }
     Ok "-Tui -Gui: both must install"
@@ -351,24 +365,59 @@ try {
     $r = Invoke-Install (Join-Path $work "d4") $rel "uninstall" -NoDir
     if ($r.Code -ne 0 -or (Test-Path (Join-Path $work "d4\bin\kimun.exe")) -or (Test-Path (Join-Path $work "d4\bin\kimun-gui.exe"))) { Fail "a bare -Uninstall left an app:`n$($r.Output)" }
     Ok "-Uninstall with no option removes both apps"
-    # A default run updates only the app that is installed: the update command adds nothing new.
+    # A default run over a script install: kimun.exe is replaced by the packaged one, the marker says desktop.
     $hu2 = Join-Path $work "d5"
     $r = Invoke-Install $hu2 $rel "file"
-    if ($r.Code -ne 0) { Fail "-Tui install for the re-run test:`n$($r.Output)" }
+    if ($r.Code -ne 0) { Fail "-Tui install for the default-over-script test:`n$($r.Output)" }
     $r = Invoke-Install $hu2 $rel "file-both"
-    if ($r.Code -ne 0) { Fail "a default re-run exited $($r.Code):`n$($r.Output)" }
-    if (Test-Path "$hu2\bin\kimun-gui.exe") { Fail "a default re-run added the desktop app to a terminal-only install" }
-    if ($r.Output -notmatch "-Gui") { Fail "the default re-run does not say how to add the desktop app:`n$($r.Output)" }
-    Ok "default re-run: updates the installed app, adds no new one"
-    # The desktop app fails its integrity check in a default run: the error shows, the run says so at the end.
+    if ($r.Code -ne 0) { Fail "a default run over a script install exited $($r.Code):`n$($r.Output)" }
+    if ((Get-Content -Raw "$hu2\bin\kimun.exe") -notmatch "packaged") { Fail "the script kimun.exe was not replaced by the packaged one" }
+    if ((Get-Content -Raw (Join-Path $hu2 "kimun\install.toml")) -notmatch 'channel = "desktop"') { Fail "the marker did not change to desktop" }
+    Ok "default over a script install: kimun.exe replaced, the marker says desktop"
+    # -Gui alone keeps a desktop marker for the same folder.
+    $r = Invoke-Install $hu2 $rel "file-gui"
+    if ($r.Code -ne 0) { Fail "-Gui over a desktop install exited $($r.Code):`n$($r.Output)" }
+    if ((Get-Content -Raw (Join-Path $hu2 "kimun\install.toml")) -notmatch 'channel = "desktop"') { Fail "-Gui changed a desktop marker" }
+    Ok "-Gui alone keeps an existing desktop marker"
+    # -Uninstall -Gui with a desktop marker removes the owned kimun.exe too.
+    $r = Invoke-Install $hu2 $rel "uninstall-gui" -NoDir
+    if ($r.Code -ne 0) { Fail "-Uninstall -Gui of a desktop install exited $($r.Code):`n$($r.Output)" }
+    if ((Test-Path "$hu2\bin\kimun-gui.exe") -or (Test-Path "$hu2\bin\kimun.exe")) { Fail "-Uninstall -Gui left the owned kimun.exe" }
+    if (Test-Path (Join-Path $hu2 "kimun\install.toml")) { Fail "-Uninstall -Gui left the desktop marker" }
+    Ok "-Uninstall -Gui with a desktop marker: kimun.exe goes too"
+    # A tampered desktop package: the checksum error shows, nothing is installed.
     $badgui = New-Release "badgui"
     [IO.File]::AppendAllText((Join-Path $badgui "kimun-gui-$v-windows-x64.zip"), "tampered")
     $r = Invoke-Install (Join-Path $work "d6") $badgui "file-both"
-    if ($r.Code -ne 0) { Fail "a default install with a tampered desktop archive exited $($r.Code):`n$($r.Output)" }
+    if ($r.Code -eq 0) { Fail "a tampered desktop package installed:`n$($r.Output)" }
     if ($r.Output -notmatch "checksum mismatch") { Fail "the checksum error is not shown:`n$($r.Output)" }
-    if ($r.Output -notmatch "Done, without the desktop app") { Fail "the last line hides the failure:`n$($r.Output)" }
-    if ((Test-Path (Join-Path $work "d6\bin\kimun-gui.exe")) -or -not (Test-Path (Join-Path $work "d6\bin\kimun.exe"))) { Fail "tampered desktop archive: wrong apps installed" }
-    Ok "default: a desktop app failure shows its error and a final note"
+    if ((Test-Path (Join-Path $work "d6\bin\kimun-gui.exe")) -or (Test-Path (Join-Path $work "d6\bin\kimun.exe"))) { Fail "tampered desktop package: something was installed" }
+    Ok "default: a tampered desktop package installs nothing"
+    # Another kimun.exe first on PATH: a default run says so and removes nothing.
+    $other = Join-Path $work "otherkimundir"
+    New-Item -ItemType Directory -Force $other | Out-Null
+    [IO.File]::WriteAllText((Join-Path $other "kimun.exe"), "other")
+    $savedPath = $env:Path
+    $env:Path = "$other;$env:Path"
+    try { $r = Invoke-Install (Join-Path $work "d7") $rel "file-both" } finally { $env:Path = $savedPath }
+    if ($r.Code -ne 0) { Fail "a default run with another kimun on PATH exited $($r.Code):`n$($r.Output)" }
+    # The host wraps long lines, also inside a path: match the parts, not the whole line.
+    if ($r.Output -notmatch "another\s+kimun\s+comes\s+first" -or $r.Output -notmatch "otherkimundir") { Fail "no note about the other kimun:`n$($r.Output)" }
+    if (-not (Test-Path (Join-Path $other "kimun.exe"))) { Fail "the other kimun.exe was removed" }
+    Ok "default: another kimun first on PATH gets a note and stays"
+    # A user folder with a non-ASCII letter and an apostrophe: the marker is written and read
+    # back as UTF-8 and stays valid TOML, so -Gui keeps the desktop channel and -Uninstall -Gui
+    # finds the owned kimun.exe.
+    $hq = Join-Path $work "Jos$([char]0xE9) O'Brien"
+    $r = Invoke-Install $hq $rel "file-both"
+    if ($r.Code -ne 0) { Fail "a default install into $hq exited $($r.Code):`n$($r.Output)" }
+    $r = Invoke-Install $hq $rel "file-gui"
+    if ($r.Code -ne 0) { Fail "-Gui into $hq exited $($r.Code):`n$($r.Output)" }
+    $mq = [IO.File]::ReadAllText((Join-Path $hq "kimun\install.toml"), [Text.Encoding]::UTF8)
+    if ($mq -notmatch 'channel = "desktop"') { Fail "-Gui into $hq lost the desktop channel: $mq" }
+    $r = Invoke-Install $hq $rel "uninstall-gui" -NoDir
+    if ($r.Code -ne 0 -or (Test-Path (Join-Path $hq "bin\kimun.exe"))) { Fail "-Uninstall -Gui in $hq left kimun.exe:`n$($r.Output)" }
+    Ok "a folder with a non-ASCII letter and an apostrophe: the marker reads back"
 } finally {
     # Put back what was changed on this machine.
     $env:USERPROFILE = $userprofile

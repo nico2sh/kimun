@@ -4,7 +4,8 @@
 #
 #   release-dist.sh assemble PLATFORM BIN_DIR OUT
 #       Lay out one platform's build as the build job uploads it: OUT/dist (the
-#       terminal app) and OUT/dist-gui (the desktop app: its binary, and on Linux a
+#       terminal app) and OUT/dist-gui (the desktop app: its binary, the terminal
+#       app's binary that the desktop package carries (ADR-0080), and on Linux a
 #       share/ tree with the launcher entry and icons, mirroring an install prefix).
 #       BIN_DIR holds the built kimun[.exe] and kimun-gui[.exe].
 #
@@ -26,6 +27,7 @@ assemble() {
   mkdir -p "$out/dist" "$out/dist-gui"
   cp "$bin_dir/kimun$ext" "$out/dist/"
   cp "$bin_dir/kimun-gui$ext" "$out/dist-gui/"
+  cp "$bin_dir/kimun$ext" "$out/dist-gui/"
   case "$platform" in
     linux-*)
       mkdir -p "$out/dist-gui/share/applications"
@@ -53,8 +55,11 @@ package() {
       platform="${d%/}"
       platform="${platform#"$prefix"-}"
       base="$app-${version}-${platform}"
-      # The raw, uncompressed binary is what in-app self-update downloads: checksum-
-      # verified and swapped in place, no archive to unpack.
+      # The raw, uncompressed binary is what a self-update downloads: checksum-
+      # verified and swapped in place, no archive to unpack. The terminal app
+      # uses it, and older desktop apps too. A current desktop app outside a
+      # macOS bundle updates from the archive, because the archive also
+      # carries the terminal app (design/adr/0080).
       if [[ "$platform" == windows-* ]]; then
         (cd "$d" && zip -qr "../${base}.zip" .)
         cp "${d}${app}.exe" "${base}.exe"

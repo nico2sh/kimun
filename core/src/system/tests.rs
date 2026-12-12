@@ -853,3 +853,50 @@ fn looks_like_host_path_reads_the_written_form() {
         assert!(looks_like_host_path(r"~\a.txt"));
     }
 }
+
+#[test]
+fn same_place_resolves_links_and_compares_missing_paths_as_given() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let real = tmp.path().join("real");
+    std::fs::create_dir_all(real.join("sub")).unwrap();
+    assert!(same_place(&real, &real.join("sub").join("..")));
+    assert!(!same_place(&real, tmp.path()));
+    // Missing paths: compared as written.
+    assert!(same_place(
+        &tmp.path().join("gone"),
+        &tmp.path().join("gone")
+    ));
+    assert!(!same_place(
+        &tmp.path().join("gone"),
+        &tmp.path().join("other")
+    ));
+    #[cfg(unix)]
+    {
+        let link = tmp.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(same_place(&link, &real));
+    }
+}
+
+#[test]
+fn plain_path_drops_the_windows_verbatim_prefix() {
+    let plain = |s: &str| plain_path(Path::new(s));
+    assert_eq!(
+        plain(r"\\?\C:\Users\me\AppData\Local\Programs\kimun"),
+        PathBuf::from(r"C:\Users\me\AppData\Local\Programs\kimun")
+    );
+    assert_eq!(
+        plain(r"\\?\UNC\host\share\kimun"),
+        PathBuf::from(r"\\host\share\kimun")
+    );
+    // No plain form: kept as given.
+    assert_eq!(
+        plain(r"\\?\GLOBALROOT\Device\x"),
+        PathBuf::from(r"\\?\GLOBALROOT\Device\x")
+    );
+    assert_eq!(
+        plain("/home/me/.local/bin"),
+        PathBuf::from("/home/me/.local/bin")
+    );
+    assert_eq!(plain(r"C:\kimun"), PathBuf::from(r"C:\kimun"));
+}

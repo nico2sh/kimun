@@ -89,6 +89,16 @@ self-replace = "1"
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["termios"] }
 
+# Reading the desktop package of a release (update::package): a .tar.gz on
+# Linux and macOS, a .zip (deflate only) on Windows. Read in memory, no
+# program is started (design/adr/0080).
+[target.'cfg(not(windows))'.dependencies]
+flate2 = "1"
+tar = "0.4"
+
+[target.'cfg(windows)'.dependencies]
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
 [features]
 # The scripted model (`agent::testing::ScriptedLlm`) and the swept parent of the
 # test temp folders (`test_tmp`) for the GUI's tests. Never in a shipped build.
@@ -107,7 +117,8 @@ proptest = "1"
 criterion = { version = "0.5", features = ["html_reports"] }
 # Pins what the editor paints, cell by cell — see tests/editor_render_snapshots.rs.
 insta = "1"
-# Builds the gzip body of a clip fetch test.
+# Builds the gzip body of a clip fetch test (on every platform; on Unix it is
+# also a normal dependency).
 flate2 = "1.1.11"
 
 # The retrieval evaluation runner. `test = true` makes `cargo test` run its

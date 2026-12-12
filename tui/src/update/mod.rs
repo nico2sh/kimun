@@ -7,43 +7,71 @@
 //!
 //! Self-update is offered only on the `script` and `direct` channels; on
 //! `brew` and `cargo` a newer version is surfaced as the right upgrade command
-//! rather than an in-app binary swap.
+//! rather than an in-app binary swap. On the `desktop` channel the terminal
+//! app comes with the desktop app, which updates it (design/adr/0080).
 //! User-owned config (`update_check`) lives in `config.toml`; machine-managed
 //! state (throttle, last-known version, dismissals) lives in `update_state.toml`.
 //! The desktop app's dismissal of a terminal app mismatch lives apart, in
 //! `terminal_app_state.toml` (see [`TerminalAppState`] for why).
+//!
+//! Two seams split the work. `provider()` finds the newest release (the
+//! lookup). `assets()` is where the files of a release come from: every
+//! installer gets checked bytes of release `V`, the version the user saw,
+//! from `assets::verified_asset`.
+//!
+//! The desktop app also installs the terminal app that comes with it, or
+//! takes an existing one over ([`install_owned`], design/adr/0080). That
+//! terminal app is on the `desktop` channel and never updates itself.
 
 mod apply;
+mod assets;
 mod channel;
 mod github;
 mod manifest;
+mod owned;
+mod package;
 mod platform;
 mod provider;
+mod route;
 mod state;
 mod terminal_app;
 mod terminal_app_state;
 
-pub use channel::InstallChannel;
+pub use apply::apply_package;
+pub(crate) use channel::classify_path;
+pub use channel::{InstallChannel, detect, installed_bundle};
+pub use owned::{OwnedDone, OwnedMode, TerminalSource, install_owned, terminal_source};
+pub(crate) use package::download_package;
 pub use platform::{Product, bundle_asset_name};
 pub use provider::{LatestRelease, ReleaseProvider};
+pub use route::{
+    DESKTOP_BINARY_PUBLISHED, InstallRoute, Os, install_route, running_route, terminal_route,
+};
 pub use state::UpdateState;
 pub use terminal_app::{TerminalApp, detect_terminal_app};
 pub use terminal_app_state::{TerminalAppState, VersionPair};
 
-/// The active release backend. **Single switch point** for *where* releases are
-/// fetched from: implement [`ReleaseProvider`] elsewhere and return it here.
+/// The active release backend. **Single switch point** for the release lookup
+/// (which version is the newest): implement [`ReleaseProvider`] elsewhere and
+/// return it here. The files of a release come from [`assets()`] instead.
 ///
 /// Today: the static release manifest (`latest.json` on the docs site), and the GitHub
 /// releases API whenever the manifest cannot be used.
 ///
 /// Scope: the trait covers release discovery and the human releases URL only.
 /// Asset *naming* — the raw-binary filename ([`platform::binary_asset_name`])
-/// and the `checksums-sha256.txt` name in [`apply()`] — is a property of this
+/// and the `checksums-sha256.txt` name in `assets` — is a property of this
 /// project's CI (`build.yml`), constant across providers, and is intentionally
 /// not part of the trait. A provider for a different repo layout would also
 /// adjust those.
 fn provider() -> impl ReleaseProvider {
     manifest::ManifestProvider
+}
+
+/// The single switch point for where release files come from: the release's
+/// fixed GitHub address. [`provider()`] is the one for the release lookup.
+pub(crate) fn assets() -> assets::GitHubAssets {
+    assets::GitHubAssets
 }
 
 /// Human-facing releases page for the active provider (shown when self-update
@@ -80,8 +108,8 @@ pub struct UpdateStatus {
     pub current: String,
     /// The newest stable version available.
     pub latest: String,
-    /// How this binary was installed (decides notify vs self-update).
-    pub channel: InstallChannel,
+    /// How this binary updates ([`InstallRoute`]).
+    pub route: InstallRoute,
     /// Whether `latest` is newer than `current`.
     pub update_available: bool,
     /// Whether the user has dismissed this exact `latest` version.
@@ -102,42 +130,53 @@ impl UpdateStatus {
 /// (< `CHECK_INTERVAL_HOURS`) no network call is made and the cached version
 /// is reused. `force` (manual check / `kimun update`) always queries GitHub.
 ///
+/// `product` is the app that is running: its route goes into the status.
+///
 /// Returns `Ok(None)` only when throttled with no cached version yet.
-pub fn check(config_dir: &Path, force: bool) -> Result<Option<UpdateStatus>, UpdateError> {
+pub fn check(
+    config_dir: &Path,
+    product: Product,
+    force: bool,
+) -> Result<Option<UpdateStatus>, UpdateError> {
     // Force path queries immediately — no state load needed here (status_for
     // loads + persists it).
     if force {
         let release = provider().latest_stable()?;
-        return Ok(Some(status_for(config_dir, &release)));
+        return Ok(Some(status_for(config_dir, product, &release)));
     }
     let st = UpdateState::load(config_dir);
     if st.is_stale(Utc::now(), Duration::hours(CHECK_INTERVAL_HOURS)) {
         let release = provider().latest_stable()?;
-        Ok(Some(status_for(config_dir, &release)))
+        Ok(Some(status_for(config_dir, product, &release)))
     } else {
         Ok(st
             .latest_version
             .as_deref()
-            .map(|v| build_status(config_dir, &st, v)))
+            .map(|v| build_status(config_dir, product, &st, v)))
     }
 }
 
 /// Build an [`UpdateStatus`] for an already-known `version` using cached state —
 /// no network, no writes.
-fn build_status(config_dir: &Path, st: &UpdateState, version: &str) -> UpdateStatus {
+fn build_status(
+    config_dir: &Path,
+    product: Product,
+    st: &UpdateState,
+    version: &str,
+) -> UpdateStatus {
     UpdateStatus {
         current: CURRENT_VERSION.to_string(),
         update_available: is_newer(version, CURRENT_VERSION),
         dismissed: st.dismissed_version.as_deref() == Some(version),
-        channel: channel::detect(config_dir),
+        route: running_route(product, config_dir),
         latest: version.to_string(),
     }
 }
 
 /// Compute the [`UpdateStatus`] for an already-fetched `latest` release and
 /// persist the check timestamp/version. Lets a caller that already holds a
-/// [`LatestRelease`] (the apply path) avoid a second GitHub round-trip.
-pub fn status_for(config_dir: &Path, latest: &LatestRelease) -> UpdateStatus {
+/// [`LatestRelease`] (`kimun update`) avoid a second lookup.
+pub fn status_for(config_dir: &Path, product: Product, latest: &LatestRelease) -> UpdateStatus {
     let mut st = UpdateState::load(config_dir);
     st.last_check = Some(Utc::now());
     st.latest_version = Some(latest.version.clone());
@@ -145,30 +184,31 @@ pub fn status_for(config_dir: &Path, latest: &LatestRelease) -> UpdateStatus {
     if let Err(e) = st.save(config_dir) {
         tracing::warn!("could not save update state: {e}");
     }
-    build_status(config_dir, &st, &latest.version)
+    build_status(config_dir, product, &st, &latest.version)
 }
 
-/// Fetch the full latest release (with downloadable assets), needed before
-/// [`apply()`]. Blocking — prefer the async [`latest_release`].
+/// Fetch the latest release: its version, and the files the provider lists.
+/// Blocking — prefer the async [`latest_release`].
 pub fn fetch_latest() -> Result<LatestRelease, UpdateError> {
     provider().latest_stable()
 }
 
-/// Download, verify, and install `latest`, replacing the running binary.
-/// Blocking — prefer the async [`install`].
+/// Download, verify, and install release `version` (the one the user saw),
+/// replacing the running binary. Blocking — prefer the async [`install`].
 ///
 /// `product` is the app that is running: it fetches its own asset.
 ///
-/// The caller must gate on [`InstallChannel::self_update_eligible`] first.
-pub fn apply(latest: &LatestRelease, product: Product) -> Result<(), UpdateError> {
-    apply::self_update(latest, product)
+/// The caller must gate on [`InstallRoute::ReplaceBinary`] first.
+pub fn apply(version: &str, product: Product) -> Result<(), UpdateError> {
+    apply::self_update(version, product)
 }
 
-/// Download the release asset `asset_name` of `latest`, verified against its
-/// published digest. Blocking. For installers that handle their own file (the
-/// desktop app's macOS bundle); the raw binary goes through [`apply()`].
-pub fn download_asset(latest: &LatestRelease, asset_name: &str) -> Result<Vec<u8>, UpdateError> {
-    apply::download_verified(latest, asset_name)
+/// The file `asset_name` of release `version`, checked against that
+/// release's checksums file. Blocking. For installers that handle their own
+/// file (the desktop app's macOS bundle); the raw binary goes through
+/// [`apply()`].
+pub fn download_asset(version: &str, asset_name: &str) -> Result<Vec<u8>, UpdateError> {
+    assets::verified_asset(&assets(), version, asset_name)
 }
 
 /// Run a blocking update operation on the blocking pool, flattening the
@@ -189,9 +229,10 @@ where
 /// stalled.
 pub async fn check_now(
     config_dir: std::path::PathBuf,
+    product: Product,
     force: bool,
 ) -> Result<Option<UpdateStatus>, UpdateError> {
-    run_blocking(move || check(&config_dir, force)).await
+    run_blocking(move || check(&config_dir, product, force)).await
 }
 
 /// Async [`fetch_latest`].
@@ -199,9 +240,9 @@ pub async fn latest_release() -> Result<LatestRelease, UpdateError> {
     run_blocking(fetch_latest).await
 }
 
-/// Async [`apply()`] — consumes `latest` so it can move onto the blocking pool.
-pub async fn install(latest: LatestRelease, product: Product) -> Result<(), UpdateError> {
-    run_blocking(move || apply(&latest, product)).await
+/// Async [`apply()`] — owns `version` so it can move onto the blocking pool.
+pub async fn install(version: String, product: Product) -> Result<(), UpdateError> {
+    run_blocking(move || apply(&version, product)).await
 }
 
 /// Record that the user dismissed `version`, suppressing the notification until
@@ -258,6 +299,10 @@ pub enum UpdateError {
     Replace(std::io::Error),
     /// The blocking update task panicked or was cancelled.
     Task(String),
+    /// The downloaded desktop package cannot be read, or lacks the desktop app.
+    BadPackage(String),
+    /// Release `version` has no checksums file: it was removed after the check.
+    ReleaseGone(String),
 }
 
 impl std::fmt::Display for UpdateError {
@@ -277,6 +322,11 @@ impl std::fmt::Display for UpdateError {
             }
             Self::Replace(e) => write!(f, "could not replace the running binary: {e}"),
             Self::Task(e) => write!(f, "update task failed: {e}"),
+            Self::BadPackage(e) => write!(f, "the desktop package is damaged: {e}"),
+            Self::ReleaseGone(version) => write!(
+                f,
+                "release {version} is no longer available; check for updates again"
+            ),
         }
     }
 }

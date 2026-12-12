@@ -10,6 +10,13 @@ const RELEASES_API: &str = "https://api.github.com/repos/nico2sh/kimun/releases?
 const RELEASES_PAGE: &str = "https://github.com/nico2sh/kimun/releases";
 const TAG_PREFIX: &str = "kimun-notes-v";
 
+/// The fixed download address of the asset `asset` of the release `version`:
+/// any released version, not only the latest. The caller makes sure that
+/// `version` is a plain `X.Y.Z`, so it cannot change the path.
+pub(super) fn download_url(version: &str, asset: &str) -> String {
+    format!("{RELEASES_PAGE}/download/{TAG_PREFIX}{version}/{asset}")
+}
+
 /// GitHub-side JSON shapes (private — never leak past this module).
 #[derive(Debug, Deserialize)]
 struct GhRelease {
@@ -72,5 +79,24 @@ impl ReleaseProvider for GitHubProvider {
 
     fn releases_url(&self) -> &'static str {
         RELEASES_PAGE
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The address names the version's tag, so `GitHubAssets` fetches the
+    /// files of the version asked for, never the newest release's.
+    #[test]
+    fn the_download_address_names_the_version_tag_and_the_asset() {
+        assert_eq!(
+            download_url("1.2.3", "kimun-1.2.3-linux-x64"),
+            "https://github.com/nico2sh/kimun/releases/download/kimun-notes-v1.2.3/kimun-1.2.3-linux-x64"
+        );
+        assert_eq!(
+            download_url("1.2.3", "checksums-sha256.txt"),
+            "https://github.com/nico2sh/kimun/releases/download/kimun-notes-v1.2.3/checksums-sha256.txt"
+        );
     }
 }

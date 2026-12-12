@@ -16,8 +16,8 @@ case "$(uname -m)" in
 esac
 
 v=9.9.9
-# A default install takes the desktop app when there is a display: tests that want that say so, and
-# the headless ones unset these.
+# A default install on Linux takes the desktop package only when there is a display: the
+# headless tests unset these.
 export DISPLAY="${DISPLAY:-:0}"
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
@@ -47,7 +47,8 @@ bare="$work/install.sh"
 sed 's/^SIGNING_PUBKEY=".*"$/SIGNING_PUBKEY=""/' install.sh >"$bare"
 
 # A release: both apps' archives for every platform the script can pick, and the
-# checksums file (so the Rosetta test finds the arm64 one).
+# checksums file (so the Rosetta test finds the arm64 one). The desktop archive holds
+# both apps, as the real desktop package does.
 make_release() { # DIR [--no-share] [--no-gui]
   local out="$1" stage p
   mkdir -p "$out"
@@ -57,6 +58,8 @@ make_release() { # DIR [--no-share] [--no-gui]
     rm -rf "$stage"
     [ "${3:-}" = "--no-gui" ] && continue
     stage="$(mktemp -d)"; printf '#!/bin/sh\necho kimun-gui %s\n' "$p" >"$stage/kimun-gui"; chmod +x "$stage/kimun-gui"
+    # The desktop package carries the terminal app too (design/adr/0080).
+    printf '#!/bin/sh\necho kimun packaged %s\n' "$p" >"$stage/kimun"; chmod +x "$stage/kimun"
     if [ "${2:-}" != "--no-share" ]; then
       mkdir -p "$stage/share/applications" "$stage/share/icons/hicolor/512x512/apps"
       cp assets/packaging/linux/kimun.desktop "$stage/share/applications/"
@@ -151,7 +154,9 @@ h="$work/h7"; mkdir -p "$h"
 out="$(install_in "$h" "$ng" --gui 2>&1)" && fail "a release without a desktop build installed it"
 echo "$out" | grep -q "no desktop app build for $platform" || fail "unfriendly error: $out"
 out="$(install_in "$h" "$ng" --tui 2>&1)" || fail "the terminal app should still install from that release"
-ok "a release without a desktop build: a plain message, the terminal app unaffected"
+grep -q 'channel = "script"' "$h/.config/kimun/install.toml" || fail "--tui: the marker is not script"
+echo "$out" | grep -q "kimun-gui-$v" && fail "--tui downloaded the desktop archive: $out"
+ok "a release without a desktop build: a plain message; --tui installs the terminal app alone, channel script"
 h="$work/h7b"; mkdir -p "$h"
 if out="$(HOME="$h" KIMUN_INSTALL_DIR="$h/bin" KIMUN_VERSION="$v" KIMUN_DOWNLOAD_BASE="file://$work/nowhere" sh "$bare" 2>&1)"; then fail "a missing release installed"; fi
 echo "$out" | grep -q "failed to download" || fail "missing release error: $out"
@@ -206,6 +211,7 @@ STUB
 chmod +x "$macbin/hdiutil" "$macbin/ditto" "$macbin/codesign"
 macrel="$work/macrel"; make_release "$macrel"
 stage="$(mktemp -d)"; mkdir -p "$stage/Kimun.app/Contents/MacOS"; printf '#!/bin/sh\necho app\n' >"$stage/Kimun.app/Contents/MacOS/kimun-gui"; chmod +x "$stage/Kimun.app/Contents/MacOS/kimun-gui"
+printf '#!/bin/sh\necho kimun in the app\n' >"$stage/Kimun.app/Contents/MacOS/kimun"; chmod +x "$stage/Kimun.app/Contents/MacOS/kimun"
 ln -s /Applications "$stage/Applications"
 tar -cf "$macrel/kimun-gui-$v-macos-arm64.dmg" -C "$stage" .; rm -rf "$stage"
 (cd "$macrel" && sha256sum kimun-*.tar.gz kimun-*.dmg >checksums-sha256.txt)
@@ -251,6 +257,31 @@ mac_install "$h" >/dev/null 2>&1 || fail "app install beside the terminal app fa
 [ ! -e "$h/bin/kimun-gui" ] || fail "the old raw kimun-gui was left"
 [ -f "$h/bin/kimun" ] && [ -f "$h/.config/kimun/install.toml" ] || fail "the terminal app or its marker was removed"
 ok "macOS --gui: the terminal app and its marker are kept"
+# macOS default run: Kimun.app, and the terminal app is a link into it, marker desktop.
+h="$work/mdef"; mkdir -p "$h"
+PATH="$macbin:$PATH" HOME="$h" KIMUN_INSTALL_DIR="$h/bin" KIMUN_VERSION="$v" KIMUN_DOWNLOAD_BASE="file://$macrel" \
+  HDIUTIL_LOG="$h/hdiutil.log" sh "$bare" >"$work/mdef.out" 2>&1 || fail "macOS default install failed: $(cat "$work/mdef.out")"
+[ -L "$h/bin/kimun" ] || fail "macOS default: kimun is not a link: $(ls -l "$h/bin" 2>&1)"
+[ "$(readlink "$h/bin/kimun")" = "$h/Applications/Kimun.app/Contents/MacOS/kimun" ] || fail "macOS default: the link points at $(readlink "$h/bin/kimun")"
+grep -q 'channel = "desktop"' "$h/.config/kimun/install.toml" || fail "macOS default: the marker is not desktop"
+grep -q "install_dir = \"$h/bin\"" "$h/.config/kimun/install.toml" || fail "macOS default: the marker names another dir"
+grep -q "kimun-$v-macos" "$work/mdef.out" && fail "macOS default downloaded the terminal archive: $(cat "$work/mdef.out")"
+ok "macOS default: Kimun.app, kimun links into it, marker desktop"
+# An older .dmg whose Kimun.app has no terminal app: a default run refuses it before the swap,
+# so the installed app and the marker stay as they were.
+oldmac="$work/oldmac"; cp -R "$macrel" "$oldmac"
+stage="$(mktemp -d)"; mkdir -p "$stage/Kimun.app/Contents/MacOS"; printf '#!/bin/sh\necho app\n' >"$stage/Kimun.app/Contents/MacOS/kimun-gui"
+tar -cf "$oldmac/kimun-gui-$v-macos-arm64.dmg" -C "$stage" .; rm -rf "$stage"
+(cd "$oldmac" && sha256sum kimun-*.tar.gz kimun-*.dmg >checksums-sha256.txt)
+h="$work/mold"; mkdir -p "$h/Applications/Kimun.app" "$h/.config/kimun"; echo old >"$h/Applications/Kimun.app/old"
+printf 'channel = "script"\n' >"$h/.config/kimun/install.toml"
+if out="$(PATH="$macbin:$PATH" HOME="$h" KIMUN_INSTALL_DIR="$h/bin" KIMUN_VERSION="$v" KIMUN_DOWNLOAD_BASE="file://$oldmac" \
+  HDIUTIL_LOG="$h/hdiutil.log" sh "$bare" 2>&1)"; then fail "a .dmg without a terminal app installed: $out"; fi
+echo "$out" | grep -q -- "--tui" || fail "a .dmg without a terminal app: the error does not name --tui: $out"
+[ -f "$h/Applications/Kimun.app/old" ] || fail "a .dmg without a terminal app replaced the installed Kimun.app"
+[ "$(cat "$h/.config/kimun/install.toml")" = 'channel = "script"' ] || fail "a .dmg without a terminal app changed the marker"
+[ ! -e "$h/bin/kimun" ] || fail "a .dmg without a terminal app made a link"
+ok "macOS default: a .dmg without a terminal app is refused before the swap"
 # A corrupted .dmg: checksum mismatch, nothing installed.
 cp -R "$macrel" "$work/macbad"; echo x >>"$work/macbad/kimun-gui-$v-macos-arm64.dmg"
 h="$work/m4"; mkdir -p "$h"
@@ -264,14 +295,13 @@ out="$(mac_install "$h" 2>&1)" || fail "no-.dmg release failed: $out"
 [ -x "$h/bin/kimun-gui" ] || fail "no-.dmg release: raw binary missing"
 echo "$out" | grep -q "no macOS app" || fail "no-.dmg release did not say so: $out"
 ok "macOS --gui: a release with no .dmg falls back to the raw binary"
-# macOS default run: the app and the terminal app; with no .dmg, no raw binary, a warning.
+# macOS default run with no .dmg: it fails, names --tui, installs nothing.
 h="$work/m7"; mkdir -p "$h"
-PATH="$macbin:$PATH" HOME="$h" KIMUN_INSTALL_DIR="$h/bin" KIMUN_VERSION="$v" KIMUN_DOWNLOAD_BASE="file://$macrel" \
-  HDIUTIL_LOG="$h/hdiutil.log" sh "$bare" >"$work/m7.out" 2>&1 || fail "macOS: a default install failed with no .dmg: $(cat "$work/m7.out")"
-[ -x "$h/bin/kimun" ] || fail "macOS default, no .dmg: the terminal app is missing"
-[ ! -e "$h/bin/kimun-gui" ] || fail "macOS default, no .dmg: a raw binary was installed"
-grep -q "^warning: the desktop app was not installed" "$work/m7.out" || fail "macOS default, no .dmg: no warning: $(cat "$work/m7.out")"
-ok "macOS default with no .dmg: terminal app, a warning, no raw binary"
+if PATH="$macbin:$PATH" HOME="$h" KIMUN_INSTALL_DIR="$h/bin" KIMUN_VERSION="$v" KIMUN_DOWNLOAD_BASE="file://$macrel" \
+  HDIUTIL_LOG="$h/hdiutil.log" sh "$bare" >"$work/m7.out" 2>&1; then fail "macOS default with no .dmg succeeded"; fi
+grep -q -- "--tui" "$work/m7.out" || fail "macOS default, no .dmg: the error does not name --tui: $(cat "$work/m7.out")"
+[ ! -e "$h/bin/kimun" ] && [ ! -e "$h/bin/kimun-gui" ] || fail "macOS default, no .dmg: something was installed"
+ok "macOS default with no .dmg: an error that names --tui, nothing installed"
 # The terminal app on a Mac is not affected.
 h="$work/m6"; mkdir -p "$h"
 PATH="$macbin:$PATH" HOME="$h" KIMUN_INSTALL_DIR="$h/bin" KIMUN_VERSION="$v" KIMUN_DOWNLOAD_BASE="file://$macrel" sh "$bare" --tui >/dev/null 2>&1 || fail "terminal install on a Mac failed"
@@ -366,12 +396,16 @@ h="$work/u4"; mkdir -p "$h"
 PATH="$nt2" HOME="$h" sh "$bare" --uninstall >/dev/null 2>&1 || fail "uninstall needed a tool the install needs"
 ok "--uninstall needs no downloader"
 
-# 8d. The default run installs both apps; the desktop app is best effort, and --tui / --gui select.
+# 8d. The default run installs the desktop package with its terminal app; --tui / --gui select.
 h="$work/d1"; mkdir -p "$h"
 out="$(install_in "$h" "$rel" 2>&1)" || fail "a default install failed: $out"
 [ -x "$h/bin/kimun" ] && [ -x "$h/bin/kimun-gui" ] || fail "a default install did not install both apps"
 [ -f "$h/.local/share/applications/kimun.desktop" ] || fail "a default install did not add the launcher entry"
-ok "default: both apps installed, one marker, launcher entry"
+grep -q 'channel = "desktop"' "$h/.config/kimun/install.toml" || fail "a default install did not write channel desktop"
+grep -q "install_dir = \"$h/bin\"" "$h/.config/kimun/install.toml" || fail "a default install: marker install_dir"
+"$h/bin/kimun" | grep -q "packaged" || fail "a default install took kimun from elsewhere than the desktop archive"
+echo "$out" | grep -q "Downloading kimun-$v" && fail "a default install downloaded the terminal archive: $out"
+ok "default: both apps from the desktop archive, marker desktop, launcher entry"
 h="$work/d2"; mkdir -p "$h"
 headless_in() { # HOME RELEASE_DIR [args...]: install on a machine with no display
   local home="$1" relv="$2"; shift 2
@@ -381,9 +415,23 @@ out="$(headless_in "$h" "$rel" 2>&1)" \
   || fail "a headless default install failed: $out"
 [ -x "$h/bin/kimun" ] || fail "headless: the terminal app was not installed"
 [ ! -e "$h/bin/kimun-gui" ] || fail "headless: the desktop app was installed"
+grep -q 'channel = "script"' "$h/.config/kimun/install.toml" || fail "headless: the marker is not script"
 echo "$out" | grep -q "No display found" || fail "headless: no note: $out"
+echo "$out" | grep -q -- "--gui" || fail "headless: the note does not name --gui: $out"
 echo "$out" | grep -qi "^warning" && fail "headless: the skip was a warning: $out"
-ok "default on a Linux machine with no display: terminal app only, a plain note"
+ok "default on a Linux machine with no display: the terminal app alone, script channel, a plain note"
+# A desktop install already there (an SSH session into a desktop machine): a headless default
+# rerun updates both apps and keeps the desktop marker.
+h="$work/d2b"; mkdir -p "$h"
+install_in "$h" "$rel" >/dev/null || fail "d2b: the first default install failed"
+printf 'old\n' > "$h/bin/kimun-gui"; chmod +x "$h/bin/kimun-gui"
+out="$(headless_in "$h" "$rel" 2>&1)" || fail "a headless rerun over a desktop install failed: $out"
+grep -q 'channel = "desktop"' "$h/.config/kimun/install.toml" \
+  || fail "headless rerun over a desktop install: the marker is not desktop: $(cat "$h/.config/kimun/install.toml")"
+grep -q old "$h/bin/kimun-gui" && fail "headless rerun over a desktop install: the desktop app was not updated"
+"$h/bin/kimun" | grep -q "packaged" || fail "headless rerun over a desktop install: kimun is not the packaged one"
+echo "$out" | grep -q "No display found" && fail "headless rerun over a desktop install: it switched to the terminal app alone: $out"
+ok "default with no display over a desktop install: both apps updated, marker stays desktop"
 h="$work/d3"; mkdir -p "$h"
 if ! headless_in "$h" "$rel" --gui >/dev/null 2>&1; then
   fail "--gui with no display must still install the desktop app"
@@ -394,26 +442,25 @@ h="$work/d4"; mkdir -p "$h"
 install_in "$h" "$rel" --tui >/dev/null
 [ -x "$h/bin/kimun" ] && [ ! -e "$h/bin/kimun-gui" ] || fail "--tui installed the wrong app"
 ok "--tui: the terminal app only, with a display"
-# Best effort: no desktop build in the release -> the terminal app stays, a warning, exit 0.
+# No desktop build in the release: a default run fails, names --tui, installs nothing.
 h="$work/d5"; mkdir -p "$h"
-out="$(install_in "$h" "$ng" 2>&1)" || fail "a default install failed when the desktop app has no build: $out"
-[ -x "$h/bin/kimun" ] || fail "best effort: the terminal app was not installed"
-[ ! -e "$h/bin/kimun-gui" ] || fail "best effort: a desktop binary appeared"
-echo "$out" | grep -q "^warning: the desktop app was not installed" || fail "best effort: no warning: $out"
-echo "$out" | grep -q -- "--gui" || fail "best effort: the warning does not say how to retry: $out"
-ok "default with no desktop build: terminal app installed, a warning, exit 0"
+out="$(install_in "$h" "$ng" 2>&1)" && fail "a default install succeeded with no desktop build: $out"
+[ ! -e "$h/bin/kimun" ] && [ ! -e "$h/bin/kimun-gui" ] || fail "no desktop build: something was installed"
+echo "$out" | grep -q -- "--tui" || fail "no desktop build: the error does not name --tui: $out"
+ok "default with no desktop build: an error that names --tui, nothing installed"
 # Strict: named apps must install.
 h="$work/d6"; mkdir -p "$h"
 if install_in "$h" "$ng" --tui --gui >/dev/null 2>&1; then fail "--tui --gui succeeded without a desktop build"; fi
 install_in "$h" "$rel" --tui --gui >/dev/null || fail "--tui --gui failed on a full release"
 [ -x "$h/bin/kimun" ] && [ -x "$h/bin/kimun-gui" ] || fail "--tui --gui did not install both"
 ok "--tui --gui: both, and both must succeed"
-# A failing terminal install stops the run before the desktop app.
+# A tampered desktop package: the checksum error shows, nothing is installed.
 h="$work/d7"; mkdir -p "$h"
-bt="$work/bt"; make_release "$bt"; printf 'tampered' >>"$bt/kimun-$v-$platform.tar.gz"
-if install_in "$h" "$bt" >/dev/null 2>&1; then fail "a tampered terminal archive installed"; fi
-[ ! -e "$h/bin/kimun-gui" ] || fail "the desktop app installed after the terminal app failed"
-ok "a failed terminal install stops the run"
+bg="$work/bg"; make_release "$bg"; printf 'tampered' >>"$bg/kimun-gui-$v-$platform.tar.gz"
+out="$(install_in "$h" "$bg" 2>&1)" && fail "a tampered desktop package installed: $out"
+echo "$out" | grep -q "^error: checksum mismatch" || fail "the checksum error is not shown: $out"
+[ ! -e "$h/bin/kimun" ] && [ ! -e "$h/bin/kimun-gui" ] && [ ! -e "$h/.config" ] || fail "a tampered desktop package left files"
+ok "default: a tampered desktop package installs nothing"
 # Bare --uninstall removes both.
 h="$work/d8"; mkdir -p "$h"
 install_in "$h" "$rel" >/dev/null
@@ -428,25 +475,43 @@ HOME="$h" KIMUN_INSTALL_DIR="$h/custom" KIMUN_VERSION="$v" KIMUN_DOWNLOAD_BASE="
 out="$(HOME="$h" sh "$bare" --uninstall 2>&1)" || fail "a bare uninstall from the marker failed: $out"
 [ ! -e "$h/custom/kimun" ] && [ ! -e "$h/custom/kimun-gui" ] || fail "a bare uninstall left an app in the custom dir"
 ok "--uninstall with no option: both apps go from the dir the marker names"
-# A default run updates only the app that is installed: the update command adds nothing new.
+# A default run over a script install: kimun is replaced by the packaged one, the marker says desktop.
 h="$work/d9"; mkdir -p "$h"
 install_in "$h" "$rel" --tui >/dev/null
-out="$(install_in "$h" "$rel" 2>&1)" || fail "a default re-run failed: $out"
-[ ! -e "$h/bin/kimun-gui" ] || fail "a default re-run added the desktop app to a terminal-only install"
-echo "$out" | grep -q -- "--gui" || fail "the default re-run does not say how to add the desktop app: $out"
-install_in "$h" "$rel" --gui >/dev/null
-out="$(install_in "$h" "$rel" 2>&1)" || fail "a default re-run of both apps failed: $out"
-echo "$out" | grep -q "Installed kimun-gui" || fail "a default re-run did not update both installed apps: $out"
-ok "default re-run: updates the installed apps, adds no new one"
-# The desktop app fails its integrity check in a default run: the error shows, the run says so at the end.
-h="$work/d10"; mkdir -p "$h"
-bg="$work/bg"; make_release "$bg"; printf 'tampered' >>"$bg/kimun-gui-$v-$platform.tar.gz"
-out="$(install_in "$h" "$bg" 2>&1)" || fail "a default install with a tampered desktop archive failed: $out"
-echo "$out" | grep -q "^error: checksum mismatch" || fail "the checksum error is not shown: $out"
-echo "$out" | grep -q "^warning: the desktop app was not installed" || fail "no warning: $out"
-echo "$out" | grep -q "Done, without the desktop app" || fail "the last line hides the failure: $out"
-[ -x "$h/bin/kimun" ] && [ ! -e "$h/bin/kimun-gui" ] || fail "a tampered desktop archive installed"
-ok "default: a desktop app failure shows its error, a warning and a final note"
+out="$(install_in "$h" "$rel" 2>&1)" || fail "a default run over a script install failed: $out"
+"$h/bin/kimun" | grep -q "packaged" || fail "the script kimun was not replaced by the packaged one"
+[ -x "$h/bin/kimun-gui" ] || fail "a default run over a script install did not add the desktop app"
+grep -q 'channel = "desktop"' "$h/.config/kimun/install.toml" || fail "the marker did not change to desktop"
+ok "default over a script install: kimun replaced, the marker says desktop"
+# --gui alone keeps a desktop marker for the same dir (the terminal app there is still owned).
+install_in "$h" "$rel" --gui >/dev/null || fail "--gui over a desktop install failed"
+grep -q 'channel = "desktop"' "$h/.config/kimun/install.toml" || fail "--gui changed a desktop marker"
+ok "--gui alone keeps an existing desktop marker"
+# ... but not a desktop marker for another dir: that dir's terminal app is not here.
+hg="$work/d9g"; mkdir -p "$hg"
+install_in "$hg" "$rel" >/dev/null
+HOME="$hg" KIMUN_INSTALL_DIR="$hg/custom" KIMUN_VERSION="$v" KIMUN_DOWNLOAD_BASE="file://$rel" sh "$bare" --gui >/dev/null \
+  || fail "--gui into another dir failed"
+grep -q 'channel = "script"' "$hg/.config/kimun/install.toml" || fail "--gui into another dir kept a desktop marker"
+ok "--gui into another dir writes script"
+# --uninstall --gui with a desktop marker removes the owned kimun too.
+out="$(uninstall_in "$h" --gui 2>&1)" || fail "--uninstall --gui of a desktop install failed: $out"
+[ ! -e "$h/bin/kimun-gui" ] && [ ! -e "$h/bin/kimun" ] || fail "--uninstall --gui left the owned kimun: $(ls "$h/bin" 2>&1)"
+[ ! -e "$h/.config/kimun/install.toml" ] || fail "--uninstall --gui left the desktop marker"
+ok "--uninstall --gui with a desktop marker: kimun goes too"
+# Another kimun first on PATH: a default run says so and removes nothing.
+h="$work/d10"; mkdir -p "$h/other"
+printf '#!/bin/sh\necho other\n' >"$h/other/kimun"; chmod +x "$h/other/kimun"
+out="$(PATH="$h/other:$PATH" install_in "$h" "$rel" 2>&1)" || fail "a default run with another kimun on PATH failed: $out"
+echo "$out" | grep -qF "Note: another kimun comes first on your PATH: $h/other/kimun. The terminal app that comes with the desktop app is $h/bin/kimun." \
+  || fail "no note about the other kimun: $out"
+[ -x "$h/other/kimun" ] || fail "the other kimun was removed"
+ok "default: another kimun first on PATH gets a note and stays"
+# The owned kimun first on PATH: no note.
+h="$work/d11"; mkdir -p "$h"
+out="$(PATH="$h/bin:$PATH" install_in "$h" "$rel" 2>&1)" || fail "a default run with its own dir on PATH failed: $out"
+echo "$out" | grep -q "another kimun" && fail "a note although the owned kimun comes first: $out"
+ok "default: no note when the owned kimun comes first"
 
 # 9. Missing tools are named up front.
 nt="$work/notar"; mkdir -p "$nt"; for tool in sh uname; do ln -s "$(command -v $tool)" "$nt/$tool"; done

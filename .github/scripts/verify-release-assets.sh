@@ -9,9 +9,12 @@
 # Each archive (and each .dmg) also has a stable download, a copy with no version in its
 # name and with the same checksum (ADR-0057).
 # The desktop app's Linux archives also carry the launcher entry and the icons
-# (a `share/` tree that mirrors an install prefix). The desktop app's signed macOS
-# `kimun-gui-<v>-macos-<arch>.dmg` files are checked too: required when EXPECT_DMG=1
-# (the Apple signing secrets exist), optional otherwise, but never without a checksum.
+# (a `share/` tree that mirrors an install prefix). Each desktop archive also
+# carries the terminal app (`kimun[.exe]` at its root, ADR-0080) with the same
+# bytes as this release's raw terminal binary, whose kind is checked below.
+# The desktop app's signed macOS `kimun-gui-<v>-macos-<arch>.dmg` files are checked
+# too: required when EXPECT_DMG=1 (the Apple signing secrets exist), optional
+# otherwise, but never without a checksum.
 # Finally every checksum is recomputed. Fails with a ::error:: line per problem.
 set -uo pipefail
 
@@ -66,6 +69,21 @@ for p in $platforms; do
     done
     if [ -s "$base.$arc" ]; then
       listing "$base.$arc" | grep -qx "$app$ext" || err "$base.$arc does not hold $app$ext at its root"
+    fi
+    # The desktop archive carries this release's terminal app: equal bytes to the raw
+    # terminal binary (whose kind, a console program on Windows, is checked below).
+    if [ "$app" = kimun-gui ] && [ -s "$base.$arc" ]; then
+      if ! listing "$base.$arc" | grep -qx "kimun$ext"; then
+        err "$base.$arc does not hold kimun$ext at its root"
+      else
+        inner="$(case "$arc" in
+          zip) unzip -p "$base.$arc" "kimun$ext" ;;
+          tar.gz) tar -xzf "$base.$arc" -O "./kimun$ext" 2>/dev/null || tar -xzf "$base.$arc" -O "kimun$ext" ;;
+        esac | sha256sum | cut -d' ' -f1)"
+        if [ "$inner" != "$(sum_of "kimun-$version-$p$ext")" ]; then
+          err "the kimun$ext in $base.$arc is not the terminal app of this release"
+        fi
+      fi
     fi
     # The stable download (ADR-0057): the archive again with no version in its name.
     # Its checksum equals the versioned archive's, and the recompute at the end ties

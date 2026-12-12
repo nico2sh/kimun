@@ -39,6 +39,18 @@ impl Product {
             Self::Desktop => "kimun-gui",
         }
     }
+
+    /// The executable's file name on this host: the stem, with `.exe` on
+    /// Windows.
+    pub fn exe_name(self) -> String {
+        kimun_core::system::exe_name_for(kimun_core::system::HOST, self.stem())
+    }
+}
+
+/// The folder the install script puts the apps in on macOS and Linux, under
+/// `home`: `~/.local/bin`.
+pub(crate) fn user_bin_dir(home: &std::path::Path) -> std::path::PathBuf {
+    home.join(".local").join("bin")
 }
 
 /// Name of the raw binary release asset of `product` for `version` on this
@@ -67,9 +79,43 @@ pub fn bundle_asset_name(version: &str) -> Option<String> {
     ))
 }
 
+/// Name of the desktop package release asset for `version` on this platform:
+/// `kimun-gui-<version>-<platform>.tar.gz`, or `.zip` on Windows. It holds
+/// both apps (design/adr/0080). `None` on unsupported platforms. Must match
+/// what `release-dist.sh` packages (and `verify-release-assets.sh` checks).
+pub(crate) fn package_asset_name(version: &str) -> Option<String> {
+    let platform = platform()?;
+    let ext = if cfg!(target_os = "windows") {
+        "zip"
+    } else {
+        "tar.gz"
+    };
+    Some(format!(
+        "{}-{version}-{platform}.{ext}",
+        Product::Desktop.stem()
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_package_asset_is_the_desktop_archive() {
+        let Some(platform) = platform() else {
+            assert_eq!(package_asset_name("1.2.3"), None);
+            return;
+        };
+        let ext = if cfg!(target_os = "windows") {
+            "zip"
+        } else {
+            "tar.gz"
+        };
+        assert_eq!(
+            package_asset_name("1.2.3").as_deref(),
+            Some(format!("kimun-gui-1.2.3-{platform}.{ext}").as_str())
+        );
+    }
 
     #[test]
     fn each_app_has_its_own_asset_name() {

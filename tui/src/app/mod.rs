@@ -466,7 +466,7 @@ fn spawn_update_check(app: &App, tx: AppTx) {
         return;
     };
     tokio::spawn(async move {
-        match crate::update::check_now(config_dir, false).await {
+        match crate::update::check_now(config_dir, crate::update::Product::Terminal, false).await {
             Ok(Some(status)) if status.should_notify() => {
                 let _ = tx.send(AppMessage::Update(UpdateFlow::Available(status)));
             }

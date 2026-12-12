@@ -113,6 +113,10 @@ pub struct EditorScreen {
     ask_agent: AgentState,
 }
 
+/// What an install says when no update is known: it installs only the version
+/// the user saw.
+const NO_KNOWN_UPDATE_TEXT: &str = "Update failed: no update is known. Check for updates again.";
+
 impl EditorScreen {
     pub fn new(vault: Arc<NoteVault>, path: VaultPath, settings: SharedSettings) -> Self {
         let s = settings.read().expect("settings lock poisoned");
@@ -1244,15 +1248,19 @@ impl EditorScreen {
                 self.update = None;
             }
             UpdateFlow::Apply => {
+                // The version the user saw: a release that came out since the
+                // check does not change the install.
+                let Some(version) = self.update.as_ref().map(|s| s.latest.clone()) else {
+                    tx.send(AppMessage::FlashMessage(NO_KNOWN_UPDATE_TEXT.into()))
+                        .ok();
+                    return;
+                };
                 let tx2 = tx.clone();
                 tx.send(AppMessage::FlashMessage("Downloading update…".into()))
                     .ok();
                 tokio::spawn(async move {
-                    let result = async {
-                        let latest = crate::update::latest_release().await?;
-                        crate::update::install(latest, crate::update::Product::Terminal).await
-                    }
-                    .await;
+                    let result =
+                        crate::update::install(version, crate::update::Product::Terminal).await;
                     let msg = match result {
                         Ok(()) => {
                             tx2.send(AppMessage::Update(UpdateFlow::Applied)).ok();
@@ -5030,7 +5038,9 @@ mod tests {
         screen.update = Some(crate::update::UpdateStatus {
             current: "0.1.0".into(),
             latest: "9.9.9".into(),
-            channel: crate::update::InstallChannel::Cargo,
+            route: crate::update::InstallRoute::PackageManager {
+                command: Some("cargo install kimun-notes"),
+            },
             update_available: true,
             dismissed: false,
         });
@@ -5046,6 +5056,26 @@ mod tests {
             shown |= matches!(evt, AppMessage::Update(UpdateFlow::ShowDialog));
         }
         assert!(shown);
+    }
+
+    /// An install asks for the version the user saw: with none known, it says
+    /// so and starts no download.
+    #[tokio::test]
+    async fn apply_without_a_known_update_starts_no_download() {
+        let (mut screen, _vault, tx, mut rx, _dir) = screen_on_note().await;
+        screen.update = None;
+        while rx.try_recv().is_ok() {}
+        screen.handle_update(UpdateFlow::Apply, &tx);
+        tokio::task::yield_now().await;
+        let mut flashes = Vec::new();
+        while let Ok(evt) = rx.try_recv() {
+            match evt {
+                AppMessage::FlashMessage(text) => flashes.push(text),
+                AppMessage::Update(UpdateFlow::Applied) => panic!("an install ran"),
+                _ => {}
+            }
+        }
+        assert_eq!(flashes, [NO_KNOWN_UPDATE_TEXT]);
     }
 
     /// `N backlinks` in the footer opens LINKS on its backlinks tab.

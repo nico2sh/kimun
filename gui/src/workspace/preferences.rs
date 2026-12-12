@@ -172,6 +172,8 @@ pub(crate) const CHECK_UPDATES_ID: &str = "preferences-check-updates";
 pub(crate) const VERSION_ID: &str = "preferences-version";
 /// The row that says whether the terminal app is installed, and its version.
 pub(crate) const TERMINAL_APP_ID: &str = "preferences-terminal-app";
+/// The terminal app row's button: install it, or take it over.
+pub(crate) const TERMINAL_APP_BUTTON_ID: &str = "preferences-terminal-app-button";
 pub(crate) const UPDATE_CHECK_HELP_ID: &str = "preferences-update-check-help";
 pub(crate) const UPDATE_CHECK_HELP: &str =
     "Checks GitHub for a newer release on startup. Check now looks right away.";
@@ -305,6 +307,12 @@ pub(crate) enum PreferencesEvent {
     RunSetup { theme: Theme },
     /// Display's `Check now`: check for an update now (the view stays).
     CheckForUpdates,
+    /// The terminal app row's install: install the terminal app that comes
+    /// with the desktop app (the view stays).
+    InstallTerminalApp,
+    /// The terminal app row's takeover: ask, then replace the terminal app
+    /// at `path` with the one that comes with the desktop app.
+    TakeOverTerminalApp { path: std::path::PathBuf },
 }
 
 /// The "Discard your changes?" question, while it is asked.
@@ -1987,14 +1995,47 @@ impl PreferencesView {
     /// The terminal app row's words: none while the window has no lookup.
     fn terminal_app_text(&self) -> Option<String> {
         use super::terminal_app::TerminalAppRow;
-        use kimun_notes::logic::update::{TERMINAL_APP_CHECKING_TEXT, terminal_app_text};
+        use kimun_notes::logic::update::{
+            TERMINAL_APP_CHECKING_TEXT, TERMINAL_APP_INSTALLING_TEXT, terminal_app_text,
+        };
         match &self.terminal_app {
             TerminalAppRow::Hidden => None,
             TerminalAppRow::Checking => Some(TERMINAL_APP_CHECKING_TEXT.to_string()),
-            TerminalAppRow::Found(app) => {
+            TerminalAppRow::Installing => Some(TERMINAL_APP_INSTALLING_TEXT.to_string()),
+            TerminalAppRow::Found { app, .. } => {
                 Some(terminal_app_text(app, kimun_notes::update::CURRENT_VERSION))
             }
         }
+    }
+
+    /// The terminal app row's button, when the row offers an install or a
+    /// takeover. It acts now, saved or not: it is not a setting.
+    fn terminal_app_button(&self, cx: &mut Context<Self>) -> Option<Button> {
+        use super::terminal_app::TerminalAppRow;
+        use kimun_notes::logic::update::{
+            INSTALL_TERMINAL_APP_LABEL, TAKE_OVER_LABEL, TerminalAppAction,
+        };
+        let TerminalAppRow::Found { action, .. } = &self.terminal_app else {
+            return None;
+        };
+        // `None`: an install; a path: the takeover of that file.
+        let (label, takeover) = match action {
+            TerminalAppAction::Install => (INSTALL_TERMINAL_APP_LABEL, None),
+            TerminalAppAction::Takeover { path } => (TAKE_OVER_LABEL, Some(path.clone())),
+            TerminalAppAction::Nothing | TerminalAppAction::Owned => return None,
+        };
+        Some(
+            Button::new(TERMINAL_APP_BUTTON_ID)
+                .small()
+                .outline()
+                .label(label)
+                .on_click(cx.listener(move |_, _: &ClickEvent, _, cx| {
+                    cx.emit(match &takeover {
+                        None => PreferencesEvent::InstallTerminalApp,
+                        Some(path) => PreferencesEvent::TakeOverTerminalApp { path: path.clone() },
+                    })
+                })),
+        )
     }
 
     /// The update check on startup, and `Check now`. The checkbox's own
@@ -2045,6 +2086,9 @@ impl PreferencesView {
                     .child(note(text, t))
                     .into_any_element(),
             );
+        }
+        if let Some(button) = self.terminal_app_button(cx) {
+            helps.push(div().child(button).into_any_element());
         }
         unheaded_field(controls, helps).into_any_element()
     }
@@ -2581,6 +2625,12 @@ impl Workspace {
                 self.open_onboarding(window, cx);
             }
             PreferencesEvent::CheckForUpdates => self.check_updates_now(cx),
+            PreferencesEvent::InstallTerminalApp => {
+                self.start_owned_install(kimun_notes::update::OwnedMode::Install, cx)
+            }
+            PreferencesEvent::TakeOverTerminalApp { path } => {
+                self.confirm_takeover(path.clone(), window, cx)
+            }
         }
     }
 

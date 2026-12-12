@@ -4,7 +4,8 @@
 //! One small file instead of the GitHub releases list, which holds only the newest 100
 //! releases across three tag series (the app's release can fall out of that window) and
 //! allows 60 unauthenticated calls an hour per address. The manifest also carries each
-//! file's sha256, so applying an update needs no second download for the checksums.
+//! file's sha256, but no installer reads it: every install checks its file against the
+//! release's `checksums-sha256.txt` (`super::assets`).
 //!
 //! The manifest is an optimisation, never a dependency: when it cannot be fetched or
 //! trusted (network, a schema this build does not know, a malformed entry) the provider

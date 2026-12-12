@@ -171,8 +171,8 @@ fn default_relauncher() -> Arc<dyn Relauncher> {
     }
 }
 
-/// The backend a window gets: the real one (the desktop app's, see
-/// `logic::update::DESKTOP_BINARY_PUBLISHED`), or none under `cfg(test)`.
+/// The backend a window gets: the real one, which routes the install by the
+/// status's install route, or none under `cfg(test)`.
 pub(crate) fn default_backend() -> Option<Arc<dyn UpdateBackend>> {
     #[cfg(test)]
     {
@@ -183,17 +183,18 @@ pub(crate) fn default_backend() -> Option<Arc<dyn UpdateBackend>> {
         Some(Arc::new(crate::bundle::backend::DesktopUpdates::new(
             Arc::new(rules::SystemUpdates::new(rules::Frontend::Desktop)),
             bundle_installer(),
+            crate::bundle::package::installer(),
         )))
     }
 }
 
-/// How the macOS app bundle replaces itself, when it can (see
-/// [`crate::bundle`]); no other platform has one.
+/// How the macOS app bundle replaces itself (see [`crate::bundle`]): no other
+/// platform has one. The route says whether this app's bundle can.
 #[cfg(not(test))]
 fn bundle_installer() -> Option<Arc<dyn crate::bundle::backend::BundleInstaller>> {
     #[cfg(target_os = "macos")]
     {
-        crate::bundle::system::detect()
+        Some(crate::bundle::system::installer())
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -414,7 +415,13 @@ impl Render for UpdateDialog {
             (UpdatePhase::Installing(_), _) => rules::INSTALLING_TEXT.into(),
             _ if state.checking => rules::CHECKING_TEXT.into(),
             (_, Some(UpdateOffer::PackageManager { .. })) => rules::PACKAGE_MANAGER_TEXT.into(),
-            (_, Some(UpdateOffer::Download)) => rules::DOWNLOAD_TEXT.into(),
+            // Only `Download` reaches the desktop app here: the route of
+            // `Product::Desktop` is never `WithDesktopApp` (that route is the
+            // terminal app's, `route::terminal_route`). The arm names it so
+            // that the match stays exhaustive.
+            (_, Some(UpdateOffer::Download | UpdateOffer::WithDesktopApp)) => {
+                rules::DOWNLOAD_TEXT.into()
+            }
             (UpdatePhase::Available(_) | UpdatePhase::Failed { .. }, _) => {
                 "Installs in place of this copy. You choose when to restart.".into()
             }

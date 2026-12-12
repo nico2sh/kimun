@@ -1,25 +1,29 @@
 # Kimün installer for Windows: downloads the latest stable release, verifies its
-# checksum, installs the app into a user-writable folder, and records an install
-# marker so the app knows it may update itself (the "script" channel).
+# checksum, installs the apps into a user-writable folder, and records an install
+# marker so the app knows how it may update itself.
 #
 #   irm https://kimun.2co.dev/install.ps1 | iex                                           # both apps
 #   & ([scriptblock]::Create((irm https://kimun.2co.dev/install.ps1))) -Tui                # the terminal app only
 #   & ([scriptblock]::Create((irm https://kimun.2co.dev/install.ps1))) -Gui                # the desktop app only
 #   $env:KIMUN_GUI = 1; irm https://kimun.2co.dev/install.ps1 | iex                        # the same, in one line
 #
-# With no option the script installs both apps, or updates the one that is already there when only
-# one is installed. The desktop app is best effort then: when
-# it cannot be installed the terminal app stays installed, the script prints a warning and
-# finishes without an error. Name an app with -Tui or -Gui and that app must install, or the
-# script fails. Both apps go in one folder and share one marker. No admin needed. Running it
-# again updates the apps (an open one keeps running until it quits).
+# With no option (or with both -Tui and -Gui) the script installs the desktop app with the
+# terminal app that comes with it, both from the desktop package, into one folder. The
+# terminal app is then owned by the desktop app: it updates when the desktop app updates
+# (the "desktop" channel). If the desktop package cannot be installed, the script fails:
+# run it with -Tui for the terminal app alone. If another kimun comes first on your PATH,
+# the script says so and leaves it alone. No admin needed. Running it again updates the
+# apps (an open one keeps running until it quits). If you installed the terminal app alone
+# with -Tui, pass -Tui again: a run with no option also installs the desktop app, and kimun
+# then moves to the "desktop" channel.
 #
 # Options:
-#   -Tui                install only the terminal app (kimun)
-#   -Gui                install only the desktop app (kimun-gui). With both -Tui and -Gui
-#                       both apps are installed and both must succeed
+#   -Tui                install only the standalone terminal app (kimun). It updates itself
+#                       (the "script" channel)
+#   -Gui                install only the desktop app (kimun-gui), with no kimun command
 #   -Uninstall          remove what this script installed: both apps, or only the one that
-#                       -Tui or -Gui names. Your notes and configuration are not touched
+#                       -Tui or -Gui names. With -Gui, a terminal app that comes with the
+#                       desktop app goes too. Your notes and configuration are not touched
 #
 # Env overrides:
 #   KIMUN_TUI=1         the same as -Tui, for the `irm | iex` form
@@ -34,6 +38,8 @@
 #                       for testing
 #   KIMUN_RELEASES_API  the GitHub releases list used when the manifest cannot be read
 #                       (default: the repository's api.github.com URL); for testing
+#   KIMUN_TEST_FAIL_MOVE  an app name (kimun or kimun-gui) whose new exe fails to move into
+#                       place, to test that the old one comes back; for testing
 #
 # The desktop app also gets a Start-menu shortcut. The folder is added to your
 # user PATH, so `kimun` and `kimun-gui` work in a new terminal.
@@ -63,8 +69,6 @@ $signingPubKey = "RWS64g2Q9vGQfwr3tC6fK3UgWdkKkLfz5KLmcTZhewdMmCHHkkfIgNf8"
 
 $repo = "nico2sh/kimun"
 $tagPrefix = "kimun-notes-v"
-$guiNamed = $WantGui
-$guiRetry = '& ([scriptblock]::Create((irm https://kimun.2co.dev/install.ps1))) -Gui'
 $tuiRetry = '& ([scriptblock]::Create((irm https://kimun.2co.dev/install.ps1))) -Tui'
 # What the functions below report back (a hashtable: they change it, not a copy of it).
 $state = @{ Removed = $false; Dir = ""; MarkerDir = "" }
@@ -74,37 +78,31 @@ $dir = if ($env:KIMUN_INSTALL_DIR) { $env:KIMUN_INSTALL_DIR.TrimEnd("\", "/") } 
 $configDir = Join-Path $env:USERPROFILE "kimun"
 $marker = Join-Path $configDir "install.toml"
 
-# No option: both apps on a new install. When only one app is already installed, only that one
-# is updated: a re-run of the update command must not add an app nobody asked for. Naming an
-# app makes it required. (An uninstall with no option removes both.)
-if (-not $WantTui -and -not $WantGui) {
-    $WantTui = $true; $WantGui = $true
-    if (-not $WantUninstall) {
-        $haveTui = Test-Path (Join-Path $dir "kimun.exe")
-        $haveGui = Test-Path (Join-Path $dir "kimun-gui.exe")
-        if ($haveTui -and -not $haveGui) {
-            $WantGui = $false
-            Write-Host "Updating the terminal app. To add the desktop app: $guiRetry"
-        } elseif ($haveGui -and -not $haveTui) {
-            $WantTui = $false; $guiNamed = $true
-            Write-Host "Updating the desktop app. To add the terminal app: $tuiRetry"
+# No option, or both: the desktop package with the terminal app that comes with it. -Tui or
+# -Gui alone: that app only. (An uninstall with no option removes both.)
+if ($WantTui -eq $WantGui) { $WantTui = $true; $WantGui = $true }
+
+# What the marker records: the folder of the install it belongs to, and the channel. The
+# installer writes the folder as a TOML literal string (single quotes); a hand-edited
+# double-quoted one is read too. Empty strings when there is no marker.
+function Read-Marker {
+    $markerDir = ""; $channel = ""
+    if (Test-Path $marker) {
+        # UTF-8, as the installers and the app write it: Windows PowerShell 5.1 reads ANSI otherwise.
+        foreach ($l in Get-Content -Encoding UTF8 $marker) {
+            if (-not $markerDir -and $l -match "^install_dir = '(.*)'\s*$") { $markerDir = $Matches[1] }
+            elseif (-not $markerDir -and $l -match '^install_dir = "(.*)"\s*$') { $markerDir = $Matches[1].Replace('\\', '\').Replace('\"', '"') }
+            elseif (-not $channel -and $l -match '^channel = "(.*)"\s*$') { $channel = $Matches[1] }
         }
+        $markerDir = $markerDir.TrimEnd("\", "/")
     }
+    return @{ Dir = $markerDir; Channel = $channel }
 }
 
 # Resolve the folder to remove from, once, before the first app goes: removing the terminal
 # app can remove the marker, and the desktop app's pass must see the same folder.
-# The marker names the folder of the install it belongs to. The installer writes it as a
-# TOML literal string (single quotes); a hand-edited double-quoted one is read too.
 function Resolve-UninstallDir {
-    $markerDir = ""
-    if (Test-Path $marker) {
-        foreach ($l in Get-Content $marker) {
-            if ($l -match "^install_dir = '(.*)'\s*$") { $markerDir = $Matches[1]; break }
-            if ($l -match '^install_dir = "(.*)"\s*$') { $markerDir = $Matches[1].Replace('\\', '\').Replace('\"', '"'); break }
-        }
-        $markerDir = $markerDir.TrimEnd("\", "/")
-    }
+    $markerDir = (Read-Marker).Dir
     $resolved = $dir
     if (-not $env:KIMUN_INSTALL_DIR) {
         if ($markerDir) { $resolved = $markerDir }
@@ -187,6 +185,10 @@ function Uninstall-App($bin) {
 
 if ($WantUninstall) {
     Resolve-UninstallDir
+    # The terminal app that comes with the desktop app goes with it.
+    if ($WantGui -and -not $WantTui -and (Read-Marker).Channel -eq "desktop" -and $state.MarkerDir -ieq $state.Dir.TrimEnd("\", "/")) {
+        $WantTui = $true
+    }
     if ($WantTui) { Uninstall-App "kimun" }
     if ($WantGui) { Uninstall-App "kimun-gui" }
     if ($state.Removed) { Write-Host "Done. Your notes and configuration in $configDir were not touched." }
@@ -274,9 +276,9 @@ try {
         }
     }
 
-    # Install one app ($bin is kimun or kimun-gui) from the release resolved above.
-    function Install-App($bin) {
-    $archive = "$bin-$version-$platform.zip"
+    # Download release file $archive and check its checksum: the path of the download.
+    # $bin names the app in the errors. With -Package, a missing file names -Tui.
+    function Get-Archive($archive, $bin, [switch]$Package) {
     # The manifest names this file's url and sha256: use them, unless the files are being
     # fetched from somewhere else (KIMUN_DOWNLOAD_BASE). A file it does not list is looked
     # for the usual way, so the errors below stay the same.
@@ -299,6 +301,7 @@ try {
         # A separate file: $sums may be the signed list the next app is checked against.
         curl.exe -fsL "$base/checksums-sha256.txt" -o "$tmp\listing.txt"
         if (-not $LASTEXITCODE) {
+            if ($Package) { Fail "release $version has no desktop app build for $platform. To install the terminal app alone, run: $tuiRetry" }
             if ($bin -eq "kimun-gui") { Fail "release $version has no desktop app build for $platform. Not every release has one yet: see https://github.com/$repo/releases, or pin a release that does with `$env:KIMUN_VERSION" }
             Fail "release $version has no $bin build for $platform (see https://github.com/$repo/releases)"
         }
@@ -324,26 +327,46 @@ try {
     $stream = [IO.File]::OpenRead("$tmp\$archive")
     try { $actual = -join ([Security.Cryptography.SHA256]::Create().ComputeHash($stream) | ForEach-Object { $_.ToString("x2") }) } finally { $stream.Close() }
     if ($actual -ne $expected) { Fail "checksum mismatch for $archive (expected $expected, got $actual)" }
+    return "$tmp\$archive"
+    }
 
-    Write-Host "Extracting..."
-    $stage = Join-Path $tmp "stage-$bin"
-    New-Item -ItemType Directory -Force $stage | Out-Null
-    & $tar -xf "$tmp\$archive" -C $stage
-    if ($LASTEXITCODE) { Fail "failed to extract $archive" }
-    if (-not (Test-Path "$stage\$bin.exe")) { Fail "binary '$bin.exe' not found in archive" }
+    # Extract $path into a stage folder named for $name: the folder.
+    function Expand-Release($path, $name) {
+        Write-Host "Extracting..."
+        $stage = Join-Path $tmp "stage-$name"
+        New-Item -ItemType Directory -Force $stage | Out-Null
+        & $tar -xf $path -C $stage
+        if ($LASTEXITCODE) { Fail "failed to extract $(Split-Path -Leaf $path)" }
+        return $stage
+    }
 
-    # A running app's exe can be renamed, not deleted or overwritten: the old one
-    # goes aside, and is removed now if it can be, else on the next install.
-    New-Item -ItemType Directory -Force $dir | Out-Null
-    $exe = Join-Path $dir "$bin.exe"
-    Remove-Item -Force "$exe.old" -ErrorAction SilentlyContinue
-    if (Test-Path $exe) { Move-Item -Force $exe "$exe.old" }
-    Move-Item -Force "$stage\$bin.exe" $exe
-    Remove-Item -Force "$exe.old" -ErrorAction SilentlyContinue
-    Write-Host "Installed $bin to $exe"
+    # Move $bin.exe from $stage into the folder: the installed exe. A running app's exe can be
+    # renamed, not deleted or overwritten: the old one goes aside, and is removed now if it
+    # can be, else on the next install.
+    function Install-Exe($stage, $bin) {
+        New-Item -ItemType Directory -Force $dir | Out-Null
+        $exe = Join-Path $dir "$bin.exe"
+        Remove-Item -Force "$exe.old" -ErrorAction SilentlyContinue
+        if (Test-Path $exe) { Move-Item -Force $exe "$exe.old" }
+        # If the new exe cannot move into place, the old one goes back: the command stays.
+        try {
+            if ($env:KIMUN_TEST_FAIL_MOVE -eq $bin) { throw "the move failed (KIMUN_TEST_FAIL_MOVE)" }
+            Move-Item -Force "$stage\$bin.exe" $exe
+        } catch {
+            $why = $_.Exception.Message
+            if (Test-Path "$exe.old") {
+                try { Move-Item -Force "$exe.old" $exe } catch { Fail "could not install $bin to $exe ($why), and could not put the old one back from $exe.old" }
+                Fail "could not install $bin to $exe ($why). The old $bin.exe is back in place"
+            }
+            Fail "could not install $bin to $exe ($why)"
+        }
+        Remove-Item -Force "$exe.old" -ErrorAction SilentlyContinue
+        Write-Host "Installed $bin to $exe"
+        return $exe
+    }
 
-    # Start-menu shortcut, desktop app only (a terminal app wants a terminal).
-    if ($bin -eq "kimun-gui") {
+    # Start-menu shortcut to the desktop app's $exe (a terminal app wants a terminal).
+    function Add-Shortcut($exe) {
         # A shortcut is a convenience: failing to make one must not fail the install.
         try {
             $programs = [Environment]::GetFolderPath("Programs")
@@ -362,57 +385,90 @@ try {
         }
     }
 
-    # The install marker (the "script" channel contract the app reads). One marker
-    # for both apps, naming the one folder both live in. A TOML literal string
-    # (single quotes) so the backslashes need no escaping.
-    New-Item -ItemType Directory -Force $configDir | Out-Null
-    $text = "# Kim$([char]0xFC)n install marker $([char]0x2014) written by install.ps1. Safe to delete; the app will`n" +
-        "# then fall back to detecting the install channel from the binary path.`n" +
-        "channel = `"script`"`n" +
-        "install_dir = '$dir'`n" +
-        "version = `"$version`"`n"
-    [IO.File]::WriteAllText($marker, $text, (New-Object Text.UTF8Encoding $false))
-    Write-Host "Wrote install marker: $marker"
-
-    # The raw user PATH, so %VARIABLES% in it stay unexpanded and keep their type.
-    $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
-    try {
-        $raw = [string]$key.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
-        $listed = $raw -split ";" | Where-Object { $_.Trim().TrimEnd("\") -ieq $dir.TrimEnd("\") }
-        if (-not $listed) {
-            $kind = if ($key.GetValueNames() -contains "Path") { $key.GetValueKind("Path") } else { [Microsoft.Win32.RegistryValueKind]::ExpandString }
-            $key.SetValue("Path", $(if ($raw) { "$($raw.TrimEnd(';'));$dir" } else { $dir }), $kind)
-            # Setting any user variable tells running programs the environment changed.
-            [Environment]::SetEnvironmentVariable("KIMUN_INSTALLING", "1", "User")
-            [Environment]::SetEnvironmentVariable("KIMUN_INSTALLING", $null, "User")
-            Write-Host "Added $dir to your PATH (open a new terminal to use it)"
-        }
-    } finally {
-        $key.Close()
-    }
-    if (($env:Path -split ";") -notcontains $dir) { $env:Path += ";$dir" }
-
-    if ($bin -eq "kimun-gui") { Write-Host "Open Kim$([char]0xFC)n from the Start menu, or run: $bin" }
-    else { Write-Host "Run '$bin' to start." }
+    # The install marker the app reads, for the folder. "script": an exe that updates itself.
+    # "desktop": the desktop app with the terminal app that comes with it, both updated by the
+    # desktop app. One marker for both apps. The folder is a TOML literal string (single
+    # quotes), so the backslashes need no escaping. A folder with a single quote in it cannot be
+    # one: it is a basic string then, with \ and \" escaped (Read-Marker reads both forms).
+    function Write-Marker($channel) {
+        New-Item -ItemType Directory -Force $configDir | Out-Null
+        $dirToml = if ($dir.Contains("'")) { '"' + $dir.Replace('\', '\\').Replace('"', '\"') + '"' } else { "'$dir'" }
+        $text = "# Kim$([char]0xFC)n install marker $([char]0x2014) written by install.ps1. Safe to delete; the app will`n" +
+            "# then fall back to detecting the install channel from the binary path.`n" +
+            "channel = `"$channel`"`n" +
+            "install_dir = $dirToml`n" +
+            "version = `"$version`"`n"
+        [IO.File]::WriteAllText($marker, $text, (New-Object Text.UTF8Encoding $false))
+        Write-Host "Wrote install marker: $marker"
     }
 
-    # The terminal app first, and it must install. The desktop app is best effort in a default
-    # run: a failure is a warning and the terminal app stays. -Gui names it: then it must install.
-    $guiFailed = $false
-    if ($WantTui) { Install-App "kimun" }
-    if ($WantGui) {
-        if ($guiNamed) { Install-App "kimun-gui" }
-        else {
-            try { Install-App "kimun-gui" }
-            catch {
-                $guiFailed = $true
-                Write-Warning "the desktop app was not installed: $($_.Exception.Message -replace '^kimun: ', '')"
-                Write-Warning "To try it again: $guiRetry"
+    # The folder on the user PATH (the raw value, so %VARIABLES% in it stay unexpanded and
+    # keep their type), and on this session's.
+    function Add-ToPath {
+        $key = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey("Environment", $true)
+        try {
+            $raw = [string]$key.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+            $listed = $raw -split ";" | Where-Object { $_.Trim().TrimEnd("\") -ieq $dir.TrimEnd("\") }
+            if (-not $listed) {
+                $kind = if ($key.GetValueNames() -contains "Path") { $key.GetValueKind("Path") } else { [Microsoft.Win32.RegistryValueKind]::ExpandString }
+                $key.SetValue("Path", $(if ($raw) { "$($raw.TrimEnd(';'));$dir" } else { $dir }), $kind)
+                # Setting any user variable tells running programs the environment changed.
+                [Environment]::SetEnvironmentVariable("KIMUN_INSTALLING", "1", "User")
+                [Environment]::SetEnvironmentVariable("KIMUN_INSTALLING", $null, "User")
+                Write-Host "Added $dir to your PATH (open a new terminal to use it)"
             }
+        } finally {
+            $key.Close()
+        }
+        if (($env:Path -split ";") -notcontains $dir) { $env:Path += ";$dir" }
+    }
+
+    # Install one app ($bin is kimun or kimun-gui) from the release resolved above.
+    function Install-App($bin) {
+        $path = Get-Archive "$bin-$version-$platform.zip" $bin
+        $stage = Expand-Release $path $bin
+        if (-not (Test-Path "$stage\$bin.exe")) { Fail "binary '$bin.exe' not found in archive" }
+        $exe = Install-Exe $stage $bin
+        if ($bin -eq "kimun-gui") { Add-Shortcut $exe }
+        # The desktop app alone keeps a "desktop" marker for this folder: the terminal app
+        # there still comes with it.
+        $old = Read-Marker
+        $channel = if ($bin -eq "kimun-gui" -and $old.Channel -eq "desktop" -and $old.Dir -ieq $dir.TrimEnd("\", "/")) { "desktop" } else { "script" }
+        Write-Marker $channel
+        Add-ToPath
+        if ($bin -eq "kimun-gui") { Write-Host "Open Kim$([char]0xFC)n from the Start menu, or run: $bin" }
+        else { Write-Host "Run '$bin' to start." }
+    }
+
+    # Install the desktop package with the terminal app that comes with it, and write the
+    # "desktop" marker.
+    function Install-Package {
+        $archive = "kimun-gui-$version-$platform.zip"
+        $path = Get-Archive $archive "kimun-gui" -Package
+        $stage = Expand-Release $path "package"
+        if (-not (Test-Path "$stage\kimun-gui.exe")) { Fail "binary 'kimun-gui.exe' not found in $archive" }
+        if (-not (Test-Path "$stage\kimun.exe")) { Fail "$archive has no terminal app (kimun.exe). To install the terminal app alone, run: $tuiRetry" }
+        $gui = Install-Exe $stage "kimun-gui"
+        $tuiExe = Install-Exe $stage "kimun"
+        Add-Shortcut $gui
+        Write-Marker "desktop"
+        Add-ToPath
+        Write-Host "Open Kim$([char]0xFC)n from the Start menu, or run: kimun-gui. The terminal app is: kimun"
+        # Another kimun earlier on PATH hides the one that comes with the desktop app: say so,
+        # and leave it alone.
+        $first = Get-Command kimun -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($first -and $first.Source -ine $tuiExe) {
+            Write-Host ""
+            Write-Host "Note: another kimun comes first on your PATH: $($first.Source). The terminal app that comes with the desktop app is $tuiExe."
         }
     }
+
+    # The desktop package with its terminal app, or the one app named. Each must install.
+    if ($WantTui -and $WantGui) { Install-Package }
+    elseif ($WantTui) { Install-App "kimun" }
+    else { Install-App "kimun-gui" }
     Write-Host ""
-    if ($guiFailed) { Write-Host "Done, without the desktop app." } else { Write-Host "Done." }
+    Write-Host "Done."
 } finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }
