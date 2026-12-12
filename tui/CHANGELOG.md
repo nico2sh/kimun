@@ -7,6 +7,78 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.2](https://github.com/nico2sh/kimun/compare/kimun-notes-v0.26.1...kimun-notes-v0.26.2) - 2026-12-12
+
+### Added
+
+- tags support hyphens and levels with slashes
+- *(gui)* paste a clipboard image as an attachment
+- double click select text, triple click selects lines
+- tables rendering
+
+### Fixed
+
+- *(query)* a builder round trip keeps a term with a prefix and a quote
+- *(query)* accepting the open note inside a quote gives a link filter
+- *(paste)* a pasted image link goes only into its own note
+- *(editor)* a double click in a table selects the pressed word
+- *(editor)* a double click selects a word with combining marks
+- full clipboard separation between gui and tui
+- a window parse resolves references against the note's definitions
+- a background layout no longer hides the real parse
+- review follow-ups of the row-look store
+- a replace preview keeps the frontmatter fold up to date
+- render oracle
+- patch the insets of every spliced row
+- sweep the temp folders that tests keep
+- relayout rows whose look changed outside a line-count edit
+- bench warm-up leaves no deferred work
+
+### Other
+
+- Merge branch 'nico2sh/query-lexer' into nico2sh/typed-filters
+- small fixes on filters
+- Updated skill and docs for term searches
+- Filters are typed and ranking are identified in core
+- docs fixes
+- query plan
+- single module to count tags
+- use non-mutable function
+- image read wrappers removed
+- move clipboard adapter out from the shared logic
+- one clipboard per app
+- gui uses gpui clipboard now
+- clipboard adapter
+- footnote peek copy
+- review fixes for click selection (one hand rule, private follow lookups, table and vim drag tests)
+- one per-row follow rule behind every follow lookup
+- no intra-doc link to private items in ParsedBuffer::definitions
+- one renumber for the
+- the bulk-flag test reads the flag
+- the parse tests run on the note parse alone
+- the display acts on one parse change
+- fences, front matter rows and footnotes move into the note parse
+- the note parse owns the parse state
+- table stamping clears stale grids only after new spans
+- a footnote number refreshes only its own rows
+- the row-look store owns the view stamps
+- the cell plan reads row facts
+- renumber every footnote of a long note
+- cleanup
+- a background layout catches up by compare
+- one apply step lays out the changed rows
+- the row-look store finds the changed rows
+- one store holds the row looks
+- pin the row-look gaps
+- the oracle settles large views and skips documented seeds
+- closing notes of the fresh-view oracle
+- the widener soak checks the whole view
+- fuzz a mixed note against the fresh-view oracle
+- route the fresh-view helpers through the oracle
+- Merge branch 'main' into tables
+- Merge branch 'main' into fixes
+- Merge branch 'main' into tables
+
 ## [0.26.1](https://github.com/nico2sh/kimun/compare/kimun-notes-v0.26.0...kimun-notes-v0.26.1) - 2026-12-08
 
 ### Added

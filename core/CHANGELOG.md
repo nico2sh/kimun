@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.0](https://github.com/nico2sh/kimun/compare/kimun_core-v0.11.1...kimun_core-v0.12.0) - 2026-12-12
+
+### Added
+
+- tags support hyphens and levels with slashes
+- tables rendering
+
+### Other
+
+- small fixes on filters
+- Filters are typed and ranking are identified in core
+- query plan
+- single module to count tags
+- Merge branch 'main' into tables
+
 ## [0.11.1](https://github.com/nico2sh/kimun/compare/kimun_core-v0.11.0...kimun_core-v0.11.1) - 2026-12-08
 
 ### Added
