@@ -220,6 +220,10 @@ A search operator that selects notes by the note links between them, in one of t
 `X` is read as a **wikilink** typed at the vault root: a bare name matches by note name in any folder, a name with folder parts matches as a path ending, a leading `/` is an exact path (extension optional, case-insensitive, `*` wildcards). A link and `X` match when they can point at the same note, so `<work/plan` also finds the notes whose `[[plan]]` is ambiguous.
 _Avoid_: backlink search (names only one direction), `>`/`@` (the superseded chars).
 
+**Query token**:
+One unit of a query as the core query lexer reads it. A token has an optional `-` and an optional field prefix, such as `#`, `lb:`, `<`, `or:` or another prefix of the operator alphabet. Then it has a value that is plain, quoted, or an unterminated quote. Each token knows its field, its negation, its value, whether the value is quoted, and its place in the query text. The parser, the rewriters, the highlighter and the query-box completion all read query tokens.
+_Avoid_: term (only a bare full-text token), word, chunk.
+
 **Query variable**:
 A `{name}` placeholder inside a query that the TUI resolves to a runtime value before handing a plain query string to core. Core's query language has no notion of these — substitution happens entirely in the presentation layer. The first variable is `{note}`, the **clean name** of the note currently open in the editor; a bare `<` typed in the query panel is sugar that expands to `<{note}`. Backlinks of the current note are therefore just the query `<{note}`.
 _Avoid_: macro, token (too generic), current-note placeholder (only describes one variable)

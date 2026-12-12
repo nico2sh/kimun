@@ -173,27 +173,24 @@ impl BuilderRow {
     }
 }
 
-/// The full-text terms a Text row's `value` says, read as the query's own
-/// grammar reads them: tokens split on a space, a quote at a token's start
-/// opens a phrase that runs to its twin (quotes not part of it), and the
-/// token's other characters are literal (`#draft` here is text, not a tag).
-/// `None` for a quote that never closes: the parser would drop what follows.
+/// The full-text terms a Text row's `value` says, read with the query's own
+/// lexer (`lex_query`): a quoted bare term gives the phrase inside its
+/// quotes, as written (an empty phrase gives nothing). Any other token gives
+/// its whole text, because a Text row's prefixes are literal (`#draft` here
+/// is text, not a tag). `None` for a quote that never closes: the parser
+/// would drop what follows.
 fn text_terms(value: &str) -> Option<Vec<String>> {
     let mut terms = Vec::new();
-    let mut rest = value.trim_start();
-    while let Some(first) = rest.chars().next() {
-        if first == '"' || first == '\'' {
-            let body = &rest[1..];
-            let end = body.find(first)?;
-            let phrase = body[..end].trim();
-            if !phrase.is_empty() {
-                terms.push(phrase.to_string());
+    for token in kimun_core::lex_query(value) {
+        if token.unterminated {
+            return None;
+        }
+        if token.field == kimun_core::QueryField::Term && !token.negated && token.quoted {
+            if !token.value.is_empty() {
+                terms.push(value[token.value].to_string());
             }
-            rest = body[end + 1..].trim_start();
         } else {
-            let end = rest.find(' ').unwrap_or(rest.len());
-            terms.push(rest[..end].to_string());
-            rest = rest[end..].trim_start();
+            terms.push(value[token.span].to_string());
         }
     }
     Some(terms)
@@ -511,6 +508,21 @@ fn property_row(filter: &PropertyFilter, exclude: bool) -> BuilderRow {
 mod tests {
     use super::*;
     use crate::logic::sort::directive_of_query;
+
+    #[test]
+    fn a_text_row_reads_tokens_as_the_parser_does() {
+        let terms = |v: &str| text_terms(v);
+        assert_eq!(
+            terms("#\"a b\" c"),
+            Some(vec!["#\"a b\"".to_string(), "c".to_string()])
+        );
+        assert_eq!(terms("\" a \""), Some(vec![" a ".to_string()]));
+        // A prefix is literal in a Text row, so an excluded phrase stays
+        // one term, as written.
+        assert_eq!(terms("-\"a b\""), Some(vec!["-\"a b\"".to_string()]));
+        assert_eq!(terms("\"open"), None);
+        assert_eq!(terms("\"\" x"), Some(vec!["x".to_string()]));
+    }
 
     fn kinds(m: &BuilderModel) -> Vec<(RowKind, bool, &str)> {
         m.rows

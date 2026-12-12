@@ -2,11 +2,12 @@
 //! onto theme roles. Reused by every query input — the FIND drawer and the
 //! telescope modal — so the coloring rules live exactly once.
 //!
-//! Core's lexer ([`kimun_core::query_token_spans`]) owns tokenization; this
-//! module only assigns styles, plus two presentation-layer overlays the core
-//! grammar doesn't know: `{variable}` placeholders and the leading `?`
-//! saved-search sigil. The toolkit-free query helpers ([`emphasis_needles`],
-//! [`error_reason`]) live in [`crate::logic::query`] (re-exported here).
+//! Core ([`kimun_core::query_token_spans`], over the query lexer) owns
+//! tokenization; this module only assigns styles, plus two presentation-layer
+//! overlays the core grammar doesn't know: `{variable}` placeholders and the
+//! leading `?` saved-search sigil. The toolkit-free query helpers
+//! ([`emphasis_needles`], [`error_reason`]) live in [`crate::logic::query`]
+//! (re-exported here).
 
 use kimun_core::QueryTokenClass;
 use ratatui::style::{Modifier, Style};

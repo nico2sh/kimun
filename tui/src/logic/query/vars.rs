@@ -66,10 +66,12 @@ pub fn query_is_unresolvable(template: &str, ctx: &QueryContext) -> bool {
         return false;
     }
     let expanded = expand_bare_note_prefixes(template, VAR_NOTE);
+    let stripped = strip_order_directive(&expanded);
+    // The query's own tokens, so a quoted phrase is one token.
     expanded.contains(VAR_NOTE)
-        && strip_order_directive(&expanded)
-            .split_whitespace()
-            .all(|token| token.contains(VAR_NOTE))
+        && kimun_core::lex_query(&stripped)
+            .into_iter()
+            .all(|token| stripped[token.span].contains(VAR_NOTE))
 }
 
 /// The query to hand to the index for `template`, or `None` when it needs the
@@ -102,6 +104,15 @@ mod tests {
     /// Context with no note open.
     fn none() -> QueryContext {
         QueryContext::default()
+    }
+
+    #[test]
+    fn a_quoted_phrase_with_the_note_variable_is_one_token() {
+        // `split_whitespace` cut `"{note} x"` into `"{note}` and `x"`, and
+        // `x"` held no variable.
+        assert!(query_is_unresolvable("\"{note} x\"", &none()));
+        // A pin: the same answer before and after.
+        assert!(!query_is_unresolvable("\"a b\" <", &none()));
     }
 
     #[test]
