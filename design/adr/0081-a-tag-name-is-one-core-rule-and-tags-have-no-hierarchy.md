@@ -42,3 +42,13 @@ Persian and some Indic scripts write a zero-width non-joiner (U+200C) or a zero-
 The two joiners are now separators, with the same rule as `-` and `/`. A joiner is part of the name only between two name characters. A joiner at the start or the end of a name is not part of the tag. Two separators in a row, joiners included, end the name. So `#نیم‌فاصله` is one tag.
 
 The joiners are not name characters, so the boundary guard does not change. Core keeps the separator set in one place, and the scanner, `is_hashtag_label` and the autocomplete trigger read it from there. The index version stays 0.21, because 0.21 is not released yet.
+
+## Amendment, 2026-12-12: the trigger keeps the tag-in-progress rule
+
+Candidate 5 of the architecture review of 2026-12-11 proposed one core function for the tag that the user is typing. It was to replace the four tag-name functions that the autocomplete trigger in `tui/src/logic/autocomplete/trigger.rs` combines today. The owner skipped it on 2026-12-12, and decision 2 stands, for three reasons:
+
+1. The trigger is the only caller of these functions outside core. The GUI editor popup runs the same trigger through the shared autocomplete engine, so both frontends already follow one rule. A new core function serves no other caller.
+2. The trigger finds the `#` in the same backward loop that finds a `[[` opener. That loop needs the character rules, so the interface only shrinks from four functions to three. A full move needs a second backward scan on every keystroke, on the typing path.
+3. The trigger test `an_open_hashtag_popup_names_a_tag_the_indexer_reads` makes sure that each open popup matches a tag that the core scanner reads. So CI catches drift between the two.
+
+If a frontend needs the rule without the shared trigger, for example a GUI popup of its own, review this choice again.

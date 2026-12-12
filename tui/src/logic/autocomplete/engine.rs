@@ -1455,8 +1455,11 @@ mod tests {
         host.apply(&action);
         assert_eq!(host.buffer, "#\"a*b\"");
         assert_eq!(
-            kimun_core::SearchTerms::from_query_string(&host.buffer).labels,
-            vec![kimun_core::LabelFilter::exact("a*b")]
+            kimun_core::SearchTerms::from_query_string(&host.buffer).filters(),
+            [kimun_core::Filter::label(
+                kimun_core::LabelFilter::exact("a*b"),
+                false
+            )]
         );
     }
 
@@ -1535,7 +1538,11 @@ mod tests {
         assert_eq!(buffer, "<\"it's a plan\"");
         assert_eq!(cursor, buffer.len());
         let st = kimun_core::SearchTerms::from_query_string(&buffer);
-        assert_eq!(st.links, vec!["it's a plan"]);
+        let links: Vec<&str> = st
+            .of_kind(kimun_core::FilterKind::LinksTo, false)
+            .filter_map(|f| f.text())
+            .collect();
+        assert_eq!(links, ["it's a plan"]);
         let (buffer, _) =
             accept_named_in_query_box(&["it's a plan"], &[], "<'it'", 4, "it's a plan").await;
         assert_eq!(buffer, "<\"it's a plan\"");
@@ -1547,8 +1554,11 @@ mod tests {
         let (buffer, _) = accept_named_in_query_box(&[], &tagged, "#'it", 4, "it's").await;
         assert_eq!(buffer, "#it's");
         assert_eq!(
-            kimun_core::SearchTerms::from_query_string(&buffer).labels,
-            vec![kimun_core::LabelFilter::exact("it's")]
+            kimun_core::SearchTerms::from_query_string(&buffer).filters(),
+            [kimun_core::Filter::label(
+                kimun_core::LabelFilter::exact("it's"),
+                false
+            )]
         );
     }
 
@@ -1565,13 +1575,17 @@ mod tests {
             assert_eq!(cursor, buffer.len(), "{text}");
             let resolved = crate::logic::query::resolve_query(&buffer, &ctx);
             let st = kimun_core::SearchTerms::from_query_string(&resolved);
-            let links = if text.starts_with('-') {
-                st.excluded_links
-            } else {
-                st.links
-            };
-            assert_eq!(links, vec!["meeting notes"], "{text} gave {buffer}");
-            assert!(st.terms.is_empty(), "{text} gave {buffer}");
+            let links: Vec<&str> = st
+                .of_kind(kimun_core::FilterKind::LinksTo, text.starts_with('-'))
+                .filter_map(|f| f.text())
+                .collect();
+            assert_eq!(links, ["meeting notes"], "{text} gave {buffer}");
+            assert!(
+                st.of_kind(kimun_core::FilterKind::Text, false)
+                    .next()
+                    .is_none(),
+                "{text} gave {buffer}"
+            );
         }
     }
 

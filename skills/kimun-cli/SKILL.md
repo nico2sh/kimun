@@ -229,21 +229,23 @@ kimun search "query" --format paths # Bare paths, one per line (pipeable)
 
 Free text is case-insensitive, diacritics-ignored. Multiple terms = AND.
 
-**Wildcards** — `*` matches any sequence of characters, works in free text and with operators:
+**Wildcards** — `*` matches any sequence of characters. In free text and in `@` headings, it works only at the end of a word: `*report` searches the word `report`, and `*meeting*` is the same as `meeting*`. With `=`, `/`, `<` and `>`, a `*` works at any place, also in quotes. In quotes, a `*` in free text or in an `@` heading is a plain character:
 
 ```
-kimu*          # starts with "kimu"
-*report        # ends with "report"
-*meeting*      # contains "meeting" anywhere
+kimu*          # a word that starts with "kimu"
+"kimu*"        # the word "kimu" (in quotes, * is literal)
+@tas*          # a heading word that starts with "tas"
 =task*         # note name starts with "task"
 =*2024*        # note name contains "2024"
+=*board        # note name ends with "board"
+<proj*         # links to a note whose name starts with "proj"
 ```
 
 | Operator | Long form | Matches |
 |----------|-----------|---------|
 | `=term` | `name:term` | note name contains term |
-| `@term` | `in:term` | Markdown section heading contains term |
-| `/term` | `pt:term` | note path (directory) contains term |
+| `@term` | `in:term` | a word of a section's heading, or of a heading above it, is term (`@tas*`: a word that starts with "tas") |
+| `/term` | `pt:term` | the note's folder path starts with term: `/work` also finds `work/sub` and `workshop`, and `/work/` finds only the folder `work` |
 | `#label` | `lb:label` | note carries that label (`#label` in the body, or in the frontmatter `tags` property). Labels are flat: `#sub` does not find `sub/tag`. `*` is a wildcard: `#sub/*` (labels under `sub/`), `#*` (any label), `-#*` (no label); quote a label that holds `*`: `#"a*b"` |
 | `<note` | `lk:note` | notes that link **to** `note` (its backlinks) |
 | `>note` | `fwd:note` | notes that `note` links **to** (its forward links) |

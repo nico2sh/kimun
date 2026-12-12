@@ -4,6 +4,7 @@ use super::query_lexer::{
     lex_query, quoted_len, token_head, QueryField, QueryToken, OPERATOR_CHARS, ORDER_CHAR,
     ORDER_LETTER,
 };
+use super::search_filter::{Filter, FilterKind, FilterValue, SCORED_KINDS};
 use crate::note::properties::{search_form, search_key};
 
 /// `s` without one pair of matching surrounding quotes.
@@ -167,7 +168,7 @@ impl LabelFilter {
     }
 
     /// The filter for a term as the query parser read it.
-    fn parsed(term: &str, quoted: bool) -> Self {
+    pub(crate) fn parsed(term: &str, quoted: bool) -> Self {
         if quoted {
             Self::exact(term)
         } else {
@@ -379,72 +380,45 @@ pub fn with_order_directive(query: &str, field: OrderField, asc: bool) -> String
     without_order_directive(query, Some(&order_directive(&field, asc, false)))
 }
 
-/// A search query string decomposed into the typed buckets the index turns
-/// into an FTS query. Each prefix in the DSL routes a token into one of these
-/// fields; bare tokens are full-text terms. This is the boundary the TUI
-/// builds (often via [`with_order_directive`] / [`quote_query_term`]) and the
-/// index consumes, so the DSL syntax lives entirely in core.
+/// A search query string decomposed into typed [search filters](Filter),
+/// sort directives and the tokens the parser could not use. The index turns
+/// the filters into an FTS query. This is the boundary the TUI builds (often
+/// via [`with_order_directive`] / [`quote_query_term`]) and the index
+/// consumes, so the DSL syntax lives entirely in core.
 ///
-/// Prefix vocabulary (long form, then short form):
-/// - `in:` / `@` — breadcrumb (any path segment / parent directory)
-/// - `name:` / `=` — filename
-/// - `pt:` / `/` — full path
-/// - `lb:` / `#` — label (lowercased and deduplicated)
-/// - `lk:` / `<` — backlinks (notes linking *to* the target)
-/// - `fwd:` / `>` — forward links (notes the target links *to*)
-/// - `prop:` / `%` — property filter: `key<op>value` (`prop:status=done`,
-///   `%priority>2`) or a bare key for "has the property" (`%due`)
+/// Prefix vocabulary (long form, then short form), with the filter kind:
+/// - `in:` / `@` — [`FilterKind::Heading`] (any path segment / heading)
+/// - `name:` / `=` — [`FilterKind::Name`]
+/// - `pt:` / `/` — [`FilterKind::Path`]
+/// - `lb:` / `#` — [`FilterKind::Label`] (lowercased and deduplicated)
+/// - `lk:` / `<` — [`FilterKind::LinksTo`] (notes linking *to* the target)
+/// - `fwd:` / `>` — [`FilterKind::LinkedFrom`] (notes the target links *to*)
+/// - `prop:` / `%` — [`FilterKind::Property`]: `key<op>value`
+///   (`prop:status=done`, `%priority>2`) or a bare key for "has the
+///   property" (`%due`)
 /// - `or:` / `^` — order directive (`or:title`, `^file`, …)
 ///
-/// Any prefix may be negated by a leading `-` (`-#draft`, `-lk:spec`) to
-/// route the token into the matching `excluded_*` field. Values may be quoted
-/// with `"` or `'` to include whitespace (e.g. `="my note"`); an unterminated
-/// quote discards the token. Bare prefixes with no value are dropped.
+/// A bare token is a [`FilterKind::Text`] filter. Any prefix may be negated
+/// by a leading `-` (`-#draft`, `-lk:spec`). Values may be quoted with `"`
+/// or `'` to include whitespace (e.g. `="my note"`); an unterminated quote
+/// discards the token. Bare prefixes with no value are dropped.
+///
+/// The filters are kept in the writer's grouped order (see
+/// [`SearchTerms::new`]), so the order of filters in the query does not
+/// change the terms: `a #x` and `#x a` are equal.
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct SearchTerms {
-    /// Bare full-text terms (no prefix). Matched against note content.
-    pub terms: Vec<String>,
-    /// `in:` / `@` values: matched against any path segment (breadcrumb).
-    pub breadcrumb: Vec<String>,
+    /// The search filters, in the writer's grouped order.
+    filters: Vec<Filter>,
     /// `or:` / `^` order directives, in the order they appeared.
-    pub order_by: Vec<OrderBy>,
-    /// `name:` / `=` values: matched against the filename.
-    pub filename: Vec<String>,
-    /// `pt:` / `/` values: matched against the full vault path.
-    pub path: Vec<String>,
-    /// `lb:` / `#` values: matched against labels. Lowercased and deduped.
-    pub labels: Vec<LabelFilter>,
-    /// `lk:` / `<` values: notes that link *to* the named target (backlinks).
-    /// Deduped, order preserved.
-    pub links: Vec<String>,
-    /// `fwd:` / `>` values: notes the named target links *to* (forward
-    /// links). Deduped, order preserved.
-    pub forward_links: Vec<String>,
-    /// Negated bare terms (`-term`): content that must *not* match.
-    pub excluded_terms: Vec<String>,
-    /// Negated `in:` / `@` values (`-in:`, `-@`).
-    pub excluded_breadcrumb: Vec<String>,
-    /// Negated `name:` / `=` values (`-name:`, `-=`).
-    pub excluded_filename: Vec<String>,
-    /// Negated `pt:` / `/` values (`-pt:`, `-/`).
-    pub excluded_path: Vec<String>,
-    /// Negated `lb:` / `#` values (`-lb:`, `-#`). Lowercased and deduped.
-    pub excluded_labels: Vec<LabelFilter>,
-    /// Negated `lk:` / `<` values (`-lk:`, `-<`). Deduped, order preserved.
-    pub excluded_links: Vec<String>,
-    /// Negated `fwd:` / `>` values (`-fwd:`, `->`). Deduped, order preserved.
-    pub excluded_forward_links: Vec<String>,
-    /// `prop:` / `%` filters (`key<op>value`, or a bare `key`).
-    pub properties: Vec<PropertyFilter>,
-    /// Negated `prop:` / `%` filters (`-prop:`, `-%`).
-    pub excluded_properties: Vec<PropertyFilter>,
+    order_by: Vec<OrderBy>,
     /// Tokens the parser could not turn into a filter and so ignores when
     /// searching: an unterminated quote (which runs to the end of the query),
     /// a prefix with no value (`#`, `lk:`), a malformed property filter or
     /// an unknown sort key. Kept exactly as written so a query editor can
     /// show them and [`SearchTerms::to_query_string`] can write them back.
-    /// The index never reads this field.
-    pub unparsed: Vec<String>,
+    /// The index never reads them.
+    unparsed: Vec<String>,
 }
 
 /// Maximum byte length of a query string accepted by [`SearchTerms::from_query_string`].
@@ -452,24 +426,144 @@ pub struct SearchTerms {
 /// on a char boundary to prevent unbounded memory allocation via duplicate labels.
 pub const MAX_QUERY_LEN: usize = 8 * 1024;
 
+/// The writer's group of a filter: positives by kind, then the same kinds
+/// negated, then properties, then negated properties.
+fn filter_group(f: &Filter) -> usize {
+    let kind = match f.kind() {
+        FilterKind::Text => 0,
+        FilterKind::Heading => 1,
+        FilterKind::Name => 2,
+        FilterKind::Path => 3,
+        FilterKind::Label => 4,
+        FilterKind::LinksTo => 5,
+        FilterKind::LinkedFrom => 6,
+        FilterKind::Property => return 14 + usize::from(f.negated()),
+    };
+    kind + if f.negated() { 7 } else { 0 }
+}
+
+/// Whether a repeated filter of this kind is dropped. Text, names and paths
+/// are kept as written.
+fn deduplicated(kind: FilterKind) -> bool {
+    matches!(
+        kind,
+        FilterKind::Label | FilterKind::LinksTo | FilterKind::LinkedFrom | FilterKind::Property
+    )
+}
+
+/// The query field of each filter kind.
+fn filter_kind(field: QueryField) -> Option<FilterKind> {
+    Some(match field {
+        QueryField::Term => FilterKind::Text,
+        QueryField::Heading => FilterKind::Heading,
+        QueryField::Name => FilterKind::Name,
+        QueryField::Path => FilterKind::Path,
+        QueryField::Label => FilterKind::Label,
+        QueryField::LinksTo => FilterKind::LinksTo,
+        QueryField::LinkedFrom => FilterKind::LinkedFrom,
+        QueryField::Property => FilterKind::Property,
+        QueryField::Order => return None,
+    })
+}
+
 impl SearchTerms {
-    /// Parse a raw query string into typed [`SearchTerms`] buckets.
-    ///
-    /// Tokens are consumed left to right: a recognised prefix (see the
-    /// [`SearchTerms`] docs) routes the value into its field, an optional
-    /// leading `-` negates it, and anything else becomes a bare full-text
-    /// term. Quoted values may span whitespace; empty values are dropped, and
-    /// labels and link targets are deduplicated with order preserved. Inputs
-    /// over `MAX_QUERY_LEN` are truncated on a char boundary.
+    /// Terms from `filters`, `order_by` and `unparsed`. Puts the filters in
+    /// the writer's grouped order (stable inside a group), and drops repeated
+    /// labels, links, forward links and properties inside a group, the first
+    /// one kept.
     ///
     /// ```
-    /// use kimun_core::{LabelFilter, SearchTerms};
+    /// use kimun_core::{Filter, FilterKind, LabelFilter, SearchTerms};
+    ///
+    /// let st = SearchTerms::new(
+    ///     [
+    ///         Filter::label(LabelFilter::exact("x"), false),
+    ///         Filter::parse(FilterKind::Text, false, "a", false).unwrap(),
+    ///         Filter::label(LabelFilter::exact("x"), false),
+    ///     ],
+    ///     vec![],
+    ///     vec![],
+    /// );
+    /// assert_eq!(st.to_query_string(), "a #x");
+    /// ```
+    pub fn new(
+        filters: impl IntoIterator<Item = Filter>,
+        order_by: Vec<OrderBy>,
+        unparsed: Vec<String>,
+    ) -> Self {
+        let mut filters: Vec<Filter> = filters.into_iter().collect();
+        filters.sort_by_key(filter_group);
+        let mut seen = std::collections::HashSet::new();
+        filters.retain(|f| !deduplicated(f.kind()) || seen.insert(f.clone()));
+        Self {
+            filters,
+            order_by,
+            unparsed,
+        }
+    }
+
+    /// The search filters, in the writer's grouped order.
+    pub fn filters(&self) -> &[Filter] {
+        &self.filters
+    }
+
+    /// The filters of `kind` that are negated or not, in query order.
+    pub fn of_kind(&self, kind: FilterKind, negated: bool) -> impl Iterator<Item = &Filter> {
+        self.filters
+            .iter()
+            .filter(move |f| f.kind() == kind && f.negated() == negated)
+    }
+
+    /// The `or:` / `^` order directives, in the order they appeared.
+    pub fn order_by(&self) -> &[OrderBy] {
+        &self.order_by
+    }
+
+    /// The tokens the parser could not use, as written.
+    pub fn unparsed(&self) -> &[String] {
+        &self.unparsed
+    }
+
+    /// Whether the index orders the results by relevance: no order
+    /// directive, and at least one positive filter of a kind that BM25
+    /// scores (ADR 0070).
+    ///
+    /// ```
+    /// use kimun_core::SearchTerms;
+    ///
+    /// assert!(SearchTerms::from_query_string("widget #work").is_ranked());
+    /// assert!(!SearchTerms::from_query_string("widget ^title").is_ranked());
+    /// assert!(!SearchTerms::from_query_string("#work -foo").is_ranked());
+    /// ```
+    pub fn is_ranked(&self) -> bool {
+        self.order_by.is_empty()
+            && SCORED_KINDS
+                .iter()
+                .any(|&(kind, _)| self.of_kind(kind, false).next().is_some())
+    }
+
+    /// Parse a raw query string into [`SearchTerms`].
+    ///
+    /// Tokens are consumed left to right: a recognised prefix (see the
+    /// [`SearchTerms`] docs) gives a filter of its kind, an optional leading
+    /// `-` negates it, and anything else becomes a full-text filter. Quoted
+    /// values may span whitespace; empty values are dropped, and labels and
+    /// link targets are deduplicated with order preserved. Inputs over
+    /// `MAX_QUERY_LEN` are truncated on a char boundary.
+    ///
+    /// ```
+    /// use kimun_core::{FilterKind, SearchTerms};
     ///
     /// let st = SearchTerms::from_query_string("meeting #urgent -#draft @work");
-    /// assert_eq!(st.terms, vec!["meeting"]);
-    /// assert_eq!(st.labels, vec![LabelFilter::exact("urgent")]);
-    /// assert_eq!(st.excluded_labels, vec![LabelFilter::exact("draft")]);
-    /// assert_eq!(st.breadcrumb, vec!["work"]);
+    /// let texts = |kind, negated| {
+    ///     st.of_kind(kind, negated)
+    ///         .filter_map(|f| f.text())
+    ///         .collect::<Vec<_>>()
+    /// };
+    /// assert_eq!(texts(FilterKind::Text, false), ["meeting"]);
+    /// assert_eq!(texts(FilterKind::Label, false), ["urgent"]);
+    /// assert_eq!(texts(FilterKind::Label, true), ["draft"]);
+    /// assert_eq!(texts(FilterKind::Heading, false), ["work"]);
     /// ```
     pub fn from_query_string<S: AsRef<str>>(query: S) -> Self {
         let query_ref = query.as_ref();
@@ -483,94 +577,29 @@ impl SearchTerms {
             query_ref
         };
         let query = query_ref;
-        let mut breadcrumb = vec![];
-        let mut terms = vec![];
-        let mut filename = vec![];
+        let mut filters = vec![];
         let mut order_by = vec![];
-        let mut path = vec![];
-        let mut labels = vec![];
-        let mut links = vec![];
-        let mut forward_links = vec![];
-        let mut excluded_terms = vec![];
-        let mut excluded_breadcrumb = vec![];
-        let mut excluded_filename = vec![];
-        let mut excluded_path = vec![];
-        let mut excluded_labels = vec![];
-        let mut excluded_links = vec![];
-        let mut excluded_forward_links = vec![];
-        let mut properties = vec![];
-        let mut excluded_properties = vec![];
         let mut unparsed = vec![];
         for token in lex_query(query) {
             let text = query[token.span.clone()].trim_end();
-            // Each arm reports whether the token was usable; the others are
-            // kept verbatim in `unparsed`. An unterminated quote is never
-            // usable.
-            let term = query[token.value].to_string();
+            // A usable token gives a filter or a sort directive; the others
+            // are kept verbatim in `unparsed`. An unterminated quote is
+            // never usable.
+            let term = &query[token.value];
             let usable = !token.unterminated
-                && match (token.field, token.negated) {
-                    (QueryField::Term, false) => push_nonempty(&mut terms, term),
-                    (QueryField::Term, true) => push_nonempty(&mut excluded_terms, term),
-                    (QueryField::Heading, false) => push_nonempty(&mut breadcrumb, term),
-                    (QueryField::Heading, true) => push_nonempty(&mut excluded_breadcrumb, term),
-                    (QueryField::Name, false) => push_nonempty(&mut filename, term),
-                    (QueryField::Name, true) => push_nonempty(&mut excluded_filename, term),
-                    (QueryField::Path, false) => push_nonempty(&mut path, term),
-                    (QueryField::Path, true) => push_nonempty(&mut excluded_path, term),
-                    (QueryField::Label, false) => push_label(&mut labels, &term, token.quoted),
-                    (QueryField::Label, true) => {
-                        push_label(&mut excluded_labels, &term, token.quoted)
-                    }
-                    (QueryField::LinksTo, false) => push_nonempty(&mut links, term),
-                    (QueryField::LinksTo, true) => push_nonempty(&mut excluded_links, term),
-                    (QueryField::LinkedFrom, false) => push_nonempty(&mut forward_links, term),
-                    (QueryField::LinkedFrom, true) => {
-                        push_nonempty(&mut excluded_forward_links, term)
-                    }
-                    (QueryField::Property, false) => {
-                        push_some(&mut properties, PropertyFilter::parse(&term))
-                    }
-                    (QueryField::Property, true) => {
-                        push_some(&mut excluded_properties, PropertyFilter::parse(&term))
-                    }
-                    (QueryField::Order, negated) => {
-                        push_some(&mut order_by, OrderBy::from_term(&term, !negated))
-                    }
+                && match filter_kind(token.field) {
+                    Some(kind) => Filter::parse(kind, token.negated, term, token.quoted)
+                        .map(|f| filters.push(f))
+                        .is_some(),
+                    None => OrderBy::from_term(term, !token.negated)
+                        .map(|o| order_by.push(o))
+                        .is_some(),
                 };
             if !usable && !text.is_empty() {
                 unparsed.push(text.to_string());
             }
         }
-
-        dedup_preserving_order(&mut labels);
-        dedup_preserving_order(&mut excluded_labels);
-        dedup_preserving_order(&mut links);
-        dedup_preserving_order(&mut excluded_links);
-        dedup_preserving_order(&mut forward_links);
-        dedup_preserving_order(&mut excluded_forward_links);
-        dedup_preserving_order(&mut properties);
-        dedup_preserving_order(&mut excluded_properties);
-
-        Self {
-            breadcrumb,
-            filename,
-            order_by,
-            terms,
-            path,
-            labels,
-            links,
-            forward_links,
-            excluded_terms,
-            excluded_breadcrumb,
-            excluded_filename,
-            excluded_path,
-            excluded_labels,
-            excluded_links,
-            excluded_forward_links,
-            properties,
-            excluded_properties,
-            unparsed,
-        }
+        Self::new(filters, order_by, unparsed)
     }
 
     /// Write the terms back as a query string: the inverse of
@@ -591,67 +620,7 @@ impl SearchTerms {
     /// ```
     pub fn to_query_string(&self) -> String {
         let mut out: Vec<String> = Vec::new();
-        out.extend(self.terms.iter().map(|v| bare_term_token("", v)));
-        let valued: [(&str, &Vec<String>); 3] = [
-            ("@", &self.breadcrumb),
-            ("=", &self.filename),
-            ("/", &self.path),
-        ];
-        for (prefix, values) in valued {
-            out.extend(
-                values
-                    .iter()
-                    .map(|v| format!("{prefix}{}", quote_query_term(v))),
-            );
-        }
-        out.extend(self.labels.iter().map(label_token));
-        let valued: [(&str, &Vec<String>); 2] = [("<", &self.links), (">", &self.forward_links)];
-        for (prefix, values) in valued {
-            out.extend(
-                values
-                    .iter()
-                    .map(|v| format!("{prefix}{}", quote_query_term(v))),
-            );
-        }
-        out.extend(self.excluded_terms.iter().map(|v| bare_term_token("-", v)));
-        let excluded: [(&str, &Vec<String>); 3] = [
-            ("-@", &self.excluded_breadcrumb),
-            ("-=", &self.excluded_filename),
-            ("-/", &self.excluded_path),
-        ];
-        for (prefix, values) in excluded {
-            out.extend(
-                values
-                    .iter()
-                    .map(|v| format!("{prefix}{}", quote_query_term(v))),
-            );
-        }
-        out.extend(
-            self.excluded_labels
-                .iter()
-                .map(|f| format!("-{}", label_token(f))),
-        );
-        let excluded: [(&str, &Vec<String>); 2] = [
-            ("-<", &self.excluded_links),
-            ("->", &self.excluded_forward_links),
-        ];
-        for (prefix, values) in excluded {
-            out.extend(
-                values
-                    .iter()
-                    .map(|v| format!("{prefix}{}", quote_query_term(v))),
-            );
-        }
-        out.extend(
-            self.properties
-                .iter()
-                .map(|f| format!("%{}", property_token(f))),
-        );
-        out.extend(
-            self.excluded_properties
-                .iter()
-                .map(|f| format!("-%{}", property_token(f))),
-        );
+        out.extend(self.filters.iter().map(filter_token));
         out.extend(self.order_by.iter().map(|o| {
             let (field, asc) = o.field();
             order_directive(&field, asc, true)
@@ -661,33 +630,35 @@ impl SearchTerms {
     }
 }
 
-/// Pushes `value` unless it is empty; whether it was pushed.
-fn push_nonempty(into: &mut Vec<String>, value: String) -> bool {
-    let keep = !value.is_empty();
-    if keep {
-        into.push(value);
-    }
-    keep
-}
-
-/// Pushes the label filter for `term` unless it is empty; whether it was
-/// pushed.
-fn push_label(into: &mut Vec<LabelFilter>, term: &str, quoted: bool) -> bool {
-    let keep = !term.is_empty();
-    if keep {
-        into.push(LabelFilter::parsed(term, quoted));
-    }
-    keep
-}
-
-/// Pushes `value` when there is one; whether it was.
-fn push_some<T>(into: &mut Vec<T>, value: Option<T>) -> bool {
-    match value {
-        Some(v) => {
-            into.push(v);
-            true
+/// One filter as the writer writes it.
+fn filter_token(f: &Filter) -> String {
+    let dash = if f.negated() { "-" } else { "" };
+    match f.value() {
+        FilterValue::Label(label) => format!("{dash}{}", label_token(label)),
+        FilterValue::Property(property) => format!("{dash}%{}", property_token(property)),
+        // A literal `foo*` keeps its quotes, or it reads back as a prefix.
+        FilterValue::Pattern { text, .. } if f.needs_quotes_to_stay_literal() => {
+            let prefix = if f.kind() == FilterKind::Heading {
+                "@"
+            } else {
+                ""
+            };
+            format!("{dash}{prefix}{}", wrap_in_quotes(text))
         }
-        None => false,
+        FilterValue::Pattern { text, .. } => {
+            let prefix = match f.kind() {
+                FilterKind::Text => return bare_term_token(dash, text),
+                FilterKind::Heading => "@",
+                FilterKind::Name => "=",
+                FilterKind::Path => "/",
+                FilterKind::LinksTo => "<",
+                FilterKind::LinkedFrom => ">",
+                FilterKind::Label | FilterKind::Property => {
+                    unreachable!("labels and properties are not patterns")
+                }
+            };
+            format!("{dash}{prefix}{}", quote_query_term(text))
+        }
     }
 }
 
@@ -788,11 +759,6 @@ fn order_directive(field: &OrderField, asc: bool, short: bool) -> String {
         OrderField::Property(key) => format!("{property}{}", quote_query_term(key)),
     };
     format!("{}{directive}{field}", if asc { "" } else { "-" })
-}
-
-fn dedup_preserving_order<T: Eq + std::hash::Hash + Clone>(v: &mut Vec<T>) {
-    let mut seen = std::collections::HashSet::new();
-    v.retain(|x| seen.insert(x.clone()));
 }
 
 // ---------------------------------------------------------------------------
@@ -1069,13 +1035,17 @@ mod highlight_tests {
             })
             .map(|s| q[s.range.clone()].trim_matches('"'))
             .collect();
-        for term in terms
-            .terms
-            .iter()
-            .chain(terms.labels.iter().map(|l| &l.name))
-            .chain(terms.excluded_labels.iter().map(|l| &l.name))
-            .chain(terms.links.iter())
-            .chain(terms.path.iter())
+        let kinds = [
+            (FilterKind::Text, false),
+            (FilterKind::Label, false),
+            (FilterKind::Label, true),
+            (FilterKind::LinksTo, false),
+            (FilterKind::Path, false),
+        ];
+        for term in kinds
+            .into_iter()
+            .flat_map(|(kind, negated)| terms.of_kind(kind, negated))
+            .filter_map(|f| f.text())
         {
             assert!(
                 values.iter().any(|v| v.eq_ignore_ascii_case(term)),
@@ -1091,12 +1061,67 @@ mod tests {
     use super::SearchTerms;
     use super::{label_query_term, LabelFilter};
     use super::{OrderBy, PropertyFilter, PropertyOp, PropertyTest};
+    use crate::index::search_filter::{Filter, FilterKind};
+
+    /// The texts of the filters of `kind` in `st`, negated or not.
+    fn texts(st: &SearchTerms, kind: FilterKind, negated: bool) -> Vec<String> {
+        st.of_kind(kind, negated)
+            .filter_map(|f| f.text())
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// The label filters of `st`, negated or not.
+    fn labels(st: &SearchTerms, negated: bool) -> Vec<LabelFilter> {
+        st.of_kind(FilterKind::Label, negated)
+            .filter_map(|f| f.as_label().cloned())
+            .collect()
+    }
+
+    /// The property filters of `st`, negated or not.
+    fn props(st: &SearchTerms, negated: bool) -> Vec<PropertyFilter> {
+        st.of_kind(FilterKind::Property, negated)
+            .filter_map(|f| f.as_property().cloned())
+            .collect()
+    }
+
+    #[test]
+    fn a_literal_star_term_round_trips() {
+        let st = SearchTerms::from_query_string("\"foo*\" -\"bar*\" @\"tas*\"");
+        let written = st.to_query_string();
+        assert_eq!(written, "\"foo*\" @\"tas*\" -\"bar*\"");
+        assert_eq!(SearchTerms::from_query_string(&written), st);
+    }
+
+    #[test]
+    fn a_lone_star_stays_literal() {
+        for q in ["*", "\"*\""] {
+            let st = SearchTerms::from_query_string(q);
+            let modes: Vec<_> = st.filters().iter().map(|f| f.mode()).collect();
+            assert_eq!(modes, [Some(crate::MatchMode::Literal)], "{q}");
+        }
+    }
+
+    #[test]
+    fn filter_order_in_the_query_does_not_change_the_terms() {
+        assert_eq!(
+            SearchTerms::from_query_string("a #x"),
+            SearchTerms::from_query_string("#x a")
+        );
+    }
+
+    #[test]
+    fn repeated_labels_collapse_and_repeated_text_stays() {
+        let st = SearchTerms::from_query_string("#x a #x a");
+        assert_eq!(st.of_kind(FilterKind::Label, false).count(), 1);
+        assert_eq!(st.of_kind(FilterKind::Text, false).count(), 2);
+    }
 
     #[test]
     fn label_terms_carry_their_wildcard() {
         let st = SearchTerms::from_query_string("#sub/* #Sub lb:a*b -#x/* #\"q*\"");
         assert_eq!(
-            st.labels,
+            labels(&st, false),
             vec![
                 LabelFilter {
                     name: "sub/*".into(),
@@ -1111,7 +1136,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            st.excluded_labels,
+            labels(&st, true),
             vec![LabelFilter {
                 name: "x/*".into(),
                 wildcard: true
@@ -1122,8 +1147,8 @@ mod tests {
     #[test]
     fn a_hyphen_inside_a_label_term_is_part_of_the_name() {
         let st = SearchTerms::from_query_string("#foo-bar -#baz-qux");
-        assert_eq!(st.labels, vec![LabelFilter::exact("foo-bar")]);
-        assert_eq!(st.excluded_labels, vec![LabelFilter::exact("baz-qux")]);
+        assert_eq!(labels(&st, false), vec![LabelFilter::exact("foo-bar")]);
+        assert_eq!(labels(&st, true), vec![LabelFilter::exact("baz-qux")]);
     }
 
     #[test]
@@ -1144,10 +1169,11 @@ mod tests {
             LabelFilter::from_term(" big project* "),
             LabelFilter::exact("big project*")
         );
-        let st = SearchTerms {
-            labels: vec![LabelFilter::from_term("big project*")],
-            ..SearchTerms::default()
-        };
+        let st = SearchTerms::new(
+            [Filter::label(LabelFilter::from_term("big project*"), false)],
+            vec![],
+            vec![],
+        );
         assert_eq!(SearchTerms::from_query_string(st.to_query_string()), st);
     }
 
@@ -1157,7 +1183,7 @@ mod tests {
         assert_eq!(label_query_term("a*b"), "#\"a*b\"");
         assert_eq!(label_query_term("big project"), "#\"big project\"");
         let st = SearchTerms::from_query_string(label_query_term("a*b"));
-        assert_eq!(st.labels, vec![LabelFilter::exact("a*b")]);
+        assert_eq!(labels(&st, false), vec![LabelFilter::exact("a*b")]);
     }
 
     fn pf(key: &str, op: PropertyOp, value: &str) -> PropertyFilter {
@@ -1222,17 +1248,17 @@ mod tests {
         let st =
             SearchTerms::from_query_string("prop:status=done %priority>2 -prop:a=b -%c!=d meeting");
         assert_eq!(
-            st.properties,
+            props(&st, false),
             vec![
                 pf("status", PropertyOp::Eq, "done"),
                 pf("priority", PropertyOp::Gt, "2"),
             ]
         );
         assert_eq!(
-            st.excluded_properties,
+            props(&st, true),
             vec![pf("a", PropertyOp::Eq, "b"), pf("c", PropertyOp::Ne, "d"),]
         );
-        assert_eq!(st.terms, vec!["meeting"]);
+        assert_eq!(texts(&st, FilterKind::Text, false), vec!["meeting"]);
     }
 
     // Whole-term quoting carries spaces in the value.
@@ -1241,13 +1267,13 @@ mod tests {
         let st =
             SearchTerms::from_query_string("prop:\"status=in progress\" %'due date<2025-01-01'");
         assert_eq!(
-            st.properties,
+            props(&st, false),
             vec![
                 pf("status", PropertyOp::Eq, "in progress"),
                 pf("due date", PropertyOp::Lt, "2025-01-01"),
             ]
         );
-        assert!(st.terms.is_empty());
+        assert!(texts(&st, FilterKind::Text, false).is_empty());
     }
 
     // A quote right after the operator carries spaces in the value too.
@@ -1257,31 +1283,28 @@ mod tests {
             "%status=\"in progress\" meeting -prop:title<='b c' %n>=2",
         );
         assert_eq!(
-            st.properties,
+            props(&st, false),
             vec![
                 pf("status", PropertyOp::Eq, "in progress"),
                 pf("n", PropertyOp::Ge, "2"),
             ]
         );
-        assert_eq!(
-            st.excluded_properties,
-            vec![pf("title", PropertyOp::Le, "b c")]
-        );
-        assert_eq!(st.terms, vec!["meeting"]);
+        assert_eq!(props(&st, true), vec![pf("title", PropertyOp::Le, "b c")]);
+        assert_eq!(texts(&st, FilterKind::Text, false), vec!["meeting"]);
     }
 
     #[test]
     fn unterminated_quoted_property_value_drops_the_rest() {
         let st = SearchTerms::from_query_string("meeting %status=\"in progress");
-        assert!(st.properties.is_empty());
-        assert_eq!(st.terms, vec!["meeting"]);
+        assert!(props(&st, false).is_empty());
+        assert_eq!(texts(&st, FilterKind::Text, false), vec!["meeting"]);
     }
 
     #[test]
     fn malformed_property_terms_are_dropped() {
         let st = SearchTerms::from_query_string("%=x %k!v prop:k=");
-        assert!(st.properties.is_empty());
-        assert!(st.terms.is_empty());
+        assert!(props(&st, false).is_empty());
+        assert!(texts(&st, FilterKind::Text, false).is_empty());
     }
 
     #[test]
@@ -1290,32 +1313,40 @@ mod tests {
             "%\"due date\"<2025-01-01 x -prop:'due date'=\"in progress\" %\"Due Date\">=5",
         );
         assert_eq!(
-            st.properties,
+            props(&st, false),
             vec![
                 pf("due date", PropertyOp::Lt, "2025-01-01"),
                 pf("due date", PropertyOp::Ge, "5"),
             ]
         );
         assert_eq!(
-            st.excluded_properties,
+            props(&st, true),
             vec![pf("due date", PropertyOp::Eq, "in progress")]
         );
-        assert_eq!(st.terms, vec!["x"]);
-        assert!(st.links.is_empty() && st.forward_links.is_empty() && st.filename.is_empty());
+        assert_eq!(texts(&st, FilterKind::Text, false), vec!["x"]);
+        assert!(
+            texts(&st, FilterKind::LinksTo, false).is_empty()
+                && texts(&st, FilterKind::LinkedFrom, false).is_empty()
+                && texts(&st, FilterKind::Name, false).is_empty()
+        );
         let has_only = SearchTerms::from_query_string("%\"due date\"");
-        assert_eq!(has_only.properties, vec![has("due date")]);
+        assert_eq!(props(&has_only, false), vec![has("due date")]);
     }
 
     #[test]
     fn a_quoted_sort_key_sorts_by_that_property() {
         let st = SearchTerms::from_query_string("^%\"due date\" -or:prop:'Due Date' x");
         assert!(
-            matches!(&st.order_by[0], OrderBy::Property { key, asc: true } if key == "due date")
+            matches!(&st.order_by()[0], OrderBy::Property { key, asc: true } if key == "due date")
         );
         assert!(
-            matches!(&st.order_by[1], OrderBy::Property { key, asc: false } if key == "due date")
+            matches!(&st.order_by()[1], OrderBy::Property { key, asc: false } if key == "due date")
         );
-        assert_eq!(st.terms, vec!["x"], "no stray term");
+        assert_eq!(
+            texts(&st, FilterKind::Text, false),
+            vec!["x"],
+            "no stray term"
+        );
     }
 
     #[test]
@@ -1333,26 +1364,29 @@ mod tests {
     #[test]
     fn repeated_property_filters_are_kept_once() {
         let st = SearchTerms::from_query_string("%a=1 %a=1 %A=1 %b -%c=2 -%c=2");
-        assert_eq!(st.properties, vec![pf("a", PropertyOp::Eq, "1"), has("b")]);
-        assert_eq!(st.excluded_properties, vec![pf("c", PropertyOp::Eq, "2")]);
+        assert_eq!(
+            props(&st, false),
+            vec![pf("a", PropertyOp::Eq, "1"), has("b")]
+        );
+        assert_eq!(props(&st, true), vec![pf("c", PropertyOp::Eq, "2")]);
     }
 
     #[test]
     fn bare_property_key_is_a_has_property_filter() {
         let st = SearchTerms::from_query_string("%Status prop:'due date' -%archived meeting");
-        assert_eq!(st.properties, vec![has("status"), has("due date"),]);
-        assert_eq!(st.excluded_properties, vec![has("archived")]);
-        assert_eq!(st.terms, vec!["meeting"]);
+        assert_eq!(props(&st, false), vec![has("status"), has("due date"),]);
+        assert_eq!(props(&st, true), vec![has("archived")]);
+        assert_eq!(texts(&st, FilterKind::Text, false), vec!["meeting"]);
     }
 
     #[test]
     fn order_by_property() {
         let st = SearchTerms::from_query_string("or:prop:Due -or:%priority ^title");
-        assert!(matches!(&st.order_by[0], OrderBy::Property { key, asc: true } if key == "due"));
+        assert!(matches!(&st.order_by()[0], OrderBy::Property { key, asc: true } if key == "due"));
         assert!(
-            matches!(&st.order_by[1], OrderBy::Property { key, asc: false } if key == "priority")
+            matches!(&st.order_by()[1], OrderBy::Property { key, asc: false } if key == "priority")
         );
-        assert!(matches!(st.order_by[2], OrderBy::Title { asc: true }));
+        assert!(matches!(st.order_by()[2], OrderBy::Title { asc: true }));
     }
 
     #[test]
@@ -1427,7 +1461,7 @@ mod tests {
         // it (design/plans/2026-12-11-query-lexer-plan.md, Task 4).
         assert_eq!(twice, "x\"y -or:title '");
         assert_eq!(
-            SearchTerms::from_query_string(&twice).order_by,
+            SearchTerms::from_query_string(&twice).order_by(),
             vec![super::OrderBy::Title { asc: false }]
         );
     }
@@ -1526,10 +1560,10 @@ mod tests {
         let search_terms = SearchTerms::from_query_string(query);
         println!("{:?}", search_terms);
 
-        let breadcrumb = search_terms.breadcrumb;
-        let filename = search_terms.filename;
-        let path = search_terms.path;
-        let terms = search_terms.terms;
+        let breadcrumb = texts(&search_terms, FilterKind::Heading, false);
+        let filename = texts(&search_terms, FilterKind::Name, false);
+        let path = texts(&search_terms, FilterKind::Path, false);
+        let terms = texts(&search_terms, FilterKind::Text, false);
 
         assert!(breadcrumb.is_empty());
         assert!(filename.is_empty());
@@ -1548,9 +1582,9 @@ mod tests {
         let search_terms = SearchTerms::from_query_string(query);
         println!("{:?}", search_terms);
 
-        let breadcrumb = search_terms.breadcrumb;
-        let filename = search_terms.filename;
-        let terms = search_terms.terms;
+        let breadcrumb = texts(&search_terms, FilterKind::Heading, false);
+        let filename = texts(&search_terms, FilterKind::Name, false);
+        let terms = texts(&search_terms, FilterKind::Text, false);
 
         assert!(!breadcrumb.is_empty());
         assert!(filename.is_empty());
@@ -1566,9 +1600,9 @@ mod tests {
         let search_terms = SearchTerms::from_query_string(query);
         println!("{:?}", search_terms);
 
-        let breadcrumb = search_terms.breadcrumb;
-        let filename = search_terms.filename;
-        let terms = search_terms.terms;
+        let breadcrumb = texts(&search_terms, FilterKind::Heading, false);
+        let filename = texts(&search_terms, FilterKind::Name, false);
+        let terms = texts(&search_terms, FilterKind::Text, false);
 
         assert!(breadcrumb.is_empty());
         assert!(!filename.is_empty());
@@ -1584,9 +1618,9 @@ mod tests {
         let search_terms = SearchTerms::from_query_string(query);
         println!("{:?}", search_terms);
 
-        let breadcrumb = search_terms.breadcrumb;
-        let filename = search_terms.filename;
-        let terms = search_terms.terms;
+        let breadcrumb = texts(&search_terms, FilterKind::Heading, false);
+        let filename = texts(&search_terms, FilterKind::Name, false);
+        let terms = texts(&search_terms, FilterKind::Text, false);
 
         assert!(breadcrumb.is_empty());
         assert!(!filename.is_empty());
@@ -1602,10 +1636,10 @@ mod tests {
         let search_terms = SearchTerms::from_query_string(query);
         println!("{:?}", search_terms);
 
-        let breadcrumb = search_terms.breadcrumb;
-        let filename = search_terms.filename;
-        let path = search_terms.path;
-        let terms = search_terms.terms;
+        let breadcrumb = texts(&search_terms, FilterKind::Heading, false);
+        let filename = texts(&search_terms, FilterKind::Name, false);
+        let path = texts(&search_terms, FilterKind::Path, false);
+        let terms = texts(&search_terms, FilterKind::Text, false);
 
         assert!(breadcrumb.is_empty());
         assert!(!filename.is_empty());
@@ -1621,10 +1655,10 @@ mod tests {
         let search_terms = SearchTerms::from_query_string(query);
         println!("{:?}", search_terms);
 
-        let breadcrumb = search_terms.breadcrumb;
-        let filename = search_terms.filename;
-        let terms = search_terms.terms;
-        let path = search_terms.path;
+        let breadcrumb = texts(&search_terms, FilterKind::Heading, false);
+        let filename = texts(&search_terms, FilterKind::Name, false);
+        let terms = texts(&search_terms, FilterKind::Text, false);
+        let path = texts(&search_terms, FilterKind::Path, false);
 
         assert!(!breadcrumb.is_empty());
         assert!(!filename.is_empty());
@@ -1648,108 +1682,164 @@ mod tests {
     fn test_basic_exclusion_parsing() {
         // Test parsing basic exclusion syntax
         let search_terms = SearchTerms::from_query_string("meeting -cancelled");
-        assert_eq!(search_terms.terms, vec!["meeting"]);
-        // Note: excluded_terms field doesn't exist yet - test will fail compilation
-        assert_eq!(search_terms.excluded_terms, vec!["cancelled"]);
-        assert!(search_terms.breadcrumb.is_empty());
+        assert_eq!(
+            texts(&search_terms, FilterKind::Text, false),
+            vec!["meeting"]
+        );
+        assert_eq!(
+            texts(&search_terms, FilterKind::Text, true),
+            vec!["cancelled"]
+        );
+        assert!(texts(&search_terms, FilterKind::Heading, false).is_empty());
     }
 
     #[test]
     fn test_compound_exclusion_prefixes() {
         let search_terms = SearchTerms::from_query_string("-@draft -in:private -=temp -/secret");
-        assert!(search_terms.terms.is_empty());
-        assert!(search_terms.breadcrumb.is_empty());
-        assert_eq!(search_terms.excluded_breadcrumb, vec!["draft", "private"]);
-        assert_eq!(search_terms.excluded_filename, vec!["temp"]);
-        assert_eq!(search_terms.excluded_path, vec!["secret"]);
+        assert!(texts(&search_terms, FilterKind::Text, false).is_empty());
+        assert!(texts(&search_terms, FilterKind::Heading, false).is_empty());
+        assert_eq!(
+            texts(&search_terms, FilterKind::Heading, true),
+            vec!["draft", "private"]
+        );
+        assert_eq!(texts(&search_terms, FilterKind::Name, true), vec!["temp"]);
+        assert_eq!(texts(&search_terms, FilterKind::Path, true), vec!["secret"]);
     }
 
     #[test]
     fn search_links_short() {
         // `<` / `lk:` → backlinks (notes linking *to* target).
         let s = SearchTerms::from_query_string("<projects");
-        assert_eq!(s.links, vec!["projects".to_string()]);
-        assert!(s.terms.is_empty());
+        assert_eq!(
+            texts(&s, FilterKind::LinksTo, false),
+            vec!["projects".to_string()]
+        );
+        assert!(texts(&s, FilterKind::Text, false).is_empty());
     }
 
     #[test]
     fn search_links_long() {
         let s = SearchTerms::from_query_string("lk:projects");
-        assert_eq!(s.links, vec!["projects".to_string()]);
+        assert_eq!(
+            texts(&s, FilterKind::LinksTo, false),
+            vec!["projects".to_string()]
+        );
     }
 
     #[test]
     fn search_links_with_extension_and_path() {
         let s = SearchTerms::from_query_string("<work/projects.md");
-        assert_eq!(s.links, vec!["work/projects.md".to_string()]);
+        assert_eq!(
+            texts(&s, FilterKind::LinksTo, false),
+            vec!["work/projects.md".to_string()]
+        );
     }
 
     #[test]
     fn search_links_excluded_short() {
         let s = SearchTerms::from_query_string("-<draft");
-        assert_eq!(s.excluded_links, vec!["draft".to_string()]);
+        assert_eq!(
+            texts(&s, FilterKind::LinksTo, true),
+            vec!["draft".to_string()]
+        );
     }
 
     #[test]
     fn search_links_excluded_long() {
         let s = SearchTerms::from_query_string("-lk:draft");
-        assert_eq!(s.excluded_links, vec!["draft".to_string()]);
+        assert_eq!(
+            texts(&s, FilterKind::LinksTo, true),
+            vec!["draft".to_string()]
+        );
     }
 
     #[test]
     fn search_links_mixed_with_term() {
         let s = SearchTerms::from_query_string("report <spec");
-        assert_eq!(s.terms, vec!["report".to_string()]);
-        assert_eq!(s.links, vec!["spec".to_string()]);
+        assert_eq!(
+            texts(&s, FilterKind::Text, false),
+            vec!["report".to_string()]
+        );
+        assert_eq!(
+            texts(&s, FilterKind::LinksTo, false),
+            vec!["spec".to_string()]
+        );
     }
 
     #[test]
     fn search_links_quoted() {
         let s = SearchTerms::from_query_string("<\"my note\"");
-        assert_eq!(s.links, vec!["my note".to_string()]);
+        assert_eq!(
+            texts(&s, FilterKind::LinksTo, false),
+            vec!["my note".to_string()]
+        );
     }
 
     #[test]
     fn search_forward_links_short() {
         // `>` / `fwd:` → forward links (notes target links *to*).
         let s = SearchTerms::from_query_string(">spec");
-        assert_eq!(s.forward_links, vec!["spec".to_string()]);
-        assert!(s.terms.is_empty());
-        assert!(s.links.is_empty());
+        assert_eq!(
+            texts(&s, FilterKind::LinkedFrom, false),
+            vec!["spec".to_string()]
+        );
+        assert!(texts(&s, FilterKind::Text, false).is_empty());
+        assert!(texts(&s, FilterKind::LinksTo, false).is_empty());
     }
 
     #[test]
     fn search_forward_links_long() {
         let s = SearchTerms::from_query_string("fwd:spec");
-        assert_eq!(s.forward_links, vec!["spec".to_string()]);
+        assert_eq!(
+            texts(&s, FilterKind::LinkedFrom, false),
+            vec!["spec".to_string()]
+        );
     }
 
     #[test]
     fn search_forward_links_excluded_short() {
         let s = SearchTerms::from_query_string("->draft");
-        assert_eq!(s.excluded_forward_links, vec!["draft".to_string()]);
-        assert!(s.excluded_links.is_empty());
+        assert_eq!(
+            texts(&s, FilterKind::LinkedFrom, true),
+            vec!["draft".to_string()]
+        );
+        assert!(texts(&s, FilterKind::LinksTo, true).is_empty());
     }
 
     #[test]
     fn search_forward_links_excluded_long() {
         let s = SearchTerms::from_query_string("-fwd:draft");
-        assert_eq!(s.excluded_forward_links, vec!["draft".to_string()]);
+        assert_eq!(
+            texts(&s, FilterKind::LinkedFrom, true),
+            vec!["draft".to_string()]
+        );
     }
 
     #[test]
     fn search_backlinks_filename_section_chars() {
         // Confirm the remapped chars land in the right fields.
         assert_eq!(
-            SearchTerms::from_query_string("<spec").links,
+            texts(
+                &SearchTerms::from_query_string("<spec"),
+                FilterKind::LinksTo,
+                false
+            ),
             vec!["spec".to_string()]
         );
         assert_eq!(
-            SearchTerms::from_query_string("=file").filename,
+            texts(
+                &SearchTerms::from_query_string("=file"),
+                FilterKind::Name,
+                false
+            ),
             vec!["file".to_string()]
         );
         assert_eq!(
-            SearchTerms::from_query_string("@title").breadcrumb,
+            texts(
+                &SearchTerms::from_query_string("@title"),
+                FilterKind::Heading,
+                false
+            ),
             vec!["title".to_string()]
         );
     }
@@ -1757,58 +1847,61 @@ mod tests {
     #[test]
     fn search_label_short() {
         let s = SearchTerms::from_query_string("#important");
-        assert_eq!(s.labels, vec![LabelFilter::exact("important")]);
-        assert!(s.terms.is_empty());
+        assert_eq!(labels(&s, false), vec![LabelFilter::exact("important")]);
+        assert!(texts(&s, FilterKind::Text, false).is_empty());
     }
 
     #[test]
     fn search_label_long() {
         let s = SearchTerms::from_query_string("lb:important");
-        assert_eq!(s.labels, vec![LabelFilter::exact("important")]);
+        assert_eq!(labels(&s, false), vec![LabelFilter::exact("important")]);
     }
 
     #[test]
     fn search_label_case_normalized() {
         let s = SearchTerms::from_query_string("#Important");
-        assert_eq!(s.labels, vec![LabelFilter::exact("important")]);
+        assert_eq!(labels(&s, false), vec![LabelFilter::exact("important")]);
     }
 
     #[test]
     fn search_label_excluded_short() {
         // Canonical excluded forms are `-#draft` and `-lb:draft`.
         let s2 = SearchTerms::from_query_string("-#draft");
-        assert_eq!(s2.excluded_labels, vec![LabelFilter::exact("draft")]);
+        assert_eq!(labels(&s2, true), vec![LabelFilter::exact("draft")]);
         let s3 = SearchTerms::from_query_string("-lb:draft");
-        assert_eq!(s3.excluded_labels, vec![LabelFilter::exact("draft")]);
+        assert_eq!(labels(&s3, true), vec![LabelFilter::exact("draft")]);
     }
 
     #[test]
     fn search_multiple_labels() {
         let s = SearchTerms::from_query_string("#a #b lb:c");
-        let mut labels: Vec<&str> = s.labels.iter().map(|l| l.name.as_str()).collect();
-        labels.sort();
-        assert_eq!(labels, vec!["a", "b", "c"]);
+        let mut names: Vec<String> = labels(&s, false).into_iter().map(|l| l.name).collect();
+        names.sort();
+        assert_eq!(names, vec!["a", "b", "c"]);
     }
 
     #[test]
     fn search_label_mixed_with_term() {
         let s = SearchTerms::from_query_string("meeting #important");
-        assert_eq!(s.labels, vec![LabelFilter::exact("important")]);
-        assert_eq!(s.terms, vec!["meeting".to_string()]);
+        assert_eq!(labels(&s, false), vec![LabelFilter::exact("important")]);
+        assert_eq!(
+            texts(&s, FilterKind::Text, false),
+            vec!["meeting".to_string()]
+        );
     }
 
     #[test]
     fn search_bare_hash_is_dropped() {
         let s = SearchTerms::from_query_string("#");
-        assert!(s.labels.is_empty());
-        assert!(s.terms.is_empty());
+        assert!(labels(&s, false).is_empty());
+        assert!(texts(&s, FilterKind::Text, false).is_empty());
     }
 
     #[test]
     fn search_labels_are_deduped() {
         let s = SearchTerms::from_query_string("#foo #foo lb:foo #bar");
         assert_eq!(
-            s.labels,
+            labels(&s, false),
             vec![LabelFilter::exact("foo"), LabelFilter::exact("bar")]
         );
     }
@@ -1817,7 +1910,7 @@ mod tests {
     fn excluded_labels_are_deduped() {
         let s = SearchTerms::from_query_string("-#draft -lb:draft -#old");
         assert_eq!(
-            s.excluded_labels,
+            labels(&s, true),
             vec![LabelFilter::exact("draft"), LabelFilter::exact("old")]
         );
     }
@@ -1828,27 +1921,47 @@ mod tests {
         // before a field prefix negates that field, so each excluded short
         // form must land in its own field.
         assert_eq!(
-            SearchTerms::from_query_string("-=foo").excluded_filename,
+            texts(
+                &SearchTerms::from_query_string("-=foo"),
+                FilterKind::Name,
+                true
+            ),
             vec!["foo"]
         );
         assert_eq!(
-            SearchTerms::from_query_string("-<foo").excluded_links,
+            texts(
+                &SearchTerms::from_query_string("-<foo"),
+                FilterKind::LinksTo,
+                true
+            ),
             vec!["foo"]
         );
         assert_eq!(
-            SearchTerms::from_query_string("->foo").excluded_forward_links,
+            texts(
+                &SearchTerms::from_query_string("->foo"),
+                FilterKind::LinkedFrom,
+                true
+            ),
             vec!["foo"]
         );
         assert_eq!(
-            SearchTerms::from_query_string("-@foo").excluded_breadcrumb,
+            texts(
+                &SearchTerms::from_query_string("-@foo"),
+                FilterKind::Heading,
+                true
+            ),
             vec!["foo"]
         );
         assert_eq!(
-            SearchTerms::from_query_string("-/foo").excluded_path,
+            texts(
+                &SearchTerms::from_query_string("-/foo"),
+                FilterKind::Path,
+                true
+            ),
             vec!["foo"]
         );
         assert_eq!(
-            SearchTerms::from_query_string("-#foo").excluded_labels,
+            labels(&SearchTerms::from_query_string("-#foo"), true),
             vec![LabelFilter::exact("foo")]
         );
     }
@@ -1856,19 +1969,48 @@ mod tests {
     #[test]
     fn positive_short_forms_parse_to_fields() {
         // The positive counterparts of the exclusion short forms.
-        assert_eq!(SearchTerms::from_query_string("=foo").filename, vec!["foo"]);
-        assert_eq!(SearchTerms::from_query_string("<foo").links, vec!["foo"]);
         assert_eq!(
-            SearchTerms::from_query_string(">foo").forward_links,
+            texts(
+                &SearchTerms::from_query_string("=foo"),
+                FilterKind::Name,
+                false
+            ),
             vec!["foo"]
         );
         assert_eq!(
-            SearchTerms::from_query_string("@foo").breadcrumb,
+            texts(
+                &SearchTerms::from_query_string("<foo"),
+                FilterKind::LinksTo,
+                false
+            ),
             vec!["foo"]
         );
-        assert_eq!(SearchTerms::from_query_string("/foo").path, vec!["foo"]);
         assert_eq!(
-            SearchTerms::from_query_string("#foo").labels,
+            texts(
+                &SearchTerms::from_query_string(">foo"),
+                FilterKind::LinkedFrom,
+                false
+            ),
+            vec!["foo"]
+        );
+        assert_eq!(
+            texts(
+                &SearchTerms::from_query_string("@foo"),
+                FilterKind::Heading,
+                false
+            ),
+            vec!["foo"]
+        );
+        assert_eq!(
+            texts(
+                &SearchTerms::from_query_string("/foo"),
+                FilterKind::Path,
+                false
+            ),
+            vec!["foo"]
+        );
+        assert_eq!(
+            labels(&SearchTerms::from_query_string("#foo"), false),
             vec![LabelFilter::exact("foo")]
         );
     }
@@ -1878,7 +2020,7 @@ mod tests {
         let huge = "#a ".repeat(20_000); // 60 KB
         let s = SearchTerms::from_query_string(huge);
         // The cap is 8 KB; after dedup, labels has at most 1 entry.
-        assert!(s.labels.len() <= 1);
+        assert!(labels(&s, false).len() <= 1);
     }
 
     #[test]
@@ -1922,7 +2064,10 @@ mod tests {
         assert_eq!(quote_query_term("my note"), "\"my note\"");
         // Round-trips through the parser as a single link target.
         let s = SearchTerms::from_query_string(format!("<{}", quote_query_term("my note")));
-        assert_eq!(s.links, vec!["my note".to_string()]);
+        assert_eq!(
+            texts(&s, FilterKind::LinksTo, false),
+            vec!["my note".to_string()]
+        );
     }
 
     #[test]
@@ -1949,10 +2094,12 @@ mod tests {
         let q = with_order_directive("note text", OrderField::Title, false);
         let st = SearchTerms::from_query_string(&q);
         assert!(matches!(
-            st.order_by.first(),
+            st.order_by().first(),
             Some(OrderBy::Title { asc: false })
         ));
-        assert!(st.terms.iter().any(|t| t == "note"));
+        assert!(texts(&st, FilterKind::Text, false)
+            .iter()
+            .any(|t| t == "note"));
     }
 
     #[test]
@@ -1972,75 +2119,7 @@ mod tests {
             "fwd:", "in:", "pt:", "lb:", "-name:", "-lk:", "-fwd:", "-in:", "-pt:", "-lb:",
         ] {
             let s = SearchTerms::from_query_string(*q);
-            assert!(s.terms.is_empty(), "{:?} produced terms: {:?}", q, s.terms);
-            assert!(
-                s.breadcrumb.is_empty(),
-                "{:?} produced breadcrumb: {:?}",
-                q,
-                s.breadcrumb
-            );
-            assert!(
-                s.filename.is_empty(),
-                "{:?} produced filename: {:?}",
-                q,
-                s.filename
-            );
-            assert!(s.path.is_empty(), "{:?} produced path: {:?}", q, s.path);
-            assert!(
-                s.labels.is_empty(),
-                "{:?} produced labels: {:?}",
-                q,
-                s.labels
-            );
-            assert!(
-                s.excluded_terms.is_empty(),
-                "{:?} produced excluded_terms: {:?}",
-                q,
-                s.excluded_terms
-            );
-            assert!(
-                s.excluded_breadcrumb.is_empty(),
-                "{:?} produced excluded_breadcrumb: {:?}",
-                q,
-                s.excluded_breadcrumb
-            );
-            assert!(
-                s.excluded_filename.is_empty(),
-                "{:?} produced excluded_filename: {:?}",
-                q,
-                s.excluded_filename
-            );
-            assert!(
-                s.excluded_path.is_empty(),
-                "{:?} produced excluded_path: {:?}",
-                q,
-                s.excluded_path
-            );
-            assert!(
-                s.excluded_labels.is_empty(),
-                "{:?} produced excluded_labels: {:?}",
-                q,
-                s.excluded_labels
-            );
-            assert!(s.links.is_empty(), "{:?} produced links: {:?}", q, s.links);
-            assert!(
-                s.excluded_links.is_empty(),
-                "{:?} produced excluded_links: {:?}",
-                q,
-                s.excluded_links
-            );
-            assert!(
-                s.forward_links.is_empty(),
-                "{:?} produced forward_links: {:?}",
-                q,
-                s.forward_links
-            );
-            assert!(
-                s.excluded_forward_links.is_empty(),
-                "{:?} produced excluded_forward_links: {:?}",
-                q,
-                s.excluded_forward_links
-            );
+            assert!(s.filters().is_empty(), "{q:?} produced {:?}", s.filters());
         }
     }
 
@@ -2050,7 +2129,7 @@ mod tests {
         let q = with_order_directive("#work", OrderField::Property("due date".into()), false);
         assert_eq!(q, "#work -or:prop:\"due date\"");
         let st = SearchTerms::from_query_string(&q);
-        match st.order_by.as_slice() {
+        match st.order_by() {
             [OrderBy::Property { key, asc }] => {
                 assert_eq!(key, "due date");
                 assert!(!asc);
@@ -2148,48 +2227,61 @@ mod tests {
 
     #[test]
     fn terms_that_look_like_syntax_are_quoted() {
-        let st = SearchTerms {
-            terms: vec!["#x".into(), "-y".into(), "name:z".into(), "or:t".into()],
-            excluded_terms: vec!["#x".into(), "plain".into()],
-            ..Default::default()
-        };
+        let text = |v: &str, negated| Filter::parse(FilterKind::Text, negated, v, false).unwrap();
+        let st = SearchTerms::new(
+            [
+                text("#x", false),
+                text("-y", false),
+                text("name:z", false),
+                text("or:t", false),
+                text("#x", true),
+                text("plain", true),
+            ],
+            vec![],
+            vec![],
+        );
         let written = st.to_query_string();
         assert_eq!(SearchTerms::from_query_string(&written), st, "{written}");
     }
 
     #[test]
     fn values_holding_both_quote_kinds_do_not_panic() {
-        let st = SearchTerms {
-            terms: vec!["a \"b\" 'c'".into()],
-            ..Default::default()
-        };
+        let st = SearchTerms::new(
+            [Filter::parse(FilterKind::Text, false, "a \"b\" 'c'", false).unwrap()],
+            vec![],
+            vec![],
+        );
         let _ = st.to_query_string();
     }
 
     #[test]
     fn unparsed_keeps_discarded_tokens_verbatim() {
         let st = SearchTerms::from_query_string("a # lk: %status=");
-        assert_eq!(st.terms, vec!["a"]);
-        assert_eq!(st.unparsed, vec!["#", "lk:", "%status="]);
-        assert!(st.labels.is_empty() && st.links.is_empty() && st.properties.is_empty());
+        assert_eq!(texts(&st, FilterKind::Text, false), vec!["a"]);
+        assert_eq!(st.unparsed(), vec!["#", "lk:", "%status="]);
+        assert!(
+            labels(&st, false).is_empty()
+                && texts(&st, FilterKind::LinksTo, false).is_empty()
+                && props(&st, false).is_empty()
+        );
 
         // An unknown sort key and a malformed operator.
         let st = SearchTerms::from_query_string("^bogus %k<>x");
-        assert_eq!(st.unparsed, vec!["^bogus", "%k<>x"]);
-        assert!(st.order_by.is_empty() && st.properties.is_empty());
+        assert_eq!(st.unparsed(), vec!["^bogus", "%k<>x"]);
+        assert!(st.order_by().is_empty() && props(&st, false).is_empty());
 
         // Empty quotes.
         let st = SearchTerms::from_query_string("\"\" b");
-        assert_eq!(st.terms, vec!["b"]);
-        assert_eq!(st.unparsed, vec!["\"\""]);
+        assert_eq!(texts(&st, FilterKind::Text, false), vec!["b"]);
+        assert_eq!(st.unparsed(), vec!["\"\""]);
     }
 
     #[test]
     fn unterminated_quote_runs_to_the_end_and_is_kept() {
         let st = SearchTerms::from_query_string("a #t \"open quote #x");
-        assert_eq!(st.terms, vec!["a"]);
-        assert_eq!(st.labels, vec![LabelFilter::exact("t")]);
-        assert_eq!(st.unparsed, vec!["\"open quote #x"]);
+        assert_eq!(texts(&st, FilterKind::Text, false), vec!["a"]);
+        assert_eq!(labels(&st, false), vec![LabelFilter::exact("t")]);
+        assert_eq!(st.unparsed(), vec!["\"open quote #x"]);
         assert_eq!(st.to_query_string(), "a #t \"open quote #x");
         assert_round_trips("a #t \"open quote #x");
     }
@@ -2197,16 +2289,16 @@ mod tests {
     #[test]
     fn clean_queries_have_no_unparsed_tokens() {
         let st = SearchTerms::from_query_string("a #b <c %d=e ^title -x");
-        assert!(st.unparsed.is_empty());
+        assert!(st.unparsed().is_empty());
     }
 
     #[test]
     fn unparsed_does_not_change_what_the_query_matches() {
         // Everything else is identical with or without the dead tokens.
         let clean = SearchTerms::from_query_string("a #b");
-        let mut with_junk = SearchTerms::from_query_string("a # #b lk:");
-        with_junk.unparsed.clear();
-        assert_eq!(clean, with_junk);
+        let with_junk = SearchTerms::from_query_string("a # #b lk:");
+        assert_eq!(clean.filters(), with_junk.filters());
+        assert_eq!(clean.order_by(), with_junk.order_by());
     }
 
     #[test]
@@ -2354,7 +2446,7 @@ mod tests {
         use super::{with_order_directive, OrderField};
         let q = with_order_directive("foo \"bar", OrderField::Title, true);
         assert_eq!(q, "foo or:title \"bar");
-        assert_eq!(SearchTerms::from_query_string(&q).order_by.len(), 1);
+        assert_eq!(SearchTerms::from_query_string(&q).order_by().len(), 1);
     }
 
     #[test]

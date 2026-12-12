@@ -122,6 +122,19 @@ async fn open_accepts_a_canonicalized_db_path() {
 }
 
 #[test]
+fn a_directory_filter_ignores_case() {
+    // The index stores `basePath` in lowercase, and `=` compares case.
+    assert_eq!(
+        build_search_sql_query("/Work/"),
+        build_search_sql_query("/work/")
+    );
+    assert_eq!(
+        build_search_sql_query("-/Work/Sub/"),
+        build_search_sql_query("-/work/sub/")
+    );
+}
+
+#[test]
 fn test_search_terms_query_empty() {
     let (sql, params) = build_search_sql_query("");
     assert_eq!(sql, "");
