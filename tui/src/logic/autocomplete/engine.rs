@@ -15,6 +15,7 @@ use super::trigger::{TriggerKind, ZoneOracle, detect_trigger_with_oracle};
 use crate::logic::editor::claim::has_trigger_before_cursor;
 #[cfg(test)]
 use crate::logic::editor::snapshot::EditorSnapshot;
+use crate::logic::query::VAR_NOTE;
 use crate::util::single_slot_task::SingleSlotTask;
 
 /// Whether the open-note option is offered for what is typed after a note
@@ -596,11 +597,14 @@ impl AutocompleteEngine {
             }
             TriggerKind::Hashtag | TriggerKind::LinkFilter
                 if self.mode == AutocompleteMode::SearchQuery
-                    && state.quote.is_some_and(|q| !suggestion.display.contains(q)) =>
+                    && state.quote.is_some_and(|q| !suggestion.display.contains(q))
+                    && suggestion.display != VAR_NOTE =>
             {
                 // Inside a quote the user opened: the raw name goes in. An
                 // open quote is closed. The cursor lands after the closing
-                // quote when the cursor is at the value end.
+                // quote when the cursor is at the value end. `{note}` is not
+                // a raw name: it resolves to a quoted name, so it takes the
+                // branch below, which drops the user's quotes.
                 let quote = state.quote.expect("guarded");
                 let mut new_text = suggestion.display.clone();
                 let mut new_cursor_byte = range.start + new_text.len();
@@ -1546,6 +1550,29 @@ mod tests {
             kimun_core::SearchTerms::from_query_string(&buffer).labels,
             vec![kimun_core::LabelFilter::exact("it's")]
         );
+    }
+
+    #[tokio::test]
+    async fn the_open_note_inside_a_quote_resolves_to_a_link_filter() {
+        // `{note}` resolves to a quoted name, so it cannot sit inside the
+        // user's quote: `<"{note}"` resolved to `<""meeting notes""`, a
+        // full-text search. The user's quotes go.
+        let note = kimun_core::nfs::VaultPath::note_path_from("work/meeting notes.md");
+        let ctx = crate::logic::query::QueryContext::with_note(Some(note));
+        for (text, cursor) in [("<\"", 2), ("<\"no", 4), ("<\"no\"", 4), ("-<'", 3)] {
+            let (buffer, cursor) =
+                accept_named_in_query_box(&[], &[], text, cursor, "{note}").await;
+            assert_eq!(cursor, buffer.len(), "{text}");
+            let resolved = crate::logic::query::resolve_query(&buffer, &ctx);
+            let st = kimun_core::SearchTerms::from_query_string(&resolved);
+            let links = if text.starts_with('-') {
+                st.excluded_links
+            } else {
+                st.links
+            };
+            assert_eq!(links, vec!["meeting notes"], "{text} gave {buffer}");
+            assert!(st.terms.is_empty(), "{text} gave {buffer}");
+        }
     }
 
     #[tokio::test]
