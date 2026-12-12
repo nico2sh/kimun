@@ -7,6 +7,7 @@ pub mod apply;
 pub mod command;
 pub mod engine;
 pub mod host;
+pub mod query_trigger;
 pub mod source;
 pub mod state;
 pub mod trigger;
@@ -18,8 +19,7 @@ pub use engine::{
     RedrawCallback, offers_open_note,
 };
 pub use host::AutocompleteHost;
+pub use query_trigger::detect_query_trigger;
 pub use source::{SuggestionItem, SuggestionSource, VaultSuggestions};
 pub use state::{AutocompleteState, DEFAULT_MAX_VISIBLE_ROWS, Suggestion};
-pub use trigger::{
-    TriggerContext, TriggerKind, TriggerOptions, detect_trigger, detect_trigger_with,
-};
+pub use trigger::{TriggerContext, TriggerKind, detect_trigger};

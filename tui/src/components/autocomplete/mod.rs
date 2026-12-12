@@ -8,7 +8,7 @@ pub mod popup;
 pub use crate::logic::autocomplete::{
     AcceptAction, AutocompleteHost, AutocompleteMode, AutocompleteState, DEFAULT_MAX_VISIBLE_ROWS,
     HandleKeyOutcome, PopupAction, PopupOutcome, RedrawCallback, Suggestion, TriggerContext,
-    TriggerKind, TriggerOptions, detect_trigger, detect_trigger_with,
+    TriggerKind, detect_query_trigger, detect_trigger,
 };
 pub use controller::AutocompleteController;
 pub use popup::render;

@@ -357,10 +357,10 @@ pub fn order_of_query(query: &str) -> (SortField, SortOrder) {
 /// True when the index returns `query`'s results by relevance: the query
 /// has no order directive, and it has free-text or `@` terms, which the
 /// index ranks with BM25 (ADR 0070). A list showing such results is in its
-/// natural order, not in any order the sort dialog offers.
+/// natural order, not in any order the sort dialog offers. Core decides it:
+/// see [`SearchTerms::is_ranked`].
 pub fn ranks_by_relevance(query: &str) -> bool {
-    let terms = SearchTerms::from_query_string(query);
-    terms.order_by.is_empty() && (!terms.terms.is_empty() || !terms.breadcrumb.is_empty())
+    SearchTerms::from_query_string(query).is_ranked()
 }
 
 /// The word a sort chip shows for a list in relevance order.
@@ -386,7 +386,7 @@ pub fn directive_of_query(query: &str) -> Option<(SortField, SortOrder)> {
 
 /// [`directive_of_query`] for a query already parsed.
 pub fn directive_of_terms(terms: &SearchTerms) -> Option<(SortField, SortOrder)> {
-    let (field, asc) = match terms.order_by.first()? {
+    let (field, asc) = match terms.order_by().first()? {
         OrderBy::Title { asc } => (SortField::Title, *asc),
         OrderBy::FileName { asc } => (SortField::Name, *asc),
         OrderBy::Property { key, asc } => (SortField::Property(key.clone()), *asc),

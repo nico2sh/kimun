@@ -1516,9 +1516,9 @@ impl EditorScreen {
             // Drawer panels can't emit these under an overlay, but guard
             // anyway: never mutate panels while an overlay owns input.
             AppMessage::RunTagQuery(label) if !self.overlays.is_open() => {
-                // Frontmatter labels may hold spaces: quote them as one term.
-                let term = kimun_core::quote_query_term(&label);
-                self.open_find_with_query(format!("#{term}"), None, tx);
+                // Frontmatter labels may hold spaces or a `*`: the query
+                // finds only this label.
+                self.open_find_with_query(kimun_core::label_query_term(&label), None, tx);
             }
             AppMessage::JumpToHeading(target) if !self.overlays.is_open() => {
                 // The row may predate edits that moved, renamed or added

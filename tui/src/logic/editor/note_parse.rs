@@ -39,6 +39,11 @@ pub struct FrontmatterRows {
 }
 
 impl FrontmatterRows {
+    /// The first row after `block`, where the body starts: 0 without one.
+    pub fn body_row(block: Option<&FrontmatterRows>) -> usize {
+        block.map_or(0, |block| block.lines.end)
+    }
+
     /// The block of `text`, or `None` when it has none. Reads rows only up to
     /// the first row that repeats the opening fence, so an edit in a long note
     /// costs the size of its frontmatter and no more. The fence rule itself
@@ -299,10 +304,22 @@ impl NoteParse {
             };
         }
         let reported = self.reported_damage.take();
-        let incremental = if self.state.is_placeholder() {
+        // The front matter block follows the text, not the parse. When its
+        // rows change (a fence typed or broken), rows far from the edit flip
+        // between box and plain text, and between frontmatter and body for
+        // the Labels: the window parse cannot see them, so the whole note is
+        // parsed again.
+        let located = FrontmatterRows::locate(text);
+        let block_moved =
+            located.as_ref().map(|b| &b.lines) != self.frontmatter.as_ref().map(|b| &b.lines);
+        let body_row = FrontmatterRows::body_row(located.as_ref());
+        // A window parse never takes a change of row count (see
+        // `try_incremental_parse`), so a block that moved under an edit of
+        // the same row count had a fence typed or broken.
+        let incremental = if self.state.is_placeholder() || block_moved {
             None
         } else {
-            self.try_incremental_parse(text, cursor_row, reported.clone())
+            self.try_incremental_parse(text, cursor_row, reported.clone(), body_row)
         };
         // Consumed here, not inside `try_incremental_parse`: the flag must
         // clear even on the placeholder path above, or a bulk edit
@@ -332,7 +349,7 @@ impl NoteParse {
                         spawned: false,
                     };
                 } else {
-                    self.state = ParseState::Real(ParsedBuffer::parse(text));
+                    self.state = ParseState::Real(ParsedBuffer::parse_with_body(text, body_row));
                 }
                 self.last_was_incremental = false;
                 self.last_splice_path = None;
@@ -376,12 +393,6 @@ impl NoteParse {
         if parsed.is_none() {
             self.fence_ranges = fence_ranges_from_kinds(&self.state.buf().kinds);
         }
-        // The front matter block follows the text, not the parse. When its
-        // rows change (a fence typed or broken), rows far from the edit flip
-        // between box and plain text, so the whole parse counts as changed.
-        let located = FrontmatterRows::locate(text);
-        let block_moved =
-            located.as_ref().map(|b| &b.lines) != self.frontmatter.as_ref().map(|b| &b.lines);
         self.frontmatter = located;
         self.rebuild_footnotes(text, generation);
         // Only a report that fits the new text names the edit.
@@ -620,6 +631,7 @@ impl NoteParse {
         text: &Text,
         cursor_row: usize,
         reported: Option<Range<usize>>,
+        body_row: usize,
     ) -> Option<(Range<usize>, ParsedBuffer, SplicePath)> {
         use crate::logic::editor::parse_incremental::{
             LineConstructKind, WidenResult, compute_damage_range, expand_to_reset_boundary,
@@ -891,7 +903,7 @@ impl NoteParse {
             }
         };
         let known = Arc::clone(&self.state.buf().definition_labels);
-        let slice = ParsedBuffer::parse_range_resolving(text, widened.clone(), &known);
+        let slice = ParsedBuffer::parse_range_resolving(text, widened.clone(), &known, body_row);
 
         // A definition reaches every reference of the note, wherever it is.
         // The window must define the same labels on the same rows as the
@@ -933,8 +945,12 @@ impl NoteParse {
                 .unwrap_or_else(|| text.line_count())
                 .min(text.line_count());
             if next_boundary > widened.end {
-                let probe =
-                    ParsedBuffer::parse_range_resolving(text, widened.start..next_boundary, &known);
+                let probe = ParsedBuffer::parse_range_resolving(
+                    text,
+                    widened.start..next_boundary,
+                    &known,
+                    body_row,
+                );
                 let parent = self.state.buf();
                 for row in widened.end..next_boundary {
                     let idx = row - widened.start;

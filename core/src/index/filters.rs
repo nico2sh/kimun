@@ -11,6 +11,7 @@ use std::collections::HashMap;
 
 use sqlx::sqlite::SqlitePool;
 
+use super::search_filter::{Filter, FilterKind, MatchMode};
 use super::search_terms::{PropertyFilter, PropertyOp, PropertyTest, SearchTerms};
 use super::{add_membership_query, like_pattern};
 use crate::error::DBError;
@@ -84,9 +85,11 @@ impl LinkTarget {
 }
 
 /// Normalize a link-filter target: trim/lowercase, note and strip a leading
-/// separator, detect path-qualified / wildcard, and apply the note
-/// extension. Returns `None` for an empty target.
-fn normalize_link_target(target: &str) -> Option<LinkTarget> {
+/// separator, detect path-qualified, and apply the note extension. Whether
+/// `*` is a wildcard comes from the filter's match mode. Returns `None` for
+/// an empty target.
+fn normalize_link_target(filter: &Filter) -> Option<LinkTarget> {
+    let target = filter.text()?;
     let lowered = target.trim().to_lowercase();
     let is_absolute = lowered.starts_with(PATH_SEPARATOR);
     let stripped = lowered.strip_prefix(PATH_SEPARATOR).unwrap_or(&lowered);
@@ -94,7 +97,7 @@ fn normalize_link_target(target: &str) -> Option<LinkTarget> {
         return None;
     }
     let is_path_qualified = stripped.contains(PATH_SEPARATOR);
-    let has_wildcard = stripped.contains('*');
+    let has_wildcard = filter.mode() == Some(MatchMode::Wildcard);
     let name = with_note_extension(stripped);
     Some(LinkTarget {
         name,
@@ -126,7 +129,7 @@ fn normalize_link_target(target: &str) -> Option<LinkTarget> {
 /// destinations are lowercased and carry the note extension; name rows are
 /// relative suffixes, path rows canonical (vault-absolute) paths. Returns
 /// `None` for an empty target.
-fn link_subquery(target: &str, var_num: &mut usize, params: &mut Vec<String>) -> Option<String> {
+fn link_subquery(target: &Filter, var_num: &mut usize, params: &mut Vec<String>) -> Option<String> {
     let target = normalize_link_target(target)?;
     let sep = PATH_SEPARATOR;
     let n = *var_num;
@@ -187,12 +190,12 @@ pub(super) fn add_links_query(
     queries: &mut Vec<String>,
 ) {
     add_membership_query(
-        &s.links,
-        &s.excluded_links,
+        &s.of_kind(FilterKind::LinksTo, false).collect::<Vec<_>>(),
+        &s.of_kind(FilterKind::LinksTo, true).collect::<Vec<_>>(),
         var_num,
         params,
         queries,
-        |t: &String, v: &mut usize, p: &mut Vec<String>| link_subquery(t, v, p),
+        |t: &&Filter, v: &mut usize, p: &mut Vec<String>| link_subquery(t, v, p),
     );
 }
 
@@ -210,7 +213,7 @@ pub(super) fn add_links_query(
 /// candidate), pre-filtered on `n2.noteName = l.dest_name` so the join is
 /// index-served. Returns `None` for an empty target.
 fn forward_link_subquery(
-    target: &str,
+    target: &Filter,
     var_num: &mut usize,
     params: &mut Vec<String>,
 ) -> Option<String> {
@@ -256,7 +259,7 @@ fn forward_link_subquery(
 }
 
 /// Forward-links filter (`>` / `fwd:`). Mirrors [`add_links_query`] but over
-/// `forward_links`/`excluded_forward_links` with [`forward_link_subquery`], so
+/// the [`FilterKind::LinkedFrom`] filters with [`forward_link_subquery`], so
 /// forward-link branches INTERSECT/compose like every other membership filter.
 pub(super) fn add_forward_links_query(
     s: &SearchTerms,
@@ -265,12 +268,12 @@ pub(super) fn add_forward_links_query(
     queries: &mut Vec<String>,
 ) {
     add_membership_query(
-        &s.forward_links,
-        &s.excluded_forward_links,
+        &s.of_kind(FilterKind::LinkedFrom, false).collect::<Vec<_>>(),
+        &s.of_kind(FilterKind::LinkedFrom, true).collect::<Vec<_>>(),
         var_num,
         params,
         queries,
-        |t: &String, v: &mut usize, p: &mut Vec<String>| forward_link_subquery(t, v, p),
+        |t: &&Filter, v: &mut usize, p: &mut Vec<String>| forward_link_subquery(t, v, p),
     );
 }
 
@@ -281,13 +284,20 @@ pub(super) fn add_properties_query(
     queries: &mut Vec<String>,
 ) {
     add_membership_query(
-        &s.properties,
-        &s.excluded_properties,
+        &properties(s, false),
+        &properties(s, true),
         var_num,
         params,
         queries,
         |f, var_num, params| Some(property_subquery(f, var_num, params)),
     );
+}
+
+/// The property filters of `s` that are negated or not.
+fn properties(s: &SearchTerms, negated: bool) -> Vec<&PropertyFilter> {
+    s.of_kind(FilterKind::Property, negated)
+        .filter_map(Filter::as_property)
+        .collect()
 }
 
 /// `SELECT path FROM …` for one `prop:` filter: a has-property test against

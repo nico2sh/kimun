@@ -11,6 +11,8 @@ pub mod runs;
 mod stamps;
 pub mod style;
 pub(crate) mod table;
+#[cfg(test)]
+mod tag_placement_parity;
 pub(crate) use block_opener::opener_shape;
 pub use parsed_buffer::ParsedBuffer;
 pub(crate) use stamps::StampChange;
@@ -888,6 +890,94 @@ mod tests {
     fn a_definition_whose_text_is_a_marker_keeps_the_space() {
         let line = "[^x]: [^y]";
         assert_eq!(shown(line, &ParsedLine::parse(line)), "x y");
+    }
+
+    /// The Label texts of `parsed` over `text`, in order.
+    fn label_texts(parsed: &ParsedBuffer, text: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for (line, parsed_line) in text.split('\n').zip(&parsed.lines) {
+            for el in parsed_line
+                .elements
+                .iter()
+                .filter(|e| e.kind == ElementKind::Label)
+            {
+                out.push(
+                    line.chars()
+                        .skip(el.start_char)
+                        .take(el.end_char - el.start_char)
+                        .collect(),
+                );
+            }
+        }
+        out
+    }
+
+    fn full_parse(text: &str) -> ParsedBuffer {
+        ParsedBuffer::parse(&crate::ropetext::Text::from(text))
+    }
+
+    #[test]
+    fn no_label_in_frontmatter_rows() {
+        let text = "---\ntitle: #fm\n---\n#body";
+        assert_eq!(label_texts(&full_parse(text), text), ["#body"]);
+    }
+
+    #[test]
+    fn no_label_in_an_html_block_or_link_text_with_spaces() {
+        for text in ["<div>\n#x\n</div>", "[#x](my note.md)"] {
+            assert!(label_texts(&full_parse(text), text).is_empty(), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn a_window_parse_gives_the_labels_of_a_full_parse() {
+        let text = "---\ntags: #fm\n---\n#a intro\n\n<div>\n#hidden\n</div>\n\n[x](my note.md) #b\n\n`#c` #d [[#w]]\n\n[^1]: #e\n";
+        let rope = crate::ropetext::Text::from(text);
+        let full = ParsedBuffer::parse(&rope);
+        let rows = rope.line_count();
+        use crate::logic::editor::note_parse::FrontmatterRows;
+        let body_row = FrontmatterRows::body_row(FrontmatterRows::locate(&rope).as_ref());
+        assert_eq!(body_row, 3);
+        let known = full.definition_labels.as_ref().clone();
+        for &start in &full.reset_boundaries {
+            // Each later boundary, and the last row of the note.
+            let ends = full.reset_boundaries.iter().copied().chain([rows]);
+            for end in ends.filter(|&b| b > start) {
+                let window = ParsedBuffer::parse_range_resolving(
+                    &rope,
+                    start..end.min(rows),
+                    &known,
+                    body_row,
+                );
+                for (i, line) in window.lines.iter().enumerate() {
+                    let labels = |l: &ParsedLine| -> Vec<(usize, usize)> {
+                        l.elements
+                            .iter()
+                            .filter(|e| e.kind == ElementKind::Label)
+                            .map(|e| (e.start_char, e.end_char))
+                            .collect()
+                    };
+                    assert_eq!(
+                        labels(line),
+                        labels(&full.lines[start + i]),
+                        "window {start}..{end}, row {}",
+                        start + i
+                    );
+                }
+            }
+        }
+    }
+
+    /// A known limit, in the Consequences of adr/0082. The editor parses the
+    /// frontmatter rows with the body, so a `<div>` there opens an HTML
+    /// block. Pulldown ends that block at the first blank row. Here no blank
+    /// row comes, so the block runs on into the body, and the editor shows
+    /// no Label for `#x`. The index reads `x` as a tag.
+    #[test]
+    fn frontmatter_html_block_runs_into_the_body_in_the_editor() {
+        let text = "---\n<div>\n---\n#x\n";
+        assert!(label_texts(&full_parse(text), text).is_empty());
+        assert_eq!(kimun_core::note::extract_labels(text), ["x"]);
     }
 
     #[test]
