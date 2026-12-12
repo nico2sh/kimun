@@ -226,7 +226,7 @@ _Avoid_: term (only a bare full-text token), word, chunk.
 
 **Query variable**:
 A `{name}` placeholder inside a query that the TUI resolves to a runtime value before handing a plain query string to core. Core's query language has no notion of these — substitution happens entirely in the presentation layer. The first variable is `{note}`, the **clean name** of the note currently open in the editor; a bare `<` typed in the query panel is sugar that expands to `<{note}`. Backlinks of the current note are therefore just the query `<{note}`.
-_Avoid_: macro, token (too generic), current-note placeholder (only describes one variable)
+_Avoid_: macro, current-note placeholder (only describes one variable)
 
 **Query context**:
 The runtime values a query template resolves a **query variable** against, as `QueryContext` — today just the open note, but the single place future variables (`{date}`, `{selection}`, …) extend. `resolve_query`/`query_is_unresolvable` take a `&QueryContext`, and a **resolving row source** reads a fresh one per load, so adding a variable touches this struct and the resolver only — never the row sources or call sites.
@@ -768,7 +768,8 @@ _Avoid_: span helpers / zone helpers (each names a part), parser utilities
 
 **Label**:
 A tag a note carries: an inline `#name` in the body, or an item of the frontmatter `tags` property. An inline `#name` holds letters, numbers and marks of any script, `_`, and single separators between them: `-`, `/`, or a zero-width joiner or non-joiner, which Persian and some Indic scripts write inside a word. A name of digits only is still a label. A frontmatter item can hold any text, for example `big project`. Labels are flat: `sub/tag` is one label, not a child of `sub`, and a search for `#sub` never finds it. A wildcard search (`#sub/*`) gives the hierarchy on request.
-_Avoid_: hashtag (only the inline form), nested tag, tag hierarchy, parent tag.
+"Tag" is the accepted word for the inline `#name` form and for the name rule. Existing code names keep "hashtag" (`is_hashtag_label`, `TriggerKind::Hashtag`).
+_Avoid_: hashtag in new text (code names excepted), nested tag, tag hierarchy, parent tag.
 
 **Tag placement**:
 The core rule that decides where a `#name` in note text counts as a tag: in prose, and not in code, an HTML block or the inside of an HTML tag, a link, a wikilink, a link reference definition, a footnote marker or frontmatter, and not after a backslash. The index walk, the editor highlight, the autocomplete and the image embed finder use it. It is separate from the tag-name rule, which decides what a name holds (ADR 0081).

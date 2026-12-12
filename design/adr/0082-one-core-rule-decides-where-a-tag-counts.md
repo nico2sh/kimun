@@ -72,3 +72,10 @@ The plan adds two decisions of its own:
   - If two footnote definitions have the same label, pulldown keeps only the first. The tags of the second body are lost: `[^1]: #a` and then `[^1]: #b` give only `a`.
   - A footnote body with more than one paragraph loses the later paragraphs. The walk reads `[^1]: #a`, a blank line and `    #b` as a definition and then indented code, so `b` is lost. GFM reads both paragraphs as footnote text.
 - ADR 0081 stays as it is. The tag-name rule and the tag placement rule are separate.
+
+## Amendment, 2026-12-12: review notes
+
+A holistic code review of the tag work added two notes.
+
+- Consequence: a typed or deleted fence can move the frontmatter block. Then the editor parses the whole note again, because rows can switch between frontmatter and body.
+- Known limit and visible change: a tag can have `_` at the start or end of the name, or next to a separator (`#_private`, `#todo_`, `#2024_`, `#a/_b`). That name passes the name rule of ADR 0081. But pulldown splits the text at that `_`, so the index never read the tag. Since this ADR, the editor does not highlight it either. `is_hashtag_label("_private")` is still true, and the note trigger still opens for `#_priv`. The owner skipped the code fix.

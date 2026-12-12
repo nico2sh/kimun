@@ -72,3 +72,9 @@ The plan adds choices of its own:
   - The `{note}` check reads a quoted phrase as one token.
 - The typed filter list (candidate 3) and one syntax table (candidate 6) can build on the lexer later.
 - The note trigger and the query trigger are separate. A rule for one of them does not leak into the other.
+
+## Amendment, 2026-12-12: review notes
+
+A holistic code review found one visible change that the Consequences list missed. In the query box, the label popup stays open after any character except a space, as in `#foo.` or `#a--`. Before, a character outside the tag-name rule closed it. Suggestions still insert exact labels.
+
+The Consequences list also names a change that did not happen. It says that the query panel and the note browser no longer defer `#` and no longer use Markdown zones. Those hosts already had both turned off at `a6f5bbaa`, so their behavior did not change.
