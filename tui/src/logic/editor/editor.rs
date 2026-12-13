@@ -648,9 +648,10 @@ impl Editor {
     }
 
     /// Flip the task box on buffer `row` (ADR 0087) between `[ ]` and `[x]`
-    /// as one **undo group**. The caret stays where it was and a selection
-    /// is dropped. Reads the box from the last layout, so a row in code or
-    /// front matter does not flip. Reports whether the text changed.
+    /// as one **undo group**. The caret stays where it was. A selection is
+    /// dropped, and vim leaves Visual. Reads the box from the last layout,
+    /// so a row in code or front matter does not flip. Reports whether the
+    /// text changed.
     pub fn toggle_task_box(&mut self, row: usize) -> bool {
         let Some(span) = self.session.display.task_box(row) else {
             return false;
@@ -664,6 +665,8 @@ impl Editor {
             _ => return false,
         };
         self.interrupt_typing();
+        // Before the edit, so `gv` marks keep the selection that ends here.
+        self.buf.conclude_visual();
         let caret = self.buf.ta.cursor();
         self.buf.ta.edit(|ta| {
             ta.cancel_selection();
@@ -672,6 +675,9 @@ impl Editor {
             ta.insert_str(flipped);
             ta.move_cursor(CursorMove::Jump(caret.0, caret.1));
         });
+        // The selection is gone, so a modal engine returns to Normal, as on
+        // a plain click.
+        self.buf.sync_mouse_selection(false);
         self.after_edit()
     }
 
@@ -3852,6 +3858,23 @@ mod tests {
         editor.open_note(note("gamma"), "ne".to_string());
         press(&mut editor, "u");
         assert_eq!(editor.get_text(), "one");
+    }
+
+    /// A flip during a Visual selection ends Visual, as a plain click does:
+    /// the selection is gone, so the engine must not keep a mode without one.
+    #[test]
+    fn a_task_box_flip_in_visual_returns_to_normal() {
+        let mut editor = make_vim_editor();
+        editor.set_text("- [ ] task\nnext\n".to_string());
+        editor.prepare_frame(40, 10);
+        press(&mut editor, "jve");
+        assert_eq!(vim_mode(&editor), EditorMode::Visual);
+        assert!(editor.toggle_task_box(0));
+        assert_eq!(editor.get_text(), "- [x] task\nnext\n");
+        assert_eq!(vim_mode(&editor), EditorMode::Normal);
+        assert_eq!(editor.buffer().selection_range(), None);
+        press(&mut editor, "u");
+        assert_eq!(editor.get_text(), "- [ ] task\nnext\n", "one undo");
     }
 
     /// Emphasis over a charwise selection keeps the inner text selected in
