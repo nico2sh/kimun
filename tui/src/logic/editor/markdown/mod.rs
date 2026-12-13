@@ -17,12 +17,14 @@ pub mod style;
 pub(crate) mod table;
 #[cfg(test)]
 mod tag_placement_parity;
+mod task_box;
 pub(crate) use block_opener::opener_shape;
 pub use parsed_buffer::ParsedBuffer;
 pub(crate) use stamps::StampChange;
 #[cfg(test)]
 pub(crate) use stamps::{FootnoteNumber, StampedLine};
 pub use stamps::{RowFacts, ViewStamps};
+pub(crate) use task_box::task_marker_cols;
 
 /// Parser options of the editor parse: strikethrough and GFM tables.
 pub(crate) const PARSER_OPTIONS: Options =

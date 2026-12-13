@@ -3,7 +3,7 @@
 //! content start; a task row ends in an item and has `[ ]`, `[x]` or `[X]`
 //! at the content start.
 
-use crate::logic::editor::editor::task_marker_cols;
+use crate::logic::editor::markdown::task_marker_cols;
 
 /// (line, standalone, containers as ('q' | 'i', byte), content start).
 type Case = (&'static str, bool, &'static [(char, usize)], usize);

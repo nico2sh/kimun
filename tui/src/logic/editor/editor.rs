@@ -25,7 +25,7 @@ use crate::logic::editor::{markdown_edits, plain_keys, typing_run};
 use crate::logic::input::{Button, Key, KeyInput, Mods, PointerInput, PointerKind};
 use crate::logic::message::{AppMessage, AppTx};
 use crate::logic::text_action::TextAction;
-use kimun_core::note::scan::{Container, Footnotes, container_prefix};
+use kimun_core::note::scan::Footnotes;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
@@ -641,11 +641,8 @@ impl Editor {
     pub fn task_marker_at_screen(&self, row: u16, col: u16) -> Option<(usize, String)> {
         let display = &self.session.display;
         let (lrow, lcol) = display.text_at_screen(row as usize, col as usize)?;
-        if display.is_in_code_block(lrow) {
-            return None;
-        }
+        let span = display.task_box(lrow)?;
         let line = self.buf.ta.row(lrow)?.into_owned();
-        let span = task_marker_cols(&line)?;
         span.contains(&lcol).then_some((lrow, line))
     }
 
@@ -1991,59 +1988,8 @@ impl Editor {
     }
 }
 
-/// The char columns of the `[ ]`, `[x]` or `[X]` of a task line: the line's
-/// last container is a list item with a gap, and the box starts at the
-/// content start of the core container prefix rule (ADR 0086). `None` for a
-/// line that is not a task line.
-pub(crate) fn task_marker_cols(line: &str) -> Option<std::ops::Range<usize>> {
-    let prefix = container_prefix(line);
-    // A bare marker has an empty gap and no box.
-    let Some(Container::Item(marker)) = prefix.containers().last() else {
-        return None;
-    };
-    if marker.gap.is_empty() {
-        return None;
-    }
-    let start = prefix.content_start();
-    let boxed = line.get(start..)?;
-    let mut chars = boxed.chars();
-    let open = chars.next()? == '[';
-    let mark = chars.next()?;
-    let close = chars.next()? == ']';
-    let ends = chars.next().is_none_or(|c| c.is_whitespace());
-    if !(open && matches!(mark, ' ' | 'x' | 'X') && close && ends) {
-        return None;
-    }
-    let col = line[..start].chars().count();
-    Some(col..col + 3)
-}
-
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn task_marker_cols_finds_the_box_of_a_task_line() {
-        assert_eq!(task_marker_cols("- [ ] one"), Some(2..5));
-        assert_eq!(task_marker_cols("  * [x] two"), Some(4..7));
-        assert_eq!(task_marker_cols("12. [X] three"), Some(4..7));
-        assert_eq!(task_marker_cols("> - [ ] quoted"), Some(4..7));
-        assert_eq!(task_marker_cols("- [ ]"), Some(2..5));
-    }
-
-    #[test]
-    fn task_marker_cols_accepts_a_tab_or_wide_gap() {
-        assert_eq!(task_marker_cols("-\t[ ] x"), Some(2..5));
-        assert_eq!(task_marker_cols("1)  [x] x"), Some(4..7));
-    }
-
-    #[test]
-    fn task_marker_cols_ignores_other_lines() {
-        assert_eq!(task_marker_cols("- one [ ] two"), None);
-        assert_eq!(task_marker_cols("- [] one"), None);
-        assert_eq!(task_marker_cols("- [ ]one"), None);
-        assert_eq!(task_marker_cols("[ ] one"), None);
-        assert_eq!(task_marker_cols("plain"), None);
-    }
-
     use super::*;
     use crate::logic::clipboard::FakeClipboard;
     use crate::logic::editor::rope_buffer::CursorMove;

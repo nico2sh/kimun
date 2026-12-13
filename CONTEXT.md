@@ -167,6 +167,9 @@ _Avoid_: horizontal scroll of the editor (the editor itself still wraps), pan.
 A styled range of logical columns on one row, painted over the rendered line — a **current match**, a selection, a **replace preview** substitution, a search **needle**, a task checkbox. One shape for every such highlight, in logical coordinates, so producers never reason about rendered columns and the mapping happens once. The **overlay kind** declares the paint order, which was previously implicit in statement order across two files. Distinct from the **code box** and the **blockquote bar**, which decorate a whole row rather than a span of one.
 _Avoid_: highlight (names the effect, not the thing), span (collides with the renderer's styled spans), decoration.
 
+**Task box**:
+The `[ ]`, `[x]` or `[X]` right after a list item's marker. The editor styles it, strikes the text after `[x]`, and flips it on a click. One editor rule finds it for the style and the click, and core flips it (ADR 0087).
+
 **Code box**:
 The background rectangle the editor paints behind a code block (fenced or indented). Sized to the block's widest line and capped at the editor width — a box hugging the code, not a full-width band.
 
