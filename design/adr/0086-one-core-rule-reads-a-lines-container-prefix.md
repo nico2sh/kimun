@@ -61,3 +61,7 @@ Two walks in `core/src/note/walk.rs` (`rebuild_code_span` and `source_text`) als
 - The guard post-pass counts only the quotes before the first list item, as it does now. Its results do not change. The soak test covers it.
 - `heading_display_text` gives the same results, because the rule accepts any indent.
 - The guard post-pass runs on each plain or blank row of each parse. The plan has a performance gate for the editor parse.
+
+## Amendment, 2026-12-13: mixed nesting on one row
+
+Known limit: off the caret row, a row draws one quote gutter and one list marker. So `> - > - > - a` draws as three bars, one bullet and `a`. All quote markers become bars on the left, the first list marker draws as the bullet, and the inner markers stay hidden. `- > - a` also draws its bar left of the bullet, though the quote sits inside the item. The caret row shows the source. A drawing with bars between the bullets needs a change to the row gutter that both editors use, and the case is rare. Test: `a_row_with_mixed_nesting_draws_one_gutter_and_one_bullet`.

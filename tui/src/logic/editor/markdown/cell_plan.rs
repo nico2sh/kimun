@@ -1305,6 +1305,23 @@ mod tests {
     }
 
     #[test]
+    fn a_row_with_mixed_nesting_draws_one_gutter_and_one_bullet() {
+        // A known limit (ADR 0086, amendment of 2026-12-13): off the caret
+        // row, every quote draws as a bar of the gutter, the first list
+        // marker draws as the bullet, and the inner markers stay hidden.
+        for (line, depth, want) in [
+            ("> - > - > -", 3, "\u{2022} "),
+            ("> - > - > - a", 3, "\u{2022} a"),
+            ("- > - a", 1, "\u{2022} a"),
+        ] {
+            let parsed = ParsedLine::parse(line);
+            let off = RowPlan::new(line, RowFacts::unstamped(&parsed), None, false);
+            assert_eq!(off.gutter_depth(), Some(depth), "{line:?}");
+            assert_eq!(drawn(&off, 0), want, "{line:?}");
+        }
+    }
+
+    #[test]
     fn a_quoted_item_with_extra_spaces_keeps_them_as_indent() {
         // As an unquoted ` - a` keeps its 1-column indent off the caret row.
         let lines = [">  - a"];
