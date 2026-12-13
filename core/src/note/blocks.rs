@@ -101,6 +101,12 @@ pub fn note_blocks(text: &str) -> Vec<NoteBlock> {
             Event::Start(Tag::Item) => {
                 let depth = items.len().min(u8::MAX as usize) as u8;
                 items.push((blocks.len(), false));
+                // The parser can start a nested item inside its indent, or,
+                // for a tab-indented one, at the line break before it. The
+                // block starts at the marker.
+                let from = &body[range.clone()];
+                let indent = from.len() - from.trim_start().len();
+                let range = range.start + indent..range.end;
                 push(&mut blocks, range, BlockKind::ListItem, depth, None);
             }
             Event::End(TagEnd::Item) => {
@@ -283,6 +289,14 @@ mod tests {
         assert_eq!(slice(text, &blocks[0]), "- a");
         assert_eq!(slice(text, &blocks[1]), "- b");
         assert_eq!(slice(text, &blocks[3]), "- d");
+    }
+
+    #[test]
+    fn a_tab_indented_item_starts_at_its_marker() {
+        // The parser starts a tab-indented item at the line break before
+        // it, and a deeper item inside its indent.
+        let text = "- a\n\t- b\n\t\t- c\n\t- d\n    - e\n";
+        assert_eq!(texts(text), ["- a", "- b", "- c", "- d", "- e"]);
     }
 
     #[test]

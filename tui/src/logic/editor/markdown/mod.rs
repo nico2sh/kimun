@@ -689,6 +689,36 @@ mod tests {
     }
 
     #[test]
+    fn buffer_parse_tab_indented_items_keep_their_sigil() {
+        // Pulldown-cmark starts a tab-indented item at the '\n' before
+        // it, which lands on the previous row. Each item row must still
+        // get its own sigil end.
+        let lines = vec![
+            "- parent".to_string(),
+            "\t- first".to_string(),
+            "\t- second".to_string(),
+            "- next".to_string(),
+            "\t- only".to_string(),
+            "\t\t- deep".to_string(),
+            "\t- after".to_string(),
+        ];
+        let parsed = ParsedBuffer::parse_lines(&lines).lines;
+        let ends: Vec<Option<usize>> = parsed.iter().map(ParsedLine::list_sigil_end).collect();
+        assert_eq!(
+            ends,
+            [
+                Some(2),
+                Some(3),
+                Some(3),
+                Some(2),
+                Some(3),
+                Some(4),
+                Some(3)
+            ]
+        );
+    }
+
+    #[test]
     fn buffer_parse_standalone_2space_list_still_works() {
         // Regression: 2-space indent works on its own too.
         let lines = vec!["  - [link](url)".to_string()];

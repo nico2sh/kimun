@@ -806,10 +806,9 @@ mod tests {
                     bullet('-', 0, 2),
                 ],
             ),
-            // The editor's model does not mark a tab-indented child as an
-            // item (the parser starts it on the line above), so neither
-            // does an answer.
-            ("- a\n\t- b", &[bullet('-', 0, 2), None]),
+            // A tab-indented child is an item one level down, as in the
+            // editor.
+            ("- a\n\t- b", &[bullet('-', 0, 2), bullet('-', 1, 3)]),
             // A paragraph after a blank line ends the list.
             (
                 "- a\n\ntext\n\n  - b",

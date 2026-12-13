@@ -502,22 +502,30 @@ impl ParsedBuffer {
                         emit_span(s_r, s_c, er, ec, k, &mut elements, lines);
                     }
                 }
-                Event::Start(Tag::Item)
+                Event::Start(Tag::Item) => {
                     // Pulldown-cmark's Item range does not always start at the
                     // marker character — for nested items it starts at the
                     // indentation-beyond-the-parent boundary, which can be
                     // several chars before the marker. Scan the line from col
                     // 0 to find leading whitespace + marker instead of relying
                     // on `sc`.
-                    if sr < lines.len() && list_sigil_end[sr].is_none() =>
-                {
-                    kinds[sr] = LineConstructKind::ListMarker;
-                    let line = lines[sr].as_str();
-                    let ws_end = leading_ws_byte_len(line);
-                    if let Some(len) = list_marker_len(&line[ws_end..]) {
-                        // ws_end is byte length but ASCII whitespace makes it
-                        // equal to the char count.
-                        list_sigil_end[sr] = Some(ws_end + len);
+                    //
+                    // A tab-indented item can even start at the '\n' that
+                    // ends the previous row, so the item's row is the next one.
+                    let row = if joined.as_bytes().get(range.start) == Some(&b'\n') {
+                        sr + 1
+                    } else {
+                        sr
+                    };
+                    if row < lines.len() && list_sigil_end[row].is_none() {
+                        kinds[row] = LineConstructKind::ListMarker;
+                        let line = lines[row].as_str();
+                        let ws_end = leading_ws_byte_len(line);
+                        if let Some(len) = list_marker_len(&line[ws_end..]) {
+                            // ws_end is byte length but ASCII whitespace makes
+                            // it equal to the char count.
+                            list_sigil_end[row] = Some(ws_end + len);
+                        }
                     }
                 }
                 Event::Start(Tag::HtmlBlock) => {
