@@ -1,0 +1,35 @@
+// The container prefix cases (ADR 0086): a line, its reach (true =
+// standalone, so pulldown-cmark is the oracle), its containers as
+// ('q', byte of the `>`) or ('i', byte of the marker), and its content
+// start. Included by the core tests and the TUI agreement tests.
+&[
+    ("plain", true, &[], 0),
+    ("", true, &[], 0),
+    ("#tag", true, &[], 0),
+    ("-a", true, &[], 0),
+    ("> a", true, &[('q', 0)], 2),
+    (">a", true, &[('q', 0)], 1),
+    ("> ", true, &[('q', 0)], 2),
+    ("> > a", true, &[('q', 0), ('q', 2)], 4),
+    (">> a", true, &[('q', 0), ('q', 1)], 3),
+    (">-a", true, &[('q', 0)], 1),
+    ("> - a", true, &[('q', 0), ('i', 2)], 4),
+    (">   - b", true, &[('q', 0), ('i', 4)], 6),
+    (">  - b", true, &[('q', 0), ('i', 3)], 5),
+    (">\t- a", true, &[('q', 0), ('i', 2)], 4),
+    ("> -\ta", true, &[('q', 0), ('i', 2)], 4),
+    ("> 1) a", true, &[('q', 0), ('i', 2)], 5),
+    ("- > a", true, &[('i', 0), ('q', 2)], 4),
+    ("> - > 1. a", true, &[('q', 0), ('i', 2), ('q', 4), ('i', 6)], 9),
+    ("  - a", true, &[('i', 2)], 4),
+    ("- # Sub", true, &[('i', 0)], 2),
+    ("-", true, &[('i', 0)], 1),
+    ("-     code", true, &[('i', 0)], 2),
+    ("> - [ ] t", true, &[('q', 0), ('i', 2)], 4),
+    (">\t- [ ] t", true, &[('q', 0), ('i', 2)], 4),
+    ("> - > 1. [x] a", true, &[('q', 0), ('i', 2), ('q', 4), ('i', 6)], 9),
+    ("    - [ ] child", false, &[('i', 4)], 6),
+    ("    > a", false, &[('q', 4)], 6),
+    (">     > x", false, &[('q', 0), ('q', 6)], 8),
+    (">     - b", false, &[('q', 0), ('i', 6)], 8),
+]

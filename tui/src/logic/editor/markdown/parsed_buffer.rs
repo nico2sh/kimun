@@ -8,7 +8,7 @@ use super::table::{self, Align, TableRowRole, scan_row};
 use super::{Element, ElementKind, PARSER_OPTIONS, ParsedLine, tag_to_kind};
 use crate::logic::editor::parse_incremental::LineConstructKind;
 use crate::logic::editor::text_coords::byte_col_to_char_col;
-use kimun_core::note::scan::{TagPlacement, item_list_marker};
+use kimun_core::note::scan::{Container, TagPlacement, container_prefix, item_list_marker};
 use pulldown_cmark::{BrokenLink, CodeBlockKind, CowStr, Event, Options, Parser, Tag, TagEnd};
 use std::collections::HashSet;
 use std::ops::Range;
@@ -767,7 +767,8 @@ impl ParsedBuffer {
             });
         }
 
-        // Post-pass: blockquote depth (N = number of leading `>` characters).
+        // Post-pass: blockquote depth (N = number of quote containers before
+        // the first list item, read by the core container prefix rule).
         // Done before the setext post-pass so that a blockquoted heading line
         // is not mis-treated as setext text.
         for row in 0..kinds.len() {
@@ -778,14 +779,7 @@ impl ParsedBuffer {
                 continue;
             }
             let line = &lines[row];
-            let mut depth: u8 = 0;
-            for ch in line.chars() {
-                match ch {
-                    '>' => depth = depth.saturating_add(1),
-                    ' ' | '\t' => continue,
-                    _ => break,
-                }
-            }
+            let depth = quote_depth(line);
             if depth > 0 {
                 kinds[row] = LineConstructKind::Blockquote(depth);
             }
@@ -1263,4 +1257,17 @@ fn byte_to_row_col_unclamped(
             (row, char_col)
         }
     }
+}
+
+/// The blockquote depth of a line: the quote containers before its first
+/// item, by the core container prefix rule (ADR 0086). Saturates at 255.
+pub(super) fn quote_depth(line: &str) -> u8 {
+    let mut depth: u8 = 0;
+    for c in container_prefix(line).containers() {
+        match c {
+            Container::Quote(_) => depth = depth.saturating_add(1),
+            Container::Item(_) => break,
+        }
+    }
+    depth
 }

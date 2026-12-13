@@ -11,6 +11,7 @@
 use super::runs::LIST_BULLET;
 use super::table::{Align, TableGrid, TableRow, TableRowRole};
 use super::{ImagePlaceholder, ParsedLine, RowFacts, cluster_width_at};
+use kimun_core::note::scan::{Container, container_prefix};
 use unicode_segmentation::{Graphemes, UnicodeSegmentation};
 
 /// How a row draws as a whole.
@@ -389,6 +390,13 @@ impl<'a> RowPlan<'a> {
                 _ => step.width,
             })
             .sum())
+    }
+
+    /// The chars that stay hidden before the list sigil of a quoted list
+    /// item off the caret row, for the agreement tests.
+    #[cfg(test)]
+    pub(crate) fn quote_hidden_end(&self) -> usize {
+        self.draws.quote_hidden_end
     }
 
     /// The blockquote depth when the row draws the `│` gutter: the caret is off the row.
@@ -778,17 +786,25 @@ struct DrawRule {
     quote_hidden_end: usize,
 }
 
-/// The chars of the `>` prefix of a quoted list item: each `>` with the
-/// blanks around them, up to the marker. 0 when the row is not one.
+/// The chars of the `>` prefix of a quoted list item: the quote ranges
+/// before the first list item, as the core container prefix rule reads
+/// them (ADR 0086). The indent after the last `>` stays visible, so a
+/// nested item keeps it. 0 when the row is not a quoted list item, or
+/// when an item comes first, as in `  - > a`.
 fn quote_prefix_end(line: &str, parsed: &ParsedLine) -> usize {
     if parsed.blockquote_depth().is_none() || parsed.list_sigil_end().is_none() {
         return 0;
     }
-    // The run is ASCII, so its byte length is its char count.
-    let run = line.len() - line.trim_start_matches(['>', ' ', '\t']).len();
-    // A run with no `>`, such as the indent of `  - > a`, belongs to the
-    // list, not to a quote prefix.
-    if line[..run].contains('>') { run } else { 0 }
+    // The quote ranges hold only `>`, spaces and tabs: ASCII, so the
+    // byte end of the last one is the char count.
+    container_prefix(line)
+        .containers()
+        .map_while(|c| match c {
+            Container::Quote(range) => Some(range.end),
+            Container::Item(_) => None,
+        })
+        .last()
+        .unwrap_or(0)
 }
 
 impl DrawRule {
@@ -1275,6 +1291,27 @@ mod tests {
             "{:?}",
             drawn(&off, 0)
         );
+    }
+
+    #[test]
+    fn a_nested_quoted_item_keeps_its_indent_before_the_bullet() {
+        // As an unquoted `  - b` under `- a` keeps its 2-column indent, so
+        // does the nested item inside a quote: only the `> ` hides.
+        let lines = ["> - a", ">   - b"];
+        let text: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+        let parsed = crate::logic::editor::markdown::ParsedBuffer::parse_lines(&text).lines;
+        let off = RowPlan::new(lines[1], RowFacts::unstamped(&parsed[1]), None, false);
+        assert_eq!(drawn(&off, 0), "  \u{2022} b");
+    }
+
+    #[test]
+    fn a_quoted_item_with_extra_spaces_keeps_them_as_indent() {
+        // As an unquoted ` - a` keeps its 1-column indent off the caret row.
+        let lines = [">  - a"];
+        let text: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+        let parsed = crate::logic::editor::markdown::ParsedBuffer::parse_lines(&text).lines;
+        let off = RowPlan::new(lines[0], RowFacts::unstamped(&parsed[0]), None, false);
+        assert_eq!(drawn(&off, 0), " \u{2022} a");
     }
 
     #[test]

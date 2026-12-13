@@ -8,7 +8,7 @@ use crate::{
     note::{ContentChunk, NoteContentData},
 };
 
-use super::list_marker::line_list_marker;
+use super::container_prefix::container_prefix;
 use super::properties::FrontmatterFormat;
 use super::walk::{overlaps_any, retarget_links, walk, TextLine, WalkLinkKind};
 use super::NoteLink;
@@ -545,18 +545,10 @@ pub fn heading_display_text(line: &str) -> Option<String> {
 }
 
 /// `line` past its indentation and any list (`-`, `*`, `+`, `1.`, `1)`) or
-/// quote (`>`) markers in front of its content.
+/// quote (`>`) markers in front of its content, as the container prefix
+/// rule reads them (adr/0086). Blanks left before the content are dropped.
 fn strip_block_markers(line: &str) -> &str {
-    let mut line = line.trim_start();
-    loop {
-        if let Some(rest) = line.strip_prefix('>') {
-            line = rest.trim_start();
-        } else if let Some(marker) = line_list_marker(line) {
-            line = line[marker.gap.end..].trim_start();
-        } else {
-            return line;
-        }
-    }
+    line[container_prefix(line).content_start()..].trim_start()
 }
 
 /// Recognizes one ATX heading line — 1 to 6 leading `#` characters, then a
@@ -2973,6 +2965,22 @@ ls -la ./test
                 assert_eq!(strip_block_markers(line), want, "{line:?} in {note:?}");
             }
             assert!(items.next().is_none(), "{note:?}: an item has no line");
+        }
+    }
+
+    #[test]
+    fn strip_block_markers_agrees_with_the_container_prefix_table() {
+        type Case = (&'static str, bool, &'static [(char, usize)], usize);
+        const CASES: &[Case] = include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/container_prefix_cases.rs"
+        ));
+        for &(line, _, _, content_start) in CASES {
+            assert_eq!(
+                strip_block_markers(line),
+                line[content_start..].trim_start(),
+                "{line:?}"
+            );
         }
     }
 

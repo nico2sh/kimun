@@ -20,7 +20,8 @@ pub enum MarkerKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListMarker {
     /// The spaces and tabs before the marker on its line. Empty inside a
-    /// quote, where `>` comes before the marker.
+    /// quote, where `>` comes before the marker. From `container_prefix`, it
+    /// runs from the end of the previous container to the marker.
     pub indent: Range<usize>,
     /// The bullet, or the digits and the delimiter.
     pub marker: Range<usize>,
@@ -55,6 +56,19 @@ pub fn line_list_marker(line: &str) -> Option<ListMarker> {
 /// The marker that starts at byte `at` of `text`. The columns count from
 /// the start of the line that holds `at`.
 fn marker_at(text: &str, at: usize) -> Option<ListMarker> {
+    marker_with_indent(text, at, None)
+}
+
+/// The marker at byte `at` of `text`, with its indent starting at byte
+/// `indent_start` (`container_prefix` passes the end of the previous
+/// container). With `None`, the indent is the run of spaces and tabs before
+/// `at`, and it is empty after a quote. The columns count from the start of
+/// the line that holds `at`.
+pub(super) fn marker_with_indent(
+    text: &str,
+    at: usize,
+    indent_start: Option<usize>,
+) -> Option<ListMarker> {
     let bytes = text.as_bytes();
     let (len, kind) = match *bytes.get(at)? {
         b @ (b'-' | b'*' | b'+') => (1, MarkerKind::Bullet(b as char)),
@@ -92,10 +106,10 @@ fn marker_at(text: &str, at: usize) -> Option<ListMarker> {
         .take_while(|b| matches!(b, b' ' | b'\t'))
         .count();
     // A quote prefix (`>`) comes before the marker: no indent then.
-    let indent = if indent_len == before.len() {
-        line_start..at
-    } else {
-        at..at
+    let indent = match indent_start {
+        Some(start) => start..at,
+        None if indent_len == before.len() => line_start..at,
+        None => at..at,
     };
 
     let gap_len = bytes[marker_end..]

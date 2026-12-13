@@ -82,3 +82,7 @@ Two known limits stay:
 
 - The task toggle reads tab stops from the text after the `>` prefix, not from the line start. The result differs only for a tab gap near 5 columns inside a quote.
 - `is_list_marker` now also reads a tab-indented line as a list marker line. This can cause one extra full parse. It never leaves a stale parse.
+
+## Amendment, 2026-12-13: the quote prefix moves to ADR 0086
+
+ADR 0086 (accepted on 2026-12-13) gives the container prefix of a line one core rule. That rule replaces the local quote prefix of `task_marker_cols` that decision 5 keeps. The other local rules of decision 5 stay. The first known limit of the amendment above, the tab stops after the `>`, closes with ADR 0086.

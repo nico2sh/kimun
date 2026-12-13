@@ -25,7 +25,7 @@ use crate::logic::editor::{markdown_edits, plain_keys, typing_run};
 use crate::logic::input::{Button, Key, KeyInput, Mods, PointerInput, PointerKind};
 use crate::logic::message::{AppMessage, AppTx};
 use crate::logic::text_action::TextAction;
-use kimun_core::note::scan::{Footnotes, line_list_marker};
+use kimun_core::note::scan::{Container, Footnotes, container_prefix};
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
@@ -1991,24 +1991,20 @@ impl Editor {
     }
 }
 
-/// The char columns of the `[ ]`, `[x]` or `[X]` of a task line: after any
-/// quote markers and indent, a bullet or a number, and a space. `None` for a
+/// The char columns of the `[ ]`, `[x]` or `[X]` of a task line: the line's
+/// last container is a list item with a gap, and the box starts at the
+/// content start of the core container prefix rule (ADR 0086). `None` for a
 /// line that is not a task line.
-fn task_marker_cols(line: &str) -> Option<std::ops::Range<usize>> {
-    // Skip the quote markers and the spaces around them; the core rule reads
-    // the marker after them.
-    let quote_end = line
-        .char_indices()
-        .find(|(_, c)| !(c.is_whitespace() || *c == '>'))
-        .map_or(line.len(), |(at, _)| at);
-    let rest = &line[quote_end..];
-    let marker = line_list_marker(rest)?;
-    // The gap holds at least the space after the marker. A bare marker has
-    // no box.
+pub(crate) fn task_marker_cols(line: &str) -> Option<std::ops::Range<usize>> {
+    let prefix = container_prefix(line);
+    // A bare marker has an empty gap and no box.
+    let Some(Container::Item(marker)) = prefix.containers().last() else {
+        return None;
+    };
     if marker.gap.is_empty() {
         return None;
     }
-    let start = quote_end + marker.gap.end;
+    let start = prefix.content_start();
     let boxed = line.get(start..)?;
     let mut chars = boxed.chars();
     let open = chars.next()? == '[';

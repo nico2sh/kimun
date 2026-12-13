@@ -4,6 +4,8 @@ use unicode_segmentation::UnicodeSegmentation;
 
 mod block_opener;
 pub(crate) mod cell_plan;
+#[cfg(test)]
+mod container_prefix_agreement;
 pub(crate) mod detect;
 #[cfg(test)]
 mod list_marker_agreement;
