@@ -175,12 +175,10 @@ fn typed_title(raw: &str) -> String {
 
 /// The title of a note text: its first heading, or `fallback`.
 pub(crate) fn heading_or(text: &str, fallback: String) -> String {
-    kimun_core::note::text_below_frontmatter(text)
-        .lines()
-        .map(str::trim)
-        .find(|l| l.starts_with('#'))
-        .map(|l| l.trim_start_matches('#').trim().to_string())
-        .filter(|t| !t.is_empty())
+    kimun_core::note::note_headings(text)
+        .into_iter()
+        .next()
+        .map(|h| h.text)
         .unwrap_or(fallback)
 }
 
@@ -606,6 +604,26 @@ mod tests {
         assert_eq!(heading_or(bom, "fb".into()), "Marked");
         let bom_yaml = "\u{feff}---\n# no\n---\n# Yes\n";
         assert_eq!(heading_or(bom_yaml, "fb".into()), "Yes");
+    }
+
+    #[test]
+    fn heading_or_uses_the_first_heading_core_finds() {
+        let cases = [
+            ("#tag line\n# Real\n", "Real"),
+            ("```\n# code\n```\n# Real\n", "Real"),
+            ("    # indented\n\n# Real\n", "Real"),
+            ("####### seven\n# Real\n", "Real"),
+            ("# Title ##\n", "Title"),
+            ("# **Bold** [[t|Alias]]\n", "Bold Alias"),
+            ("Setext\n=====\n", "Setext"),
+            ("- # in list\n# Real\n", "in list"),
+            ("no heading at all\n", "fb"),
+            ("> # Quoted\n# Real\n", "Quoted"),
+            ("<div>\n# in html\n</div>\n\n# Real\n", "Real"),
+        ];
+        for (text, want) in cases {
+            assert_eq!(heading_or(text, "fb".into()), want, "text: {text:?}");
+        }
     }
 
     fn source_of(text: String) -> IngestSource {

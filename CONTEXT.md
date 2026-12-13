@@ -753,6 +753,10 @@ _Avoid_: attachment cache (a saved copy is not an **Attachment** and never appea
 The one public door to whole-note extraction — title, indexable content data, heading chunks, links, rendered markdown — as `NoteDetails`: methods over a loaded note's owned text, plus borrowed-text associated functions (`*_of`) for bulk paths (indexing) that must not clone. The markdown extractor behind it is internal to the note module and is never named outside it.
 _Avoid_: content extractor (the implementation, not the door)
 
+**Title**:
+The name a feature shows for a note. The index title is the first non-empty line below the front matter. The index stores it, and the facet view shows it. The heading title is the first heading, else a fallback such as the file name. An ingest and a clip name the saved note from it, and a saved source gets it as its heading. A clip prefers a front matter `title`. It reads headings with the same core rule as the outline (ADR 0088).
+_Avoid_: name (the file name, without the extension).
+
 **Facet**:
 A clickable element found in a note (a label, a link, a heading) that the user can pick to narrow the note to the content tied to it. Shown as a pill. Picking a facet produces a **facet view** of the note.
 _Avoid_: anchor (collides with the **Preview pane**'s anchored scroll), filter (collides with **Link filter**).

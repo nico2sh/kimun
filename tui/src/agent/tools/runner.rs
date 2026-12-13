@@ -268,16 +268,6 @@ fn plain_words(text: &str) -> String {
         .join(" ")
 }
 
-/// The first heading of a note text, without its `#` marks.
-fn first_heading(text: &str) -> Option<&str> {
-    text_below_frontmatter(text)
-        .lines()
-        .map(str::trim)
-        .find(|l| l.starts_with('#'))
-        .map(|l| l.trim_start_matches('#').trim())
-        .filter(|t| !t.is_empty())
-}
-
 // ── The runner ─────────────────────────────────────────────────────────────
 
 /// Runs the tool calls of one turn against one vault, and keeps the turn's
@@ -588,9 +578,9 @@ impl<'a> ToolRunner<'a> {
     ///
     /// The rule: a search counts when one of its queries contains the
     /// `source` value (unless it is `pasted`), the file name of the new note
-    /// or its first heading, or when one of those contains the query (of at
-    /// least [`MIN_CHECK_QUERY`] characters), all compared as
-    /// [`plain_words`].
+    /// or its first heading at any level (found by core's `note_headings`),
+    /// or when one of those contains the query (of at least
+    /// [`MIN_CHECK_QUERY`] characters), all compared as [`plain_words`].
     async fn unchecked_create(&self, p: &Proposal) -> Option<String> {
         let Proposal::CreateNote {
             path,
@@ -623,7 +613,11 @@ impl<'a> ToolRunner<'a> {
         if !source.trim().eq_ignore_ascii_case("pasted") {
             wanted.push(plain_words(source));
         }
-        wanted.extend(first_heading(text).map(plain_words));
+        wanted.extend(
+            kimun_core::note::note_headings(text)
+                .first()
+                .map(|h| plain_words(&h.text)),
+        );
         wanted.retain(|w| !w.is_empty());
         let checked = self.searched.iter().any(|query| {
             wanted.iter().any(|w| {
@@ -1930,6 +1924,24 @@ mod tests {
             "{}",
             out.text
         );
+    }
+
+    #[tokio::test]
+    async fn duplicate_check_takes_the_first_heading_by_the_core_rule() {
+        let (_d, vault) = vault().await;
+        let create = Proposal::CreateNote {
+            path: "zebra".to_string(),
+            text: "#beekeeping\n# Hive notes\nbody\n".to_string(),
+            zone: None,
+            source: Some("interview".to_string()),
+            checked_for_duplicates: false,
+        };
+        // `#beekeeping` is no heading, so the first heading is `Hive notes`.
+        let mut runner = ToolRunner::new(&vault, false, true).with_duplicate_check(true);
+        runner.searched = vec![plain_words("beekeeping")];
+        assert!(runner.unchecked_create(&create).await.is_some());
+        runner.searched = vec![plain_words("hive notes")];
+        assert!(runner.unchecked_create(&create).await.is_none());
     }
 
     #[tokio::test]
