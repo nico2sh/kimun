@@ -168,7 +168,7 @@ A styled range of logical columns on one row, painted over the rendered line —
 _Avoid_: highlight (names the effect, not the thing), span (collides with the renderer's styled spans), decoration.
 
 **Task box**:
-The `[ ]`, `[x]` or `[X]` right after a list item's marker. The editor styles it, strikes the text after `[x]`, and flips it on a click. One editor rule finds it for the style and the click, and core flips it (ADR 0087).
+The `[ ]`, `[x]` or `[X]` right after a list item's marker. The editor styles it and strikes the text after `[x]`. A click flips it in read-only text, and core does the flip. In an editor that edits, a plain click places the caret, and the modifier click that follows a link flips the box as an edit. One editor rule finds the box for the style and the click (ADR 0087).
 
 **Code box**:
 The background rectangle the editor paints behind a code block (fenced or indented). Sized to the block's widest line and capped at the editor width — a box hugging the code, not a full-width band.

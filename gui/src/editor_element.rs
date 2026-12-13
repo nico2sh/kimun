@@ -804,10 +804,15 @@ impl Element for EditorElement {
                     let b = Bounds::new(point(x, row_top), size(px(QUOTE_BAR_WIDTH), line_height));
                     strokes.push((snap(b, scale), bar.color));
                 }
-                // A read-only piece ticks a task box on a click, so the box
-                // is a target too. The editor's own check keeps a look-alike
-                // in code out.
-                if view.read_only {
+                // A task box is a target where a click flips it: a plain
+                // click in read-only text, a primary click in an editor that
+                // edits (press rule 4). The editor's own check keeps a
+                // look-alike in code out.
+                if crate::editor_view::press::hand_over_targets(
+                    view.read_only,
+                    primary_held,
+                    bar_open,
+                ) {
                     for &(col, n) in &paint.boxes {
                         if view.editor.task_marker_at_screen(r, col).is_some() {
                             target_areas.push(cell_bounds(col, r, n));

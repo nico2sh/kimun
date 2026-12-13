@@ -637,13 +637,55 @@ impl Editor {
     /// area: its buffer row and the text of that row. `None` when the cell
     /// draws no checkbox, or the row is in a code block. Reads the last layout
     /// and moves nothing. A host that shows the text read-only uses it to
-    /// toggle the task ([`kimun_core::note::toggle_task`]).
+    /// toggle the task ([`kimun_core::note::toggle_task`]). A host that edits
+    /// the text flips it with [`Self::toggle_task_box`].
     pub fn task_marker_at_screen(&self, row: u16, col: u16) -> Option<(usize, String)> {
         let display = &self.session.display;
         let (lrow, lcol) = display.text_at_screen(row as usize, col as usize)?;
         let span = display.task_box(lrow)?;
         let line = self.buf.ta.row(lrow)?.into_owned();
         span.contains(&lcol).then_some((lrow, line))
+    }
+
+    /// Flip the task box on buffer `row` (ADR 0087) between `[ ]` and `[x]`
+    /// as one **undo group**. The caret stays where it was and a selection
+    /// is dropped. Reads the box from the last layout, so a row in code or
+    /// front matter does not flip. Reports whether the text changed.
+    pub fn toggle_task_box(&mut self, row: usize) -> bool {
+        let Some(span) = self.session.display.task_box(row) else {
+            return false;
+        };
+        let Some(line) = self.buf.ta.row(row) else {
+            return false;
+        };
+        let flipped = match line.chars().nth(span.start + 1) {
+            Some(' ') => "x",
+            Some('x' | 'X') => " ",
+            _ => return false,
+        };
+        self.interrupt_typing();
+        let caret = self.buf.ta.cursor();
+        self.buf.ta.edit(|ta| {
+            ta.cancel_selection();
+            ta.move_cursor(CursorMove::Jump(row, span.start + 1));
+            ta.delete_str(1);
+            ta.insert_str(flipped);
+            ta.move_cursor(CursorMove::Jump(caret.0, caret.1));
+        });
+        self.after_edit()
+    }
+
+    /// Flip the task box under the caret ([`Self::toggle_task_box`]). A
+    /// Ctrl or Alt click places the caret first, then asks this. Reports
+    /// whether the text changed.
+    pub fn toggle_task_box_at_cursor(&mut self) -> bool {
+        let (row, col) = self.buf.ta.cursor();
+        let on_box = self
+            .session
+            .display
+            .task_box(row)
+            .is_some_and(|span| span.contains(&col));
+        on_box && self.toggle_task_box(row)
     }
 
     // ---- Lifecycle ---------------------------------------------------------
@@ -2056,6 +2098,38 @@ mod tests {
         // The pattern stays on the buffer for vim `n`.
         ed.search_repeat(false);
         assert_eq!(ed.selection(), Some(((0, 6), (0, 9))));
+    }
+
+    #[test]
+    fn toggling_a_task_box_flips_it_as_one_undo_step() {
+        for vim in [false, true] {
+            let mut ed = Editor::new(vim);
+            ed.set_text("intro\n* [ ] one\n- [x] two\n".into());
+            ed.prepare_frame(40, 10);
+            let caret = ed.cursor();
+            let rev = ed.revision();
+            assert!(ed.toggle_task_box(1));
+            assert_eq!(ed.get_text(), "intro\n* [x] one\n- [x] two\n");
+            assert!(ed.revision() > rev, "the edit was settled");
+            assert!(ed.is_dirty());
+            assert_eq!(ed.cursor(), caret, "the caret stays");
+            ed.prepare_frame(40, 10);
+            assert!(ed.toggle_task_box(2));
+            assert_eq!(ed.get_text(), "intro\n* [x] one\n- [ ] two\n");
+            assert!(ed.undo());
+            assert_eq!(ed.get_text(), "intro\n* [x] one\n- [x] two\n");
+            ed.prepare_frame(40, 10);
+            assert!(!ed.toggle_task_box(0), "a row with no box");
+        }
+    }
+
+    #[test]
+    fn a_box_in_code_does_not_toggle() {
+        let mut ed = Editor::new(false);
+        ed.set_text("```\n- [ ] fenced\n```\n".into());
+        ed.prepare_frame(40, 10);
+        assert!(!ed.toggle_task_box(1));
+        assert_eq!(ed.get_text(), "```\n- [ ] fenced\n```\n");
     }
 
     #[test]

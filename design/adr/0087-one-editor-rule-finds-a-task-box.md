@@ -52,3 +52,16 @@ The three disagree:
 - Visible changes in core, for each caller of `toggle_task` such as the facet view:
   - A task nested under an empty task, as in `- [ ]`, a blank line and `    - [ ] nested`, toggles.
   - `- [ ]` on the last row of a note with no final line break toggles. pulldown-cmark read it as text before.
+
+## Amendment, 2026-12-13: the click that flips a box in an editor that edits
+
+Before this amendment, only read-only text flipped a box on a click. In an editor that edits, a plain click on a box places the caret, and nothing flipped the box. A plain click must stay a caret placement, because the user can want to edit the box text.
+
+Decision: in an editor that edits, the modifier click that follows a link also flips a task box.
+
+- In the GUI, this is a primary click (Cmd on macOS, Ctrl elsewhere) with the find bar shut. While the modifier is down, the box shows the pointing hand, as a link does.
+- In the TUI, this is a Ctrl or Alt click. The click places the caret, and then flips the box under the caret.
+- The flip is an edit of the open buffer, not a call to core. One undo reverts it, the caret stays, and the autosave writes it.
+- `Editor::toggle_task_box(row)` reads the box with `task_box`, so the gate of decision 2 also applies to the flip.
+- Read-only text keeps the plain click, and core still flips the box there.
+- The Nvim backend has no box rule. A Ctrl or Alt click on a box there only follows a link.

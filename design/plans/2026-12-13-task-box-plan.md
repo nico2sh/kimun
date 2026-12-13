@@ -50,3 +50,19 @@ Files:
 - [ ] Step 1: Add a test first. Under an empty task, `- [ ]`, a blank line and `    - [ ] nested`, line 2 toggles. Add a test for lines that are no task: indented code under a paragraph, a fenced line, a lazy `2. [ ] x` line, a box in the middle of the text, `- [ ]x` and a box in code inside an item.
 - [ ] Step 2: `toggle_task` parses without `ENABLE_TASKLISTS`. For each item, it takes the marker with `item_list_marker` and reads the box right after the gap.
 - [ ] Step 3: Add the nested note to the editor agreement test. Run the core, TUI and GUI test commands, clippy and fmt.
+
+### Task 4: The modifier click flips a box in an editor that edits
+
+Added after the hand check of 2026-12-13 (ADR 0087, amendment of 2026-12-13).
+
+Files:
+- Modify: `tui/src/logic/editor/editor.rs` (`toggle_task_box`, `toggle_task_box_at_cursor`)
+- Modify: `tui/src/components/text_editor/mod.rs`, `tui/src/app_screen/editor.rs` (the Ctrl or Alt click)
+- Modify: `gui/src/editor_view/press.rs` (rule 4), `gui/src/editor_view/pointer.rs`, `gui/src/editor_element.rs` (the hand)
+- Create: `gui/src/workspace/task_box_tests.rs`
+
+- [x] Step 1: Add editor tests first. The flip changes one character, keeps the caret, and one undo reverts it. A box in a fence does not flip.
+- [x] Step 2: Add `Editor::toggle_task_box(row)`. It reads the box with `task_box` and replaces the mark in one undo group.
+- [x] Step 3: In the TUI, a Ctrl or Alt click places the caret, then flips the box under the caret. Add a screen test for a plain, a Ctrl and an Alt click.
+- [x] Step 4: In the GUI, press rule 4 also toggles on a primary press with the find bar shut in an editor that edits. The view flips the box and settles the edit. The box is a hand target while the modifier is down. Add a press test and a window test.
+- [x] Step 5: Run the TUI and GUI test commands, clippy and fmt.

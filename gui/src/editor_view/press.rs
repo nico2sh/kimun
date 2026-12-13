@@ -59,7 +59,8 @@ pub(crate) struct PressFacts {
     pub follow: Option<Follow>,
     /// `FollowMap::link_at(at)`.
     pub link: Option<FollowTarget>,
-    /// The read-only task box under the press: its buffer row and line.
+    /// The task box under the press, when the view reads one: its buffer
+    /// row and line.
     pub task_box: Option<(usize, String)>,
 }
 
@@ -75,7 +76,7 @@ pub(crate) enum PressOutcome {
     Swallowed,
     /// Open the Link menu for this target at the press point.
     LinkMenu(FollowTarget),
-    /// Toggle the read-only task box.
+    /// Toggle the task box under the press (rule 4).
     TaskToggle { row: usize, line: String },
     /// Place the caret, then follow this, if any (a primary press).
     FollowNow(Option<Follow>),
@@ -111,7 +112,9 @@ impl PressState {
     ///    edits, a press on a placeholder body does nothing.
     /// 3. A right press on a link, with nothing selected and the find bar
     ///    shut: the Link menu.
-    /// 4. Read-only, a plain left press on a task box: toggle it.
+    /// 4. A left press on a task box toggles it. Read-only text toggles on a
+    ///    plain press. An editor that edits toggles on a primary press with
+    ///    the find bar shut.
     /// 5. A left press the platform counts as 2 or more right after a
     ///    press that followed: a plain press that follows nothing.
     /// 6. A primary left press with the find bar shut follows what the
@@ -174,9 +177,15 @@ impl PressState {
             return PressOutcome::LinkMenu(target.clone());
         }
         let plain = facts.mods == Mods::NONE;
-        if facts.read_only
-            && left
-            && plain
+        // Read-only text toggles on a plain press. An editor that edits
+        // toggles on a primary press, where a plain press places the caret.
+        let toggles = if facts.read_only {
+            plain
+        } else {
+            facts.primary && !facts.find_bar_open
+        };
+        if left
+            && toggles
             && let Some((row, line)) = &facts.task_box
         {
             return PressOutcome::TaskToggle {
@@ -708,6 +717,38 @@ mod tests {
             s.press(&press),
             PressOutcome::Feed { left: true },
             "a modifier"
+        );
+    }
+
+    #[test]
+    fn a_primary_press_on_a_task_box_toggles_in_an_editor_that_edits() {
+        let mut s = PressState::default();
+        let mut press = facts().primary();
+        press.task_box = Some((2, "- [ ] a".to_string()));
+        assert_eq!(
+            s.press(&press),
+            PressOutcome::TaskToggle {
+                row: 2,
+                line: "- [ ] a".to_string()
+            }
+        );
+        assert!(!s.dragging());
+        let mut press = facts().primary();
+        press.task_box = Some((2, "- [ ] a".to_string()));
+        press.find_bar_open = true;
+        assert_ne!(
+            s.press(&press),
+            PressOutcome::TaskToggle {
+                row: 2,
+                line: "- [ ] a".to_string()
+            },
+            "the find bar is open: an ordinary press"
+        );
+        let mut press = facts().read_only().primary();
+        press.task_box = Some((2, "- [ ] a".to_string()));
+        assert!(
+            !matches!(s.press(&press), PressOutcome::TaskToggle { .. }),
+            "read-only text toggles on a plain press only"
         );
     }
 

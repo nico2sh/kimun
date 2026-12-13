@@ -87,10 +87,15 @@ impl EditorView {
                     self.settle(window, cx);
                 }
             }
-            // A read-only task box: a click toggles it, and the owner
-            // decides.
+            // A read-only task box: the owner decides. In an editor that
+            // edits, the flip is an edit of this buffer that one undo
+            // reverts.
             PressOutcome::TaskToggle { row, line } => {
-                cx.emit(EditorEvent::TaskToggle { row, line });
+                if self.read_only {
+                    cx.emit(EditorEvent::TaskToggle { row, line });
+                } else if self.editor.toggle_task_box(row) {
+                    self.settle(window, cx);
+                }
             }
             // The primary modifier (Cmd on macOS, Ctrl elsewhere; Ctrl+click
             // is a right-click on a Mac) follows in one press: the caret
@@ -151,10 +156,11 @@ impl EditorView {
             .as_ref()
             .filter(|p| (p.mode_line.is_some() || p.find_bar.is_some()) && pointer.row >= p.rows)
             .map(|p| pointer.row - p.rows);
+        let primary = keymap::is_primary(pointer.mods, cx);
         PressFacts {
             button,
             mods: pointer.mods,
-            primary: keymap::is_primary(pointer.mods, cx),
+            primary,
             click_count: event.click_count,
             at: event.position,
             read_only: self.read_only,
@@ -167,8 +173,9 @@ impl EditorView {
                 .flatten(),
             follow: self.follow_map.at(event.position).cloned(),
             link: self.follow_map.link_at(event.position).cloned(),
-            task_box: self
-                .read_only
+            // Read-only text toggles on a plain press, an editor that edits
+            // on a primary press (rule 4).
+            task_box: (self.read_only || primary)
                 .then(|| self.editor.task_marker_at_screen(pointer.row, pointer.col))
                 .flatten(),
         }
