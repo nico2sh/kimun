@@ -652,29 +652,27 @@ impl ParsedBuffer {
             });
         }
 
-        // Per-line post-processing: heading trailing whitespace, wikilinks, bitmasks.
+        // Per-line post-processing: trailing blanks, wikilinks, bitmasks.
         let mut out: Vec<ParsedLine> = Vec::with_capacity(lines.len());
         for (row, line) in lines.iter().enumerate() {
             let mut cv = std::mem::take(&mut content_vis[row]);
             let mut els = std::mem::take(&mut elements[row]);
 
-            // Heading trailing-whitespace fix.
+            // A space typed after the text of a heading or a quote line
+            // shows. On a quote line the text starts after the quote and
+            // list markers, so the space of `> ` alone stays in its sigil.
             for e in &els {
                 if matches!(
                     e.kind,
                     ElementKind::HeadingH1 | ElementKind::HeadingH2 | ElementKind::HeadingH3
                 ) {
-                    for i in (e.start_char..e.end_char).rev() {
-                        match line.chars().nth(i) {
-                            Some(' ' | '\t') => {
-                                if i < cv.len() {
-                                    cv[i] = true;
-                                }
-                            }
-                            _ => break,
-                        }
-                    }
+                    show_trailing_blanks(line, e.start_char..e.end_char, &mut cv);
                 }
+            }
+            if els.iter().any(|e| e.kind == ElementKind::Blockquote) {
+                // The prefix is ASCII, so its byte length is its char count.
+                let text_start = container_prefix(line).content_start();
+                show_trailing_blanks(line, text_start..line.chars().count(), &mut cv);
             }
 
             let table_mark = table_mark_of[row].map(|i| &table_marks[i]);
@@ -1159,6 +1157,22 @@ struct TableMark {
 /// parsed. So the pipes, the spaces around the cells, the delimiter row and
 /// the cells past the header count draw as text, as in a paragraph. Inside a
 /// parsed cell, the Text events decide, so emphasis stars stay hidden.
+/// Mark the spaces and tabs at the end of the chars `text` of `line` as
+/// content. pulldown-cmark drops them from the text events, so without this
+/// they stay hidden as markup and a space typed at the end does not show
+/// until the next character.
+fn show_trailing_blanks(line: &str, text: Range<usize>, cv: &mut [bool]) {
+    let byte = |at: usize| line.char_indices().nth(at).map_or(line.len(), |(b, _)| b);
+    let blanks = line[byte(text.start)..byte(text.end)]
+        .chars()
+        .rev()
+        .take_while(|c| matches!(c, ' ' | '\t'))
+        .count();
+    for at in text.end - blanks..text.end.min(cv.len()) {
+        cv[at] = true;
+    }
+}
+
 fn show_table_text(line: &str, start: usize, cells: &[Range<usize>], content_vis: &mut [bool]) {
     let chars: Vec<char> = line.chars().collect();
     let Some(text) = table::trim(&chars, start..chars.len()) else {

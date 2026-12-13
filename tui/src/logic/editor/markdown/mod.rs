@@ -355,6 +355,20 @@ impl ParsedLine {
             .map(|idx| self.first_content_char(idx))
     }
 
+    /// Char offset where the markers of the innermost quote on this line
+    /// end: the first content char of the deepest Blockquote element. It
+    /// reaches past [`Self::blockquote_sigil_end`] when a quote nests in
+    /// another quote or in a list item, such as `> >` or `> - > a`. `None`
+    /// if this line is not part of a blockquote.
+    pub fn blockquote_marks_end(&self) -> Option<usize> {
+        self.elements
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.kind == ElementKind::Blockquote)
+            .map(|(idx, _)| self.first_content_char(idx))
+            .max()
+    }
+
     /// The table facts of this row, or `None` when it is no table row.
     pub(crate) fn table_row(&self) -> Option<&table::TableRow> {
         self.table_row.as_deref()

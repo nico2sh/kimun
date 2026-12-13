@@ -333,7 +333,7 @@ impl<'a> RowPlan<'a> {
                     [
                         parsed.heading_sigil_end(),
                         parsed.list_sigil_end(),
-                        caret.and_then(|_| parsed.blockquote_sigil_end()),
+                        caret.and_then(|_| parsed.blockquote_marks_end()),
                     ]
                     .into_iter()
                     .flatten()
@@ -1751,6 +1751,28 @@ mod tests {
                 let sum: usize = plan.placed(start).map(|p| p.width).sum();
                 prop_assert_eq!(sum, string_display_width(&drawn(&plan, start)));
             }
+        }
+    }
+
+    #[test]
+    fn a_nested_quote_keeps_its_markers_on_the_caret_row() {
+        for line in [
+            "> >", "> > a", "> - >", "> - > ", "> - > a", "> - > >", "- > >",
+        ] {
+            let parsed = ParsedLine::parse(line);
+            for caret in [0, line.chars().count()] {
+                let on = RowPlan::new(line, RowFacts::unstamped(&parsed), Some(caret), false);
+                assert_eq!(drawn(&on, 0), line, "{line:?} with the caret at {caret}");
+            }
+        }
+    }
+
+    #[test]
+    fn zz_probe_mixed() {
+        for line in ["> - > - > -", "> - > - > - a", "> - a", "- > - a"] {
+            let parsed = ParsedLine::parse(line);
+            let off = RowPlan::new(line, RowFacts::unstamped(&parsed), None, false);
+            eprintln!("{line:?}: off={:?} gutter={:?} lse={:?} qhe={} vis={:?}", drawn(&off, 0), off.gutter_depth(), parsed.list_sigil_end(), off.quote_hidden_end(), off.visible());
         }
     }
 }

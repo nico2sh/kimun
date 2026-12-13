@@ -2483,6 +2483,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_space_typed_at_the_end_of_a_heading_or_quote_line_shows() {
+        // Each text ends with a space that the caret sits after. The space
+        // after the content shows, as on a heading or a plain row. A line
+        // that holds only markers keeps them as they are.
+        for text in [
+            "# a ", "## a b ", "# ", "> # a ", "> a ", "> -> ", ">> a ", "> - a ", "> - > a ",
+            "> ", "> - ",
+        ] {
+            let mut lines = vec![String::new()];
+            let mut v = make_view_for_lines(&lines, (0, 0), 40);
+            for (generation, ch) in (2..).zip(text.chars()) {
+                lines[0].push(ch);
+                v.note_damage(0..1, 0);
+                let col = lines[0].chars().count();
+                update_view(&mut v, &lines, (0, col), (40, 24), generation, None);
+            }
+            let f = v.frame(40, true);
+            let cols = text.chars().count() as u16;
+            assert_eq!(frame_row_text(&f.rows[0]), text, "{text:?}");
+            assert_eq!(f.cursor, Some((cols, 0)), "{text:?}");
+        }
+    }
+
+    #[test]
     fn frame_has_one_row_per_visible_visual_line_and_a_pane_relative_cursor() {
         let lines = vec!["alpha".to_string(), "beta".to_string()];
         let v = make_view_for_lines(&lines, (1, 2), 40);
