@@ -1,10 +1,12 @@
-use kimun_core::note::scan::FootnoteSpan;
+use kimun_core::note::scan::{FootnoteSpan, line_list_marker};
 use pulldown_cmark::{HeadingLevel, Options, Tag};
 use unicode_segmentation::UnicodeSegmentation;
 
 mod block_opener;
 pub(crate) mod cell_plan;
 pub(crate) mod detect;
+#[cfg(test)]
+mod list_marker_agreement;
 mod parsed_buffer;
 pub mod reveal;
 pub mod runs;
@@ -392,28 +394,14 @@ impl ParsedLine {
 }
 
 /// Detects whether a line is an indented list item (leading spaces or tab,
-/// followed by `-`/`*`/`+`/digit-dot + space). Used by `ParsedLine::parse`
+/// followed by a marker of the core rule, `line_list_marker`, ADR 0085: `-`,
+/// `*`, `+` or 1 to 9 digits and `.` or `)`, then a space, a tab or the line
+/// end). Used by `ParsedLine::parse`
 /// to decide whether to feed pulldown-cmark a synthetic parent-list context
 /// for single-line degenerate inputs.
 fn needs_synthetic_list_parent(line: &str) -> bool {
-    let trimmed = line.trim_start_matches([' ', '\t']);
-    if trimmed.len() == line.len() {
-        return false; // no leading whitespace → nothing to compensate for
-    }
-    list_marker_len(trimmed).is_some()
-}
-
-/// If the string begins with an unordered list marker (`- `, `* `, `+ `) or an
-/// ordered list marker (digits followed by `. `), returns the marker's length
-/// in bytes (including the trailing space). Otherwise `None`.
-///
-/// Digits are ASCII only, so byte length == char length here.
-/// Byte length of the leading run of ASCII space/tab characters in `line`.
-/// Equal to the char count for that run (whitespace is ASCII).
-pub(crate) fn leading_ws_byte_len(line: &str) -> usize {
-    line.bytes()
-        .take_while(|b| *b == b' ' || *b == b'\t')
-        .count()
+    // A marker with no indent opens its own list; nothing to compensate for.
+    line_list_marker(line).is_some_and(|marker| !marker.indent.is_empty())
 }
 
 /// Maps a pulldown-cmark start `Tag` to its corresponding `ElementKind`, for
@@ -434,22 +422,6 @@ pub(crate) fn tag_to_kind(tag: &Tag) -> Option<ElementKind> {
         },
         _ => return None,
     })
-}
-
-pub(crate) fn list_marker_len(s: &str) -> Option<usize> {
-    if s.starts_with("- ") || s.starts_with("* ") || s.starts_with("+ ") {
-        return Some(2);
-    }
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        i += 1;
-    }
-    if i > 0 && i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1] == b' ' {
-        Some(i + 2)
-    } else {
-        None
-    }
 }
 
 /// Per-char emphasis-modifier bits, OR-ed across nested elements. Public so a

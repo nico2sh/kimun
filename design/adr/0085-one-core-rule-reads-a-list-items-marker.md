@@ -69,3 +69,16 @@ So the editor draws no list styling for `1) a` or `-\ta`, and smart Enter does n
 - The facet view, the Ask revise match and the index do not change, apart from the two fixes on `nico2sh/render-issues`. The agreement tests prove it.
 - The rule reads columns from the start of the line, also inside a quote. The oracle test has quote cases to make sure that this matches pulldown-cmark.
 - The plan has a performance gate for the editor parse, because the rule runs once for each list item in the window parse.
+
+## Amendment, 2026-12-13: empty items and bare markers
+
+The build of the plan found two cases that the Consequences did not name.
+
+- An empty `-` item draws as a bullet off the caret line. pulldown-cmark reads a lone `-` as an empty list item, unless it sits under a paragraph line. Decision 2 accepts a marker followed by the line end, so the editor parse gives that row a sigil. Tests: `a_bare_marker_gets_a_sigil_end` and `a_bare_marker_draws_a_bullet_off_the_caret`.
+- Smart Enter on a bare marker keeps the old behavior. A bare marker is a row that holds only `-`, `*`, `+`, `1.` or `1)`, with no space after it. Enter on that row inserts a plain newline and keeps the marker. Smart Enter does not clear or dedent it. A bare `-` under a paragraph is a setext heading underline, and a user who typed only the marker did not start an item yet. A wide-gap empty item, such as `-  `, clears or dedents as `- ` does. Test: `smart_enter_leaves_a_bare_marker_alone`.
+- A list item in a quote draws its bullet beside the quote gutter. Off the caret row, the `>` stays hidden, and the row reads `• a`, `1. a` or `• [ ] t`. On the caret row, the row draws raw. A tab right after the `>` is read as part of the quote, so `>\t- a` is an item with a one-space gap. Tests: `a_quoted_list_item_draws_its_bullet_beside_the_gutter` and the `>\t- a` table row.
+
+Two known limits stay:
+
+- The task toggle reads tab stops from the text after the `>` prefix, not from the line start. The result differs only for a tab gap near 5 columns inside a quote.
+- `is_list_marker` now also reads a tab-indented line as a list marker line. This can cause one extra full parse. It never leaves a stale parse.

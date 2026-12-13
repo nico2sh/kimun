@@ -14,6 +14,8 @@
 //! costs one harmless full rebuild, and the post-slice verify is the
 //! correctness backstop if the heuristic ever diverges from pulldown.
 
+use kimun_core::note::scan::line_list_marker;
+
 /// Maximum leading-space indent before a block marker. CommonMark §4: a
 /// construct marker indented 4+ spaces is instead indented code.
 const MAX_BLOCK_INDENT: usize = 3;
@@ -21,10 +23,6 @@ const MAX_BLOCK_INDENT: usize = 3;
 /// Minimum run length of `` ` `` or `~` that opens a fenced code block
 /// (CommonMark §4.5).
 const FENCE_MIN_RUN: usize = 3;
-
-/// Maximum digits in an ordered-list marker (CommonMark §5.2: `123456789.`
-/// is a list, a 10-digit number is not).
-const MAX_ORDERED_LIST_DIGITS: usize = 9;
 
 /// The context-free block-opener shapes a single line exhibits. Each field
 /// is independent: a line can satisfy more than one (they are not mutually
@@ -121,41 +119,14 @@ fn is_blockquote_marker(line: &str) -> bool {
 /// `"*     "`) is a paragraph, not a list, so a flip from that to
 /// `"- x"` promotes the row to a list and must be detected.
 fn is_list_marker(line: &str) -> bool {
-    let (indent, trimmed) = split_indent(line);
+    let (indent, _) = split_indent(line);
     if indent > MAX_BLOCK_INDENT {
         return false;
     }
-    let mut chars = trimmed.chars();
-    let Some(first) = chars.next() else {
+    let Some(marker) = line_list_marker(line) else {
         return false;
     };
-    if matches!(first, '-' | '*' | '+') {
-        if !matches!(chars.next(), Some(' ' | '\t')) {
-            return false;
-        }
-        return chars.any(|c| !c.is_whitespace());
-    }
-    if first.is_ascii_digit() {
-        let mut digits = 1usize;
-        let mut next = chars.next();
-        while let Some(c) = next
-            && c.is_ascii_digit()
-        {
-            digits += 1;
-            if digits > MAX_ORDERED_LIST_DIGITS {
-                return false;
-            }
-            next = chars.next();
-        }
-        if !matches!(next, Some('.' | ')')) {
-            return false;
-        }
-        if !matches!(chars.next(), Some(' ' | '\t')) {
-            return false;
-        }
-        return chars.any(|c| !c.is_whitespace());
-    }
-    false
+    !line[marker.gap.end..].trim().is_empty()
 }
 
 #[cfg(test)]
@@ -182,6 +153,18 @@ mod tests {
         assert!(!opener_shape("\t   ").indented_code);
         assert!(opener_shape("    x").indented_code);
         assert!(opener_shape("\tx").indented_code);
+    }
+
+    #[test]
+    fn list_marker_reads_the_core_rule() {
+        assert!(opener_shape("1) a").list_marker);
+        assert!(opener_shape("-\ta").list_marker);
+        assert!(opener_shape("-   a").list_marker);
+        assert!(opener_shape("-     code").list_marker);
+        assert!(!opener_shape("-").list_marker);
+        assert!(!opener_shape("-  ").list_marker);
+        assert!(!opener_shape("1) ").list_marker);
+        assert!(!opener_shape("-a").list_marker);
     }
 
     #[test]

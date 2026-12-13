@@ -25,7 +25,7 @@ use crate::logic::editor::{markdown_edits, plain_keys, typing_run};
 use crate::logic::input::{Button, Key, KeyInput, Mods, PointerInput, PointerKind};
 use crate::logic::message::{AppMessage, AppTx};
 use crate::logic::text_action::TextAction;
-use kimun_core::note::scan::Footnotes;
+use kimun_core::note::scan::{Footnotes, line_list_marker};
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
@@ -1995,39 +1995,31 @@ impl Editor {
 /// quote markers and indent, a bullet or a number, and a space. `None` for a
 /// line that is not a task line.
 fn task_marker_cols(line: &str) -> Option<std::ops::Range<usize>> {
-    let chars: Vec<char> = line.chars().collect();
-    let mut at = 0;
-    // Indent and quote markers.
-    while chars
-        .get(at)
-        .is_some_and(|c| c.is_whitespace() || *c == '>')
-    {
-        at += 1;
-    }
-    // A bullet, or a number with its `.` or `)`.
-    match chars.get(at)? {
-        '-' | '*' | '+' => at += 1,
-        c if c.is_ascii_digit() => {
-            while chars.get(at).is_some_and(|c| c.is_ascii_digit()) {
-                at += 1;
-            }
-            if !matches!(chars.get(at), Some('.') | Some(')')) {
-                return None;
-            }
-            at += 1;
-        }
-        _ => return None,
-    }
-    // At least one space before the box.
-    let spaces = chars[at..].iter().take_while(|c| **c == ' ').count();
-    if spaces == 0 {
+    // Skip the quote markers and the spaces around them; the core rule reads
+    // the marker after them.
+    let quote_end = line
+        .char_indices()
+        .find(|(_, c)| !(c.is_whitespace() || *c == '>'))
+        .map_or(line.len(), |(at, _)| at);
+    let rest = &line[quote_end..];
+    let marker = line_list_marker(rest)?;
+    // The gap holds at least the space after the marker. A bare marker has
+    // no box.
+    if marker.gap.is_empty() {
         return None;
     }
-    at += spaces;
-    let boxed = chars.get(at..at + 3)?;
-    let closed = matches!(boxed, ['[', ' ' | 'x' | 'X', ']']);
-    let ends = chars.get(at + 3).is_none_or(|c| c.is_whitespace());
-    (closed && ends).then_some(at..at + 3)
+    let start = quote_end + marker.gap.end;
+    let boxed = line.get(start..)?;
+    let mut chars = boxed.chars();
+    let open = chars.next()? == '[';
+    let mark = chars.next()?;
+    let close = chars.next()? == ']';
+    let ends = chars.next().is_none_or(|c| c.is_whitespace());
+    if !(open && matches!(mark, ' ' | 'x' | 'X') && close && ends) {
+        return None;
+    }
+    let col = line[..start].chars().count();
+    Some(col..col + 3)
 }
 
 #[cfg(test)]
@@ -2039,6 +2031,12 @@ mod tests {
         assert_eq!(task_marker_cols("12. [X] three"), Some(4..7));
         assert_eq!(task_marker_cols("> - [ ] quoted"), Some(4..7));
         assert_eq!(task_marker_cols("- [ ]"), Some(2..5));
+    }
+
+    #[test]
+    fn task_marker_cols_accepts_a_tab_or_wide_gap() {
+        assert_eq!(task_marker_cols("-\t[ ] x"), Some(2..5));
+        assert_eq!(task_marker_cols("1)  [x] x"), Some(4..7));
     }
 
     #[test]

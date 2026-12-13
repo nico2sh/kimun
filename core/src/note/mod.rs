@@ -7,6 +7,7 @@ pub(crate) mod facets;
 mod footnotes;
 pub(crate) mod image_embed;
 pub(crate) mod link_target;
+mod list_marker;
 pub(crate) mod properties;
 mod property_links;
 mod rendered_match;
@@ -73,6 +74,7 @@ pub mod scan {
         footnote_definition_span, footnote_label_key, footnote_marker_spans, FootnoteDefinition,
         FootnoteIndex, FootnoteMarker, FootnoteSpan, Footnotes,
     };
+    pub use super::list_marker::{item_list_marker, line_list_marker, ListMarker, MarkerKind};
     pub use super::tag_placement::{PlacedTags, TagPlacement};
 
     /// A label token detected in note text, with byte-offset range and the

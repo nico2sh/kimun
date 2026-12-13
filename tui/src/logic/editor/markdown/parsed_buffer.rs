@@ -5,13 +5,10 @@
 
 use super::detect::{detect_footnotes, detect_image_placeholders, detect_wikilinks};
 use super::table::{self, Align, TableRowRole, scan_row};
-use super::{
-    Element, ElementKind, PARSER_OPTIONS, ParsedLine, leading_ws_byte_len, list_marker_len,
-    tag_to_kind,
-};
+use super::{Element, ElementKind, PARSER_OPTIONS, ParsedLine, tag_to_kind};
 use crate::logic::editor::parse_incremental::LineConstructKind;
 use crate::logic::editor::text_coords::byte_col_to_char_col;
-use kimun_core::note::scan::TagPlacement;
+use kimun_core::note::scan::{TagPlacement, item_list_marker};
 use pulldown_cmark::{BrokenLink, CodeBlockKind, CowStr, Event, Options, Parser, Tag, TagEnd};
 use std::collections::HashSet;
 use std::ops::Range;
@@ -504,27 +501,15 @@ impl ParsedBuffer {
                 }
                 Event::Start(Tag::Item) => {
                     // Pulldown-cmark's Item range does not always start at the
-                    // marker character — for nested items it starts at the
-                    // indentation-beyond-the-parent boundary, which can be
-                    // several chars before the marker. Scan the line from col
-                    // 0 to find leading whitespace + marker instead of relying
-                    // on `sc`.
-                    //
-                    // A tab-indented item can even start at the '\n' that
-                    // ends the previous row, so the item's row is the next one.
-                    let row = if joined.as_bytes().get(range.start) == Some(&b'\n') {
-                        sr + 1
-                    } else {
-                        sr
-                    };
-                    if row < lines.len() && list_sigil_end[row].is_none() {
-                        kinds[row] = LineConstructKind::ListMarker;
-                        let line = lines[row].as_str();
-                        let ws_end = leading_ws_byte_len(line);
-                        if let Some(len) = list_marker_len(&line[ws_end..]) {
-                            // ws_end is byte length but ASCII whitespace makes
-                            // it equal to the char count.
-                            list_sigil_end[row] = Some(ws_end + len);
+                    // marker: it can start inside the indent, or at the '\n'
+                    // that ends the previous row. The core marker rule (ADR
+                    // 0085) finds the marker and where its gap ends.
+                    if let Some(marker) = item_list_marker(&joined, range.clone()) {
+                        let (row, _) = byte_to_row_col(marker.marker.start, lines, &line_starts);
+                        if row < lines.len() && list_sigil_end[row].is_none() {
+                            kinds[row] = LineConstructKind::ListMarker;
+                            let gap_end = marker.gap.end - line_starts[row];
+                            list_sigil_end[row] = Some(byte_col_to_char_col(&lines[row], gap_end));
                         }
                     }
                 }

@@ -779,6 +779,10 @@ _Avoid_: hashtag in new text (code names excepted), nested tag, tag hierarchy, p
 The core rule that decides where a `#name` in note text counts as a tag: in prose, and not in code, an HTML block or the inside of an HTML tag, a link, a wikilink, a link reference definition, a footnote marker or frontmatter, and not after a backslash. The index walk, the editor highlight, the autocomplete and the image embed finder use it. It is separate from the tag-name rule, which decides what a name holds (ADR 0081).
 _Avoid_: hashtag exclusion, exclusion zones (one output of the rule, not the rule).
 
+**List marker**:
+The start of a list item: its indent, its bullet (`-`, `*`, `+`) or number (`1.`, `1)`), and the gap of spaces or tabs before the text. One core rule reads it (ADR 0085). The facet view, the Ask revise match, the editor and smart Enter all use that rule.
+_Avoid_: sigil (the editor's word for the hidden or muted part of a row, which also covers headings and quotes).
+
 **Property**:
 A typed key/value pair in a note's frontmatter block (`+++` TOML or `---` YAML): text, number, bool, date, date-time or list of text. Keys are matched case-insensitively but spelled as written (in the note, and in what `get_properties` returns); the index stores them lowercase. Indexed in the `properties` table and queried with `prop:`/`%`. The `tags` property also feeds **Labels**. Read leniently (a malformed block yields none); written strictly (a malformed block refuses the write).
 

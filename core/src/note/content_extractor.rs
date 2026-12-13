@@ -8,6 +8,7 @@ use crate::{
     note::{ContentChunk, NoteContentData},
 };
 
+use super::list_marker::line_list_marker;
 use super::properties::FrontmatterFormat;
 use super::walk::{overlaps_any, retarget_links, walk, TextLine, WalkLinkKind};
 use super::NoteLink;
@@ -548,22 +549,13 @@ pub fn heading_display_text(line: &str) -> Option<String> {
 fn strip_block_markers(line: &str) -> &str {
     let mut line = line.trim_start();
     loop {
-        let digits = line.len() - line.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-        let marker = match line.as_bytes() {
-            [b'>', ..] => 1,
-            [b'-' | b'*' | b'+', b' ' | b'\t', ..] => 1,
-            bytes
-                if (1..=9).contains(&digits)
-                    && matches!(
-                        bytes.get(digits..digits + 2),
-                        Some([b'.' | b')', b' ' | b'\t'])
-                    ) =>
-            {
-                digits + 1
-            }
-            _ => return line,
-        };
-        line = line[marker..].trim_start();
+        if let Some(rest) = line.strip_prefix('>') {
+            line = rest.trim_start();
+        } else if let Some(marker) = line_list_marker(line) {
+            line = line[marker.gap.end..].trim_start();
+        } else {
+            return line;
+        }
     }
 }
 
@@ -2951,7 +2943,38 @@ ls -la ./test
         assert!(!is_inside_exclusion_zone(text, text.len() + 5));
     }
 
-    use super::{atx_heading_text, heading_display_text, heading_section_range};
+    use super::{
+        atx_heading_text, heading_display_text, heading_section_range, strip_block_markers,
+    };
+
+    #[test]
+    fn strip_block_markers_reads_the_markers_of_the_case_table() {
+        const CASES: &[(&str, &[(&str, &str)])] = include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/list_marker_cases.rs"
+        ));
+        for (note, items) in CASES {
+            let mut items = items.iter().peekable();
+            for line in note.lines() {
+                let Some(&&(marker, gap)) = items.peek() else {
+                    break;
+                };
+                let after_quote = line.trim_start().trim_start_matches('>').trim_start();
+                let Some(rest) = after_quote.strip_prefix(marker) else {
+                    continue;
+                };
+                if !rest.starts_with([' ', '\t']) && !rest.is_empty() {
+                    continue;
+                }
+                items.next();
+                // The text after the gap; the code of `-     code` loses its
+                // extra indent too.
+                let want = rest.strip_prefix(gap).unwrap_or(rest).trim_start();
+                assert_eq!(strip_block_markers(line), want, "{line:?} in {note:?}");
+            }
+            assert!(items.next().is_none(), "{note:?}: an item has no line");
+        }
+    }
 
     #[test]
     fn heading_section_range_stops_at_the_next_heading() {

@@ -10,7 +10,7 @@
 
 use super::runs::LIST_BULLET;
 use super::table::{Align, TableGrid, TableRow, TableRowRole};
-use super::{ImagePlaceholder, RowFacts, cluster_width_at};
+use super::{ImagePlaceholder, ParsedLine, RowFacts, cluster_width_at};
 use unicode_segmentation::{Graphemes, UnicodeSegmentation};
 
 /// How a row draws as a whole.
@@ -338,6 +338,11 @@ impl<'a> RowPlan<'a> {
                     .flatten()
                     .max()
                     .unwrap_or(0)
+                },
+                quote_hidden_end: if kind == RowKind::Raw || caret.is_some() {
+                    0
+                } else {
+                    quote_prefix_end(line, parsed)
                 },
             },
             stamped: !facts.stamps.footnotes().is_empty(),
@@ -767,6 +772,23 @@ struct DrawRule {
     /// blockquote sigil ends, or 0. The blockquote counts only with the
     /// caret on the row: off it, the gutter stands in.
     sigil_end: usize,
+    /// The end of the quote prefix on a quoted list item, off the caret
+    /// row: the list sigil reaches past the `> `, but the gutter stands in
+    /// for it, so these chars stay hidden. 0 when none.
+    quote_hidden_end: usize,
+}
+
+/// The chars of the `>` prefix of a quoted list item: each `>` with the
+/// blanks around them, up to the marker. 0 when the row is not one.
+fn quote_prefix_end(line: &str, parsed: &ParsedLine) -> usize {
+    if parsed.blockquote_depth().is_none() || parsed.list_sigil_end().is_none() {
+        return 0;
+    }
+    // The run is ASCII, so its byte length is its char count.
+    let run = line.len() - line.trim_start_matches(['>', ' ', '\t']).len();
+    // A run with no `>`, such as the indent of `  - > a`, belongs to the
+    // list, not to a quote prefix.
+    if line[..run].contains('>') { run } else { 0 }
 }
 
 impl DrawRule {
@@ -783,10 +805,11 @@ impl DrawRule {
     /// Whether the char at `pos` draws, before the whole-row reveal.
     #[inline(always)]
     fn char_draws(self, facts: RowFacts<'_>, pos: usize) -> bool {
-        facts.shows_content(pos)
-            || self.in_sigil(pos)
-            || self.in_expanded(pos)
-            || !facts.parsed.in_any_element(pos)
+        pos >= self.quote_hidden_end
+            && (facts.shows_content(pos)
+                || self.in_sigil(pos)
+                || self.in_expanded(pos)
+                || !facts.parsed.in_any_element(pos))
     }
 }
 
@@ -1193,6 +1216,26 @@ mod tests {
     }
 
     #[test]
+    fn a_bare_marker_draws_a_bullet_off_the_caret() {
+        let line = "-";
+        let parsed = ParsedLine::parse(line);
+        let plan = RowPlan::new(line, RowFacts::unstamped(&parsed), None, false);
+        assert_eq!(drawn(&plan, 0), "•");
+    }
+
+    #[test]
+    fn a_tab_gap_keeps_its_tab_after_the_bullet() {
+        let line = "-\ta";
+        let parsed = ParsedLine::parse(line);
+        let plan = RowPlan::new(line, RowFacts::unstamped(&parsed), None, false);
+        let placed: Vec<_> = plan.placed(0).collect();
+        assert!(matches!(placed[0].draw, Draw::Glyph('•')));
+        // The tab after the marker stays a tab, drawn as source.
+        assert!(matches!(placed[1].draw, Draw::Source));
+        assert_eq!(placed[1].text, "\t");
+    }
+
+    #[test]
     fn a_blockquote_marker_hides_off_the_caret() {
         let line = "> q";
         let parsed = ParsedLine::parse(line);
@@ -1201,6 +1244,45 @@ mod tests {
         assert_eq!(off.gutter_depth(), Some(1));
         let on = RowPlan::new(line, RowFacts::unstamped(&parsed), Some(2), false);
         assert_eq!(drawn(&on, 0), "> q");
+        assert_eq!(on.gutter_depth(), None);
+    }
+
+    #[test]
+    fn a_quoted_list_item_draws_its_bullet_beside_the_gutter() {
+        for (line, want) in [
+            ("> - a", "\u{2022} a"),
+            ("> > - a", "\u{2022} a"),
+            ("> 1. a", "1. a"),
+            ("> - [ ] t", "\u{2022} [ ] t"),
+            (">\t- a", "\u{2022} a"),
+        ] {
+            let parsed = ParsedLine::parse(line);
+            let off = RowPlan::new(line, RowFacts::unstamped(&parsed), None, false);
+            assert_eq!(drawn(&off, 0), want, "{line:?} off the row");
+            assert!(off.gutter_depth().is_some(), "{line:?} gutter");
+        }
+    }
+
+    #[test]
+    fn an_indented_item_that_holds_a_quote_keeps_its_indent() {
+        // The leading blanks belong to the list, not to a quote prefix.
+        let lines = ["- x", "  - > a"];
+        let text: Vec<String> = lines.iter().map(|l| l.to_string()).collect();
+        let parsed = crate::logic::editor::markdown::ParsedBuffer::parse_lines(&text).lines;
+        let off = RowPlan::new(lines[1], RowFacts::unstamped(&parsed[1]), None, false);
+        assert!(
+            drawn(&off, 0).starts_with("  \u{2022}"),
+            "{:?}",
+            drawn(&off, 0)
+        );
+    }
+
+    #[test]
+    fn a_quoted_list_item_keeps_its_quote_sigil_on_the_caret_row() {
+        let line = "> - a";
+        let parsed = ParsedLine::parse(line);
+        let on = RowPlan::new(line, RowFacts::unstamped(&parsed), Some(4), false);
+        assert_eq!(drawn(&on, 0), "> - a");
         assert_eq!(on.gutter_depth(), None);
     }
 
