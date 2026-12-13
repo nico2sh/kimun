@@ -1766,13 +1766,4 @@ mod tests {
             }
         }
     }
-
-    #[test]
-    fn zz_probe_mixed() {
-        for line in ["> - > - > -", "> - > - > - a", "> - a", "- > - a"] {
-            let parsed = ParsedLine::parse(line);
-            let off = RowPlan::new(line, RowFacts::unstamped(&parsed), None, false);
-            eprintln!("{line:?}: off={:?} gutter={:?} lse={:?} qhe={} vis={:?}", drawn(&off, 0), off.gutter_depth(), parsed.list_sigil_end(), off.quote_hidden_end(), off.visible());
-        }
-    }
 }
