@@ -1152,11 +1152,6 @@ struct TableMark {
     align: Arc<[Align]>,
 }
 
-/// Marks the chars of a table row as text from `start` to the last char
-/// that is not a space, outside the trimmed text of each cell pulldown
-/// parsed. So the pipes, the spaces around the cells, the delimiter row and
-/// the cells past the header count draw as text, as in a paragraph. Inside a
-/// parsed cell, the Text events decide, so emphasis stars stay hidden.
 /// Mark the spaces and tabs at the end of the chars `text` of `line` as
 /// content. pulldown-cmark drops them from the text events, so without this
 /// they stay hidden as markup and a space typed at the end does not show
@@ -1173,6 +1168,11 @@ fn show_trailing_blanks(line: &str, text: Range<usize>, cv: &mut [bool]) {
     }
 }
 
+/// Marks the chars of a table row as text from `start` to the last char
+/// that is not a space, outside the trimmed text of each cell pulldown
+/// parsed. So the pipes, the spaces around the cells, the delimiter row and
+/// the cells past the header count draw as text, as in a paragraph. Inside a
+/// parsed cell, the Text events decide, so emphasis stars stay hidden.
 fn show_table_text(line: &str, start: usize, cells: &[Range<usize>], content_vis: &mut [bool]) {
     let chars: Vec<char> = line.chars().collect();
     let Some(text) = table::trim(&chars, start..chars.len()) else {

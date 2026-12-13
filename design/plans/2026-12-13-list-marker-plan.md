@@ -101,7 +101,7 @@ pub fn item_list_marker(text: &str, item: Range<usize>) -> Option<ListMarker>;
 pub fn line_list_marker(line: &str) -> Option<ListMarker>;
 ```
 
-- Produces: the case table, a Rust expression of type `&[(&str, &[(&str, &str)])]`: a note text, and for each list item in order its marker text and its gap text. Core tests read it with `include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/list_marker_cases.rs"))`. TUI tests read it with `include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../core/tests/fixtures/list_marker_cases.rs"))`.
+- Produces: the case table, a Rust expression of type `&[(&str, &[(&str, &str)])]`. Each case holds a note text. It also holds the marker text and the gap text of each list item, in order. Core tests read it with `include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/list_marker_cases.rs"))`. TUI tests read it with `include!(concat!(env!("CARGO_MANIFEST_DIR"), "/../core/tests/fixtures/list_marker_cases.rs"))`.
 
 - [ ] Step 1: Write the case table. Start with these cases. Add each case that a later task finds.
 
@@ -156,7 +156,7 @@ Files:
 - Modify: `core/src/note/content_extractor.rs` (`strip_block_markers`)
 
 - [ ] Step 1: Add the agreement tests first.
-  - In `blocks.rs`: for each case, the list item blocks start at the marker that the table gives, and the block text starts with the marker text.
+  - In `blocks.rs`: for each case, the list item blocks start at the marker that the table gives. The block text starts with the marker text.
   - In `rendered_match.rs`: for each case, each line of the indexed text maps back to its raw line, as `the_rendered_match_follows_the_indexer_on_list_items` does now. If the table does not hold that test's notes yet, move them into the table.
   - In `content_extractor.rs`: for each case, `strip_block_markers` on each item line gives the text after the gap.
   Run them. They pass or fail. Write down each failure: it is a drift to fix in Step 2.
@@ -176,7 +176,7 @@ Files:
 - Create: `tui/src/logic/editor/markdown/list_marker_agreement.rs` (`#[cfg(test)]`, declared in `mod.rs`)
 
 - [ ] Step 1: Save the bench baseline from the Performance gate.
-- [ ] Step 2: Write the agreement test. For each case, parse the lines with `ParsedBuffer::parse_lines`. Each row that holds an item marker has `list_sigil_end` equal to the char column of the gap end. Every other row has `None`. Add a test for each visible change of the ADR: `1) a`, `-\ta` and `1.\ta` get a sigil end, and `-   a` gets a sigil end of 4. Run it. Expected: the visible change cases fail.
+- [ ] Step 2: Write the agreement test. For each case, parse the lines with `ParsedBuffer::parse_lines`. Each row that holds an item marker has `list_sigil_end` equal to the char column of the gap end. Every other row has `None`. Add a test for each visible change of the ADR. `1) a`, `-\ta` and `1.\ta` get a sigil end. `-   a` gets a sigil end of 4. Run it. Expected: the visible change cases fail.
 - [ ] Step 3: In the `Start(Tag::Item)` arm, call `item_list_marker(&joined, range)`. Take the row and the char column from `marker.start` and `gap.end`. The tab fix from `nico2sh/render-issues` goes away. Its test `buffer_parse_tab_indented_items_keep_their_sigil` stays.
 - [ ] Step 4: `needs_synthetic_list_parent` calls `line_list_marker`. Keep `list_marker_len` and `leading_ws_byte_len` for now, because `markdown_edits.rs` still calls them. Task 5 removes those callers.
 - [ ] Step 5: Look at the bullet in `tui/src/logic/editor/markdown/cell_plan.rs`. The bullet glyph draws for a marker of `-`, `*` or `+`. With a tab gap, the tab after the marker stays a tab. Add a cell plan test for `-\ta` off the caret line: it draws `•` and then the tab.

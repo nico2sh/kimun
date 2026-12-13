@@ -30,7 +30,7 @@ The three disagree:
 4. The editor parse keeps its parser options. It does not turn on `ENABLE_TASKLISTS`.
 5. The done strike runs from the box end to the line end, on each row whose box holds `x` or `X`.
 6. Core's `toggle_task` finds tasks as the editor does. It parses without `ENABLE_TASKLISTS`, takes each item's marker with `item_list_marker` (ADR 0085), and reads the box right after the gap. So the list structure is the same in core, in the editor and in the facet view.
-7. One agreement test covers notes with several lines. For each row, the overlay columns, the click columns and the box that `toggle_task` flips agree: all three give the same box, or all three give none.
+7. One agreement test covers notes with several lines. For each row, three answers agree: the overlay columns, the click columns and the box that `toggle_task` flips. All three give the same box, or all three give none.
 
 ## Considered options
 
@@ -47,7 +47,7 @@ The three disagree:
   - A lazy `2. [ ] x` line under a paragraph loses its click target. That click did nothing before.
   - A box with nothing after it on the line, such as `- [ ]`, gets the box style. Its click worked before and still works.
   - A wide gap such as `-  [ ] a` gets the box style.
-  - A task line in the front matter, in an HTML block or after a top-level tab indent loses its box style and its click target. Core reads no task there.
+  - A task line loses its box style and its click target in three places. These are the front matter, an HTML block, and a line after a top-level tab indent. Core reads no task there.
 - `is_in_code_block` leaves the click path, because the gate covers code.
 - Visible changes in core, for each caller of `toggle_task` such as the facet view:
   - A task nested under an empty task, as in `- [ ]`, a blank line and `    - [ ] nested`, toggles.

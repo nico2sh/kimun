@@ -55,7 +55,7 @@ Two walks in `core/src/note/walk.rs` (`rebuild_code_span` and `source_text`) als
 
 - Visible changes, each one tested by the plan:
   - On a quoted task whose gap holds a tab, such as `> - \t[ ] a`, the toggle counts tab stops from the line start. The old click target, which toggled nothing, goes away. This closes the first known limit of the ADR 0085 amendment.
-  - A quoted list item with more than one space after the `>`, such as `>  - a`, keeps the extra columns as indent off the caret row, as an unquoted ` - a` does.
+  - Take a quoted list item with more than one space after the `>`, such as `>  - a`. Off the caret row, it keeps the extra columns as indent, as an unquoted ` - a` does.
   - A nested quoted list item keeps its indent off the caret row.
   - A task box after an item, a quote and another item, such as `> - > 1. [x] a`, toggles. Before, the click found no box.
 - The guard post-pass counts only the quotes before the first list item, as it does now. Its results do not change. The soak test covers it.

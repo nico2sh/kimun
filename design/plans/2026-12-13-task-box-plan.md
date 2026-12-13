@@ -25,7 +25,7 @@ Files:
   - a fence that holds `- [x] in fence`
   - `para` over `2. [ ] lazy`
   - `- [ ]` at the end of a line
-- [ ] Step 2: Add a check for the done strike: each row with a `[x]` box has a `TaskDone` overlay from the box end to the line end, and no other row has one.
+- [ ] Step 2: Add a check for the done strike. Each row with a `[x]` box has a `TaskDone` overlay from the box end to the line end. No other row has one.
 - [ ] Step 3: Run the test. Expected: it fails on the rows that ADR 0087 lists as visible changes.
 
 ### Task 2: `task_box` and its two callers
@@ -47,7 +47,7 @@ Added after the hand check of 2026-12-13 (ADR 0087, decision 6).
 Files:
 - Modify: `core/src/note/tasks.rs` (`toggle_task`)
 
-- [ ] Step 1: Add a test first. Under an empty task, `- [ ]`, a blank line and `    - [ ] nested`, line 2 toggles. Add a test for lines that are no task: indented code under a paragraph, a fenced line, a lazy `2. [ ] x` line, a box in the middle of the text, `- [ ]x` and a box in code inside an item.
+- [ ] Step 1: Add a test first. Under an empty task, `- [ ]`, a blank line and `    - [ ] nested`, line 2 toggles. Add a test for lines that are no task. The lines are indented code under a paragraph, a fenced line and a lazy `2. [ ] x` line. They also include a box in the middle of the text, `- [ ]x` and a box in code inside an item.
 - [ ] Step 2: `toggle_task` parses without `ENABLE_TASKLISTS`. For each item, it takes the marker with `item_list_marker` and reads the box right after the gap.
 - [ ] Step 3: Add the nested note to the editor agreement test. Run the core, TUI and GUI test commands, clippy and fmt.
 

@@ -345,6 +345,58 @@ mod tests {
 
     // ── smart enter ───────────────────────────────────────────────────────
 
+    const LIST_MARKER_CASES: &[(&str, &[(&str, &str)])] = include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../core/tests/fixtures/list_marker_cases.rs"
+    ));
+
+    /// Smart Enter agrees with the core case table (ADR 0085, decision 7).
+    /// Enter at the end of an unquoted item line with content continues the
+    /// list: the same indent, the next marker and the same gap. Smart Enter
+    /// reads unquoted lines only, so a quoted item line is not checked.
+    #[test]
+    fn smart_enter_reads_the_case_table() {
+        let mut mismatches = Vec::new();
+        for (note, items) in LIST_MARKER_CASES {
+            let mut next = 0;
+            for line in note.split('\n').map(|l| l.trim_end_matches('\r')) {
+                let Some((marker, gap)) = items.get(next) else {
+                    break;
+                };
+                let indent_end = line.len() - line.trim_start_matches([' ', '\t']).len();
+                let (indent, rest) = line.split_at(indent_end);
+                let opens = rest
+                    .trim_start_matches('>')
+                    .trim_start_matches([' ', '\t'])
+                    .strip_prefix(marker)
+                    .and_then(|r| r.strip_prefix(gap))
+                    .is_some_and(|r| !gap.is_empty() || r.trim().is_empty());
+                if !opens {
+                    continue;
+                }
+                next += 1;
+                if gap.is_empty() || rest.starts_with('>') {
+                    continue;
+                }
+                let following = increment_ordered_marker(marker).unwrap_or(marker.to_string());
+                let want = format!("{line}\n{indent}{following}{gap}");
+                let mut buf = at_end(line);
+                let handled = smart_enter(&mut buf);
+                if !handled || text(&buf) != want {
+                    mismatches.push(format!("  {line:?}: want {want:?}, got {:?}", text(&buf)));
+                }
+            }
+            if next != items.len() {
+                mismatches.push(format!("  {note:?}: matched {next} of {}", items.len()));
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "smart Enter reads the case table unlike core:\n{}",
+            mismatches.join("\n")
+        );
+    }
+
     #[test]
     fn smart_enter_continues_an_unordered_list() {
         let mut buf = at_end("- foo");

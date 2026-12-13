@@ -102,6 +102,13 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_task_on_the_last_line_without_a_line_break_toggles() {
+        // pulldown-cmark's tasklist option read it as text (ADR 0087).
+        assert_eq!(toggle_task("a\n\n- [ ]", 2, "- [ ]").unwrap(), "a\n\n- [x]");
+        assert_eq!(toggle_task("- [ ]", 0, "- [ ]").unwrap(), "- [x]");
+    }
+
+    #[test]
     fn a_box_that_is_not_right_after_a_marker_is_no_task() {
         for (text, line) in [
             ("para\n\n    - [ ] code\n", 2),

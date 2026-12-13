@@ -787,7 +787,7 @@ The core rule that decides where a `#name` in note text counts as a tag: in pros
 _Avoid_: hashtag exclusion, exclusion zones (one output of the rule, not the rule).
 
 **List marker**:
-The start of a list item: its indent, its bullet (`-`, `*`, `+`) or number (`1.`, `1)`), and the gap of spaces or tabs before the text. One core rule reads it (ADR 0085). The facet view, the Ask revise match, the editor and smart Enter all use that rule.
+The start of a list item. It holds the indent, the bullet (`-`, `*`, `+`) or the number (`1.`, `1)`), and the gap of spaces or tabs before the text. One core rule reads it (ADR 0085). The facet view, the Ask revise match, the editor and smart Enter all use that rule.
 _Avoid_: sigil (the editor's word for the hidden or muted part of a row, which also covers headings and quotes).
 
 **Container prefix**:

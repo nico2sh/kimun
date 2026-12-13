@@ -238,4 +238,51 @@ mod tests {
         // Pure content edit inside a list item: shape unchanged.
         assert_eq!(opener_shape("- a"), opener_shape("- ab"));
     }
+
+    const LIST_MARKER_CASES: &[(&str, &[(&str, &str)])] = include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../core/tests/fixtures/list_marker_cases.rs"
+    ));
+
+    /// `is_list_marker` agrees with the core case table (ADR 0085, decision
+    /// 7). An item line is a list marker line when it has content, sits
+    /// outside a quote and has at most `MAX_BLOCK_INDENT` leading spaces.
+    /// Every other line of a case is not one.
+    #[test]
+    fn is_list_marker_reads_the_case_table() {
+        let mut mismatches = Vec::new();
+        for (text, items) in LIST_MARKER_CASES {
+            let mut next = 0;
+            for line in text.split('\n') {
+                // The item this line opens, if it starts with the next
+                // marker and gap after its indent or quote prefix.
+                let opened = items.get(next).filter(|(marker, gap)| {
+                    line.trim_start_matches([' ', '\t', '>'])
+                        .strip_prefix(marker)
+                        .and_then(|rest| rest.strip_prefix(gap))
+                        .is_some_and(|rest| !gap.is_empty() || rest.trim().is_empty())
+                });
+                let want = match opened {
+                    Some((_, gap)) => {
+                        next += 1;
+                        let quoted = line.trim_start().starts_with('>');
+                        let (spaces, _) = split_indent(line);
+                        !gap.is_empty() && !quoted && spaces <= MAX_BLOCK_INDENT
+                    }
+                    None => false,
+                };
+                if is_list_marker(line) != want {
+                    mismatches.push(format!("  {text:?} line {line:?}: want {want}"));
+                }
+            }
+            if next != items.len() {
+                mismatches.push(format!("  {text:?}: matched {next} of {}", items.len()));
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "is_list_marker reads the case table unlike core:\n{}",
+            mismatches.join("\n")
+        );
+    }
 }

@@ -158,7 +158,7 @@ Files:
 - Create: `tui/src/logic/editor/markdown/container_prefix_agreement.rs` (`#[cfg(test)]`, declared in `tui/src/logic/editor/markdown/mod.rs`)
 
 - [ ] Step 1: Save the bench baseline from the Performance gate.
-- [ ] Step 2: Add the agreement test first. A task row is a row of the table that meets two conditions: its last container is an item, and its text at the content start begins with `[ ]`, `[x]` or `[X]`. For a task row, `task_marker_cols(line)` gives the char columns `c..c + 3`. Here `c` is the char count of `line[..content_start]`. For every other row, it gives `None`. Keep the existing tests of `task_marker_cols`, and keep `    - [ ] child` working: a nested task with a 4-space indent must toggle.
+- [ ] Step 2: Add the agreement test first. A task row is a row of the table that meets two conditions. Its last container is an item. Its text at the content start begins with `[ ]`, `[x]` or `[X]`. For a task row, `task_marker_cols(line)` gives the char columns `c..c + 3`. Here `c` is the char count of `line[..content_start]`. For every other row, it gives `None`. Keep the existing tests of `task_marker_cols`, and keep `    - [ ] child` working: a nested task with a 4-space indent must toggle.
 - [ ] Step 3: `task_marker_cols` takes the content start from `container_prefix`. It requires that the last container is an item with a gap that is not empty. Then it reads the box as it does now. The local skip of `>` and whitespace goes away.
 - [ ] Step 4: Run the TUI test command. Expected: all pass.
 - [ ] Step 5: Run clippy (`cargo clippy -p kimun-notes --all-targets -- -D warnings`) and fmt.

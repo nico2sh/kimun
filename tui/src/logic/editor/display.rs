@@ -2874,6 +2874,7 @@ pub(crate) mod tests {
             &["-  [ ] wide"],
             &["\t- [ ] tab code"],
             &["- [x] done", "- [ ] open"],
+            &["<div>", "- [ ] in html", "</div>"],
         ];
         for note in notes {
             let lines: Vec<String> = note.iter().map(|l| l.to_string()).collect();

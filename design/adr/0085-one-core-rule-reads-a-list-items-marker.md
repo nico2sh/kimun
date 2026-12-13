@@ -23,7 +23,7 @@ Places that read one line without a parse:
 6. Smart Enter in `tui/src/logic/editor/markdown_edits.rs`. It uses `list_marker_len` to continue a list.
 7. `task_marker_cols` in `tui/src/logic/editor/editor.rs`. It finds the box of a task line for the task toggle.
 
-pulldown-cmark does not always start an item's range at its marker. A nested item can start inside its indent. A tab-indented item can start at the line break at the end of the line above. The places in the first group handle this in different ways. On 2026-12-13 this caused a bug in the editor and in the facet view: a tab-indented item lost its bullet, and a facet chunk started on the wrong line. The branch `nico2sh/render-issues` fixes both bugs, each in its own place.
+pulldown-cmark does not always start an item's range at its marker. A nested item can start inside its indent. A tab-indented item can start at the line break at the end of the line above. The places in the first group handle this in different ways. On 2026-12-13 this caused a bug in the editor and in the facet view. A tab-indented item lost its bullet, and a facet chunk started on the wrong line. The branch `nico2sh/render-issues` fixes both bugs, each in its own place.
 
 The copies also disagree on which markers they accept. The TUI result in the table comes from a probe on 2026-12-13. The other results come from a reading of the code.
 
@@ -74,7 +74,7 @@ So the editor draws no list styling for `1) a` or `-\ta`, and smart Enter does n
 
 The build of the plan found two cases that the Consequences did not name.
 
-- An empty `-` item draws as a bullet off the caret line. pulldown-cmark reads a lone `-` as an empty list item, unless it sits under a paragraph line. Decision 2 accepts a marker followed by the line end, so the editor parse gives that row a sigil. Tests: `a_bare_marker_gets_a_sigil_end` and `a_bare_marker_draws_a_bullet_off_the_caret`.
+- An empty `-` item draws as a bullet off the caret line. pulldown-cmark reads a lone `-` as an empty list item. The exception is a `-` under a paragraph line. Decision 2 accepts a marker followed by the line end, so the editor parse gives that row a sigil. Tests: `a_bare_marker_gets_a_sigil_end` and `a_bare_marker_draws_a_bullet_off_the_caret`.
 - Smart Enter on a bare marker keeps the old behavior. A bare marker is a row that holds only `-`, `*`, `+`, `1.` or `1)`, with no space after it. Enter on that row inserts a plain newline and keeps the marker. Smart Enter does not clear or dedent it. A bare `-` under a paragraph is a setext heading underline, and a user who typed only the marker did not start an item yet. A wide-gap empty item, such as `-  `, clears or dedents as `- ` does. Test: `smart_enter_leaves_a_bare_marker_alone`.
 - A list item in a quote draws its bullet beside the quote gutter. Off the caret row, the `>` stays hidden, and the row reads `• a`, `1. a` or `• [ ] t`. On the caret row, the row draws raw. A tab right after the `>` is read as part of the quote, so `>\t- a` is an item with a one-space gap. Tests: `a_quoted_list_item_draws_its_bullet_beside_the_gutter` and the `>\t- a` table row.
 
