@@ -865,7 +865,7 @@ fn nvim_nerd_fonts_and_mouse_survive_a_save(cx: &mut TestAppContext) {
         let config = settings.workspace_config.get_or_insert_with(
             kimun_notes::settings::workspace_config::WorkspaceConfig::new_empty,
         );
-        config.global.mouse = !config.global.mouse;
+        config.mouse = !config.mouse;
     }
     let fonts = v.settings.read().unwrap().use_nerd_fonts;
     let mouse = v.settings.read().unwrap().mouse();
@@ -2212,9 +2212,10 @@ fn the_card_switch_follows_the_vault_the_window_names(cx: &mut TestAppContext) {
     {
         let mut settings = v.settings.write().unwrap();
         let wc = settings.workspace_config.as_mut().unwrap();
-        wc.add_workspace("other".to_string(), other.path().to_path_buf())
+        wc.registry
+            .add("other", other.path().to_path_buf())
             .unwrap();
-        wc.global.current_workspace = "other".to_string();
+        wc.registry.switch("other").unwrap();
     }
     // The next frame sees the new vault and reads it.
     s.pf_shows(SAVE_ID, cx);
@@ -2324,8 +2325,8 @@ fn a_save_never_writes_the_card_switch_of_another_vault(cx: &mut TestAppContext)
         {
             let mut settings = settings.write().unwrap();
             let wc = settings.workspace_config.as_mut().unwrap();
-            wc.add_workspace("other".to_string(), other_dir).unwrap();
-            wc.global.current_workspace = "other".to_string();
+            wc.registry.add("other", other_dir).unwrap();
+            wc.registry.switch("other").unwrap();
         }
         assert!(
             view.llm_retrieval().unwrap().dirty(),
@@ -2459,8 +2460,8 @@ fn a_missing_workspace_folder_disables_the_card_checkbox(cx: &mut TestAppContext
     {
         let mut settings = v.settings.write().unwrap();
         let wc = settings.workspace_config.as_mut().unwrap();
-        wc.add_workspace("gone".to_string(), gone.clone()).unwrap();
-        wc.global.current_workspace = "gone".to_string();
+        wc.registry.add("gone", gone.clone()).unwrap();
+        wc.registry.switch("gone").unwrap();
     }
     // The next frame sees the new vault and reads it.
     s.pf_shows(SAVE_ID, cx);
@@ -2493,9 +2494,10 @@ fn a_dropped_card_change_says_so(cx: &mut TestAppContext) {
     {
         let mut settings = v.settings.write().unwrap();
         let wc = settings.workspace_config.as_mut().unwrap();
-        wc.add_workspace("other".to_string(), other.path().to_path_buf())
+        wc.registry
+            .add("other", other.path().to_path_buf())
             .unwrap();
-        wc.global.current_workspace = "other".to_string();
+        wc.registry.switch("other").unwrap();
     }
     s.pf_shows(SAVE_ID, cx);
     until_cards_read(&s, &rt, cx);

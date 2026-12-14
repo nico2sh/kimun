@@ -2,7 +2,6 @@
 use std::path::PathBuf;
 
 use super::*;
-use crate::settings::workspace_config::WorkspaceConfig;
 
 /// A host-absolute path from a `/`-separated literal: `resolve_workspace_path`
 /// drops what `SystemPath` cannot make absolute, and `/a` has no drive on
@@ -20,15 +19,21 @@ fn abs(unix_style: &str) -> PathBuf {
 
 /// Settings with `names` registered at `/<name>`, `current` the current one.
 fn with_workspaces(names: &[&str], current: &str) -> AppSettings {
-    let mut wc = WorkspaceConfig::new_empty();
+    settings_with(|s| s.take_registry(registry_of(names, current)))
+}
+
+/// A registry with `names` registered at `/<name>`, `current` the stored
+/// pointer (it may name no entry).
+fn registry_of(names: &[&str], current: &str) -> WorkspaceRegistry {
+    let mut added = WorkspaceRegistry::new();
     for name in names {
-        wc.add_workspace((*name).to_string(), abs(&format!("/{name}")))
-            .unwrap();
+        added.add(name, abs(&format!("/{name}"))).unwrap();
     }
-    wc.global.current_workspace = current.to_string();
-    settings_with(|s| {
-        s.workspace_config = Some(wc);
-    })
+    let entries = added
+        .entries()
+        .map(|(name, entry)| (name.to_string(), entry.clone()))
+        .collect();
+    WorkspaceRegistry::from_parts(current.to_string(), entries)
 }
 
 /// Default settings, edited by `edit`.
@@ -192,8 +197,8 @@ fn new_reads_every_setting() {
     s.autosave_interval_secs = 30;
     s.editor_backend = EditorBackendSetting::Vim;
     let wc = s.workspace_config.as_mut().unwrap();
-    wc.global.update_check = false;
-    wc.global.mouse = false;
+    wc.update_check = false;
+    wc.mouse = false;
 
     let m = PreferencesModel::new(&s);
     assert_eq!(m.theme_name, "Gruvbox Light");
@@ -423,8 +428,8 @@ fn apply_writes_every_section() {
     assert_eq!(out.autosave_interval_secs, 60);
     assert_eq!(out.editor_backend, EditorBackendSetting::Vim);
     assert_eq!(
-        out.workspace_config.as_ref().unwrap().workspaces,
-        s.workspace_config.as_ref().unwrap().workspaces,
+        out.registry(),
+        s.registry(),
         "the workspace list is not the draft's"
     );
     assert!(!m.apply(&mut out), "applying again changes no theme");
@@ -471,10 +476,13 @@ fn a_new_name_is_trimmed_and_must_be_free() {
     assert_eq!(check_new_workspace_name(&s, "  notes ").unwrap(), "notes");
     assert!(matches!(
         check_new_workspace_name(&s, "   "),
-        Err(WorkspaceError::EmptyName)
+        Err(WorkspaceError::Registry(RegistryError::EmptyName))
     ));
     let dup = check_new_workspace_name(&s, " work ").unwrap_err();
-    assert!(matches!(&dup, WorkspaceError::Duplicate(n) if n == "work"));
+    assert!(matches!(
+        &dup,
+        WorkspaceError::Registry(RegistryError::Duplicate { name }) if name == "work"
+    ));
     assert_eq!(dup.to_string(), "Workspace 'work' already exists.");
     assert_eq!(
         check_new_workspace_name(&AppSettings::default(), "x").unwrap(),
@@ -482,77 +490,19 @@ fn a_new_name_is_trimmed_and_must_be_free() {
     );
 }
 
-#[test]
-fn add_workspace_lowercases_and_creates_the_config() {
-    let mut s = AppSettings::default();
-    add_workspace(&mut s, "Notes", abs("/notes")).unwrap();
-    assert_eq!(s.config_version, CURRENT_CONFIG_VERSION);
-    let wc = s.workspace_config.as_ref().unwrap();
-    assert!(wc.workspaces.contains_key("notes"));
-    assert_eq!(wc.global.current_workspace, "notes", "the first is current");
-
-    add_workspace(&mut s, "work", abs("/work")).unwrap();
-    assert_eq!(
-        s.workspace_config
-            .as_ref()
-            .unwrap()
-            .global
-            .current_workspace,
-        "notes",
-        "a later one does not take over"
-    );
-    assert!(matches!(
-        add_workspace(&mut s, "NOTES", abs("/other")),
-        Err(WorkspaceError::Duplicate(n)) if n == "notes"
-    ));
-    assert!(matches!(
-        add_workspace(&mut s, "bad:name", abs("/bad")),
-        Err(WorkspaceError::Register(
-            WorkspaceConfigError::InvalidName { .. }
-        ))
-    ));
-}
-
-#[test]
-fn rename_refiles_and_rejects_a_taken_name() {
-    let mut s = with_workspaces(&["a", "b"], "a");
-    assert!(rename_workspace(&mut s, "a", " c ").unwrap());
-    let wc = s.workspace_config.as_ref().unwrap();
-    assert!(wc.workspaces.contains_key("c") && !wc.workspaces.contains_key("a"));
-    assert_eq!(wc.global.current_workspace, "c", "the current one follows");
-
-    let err = rename_workspace(&mut s, "c", "b").unwrap_err();
-    assert!(matches!(&err, WorkspaceError::Duplicate(n) if n == "b"));
-    assert!(!rename_workspace(&mut s, "c", "c").unwrap(), "unchanged");
-    assert!(!rename_workspace(&mut s, "c", "  ").unwrap(), "empty");
-    assert!(
-        !rename_workspace(&mut s, "gone", "d").unwrap(),
-        "no such workspace"
-    );
-    assert!(!rename_workspace(&mut AppSettings::default(), "a", "b").unwrap());
-}
-
-#[test]
-fn delete_refuses_the_current_and_unknown_workspaces() {
-    let mut s = with_workspaces(&["a", "b"], "a");
-    assert!(matches!(
-        take_workspace_for_delete(&mut s, "a"),
-        Err(WorkspaceError::IsCurrent(_))
-    ));
-    assert!(matches!(
-        take_workspace_for_delete(&mut s, "nope"),
-        Err(WorkspaceError::NotFound(_))
-    ));
-    assert!(matches!(
-        take_workspace_for_delete(&mut AppSettings::default(), "a"),
-        Err(WorkspaceError::NotFound(_))
-    ));
-    let expected = s.workspace_artifacts("b");
-    let taken = take_workspace_for_delete(&mut s, "b").unwrap();
-    assert_eq!(taken, expected, "the artifacts are read before removal");
-    let wc = s.workspace_config.as_ref().unwrap();
-    assert!(!wc.workspaces.contains_key("b"));
-    assert!(wc.workspaces.contains_key("a"));
+/// The settings with `name` pointed at `path`, as a copy of the registry
+/// changed and taken back.
+fn with_path(s: &AppSettings, name: &str, path: PathBuf) -> AppSettings {
+    let mut moved = s.clone();
+    let mut registry = moved.registry().clone();
+    WorkspaceEdit::SetPath {
+        name: name.to_string(),
+        path,
+    }
+    .apply(&mut registry)
+    .unwrap();
+    moved.take_registry(registry);
+    moved
 }
 
 #[test]
@@ -560,24 +510,16 @@ fn moving_a_vault_flags_a_reindex() {
     let mut s = with_workspaces(&["main"], "main");
     s.report_indexed();
     let initial = s.clone();
-    assert!(
-        !set_workspace_path(&mut s, "main", abs("/main")),
-        "same path"
-    );
-    assert!(!s.needs_indexing());
-    assert_eq!(save_plan(&s, &initial), Ok(SavePlan::SaveOnly));
+    let same = with_path(&s, "main", abs("/main"));
+    assert!(!same.needs_indexing());
+    assert_eq!(save_plan(&same, &initial), Ok(SavePlan::SaveOnly));
 
-    assert!(set_workspace_path(&mut s, "main", abs("/moved")));
-    assert!(s.needs_indexing());
+    let moved = with_path(&s, "main", abs("/moved"));
+    assert!(moved.needs_indexing());
     assert!(matches!(
-        save_plan(&s, &initial),
+        save_plan(&moved, &initial),
         Ok(SavePlan::NeedsReindex { .. })
     ));
-
-    assert!(
-        !set_workspace_path(&mut s, "nope", abs("/x")),
-        "no such entry"
-    );
 }
 
 // ── Save plan ────────────────────────────────────────────────────────────────
@@ -593,8 +535,7 @@ fn an_unmoved_vault_only_saves() {
 #[test]
 fn a_moved_vault_needs_a_reindex_of_the_new_one() {
     let initial = with_workspaces(&["main"], "main");
-    let mut current = initial.clone();
-    set_workspace_path(&mut current, "main", abs("/moved"));
+    let current = with_path(&initial, "main", abs("/moved"));
     let moved = current.current_workspace().unwrap().unwrap();
     assert_eq!(
         moved.root(),
@@ -609,12 +550,7 @@ fn a_moved_vault_needs_a_reindex_of_the_new_one() {
     // Switching to another workspace is a move as well.
     let initial = with_workspaces(&["a", "b"], "a");
     let mut current = initial.clone();
-    current
-        .workspace_config
-        .as_mut()
-        .unwrap()
-        .global
-        .current_workspace = "b".into();
+    current.take_registry(registry_of(&["a", "b"], "b"));
     assert!(matches!(
         save_plan(&current, &initial),
         Ok(SavePlan::NeedsReindex { .. })
@@ -625,7 +561,7 @@ fn a_moved_vault_needs_a_reindex_of_the_new_one() {
 fn a_vault_changed_to_none_cannot_be_saved() {
     let initial = with_workspaces(&["main"], "main");
     let mut current = initial.clone();
-    current.clear_workspace();
+    current.take_registry(WorkspaceRegistry::new());
     let err = save_plan(&current, &initial).unwrap_err();
     assert_eq!(err, SaveError::NoWorkspace);
     assert_eq!(err.to_string(), "No workspace set");
@@ -689,43 +625,41 @@ fn config_info_summarises_the_settings() {
 
 #[test]
 fn workspace_names_share_one_rule_for_check_add_and_rename() {
-    let mut s = with_workspaces(&["work", "a"], "work");
+    let s = with_workspaces(&["work", "a"], "work");
     // Case-variant of an existing name is a duplicate up front, not a silent
     // refusal after `add_workspace` lowercases it.
     assert!(matches!(
         check_new_workspace_name(&s, "Work"),
-        Err(WorkspaceError::Duplicate(n)) if n == "work"
+        Err(WorkspaceError::Registry(RegistryError::Duplicate { name })) if name == "work"
     ));
     assert_eq!(check_new_workspace_name(&s, " NEW ").unwrap(), "new");
     assert!(matches!(
         check_new_workspace_name(&s, "a/b"),
-        Err(WorkspaceError::Register(
-            WorkspaceConfigError::InvalidName { .. }
-        ))
+        Err(WorkspaceError::Registry(RegistryError::InvalidName { .. }))
     ));
     // Rename: same rules.
+    let mut r = s.registry().clone();
+    let rename = |r: &mut WorkspaceRegistry, new: &str| {
+        WorkspaceEdit::Rename {
+            old: "a".into(),
+            new: new.into(),
+        }
+        .apply(r)
+    };
     assert!(matches!(
-        rename_workspace(&mut s, "a", "Work"),
-        Err(WorkspaceError::Duplicate(_))
+        rename(&mut r, "Work"),
+        Err(RegistryError::Duplicate { .. })
     ));
     assert!(matches!(
-        rename_workspace(&mut s, "a", "a/b"),
-        Err(WorkspaceError::Register(
-            WorkspaceConfigError::InvalidName { .. }
-        ))
+        rename(&mut r, "a/b"),
+        Err(RegistryError::InvalidName { .. })
     ));
     assert!(
-        !rename_workspace(&mut s, "a", "A").unwrap(),
+        !rename(&mut r, "A").unwrap().changed,
         "same name, other case"
     );
-    assert!(rename_workspace(&mut s, "a", "B").unwrap());
-    assert!(
-        s.workspace_config
-            .as_ref()
-            .unwrap()
-            .workspaces
-            .contains_key("b")
-    );
+    assert!(rename(&mut r, "B").unwrap().changed);
+    assert!(r.contains("b"));
 }
 
 #[test]
@@ -807,112 +741,126 @@ fn picker_and_preferences_start_on_the_same_theme_row() {
 
 #[test]
 fn workspace_edit_add_registers_and_the_first_becomes_current() {
-    let mut s = settings_with(|_| {});
+    let mut r = WorkspaceRegistry::new();
     let out = WorkspaceEdit::Add {
         name: " First ".into(),
         path: abs("/first"),
     }
-    .apply(&mut s)
+    .apply(&mut r)
     .unwrap();
     assert!(out.changed && out.current);
-    assert_eq!(s.current_workspace_name().as_deref(), Some("first"));
+    assert_eq!(out.name.as_deref(), Some("first"));
+    assert_eq!(r.current_name(), Some("first"));
     let out = WorkspaceEdit::Add {
         name: "second".into(),
         path: abs("/second"),
     }
-    .apply(&mut s)
+    .apply(&mut r)
     .unwrap();
     assert!(out.changed && !out.current, "the second is not current");
-    assert!(workspace_exists(&s, "second"));
+    assert!(r.contains("second"));
     let dup = WorkspaceEdit::Add {
         name: "SECOND".into(),
         path: abs("/x"),
     }
-    .apply(&mut s);
-    assert!(matches!(dup, Err(WorkspaceError::Duplicate(_))));
+    .apply(&mut r);
+    assert!(matches!(dup, Err(RegistryError::Duplicate { .. })));
     let empty = WorkspaceEdit::Add {
         name: "  ".into(),
         path: abs("/x"),
     }
-    .apply(&mut s);
-    assert!(matches!(empty, Err(WorkspaceError::EmptyName)));
+    .apply(&mut r);
+    assert!(matches!(empty, Err(RegistryError::EmptyName)));
 }
 
 #[test]
 fn workspace_edit_rename_refuses_empty_and_duplicates() {
-    let mut s = with_workspaces(&["a", "b"], "a");
+    let mut r = registry_of(&["a", "b"], "a");
     let empty = WorkspaceEdit::Rename {
         old: "a".into(),
         new: " ".into(),
     }
-    .apply(&mut s);
-    assert!(matches!(empty, Err(WorkspaceError::EmptyName)));
+    .apply(&mut r);
+    assert!(matches!(empty, Err(RegistryError::EmptyName)));
     let dup = WorkspaceEdit::Rename {
         old: "a".into(),
         new: "b".into(),
     }
-    .apply(&mut s);
-    assert!(matches!(dup, Err(WorkspaceError::Duplicate(_))));
+    .apply(&mut r);
+    assert!(matches!(dup, Err(RegistryError::Duplicate { .. })));
     let same = WorkspaceEdit::Rename {
         old: "a".into(),
         new: "a".into(),
     }
-    .apply(&mut s)
+    .apply(&mut r)
     .unwrap();
     assert!(!same.changed);
     let out = WorkspaceEdit::Rename {
         old: "a".into(),
         new: "c".into(),
     }
-    .apply(&mut s)
+    .apply(&mut r)
     .unwrap();
     assert!(out.changed && out.current);
-    assert_eq!(s.current_workspace_name().as_deref(), Some("c"));
+    assert_eq!(r.current_name(), Some("c"));
 }
 
 #[test]
 fn workspace_edit_delete_refuses_the_current_one() {
-    let mut s = with_workspaces(&["a", "b"], "a");
-    let refused = WorkspaceEdit::Delete { name: "a".into() }.apply(&mut s);
-    assert!(matches!(refused, Err(WorkspaceError::IsCurrent(_))));
+    let mut r = registry_of(&["a", "b"], "a");
+    let refused = WorkspaceEdit::Delete { name: "a".into() }.apply(&mut r);
+    assert!(matches!(refused, Err(RegistryError::IsCurrent { .. })));
     let out = WorkspaceEdit::Delete { name: "b".into() }
-        .apply(&mut s)
+        .apply(&mut r)
         .unwrap();
-    assert!(out.changed && out.artifacts.is_some());
-    assert!(!workspace_exists(&s, "b"));
+    assert!(out.changed);
+    let (name, entry) = out.removed.expect("the removed entry");
+    assert_eq!(name, "b");
+    assert_eq!(entry.path, abs("/b"));
+    assert!(!r.contains("b"));
 }
 
 #[test]
 fn workspace_edit_set_path_says_whether_the_vault_moved() {
-    let mut s = with_workspaces(&["a", "b"], "a");
+    let mut r = registry_of(&["a", "b"], "a");
     let same = WorkspaceEdit::SetPath {
         name: "b".into(),
         path: abs("/b"),
     }
-    .apply(&mut s)
+    .apply(&mut r)
     .unwrap();
     assert!(!same.changed && !same.moved && !same.current);
     let other = WorkspaceEdit::SetPath {
         name: "b".into(),
         path: abs("/elsewhere"),
     }
-    .apply(&mut s)
+    .apply(&mut r)
     .unwrap();
     assert!(other.moved && !other.current);
     let current = WorkspaceEdit::SetPath {
         name: "a".into(),
         path: abs("/moved"),
     }
-    .apply(&mut s)
+    .apply(&mut r)
     .unwrap();
     assert!(current.moved && current.current);
-    assert!(s.needs_indexing());
     let unknown = WorkspaceEdit::SetPath {
         name: "zz".into(),
         path: abs("/x"),
     }
-    .apply(&mut s);
-    assert!(matches!(unknown, Err(WorkspaceError::NotFound(_))));
+    .apply(&mut r);
+    assert!(matches!(unknown, Err(RegistryError::NotFound { .. })));
+}
+
+/// Only a move of the current workspace flags a reindex: another
+/// workspace's folder is not the open vault.
+#[test]
+fn moving_another_workspace_flags_no_reindex() {
+    let mut s = with_workspaces(&["a", "b"], "a");
+    s.report_indexed();
+    let moved = with_path(&s, "b", abs("/elsewhere"));
+    assert_ne!(moved.registry().get("b"), s.registry().get("b"));
+    assert!(!moved.needs_indexing());
 }
 
 #[test]

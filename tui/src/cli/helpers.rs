@@ -25,7 +25,7 @@ pub fn resolve_workspace_config(settings: &AppSettings) -> Result<(SystemPath, S
     let name = settings
         .workspace_config
         .as_ref()
-        .map(|wc| wc.global.current_workspace.clone())
+        .map(|wc| wc.registry.current_name_raw().to_string())
         .unwrap_or_else(|| "default".to_string());
 
     match path {
@@ -52,12 +52,10 @@ pub fn load_and_resolve_workspace(
 /// back to `VaultPath::root()` when there is none.
 pub fn resolve_quick_note_path(settings: &AppSettings) -> String {
     let root = kimun_core::nfs::VaultPath::root().to_string();
-    if let Some(ref ws_config) = settings.workspace_config
-        && let Some(entry) = ws_config.get_current_workspace()
-    {
-        return entry.effective_quick_note_path();
-    }
-    root
+    settings
+        .registry()
+        .current()
+        .map_or(root, |(_, entry)| entry.effective_quick_note_path())
 }
 
 /// The current workspace, resolved, as a CLI error when there is none or its

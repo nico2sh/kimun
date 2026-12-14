@@ -60,14 +60,17 @@ pub(super) struct Pair {
 
 /// Name `name` the current workspace in `settings` (in memory).
 pub(super) fn set_current(settings: &SharedSettings, name: &str) {
-    settings
-        .write()
-        .unwrap()
-        .workspace_config
-        .as_mut()
-        .unwrap()
-        .global
-        .current_workspace = name.into();
+    // `from_parts`, so a test can name no workspace or a missing one.
+    let mut settings = settings.write().unwrap();
+    let entries = settings
+        .registry()
+        .entries()
+        .map(|(name, entry)| (name.to_string(), entry.clone()))
+        .collect();
+    settings.take_registry(kimun_core::workspace::WorkspaceRegistry::from_parts(
+        name.to_string(),
+        entries,
+    ));
 }
 
 pub(super) fn current(settings: &SharedSettings) -> Option<String> {
@@ -119,10 +122,13 @@ pub(super) async fn pair() -> Pair {
         AppSettings::load_from_file(config.clone()).unwrap(),
     ));
     fill(&settings, B_NOTES).await;
-    set_current(&settings, "a");
-    fill(&settings, A_NOTES).await;
     // On disk too: the config names `a`.
-    settings.read().unwrap().save_to_disk().unwrap();
+    settings
+        .write()
+        .unwrap()
+        .update_registry(|r| r.switch("a"))
+        .unwrap();
+    fill(&settings, A_NOTES).await;
     Pair {
         settings,
         config,

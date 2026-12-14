@@ -8,8 +8,9 @@ use std::path::{Path, PathBuf};
 
 use crate::settings::config_migration::CURRENT_CONFIG_VERSION;
 use crate::settings::themes::Theme;
-use crate::settings::workspace_config::{WorkspaceConfig, WorkspaceConfigError};
-use crate::settings::{AppSettings, EditorBackendSetting, SharedSettings};
+use crate::settings::workspace_config::WorkspaceConfig;
+use crate::settings::{AppSettings, EditorBackendSetting, RegistryUpdateError, SharedSettings};
+use kimun_core::workspace::WorkspaceRegistry;
 
 // ── Steps ────────────────────────────────────────────────────────────────────
 
@@ -96,13 +97,9 @@ pub const BACKENDS: [(EditorBackendSetting, &str, &str); 3] = [
 pub fn suggest_name(path: &Path) -> String {
     let name = path
         .file_name()
-        .map(|n| n.to_string_lossy().to_lowercase())
+        .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    if kimun_core::nfs::filename::validate_filename(&name).is_ok() && !name.is_empty() {
-        name
-    } else {
-        "notes".to_string()
-    }
+    WorkspaceRegistry::normalize_name(&name).unwrap_or_else(|_| "notes".to_string())
 }
 
 /// `nvim` reachable? Explicit configured path wins; otherwise scan PATH.
@@ -378,10 +375,9 @@ impl OnboardingModel {
     /// `false` (draft untouched) when the name is empty or invalid. A valid
     /// name with no directory chosen yet has nowhere to go and is dropped.
     pub fn set_workspace_name(&mut self, raw: &str) -> bool {
-        let name = raw.trim().to_lowercase();
-        if name.is_empty() || kimun_core::nfs::filename::validate_filename(&name).is_err() {
+        let Ok(name) = WorkspaceRegistry::normalize_name(raw) else {
             return false;
-        }
+        };
         if let Some((n, _)) = self.draft.workspace.as_mut() {
             *n = name;
             self.name_edited = true;
@@ -434,9 +430,10 @@ pub enum CommitError {
         path: PathBuf,
         source: kimun_core::system::SystemError,
     },
-    /// The workspace could not be registered (invalid or duplicate name).
+    /// The workspace could not be registered (invalid or duplicate name), or
+    /// the configuration could not be written.
     #[error(transparent)]
-    Register(#[from] WorkspaceConfigError),
+    Register(#[from] RegistryUpdateError),
 }
 
 impl CommitError {
@@ -460,7 +457,7 @@ pub fn commit(
 ) -> Result<(), CommitError> {
     apply_draft(settings, draft, first_run)?;
     if let Err(e) = settings
-        .read()
+        .write()
         .expect("settings lock poisoned")
         .save_to_disk()
     {
@@ -469,18 +466,25 @@ pub fn commit(
     Ok(())
 }
 
-/// [`commit`] without the save: the directory and the in-memory settings
-/// only. For a frontend that persists the settings through its own write
-/// path (the GUI's never overwrites a config it could not read).
+/// [`commit`] without the save of the whole settings. On a first run the
+/// directory is created and the workspace is added to the config file through
+/// the registry helper ([`AppSettings::update_registry`]), so a workspace
+/// another kimün added meanwhile is kept. The rest of the draft goes to the
+/// in-memory settings only. For a frontend that persists the settings
+/// through its own write path (the GUI's never overwrites a config it could
+/// not read).
 ///
-/// Synchronous and blocking (directory creation): run it off the UI thread.
+/// Synchronous and blocking (directory creation, config write): run it off
+/// the UI thread.
 pub fn apply_draft(
     settings: &SharedSettings,
     draft: &Draft,
     first_run: bool,
 ) -> Result<(), CommitError> {
-    // Filesystem work happens before the settings lock is taken — a slow
-    // mount must not stall settings readers for its duration.
+    // The workspace folder is made before the settings lock is taken, so a
+    // slow mount does not stall settings readers. The registry write reads
+    // and writes the config file under the lock, as every registry change
+    // does.
     let workspace = if first_run {
         let Some((name, path)) = draft.workspace.clone() else {
             return Err(CommitError::NoWorkspace);
@@ -489,7 +493,7 @@ pub fn apply_draft(
         if let Err(source) = kimun_core::system::create_dir(&path) {
             // `create_dir` can fail *after* creating the directory — it
             // canonicalizes as a second step — so this needs the same
-            // rollback as the `add_workspace` failure below. Non-recursive,
+            // rollback as the registry failure below. Non-recursive,
             // so a pre-existing or non-empty directory is never touched.
             if !existed {
                 kimun_core::system::remove_empty_dir(&path).ok();
@@ -502,10 +506,8 @@ pub fn apply_draft(
     };
     let mut s = settings.write().expect("settings lock poisoned");
     if let Some((name, path, existed)) = workspace {
-        let wc = s
-            .workspace_config
-            .get_or_insert_with(WorkspaceConfig::new_empty);
-        if let Err(e) = wc.add_workspace(name, path.clone()) {
+        let folder = path.clone();
+        if let Err(e) = s.update_registry(|r| r.add(&name, folder)) {
             drop(s);
             // Roll back a directory this run created. Non-recursive, so a
             // pre-existing or non-empty directory is never touched.
@@ -520,7 +522,6 @@ pub fn apply_draft(
     s.editor_backend = draft.editor_backend;
     s.workspace_config
         .get_or_insert_with(WorkspaceConfig::new_empty)
-        .global
         .update_check = draft.update_check;
     s.set_theme(draft.theme_name.clone());
     Ok(())
@@ -747,11 +748,9 @@ mod tests {
     fn shared_with_workspace() -> SharedSettings {
         let mut s = AppSettings::default();
         let mut wc = WorkspaceConfig::new_empty();
-        wc.add_workspace(
-            "notes".to_string(),
-            std::env::temp_dir().join("kimun_onb_ws"),
-        )
-        .unwrap();
+        wc.registry
+            .add("notes", std::env::temp_dir().join("kimun_onb_ws"))
+            .unwrap();
         s.workspace_config = Some(wc);
         Arc::new(RwLock::new(s))
     }
@@ -1089,12 +1088,9 @@ mod tests {
         let names = |s: &SharedSettings| -> Vec<String> {
             s.read()
                 .unwrap()
-                .workspace_config
-                .as_ref()
-                .unwrap()
-                .workspaces
-                .keys()
-                .cloned()
+                .registry()
+                .entries()
+                .map(|(name, _)| name.to_string())
                 .collect()
         };
         let before = names(&settings);
@@ -1314,7 +1310,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_draft_applies_without_saving() {
+    fn apply_draft_writes_only_the_workspace() {
         let tmp = tempfile::TempDir::new().unwrap();
         let cfg = tmp.path().join("config.toml");
         let settings = shared_defaults();
@@ -1322,13 +1318,21 @@ mod tests {
         let mut m = model(&settings);
         let ws = tmp.path().join("ws");
         m.draft.workspace = Some(("ws".to_string(), ws.clone()));
+        m.draft.use_nerd_fonts = true;
         apply_draft(&settings, &m.draft, true).unwrap();
         assert!(ws.is_dir());
         assert_eq!(
             settings.read().unwrap().current_workspace_name().as_deref(),
             Some("ws")
         );
-        assert!(!cfg.exists(), "nothing written");
+        assert!(settings.read().unwrap().use_nerd_fonts);
+        let disk = AppSettings::load_from_file(cfg).unwrap();
+        assert_eq!(
+            disk.registry().current_name(),
+            Some("ws"),
+            "the workspace is written through the registry helper"
+        );
+        assert!(!disk.use_nerd_fonts, "the rest of the draft is not written");
     }
 
     #[test]
@@ -1338,12 +1342,20 @@ mod tests {
         // A leftover workspace entry named "notes" with no current workspace:
         // first_run is true, but registering another "notes" must fail.
         let shared = {
+            use kimun_core::workspace::WorkspaceRegistry;
             let mut s = AppSettings::default();
+            s.config_file = Some(tmp.join("config.toml"));
+            let mut added = WorkspaceRegistry::new();
+            added.add("notes", tmp.join("other")).unwrap();
+            let entries = added
+                .entries()
+                .map(|(name, entry)| (name.to_string(), entry.clone()))
+                .collect();
             let mut wc = WorkspaceConfig::new_empty();
-            wc.add_workspace("notes".to_string(), tmp.join("other"))
-                .unwrap();
-            wc.global.current_workspace = String::new();
+            wc.registry = WorkspaceRegistry::from_parts(String::new(), entries);
             s.workspace_config = Some(wc);
+            // On disk too: the registry change reads the file.
+            s.save_to_disk().unwrap();
             Arc::new(RwLock::new(s))
         };
         let mut m = model(&shared);

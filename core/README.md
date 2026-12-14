@@ -70,6 +70,17 @@ let vault = workspace.open(&cache_dir, EditOrigin::Person).await?;
 vault.validate_and_init().await?;
 ```
 
+### Keep the Workspace registry
+
+An app keeps a `WorkspaceRegistry` in its own store, in any format. The registry holds the names, the file keys and the current pointer, and refuses bad names.
+
+```rust,ignore
+let mut registry = WorkspaceRegistry::new();
+registry.add("Notes", "/home/me/notes".into())?; // stored as "notes", now current
+registry.resolve_against(&config_dir);
+let vault = registry.current_workspace().unwrap()?.open(&cache_dir, EditOrigin::Person).await?;
+```
+
 Two principles shape the API:
 
 - **The filesystem is the source of truth.** The index is a rebuildable cache; search, backlinks, and suggestions are served from SQLite, but the Markdown files always win.

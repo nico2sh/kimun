@@ -344,7 +344,7 @@ impl EditorScreen {
             OpenOutcome::Opened(_) => {
                 // Vestigial: the history lives in `HistoryFile` now (written by
                 // the session). Kept so TUI behaviour is unchanged.
-                let settings_snapshot = self.settings.read().unwrap().clone();
+                let mut settings_snapshot = self.settings.read().unwrap().clone();
                 tokio::spawn(async move {
                     settings_snapshot.save_to_disk().ok();
                 });
@@ -1144,7 +1144,7 @@ impl EditorScreen {
             state,
             is_journal,
         );
-        let snapshot = self.settings.read().unwrap().clone();
+        let mut snapshot = self.settings.read().unwrap().clone();
         tokio::spawn(async move {
             snapshot.save_to_disk().ok();
         });
@@ -1524,7 +1524,7 @@ impl EditorScreen {
                 }
                 self.theme = (*theme).adapt_to_terminal();
                 if persist {
-                    let snapshot = self.settings.read().unwrap().clone();
+                    let mut snapshot = self.settings.read().unwrap().clone();
                     tokio::spawn(async move {
                         snapshot.save_to_disk().ok();
                     });
@@ -2374,7 +2374,7 @@ impl AppScreen for EditorScreen {
                         Style::default().fg(theme.accent.to_ratatui()),
                     ),
                     ratatui::text::Span::styled(
-                        format!("  {}", wc.global.current_workspace),
+                        format!("  {}", wc.registry.current_name_raw()),
                         Style::default().fg(theme.gray.to_ratatui()),
                     ),
                 ])
@@ -2767,9 +2767,7 @@ mod tests {
     fn point_settings_at(settings: &SharedSettings, dir: &tempfile::TempDir) {
         use crate::settings::workspace_config::WorkspaceConfig;
         let mut wc = WorkspaceConfig::new_empty();
-        wc.add_workspace("main".to_string(), dir.path().to_path_buf())
-            .unwrap();
-        wc.global.current_workspace = "main".to_string();
+        wc.registry.add("main", dir.path().to_path_buf()).unwrap();
         settings.write().unwrap().workspace_config = Some(wc);
     }
 

@@ -1,19 +1,22 @@
 use chrono::Utc;
-use kimun_notes::settings::workspace_config::{
-    GlobalConfig, WorkspaceConfig, WorkspaceConfigError, WorkspaceEntry,
-};
+use kimun_core::workspace::WorkspaceRegistry;
+use kimun_notes::settings::workspace_config::{WorkspaceConfig, WorkspaceEntry};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+/// A config with `current` and `workspaces`, both switches on.
+fn config_of(current: &str, workspaces: BTreeMap<String, WorkspaceEntry>) -> WorkspaceConfig {
+    WorkspaceConfig {
+        registry: WorkspaceRegistry::from_parts(current.to_string(), workspaces),
+        ..WorkspaceConfig::new_empty()
+    }
+}
+
 #[test]
 fn workspace_config_serializes_to_toml() {
-    let config = WorkspaceConfig {
-        global: GlobalConfig {
-            current_workspace: "default".to_string(),
-            update_check: true,
-            mouse: true,
-        },
-        workspaces: BTreeMap::from([(
+    let config = config_of(
+        "default",
+        BTreeMap::from([(
             "default".to_string(),
             WorkspaceEntry {
                 path: PathBuf::from("/Users/user/notes"),
@@ -26,7 +29,7 @@ fn workspace_config_serializes_to_toml() {
                 file_key: None,
             },
         )]),
-    };
+    );
 
     let toml = toml::to_string(&config).unwrap();
     assert!(toml.contains("[global]"));
@@ -37,7 +40,7 @@ fn workspace_config_serializes_to_toml() {
 #[test]
 fn workspace_serialization_order_is_deterministic() {
     // Workspaces are stored in a BTreeMap so the TOML output is sorted by name
-    // and stable across saves — otherwise every save reshuffles the sections
+    // and stable across saves. Otherwise every save reshuffles the sections
     // (the bug where running the example app kept reordering config.toml).
     let created = chrono::DateTime::parse_from_rfc3339("2024-01-15T10:30:00Z")
         .unwrap()
@@ -50,18 +53,16 @@ fn workspace_serialization_order_is_deterministic() {
         resolved_path: None,
         file_key: None,
     };
-    let make = || WorkspaceConfig {
-        global: GlobalConfig {
-            current_workspace: "personal".to_string(),
-            update_check: true,
-            mouse: true,
-        },
-        // Inserted out of alphabetical order on purpose.
-        workspaces: BTreeMap::from([
-            ("work".to_string(), entry("work")),
-            ("personal".to_string(), entry("personal")),
-            ("archive".to_string(), entry("archive")),
-        ]),
+    let make = || {
+        config_of(
+            "personal",
+            // Inserted out of alphabetical order on purpose.
+            BTreeMap::from([
+                ("work".to_string(), entry("work")),
+                ("personal".to_string(), entry("personal")),
+                ("archive".to_string(), entry("archive")),
+            ]),
+        )
     };
 
     let toml = toml::to_string(&make()).unwrap();
@@ -81,7 +82,7 @@ fn workspace_serialization_order_is_deterministic() {
 #[test]
 fn mouse_defaults_on_when_absent() {
     // A [global] table written before the mouse setting existed must still load,
-    // with mouse capture enabled (today's behavior) — no silent regression.
+    // with mouse capture enabled (today's behavior): no silent regression.
     let toml = r#"
 [global]
 current_workspace = "default"
@@ -89,90 +90,26 @@ current_workspace = "default"
 [workspaces]
 "#;
     let config: WorkspaceConfig = toml::from_str(toml).unwrap();
-    assert!(config.global.mouse, "mouse should default on when absent");
+    assert!(config.mouse, "mouse should default on when absent");
+    assert!(config.update_check, "so does the update check");
 }
 
 #[test]
 fn mouse_false_round_trips() {
     let config = WorkspaceConfig {
-        global: GlobalConfig {
-            current_workspace: "default".to_string(),
-            update_check: true,
-            mouse: false,
-        },
-        workspaces: BTreeMap::new(),
+        mouse: false,
+        ..WorkspaceConfig::new_empty()
     };
     let toml = toml::to_string(&config).unwrap();
     let parsed: WorkspaceConfig = toml::from_str(&toml).unwrap();
-    assert!(
-        !parsed.global.mouse,
-        "mouse = false should survive a round trip"
-    );
-}
-
-#[test]
-fn workspace_config_add_workspace() {
-    let mut config = WorkspaceConfig::new_empty();
-
-    // Add first workspace
-    let result = config.add_workspace("default".to_string(), PathBuf::from("/Users/user/notes"));
-    assert!(result.is_ok());
-    assert_eq!(config.global.current_workspace, "default");
-
-    // Verify it was added
-    assert!(config.workspaces.contains_key("default"));
-    let entry = config.get_workspace("default");
-    assert!(entry.is_some());
-    assert_eq!(entry.unwrap().path, PathBuf::from("/Users/user/notes"));
-
-    // Add second workspace
-    let result = config.add_workspace("work".to_string(), PathBuf::from("/Users/user/work"));
-    assert!(result.is_ok());
-    // Current should still be default
-    assert_eq!(config.global.current_workspace, "default");
-
-    // Try to add duplicate
-    let result = config.add_workspace("default".to_string(), PathBuf::from("/Users/user/other"));
-    assert!(result.is_err());
-    let err = result.unwrap_err();
-    match err {
-        WorkspaceConfigError::DuplicateWorkspace {
-            name,
-            existing_path,
-        } => {
-            assert_eq!(name, "default");
-            assert_eq!(existing_path, PathBuf::from("/Users/user/notes"));
-        }
-        _ => panic!("expected DuplicateWorkspace"),
-    }
-}
-
-#[test]
-fn workspace_config_get_current_workspace() {
-    let mut config = WorkspaceConfig::new_empty();
-    config
-        .add_workspace("default".to_string(), PathBuf::from("/Users/user/notes"))
-        .unwrap();
-
-    let current = config.get_current_workspace();
-    assert!(current.is_some());
-    assert_eq!(current.unwrap().path, PathBuf::from("/Users/user/notes"));
-}
-
-#[test]
-fn workspace_config_empty_has_no_current_workspace() {
-    let config = WorkspaceConfig::new_empty();
-    assert!(config.get_current_workspace().is_none());
-    assert_eq!(config.global.current_workspace, "");
+    assert!(!parsed.mouse, "mouse = false should survive a round trip");
 }
 
 #[test]
 fn workspace_config_round_trip_serialization() {
     let mut config = WorkspaceConfig::new_empty();
     let path = PathBuf::from("/test/path");
-    config
-        .add_workspace("test".to_string(), path.clone())
-        .unwrap();
+    config.registry.add("test", path.clone()).unwrap();
 
     // Serialize to TOML
     let toml_str = toml::to_string(&config).unwrap();
@@ -181,22 +118,11 @@ fn workspace_config_round_trip_serialization() {
     let deserialized: WorkspaceConfig = toml::from_str(&toml_str).unwrap();
 
     // Verify all data is preserved
-    assert_eq!(
-        config.global.current_workspace,
-        deserialized.global.current_workspace
-    );
-    assert_eq!(config.workspaces.len(), deserialized.workspaces.len());
-
-    let original_entry = config.workspaces.get("test").unwrap();
-    let deserialized_entry = deserialized.workspaces.get("test").unwrap();
-    assert_eq!(original_entry.path, deserialized_entry.path);
+    assert_eq!(config, deserialized);
+    assert_eq!(deserialized.registry.current_name(), Some("test"));
+    assert_eq!(deserialized.registry.get("test").unwrap().path, path);
     // The history file, not the config, holds the last paths.
     assert!(!toml_str.contains("last_paths"));
-    // DateTime should round-trip correctly
-    assert_eq!(
-        original_entry.created.timestamp(),
-        deserialized_entry.created.timestamp()
-    );
 }
 
 #[test]

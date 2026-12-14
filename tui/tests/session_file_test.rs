@@ -109,19 +109,17 @@ fn workspace_rename_keeps_the_session_file() {
     let tmp = tempfile::TempDir::new().unwrap();
     let config_dir = tmp.path().canonicalize().unwrap();
     let mut settings = AppSettings::load_from_file(config_dir.join("config.toml")).unwrap();
-    let mut wc = kimun_notes::settings::workspace_config::WorkspaceConfig::new_empty();
-    wc.add_workspace("work".to_string(), tmp.path().join("vault"))
+    settings
+        .update_registry(|r| r.add("work", tmp.path().join("vault")))
         .unwrap();
-    wc.global.current_workspace = "work".to_string();
-    settings.workspace_config = Some(wc);
 
     let before = settings.session_for("work");
     before.save(&two_tab_record()).unwrap();
     let history_before = settings.history_for("work");
 
-    assert!(
-        kimun_notes::logic::preferences::rename_workspace(&mut settings, "work", "job").unwrap()
-    );
+    settings
+        .update_registry(|r| r.rename("work", "job"))
+        .unwrap();
 
     let after = settings.session_for("job");
     assert_eq!(after.load(), Some(two_tab_record()));

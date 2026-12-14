@@ -26,18 +26,16 @@ impl ConfigMigration {
         let mut migrated = false;
 
         // Validate current_workspace points to an existing entry.
-        if let Some(ref mut wc) = settings.workspace_config
-            && !wc.global.current_workspace.is_empty()
-            && !wc.workspaces.contains_key(&wc.global.current_workspace)
-        {
-            let first = wc.workspaces.keys().next().cloned().unwrap_or_default();
-            tracing::warn!(
-                "current_workspace '{}' does not exist, resetting to '{}'",
-                wc.global.current_workspace,
-                first
-            );
-            wc.global.current_workspace = first;
-            migrated = true;
+        if let Some(ref mut wc) = settings.workspace_config {
+            let dangling = wc.registry.current_name_raw().to_string();
+            if wc.registry.repair_current() {
+                tracing::warn!(
+                    "current_workspace '{}' does not exist, resetting to '{}'",
+                    dangling,
+                    wc.registry.current_name_raw()
+                );
+                migrated = true;
+            }
         }
 
         // v3 → v4: the leader gateway takes Ctrl-G; FollowLink moves to

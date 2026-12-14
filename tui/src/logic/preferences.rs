@@ -7,16 +7,15 @@
 //! ([`ThemeChoices`]). No rendering, no key handling: a frontend maps its own
 //! input onto these calls and decides how to show their results.
 //!
-//! The workspace operations act on an [`AppSettings`] the caller chooses —
-//! the TUI hands them its live shared settings (its Discard restores the
-//! snapshot taken on open), a frontend with a draft copy hands them that.
+//! A workspace change ([`WorkspaceEdit`]) is written to the config file at
+//! once, through [`AppSettings::update_registry`] (ADR-0090). Save and
+//! Discard do not cover it.
 
 use std::path::PathBuf;
 use std::time::Duration;
 
-use kimun_core::nfs::filename::validate_filename;
 use kimun_core::system::SystemPath;
-use kimun_core::workspace::Workspace;
+use kimun_core::workspace::{RegistryError, Workspace, WorkspaceRegistry};
 use kimun_core::{EditOrigin, IndexFile, NotesValidation};
 
 use crate::agent::config::{ConfigError, KeyChange, KeySource, LlmFields, LlmFileView};
@@ -24,12 +23,13 @@ use crate::agent::llm::Provider;
 use crate::keys::action_shortcuts::ActionShortcuts;
 use crate::logic::layout_tree::RailPosition;
 use crate::logic::startup::IndexOutcome;
-use crate::settings::config_migration::CURRENT_CONFIG_VERSION;
 use crate::settings::gui::ReduceMotion;
 use crate::settings::history::HistoryFile;
 use crate::settings::themes::Theme;
-use crate::settings::workspace_config::{WorkspaceConfig, WorkspaceConfigError};
-use crate::settings::{AppSettings, EditorBackendSetting, SortFieldSetting, SortOrderSetting};
+use crate::settings::workspace_config::{WorkspaceConfig, WorkspaceEntry};
+use crate::settings::{
+    AppSettings, EditorBackendSetting, RegistryUpdateError, SortFieldSetting, SortOrderSetting,
+};
 
 // ── Ranges and steps ─────────────────────────────────────────────────────────
 
@@ -1049,10 +1049,9 @@ impl PreferencesModel {
         if s.gui.rail() != self.rail {
             s.gui.set_rail(self.rail);
         }
-        let global = &mut s
+        let global = s
             .workspace_config
-            .get_or_insert_with(WorkspaceConfig::new_empty)
-            .global;
+            .get_or_insert_with(WorkspaceConfig::new_empty);
         global.update_check = self.update_check;
         global.mouse = self.mouse;
         s.leader_timeout_ms = self.leader_timeout_ms;
@@ -1113,143 +1112,50 @@ pub const FIRST_WORKSPACE_NAME: &str = "default";
 /// Whether there is a current workspace to reindex (the Indexing section is
 /// inert without one).
 pub fn has_vault(s: &AppSettings) -> bool {
-    s.workspace_config
-        .as_ref()
-        .is_some_and(|wc| wc.get_current_workspace().is_some())
+    s.registry().current().is_some()
 }
 
 /// Why a workspace operation was refused.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkspaceError {
-    /// The name is empty (after trimming).
-    EmptyName,
-    /// Another workspace already has this name.
-    Duplicate(String),
-    /// No workspace has this name.
-    NotFound(String),
-    /// The current workspace cannot be deleted.
-    IsCurrent(String),
-    /// The workspace config refused to register it (invalid name, duplicate
-    /// after lowercasing).
-    Register(WorkspaceConfigError),
+    /// The registry refused it. Core owns the rules and the text.
+    Registry(RegistryError),
+    /// The configuration could not be written. The text says why.
+    Write(String),
 }
 
 impl std::fmt::Display for WorkspaceError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            WorkspaceError::EmptyName => write!(f, "Workspace name is empty."),
-            WorkspaceError::Duplicate(name) => write!(f, "Workspace '{name}' already exists."),
-            WorkspaceError::NotFound(name) => write!(f, "Workspace '{name}' does not exist."),
-            WorkspaceError::IsCurrent(name) => {
-                write!(f, "Workspace '{name}' is the current workspace.")
-            }
-            WorkspaceError::Register(e) => write!(f, "{e}"),
+            WorkspaceError::Registry(e) => write!(f, "{e}"),
+            WorkspaceError::Write(e) => write!(f, "{e}"),
         }
     }
 }
 
 impl std::error::Error for WorkspaceError {}
 
-/// A typed workspace name as the config keys it: trimmed, lowercased. The
-/// only place that spelling lives; validation is
-/// [`normalize_workspace_name`].
-fn workspace_key(raw: &str) -> String {
-    raw.trim().to_lowercase()
+impl From<RegistryError> for WorkspaceError {
+    fn from(e: RegistryError) -> Self {
+        WorkspaceError::Registry(e)
+    }
 }
 
-/// The one rule every workspace name goes through (add, rename, the name
-/// check before a folder is picked): trimmed, not empty, lowercased, valid on
-/// every filesystem, not taken by another workspace.
-fn normalize_workspace_name(s: &AppSettings, raw: &str) -> Result<String, WorkspaceError> {
-    let name = workspace_key(raw);
-    if name.is_empty() {
-        return Err(WorkspaceError::EmptyName);
+impl From<RegistryUpdateError> for WorkspaceError {
+    fn from(e: RegistryUpdateError) -> Self {
+        match e {
+            RegistryUpdateError::Registry(e) => WorkspaceError::Registry(e),
+            settings @ RegistryUpdateError::Settings(_) => {
+                WorkspaceError::Write(settings.to_string())
+            }
+        }
     }
-    if let Err(error) = validate_filename(&name) {
-        return Err(WorkspaceError::Register(
-            WorkspaceConfigError::InvalidName { name, error },
-        ));
-    }
-    let exists = s
-        .workspace_config
-        .as_ref()
-        .is_some_and(|wc| wc.workspaces.contains_key(&name));
-    if exists {
-        return Err(WorkspaceError::Duplicate(name));
-    }
-    Ok(name)
 }
 
-/// Check a typed name for a new workspace before its folder is chosen:
-/// trimmed, lowercased, not empty, valid, not taken. Returns the normalized
-/// name [`add_workspace`] registers.
+/// Check a typed name for a new workspace before its folder is chosen.
+/// Returns the normalized name [`WorkspaceEdit::Add`] registers.
 pub fn check_new_workspace_name(s: &AppSettings, raw: &str) -> Result<String, WorkspaceError> {
-    normalize_workspace_name(s, raw)
-}
-
-/// Register workspace `name` (lowercased) at `path`, creating the workspace
-/// config when there is none yet. The first workspace becomes the current
-/// one.
-pub fn add_workspace(s: &mut AppSettings, name: &str, path: PathBuf) -> Result<(), WorkspaceError> {
-    let name = normalize_workspace_name(s, name)?;
-    let wc = s.workspace_config.get_or_insert_with(|| {
-        s.config_version = CURRENT_CONFIG_VERSION;
-        WorkspaceConfig::new_empty()
-    });
-    wc.add_workspace(name, path)
-        .map_err(WorkspaceError::Register)
-}
-
-/// Rename workspace `old` to the trimmed `raw_new`. `Ok(true)` when renamed,
-/// `Ok(false)` when there was nothing to do (empty or unchanged name, no such
-/// workspace), `Err(Duplicate)` when another workspace has the name.
-///
-/// Through [`WorkspaceConfig::rename_workspace`], never by re-keying the map:
-/// that also pins what the index and history files are called, and a rename
-/// that skips it points the workspace at files that were never created.
-pub fn rename_workspace(
-    s: &mut AppSettings,
-    old: &str,
-    raw_new: &str,
-) -> Result<bool, WorkspaceError> {
-    if raw_new.trim().is_empty() || workspace_key(raw_new) == old {
-        return Ok(false);
-    }
-    if s.workspace_config.is_none() {
-        return Ok(false);
-    }
-    let new_name = normalize_workspace_name(s, raw_new)?;
-    Ok(s.workspace_config
-        .as_mut()
-        .is_some_and(|wc| wc.rename_workspace(old, new_name)))
-}
-
-/// Remove workspace `name` from the config, returning its index and history
-/// files for [`remove_workspace_artifacts`]. The current workspace cannot be
-/// removed.
-///
-/// The artifacts are read while the entry still exists — both file names
-/// come from its `file_key` — and are meant to be deleted after the settings
-/// lock is released, since a delete can wait on a handle another process
-/// holds.
-pub fn take_workspace_for_delete(
-    s: &mut AppSettings,
-    name: &str,
-) -> Result<(IndexFile, HistoryFile), WorkspaceError> {
-    let Some(wc) = s.workspace_config.as_ref() else {
-        return Err(WorkspaceError::NotFound(name.to_string()));
-    };
-    if name == wc.global.current_workspace {
-        return Err(WorkspaceError::IsCurrent(name.to_string()));
-    }
-    if !wc.workspaces.contains_key(name) {
-        return Err(WorkspaceError::NotFound(name.to_string()));
-    }
-    let artifacts = s.workspace_artifacts(name);
-    if let Some(wc) = s.workspace_config.as_mut() {
-        wc.workspaces.remove(name);
-    }
-    Ok(artifacts)
+    Ok(s.registry().check_new_name(raw)?)
 }
 
 /// Delete a removed workspace's index and history (blocking: run it outside
@@ -1270,32 +1176,18 @@ pub fn remove_workspace_artifacts(
     leftovers
 }
 
-/// Point workspace `name` at `path`. `true` when that moves the vault (the
-/// settings are flagged for reindexing); a name with no entry is a no-op.
-pub fn set_workspace_path(s: &mut AppSettings, name: &str, path: PathBuf) -> bool {
-    let moved = s
-        .workspace_config
-        .as_ref()
-        .and_then(|wc| wc.workspaces.get(name))
-        .is_some_and(|entry| *entry.effective_path() != path);
-    s.set_workspace_path(name, path);
-    moved
-}
-
-/// One workspace change made from a Preferences view that persists each
-/// change as it is made (the desktop app): applied first to a copy of the
-/// settings, which is written, and only once that write succeeded to the
-/// live settings — the same call both times, so the two cannot disagree.
+/// One workspace change. [`Self::apply`] makes it on a registry: on a copy,
+/// to see what it does, and on the one on disk
+/// ([`AppSettings::update_registry`]), to make it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WorkspaceEdit {
-    /// Register a new workspace ([`add_workspace`]).
+    /// Register a new workspace.
     Add { name: String, path: PathBuf },
-    /// Rename `old` ([`rename_workspace`]); an empty name is refused.
+    /// Rename `old`. An empty name is refused.
     Rename { old: String, new: String },
-    /// Remove a workspace that is not the current one
-    /// ([`take_workspace_for_delete`]).
+    /// Remove a workspace that is not the current one.
     Delete { name: String },
-    /// Point a workspace at another folder ([`set_workspace_path`]).
+    /// Point a workspace at another folder.
     SetPath { name: String, path: PathBuf },
 }
 
@@ -1314,58 +1206,50 @@ pub struct EditOutcome {
     /// The key an [`Add`](WorkspaceEdit::Add) registered or a
     /// [`Rename`](WorkspaceEdit::Rename) gave, as the config spells it.
     pub name: Option<String>,
-    /// A deleted workspace's index and history, to remove outside the lock
+    /// A deleted workspace's name and entry. Its files come from
+    /// [`AppSettings::artifacts_of`], and are removed outside the lock
     /// ([`remove_workspace_artifacts`]).
-    pub artifacts: Option<(IndexFile, HistoryFile)>,
+    pub removed: Option<(String, WorkspaceEntry)>,
 }
 
 impl WorkspaceEdit {
-    /// Apply the edit to `s`, with the validation the TUI's own calls have,
-    /// plus: a rename to an empty name is refused rather than ignored.
-    pub fn apply(&self, s: &mut AppSettings) -> Result<EditOutcome, WorkspaceError> {
-        let current = s.current_workspace_name();
-        let is_current = |name: &str| current.as_deref() == Some(name);
+    /// The edit on a registry. Pure: the rules are core's.
+    pub fn apply(&self, r: &mut WorkspaceRegistry) -> Result<EditOutcome, RegistryError> {
+        let is_current = |r: &WorkspaceRegistry, name: &str| r.current_name() == Some(name);
         match self {
             WorkspaceEdit::Add { name, path } => {
-                let had_vault = has_vault(s);
-                add_workspace(s, name, path.clone())?;
-                let name = workspace_key(name);
+                let had_current = r.current_name().is_some();
+                let name = r.add(name, path.clone())?;
                 Ok(EditOutcome {
                     changed: true,
-                    current: !had_vault
-                        && s.current_workspace_name().as_deref() == Some(name.as_str()),
+                    current: !had_current && is_current(r, &name),
                     name: Some(name),
                     ..EditOutcome::default()
                 })
             }
             WorkspaceEdit::Rename { old, new } => {
-                if new.trim().is_empty() {
-                    return Err(WorkspaceError::EmptyName);
-                }
-                let renamed = rename_workspace(s, old, new)?;
+                let current = is_current(r, old);
+                let name = r.rename(old, new)?;
                 Ok(EditOutcome {
-                    changed: renamed,
-                    current: is_current(old),
-                    name: Some(workspace_key(new)),
+                    changed: name != *old,
+                    current,
+                    name: Some(name),
                     ..EditOutcome::default()
                 })
             }
             WorkspaceEdit::Delete { name } => {
-                let artifacts = take_workspace_for_delete(s, name)?;
+                let entry = r.remove(name)?;
                 Ok(EditOutcome {
                     changed: true,
-                    artifacts: Some(artifacts),
+                    removed: Some((name.clone(), entry)),
                     ..EditOutcome::default()
                 })
             }
             WorkspaceEdit::SetPath { name, path } => {
-                if !workspace_exists(s, name) {
-                    return Err(WorkspaceError::NotFound(name.clone()));
-                }
-                let moved = set_workspace_path(s, name, path.clone());
+                let moved = r.set_path(name, path.clone())?;
                 Ok(EditOutcome {
                     changed: moved,
-                    current: is_current(name),
+                    current: is_current(r, name),
                     moved,
                     ..EditOutcome::default()
                 })
@@ -1376,9 +1260,7 @@ impl WorkspaceEdit {
 
 /// Whether `name` is a registered workspace in `s`.
 pub fn workspace_exists(s: &AppSettings, name: &str) -> bool {
-    s.workspace_config
-        .as_ref()
-        .is_some_and(|wc| wc.workspaces.contains_key(name))
+    s.registry().contains(name)
 }
 
 /// Make sure the folder a new workspace goes in exists (the first
@@ -1428,6 +1310,10 @@ impl std::fmt::Display for SaveError {
 impl std::error::Error for SaveError {}
 
 /// What saving `current` takes when the Preferences opened on `initial`.
+///
+/// For the desktop app's Save. Its window can take a registry in which
+/// another kimün moved the open workspace while the Preferences were open.
+/// TUI Preferences write every workspace change at once and do not ask.
 pub fn save_plan(current: &AppSettings, initial: &AppSettings) -> Result<SavePlan, SaveError> {
     if current.resolve_workspace_path() == initial.resolve_workspace_path() {
         return Ok(SavePlan::SaveOnly);
@@ -1449,10 +1335,10 @@ pub fn reindex_target(s: &AppSettings) -> Option<(Workspace, SystemPath)> {
     Some((workspace, s.cache_dir_resolved().clone()))
 }
 
-/// Rebuild the index of `workspace` from scratch (a Save after the vault
-/// moved, and Full Reindex) on a throwaway vault with its own pool. Closing
-/// it does not touch the app's vault, and leaving it to drop would keep a
-/// second handle on the index file open.
+/// Rebuild the index of `workspace` from scratch (a workspace's new folder,
+/// a Save after the vault moved, and Full Reindex) on a throwaway vault
+/// with its own pool. Closing it does not touch the app's vault, and
+/// leaving it to drop would keep a second handle on the index file open.
 pub async fn reindex_new_vault(workspace: Workspace, cache_dir: SystemPath) -> IndexOutcome {
     let vault = match workspace.open(&cache_dir, EditOrigin::Person).await {
         Ok(vault) => vault,

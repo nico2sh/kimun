@@ -9,6 +9,10 @@
 //! resolve step and a relative path from `config.toml` is refused as not
 //! absolute.
 
+mod registry;
+
+pub use registry::{RegistryError, WorkspaceRegistry};
+
 use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};

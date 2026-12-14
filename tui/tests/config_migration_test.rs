@@ -73,7 +73,8 @@ created = "2026-01-01T00:00:00Z"
             .contains("last_paths"),
         "the fixture must carry last_paths for the save to have something to drop"
     );
-    let settings = kimun_notes::settings::AppSettings::load_from_file(cfg_path.clone()).unwrap();
+    let mut settings =
+        kimun_notes::settings::AppSettings::load_from_file(cfg_path.clone()).unwrap();
     settings.save_to_disk().unwrap();
     let raw = std::fs::read_to_string(&cfg_path).unwrap();
     assert!(

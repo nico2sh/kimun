@@ -7,8 +7,12 @@ Domain language for kimün — a note-taking app split into **core** (file ops, 
 ### Vault and workspace
 
 **Workspace**:
-A named entry in the configuration that points at a directory of notes, with that directory's inbox, quick-note folder and the key its **Index file** is named after. It is core's unit of "which notes am I working in", so every frontend opens the same notes the same way. Opening a workspace gives a **Vault**. The list of workspaces and the current-workspace pointer are a separate matter from one entry. Configuration, not content: deleting a workspace entry never touches the notes on disk.
+A named entry in the configuration that points at a directory of notes, with that directory's inbox, quick-note folder and the key its **Index file** is named after. It is core's unit of "which notes am I working in", so every frontend opens the same notes the same way. Opening a workspace gives a **Vault**. The list of workspaces lives in the **Workspace registry**. Configuration, not content: deleting a workspace entry never touches the notes on disk.
 _Avoid_: vault (that is the opened directory), profile.
+
+**Workspace registry**:
+The list of **Workspace** entries and the pointer to the current one. Core owns it as a plain value and enforces its rules, such as the name format and unique names. Core never reads or writes it to storage. Each app picks the file, the format and the place: kimün keeps it in `config.toml`, and another app can keep it anywhere. The cache directory, where every **Index file** lives, is not part of the registry. To open a workspace, each app passes the cache directory.
+_Avoid_: workspace configuration (that is a section of kimün's file), workspace list (that leaves out the current pointer).
 
 **Vault**:
 Core's view of a **Workspace**'s directory once opened — the notes, their index, and the file operations over them (`NoteVault`). A frontend picks a workspace, or a bare directory, and core opens it as a vault. One workspace ↔ one vault at a time.

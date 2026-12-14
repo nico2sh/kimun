@@ -137,7 +137,6 @@ pub(super) fn set_update_check(v: &TestVault, on: bool) {
         .workspace_config
         .as_mut()
         .expect("the test config has a workspace config")
-        .global
         .update_check = on;
 }
 

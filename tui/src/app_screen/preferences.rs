@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use async_trait::async_trait;
+use kimun_core::workspace::RegistryError;
 use ratatui::Frame;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::layout::{Constraint, Direction, Layout, Position, Rect};
@@ -30,7 +31,8 @@ use crate::components::preferences::workspaces_section::{
 };
 use crate::logic::message::{AppMessage, AppTx};
 use crate::logic::preferences::{
-    self as prefs, LlmDraft, PreferencesModel, RetrievalDraft, SavePlan, WorkspaceError,
+    self as prefs, EditOutcome, LlmDraft, PreferencesModel, RetrievalDraft, WorkspaceEdit,
+    WorkspaceError,
 };
 use crate::logic::startup::IndexOutcome;
 use crate::settings::AppSettings;
@@ -118,7 +120,13 @@ pub struct PreferencesScreen {
     llm_section: LlmSection,
     wiki_section: WikiSection,
     pub overlay: Overlay,
-    pub pending_save_after_index: bool,
+    /// The current workspace's new folder, indexed now and written once the
+    /// index pass is done (ADR-0090, decision 9).
+    pending_move: Option<WorkspaceEdit>,
+    /// A workspace change made the app's vault out of date (the first
+    /// workspace, or a moved one while other edits wait). Leaving the
+    /// screen opens the vault again, as a Save does.
+    reopen_owed: bool,
     throbber_state: ThrobberState,
     /// Last mouse position, for the hover highlight (`components::clickable`).
     pointer: Option<Position>,
@@ -181,7 +189,8 @@ impl PreferencesScreen {
             section: PreferencesSection::Workspaces,
             focus: PreferencesFocus::Sidebar,
             overlay: Overlay::None,
-            pending_save_after_index: false,
+            pending_move: None,
+            reopen_owed: false,
             throbber_state: ThrobberState::default(),
             pointer: None,
             sidebar_rows: Rect::default(),
@@ -254,62 +263,162 @@ impl PreferencesScreen {
             IndexOutcome::Failed(e.to_string()).send(tx);
             return;
         }
-        let s = self.settings.read().expect("settings lock poisoned");
-        match prefs::save_plan(&s, &self.initial_settings) {
+        // Workspace changes are on disk already. The save takes the
+        // registry from the file and writes the other preferences.
+        self.settings
+            .write()
+            .expect("settings lock poisoned")
+            .save_to_disk()
+            .ok();
+        tx.send(AppMessage::PreferencesSaved).ok();
+    }
+
+    /// Called when the file browser confirms a directory path (via 'c' or Ctrl+Enter).
+    fn confirm_file_browser(&mut self, chosen: PathBuf, tx: &AppTx) {
+        self.overlay = Overlay::None;
+        if let Some(name) = self.pending_create_name.take() {
+            let edit = WorkspaceEdit::Add { name, path: chosen };
+            // The first workspace is current at once: the app opens it when
+            // the screen closes.
+            if self
+                .write_workspace_edit(&edit)
+                .is_some_and(|out| out.current)
+            {
+                self.reopen_owed = true;
+            }
+        } else if let Some(name) = self.workspaces_section.selected_name().map(str::to_string) {
+            self.change_folder(name, chosen, tx);
+        }
+    }
+
+    /// Point workspace `name` at `path`. Another workspace is written at
+    /// once. The current one is indexed in the new folder first, on a
+    /// throwaway vault, and written only when that pass is done, as in the
+    /// desktop app.
+    fn change_folder(&mut self, name: String, path: PathBuf, tx: &AppTx) {
+        let edit = WorkspaceEdit::SetPath { name, path };
+        let mut candidate = self
+            .settings
+            .read()
+            .expect("settings lock poisoned")
+            .clone();
+        let mut registry = candidate.registry().clone();
+        match edit.apply(&mut registry) {
             Err(e) => {
-                drop(s);
-                IndexOutcome::Failed(e.to_string()).send(tx);
+                self.workspaces_section.set_error(e.to_string());
+                return;
             }
-            Ok(SavePlan::NeedsReindex {
-                workspace,
-                cache_dir,
-            }) => {
-                drop(s);
-                self.pending_save_after_index = true;
-                self.overlay =
-                    Overlay::IndexingProgress(spawn_recreate_index(workspace, cache_dir, tx));
+            Ok(out) if !out.changed => return,
+            Ok(out) if !out.current => {
+                self.write_workspace_edit(&edit);
+                return;
             }
-            Ok(SavePlan::SaveOnly) => {
-                s.save_to_disk().ok();
-                drop(s);
-                tx.send(AppMessage::PreferencesSaved).ok();
+            Ok(_) => {}
+        }
+        candidate.take_registry(registry);
+        let Some((workspace, cache_dir)) = prefs::reindex_target(&candidate) else {
+            self.workspaces_section
+                .set_error(prefs::SaveError::NoWorkspace.to_string());
+            return;
+        };
+        self.pending_move = Some(edit);
+        self.overlay = Overlay::IndexingProgress(spawn_move_index(workspace, cache_dir, tx));
+    }
+
+    /// The new folder of the current workspace is indexed: write the move.
+    /// The app then opens the vault there, as after a Save. With other
+    /// edits waiting, that happens when the screen closes.
+    fn move_indexed(&mut self, edit: WorkspaceEdit, tx: &AppTx) {
+        self.overlay = Overlay::None;
+        if self.write_workspace_edit(&edit).is_none() {
+            return;
+        }
+        // The reindex the move flagged is the pass that just ran.
+        self.settings
+            .write()
+            .expect("settings lock poisoned")
+            .report_indexed();
+        self.initial_settings.report_indexed();
+        if self.changed() {
+            self.reopen_owed = true;
+        } else {
+            tx.send(AppMessage::PreferencesSaved).ok();
+        }
+    }
+
+    /// Write `edit` to the registry in the config file at once (ADR-0090).
+    /// Written: the section shows the new list, and the snapshot that Save
+    /// and Discard compare with takes the same registry, so they see no
+    /// workspace change. Refused: the section shows why, and nothing
+    /// changes.
+    fn write_workspace_edit(&mut self, edit: &WorkspaceEdit) -> Option<EditOutcome> {
+        let written = self
+            .settings
+            .write()
+            .expect("settings lock poisoned")
+            .update_registry(|r| edit.apply(r));
+        match written {
+            Ok(out) => {
+                let s = self.settings.read().expect("settings lock poisoned");
+                self.initial_settings.take_registry(s.registry().clone());
+                self.workspaces_section.refresh(&s);
+                self.indexing_section
+                    .set_vault_available(prefs::has_vault(&s));
+                Some(out)
+            }
+            Err(e) => {
+                self.workspaces_section
+                    .set_error(WorkspaceError::from(e).to_string());
+                None
             }
         }
     }
 
-    /// Called when the file browser confirms a directory path (via 'c' or Ctrl+Enter).
-    fn confirm_file_browser(&mut self, chosen: PathBuf, _tx: &AppTx) {
-        if let Some(name) = self.pending_create_name.take() {
-            if let Err(e) = prefs::add_workspace(
-                &mut self.settings.write().expect("settings lock poisoned"),
-                &name,
-                chosen,
-            ) {
-                tracing::warn!("rejected workspace add: {}", e);
-            }
-        } else if let Some(name) = self.workspaces_section.selected_name().map(str::to_string) {
-            // Browsing path for the selected workspace: repoints the entry
-            // and flags a reindex when that actually moves the vault — one
-            // call, so the two cannot disagree.
-            prefs::set_workspace_path(
-                &mut self.settings.write().expect("settings lock poisoned"),
-                &name,
-                chosen,
-            );
+    /// Delete workspace `name`: the entry first, then its Index, History and
+    /// Session files, outside the settings lock, since a delete can wait on
+    /// a handle another process holds.
+    fn delete_workspace(&mut self, name: &str) {
+        let edit = WorkspaceEdit::Delete {
+            name: name.to_string(),
+        };
+        let Some((removed, entry)) = self.write_workspace_edit(&edit).and_then(|out| out.removed)
+        else {
+            return;
+        };
+        let (index, history) = self
+            .settings
+            .read()
+            .expect("settings lock poisoned")
+            .artifacts_of(&removed, &entry);
+        let left = prefs::remove_workspace_artifacts(&removed, &index, &history);
+        if !left.is_empty() {
+            self.workspaces_section.set_error(format!(
+                "Workspace '{removed}' deleted, but these files stayed behind: {}",
+                left.join(", ")
+            ));
         }
-        self.workspaces_section
-            .refresh(&self.settings.read().expect("settings lock poisoned"));
-        self.indexing_section.set_vault_available(prefs::has_vault(
-            &self.settings.read().expect("settings lock poisoned"),
-        ));
-        self.overlay = Overlay::None;
+    }
+
+    /// The message that closes the screen: the app opens the vault again
+    /// when a workspace change owes it.
+    fn close_message(&self) -> AppMessage {
+        if self.reopen_owed {
+            AppMessage::PreferencesSaved
+        } else {
+            AppMessage::ClosePreferences
+        }
+    }
+
+    /// Point workspace `name` at `path`, as the folder picker does.
+    #[cfg(test)]
+    pub(crate) fn choose_folder(&mut self, name: &str, path: PathBuf, tx: &AppTx) {
+        self.change_folder(name.to_string(), path, tx);
     }
 }
 
 /// Rebuild the index of `workspace` on a throwaway vault in the background
-/// (a Save after the vault moved, and Full Reindex); the outcome comes back
-/// as `VaultIndexed` (the app handles a conflict; Done and Failed come back
-/// to this screen).
+/// (Full Reindex); the outcome comes back as `VaultIndexed` (the app handles
+/// a conflict; Done and Failed come back to this screen).
 fn spawn_recreate_index(
     workspace: kimun_core::workspace::Workspace,
     cache_dir: kimun_core::system::SystemPath,
@@ -320,6 +429,26 @@ fn spawn_recreate_index(
         prefs::reindex_new_vault(workspace, cache_dir)
             .await
             .send(&tx2);
+    });
+    spawn_running(handle, tx)
+}
+
+/// [`spawn_recreate_index`] for a workspace's new folder, which is not open
+/// yet. A case conflict there comes back as `Failed`: the app drops its open
+/// vault on a `Conflict`, and the open vault is fine. Nothing is written, as
+/// in the desktop app.
+fn spawn_move_index(
+    workspace: kimun_core::workspace::Workspace,
+    cache_dir: kimun_core::system::SystemPath,
+    tx: &AppTx,
+) -> IndexingProgressState {
+    let tx2 = tx.clone();
+    let handle = tokio::spawn(async move {
+        let outcome = match prefs::reindex_new_vault(workspace, cache_dir).await {
+            IndexOutcome::Conflict(text) => IndexOutcome::Failed(text),
+            outcome => outcome,
+        };
+        outcome.send(&tx2);
     });
     spawn_running(handle, tx)
 }
@@ -708,9 +837,11 @@ impl AppScreen for PreferencesScreen {
                             // the shared settings (theme preview, autosave,
                             // editor_backend) — roll them back so a later
                             // save_to_disk can't persist discarded choices.
+                            // Workspace changes are on disk already, and the
+                            // snapshot holds them: they stay.
                             *self.settings.write().expect("settings lock poisoned") =
                                 self.initial_settings.clone();
-                            tx.send(AppMessage::ClosePreferences).ok();
+                            tx.send(self.close_message()).ok();
                         }
                     }
                     _ => {}
@@ -762,7 +893,7 @@ impl AppScreen for PreferencesScreen {
         match key.code {
             KeyCode::Esc => {
                 if !self.changed() {
-                    tx.send(AppMessage::ClosePreferences).ok();
+                    tx.send(self.close_message()).ok();
                 } else {
                     self.overlay = Overlay::ConfirmSave {
                         focused_button: SaveButton::Save,
@@ -882,7 +1013,7 @@ impl AppScreen for PreferencesScreen {
                                         self.workspaces_section.reset_mode();
                                     }
                                     // An empty name: nothing to create yet.
-                                    Err(WorkspaceError::EmptyName) => {}
+                                    Err(WorkspaceError::Registry(RegistryError::EmptyName)) => {}
                                     Err(e) => self.workspaces_section.set_error(e.to_string()),
                                 }
                             }
@@ -892,22 +1023,17 @@ impl AppScreen for PreferencesScreen {
                                 && post_mode == WorkspaceMode::Renaming
                                 && key.code == KeyCode::Enter
                             {
-                                let renamed = match pre_selected.as_deref() {
-                                    Some(old_name) => prefs::rename_workspace(
-                                        &mut self.settings.write().expect("settings lock poisoned"),
-                                        old_name,
-                                        self.workspaces_section.input(),
-                                    ),
-                                    None => Ok(false),
-                                };
-                                match renamed {
-                                    Err(e) => self.workspaces_section.set_error(e.to_string()),
-                                    Ok(_) => {
-                                        self.workspaces_section.reset_mode();
-                                        self.workspaces_section.refresh(
-                                            &self.settings.read().expect("settings lock poisoned"),
-                                        );
-                                    }
+                                // Written at once. Refused: the error shows
+                                // and the field stays open.
+                                let renamed = pre_selected.clone().is_some_and(|old| {
+                                    let edit = WorkspaceEdit::Rename {
+                                        old,
+                                        new: self.workspaces_section.input().to_string(),
+                                    };
+                                    self.write_workspace_edit(&edit).is_some()
+                                });
+                                if renamed {
+                                    self.workspaces_section.reset_mode();
                                 }
                             }
 
@@ -916,22 +1042,10 @@ impl AppScreen for PreferencesScreen {
                                 && post_mode == WorkspaceMode::ConfirmDelete
                                 && key.code == KeyCode::Char('y')
                             {
-                                if let Some(name) = pre_selected.as_deref() {
-                                    // The entry goes under the lock; its files
-                                    // after it is released, since a delete can
-                                    // wait on a handle another process holds.
-                                    let taken = prefs::take_workspace_for_delete(
-                                        &mut self.settings.write().expect("settings lock poisoned"),
-                                        name,
-                                    );
-                                    if let Ok((index, history)) = taken {
-                                        prefs::remove_workspace_artifacts(name, &index, &history);
-                                    }
-                                }
                                 self.workspaces_section.reset_mode();
-                                self.workspaces_section.refresh(
-                                    &self.settings.read().expect("settings lock poisoned"),
-                                );
+                                if let Some(name) = pre_selected.as_deref() {
+                                    self.delete_workspace(name);
+                                }
                             }
 
                             r
@@ -1007,27 +1121,27 @@ impl AppScreen for PreferencesScreen {
                 }
             }
             AppMessage::VaultIndexed(outcome) => match outcome {
-                IndexOutcome::Done(duration) => {
-                    self.settings
-                        .write()
-                        .expect("settings lock poisoned")
-                        .report_indexed();
-                    if self.pending_save_after_index {
-                        self.pending_save_after_index = false;
+                IndexOutcome::Done(duration) => match self.pending_move.take() {
+                    Some(edit) => self.move_indexed(edit, tx),
+                    None => {
                         self.settings
-                            .read()
+                            .write()
                             .expect("settings lock poisoned")
-                            .save_to_disk()
-                            .ok();
-                        tx.send(AppMessage::PreferencesSaved).ok();
-                    } else {
+                            .report_indexed();
                         self.overlay =
                             Overlay::IndexingProgress(IndexingProgressState::Done(duration));
                     }
-                }
+                },
                 IndexOutcome::Failed(msg) => {
-                    self.pending_save_after_index = false;
-                    self.overlay = Overlay::IndexingProgress(IndexingProgressState::Failed(msg));
+                    if self.pending_move.take().is_some() {
+                        // Nothing was written: the workspace keeps its folder.
+                        self.overlay = Overlay::None;
+                        self.workspaces_section
+                            .set_error(format!("Couldn't index the workspace: {msg}"));
+                    } else {
+                        self.overlay =
+                            Overlay::IndexingProgress(IndexingProgressState::Failed(msg));
+                    }
                 }
                 // The app owns a conflict: it swaps in a fresh Preferences
                 // screen with the error, so there is nothing to do here.
@@ -1420,24 +1534,6 @@ mod settings_screen_tests {
         Arc::new(RwLock::new(AppSettings::default()))
     }
 
-    /// A host-absolute workspace path from a `/`-separated literal.
-    ///
-    /// `do_save` compares workspaces through `resolve_workspace_path`, which
-    /// drops anything `SystemPath` cannot make absolute — and `/original/path`
-    /// carries no drive prefix, so on Windows *both* sides resolve to `None`,
-    /// the save sees no change, and the test asserts on a branch it never
-    /// entered.
-    fn abs(unix_style: &str) -> PathBuf {
-        if cfg!(windows) {
-            PathBuf::from(format!(
-                "C:\\{}",
-                unix_style.trim_start_matches('/').replace('/', "\\")
-            ))
-        } else {
-            PathBuf::from(unix_style)
-        }
-    }
-
     fn make_screen() -> PreferencesScreen {
         PreferencesScreen::new(shared_defaults())
     }
@@ -1488,7 +1584,7 @@ mod settings_screen_tests {
             kimun_core::system::SystemPath::try_absolute(dir.path().join("llm.toml")).unwrap(),
         );
         let mut wc = crate::settings::workspace_config::WorkspaceConfig::new_empty();
-        wc.add_workspace("main".to_string(), vault).unwrap();
+        wc.registry.add("main", vault).unwrap();
         settings.workspace_config = Some(wc);
         let mut screen = PreferencesScreen::new(Arc::new(RwLock::new(settings)));
         screen.section = PreferencesSection::Llm;
@@ -1521,9 +1617,10 @@ mod settings_screen_tests {
         {
             let mut s = screen.settings.write().unwrap();
             let wc = s.workspace_config.as_mut().unwrap();
-            wc.add_workspace("other".to_string(), other.path().to_path_buf())
+            wc.registry
+                .add("other", other.path().to_path_buf())
                 .unwrap();
-            wc.global.current_workspace = "other".to_string();
+            wc.registry.switch("other").unwrap();
         }
         screen.goto(PreferencesSection::Editor, &tx);
         screen.goto(PreferencesSection::Llm, &tx);
@@ -1547,9 +1644,10 @@ mod settings_screen_tests {
         {
             let mut s = screen.settings.write().unwrap();
             let wc = s.workspace_config.as_mut().unwrap();
-            wc.add_workspace("other".to_string(), other.path().to_path_buf())
+            wc.registry
+                .add("other", other.path().to_path_buf())
                 .unwrap();
-            wc.global.current_workspace = "other".to_string();
+            wc.registry.switch("other").unwrap();
         }
         screen.goto(PreferencesSection::Editor, &tx);
         screen.goto(PreferencesSection::Llm, &tx);
@@ -1561,7 +1659,7 @@ mod settings_screen_tests {
         {
             let mut s = screen.settings.write().unwrap();
             let wc = s.workspace_config.as_mut().unwrap();
-            wc.global.current_workspace = "main".to_string();
+            wc.registry.switch("main").unwrap();
         }
         screen.goto(PreferencesSection::Editor, &tx);
         screen.goto(PreferencesSection::Llm, &tx);
@@ -1834,6 +1932,234 @@ mod settings_screen_tests {
         assert!(!screen.wiki_section.busy(), "a dropped read unlocks");
     }
 
+    // ── Workspace changes are written at once ───────────────────────────────
+
+    /// A config on disk in `dir` with workspace "a" (current, folder `a`)
+    /// and "b" (folder `b`), and its shared settings.
+    fn settings_on_disk(dir: &tempfile::TempDir) -> SharedSettings {
+        let mut s = AppSettings::load_from_file(dir.path().join("config.toml")).unwrap();
+        for name in ["a", "b"] {
+            let folder = dir.path().join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            s.update_registry(|r| r.add(name, folder)).unwrap();
+        }
+        Arc::new(RwLock::new(s))
+    }
+
+    /// A screen over `settings`, on the Workspaces section's list.
+    fn workspaces_screen(settings: SharedSettings) -> PreferencesScreen {
+        let mut screen = PreferencesScreen::new(settings);
+        screen.section = PreferencesSection::Workspaces;
+        screen.focus = PreferencesFocus::Content;
+        screen
+    }
+
+    /// The config in `dir` as it is on disk now.
+    fn on_disk(dir: &tempfile::TempDir) -> AppSettings {
+        AppSettings::load_from_file(dir.path().join("config.toml")).unwrap()
+    }
+
+    /// The folder of workspace `name` in `s`.
+    fn folder_of(s: &AppSettings, name: &str) -> Option<PathBuf> {
+        s.registry().get(name).map(|e| e.effective_path().clone())
+    }
+
+    /// Select the row of workspace `name`.
+    fn select(screen: &mut PreferencesScreen, name: &str, tx: &AppTx) {
+        for _ in 0..10 {
+            if screen.workspaces_section.selected_name() == Some(name) {
+                return;
+            }
+            screen.handle_input(&key(KeyCode::Down), tx);
+        }
+        panic!("no row for '{name}'");
+    }
+
+    fn type_text(screen: &mut PreferencesScreen, text: &str, tx: &AppTx) {
+        for c in text.chars() {
+            screen.handle_input(&key(KeyCode::Char(c)), tx);
+        }
+    }
+
+    /// Add workspace `name` at `folder` through the section: the name, then
+    /// the folder the picker chose.
+    fn add_through_the_section(
+        screen: &mut PreferencesScreen,
+        name: &str,
+        folder: PathBuf,
+        tx: &AppTx,
+    ) {
+        std::fs::create_dir_all(&folder).unwrap();
+        screen.handle_input(&key(KeyCode::Char('n')), tx);
+        type_text(screen, name, tx);
+        screen.handle_input(&key(KeyCode::Enter), tx);
+        screen.confirm_file_browser(folder, tx);
+    }
+
+    /// Point the selected workspace at `folder` through the picker.
+    fn choose_folder_for(screen: &mut PreferencesScreen, name: &str, folder: PathBuf, tx: &AppTx) {
+        std::fs::create_dir_all(&folder).unwrap();
+        select(screen, name, tx);
+        screen.handle_input(&key(KeyCode::Char('b')), tx);
+        screen.confirm_file_browser(folder, tx);
+    }
+
+    #[tokio::test]
+    async fn a_new_workspace_is_on_disk_before_save() {
+        let (tx, _rx) = unbounded_channel();
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut screen = workspaces_screen(settings_on_disk(&dir));
+
+        add_through_the_section(&mut screen, "new", dir.path().join("new"), &tx);
+
+        assert!(on_disk(&dir).registry().contains("new"));
+        assert!(
+            !screen.changed(),
+            "Save and Discard see no workspace change"
+        );
+    }
+
+    #[tokio::test]
+    async fn discard_keeps_a_removed_workspace_removed() {
+        let (tx, mut rx) = unbounded_channel();
+        let dir = tempfile::TempDir::new().unwrap();
+        let settings = settings_on_disk(&dir);
+        let index = settings.read().unwrap().index_for("b");
+        std::fs::write(index.path().as_path(), b"index").unwrap();
+        let mut screen = workspaces_screen(settings);
+
+        select(&mut screen, "b", &tx);
+        screen.handle_input(&key(KeyCode::Char('d')), &tx);
+        screen.handle_input(&key(KeyCode::Char('y')), &tx);
+        // Another change, so Esc asks, then Discard.
+        screen
+            .settings
+            .write()
+            .unwrap()
+            .set_theme("Gruvbox Light".to_string());
+        screen.handle_input(&key(KeyCode::Esc), &tx);
+        screen.handle_input(&key(KeyCode::Right), &tx);
+        screen.handle_input(&key(KeyCode::Enter), &tx);
+
+        assert!(matches!(rx.try_recv(), Ok(AppMessage::ClosePreferences)));
+        assert!(!screen.settings.read().unwrap().registry().contains("b"));
+        assert!(!on_disk(&dir).registry().contains("b"));
+        assert!(!index.exists(), "the Index file is gone");
+    }
+
+    #[tokio::test]
+    async fn a_rename_refused_for_a_name_in_use_shows_the_error() {
+        let (tx, _rx) = unbounded_channel();
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut screen = workspaces_screen(settings_on_disk(&dir));
+
+        select(&mut screen, "a", &tx);
+        screen.handle_input(&key(KeyCode::Char('r')), &tx);
+        screen.handle_input(&key(KeyCode::Backspace), &tx);
+        type_text(&mut screen, "b", &tx);
+        screen.handle_input(&key(KeyCode::Enter), &tx);
+
+        assert_eq!(
+            screen.workspaces_section.error(),
+            Some("Workspace 'b' already exists.")
+        );
+        let disk = on_disk(&dir);
+        assert!(disk.registry().contains("a") && disk.registry().contains("b"));
+    }
+
+    #[tokio::test]
+    async fn moving_the_current_workspace_writes_only_after_indexing() {
+        let (tx, mut rx) = unbounded_channel();
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut screen = workspaces_screen(settings_on_disk(&dir));
+        let old = folder_of(&on_disk(&dir), "a");
+        let moved = dir.path().join("moved");
+        std::fs::create_dir_all(&moved).unwrap();
+        std::fs::write(moved.join("note.md"), "# Note\n").unwrap();
+
+        choose_folder_for(&mut screen, "a", moved, &tx);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let indexed = loop {
+            let msg = tokio::time::timeout_at(deadline, rx.recv())
+                .await
+                .expect("timed out: the new folder was never indexed")
+                .expect("channel closed");
+            if let AppMessage::VaultIndexed(outcome) = msg {
+                break outcome;
+            }
+        };
+        assert!(matches!(indexed, IndexOutcome::Done(_)), "{indexed:?}");
+        assert_eq!(folder_of(&on_disk(&dir), "a"), old, "nothing written yet");
+
+        screen
+            .handle_app_message(AppMessage::VaultIndexed(indexed), &tx)
+            .await;
+
+        let after = folder_of(&on_disk(&dir), "a").unwrap();
+        assert!(after.ends_with("moved"), "{after:?}");
+        assert_eq!(
+            folder_of(&screen.settings.read().unwrap(), "a").as_ref(),
+            Some(&after)
+        );
+        assert!(!screen.settings.read().unwrap().needs_indexing());
+        let mut reopened = false;
+        while let Ok(msg) = rx.try_recv() {
+            reopened |= matches!(msg, AppMessage::PreferencesSaved);
+        }
+        assert!(reopened, "the app opens the vault again");
+    }
+
+    #[tokio::test]
+    async fn a_failed_index_pass_leaves_the_path_unchanged() {
+        let (tx, mut rx) = unbounded_channel();
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut screen = workspaces_screen(settings_on_disk(&dir));
+        let old = folder_of(&on_disk(&dir), "a");
+
+        choose_folder_for(&mut screen, "a", dir.path().join("moved"), &tx);
+        screen
+            .handle_app_message(
+                AppMessage::VaultIndexed(IndexOutcome::Failed("disk error".to_string())),
+                &tx,
+            )
+            .await;
+
+        assert_eq!(folder_of(&on_disk(&dir), "a"), old);
+        assert_eq!(folder_of(&screen.settings.read().unwrap(), "a"), old);
+        let error = screen.workspaces_section.error().unwrap_or_default();
+        assert!(error.contains("disk error"), "{error:?}");
+        while let Ok(msg) = rx.try_recv() {
+            assert!(!matches!(msg, AppMessage::PreferencesSaved));
+        }
+    }
+
+    /// The row's switch goes through the app (`WorkspaceSwitched`), which
+    /// switches on disk: a workspace added a moment ago must be there.
+    #[tokio::test]
+    async fn switching_to_a_workspace_just_added_in_preferences_works() {
+        let (tx, mut rx) = unbounded_channel();
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut app = crate::app::App::from_settings(settings_on_disk(&dir)).await;
+        let mut screen = workspaces_screen(app.settings.clone());
+
+        add_through_the_section(&mut screen, "new", dir.path().join("new"), &tx);
+        select(&mut screen, "new", &tx);
+        while rx.try_recv().is_ok() {}
+        screen.handle_input(&key(KeyCode::Enter), &tx);
+        let switched = rx.try_recv().expect("the row's switch");
+        assert!(matches!(&switched, AppMessage::WorkspaceSwitched(n) if n == "new"));
+        crate::app::handle_app_message(switched, &mut app, &tx)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            app.settings.read().unwrap().current_workspace_name(),
+            Some("new".to_string())
+        );
+        assert_eq!(on_disk(&dir).registry().current_name(), Some("new"));
+    }
+
     #[test]
     fn esc_sends_close_settings_when_no_changes() {
         let (tx, mut rx) = unbounded_channel();
@@ -1875,9 +2201,11 @@ mod settings_screen_tests {
     }
 
     #[test]
-    fn confirm_save_save_vault_unchanged_sends_settings_saved() {
+    fn confirm_save_save_sends_settings_saved() {
         let (tx, mut rx) = unbounded_channel();
-        let mut screen = make_screen();
+        let dir = tempfile::TempDir::new().unwrap();
+        let settings = AppSettings::load_from_file(dir.path().join("config.toml")).unwrap();
+        let mut screen = PreferencesScreen::new(Arc::new(RwLock::new(settings)));
         screen
             .settings
             .write()
@@ -1892,57 +2220,11 @@ mod settings_screen_tests {
         assert!(rx.try_recv().is_err());
     }
 
+    /// A Full reindex that fails says so in its overlay.
     #[tokio::test]
-    async fn confirm_save_vault_changed_sets_pending_and_shows_progress() {
-        let (tx, _rx) = unbounded_channel();
-        let mut settings = AppSettings::default();
-        let mut wc = crate::settings::workspace_config::WorkspaceConfig::new_empty();
-        wc.add_workspace("main".to_string(), abs("/original/path"))
-            .unwrap();
-        settings.workspace_config = Some(wc);
-        let shared = Arc::new(RwLock::new(settings));
-        let mut screen = PreferencesScreen::new(shared);
-        screen
-            .settings
-            .write()
-            .unwrap()
-            .set_workspace_path("main", abs("/new/path"));
-        screen.overlay = Overlay::ConfirmSave {
-            focused_button: SaveButton::Save,
-        };
-        screen.handle_input(&key(KeyCode::Enter), &tx);
-        assert!(screen.pending_save_after_index);
-        assert!(matches!(
-            screen.overlay,
-            Overlay::IndexingProgress(IndexingProgressState::Running { .. })
-        ));
-    }
-
-    #[tokio::test]
-    async fn vault_indexed_done_with_pending_auto_closes() {
+    async fn vault_indexed_failed_without_a_move_shows_failed() {
         let (tx, mut rx) = unbounded_channel();
         let mut screen = make_screen();
-        screen.pending_save_after_index = true;
-        screen.overlay = Overlay::IndexingProgress(IndexingProgressState::Running {
-            work: tokio::spawn(async {}),
-            ticker: tokio::spawn(async {}),
-        });
-        screen
-            .handle_app_message(
-                AppMessage::VaultIndexed(IndexOutcome::Done(Duration::from_secs(1))),
-                &tx,
-            )
-            .await;
-        let msg = rx.try_recv().expect("expected PreferencesSaved");
-        assert!(matches!(msg, AppMessage::PreferencesSaved));
-        assert!(!screen.pending_save_after_index);
-    }
-
-    #[tokio::test]
-    async fn vault_indexed_failed_with_pending_shows_failed_no_save() {
-        let (tx, mut rx) = unbounded_channel();
-        let mut screen = make_screen();
-        screen.pending_save_after_index = true;
         screen.overlay = Overlay::IndexingProgress(IndexingProgressState::Running {
             work: tokio::spawn(async {}),
             ticker: tokio::spawn(async {}),
@@ -1953,11 +2235,7 @@ mod settings_screen_tests {
                 &tx,
             )
             .await;
-        assert!(
-            rx.try_recv().is_err(),
-            "no PreferencesSaved when index failed"
-        );
-        assert!(!screen.pending_save_after_index);
+        assert!(rx.try_recv().is_err(), "nothing saved or closed");
         assert!(matches!(
             screen.overlay,
             Overlay::IndexingProgress(IndexingProgressState::Failed(_))
@@ -1965,10 +2243,9 @@ mod settings_screen_tests {
     }
 
     #[tokio::test]
-    async fn vault_indexed_done_without_pending_shows_done() {
+    async fn vault_indexed_done_without_a_move_shows_done() {
         let (tx, mut rx) = unbounded_channel();
         let mut screen = make_screen();
-        screen.pending_save_after_index = false;
         screen.overlay = Overlay::IndexingProgress(IndexingProgressState::Running {
             work: tokio::spawn(async {}),
             ticker: tokio::spawn(async {}),
@@ -1979,10 +2256,7 @@ mod settings_screen_tests {
                 &tx,
             )
             .await;
-        assert!(
-            rx.try_recv().is_err(),
-            "no auto-close when pending is false"
-        );
+        assert!(rx.try_recv().is_err(), "no auto-close without a move");
         assert!(matches!(
             screen.overlay,
             Overlay::IndexingProgress(IndexingProgressState::Done(_))
@@ -1992,10 +2266,9 @@ mod settings_screen_tests {
     /// The app owns a conflict (it swaps in a fresh Preferences with the
     /// error): this screen neither saves nor reports anything for it.
     #[tokio::test]
-    async fn vault_indexed_conflict_with_pending_neither_saves_nor_reports() {
+    async fn vault_indexed_conflict_neither_saves_nor_reports() {
         let (tx, mut rx) = unbounded_channel();
         let mut screen = make_screen();
-        screen.pending_save_after_index = true;
         screen
             .handle_app_message(
                 AppMessage::VaultIndexed(IndexOutcome::Conflict("a vs A".to_string())),
@@ -2003,6 +2276,68 @@ mod settings_screen_tests {
             )
             .await;
         assert!(rx.try_recv().is_err(), "no PreferencesSaved on a conflict");
+    }
+
+    /// A new folder with a case clash: the move is refused and said, and the
+    /// app keeps its open vault (no `Conflict` reaches it).
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn a_move_onto_a_clashing_folder_is_refused() {
+        let (tx, mut rx) = unbounded_channel();
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut screen = workspaces_screen(settings_on_disk(&dir));
+        let old = folder_of(&on_disk(&dir), "a");
+        let clash = dir.path().join("clash");
+        std::fs::create_dir_all(&clash).unwrap();
+        std::fs::write(clash.join("note.md"), "a").unwrap();
+        std::fs::write(clash.join("Note.md"), "b").unwrap();
+
+        screen.choose_folder("a", clash, &tx);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let outcome = loop {
+            let msg = tokio::time::timeout_at(deadline, rx.recv())
+                .await
+                .expect("timed out waiting for the index pass")
+                .expect("channel closed");
+            if let AppMessage::VaultIndexed(outcome) = msg {
+                break outcome;
+            }
+        };
+        assert!(matches!(outcome, IndexOutcome::Failed(_)), "{outcome:?}");
+        screen
+            .handle_app_message(AppMessage::VaultIndexed(outcome), &tx)
+            .await;
+
+        assert_eq!(folder_of(&on_disk(&dir), "a"), old);
+        assert!(
+            screen
+                .workspaces_section
+                .error()
+                .is_some_and(|e| e.starts_with("Couldn't index the workspace")),
+            "{:?}",
+            screen.workspaces_section.error()
+        );
+    }
+
+    /// The first workspace is current at once. Leaving the screen opens it,
+    /// as a Save did.
+    #[tokio::test]
+    async fn closing_after_the_first_workspace_opens_it() {
+        let (tx, mut rx) = unbounded_channel();
+        let dir = tempfile::TempDir::new().unwrap();
+        let settings = AppSettings::load_from_file(dir.path().join("config.toml")).unwrap();
+        let mut screen = workspaces_screen(Arc::new(RwLock::new(settings)));
+
+        // The field starts with the first workspace's name.
+        add_through_the_section(&mut screen, "", dir.path().join("notes"), &tx);
+        while rx.try_recv().is_ok() {}
+        screen.handle_input(&key(KeyCode::Esc), &tx);
+
+        assert!(matches!(rx.try_recv(), Ok(AppMessage::PreferencesSaved)));
+        assert_eq!(
+            on_disk(&dir).registry().current_name(),
+            Some(prefs::FIRST_WORKSPACE_NAME)
+        );
     }
 
     /// A reindex with no workspace reports `Failed`, as `VaultIndexed`.

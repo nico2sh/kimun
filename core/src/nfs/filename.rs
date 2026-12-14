@@ -158,7 +158,7 @@ pub enum InvalidNameReason {
 
 /// The error returned by [`validate_filename`]: the rejected `name` together
 /// with every [`InvalidNameReason`] that applies to it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvalidFilenameError {
     /// The candidate name that failed validation.
     pub name: String,

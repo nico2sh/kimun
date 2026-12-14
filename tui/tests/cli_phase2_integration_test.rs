@@ -113,13 +113,13 @@ async fn test_multi_workspace_init_and_switch() {
         .as_ref()
         .expect("should have workspace config");
 
-    assert_eq!(ws_config.workspaces.len(), 2, "should have 2 workspaces");
+    assert_eq!(ws_config.registry.len(), 2, "should have 2 workspaces");
     assert!(
-        ws_config.workspaces.contains_key("work"),
+        ws_config.registry.contains("work"),
         "should have work workspace"
     );
     assert!(
-        ws_config.workspaces.contains_key("personal"),
+        ws_config.registry.contains("personal"),
         "should have personal workspace"
     );
 
@@ -146,7 +146,8 @@ async fn test_multi_workspace_init_and_switch() {
         .as_ref()
         .expect("should have workspace config");
     assert_eq!(
-        ws_config.global.current_workspace, "personal",
+        ws_config.registry.current_name_raw(),
+        "personal",
         "should switch to personal workspace"
     );
 }
@@ -458,11 +459,11 @@ async fn test_workspace_management_commands() {
         .as_ref()
         .expect("should have workspace config");
     assert!(
-        ws_config.workspaces.contains_key("gamma"),
+        ws_config.registry.contains("gamma"),
         "should have gamma workspace"
     );
     assert!(
-        !ws_config.workspaces.contains_key("beta"),
+        !ws_config.registry.contains("beta"),
         "should not have beta workspace"
     );
 
@@ -505,11 +506,11 @@ async fn test_workspace_management_commands() {
         .as_ref()
         .expect("should have workspace config");
     assert!(
-        !ws_config.workspaces.contains_key("temp"),
+        !ws_config.registry.contains("temp"),
         "should not have temp workspace"
     );
     assert_eq!(
-        ws_config.workspaces.len(),
+        ws_config.registry.len(),
         2,
         "should have 2 workspaces remaining"
     );
@@ -783,9 +784,10 @@ async fn test_complex_multi_workspace_workflow() {
         .workspace_config
         .as_ref()
         .expect("should have workspace config");
-    assert_eq!(ws_config.workspaces.len(), 3, "should have 3 workspaces");
+    assert_eq!(ws_config.registry.len(), 3, "should have 3 workspaces");
     assert_eq!(
-        ws_config.global.current_workspace, "project",
+        ws_config.registry.current_name_raw(),
+        "project",
         "should be on project workspace"
     );
 }

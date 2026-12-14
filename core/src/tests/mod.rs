@@ -31,3 +31,4 @@ mod wiki_regroup;
 mod wiki_save_source;
 mod wiki_stamp;
 mod workspace;
+mod workspace_registry;

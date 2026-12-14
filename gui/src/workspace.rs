@@ -186,6 +186,7 @@ use gpui_kit::{
 };
 use kimun_core::NoteVault;
 use kimun_core::nfs::VaultPath;
+use kimun_core::workspace::{RegistryError, WorkspaceRegistry};
 use kimun_notes::logic::actions::ActionShortcuts;
 use kimun_notes::logic::ask_flow::AskFlow;
 use kimun_notes::logic::clipboard::Clipboard;
@@ -207,7 +208,7 @@ use kimun_notes::logic::startup::IndexOutcome;
 use kimun_notes::logic::view_registry;
 use kimun_notes::logic::view_registry::Caps;
 use kimun_notes::settings::themes::Theme;
-use kimun_notes::settings::{AppSettings, SharedSettings};
+use kimun_notes::settings::{AppSettings, RegistryUpdateError, SharedSettings, WrittenRegistry};
 use tokio::sync::mpsc::UnboundedReceiver;
 
 use self::drop_zones::{DragFrom, Dragged, LiveDrag, ViewDrag};
@@ -348,12 +349,44 @@ impl LayoutStore {
         }
     }
 
+    /// `change` on the registry of the store's config file, read again from
+    /// disk and written ([`kimun_notes::settings::update_registry_at`]).
+    /// `settings` names the file for the user's config. Blocking: run it off
+    /// the UI thread ([`reopen::write_registry`]).
+    fn update_registry<T>(
+        &self,
+        settings: &AppSettings,
+        change: impl FnOnce(&mut WorkspaceRegistry) -> Result<T, RegistryError>,
+    ) -> Result<(T, WrittenRegistry), RegistryUpdateError> {
+        let path = match self {
+            #[cfg(test)]
+            LayoutStore::Off => {
+                let current_before = settings.registry().current_name_raw().to_string();
+                let mut registry = settings.registry().clone();
+                let value = change(&mut registry)?;
+                return Ok((
+                    value,
+                    WrittenRegistry {
+                        registry,
+                        current_before,
+                    },
+                ));
+            }
+            LayoutStore::UserConfig => settings.config_file_path()?,
+            #[cfg(test)]
+            LayoutStore::File(path) => path.clone(),
+        };
+        kimun_notes::settings::update_registry_at(path, change)
+    }
+
     /// Write `settings` to the store as the TUI saves its preferences, the
     /// `[gui]` table on disk kept (`AppSettings::save_to_disk`) but for the
     /// keys `settings` changed from `gui_before` (a desktop-only preference
     /// such as `reduce_motion`), which land; a config that exists but does
-    /// not parse is left alone and reported. Blocking: run it off the UI
-    /// thread ([`Workspace::persist_settings`]).
+    /// not parse is left alone and reported. The registry on disk is kept
+    /// as well: workspace changes are written through
+    /// [`Self::update_registry`] only. Blocking: run it off the UI thread
+    /// ([`Workspace::persist_settings`]).
     fn save_settings(
         &self,
         settings: &AppSettings,
@@ -365,7 +398,7 @@ impl LayoutStore {
         let result = match self {
             #[cfg(test)]
             LayoutStore::Off => return Ok(()),
-            LayoutStore::UserConfig => settings.save_to_disk_if_parsable_with_gui(edit),
+            LayoutStore::UserConfig => settings.clone().save_to_disk_if_parsable_with_gui(edit),
             #[cfg(test)]
             LayoutStore::File(path) => {
                 let mut settings = settings.clone();

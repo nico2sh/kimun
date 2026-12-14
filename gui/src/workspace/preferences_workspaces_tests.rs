@@ -20,6 +20,7 @@ use gpui_kit::{
     px, size,
 };
 use kimun_core::system::SystemPath;
+use kimun_core::workspace::WorkspaceRegistry;
 use kimun_notes::logic::layout::Panel;
 use kimun_notes::logic::leader_route::LeaderRoute;
 use kimun_notes::logic::message::AppMessage;
@@ -68,18 +69,14 @@ fn on_disk(p: &Pair) -> AppSettings {
 
 /// Workspace `name`'s configured folder in `s`.
 fn path_of(s: &AppSettings, name: &str) -> Option<PathBuf> {
-    s.workspace_config
-        .as_ref()?
-        .workspaces
-        .get(name)
-        .map(|e| e.path.clone())
+    s.registry().get(name).map(|e| e.path.clone())
 }
 
 fn names(s: &AppSettings) -> Vec<String> {
-    s.workspace_config
-        .as_ref()
-        .map(|wc| wc.workspaces.keys().cloned().collect())
-        .unwrap_or_default()
+    s.registry()
+        .entries()
+        .map(|(name, _)| name.to_string())
+        .collect()
 }
 
 /// A window with no vault (`OpenFailed`) over a config with no workspace.
@@ -731,6 +728,68 @@ fn rename_saves_and_the_current_workspace_follows(cx: &mut TestAppContext) {
     settle(&rt, cx);
 }
 
+/// Rename the selected workspace to `new` through F2, driven until written.
+fn rename_selected(s: &Started, rt: &Runtime, new: &str, cx: &mut TestAppContext) {
+    s.pw_press("f2", cx);
+    let input = s.pw_read(cx, |v| v.ws_rename_input()).expect("the field");
+    cx.update_window(s.handle, |_, window, cx| {
+        input.update(cx, |i, cx| i.set_value(new.to_string(), window, cx));
+        let handle = input.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    s.pw_press("enter", cx);
+    s.pw_written(rt, cx);
+}
+
+/// Another kimün points the disk at B. Renaming A, the window's own
+/// workspace, keeps it open under the new name, and the title follows.
+#[gpui_kit::test]
+fn renaming_the_open_workspace_follows_when_the_disk_points_elsewhere(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let p = rt.block_on(pair());
+    let s = on_a_with_prefs(cx, &rt, &p);
+    AppSettings::load_from_file(p.config.clone())
+        .unwrap()
+        .update_registry(|r| r.switch("b"))
+        .unwrap();
+    s.pw_list_focus(cx);
+    s.pw_pick("a", cx);
+    rename_selected(&s, &rt, "alpha", cx);
+
+    assert_eq!(current(&p.settings).as_deref(), Some("alpha"));
+    assert_eq!(on_disk(&p).current_workspace_name().as_deref(), Some("b"));
+    assert_eq!(s.sw_title(cx).as_deref(), Some("alpha - kimün"));
+    settle(&rt, cx);
+}
+
+/// Another kimün points the disk at B. Renaming B is no rename of the
+/// window's own workspace: A stays open and the title stays.
+#[gpui_kit::test]
+fn renaming_the_disk_current_workspace_keeps_the_window_on_its_own(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let p = rt.block_on(pair());
+    let s = on_a_with_prefs(cx, &rt, &p);
+    AppSettings::load_from_file(p.config.clone())
+        .unwrap()
+        .update_registry(|r| r.switch("b"))
+        .unwrap();
+    s.pw_list_focus(cx);
+    s.pw_pick("b", cx);
+    rename_selected(&s, &rt, "beta", cx);
+
+    assert_eq!(current(&p.settings).as_deref(), Some("a"));
+    assert_eq!(
+        on_disk(&p).current_workspace_name().as_deref(),
+        Some("beta")
+    );
+    assert_eq!(s.sw_title(cx).as_deref(), Some("a - kimün"));
+    settle(&rt, cx);
+}
+
 // ── delete ──────────────────────────────────────────────────────────────────
 
 /// The current workspace is refused with the reason; another is asked
@@ -1060,7 +1119,8 @@ fn a_failed_reindex_changes_nothing(cx: &mut TestAppContext) {
 
 /// A Save whose vault moved under the draft takes the same flow: indexed,
 /// then written and entered. One whose vault is gone says "No workspace
-/// set".
+/// set". The vault moves under the draft when another kimün moved it on
+/// disk and this window took the registry from a later write.
 #[gpui_kit::test]
 fn a_save_that_needs_a_reindex_takes_the_flow(cx: &mut TestAppContext) {
     let rt = runtime();
@@ -1071,11 +1131,16 @@ fn a_save_that_needs_a_reindex_takes_the_flow(cx: &mut TestAppContext) {
     std::fs::write(moved.join("third.md"), "# Third\n").unwrap();
     let s = on_a_with_prefs(cx, &rt, &p);
     let updates = p.settings.read().unwrap().update_check();
-    // The vault moved in memory since the draft was read.
+    // Another kimün moved the vault on disk, and this window took the
+    // registry since the draft was read.
+    let mut other = AppSettings::load_from_file(p.config.clone()).unwrap();
+    other
+        .update_registry(|r| r.set_path("a", moved.clone()))
+        .unwrap();
     p.settings
         .write()
         .unwrap()
-        .set_workspace_path("a", moved.clone());
+        .take_registry(other.registry().clone());
     s.pw_section(Section::Display, cx);
     s.pw_click(super::preferences::UPDATE_CHECK_ID, cx);
     s.pw_click(SAVE_ID, cx);
@@ -1091,14 +1156,15 @@ fn a_save_that_needs_a_reindex_takes_the_flow(cx: &mut TestAppContext) {
 
     // No workspace at all any more: said, nothing saved.
     s.pw_open(&rt, cx);
-    p.settings
-        .write()
-        .unwrap()
-        .workspace_config
-        .as_mut()
-        .unwrap()
-        .global
-        .current_workspace = String::new();
+    {
+        let mut settings = p.settings.write().unwrap();
+        let entries = settings
+            .registry()
+            .entries()
+            .map(|(name, entry)| (name.to_string(), entry.clone()))
+            .collect();
+        settings.take_registry(WorkspaceRegistry::from_parts(String::new(), entries));
+    }
     s.pw_section(Section::Display, cx);
     s.pw_click(super::preferences::UPDATE_CHECK_ID, cx);
     s.pw_click(SAVE_ID, cx);

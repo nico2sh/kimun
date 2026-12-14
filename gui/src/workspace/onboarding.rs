@@ -230,19 +230,14 @@ impl Loaded {
             .without_backend(EditorBackendSetting::Nvim);
         let current = s.current_workspace_name().unwrap_or_default();
         let workspaces = s
-            .workspace_config
-            .as_ref()
-            .map(|wc| {
-                wc.workspaces
-                    .iter()
-                    .map(|(name, entry)| WorkspaceRow {
-                        name: name.clone(),
-                        path: system::path_to_string(entry.effective_path()),
-                        current: *name == current,
-                    })
-                    .collect()
+            .registry()
+            .entries()
+            .map(|(name, entry)| WorkspaceRow {
+                name: name.to_string(),
+                path: system::path_to_string(entry.effective_path()),
+                current: name == current,
             })
-            .unwrap_or_default();
+            .collect();
         Self { model, workspaces }
     }
 }
@@ -729,6 +724,11 @@ impl OnboardingView {
         self.message = None;
         self.finishing = Some(cx.spawn_in(window, async move |this, cx| {
             let applied = blocking(move || {
+                // In the settings write's turn: the first workspace is added
+                // to the registry on disk, read again for it.
+                let _one_at_a_time = super::reopen::SETTINGS_WRITE
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
                 onb::apply_draft(&settings, &draft, first_run)
                     .map_err(|e| (e.to_string(), e.return_step()))
             })

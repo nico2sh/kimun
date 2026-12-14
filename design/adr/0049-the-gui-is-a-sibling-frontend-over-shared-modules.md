@@ -126,3 +126,7 @@ not a crate).
 ## Amendment, 2026-12-14: core owns the Workspace entries
 
 Decision 6 stays: the TUI and the GUI read and write one `config.toml`. But core now owns the Workspace entries in that file, and core opens a Workspace. The TUI keeps the list of workspaces, the current-workspace pointer, the cache directory, the theme and every frontend table. See `design/adr/0089-core-opens-a-workspace.md`.
+
+## Amendment, 2026-12-14: workspace changes are not lost
+
+The TUI and the GUI no longer lose each other's workspace changes. Core owns the Workspace registry as a plain value, and kimün writes each registry change at once: one helper reads `config.toml` again, applies the change and writes the file. A save of the whole configuration takes the registry from the file on disk, as it keeps the `[gui]` table. Last-writer-wins now applies only to the other keys. See `design/adr/0090-the-workspace-registry-is-a-core-value.md`.
