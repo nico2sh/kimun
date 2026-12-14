@@ -267,7 +267,6 @@ impl_dialog!(RenameDialog, error);
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kimun_core::VaultConfig;
     use tokio::sync::mpsc;
 
     /// Compile-time smoke test: verify all `ValidationState` variants are
@@ -311,9 +310,9 @@ mod tests {
         std::fs::create_dir_all(&tmp).unwrap();
 
         let vault = Arc::new(
-            NoteVault::new(VaultConfig::new(crate::test_support::sys(PathBuf::from(
-                &tmp,
-            ))))
+            NoteVault::new(crate::test_support::vault_config(crate::test_support::sys(
+                PathBuf::from(&tmp),
+            )))
             .await
             .expect("vault creation failed"),
         );
@@ -337,8 +336,10 @@ mod tests {
             let tmp = std::env::temp_dir().join("kimun_rename_esc_test");
             std::fs::create_dir_all(&tmp).unwrap();
 
-            let vault_result =
-                NoteVault::new(VaultConfig::new(crate::test_support::sys(tmp))).await;
+            let vault_result = NoteVault::new(crate::test_support::vault_config(
+                crate::test_support::sys(tmp),
+            ))
+            .await;
             let Ok(vault) = vault_result else {
                 // No vault available in CI — skip gracefully.
                 return;

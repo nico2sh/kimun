@@ -401,7 +401,6 @@ mod tests {
                 name.to_string(),
                 WorkspaceEntry {
                     path: PathBuf::from(path),
-                    last_paths: vec![],
                     created: chrono::Utc::now(),
                     quick_note_path: None,
                     inbox_path: None,

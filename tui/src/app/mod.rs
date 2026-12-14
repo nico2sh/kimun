@@ -826,8 +826,8 @@ mod tests {
     #[tokio::test]
     async fn the_key_warning_waits_for_a_screen_that_shows_flashes() {
         use crate::logic::message::ScreenEvent;
+        use kimun_core::NoteVault;
         use kimun_core::nfs::VaultPath;
-        use kimun_core::{NoteVault, VaultConfig};
 
         let settings = Arc::new(RwLock::new(AppSettings::default()));
         let mut app = App::from_settings(settings).await;
@@ -843,9 +843,11 @@ mod tests {
 
         let dir = tempfile::TempDir::new().unwrap();
         let vault = Arc::new(
-            NoteVault::new(VaultConfig::new(crate::test_support::sys(dir.path())))
-                .await
-                .unwrap(),
+            NoteVault::new(crate::test_support::vault_config(crate::test_support::sys(
+                dir.path(),
+            )))
+            .await
+            .unwrap(),
         );
         super::switch_screen(
             &mut app,

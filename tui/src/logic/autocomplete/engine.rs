@@ -781,8 +781,8 @@ pub struct AcceptAction {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kimun_core::NoteVault;
     use kimun_core::nfs::VaultPath;
-    use kimun_core::{NoteVault, VaultConfig};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
     use tempfile::TempDir;
@@ -864,7 +864,7 @@ mod tests {
         tag_notes: &[(&str, &str)],
     ) -> (TempDir, Arc<NoteVault>) {
         let tmp = TempDir::new().unwrap();
-        let cfg = VaultConfig::new(crate::test_support::sys(tmp.path()));
+        let cfg = crate::test_support::vault_config(crate::test_support::sys(tmp.path()));
         let vault = NoteVault::new(cfg).await.unwrap();
         vault.validate_and_init().await.unwrap();
         for name in notes {

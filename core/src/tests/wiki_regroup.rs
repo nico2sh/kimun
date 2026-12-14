@@ -18,7 +18,7 @@ async fn vault() -> (TempDir, NoteVault) {
     let declaration =
         WikiDeclaration::with_folders(&VaultPath::new("/sources"), &VaultPath::new("/wiki"));
     write_wiki_declaration(&ws, &declaration).await.unwrap();
-    let vault = NoteVault::new(VaultConfig::new(ws)).await.unwrap();
+    let vault = NoteVault::new(VaultConfig::for_test(ws)).await.unwrap();
     vault.validate_and_init().await.unwrap();
     (dir, vault)
 }
@@ -798,7 +798,7 @@ async fn vault_with_inner_sources() -> (TempDir, NoteVault) {
     let declaration =
         WikiDeclaration::with_folders(&VaultPath::new("/wiki/sources"), &VaultPath::new("/wiki"));
     write_wiki_declaration(&ws, &declaration).await.unwrap();
-    let vault = NoteVault::new(VaultConfig::new(ws)).await.unwrap();
+    let vault = NoteVault::new(VaultConfig::for_test(ws)).await.unwrap();
     vault.validate_and_init().await.unwrap();
     (dir, vault)
 }

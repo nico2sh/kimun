@@ -18,9 +18,7 @@ async fn vault() -> (TempDir, NoteVault) {
     let ws = crate::system::sys(dir.path());
     let d = WikiDeclaration::with_folders(&VaultPath::new("/sources"), &VaultPath::new("/wiki"));
     write_wiki_declaration(&ws, &d).await.unwrap();
-    let vault = NoteVault::new(VaultConfig::new(ws).with_protected_sources(false))
-        .await
-        .unwrap();
+    let vault = NoteVault::new(VaultConfig::for_test(ws)).await.unwrap();
     vault.validate_and_init().await.unwrap();
     (dir, vault)
 }

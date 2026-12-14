@@ -1415,9 +1415,11 @@ mod tests {
 
     async fn make_handler() -> (KimunHandler, TempDir) {
         let dir = TempDir::new().unwrap();
-        let vault = NoteVault::new(VaultConfig::new(crate::test_support::sys(dir.path())))
-            .await
-            .unwrap();
+        let vault = NoteVault::new(crate::test_support::vault_config(crate::test_support::sys(
+            dir.path(),
+        )))
+        .await
+        .unwrap();
         vault.validate_and_init().await.unwrap();
         let handler = KimunHandler::new(vault);
         (handler, dir)
@@ -1427,9 +1429,10 @@ mod tests {
     /// `/wiki/sources/a` exists and is protected.
     async fn make_protected_handler() -> (KimunHandler, TempDir) {
         let dir = TempDir::new().unwrap();
-        let vault = NoteVault::new(
-            VaultConfig::new(crate::test_support::sys(dir.path())).with_protected_sources(true),
-        )
+        let vault = NoteVault::new(VaultConfig {
+            origin: kimun_core::EditOrigin::Automated,
+            ..crate::test_support::vault_config(crate::test_support::sys(dir.path()))
+        })
         .await
         .unwrap();
         vault.validate_and_init().await.unwrap();
@@ -1587,11 +1590,9 @@ mod tests {
     /// them on for themselves.
     async fn make_unguarded_wiki_handler() -> (KimunHandler, TempDir) {
         let dir = TempDir::new().unwrap();
-        let vault = NoteVault::new(
-            VaultConfig::new(crate::test_support::sys(dir.path()))
-                .with_backup(false)
-                .with_protected_sources(false),
-        )
+        let vault = NoteVault::new(crate::test_support::vault_config(crate::test_support::sys(
+            dir.path(),
+        )))
         .await
         .unwrap();
         vault.validate_and_init().await.unwrap();
@@ -2607,9 +2608,11 @@ mod tests {
             .unwrap();
         // The index learns the wiki layout when the vault opens.
         drop(handler);
-        let vault = NoteVault::new(VaultConfig::new(crate::test_support::sys(dir.path())))
-            .await
-            .unwrap();
+        let vault = NoteVault::new(crate::test_support::vault_config(crate::test_support::sys(
+            dir.path(),
+        )))
+        .await
+        .unwrap();
         let handler = KimunHandler::new(vault);
         // A wiki page has no card file: its card is the `description` property.
         note_with(
@@ -3706,10 +3709,14 @@ mod tests {
     /// wiki_init first. `protected` turns source protection on.
     async fn wiki_handler(declared: bool, protected: bool) -> (KimunHandler, TempDir) {
         let dir = TempDir::new().unwrap();
-        let vault = NoteVault::new(
-            VaultConfig::new(crate::test_support::sys(dir.path()))
-                .with_protected_sources(protected),
-        )
+        let vault = NoteVault::new(VaultConfig {
+            origin: if protected {
+                kimun_core::EditOrigin::Automated
+            } else {
+                kimun_core::EditOrigin::Person
+            },
+            ..crate::test_support::vault_config(crate::test_support::sys(dir.path()))
+        })
         .await
         .unwrap();
         vault.validate_and_init().await.unwrap();

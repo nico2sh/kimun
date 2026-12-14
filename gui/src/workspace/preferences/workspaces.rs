@@ -875,12 +875,12 @@ impl PreferencesView {
             cx.notify();
             return;
         }
-        let Some((workspace, cache)) = prefs::reindex_target(&candidate) else {
+        let Some((workspace, cache_dir)) = prefs::reindex_target(&candidate) else {
             self.ws.message = Some(Notice::error(prefs::SaveError::NoWorkspace.to_string()));
             cx.notify();
             return;
         };
-        self.run_reindex(Job::Move { edit }, workspace, cache, window, cx);
+        self.run_reindex(Job::Move { edit }, workspace, cache_dir, window, cx);
     }
 
     // ---- forms ------------------------------------------------------------
@@ -1069,8 +1069,8 @@ impl PreferencesView {
         &mut self,
         model: PreferencesModel,
         theme: Theme,
-        workspace: SystemPath,
-        cache: Option<IndexFile>,
+        workspace: kimun_core::workspace::Workspace,
+        cache_dir: SystemPath,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1080,7 +1080,7 @@ impl PreferencesView {
                 theme,
             },
             workspace,
-            cache,
+            cache_dir,
             window,
             cx,
         );
@@ -1126,12 +1126,12 @@ impl PreferencesView {
         }
         let target =
             prefs::reindex_target(&self.settings.read().unwrap_or_else(|e| e.into_inner()));
-        let Some((workspace, cache)) = target else {
+        let Some((workspace, cache_dir)) = target else {
             self.index.message = Some(Notice::error(NEEDS_WORKSPACE));
             cx.notify();
             return;
         };
-        self.run_reindex(job, workspace, cache, window, cx);
+        self.run_reindex(job, workspace, cache_dir, window, cx);
     }
 
     /// Run the reindex `job` asks for on a throwaway vault, off the UI
@@ -1139,8 +1139,8 @@ impl PreferencesView {
     fn run_reindex(
         &mut self,
         job: Job,
-        workspace: SystemPath,
-        cache: Option<IndexFile>,
+        workspace: kimun_core::workspace::Workspace,
+        cache_dir: SystemPath,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1155,13 +1155,13 @@ impl PreferencesView {
         self.message = None;
         let task = cx.spawn_in(window, async move |this, cx| {
             let outcome = if fast {
-                match tokio::spawn(prefs::fast_reindex(workspace, cache)).await {
+                match tokio::spawn(prefs::fast_reindex(workspace, cache_dir)).await {
                     Ok(Ok(d)) => IndexOutcome::Done(d),
                     Ok(Err(e)) => IndexOutcome::Failed(e),
                     Err(e) => IndexOutcome::Failed(e.to_string()),
                 }
             } else {
-                match tokio::spawn(prefs::reindex_new_vault(workspace, cache)).await {
+                match tokio::spawn(prefs::reindex_new_vault(workspace, cache_dir)).await {
                     Ok(outcome) => outcome,
                     Err(e) => IndexOutcome::Failed(e.to_string()),
                 }

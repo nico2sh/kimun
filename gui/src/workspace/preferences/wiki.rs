@@ -270,19 +270,20 @@ impl PreferencesView {
     // ---- the vault ----------------------------------------------------------
 
     /// The vault folder and index the window names now.
-    fn wiki_target(&self) -> Option<(SystemPath, Option<kimun_core::IndexFile>)> {
+    fn wiki_target(&self) -> Option<(kimun_core::workspace::Workspace, SystemPath)> {
         prefs::reindex_target(&self.settings.read().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Whether the window still names the vault at `workspace`.
     fn wiki_still_on(&self, workspace: &SystemPath) -> bool {
-        self.wiki_target().is_some_and(|(w, _)| &w == workspace)
+        self.wiki_target()
+            .is_some_and(|(w, _)| w.root() == workspace)
     }
 
     /// Read the declaration of the vault the window names, off the UI
     /// thread. Without a vault the section shows the "no vault" state.
     pub(crate) fn wiki_reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some((workspace, cache)) = self.wiki_target() else {
+        let Some((workspace, cache_dir)) = self.wiki_target() else {
             self.wiki.target = None;
             self.wiki.loading = None;
             self.wiki.loaded = None;
@@ -291,10 +292,10 @@ impl PreferencesView {
             cx.notify();
             return;
         };
-        self.wiki.target = Some(workspace.clone());
+        self.wiki.target = Some(workspace.root().clone());
         let task = cx.spawn_in(window, async move |this, cx| {
-            let ran_on = workspace.clone();
-            let loaded = match tokio::spawn(wiki_settings::load(workspace, cache)).await {
+            let ran_on = workspace.root().clone();
+            let loaded = match tokio::spawn(wiki_settings::load(workspace, cache_dir)).await {
                 Ok(loaded) => loaded,
                 Err(e) => Loaded {
                     state: WikiState::Broken(e.to_string()),
@@ -314,7 +315,7 @@ impl PreferencesView {
     /// outside the app shows. If the user typed something here and did not
     /// apply it, and the window names the same vault, the typed text stays.
     pub(crate) fn wiki_enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let same_vault = self.wiki_target().map(|(w, _)| w) == self.wiki.target;
+        let same_vault = self.wiki_target().map(|(w, _)| w.root().clone()) == self.wiki.target;
         if same_vault && self.wiki.settings.is_edited() {
             return;
         }
@@ -343,7 +344,7 @@ impl PreferencesView {
     /// The window may name another vault than the one shown (a workspace
     /// change): read the new one. Called on every frame of the section.
     pub(crate) fn wiki_follow_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let now = self.wiki_target().map(|(w, _)| w);
+        let now = self.wiki_target().map(|(w, _)| w.root().clone());
         if now != self.wiki.target {
             self.wiki.outcome = None;
             self.wiki_reload(window, cx);
@@ -397,7 +398,7 @@ impl PreferencesView {
         if !self.wiki_can_apply() {
             return;
         }
-        let Some((workspace, cache)) = self.wiki_target() else {
+        let Some((workspace, cache_dir)) = self.wiki_target() else {
             return;
         };
         let Ok(declaration) = self.wiki.settings.declaration() else {
@@ -405,9 +406,9 @@ impl PreferencesView {
         };
         self.wiki.outcome = None;
         let task = cx.spawn_in(window, async move |this, cx| {
-            let ran_on = workspace.clone();
+            let ran_on = workspace.root().clone();
             let result =
-                match tokio::spawn(wiki_settings::apply(workspace, cache, declaration)).await {
+                match tokio::spawn(wiki_settings::apply(workspace, cache_dir, declaration)).await {
                     Ok(result) => result,
                     Err(e) => Err(e.to_string()),
                 };

@@ -28,6 +28,8 @@ pub enum SettingsError {
 /// Shared settings handle — all screens and components reference the same instance.
 pub type SharedSettings = Arc<RwLock<AppSettings>>;
 use kimun_core::IndexFile;
+use kimun_core::error::VaultError;
+use kimun_core::workspace::Workspace;
 
 use self::history::HistoryFile;
 use self::session::SessionFile;
@@ -1005,6 +1007,14 @@ impl AppSettings {
         }
     }
 
+    /// The current workspace, resolved. `None` without a current workspace.
+    /// `Err` when the entry's path cannot be used.
+    pub fn current_workspace(&self) -> Option<Result<Workspace, VaultError>> {
+        let name = self.current_workspace_name()?;
+        let entry = self.workspace_config.as_ref()?.get_current_workspace()?;
+        Some(entry.workspace(&name))
+    }
+
     /// Resolve the active workspace's path. Returns `None` if no workspace is
     /// configured.
     pub fn resolve_workspace_path(&self) -> Option<SystemPath> {
@@ -1033,10 +1043,7 @@ impl AppSettings {
         // Workspace entries — populate resolved_path, keep original path intact.
         if let Some(ref mut wc) = self.workspace_config {
             for entry in wc.workspaces.values_mut() {
-                let resolved = SystemPath::resolve(&entry.path, base).into_path_buf();
-                if resolved != entry.path {
-                    entry.resolved_path = Some(resolved);
-                }
+                entry.resolve_against(base);
             }
         }
         self.cache_dir_resolved = SystemPath::resolve(&self.cache_dir, base);

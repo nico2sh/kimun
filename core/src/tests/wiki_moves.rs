@@ -23,7 +23,7 @@ async fn wiki_vault() -> (TempDir, NoteVault) {
     write_wiki_declaration(&ws, &WikiDeclaration::defaults())
         .await
         .unwrap();
-    let vault = NoteVault::new(VaultConfig::new(ws)).await.unwrap();
+    let vault = NoteVault::new(VaultConfig::for_test(ws)).await.unwrap();
     vault.validate_and_init().await.unwrap();
     (dir, vault)
 }
@@ -235,7 +235,7 @@ async fn a_page_whose_sources_refuse_the_edit_is_left_and_the_rename_succeeds() 
 #[tokio::test]
 async fn a_vault_without_a_declaration_renames_as_before() {
     let dir = TempDir::new().unwrap();
-    let vault = NoteVault::new(VaultConfig::new(crate::system::sys(dir.path())))
+    let vault = NoteVault::new(VaultConfig::for_test(crate::system::sys(dir.path())))
         .await
         .unwrap();
     vault.validate_and_init().await.unwrap();
@@ -438,7 +438,7 @@ async fn moving_the_sources_folder_rewrites_the_citing_pages() {
 #[tokio::test]
 async fn no_declaration_changes_nothing() {
     let dir = TempDir::new().unwrap();
-    let vault = NoteVault::new(VaultConfig::new(crate::system::sys(dir.path())))
+    let vault = NoteVault::new(VaultConfig::for_test(crate::system::sys(dir.path())))
         .await
         .unwrap();
     vault.validate_and_init().await.unwrap();
@@ -471,9 +471,8 @@ async fn a_folder_move_backs_up_each_rewritten_note() {
     write_wiki_declaration(&ws, &WikiDeclaration::defaults())
         .await
         .unwrap();
-    let vault = NoteVault::new(VaultConfig::new(ws).with_backup(true))
-        .await
-        .unwrap();
+    let mut vault = NoteVault::new(VaultConfig::for_test(ws)).await.unwrap();
+    vault.backup = true;
     vault.validate_and_init().await.unwrap();
     add(&vault, "/wiki/sources/2026/a.md", "Text\n").await;
     let cites = page("\n  - resource: sources/2026/a.md");
@@ -910,7 +909,7 @@ async fn a_move_that_breaks_the_declaration_is_refused() {
     let declaration =
         WikiDeclaration::with_folders(&VaultPath::new("/sources"), &VaultPath::new("/wiki"));
     write_wiki_declaration(&ws, &declaration).await.unwrap();
-    let vault = NoteVault::new(VaultConfig::new(ws)).await.unwrap();
+    let vault = NoteVault::new(VaultConfig::for_test(ws)).await.unwrap();
     vault.validate_and_init().await.unwrap();
     add(&vault, "/sources/a.md", "Text\n").await;
     add(&vault, "/wiki/p.md", "Page\n").await;
@@ -1019,7 +1018,7 @@ async fn a_move_outside_the_declared_paths_leaves_the_declaration_alone() {
 #[tokio::test]
 async fn a_rename_without_a_declaration_reports_no_change() {
     let dir = TempDir::new().unwrap();
-    let vault = NoteVault::new(VaultConfig::new(crate::system::sys(dir.path())))
+    let vault = NoteVault::new(VaultConfig::for_test(crate::system::sys(dir.path())))
         .await
         .unwrap();
     vault.validate_and_init().await.unwrap();
@@ -1045,7 +1044,7 @@ async fn a_declaration_that_does_not_parse_does_not_stop_a_rename() {
     std::fs::create_dir_all(&kimun).unwrap();
     let broken = "sources = \"/wiki/sources\"\nthis is not toml\n";
     std::fs::write(kimun.join("wiki.toml"), broken).unwrap();
-    let vault = NoteVault::new(VaultConfig::new(crate::system::sys(dir.path())))
+    let vault = NoteVault::new(VaultConfig::for_test(crate::system::sys(dir.path())))
         .await
         .unwrap();
     vault.validate_and_init().await.unwrap();

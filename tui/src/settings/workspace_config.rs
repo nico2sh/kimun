@@ -63,62 +63,7 @@ fn default_mouse() -> bool {
     true
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
-pub struct WorkspaceEntry {
-    pub path: PathBuf,
-    #[serde(default, skip_serializing)]
-    pub last_paths: Vec<String>,
-    pub created: DateTime<Utc>,
-    #[serde(default)]
-    pub quick_note_path: Option<String>,
-    #[serde(default)]
-    pub inbox_path: Option<String>,
-    /// Absolute resolved path for runtime use. Not serialized — `path` is
-    /// written to disk as the user configured it (relative, ~/..., or absolute).
-    #[serde(skip)]
-    pub resolved_path: Option<PathBuf>,
-    /// What this workspace's index and history files are named after.
-    ///
-    /// A short opaque key — twelve hex characters, minted at creation — for
-    /// anything a current kimün made, deliberately *not* the workspace's name:
-    /// a name is a label the user owns and can change, and letting it reach a
-    /// filename is what forced a rename to move an open SQLite database, which
-    /// Windows refuses while any handle is on it.
-    ///
-    /// `None` means "my name", and exists only for configs written before this
-    /// field did. Those workspaces keep resolving to `work.kimuncache` exactly
-    /// as they always have, so upgrading costs no migration and no reindex;
-    /// [`rename_workspace`] pins the name in before it can change.
-    ///
-    /// [`rename_workspace`]: WorkspaceConfig::rename_workspace
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub file_key: Option<String>,
-}
-
-impl WorkspaceEntry {
-    /// What this workspace's files are named after: [`Self::file_key`] once
-    /// pinned, otherwise the name it is filed under.
-    pub fn file_key_or(&self, name: &str) -> String {
-        self.file_key.clone().unwrap_or_else(|| name.to_string())
-    }
-
-    /// Returns the resolved absolute path if available, otherwise the original path.
-    pub fn effective_path(&self) -> &PathBuf {
-        self.resolved_path.as_ref().unwrap_or(&self.path)
-    }
-
-    pub fn effective_quick_note_path(&self) -> String {
-        self.quick_note_path
-            .clone()
-            .unwrap_or_else(|| kimun_core::nfs::VaultPath::root().to_string())
-    }
-
-    pub fn effective_inbox_path(&self) -> String {
-        self.inbox_path
-            .clone()
-            .unwrap_or_else(|| kimun_core::DEFAULT_INBOX_PATH.to_string())
-    }
-}
+pub use kimun_core::workspace::WorkspaceEntry;
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct WorkspaceConfig {
@@ -163,7 +108,6 @@ impl WorkspaceConfig {
         let entry = WorkspaceEntry {
             file_key: Some(self.fresh_file_key(&name, &path, created)),
             path,
-            last_paths: Vec::new(),
             created,
             quick_note_path: None,
             inbox_path: None,

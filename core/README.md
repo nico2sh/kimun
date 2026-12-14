@@ -11,27 +11,30 @@ Core library for [Kimün](https://github.com/nico2sh/kimun) for indexing and man
 
 ```toml
 [dependencies]
-kimun_core = "0.2"
+kimun_core = "0.13"
 ```
 
 ## Overview
 
-The library revolves around `NoteVault`, the main entry point. A vault is a directory of Markdown files. `kimun_core` maintains a SQLite index for fast search and metadata queries — by default at `<vault>/kimun.sqlite`, but the cache location is configurable.
+The library revolves around `NoteVault`, the main entry point. A vault is a directory of Markdown files. `kimun_core` maintains a SQLite index for fast search and metadata queries. The index lives in a file that the caller names. There is no default location. A good choice is a cache directory outside the notes folder, such as one under `kimun_core::system::app_dir()`.
 
 ```rust
-use kimun_core::{NoteVault, VaultConfig};
+use kimun_core::{EditOrigin, IndexFile, NoteVault, SystemPath, VaultConfig};
 use kimun_core::nfs::VaultPath;
 
-// Open a vault with the default index location (<vault>/kimun.sqlite).
-let vault = NoteVault::new(VaultConfig::new("/path/to/notes")).await?;
+// Open a vault edited by a person. The index goes in a cache directory
+// outside the notes folder.
+let root = SystemPath::try_absolute("/path/to/notes")?;
+let cache_dir = SystemPath::try_absolute("/path/to/cache")?;
+let index = IndexFile::in_dir(&cache_dir, "notes");
+let vault = NoteVault::new(VaultConfig::new(root, index, EditOrigin::Person)).await?;
 
-// Or place the index outside the vault and enable pre-edit backups:
-let vault = NoteVault::new(
-    VaultConfig::new("/path/to/notes")
-        .with_db_path("/path/to/cache/notes.kimuncache")
-        .with_backup(true),
-)
-.await?;
+// Or place the index outside the vault and open it for a script or an agent.
+// `Automated` backs up a note before a destructive edit and refuses to change
+// the sources folder that `.kimun/wiki.toml` declares.
+let root = SystemPath::try_absolute("/path/to/notes")?;
+let index = IndexFile::at(SystemPath::try_absolute("/path/to/cache/notes.kimuncache")?);
+let vault = NoteVault::new(VaultConfig::new(root, index, EditOrigin::Automated)).await?;
 
 // Validate and sync the index with the filesystem
 vault.validate_and_init().await?;
@@ -40,6 +43,31 @@ vault.validate_and_init().await?;
 let path = VaultPath::new("/projects/ideas.md");
 vault.create_note(&path, "# Ideas\n").await?;
 let results = vault.search_notes("ideas").await?;
+```
+
+### Open a Workspace
+
+An app that keeps a `config.toml` of named workspaces does not build a `VaultConfig` itself. It reads a `WorkspaceEntry`, resolves it, and opens it.
+
+```rust
+use kimun_core::workspace::WorkspaceEntry;
+use kimun_core::{EditOrigin, SystemPath};
+
+let entry_toml = r#"
+path = "notes"
+created = "2026-01-01T00:00:00Z"
+"#;
+let mut entry: WorkspaceEntry = toml::from_str(entry_toml)?;
+
+// Resolve a relative or `~` path against the folder of the config file.
+let config_dir = SystemPath::try_absolute("/path/to/config")?;
+entry.resolve_against(&config_dir);
+
+// The name must be a valid filename: it names the index file.
+let workspace = entry.workspace("notes")?;
+let cache_dir = SystemPath::try_absolute("/path/to/cache")?;
+let vault = workspace.open(&cache_dir, EditOrigin::Person).await?;
+vault.validate_and_init().await?;
 ```
 
 Two principles shape the API:
@@ -66,7 +94,7 @@ The main handle for all vault operations. Highlights:
 | Attachments | `save_attachment`, `generate_attachment_path`, `default_attachments_path` |
 | Saved searches | `list_saved_searches`, `save_search`, `delete_saved_search`, `rename_saved_search` |
 
-Mutating operations take per-note async locks internally, so concurrent in-process writers can't lose updates. With `with_backup(true)`, destructive edits (save, delete, replace, rename) first copy the previous content to `<vault>/.kimun/backups/<YYYY-MM-DD>/`, retained for 30 days.
+Mutating operations take per-note async locks internally, so concurrent in-process writers can't lose updates. With `EditOrigin::Automated`, destructive edits (save, delete, replace, rename) first copy the previous content to `<vault>/.kimun/backups/<YYYY-MM-DD>/`, retained for 30 days. `EditOrigin::Automated` also refuses to change the sources folder that `.kimun/wiki.toml` declares. `EditOrigin::Person` turns both off.
 
 ### `nfs` — Filesystem Abstraction
 
@@ -124,5 +152,5 @@ Any prefix can be negated with a leading `-` (`-#draft`), and values can be quot
 ## Notes
 
 - Requires Tokio async runtime
-- The index file (`kimun.sqlite`) is created automatically in the vault root unless `with_db_path` overrides it; it is a cache and can be deleted at any time
+- The caller names the index file, for example with `IndexFile::in_dir`. The library creates it on first use. It is a cache and can be deleted at any time
 - Notes must be Markdown files; other files are treated as attachments

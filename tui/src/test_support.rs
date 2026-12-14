@@ -3,13 +3,20 @@
 
 use std::sync::Arc;
 
-use kimun_core::{NoteVault, SystemPath, VaultConfig};
+use kimun_core::{EditOrigin, IndexFile, NoteVault, SystemPath, VaultConfig};
 use ratatui::crossterm::event::{
     KeyCode, KeyEvent, KeyEventKind, KeyEventState, KeyModifiers, MouseButton, MouseEvent,
     MouseEventKind,
 };
 
 use crate::components::events::InputEvent;
+
+/// A [`VaultConfig`] for a test vault rooted at `root`: edited by a person,
+/// with the index at `<root>/kimun.sqlite`.
+pub fn vault_config(root: SystemPath) -> VaultConfig {
+    let index = IndexFile::at(root.join("kimun.sqlite"));
+    VaultConfig::new(root, index, EditOrigin::Person)
+}
 
 /// A [`SystemPath`] for a path a test has already made absolute (a `TempDir`,
 /// a host literal). Panics rather than returning a `Result`: a test handing
@@ -40,7 +47,7 @@ pub async fn temp_vault(prefix: &str) -> Arc<NoteVault> {
         .tempdir_in(crate::test_tmp::root())
         .unwrap()
         .keep();
-    Arc::new(NoteVault::new(VaultConfig::new(sys(&dir))).await.unwrap())
+    Arc::new(NoteVault::new(vault_config(sys(&dir))).await.unwrap())
 }
 
 /// An Ask engine for a test that only needs one to be present, from a sync

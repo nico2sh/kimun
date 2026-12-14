@@ -337,7 +337,7 @@ mod tests {
     }
 
     async fn vault_with_notes(dir: &TempDir) -> NoteVault {
-        let vault = NoteVault::new(VaultConfig::new(system::sys(dir.path())))
+        let vault = NoteVault::new(VaultConfig::for_test(system::sys(dir.path())))
             .await
             .unwrap();
         for (path, body) in [

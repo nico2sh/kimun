@@ -1,6 +1,7 @@
 //! The configuration a [`NoteVault`](crate::NoteVault) is built from, and the
 //! default directories of its journal, inbox, and attachments.
 
+use crate::nfs::VaultPath;
 use crate::{IndexFile, SystemPath};
 
 /// Default directory for journal entries, one note per day.
@@ -11,66 +12,68 @@ pub const DEFAULT_INBOX_PATH: &str = "/inbox";
 /// [`NoteVault::default_attachments_path`](crate::NoteVault::default_attachments_path)).
 pub const DEFAULT_ASSETS_PATH: &str = "/assets";
 
+/// Who is making the edits through a vault, which decides how careful the
+/// vault is with the notes it changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EditOrigin {
+    /// A person edits through an interface and sees each change as it happens.
+    /// Edits take no backup and nothing is protected, so the person is never
+    /// bound by the vault.
+    Person,
+    /// A script or an agent edits without anyone watching. Destructive edits
+    /// copy the previous content into a hidden in-vault backup first, and
+    /// edits refuse to change an existing entry in the sources folder that
+    /// `.kimun/wiki.toml` declares.
+    Automated,
+}
+
 /// Configuration passed to [`NoteVault::new`](crate::NoteVault::new).
 ///
-/// `workspace_path` is the OS path to the vault's root directory.
-/// `db_path` overrides where the SQLite cache is stored. When `None`,
-/// the cache lives at `<workspace_path>/kimun.sqlite` (legacy default).
+/// The index and the edit origin have no default: the caller names both.
 #[derive(Debug, Clone)]
 pub struct VaultConfig {
     /// The vault's root directory on this machine.
     pub workspace_path: SystemPath,
-    /// Override for the index location. When `None`, the index lives at
-    /// `<workspace_path>/kimun.sqlite` (legacy default).
-    pub index: Option<IndexFile>,
-    /// When `true`, destructive automated edits (overwrite, replace, delete, and
-    /// the backlink rewrites of rename/move) copy a note's previous content into
-    /// a hidden in-vault backup directory before mutating it. The TUI leaves this
-    /// off; the CLI and MCP server turn it on.
-    pub backup: bool,
-    /// When `true`, automated edits refuse to change an existing note,
-    /// directory, or attachment in the sources folder that
-    /// `.kimun/wiki.toml` declares. The CLI and MCP server turn it on. The
-    /// TUI and GUI leave it off, so the person editing is never bound.
-    pub protect_sources: bool,
+    /// Where the vault's index lives. Required: there is no default location.
+    pub index: IndexFile,
+    /// Who edits through this vault (see [`EditOrigin`]).
+    pub origin: EditOrigin,
+    /// The directory quick-capture notes go to. [`DEFAULT_INBOX_PATH`] unless
+    /// set with [`with_inbox`](Self::with_inbox).
+    pub inbox: VaultPath,
 }
 
 impl VaultConfig {
-    /// Builds a config for the vault rooted at `workspace_path`, with the
-    /// legacy default cache location and backups disabled.
+    /// Builds a config for the vault rooted at `workspace_path`, with its
+    /// index and edit origin, and the default inbox.
     ///
     /// Takes a [`SystemPath`] rather than any `Into<PathBuf>` so a path that
     /// the OS cannot use — relative, or carrying a `.` component that Windows
     /// reads literally inside a verbatim path — cannot reach `create_dir_all`
     /// or the SQLite open. Callers holding a raw path resolve it first, and
     /// the failure lands where the path is built, not where it is opened.
-    pub fn new(workspace_path: SystemPath) -> Self {
+    pub fn new(workspace_path: SystemPath, index: IndexFile, origin: EditOrigin) -> Self {
         Self {
             workspace_path,
-            index: None,
-            backup: false,
-            protect_sources: false,
+            index,
+            origin,
+            inbox: VaultPath::new(DEFAULT_INBOX_PATH),
         }
     }
 
-    /// Overrides where the index is stored, instead of the legacy
-    /// in-workspace default.
-    pub fn with_index(mut self, index: IndexFile) -> Self {
-        self.index = Some(index);
+    /// Sets the directory quick-capture notes go to, instead of
+    /// [`DEFAULT_INBOX_PATH`].
+    pub fn with_inbox(mut self, inbox: VaultPath) -> Self {
+        self.inbox = inbox;
         self
     }
+}
 
-    /// Enables or disables backing up note content before destructive edits
-    /// (see the [`backup`](Self::backup) field).
-    pub fn with_backup(mut self, backup: bool) -> Self {
-        self.backup = backup;
-        self
-    }
-
-    /// Enables or disables source protection (see the
-    /// [`protect_sources`](Self::protect_sources) field).
-    pub fn with_protected_sources(mut self, protect: bool) -> Self {
-        self.protect_sources = protect;
-        self
+#[cfg(test)]
+impl VaultConfig {
+    /// A person-edited vault at `root`, with the index inside the workspace.
+    pub(crate) fn for_test(root: SystemPath) -> Self {
+        let index = IndexFile::legacy_in_workspace(&root);
+        Self::new(root, index, EditOrigin::Person)
     }
 }

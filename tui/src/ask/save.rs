@@ -389,12 +389,14 @@ mod tests {
     /// just for long or punctuation-heavy questions as it first appeared.
     #[tokio::test]
     async fn suggested_path_can_actually_be_saved_as_a_note() {
-        use kimun_core::{NoteVault, VaultConfig};
+        use kimun_core::NoteVault;
 
         let dir = tempfile::TempDir::new().unwrap();
-        let vault = NoteVault::new(VaultConfig::new(crate::test_support::sys(dir.path())))
-            .await
-            .unwrap();
+        let vault = NoteVault::new(crate::test_support::vault_config(crate::test_support::sys(
+            dir.path(),
+        )))
+        .await
+        .unwrap();
         vault.validate_and_init().await.unwrap();
 
         let path = suggested_path("David Howell (sometimes refered as David H)?");

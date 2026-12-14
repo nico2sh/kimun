@@ -260,11 +260,14 @@ impl PreferencesScreen {
                 drop(s);
                 IndexOutcome::Failed(e.to_string()).send(tx);
             }
-            Ok(SavePlan::NeedsReindex { workspace, cache }) => {
+            Ok(SavePlan::NeedsReindex {
+                workspace,
+                cache_dir,
+            }) => {
                 drop(s);
                 self.pending_save_after_index = true;
                 self.overlay =
-                    Overlay::IndexingProgress(spawn_recreate_index(workspace, cache, tx));
+                    Overlay::IndexingProgress(spawn_recreate_index(workspace, cache_dir, tx));
             }
             Ok(SavePlan::SaveOnly) => {
                 s.save_to_disk().ok();
@@ -308,13 +311,15 @@ impl PreferencesScreen {
 /// as `VaultIndexed` (the app handles a conflict; Done and Failed come back
 /// to this screen).
 fn spawn_recreate_index(
-    workspace: kimun_core::system::SystemPath,
-    cache: Option<kimun_core::IndexFile>,
+    workspace: kimun_core::workspace::Workspace,
+    cache_dir: kimun_core::system::SystemPath,
     tx: &AppTx,
 ) -> IndexingProgressState {
     let tx2 = tx.clone();
     let handle = tokio::spawn(async move {
-        prefs::reindex_new_vault(workspace, cache).await.send(&tx2);
+        prefs::reindex_new_vault(workspace, cache_dir)
+            .await
+            .send(&tx2);
     });
     spawn_running(handle, tx)
 }
@@ -395,15 +400,16 @@ impl PreferencesScreen {
     fn wiki_target(
         &self,
     ) -> Option<(
+        kimun_core::workspace::Workspace,
         kimun_core::system::SystemPath,
-        Option<kimun_core::IndexFile>,
     )> {
         prefs::reindex_target(&self.settings.read().expect("settings lock poisoned"))
     }
 
     /// Whether the settings still name the vault at `workspace`.
     fn names_vault(&self, workspace: &kimun_core::system::SystemPath) -> bool {
-        self.wiki_target().is_some_and(|(w, _)| &w == workspace)
+        self.wiki_target()
+            .is_some_and(|(w, _)| w.root() == workspace)
     }
 
     /// Run `code` through the key path, exactly as if it had been pressed.
@@ -663,12 +669,12 @@ impl AppScreen for PreferencesScreen {
                             let target = prefs::reindex_target(
                                 &self.settings.read().expect("settings lock poisoned"),
                             );
-                            let Some((workspace, cache)) = target else {
+                            let Some((workspace, cache_dir)) = target else {
                                 self.overlay = Overlay::None;
                                 return EventState::Consumed;
                             };
                             self.overlay = Overlay::IndexingProgress(spawn_recreate_index(
-                                workspace, cache, tx,
+                                workspace, cache_dir, tx,
                             ));
                         } else {
                             self.overlay = Overlay::None;
@@ -970,13 +976,13 @@ impl AppScreen for PreferencesScreen {
                 // low-cost incremental operation unlike full reindex.
                 let target =
                     prefs::reindex_target(&self.settings.read().expect("settings lock poisoned"));
-                let Some((workspace, cache)) = target else {
+                let Some((workspace, cache_dir)) = target else {
                     IndexOutcome::Failed("No workspace set".to_string()).send(tx);
                     return;
                 };
                 let tx2 = tx.clone();
                 let handle = tokio::spawn(async move {
-                    let result = prefs::fast_reindex(workspace, cache).await;
+                    let result = prefs::fast_reindex(workspace, cache_dir).await;
                     IndexOutcome::from(result).send(&tx2);
                 });
                 self.overlay = Overlay::IndexingProgress(spawn_running(handle, tx));
@@ -1758,7 +1764,13 @@ mod settings_screen_tests {
         let mut screen = make_screen();
         let target = kimun_core::system::SystemPath::try_absolute(dir.path()).unwrap();
         screen.section = PreferencesSection::Wiki;
-        screen.wiki_section.enter(Some((target, None)), &tx);
+        screen.wiki_section.enter(
+            Some((
+                kimun_core::workspace::Workspace::new("test", target.clone()),
+                target,
+            )),
+            &tx,
+        );
         let Some(AppMessage::WikiLoaded { workspace, loaded }) = rx.recv().await else {
             panic!("expected a read result");
         };
@@ -1780,7 +1792,13 @@ mod settings_screen_tests {
         let mut screen = make_screen();
         let target = kimun_core::system::SystemPath::try_absolute(dir.path()).unwrap();
         screen.section = PreferencesSection::Wiki;
-        screen.wiki_section.enter(Some((target, None)), &tx);
+        screen.wiki_section.enter(
+            Some((
+                kimun_core::workspace::Workspace::new("test", target.clone()),
+                target,
+            )),
+            &tx,
+        );
         let Some(AppMessage::WikiLoaded { workspace, loaded }) = rx.recv().await else {
             panic!("expected a read result");
         };
@@ -1803,7 +1821,13 @@ mod settings_screen_tests {
         let mut screen = make_screen();
         let target = kimun_core::system::SystemPath::try_absolute(dir.path()).unwrap();
         screen.section = PreferencesSection::Wiki;
-        screen.wiki_section.enter(Some((target, None)), &tx);
+        screen.wiki_section.enter(
+            Some((
+                kimun_core::workspace::Workspace::new("test", target.clone()),
+                target,
+            )),
+            &tx,
+        );
         let msg = rx.recv().await.unwrap();
         // The settings name no vault, so the screen drops every result.
         screen.handle_app_message(msg, &tx).await;

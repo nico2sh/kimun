@@ -595,9 +595,14 @@ fn a_moved_vault_needs_a_reindex_of_the_new_one() {
     let initial = with_workspaces(&["main"], "main");
     let mut current = initial.clone();
     set_workspace_path(&mut current, "main", abs("/moved"));
+    let moved = current.current_workspace().unwrap().unwrap();
+    assert_eq!(
+        moved.root(),
+        &SystemPath::try_absolute(abs("/moved")).unwrap()
+    );
     let expected = SavePlan::NeedsReindex {
-        workspace: SystemPath::try_absolute(abs("/moved")).unwrap(),
-        cache: Some(current.index_for("main")),
+        workspace: moved,
+        cache_dir: current.cache_dir_resolved().clone(),
     };
     assert_eq!(save_plan(&current, &initial), Ok(expected));
 
@@ -612,7 +617,7 @@ fn a_moved_vault_needs_a_reindex_of_the_new_one() {
         .current_workspace = "b".into();
     assert!(matches!(
         save_plan(&current, &initial),
-        Ok(SavePlan::NeedsReindex { cache: Some(_), .. })
+        Ok(SavePlan::NeedsReindex { .. })
     ));
 }
 
@@ -630,22 +635,27 @@ fn a_vault_changed_to_none_cannot_be_saved() {
 fn reindex_target_is_the_current_vault_and_its_index() {
     assert!(reindex_target(&AppSettings::default()).is_none());
     let s = with_workspaces(&["main"], "main");
-    let (workspace, cache) = reindex_target(&s).unwrap();
-    assert_eq!(workspace, SystemPath::try_absolute(abs("/main")).unwrap());
-    assert_eq!(cache, Some(s.index_for("main")));
+    let (workspace, cache_dir) = reindex_target(&s).unwrap();
+    assert_eq!(
+        workspace.root(),
+        &SystemPath::try_absolute(abs("/main")).unwrap()
+    );
+    assert_eq!(&cache_dir, s.cache_dir_resolved());
+    assert_eq!(workspace.index_file(&cache_dir), s.index_for("main"));
 }
 
 #[tokio::test]
 async fn reindex_runners_finish_on_an_empty_vault() {
     let vault = tempfile::TempDir::new().unwrap();
     let cache = tempfile::TempDir::new().unwrap();
-    let workspace = SystemPath::try_absolute(vault.path()).unwrap();
-    let index = IndexFile::in_dir(&SystemPath::try_absolute(cache.path()).unwrap(), "t");
+    let workspace =
+        kimun_core::workspace::Workspace::new("t", SystemPath::try_absolute(vault.path()).unwrap());
+    let cache_dir = SystemPath::try_absolute(cache.path()).unwrap();
     assert!(matches!(
-        reindex_new_vault(workspace.clone(), Some(index.clone())).await,
+        reindex_new_vault(workspace.clone(), cache_dir.clone()).await,
         IndexOutcome::Done(_)
     ));
-    assert!(fast_reindex(workspace, Some(index)).await.is_ok());
+    assert!(fast_reindex(workspace, cache_dir).await.is_ok());
 }
 
 // ── CFG view ─────────────────────────────────────────────────────────────────

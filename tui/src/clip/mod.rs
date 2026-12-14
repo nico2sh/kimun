@@ -266,6 +266,13 @@ pub fn host_of(url: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+
+    /// A person-edited test vault config with its index inside the folder (these
+    /// modules cannot name `crate::test_support`).
+    fn test_config(root: kimun_core::SystemPath) -> kimun_core::VaultConfig {
+        let index = kimun_core::IndexFile::at(root.join("kimun.sqlite"));
+        kimun_core::VaultConfig::new(root, index, kimun_core::EditOrigin::Person)
+    }
     use super::*;
 
     #[test]
@@ -319,17 +326,14 @@ mod tests {
     }
 
     use super::test_server::{ok_page, reply, serve};
-    use kimun_core::VaultConfig;
     use kimun_core::system::SystemPath;
     use tempfile::TempDir;
 
     async fn wiki_vault(declared: bool) -> (NoteVault, TempDir) {
         let dir = TempDir::new().unwrap();
-        let vault = NoteVault::new(VaultConfig::new(
-            SystemPath::try_absolute(dir.path()).unwrap(),
-        ))
-        .await
-        .unwrap();
+        let vault = NoteVault::new(test_config(SystemPath::try_absolute(dir.path()).unwrap()))
+            .await
+            .unwrap();
         vault.validate_and_init().await.unwrap();
         if declared {
             vault

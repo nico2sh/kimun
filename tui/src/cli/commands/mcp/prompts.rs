@@ -271,14 +271,16 @@ impl KimunHandler {
 mod tests {
     use super::super::*;
     use super::*;
-    use kimun_core::{NoteVault, VaultConfig};
+    use kimun_core::NoteVault;
     use tempfile::TempDir;
 
     async fn make_handler() -> (KimunHandler, TempDir) {
         let dir = TempDir::new().unwrap();
-        let vault = NoteVault::new(VaultConfig::new(crate::test_support::sys(dir.path())))
-            .await
-            .unwrap();
+        let vault = NoteVault::new(crate::test_support::vault_config(crate::test_support::sys(
+            dir.path(),
+        )))
+        .await
+        .unwrap();
         vault.validate_and_init().await.unwrap();
         let handler = KimunHandler::new(vault);
         (handler, dir)

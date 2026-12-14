@@ -43,7 +43,7 @@ use clap::{Parser, ValueEnum};
 use color_eyre::eyre::{Context, Result, bail, eyre as anyhow};
 use kimun_core::nfs::VaultPath;
 use kimun_core::system::SystemPath;
-use kimun_core::{IndexFile, NoteVault, VaultConfig};
+use kimun_core::{EditOrigin, IndexFile, NoteVault, VaultConfig};
 use kimun_notes::agent::citations;
 use kimun_notes::agent::config::load_llm_settings;
 use kimun_notes::agent::llm::ChatClient;
@@ -197,7 +197,7 @@ async fn open_vault(path: &Path) -> Result<NoteVault> {
     let index = IndexFile::at(index);
     // Start from no index, so edited and deleted notes are reflected.
     let _ = index.remove();
-    let vault = NoteVault::new(VaultConfig::new(root).with_index(index)).await?;
+    let vault = NoteVault::new(VaultConfig::new(root, index, EditOrigin::Person)).await?;
     vault.validate_and_init().await?;
     Ok(vault)
 }

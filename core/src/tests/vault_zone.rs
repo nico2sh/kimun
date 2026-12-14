@@ -16,7 +16,7 @@ async fn vault_with(declared: bool) -> (TempDir, NoteVault) {
         );
         write_wiki_declaration(&ws, &declaration).await.unwrap();
     }
-    let vault = NoteVault::new(VaultConfig::new(ws)).await.unwrap();
+    let vault = NoteVault::new(VaultConfig::for_test(ws)).await.unwrap();
     vault.validate_and_init().await.unwrap();
     (dir, vault)
 }

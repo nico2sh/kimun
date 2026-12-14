@@ -630,9 +630,9 @@ mod tests {
     /// can only come from `apply_action`.
     async fn dir_vault() -> (tempfile::TempDir, Arc<NoteVault>) {
         let dir = tempfile::TempDir::new().unwrap();
-        let vault = NoteVault::new(
-            kimun_core::VaultConfig::new(crate::test_support::sys(dir.path())).with_backup(false),
-        )
+        let vault = NoteVault::new(crate::test_support::vault_config(crate::test_support::sys(
+            dir.path(),
+        )))
         .await
         .unwrap();
         vault.validate_and_init().await.unwrap();

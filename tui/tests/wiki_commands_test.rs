@@ -29,9 +29,11 @@ created = "2026-01-01T00:00:00Z"
     );
     std::fs::write(config_path, content).unwrap();
     let index = kimun_core::IndexFile::in_dir(&sys(config_dir), "default");
-    let vault = kimun_core::NoteVault::new(
-        kimun_core::VaultConfig::new(sys(workspace_dir)).with_index(index),
-    )
+    let vault = kimun_core::NoteVault::new(kimun_core::VaultConfig::new(
+        sys(workspace_dir),
+        index,
+        kimun_core::EditOrigin::Person,
+    ))
     .await
     .unwrap();
     vault.validate_and_init().await.unwrap();

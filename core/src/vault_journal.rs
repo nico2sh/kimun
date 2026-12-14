@@ -19,11 +19,6 @@ impl NoteVault {
         &self.inbox_path
     }
 
-    /// Overrides the inbox directory used by [`Self::quick_note`].
-    pub fn set_inbox_path(&mut self, path: VaultPath) {
-        self.inbox_path = path;
-    }
-
     /// Creates a timestamped note under the inbox directory. On name collision
     /// (including TOCTOU between the in-memory probe and the FS create), tries
     /// the next suffix up to `-99`. The retry loop calls `create_note`

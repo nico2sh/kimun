@@ -454,7 +454,7 @@ mod tests {
             .await
             .unwrap();
         // The index learns the wiki layout when the vault opens.
-        let vault = kimun_core::NoteVault::new(kimun_core::VaultConfig::new(
+        let vault = kimun_core::NoteVault::new(crate::test_support::vault_config(
             first.workspace_path().clone(),
         ))
         .await

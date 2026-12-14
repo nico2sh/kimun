@@ -11,7 +11,7 @@ use tempfile::TempDir;
 
 // Helper: build a NoteVault pointing at a temp directory (no DB needed for pure-text tests).
 async fn make_vault(dir: &std::path::Path) -> NoteVault {
-    NoteVault::new(VaultConfig::new(crate::system::sys(dir)))
+    NoteVault::new(VaultConfig::for_test(crate::system::sys(dir)))
         .await
         .unwrap()
 }
@@ -495,7 +495,7 @@ async fn get_markdown_and_links_mixed_content() {
 /// Create a small vault with a DB, write two notes, index them, then rename one
 /// and assert that the other note's content and DB links are updated.
 async fn setup_vault_with_notes(dir: &std::path::Path) -> NoteVault {
-    let vault = NoteVault::new(VaultConfig::new(crate::system::sys(dir)))
+    let vault = NoteVault::new(VaultConfig::for_test(crate::system::sys(dir)))
         .await
         .unwrap();
     vault.validate_and_init().await.unwrap();
@@ -767,7 +767,7 @@ async fn test_note_vault_new_with_nonexistent_path() {
     } else {
         "/this/path/does/not/exist"
     };
-    let result = NoteVault::new(VaultConfig::new(crate::system::sys(nonexistent_path))).await;
+    let result = NoteVault::new(VaultConfig::for_test(crate::system::sys(nonexistent_path))).await;
 
     assert!(result.is_err());
     match result.unwrap_err() {
@@ -784,7 +784,7 @@ async fn test_note_vault_new_with_file_instead_of_directory() {
     let temp_file = tempfile::NamedTempFile::new().unwrap();
     let file_path = temp_file.path();
 
-    let result = NoteVault::new(VaultConfig::new(crate::system::sys(file_path))).await;
+    let result = NoteVault::new(VaultConfig::for_test(crate::system::sys(file_path))).await;
 
     assert!(result.is_err());
     match result.unwrap_err() {
@@ -800,7 +800,7 @@ async fn test_note_vault_new_with_valid_directory() {
     let temp_dir = TempDir::new().unwrap();
     let dir_path = temp_dir.path();
 
-    let result = NoteVault::new(VaultConfig::new(crate::system::sys(dir_path))).await;
+    let result = NoteVault::new(VaultConfig::for_test(crate::system::sys(dir_path))).await;
 
     assert!(result.is_ok());
     let vault = result.unwrap();
@@ -811,7 +811,7 @@ async fn test_note_vault_new_with_valid_directory() {
 #[tokio::test]
 async fn test_get_todays_journal() {
     let temp_dir = TempDir::new().unwrap();
-    let vault = NoteVault::new(VaultConfig::new(crate::system::sys(temp_dir.path())))
+    let vault = NoteVault::new(VaultConfig::for_test(crate::system::sys(temp_dir.path())))
         .await
         .unwrap();
 
@@ -833,7 +833,7 @@ async fn test_get_todays_journal() {
 #[tokio::test]
 async fn journal_entry_reports_creation_then_reuse() {
     let temp_dir = TempDir::new().unwrap();
-    let vault = NoteVault::new(VaultConfig::new(crate::system::sys(temp_dir.path())))
+    let vault = NoteVault::new(VaultConfig::for_test(crate::system::sys(temp_dir.path())))
         .await
         .unwrap();
 
@@ -847,7 +847,7 @@ async fn journal_entry_reports_creation_then_reuse() {
 #[tokio::test]
 async fn load_or_create_note_reports_creation_then_reuse() {
     let temp_dir = TempDir::new().unwrap();
-    let vault = NoteVault::new(VaultConfig::new(crate::system::sys(temp_dir.path())))
+    let vault = NoteVault::new(VaultConfig::for_test(crate::system::sys(temp_dir.path())))
         .await
         .unwrap();
     let path = VaultPath::note_path_from("notes/fresh.md");
@@ -865,7 +865,7 @@ async fn load_or_create_note_reports_creation_then_reuse() {
 #[tokio::test]
 async fn test_journal_date_with_valid_journal_note() {
     let temp_dir = TempDir::new().unwrap();
-    let vault = NoteVault::new(VaultConfig::new(crate::system::sys(temp_dir.path())))
+    let vault = NoteVault::new(VaultConfig::for_test(crate::system::sys(temp_dir.path())))
         .await
         .unwrap();
 
@@ -885,7 +885,7 @@ async fn test_journal_date_with_valid_journal_note() {
 #[tokio::test]
 async fn test_journal_date_with_invalid_date_format() {
     let temp_dir = TempDir::new().unwrap();
-    let vault = NoteVault::new(VaultConfig::new(crate::system::sys(temp_dir.path())))
+    let vault = NoteVault::new(VaultConfig::for_test(crate::system::sys(temp_dir.path())))
         .await
         .unwrap();
 
@@ -902,7 +902,7 @@ async fn test_journal_date_with_invalid_date_format() {
 #[tokio::test]
 async fn test_journal_date_with_non_journal_path() {
     let temp_dir = TempDir::new().unwrap();
-    let vault = NoteVault::new(VaultConfig::new(crate::system::sys(temp_dir.path())))
+    let vault = NoteVault::new(VaultConfig::for_test(crate::system::sys(temp_dir.path())))
         .await
         .unwrap();
 
@@ -916,7 +916,7 @@ async fn test_journal_date_with_non_journal_path() {
 #[tokio::test]
 async fn test_journal_date_with_non_note_path() {
     let temp_dir = TempDir::new().unwrap();
-    let vault = NoteVault::new(VaultConfig::new(crate::system::sys(temp_dir.path())))
+    let vault = NoteVault::new(VaultConfig::for_test(crate::system::sys(temp_dir.path())))
         .await
         .unwrap();
 
@@ -930,7 +930,7 @@ async fn test_journal_date_with_non_note_path() {
 #[tokio::test]
 async fn test_path_to_pathbuf() {
     let temp_dir = TempDir::new().unwrap();
-    let vault = NoteVault::new(VaultConfig::new(crate::system::sys(temp_dir.path())))
+    let vault = NoteVault::new(VaultConfig::for_test(crate::system::sys(temp_dir.path())))
         .await
         .unwrap();
 
@@ -1122,7 +1122,7 @@ async fn rejects_vault_with_case_conflicts() {
     std::fs::create_dir(tmp.path().join("projects")).unwrap();
     std::fs::create_dir(tmp.path().join("Projects")).unwrap();
 
-    let vault = NoteVault::new(VaultConfig::new(crate::system::sys(tmp.path())))
+    let vault = NoteVault::new(VaultConfig::for_test(crate::system::sys(tmp.path())))
         .await
         .unwrap();
     let result = vault.validate_and_init().await;
@@ -1160,7 +1160,7 @@ async fn rejects_vault_with_case_conflicts() {
 #[tokio::test]
 async fn quick_note_creates_timestamped_note_in_inbox() {
     let dir = tempfile::TempDir::new().unwrap();
-    let vault = NoteVault::new(VaultConfig::new(crate::system::sys(dir.path())))
+    let vault = NoteVault::new(VaultConfig::for_test(crate::system::sys(dir.path())))
         .await
         .unwrap();
     vault.validate_and_init().await.unwrap();
@@ -1176,7 +1176,7 @@ async fn quick_note_creates_timestamped_note_in_inbox() {
 #[tokio::test]
 async fn quick_note_resolves_conflicts() {
     let dir = tempfile::TempDir::new().unwrap();
-    let vault = NoteVault::new(VaultConfig::new(crate::system::sys(dir.path())))
+    let vault = NoteVault::new(VaultConfig::for_test(crate::system::sys(dir.path())))
         .await
         .unwrap();
     vault.validate_and_init().await.unwrap();
@@ -1192,11 +1192,11 @@ async fn quick_note_resolves_conflicts() {
 #[tokio::test]
 async fn quick_note_uses_custom_inbox_path() {
     let dir = tempfile::TempDir::new().unwrap();
-    let mut vault = NoteVault::new(VaultConfig::new(crate::system::sys(dir.path())))
+    let root = crate::system::sys(dir.path());
+    let vault = NoteVault::new(VaultConfig::for_test(root).with_inbox(VaultPath::new("/capture")))
         .await
         .unwrap();
     vault.validate_and_init().await.unwrap();
-    vault.set_inbox_path(VaultPath::new("/capture"));
 
     let details = vault.quick_note("test").await.unwrap();
     let (parent, _) = details.path.get_parent_path();
@@ -1206,7 +1206,7 @@ async fn quick_note_uses_custom_inbox_path() {
 #[tokio::test]
 async fn create_note_avoiding_conflicts_uses_requested_path_when_free() {
     let dir = tempfile::TempDir::new().unwrap();
-    let vault = NoteVault::new(VaultConfig::new(crate::system::sys(dir.path())))
+    let vault = NoteVault::new(VaultConfig::for_test(crate::system::sys(dir.path())))
         .await
         .unwrap();
     vault.validate_and_init().await.unwrap();
@@ -1224,7 +1224,7 @@ async fn create_note_avoiding_conflicts_uses_requested_path_when_free() {
 #[tokio::test]
 async fn free_note_path_returns_the_requested_path_when_free() {
     let dir = tempfile::TempDir::new().unwrap();
-    let vault = NoteVault::new(VaultConfig::new(crate::system::sys(dir.path())))
+    let vault = NoteVault::new(VaultConfig::for_test(crate::system::sys(dir.path())))
         .await
         .unwrap();
     vault.validate_and_init().await.unwrap();
@@ -1239,7 +1239,7 @@ async fn free_note_path_returns_the_requested_path_when_free() {
 #[tokio::test]
 async fn free_note_path_agrees_with_the_name_the_create_picks() {
     let dir = tempfile::TempDir::new().unwrap();
-    let vault = NoteVault::new(VaultConfig::new(crate::system::sys(dir.path())))
+    let vault = NoteVault::new(VaultConfig::for_test(crate::system::sys(dir.path())))
         .await
         .unwrap();
     vault.validate_and_init().await.unwrap();
@@ -1260,7 +1260,7 @@ async fn free_note_path_agrees_with_the_name_the_create_picks() {
 #[tokio::test]
 async fn create_note_avoiding_conflicts_retries_on_collision() {
     let dir = tempfile::TempDir::new().unwrap();
-    let vault = NoteVault::new(VaultConfig::new(crate::system::sys(dir.path())))
+    let vault = NoteVault::new(VaultConfig::for_test(crate::system::sys(dir.path())))
         .await
         .unwrap();
     vault.validate_and_init().await.unwrap();
@@ -1284,7 +1284,7 @@ async fn create_note_avoiding_conflicts_retries_on_collision() {
 #[tokio::test]
 async fn create_note_errors_when_file_exists() {
     let dir = TempDir::new().unwrap();
-    let vault = NoteVault::new(VaultConfig::new(crate::system::sys(dir.path())))
+    let vault = NoteVault::new(VaultConfig::for_test(crate::system::sys(dir.path())))
         .await
         .unwrap();
     vault.validate_and_init().await.unwrap();
@@ -1305,7 +1305,7 @@ async fn create_note_errors_when_file_exists() {
 #[tokio::test]
 async fn create_directory_errors_when_dir_exists() {
     let dir = TempDir::new().unwrap();
-    let vault = NoteVault::new(VaultConfig::new(crate::system::sys(dir.path())))
+    let vault = NoteVault::new(VaultConfig::for_test(crate::system::sys(dir.path())))
         .await
         .unwrap();
     vault.validate_and_init().await.unwrap();
@@ -1322,7 +1322,7 @@ async fn create_directory_errors_when_dir_exists() {
 #[tokio::test]
 async fn rename_note_errors_when_dest_exists() {
     let dir = TempDir::new().unwrap();
-    let vault = NoteVault::new(VaultConfig::new(crate::system::sys(dir.path())))
+    let vault = NoteVault::new(VaultConfig::for_test(crate::system::sys(dir.path())))
         .await
         .unwrap();
     vault.validate_and_init().await.unwrap();
@@ -1356,7 +1356,7 @@ async fn validate_and_init_indexes_nested_tree() {
     std::fs::write(root.join("dir1/b.md"), "# B").unwrap();
     std::fs::write(root.join("dir1/sub/c.md"), "# C").unwrap();
 
-    let vault = NoteVault::new(VaultConfig::new(crate::system::sys(root)))
+    let vault = NoteVault::new(VaultConfig::for_test(crate::system::sys(root)))
         .await
         .unwrap();
     vault.validate_and_init().await.unwrap();

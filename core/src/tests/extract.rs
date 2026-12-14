@@ -9,7 +9,7 @@ const MESSAGE: &str =
 
 async fn vault() -> (TempDir, NoteVault) {
     let dir = TempDir::new().unwrap();
-    let vault = NoteVault::new(VaultConfig::new(crate::system::sys(dir.path())))
+    let vault = NoteVault::new(VaultConfig::for_test(crate::system::sys(dir.path())))
         .await
         .unwrap();
     (dir, vault)

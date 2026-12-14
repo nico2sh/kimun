@@ -7,7 +7,7 @@ use crate::*;
 use tempfile::TempDir;
 
 async fn make_vault(dir: &std::path::Path) -> NoteVault {
-    NoteVault::new(VaultConfig::new(crate::system::sys(dir)))
+    NoteVault::new(VaultConfig::for_test(crate::system::sys(dir)))
         .await
         .unwrap()
 }

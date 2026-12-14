@@ -5,14 +5,17 @@
 
 use crate::error::VaultError;
 use crate::nfs::VaultPath;
-use crate::{NoteVault, VaultConfig};
+use crate::{EditOrigin, NoteVault, VaultConfig};
 use std::path::PathBuf;
 
 async fn backup_vault() -> (tempfile::TempDir, NoteVault) {
     let temp = tempfile::TempDir::new().unwrap();
-    let vault = NoteVault::new(VaultConfig::new(crate::system::sys(temp.path())).with_backup(true))
-        .await
-        .unwrap();
+    let vault = NoteVault::new(VaultConfig {
+        origin: EditOrigin::Automated,
+        ..VaultConfig::for_test(crate::system::sys(temp.path()))
+    })
+    .await
+    .unwrap();
     vault.validate_and_init().await.unwrap();
     (temp, vault)
 }
@@ -42,7 +45,7 @@ async fn toggle_task_flips_the_checkbox_and_saves() {
 #[tokio::test]
 async fn toggle_task_keeps_the_endings_of_a_crlf_note() {
     let temp = tempfile::TempDir::new().unwrap();
-    let vault = NoteVault::new(VaultConfig::new(crate::system::sys(temp.path())))
+    let vault = NoteVault::new(VaultConfig::for_test(crate::system::sys(temp.path())))
         .await
         .unwrap();
     vault.validate_and_init().await.unwrap();
@@ -260,7 +263,7 @@ async fn overwrite_backs_up_previous_content_when_enabled() {
 #[tokio::test]
 async fn overwrite_does_not_back_up_when_disabled() {
     let temp = tempfile::TempDir::new().unwrap();
-    let vault = NoteVault::new(VaultConfig::new(crate::system::sys(temp.path())))
+    let vault = NoteVault::new(VaultConfig::for_test(crate::system::sys(temp.path())))
         .await
         .unwrap();
     vault.validate_and_init().await.unwrap();

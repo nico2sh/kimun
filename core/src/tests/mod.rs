@@ -3,6 +3,7 @@
 mod action_effect;
 mod clip_note;
 mod crlf_index;
+mod edit_origin;
 mod extract;
 mod label_api;
 mod link_resolution;
@@ -29,3 +30,4 @@ mod wiki_protection;
 mod wiki_regroup;
 mod wiki_save_source;
 mod wiki_stamp;
+mod workspace;

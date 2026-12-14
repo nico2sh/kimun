@@ -8,7 +8,7 @@ use crate::nfs::VaultPath;
 use crate::*;
 
 async fn make_vault(dir: &std::path::Path) -> NoteVault {
-    let vault = NoteVault::new(VaultConfig::new(crate::system::sys(dir)))
+    let vault = NoteVault::new(VaultConfig::for_test(crate::system::sys(dir)))
         .await
         .unwrap();
     vault.validate_and_init().await.unwrap();

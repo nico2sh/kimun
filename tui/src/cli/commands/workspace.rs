@@ -6,8 +6,8 @@ use std::path::PathBuf;
 
 use clap::Subcommand;
 use color_eyre::eyre::{Result, eyre};
+use kimun_core::EditOrigin;
 use kimun_core::error::VaultError;
-use kimun_core::{NoteVault, SystemPath, VaultConfig};
 
 use kimun_core::system;
 
@@ -142,8 +142,15 @@ async fn run_init(settings: &mut AppSettings, name: Option<String>, path: PathBu
         .map_err(|e| eyre!("{}", e))?;
 
     println!("Initializing workspace database...");
-    let cache_path = settings.index_for(&workspace_name);
-    let vault = NoteVault::new(VaultConfig::new(canonical_path.clone()).with_index(cache_path))
+    let workspace = settings
+        .workspace_config
+        .as_ref()
+        .and_then(|wc| wc.get_workspace(&workspace_name))
+        .ok_or_else(|| eyre!("Workspace '{}' not found.", workspace_name))?
+        .workspace(&workspace_name)
+        .map_err(|e| eyre!("Failed to create vault at {}: {}", canonical_path, e))?;
+    let vault = workspace
+        .open(settings.cache_dir_resolved(), EditOrigin::Person)
         .await
         .map_err(|e| eyre!("Failed to create vault at {}: {}", canonical_path, e))?;
     let init_result = vault.validate_and_init().await;
@@ -365,12 +372,13 @@ async fn run_reindex(settings: &AppSettings, name: Option<String>) -> Result<()>
 
     println!("Reindexing workspace '{}'...", workspace_name);
 
-    let cache_path = settings.index_for(&workspace_name);
-    let workspace_path = SystemPath::try_absolute(entry.effective_path())
+    let workspace = entry
+        .workspace(&workspace_name)
         .map_err(|e| eyre!("Workspace '{}' has an unusable path: {}", workspace_name, e))?;
-    let vault = NoteVault::new(VaultConfig::new(workspace_path.clone()).with_index(cache_path))
+    let vault = workspace
+        .open(settings.cache_dir_resolved(), EditOrigin::Person)
         .await
-        .map_err(|e| eyre!("Failed to open vault at {}: {}", workspace_path, e))?;
+        .map_err(|e| eyre!("Failed to open vault at {}: {}", workspace.root(), e))?;
 
     let index_result = vault.recreate_index().await;
     // Reindexing is done with the vault; close it (on the error paths too)

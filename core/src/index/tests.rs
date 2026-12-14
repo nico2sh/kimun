@@ -1677,7 +1677,7 @@ async fn reopen_self_heals_outdated_schema() {
 
     // Bring the index up at the current version with one indexed note.
     {
-        let vault = NoteVault::new(VaultConfig::new(crate::system::sys(dir.path())))
+        let vault = NoteVault::new(VaultConfig::for_test(crate::system::sys(dir.path())))
             .await
             .unwrap();
         vault.validate_and_init().await.unwrap();
@@ -1716,7 +1716,7 @@ async fn reopen_self_heals_outdated_schema() {
 
     // Reopen: the outdated schema is healed silently; the probe reports
     // not-ready until a sync pass fills the empty index.
-    let vault = NoteVault::new(VaultConfig::new(crate::system::sys(dir.path())))
+    let vault = NoteVault::new(VaultConfig::for_test(crate::system::sys(dir.path())))
         .await
         .unwrap();
     assert!(!vault.index_ready(), "healed index must not report ready");
@@ -1770,7 +1770,7 @@ async fn reopen_self_heals_outdated_schema() {
     // A second reopen with a current schema must report ready.
     vault.index.close().await;
     drop(vault);
-    let vault = NoteVault::new(VaultConfig::new(crate::system::sys(dir.path())))
+    let vault = NoteVault::new(VaultConfig::for_test(crate::system::sys(dir.path())))
         .await
         .unwrap();
     assert!(vault.index_ready(), "current schema must report ready");
@@ -1830,7 +1830,7 @@ async fn browse_fixture() -> (tempfile::TempDir, crate::NoteVault) {
     std::fs::create_dir(dir.path().join("sub")).unwrap();
     std::fs::write(dir.path().join("sub").join("b.md"), "# B\nbody").unwrap();
     std::fs::write(dir.path().join("img.png"), [0u8, 1, 2]).unwrap();
-    let vault = NoteVault::new(VaultConfig::new(crate::system::sys(dir.path())))
+    let vault = NoteVault::new(VaultConfig::for_test(crate::system::sys(dir.path())))
         .await
         .unwrap();
     (dir, vault)

@@ -58,9 +58,9 @@ impl IndexFile {
     }
 
     /// The pre-cache-directory location: an index sitting inside the vault it
-    /// indexes. Still the default when [`VaultConfig`](crate::VaultConfig)
-    /// names no index, and what the v2 → v3 config migration moves out.
-    pub fn legacy_in_workspace(workspace_path: &SystemPath) -> Self {
+    /// indexes. Only core's tests use it; no app opens a vault this way.
+    #[cfg(test)]
+    pub(crate) fn legacy_in_workspace(workspace_path: &SystemPath) -> Self {
         Self {
             path: workspace_path.join(super::DB_FILE),
         }

@@ -7,11 +7,11 @@ Domain language for kimün — a note-taking app split into **core** (file ops, 
 ### Vault and workspace
 
 **Workspace**:
-A named config entry pointing at a directory of notes — the TUI's unit of "which notes am I working in". Stored in the global config with a current-workspace pointer; the name must be a valid filename. Configuration, not content: deleting a workspace entry never touches the notes on disk.
-_Avoid_: vault (that is core's view of the opened directory), profile.
+A named entry in the configuration that points at a directory of notes, with that directory's inbox, quick-note folder and the key its **Index file** is named after. It is core's unit of "which notes am I working in", so every frontend opens the same notes the same way. Opening a workspace gives a **Vault**. The list of workspaces and the current-workspace pointer are a separate matter from one entry. Configuration, not content: deleting a workspace entry never touches the notes on disk.
+_Avoid_: vault (that is the opened directory), profile.
 
 **Vault**:
-Core's view of a **Workspace**'s directory once opened — the notes, their index, and the file operations over them (`NoteVault`). The TUI selects a workspace; core opens its directory as a vault. One workspace ↔ one vault at a time.
+Core's view of a **Workspace**'s directory once opened — the notes, their index, and the file operations over them (`NoteVault`). A frontend picks a workspace, or a bare directory, and core opens it as a vault. One workspace ↔ one vault at a time.
 _Avoid_: workspace (the config entry that points here), folder/directory (the OS path, not the opened thing).
 
 **Vault conflict**:
@@ -816,8 +816,14 @@ The ways an outside agent reaches a **Vault**: the MCP server and the skills. Th
 _Avoid_: MCP (one channel of it), plugin, integration, RAG connector (RAG names one technique, and the connector does word search too).
 
 **Automated edit**:
-A note mutation performed through the CLI or the MCP server rather than the TUI editor. Automated edits produce a **backup**; interactive TUI edits do not (the editor carries its own version history).
+A note change made through a **Vault** opened with the *Automated* **edit origin**, such as by the CLI, the MCP server or a script. Automated edits produce a **backup**. A person's edits do not, because the editor keeps its own undo history.
 _Avoid_: programmatic write, headless edit
+
+**Edit origin**:
+Who makes the edits to an opened **Vault**. Every opening names it, because it decides the two rules that differ between the two kinds of editor. There is no default.
+- *Person*: a human edits through an app that shows the note, such as the TUI, the GUI or an nvim plugin. Edits take no **backup**, because the editor keeps its own undo history. Edits can change the wiki's protected sources, because the person is never bound.
+- *Automated*: a program makes the edits without a human looking at each one, such as the CLI, the MCP server or a script. Every edit that overwrites, replaces, deletes or rewrites links in a note takes a **backup** first. Edits cannot change an existing note, folder or attachment in the wiki's protected sources.
+_Avoid_: backup flag, protection flag (each names one consequence, not the fact), mode (taken by **Editing mode**).
 
 **Append**:
 Adding text to the end of a note, leaving existing content intact. The only additive write; never destructive.

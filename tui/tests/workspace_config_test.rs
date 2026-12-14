@@ -17,7 +17,6 @@ fn workspace_config_serializes_to_toml() {
             "default".to_string(),
             WorkspaceEntry {
                 path: PathBuf::from("/Users/user/notes"),
-                last_paths: vec!["/journal".to_string(), "/projects".to_string()],
                 created: chrono::DateTime::parse_from_rfc3339("2024-01-15T10:30:00Z")
                     .unwrap()
                     .with_timezone(&Utc),
@@ -45,7 +44,6 @@ fn workspace_serialization_order_is_deterministic() {
         .with_timezone(&Utc);
     let entry = |path: &str| WorkspaceEntry {
         path: PathBuf::from(path),
-        last_paths: vec![],
         created,
         quick_note_path: None,
         inbox_path: None,
@@ -172,15 +170,9 @@ fn workspace_config_empty_has_no_current_workspace() {
 fn workspace_config_round_trip_serialization() {
     let mut config = WorkspaceConfig::new_empty();
     let path = PathBuf::from("/test/path");
-    // last_paths is intentionally not serialized in v3 — the history file is the
-    // source of truth. The in-memory field exists only as a temporary v2 → v3
-    // migration buffer, so it always round-trips as empty.
-    let last_paths = vec!["path1".to_string(), "path2".to_string()];
-
     config
         .add_workspace("test".to_string(), path.clone())
         .unwrap();
-    config.workspaces.get_mut("test").unwrap().last_paths = last_paths.clone();
 
     // Serialize to TOML
     let toml_str = toml::to_string(&config).unwrap();
@@ -198,9 +190,7 @@ fn workspace_config_round_trip_serialization() {
     let original_entry = config.workspaces.get("test").unwrap();
     let deserialized_entry = deserialized.workspaces.get("test").unwrap();
     assert_eq!(original_entry.path, deserialized_entry.path);
-    // last_paths is skip_serializing, so the deserialized side comes back empty
-    // even though the original had entries.
-    assert!(deserialized_entry.last_paths.is_empty());
+    // The history file, not the config, holds the last paths.
     assert!(!toml_str.contains("last_paths"));
     // DateTime should round-trip correctly
     assert_eq!(

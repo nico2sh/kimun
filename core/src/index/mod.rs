@@ -226,6 +226,7 @@ const fn note_path_tables() -> [&'static str; NOTE_DATA_TABLES.len() + 1] {
     }
     tables
 }
+#[cfg(test)]
 pub(crate) const DB_FILE: &str = "kimun.sqlite";
 
 /// The diff a vault sync walk produces and `NoteIndex::apply` consumes in

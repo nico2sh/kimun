@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use kimun_core::error::VaultError;
 use kimun_core::nfs::VaultPath;
-use kimun_core::{IndexReport, NoteVault, VaultConfig};
+use kimun_core::{EditOrigin, IndexReport, NoteVault};
 
 use crate::settings::SharedSettings;
 
@@ -38,40 +38,28 @@ pub enum VaultOpen {
 /// for a frontend that shows it rather than only logging it (the GUI's
 /// empty state). Logs the failure the same way.
 pub async fn try_open_vault(settings: &SharedSettings) -> VaultOpen {
-    let (workspace_path, cache_path, inbox_path) = {
+    let (workspace, cache_dir) = {
         let s = settings.read().expect("settings lock poisoned");
-        let wp = s.resolve_workspace_path();
-        let name = s.current_workspace_name();
-        let cache = name.as_ref().map(|n| s.index_for(n));
-        let ip = s
-            .workspace_config
-            .as_ref()
-            .and_then(|wc| wc.get_current_workspace())
-            .map(|e| e.effective_inbox_path());
-        (wp, cache, ip)
+        (s.current_workspace(), s.cache_dir_resolved().clone())
     };
-    let Some(workspace) = workspace_path else {
-        return VaultOpen::NoWorkspace;
-    };
-    let mut config = VaultConfig::new(workspace.clone());
-    if let Some(cp) = cache_path {
-        config = config.with_index(cp);
-    }
-    match NoteVault::new(config).await {
-        Ok(mut v) => {
-            if let Some(ref ip) = inbox_path {
-                v.set_inbox_path(VaultPath::new(ip));
-            }
-            VaultOpen::Opened(Arc::new(v))
+    let workspace = match workspace {
+        None => return VaultOpen::NoWorkspace,
+        Some(Ok(workspace)) => workspace,
+        Some(Err(e)) => {
+            tracing::error!("could not resolve the current workspace: {e}");
+            return VaultOpen::Failed(e.to_string());
         }
+    };
+    match workspace.open(&cache_dir, EditOrigin::Person).await {
+        Ok(v) => VaultOpen::Opened(Arc::new(v)),
         // Don't swallow the cause: since the index self-heal, opening the
         // vault can fail on a cache probe error (e.g. the cache is locked
         // by another kimun process). The app falls back to the no-vault
         // start screen either way, but the reason must reach the log
         // instead of looking like an unconfigured workspace.
         Err(e) => {
-            tracing::error!("could not open vault at {}: {e}", workspace);
-            VaultOpen::Failed(format!("{workspace}: {e}"))
+            tracing::error!("could not open vault at {}: {e}", workspace.root());
+            VaultOpen::Failed(format!("{}: {e}", workspace.root()))
         }
     }
 }
@@ -305,6 +293,87 @@ mod tests {
         assert!(open_vault(&settings).await.is_none());
     }
 
+    /// Settings loaded from a config file in a scratch folder, with one
+    /// current workspace `ws` at `<scratch>/notes` and the given extra lines
+    /// in its entry. The cache dir is the scratch folder itself.
+    fn loaded_settings(
+        entry_extra: &str,
+    ) -> (SharedSettings, tempfile::TempDir, std::path::PathBuf) {
+        let scratch = tempfile::TempDir::new_in(crate::test_tmp::root()).unwrap();
+        let notes = scratch.path().join("notes");
+        std::fs::create_dir_all(&notes).unwrap();
+        let cfg = scratch.path().join("config.toml");
+        std::fs::write(
+            &cfg,
+            format!(
+                r#"
+config_version = {}
+cache_dir = "."
+history_dir = "history"
+
+[global]
+current_workspace = "ws"
+
+[workspaces.ws]
+path = '{}'
+created = "2026-01-01T00:00:00Z"
+{entry_extra}
+"#,
+                crate::settings::config_migration::CURRENT_CONFIG_VERSION,
+                notes.display()
+            ),
+        )
+        .unwrap();
+        let settings = AppSettings::load_from_file(cfg).unwrap();
+        (Arc::new(RwLock::new(settings)), scratch, notes)
+    }
+
+    #[tokio::test]
+    async fn try_open_vault_uses_the_workspace_inbox() {
+        let (settings, _scratch, _notes) = loaded_settings(r#"inbox_path = "/capture""#);
+        let VaultOpen::Opened(vault) = try_open_vault(&settings).await else {
+            panic!("the vault must open")
+        };
+        assert_eq!(vault.inbox_path(), &VaultPath::new("/capture"));
+    }
+
+    #[tokio::test]
+    async fn try_open_vault_puts_the_index_in_the_cache_dir() {
+        let (settings, scratch, _notes) = loaded_settings("");
+        let VaultOpen::Opened(vault) = try_open_vault(&settings).await else {
+            panic!("the vault must open")
+        };
+        vault.validate_and_init().await.unwrap();
+        let index = settings.read().unwrap().index_for("ws");
+        assert!(index.exists(), "index at {}", index.path());
+        assert_eq!(
+            index.path().as_path().parent().unwrap(),
+            settings.read().unwrap().cache_dir_resolved().as_path()
+        );
+        assert!(
+            !scratch.path().join("notes").join("kimun.sqlite").exists(),
+            "nothing is written inside the notes folder"
+        );
+    }
+
+    #[tokio::test]
+    async fn try_open_vault_reports_a_missing_folder() {
+        let (settings, _scratch, notes) = loaded_settings("");
+        let root = settings
+            .read()
+            .unwrap()
+            .current_workspace()
+            .unwrap()
+            .unwrap()
+            .root()
+            .to_string();
+        std::fs::remove_dir_all(&notes).unwrap();
+        let VaultOpen::Failed(text) = try_open_vault(&settings).await else {
+            panic!("a missing folder must fail the open")
+        };
+        assert!(text.contains(&root), "{text}");
+    }
+
     #[tokio::test]
     async fn restore_skips_a_last_note_gone_from_disk_and_says_so() {
         let (vault, settings, _d) = fixture(&["gone.md", "still.md"], &["still.md"]).await;
@@ -479,7 +548,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         std::fs::write(tmp.path().join("note.md"), "a").unwrap();
         std::fs::write(tmp.path().join("Note.md"), "b").unwrap();
-        let vault = NoteVault::new(VaultConfig::new(sys(tmp.path())))
+        let vault = NoteVault::new(crate::test_support::vault_config(sys(tmp.path())))
             .await
             .unwrap();
         match index_vault(&vault).await {

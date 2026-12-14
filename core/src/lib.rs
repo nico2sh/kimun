@@ -21,19 +21,27 @@
 //!   for host-scoped work (the app's own directories, cross-volume moves).
 //!   The rest of the crate goes through them.
 //!
+//! An app that stores named workspaces in a config file opens one with
+//! [`workspace::Workspace`] and does not build a [`VaultConfig`] itself.
+//!
 //! # Example
 //!
-//! Create a vault in a temporary directory, write a note, and read it back:
+//! Create a vault in a temporary directory, write a note, and read it back.
+//! The index lives in a second temporary directory, outside the notes:
 //!
 //! ```no_run
-//! use kimun_core::{NoteVault, SystemPath, VaultConfig};
+//! use kimun_core::{EditOrigin, IndexFile, NoteVault, SystemPath, VaultConfig};
 //! use kimun_core::nfs::VaultPath;
 //!
 //! let dir = tempfile::tempdir().unwrap();
+//! let cache = tempfile::tempdir().unwrap();
 //! let root = SystemPath::try_absolute(dir.path()).unwrap();
+//! let cache_dir = SystemPath::try_absolute(cache.path()).unwrap();
 //! let rt = tokio::runtime::Runtime::new().unwrap();
 //! rt.block_on(async {
-//!     let vault = NoteVault::new(VaultConfig::new(root)).await.unwrap();
+//!     let index = IndexFile::in_dir(&cache_dir, "demo");
+//!     let config = VaultConfig::new(root, index, EditOrigin::Person);
+//!     let vault = NoteVault::new(config).await.unwrap();
 //!     let path = VaultPath::new("/hello.md");
 //!     vault.create_note(&path, "# Hello\n").await.unwrap();
 //!     let text = vault.get_note_text(&path).await.unwrap();
@@ -91,6 +99,7 @@ mod vault_zone;
 mod wiki;
 mod wiki_answer;
 mod wiki_okf;
+pub mod workspace;
 pub use action_effect::{ActionEffect, AppliedAction, NoteChange};
 pub use card::{
     Card, CardError, CardFile, CardStamp, CardStatus, Entity, EntityKind, NoteType,
@@ -125,7 +134,7 @@ pub use vault_actions::{
 };
 pub use vault_browse::{NotesValidation, VaultBrowseOptions, VaultBrowseOptionsBuilder};
 pub use vault_config::{
-    VaultConfig, DEFAULT_ASSETS_PATH, DEFAULT_INBOX_PATH, DEFAULT_JOURNAL_PATH,
+    EditOrigin, VaultConfig, DEFAULT_ASSETS_PATH, DEFAULT_INBOX_PATH, DEFAULT_JOURNAL_PATH,
 };
 pub use vault_dates::{NoteDate, JOURNAL_DATE_SOURCE};
 pub use vault_fused::{FusedHit, FusedResults, MatchedBy, MAX_QUERIES};
@@ -212,11 +221,11 @@ pub struct NoteVault {
     /// The vault's searchable note index. Crate-visible so the index module's
     /// own tests can exercise vault-level flows against index internals.
     pub(crate) index: NoteIndex,
-    /// Whether destructive writes back up the previous content first. Mirrors
-    /// [`VaultConfig::backup`]; see its docs.
+    /// Whether destructive writes back up the previous content first. Set by
+    /// [`EditOrigin::Automated`].
     backup: bool,
     /// Whether automated edits refuse to change existing entries in the
-    /// declared sources folder. Mirrors [`VaultConfig::protect_sources`].
+    /// declared sources folder. Set by [`EditOrigin::Automated`].
     protect_sources: bool,
     /// Per-note in-process write locks; see [`NoteLocks`]. Shared across
     /// clones.
@@ -245,8 +254,9 @@ impl NoteVault {
     /// needed.
     pub async fn new(config: VaultConfig) -> Result<Self, VaultError> {
         debug!("Creating new vault Instance");
-        let backup = config.backup;
-        let protect_sources = config.protect_sources;
+        let automated = config.origin == EditOrigin::Automated;
+        let backup = automated;
+        let protect_sources = automated;
         let workspace_path = config.workspace_path;
         if !workspace_path.exists() {
             return Err(VaultError::VaultPathNotFound {
@@ -260,9 +270,7 @@ impl NoteVault {
             }));
         };
 
-        let index_file = config
-            .index
-            .unwrap_or_else(|| IndexFile::legacy_in_workspace(&workspace_path));
+        let index_file = config.index;
         let journal_path = VaultPath::new(DEFAULT_JOURNAL_PATH);
         // A declaration that cannot be read or is invalid gives no wiki folder
         // here; the wiki commands report that error themselves.
@@ -284,7 +292,7 @@ impl NoteVault {
         let note_vault = Self {
             workspace_path: Arc::new(workspace_path),
             journal_path,
-            inbox_path: VaultPath::new(DEFAULT_INBOX_PATH),
+            inbox_path: config.inbox,
             index,
             backup,
             protect_sources,

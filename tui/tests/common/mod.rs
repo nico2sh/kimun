@@ -7,7 +7,7 @@
 
 use std::path::{Path, PathBuf};
 
-use kimun_core::{IndexFile, NoteVault, SystemPath, VaultConfig};
+use kimun_core::{EditOrigin, IndexFile, NoteVault, SystemPath, VaultConfig};
 use kimun_notes::app::events::AppEvent;
 use kimun_notes::components::events::InputEvent;
 use ratatui::Terminal;
@@ -35,7 +35,7 @@ pub fn sys<P: AsRef<Path>>(path: P) -> SystemPath {
 pub fn test_vault_config(dir: &Path) -> VaultConfig {
     let root = sys(dir);
     let index = IndexFile::in_dir(&root, TEST_INDEX_NAME);
-    VaultConfig::new(root).with_index(index)
+    VaultConfig::new(root, index, EditOrigin::Person)
 }
 
 /// Opens a test vault at `dir` with its database initialised.

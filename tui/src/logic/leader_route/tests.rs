@@ -170,7 +170,7 @@ fn note_dialogs_map_to_their_file_op() {
 
 async fn temp_vault() -> (Arc<NoteVault>, tempfile::TempDir) {
     let dir = tempfile::TempDir::new().unwrap();
-    let vault = NoteVault::new(kimun_core::VaultConfig::new(crate::test_support::sys(
+    let vault = NoteVault::new(crate::test_support::vault_config(crate::test_support::sys(
         dir.path(),
     )))
     .await

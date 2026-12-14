@@ -2654,14 +2654,15 @@ mod tests {
         tempfile::TempDir,
     ) {
         use crate::settings::AppSettings;
-        use kimun_core::VaultConfig;
         use std::sync::RwLock;
 
         let dir = tempfile::TempDir::new_in(crate::test_tmp::root()).unwrap();
         let vault = Arc::new(
-            NoteVault::new(VaultConfig::new(crate::test_support::sys(dir.path())))
-                .await
-                .unwrap(),
+            NoteVault::new(crate::test_support::vault_config(crate::test_support::sys(
+                dir.path(),
+            )))
+            .await
+            .unwrap(),
         );
         let settings: SharedSettings = Arc::new(RwLock::new(AppSettings::default()));
         let screen = EditorScreen::new(vault.clone(), VaultPath::root(), settings.clone());
@@ -3812,14 +3813,15 @@ mod tests {
     #[tokio::test]
     async fn saved_search_selected_then_close_overlay_keeps_backlinks_focus() {
         use crate::settings::AppSettings;
-        use kimun_core::VaultConfig;
         use std::sync::RwLock;
 
         let dir = tempfile::TempDir::new().unwrap();
         let vault = Arc::new(
-            NoteVault::new(VaultConfig::new(crate::test_support::sys(dir.path())))
-                .await
-                .unwrap(),
+            NoteVault::new(crate::test_support::vault_config(crate::test_support::sys(
+                dir.path(),
+            )))
+            .await
+            .unwrap(),
         );
         let settings: SharedSettings = Arc::new(RwLock::new(AppSettings::default()));
         let mut screen = EditorScreen::new(vault, VaultPath::root(), settings);
@@ -3854,15 +3856,16 @@ mod tests {
     #[tokio::test]
     async fn opener_action_does_not_replace_open_overlay() {
         use crate::settings::AppSettings;
-        use kimun_core::VaultConfig;
         use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         use std::sync::RwLock;
 
         let dir = tempfile::TempDir::new().unwrap();
         let vault = Arc::new(
-            NoteVault::new(VaultConfig::new(crate::test_support::sys(dir.path())))
-                .await
-                .unwrap(),
+            NoteVault::new(crate::test_support::vault_config(crate::test_support::sys(
+                dir.path(),
+            )))
+            .await
+            .unwrap(),
         );
         let settings: SharedSettings = Arc::new(RwLock::new(AppSettings::default()));
         let mut screen = EditorScreen::new(vault.clone(), VaultPath::root(), settings.clone());
@@ -3919,15 +3922,16 @@ mod tests {
     #[tokio::test]
     async fn focus_action_is_noop_while_overlay_open() {
         use crate::settings::AppSettings;
-        use kimun_core::VaultConfig;
         use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         use std::sync::RwLock;
 
         let dir = tempfile::TempDir::new().unwrap();
         let vault = Arc::new(
-            NoteVault::new(VaultConfig::new(crate::test_support::sys(dir.path())))
-                .await
-                .unwrap(),
+            NoteVault::new(crate::test_support::vault_config(crate::test_support::sys(
+                dir.path(),
+            )))
+            .await
+            .unwrap(),
         );
         let settings: SharedSettings = Arc::new(RwLock::new(AppSettings::default()));
         let mut screen = EditorScreen::new(vault.clone(), VaultPath::root(), settings.clone());
@@ -4065,15 +4069,16 @@ mod tests {
     #[tokio::test]
     async fn save_query_from_note_browser_opens_save_dialog() {
         use crate::settings::AppSettings;
-        use kimun_core::VaultConfig;
         use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         use std::sync::RwLock;
 
         let dir = tempfile::TempDir::new().unwrap();
         let vault = Arc::new(
-            NoteVault::new(VaultConfig::new(crate::test_support::sys(dir.path())))
-                .await
-                .unwrap(),
+            NoteVault::new(crate::test_support::vault_config(crate::test_support::sys(
+                dir.path(),
+            )))
+            .await
+            .unwrap(),
         );
         let settings: SharedSettings = Arc::new(RwLock::new(AppSettings::default()));
         let mut screen = EditorScreen::new(vault.clone(), VaultPath::root(), settings.clone());

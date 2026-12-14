@@ -18,9 +18,8 @@ async fn vault_with(protect: bool, sources: Option<&str>) -> (TempDir, NoteVault
         let declaration = WikiDeclaration::with_folders(&source_dir, &VaultPath::new("/wiki"));
         write_wiki_declaration(&ws, &declaration).await.unwrap();
     }
-    let vault = NoteVault::new(VaultConfig::new(ws).with_protected_sources(protect))
-        .await
-        .unwrap();
+    let mut vault = NoteVault::new(VaultConfig::for_test(ws)).await.unwrap();
+    vault.protect_sources = protect;
     vault.validate_and_init().await.unwrap();
     let source = source_dir.append(&VaultPath::note_path_from("a"));
     vault.create_note(&source, "source text").await.unwrap();
@@ -250,14 +249,14 @@ async fn run_every_edit(vault: &NoteVault, source: &VaultPath) {
 }
 
 #[tokio::test]
-async fn protection_is_off_by_default() {
+async fn a_person_origin_leaves_the_sources_unprotected() {
     let dir = TempDir::new().unwrap();
     let ws = crate::system::sys(dir.path());
     write_wiki_declaration(&ws, &WikiDeclaration::defaults())
         .await
         .unwrap();
-    let config = VaultConfig::new(ws);
-    assert!(!config.protect_sources);
+    let config = VaultConfig::for_test(ws);
+    assert_eq!(config.origin, crate::EditOrigin::Person);
     let vault = NoteVault::new(config).await.unwrap();
     vault.validate_and_init().await.unwrap();
     let source = VaultPath::new("/sources/a.md");

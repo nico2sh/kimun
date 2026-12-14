@@ -122,3 +122,7 @@ not a crate).
 - nvim death recovery hands its session to a fresh `Editor`.
 - GPUI's executor is not tokio, and `SingleSlotTask` is `tokio::spawn`. Decided (M0d): the GUI owns a multi-thread tokio runtime and keeps it entered (`Runtime::enter`) on the main thread; the redraw `Notifier` is wired to GPUI. A neutral injected spawner was rejected for now: it touches every `SingleSlotTask` user (autosave, autocomplete, jobs) for no GUI benefit.
 - gpui-kit pulls GPUI as the `gpui-pre` crates.io package; its version is pinned by `gui/Cargo.lock`.
+
+## Amendment, 2026-12-14: core owns the Workspace entries
+
+Decision 6 stays: the TUI and the GUI read and write one `config.toml`. But core now owns the Workspace entries in that file, and core opens a Workspace. The TUI keeps the list of workspaces, the current-workspace pointer, the cache directory, the theme and every frontend table. See `design/adr/0089-core-opens-a-workspace.md`.

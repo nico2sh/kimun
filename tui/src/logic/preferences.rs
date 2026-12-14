@@ -16,7 +16,8 @@ use std::time::Duration;
 
 use kimun_core::nfs::filename::validate_filename;
 use kimun_core::system::SystemPath;
-use kimun_core::{IndexFile, NoteVault, NotesValidation, VaultConfig};
+use kimun_core::workspace::Workspace;
+use kimun_core::{EditOrigin, IndexFile, NotesValidation};
 
 use crate::agent::config::{ConfigError, KeyChange, KeySource, LlmFields, LlmFileView};
 use crate::agent::llm::Provider;
@@ -1402,8 +1403,8 @@ pub enum SavePlan {
     /// The vault moved: rebuild its index on a throwaway vault
     /// ([`reindex_new_vault`]) and save only when that succeeds.
     NeedsReindex {
-        workspace: SystemPath,
-        cache: Option<IndexFile>,
+        workspace: Workspace,
+        cache_dir: SystemPath,
     },
     /// Same vault: save straight away.
     SaveOnly,
@@ -1432,39 +1433,28 @@ pub fn save_plan(current: &AppSettings, initial: &AppSettings) -> Result<SavePla
         return Ok(SavePlan::SaveOnly);
     }
     match reindex_target(current) {
-        Some((workspace, cache)) => Ok(SavePlan::NeedsReindex { workspace, cache }),
+        Some((workspace, cache_dir)) => Ok(SavePlan::NeedsReindex {
+            workspace,
+            cache_dir,
+        }),
         None => Err(SaveError::NoWorkspace),
     }
 }
 
-/// The current vault and its index file — what a reindex runs on. `None`
-/// without a current workspace; the index is `None` when the current
-/// workspace's name is empty (the vault's legacy default location).
-pub fn reindex_target(s: &AppSettings) -> Option<(SystemPath, Option<IndexFile>)> {
-    let workspace = s.resolve_workspace_path()?;
-    let cache = s
-        .workspace_config
-        .as_ref()
-        .map(|wc| wc.global.current_workspace.clone())
-        .filter(|n| !n.is_empty())
-        .map(|n| s.index_for(&n));
-    Some((workspace, cache))
+/// The current workspace and the directory its index lives in — what a
+/// reindex runs on. `None` without a current workspace, or when its entry
+/// does not resolve.
+pub fn reindex_target(s: &AppSettings) -> Option<(Workspace, SystemPath)> {
+    let workspace = s.current_workspace()?.ok()?;
+    Some((workspace, s.cache_dir_resolved().clone()))
 }
 
-pub(crate) fn vault_config(workspace: SystemPath, cache: Option<IndexFile>) -> VaultConfig {
-    let config = VaultConfig::new(workspace);
-    match cache {
-        Some(index) => config.with_index(index),
-        None => config,
-    }
-}
-
-/// Rebuild the index of the vault at `workspace` from scratch (a Save after
-/// the vault moved, and Full Reindex) on a throwaway vault with its own
-/// pool. Closing it does not touch the app's vault, and leaving it to drop
-/// would keep a second handle on the index file open.
-pub async fn reindex_new_vault(workspace: SystemPath, cache: Option<IndexFile>) -> IndexOutcome {
-    let vault = match NoteVault::new(vault_config(workspace, cache)).await {
+/// Rebuild the index of `workspace` from scratch (a Save after the vault
+/// moved, and Full Reindex) on a throwaway vault with its own pool. Closing
+/// it does not touch the app's vault, and leaving it to drop would keep a
+/// second handle on the index file open.
+pub async fn reindex_new_vault(workspace: Workspace, cache_dir: SystemPath) -> IndexOutcome {
+    let vault = match workspace.open(&cache_dir, EditOrigin::Person).await {
         Ok(vault) => vault,
         Err(e) => return IndexOutcome::Failed(e.to_string()),
     };
@@ -1473,13 +1463,11 @@ pub async fn reindex_new_vault(workspace: SystemPath, cache: Option<IndexFile>) 
     result.into()
 }
 
-/// Fast (incremental) reindex of the vault at `workspace` on a throwaway
-/// vault, like [`reindex_new_vault`]. `Err` carries the message to show.
-pub async fn fast_reindex(
-    workspace: SystemPath,
-    cache: Option<IndexFile>,
-) -> Result<Duration, String> {
-    let vault = NoteVault::new(vault_config(workspace, cache))
+/// Fast (incremental) reindex of `workspace` on a throwaway vault, like
+/// [`reindex_new_vault`]. `Err` carries the message to show.
+pub async fn fast_reindex(workspace: Workspace, cache_dir: SystemPath) -> Result<Duration, String> {
+    let vault = workspace
+        .open(&cache_dir, EditOrigin::Person)
         .await
         .map_err(|e| e.to_string())?;
     let result = vault.index_notes(NotesValidation::Fast).await;
