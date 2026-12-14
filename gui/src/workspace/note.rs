@@ -19,8 +19,9 @@
 //!
 //! **Saving.** The periodic tick and the Save chord write in the background
 //! and report on the app channel; a failed write is flashed with core's
-//! error. Nothing is written while the vault is read-only (a case conflict)
-//! or before a note was opened.
+//! error. A save that meets an outside change writes nothing and asks
+//! instead (the conflict modal, [`mod@conflict`]). Nothing is written while
+//! the vault is read-only (a case conflict) or before a note was opened.
 //!
 //! **Closing.** Closing the window with something to save flushes first
 //! (bounded by the session's timeouts) and closes once it is written. A
@@ -37,7 +38,9 @@
 //! `save` owns the autosave tick, the Save chord and the write report.
 //! `footer` fetches the counts and the git state that the Footer shows.
 //! `close` owns the flush and the warning when the window closes or the app
-//! quits.
+//! quits. `conflict` owns the modal that asks when a save refused because
+//! another program changed or removed the note (ADR 0091), and runs the
+//! person's choice.
 
 use std::collections::HashMap;
 use std::num::NonZeroU64;
@@ -48,15 +51,18 @@ use kimun_core::nfs::VaultPath;
 use kimun_notes::logic::doc_meta::DocMeta;
 use kimun_notes::logic::layout_tree::GroupId;
 use kimun_notes::logic::message::AppTx;
-use kimun_notes::logic::session::{NoteSession, SaveOutcome};
+use kimun_notes::logic::session::{NoteSession, SaveConflict, SaveOutcome};
 
 use super::Workspace;
 use crate::editor_view::EditorView;
 
+#[cfg(test)]
+pub(super) use self::conflict::{CONFLICT_CANCEL_ID, choice_id};
 pub(super) use self::leave::{LeavingFor, NoteLeft};
 pub(crate) use self::open::OpenAt;
 
 mod close;
+mod conflict;
 mod footer;
 mod leave;
 mod open;
@@ -98,6 +104,9 @@ pub(crate) struct NoteHost {
     save_again: bool,
     /// Lifts [`Closing::Discard`] when its warning's time is up.
     discard_expiry: Option<Task<()>>,
+    /// The person's answer to a save conflict, running
+    /// ([`Workspace::resolve_conflict_in`]).
+    resolving: Option<Task<()>>,
     /// The open note's backlink and property counts for the Footer,
     /// fetched in the background on open, save and file operations.
     pub(crate) meta: DocMeta,
@@ -124,6 +133,7 @@ impl NoteHost {
             switching: None,
             save_again: false,
             discard_expiry: None,
+            resolving: None,
             #[cfg(test)]
             tick_checks: 0,
             #[cfg(test)]
@@ -134,6 +144,11 @@ impl NoteHost {
     /// Whether a switch (flush or read) is under way.
     pub(crate) fn is_switching(&self) -> bool {
         self.switching.is_some()
+    }
+
+    /// Whether the person's answer to a save conflict is being run.
+    pub(crate) fn is_resolving(&self) -> bool {
+        self.resolving.is_some()
     }
 
     /// Whether an open was asked for and waits for the switch under way.
@@ -204,14 +219,28 @@ pub(crate) enum Closing {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct EditorRevisions(HashMap<GroupId, NonZeroU64>);
 
-/// Why a flush wrote nothing, for a flash; `None` when it did its job.
-pub(super) fn flush_problem(outcome: &SaveOutcome) -> Option<String> {
-    match outcome {
-        SaveOutcome::Saved(_) | SaveOutcome::Clean => None,
-        SaveOutcome::Failed(e) => Some(e.clone()),
-        SaveOutcome::InFlightTimedOut => Some("an earlier save did not finish in time".into()),
-        SaveOutcome::FlushPending => Some("another save is still running".into()),
-    }
+/// Why a flush wrote nothing; `None` when it did its job.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum FlushFailure {
+    /// The checked save refused (ADR 0091): the caller stops what it was
+    /// about to do and the conflict modal asks
+    /// ([`Workspace::problem_unless_conflict`]). No flash.
+    Conflict(SaveConflict),
+    /// Anything else, for the caller's own flash ("Couldn't save X:
+    /// {problem}.").
+    Problem(String),
+}
+
+/// Why a flush wrote nothing; `None` when it did its job.
+pub(super) fn flush_problem(outcome: &SaveOutcome) -> Option<FlushFailure> {
+    let problem = match outcome {
+        SaveOutcome::Saved(_) | SaveOutcome::Clean => return None,
+        SaveOutcome::Conflict(kind) => return Some(FlushFailure::Conflict(*kind)),
+        SaveOutcome::Failed(e) => e.clone(),
+        SaveOutcome::InFlightTimedOut => "an earlier save did not finish in time".into(),
+        SaveOutcome::FlushPending => "another save is still running".into(),
+    };
+    Some(FlushFailure::Problem(problem))
 }
 
 /// Whether a buffer still dirty after this flush may be flushed again: the

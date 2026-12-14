@@ -276,6 +276,23 @@ impl VaultPath {
         }
     }
 
+    /// The path of a conflict copy: `todo.md` becomes `todo-conflict.md`, in
+    /// the same folder. For a taken name, pass the result to
+    /// `NoteVault::create_note_avoiding_conflicts`.
+    ///
+    /// ```
+    /// use kimun_core::nfs::VaultPath;
+    /// assert_eq!(
+    ///     VaultPath::new("/notes/todo.md").conflict_copy().to_string(),
+    ///     "/notes/todo-conflict.md"
+    /// );
+    /// ```
+    pub fn conflict_copy(&self) -> VaultPath {
+        let (parent, _) = self.get_parent_path();
+        let name = VaultPath::note_path_from(format!("{}-conflict", self.get_clean_name()));
+        parent.append(&name)
+    }
+
     /// Returns the full vault path as a string with the note extension stripped.
     /// E.g. `/projects/rust-notes.md` → `/projects/rust-notes`
     /// If the path does not end with the note extension, returns it unchanged.

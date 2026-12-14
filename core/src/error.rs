@@ -71,6 +71,13 @@ pub enum VaultError {
         /// The note that changed.
         path: VaultPath,
     },
+    /// A checked save found no note at the path: it was deleted or moved after
+    /// the caller read it. Nothing was written.
+    #[error("{path} was deleted or moved after it was read.")]
+    NoteGone {
+        /// The note that is gone.
+        path: VaultPath,
+    },
     /// A task toggle found no task on the line the caller saw: the note
     /// changed since the caller read it. Nothing was written.
     #[error("The task has changed in note: {path}")]
@@ -220,6 +227,7 @@ impl VaultError {
             | VaultError::ReplaceTextNotUnique { .. }
             | VaultError::HandEditedPage { .. }
             | VaultError::NoteChanged { .. }
+            | VaultError::NoteGone { .. }
             | VaultError::TaskChanged { .. }
             | VaultError::InvalidRegex { .. }
             | VaultError::InvalidDateFilter { .. }

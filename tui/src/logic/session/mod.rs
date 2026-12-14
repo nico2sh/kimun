@@ -26,7 +26,7 @@
 //! | open | [`NoteSession::begin_open`] | [`ReadRequest::run`] | [`NoteSession::finish_open`] |
 //! | rename | [`NoteSession::begin_rename`] | [`ReadRequest::run`] | [`NoteSession::finish_rename`] |
 //! | reload | [`NoteSession::begin_reload`] | [`ReadRequest::run`] | [`NoteSession::finish_reload`] |
-//! | removed | [`NoteSession::begin_remove`] | [`FlushRequest::run`] | [`NoteSession::apply_flush`] |
+//! | conflict choice | [`NoteSession::begin_resolve`] | [`ResolveRequest::run`] | [`NoteSession::finish_resolve`] |
 //!
 //! # Never two writers
 //!
@@ -47,8 +47,23 @@
 //! `None`), so a tick, a Save chord or a second switch in that window can
 //! never write the old buffer into the new path.
 //!
-//! There is no disk-conflict detection: `NoteVault::save_note` writes
-//! unconditionally (last writer wins).
+//! # The checked save (ADR 0091)
+//!
+//! The session keeps the [`NoteVersion`] of the open note: the version it
+//! read (open, rename, reload) or last wrote. Every save it makes goes
+//! through `NoteVault::save_note_checked` with that version, so a note that
+//! another program changed or removed is never overwritten or created
+//! again. A refused save sets [`NoteSession::conflict`] and keeps the
+//! buffer dirty. While the conflict is open every save declines and a flush
+//! gives [`SaveOutcome::Conflict`]; the person's [`ConflictChoice`] runs
+//! through [`NoteSession::begin_resolve`], [`ResolveRequest::run`] and
+//! [`NoteSession::finish_resolve`].
+//!
+//! The version lives in a cell shared with the save requests: a background
+//! save records the version it wrote as soon as it wrote it, so a flush that
+//! runs before that save's report is applied still checks against the
+//! app's own last write. Each read and save takes a sequence number, and a
+//! late result never replaces the record of a newer one.
 //!
 //! # Driving contract (async)
 //!
@@ -65,19 +80,20 @@
 //!
 //! # Hazards a frontend must avoid (kept as-is in the TUI)
 //!
-//! - **Flush after delete/move.** [`NoteSession::on_removed`] flushes a dirty
-//!   buffer to the removed path, which recreates a deleted note (or leaves a
-//!   copy at a moved note's old path). A deleted/moved *directory* holding the
-//!   open note is not detected at all (`is_like` is slice equality). GUI
-//!   rule: flush *before* issuing a delete or move; on removal stop the tick
-//!   and discard (never flush); treat "`from` is an ancestor of the open
-//!   note" as removed.
+//! - **Flush before delete/move.** [`NoteSession::on_removed`] never
+//!   flushes: it stops the tick, aborts the background save and discards the
+//!   buffer, so a host that wants the person's typing kept flushes *before*
+//!   it runs the delete or move (both apps do). A deleted/moved *directory*
+//!   holding the open note is not detected by `on_removed` (`is_like` is
+//!   slice equality); [`NoteSession::affects_open_note`] tells a host that
+//!   `from` holds the open note, so it flushes first there too.
 //! - **Rename drops edits.** [`NoteSession::on_renamed`] reloads the buffer
 //!   from the new path. GUI rule: flush before running the rename.
 //! - **Old text under a new path after a failed open.** On `NotFound` /
 //!   `ReadFailed` the session names the new path but the buffer still holds
-//!   the old note and the old tick keeps running, so typing autosaves the old
-//!   text into the missing path. GUI rule: on `NotFound`/`ReadFailed` call
+//!   the old note and the old tick keeps running. The session has no version
+//!   of the new path, so a save there refuses as [`SaveConflict::Gone`]
+//!   instead of writing the old text. GUI rule: on `NotFound`/`ReadFailed` call
 //!   [`NoteSession::stop_autosave`] and do not save until a note is opened or
 //!   created (or clear the buffer).
 //! - **Per-open config save.** The TUI host rewrites the whole `config.toml`
@@ -89,12 +105,14 @@ mod buffer;
 
 use std::future::Future;
 use std::num::NonZeroU64;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use kimun_core::NoteVault;
 use kimun_core::error::{FSError, VaultError};
 use kimun_core::nfs::VaultPath;
+use kimun_core::note::NoteDetails;
+use kimun_core::{NoteVault, NoteVersion};
 
 use crate::logic::message::{AppMessage, AppTx, TickId};
 use crate::settings::SharedSettings;
@@ -135,6 +153,51 @@ pub enum SaveOutcome {
     /// Another flush is outstanding ([`FlushPending`]); nothing was written.
     /// Never happens in the TUI (each flush is awaited in place).
     FlushPending,
+    /// The checked save refused, or a conflict was already open: nothing was
+    /// written and the buffer stays dirty until the person chooses.
+    Conflict(SaveConflict),
+}
+
+/// Why a checked save refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveConflict {
+    /// Another program changed the note after the session read or wrote it.
+    Changed,
+    /// The note is not on disk any more (deleted or moved), or the session
+    /// never read the path it names.
+    Gone,
+}
+
+/// The person's answer to a conflict.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConflictChoice {
+    /// Load the text on disk and drop the unsaved typing.
+    Reload,
+    /// Write the person's text over the outside change.
+    Overwrite,
+    /// Write the person's text to the note's conflict copy, then load the
+    /// text on disk.
+    KeepBoth,
+    /// Write the person's text at the gone note's old path.
+    SaveAgain,
+    /// Close the note without a save.
+    Discard,
+}
+
+/// What [`NoteSession::finish_resolve`] did.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResolveOutcome {
+    /// The buffer holds the disk text, clean (Reload).
+    Reloaded,
+    /// The person's text is on disk (Overwrite, Save again).
+    Overwritten,
+    /// The person's text is in `copy`, and the buffer holds the disk text.
+    /// The host names the copy to the person.
+    KeptBoth { copy: VaultPath },
+    /// The note is closed; the host browses `parent`.
+    Discarded { parent: VaultPath },
+    /// The choice failed; the conflict stays open.
+    Failed(String),
 }
 
 /// A background save's result, the data of `AppMessage::AutosaveCompleted`.
@@ -145,8 +208,10 @@ pub struct SaveCompleted {
     pub saved_revision: Option<NonZeroU64>,
     /// The recomputed raw title, `None` when the save failed.
     pub title: Option<String>,
-    /// Why the save failed, `None` on success.
+    /// Why the save failed, `None` on success. Also set for a conflict.
     pub error: Option<String>,
+    /// The checked save refused, `None` when it wrote or failed otherwise.
+    pub conflict: Option<SaveConflict>,
 }
 
 impl From<SaveCompleted> for AppMessage {
@@ -156,6 +221,7 @@ impl From<SaveCompleted> for AppMessage {
             saved_revision: done.saved_revision,
             title: done.title,
             error: done.error,
+            conflict: done.conflict,
         }
     }
 }
@@ -179,6 +245,9 @@ pub struct Completion {
     pub wrote: bool,
     /// Why the save failed (for a flash), `None` on success.
     pub error: Option<String>,
+    /// The checked save refused; for the open note the session's
+    /// [`NoteSession::conflict`] is now set.
+    pub conflict: Option<SaveConflict>,
 }
 
 /// What kind of open a path asks for.
@@ -224,6 +293,10 @@ pub enum OpenResult {
     Directory(VaultPath),
     /// A note open ran.
     Note(OpenOutcome),
+    /// The save before the switch refused (`Opening::saved` holds the
+    /// [`SaveOutcome::Conflict`]): the open note stays open with the
+    /// person's text and the conflict open, and nothing else was read.
+    Stopped,
 }
 
 /// What [`NoteSession::on_renamed`] did.
@@ -244,12 +317,9 @@ pub enum RenameOutcome {
 pub enum RemovedOutcome {
     /// Another entry went away; the host refreshes `parent` if it shows it.
     NotOpen { parent: VaultPath },
-    /// The open note went away: autosave stopped, buffer flushed; the host
-    /// browses `parent`.
-    OpenNoteRemoved {
-        saved: SaveOutcome,
-        parent: VaultPath,
-    },
+    /// The open note went away: autosave stopped, buffer discarded with no
+    /// save, no note named; the host browses `parent`.
+    OpenNoteRemoved { parent: VaultPath },
 }
 
 /// The first, sync half of a reload ([`NoteSession::begin_reload`]).
@@ -280,9 +350,17 @@ pub enum ReloadOutcome {
 /// the buffer at prepare time.
 pub struct SaveRequest {
     vault: Arc<NoteVault>,
+    known: KnownVersion,
+    seq: u64,
     path: VaultPath,
     text: String,
     revision: NonZeroU64,
+}
+
+/// Why [`SaveRequest::write`] wrote nothing.
+enum Refusal {
+    Conflict(SaveConflict, String),
+    Failed(String),
 }
 
 impl SaveRequest {
@@ -291,19 +369,96 @@ impl SaveRequest {
         &self.path
     }
 
-    /// Write through core. Never fails: a failed write reports `None`s and
-    /// the error text. Needs a tokio context (see the module docs).
+    /// Write through core's checked save. Never fails: a refused or failed
+    /// write reports `None`s, the error text and the conflict. Needs a tokio
+    /// context (see the module docs).
     pub async fn run(self) -> SaveCompleted {
-        let (saved_revision, title, error) =
-            match self.vault.save_note(&self.path, &self.text).await {
-                Ok((_, content)) => (Some(self.revision), Some(content.title), None),
-                Err(e) => (None, None, Some(e.to_string())),
-            };
+        let (saved_revision, title, error, conflict) = match self.write().await {
+            Ok(title) => (Some(self.revision), Some(title), None, None),
+            Err(Refusal::Conflict(kind, e)) => (None, None, Some(e), Some(kind)),
+            Err(Refusal::Failed(e)) => (None, None, Some(e), None),
+        };
         SaveCompleted {
             path: self.path,
             saved_revision,
             title,
             error,
+            conflict,
+        }
+    }
+
+    /// The checked write against the version the session knows for this
+    /// path at run time (a background save that ran before may have
+    /// replaced it). Records the new version and gives the note's title.
+    async fn write(&self) -> Result<String, Refusal> {
+        let Some(version) = self.known.version_of(&self.path) else {
+            // The session never read this path (a failed open): there is
+            // nothing to check against, and writing could create it again.
+            return Err(Refusal::Conflict(
+                SaveConflict::Gone,
+                format!("{} is not on disk", self.path),
+            ));
+        };
+        match self
+            .vault
+            .save_note_checked(&self.path, &self.text, version)
+            .await
+        {
+            Ok(version) => {
+                self.known.record(self.seq, &self.path, version);
+                Ok(NoteDetails::get_title_from_text(&self.text))
+            }
+            Err(e @ VaultError::NoteChanged { .. }) => {
+                Err(Refusal::Conflict(SaveConflict::Changed, e.to_string()))
+            }
+            Err(e @ VaultError::NoteGone { .. }) => {
+                Err(Refusal::Conflict(SaveConflict::Gone, e.to_string()))
+            }
+            Err(e) => Err(Refusal::Failed(e.to_string())),
+        }
+    }
+}
+
+/// The version of the note the session read or wrote last, shared with the
+/// save requests (see the module docs). Each entry is keyed by the path it
+/// belongs to and by the sequence number of the read or save that made it.
+#[derive(Clone, Debug, Default)]
+struct KnownVersion(Arc<Mutex<Known>>);
+
+#[derive(Debug, Default)]
+struct Known {
+    seq: u64,
+    entry: Option<(VaultPath, NoteVersion)>,
+}
+
+impl KnownVersion {
+    /// The version known for `path`, `None` when the session holds none for
+    /// it.
+    fn version_of(&self, path: &VaultPath) -> Option<NoteVersion> {
+        let known = self.0.lock().expect("version lock poisoned");
+        known
+            .entry
+            .as_ref()
+            .filter(|(p, _)| p == path)
+            .map(|(_, v)| *v)
+    }
+
+    /// Record `version` for `path`, unless a newer read or save (a higher
+    /// `seq`) already recorded one.
+    fn record(&self, seq: u64, path: &VaultPath, version: NoteVersion) {
+        let mut known = self.0.lock().expect("version lock poisoned");
+        if seq >= known.seq {
+            known.seq = seq;
+            known.entry = Some((path.clone(), version));
+        }
+    }
+
+    /// Forget the version (no note is open).
+    fn forget(&self, seq: u64) {
+        let mut known = self.0.lock().expect("version lock poisoned");
+        if seq >= known.seq {
+            known.seq = seq;
+            known.entry = None;
         }
     }
 }
@@ -318,6 +473,8 @@ impl SaveRequest {
 pub struct FlushRequest {
     in_flight: SingleSlotTask<()>,
     save: Option<SaveRequest>,
+    /// A conflict open at prepare time: the flush writes nothing.
+    conflict: Option<SaveConflict>,
     timeout: Duration,
     guard: Arc<()>,
 }
@@ -344,6 +501,15 @@ impl FlushRequest {
             return FlushResult {
                 outcome: SaveOutcome::InFlightTimedOut,
                 text: None,
+                path: None,
+                _guard: self.guard,
+            };
+        }
+        if let Some(kind) = self.conflict {
+            return FlushResult {
+                outcome: SaveOutcome::Conflict(kind),
+                text: None,
+                path: None,
                 _guard: self.guard,
             };
         }
@@ -351,28 +517,31 @@ impl FlushRequest {
             return FlushResult {
                 outcome: SaveOutcome::Clean,
                 text: None,
+                path: None,
                 _guard: self.guard,
             };
         };
         // Same cap on our own save so quit cannot hang on a stuck disk.
-        let save = req.vault.save_note(&req.path, &req.text);
-        let outcome = match tokio::time::timeout(self.timeout, save).await {
-            Ok(Ok((_, content))) => {
+        let outcome = match tokio::time::timeout(self.timeout, req.write()).await {
+            Ok(Ok(title)) => {
                 return FlushResult {
                     outcome: SaveOutcome::Saved(Saved {
                         path: req.path,
-                        title: content.title,
+                        title,
                     }),
                     text: Some(req.text),
+                    path: None,
                     _guard: self.guard,
                 };
             }
-            Ok(Err(e)) => SaveOutcome::Failed(e.to_string()),
+            Ok(Err(Refusal::Conflict(kind, _))) => SaveOutcome::Conflict(kind),
+            Ok(Err(Refusal::Failed(e))) => SaveOutcome::Failed(e),
             Err(_) => SaveOutcome::Failed("save timed out".to_string()),
         };
         FlushResult {
             outcome,
             text: None,
+            path: Some(req.path),
             _guard: self.guard,
         }
     }
@@ -383,12 +552,16 @@ pub struct FlushResult {
     outcome: SaveOutcome,
     /// The text written, for the sync mark-saved.
     text: Option<String>,
+    /// The note a refused save was for, so the session opens the conflict
+    /// only for the note it still names.
+    path: Option<VaultPath>,
     _guard: Arc<()>,
 }
 
 /// An owned, `'static` note read.
 pub struct ReadRequest {
     vault: Arc<NoteVault>,
+    seq: u64,
     path: VaultPath,
 }
 
@@ -408,9 +581,10 @@ impl ReadRequest {
     /// Read through core. Needs a tokio context; dropping the future only
     /// cancels the read.
     pub async fn run(self) -> NoteRead {
-        let result = self.vault.get_note_text(&self.path).await;
+        let result = self.vault.load_note_versioned(&self.path).await;
         NoteRead {
             path: self.path,
+            seq: self.seq,
             result,
         }
     }
@@ -420,7 +594,8 @@ impl ReadRequest {
 /// the session's `finish_*` (a host cannot forge one).
 pub struct NoteRead {
     path: VaultPath,
-    result: Result<String, VaultError>,
+    seq: u64,
+    result: Result<(String, NoteVersion), VaultError>,
 }
 
 impl NoteRead {
@@ -428,6 +603,101 @@ impl NoteRead {
     pub fn path(&self) -> &VaultPath {
         &self.path
     }
+}
+
+/// An owned, `'static` run of a [`ConflictChoice`], made by
+/// [`NoteSession::begin_resolve`]. Needs a tokio context.
+pub struct ResolveRequest {
+    vault: Arc<NoteVault>,
+    seq: u64,
+    path: VaultPath,
+    choice: ConflictChoice,
+    /// The buffer's text at prepare time.
+    text: String,
+}
+
+impl std::fmt::Debug for ResolveRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ResolveRequest")
+            .field("path", &self.path)
+            .field("choice", &self.choice)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ResolveRequest {
+    /// Do the choice's I/O: read the note (Reload), write the buffer text
+    /// with the plain save (Overwrite, Save again), or write the conflict
+    /// copy and read the note (Keep both). Discard does no I/O.
+    pub async fn run(self) -> Resolved {
+        let vault = &self.vault;
+        let result = match self.choice {
+            ConflictChoice::Reload => vault
+                .load_note_versioned(&self.path)
+                .await
+                .map(|(text, version)| Resolution::Loaded {
+                    text,
+                    version,
+                    copy: None,
+                })
+                .map_err(|e| e.to_string()),
+            ConflictChoice::Overwrite | ConflictChoice::SaveAgain => vault
+                .save_note(&self.path, &self.text)
+                .await
+                .map(|(_, content)| Resolution::Written {
+                    version: content.version(),
+                    text: self.text,
+                })
+                .map_err(|e| e.to_string()),
+            ConflictChoice::KeepBoth => {
+                match vault
+                    .create_note_avoiding_conflicts(&self.path.conflict_copy(), &self.text)
+                    .await
+                {
+                    Ok(copy) => match vault.load_note_versioned(&self.path).await {
+                        Ok((text, version)) => Ok(Resolution::Loaded {
+                            text,
+                            version,
+                            copy: Some(copy),
+                        }),
+                        Err(e) => Err(format!(
+                            "your text is in {copy}, but the note could not be read: {e}"
+                        )),
+                    },
+                    Err(e) => Err(e.to_string()),
+                }
+            }
+            ConflictChoice::Discard => Ok(Resolution::Discard),
+        };
+        Resolved {
+            path: self.path,
+            seq: self.seq,
+            result,
+        }
+    }
+}
+
+/// A finished [`ResolveRequest`], applied with
+/// [`NoteSession::finish_resolve`] (a host cannot forge one).
+pub struct Resolved {
+    path: VaultPath,
+    seq: u64,
+    result: Result<Resolution, String>,
+}
+
+enum Resolution {
+    /// The buffer takes the disk text (Reload; Keep both with its copy).
+    Loaded {
+        text: String,
+        version: NoteVersion,
+        copy: Option<VaultPath>,
+    },
+    /// The buffer's text was written.
+    Written {
+        text: String,
+        version: NoteVersion,
+    },
+    Discard,
 }
 
 /// What opening `path` means, owned so a host can await it with no borrow
@@ -467,6 +737,12 @@ pub struct NoteSession {
     pending_open: Option<VaultPath>,
     /// [`SAVE_TIMEOUT`]; shorter in tests.
     save_timeout: Duration,
+    /// The version of the open note (see the module docs).
+    version: KnownVersion,
+    /// The last sequence number handed to a read or a save.
+    seq: AtomicU64,
+    /// Set by a refused save, cleared by a choice or a fresh load.
+    conflict: Option<SaveConflict>,
 }
 
 impl NoteSession {
@@ -480,7 +756,15 @@ impl NoteSession {
             flush_token: Arc::new(()),
             pending_open: None,
             save_timeout: SAVE_TIMEOUT,
+            version: KnownVersion::default(),
+            seq: AtomicU64::new(0),
+            conflict: None,
         }
+    }
+
+    /// The open conflict: a save refused and the person has not chosen yet.
+    pub fn conflict(&self) -> Option<SaveConflict> {
+        self.conflict
     }
 
     /// What the editor area shows (see the field).
@@ -590,23 +874,31 @@ impl NoteSession {
     fn read(&self, path: VaultPath) -> ReadRequest {
         ReadRequest {
             vault: self.vault.clone(),
+            seq: self.next_seq(),
             path,
         }
+    }
+
+    /// A fresh sequence number for a read or a save.
+    fn next_seq(&self) -> u64 {
+        self.seq.fetch_add(1, Ordering::Relaxed) + 1
     }
 
     // ---- Saving ------------------------------------------------------------
 
     /// Capture a save of the open note, or `None` when there is no buffer,
-    /// it is clean, or an open is pending (the buffer may not match
-    /// [`Self::path`] then).
+    /// it is clean, an open is pending (the buffer may not match
+    /// [`Self::path`] then), or a conflict is open.
     pub fn prepare_save<B: NoteBuffer>(&self, buf: Option<&B>) -> Option<SaveRequest> {
         // No note open (see [`Self::close_note`]): there is nowhere to save.
-        if self.pending_open.is_some() || self.path.is_root_or_empty() {
+        if self.pending_open.is_some() || self.path.is_root_or_empty() || self.conflict.is_some() {
             return None;
         }
         let buf = buf.filter(|b| b.is_dirty())?;
         Some(SaveRequest {
             vault: self.vault.clone(),
+            known: self.version.clone(),
+            seq: self.next_seq(),
             path: self.path.clone(),
             text: buf.get_text(),
             revision: buf.content_revision(),
@@ -638,9 +930,10 @@ impl NoteSession {
     /// Apply a background save's result: the buffer is marked clean iff the
     /// completion is for the open note and the buffer is still at the
     /// revision written. Stale completions (another path, an older revision)
-    /// mark nothing.
+    /// mark nothing. A refusal for the open note opens the conflict. (The
+    /// version the save wrote was recorded when it wrote.)
     pub fn on_autosave_completed<B: NoteBuffer>(
-        &self,
+        &mut self,
         done: SaveCompleted,
         buf: Option<&mut B>,
     ) -> Completion {
@@ -651,11 +944,15 @@ impl NoteSession {
         {
             buf.mark_saved_at_revision(rev);
         }
+        if is_open_note && done.conflict.is_some() {
+            self.conflict = done.conflict;
+        }
         // The slot needs no clearing: `is_in_flight()` flipped when the task
         // returned, and clearing here could wipe a fresher handle a flush
         // spawned meanwhile.
         Completion {
             error: done.error,
+            conflict: done.conflict,
             wrote: done.saved_revision.is_some(),
             saved: done.title.map(|title| Saved {
                 path: done.path,
@@ -668,7 +965,9 @@ impl NoteSession {
     /// Prepare a flush: take the background save out of the slot (the flush
     /// waits it out) and capture the buffer if dirty (not while an open is
     /// pending). Background saves decline, and a second flush is refused with
-    /// [`FlushPending`], until the result is applied or dropped.
+    /// [`FlushPending`], until the result is applied or dropped. While a
+    /// conflict is open the flush writes nothing and gives
+    /// [`SaveOutcome::Conflict`].
     pub fn prepare_flush<B: NoteBuffer>(
         &mut self,
         buf: Option<&B>,
@@ -679,6 +978,7 @@ impl NoteSession {
         Ok(FlushRequest {
             in_flight: std::mem::replace(&mut self.autosave_task, SingleSlotTask::empty()),
             save: self.prepare_save(buf),
+            conflict: self.conflict,
             timeout: self.save_timeout,
             guard: self.flush_token.clone(),
         })
@@ -697,12 +997,18 @@ impl NoteSession {
     }
 
     /// Apply a flush: a write of the open note marks the buffer saved
-    /// (synchronously: clean iff the text written is still its text).
+    /// (synchronously: clean iff the text written is still its text). A
+    /// refused write of the open note opens the conflict.
     pub fn apply_flush<B: NoteBuffer>(
         &mut self,
         result: FlushResult,
         buf: Option<&mut B>,
     ) -> SaveOutcome {
+        if let (SaveOutcome::Conflict(kind), Some(path)) = (&result.outcome, &result.path)
+            && *path == self.path
+        {
+            self.conflict = Some(*kind);
+        }
         if let (SaveOutcome::Saved(saved), Some(text), Some(buf)) =
             (&result.outcome, result.text, buf)
             && saved.path == self.path
@@ -726,11 +1032,14 @@ impl NoteSession {
     /// Close the open note without saving, after it was removed: the tick
     /// stops, a background save is aborted, the buffer is emptied and clean,
     /// and the session names no note (the vault root), so no later save can
-    /// write the removed path. The next open names a note again.
-    pub fn close_note<B: NoteBuffer>(&mut self, buf: Option<&mut B>) {
+    /// write the removed path. Its version and any conflict are dropped. The
+    /// next open names a note again.
+    pub fn close_note<B: NoteBuffer + ?Sized>(&mut self, buf: Option<&mut B>) {
         self.autosave.stop();
         self.autosave_task.abort();
         self.path = VaultPath::root();
+        self.version.forget(self.next_seq());
+        self.conflict = None;
         if let Some(buf) = buf {
             buf.set_text(String::new());
             buf.mark_saved(String::new());
@@ -741,6 +1050,73 @@ impl NoteSession {
     pub async fn close<B: NoteBuffer>(&mut self, buf: Option<&mut B>) -> SaveOutcome {
         self.autosave.stop();
         self.save_now(buf).await
+    }
+
+    // ---- Conflicts -----------------------------------------------------------
+
+    /// Start the person's `choice` on the open conflict: capture the buffer
+    /// text and return the request to run. `None` when no conflict is open.
+    pub fn begin_resolve(
+        &mut self,
+        choice: ConflictChoice,
+        buf: &dyn NoteBuffer,
+    ) -> Option<ResolveRequest> {
+        self.conflict?;
+        Some(ResolveRequest {
+            vault: self.vault.clone(),
+            seq: self.next_seq(),
+            path: self.path.clone(),
+            choice,
+            text: buf.get_text(),
+        })
+    }
+
+    /// Apply a choice. Every arm but `Failed` clears the conflict; every arm
+    /// but `Discarded` and `Failed` records the new version and restarts the
+    /// autosave tick (a close before the conflict may have stopped it).
+    /// Discard closes the note ([`Self::close_note`]). A result for a note
+    /// the session no longer names changes nothing.
+    pub fn finish_resolve(
+        &mut self,
+        done: Resolved,
+        buf: &mut dyn NoteBuffer,
+        tx: &AppTx,
+    ) -> ResolveOutcome {
+        if done.path != self.path || self.conflict.is_none() {
+            return ResolveOutcome::Failed(format!(
+                "{} is no longer the note with a conflict",
+                done.path
+            ));
+        }
+        let outcome = match done.result {
+            Err(e) => return ResolveOutcome::Failed(e),
+            Ok(Resolution::Discard) => {
+                let parent = done.path.get_parent_path().0;
+                self.close_note(Some(buf));
+                return ResolveOutcome::Discarded { parent };
+            }
+            Ok(Resolution::Loaded {
+                text,
+                version,
+                copy,
+            }) => {
+                buf.set_text(text.clone());
+                buf.mark_saved(text);
+                self.version.record(done.seq, &done.path, version);
+                match copy {
+                    Some(copy) => ResolveOutcome::KeptBoth { copy },
+                    None => ResolveOutcome::Reloaded,
+                }
+            }
+            Ok(Resolution::Written { text, version }) => {
+                buf.mark_saved(text);
+                self.version.record(done.seq, &done.path, version);
+                ResolveOutcome::Overwritten
+            }
+        };
+        self.conflict = None;
+        self.restart_autosave(tx);
+        outcome
     }
 
     // ---- Opening -----------------------------------------------------------
@@ -786,8 +1162,13 @@ impl NoteSession {
         }
         self.pending_open = None;
         self.path = read.path.clone();
+        // A new note, or none: the old note's conflict does not carry over.
+        // A failed read records no version, so the session holds none for
+        // the path it now names and a save there refuses.
+        self.conflict = None;
         match read.result {
-            Ok(text) => {
+            Ok((text, version)) => {
+                self.version.record(read.seq, &read.path, version);
                 self.settings.read().unwrap().add_path_history(&read.path);
                 if let Some(buf) = buf {
                     buf.open_note(read.path.clone(), text);
@@ -833,6 +1214,13 @@ impl NoteSession {
             OpenKind::Note => {}
         }
         let saved = self.save_now(buf.as_deref_mut()).await;
+        // A refused flush stops the switch (ADR 0091, rule 11).
+        if matches!(saved, SaveOutcome::Conflict(_)) {
+            return Opening {
+                saved: Some(saved),
+                outcome: OpenResult::Stopped,
+            };
+        }
         let read = self.begin_open(path).run().await;
         let outcome = self.finish_open(read, buf, tx);
         Opening {
@@ -845,19 +1233,20 @@ impl NoteSession {
 
     /// Whether a delete / move / rename of `from` touches what is open: the
     /// open path is at or below `from` ([`VaultPath::is_at_or_below`]), so
-    /// `from` is the open note itself or a directory holding it. The GUI
-    /// flushes before such an op and retargets or discards after it (module
-    /// docs, hazards). The TUI keeps its `is_like`-only checks
-    /// ([`Self::begin_rename`], [`Self::begin_remove`]).
+    /// `from` is the open note itself or a directory holding it. Both apps
+    /// flush before a delete or move of such a `from` (module docs,
+    /// hazards); the GUI also retargets or discards after it. The TUI's
+    /// after-the-op checks stay `is_like`-only ([`Self::begin_rename`],
+    /// [`Self::on_removed`]).
     pub fn affects_open_note(&self, from: &VaultPath) -> bool {
         self.path.is_at_or_below(from)
     }
 
     /// A note was renamed `from` → `to`. When it is the open note, abort the
-    /// background save still targeting the old path (it bakes the path in,
-    /// and `save_note` writes unconditionally: it would recreate the old
-    /// file) and return the read of the new path. No flush: the old path no
-    /// longer exists on disk.
+    /// background save still targeting the old path (it bakes the path in;
+    /// the checked save would refuse it as `Gone`, which must not open a
+    /// conflict on the renamed note) and return the read of the new path.
+    /// No flush: the old path no longer exists on disk.
     ///
     /// `is_like`, so an absolute `from` (an index row) matches a relative
     /// open path.
@@ -879,8 +1268,10 @@ impl NoteSession {
         tx: &AppTx,
     ) -> RenameOutcome {
         match read.result {
-            Ok(text) => {
+            Ok((text, version)) => {
                 self.path = read.path.clone();
+                self.version.record(read.seq, &read.path, version);
+                self.conflict = None;
                 if let Some(buf) = buf {
                     buf.renamed_to(read.path.clone());
                     buf.set_text(text.clone());
@@ -914,48 +1305,25 @@ impl NoteSession {
     }
 
     /// An entry at `from` was deleted or moved away. When it is the open
-    /// note, stop the tick and return the flush to run (the host then
-    /// browses the parent); `None` otherwise. `is_like` as in
+    /// note, close it with no save ([`Self::close_note`]: the tick stops, the
+    /// background save is aborted, the buffer is discarded) and name its
+    /// parent for the host to browse. The host flushes before it runs the
+    /// delete or move (module docs, hazards). `is_like` as in
     /// [`Self::begin_rename`]: a miss would leave the stale autosave to
-    /// recreate the note. `Some(Err(FlushPending))` when another flush is
-    /// outstanding (the tick is still stopped).
-    ///
-    /// The TUI flushes here, after the delete/move: see the module docs'
-    /// hazards for the rule a GUI follows instead.
-    pub fn begin_remove<B: NoteBuffer>(
-        &mut self,
-        from: &VaultPath,
-        buf: Option<&B>,
-    ) -> Option<Result<FlushRequest, FlushPending>> {
-        if !from.is_like(&self.path) {
-            return None;
-        }
-        self.autosave.stop();
-        Some(self.prepare_flush(buf))
-    }
-
-    /// [`Self::begin_remove`] + run + [`Self::apply_flush`].
-    pub async fn on_removed<B: NoteBuffer>(
+    /// write the removed path.
+    pub fn on_removed<B: NoteBuffer>(
         &mut self,
         from: &VaultPath,
         buf: Option<&mut B>,
     ) -> RemovedOutcome {
-        let Some(req) = self.begin_remove(from, buf.as_deref()) else {
+        if !from.is_like(&self.path) {
             return RemovedOutcome::NotOpen {
                 parent: from.get_parent_path().0,
             };
-        };
-        let saved = match req {
-            Ok(req) => {
-                let result = req.run().await;
-                self.apply_flush(result, buf)
-            }
-            Err(FlushPending) => SaveOutcome::FlushPending,
-        };
-        RemovedOutcome::OpenNoteRemoved {
-            saved,
-            parent: self.path.get_parent_path().0,
         }
+        let parent = self.path.get_parent_path().0;
+        self.close_note(buf);
+        RemovedOutcome::OpenNoteRemoved { parent }
     }
 
     /// The note at `path` changed on disk (a property write). Unsaved
@@ -979,7 +1347,9 @@ impl NoteSession {
         buf: Option<&mut B>,
     ) -> ReloadOutcome {
         match read.result {
-            Ok(text) => {
+            Ok((text, version)) => {
+                self.version.record(read.seq, &read.path, version);
+                self.conflict = None;
                 if let Some(buf) = buf {
                     buf.set_text(text.clone());
                     buf.mark_saved(text);

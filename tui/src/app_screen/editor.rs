@@ -51,8 +51,8 @@ use crate::logic::message::{
 use crate::logic::nav::DrawerView;
 use crate::logic::preferences::reindex_target;
 use crate::logic::session::{
-    NoteSession, OpenKind, OpenOutcome, ReloadOutcome, RemovedOutcome, RenameOutcome,
-    SaveCompleted, SaveOutcome,
+    ConflictChoice, NoteSession, OpenKind, OpenOutcome, ReloadOutcome, RemovedOutcome,
+    RenameOutcome, ResolveOutcome, SaveCompleted, SaveConflict, SaveOutcome,
 };
 use crate::logic::sort::SortField;
 use crate::logic::sort::SortState;
@@ -314,6 +314,11 @@ impl EditorScreen {
                 return;
             }
             OpenKind::Directory => {
+                // Leaving for Browse saves the note first; a conflict keeps
+                // it open and asks.
+                if !self.try_save(tx).await {
+                    return;
+                }
                 tx.send(AppMessage::OpenScreen(ScreenEvent::OpenBrowse(
                     self.vault.clone(),
                     path,
@@ -324,9 +329,14 @@ impl EditorScreen {
             OpenKind::Note => {}
         }
 
-        // Save current note before switching
-        self.try_save().await;
+        // Save current note before switching. A conflict stops the switch
+        // (ADR 0091, rule 11): the note stays open and the dialog asks.
+        if !self.try_save(tx).await {
+            return;
+        }
 
+        // The note the editor holds, so a failed open can point back at it.
+        let previous = self.session.path().clone();
         let read = self.session.begin_open(path.clone());
         // Returning to a note swaps the editor area back from any attachment or
         // the Ask workspace. `clear_attachment` and `hide_ask_if_shown` each
@@ -362,7 +372,13 @@ impl EditorScreen {
                 // step. Shared with `on_note_renamed` via the helper.
                 self.reflect_open_note_in_drawers(tx);
             }
+            // The buffer still holds the previous note: point the session
+            // back at it, so its saves keep writing it and no save of the
+            // missing path (a `Gone` conflict) can come from a text that was
+            // never loaded (the GUI's rule). The create dialog makes the
+            // note and opens it on its own.
             OpenOutcome::NotFound(missing) => {
+                self.restore_after_failed_open(previous);
                 self.present_overlay(Box::new(ActiveDialog::create_note(
                     missing,
                     self.vault.clone(),
@@ -371,6 +387,7 @@ impl EditorScreen {
                 return;
             }
             OpenOutcome::ReadFailed { parent, .. } => {
+                self.restore_after_failed_open(previous);
                 tx.send(AppMessage::OpenScreen(ScreenEvent::OpenBrowse(
                     self.vault.clone(),
                     parent,
@@ -389,6 +406,14 @@ impl EditorScreen {
         }
     }
 
+    /// An open failed: the session names the note the editor still holds
+    /// again, and FILES marks it.
+    fn restore_after_failed_open(&mut self, previous: VaultPath) {
+        let marked = (!previous.is_root_or_empty()).then(|| previous.clone());
+        self.session.set_path(previous);
+        self.panels.sidebar_mut().set_open_note(marked);
+    }
+
     /// Take the editor area off the Ask workspace before it's swapped to
     /// another view (a note or an attachment). `clear_attachment` and
     /// `show_attachment` both leave Ask content alone, so this is what
@@ -404,8 +429,11 @@ impl EditorScreen {
     /// aborted and the sidebar's open-note marker cleared. The next periodic
     /// autosave tick no-ops because the note editor is absent.
     async fn open_attachment(&mut self, path: VaultPath, tx: &AppTx) {
-        // Persist the current note before swapping the editor area away from it.
-        self.try_save().await;
+        // Persist the current note before swapping the editor area away from
+        // it. A conflict keeps the note open and asks.
+        if !self.try_save(tx).await {
+            return;
+        }
         self.session.abort_autosave();
 
         match self.vault.get_attachment_details(&path).await {
@@ -457,23 +485,130 @@ impl EditorScreen {
     /// Save now (see `NoteSession::save_now`): waits out a background
     /// autosave (≤ `SAVE_TIMEOUT`, else aborts it and writes nothing), then
     /// writes a dirty buffer and retitles its sidebar row. No editor mounted
-    /// (an attachment is shown) → nothing to save.
-    async fn try_save(&mut self) {
+    /// (an attachment is shown) → nothing to save. `false` when a conflict
+    /// refused the save: the conflict dialog is open and the caller stops
+    /// what it was about to do (ADR 0091, rule 11). A failed save flashes
+    /// and gives `true`; a caller that must not lose the typing checks the
+    /// buffer is clean.
+    async fn try_save(&mut self, tx: &AppTx) -> bool {
         let outcome = self.session.save_now(self.panels.editor_mut()).await;
-        self.apply_save_outcome(outcome);
+        self.apply_save_outcome(outcome, tx)
     }
 
-    fn apply_save_outcome(&mut self, outcome: SaveOutcome) {
-        if let SaveOutcome::Saved(saved) = outcome {
-            self.note_saved(&saved.path, saved.title);
+    /// Show a flush's result; `false` for a conflict (see [`Self::try_save`]).
+    fn apply_save_outcome(&mut self, outcome: SaveOutcome, tx: &AppTx) -> bool {
+        match outcome {
+            SaveOutcome::Saved(saved) => self.note_saved(&saved.path, saved.title),
+            SaveOutcome::Conflict(kind) => {
+                self.show_conflict(kind);
+                return false;
+            }
+            SaveOutcome::Failed(e) => self.footer.flash(format!("Save failed: {e}"), tx),
+            SaveOutcome::InFlightTimedOut => self.footer.flash(
+                "Save failed: the disk did not answer in time".to_string(),
+                tx,
+            ),
+            SaveOutcome::Clean | SaveOutcome::FlushPending => {}
+        }
+        true
+    }
+
+    /// Open the save-conflict dialog for the open note, unless it is open
+    /// already. Another overlay is parked under it and comes back when the
+    /// dialog closes.
+    fn show_conflict(&mut self, kind: SaveConflict) {
+        if self.overlays.active_save_conflict().is_some() {
+            return;
+        }
+        let dialog = Box::new(ActiveDialog::save_conflict(kind, self.session.path()));
+        if self.overlays.is_open() {
+            self.overlays.open_over(dialog);
+        } else {
+            self.present_overlay(dialog);
         }
     }
 
-    /// Fire-and-forget autosave used by the periodic timer and the leader's
-    /// save. Completion is reported back as `AppMessage::AutosaveCompleted`
-    /// (see `NoteSession::spawn_autosave`).
+    /// Fire-and-forget autosave used by the periodic timer. Completion is
+    /// reported back as `AppMessage::AutosaveCompleted` (see
+    /// `NoteSession::spawn_autosave`). Quiet while a conflict is open: the
+    /// session declines, and the tick never reopens a dismissed dialog.
     fn spawn_autosave(&mut self, tx: &AppTx) {
         self.session.spawn_autosave(self.panels.editor(), tx);
+    }
+
+    /// The person asked for a save (the Save chord, nvim's `:w`): with a
+    /// conflict open, the dialog asks again; otherwise a background save.
+    fn save_requested(&mut self, tx: &AppTx) {
+        if let Some(kind) = self.session.conflict() {
+            self.show_conflict(kind);
+            return;
+        }
+        self.spawn_autosave(tx);
+    }
+
+    /// Run the person's answer to the open conflict, then show what it did.
+    async fn resolve_conflict(&mut self, choice: ConflictChoice, tx: &AppTx) {
+        if self.overlays.active_save_conflict().is_some() {
+            self.dismiss_overlay();
+        }
+        let Some(req) = self
+            .panels
+            .editor()
+            .and_then(|ed| self.session.begin_resolve(choice, ed))
+        else {
+            return;
+        };
+        let done = req.run().await;
+        let Some(ed) = self.panels.editor_mut() else {
+            return;
+        };
+        let outcome = self.session.finish_resolve(done, ed, tx);
+        let path = self.session.path().clone();
+        match outcome {
+            ResolveOutcome::Reloaded | ResolveOutcome::Overwritten => {
+                self.after_resolve(&path, tx);
+            }
+            ResolveOutcome::KeptBoth { copy } => {
+                self.after_resolve(&path, tx);
+                self.refresh_sidebar_if_showing(&copy.get_parent_path().0, tx);
+                self.footer.flash(format!("Your text is in {copy}"), tx);
+            }
+            ResolveOutcome::Discarded { parent } => self.leave_closed_note(parent, tx),
+            ResolveOutcome::Failed(e) => self.footer.flash(format!("Save failed: {e}"), tx),
+        }
+    }
+
+    /// The screen is going away with a conflict open: write the person's
+    /// text to the conflict copy, so the exit loses nothing.
+    async fn keep_both_on_exit(&mut self, tx: &AppTx) {
+        let Some(req) = self
+            .panels
+            .editor()
+            .and_then(|ed| self.session.begin_resolve(ConflictChoice::KeepBoth, ed))
+        else {
+            return;
+        };
+        let done = req.run().await;
+        let Some(ed) = self.panels.editor_mut() else {
+            return;
+        };
+        if let ResolveOutcome::Failed(e) = self.session.finish_resolve(done, ed, tx) {
+            tracing::error!("the conflict copy on exit failed: {e}");
+        }
+    }
+
+    /// The buffer holds what is on disk now: retitle the row, and let the
+    /// footer and OUTLINE follow the text.
+    fn after_resolve(&mut self, path: &VaultPath, tx: &AppTx) {
+        if let Some(ed) = self.panels.editor() {
+            let title = kimun_core::note::NoteDetails::get_title_from_text(ed.get_text());
+            self.note_saved(path, title);
+        }
+        self.doc_meta.refresh_properties(path, tx);
+        if self.drawer_open_on(DrawerView::Outline) {
+            self.panels.sync_outline(path, tx);
+        }
+        tx.send(AppMessage::Redraw).ok();
     }
 
     /// The panel to restore focus to when the active overlay closes — the
@@ -520,30 +655,30 @@ impl EditorScreen {
         // `is_like` inside the session: `from` (from a sidebar/query row) is
         // index-absolute while the open path may be relative. A plain `==`
         // would miss, leaving the stale autosave to recreate a deleted/moved
-        // note. The session stops the timer before flushing.
-        match self
-            .session
-            .on_removed(&from, self.panels.editor_mut())
-            .await
-        {
-            RemovedOutcome::OpenNoteRemoved { saved, parent } => {
-                self.apply_save_outcome(saved);
-                // The Ask thread lives in this screen: going to Browse would
-                // drop its turns and its Undo (an Ask delete of the open
-                // note, or an undo that removed it).
-                if self.panels.ask().thread().turns().is_empty() {
-                    tx.send(AppMessage::OpenScreen(ScreenEvent::OpenBrowse(
-                        self.vault.clone(),
-                        parent,
-                    )))
-                    .ok();
-                } else {
-                    self.close_removed_note(&parent, tx);
-                }
-            }
+        // note. The session discards the buffer with no save: the delete or
+        // move dialog flushed it before the operation ran.
+        match self.session.on_removed(&from, self.panels.editor_mut()) {
+            RemovedOutcome::OpenNoteRemoved { parent } => self.leave_closed_note(parent, tx),
             RemovedOutcome::NotOpen { parent } => {
                 self.refresh_sidebar_if_showing(&parent, tx);
             }
+        }
+    }
+
+    /// The open note is closed (removed, or discarded in the conflict
+    /// dialog): browse its parent. The Ask thread lives in this screen:
+    /// going to Browse would drop its turns and its Undo (an Ask delete of
+    /// the open note, or an undo that removed it), so with turns the screen
+    /// stays.
+    fn leave_closed_note(&mut self, parent: VaultPath, tx: &AppTx) {
+        if self.panels.ask().thread().turns().is_empty() {
+            tx.send(AppMessage::OpenScreen(ScreenEvent::OpenBrowse(
+                self.vault.clone(),
+                parent,
+            )))
+            .ok();
+        } else {
+            self.close_removed_note(&parent, tx);
         }
     }
 
@@ -1003,7 +1138,7 @@ impl EditorScreen {
             EditorOp::NewNote => self.request_new_note(None, tx),
             EditorOp::NewEntry => self.request_new_menu(tx),
             EditorOp::NewDirectory => self.request_new_directory(tx),
-            EditorOp::SaveNote => self.spawn_autosave(tx),
+            EditorOp::SaveNote => self.save_requested(tx),
             EditorOp::ShowFileOps => {
                 tx.send(AppMessage::FileOp(FileOp::ShowMenu(
                     self.session.path().clone(),
@@ -1295,7 +1430,9 @@ impl EditorScreen {
                 // The dialog writes the file through core; flush the buffer
                 // first so no unsaved edit is lost under it.
                 if path.is_like(self.session.path()) {
-                    self.try_save().await;
+                    if !self.try_save(tx).await {
+                        return;
+                    }
                     if self.panels.editor().is_some_and(|e| e.is_dirty()) {
                         self.footer
                             .flash("save failed — properties not opened".to_string(), tx);
@@ -1311,12 +1448,21 @@ impl EditorScreen {
                 )));
             }
             FileOp::ShowDelete(path) => {
+                if !self.flush_before_op(&path, "not deleted", tx).await {
+                    return;
+                }
                 self.present_overlay(Box::new(ActiveDialog::delete(path, self.vault.clone())));
             }
             FileOp::ShowRename(path) => {
+                if !self.flush_before_op(&path, "not renamed", tx).await {
+                    return;
+                }
                 self.present_overlay(Box::new(ActiveDialog::rename(path, self.vault.clone())));
             }
             FileOp::ShowMove(path) => {
+                if !self.flush_before_op(&path, "not moved", tx).await {
+                    return;
+                }
                 self.present_overlay(Box::new(ActiveDialog::move_to(
                     path,
                     self.vault.clone(),
@@ -1395,6 +1541,25 @@ impl EditorScreen {
                 self.on_entry_op(from, tx).await;
             }
         }
+    }
+
+    /// Before a delete, rename or move of `path`: when it is the open note
+    /// or a folder holding it, save the typing first, because after the
+    /// operation the session drops the buffer or reloads it from disk.
+    /// `false` (the operation must not run) when a conflict opened its
+    /// dialog or the buffer is still dirty (the footer says `refused`).
+    async fn flush_before_op(&mut self, path: &VaultPath, refused: &str, tx: &AppTx) -> bool {
+        if !self.session.affects_open_note(path) {
+            return true;
+        }
+        if !self.try_save(tx).await {
+            return false;
+        }
+        if self.panels.editor().is_some_and(|e| e.is_dirty()) {
+            self.footer.flash(format!("save failed — {refused}"), tx);
+            return false;
+        }
+        true
     }
 
     /// One owner for the saved-search save/select flow.
@@ -1612,24 +1777,22 @@ impl EditorScreen {
                     }
                 }
             }
-            // One session here: its tick is a plain autosave.
-            AppMessage::Autosave | AppMessage::AutosaveOf(_) => {
-                self.spawn_autosave(tx);
-            }
+            // One session here. Its tick saves quietly; nvim's `:w` is a
+            // save the person asked for, which reopens a dismissed conflict.
+            AppMessage::AutosaveOf(_) => self.spawn_autosave(tx),
+            AppMessage::Autosave => self.save_requested(tx),
+            AppMessage::ResolveConflict(choice) => self.resolve_conflict(choice, tx).await,
             AppMessage::NoteReloadFromDisk(path) => {
-                // Unsaved typing (made after the write was spawned) wins: the
-                // buffer and the autosave carrying it are kept, and the user
-                // is told the file changed underneath.
+                // Unsaved typing (made after the write was spawned) is kept,
+                // and the write is an outside change (ADR 0091, rule 12): a
+                // save runs at once, refuses, and the conflict dialog asks.
                 let outcome = self
                     .session
                     .on_reload_from_disk(&path, self.panels.editor_mut())
                     .await;
                 match outcome {
                     ReloadOutcome::NotOpen | ReloadOutcome::Reloaded => {}
-                    ReloadOutcome::KeptDirty => self.footer.flash(
-                        "properties changed on disk — reopen the note to see them".to_string(),
-                        tx,
-                    ),
+                    ReloadOutcome::KeptDirty => self.spawn_autosave(tx),
                     // The buffer still holds the old text: an edit and
                     // autosave would revert what changed on disk.
                     ReloadOutcome::Failed => self.footer.flash(
@@ -1647,6 +1810,7 @@ impl EditorScreen {
                 saved_revision,
                 title,
                 error,
+                conflict,
             } => {
                 let done = self.session.on_autosave_completed(
                     SaveCompleted {
@@ -1654,11 +1818,21 @@ impl EditorScreen {
                         saved_revision,
                         title,
                         error,
+                        conflict,
                     },
                     self.panels.editor_mut(),
                 );
                 if let Some(saved) = done.saved {
                     self.note_saved(&saved.path, saved.title);
+                }
+                // A conflict also fills `error`: it opens the dialog, and
+                // only another failure flashes, so one message shows.
+                if let Some(kind) = done.conflict {
+                    if done.is_open_note {
+                        self.show_conflict(kind);
+                    }
+                } else if let Some(e) = &done.error {
+                    self.footer.flash(format!("Save failed: {e}"), tx);
                 }
                 // The write changed the working tree — refresh the git
                 // segment (throttled).
@@ -2618,9 +2792,22 @@ impl AppScreen for EditorScreen {
         None
     }
 
-    async fn on_exit(&mut self, _tx: &AppTx) {
+    async fn before_leave(&mut self, tx: &AppTx) -> bool {
+        // A conflict stops the quit or the screen switch and asks (ADR 0091,
+        // rule 11); leaving again once it is resolved goes ahead.
+        self.try_save(tx).await
+    }
+
+    async fn on_exit(&mut self, tx: &AppTx) {
         let outcome = self.session.close(self.panels.editor_mut()).await;
-        self.apply_save_outcome(outcome);
+        if let SaveOutcome::Conflict(_) = outcome {
+            // Nobody can answer now (the terminal is gone, or an outside
+            // change landed after `before_leave`): Keep both loses nothing,
+            // because the person's text goes to the conflict copy.
+            self.keep_both_on_exit(tx).await;
+            return;
+        }
+        self.apply_save_outcome(outcome, tx);
     }
 }
 
@@ -2901,17 +3088,14 @@ mod tests {
         );
     }
 
-    /// Unsaved typing wins over a property write's reload: the buffer and
-    /// its pending autosave are kept, and the footer says what happened.
+    /// A property write under unsaved typing is an outside change (ADR
+    /// 0091, rule 12): the typing is kept, a save runs at once, refuses, and
+    /// the conflict dialog opens instead of a footer message.
     #[tokio::test]
-    async fn note_reload_keeps_a_dirty_buffer_and_its_autosave() {
+    async fn a_property_write_under_unsaved_typing_opens_the_dialog() {
         let (mut screen, vault, tx, mut rx, _dir) = screen_on_note().await;
         screen.handle_input(&chr('x'), &tx);
         assert!(screen.panels.editor().unwrap().is_dirty(), "precondition");
-        screen
-            .session
-            .autosave_task_mut()
-            .spawn(std::future::pending::<()>());
         vault
             .save_note(&VaultPath::new("n.md"), "+++\na = 1\n+++\nhi")
             .await
@@ -2919,30 +3103,369 @@ mod tests {
         screen
             .handle_app_message(AppMessage::NoteReloadFromDisk(VaultPath::new("n.md")), &tx)
             .await;
+        assert_eq!(screen.panels.editor().unwrap().get_text(), "xhi");
+        assert_eq!(screen.footer.flash_text(), None, "no reopen message");
+        pump_until(&mut screen, &mut rx, &tx, |e| {
+            matches!(e, AppMessage::AutosaveCompleted { .. })
+        })
+        .await;
+        assert_eq!(
+            screen.overlays.active_save_conflict(),
+            Some(SaveConflict::Changed)
+        );
         let ed = screen.panels.editor().unwrap();
         assert_eq!(ed.get_text(), "xhi", "the typing is kept");
         assert!(ed.is_dirty(), "still unsaved");
-        assert!(
-            screen.session.autosave_task_mut().is_in_flight(),
-            "the autosave carrying the typing is not aborted"
+        assert_eq!(
+            vault.get_note_text(&VaultPath::new("n.md")).await.unwrap(),
+            "+++\na = 1\n+++\nhi",
+            "the property write is not overwritten"
+        );
+    }
+
+    /// `screen_on_note` with "x" typed and "outside" written to `n.md` by
+    /// another program.
+    async fn changed_outside(screen: &mut EditorScreen, vault: &NoteVault, tx: &AppTx) {
+        screen.handle_input(&chr('x'), tx);
+        vault
+            .save_note(&VaultPath::new("n.md"), "outside")
+            .await
+            .unwrap();
+    }
+
+    /// Run the explicit save and hand its report to the screen.
+    async fn save_and_report(
+        screen: &mut EditorScreen,
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<AppMessage>,
+        tx: &AppTx,
+    ) {
+        screen.run_op(EditorOp::SaveNote, tx);
+        pump_until(screen, rx, tx, |e| {
+            matches!(e, AppMessage::AutosaveCompleted { .. })
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_outside_change_opens_the_conflict_dialog_on_autosave() {
+        let (mut screen, vault, tx, mut rx, _dir) = screen_on_note().await;
+        changed_outside(&mut screen, &vault, &tx).await;
+        screen
+            .handle_app_message(AppMessage::AutosaveOf(screen.session.autosave_tick()), &tx)
+            .await;
+        pump_until(&mut screen, &mut rx, &tx, |e| {
+            matches!(e, AppMessage::AutosaveCompleted { .. })
+        })
+        .await;
+        assert_eq!(
+            screen.overlays.active_save_conflict(),
+            Some(SaveConflict::Changed)
+        );
+        assert_eq!(screen.footer.flash_text(), None, "one message, not two");
+        assert_eq!(
+            vault.get_note_text(&VaultPath::new("n.md")).await.unwrap(),
+            "outside"
+        );
+        assert_eq!(screen.panels.editor().unwrap().get_text(), "xhi");
+
+        // Esc closes the dialog and leaves the conflict open. The tick does
+        // not bring it back; the Save chord does.
+        screen.handle_input(&key_event(ratatui::crossterm::event::KeyCode::Esc), &tx);
+        pump_until(&mut screen, &mut rx, &tx, |e| {
+            matches!(e, AppMessage::CloseOverlay)
+        })
+        .await;
+        assert!(!screen.overlays.is_open());
+        assert_eq!(screen.session.conflict(), Some(SaveConflict::Changed));
+        screen
+            .handle_app_message(AppMessage::AutosaveOf(screen.session.autosave_tick()), &tx)
+            .await;
+        assert!(!screen.overlays.is_open(), "the tick stays quiet");
+        screen.run_op(EditorOp::SaveNote, &tx);
+        assert_eq!(
+            screen.overlays.active_save_conflict(),
+            Some(SaveConflict::Changed)
+        );
+    }
+
+    /// A refused save before a switch stops it (ADR 0091, rule 11): the open
+    /// note stays open with the person's text.
+    #[tokio::test]
+    async fn a_conflict_stops_a_switch_and_keeps_the_note_open() {
+        let (mut screen, vault, tx, _rx, _dir) = screen_on_note().await;
+        vault
+            .create_note(&VaultPath::new("other.md"), "other")
+            .await
+            .unwrap();
+        changed_outside(&mut screen, &vault, &tx).await;
+        screen
+            .open_path(VaultPath::new("other.md"), None, &tx)
+            .await;
+        assert_eq!(screen.session.path(), &VaultPath::new("n.md"));
+        assert_eq!(screen.panels.editor().unwrap().get_text(), "xhi");
+        assert_eq!(
+            screen.overlays.active_save_conflict(),
+            Some(SaveConflict::Changed)
         );
         assert_eq!(
-            screen.footer.flash_text(),
-            Some("properties changed on disk — reopen the note to see them")
+            vault.get_note_text(&VaultPath::new("n.md")).await.unwrap(),
+            "outside"
         );
-        // The footer's property count still follows the disk (one property
-        // there; the open itself reported the old count of 0).
-        loop {
-            let evt = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
-                .await
-                .expect("the disk count (1) is reported")
-                .expect("open channel");
-            if let AppMessage::PropertyCountLoaded { count: 1, .. } = evt {
-                break;
-            }
+    }
+
+    #[tokio::test]
+    async fn keep_both_names_the_copy_and_keeps_the_disk_text_open() {
+        let (mut screen, vault, tx, mut rx, _dir) = screen_on_note().await;
+        changed_outside(&mut screen, &vault, &tx).await;
+        save_and_report(&mut screen, &mut rx, &tx).await;
+        assert_eq!(
+            screen.overlays.active_save_conflict(),
+            Some(SaveConflict::Changed)
+        );
+        // Keep both is the focused button.
+        screen.handle_input(&key_event(ratatui::crossterm::event::KeyCode::Enter), &tx);
+        pump_until(&mut screen, &mut rx, &tx, |e| {
+            matches!(e, AppMessage::ResolveConflict(_))
+        })
+        .await;
+        assert!(!screen.overlays.is_open(), "the dialog closes");
+        assert_eq!(screen.session.conflict(), None);
+        let copy = VaultPath::new("n.md").conflict_copy();
+        assert_eq!(vault.get_note_text(&copy).await.unwrap(), "xhi");
+        let ed = screen.panels.editor().unwrap();
+        assert_eq!(ed.get_text(), "outside");
+        assert!(!ed.is_dirty());
+        assert_eq!(screen.session.path(), &VaultPath::new("n.md"));
+        let flash = screen.footer.flash_text().unwrap_or_default().to_string();
+        assert!(flash.contains(&copy.to_string()), "{flash}");
+        // The session took the disk version: the next save writes.
+        screen.handle_input(&chr('y'), &tx);
+        save_and_report(&mut screen, &mut rx, &tx).await;
+        assert_eq!(
+            vault.get_note_text(&VaultPath::new("n.md")).await.unwrap(),
+            "youtside"
+        );
+    }
+
+    /// Opening a directory leaves for Browse: a conflict stops it first.
+    #[tokio::test]
+    async fn a_conflict_stops_opening_a_directory() {
+        let (mut screen, vault, tx, mut rx, _dir) = screen_on_note().await;
+        vault
+            .create_directory(&VaultPath::new("sub"))
+            .await
+            .unwrap();
+        changed_outside(&mut screen, &vault, &tx).await;
+        while rx.try_recv().is_ok() {}
+        screen.open_path(VaultPath::new("sub"), None, &tx).await;
+        while let Ok(m) = rx.try_recv() {
+            assert!(!matches!(m, AppMessage::OpenScreen(_)), "got {m:?}");
         }
+        assert_eq!(
+            screen.overlays.active_save_conflict(),
+            Some(SaveConflict::Changed)
+        );
+        assert_eq!(screen.session.path(), &VaultPath::new("n.md"));
         assert_eq!(screen.panels.editor().unwrap().get_text(), "xhi");
-        screen.session.autosave_task_mut().abort();
+    }
+
+    /// A conflict stops a quit and asks; once it is resolved the quit goes
+    /// ahead.
+    #[tokio::test]
+    async fn a_conflict_stops_a_quit_until_it_is_resolved() {
+        let (mut screen, vault, tx, _rx, _dir) = screen_on_note().await;
+        changed_outside(&mut screen, &vault, &tx).await;
+        assert!(!screen.before_leave(&tx).await, "the quit stops");
+        assert_eq!(
+            screen.overlays.active_save_conflict(),
+            Some(SaveConflict::Changed)
+        );
+        screen
+            .handle_app_message(AppMessage::ResolveConflict(ConflictChoice::Overwrite), &tx)
+            .await;
+        assert!(!screen.overlays.is_open());
+        assert_eq!(
+            vault.get_note_text(&VaultPath::new("n.md")).await.unwrap(),
+            "xhi"
+        );
+        assert!(screen.before_leave(&tx).await, "the quit goes ahead");
+    }
+
+    /// An exit that nobody can answer (the terminal is gone) with a
+    /// conflict open keeps both: the typing lands in the conflict copy.
+    #[tokio::test]
+    async fn an_exit_with_a_conflict_open_keeps_both() {
+        let (mut screen, vault, tx, _rx, _dir) = screen_on_note().await;
+        let note = VaultPath::new("n.md");
+        changed_outside(&mut screen, &vault, &tx).await;
+        assert!(!screen.before_leave(&tx).await);
+        screen.on_exit(&tx).await;
+        assert_eq!(vault.get_note_text(&note).await.unwrap(), "outside");
+        assert_eq!(
+            vault.get_note_text(&note.conflict_copy()).await.unwrap(),
+            "xhi"
+        );
+    }
+
+    /// The same for a gone note: the copy holds the typing, and nothing
+    /// writes the note back.
+    #[tokio::test]
+    async fn an_exit_with_a_gone_note_keeps_the_typing_in_a_copy() {
+        let (mut screen, vault, tx, _rx, _dir) = screen_on_note().await;
+        let note = VaultPath::new("n.md");
+        screen.handle_input(&chr('x'), &tx);
+        vault.delete_note(&note).await.unwrap();
+        screen.on_exit(&tx).await;
+        assert!(!vault.exists(&note).await);
+        assert_eq!(
+            vault.get_note_text(&note.conflict_copy()).await.unwrap(),
+            "xhi"
+        );
+    }
+
+    /// Discard on a gone note closes it with no save and browses its folder.
+    #[tokio::test]
+    async fn discard_closes_the_gone_note_and_browses_its_folder() {
+        let (mut screen, vault, tx, mut rx, _dir) = screen_on_note().await;
+        let note = VaultPath::new("n.md");
+        screen.handle_input(&chr('x'), &tx);
+        vault.delete_note(&note).await.unwrap();
+        save_and_report(&mut screen, &mut rx, &tx).await;
+        assert_eq!(
+            screen.overlays.active_save_conflict(),
+            Some(SaveConflict::Gone)
+        );
+        while rx.try_recv().is_ok() {}
+        screen
+            .handle_app_message(AppMessage::ResolveConflict(ConflictChoice::Discard), &tx)
+            .await;
+        let mut browsed = false;
+        while let Ok(m) = rx.try_recv() {
+            browsed |= matches!(m, AppMessage::OpenScreen(ScreenEvent::OpenBrowse(..)));
+        }
+        assert!(browsed);
+        assert!(screen.session.path().is_root_or_empty());
+        screen.on_exit(&tx).await;
+        assert!(!vault.exists(&note).await);
+    }
+
+    /// The TUI flushes before it deletes the open note: the typing is on
+    /// disk before the delete, and nothing writes the note after it.
+    #[tokio::test]
+    async fn deleting_the_open_dirty_note_does_not_recreate_it() {
+        let (mut screen, vault, tx, mut rx, _dir) = screen_on_note().await;
+        let note = VaultPath::new("n.md");
+        screen.handle_input(&chr('x'), &tx);
+        screen
+            .handle_file_op(FileOp::ShowDelete(note.clone()), &tx)
+            .await;
+        assert_eq!(
+            vault.get_note_text(&note).await.unwrap(),
+            "xhi",
+            "flushed before the delete"
+        );
+        assert!(screen.overlays.is_open(), "the delete dialog opens");
+        screen.handle_input(&key_event(ratatui::crossterm::event::KeyCode::Enter), &tx);
+        pump_until(&mut screen, &mut rx, &tx, |e| {
+            matches!(e, AppMessage::FileOp(FileOp::Deleted(_)))
+        })
+        .await;
+        assert_eq!(screen.overlays.active_save_conflict(), None);
+        assert_eq!(screen.session.conflict(), None);
+        screen.on_exit(&tx).await;
+        assert!(!vault.exists(&note).await, "nothing recreates the note");
+    }
+
+    /// A rename of the open note, or of a folder holding it, saves first.
+    /// A conflict stops it: the conflict dialog opens instead of the rename
+    /// dialog, and the typing and the conflict stay.
+    #[tokio::test]
+    async fn a_conflict_stops_a_rename_of_the_open_note() {
+        let (mut screen, vault, tx, _rx, _dir) = screen_on_note().await;
+        let nested = VaultPath::new("sub/m.md");
+        vault.create_note(&nested, "hi").await.unwrap();
+        // The open note itself, then a folder holding the open note.
+        for (open, target) in [
+            (VaultPath::new("n.md"), VaultPath::new("n.md")),
+            (nested.clone(), VaultPath::new("sub")),
+        ] {
+            screen.open_path(open.clone(), None, &tx).await;
+            screen.handle_input(&chr('x'), &tx);
+            vault.save_note(&open, "outside").await.unwrap();
+            screen
+                .handle_file_op(FileOp::ShowRename(target.clone()), &tx)
+                .await;
+            assert_eq!(
+                screen.overlays.active_save_conflict(),
+                Some(SaveConflict::Changed),
+                "{target}"
+            );
+            assert_eq!(screen.overlays.parked_kind(), None, "no rename dialog");
+            assert_eq!(screen.session.conflict(), Some(SaveConflict::Changed));
+            assert_eq!(screen.session.path(), &open);
+            assert_eq!(screen.panels.editor().unwrap().get_text(), "xhi");
+            assert_eq!(vault.get_note_text(&open).await.unwrap(), "outside");
+            // Settle it so the next round can switch notes.
+            screen
+                .handle_app_message(AppMessage::ResolveConflict(ConflictChoice::Reload), &tx)
+                .await;
+        }
+    }
+
+    /// With no conflict, the flush before a rename writes the typing and the
+    /// rename dialog opens.
+    #[tokio::test]
+    async fn a_rename_of_the_open_dirty_note_saves_first() {
+        let (mut screen, vault, tx, _rx, _dir) = screen_on_note().await;
+        let note = VaultPath::new("n.md");
+        screen.handle_input(&chr('x'), &tx);
+        screen
+            .handle_file_op(FileOp::ShowRename(note.clone()), &tx)
+            .await;
+        assert_eq!(vault.get_note_text(&note).await.unwrap(), "xhi");
+        assert!(screen.overlays.is_open(), "the rename dialog opens");
+        assert_eq!(screen.overlays.active_save_conflict(), None);
+        assert!(!screen.panels.editor().unwrap().is_dirty());
+    }
+
+    /// A save that fails for another reason than a conflict says so in the
+    /// footer.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_failed_save_flashes_its_error() {
+        use std::os::unix::fs::PermissionsExt;
+        let (mut screen, vault, tx, mut rx, _dir) = screen_on_note().await;
+        screen.handle_input(&chr('x'), &tx);
+        let file = vault.workspace_path().join("n.md").into_path_buf();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).unwrap();
+        save_and_report(&mut screen, &mut rx, &tx).await;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let flash = screen.footer.flash_text().unwrap_or_default().to_string();
+        assert!(flash.starts_with("Save failed"), "{flash:?}");
+        assert_eq!(screen.overlays.active_save_conflict(), None);
+        assert!(screen.panels.editor().unwrap().is_dirty());
+    }
+
+    /// A note that is not there (the create dialog) never takes the open
+    /// note's text: the session keeps naming the note the editor holds, so
+    /// its saves still write it and no `Gone` conflict opens for a note
+    /// whose text was never loaded.
+    #[tokio::test]
+    async fn a_missing_note_open_keeps_saving_the_open_note() {
+        let (mut screen, vault, tx, mut rx, _dir) = screen_on_note().await;
+        let missing = VaultPath::new("missing.md");
+        screen.open_path(missing.clone(), None, &tx).await;
+        assert!(screen.overlays.is_open(), "the create dialog opens");
+        screen.dismiss_overlay();
+        assert_eq!(screen.session.path(), &VaultPath::new("n.md"));
+        screen.handle_input(&chr('x'), &tx);
+        save_and_report(&mut screen, &mut rx, &tx).await;
+        assert_eq!(screen.overlays.active_save_conflict(), None);
+        assert_eq!(
+            vault.get_note_text(&VaultPath::new("n.md")).await.unwrap(),
+            "xhi"
+        );
+        assert!(!vault.exists(&missing).await);
     }
 
     /// Feed channel events through the screen until `done` has seen what it
@@ -4229,6 +4752,7 @@ mod tests {
             saved_revision: rev,
             title: rev.map(|_| "Alpha".to_string()),
             error: None,
+            conflict: None,
         };
 
         screen.open_drawer_view(DrawerView::Outline, &tx);
@@ -4350,6 +4874,7 @@ mod tests {
                     saved_revision: None,
                     title: Some("New First Line".to_string()),
                     error: None,
+                    conflict: None,
                 },
                 &tx,
             )

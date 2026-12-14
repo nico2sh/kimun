@@ -139,6 +139,49 @@ async fn the_quit_shortcut_fires_before_the_screen_and_on_exit_saves_the_note() 
     );
 }
 
+/// The terminal goes away while an outside change waits for the person's
+/// answer: nobody can answer, so the quit goes ahead and keeps both. The
+/// typing lands in the conflict copy and the outside text stays.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_forced_quit_with_a_conflict_keeps_both() {
+    use futures::StreamExt;
+    let mut fx = fixture("forced_quit").await;
+    let vault = fx.app.vault.clone().unwrap();
+    let note = VaultPath::note_path_from("loop-note");
+    vault.create_note(&note, "hello").await.unwrap();
+    fx.app.current_screen = Box::new(EditorScreen::new(
+        vault.clone(),
+        note.clone(),
+        fx.settings.clone(),
+    ));
+
+    // 'x' is typed, then another program writes the note, then the input
+    // ends (the terminal is gone), which quits the loop.
+    let outside = {
+        let vault = vault.clone();
+        let note = note.clone();
+        stream::once(async move {
+            vault.save_note(&note, "outside").await.unwrap();
+        })
+        .filter_map(|()| async { None })
+    };
+    let keys = stream::iter([input(press(KeyCode::Char('x'), KeyModifiers::NONE))]);
+    let mut events = EventHandler::from_input(keys.chain(outside));
+    let mut term = terminal();
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        run_app(&mut term, &mut fx.app, &mut events),
+    )
+    .await
+    .expect("the loop must return when input ends")
+    .unwrap();
+
+    assert_eq!(vault.get_note_text(&note).await.unwrap(), "outside");
+    let copy = vault.get_note_text(&note.conflict_copy()).await.unwrap();
+    assert_eq!(copy, "xhello", "the typing is in the conflict copy");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_preferences_shortcut_switches_screens_before_the_editor_sees_it() {
     let mut fx = fixture("prefs").await;

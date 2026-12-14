@@ -51,6 +51,8 @@ pub struct EventHandler {
     tx: AppTx,
     rx: mpsc::UnboundedReceiver<AppMessage>,
     input: InputSource,
+    /// The input source ended (the terminal is gone).
+    input_closed: bool,
 }
 
 impl EventHandler {
@@ -71,6 +73,7 @@ impl EventHandler {
             tx,
             rx,
             input: Box::pin(input.fuse()),
+            input_closed: false,
         }
     }
 
@@ -105,8 +108,17 @@ impl EventHandler {
         tokio::select! {
             biased;
             Some(msg) = self.rx.recv() => AppEvent::Message(msg),
-            event = self.input.next() => event.unwrap_or(AppEvent::Message(AppMessage::Quit)),
+            event = self.input.next() => event.unwrap_or_else(|| {
+                self.input_closed = true;
+                AppEvent::Message(AppMessage::Quit)
+            }),
         }
+    }
+
+    /// Whether the input source has ended: nobody is left to answer a
+    /// question, so a quit must not wait for one.
+    pub fn input_closed(&self) -> bool {
+        self.input_closed
     }
 }
 

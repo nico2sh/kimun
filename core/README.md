@@ -105,6 +105,8 @@ The main handle for all vault operations. Highlights:
 | Attachments | `save_attachment`, `generate_attachment_path`, `default_attachments_path` |
 | Saved searches | `list_saved_searches`, `save_search`, `delete_saved_search`, `rename_saved_search` |
 
+A checked save refuses when another program changed the note. `load_note_versioned` gives the text and a `NoteVersion` (the hash of the bytes on disk). `save_note_checked(path, text, version)` writes only if the note still has that version and gives the new one. It refuses with `VaultError::NoteChanged` (other version) or `VaultError::NoteGone` (no file) and writes nothing. `NoteContentData::version()` gives the version after a plain `save_note`, and `VaultPath::conflict_copy()` gives the path for a copy of the person's text (`todo.md` becomes `todo-conflict.md`).
+
 Mutating operations take per-note async locks internally, so concurrent in-process writers can't lose updates. With `EditOrigin::Automated`, destructive edits (save, delete, replace, rename) first copy the previous content to `<vault>/.kimun/backups/<YYYY-MM-DD>/`, retained for 30 days. `EditOrigin::Automated` also refuses to change the sources folder that `.kimun/wiki.toml` declares. `EditOrigin::Person` turns both off.
 
 ### `nfs` — Filesystem Abstraction

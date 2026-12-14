@@ -2498,8 +2498,12 @@ impl Workspace {
         self.restart_tick_unless_read_only_in(group);
         self.block_input_in(group, false, cx);
         let picker = self.picker.as_ref().and_then(|p| p.upgrade());
-        match flush_problem(&outcome) {
-            Some(problem) => {
+        let problem =
+            flush_problem(&outcome).map(|failure| self.problem_unless_conflict(group, failure, cx));
+        match problem {
+            // A save conflict: the modal asks, in the browser's place.
+            Some(None) => {}
+            Some(Some(problem)) => {
                 let note = self
                     .host_in(group)
                     .and_then(|h| h.note.clone())

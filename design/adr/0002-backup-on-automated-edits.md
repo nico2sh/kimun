@@ -65,3 +65,9 @@ We considered and rejected:
 - This depends on the walker actually skipping the chosen hidden directory; the
   implementation must verify that `<vault>/.kimun/backups/` is excluded from
   indexing (the current `filter_files` check must hold for it).
+
+## Amendment, 2026-12-14: a person's save checks the note version
+
+This record says that the TUI needs no backup because its editor keeps an undo history. That history does not cover a change that another program makes to an open note. Before this amendment, the next autosave overwrote such a change with no message.
+
+The decision for automated edits does not change. A person's save in the TUI or the GUI still takes no backup. It checks the Note version instead, as `design/adr/0091-a-persons-save-checks-the-note-version.md` decides. If the note changed on disk, the save refuses and the person chooses: Reload, Overwrite, or Keep both. Overwrite takes no backup, because the person makes that choice after the app shows the conflict.

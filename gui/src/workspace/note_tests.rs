@@ -10,11 +10,13 @@ use gpui_kit::test::TestWindowExt;
 use gpui_kit::{AppContext, TestAppContext, VisualTestContext};
 use kimun_core::nfs::VaultPath;
 use kimun_notes::logic::message::AppMessage;
+use kimun_notes::logic::session::{ConflictChoice, SaveConflict};
 use kimun_notes::logic::startup::IndexOutcome;
 use tokio::runtime::Runtime;
 
 use super::Closing;
-use super::note::DISCARD_WINDOW;
+use super::modal::ModalKind;
+use super::note::{CONFLICT_CANCEL_ID, DISCARD_WINDOW, choice_id};
 use super::start_tests::{Started, drive, open_started, runtime, send, vault_start};
 use crate::startup::FirstNote;
 use crate::status_row::{GIT_ID, PATH_ID, SAVE_ID};
@@ -216,6 +218,7 @@ fn a_failed_save_is_flashed_with_its_error(cx: &mut TestAppContext) {
             saved_revision: None,
             title: None,
             error: Some("disk full".into()),
+            conflict: None,
         },
         cx,
     );
@@ -736,6 +739,7 @@ fn an_error_flash_stays_beside_a_later_notice(cx: &mut TestAppContext) {
             saved_revision: None,
             title: None,
             error: Some("disk full".into()),
+            conflict: None,
         },
         cx,
     );
@@ -1149,4 +1153,208 @@ fn an_opened_note_reserves_room_for_its_images(cx: &mut TestAppContext) {
         .unwrap();
         pads_under(&started, 1, cx) > 0
     });
+}
+
+// ── a refused save asks (ADR 0091) ───────────────────────────────────────
+
+/// Another program writes `text` to the note `p`, past the app.
+fn outside_write(v: &TestVault, p: &str, text: &str) {
+    std::fs::write(v.workspace.as_path().join(p), text).unwrap();
+}
+
+/// Another program deletes the note `p`.
+fn outside_delete(v: &TestVault, p: &str) {
+    std::fs::remove_file(v.workspace.as_path().join(p)).unwrap();
+}
+
+/// A click on the element `id` in the last frame.
+fn click_on(s: &Started, id: &'static str, cx: &mut TestAppContext) {
+    cx.update_window(s.handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(id, cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+impl Started {
+    /// The open conflict of the active group's note session.
+    fn conflict(&self, cx: &TestAppContext) -> Option<SaveConflict> {
+        cx.read(|cx| {
+            self.workspace
+                .read(cx)
+                .active_state()
+                .notes
+                .as_ref()
+                .and_then(|h| h.session.conflict())
+        })
+    }
+
+    fn conflict_shown(&self, cx: &mut TestAppContext) -> bool {
+        self.shown_modal(cx) == Some(ModalKind::SaveConflict)
+    }
+}
+
+/// A save over an outside change writes nothing and asks: the modal names
+/// the three choices. Cancel closes it and leaves the conflict open; the
+/// tick does not ask again, the Save chord does.
+#[gpui_kit::test]
+fn an_outside_change_opens_the_conflict_modal(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (v, started) = started_on(cx, &rt, &[("a.md", "alpha")], "a.md");
+    started.type_text("X", cx);
+    outside_write(&v, "a.md", "outside");
+    started.press("ctrl-s", cx);
+    drive(&rt, cx, |cx| started.conflict_shown(cx));
+    assert!(started.shows(choice_id(ConflictChoice::Reload), cx));
+    assert!(started.shows(choice_id(ConflictChoice::Overwrite), cx));
+    assert!(started.shows(choice_id(ConflictChoice::KeepBoth), cx));
+    assert!(!started.shows(choice_id(ConflictChoice::Discard), cx));
+    assert_eq!(disk(&rt, &v, "a.md").as_deref(), Some("outside"));
+    assert_eq!(started.text(cx), "Xalpha");
+    assert!(started.dirty(cx));
+    assert_eq!(started.flash(cx), None, "the modal, not a flash");
+
+    click_on(&started, CONFLICT_CANCEL_ID, cx);
+    started.settle_dialog(cx);
+    assert_eq!(started.shown_modal(cx), None);
+    assert_eq!(started.conflict(cx), Some(SaveConflict::Changed));
+
+    started.workspace.update(cx, |w, cx| w.autosave(cx));
+    drive(&rt, cx, |_| true);
+    assert_eq!(started.shown_modal(cx), None, "a tick does not ask again");
+    assert_eq!(disk(&rt, &v, "a.md").as_deref(), Some("outside"));
+
+    started.press("ctrl-s", cx);
+    drive(&rt, cx, |cx| started.conflict_shown(cx));
+}
+
+/// A switch whose flush meets a conflict stays on the open note, its text
+/// kept, and asks.
+#[gpui_kit::test]
+fn a_conflict_keeps_the_open_note_on_a_switch(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (v, started) = started_on(cx, &rt, &[("a.md", "alpha"), ("b.md", "beta")], "a.md");
+    started.type_text("X", cx);
+    outside_write(&v, "a.md", "outside");
+    send(&started, AppMessage::open(path("b.md")), cx);
+    drive(&rt, cx, |cx| {
+        started.conflict_shown(cx) && !started.switching(cx)
+    });
+    assert_eq!(started.note(cx), Some(path("a.md")));
+    assert_eq!(started.text(cx), "Xalpha");
+    assert!(started.dirty(cx));
+    assert_eq!(disk(&rt, &v, "a.md").as_deref(), Some("outside"));
+    assert_eq!(started.flash(cx), None, "the modal, not a flash");
+}
+
+/// Every choice of the modal, in turn on one note: what each leaves on
+/// disk and in the editor.
+#[gpui_kit::test]
+fn each_conflict_choice_leaves_the_expected_text_on_disk(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (v, started) = started_on(cx, &rt, &[("a.md", "alpha")], "a.md");
+    let ask = |typed: &str, cx: &mut TestAppContext| {
+        started.type_text(typed, cx);
+        started.press("ctrl-s", cx);
+        drive(&rt, cx, |cx| started.conflict_shown(cx));
+    };
+
+    // Reload: the disk text, clean.
+    outside_write(&v, "a.md", "one");
+    ask("X", cx);
+    click_on(&started, choice_id(ConflictChoice::Reload), cx);
+    drive(&rt, cx, |cx| started.conflict(cx).is_none());
+    assert_eq!(started.text(cx), "one");
+    assert!(!started.dirty(cx));
+    assert_eq!(disk(&rt, &v, "a.md").as_deref(), Some("one"));
+
+    // Overwrite: the person's text over the outside change.
+    started.type_text("X", cx);
+    outside_write(&v, "a.md", "two");
+    ask("", cx);
+    click_on(&started, choice_id(ConflictChoice::Overwrite), cx);
+    drive(&rt, cx, |cx| started.conflict(cx).is_none());
+    assert_eq!(disk(&rt, &v, "a.md").as_deref(), Some("Xone"));
+    assert!(!started.dirty(cx));
+
+    // Keep both: the person's text in the conflict copy, the disk text in
+    // the editor, and the copy named.
+    started.type_text("Y", cx);
+    let mine = started.text(cx);
+    outside_write(&v, "a.md", "three");
+    ask("", cx);
+    click_on(&started, choice_id(ConflictChoice::KeepBoth), cx);
+    drive(&rt, cx, |cx| started.conflict(cx).is_none());
+    assert_eq!(disk(&rt, &v, "a.md").as_deref(), Some("three"));
+    assert_eq!(disk(&rt, &v, "a-conflict.md"), Some(mine));
+    assert_eq!(started.text(cx), "three");
+    let flash = started.flash(cx).unwrap();
+    assert!(flash.contains("a-conflict.md"), "{flash}");
+
+    // Gone, Save again: the note is written back where it was.
+    started.type_text("Z", cx);
+    let mine = started.text(cx);
+    outside_delete(&v, "a.md");
+    ask("", cx);
+    assert!(started.shows(choice_id(ConflictChoice::SaveAgain), cx));
+    assert!(started.shows(choice_id(ConflictChoice::Discard), cx));
+    assert!(!started.shows(choice_id(ConflictChoice::Overwrite), cx));
+    click_on(&started, choice_id(ConflictChoice::SaveAgain), cx);
+    drive(&rt, cx, |cx| started.conflict(cx).is_none());
+    assert_eq!(disk(&rt, &v, "a.md"), Some(mine));
+
+    // Gone, Discard: nothing written, the group empty.
+    started.type_text("W", cx);
+    outside_delete(&v, "a.md");
+    ask("", cx);
+    click_on(&started, choice_id(ConflictChoice::Discard), cx);
+    drive(&rt, cx, |cx| started.note(cx).is_none());
+    assert_eq!(disk(&rt, &v, "a.md"), None);
+    assert_eq!(started.text(cx), "");
+    assert!(!started.dirty(cx));
+    assert_eq!(started.placeholder(cx).as_deref(), Some("No note open"));
+}
+
+/// A property write that meets unsaved typing is an outside change: a save
+/// runs at once, refuses, and the modal asks (no "reopen the note" flash).
+#[gpui_kit::test]
+fn a_property_write_under_unsaved_typing_opens_the_modal(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (v, started) = started_on(cx, &rt, &[("a.md", "alpha")], "a.md");
+    started.type_text("X", cx);
+    let written = "+++\nstatus = \"done\"\n+++\nalpha";
+    outside_write(&v, "a.md", written);
+    send(&started, AppMessage::NoteReloadFromDisk(path("a.md")), cx);
+    drive(&rt, cx, |cx| started.conflict_shown(cx));
+    assert_eq!(started.conflict(cx), Some(SaveConflict::Changed));
+    assert_eq!(started.text(cx), "Xalpha");
+    assert_eq!(disk(&rt, &v, "a.md").as_deref(), Some(written));
+    assert_eq!(started.flash(cx), None, "the modal, not a flash");
+}
+
+/// A close whose flush meets a conflict keeps the window, asks, and arms
+/// no discard: a second close asks again instead of dropping the text.
+#[gpui_kit::test]
+fn a_close_with_a_conflict_asks_and_arms_no_discard(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (v, started) = started_on(cx, &rt, &[("a.md", "alpha")], "a.md");
+    started.type_text("X", cx);
+    outside_write(&v, "a.md", "outside");
+    assert!(!started.close(cx));
+    drive(&rt, cx, |cx| started.conflict_shown(cx));
+    assert_eq!(started.closing(cx), Closing::Open);
+    assert!(!started.flash_is_error(cx), "the modal, not an error flash");
+    click_on(&started, CONFLICT_CANCEL_ID, cx);
+    started.settle_dialog(cx);
+    assert!(!started.close(cx), "no discard armed: the close asks again");
+    drive(&rt, cx, |cx| started.conflict_shown(cx));
+    assert!(!started.is_closed(cx));
+    assert_eq!(disk(&rt, &v, "a.md").as_deref(), Some("outside"));
+    assert_eq!(started.text(cx), "Xalpha");
 }

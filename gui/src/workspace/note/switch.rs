@@ -82,7 +82,8 @@ impl Workspace {
     }
 
     /// The switch's flush ended: read the wanted note, unless the flush
-    /// failed (stay, edits kept) or the window is closing.
+    /// failed (stay, edits kept; a save conflict asks) or the window is
+    /// closing.
     pub(super) fn switch_flushed(
         &mut self,
         group: GroupId,
@@ -96,13 +97,16 @@ impl Workspace {
             return;
         };
         host.switching = None;
-        if let Some(problem) = outcome.as_ref().and_then(flush_problem) {
+        if let Some(failure) = outcome.as_ref().and_then(flush_problem) {
             host.drop_wanted();
             let note = host.note.clone().unwrap_or_else(VaultPath::root);
-            self.flash_error(
-                format!("Couldn't save {note}: {problem}. It stays open."),
-                cx,
-            );
+            // A save conflict stops the switch and asks (ADR 0091, rule 11).
+            if let Some(problem) = self.problem_unless_conflict(group, failure, cx) {
+                self.flash_error(
+                    format!("Couldn't save {note}: {problem}. It stays open."),
+                    cx,
+                );
+            }
             self.continue_close(cx);
             return;
         }

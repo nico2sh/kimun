@@ -471,18 +471,20 @@ impl Workspace {
         for group in &touched {
             self.block_input_in(*group, false, cx);
         }
-        if let Some((group, problem)) = failure {
+        if let Some((group, failure)) = failure {
             for group in &touched {
                 self.restart_tick_unless_read_only_in(*group);
             }
             let note = self.note_name_in(group);
-            self.flash_error(
-                format!(
-                    "Couldn't save {note}: {problem}. The {} stays open.",
-                    target.noun()
-                ),
-                cx,
-            );
+            if let Some(problem) = self.problem_unless_conflict(group, failure, cx) {
+                self.flash_error(
+                    format!(
+                        "Couldn't save {note}: {problem}. The {} stays open.",
+                        target.noun()
+                    ),
+                    cx,
+                );
+            }
         } else {
             self.remove_closed(target, cx);
         }

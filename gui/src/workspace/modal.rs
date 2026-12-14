@@ -8,7 +8,9 @@
 //! - **One modal at a time.** Opening while one is open is refused; the
 //!   only exception is the modal's own chord, which toggles it closed (the
 //!   TUI's palette toggle; the finder's and the quick note's too, unless
-//!   they are making a note).
+//!   they are making a note). The save-conflict modal is the other
+//!   exception: a refused save must ask, so the open modal gives way to it
+//!   (`note/conflict.rs`).
 //! - **Close before running.** A command chosen in a modal runs with the
 //!   modal already gone, so it sees the window's own focus and layout.
 //! - **Nothing steals the keyboard from it.** [`Workspace::apply_focus`]
@@ -129,6 +131,8 @@ pub(crate) enum ModalKind {
     KeyboardHelp,
     /// The split chooser: which view a split's new slot holds.
     ViewChooser,
+    /// A save refused: the note changed on disk, or went (ADR 0091).
+    SaveConflict,
 }
 
 /// Where [`Workspace::show_modal`] puts a dialog.

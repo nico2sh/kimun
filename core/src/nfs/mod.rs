@@ -390,7 +390,7 @@ fn check_conflicts_in_dir(workspace_root: &Path, dir: &Path) -> Vec<String> {
     conflicts
 }
 
-/// Loads a note from disk, if the file doesn't exist, returns a FSError::NotePathNotFound
+/// Loads a note from disk, if the file doesn't exist, returns a FSError::VaultPathNotFound
 /// Returns the note's text. If you want the details, use NoteDetails::from_content
 pub(crate) async fn load_note(
     workspace_path: &SystemPath,

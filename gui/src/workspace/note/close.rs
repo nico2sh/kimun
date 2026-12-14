@@ -361,7 +361,8 @@ impl Workspace {
     }
 
     /// The close flush ended: close when everything is written; otherwise
-    /// stay open and say why (closing again discards).
+    /// stay open and say why (closing again discards), or, for a save
+    /// conflict, ask.
     pub(super) fn close_flushed(
         &mut self,
         results: Vec<(GroupId, Result<FlushResult, JoinError>)>,
@@ -371,18 +372,22 @@ impl Workspace {
             .into_iter()
             .map(|(group, result)| (group, self.apply_flush(group, result, cx)))
             .collect();
-        if let Some((group, problem)) = outcomes
+        if let Some((group, failure)) = outcomes
             .iter()
             .find_map(|(group, outcome)| flush_problem(outcome).map(|p| (*group, p)))
         {
             let note = self.note_name_in(group);
             self.closing = Closing::Open;
             self.restart_ticks();
-            self.arm_discard(cx);
-            self.flash_error(
-                format!("Couldn't save {note}: {problem}. Close again to discard your edits."),
-                cx,
-            );
+            // A save conflict asks, and arms no discard: the modal's
+            // Discard (a gone note) or Reload is how the edits go.
+            if let Some(problem) = self.problem_unless_conflict(group, failure, cx) {
+                self.arm_discard(cx);
+                self.flash_error(
+                    format!("Couldn't save {note}: {problem}. Close again to discard your edits."),
+                    cx,
+                );
+            }
             return false;
         }
         let dirty: Vec<GroupId> = self

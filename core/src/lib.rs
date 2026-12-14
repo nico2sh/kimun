@@ -67,6 +67,7 @@ pub mod nfs;
 pub mod note;
 pub(crate) mod note_locks;
 pub(crate) mod note_rename;
+mod note_version;
 pub(crate) mod sync;
 /// Host-scoped paths and file operations: the machine kimün runs on, its
 /// directories, and the file operations carrying OS-specific knowledge.
@@ -127,6 +128,7 @@ pub use nfs::wiki_declaration::{
     WIKI_DECLARATION_LABEL,
 };
 pub use nfs::{restore_backup, BackupRef, EntryKind};
+pub use note_version::NoteVersion;
 pub use system::{image_extension, Host, ImageCache, SystemPath, IMAGE_CACHE_CAP};
 pub use vault_actions::{
     note_text_hash, with_source_properties, ActionTarget, VaultAction, SOURCE_DATE_PROPERTY,
@@ -435,11 +437,23 @@ impl NoteVault {
     /// Loads the raw text of the note at `path`.
     ///
     /// When the file doesn't exist you get a [`VaultError::FSError`] wrapping
-    /// `FSError::NotePathNotFound`; you can branch on that to lazily create a
+    /// `FSError::VaultPathNotFound`; you can branch on that to lazily create a
     /// note, or use [`Self::load_or_create_note`] instead.
     pub async fn get_note_text(&self, path: &VaultPath) -> Result<String, VaultError> {
         let text = nfs::load_note(self.workspace_path(), path).await?;
         Ok(text)
+    }
+
+    /// The raw text of `path` and its [`NoteVersion`].
+    ///
+    /// Missing-file behaviour matches [`Self::get_note_text`].
+    pub async fn load_note_versioned(
+        &self,
+        path: &VaultPath,
+    ) -> Result<(String, NoteVersion), VaultError> {
+        let text = self.get_note_text(path).await?;
+        let version = NoteVersion::of_text(&text);
+        Ok((text, version))
     }
 
     /// Loads a note as [`NoteDetails`], carrying its path, raw text, and parsed
@@ -639,6 +653,36 @@ impl NoteVault {
     ) -> Result<(NoteEntryData, NoteContentData), VaultError> {
         let _guard = self.lock_note(path).await;
         self.save_note_unlocked(path, text).await
+    }
+
+    /// Writes `text` to `path` only when the note on disk still has `version`.
+    ///
+    /// Under the per-note lock it reads the note, compares its version with
+    /// `version`, and saves as [`Self::save_note`] does. It gives the version
+    /// of the bytes written. Refuses and writes nothing with
+    /// [`VaultError::NoteChanged`] when the note has another version, or with
+    /// [`VaultError::NoteGone`] when there is no file. The lock covers this
+    /// process only: another program can still write between the check and
+    /// the write.
+    pub async fn save_note_checked<S: AsRef<str>>(
+        &self,
+        path: &VaultPath,
+        text: S,
+        version: NoteVersion,
+    ) -> Result<NoteVersion, VaultError> {
+        let _guard = self.lock_note(path).await;
+        let on_disk = match nfs::load_note(self.workspace_path(), path).await {
+            Ok(text) => text,
+            Err(FSError::VaultPathNotFound { .. }) => {
+                return Err(VaultError::NoteGone { path: path.clone() })
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if NoteVersion::of_text(&on_disk) != version {
+            return Err(VaultError::NoteChanged { path: path.clone() });
+        }
+        let (_, content) = self.save_note_unlocked(path, text).await?;
+        Ok(content.version())
     }
 
     /// Like [`save_note`] but assumes the caller already holds the per-note lock

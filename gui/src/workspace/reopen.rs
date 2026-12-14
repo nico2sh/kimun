@@ -358,7 +358,7 @@ impl Workspace {
                 failure = Some((group, problem));
             }
         }
-        let Some((group, problem)) = failure else {
+        let Some((group, failure)) = failure else {
             // Typing stays blocked until the new vault is in.
             return true;
         };
@@ -376,10 +376,13 @@ impl Workspace {
             .host_in(group)
             .and_then(|h| h.note.clone())
             .map_or_else(|| "the note".to_string(), |n| n.to_string());
-        self.flash_error(
-            format!("Couldn't save {note}: {problem}. The workspace was not changed."),
-            cx,
-        );
+        // A save conflict asks in the modal instead.
+        if let Some(problem) = self.problem_unless_conflict(group, failure, cx) {
+            self.flash_error(
+                format!("Couldn't save {note}: {problem}. The workspace was not changed."),
+                cx,
+            );
+        }
         // An open that waited for the flush goes now.
         self.file_op_ended(cx);
         false

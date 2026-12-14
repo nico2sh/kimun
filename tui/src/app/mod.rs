@@ -228,6 +228,9 @@ impl App {
     }
 }
 
+/// Swap the screen. No question is asked here: the `OpenScreen` and
+/// `WorkspaceSwitched` arms ask the screen's `before_leave` first. A vault
+/// conflict calls this directly, because the vault is already gone then.
 async fn switch_screen(app: &mut App, tx: &AppTx, new_screen: ScreenEvent) {
     app.current_screen.on_exit(tx).await;
 
@@ -491,7 +494,8 @@ fn spawn_update_check(app: &App, tx: AppTx) {
 ///   iteration and reach the new screen. Filtering stale results is the job
 ///   of the addressed event families (`OverlayData`, `Ask`) and per-event
 ///   guards, not of this loop.
-/// - `Quit` runs the current screen's `on_exit` before returning.
+/// - `Quit` asks the current screen's `before_leave`, then runs its
+///   `on_exit` before returning; a screen that says no keeps the loop going.
 ///
 /// Generic over the terminal backend and fed by an **Input source**, so it
 /// runs headless in tests (`tests/app_loop_test.rs`).
@@ -527,8 +531,14 @@ where
         loop {
             match event {
                 AppEvent::Message(AppMessage::Quit) => {
-                    app.current_screen.on_exit(&tx).await;
-                    return Ok(());
+                    // The screen may stop a quit (a save conflict asks
+                    // first). With the input gone nobody can answer, so the
+                    // quit goes ahead: the editor's `on_exit` then keeps both,
+                    // and the typing lands in the conflict copy.
+                    if events.input_closed() || app.current_screen.before_leave(&tx).await {
+                        app.current_screen.on_exit(&tx).await;
+                        return Ok(());
+                    }
                 }
                 AppEvent::Message(AppMessage::Redraw) => {
                     // No-op: top-of-loop draw already happened (or is about to).
@@ -630,7 +640,10 @@ pub(crate) async fn handle_app_message(
     match msg {
         AppMessage::Redraw => {}
         AppMessage::OpenScreen(screen) => {
-            switch_screen(app, tx, screen).await;
+            // The screen may stop the switch (a save conflict asks first).
+            if app.current_screen.before_leave(tx).await {
+                switch_screen(app, tx, screen).await;
+            }
         }
         AppMessage::ParkFlash(msg) => app.parked_flashes.push(msg),
         AppMessage::OpenPath { path, emphasis } => {
@@ -723,6 +736,11 @@ pub(crate) async fn handle_app_message(
             }
         }
         AppMessage::WorkspaceSwitched(name) => {
+            // Asked before anything changes, so a stopped switch leaves the
+            // settings and the vault as they were.
+            if !app.current_screen.before_leave(tx).await {
+                return Ok(());
+            }
             {
                 // Through the registry helper: the file is read again, so a
                 // workspace another kimün added meanwhile is kept. A
@@ -866,6 +884,105 @@ mod tests {
             app.parked_flashes.is_empty(),
             "the editor shows flashes, so the one-shot is delivered and gone"
         );
+    }
+
+    /// An app on an editor over `n.md` with "x" typed and "outside" written
+    /// to the note by another program, so its next save refuses.
+    async fn app_on_a_conflict(
+        scratch: &tempfile::TempDir,
+    ) -> (
+        App,
+        Arc<kimun_core::NoteVault>,
+        crate::logic::message::AppTx,
+        tokio::sync::mpsc::UnboundedReceiver<crate::logic::message::AppMessage>,
+    ) {
+        use crate::logic::message::ScreenEvent;
+        use kimun_core::nfs::VaultPath;
+        use ratatui::crossterm::event::{KeyCode, KeyEvent};
+
+        let mut app = app_with_history(&[], scratch).await;
+        let vault = app.vault.clone().expect("the vault opens");
+        let note = VaultPath::new("n.md");
+        vault.create_note(&note, "hi").await.unwrap();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        super::switch_screen(
+            &mut app,
+            &tx,
+            ScreenEvent::OpenEditor(vault.clone(), note.clone()),
+        )
+        .await;
+        assert_eq!(app.current_screen.get_kind(), ScreenKind::Editor);
+        app.current_screen.handle_input(
+            &crate::components::events::InputEvent::Key(KeyEvent::from(KeyCode::Char('x'))),
+            &tx,
+        );
+        vault.save_note(&note, "outside").await.unwrap();
+        (app, vault, tx, rx)
+    }
+
+    /// The typing is still in the editor: Overwrite writes it.
+    async fn assert_typing_kept(
+        app: &mut App,
+        vault: &kimun_core::NoteVault,
+        tx: &crate::logic::message::AppTx,
+    ) {
+        use crate::logic::message::AppMessage;
+        use crate::logic::session::ConflictChoice;
+        use kimun_core::nfs::VaultPath;
+        let note = VaultPath::new("n.md");
+        assert_eq!(vault.get_note_text(&note).await.unwrap(), "outside");
+        app.current_screen
+            .handle_app_message(AppMessage::ResolveConflict(ConflictChoice::Overwrite), tx)
+            .await;
+        assert_eq!(vault.get_note_text(&note).await.unwrap(), "xhi");
+    }
+
+    #[tokio::test]
+    async fn a_conflict_stops_leaving_for_preferences() {
+        use crate::logic::message::{AppMessage, ScreenEvent};
+        let scratch = tempfile::TempDir::new().unwrap();
+        let (mut app, vault, tx, _rx) = app_on_a_conflict(&scratch).await;
+        super::handle_app_message(
+            AppMessage::OpenScreen(ScreenEvent::OpenPreferences),
+            &mut app,
+            &tx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(app.current_screen.get_kind(), ScreenKind::Editor);
+        assert_typing_kept(&mut app, &vault, &tx).await;
+        // Resolved: leaving goes ahead.
+        super::handle_app_message(
+            AppMessage::OpenScreen(ScreenEvent::OpenPreferences),
+            &mut app,
+            &tx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(app.current_screen.get_kind(), ScreenKind::Preferences);
+    }
+
+    /// The workspace switch asks before it changes anything: a stopped
+    /// switch keeps the vault and sends no screen change.
+    #[tokio::test]
+    async fn a_conflict_stops_a_workspace_switch_before_it_changes_anything() {
+        use crate::logic::message::AppMessage;
+        let scratch = tempfile::TempDir::new().unwrap();
+        let (mut app, vault, tx, mut rx) = app_on_a_conflict(&scratch).await;
+        let before = app.vault.clone().unwrap();
+        while rx.try_recv().is_ok() {}
+        super::handle_app_message(AppMessage::WorkspaceSwitched("ws".into()), &mut app, &tx)
+            .await
+            .unwrap();
+        assert!(
+            Arc::ptr_eq(&before, app.vault.as_ref().unwrap()),
+            "the vault is not reopened"
+        );
+        while let Ok(m) = rx.try_recv() {
+            assert!(!matches!(m, AppMessage::OpenScreen(_)), "got {m:?}");
+        }
+        assert_eq!(app.current_screen.get_kind(), ScreenKind::Editor);
+        assert_typing_kept(&mut app, &vault, &tx).await;
     }
 
     /// An app whose current workspace's history is `history`, newest first,

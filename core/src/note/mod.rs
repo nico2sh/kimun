@@ -54,6 +54,7 @@ pub use content_extractor::text_below_frontmatter;
 pub(crate) use content_extractor::{process_image_links, replace_note_links};
 
 use crate::nfs::VaultPath;
+use crate::note_version::NoteVersion;
 
 /// Scan helpers — live text analysis over editor buffer fragments: link and
 /// wikilink spans, exclusion zones (code/frontmatter/links), label tokens,
@@ -408,6 +409,11 @@ impl NoteContentData {
     /// hash.
     pub fn new(title: String, hash: u64) -> Self {
         Self { title, hash }
+    }
+
+    /// The [`NoteVersion`] of the text this data describes.
+    pub fn version(&self) -> NoteVersion {
+        NoteVersion::from_hash(self.hash)
     }
 }
 

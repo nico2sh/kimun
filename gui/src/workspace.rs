@@ -1387,12 +1387,14 @@ impl Workspace {
                 saved_revision,
                 title,
                 error,
+                conflict,
             } => self.autosave_completed(
                 SaveCompleted {
                     path,
                     saved_revision,
                     title,
                     error,
+                    conflict,
                 },
                 cx,
             ),

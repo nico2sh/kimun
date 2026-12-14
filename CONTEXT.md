@@ -836,6 +836,10 @@ Adding text to the end of a note, leaving existing content intact. The only addi
 Replacing a note's **entire** body with new content. Distinct from append (additive) and replace (partial).
 _Avoid_: write, save (too generic — they don't signal that the old body is discarded)
 
+**Note version**:
+The hash of a note's text, as the caller last read or saved it. A checked save takes the version that the caller holds. If the file on disk has another version, core refuses the save, because someone outside the app changed the note. Core makes the check and the write as one step.
+_Avoid_: modified time (a sync tool changes it without changing the text), revision (the editor's in-memory counter of edits).
+
 **Replace**:
 A targeted edit that swaps matched text for new text, leaving the rest of the note intact. Distinct from overwrite (whole body). One operation with two channels: interactive, through the **find bar**'s replace field, where the user sees every match before committing; and automated, through the CLI or MCP server, where an **automated edit** cannot see what it hit and so requires the match be unambiguous unless every occurrence is explicitly targeted.
 _Avoid_: substitute (vim's word for the ex-command syntax kimün does not have), edit

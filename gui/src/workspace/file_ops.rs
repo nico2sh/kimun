@@ -423,25 +423,25 @@ impl Workspace {
                 failure = Some((group, problem));
             }
         }
-        let Some((group, problem)) = failure else {
+        let Some((group, failure)) = failure else {
             return true;
         };
         let note = self.note_name_in(group);
-        self.file_op_failed(
-            format!("Couldn't save {note}: {problem}. Nothing was {past}."),
-            &touched,
-            window,
-            cx,
-        );
+        // A save conflict asks in the modal, which takes the dialog's place.
+        let error = self
+            .problem_unless_conflict(group, failure, cx)
+            .map(|problem| format!("Couldn't save {note}: {problem}. Nothing was {past}."));
+        self.file_op_failed(error, &touched, window, cx);
         false
     }
 
     /// The operation was refused or failed: nothing changed on disk. The
     /// open notes it `touched` get their tick and their keyboard back, the
-    /// dialog says why (a flash when it is gone).
+    /// dialog says why (a flash when it is gone). No `error`: something
+    /// else says why (the conflict modal).
     fn file_op_failed(
         &mut self,
-        error: String,
+        error: Option<String>,
         touched: &[GroupId],
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -452,8 +452,8 @@ impl Workspace {
         }
         self.file_task = None;
         if modal::dialog_open(window, cx) {
-            self.set_file_status(false, Some(error), cx);
-        } else {
+            self.set_file_status(false, error, cx);
+        } else if let Some(error) = error {
             self.flash_error(error, cx);
         }
         self.file_op_ended(cx);
@@ -480,7 +480,7 @@ impl Workspace {
                 report.op
             }
             Err(error) => {
-                self.file_op_failed(error, &touched, window, cx);
+                self.file_op_failed(Some(error), &touched, window, cx);
                 return Vec::new();
             }
         };

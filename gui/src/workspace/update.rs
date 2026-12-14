@@ -845,7 +845,11 @@ impl Workspace {
         self.block_input_in(group, false, cx);
         self.file_op_ended(cx);
         match problem {
-            Some(problem) => {
+            Some(failure) => {
+                // A save conflict asks too; the install is refused either way.
+                let problem = self
+                    .problem_unless_conflict(group, failure, cx)
+                    .unwrap_or_else(|| "it changed on disk or was removed".to_string());
                 tracing::warn!("update not installed: {problem}");
                 self.refuse_install(&problem, cx);
             }
