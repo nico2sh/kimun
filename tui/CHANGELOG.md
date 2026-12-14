@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.26.3](https://github.com/nico2sh/kimun/compare/kimun-notes-v0.26.2...kimun-notes-v0.26.3) - 2026-12-14
+
+### Fixed
+
+- bug in vim visual mode for checkbox cllick
+- fixed cursor move at the end of a quote
+- proper rendering of tabbed sub-lists
+
+### Other
+
+- Added tests fixed docs
+- Single title check
+- ctrl clicking on checkboxes flip them
+- core and editor agree on what a task is
+- document confusing renders on quotes and nested list
+- nested items in list and quotes
+- expanded list item elements support and core rule for all markdown markers
+
+### Removed
+
+- removed unused test
+
 ## [0.26.2](https://github.com/nico2sh/kimun/compare/kimun-notes-v0.26.1...kimun-notes-v0.26.2) - 2026-12-12
 
 ### Added

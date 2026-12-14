@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.1](https://github.com/nico2sh/kimun/compare/kimun_core-v0.12.0...kimun_core-v0.12.1) - 2026-12-14
+
+### Fixed
+
+- proper rendering of tabbed sub-lists
+
+### Other
+
+- Added tests fixed docs
+- core and editor agree on what a task is
+- nested items in list and quotes
+- expanded list item elements support and core rule for all markdown markers
+
 ## [0.12.0](https://github.com/nico2sh/kimun/compare/kimun_core-v0.11.1...kimun_core-v0.12.0) - 2026-12-12
 
 ### Added
