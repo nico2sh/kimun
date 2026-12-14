@@ -243,6 +243,15 @@ mod tests {
     }
 
     #[test]
+    fn a_tab_indented_item_chunk_starts_on_its_own_line() {
+        let text = "- a\n\t- b\n\t\t- c\n- d\n";
+        let f = facets(text);
+        let (plans, _) = plan_chunks(&f, text, &[1..3], MAX_RANGES);
+        assert_eq!(plans[0].first_line, 1);
+        assert_eq!(plans[0].text, "- b\n\t- c");
+    }
+
+    #[test]
     fn a_table_chunk_counts_its_lead_lines() {
         let text = "| h1 | h2 |\n|----|----|\n| a | b |\n| c | d |\n";
         let f = facets(text);

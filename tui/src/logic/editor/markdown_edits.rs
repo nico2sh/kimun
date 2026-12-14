@@ -11,6 +11,8 @@
 //! vim Visual selection includes, and what an edit owes it afterwards (the
 //! selection mirror, the typing run, the outcome drain). None of that is here.
 
+use kimun_core::note::scan::line_list_marker;
+
 use super::rope_buffer::{CursorMove, RopeBuffer};
 use crate::logic::text_action::TextAction;
 
@@ -105,12 +107,15 @@ pub fn smart_enter(buf: &mut RopeBuffer) -> bool {
             return false;
         }
         // ASCII whitespace, so byte index == char index here.
-        let ws_end = crate::logic::editor::markdown::leading_ws_byte_len(&line);
-        let (ws, after_ws) = line.split_at(ws_end);
-        let action = if let Some(marker_len) =
-            crate::logic::editor::markdown::list_marker_len(after_ws)
-        {
-            if after_ws.len() == marker_len {
+        let ws_end = line
+            .bytes()
+            .take_while(|b| matches!(b, b' ' | b'\t'))
+            .count();
+        let ws = &line[..ws_end];
+        // A bare marker (no gap) is not an item yet: `-` under a paragraph is
+        // a setext underline. It takes the plain-row path below.
+        let action = if let Some(item) = line_list_marker(&line).filter(|m| !m.gap.is_empty()) {
+            if line[item.gap.end..].trim().is_empty() {
                 // An empty item: dedent while indented, then clear the marker
                 // once fully unindented.
                 if ws_end > 0 {
@@ -119,9 +124,10 @@ pub fn smart_enter(buf: &mut RopeBuffer) -> bool {
                     Action::ClearRow { chars: total_chars }
                 }
             } else {
-                let marker = &after_ws[..marker_len];
+                // The next item keeps the indent and the gap as typed.
+                let marker = &line[item.marker.clone()];
                 let next = increment_ordered_marker(marker).unwrap_or_else(|| marker.to_string());
-                Action::InsertPrefix(format!("{ws}{next}"))
+                Action::InsertPrefix(format!("{ws}{next}{}", &line[item.gap.clone()]))
             }
         } else if ws_end > 0 && total_chars == ws_end {
             Action::Dedent
@@ -165,13 +171,12 @@ pub fn jump_to_row(buf: &mut RopeBuffer, row: usize) -> bool {
     buf.jump_to(row, 0)
 }
 
-/// If `marker` is an ordered-list marker like `"3. "`, the next one (`"4. "`).
-/// `None` for unordered markers or unrecognised input.
+/// If `marker` is an ordered-list marker like `"3."` or `"3)"`, the next one
+/// (`"4."`, `"4)"`). `None` for unordered markers or unrecognised input.
 fn increment_ordered_marker(marker: &str) -> Option<String> {
-    let trimmed = marker.trim_end_matches(' ');
-    let dot = trimmed.strip_suffix('.')?;
-    let n: u32 = dot.parse().ok()?;
-    Some(format!("{}. ", n + 1))
+    let delimiter = marker.chars().last().filter(|c| matches!(c, '.' | ')'))?;
+    let n: u32 = marker[..marker.len() - 1].parse().ok()?;
+    Some(format!("{}{delimiter}", n + 1))
 }
 
 #[cfg(test)]
@@ -340,6 +345,58 @@ mod tests {
 
     // ── smart enter ───────────────────────────────────────────────────────
 
+    const LIST_MARKER_CASES: &[(&str, &[(&str, &str)])] = include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../core/tests/fixtures/list_marker_cases.rs"
+    ));
+
+    /// Smart Enter agrees with the core case table (ADR 0085, decision 7).
+    /// Enter at the end of an unquoted item line with content continues the
+    /// list: the same indent, the next marker and the same gap. Smart Enter
+    /// reads unquoted lines only, so a quoted item line is not checked.
+    #[test]
+    fn smart_enter_reads_the_case_table() {
+        let mut mismatches = Vec::new();
+        for (note, items) in LIST_MARKER_CASES {
+            let mut next = 0;
+            for line in note.split('\n').map(|l| l.trim_end_matches('\r')) {
+                let Some((marker, gap)) = items.get(next) else {
+                    break;
+                };
+                let indent_end = line.len() - line.trim_start_matches([' ', '\t']).len();
+                let (indent, rest) = line.split_at(indent_end);
+                let opens = rest
+                    .trim_start_matches('>')
+                    .trim_start_matches([' ', '\t'])
+                    .strip_prefix(marker)
+                    .and_then(|r| r.strip_prefix(gap))
+                    .is_some_and(|r| !gap.is_empty() || r.trim().is_empty());
+                if !opens {
+                    continue;
+                }
+                next += 1;
+                if gap.is_empty() || rest.starts_with('>') {
+                    continue;
+                }
+                let following = increment_ordered_marker(marker).unwrap_or(marker.to_string());
+                let want = format!("{line}\n{indent}{following}{gap}");
+                let mut buf = at_end(line);
+                let handled = smart_enter(&mut buf);
+                if !handled || text(&buf) != want {
+                    mismatches.push(format!("  {line:?}: want {want:?}, got {:?}", text(&buf)));
+                }
+            }
+            if next != items.len() {
+                mismatches.push(format!("  {note:?}: matched {next} of {}", items.len()));
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "smart Enter reads the case table unlike core:\n{}",
+            mismatches.join("\n")
+        );
+    }
+
     #[test]
     fn smart_enter_continues_an_unordered_list() {
         let mut buf = at_end("- foo");
@@ -352,6 +409,56 @@ mod tests {
         let mut buf = at_end("1. foo");
         assert!(smart_enter(&mut buf));
         assert_eq!(text(&buf), "1. foo\n2. ");
+    }
+
+    #[test]
+    fn smart_enter_keeps_the_paren_delimiter() {
+        let mut buf = at_end("1) a");
+        assert!(smart_enter(&mut buf));
+        assert_eq!(text(&buf), "1) a\n2) ");
+    }
+
+    #[test]
+    fn smart_enter_keeps_a_tab_gap() {
+        let mut buf = at_end("-\ta");
+        assert!(smart_enter(&mut buf));
+        assert_eq!(text(&buf), "-\ta\n-\t");
+    }
+
+    #[test]
+    fn smart_enter_keeps_a_wide_gap() {
+        let mut buf = at_end("-   a");
+        assert!(smart_enter(&mut buf));
+        assert_eq!(text(&buf), "-   a\n-   ");
+    }
+
+    #[test]
+    fn smart_enter_on_an_empty_paren_item_clears_the_row() {
+        let mut buf = at_end("1) ");
+        assert!(smart_enter(&mut buf));
+        assert_eq!(text(&buf), "");
+    }
+
+    #[test]
+    fn smart_enter_leaves_a_bare_marker_alone() {
+        for bare in ["-", "1."] {
+            let mut buf = at_end(bare);
+            assert!(!smart_enter(&mut buf), "{bare}");
+            assert_eq!(text(&buf), bare);
+        }
+        let mut buf = at_end("Heading\n-");
+        assert!(!smart_enter(&mut buf));
+        assert_eq!(text(&buf), "Heading\n-");
+    }
+
+    #[test]
+    fn smart_enter_on_an_empty_wide_gap_item_clears_the_row() {
+        let mut buf = at_end("-  ");
+        assert!(smart_enter(&mut buf));
+        assert_eq!(text(&buf), "");
+        let mut buf = at_end("  -  ");
+        assert!(smart_enter(&mut buf));
+        assert_eq!(text(&buf), "-  ");
     }
 
     #[test]

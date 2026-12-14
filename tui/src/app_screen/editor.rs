@@ -843,6 +843,16 @@ impl EditorScreen {
                 {
                     return EventState::Consumed;
                 }
+                // A modifier click on a task box flips it (ADR 0087). A plain
+                // click only places the cursor.
+                if placed.is_some()
+                    && self
+                        .panels
+                        .editor_mut()
+                        .is_some_and(|ed| ed.toggle_task_box_at_cursor())
+                {
+                    return EventState::Consumed;
+                }
                 if self.follow_link_at_cursor(tx) {
                     EventState::Consumed
                 } else if matches!(event, InputEvent::Mouse(_)) {
@@ -5574,6 +5584,39 @@ mod tests {
                 .is_some(),
             "but it did land on the link, so the next press has something to follow"
         );
+    }
+
+    /// A Ctrl or Alt click on a task box flips it (ADR 0087). A plain click
+    /// only places the cursor, so a click to edit the box text stays an edit.
+    #[tokio::test]
+    async fn a_modifier_click_on_a_task_box_flips_it() {
+        use ratatui::crossterm::event::KeyModifiers;
+        let (mut screen, _, _, _dir) = test_screen().await;
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        for modifiers in [KeyModifiers::NONE, KeyModifiers::CONTROL, KeyModifiers::ALT] {
+            screen
+                .panels
+                .editor_mut()
+                .unwrap()
+                .set_text("- [ ] task".to_string());
+            lay_out(&mut screen);
+            let (col, row) = buffer_origin(&screen);
+            let mut press = press_at(col + 3, row);
+            if let InputEvent::Mouse(m) = &mut press {
+                m.modifiers = modifiers;
+            }
+            screen.handle_input(&press, &tx);
+            let want = if modifiers.is_empty() {
+                "- [ ] task"
+            } else {
+                "- [x] task"
+            };
+            assert_eq!(
+                screen.panels.editor().unwrap().get_text(),
+                want,
+                "{modifiers:?}"
+            );
+        }
     }
 }
 

@@ -1,10 +1,14 @@
-use kimun_core::note::scan::FootnoteSpan;
+use kimun_core::note::scan::{FootnoteSpan, line_list_marker};
 use pulldown_cmark::{HeadingLevel, Options, Tag};
 use unicode_segmentation::UnicodeSegmentation;
 
 mod block_opener;
 pub(crate) mod cell_plan;
+#[cfg(test)]
+mod container_prefix_agreement;
 pub(crate) mod detect;
+#[cfg(test)]
+mod list_marker_agreement;
 mod parsed_buffer;
 pub mod reveal;
 pub mod runs;
@@ -13,12 +17,14 @@ pub mod style;
 pub(crate) mod table;
 #[cfg(test)]
 mod tag_placement_parity;
+mod task_box;
 pub(crate) use block_opener::opener_shape;
 pub use parsed_buffer::ParsedBuffer;
 pub(crate) use stamps::StampChange;
 #[cfg(test)]
 pub(crate) use stamps::{FootnoteNumber, StampedLine};
 pub use stamps::{RowFacts, ViewStamps};
+pub(crate) use task_box::task_marker_cols;
 
 /// Parser options of the editor parse: strikethrough and GFM tables.
 pub(crate) const PARSER_OPTIONS: Options =
@@ -351,6 +357,20 @@ impl ParsedLine {
             .map(|idx| self.first_content_char(idx))
     }
 
+    /// Char offset where the markers of the innermost quote on this line
+    /// end: the first content char of the deepest Blockquote element. It
+    /// reaches past [`Self::blockquote_sigil_end`] when a quote nests in
+    /// another quote or in a list item, such as `> >` or `> - > a`. `None`
+    /// if this line is not part of a blockquote.
+    pub fn blockquote_marks_end(&self) -> Option<usize> {
+        self.elements
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.kind == ElementKind::Blockquote)
+            .map(|(idx, _)| self.first_content_char(idx))
+            .max()
+    }
+
     /// The table facts of this row, or `None` when it is no table row.
     pub(crate) fn table_row(&self) -> Option<&table::TableRow> {
         self.table_row.as_deref()
@@ -392,28 +412,14 @@ impl ParsedLine {
 }
 
 /// Detects whether a line is an indented list item (leading spaces or tab,
-/// followed by `-`/`*`/`+`/digit-dot + space). Used by `ParsedLine::parse`
+/// followed by a marker of the core rule, `line_list_marker`, ADR 0085: `-`,
+/// `*`, `+` or 1 to 9 digits and `.` or `)`, then a space, a tab or the line
+/// end). Used by `ParsedLine::parse`
 /// to decide whether to feed pulldown-cmark a synthetic parent-list context
 /// for single-line degenerate inputs.
 fn needs_synthetic_list_parent(line: &str) -> bool {
-    let trimmed = line.trim_start_matches([' ', '\t']);
-    if trimmed.len() == line.len() {
-        return false; // no leading whitespace → nothing to compensate for
-    }
-    list_marker_len(trimmed).is_some()
-}
-
-/// If the string begins with an unordered list marker (`- `, `* `, `+ `) or an
-/// ordered list marker (digits followed by `. `), returns the marker's length
-/// in bytes (including the trailing space). Otherwise `None`.
-///
-/// Digits are ASCII only, so byte length == char length here.
-/// Byte length of the leading run of ASCII space/tab characters in `line`.
-/// Equal to the char count for that run (whitespace is ASCII).
-pub(crate) fn leading_ws_byte_len(line: &str) -> usize {
-    line.bytes()
-        .take_while(|b| *b == b' ' || *b == b'\t')
-        .count()
+    // A marker with no indent opens its own list; nothing to compensate for.
+    line_list_marker(line).is_some_and(|marker| !marker.indent.is_empty())
 }
 
 /// Maps a pulldown-cmark start `Tag` to its corresponding `ElementKind`, for
@@ -434,22 +440,6 @@ pub(crate) fn tag_to_kind(tag: &Tag) -> Option<ElementKind> {
         },
         _ => return None,
     })
-}
-
-pub(crate) fn list_marker_len(s: &str) -> Option<usize> {
-    if s.starts_with("- ") || s.starts_with("* ") || s.starts_with("+ ") {
-        return Some(2);
-    }
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        i += 1;
-    }
-    if i > 0 && i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1] == b' ' {
-        Some(i + 2)
-    } else {
-        None
-    }
 }
 
 /// Per-char emphasis-modifier bits, OR-ed across nested elements. Public so a
@@ -685,6 +675,36 @@ mod tests {
                 .iter()
                 .any(|e| e.kind == ElementKind::Link),
             "nested list item should contain a Link element"
+        );
+    }
+
+    #[test]
+    fn buffer_parse_tab_indented_items_keep_their_sigil() {
+        // Pulldown-cmark starts a tab-indented item at the '\n' before
+        // it, which lands on the previous row. Each item row must still
+        // get its own sigil end.
+        let lines = vec![
+            "- parent".to_string(),
+            "\t- first".to_string(),
+            "\t- second".to_string(),
+            "- next".to_string(),
+            "\t- only".to_string(),
+            "\t\t- deep".to_string(),
+            "\t- after".to_string(),
+        ];
+        let parsed = ParsedBuffer::parse_lines(&lines).lines;
+        let ends: Vec<Option<usize>> = parsed.iter().map(ParsedLine::list_sigil_end).collect();
+        assert_eq!(
+            ends,
+            [
+                Some(2),
+                Some(3),
+                Some(3),
+                Some(2),
+                Some(3),
+                Some(4),
+                Some(3)
+            ]
         );
     }
 

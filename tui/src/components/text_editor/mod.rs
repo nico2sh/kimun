@@ -665,6 +665,20 @@ impl TextEditorComponent {
         }
     }
 
+    /// Flip the task box under the cursor (ADR 0087). A Ctrl or Alt click
+    /// asks this after it places the cursor. The Nvim backend has no box
+    /// rule and reports `false`.
+    pub fn toggle_task_box_at_cursor(&mut self) -> bool {
+        let BackendState::Textarea(ed) = &mut self.backend else {
+            return false;
+        };
+        let flipped = ed.toggle_task_box_at_cursor();
+        if flipped {
+            self.sync_autocomplete();
+        }
+        flipped
+    }
+
     /// Copy selected text to the OS clipboard, flashing the outcome.
     ///
     /// Routed through the lent clipboard's `yank` so a clipboard

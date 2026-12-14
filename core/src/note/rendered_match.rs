@@ -17,6 +17,7 @@ use pulldown_cmark::{Event, Tag, TagEnd};
 
 use super::content_extractor::wikilink_parts;
 use super::diacritics::remove_diacritics;
+use super::list_marker::item_list_marker;
 use super::walk::{body_start, events, source_text, walk, WalkLinkKind};
 
 /// Why [`rendered_span`] found no single place.
@@ -83,38 +84,25 @@ fn starts_inline(event: &Event) -> bool {
 /// The prefix the index writes before an item's text at nesting `level`,
 /// as pieces tied to the raw bytes: 4 spaces a level for the raw indent,
 /// `*` for the raw marker (`-`, `*`, `+`, `1.`, `1)`), one space for the
-/// spaces after it. `item` is the body range of the item. It starts at its
-/// marker, or, for a tab-indented nested item, at the line break or the tab
-/// before it, which are skipped.
+/// gap after it. `item` is the body range of the item, read by
+/// `item_list_marker`.
 fn item_prefix(
     body: &str,
     item: Range<usize>,
     level: usize,
     pieces: &mut Vec<(Range<usize>, String)>,
 ) {
-    let from = &body[item.start..];
-    let skipped = from.len() - from.trim_start_matches([' ', '\t', '\r', '\n']).len();
-    let item = item.start + skipped..item.end;
-    let rest = &body[item.start..];
-    let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
-    let marker = match rest[digits..].chars().next() {
-        Some('-' | '*' | '+') if digits == 0 => 1,
-        Some('.' | ')') if digits > 0 => digits + 1,
-        _ => return,
+    let Some(marker) = item_list_marker(body, item) else {
+        return;
     };
-    let marker_end = item.start + marker;
-    let after = &body[marker_end..];
-    let spaces = after.len() - after.trim_start_matches([' ', '\t']).len();
-    if spaces == 0 {
+    if marker.gap.is_empty() {
         return;
     }
-    let line_start = body[..item.start].rfind('\n').map_or(0, |at| at + 1);
-    let indent = &body[line_start..item.start];
-    if level > 0 && !indent.is_empty() && indent.bytes().all(|b| b == b' ' || b == b'\t') {
-        pieces.push((line_start..item.start, " ".repeat(level * 4)));
+    if level > 0 && !marker.indent.is_empty() {
+        pieces.push((marker.indent, " ".repeat(level * 4)));
     }
-    pieces.push((item.start..marker_end, "*".to_string()));
-    pieces.push((marker_end..marker_end + spaces, " ".to_string()));
+    pieces.push((marker.marker, "*".to_string()));
+    pieces.push((marker.gap, " ".to_string()));
 }
 
 /// One line of the rendered body: its text, and for each piece of it the
@@ -501,17 +489,87 @@ mod tests {
             "- parent\n\t- child [[c]]\n\t\t- deeper\n",
         ];
         for note in notes {
+            check_indexed_lines(note);
+        }
+    }
+
+    /// Cases of the table that the indexed text does not write as one line
+    /// for each item line, with the reason.
+    const NO_ITEM_LINE: &[(&str, &str)] = &[
+        // Code-fence item: the content is an indented code block.
+        ("-     code\n", "indexed as a code fence"),
+        // Empty item: the index writes no line for it.
+        ("-\n- b\n", "an empty item has no indexed line"),
+    ];
+
+    #[test]
+    fn the_rendered_match_follows_the_indexer_on_the_case_table() {
+        const CASES: &[(&str, &[(&str, &str)])] = include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/list_marker_cases.rs"
+        ));
+        for (note, items) in CASES {
+            if NO_ITEM_LINE.iter().any(|(skipped, _)| skipped == note) {
+                continue;
+            }
             let chunks = get_content_chunks(note);
             let shown = &chunks.first().expect("indexed text").text;
-            let raw: Vec<&str> = note.lines().collect();
             let shown: Vec<&str> = shown.lines().collect();
-            assert_eq!(shown.len(), raw.len(), "{note:?} gives {shown:?}");
-            for (shown, raw) in shown.iter().zip(&raw) {
-                for old in [*shown, shown.trim()] {
+            // The frontmatter is not in the indexed text: align from the end.
+            let raw_count = note.lines().count();
+            assert!(shown.len() <= raw_count, "{note:?} gives {shown:?}");
+            let skipped = raw_count - shown.len();
+
+            let mut items = items.iter().peekable();
+            let mut line_start = 0;
+            for (row, line) in note.lines().enumerate() {
+                let start = line_start;
+                line_start += note[start..].find('\n').map_or(line.len(), |n| n + 1);
+                let Some(&&(marker, _)) = items.peek() else {
+                    break;
+                };
+                // The marker, after the indent and any quote prefix.
+                let before = line.len() - line.trim_start().len();
+                let after_quote = line[before..].trim_start_matches('>').trim_start();
+                let marker_at = line.len() - after_quote.len();
+                let rest = after_quote.strip_prefix(marker);
+                if !rest.is_some_and(|r| r.is_empty() || r.starts_with([' ', '\t'])) {
+                    continue;
+                }
+                items.next();
+                let shown = shown[row - skipped];
+                // The index writes the raw indent as the nested level, and
+                // the marker as `*`.
+                let indent_start = if marker_at == before {
+                    start
+                } else {
+                    start + marker_at
+                };
+                for (old, want_start) in [(shown, indent_start), (shown.trim(), start + marker_at)]
+                {
                     let span = rendered_span(note, old)
                         .unwrap_or_else(|e| panic!("{old:?} not found in {note:?}: {e:?}"));
-                    assert_eq!(note[span].trim(), raw.trim(), "{old:?} in {note:?}");
+                    assert_eq!(span.start, want_start, "start of {old:?} in {note:?}");
+                    assert_eq!(span.end, start + line.len(), "end of {old:?} in {note:?}");
                 }
+            }
+            assert!(items.next().is_none(), "{note:?}: an item has no line");
+        }
+    }
+
+    /// Each indexed line of `note`, as it stands and trimmed, maps to its
+    /// whole raw line. The indexed text has one line for each raw line.
+    fn check_indexed_lines(note: &str) {
+        let chunks = get_content_chunks(note);
+        let shown = &chunks.first().expect("indexed text").text;
+        let raw: Vec<&str> = note.lines().collect();
+        let shown: Vec<&str> = shown.lines().collect();
+        assert_eq!(shown.len(), raw.len(), "{note:?} gives {shown:?}");
+        for (shown, raw) in shown.iter().zip(&raw) {
+            for old in [*shown, shown.trim()] {
+                let span = rendered_span(note, old)
+                    .unwrap_or_else(|e| panic!("{old:?} not found in {note:?}: {e:?}"));
+                assert_eq!(note[span].trim(), raw.trim(), "{old:?} in {note:?}");
             }
         }
     }

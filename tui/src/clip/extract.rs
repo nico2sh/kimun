@@ -160,18 +160,25 @@ fn title_value(line: &str) -> Option<String> {
 /// How many lines at the start of a text are searched for a heading.
 const MAX_HEADING_SEARCH_LINES: usize = 200;
 
-/// The text of the first `# ` heading, outside code fences.
+/// The text of the first level-1 heading, as core reads it.
+///
+/// Only the first `MAX_HEADING_SEARCH_LINES` lines are searched. Core skips
+/// front matter, code and HTML blocks. It returns the heading as plain text.
+/// The result goes through `clean_title`.
 fn first_heading(text: &str) -> Option<String> {
-    let mut in_fence = false;
-    for line in text.lines().take(MAX_HEADING_SEARCH_LINES) {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            in_fence = !in_fence;
-        } else if !in_fence && let Some(heading) = line.strip_prefix("# ") {
-            return clean_title(heading);
-        }
-    }
-    None
+    let end = text
+        .split_inclusive('\n')
+        .take(MAX_HEADING_SEARCH_LINES)
+        .map(str::len)
+        .sum();
+    // `split_front_matter` already removed real front matter. A dashed block
+    // that is left is body text in the saved note. A leading blank line stops
+    // core from reading that block as front matter.
+    let slice = text[..end].trim_start_matches('\u{feff}');
+    kimun_core::note::note_headings(&format!("\n{slice}"))
+        .into_iter()
+        .find(|h| h.level == 1)
+        .and_then(|h| clean_title(&h.text))
 }
 
 /// The last part of the address path, decoded, when it looks like a file name:
@@ -319,6 +326,60 @@ mod tests {
         assert_eq!(a.title.as_deref(), Some("Real Title"));
         let a = md("# Hi\n\ntext", URL);
         assert_eq!(a.title.as_deref(), Some("Hi"));
+    }
+
+    #[test]
+    fn markdown_title_follows_the_core_heading_rule() {
+        let cases = [
+            ("- # in list\n\n# Real", "in list"),
+            ("    # indented\n\n# Real", "Real"),
+            ("# Title #", "Title"),
+            ("# **Bold** words", "Bold words"),
+            ("Setext\n=====\n\ntext", "Setext"),
+            ("Sub\n-----\n\n# Real", "Real"),
+            ("> # Quoted\n# Real\n", "Quoted"),
+            ("<div>\n# in html\n</div>\n\n# Real\n", "Real"),
+        ];
+        for (body, want) in cases {
+            let a = md(body, URL);
+            assert_eq!(a.title.as_deref(), Some(want), "body: {body:?}");
+        }
+    }
+
+    #[test]
+    fn a_dashed_block_without_keys_is_body_text_and_its_heading_counts() {
+        // `split_front_matter` keeps this block (it has no `key:` line), so
+        // the saved note holds it as body text. Its heading is the title.
+        let body = "---\n# Inside\n---\n\n# Real\n";
+        let a = md(body, URL);
+        assert_eq!(a.title.as_deref(), Some("Inside"));
+        assert_eq!(a.markdown, body);
+    }
+
+    #[test]
+    fn a_leading_rule_pair_does_not_hide_the_heading_between_them() {
+        let a = md("---\n\n# Real Title\n\nIntro\n\n---\n\nMore\n", URL);
+        assert_eq!(a.title.as_deref(), Some("Real Title"));
+    }
+
+    #[test]
+    fn the_title_heading_is_searched_in_the_first_200_lines_only() {
+        let filler = "plain text\n".repeat(199);
+        let on_200 = format!("{filler}# Late\n");
+        let on_201 = format!("{filler}more\n# Late\n");
+        let a = md(&on_200, "https://example.com/post/notes.md");
+        assert_eq!(a.title.as_deref(), Some("Late"));
+        let a = md(&on_201, "https://example.com/post/notes.md");
+        assert_eq!(a.title.as_deref(), Some("notes.md"));
+        // CRLF line ends: the slice still ends on a line boundary.
+        let filler = "plain text\r\n".repeat(199);
+        let a = md(&format!("{filler}# Late\r\n"), URL);
+        assert_eq!(a.title.as_deref(), Some("Late"));
+        let a = md(
+            &format!("{filler}more\r\n# Late\r\n"),
+            "https://example.com/post/notes.md",
+        );
+        assert_eq!(a.title.as_deref(), Some("notes.md"));
     }
 
     #[test]

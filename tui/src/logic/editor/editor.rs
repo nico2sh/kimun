@@ -637,16 +637,61 @@ impl Editor {
     /// area: its buffer row and the text of that row. `None` when the cell
     /// draws no checkbox, or the row is in a code block. Reads the last layout
     /// and moves nothing. A host that shows the text read-only uses it to
-    /// toggle the task ([`kimun_core::note::toggle_task`]).
+    /// toggle the task ([`kimun_core::note::toggle_task`]). A host that edits
+    /// the text flips it with [`Self::toggle_task_box`].
     pub fn task_marker_at_screen(&self, row: u16, col: u16) -> Option<(usize, String)> {
         let display = &self.session.display;
         let (lrow, lcol) = display.text_at_screen(row as usize, col as usize)?;
-        if display.is_in_code_block(lrow) {
-            return None;
-        }
+        let span = display.task_box(lrow)?;
         let line = self.buf.ta.row(lrow)?.into_owned();
-        let span = task_marker_cols(&line)?;
         span.contains(&lcol).then_some((lrow, line))
+    }
+
+    /// Flip the task box on buffer `row` (ADR 0087) between `[ ]` and `[x]`
+    /// as one **undo group**. The caret stays where it was. A selection is
+    /// dropped, and vim leaves Visual. Reads the box from the last layout,
+    /// so a row in code or front matter does not flip. Reports whether the
+    /// text changed.
+    pub fn toggle_task_box(&mut self, row: usize) -> bool {
+        let Some(span) = self.session.display.task_box(row) else {
+            return false;
+        };
+        let Some(line) = self.buf.ta.row(row) else {
+            return false;
+        };
+        let flipped = match line.chars().nth(span.start + 1) {
+            Some(' ') => "x",
+            Some('x' | 'X') => " ",
+            _ => return false,
+        };
+        self.interrupt_typing();
+        // Before the edit, so `gv` marks keep the selection that ends here.
+        self.buf.conclude_visual();
+        let caret = self.buf.ta.cursor();
+        self.buf.ta.edit(|ta| {
+            ta.cancel_selection();
+            ta.move_cursor(CursorMove::Jump(row, span.start + 1));
+            ta.delete_str(1);
+            ta.insert_str(flipped);
+            ta.move_cursor(CursorMove::Jump(caret.0, caret.1));
+        });
+        // The selection is gone, so a modal engine returns to Normal, as on
+        // a plain click.
+        self.buf.sync_mouse_selection(false);
+        self.after_edit()
+    }
+
+    /// Flip the task box under the caret ([`Self::toggle_task_box`]). A
+    /// Ctrl or Alt click places the caret first, then asks this. Reports
+    /// whether the text changed.
+    pub fn toggle_task_box_at_cursor(&mut self) -> bool {
+        let (row, col) = self.buf.ta.cursor();
+        let on_box = self
+            .session
+            .display
+            .task_box(row)
+            .is_some_and(|span| span.contains(&col));
+        on_box && self.toggle_task_box(row)
     }
 
     // ---- Lifecycle ---------------------------------------------------------
@@ -1991,65 +2036,8 @@ impl Editor {
     }
 }
 
-/// The char columns of the `[ ]`, `[x]` or `[X]` of a task line: after any
-/// quote markers and indent, a bullet or a number, and a space. `None` for a
-/// line that is not a task line.
-fn task_marker_cols(line: &str) -> Option<std::ops::Range<usize>> {
-    let chars: Vec<char> = line.chars().collect();
-    let mut at = 0;
-    // Indent and quote markers.
-    while chars
-        .get(at)
-        .is_some_and(|c| c.is_whitespace() || *c == '>')
-    {
-        at += 1;
-    }
-    // A bullet, or a number with its `.` or `)`.
-    match chars.get(at)? {
-        '-' | '*' | '+' => at += 1,
-        c if c.is_ascii_digit() => {
-            while chars.get(at).is_some_and(|c| c.is_ascii_digit()) {
-                at += 1;
-            }
-            if !matches!(chars.get(at), Some('.') | Some(')')) {
-                return None;
-            }
-            at += 1;
-        }
-        _ => return None,
-    }
-    // At least one space before the box.
-    let spaces = chars[at..].iter().take_while(|c| **c == ' ').count();
-    if spaces == 0 {
-        return None;
-    }
-    at += spaces;
-    let boxed = chars.get(at..at + 3)?;
-    let closed = matches!(boxed, ['[', ' ' | 'x' | 'X', ']']);
-    let ends = chars.get(at + 3).is_none_or(|c| c.is_whitespace());
-    (closed && ends).then_some(at..at + 3)
-}
-
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn task_marker_cols_finds_the_box_of_a_task_line() {
-        assert_eq!(task_marker_cols("- [ ] one"), Some(2..5));
-        assert_eq!(task_marker_cols("  * [x] two"), Some(4..7));
-        assert_eq!(task_marker_cols("12. [X] three"), Some(4..7));
-        assert_eq!(task_marker_cols("> - [ ] quoted"), Some(4..7));
-        assert_eq!(task_marker_cols("- [ ]"), Some(2..5));
-    }
-
-    #[test]
-    fn task_marker_cols_ignores_other_lines() {
-        assert_eq!(task_marker_cols("- one [ ] two"), None);
-        assert_eq!(task_marker_cols("- [] one"), None);
-        assert_eq!(task_marker_cols("- [ ]one"), None);
-        assert_eq!(task_marker_cols("[ ] one"), None);
-        assert_eq!(task_marker_cols("plain"), None);
-    }
-
     use super::*;
     use crate::logic::clipboard::FakeClipboard;
     use crate::logic::editor::rope_buffer::CursorMove;
@@ -2116,6 +2104,38 @@ mod tests {
         // The pattern stays on the buffer for vim `n`.
         ed.search_repeat(false);
         assert_eq!(ed.selection(), Some(((0, 6), (0, 9))));
+    }
+
+    #[test]
+    fn toggling_a_task_box_flips_it_as_one_undo_step() {
+        for vim in [false, true] {
+            let mut ed = Editor::new(vim);
+            ed.set_text("intro\n* [ ] one\n- [x] two\n".into());
+            ed.prepare_frame(40, 10);
+            let caret = ed.cursor();
+            let rev = ed.revision();
+            assert!(ed.toggle_task_box(1));
+            assert_eq!(ed.get_text(), "intro\n* [x] one\n- [x] two\n");
+            assert!(ed.revision() > rev, "the edit was settled");
+            assert!(ed.is_dirty());
+            assert_eq!(ed.cursor(), caret, "the caret stays");
+            ed.prepare_frame(40, 10);
+            assert!(ed.toggle_task_box(2));
+            assert_eq!(ed.get_text(), "intro\n* [x] one\n- [ ] two\n");
+            assert!(ed.undo());
+            assert_eq!(ed.get_text(), "intro\n* [x] one\n- [x] two\n");
+            ed.prepare_frame(40, 10);
+            assert!(!ed.toggle_task_box(0), "a row with no box");
+        }
+    }
+
+    #[test]
+    fn a_box_in_code_does_not_toggle() {
+        let mut ed = Editor::new(false);
+        ed.set_text("```\n- [ ] fenced\n```\n".into());
+        ed.prepare_frame(40, 10);
+        assert!(!ed.toggle_task_box(1));
+        assert_eq!(ed.get_text(), "```\n- [ ] fenced\n```\n");
     }
 
     #[test]
@@ -3838,6 +3858,23 @@ mod tests {
         editor.open_note(note("gamma"), "ne".to_string());
         press(&mut editor, "u");
         assert_eq!(editor.get_text(), "one");
+    }
+
+    /// A flip during a Visual selection ends Visual, as a plain click does:
+    /// the selection is gone, so the engine must not keep a mode without one.
+    #[test]
+    fn a_task_box_flip_in_visual_returns_to_normal() {
+        let mut editor = make_vim_editor();
+        editor.set_text("- [ ] task\nnext\n".to_string());
+        editor.prepare_frame(40, 10);
+        press(&mut editor, "jve");
+        assert_eq!(vim_mode(&editor), EditorMode::Visual);
+        assert!(editor.toggle_task_box(0));
+        assert_eq!(editor.get_text(), "- [x] task\nnext\n");
+        assert_eq!(vim_mode(&editor), EditorMode::Normal);
+        assert_eq!(editor.buffer().selection_range(), None);
+        press(&mut editor, "u");
+        assert_eq!(editor.get_text(), "- [ ] task\nnext\n", "one undo");
     }
 
     /// Emphasis over a charwise selection keeps the inner text selected in

@@ -14,6 +14,8 @@
 //! costs one harmless full rebuild, and the post-slice verify is the
 //! correctness backstop if the heuristic ever diverges from pulldown.
 
+use kimun_core::note::scan::line_list_marker;
+
 /// Maximum leading-space indent before a block marker. CommonMark §4: a
 /// construct marker indented 4+ spaces is instead indented code.
 const MAX_BLOCK_INDENT: usize = 3;
@@ -21,10 +23,6 @@ const MAX_BLOCK_INDENT: usize = 3;
 /// Minimum run length of `` ` `` or `~` that opens a fenced code block
 /// (CommonMark §4.5).
 const FENCE_MIN_RUN: usize = 3;
-
-/// Maximum digits in an ordered-list marker (CommonMark §5.2: `123456789.`
-/// is a list, a 10-digit number is not).
-const MAX_ORDERED_LIST_DIGITS: usize = 9;
 
 /// The context-free block-opener shapes a single line exhibits. Each field
 /// is independent: a line can satisfy more than one (they are not mutually
@@ -121,41 +119,14 @@ fn is_blockquote_marker(line: &str) -> bool {
 /// `"*     "`) is a paragraph, not a list, so a flip from that to
 /// `"- x"` promotes the row to a list and must be detected.
 fn is_list_marker(line: &str) -> bool {
-    let (indent, trimmed) = split_indent(line);
+    let (indent, _) = split_indent(line);
     if indent > MAX_BLOCK_INDENT {
         return false;
     }
-    let mut chars = trimmed.chars();
-    let Some(first) = chars.next() else {
+    let Some(marker) = line_list_marker(line) else {
         return false;
     };
-    if matches!(first, '-' | '*' | '+') {
-        if !matches!(chars.next(), Some(' ' | '\t')) {
-            return false;
-        }
-        return chars.any(|c| !c.is_whitespace());
-    }
-    if first.is_ascii_digit() {
-        let mut digits = 1usize;
-        let mut next = chars.next();
-        while let Some(c) = next
-            && c.is_ascii_digit()
-        {
-            digits += 1;
-            if digits > MAX_ORDERED_LIST_DIGITS {
-                return false;
-            }
-            next = chars.next();
-        }
-        if !matches!(next, Some('.' | ')')) {
-            return false;
-        }
-        if !matches!(chars.next(), Some(' ' | '\t')) {
-            return false;
-        }
-        return chars.any(|c| !c.is_whitespace());
-    }
-    false
+    !line[marker.gap.end..].trim().is_empty()
 }
 
 #[cfg(test)]
@@ -182,6 +153,18 @@ mod tests {
         assert!(!opener_shape("\t   ").indented_code);
         assert!(opener_shape("    x").indented_code);
         assert!(opener_shape("\tx").indented_code);
+    }
+
+    #[test]
+    fn list_marker_reads_the_core_rule() {
+        assert!(opener_shape("1) a").list_marker);
+        assert!(opener_shape("-\ta").list_marker);
+        assert!(opener_shape("-   a").list_marker);
+        assert!(opener_shape("-     code").list_marker);
+        assert!(!opener_shape("-").list_marker);
+        assert!(!opener_shape("-  ").list_marker);
+        assert!(!opener_shape("1) ").list_marker);
+        assert!(!opener_shape("-a").list_marker);
     }
 
     #[test]
@@ -254,5 +237,52 @@ mod tests {
         assert_ne!(opener_shape("text"), opener_shape("```")); // fence gained
         // Pure content edit inside a list item: shape unchanged.
         assert_eq!(opener_shape("- a"), opener_shape("- ab"));
+    }
+
+    const LIST_MARKER_CASES: &[(&str, &[(&str, &str)])] = include!(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../core/tests/fixtures/list_marker_cases.rs"
+    ));
+
+    /// `is_list_marker` agrees with the core case table (ADR 0085, decision
+    /// 7). An item line is a list marker line when it has content, sits
+    /// outside a quote and has at most `MAX_BLOCK_INDENT` leading spaces.
+    /// Every other line of a case is not one.
+    #[test]
+    fn is_list_marker_reads_the_case_table() {
+        let mut mismatches = Vec::new();
+        for (text, items) in LIST_MARKER_CASES {
+            let mut next = 0;
+            for line in text.split('\n') {
+                // The item this line opens, if it starts with the next
+                // marker and gap after its indent or quote prefix.
+                let opened = items.get(next).filter(|(marker, gap)| {
+                    line.trim_start_matches([' ', '\t', '>'])
+                        .strip_prefix(marker)
+                        .and_then(|rest| rest.strip_prefix(gap))
+                        .is_some_and(|rest| !gap.is_empty() || rest.trim().is_empty())
+                });
+                let want = match opened {
+                    Some((_, gap)) => {
+                        next += 1;
+                        let quoted = line.trim_start().starts_with('>');
+                        let (spaces, _) = split_indent(line);
+                        !gap.is_empty() && !quoted && spaces <= MAX_BLOCK_INDENT
+                    }
+                    None => false,
+                };
+                if is_list_marker(line) != want {
+                    mismatches.push(format!("  {text:?} line {line:?}: want {want}"));
+                }
+            }
+            if next != items.len() {
+                mismatches.push(format!("  {text:?}: matched {next} of {}", items.len()));
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "is_list_marker reads the case table unlike core:\n{}",
+            mismatches.join("\n")
+        );
     }
 }

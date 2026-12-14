@@ -1,5 +1,6 @@
 pub(crate) mod blocks;
 pub(crate) mod collection;
+mod container_prefix;
 pub(crate) mod content_extractor;
 pub(crate) mod facet_counts;
 pub(crate) mod facet_view;
@@ -7,6 +8,7 @@ pub(crate) mod facets;
 mod footnotes;
 pub(crate) mod image_embed;
 pub(crate) mod link_target;
+mod list_marker;
 pub(crate) mod properties;
 mod property_links;
 mod rendered_match;
@@ -61,6 +63,7 @@ use crate::nfs::VaultPath;
 pub(crate) mod diacritics;
 
 pub mod scan {
+    pub use super::container_prefix::{container_prefix, Container, ContainerPrefix};
     pub use super::content_extractor::{
         frontmatter_lines, heading_display_text, heading_section_range,
         is_inside_code_link_or_frontmatter, is_inside_exclusion_zone, is_remote_url,
@@ -73,6 +76,7 @@ pub mod scan {
         footnote_definition_span, footnote_label_key, footnote_marker_spans, FootnoteDefinition,
         FootnoteIndex, FootnoteMarker, FootnoteSpan, Footnotes,
     };
+    pub use super::list_marker::{item_list_marker, line_list_marker, ListMarker, MarkerKind};
     pub use super::tag_placement::{PlacedTags, TagPlacement};
 
     /// A label token detected in note text, with byte-offset range and the

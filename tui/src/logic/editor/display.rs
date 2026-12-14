@@ -341,22 +341,15 @@ impl EditorDisplay {
             let Some(line) = self.text_snapshot.line(row) else {
                 continue;
             };
-            // Task checkboxes: optional indent, then `- [ ] ` / `- [x] `.
-            let indent = line.len() - line.trim_start().len();
-            let after = &line[indent..];
-            let done = after.starts_with("- [x] ") || after.starts_with("- [X] ");
-            if done || after.starts_with("- [ ] ") {
-                let box_start = line[..indent].chars().count() + 2;
-                self.overlays.push(Overlay::new(
-                    row,
-                    box_start,
-                    box_start + 3,
-                    OverlayKind::TaskBox,
-                ));
+            // The task box, and the done strike after an `[x]` box.
+            if let Some(b) = self.task_box(row) {
+                let done = matches!(line.chars().nth(b.start + 1), Some('x' | 'X'));
+                self.overlays
+                    .push(Overlay::new(row, b.start, b.end, OverlayKind::TaskBox));
                 if done {
                     self.overlays.push(Overlay::new(
                         row,
-                        box_start + 3,
+                        b.end,
                         line.chars().count(),
                         OverlayKind::TaskDone,
                     ));
@@ -1603,6 +1596,23 @@ impl EditorDisplay {
         self.frontmatter_box_width = widest.min(width as usize) as u16;
     }
 
+    /// The char columns of the task box of `row` (ADR 0087), or `None`.
+    /// The line rule finds the box, and the parse gates it: a row of code
+    /// or of lazy paragraph text has no list sigil, so it has no box. Core
+    /// reads no tasks in the front matter, so its rows have no box either.
+    pub(crate) fn task_box(&self, row: usize) -> Option<std::ops::Range<usize>> {
+        if self
+            .parse
+            .frontmatter()
+            .is_some_and(|f| f.lines.contains(&row))
+        {
+            return None;
+        }
+        self.parse.buf().lines.get(row)?.list_sigil_end()?;
+        let line = self.text_snapshot.line(row)?;
+        crate::logic::editor::markdown::task_marker_cols(&line)
+    }
+
     pub(crate) fn is_in_code_block(&self, row: usize) -> bool {
         // Every line inside any fenced block renders force-raw (no markdown
         // re-styling, distinct fg color). Previously this checked only the
@@ -2483,6 +2493,30 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_space_typed_at_the_end_of_a_heading_or_quote_line_shows() {
+        // Each text ends with a space that the caret sits after. The space
+        // after the content shows, as on a heading or a plain row. A line
+        // that holds only markers keeps them as they are.
+        for text in [
+            "# a ", "## a b ", "# ", "> # a ", "> a ", "> -> ", ">> a ", "> - a ", "> - > a ",
+            "> ", "> - ",
+        ] {
+            let mut lines = vec![String::new()];
+            let mut v = make_view_for_lines(&lines, (0, 0), 40);
+            for (generation, ch) in (2..).zip(text.chars()) {
+                lines[0].push(ch);
+                v.note_damage(0..1, 0);
+                let col = lines[0].chars().count();
+                update_view(&mut v, &lines, (0, col), (40, 24), generation, None);
+            }
+            let f = v.frame(40, true);
+            let cols = text.chars().count() as u16;
+            assert_eq!(frame_row_text(&f.rows[0]), text, "{text:?}");
+            assert_eq!(f.cursor, Some((cols, 0)), "{text:?}");
+        }
+    }
+
+    #[test]
     fn frame_has_one_row_per_visible_visual_line_and_a_pane_relative_cursor() {
         let lines = vec!["alpha".to_string(), "beta".to_string()];
         let v = make_view_for_lines(&lines, (1, 2), 40);
@@ -2811,6 +2845,76 @@ pub(crate) mod tests {
         let lines2 = vec!["changed".to_string()];
         update_view(&mut v, &lines2, (0, 0), rect(10), 2, None);
         assert_eq!(v.text_snapshot.to_string(), "changed");
+    }
+
+    /// The task box of each row (ADR 0087): the overlay, the click target
+    /// and the box that core flips agree, or all three find none. A `[x]`
+    /// box strikes the rest of its line.
+    #[test]
+    fn the_task_box_agrees_with_the_overlay_and_core() {
+        let notes: &[&[&str]] = &[
+            &["* [ ] a"],
+            &["+ [x] a"],
+            &["1. [ ] a"],
+            &["1) [x] a"],
+            &["> - [ ] a"],
+            &["-\t[ ] a"],
+            &["> - > 1. [x] a"],
+            &["- parent", "    - [ ] child"],
+            &["    - [ ] code"],
+            &["```", "- [x] in fence", "```"],
+            &["para", "2. [ ] lazy"],
+            &["- [ ]"],
+            &["- [ ] "],
+            &["- [x]\tdone"],
+            &["- [ ]", "- [x]", "a"],
+            &["- [ ]", "", "    - [ ] nested"],
+            &["para", "", "    - [ ] code"],
+            &["---", "- [ ] fm", "---", "- [ ] body"],
+            &["-  [ ] wide"],
+            &["\t- [ ] tab code"],
+            &["- [x] done", "- [ ] open"],
+            &["<div>", "- [ ] in html", "</div>"],
+        ];
+        for note in notes {
+            let lines: Vec<String> = note.iter().map(|l| l.to_string()).collect();
+            // A saved note ends with a line break.
+            let text = lines.join("\n") + "\n";
+            let mut v = EditorDisplay::new();
+            update_view(&mut v, &lines, (0, 0), rect(40), 1, None);
+            for (row, line) in lines.iter().enumerate() {
+                // The box core flips: the char of the line that changes.
+                let core = kimun_core::note::toggle_task(&text, row, line).map(|flipped| {
+                    let new = flipped.lines().nth(row).unwrap_or_default().to_string();
+                    let at = line
+                        .chars()
+                        .zip(new.chars())
+                        .position(|(a, b)| a != b)
+                        .expect("a flip changes one char");
+                    at - 1..at + 2
+                });
+                let overlay = |kind| {
+                    v.overlays
+                        .iter()
+                        .find(|o| o.row == row && o.kind == kind)
+                        .map(|o| o.start..o.end)
+                };
+                assert_eq!(
+                    overlay(OverlayKind::TaskBox),
+                    core,
+                    "overlay of {line:?} in {note:?}"
+                );
+                assert_eq!(v.task_box(row), core, "task_box of {line:?} in {note:?}");
+                let done = core
+                    .clone()
+                    .filter(|b| matches!(line.chars().nth(b.start + 1), Some('x' | 'X')));
+                assert_eq!(
+                    overlay(OverlayKind::TaskDone),
+                    done.map(|b| b.end..line.chars().count()),
+                    "done strike of {line:?} in {note:?}"
+                );
+            }
+        }
     }
 
     /// Task and needle decoration moved out of a cell-space post-pass and into

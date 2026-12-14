@@ -167,6 +167,9 @@ _Avoid_: horizontal scroll of the editor (the editor itself still wraps), pan.
 A styled range of logical columns on one row, painted over the rendered line — a **current match**, a selection, a **replace preview** substitution, a search **needle**, a task checkbox. One shape for every such highlight, in logical coordinates, so producers never reason about rendered columns and the mapping happens once. The **overlay kind** declares the paint order, which was previously implicit in statement order across two files. Distinct from the **code box** and the **blockquote bar**, which decorate a whole row rather than a span of one.
 _Avoid_: highlight (names the effect, not the thing), span (collides with the renderer's styled spans), decoration.
 
+**Task box**:
+The `[ ]`, `[x]` or `[X]` right after a list item's marker. The editor styles it and strikes the text after `[x]`. A click flips it in read-only text, and core does the flip. In an editor that edits, a plain click places the caret, and the modifier click that follows a link flips the box as an edit. One editor rule finds the box for the style and the click (ADR 0087).
+
 **Code box**:
 The background rectangle the editor paints behind a code block (fenced or indented). Sized to the block's widest line and capped at the editor width — a box hugging the code, not a full-width band.
 
@@ -750,6 +753,10 @@ _Avoid_: attachment cache (a saved copy is not an **Attachment** and never appea
 The one public door to whole-note extraction — title, indexable content data, heading chunks, links, rendered markdown — as `NoteDetails`: methods over a loaded note's owned text, plus borrowed-text associated functions (`*_of`) for bulk paths (indexing) that must not clone. The markdown extractor behind it is internal to the note module and is never named outside it.
 _Avoid_: content extractor (the implementation, not the door)
 
+**Title**:
+The name a feature shows for a note. The index title is the first non-empty line below the front matter. The index stores it, and the facet view shows it. The heading title is the first heading, else a fallback such as the file name. An ingest and a clip name the saved note from it, and a saved source gets it as its heading. A clip prefers a front matter `title`. It reads headings with the same core rule as the outline (ADR 0088).
+_Avoid_: name (the file name, without the extension).
+
 **Facet**:
 A clickable element found in a note (a label, a link, a heading) that the user can pick to narrow the note to the content tied to it. Shown as a pill. Picking a facet produces a **facet view** of the note.
 _Avoid_: anchor (collides with the **Preview pane**'s anchored scroll), filter (collides with **Link filter**).
@@ -778,6 +785,14 @@ _Avoid_: hashtag in new text (code names excepted), nested tag, tag hierarchy, p
 **Tag placement**:
 The core rule that decides where a `#name` in note text counts as a tag: in prose, and not in code, an HTML block or the inside of an HTML tag, a link, a wikilink, a link reference definition, a footnote marker or frontmatter, and not after a backslash. The index walk, the editor highlight, the autocomplete and the image embed finder use it. It is separate from the tag-name rule, which decides what a name holds (ADR 0081).
 _Avoid_: hashtag exclusion, exclusion zones (one output of the rule, not the rule).
+
+**List marker**:
+The start of a list item. It holds the indent, the bullet (`-`, `*`, `+`) or the number (`1.`, `1)`), and the gap of spaces or tabs before the text. One core rule reads it (ADR 0085). The facet view, the Ask revise match, the editor and smart Enter all use that rule.
+_Avoid_: sigil (the editor's word for the hidden or muted part of a row, which also covers headings and quotes).
+
+**Container prefix**:
+The quote markers (`>`) and list markers in front of a line's content, read from that line alone. It does not know the lines above, so it cannot tell indented code or a lazy continuation line. One core rule reads it (ADR 0086).
+_Avoid_: block prefix (a heading `#` also opens a block), sigil.
 
 **Property**:
 A typed key/value pair in a note's frontmatter block (`+++` TOML or `---` YAML): text, number, bool, date, date-time or list of text. Keys are matched case-insensitively but spelled as written (in the note, and in what `get_properties` returns); the index stores them lowercase. Indexed in the `properties` table and queried with `prop:`/`%`. The `tags` property also feeds **Labels**. Read leniently (a malformed block yields none); written strictly (a malformed block refuses the write).

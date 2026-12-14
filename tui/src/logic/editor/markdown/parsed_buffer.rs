@@ -5,13 +5,10 @@
 
 use super::detect::{detect_footnotes, detect_image_placeholders, detect_wikilinks};
 use super::table::{self, Align, TableRowRole, scan_row};
-use super::{
-    Element, ElementKind, PARSER_OPTIONS, ParsedLine, leading_ws_byte_len, list_marker_len,
-    tag_to_kind,
-};
+use super::{Element, ElementKind, PARSER_OPTIONS, ParsedLine, tag_to_kind};
 use crate::logic::editor::parse_incremental::LineConstructKind;
 use crate::logic::editor::text_coords::byte_col_to_char_col;
-use kimun_core::note::scan::TagPlacement;
+use kimun_core::note::scan::{Container, TagPlacement, container_prefix, item_list_marker};
 use pulldown_cmark::{BrokenLink, CodeBlockKind, CowStr, Event, Options, Parser, Tag, TagEnd};
 use std::collections::HashSet;
 use std::ops::Range;
@@ -502,22 +499,18 @@ impl ParsedBuffer {
                         emit_span(s_r, s_c, er, ec, k, &mut elements, lines);
                     }
                 }
-                Event::Start(Tag::Item)
+                Event::Start(Tag::Item) => {
                     // Pulldown-cmark's Item range does not always start at the
-                    // marker character — for nested items it starts at the
-                    // indentation-beyond-the-parent boundary, which can be
-                    // several chars before the marker. Scan the line from col
-                    // 0 to find leading whitespace + marker instead of relying
-                    // on `sc`.
-                    if sr < lines.len() && list_sigil_end[sr].is_none() =>
-                {
-                    kinds[sr] = LineConstructKind::ListMarker;
-                    let line = lines[sr].as_str();
-                    let ws_end = leading_ws_byte_len(line);
-                    if let Some(len) = list_marker_len(&line[ws_end..]) {
-                        // ws_end is byte length but ASCII whitespace makes it
-                        // equal to the char count.
-                        list_sigil_end[sr] = Some(ws_end + len);
+                    // marker: it can start inside the indent, or at the '\n'
+                    // that ends the previous row. The core marker rule (ADR
+                    // 0085) finds the marker and where its gap ends.
+                    if let Some(marker) = item_list_marker(&joined, range.clone()) {
+                        let (row, _) = byte_to_row_col(marker.marker.start, lines, &line_starts);
+                        if row < lines.len() && list_sigil_end[row].is_none() {
+                            kinds[row] = LineConstructKind::ListMarker;
+                            let gap_end = marker.gap.end - line_starts[row];
+                            list_sigil_end[row] = Some(byte_col_to_char_col(&lines[row], gap_end));
+                        }
                     }
                 }
                 Event::Start(Tag::HtmlBlock) => {
@@ -659,29 +652,27 @@ impl ParsedBuffer {
             });
         }
 
-        // Per-line post-processing: heading trailing whitespace, wikilinks, bitmasks.
+        // Per-line post-processing: trailing blanks, wikilinks, bitmasks.
         let mut out: Vec<ParsedLine> = Vec::with_capacity(lines.len());
         for (row, line) in lines.iter().enumerate() {
             let mut cv = std::mem::take(&mut content_vis[row]);
             let mut els = std::mem::take(&mut elements[row]);
 
-            // Heading trailing-whitespace fix.
+            // A space typed after the text of a heading or a quote line
+            // shows. On a quote line the text starts after the quote and
+            // list markers, so the space of `> ` alone stays in its sigil.
             for e in &els {
                 if matches!(
                     e.kind,
                     ElementKind::HeadingH1 | ElementKind::HeadingH2 | ElementKind::HeadingH3
                 ) {
-                    for i in (e.start_char..e.end_char).rev() {
-                        match line.chars().nth(i) {
-                            Some(' ' | '\t') => {
-                                if i < cv.len() {
-                                    cv[i] = true;
-                                }
-                            }
-                            _ => break,
-                        }
-                    }
+                    show_trailing_blanks(line, e.start_char..e.end_char, &mut cv);
                 }
+            }
+            if els.iter().any(|e| e.kind == ElementKind::Blockquote) {
+                // The prefix is ASCII, so its byte length is its char count.
+                let text_start = container_prefix(line).content_start();
+                show_trailing_blanks(line, text_start..line.chars().count(), &mut cv);
             }
 
             let table_mark = table_mark_of[row].map(|i| &table_marks[i]);
@@ -774,7 +765,8 @@ impl ParsedBuffer {
             });
         }
 
-        // Post-pass: blockquote depth (N = number of leading `>` characters).
+        // Post-pass: blockquote depth (N = number of quote containers before
+        // the first list item, read by the core container prefix rule).
         // Done before the setext post-pass so that a blockquoted heading line
         // is not mis-treated as setext text.
         for row in 0..kinds.len() {
@@ -785,14 +777,7 @@ impl ParsedBuffer {
                 continue;
             }
             let line = &lines[row];
-            let mut depth: u8 = 0;
-            for ch in line.chars() {
-                match ch {
-                    '>' => depth = depth.saturating_add(1),
-                    ' ' | '\t' => continue,
-                    _ => break,
-                }
-            }
+            let depth = quote_depth(line);
             if depth > 0 {
                 kinds[row] = LineConstructKind::Blockquote(depth);
             }
@@ -1167,6 +1152,22 @@ struct TableMark {
     align: Arc<[Align]>,
 }
 
+/// Mark the spaces and tabs at the end of the chars `text` of `line` as
+/// content. pulldown-cmark drops them from the text events, so without this
+/// they stay hidden as markup and a space typed at the end does not show
+/// until the next character.
+fn show_trailing_blanks(line: &str, text: Range<usize>, cv: &mut [bool]) {
+    let byte = |at: usize| line.char_indices().nth(at).map_or(line.len(), |(b, _)| b);
+    let blanks = line[byte(text.start)..byte(text.end)]
+        .chars()
+        .rev()
+        .take_while(|c| matches!(c, ' ' | '\t'))
+        .count();
+    for at in text.end - blanks..text.end.min(cv.len()) {
+        cv[at] = true;
+    }
+}
+
 /// Marks the chars of a table row as text from `start` to the last char
 /// that is not a space, outside the trimmed text of each cell pulldown
 /// parsed. So the pipes, the spaces around the cells, the delimiter row and
@@ -1270,4 +1271,17 @@ fn byte_to_row_col_unclamped(
             (row, char_col)
         }
     }
+}
+
+/// The blockquote depth of a line: the quote containers before its first
+/// item, by the core container prefix rule (ADR 0086). Saturates at 255.
+pub(super) fn quote_depth(line: &str) -> u8 {
+    let mut depth: u8 = 0;
+    for c in container_prefix(line).containers() {
+        match c {
+            Container::Quote(_) => depth = depth.saturating_add(1),
+            Container::Item(_) => break,
+        }
+    }
+    depth
 }

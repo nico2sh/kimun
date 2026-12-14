@@ -6,6 +6,7 @@ use std::ops::Range;
 
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
+use super::list_marker::item_list_marker;
 use super::{footnotes, walk};
 
 /// What a [`NoteBlock`] is.
@@ -101,6 +102,11 @@ pub fn note_blocks(text: &str) -> Vec<NoteBlock> {
             Event::Start(Tag::Item) => {
                 let depth = items.len().min(u8::MAX as usize) as u8;
                 items.push((blocks.len(), false));
+                // The parser can start a nested item inside its indent or at
+                // the line break before it. The block starts at the marker.
+                let end = range.end;
+                let range =
+                    item_list_marker(body, range.clone()).map_or(range, |m| m.marker.start..end);
                 push(&mut blocks, range, BlockKind::ListItem, depth, None);
             }
             Event::End(TagEnd::Item) => {
@@ -283,6 +289,36 @@ mod tests {
         assert_eq!(slice(text, &blocks[0]), "- a");
         assert_eq!(slice(text, &blocks[1]), "- b");
         assert_eq!(slice(text, &blocks[3]), "- d");
+    }
+
+    #[test]
+    fn a_tab_indented_item_starts_at_its_marker() {
+        // The parser starts a tab-indented item at the line break before
+        // it, and a deeper item inside its indent.
+        let text = "- a\n\t- b\n\t\t- c\n\t- d\n    - e\n";
+        assert_eq!(texts(text), ["- a", "- b", "- c", "- d", "- e"]);
+    }
+
+    #[test]
+    fn list_items_start_at_the_marker_of_the_case_table() {
+        const CASES: &[(&str, &[(&str, &str)])] = include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/fixtures/list_marker_cases.rs"
+        ));
+        for (text, items) in CASES {
+            let blocks: Vec<NoteBlock> = note_blocks(text)
+                .into_iter()
+                .filter(|b| b.kind == BlockKind::ListItem)
+                .collect();
+            assert_eq!(blocks.len(), items.len(), "{text:?}");
+            for (block, (marker, _)) in blocks.iter().zip(*items) {
+                assert!(
+                    slice(text, block).starts_with(marker),
+                    "{text:?}: block {:?} should start with {marker:?}",
+                    slice(text, block)
+                );
+            }
+        }
     }
 
     #[test]

@@ -4397,6 +4397,8 @@ mod tab_strip_tests;
 #[cfg(test)]
 mod tabs_tests;
 #[cfg(test)]
+mod task_box_tests;
+#[cfg(test)]
 mod terminal_app_tests;
 #[cfg(test)]
 mod tests;
