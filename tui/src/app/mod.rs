@@ -729,7 +729,7 @@ pub(crate) async fn handle_app_message(
                 // failure changes nothing in memory, so the same vault
                 // opens again.
                 let mut s = app.settings.write().expect("settings lock poisoned");
-                if let Err(e) = s.update_registry(|r| r.switch(&name)) {
+                if let Err(e) = s.switch_workspace(&name) {
                     tracing::warn!("could not switch to workspace '{name}': {e}");
                 }
             }

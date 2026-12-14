@@ -681,6 +681,30 @@ fn workspace_switched_persists_and_reopens(cx: &mut TestAppContext) {
     );
 }
 
+/// Another kimün points the disk at `b` while the window is on A.
+/// `WorkspaceSwitched("b")` still moves the window to B, although the disk
+/// pointer does not move.
+#[gpui_kit::test]
+fn a_switch_to_the_disk_current_workspace_reopens_there(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let p = rt.block_on(pair());
+    let started = open_on_a(cx, &rt, &p, LayoutStore::File(p.config.clone()));
+    AppSettings::load_from_file(p.config.clone())
+        .unwrap()
+        .update_registry(|r| r.switch("b"))
+        .unwrap();
+    assert_eq!(current(&p.settings).as_deref(), Some("a"));
+    started
+        .sw_tx(cx)
+        .send(AppMessage::WorkspaceSwitched("b".into()))
+        .unwrap();
+    drive(&rt, cx, |cx| started.text(cx) == BETA);
+    assert_eq!(current(&p.settings).as_deref(), Some("b"));
+    assert!(started.sw_is_on("beta.md", cx));
+    assert_eq!(on_disk_current(&p.config).as_deref(), Some("b"));
+}
+
 /// A settings write keeps the `[gui]` table on disk, and a layout saved
 /// after it survives the next write.
 #[gpui_kit::test]

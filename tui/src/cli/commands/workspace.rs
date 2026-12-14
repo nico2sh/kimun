@@ -232,14 +232,12 @@ fn run_use(settings: &mut AppSettings, name: String) -> Result<()> {
         ));
     }
 
-    settings
-        .update_registry(|r| r.switch(&name))
-        .map_err(|e| match e {
-            RegistryUpdateError::Registry(RegistryError::NotFound { .. }) => {
-                not_found_on_use(settings, &name)
-            }
-            e => eyre!("{}", e),
-        })?;
+    settings.switch_workspace(&name).map_err(|e| match e {
+        RegistryUpdateError::Registry(RegistryError::NotFound { .. }) => {
+            not_found_on_use(settings, &name)
+        }
+        e => eyre!("{}", e),
+    })?;
 
     println!("Switched to workspace '{}'.", name);
     Ok(())

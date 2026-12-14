@@ -138,7 +138,7 @@ impl Workspace {
             return None;
         };
         let target = name.clone();
-        let write = write_registry(self.store.clone(), settings, move |r| r.switch(&target));
+        let write = write_switch(self.store.clone(), settings, target);
         Some((name, write))
     }
 
@@ -540,11 +540,34 @@ pub(super) fn write_registry<T: Send + 'static>(
     settings: SharedSettings,
     change: impl FnOnce(&mut WorkspaceRegistry) -> Result<T, RegistryError> + Send + 'static,
 ) -> impl std::future::Future<Output = RegistryWrite<T>> + 'static {
+    write_registry_as(store, settings, change, false)
+}
+
+/// [`write_registry`] for a switch to `name`. The window then takes `name`
+/// as its own current workspace, also when the disk pointed there already
+/// ([`kimun_notes::settings::WrittenRegistry::as_switch`]).
+pub(super) fn write_switch(
+    store: LayoutStore,
+    settings: SharedSettings,
+    name: String,
+) -> impl std::future::Future<Output = RegistryWrite<()>> + 'static {
+    write_registry_as(store, settings, move |r| r.switch(&name), true)
+}
+
+/// [`write_registry`], with `switch` set when the change is a switch that
+/// this window made.
+fn write_registry_as<T: Send + 'static>(
+    store: LayoutStore,
+    settings: SharedSettings,
+    change: impl FnOnce(&mut WorkspaceRegistry) -> Result<T, RegistryError> + Send + 'static,
+    switch: bool,
+) -> impl std::future::Future<Output = RegistryWrite<T>> + 'static {
     let write = crate::tasks::blocking(move || {
         let _one_at_a_time = SETTINGS_WRITE.lock().unwrap_or_else(|e| e.into_inner());
         let current = settings.read().unwrap_or_else(|e| e.into_inner()).clone();
         match store.update_registry(&current, change) {
             Ok((value, written)) => {
+                let written = if switch { written.as_switch() } else { written };
                 settings
                     .write()
                     .unwrap_or_else(|e| e.into_inner())

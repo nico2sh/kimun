@@ -369,6 +369,7 @@ impl LayoutStore {
                     WrittenRegistry {
                         registry,
                         current_before,
+                        switch: false,
                     },
                 ));
             }

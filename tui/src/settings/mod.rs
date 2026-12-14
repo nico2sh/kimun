@@ -70,6 +70,7 @@ pub fn update_registry_at<T>(
         WrittenRegistry {
             registry: written,
             current_before,
+            switch: false,
         },
     ))
 }
@@ -82,6 +83,18 @@ pub struct WrittenRegistry {
     pub registry: WorkspaceRegistry,
     /// The current pointer on disk before the change, as stored.
     pub current_before: String,
+    /// The change was a switch that this copy made. This copy then takes
+    /// the written pointer, also when the disk pointed there already. Set it
+    /// with [`Self::as_switch`].
+    pub switch: bool,
+}
+
+impl WrittenRegistry {
+    /// Marks the change as a switch that this copy made.
+    pub fn as_switch(mut self) -> Self {
+        self.switch = true;
+        self
+    }
 }
 
 /// The registry of a copy without a workspace configuration.
@@ -811,6 +824,7 @@ impl AppSettings {
             self.take_written_registry(WrittenRegistry {
                 registry: disk,
                 current_before,
+                switch: false,
             });
         }
         fresh
@@ -1125,14 +1139,31 @@ impl AppSettings {
         Ok(value)
     }
 
+    /// Makes `name` the current workspace, on disk and in this copy. Use it
+    /// for every switch, not [`Self::update_registry`]. The disk can point at
+    /// `name` already, because another app switched there. A plain change
+    /// then looks like no switch, and this copy keeps its own workspace.
+    pub fn switch_workspace(&mut self, name: &str) -> Result<(), RegistryUpdateError> {
+        #[cfg(test)]
+        assert!(
+            self.config_file.is_some(),
+            "a test changes the registry of its own config file"
+        );
+        let path = self.get_config_file_path()?;
+        let ((), written) = update_registry_at(path, |r| r.switch(name))?;
+        self.take_written_registry(written.as_switch());
+        Ok(())
+    }
+
     /// Takes a registry that a change wrote, but keeps this copy's own
     /// current workspace: the one this app has open. Another app can move the
     /// pointer on disk, and this copy must not follow it silently.
     ///
-    /// This copy takes the pointer from the written registry in three cases.
-    /// The change pointed the disk at another workspace (a switch, the first
-    /// add). This copy's current workspace is gone from the written
-    /// registry. This copy has no current workspace.
+    /// This copy takes the pointer from the written registry in four cases.
+    /// The change was a switch that this copy made
+    /// ([`WrittenRegistry::switch`]). The change pointed the disk at another
+    /// workspace (a switch, the first add). This copy's current workspace is
+    /// gone from the written registry. This copy has no current workspace.
     ///
     /// A rename keeps the file key of a workspace. So when this copy's
     /// current name is gone, the entry with the same file key is the same
@@ -1145,11 +1176,13 @@ impl AppSettings {
         let WrittenRegistry {
             mut registry,
             current_before,
+            switch,
         } = written;
         // A switch leaves the old target in the registry. A rename does not.
         let switched_on_disk = current_before != registry.current_name_raw()
             && (current_before.is_empty() || registry.contains(&current_before));
-        if !switched_on_disk
+        if !switch
+            && !switched_on_disk
             && let Some((own, entry)) = self.registry().current()
             && registry.switch(own).is_err()
         {
@@ -1846,6 +1879,24 @@ Quit = ["ctrl&Q"]
         assert_eq!(a.registry().current_name(), Some("job"));
         let disk = AppSettings::load_from_file(path).unwrap();
         assert_eq!(disk.registry().current_name(), Some("job"));
+    }
+
+    /// Another copy points the disk at "two". This copy, on "one", switches
+    /// to "two": the disk pointer does not move, but this copy does.
+    #[test]
+    fn switching_to_the_disk_current_workspace_moves_this_copy() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+        one_and_two(&path);
+        let mut a = AppSettings::load_from_file(path.clone()).unwrap();
+        let mut b = AppSettings::load_from_file(path.clone()).unwrap();
+
+        b.update_registry(|r| r.switch("two")).unwrap();
+        a.switch_workspace("two").unwrap();
+
+        assert_eq!(a.registry().current_name(), Some("two"));
+        let disk = AppSettings::load_from_file(path).unwrap();
+        assert_eq!(disk.registry().current_name(), Some("two"));
     }
 
     /// A change the registry refuses leaves the file as it was.
