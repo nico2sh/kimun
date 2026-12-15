@@ -193,12 +193,16 @@ Kimün serves search, listing, labels, backlinks, and forward links from an
 changed **outside Kimün** — edited with `sed`, `vim`, another editor, a sync
 tool, or any direct filesystem write — the index does not know about it yet.
 
-Each CLI command opens the vault first, and that step reads again every note
-whose size or modified time changed. So the next command usually sees an outside
-edit without any extra step. Two cases still need a reindex:
+The `search`, `notes`, `journal`, `labels`, and `wiki` commands sync the index
+when they open the vault: they read again every note whose size or modified time
+changed. So these commands usually see an outside edit without any extra step.
+The `note` commands do not sync the index on open. They use the index as it is.
+Three cases still need a reindex:
 
 - An edit that keeps the same file size within the same second. The open step
   cannot tell that the file changed.
+- A `note` command right after an outside edit, with no syncing command in
+  between. Run `kimun notes` or `kimun search` first, or reindex.
 - A long-running MCP server. It opens the vault once, at start, so it does not
   see edits made while it runs.
 

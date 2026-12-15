@@ -268,6 +268,22 @@ mod tests {
         assert_eq!(s.files[0].1, repo_file("skills/kimun-cli/SKILL.md"));
     }
 
+    /// `run_cli` syncs the index only for the commands that use `create_and_init_vault`; the
+    /// `note` branch opens the vault without a sync. The skill must not promise more.
+    #[test]
+    fn cli_skill_says_note_commands_do_not_sync_the_index() {
+        let s = skill("kimun-cli");
+        let text = std::str::from_utf8(&s.files[0].1).unwrap();
+        assert!(
+            !text.contains("Each CLI command opens the vault first"),
+            "the skill still says that every command syncs the index"
+        );
+        assert!(
+            text.contains("The `note` commands do not sync the index on open."),
+            "the skill does not say that `note` commands skip the sync"
+        );
+    }
+
     #[test]
     fn embedded_wiki_skill_equals_the_repository_file() {
         let s = skill("kimun-wiki");
