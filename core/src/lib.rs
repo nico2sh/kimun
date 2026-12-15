@@ -406,9 +406,9 @@ impl NoteVault {
     /// the validation mode:
     ///
     /// NotesValidation::Full Checks the content of the note by comparing a hash based on the text
-    /// conatined in the file.
-    /// NotesValidation::Fast Checks the size and modified time of the file to identify if the note has changed and
-    /// then update the DB entry.
+    /// contained in the file.
+    /// NotesValidation::Fast Checks the size and modified time of the file to identify if the
+    /// note has changed and then update the DB entry.
     /// NotesValidation::None Checks if the note exists or not.
     pub async fn index_notes(
         &self,

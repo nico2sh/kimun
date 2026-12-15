@@ -84,7 +84,7 @@ async fn opening_a_vault_indexes_a_note_edited_while_it_was_closed() {
     }
 
     // Another app edits the note while no vault has it open. The new text has
-    // a different size, so the check does not hang on the modified time.
+    // a different size, so the check does not depend on the modified time.
     std::fs::write(dir.path().join("note.md"), "brand new marmalade words").unwrap();
 
     let vault = make_vault(dir.path()).await;

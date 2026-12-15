@@ -191,10 +191,18 @@ Kimün serves search, listing, labels, backlinks, and forward links from an
 **index**, not by reading every file on each query. Every write through the CLI
 (or MCP, or the TUI) updates that index automatically. But if a note file is
 changed **outside Kimün** — edited with `sed`, `vim`, another editor, a sync
-tool, or any direct filesystem write — the index goes stale: search and metadata
-keep reflecting the old content until you rebuild it.
+tool, or any direct filesystem write — the index does not know about it yet.
 
-After any out-of-band change to vault files, reindex:
+Each CLI command opens the vault first, and that step reads again every note
+whose size or modified time changed. So the next command usually sees an outside
+edit without any extra step. Two cases still need a reindex:
+
+- An edit that keeps the same file size within the same second. The open step
+  cannot tell that the file changed.
+- A long-running MCP server. It opens the vault once, at start, so it does not
+  see edits made while it runs.
+
+In those cases, reindex:
 
 ```sh
 kimun workspace reindex            # current workspace
@@ -207,9 +215,9 @@ sed -i 's/old-tag/new-tag/g' "$VAULT"/**/*.md
 kimun workspace reindex
 ```
 
-Until you reindex, results from `search`, `notes`, `labels`, and link filters may
-be wrong. Stick to the `note` write commands above and you never need this — they
-keep the index in sync for you.
+In those cases, results from `search`, `notes`, `labels`, and link filters can
+be wrong until you reindex. If you use the `note` write commands above, you never
+need this, because they keep the index in sync for you.
 
 ## Path Rules
 
