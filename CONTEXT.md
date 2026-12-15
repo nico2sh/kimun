@@ -693,6 +693,10 @@ _Avoid_: capture, import, download (a clip saves readable text, not the page fil
 The one core module owning the searchable index of the vault — search, suggestions, backlinks, and the index's own lifecycle (schema versioning, self-heal on open). Its interface speaks in notes, queries, and **note links**; SQLite, rusqlite, the **Index pool**, transactions, and schema migrations are implementation and never cross the interface. Atomicity is carried by composite operations (apply an **IndexDiff**; rename a note together with its rewritten backlinks) rather than by exposing transactions. Its own tests speak the same interface — an **IndexDiff** in, queries out; only the tests of the schema itself (versioning, self-heal, query plans) see SQLite.
 _Avoid_: db, VaultDB, database (they name the implementation, not the role)
 
+**Toolkit**:
+The public module `kimun_core::toolkit`, behind the cargo feature `toolkit`. It holds what Kimün's own apps need to draw and edit note text, for example the line scanner, link spans, query coloring, the facet view and image embeds. It is not part of the stable API and can change in any release. The rest of the public API is the stable tier, the vault library. See `design/adr/0093-core-has-a-stable-tier-and-a-toolkit.md`.
+_Avoid_: internal API, frontend helpers, unstable module
+
 **Index pool**:
 The connections that an open **NoteIndex** holds to its **Index file**: one writer and four readers, a fixed size. The writer is behind a lock in core, so the writes of one process queue in Rust, and each write starts with `BEGIN IMMEDIATE`. The readers are query-only. The index stays in rollback journal mode. Closing the index waits for every borrowed connection and then closes all of them, so the file is free on return. See `design/adr/0092-core-runs-on-any-executor.md`.
 _Avoid_: connection pool, sqlx pool (the superseded implementation), db pool

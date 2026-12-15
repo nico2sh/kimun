@@ -92,3 +92,7 @@ operations stay in nfs and system` step. A script rather than a grep because
   needs some of it.
 - **Leave the rule in CLAUDE.md and rely on review.** Rejected: that is what
   produced the forty call sites.
+
+## Amendment, 2026-12-15: the TUI updater leaves core
+
+`make_executable`, `exe_name_for`, `swap_files` and `install_files` move from `kimun_core::system` into the TUI. They update the TUI and install agent skills, and they never touch vault content. The swap renames through `kimun_core::system::move_file`, so the Windows lock rule stays in `system`. `make_executable` calls `std::fs::set_permissions`, so `check-host-fs.py` exempts `tui/src/update/`, as it exempts `gui/src/bundle/`. The other rules of this ADR do not change. See `design/adr/0093-core-has-a-stable-tier-and-a-toolkit.md`.
