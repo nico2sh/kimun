@@ -1,0 +1,2384 @@
+pub mod kimun_core
+pub use kimun_core::chrono
+pub mod kimun_core::error
+#[non_exhaustive] pub enum kimun_core::error::DBError
+pub kimun_core::error::DBError::DBConnectionClosed
+pub kimun_core::error::DBError::IndexNewer
+pub kimun_core::error::DBError::IndexNewer::found: alloc::string::String
+pub kimun_core::error::DBError::IndexNewer::supported: alloc::string::String
+pub kimun_core::error::DBError::NonCritical(alloc::string::String)
+pub kimun_core::error::DBError::Other(alloc::string::String)
+pub kimun_core::error::DBError::PoolError(alloc::string::String)
+pub kimun_core::error::DBError::QueryError(alloc::string::String)
+pub kimun_core::error::DBError::Sqlite(alloc::boxed::Box<(dyn core::error::Error + core::marker::Send + core::marker::Sync + 'static)>)
+impl core::convert::From<kimun_core::error::DBError> for kimun_core::error::VaultError
+pub fn kimun_core::error::VaultError::from(kimun_core::error::DBError) -> Self
+impl core::error::Error for kimun_core::error::DBError
+pub fn kimun_core::error::DBError::source(&self) -> core::option::Option<&(dyn core::error::Error + 'static)>
+impl core::fmt::Debug for kimun_core::error::DBError
+pub fn kimun_core::error::DBError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for kimun_core::error::DBError
+pub fn kimun_core::error::DBError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+#[non_exhaustive] pub enum kimun_core::error::FSError
+pub kimun_core::error::FSError::AlreadyExists
+pub kimun_core::error::FSError::AlreadyExists::path: kimun_core::nfs::VaultPath
+pub kimun_core::error::FSError::EncodingError(alloc::string::FromUtf8Error)
+pub kimun_core::error::FSError::InvalidFrontmatter
+pub kimun_core::error::FSError::InvalidFrontmatter::message: alloc::string::String
+pub kimun_core::error::FSError::InvalidFrontmatter::path: kimun_core::nfs::VaultPath
+pub kimun_core::error::FSError::InvalidPath
+pub kimun_core::error::FSError::InvalidPath::message: alloc::string::String
+pub kimun_core::error::FSError::InvalidPath::path: alloc::string::String
+pub kimun_core::error::FSError::InvalidSearchFile
+pub kimun_core::error::FSError::InvalidSearchFile::file: &'static str
+pub kimun_core::error::FSError::InvalidSearchFile::message: alloc::string::String
+pub kimun_core::error::FSError::NoFileOrDirectoryFound
+pub kimun_core::error::FSError::NoFileOrDirectoryFound::path: alloc::string::String
+pub kimun_core::error::FSError::ReadFileError(core::io::error::Error)
+pub kimun_core::error::FSError::SerializationError(alloc::string::String)
+pub kimun_core::error::FSError::System(kimun_core::system::SystemError)
+pub kimun_core::error::FSError::VaultPathNotFound
+pub kimun_core::error::FSError::VaultPathNotFound::path: kimun_core::nfs::VaultPath
+impl kimun_core::error::FSError
+pub fn kimun_core::error::FSError::is_not_found(&self) -> bool
+impl core::convert::From<alloc::string::FromUtf8Error> for kimun_core::error::FSError
+pub fn kimun_core::error::FSError::from(alloc::string::FromUtf8Error) -> Self
+impl core::convert::From<core::io::error::Error> for kimun_core::error::FSError
+pub fn kimun_core::error::FSError::from(core::io::error::Error) -> Self
+impl core::convert::From<kimun_core::error::FSError> for kimun_core::CardError
+pub fn kimun_core::CardError::from(kimun_core::error::FSError) -> Self
+impl core::convert::From<kimun_core::error::FSError> for kimun_core::error::VaultError
+pub fn kimun_core::error::VaultError::from(kimun_core::error::FSError) -> Self
+impl core::convert::From<kimun_core::system::SystemError> for kimun_core::error::FSError
+pub fn kimun_core::error::FSError::from(kimun_core::system::SystemError) -> Self
+impl core::error::Error for kimun_core::error::FSError
+pub fn kimun_core::error::FSError::source(&self) -> core::option::Option<&(dyn core::error::Error + 'static)>
+impl core::fmt::Debug for kimun_core::error::FSError
+pub fn kimun_core::error::FSError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for kimun_core::error::FSError
+pub fn kimun_core::error::FSError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+#[non_exhaustive] pub enum kimun_core::error::VaultError
+pub kimun_core::error::VaultError::CaseConflict
+pub kimun_core::error::VaultError::CaseConflict::conflicts: alloc::vec::Vec<alloc::string::String>
+pub kimun_core::error::VaultError::DBError(kimun_core::error::DBError)
+pub kimun_core::error::VaultError::DirectoryExists
+pub kimun_core::error::VaultError::DirectoryExists::path: kimun_core::nfs::VaultPath
+pub kimun_core::error::VaultError::FSError(kimun_core::error::FSError)
+pub kimun_core::error::VaultError::HandEditedPage
+pub kimun_core::error::VaultError::HandEditedPage::path: kimun_core::nfs::VaultPath
+pub kimun_core::error::VaultError::InvalidDateFilter
+pub kimun_core::error::VaultError::InvalidDateFilter::message: alloc::string::String
+pub kimun_core::error::VaultError::InvalidInput(alloc::string::String)
+pub kimun_core::error::VaultError::InvalidProperty
+pub kimun_core::error::VaultError::InvalidProperty::key: alloc::string::String
+pub kimun_core::error::VaultError::InvalidProperty::message: alloc::string::String
+pub kimun_core::error::VaultError::InvalidRegex
+pub kimun_core::error::VaultError::InvalidRegex::message: alloc::string::String
+pub kimun_core::error::VaultError::InvalidRegex::pattern: alloc::string::String
+pub kimun_core::error::VaultError::InvalidWikiDeclaration
+pub kimun_core::error::VaultError::InvalidWikiDeclaration::message: alloc::string::String
+pub kimun_core::error::VaultError::NoteChanged
+pub kimun_core::error::VaultError::NoteChanged::path: kimun_core::nfs::VaultPath
+pub kimun_core::error::VaultError::NoteExists
+pub kimun_core::error::VaultError::NoteExists::path: kimun_core::nfs::VaultPath
+pub kimun_core::error::VaultError::NoteGone
+pub kimun_core::error::VaultError::NoteGone::path: kimun_core::nfs::VaultPath
+pub kimun_core::error::VaultError::PathIsNotDirectory
+pub kimun_core::error::VaultError::PathIsNotDirectory::path: kimun_core::nfs::VaultPath
+pub kimun_core::error::VaultError::ReplaceTextNotFound
+pub kimun_core::error::VaultError::ReplaceTextNotFound::path: kimun_core::nfs::VaultPath
+pub kimun_core::error::VaultError::ReplaceTextNotUnique
+pub kimun_core::error::VaultError::ReplaceTextNotUnique::path: kimun_core::nfs::VaultPath
+pub kimun_core::error::VaultError::SourceProtected
+pub kimun_core::error::VaultError::SourceProtected::path: kimun_core::nfs::VaultPath
+pub kimun_core::error::VaultError::SourceProtectedByLink
+pub kimun_core::error::VaultError::SourceProtectedByLink::linking_note: kimun_core::nfs::VaultPath
+pub kimun_core::error::VaultError::SourceProtectedByLink::page: kimun_core::nfs::VaultPath
+pub kimun_core::error::VaultError::SourceProtectedFolder
+pub kimun_core::error::VaultError::SourceProtectedFolder::folder: kimun_core::nfs::VaultPath
+pub kimun_core::error::VaultError::TaskChanged
+pub kimun_core::error::VaultError::TaskChanged::path: kimun_core::nfs::VaultPath
+pub kimun_core::error::VaultError::TaskJoin(alloc::string::String)
+pub kimun_core::error::VaultError::VaultPathNotFound
+pub kimun_core::error::VaultError::VaultPathNotFound::path: alloc::string::String
+pub kimun_core::error::VaultError::WikiNotDeclared
+impl kimun_core::error::VaultError
+pub fn kimun_core::error::VaultError::is_not_found(&self) -> bool
+pub fn kimun_core::error::VaultError::is_user_error(&self) -> bool
+pub fn kimun_core::error::VaultError::user_message(&self) -> core::option::Option<alloc::string::String>
+impl core::convert::From<kimun_core::error::DBError> for kimun_core::error::VaultError
+pub fn kimun_core::error::VaultError::from(kimun_core::error::DBError) -> Self
+impl core::convert::From<kimun_core::error::FSError> for kimun_core::error::VaultError
+pub fn kimun_core::error::VaultError::from(kimun_core::error::FSError) -> Self
+impl core::error::Error for kimun_core::error::VaultError
+pub fn kimun_core::error::VaultError::source(&self) -> core::option::Option<&(dyn core::error::Error + 'static)>
+impl core::fmt::Debug for kimun_core::error::VaultError
+pub fn kimun_core::error::VaultError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for kimun_core::error::VaultError
+pub fn kimun_core::error::VaultError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub mod kimun_core::nfs
+pub mod kimun_core::nfs::filename
+pub enum kimun_core::nfs::filename::InvalidNameReason
+pub kimun_core::nfs::filename::InvalidNameReason::DisallowedChars(alloc::vec::Vec<char>)
+pub kimun_core::nfs::filename::InvalidNameReason::Empty
+pub kimun_core::nfs::filename::InvalidNameReason::LeadingDots
+pub kimun_core::nfs::filename::InvalidNameReason::LeadingOrTrailingWhitespace
+pub kimun_core::nfs::filename::InvalidNameReason::ReservedWindowsName
+pub kimun_core::nfs::filename::InvalidNameReason::TooLong
+pub kimun_core::nfs::filename::InvalidNameReason::TooLong::actual: usize
+pub kimun_core::nfs::filename::InvalidNameReason::TooLong::max: usize
+pub kimun_core::nfs::filename::InvalidNameReason::TrailingDot
+impl core::clone::Clone for kimun_core::nfs::filename::InvalidNameReason
+pub fn kimun_core::nfs::filename::InvalidNameReason::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::nfs::filename::InvalidNameReason
+impl core::cmp::PartialEq for kimun_core::nfs::filename::InvalidNameReason
+pub fn kimun_core::nfs::filename::InvalidNameReason::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::nfs::filename::InvalidNameReason
+pub fn kimun_core::nfs::filename::InvalidNameReason::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::nfs::filename::InvalidNameReason
+pub struct kimun_core::nfs::filename::InvalidFilenameError
+pub kimun_core::nfs::filename::InvalidFilenameError::name: alloc::string::String
+pub kimun_core::nfs::filename::InvalidFilenameError::reasons: alloc::vec::Vec<kimun_core::nfs::filename::InvalidNameReason>
+impl core::clone::Clone for kimun_core::nfs::filename::InvalidFilenameError
+pub fn kimun_core::nfs::filename::InvalidFilenameError::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::nfs::filename::InvalidFilenameError
+impl core::cmp::PartialEq for kimun_core::nfs::filename::InvalidFilenameError
+pub fn kimun_core::nfs::filename::InvalidFilenameError::eq(&self, &Self) -> bool
+impl core::error::Error for kimun_core::nfs::filename::InvalidFilenameError
+impl core::fmt::Debug for kimun_core::nfs::filename::InvalidFilenameError
+pub fn kimun_core::nfs::filename::InvalidFilenameError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for kimun_core::nfs::filename::InvalidFilenameError
+pub fn kimun_core::nfs::filename::InvalidFilenameError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::nfs::filename::InvalidFilenameError
+pub fn kimun_core::nfs::filename::note_name_from_title(&str) -> alloc::string::String
+pub fn kimun_core::nfs::filename::validate_filename(&str) -> core::result::Result<(), kimun_core::nfs::filename::InvalidFilenameError>
+pub mod kimun_core::nfs::pinned_notes
+pub enum kimun_core::nfs::pinned_notes::PinOutcome
+pub kimun_core::nfs::pinned_notes::PinOutcome::AlreadyPinned
+pub kimun_core::nfs::pinned_notes::PinOutcome::Full
+pub kimun_core::nfs::pinned_notes::PinOutcome::Pinned
+pub kimun_core::nfs::pinned_notes::PinOutcome::Pinned::position: usize
+impl core::clone::Clone for kimun_core::nfs::pinned_notes::PinOutcome
+pub fn kimun_core::nfs::pinned_notes::PinOutcome::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::nfs::pinned_notes::PinOutcome
+impl core::cmp::PartialEq for kimun_core::nfs::pinned_notes::PinOutcome
+pub fn kimun_core::nfs::pinned_notes::PinOutcome::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::nfs::pinned_notes::PinOutcome
+pub fn kimun_core::nfs::pinned_notes::PinOutcome::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for kimun_core::nfs::pinned_notes::PinOutcome
+impl core::marker::StructuralPartialEq for kimun_core::nfs::pinned_notes::PinOutcome
+pub enum kimun_core::nfs::pinned_notes::PinToggle
+pub kimun_core::nfs::pinned_notes::PinToggle::Full
+pub kimun_core::nfs::pinned_notes::PinToggle::Pinned
+pub kimun_core::nfs::pinned_notes::PinToggle::Pinned::position: usize
+pub kimun_core::nfs::pinned_notes::PinToggle::Unpinned
+impl core::clone::Clone for kimun_core::nfs::pinned_notes::PinToggle
+pub fn kimun_core::nfs::pinned_notes::PinToggle::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::nfs::pinned_notes::PinToggle
+impl core::cmp::PartialEq for kimun_core::nfs::pinned_notes::PinToggle
+pub fn kimun_core::nfs::pinned_notes::PinToggle::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::nfs::pinned_notes::PinToggle
+pub fn kimun_core::nfs::pinned_notes::PinToggle::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for kimun_core::nfs::pinned_notes::PinToggle
+impl core::marker::StructuralPartialEq for kimun_core::nfs::pinned_notes::PinToggle
+pub const kimun_core::nfs::pinned_notes::PINNED_NOTES_CAP: usize
+pub fn kimun_core::nfs::pinned_notes::position_of(&[kimun_core::nfs::VaultPath], &kimun_core::nfs::VaultPath) -> core::option::Option<usize>
+pub fn kimun_core::nfs::pinned_notes::remove(&mut alloc::vec::Vec<kimun_core::nfs::VaultPath>, &kimun_core::nfs::VaultPath) -> bool
+pub fn kimun_core::nfs::pinned_notes::remove_under_directory(&mut alloc::vec::Vec<kimun_core::nfs::VaultPath>, &kimun_core::nfs::VaultPath) -> bool
+pub fn kimun_core::nfs::pinned_notes::rewrite_directory_rename(&mut alloc::vec::Vec<kimun_core::nfs::VaultPath>, &kimun_core::nfs::VaultPath, &kimun_core::nfs::VaultPath) -> bool
+pub fn kimun_core::nfs::pinned_notes::rewrite_note_rename(&mut alloc::vec::Vec<kimun_core::nfs::VaultPath>, &kimun_core::nfs::VaultPath, &kimun_core::nfs::VaultPath) -> bool
+pub async fn kimun_core::nfs::pinned_notes::write_pinned_notes(&kimun_core::system::SystemPath, &[kimun_core::nfs::VaultPath]) -> core::result::Result<(), kimun_core::error::FSError>
+pub mod kimun_core::nfs::wiki_declaration
+pub enum kimun_core::nfs::wiki_declaration::WikiDeclarationKey
+pub kimun_core::nfs::wiki_declaration::WikiDeclarationKey::Log
+pub kimun_core::nfs::wiki_declaration::WikiDeclarationKey::Schema
+pub kimun_core::nfs::wiki_declaration::WikiDeclarationKey::Sources
+pub kimun_core::nfs::wiki_declaration::WikiDeclarationKey::Wiki
+impl kimun_core::nfs::wiki_declaration::WikiDeclarationKey
+pub fn kimun_core::nfs::wiki_declaration::WikiDeclarationKey::as_str(self) -> &'static str
+impl core::clone::Clone for kimun_core::nfs::wiki_declaration::WikiDeclarationKey
+pub fn kimun_core::nfs::wiki_declaration::WikiDeclarationKey::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::nfs::wiki_declaration::WikiDeclarationKey
+impl core::cmp::Ord for kimun_core::nfs::wiki_declaration::WikiDeclarationKey
+pub fn kimun_core::nfs::wiki_declaration::WikiDeclarationKey::cmp(&self, &Self) -> core::cmp::Ordering
+impl core::cmp::PartialEq for kimun_core::nfs::wiki_declaration::WikiDeclarationKey
+pub fn kimun_core::nfs::wiki_declaration::WikiDeclarationKey::eq(&self, &Self) -> bool
+impl core::cmp::PartialOrd for kimun_core::nfs::wiki_declaration::WikiDeclarationKey
+pub fn kimun_core::nfs::wiki_declaration::WikiDeclarationKey::partial_cmp(&self, &Self) -> core::option::Option<core::cmp::Ordering>
+impl core::fmt::Debug for kimun_core::nfs::wiki_declaration::WikiDeclarationKey
+pub fn kimun_core::nfs::wiki_declaration::WikiDeclarationKey::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for kimun_core::nfs::wiki_declaration::WikiDeclarationKey
+pub fn kimun_core::nfs::wiki_declaration::WikiDeclarationKey::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for kimun_core::nfs::wiki_declaration::WikiDeclarationKey
+pub fn kimun_core::nfs::wiki_declaration::WikiDeclarationKey::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::Copy for kimun_core::nfs::wiki_declaration::WikiDeclarationKey
+impl core::marker::StructuralPartialEq for kimun_core::nfs::wiki_declaration::WikiDeclarationKey
+pub struct kimun_core::nfs::wiki_declaration::DeclarationChange
+pub kimun_core::nfs::wiki_declaration::DeclarationChange::key: kimun_core::nfs::wiki_declaration::WikiDeclarationKey
+pub kimun_core::nfs::wiki_declaration::DeclarationChange::path: kimun_core::nfs::VaultPath
+impl core::clone::Clone for kimun_core::nfs::wiki_declaration::DeclarationChange
+pub fn kimun_core::nfs::wiki_declaration::DeclarationChange::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::nfs::wiki_declaration::DeclarationChange
+impl core::cmp::PartialEq for kimun_core::nfs::wiki_declaration::DeclarationChange
+pub fn kimun_core::nfs::wiki_declaration::DeclarationChange::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::nfs::wiki_declaration::DeclarationChange
+pub fn kimun_core::nfs::wiki_declaration::DeclarationChange::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::nfs::wiki_declaration::DeclarationChange
+pub struct kimun_core::nfs::wiki_declaration::WikiDeclaration
+pub kimun_core::nfs::wiki_declaration::WikiDeclaration::log: alloc::string::String
+pub kimun_core::nfs::wiki_declaration::WikiDeclaration::required_properties: alloc::vec::Vec<alloc::string::String>
+pub kimun_core::nfs::wiki_declaration::WikiDeclaration::schema: alloc::string::String
+pub kimun_core::nfs::wiki_declaration::WikiDeclaration::sources: alloc::string::String
+pub kimun_core::nfs::wiki_declaration::WikiDeclaration::wiki: alloc::string::String
+impl kimun_core::nfs::wiki_declaration::WikiDeclaration
+pub fn kimun_core::nfs::wiki_declaration::WikiDeclaration::defaults() -> Self
+pub fn kimun_core::nfs::wiki_declaration::WikiDeclaration::log_path(&self) -> kimun_core::nfs::VaultPath
+pub fn kimun_core::nfs::wiki_declaration::WikiDeclaration::schema_path(&self) -> kimun_core::nfs::VaultPath
+pub fn kimun_core::nfs::wiki_declaration::WikiDeclaration::sources_path(&self) -> kimun_core::nfs::VaultPath
+pub fn kimun_core::nfs::wiki_declaration::WikiDeclaration::validate(&self) -> core::result::Result<(), alloc::string::String>
+pub fn kimun_core::nfs::wiki_declaration::WikiDeclaration::wiki_path(&self) -> kimun_core::nfs::VaultPath
+pub fn kimun_core::nfs::wiki_declaration::WikiDeclaration::with_folders(&kimun_core::nfs::VaultPath, &kimun_core::nfs::VaultPath) -> Self
+impl core::clone::Clone for kimun_core::nfs::wiki_declaration::WikiDeclaration
+pub fn kimun_core::nfs::wiki_declaration::WikiDeclaration::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::nfs::wiki_declaration::WikiDeclaration
+impl core::cmp::PartialEq for kimun_core::nfs::wiki_declaration::WikiDeclaration
+pub fn kimun_core::nfs::wiki_declaration::WikiDeclaration::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::nfs::wiki_declaration::WikiDeclaration
+pub fn kimun_core::nfs::wiki_declaration::WikiDeclaration::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::nfs::wiki_declaration::WikiDeclaration
+impl serde_core::ser::Serialize for kimun_core::nfs::wiki_declaration::WikiDeclaration
+pub fn kimun_core::nfs::wiki_declaration::WikiDeclaration::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for kimun_core::nfs::wiki_declaration::WikiDeclaration
+pub fn kimun_core::nfs::wiki_declaration::WikiDeclaration::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+pub const kimun_core::nfs::wiki_declaration::WIKI_DECLARATION_LABEL: &str
+pub fn kimun_core::nfs::wiki_declaration::normalize_path_text(&str) -> alloc::string::String
+pub async fn kimun_core::nfs::wiki_declaration::write_wiki_declaration(&kimun_core::system::SystemPath, &kimun_core::nfs::wiki_declaration::WikiDeclaration) -> core::result::Result<(), kimun_core::error::FSError>
+pub enum kimun_core::nfs::EntryKind
+pub kimun_core::nfs::EntryKind::Attachment
+pub kimun_core::nfs::EntryKind::Directory
+pub kimun_core::nfs::EntryKind::Note
+impl core::clone::Clone for kimun_core::nfs::EntryKind
+pub fn kimun_core::nfs::EntryKind::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::nfs::EntryKind
+impl core::cmp::PartialEq for kimun_core::nfs::EntryKind
+pub fn kimun_core::nfs::EntryKind::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::nfs::EntryKind
+pub fn kimun_core::nfs::EntryKind::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for kimun_core::nfs::EntryKind
+impl core::marker::StructuralPartialEq for kimun_core::nfs::EntryKind
+pub struct kimun_core::nfs::BackupRef
+pub kimun_core::nfs::BackupRef::file: kimun_core::system::SystemPath
+pub kimun_core::nfs::BackupRef::note: kimun_core::nfs::VaultPath
+impl core::clone::Clone for kimun_core::BackupRef
+pub fn kimun_core::BackupRef::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::BackupRef
+impl core::cmp::PartialEq for kimun_core::BackupRef
+pub fn kimun_core::BackupRef::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::BackupRef
+pub fn kimun_core::BackupRef::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::BackupRef
+pub struct kimun_core::nfs::DirectoryEntryData
+pub kimun_core::nfs::DirectoryEntryData::path: kimun_core::nfs::VaultPath
+impl kimun_core::nfs::DirectoryEntryData
+pub fn kimun_core::nfs::DirectoryEntryData::get_details(&self) -> kimun_core::DirectoryDetails
+impl core::clone::Clone for kimun_core::nfs::DirectoryEntryData
+pub fn kimun_core::nfs::DirectoryEntryData::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::nfs::DirectoryEntryData
+impl core::cmp::PartialEq for kimun_core::nfs::DirectoryEntryData
+pub fn kimun_core::nfs::DirectoryEntryData::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::nfs::DirectoryEntryData
+pub fn kimun_core::nfs::DirectoryEntryData::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for kimun_core::nfs::DirectoryEntryData
+pub fn kimun_core::nfs::DirectoryEntryData::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::StructuralPartialEq for kimun_core::nfs::DirectoryEntryData
+pub struct kimun_core::nfs::NoteEntryData
+pub kimun_core::nfs::NoteEntryData::modified_secs: u64
+pub kimun_core::nfs::NoteEntryData::path: kimun_core::nfs::VaultPath
+pub kimun_core::nfs::NoteEntryData::size: u64
+impl core::clone::Clone for kimun_core::nfs::NoteEntryData
+pub fn kimun_core::nfs::NoteEntryData::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::nfs::NoteEntryData
+impl core::cmp::PartialEq for kimun_core::nfs::NoteEntryData
+pub fn kimun_core::nfs::NoteEntryData::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::nfs::NoteEntryData
+pub fn kimun_core::nfs::NoteEntryData::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for kimun_core::nfs::NoteEntryData
+pub fn kimun_core::nfs::NoteEntryData::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::StructuralPartialEq for kimun_core::nfs::NoteEntryData
+impl serde_core::ser::Serialize for kimun_core::nfs::NoteEntryData
+pub fn kimun_core::nfs::NoteEntryData::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+pub struct kimun_core::nfs::VaultPath
+impl kimun_core::nfs::VaultPath
+pub fn kimun_core::nfs::VaultPath::absolute(self) -> Self
+pub fn kimun_core::nfs::VaultPath::append(&self, &kimun_core::nfs::VaultPath) -> kimun_core::nfs::VaultPath
+pub fn kimun_core::nfs::VaultPath::conflict_copy(&self) -> kimun_core::nfs::VaultPath
+pub fn kimun_core::nfs::VaultPath::empty() -> Self
+pub fn kimun_core::nfs::VaultPath::ends_with(&self, &kimun_core::nfs::VaultPath) -> bool
+pub fn kimun_core::nfs::VaultPath::ensure_directory(&self) -> core::result::Result<(), kimun_core::error::FSError>
+pub fn kimun_core::nfs::VaultPath::ensure_note(&self) -> core::result::Result<(), kimun_core::error::FSError>
+pub fn kimun_core::nfs::VaultPath::flatten(&self) -> kimun_core::nfs::VaultPath
+pub fn kimun_core::nfs::VaultPath::from_path<P: core::convert::AsRef<std::path::Path>, F: core::convert::AsRef<std::path::Path>>(P, F) -> core::result::Result<Self, kimun_core::error::FSError>
+pub fn kimun_core::nfs::VaultPath::get_clean_name(&self) -> alloc::string::String
+pub fn kimun_core::nfs::VaultPath::get_name(&self) -> alloc::string::String
+pub fn kimun_core::nfs::VaultPath::get_name_on_conflict(&self) -> kimun_core::nfs::VaultPath
+pub fn kimun_core::nfs::VaultPath::get_parent_path(&self) -> (kimun_core::nfs::VaultPath, alloc::string::String)
+pub fn kimun_core::nfs::VaultPath::get_relative_to(&self, &kimun_core::nfs::VaultPath) -> kimun_core::nfs::VaultPath
+pub fn kimun_core::nfs::VaultPath::get_slices(&self) -> alloc::vec::Vec<alloc::string::String>
+pub fn kimun_core::nfs::VaultPath::is_absolute(&self) -> bool
+pub fn kimun_core::nfs::VaultPath::is_ancestor_of(&self, &kimun_core::nfs::VaultPath) -> bool
+pub fn kimun_core::nfs::VaultPath::is_at_or_below(&self, &kimun_core::nfs::VaultPath) -> bool
+pub fn kimun_core::nfs::VaultPath::is_dot_relative(&self) -> bool
+pub fn kimun_core::nfs::VaultPath::is_like(&self, &kimun_core::nfs::VaultPath) -> bool
+pub fn kimun_core::nfs::VaultPath::is_note(&self) -> bool
+pub fn kimun_core::nfs::VaultPath::is_note_file(&self) -> bool
+pub fn kimun_core::nfs::VaultPath::is_relative(&self) -> bool
+pub fn kimun_core::nfs::VaultPath::is_root_or_empty(&self) -> bool
+pub fn kimun_core::nfs::VaultPath::is_valid<S: core::convert::AsRef<str>>(S) -> bool
+pub fn kimun_core::nfs::VaultPath::new<S: core::convert::AsRef<str>>(S) -> Self
+pub fn kimun_core::nfs::VaultPath::note_path_from<S: core::convert::AsRef<str>>(S) -> Self
+pub fn kimun_core::nfs::VaultPath::relative_link_from_note(&self, &kimun_core::nfs::VaultPath) -> kimun_core::nfs::VaultPath
+pub fn kimun_core::nfs::VaultPath::relocated(&self, &kimun_core::nfs::VaultPath, &kimun_core::nfs::VaultPath) -> core::option::Option<kimun_core::nfs::VaultPath>
+pub fn kimun_core::nfs::VaultPath::resolve_against_note(&self, &kimun_core::nfs::VaultPath) -> kimun_core::nfs::VaultPath
+pub fn kimun_core::nfs::VaultPath::resolve_link_in_note(&self, &kimun_core::nfs::VaultPath) -> kimun_core::nfs::VaultPath
+pub fn kimun_core::nfs::VaultPath::root() -> Self
+pub fn kimun_core::nfs::VaultPath::tail(&self, usize) -> kimun_core::nfs::VaultPath
+pub fn kimun_core::nfs::VaultPath::to_absolute(&mut self)
+pub fn kimun_core::nfs::VaultPath::to_bare_string(&self) -> alloc::string::String
+pub fn kimun_core::nfs::VaultPath::to_pathbuf<P: core::convert::AsRef<std::path::Path>>(&self, P) -> std::path::PathBuf
+pub fn kimun_core::nfs::VaultPath::to_relative(&mut self)
+pub fn kimun_core::nfs::VaultPath::to_string_with_ext(&self) -> alloc::string::String
+impl kimun_core::nfs::VaultPath
+pub fn kimun_core::nfs::VaultPath::new_directory_in(&kimun_core::nfs::VaultPath, &str) -> core::result::Result<kimun_core::nfs::VaultPath, kimun_core::error::FSError>
+pub fn kimun_core::nfs::VaultPath::new_note_in(&kimun_core::nfs::VaultPath, &str) -> core::result::Result<kimun_core::nfs::VaultPath, kimun_core::error::FSError>
+impl core::clone::Clone for kimun_core::nfs::VaultPath
+pub fn kimun_core::nfs::VaultPath::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::nfs::VaultPath
+impl core::cmp::Ord for kimun_core::nfs::VaultPath
+pub fn kimun_core::nfs::VaultPath::cmp(&self, &Self) -> core::cmp::Ordering
+impl core::cmp::PartialEq for kimun_core::nfs::VaultPath
+pub fn kimun_core::nfs::VaultPath::eq(&self, &Self) -> bool
+impl core::cmp::PartialOrd for kimun_core::nfs::VaultPath
+pub fn kimun_core::nfs::VaultPath::partial_cmp(&self, &Self) -> core::option::Option<core::cmp::Ordering>
+impl core::convert::From<&kimun_core::nfs::VaultPath> for kimun_core::nfs::VaultPath
+pub fn kimun_core::nfs::VaultPath::from(&kimun_core::nfs::VaultPath) -> Self
+impl core::convert::TryFrom<&alloc::string::String> for kimun_core::nfs::VaultPath
+pub type kimun_core::nfs::VaultPath::Error = kimun_core::error::FSError
+pub fn kimun_core::nfs::VaultPath::try_from(&alloc::string::String) -> core::result::Result<Self, Self::Error>
+impl core::convert::TryFrom<&str> for kimun_core::nfs::VaultPath
+pub type kimun_core::nfs::VaultPath::Error = kimun_core::error::FSError
+pub fn kimun_core::nfs::VaultPath::try_from(&str) -> core::result::Result<Self, Self::Error>
+impl core::convert::TryFrom<alloc::string::String> for kimun_core::nfs::VaultPath
+pub type kimun_core::nfs::VaultPath::Error = kimun_core::error::FSError
+pub fn kimun_core::nfs::VaultPath::try_from(alloc::string::String) -> core::result::Result<Self, Self::Error>
+impl core::fmt::Debug for kimun_core::nfs::VaultPath
+pub fn kimun_core::nfs::VaultPath::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for kimun_core::nfs::VaultPath
+pub fn kimun_core::nfs::VaultPath::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for kimun_core::nfs::VaultPath
+pub fn kimun_core::nfs::VaultPath::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::StructuralPartialEq for kimun_core::nfs::VaultPath
+impl core::str::traits::FromStr for kimun_core::nfs::VaultPath
+pub type kimun_core::nfs::VaultPath::Err = kimun_core::error::FSError
+pub fn kimun_core::nfs::VaultPath::from_str(&str) -> core::result::Result<Self, Self::Err>
+impl serde_core::ser::Serialize for kimun_core::nfs::VaultPath
+pub fn kimun_core::nfs::VaultPath::serialize<S>(&self, S) -> core::result::Result<<S as serde_core::ser::Serializer>::Ok, <S as serde_core::ser::Serializer>::Error> where S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for kimun_core::nfs::VaultPath
+pub fn kimun_core::nfs::VaultPath::deserialize<D>(D) -> core::result::Result<Self, <D as serde_core::de::Deserializer>::Error> where D: serde_core::de::Deserializer<'de>
+pub const kimun_core::nfs::PATH_SEPARATOR: char
+pub fn kimun_core::nfs::to_lf(&str) -> alloc::string::String
+pub mod kimun_core::note
+pub enum kimun_core::note::FrontmatterFormat
+pub kimun_core::note::FrontmatterFormat::Toml
+pub kimun_core::note::FrontmatterFormat::Yaml
+impl core::clone::Clone for kimun_core::note::FrontmatterFormat
+pub fn kimun_core::note::FrontmatterFormat::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::note::FrontmatterFormat
+impl core::cmp::PartialEq for kimun_core::note::FrontmatterFormat
+pub fn kimun_core::note::FrontmatterFormat::eq(&self, &Self) -> bool
+impl core::default::Default for kimun_core::note::FrontmatterFormat
+pub fn kimun_core::note::FrontmatterFormat::default() -> Self
+impl core::fmt::Debug for kimun_core::note::FrontmatterFormat
+pub fn kimun_core::note::FrontmatterFormat::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for kimun_core::note::FrontmatterFormat
+impl core::marker::StructuralPartialEq for kimun_core::note::FrontmatterFormat
+impl core::str::traits::FromStr for kimun_core::note::FrontmatterFormat
+pub type kimun_core::note::FrontmatterFormat::Err = alloc::string::String
+pub fn kimun_core::note::FrontmatterFormat::from_str(&str) -> core::result::Result<Self, Self::Err>
+pub enum kimun_core::note::LinkType
+pub kimun_core::note::LinkType::Attachment(kimun_core::nfs::VaultPath)
+pub kimun_core::note::LinkType::Hashtag
+pub kimun_core::note::LinkType::Image(alloc::string::String)
+pub kimun_core::note::LinkType::Note(kimun_core::note::NoteTarget)
+pub kimun_core::note::LinkType::Url
+impl core::clone::Clone for kimun_core::note::LinkType
+pub fn kimun_core::note::LinkType::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::note::LinkType
+impl core::cmp::PartialEq for kimun_core::note::LinkType
+pub fn kimun_core::note::LinkType::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::note::LinkType
+pub fn kimun_core::note::LinkType::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::note::LinkType
+pub enum kimun_core::note::NoteTarget
+pub kimun_core::note::NoteTarget::Name(kimun_core::nfs::VaultPath)
+pub kimun_core::note::NoteTarget::Path(kimun_core::nfs::VaultPath)
+impl kimun_core::note::NoteTarget
+pub fn kimun_core::note::NoteTarget::from_markdown(&str, &kimun_core::nfs::VaultPath) -> core::option::Option<Self>
+pub fn kimun_core::note::NoteTarget::from_wikilink(&str, &kimun_core::nfs::VaultPath) -> core::option::Option<Self>
+pub fn kimun_core::note::NoteTarget::is_name(&self) -> bool
+pub fn kimun_core::note::NoteTarget::matches(&self, &kimun_core::nfs::VaultPath) -> bool
+pub fn kimun_core::note::NoteTarget::name(&self) -> alloc::string::String
+pub fn kimun_core::note::NoteTarget::path(&self) -> &kimun_core::nfs::VaultPath
+impl core::clone::Clone for kimun_core::note::NoteTarget
+pub fn kimun_core::note::NoteTarget::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::note::NoteTarget
+impl core::cmp::Ord for kimun_core::note::NoteTarget
+pub fn kimun_core::note::NoteTarget::cmp(&self, &Self) -> core::cmp::Ordering
+impl core::cmp::PartialEq for kimun_core::note::NoteTarget
+pub fn kimun_core::note::NoteTarget::eq(&self, &Self) -> bool
+impl core::cmp::PartialOrd for kimun_core::note::NoteTarget
+pub fn kimun_core::note::NoteTarget::partial_cmp(&self, &Self) -> core::option::Option<core::cmp::Ordering>
+impl core::fmt::Debug for kimun_core::note::NoteTarget
+pub fn kimun_core::note::NoteTarget::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for kimun_core::note::NoteTarget
+pub fn kimun_core::note::NoteTarget::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::StructuralPartialEq for kimun_core::note::NoteTarget
+pub enum kimun_core::note::PropertyKind
+pub kimun_core::note::PropertyKind::Bool
+pub kimun_core::note::PropertyKind::Date
+pub kimun_core::note::PropertyKind::DateTime
+pub kimun_core::note::PropertyKind::List
+pub kimun_core::note::PropertyKind::Number
+pub kimun_core::note::PropertyKind::Text
+impl kimun_core::note::PropertyKind
+pub const kimun_core::note::PropertyKind::ALL: [kimun_core::note::PropertyKind; 6]
+pub fn kimun_core::note::PropertyKind::as_str(self) -> &'static str
+impl core::clone::Clone for kimun_core::note::PropertyKind
+pub fn kimun_core::note::PropertyKind::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::note::PropertyKind
+impl core::cmp::PartialEq for kimun_core::note::PropertyKind
+pub fn kimun_core::note::PropertyKind::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::note::PropertyKind
+pub fn kimun_core::note::PropertyKind::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for kimun_core::note::PropertyKind
+pub fn kimun_core::note::PropertyKind::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for kimun_core::note::PropertyKind
+pub fn kimun_core::note::PropertyKind::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::Copy for kimun_core::note::PropertyKind
+impl core::marker::StructuralPartialEq for kimun_core::note::PropertyKind
+impl core::str::traits::FromStr for kimun_core::note::PropertyKind
+pub type kimun_core::note::PropertyKind::Err = alloc::string::String
+pub fn kimun_core::note::PropertyKind::from_str(&str) -> core::result::Result<Self, Self::Err>
+pub enum kimun_core::note::PropertyValue
+pub kimun_core::note::PropertyValue::Bool(bool)
+pub kimun_core::note::PropertyValue::Date(chrono::naive::date::NaiveDate)
+pub kimun_core::note::PropertyValue::DateTime(kimun_core::note::PropertyDateTime)
+pub kimun_core::note::PropertyValue::List(alloc::vec::Vec<alloc::string::String>)
+pub kimun_core::note::PropertyValue::Number(f64)
+pub kimun_core::note::PropertyValue::Text(alloc::string::String)
+impl kimun_core::note::PropertyValue
+pub fn kimun_core::note::PropertyValue::infer(&str) -> kimun_core::note::PropertyValue
+pub fn kimun_core::note::PropertyValue::kind(&self) -> kimun_core::note::PropertyKind
+pub fn kimun_core::note::PropertyValue::parse_as(kimun_core::note::PropertyKind, &[alloc::string::String]) -> core::result::Result<kimun_core::note::PropertyValue, alloc::string::String>
+impl core::clone::Clone for kimun_core::note::PropertyValue
+pub fn kimun_core::note::PropertyValue::clone(&self) -> Self
+impl core::cmp::PartialEq for kimun_core::note::PropertyValue
+pub fn kimun_core::note::PropertyValue::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::note::PropertyValue
+pub fn kimun_core::note::PropertyValue::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for kimun_core::note::PropertyValue
+pub fn kimun_core::note::PropertyValue::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::note::PropertyValue
+impl serde_core::ser::Serialize for kimun_core::note::PropertyValue
+pub fn kimun_core::note::PropertyValue::serialize<S: serde_core::ser::Serializer>(&self, S) -> core::result::Result<<S as serde_core::ser::Serializer>::Ok, <S as serde_core::ser::Serializer>::Error>
+pub struct kimun_core::note::ContentChunk
+pub kimun_core::note::ContentChunk::breadcrumb: alloc::string::String
+pub kimun_core::note::ContentChunk::text: alloc::string::String
+impl kimun_core::note::ContentChunk
+pub fn kimun_core::note::ContentChunk::breadcrumb_last(&self) -> core::option::Option<&str>
+pub fn kimun_core::note::ContentChunk::breadcrumb_parts(&self) -> impl core::iter::traits::iterator::Iterator<Item = &str>
+pub fn kimun_core::note::ContentChunk::get_breadcrumb(&self) -> &str
+pub fn kimun_core::note::ContentChunk::get_text(&self) -> &str
+pub fn kimun_core::note::ContentChunk::is_in_section(&self, &str) -> bool
+impl core::clone::Clone for kimun_core::note::ContentChunk
+pub fn kimun_core::note::ContentChunk::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::note::ContentChunk
+impl core::cmp::PartialEq for kimun_core::note::ContentChunk
+pub fn kimun_core::note::ContentChunk::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::note::ContentChunk
+pub fn kimun_core::note::ContentChunk::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::note::ContentChunk
+pub struct kimun_core::note::MarkdownNote
+pub kimun_core::note::MarkdownNote::links: alloc::vec::Vec<kimun_core::note::NoteLink>
+pub kimun_core::note::MarkdownNote::text: alloc::string::String
+impl core::clone::Clone for kimun_core::note::MarkdownNote
+pub fn kimun_core::note::MarkdownNote::clone(&self) -> Self
+impl core::cmp::PartialEq for kimun_core::note::MarkdownNote
+pub fn kimun_core::note::MarkdownNote::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::note::MarkdownNote
+pub fn kimun_core::note::MarkdownNote::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::note::MarkdownNote
+pub struct kimun_core::note::NoteContentData
+pub kimun_core::note::NoteContentData::hash: u64
+pub kimun_core::note::NoteContentData::title: alloc::string::String
+impl kimun_core::note::NoteContentData
+pub fn kimun_core::note::NoteContentData::new(alloc::string::String, u64) -> Self
+pub fn kimun_core::note::NoteContentData::version(&self) -> kimun_core::NoteVersion
+impl core::clone::Clone for kimun_core::note::NoteContentData
+pub fn kimun_core::note::NoteContentData::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::note::NoteContentData
+impl core::cmp::PartialEq for kimun_core::note::NoteContentData
+pub fn kimun_core::note::NoteContentData::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::note::NoteContentData
+pub fn kimun_core::note::NoteContentData::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for kimun_core::note::NoteContentData
+pub fn kimun_core::note::NoteContentData::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::note::NoteContentData
+impl serde_core::ser::Serialize for kimun_core::note::NoteContentData
+pub fn kimun_core::note::NoteContentData::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+pub struct kimun_core::note::NoteDetails
+pub kimun_core::note::NoteDetails::path: kimun_core::nfs::VaultPath
+pub kimun_core::note::NoteDetails::raw_text: alloc::string::String
+impl kimun_core::note::NoteDetails
+pub fn kimun_core::note::NoteDetails::chunks_and_links_of<S: core::convert::AsRef<str>>(&kimun_core::nfs::VaultPath, S) -> (alloc::vec::Vec<kimun_core::note::ContentChunk>, alloc::vec::Vec<kimun_core::note::NoteLink>)
+pub fn kimun_core::note::NoteDetails::content_chunks_of<S: core::convert::AsRef<str>>(S) -> alloc::vec::Vec<kimun_core::note::ContentChunk>
+pub fn kimun_core::note::NoteDetails::content_data_of<S: core::convert::AsRef<str>>(S) -> kimun_core::note::NoteContentData
+pub fn kimun_core::note::NoteDetails::get_chunks_and_links(&self) -> (alloc::vec::Vec<kimun_core::note::ContentChunk>, alloc::vec::Vec<kimun_core::note::NoteLink>)
+pub fn kimun_core::note::NoteDetails::get_content_chunks(&self) -> alloc::vec::Vec<kimun_core::note::ContentChunk>
+pub fn kimun_core::note::NoteDetails::get_content_data(&self) -> kimun_core::note::NoteContentData
+pub fn kimun_core::note::NoteDetails::get_markdown_and_links(&self) -> (alloc::string::String, alloc::vec::Vec<kimun_core::note::NoteLink>)
+pub fn kimun_core::note::NoteDetails::get_properties(&self) -> alloc::vec::Vec<kimun_core::note::PropertyEntry>
+pub fn kimun_core::note::NoteDetails::get_title(&self) -> alloc::string::String
+pub fn kimun_core::note::NoteDetails::get_title_from_text<S: core::convert::AsRef<str>>(S) -> alloc::string::String
+pub fn kimun_core::note::NoteDetails::index_data_of<S: core::convert::AsRef<str>>(&kimun_core::nfs::VaultPath, S) -> (kimun_core::note::NoteContentData, alloc::vec::Vec<kimun_core::note::ContentChunk>, alloc::vec::Vec<kimun_core::note::NoteLink>)
+pub fn kimun_core::note::NoteDetails::new<S: core::convert::AsRef<str>>(&kimun_core::nfs::VaultPath, S) -> Self
+pub fn kimun_core::note::NoteDetails::properties_of<S: core::convert::AsRef<str>>(S) -> alloc::vec::Vec<kimun_core::note::PropertyEntry>
+impl core::clone::Clone for kimun_core::note::NoteDetails
+pub fn kimun_core::note::NoteDetails::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::note::NoteDetails
+impl core::cmp::PartialEq for kimun_core::note::NoteDetails
+pub fn kimun_core::note::NoteDetails::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::note::NoteDetails
+pub fn kimun_core::note::NoteDetails::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for kimun_core::note::NoteDetails
+pub fn kimun_core::note::NoteDetails::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::note::NoteDetails
+pub struct kimun_core::note::NoteHeading
+pub kimun_core::note::NoteHeading::level: u8
+pub kimun_core::note::NoteHeading::line: usize
+pub kimun_core::note::NoteHeading::text: alloc::string::String
+impl core::clone::Clone for kimun_core::note::NoteHeading
+pub fn kimun_core::note::NoteHeading::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::note::NoteHeading
+impl core::cmp::PartialEq for kimun_core::note::NoteHeading
+pub fn kimun_core::note::NoteHeading::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::note::NoteHeading
+pub fn kimun_core::note::NoteHeading::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::note::NoteHeading
+impl serde_core::ser::Serialize for kimun_core::note::NoteHeading
+pub fn kimun_core::note::NoteHeading::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+pub struct kimun_core::note::NoteLink
+pub kimun_core::note::NoteLink::ltype: kimun_core::note::LinkType
+pub kimun_core::note::NoteLink::raw_link: alloc::string::String
+pub kimun_core::note::NoteLink::text: alloc::string::String
+impl kimun_core::note::NoteLink
+pub fn kimun_core::note::NoteLink::attachment<S: core::convert::AsRef<str>, R: core::convert::AsRef<str>>(&kimun_core::nfs::VaultPath, S, R) -> Self
+pub fn kimun_core::note::NoteLink::hashtag<S: core::convert::AsRef<str>>(S) -> Self
+pub fn kimun_core::note::NoteLink::image<S: core::convert::AsRef<str>, T: core::convert::AsRef<str>, U: core::convert::AsRef<str>>(S, T, U) -> Self
+pub fn kimun_core::note::NoteLink::note<S: core::convert::AsRef<str>, R: core::convert::AsRef<str>>(kimun_core::note::NoteTarget, S, R) -> Self
+pub fn kimun_core::note::NoteLink::url<S: core::convert::AsRef<str>, T: core::convert::AsRef<str>>(S, T) -> Self
+impl core::clone::Clone for kimun_core::note::NoteLink
+pub fn kimun_core::note::NoteLink::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::note::NoteLink
+impl core::cmp::PartialEq for kimun_core::note::NoteLink
+pub fn kimun_core::note::NoteLink::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::note::NoteLink
+pub fn kimun_core::note::NoteLink::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::note::NoteLink
+#[non_exhaustive] pub struct kimun_core::note::NoteMetadata
+pub kimun_core::note::NoteMetadata::headings: alloc::vec::Vec<kimun_core::note::NoteHeading>
+pub kimun_core::note::NoteMetadata::links: alloc::vec::Vec<alloc::string::String>
+pub kimun_core::note::NoteMetadata::properties: alloc::vec::Vec<kimun_core::note::PropertyEntry>
+pub kimun_core::note::NoteMetadata::tags: alloc::vec::Vec<alloc::string::String>
+impl kimun_core::note::NoteMetadata
+pub fn kimun_core::note::NoteMetadata::of(&str) -> Self
+impl core::clone::Clone for kimun_core::note::NoteMetadata
+pub fn kimun_core::note::NoteMetadata::clone(&self) -> Self
+impl core::cmp::PartialEq for kimun_core::note::NoteMetadata
+pub fn kimun_core::note::NoteMetadata::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::note::NoteMetadata
+pub fn kimun_core::note::NoteMetadata::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::note::NoteMetadata
+pub struct kimun_core::note::PropertyDateTime
+impl kimun_core::note::PropertyDateTime
+pub fn kimun_core::note::PropertyDateTime::local(chrono::naive::datetime::NaiveDateTime) -> Self
+pub fn kimun_core::note::PropertyDateTime::naive_local(&self) -> chrono::naive::datetime::NaiveDateTime
+pub fn kimun_core::note::PropertyDateTime::offset(&self) -> core::option::Option<chrono::offset::fixed::FixedOffset>
+pub fn kimun_core::note::PropertyDateTime::to_utc(self) -> chrono::datetime::DateTime<chrono::offset::utc::Utc>
+pub fn kimun_core::note::PropertyDateTime::with_offset(chrono::datetime::DateTime<chrono::offset::fixed::FixedOffset>) -> Self
+impl core::clone::Clone for kimun_core::note::PropertyDateTime
+pub fn kimun_core::note::PropertyDateTime::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::note::PropertyDateTime
+impl core::cmp::PartialEq for kimun_core::note::PropertyDateTime
+pub fn kimun_core::note::PropertyDateTime::eq(&self, &Self) -> bool
+impl core::convert::From<chrono::datetime::DateTime<chrono::offset::utc::Utc>> for kimun_core::note::PropertyDateTime
+pub fn kimun_core::note::PropertyDateTime::from(chrono::datetime::DateTime<chrono::offset::utc::Utc>) -> Self
+impl core::fmt::Debug for kimun_core::note::PropertyDateTime
+pub fn kimun_core::note::PropertyDateTime::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for kimun_core::note::PropertyDateTime
+pub fn kimun_core::note::PropertyDateTime::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for kimun_core::note::PropertyDateTime
+impl core::marker::StructuralPartialEq for kimun_core::note::PropertyDateTime
+pub struct kimun_core::note::PropertyInput
+impl kimun_core::note::PropertyInput
+pub fn kimun_core::note::PropertyInput::forced(self, core::option::Option<kimun_core::note::PropertyKind>) -> Self
+pub fn kimun_core::note::PropertyInput::forced_kind(&self) -> core::option::Option<kimun_core::note::PropertyKind>
+pub fn kimun_core::note::PropertyInput::implied(self, kimun_core::note::PropertyKind) -> Self
+pub fn kimun_core::note::PropertyInput::new(alloc::vec::Vec<alloc::string::String>) -> Self
+pub fn kimun_core::note::PropertyInput::resolve(&self, &str, core::option::Option<kimun_core::note::PropertyKind>) -> core::result::Result<kimun_core::note::PropertyValue, alloc::string::String>
+impl core::clone::Clone for kimun_core::note::PropertyInput
+pub fn kimun_core::note::PropertyInput::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::note::PropertyInput
+impl core::cmp::PartialEq for kimun_core::note::PropertyInput
+pub fn kimun_core::note::PropertyInput::eq(&self, &Self) -> bool
+impl core::default::Default for kimun_core::note::PropertyInput
+pub fn kimun_core::note::PropertyInput::default() -> Self
+impl core::fmt::Debug for kimun_core::note::PropertyInput
+pub fn kimun_core::note::PropertyInput::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::note::PropertyInput
+pub const kimun_core::note::BREADCRUMB_SEP: &str
+pub fn kimun_core::note::extract_labels(&str) -> alloc::vec::Vec<alloc::string::String>
+pub fn kimun_core::note::is_hashtag_label(&str) -> bool
+pub fn kimun_core::note::is_list_property_key(&str) -> bool
+pub fn kimun_core::note::note_headings(&str) -> alloc::vec::Vec<kimun_core::note::NoteHeading>
+pub fn kimun_core::note::property_keys_match(&str, &str) -> bool
+pub fn kimun_core::note::property_link_targets(&kimun_core::note::PropertyValue) -> alloc::vec::Vec<alloc::string::String>
+pub fn kimun_core::note::property_search_key(&str) -> core::option::Option<alloc::string::String>
+pub fn kimun_core::note::section_path_parts(&str) -> alloc::vec::Vec<alloc::string::String>
+pub fn kimun_core::note::text_below_frontmatter(&str) -> &str
+pub type kimun_core::note::PropertyEntry = (alloc::string::String, core::option::Option<kimun_core::note::PropertyValue>)
+pub mod kimun_core::system
+pub enum kimun_core::system::Host
+pub kimun_core::system::Host::Unix
+pub kimun_core::system::Host::Windows
+impl core::clone::Clone for kimun_core::system::Host
+pub fn kimun_core::system::Host::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::system::Host
+impl core::cmp::PartialEq for kimun_core::system::Host
+pub fn kimun_core::system::Host::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::system::Host
+pub fn kimun_core::system::Host::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for kimun_core::system::Host
+impl core::marker::StructuralPartialEq for kimun_core::system::Host
+pub enum kimun_core::system::PathKind
+pub kimun_core::system::PathKind::Dir
+pub kimun_core::system::PathKind::File
+impl core::clone::Clone for kimun_core::system::PathKind
+pub fn kimun_core::system::PathKind::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::system::PathKind
+impl core::cmp::PartialEq for kimun_core::system::PathKind
+pub fn kimun_core::system::PathKind::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::system::PathKind
+pub fn kimun_core::system::PathKind::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for kimun_core::system::PathKind
+impl core::marker::StructuralPartialEq for kimun_core::system::PathKind
+pub enum kimun_core::system::SystemError
+pub kimun_core::system::SystemError::AlreadyExists
+pub kimun_core::system::SystemError::AlreadyExists::path: alloc::string::String
+pub kimun_core::system::SystemError::Io
+pub kimun_core::system::SystemError::Io::action: &'static str
+pub kimun_core::system::SystemError::Io::path: alloc::string::String
+pub kimun_core::system::SystemError::Io::source: core::io::error::Error
+pub kimun_core::system::SystemError::Locked
+pub kimun_core::system::SystemError::Locked::action: &'static str
+pub kimun_core::system::SystemError::Locked::holders: alloc::string::String
+pub kimun_core::system::SystemError::Locked::path: alloc::string::String
+pub kimun_core::system::SystemError::Locked::source: core::io::error::Error
+pub kimun_core::system::SystemError::NoHome
+pub kimun_core::system::SystemError::NotAbsolute
+pub kimun_core::system::SystemError::NotAbsolute::path: alloc::string::String
+pub kimun_core::system::SystemError::Symlink
+pub kimun_core::system::SystemError::Symlink::path: alloc::string::String
+impl core::convert::From<kimun_core::system::SystemError> for kimun_core::error::FSError
+pub fn kimun_core::error::FSError::from(kimun_core::system::SystemError) -> Self
+impl core::error::Error for kimun_core::system::SystemError
+pub fn kimun_core::system::SystemError::source(&self) -> core::option::Option<&(dyn core::error::Error + 'static)>
+impl core::fmt::Debug for kimun_core::system::SystemError
+pub fn kimun_core::system::SystemError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for kimun_core::system::SystemError
+pub fn kimun_core::system::SystemError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct kimun_core::system::SystemPath(_)
+impl kimun_core::system::SystemPath
+pub fn kimun_core::system::SystemPath::as_path(&self) -> &std::path::Path
+pub fn kimun_core::system::SystemPath::canonical<P: core::convert::AsRef<std::path::Path>>(P) -> core::result::Result<Self, kimun_core::system::SystemError>
+pub fn kimun_core::system::SystemPath::exists(&self) -> bool
+pub fn kimun_core::system::SystemPath::into_path_buf(self) -> std::path::PathBuf
+pub fn kimun_core::system::SystemPath::is_dir(&self) -> bool
+pub fn kimun_core::system::SystemPath::join<S: core::convert::AsRef<std::path::Path>>(&self, S) -> Self
+pub fn kimun_core::system::SystemPath::parent(&self) -> core::option::Option<Self>
+pub fn kimun_core::system::SystemPath::resolve<P: core::convert::AsRef<std::path::Path>>(P, &kimun_core::system::SystemPath) -> Self
+pub fn kimun_core::system::SystemPath::resolve_with_home<P: core::convert::AsRef<std::path::Path>>(P, &kimun_core::system::SystemPath, core::option::Option<&kimun_core::system::SystemPath>) -> Self
+pub fn kimun_core::system::SystemPath::try_absolute<P: core::convert::AsRef<std::path::Path>>(P) -> core::result::Result<Self, kimun_core::system::SystemError>
+pub fn kimun_core::system::SystemPath::with_name_suffix(&self, &str) -> Self
+impl core::clone::Clone for kimun_core::system::SystemPath
+pub fn kimun_core::system::SystemPath::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::system::SystemPath
+impl core::cmp::Ord for kimun_core::system::SystemPath
+pub fn kimun_core::system::SystemPath::cmp(&self, &Self) -> core::cmp::Ordering
+impl core::cmp::PartialEq for kimun_core::system::SystemPath
+pub fn kimun_core::system::SystemPath::eq(&self, &Self) -> bool
+impl core::cmp::PartialOrd for kimun_core::system::SystemPath
+pub fn kimun_core::system::SystemPath::partial_cmp(&self, &Self) -> core::option::Option<core::cmp::Ordering>
+impl core::convert::AsRef<std::path::Path> for kimun_core::system::SystemPath
+pub fn kimun_core::system::SystemPath::as_ref(&self) -> &std::path::Path
+impl core::fmt::Debug for kimun_core::system::SystemPath
+pub fn kimun_core::system::SystemPath::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for kimun_core::system::SystemPath
+pub fn kimun_core::system::SystemPath::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for kimun_core::system::SystemPath
+pub fn kimun_core::system::SystemPath::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::StructuralPartialEq for kimun_core::system::SystemPath
+pub const kimun_core::system::HOST: kimun_core::system::Host
+pub fn kimun_core::system::app_dir() -> core::result::Result<kimun_core::system::SystemPath, kimun_core::system::SystemError>
+pub fn kimun_core::system::browse_root() -> core::result::Result<kimun_core::system::SystemPath, kimun_core::system::SystemError>
+pub fn kimun_core::system::create_dir<P: core::convert::AsRef<std::path::Path>>(P) -> core::result::Result<kimun_core::system::SystemPath, kimun_core::system::SystemError>
+pub fn kimun_core::system::ensure_app_dir() -> core::result::Result<kimun_core::system::SystemPath, kimun_core::system::SystemError>
+pub fn kimun_core::system::ensure_dir(&kimun_core::system::SystemPath) -> core::result::Result<(), kimun_core::system::SystemError>
+pub fn kimun_core::system::has_windows_prefix(&str) -> bool
+pub fn kimun_core::system::home() -> core::result::Result<kimun_core::system::SystemPath, kimun_core::system::SystemError>
+pub fn kimun_core::system::home_relative(&str) -> core::option::Option<&str>
+pub fn kimun_core::system::log_dir() -> kimun_core::system::SystemPath
+pub fn kimun_core::system::looks_like_host_path(&str) -> bool
+pub fn kimun_core::system::move_file(&std::path::Path, &std::path::Path) -> core::result::Result<(), kimun_core::system::SystemError>
+pub fn kimun_core::system::path_kind(&kimun_core::system::SystemPath) -> core::result::Result<core::option::Option<kimun_core::system::PathKind>, kimun_core::system::SystemError>
+pub fn kimun_core::system::path_to_string<P: core::convert::AsRef<std::path::Path>>(P) -> alloc::string::String
+pub fn kimun_core::system::plain_path(&std::path::Path) -> std::path::PathBuf
+pub fn kimun_core::system::read_dir(&kimun_core::system::SystemPath) -> core::result::Result<alloc::vec::Vec<kimun_core::system::SystemPath>, kimun_core::system::SystemError>
+pub fn kimun_core::system::read_file(&kimun_core::system::SystemPath) -> core::result::Result<core::option::Option<alloc::vec::Vec<u8>>, kimun_core::system::SystemError>
+pub fn kimun_core::system::remove_empty_dir(&std::path::Path) -> core::result::Result<(), kimun_core::system::SystemError>
+pub fn kimun_core::system::remove_file(&std::path::Path) -> core::result::Result<(), kimun_core::system::SystemError>
+pub fn kimun_core::system::replace_atomically(&std::path::Path, &[u8]) -> core::result::Result<(), kimun_core::system::SystemError>
+pub fn kimun_core::system::same_place(&std::path::Path, &std::path::Path) -> bool
+pub fn kimun_core::system::working_dir() -> core::result::Result<kimun_core::system::SystemPath, kimun_core::system::SystemError>
+pub fn kimun_core::system::write_private_file(&kimun_core::system::SystemPath, &str) -> core::result::Result<(), kimun_core::system::SystemError>
+pub mod kimun_core::workspace
+pub enum kimun_core::workspace::RegistryError
+pub kimun_core::workspace::RegistryError::Duplicate
+pub kimun_core::workspace::RegistryError::Duplicate::name: alloc::string::String
+pub kimun_core::workspace::RegistryError::EmptyName
+pub kimun_core::workspace::RegistryError::InvalidName
+pub kimun_core::workspace::RegistryError::InvalidName::error: kimun_core::nfs::filename::InvalidFilenameError
+pub kimun_core::workspace::RegistryError::InvalidName::name: alloc::string::String
+pub kimun_core::workspace::RegistryError::IsCurrent
+pub kimun_core::workspace::RegistryError::IsCurrent::name: alloc::string::String
+pub kimun_core::workspace::RegistryError::NotFound
+pub kimun_core::workspace::RegistryError::NotFound::name: alloc::string::String
+impl core::clone::Clone for kimun_core::workspace::RegistryError
+pub fn kimun_core::workspace::RegistryError::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::workspace::RegistryError
+impl core::cmp::PartialEq for kimun_core::workspace::RegistryError
+pub fn kimun_core::workspace::RegistryError::eq(&self, &Self) -> bool
+impl core::error::Error for kimun_core::workspace::RegistryError
+impl core::fmt::Debug for kimun_core::workspace::RegistryError
+pub fn kimun_core::workspace::RegistryError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for kimun_core::workspace::RegistryError
+pub fn kimun_core::workspace::RegistryError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::workspace::RegistryError
+pub struct kimun_core::workspace::Workspace
+impl kimun_core::workspace::Workspace
+pub fn kimun_core::workspace::Workspace::inbox(&self) -> &kimun_core::nfs::VaultPath
+pub fn kimun_core::workspace::Workspace::index_file(&self, &kimun_core::system::SystemPath) -> kimun_core::IndexFile
+pub fn kimun_core::workspace::Workspace::name(&self) -> &str
+pub fn kimun_core::workspace::Workspace::new(&str, kimun_core::system::SystemPath) -> Self
+pub async fn kimun_core::workspace::Workspace::open(&self, &kimun_core::system::SystemPath, kimun_core::EditOrigin) -> core::result::Result<kimun_core::NoteVault, kimun_core::error::VaultError>
+pub fn kimun_core::workspace::Workspace::quick_note(&self) -> &kimun_core::nfs::VaultPath
+pub fn kimun_core::workspace::Workspace::root(&self) -> &kimun_core::system::SystemPath
+impl core::clone::Clone for kimun_core::workspace::Workspace
+pub fn kimun_core::workspace::Workspace::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::workspace::Workspace
+impl core::cmp::PartialEq for kimun_core::workspace::Workspace
+pub fn kimun_core::workspace::Workspace::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::workspace::Workspace
+pub fn kimun_core::workspace::Workspace::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::workspace::Workspace
+pub struct kimun_core::workspace::WorkspaceEntry
+pub kimun_core::workspace::WorkspaceEntry::created: chrono::datetime::DateTime<chrono::offset::utc::Utc>
+pub kimun_core::workspace::WorkspaceEntry::file_key: core::option::Option<alloc::string::String>
+pub kimun_core::workspace::WorkspaceEntry::inbox_path: core::option::Option<alloc::string::String>
+pub kimun_core::workspace::WorkspaceEntry::path: std::path::PathBuf
+pub kimun_core::workspace::WorkspaceEntry::quick_note_path: core::option::Option<alloc::string::String>
+pub kimun_core::workspace::WorkspaceEntry::resolved_path: core::option::Option<std::path::PathBuf>
+impl kimun_core::workspace::WorkspaceEntry
+pub fn kimun_core::workspace::WorkspaceEntry::effective_inbox_path(&self) -> alloc::string::String
+pub fn kimun_core::workspace::WorkspaceEntry::effective_path(&self) -> &std::path::PathBuf
+pub fn kimun_core::workspace::WorkspaceEntry::effective_quick_note_path(&self) -> alloc::string::String
+pub fn kimun_core::workspace::WorkspaceEntry::file_key_or(&self, &str) -> alloc::string::String
+pub fn kimun_core::workspace::WorkspaceEntry::resolve_against(&mut self, &kimun_core::system::SystemPath)
+pub fn kimun_core::workspace::WorkspaceEntry::workspace(&self, &str) -> core::result::Result<kimun_core::workspace::Workspace, kimun_core::error::VaultError>
+impl core::clone::Clone for kimun_core::workspace::WorkspaceEntry
+pub fn kimun_core::workspace::WorkspaceEntry::clone(&self) -> Self
+impl core::cmp::PartialEq for kimun_core::workspace::WorkspaceEntry
+pub fn kimun_core::workspace::WorkspaceEntry::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::workspace::WorkspaceEntry
+pub fn kimun_core::workspace::WorkspaceEntry::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::workspace::WorkspaceEntry
+impl serde_core::ser::Serialize for kimun_core::workspace::WorkspaceEntry
+pub fn kimun_core::workspace::WorkspaceEntry::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for kimun_core::workspace::WorkspaceEntry
+pub fn kimun_core::workspace::WorkspaceEntry::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+pub struct kimun_core::workspace::WorkspaceRegistry
+impl kimun_core::workspace::WorkspaceRegistry
+pub fn kimun_core::workspace::WorkspaceRegistry::add(&mut self, &str, std::path::PathBuf) -> core::result::Result<alloc::string::String, kimun_core::workspace::RegistryError>
+pub fn kimun_core::workspace::WorkspaceRegistry::check_new_name(&self, &str) -> core::result::Result<alloc::string::String, kimun_core::workspace::RegistryError>
+pub fn kimun_core::workspace::WorkspaceRegistry::contains(&self, &str) -> bool
+pub fn kimun_core::workspace::WorkspaceRegistry::current(&self) -> core::option::Option<(&str, &kimun_core::workspace::WorkspaceEntry)>
+pub fn kimun_core::workspace::WorkspaceRegistry::current_name(&self) -> core::option::Option<&str>
+pub fn kimun_core::workspace::WorkspaceRegistry::current_name_raw(&self) -> &str
+pub fn kimun_core::workspace::WorkspaceRegistry::current_workspace(&self) -> core::option::Option<core::result::Result<kimun_core::workspace::Workspace, kimun_core::error::VaultError>>
+pub fn kimun_core::workspace::WorkspaceRegistry::entries(&self) -> impl core::iter::traits::iterator::Iterator<Item = (&str, &kimun_core::workspace::WorkspaceEntry)>
+pub fn kimun_core::workspace::WorkspaceRegistry::from_parts(alloc::string::String, alloc::collections::btree::map::BTreeMap<alloc::string::String, kimun_core::workspace::WorkspaceEntry>) -> Self
+pub fn kimun_core::workspace::WorkspaceRegistry::get(&self, &str) -> core::option::Option<&kimun_core::workspace::WorkspaceEntry>
+pub fn kimun_core::workspace::WorkspaceRegistry::is_empty(&self) -> bool
+pub fn kimun_core::workspace::WorkspaceRegistry::len(&self) -> usize
+pub const fn kimun_core::workspace::WorkspaceRegistry::new() -> Self
+pub fn kimun_core::workspace::WorkspaceRegistry::normalize_name(&str) -> core::result::Result<alloc::string::String, kimun_core::workspace::RegistryError>
+pub fn kimun_core::workspace::WorkspaceRegistry::remove(&mut self, &str) -> core::result::Result<kimun_core::workspace::WorkspaceEntry, kimun_core::workspace::RegistryError>
+pub fn kimun_core::workspace::WorkspaceRegistry::rename(&mut self, &str, &str) -> core::result::Result<alloc::string::String, kimun_core::workspace::RegistryError>
+pub fn kimun_core::workspace::WorkspaceRegistry::repair_current(&mut self) -> bool
+pub fn kimun_core::workspace::WorkspaceRegistry::resolve_against(&mut self, &kimun_core::system::SystemPath)
+pub fn kimun_core::workspace::WorkspaceRegistry::set_path(&mut self, &str, std::path::PathBuf) -> core::result::Result<bool, kimun_core::workspace::RegistryError>
+pub fn kimun_core::workspace::WorkspaceRegistry::switch(&mut self, &str) -> core::result::Result<(), kimun_core::workspace::RegistryError>
+impl core::clone::Clone for kimun_core::workspace::WorkspaceRegistry
+pub fn kimun_core::workspace::WorkspaceRegistry::clone(&self) -> Self
+impl core::cmp::PartialEq for kimun_core::workspace::WorkspaceRegistry
+pub fn kimun_core::workspace::WorkspaceRegistry::eq(&self, &Self) -> bool
+impl core::default::Default for kimun_core::workspace::WorkspaceRegistry
+pub fn kimun_core::workspace::WorkspaceRegistry::default() -> Self
+impl core::fmt::Debug for kimun_core::workspace::WorkspaceRegistry
+pub fn kimun_core::workspace::WorkspaceRegistry::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::workspace::WorkspaceRegistry
+impl serde_core::ser::Serialize for kimun_core::workspace::WorkspaceRegistry
+pub fn kimun_core::workspace::WorkspaceRegistry::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for kimun_core::workspace::WorkspaceRegistry
+pub fn kimun_core::workspace::WorkspaceRegistry::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+pub enum kimun_core::ActionTarget<'a>
+pub kimun_core::ActionTarget::Delete(&'a kimun_core::nfs::VaultPath)
+pub kimun_core::ActionTarget::FoundAtRun
+pub kimun_core::ActionTarget::Journal(core::option::Option<&'a str>)
+pub kimun_core::ActionTarget::Move
+pub kimun_core::ActionTarget::Move::from: &'a kimun_core::nfs::VaultPath
+pub kimun_core::ActionTarget::Move::to: &'a kimun_core::nfs::VaultPath
+pub kimun_core::ActionTarget::Note(&'a kimun_core::nfs::VaultPath)
+pub kimun_core::ActionTarget::WikiLog
+impl<'a> kimun_core::ActionTarget<'a>
+pub fn kimun_core::ActionTarget<'a>::note(&self) -> core::option::Option<&'a kimun_core::nfs::VaultPath>
+impl<'a> core::clone::Clone for kimun_core::ActionTarget<'a>
+pub fn kimun_core::ActionTarget<'a>::clone(&self) -> Self
+impl<'a> core::cmp::Eq for kimun_core::ActionTarget<'a>
+impl<'a> core::cmp::PartialEq for kimun_core::ActionTarget<'a>
+pub fn kimun_core::ActionTarget<'a>::eq(&self, &Self) -> bool
+impl<'a> core::fmt::Debug for kimun_core::ActionTarget<'a>
+pub fn kimun_core::ActionTarget<'a>::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl<'a> core::marker::Copy for kimun_core::ActionTarget<'a>
+impl<'a> core::marker::StructuralPartialEq for kimun_core::ActionTarget<'a>
+pub enum kimun_core::AttachmentContent
+pub kimun_core::AttachmentContent::Binary
+pub kimun_core::AttachmentContent::Text
+pub kimun_core::AttachmentContent::Text::text: alloc::string::String
+pub kimun_core::AttachmentContent::Text::truncated: bool
+impl core::clone::Clone for kimun_core::AttachmentContent
+pub fn kimun_core::AttachmentContent::clone(&self) -> Self
+impl core::cmp::PartialEq for kimun_core::AttachmentContent
+pub fn kimun_core::AttachmentContent::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::AttachmentContent
+pub fn kimun_core::AttachmentContent::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::AttachmentContent
+pub enum kimun_core::CardError
+pub kimun_core::CardError::Disabled
+pub kimun_core::CardError::Invalid(alloc::string::String)
+pub kimun_core::CardError::Io(kimun_core::error::FSError)
+pub kimun_core::CardError::NoSuchNote
+pub kimun_core::CardError::Stale
+impl core::convert::From<kimun_core::error::FSError> for kimun_core::CardError
+pub fn kimun_core::CardError::from(kimun_core::error::FSError) -> Self
+impl core::error::Error for kimun_core::CardError
+pub fn kimun_core::CardError::source(&self) -> core::option::Option<&(dyn core::error::Error + 'static)>
+impl core::fmt::Debug for kimun_core::CardError
+pub fn kimun_core::CardError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for kimun_core::CardError
+pub fn kimun_core::CardError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub enum kimun_core::CardStatus
+pub kimun_core::CardStatus::Current(kimun_core::CardFile)
+pub kimun_core::CardStatus::None
+pub kimun_core::CardStatus::Stale(kimun_core::CardFile)
+impl core::clone::Clone for kimun_core::CardStatus
+pub fn kimun_core::CardStatus::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::CardStatus
+impl core::cmp::PartialEq for kimun_core::CardStatus
+pub fn kimun_core::CardStatus::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::CardStatus
+pub fn kimun_core::CardStatus::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::CardStatus
+pub enum kimun_core::CatalogueView
+pub kimun_core::CatalogueView::Overview
+pub kimun_core::CatalogueView::Overview::groups: alloc::vec::Vec<kimun_core::CatalogueGroup>
+pub kimun_core::CatalogueView::Overview::total: usize
+pub kimun_core::CatalogueView::Pages(kimun_core::Catalogue)
+impl core::clone::Clone for kimun_core::CatalogueView
+pub fn kimun_core::CatalogueView::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::CatalogueView
+impl core::cmp::PartialEq for kimun_core::CatalogueView
+pub fn kimun_core::CatalogueView::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::CatalogueView
+pub fn kimun_core::CatalogueView::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::CatalogueView
+impl serde_core::ser::Serialize for kimun_core::CatalogueView
+pub fn kimun_core::CatalogueView::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+pub enum kimun_core::DateSource
+pub kimun_core::DateSource::Journal
+pub kimun_core::DateSource::Property(alloc::string::String)
+impl core::clone::Clone for kimun_core::DateSource
+pub fn kimun_core::DateSource::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::DateSource
+impl core::cmp::PartialEq for kimun_core::DateSource
+pub fn kimun_core::DateSource::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::DateSource
+pub fn kimun_core::DateSource::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::DateSource
+pub enum kimun_core::EditOrigin
+pub kimun_core::EditOrigin::Automated
+pub kimun_core::EditOrigin::Person
+impl core::clone::Clone for kimun_core::EditOrigin
+pub fn kimun_core::EditOrigin::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::EditOrigin
+impl core::cmp::PartialEq for kimun_core::EditOrigin
+pub fn kimun_core::EditOrigin::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::EditOrigin
+pub fn kimun_core::EditOrigin::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for kimun_core::EditOrigin
+impl core::marker::StructuralPartialEq for kimun_core::EditOrigin
+pub enum kimun_core::EntityKind
+pub kimun_core::EntityKind::Organization
+pub kimun_core::EntityKind::Other
+pub kimun_core::EntityKind::Person
+pub kimun_core::EntityKind::Place
+pub kimun_core::EntityKind::Project
+pub kimun_core::EntityKind::Technology
+impl core::clone::Clone for kimun_core::EntityKind
+pub fn kimun_core::EntityKind::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::EntityKind
+impl core::cmp::PartialEq for kimun_core::EntityKind
+pub fn kimun_core::EntityKind::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::EntityKind
+pub fn kimun_core::EntityKind::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for kimun_core::EntityKind
+impl core::marker::StructuralPartialEq for kimun_core::EntityKind
+impl serde_core::ser::Serialize for kimun_core::EntityKind
+pub fn kimun_core::EntityKind::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for kimun_core::EntityKind
+pub fn kimun_core::EntityKind::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+pub enum kimun_core::EntryKind
+pub kimun_core::EntryKind::Attachment
+pub kimun_core::EntryKind::Directory
+pub kimun_core::EntryKind::Note
+impl core::clone::Clone for kimun_core::nfs::EntryKind
+pub fn kimun_core::nfs::EntryKind::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::nfs::EntryKind
+impl core::cmp::PartialEq for kimun_core::nfs::EntryKind
+pub fn kimun_core::nfs::EntryKind::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::nfs::EntryKind
+pub fn kimun_core::nfs::EntryKind::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for kimun_core::nfs::EntryKind
+impl core::marker::StructuralPartialEq for kimun_core::nfs::EntryKind
+pub enum kimun_core::ExtractError
+pub kimun_core::ExtractError::Io
+pub kimun_core::ExtractError::Io::path: alloc::string::String
+pub kimun_core::ExtractError::Io::source: kimun_core::error::FSError
+pub kimun_core::ExtractError::NotAFile
+pub kimun_core::ExtractError::NotText
+pub kimun_core::ExtractError::TooLarge
+pub kimun_core::ExtractError::TooLarge::bytes: u64
+pub kimun_core::ExtractError::Unsupported
+pub kimun_core::ExtractError::Unsupported::extension: alloc::string::String
+impl core::error::Error for kimun_core::ExtractError
+pub fn kimun_core::ExtractError::source(&self) -> core::option::Option<&(dyn core::error::Error + 'static)>
+impl core::fmt::Debug for kimun_core::ExtractError
+pub fn kimun_core::ExtractError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for kimun_core::ExtractError
+pub fn kimun_core::ExtractError::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub enum kimun_core::FilterKind
+pub kimun_core::FilterKind::Heading
+pub kimun_core::FilterKind::Label
+pub kimun_core::FilterKind::LinkedFrom
+pub kimun_core::FilterKind::LinksTo
+pub kimun_core::FilterKind::Name
+pub kimun_core::FilterKind::Path
+pub kimun_core::FilterKind::Property
+pub kimun_core::FilterKind::Text
+impl core::clone::Clone for kimun_core::FilterKind
+pub fn kimun_core::FilterKind::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::FilterKind
+impl core::cmp::PartialEq for kimun_core::FilterKind
+pub fn kimun_core::FilterKind::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::FilterKind
+pub fn kimun_core::FilterKind::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for kimun_core::FilterKind
+pub fn kimun_core::FilterKind::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::Copy for kimun_core::FilterKind
+impl core::marker::StructuralPartialEq for kimun_core::FilterKind
+pub enum kimun_core::FilterValue
+pub kimun_core::FilterValue::Label(kimun_core::LabelFilter)
+pub kimun_core::FilterValue::Pattern
+pub kimun_core::FilterValue::Pattern::mode: kimun_core::MatchMode
+pub kimun_core::FilterValue::Pattern::text: alloc::string::String
+pub kimun_core::FilterValue::Property(kimun_core::PropertyFilter)
+impl core::clone::Clone for kimun_core::FilterValue
+pub fn kimun_core::FilterValue::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::FilterValue
+impl core::cmp::PartialEq for kimun_core::FilterValue
+pub fn kimun_core::FilterValue::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::FilterValue
+pub fn kimun_core::FilterValue::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for kimun_core::FilterValue
+pub fn kimun_core::FilterValue::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::StructuralPartialEq for kimun_core::FilterValue
+pub enum kimun_core::Host
+pub kimun_core::Host::Unix
+pub kimun_core::Host::Windows
+impl core::clone::Clone for kimun_core::system::Host
+pub fn kimun_core::system::Host::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::system::Host
+impl core::cmp::PartialEq for kimun_core::system::Host
+pub fn kimun_core::system::Host::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::system::Host
+pub fn kimun_core::system::Host::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for kimun_core::system::Host
+impl core::marker::StructuralPartialEq for kimun_core::system::Host
+pub enum kimun_core::LinkResolution
+pub kimun_core::LinkResolution::Ambiguous(alloc::vec::Vec<(kimun_core::nfs::NoteEntryData, kimun_core::note::NoteContentData)>)
+pub kimun_core::LinkResolution::Missing(kimun_core::nfs::VaultPath)
+pub kimun_core::LinkResolution::Note(kimun_core::nfs::NoteEntryData, kimun_core::note::NoteContentData)
+impl core::clone::Clone for kimun_core::LinkResolution
+pub fn kimun_core::LinkResolution::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::LinkResolution
+impl core::cmp::PartialEq for kimun_core::LinkResolution
+pub fn kimun_core::LinkResolution::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::LinkResolution
+pub fn kimun_core::LinkResolution::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::LinkResolution
+pub enum kimun_core::MatchMode
+pub kimun_core::MatchMode::Directory
+pub kimun_core::MatchMode::Literal
+pub kimun_core::MatchMode::Prefix
+pub kimun_core::MatchMode::Substring
+pub kimun_core::MatchMode::Wildcard
+impl core::clone::Clone for kimun_core::MatchMode
+pub fn kimun_core::MatchMode::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::MatchMode
+impl core::cmp::PartialEq for kimun_core::MatchMode
+pub fn kimun_core::MatchMode::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::MatchMode
+pub fn kimun_core::MatchMode::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for kimun_core::MatchMode
+pub fn kimun_core::MatchMode::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::Copy for kimun_core::MatchMode
+impl core::marker::StructuralPartialEq for kimun_core::MatchMode
+pub enum kimun_core::MatchedBy
+pub kimun_core::MatchedBy::Embedding(usize)
+pub kimun_core::MatchedBy::Query(usize)
+impl core::clone::Clone for kimun_core::MatchedBy
+pub fn kimun_core::MatchedBy::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::MatchedBy
+impl core::cmp::PartialEq for kimun_core::MatchedBy
+pub fn kimun_core::MatchedBy::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::MatchedBy
+pub fn kimun_core::MatchedBy::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for kimun_core::MatchedBy
+impl core::marker::StructuralPartialEq for kimun_core::MatchedBy
+pub enum kimun_core::NoteChange
+pub kimun_core::NoteChange::Changed(kimun_core::nfs::VaultPath)
+pub kimun_core::NoteChange::Created(kimun_core::nfs::VaultPath)
+pub kimun_core::NoteChange::Deleted(kimun_core::nfs::VaultPath)
+pub kimun_core::NoteChange::Renamed
+pub kimun_core::NoteChange::Renamed::from: kimun_core::nfs::VaultPath
+pub kimun_core::NoteChange::Renamed::to: kimun_core::nfs::VaultPath
+pub kimun_core::NoteChange::Written(kimun_core::nfs::VaultPath)
+impl core::clone::Clone for kimun_core::NoteChange
+pub fn kimun_core::NoteChange::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::NoteChange
+impl core::cmp::PartialEq for kimun_core::NoteChange
+pub fn kimun_core::NoteChange::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::NoteChange
+pub fn kimun_core::NoteChange::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::NoteChange
+pub enum kimun_core::NoteType
+pub kimun_core::NoteType::Decision
+pub kimun_core::NoteType::Howto
+pub kimun_core::NoteType::Idea
+pub kimun_core::NoteType::Log
+pub kimun_core::NoteType::Meeting
+pub kimun_core::NoteType::Other
+pub kimun_core::NoteType::Plan
+pub kimun_core::NoteType::Reference
+pub kimun_core::NoteType::Reflection
+pub kimun_core::NoteType::Research
+pub kimun_core::NoteType::Todo
+impl core::clone::Clone for kimun_core::NoteType
+pub fn kimun_core::NoteType::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::NoteType
+impl core::cmp::PartialEq for kimun_core::NoteType
+pub fn kimun_core::NoteType::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::NoteType
+pub fn kimun_core::NoteType::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for kimun_core::NoteType
+impl core::marker::StructuralPartialEq for kimun_core::NoteType
+impl serde_core::ser::Serialize for kimun_core::NoteType
+pub fn kimun_core::NoteType::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for kimun_core::NoteType
+pub fn kimun_core::NoteType::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+pub enum kimun_core::NotesValidation
+pub kimun_core::NotesValidation::Fast
+pub kimun_core::NotesValidation::Full
+pub kimun_core::NotesValidation::None
+impl core::clone::Clone for kimun_core::NotesValidation
+pub fn kimun_core::NotesValidation::clone(&self) -> Self
+impl core::cmp::PartialEq for kimun_core::NotesValidation
+pub fn kimun_core::NotesValidation::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::NotesValidation
+pub fn kimun_core::NotesValidation::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for kimun_core::NotesValidation
+pub fn kimun_core::NotesValidation::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for kimun_core::NotesValidation
+impl core::marker::StructuralPartialEq for kimun_core::NotesValidation
+pub enum kimun_core::OrderBy
+pub kimun_core::OrderBy::FileName
+pub kimun_core::OrderBy::FileName::asc: bool
+pub kimun_core::OrderBy::Property
+pub kimun_core::OrderBy::Property::asc: bool
+pub kimun_core::OrderBy::Property::key: alloc::string::String
+pub kimun_core::OrderBy::Title
+pub kimun_core::OrderBy::Title::asc: bool
+impl kimun_core::OrderBy
+pub fn kimun_core::OrderBy::field(&self) -> (kimun_core::OrderField, bool)
+impl core::clone::Clone for kimun_core::OrderBy
+pub fn kimun_core::OrderBy::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::OrderBy
+impl core::cmp::PartialEq for kimun_core::OrderBy
+pub fn kimun_core::OrderBy::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::OrderBy
+pub fn kimun_core::OrderBy::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::OrderBy
+pub enum kimun_core::OrderField
+pub kimun_core::OrderField::FileName
+pub kimun_core::OrderField::Property(alloc::string::String)
+pub kimun_core::OrderField::Title
+impl core::clone::Clone for kimun_core::OrderField
+pub fn kimun_core::OrderField::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::OrderField
+impl core::cmp::PartialEq for kimun_core::OrderField
+pub fn kimun_core::OrderField::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::OrderField
+pub fn kimun_core::OrderField::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::OrderField
+pub enum kimun_core::PinOutcome
+pub kimun_core::PinOutcome::AlreadyPinned
+pub kimun_core::PinOutcome::Full
+pub kimun_core::PinOutcome::Pinned
+pub kimun_core::PinOutcome::Pinned::position: usize
+impl core::clone::Clone for kimun_core::nfs::pinned_notes::PinOutcome
+pub fn kimun_core::nfs::pinned_notes::PinOutcome::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::nfs::pinned_notes::PinOutcome
+impl core::cmp::PartialEq for kimun_core::nfs::pinned_notes::PinOutcome
+pub fn kimun_core::nfs::pinned_notes::PinOutcome::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::nfs::pinned_notes::PinOutcome
+pub fn kimun_core::nfs::pinned_notes::PinOutcome::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for kimun_core::nfs::pinned_notes::PinOutcome
+impl core::marker::StructuralPartialEq for kimun_core::nfs::pinned_notes::PinOutcome
+pub enum kimun_core::PinToggle
+pub kimun_core::PinToggle::Full
+pub kimun_core::PinToggle::Pinned
+pub kimun_core::PinToggle::Pinned::position: usize
+pub kimun_core::PinToggle::Unpinned
+impl core::clone::Clone for kimun_core::nfs::pinned_notes::PinToggle
+pub fn kimun_core::nfs::pinned_notes::PinToggle::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::nfs::pinned_notes::PinToggle
+impl core::cmp::PartialEq for kimun_core::nfs::pinned_notes::PinToggle
+pub fn kimun_core::nfs::pinned_notes::PinToggle::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::nfs::pinned_notes::PinToggle
+pub fn kimun_core::nfs::pinned_notes::PinToggle::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::Copy for kimun_core::nfs::pinned_notes::PinToggle
+impl core::marker::StructuralPartialEq for kimun_core::nfs::pinned_notes::PinToggle
+pub enum kimun_core::PropertyOp
+pub kimun_core::PropertyOp::Eq
+pub kimun_core::PropertyOp::Ge
+pub kimun_core::PropertyOp::Gt
+pub kimun_core::PropertyOp::Le
+pub kimun_core::PropertyOp::Lt
+pub kimun_core::PropertyOp::Ne
+impl core::clone::Clone for kimun_core::PropertyOp
+pub fn kimun_core::PropertyOp::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::PropertyOp
+impl core::cmp::PartialEq for kimun_core::PropertyOp
+pub fn kimun_core::PropertyOp::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::PropertyOp
+pub fn kimun_core::PropertyOp::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for kimun_core::PropertyOp
+pub fn kimun_core::PropertyOp::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::Copy for kimun_core::PropertyOp
+impl core::marker::StructuralPartialEq for kimun_core::PropertyOp
+pub enum kimun_core::PropertySortValue
+pub kimun_core::PropertySortValue::Instant(f64)
+pub kimun_core::PropertySortValue::Number(f64)
+pub kimun_core::PropertySortValue::Text(alloc::string::String)
+impl core::clone::Clone for kimun_core::PropertySortValue
+pub fn kimun_core::PropertySortValue::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::PropertySortValue
+impl core::cmp::Ord for kimun_core::PropertySortValue
+pub fn kimun_core::PropertySortValue::cmp(&self, &Self) -> core::cmp::Ordering
+impl core::cmp::PartialEq for kimun_core::PropertySortValue
+pub fn kimun_core::PropertySortValue::eq(&self, &Self) -> bool
+impl core::cmp::PartialOrd for kimun_core::PropertySortValue
+pub fn kimun_core::PropertySortValue::partial_cmp(&self, &Self) -> core::option::Option<core::cmp::Ordering>
+impl core::fmt::Debug for kimun_core::PropertySortValue
+pub fn kimun_core::PropertySortValue::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub enum kimun_core::PropertyTest
+pub kimun_core::PropertyTest::Compare
+pub kimun_core::PropertyTest::Compare::op: kimun_core::PropertyOp
+pub kimun_core::PropertyTest::Compare::value: alloc::string::String
+pub kimun_core::PropertyTest::Compare::wildcard: bool
+pub kimun_core::PropertyTest::Exists
+impl core::clone::Clone for kimun_core::PropertyTest
+pub fn kimun_core::PropertyTest::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::PropertyTest
+impl core::cmp::PartialEq for kimun_core::PropertyTest
+pub fn kimun_core::PropertyTest::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::PropertyTest
+pub fn kimun_core::PropertyTest::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for kimun_core::PropertyTest
+pub fn kimun_core::PropertyTest::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::StructuralPartialEq for kimun_core::PropertyTest
+pub enum kimun_core::ResultType
+pub kimun_core::ResultType::Attachment
+pub kimun_core::ResultType::Directory
+pub kimun_core::ResultType::Note(kimun_core::note::NoteContentData)
+impl core::clone::Clone for kimun_core::ResultType
+pub fn kimun_core::ResultType::clone(&self) -> Self
+impl core::cmp::PartialEq for kimun_core::ResultType
+pub fn kimun_core::ResultType::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::ResultType
+pub fn kimun_core::ResultType::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::ResultType
+pub enum kimun_core::Severity
+pub kimun_core::Severity::Info
+pub kimun_core::Severity::Problem
+impl kimun_core::Severity
+pub fn kimun_core::Severity::as_str(self) -> &'static str
+impl core::clone::Clone for kimun_core::Severity
+pub fn kimun_core::Severity::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::Severity
+impl core::cmp::PartialEq for kimun_core::Severity
+pub fn kimun_core::Severity::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::Severity
+pub fn kimun_core::Severity::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for kimun_core::Severity
+pub fn kimun_core::Severity::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::Copy for kimun_core::Severity
+impl core::marker::StructuralPartialEq for kimun_core::Severity
+impl serde_core::ser::Serialize for kimun_core::Severity
+pub fn kimun_core::Severity::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+pub enum kimun_core::VaultAction
+pub kimun_core::VaultAction::AddLogEntry
+pub kimun_core::VaultAction::AddLogEntry::text: alloc::string::String
+pub kimun_core::VaultAction::AddToList
+pub kimun_core::VaultAction::AddToList::item: alloc::string::String
+pub kimun_core::VaultAction::AddToList::key: alloc::string::String
+pub kimun_core::VaultAction::AddToList::path: kimun_core::nfs::VaultPath
+pub kimun_core::VaultAction::AppendNote
+pub kimun_core::VaultAction::AppendNote::path: kimun_core::nfs::VaultPath
+pub kimun_core::VaultAction::AppendNote::text: alloc::string::String
+pub kimun_core::VaultAction::CiteSource
+pub kimun_core::VaultAction::CiteSource::page: kimun_core::nfs::VaultPath
+pub kimun_core::VaultAction::CiteSource::source: kimun_core::nfs::VaultPath
+pub kimun_core::VaultAction::CreateNote
+pub kimun_core::VaultAction::CreateNote::path: kimun_core::nfs::VaultPath
+pub kimun_core::VaultAction::CreateNote::source: core::option::Option<alloc::string::String>
+pub kimun_core::VaultAction::CreateNote::text: alloc::string::String
+pub kimun_core::VaultAction::DeleteNote
+pub kimun_core::VaultAction::DeleteNote::expected_hash: core::option::Option<alloc::string::String>
+pub kimun_core::VaultAction::DeleteNote::path: kimun_core::nfs::VaultPath
+pub kimun_core::VaultAction::JournalAppend
+pub kimun_core::VaultAction::JournalAppend::date: core::option::Option<alloc::string::String>
+pub kimun_core::VaultAction::JournalAppend::text: alloc::string::String
+pub kimun_core::VaultAction::OverwriteNote
+pub kimun_core::VaultAction::OverwriteNote::expected_hash: core::option::Option<alloc::string::String>
+pub kimun_core::VaultAction::OverwriteNote::path: kimun_core::nfs::VaultPath
+pub kimun_core::VaultAction::OverwriteNote::text: alloc::string::String
+pub kimun_core::VaultAction::Regroup(kimun_core::RegroupPlan)
+pub kimun_core::VaultAction::RemoveProperty
+pub kimun_core::VaultAction::RemoveProperty::key: alloc::string::String
+pub kimun_core::VaultAction::RemoveProperty::path: kimun_core::nfs::VaultPath
+pub kimun_core::VaultAction::RenameNote
+pub kimun_core::VaultAction::RenameNote::from: kimun_core::nfs::VaultPath
+pub kimun_core::VaultAction::RenameNote::to: kimun_core::nfs::VaultPath
+pub kimun_core::VaultAction::ReviseNote
+pub kimun_core::VaultAction::ReviseNote::new: alloc::string::String
+pub kimun_core::VaultAction::ReviseNote::old: alloc::string::String
+pub kimun_core::VaultAction::ReviseNote::path: kimun_core::nfs::VaultPath
+pub kimun_core::VaultAction::SetProperty
+pub kimun_core::VaultAction::SetProperty::key: alloc::string::String
+pub kimun_core::VaultAction::SetProperty::path: kimun_core::nfs::VaultPath
+pub kimun_core::VaultAction::SetProperty::value: alloc::string::String
+pub kimun_core::VaultAction::StampSources
+impl kimun_core::VaultAction
+pub fn kimun_core::VaultAction::target(&self) -> kimun_core::ActionTarget<'_>
+pub fn kimun_core::VaultAction::target_note_mut(&mut self) -> core::option::Option<&mut kimun_core::nfs::VaultPath>
+impl core::clone::Clone for kimun_core::VaultAction
+pub fn kimun_core::VaultAction::clone(&self) -> Self
+impl core::cmp::PartialEq for kimun_core::VaultAction
+pub fn kimun_core::VaultAction::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::VaultAction
+pub fn kimun_core::VaultAction::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::VaultAction
+pub enum kimun_core::WikiDeclarationKey
+pub kimun_core::WikiDeclarationKey::Log
+pub kimun_core::WikiDeclarationKey::Schema
+pub kimun_core::WikiDeclarationKey::Sources
+pub kimun_core::WikiDeclarationKey::Wiki
+impl kimun_core::nfs::wiki_declaration::WikiDeclarationKey
+pub fn kimun_core::nfs::wiki_declaration::WikiDeclarationKey::as_str(self) -> &'static str
+impl core::clone::Clone for kimun_core::nfs::wiki_declaration::WikiDeclarationKey
+pub fn kimun_core::nfs::wiki_declaration::WikiDeclarationKey::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::nfs::wiki_declaration::WikiDeclarationKey
+impl core::cmp::Ord for kimun_core::nfs::wiki_declaration::WikiDeclarationKey
+pub fn kimun_core::nfs::wiki_declaration::WikiDeclarationKey::cmp(&self, &Self) -> core::cmp::Ordering
+impl core::cmp::PartialEq for kimun_core::nfs::wiki_declaration::WikiDeclarationKey
+pub fn kimun_core::nfs::wiki_declaration::WikiDeclarationKey::eq(&self, &Self) -> bool
+impl core::cmp::PartialOrd for kimun_core::nfs::wiki_declaration::WikiDeclarationKey
+pub fn kimun_core::nfs::wiki_declaration::WikiDeclarationKey::partial_cmp(&self, &Self) -> core::option::Option<core::cmp::Ordering>
+impl core::fmt::Debug for kimun_core::nfs::wiki_declaration::WikiDeclarationKey
+pub fn kimun_core::nfs::wiki_declaration::WikiDeclarationKey::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for kimun_core::nfs::wiki_declaration::WikiDeclarationKey
+pub fn kimun_core::nfs::wiki_declaration::WikiDeclarationKey::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for kimun_core::nfs::wiki_declaration::WikiDeclarationKey
+pub fn kimun_core::nfs::wiki_declaration::WikiDeclarationKey::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::Copy for kimun_core::nfs::wiki_declaration::WikiDeclarationKey
+impl core::marker::StructuralPartialEq for kimun_core::nfs::wiki_declaration::WikiDeclarationKey
+pub enum kimun_core::WikiRule
+pub kimun_core::WikiRule::AmbiguousLink
+pub kimun_core::WikiRule::CatalogueTooLarge
+pub kimun_core::WikiRule::InvalidProperty
+pub kimun_core::WikiRule::LogName
+pub kimun_core::WikiRule::LongDescription
+pub kimun_core::WikiRule::MissingGroupPage
+pub kimun_core::WikiRule::MissingProperty
+pub kimun_core::WikiRule::MissingSource
+pub kimun_core::WikiRule::Orphan
+pub kimun_core::WikiRule::SourceModified
+pub kimun_core::WikiRule::SourcesOutsideWiki
+pub kimun_core::WikiRule::StaleIndex
+pub kimun_core::WikiRule::StalePage
+pub kimun_core::WikiRule::UnresolvedLink
+pub kimun_core::WikiRule::Unstamped
+pub kimun_core::WikiRule::WikilinkInWiki
+impl kimun_core::WikiRule
+pub fn kimun_core::WikiRule::as_str(self) -> &'static str
+impl core::clone::Clone for kimun_core::WikiRule
+pub fn kimun_core::WikiRule::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::WikiRule
+impl core::cmp::Ord for kimun_core::WikiRule
+pub fn kimun_core::WikiRule::cmp(&self, &Self) -> core::cmp::Ordering
+impl core::cmp::PartialEq for kimun_core::WikiRule
+pub fn kimun_core::WikiRule::eq(&self, &Self) -> bool
+impl core::cmp::PartialOrd for kimun_core::WikiRule
+pub fn kimun_core::WikiRule::partial_cmp(&self, &Self) -> core::option::Option<core::cmp::Ordering>
+impl core::fmt::Debug for kimun_core::WikiRule
+pub fn kimun_core::WikiRule::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for kimun_core::WikiRule
+pub fn kimun_core::WikiRule::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::Copy for kimun_core::WikiRule
+impl core::marker::StructuralPartialEq for kimun_core::WikiRule
+impl serde_core::ser::Serialize for kimun_core::WikiRule
+pub fn kimun_core::WikiRule::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+pub enum kimun_core::Zone
+pub kimun_core::Zone::General
+pub kimun_core::Zone::Sources
+pub kimun_core::Zone::Wiki
+impl kimun_core::Zone
+pub fn kimun_core::Zone::label(self) -> &'static str
+impl core::clone::Clone for kimun_core::Zone
+pub fn kimun_core::Zone::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::Zone
+impl core::cmp::PartialEq for kimun_core::Zone
+pub fn kimun_core::Zone::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::Zone
+pub fn kimun_core::Zone::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for kimun_core::Zone
+pub fn kimun_core::Zone::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for kimun_core::Zone
+pub fn kimun_core::Zone::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::Copy for kimun_core::Zone
+impl core::marker::StructuralPartialEq for kimun_core::Zone
+pub struct kimun_core::ActionEffect
+pub kimun_core::ActionEffect::changes: alloc::vec::Vec<kimun_core::NoteChange>
+impl kimun_core::ActionEffect
+pub fn kimun_core::ActionEffect::written(&self) -> core::option::Option<&kimun_core::nfs::VaultPath>
+impl core::clone::Clone for kimun_core::ActionEffect
+pub fn kimun_core::ActionEffect::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::ActionEffect
+impl core::cmp::PartialEq for kimun_core::ActionEffect
+pub fn kimun_core::ActionEffect::eq(&self, &Self) -> bool
+impl core::default::Default for kimun_core::ActionEffect
+pub fn kimun_core::ActionEffect::default() -> Self
+impl core::fmt::Debug for kimun_core::ActionEffect
+pub fn kimun_core::ActionEffect::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::ActionEffect
+pub struct kimun_core::AnswerCitation
+pub kimun_core::AnswerCitation::range: core::ops::range::Range<usize>
+pub kimun_core::AnswerCitation::source: core::option::Option<kimun_core::nfs::VaultPath>
+impl core::clone::Clone for kimun_core::AnswerCitation
+pub fn kimun_core::AnswerCitation::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::AnswerCitation
+impl core::cmp::PartialEq for kimun_core::AnswerCitation
+pub fn kimun_core::AnswerCitation::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::AnswerCitation
+pub fn kimun_core::AnswerCitation::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::AnswerCitation
+pub struct kimun_core::AppliedAction
+pub kimun_core::AppliedAction::effect: kimun_core::ActionEffect
+pub kimun_core::AppliedAction::touched: alloc::vec::Vec<kimun_core::nfs::VaultPath>
+impl core::clone::Clone for kimun_core::AppliedAction
+pub fn kimun_core::AppliedAction::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::AppliedAction
+impl core::cmp::PartialEq for kimun_core::AppliedAction
+pub fn kimun_core::AppliedAction::eq(&self, &Self) -> bool
+impl core::default::Default for kimun_core::AppliedAction
+pub fn kimun_core::AppliedAction::default() -> Self
+impl core::fmt::Debug for kimun_core::AppliedAction
+pub fn kimun_core::AppliedAction::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::AppliedAction
+pub struct kimun_core::AttachmentDetails
+pub kimun_core::AttachmentDetails::content: kimun_core::AttachmentContent
+pub kimun_core::AttachmentDetails::extension: core::option::Option<alloc::string::String>
+pub kimun_core::AttachmentDetails::modified_secs: u64
+pub kimun_core::AttachmentDetails::path: kimun_core::nfs::VaultPath
+pub kimun_core::AttachmentDetails::size: u64
+impl core::clone::Clone for kimun_core::AttachmentDetails
+pub fn kimun_core::AttachmentDetails::clone(&self) -> Self
+impl core::cmp::PartialEq for kimun_core::AttachmentDetails
+pub fn kimun_core::AttachmentDetails::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::AttachmentDetails
+pub fn kimun_core::AttachmentDetails::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::AttachmentDetails
+pub struct kimun_core::BackupRef
+pub kimun_core::BackupRef::file: kimun_core::system::SystemPath
+pub kimun_core::BackupRef::note: kimun_core::nfs::VaultPath
+impl core::clone::Clone for kimun_core::BackupRef
+pub fn kimun_core::BackupRef::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::BackupRef
+impl core::cmp::PartialEq for kimun_core::BackupRef
+pub fn kimun_core::BackupRef::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::BackupRef
+pub fn kimun_core::BackupRef::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::BackupRef
+pub struct kimun_core::Card
+pub kimun_core::Card::dates: alloc::vec::Vec<chrono::naive::date::NaiveDate>
+pub kimun_core::Card::entities: alloc::vec::Vec<kimun_core::Entity>
+pub kimun_core::Card::keywords: alloc::vec::Vec<alloc::string::String>
+pub kimun_core::Card::language: alloc::string::String
+pub kimun_core::Card::note_type: kimun_core::NoteType
+pub kimun_core::Card::questions: alloc::vec::Vec<alloc::string::String>
+pub kimun_core::Card::summary: alloc::string::String
+impl core::clone::Clone for kimun_core::Card
+pub fn kimun_core::Card::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::Card
+impl core::cmp::PartialEq for kimun_core::Card
+pub fn kimun_core::Card::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::Card
+pub fn kimun_core::Card::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::Card
+impl serde_core::ser::Serialize for kimun_core::Card
+pub fn kimun_core::Card::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for kimun_core::Card
+pub fn kimun_core::Card::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+pub struct kimun_core::CardFile
+pub kimun_core::CardFile::card: kimun_core::Card
+pub kimun_core::CardFile::generated_at: chrono::datetime::DateTime<chrono::offset::utc::Utc>
+pub kimun_core::CardFile::generated_by: alloc::string::String
+pub kimun_core::CardFile::model: alloc::string::String
+pub kimun_core::CardFile::prompt_version: u32
+pub kimun_core::CardFile::source_hash: alloc::string::String
+pub kimun_core::CardFile::source_path: kimun_core::nfs::VaultPath
+impl core::clone::Clone for kimun_core::CardFile
+pub fn kimun_core::CardFile::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::CardFile
+impl core::cmp::PartialEq for kimun_core::CardFile
+pub fn kimun_core::CardFile::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::CardFile
+pub fn kimun_core::CardFile::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::CardFile
+impl serde_core::ser::Serialize for kimun_core::CardFile
+pub fn kimun_core::CardFile::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for kimun_core::CardFile
+pub fn kimun_core::CardFile::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+pub struct kimun_core::CardStamp
+pub kimun_core::CardStamp::generated_by: alloc::string::String
+pub kimun_core::CardStamp::model: alloc::string::String
+impl core::clone::Clone for kimun_core::CardStamp
+pub fn kimun_core::CardStamp::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::CardStamp
+impl core::cmp::PartialEq for kimun_core::CardStamp
+pub fn kimun_core::CardStamp::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::CardStamp
+pub fn kimun_core::CardStamp::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::CardStamp
+pub struct kimun_core::Catalogue
+pub kimun_core::Catalogue::entries: alloc::vec::Vec<kimun_core::CatalogueEntry>
+pub kimun_core::Catalogue::total: usize
+impl core::clone::Clone for kimun_core::Catalogue
+pub fn kimun_core::Catalogue::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::Catalogue
+impl core::cmp::PartialEq for kimun_core::Catalogue
+pub fn kimun_core::Catalogue::eq(&self, &Self) -> bool
+impl core::default::Default for kimun_core::Catalogue
+pub fn kimun_core::Catalogue::default() -> Self
+impl core::fmt::Debug for kimun_core::Catalogue
+pub fn kimun_core::Catalogue::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::Catalogue
+impl serde_core::ser::Serialize for kimun_core::Catalogue
+pub fn kimun_core::Catalogue::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+pub struct kimun_core::CatalogueEntry
+pub kimun_core::CatalogueEntry::description: core::option::Option<alloc::string::String>
+pub kimun_core::CatalogueEntry::group: kimun_core::nfs::VaultPath
+pub kimun_core::CatalogueEntry::page_type: core::option::Option<alloc::string::String>
+pub kimun_core::CatalogueEntry::path: kimun_core::nfs::VaultPath
+pub kimun_core::CatalogueEntry::title: alloc::string::String
+impl core::clone::Clone for kimun_core::CatalogueEntry
+pub fn kimun_core::CatalogueEntry::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::CatalogueEntry
+impl core::cmp::PartialEq for kimun_core::CatalogueEntry
+pub fn kimun_core::CatalogueEntry::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::CatalogueEntry
+pub fn kimun_core::CatalogueEntry::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::CatalogueEntry
+impl serde_core::ser::Serialize for kimun_core::CatalogueEntry
+pub fn kimun_core::CatalogueEntry::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+pub struct kimun_core::CatalogueGroup
+pub kimun_core::CatalogueGroup::description: core::option::Option<alloc::string::String>
+pub kimun_core::CatalogueGroup::folder: kimun_core::nfs::VaultPath
+pub kimun_core::CatalogueGroup::group_page: core::option::Option<kimun_core::nfs::VaultPath>
+pub kimun_core::CatalogueGroup::pages: usize
+pub kimun_core::CatalogueGroup::sample_titles: alloc::vec::Vec<alloc::string::String>
+impl core::clone::Clone for kimun_core::CatalogueGroup
+pub fn kimun_core::CatalogueGroup::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::CatalogueGroup
+impl core::cmp::PartialEq for kimun_core::CatalogueGroup
+pub fn kimun_core::CatalogueGroup::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::CatalogueGroup
+pub fn kimun_core::CatalogueGroup::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::CatalogueGroup
+impl serde_core::ser::Serialize for kimun_core::CatalogueGroup
+pub fn kimun_core::CatalogueGroup::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+pub struct kimun_core::DateFilter
+pub kimun_core::DateFilter::from: chrono::naive::date::NaiveDate
+pub kimun_core::DateFilter::source: kimun_core::DateSource
+pub kimun_core::DateFilter::to: chrono::naive::date::NaiveDate
+impl core::clone::Clone for kimun_core::DateFilter
+pub fn kimun_core::DateFilter::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::DateFilter
+impl core::cmp::PartialEq for kimun_core::DateFilter
+pub fn kimun_core::DateFilter::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::DateFilter
+pub fn kimun_core::DateFilter::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::DateFilter
+pub struct kimun_core::DeclarationChange
+pub kimun_core::DeclarationChange::key: kimun_core::nfs::wiki_declaration::WikiDeclarationKey
+pub kimun_core::DeclarationChange::path: kimun_core::nfs::VaultPath
+impl core::clone::Clone for kimun_core::nfs::wiki_declaration::DeclarationChange
+pub fn kimun_core::nfs::wiki_declaration::DeclarationChange::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::nfs::wiki_declaration::DeclarationChange
+impl core::cmp::PartialEq for kimun_core::nfs::wiki_declaration::DeclarationChange
+pub fn kimun_core::nfs::wiki_declaration::DeclarationChange::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::nfs::wiki_declaration::DeclarationChange
+pub fn kimun_core::nfs::wiki_declaration::DeclarationChange::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::nfs::wiki_declaration::DeclarationChange
+pub struct kimun_core::DirectoryDetails
+pub kimun_core::DirectoryDetails::path: kimun_core::nfs::VaultPath
+impl core::clone::Clone for kimun_core::DirectoryDetails
+pub fn kimun_core::DirectoryDetails::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::DirectoryDetails
+impl core::cmp::PartialEq for kimun_core::DirectoryDetails
+pub fn kimun_core::DirectoryDetails::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::DirectoryDetails
+pub fn kimun_core::DirectoryDetails::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::DirectoryDetails
+pub struct kimun_core::Entity
+pub kimun_core::Entity::kind: kimun_core::EntityKind
+pub kimun_core::Entity::name: alloc::string::String
+impl core::clone::Clone for kimun_core::Entity
+pub fn kimun_core::Entity::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::Entity
+impl core::cmp::PartialEq for kimun_core::Entity
+pub fn kimun_core::Entity::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::Entity
+pub fn kimun_core::Entity::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::Entity
+impl serde_core::ser::Serialize for kimun_core::Entity
+pub fn kimun_core::Entity::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for kimun_core::Entity
+pub fn kimun_core::Entity::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+pub struct kimun_core::Filter
+impl kimun_core::Filter
+pub fn kimun_core::Filter::as_label(&self) -> core::option::Option<&kimun_core::LabelFilter>
+pub fn kimun_core::Filter::as_property(&self) -> core::option::Option<&kimun_core::PropertyFilter>
+pub fn kimun_core::Filter::kind(&self) -> kimun_core::FilterKind
+pub fn kimun_core::Filter::label(kimun_core::LabelFilter, bool) -> kimun_core::Filter
+pub fn kimun_core::Filter::mode(&self) -> core::option::Option<kimun_core::MatchMode>
+pub fn kimun_core::Filter::needs_quotes_to_stay_literal(&self) -> bool
+pub fn kimun_core::Filter::negated(&self) -> bool
+pub fn kimun_core::Filter::parse(kimun_core::FilterKind, bool, &str, bool) -> core::option::Option<kimun_core::Filter>
+pub fn kimun_core::Filter::property(kimun_core::PropertyFilter, bool) -> kimun_core::Filter
+pub fn kimun_core::Filter::text(&self) -> core::option::Option<&str>
+pub fn kimun_core::Filter::value(&self) -> &kimun_core::FilterValue
+impl core::clone::Clone for kimun_core::Filter
+pub fn kimun_core::Filter::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::Filter
+impl core::cmp::PartialEq for kimun_core::Filter
+pub fn kimun_core::Filter::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::Filter
+pub fn kimun_core::Filter::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for kimun_core::Filter
+pub fn kimun_core::Filter::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::StructuralPartialEq for kimun_core::Filter
+pub struct kimun_core::FusedHit
+pub kimun_core::FusedHit::content: kimun_core::note::NoteContentData
+pub kimun_core::FusedHit::entry: kimun_core::nfs::NoteEntryData
+pub kimun_core::FusedHit::fused_score: f64
+pub kimun_core::FusedHit::matched_by: alloc::vec::Vec<kimun_core::MatchedBy>
+impl core::clone::Clone for kimun_core::FusedHit
+pub fn kimun_core::FusedHit::clone(&self) -> Self
+impl core::fmt::Debug for kimun_core::FusedHit
+pub fn kimun_core::FusedHit::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct kimun_core::FusedResults
+pub kimun_core::FusedResults::hits: alloc::vec::Vec<kimun_core::FusedHit>
+pub kimun_core::FusedResults::total_hits: usize
+pub kimun_core::FusedResults::weak: bool
+impl core::clone::Clone for kimun_core::FusedResults
+pub fn kimun_core::FusedResults::clone(&self) -> Self
+impl core::fmt::Debug for kimun_core::FusedResults
+pub fn kimun_core::FusedResults::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct kimun_core::IndexFile
+impl kimun_core::IndexFile
+pub fn kimun_core::IndexFile::at(kimun_core::system::SystemPath) -> Self
+pub fn kimun_core::IndexFile::exists(&self) -> bool
+pub fn kimun_core::IndexFile::in_dir(&kimun_core::system::SystemPath, &str) -> Self
+pub fn kimun_core::IndexFile::move_to(&self, &kimun_core::IndexFile) -> core::result::Result<(), kimun_core::system::SystemError>
+pub fn kimun_core::IndexFile::path(&self) -> &kimun_core::system::SystemPath
+pub fn kimun_core::IndexFile::remove(&self) -> alloc::vec::Vec<(kimun_core::system::SystemPath, kimun_core::system::SystemError)>
+impl core::clone::Clone for kimun_core::IndexFile
+pub fn kimun_core::IndexFile::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::IndexFile
+impl core::cmp::PartialEq for kimun_core::IndexFile
+pub fn kimun_core::IndexFile::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::IndexFile
+pub fn kimun_core::IndexFile::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for kimun_core::IndexFile
+pub fn kimun_core::IndexFile::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::IndexFile
+pub struct kimun_core::IndexReport
+pub kimun_core::IndexReport::duration: core::time::Duration
+pub kimun_core::IndexReport::start: std::time::SystemTime
+pub struct kimun_core::LabelFilter
+pub kimun_core::LabelFilter::name: alloc::string::String
+pub kimun_core::LabelFilter::wildcard: bool
+impl kimun_core::LabelFilter
+pub fn kimun_core::LabelFilter::exact(impl core::convert::Into<alloc::string::String>) -> Self
+pub fn kimun_core::LabelFilter::from_term(&str) -> Self
+impl core::clone::Clone for kimun_core::LabelFilter
+pub fn kimun_core::LabelFilter::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::LabelFilter
+impl core::cmp::PartialEq for kimun_core::LabelFilter
+pub fn kimun_core::LabelFilter::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::LabelFilter
+pub fn kimun_core::LabelFilter::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for kimun_core::LabelFilter
+pub fn kimun_core::LabelFilter::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::StructuralPartialEq for kimun_core::LabelFilter
+pub struct kimun_core::NoteDate
+pub kimun_core::NoteDate::day: chrono::naive::date::NaiveDate
+pub kimun_core::NoteDate::source: alloc::string::String
+impl core::clone::Clone for kimun_core::NoteDate
+pub fn kimun_core::NoteDate::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::NoteDate
+impl core::cmp::PartialEq for kimun_core::NoteDate
+pub fn kimun_core::NoteDate::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::NoteDate
+pub fn kimun_core::NoteDate::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::NoteDate
+pub struct kimun_core::NoteSuggestion
+pub kimun_core::NoteSuggestion::name: alloc::string::String
+pub kimun_core::NoteSuggestion::path: kimun_core::nfs::VaultPath
+impl core::clone::Clone for kimun_core::NoteSuggestion
+pub fn kimun_core::NoteSuggestion::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::NoteSuggestion
+impl core::cmp::PartialEq for kimun_core::NoteSuggestion
+pub fn kimun_core::NoteSuggestion::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::NoteSuggestion
+pub fn kimun_core::NoteSuggestion::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::NoteSuggestion
+pub struct kimun_core::NoteVault
+impl kimun_core::NoteVault
+pub async fn kimun_core::NoteVault::add_to_list_property(&self, &kimun_core::nfs::VaultPath, &str, &str, kimun_core::note::FrontmatterFormat) -> core::result::Result<bool, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::get_properties(&self, &kimun_core::nfs::VaultPath) -> core::result::Result<alloc::vec::Vec<kimun_core::note::PropertyEntry>, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::get_property(&self, &kimun_core::nfs::VaultPath, &str) -> core::result::Result<core::option::Option<core::option::Option<kimun_core::note::PropertyValue>>, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::property_keys(&self) -> core::result::Result<alloc::vec::Vec<alloc::string::String>, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::property_sort_values(&self, &str) -> core::result::Result<std::collections::hash::map::HashMap<kimun_core::nfs::VaultPath, kimun_core::PropertySortValue>, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::remove_property(&self, &kimun_core::nfs::VaultPath, &str) -> core::result::Result<bool, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::rename_property(&self, &kimun_core::nfs::VaultPath, &str, &str) -> core::result::Result<(), kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::set_property(&self, &kimun_core::nfs::VaultPath, &str, kimun_core::note::PropertyValue, kimun_core::note::FrontmatterFormat) -> core::result::Result<(), kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::set_property_from_input(&self, &kimun_core::nfs::VaultPath, &str, &kimun_core::note::PropertyInput, kimun_core::note::FrontmatterFormat) -> core::result::Result<kimun_core::note::PropertyValue, kimun_core::error::VaultError>
+impl kimun_core::NoteVault
+pub async fn kimun_core::NoteVault::append_to_note(&self, &kimun_core::nfs::VaultPath, &str, core::option::Option<alloc::string::String>) -> core::result::Result<(), kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::close(self)
+pub async fn kimun_core::NoteVault::create_directory(&self, &kimun_core::nfs::VaultPath) -> core::result::Result<kimun_core::nfs::DirectoryEntryData, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::create_note<S: core::convert::AsRef<str>>(&self, &kimun_core::nfs::VaultPath, S) -> core::result::Result<(kimun_core::nfs::NoteEntryData, kimun_core::note::NoteContentData), kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::create_note_avoiding_conflicts<S: core::convert::AsRef<str>>(&self, &kimun_core::nfs::VaultPath, S) -> core::result::Result<kimun_core::nfs::VaultPath, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::exists(&self, &kimun_core::nfs::VaultPath) -> bool
+pub async fn kimun_core::NoteVault::free_note_path(&self, &kimun_core::nfs::VaultPath) -> kimun_core::nfs::VaultPath
+pub async fn kimun_core::NoteVault::get_note_chunks(&self, &kimun_core::nfs::VaultPath) -> core::result::Result<std::collections::hash::map::HashMap<kimun_core::nfs::VaultPath, alloc::vec::Vec<kimun_core::note::ContentChunk>>, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::get_note_text(&self, &kimun_core::nfs::VaultPath) -> core::result::Result<alloc::string::String, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::index_notes(&self, kimun_core::NotesValidation) -> core::result::Result<kimun_core::IndexReport, kimun_core::error::VaultError>
+pub fn kimun_core::NoteVault::index_ready(&self) -> bool
+pub async fn kimun_core::NoteVault::load_note(&self, &kimun_core::nfs::VaultPath) -> core::result::Result<kimun_core::note::NoteDetails, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::load_note_versioned(&self, &kimun_core::nfs::VaultPath) -> core::result::Result<(alloc::string::String, kimun_core::NoteVersion), kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::load_or_create_note(&self, &kimun_core::nfs::VaultPath, core::option::Option<alloc::string::String>) -> core::result::Result<(alloc::string::String, bool), kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::new(kimun_core::VaultConfig) -> core::result::Result<Self, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::note_entry(&self, &kimun_core::nfs::VaultPath) -> core::result::Result<kimun_core::nfs::NoteEntryData, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::recreate_index(&self) -> core::result::Result<kimun_core::IndexReport, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::save_note<S: core::convert::AsRef<str>>(&self, &kimun_core::nfs::VaultPath, S) -> core::result::Result<(kimun_core::nfs::NoteEntryData, kimun_core::note::NoteContentData), kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::save_note_checked<S: core::convert::AsRef<str>>(&self, &kimun_core::nfs::VaultPath, S, kimun_core::NoteVersion) -> core::result::Result<kimun_core::NoteVersion, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::validate_and_init(&self) -> core::result::Result<kimun_core::IndexReport, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::vault_id(&self) -> core::result::Result<kimun_core::VaultId, kimun_core::error::VaultError>
+pub fn kimun_core::NoteVault::workspace_path(&self) -> &kimun_core::system::SystemPath
+impl kimun_core::NoteVault
+pub async fn kimun_core::NoteVault::apply_action(&self, &kimun_core::VaultAction, &str) -> core::result::Result<(), kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::apply_action_deferring_index(&self, &kimun_core::VaultAction, &str) -> core::result::Result<alloc::vec::Vec<kimun_core::nfs::VaultPath>, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::apply_action_recorded(&self, &kimun_core::VaultAction, &str, &mut kimun_core::UndoRecord) -> core::result::Result<kimun_core::AppliedAction, kimun_core::error::VaultError>
+pub fn kimun_core::NoteVault::automated(&self) -> kimun_core::NoteVault
+pub async fn kimun_core::NoteVault::replace_in_note_stamped(&self, &kimun_core::nfs::VaultPath, &str, &str, bool, bool, &str) -> core::result::Result<usize, kimun_core::error::VaultError>
+impl kimun_core::NoteVault
+pub async fn kimun_core::NoteVault::browse_vault(&self, kimun_core::VaultBrowseOptions) -> core::result::Result<alloc::vec::Vec<kimun_core::SearchResult>, kimun_core::error::VaultError>
+pub fn kimun_core::NoteVault::browse_vault_stream(&self, kimun_core::VaultBrowseOptions) -> impl futures_core::stream::Stream<Item = core::result::Result<kimun_core::SearchResult, kimun_core::error::VaultError>> + core::marker::Send + 'static
+pub fn kimun_core::NoteVault::get_directories(&self, &kimun_core::nfs::VaultPath, bool) -> core::result::Result<alloc::vec::Vec<kimun_core::DirectoryDetails>, kimun_core::error::VaultError>
+pub fn kimun_core::NoteVault::path_to_pathbuf(&self, &kimun_core::nfs::VaultPath) -> std::path::PathBuf
+impl kimun_core::NoteVault
+pub async fn kimun_core::NoteVault::card_status(&self, &kimun_core::nfs::VaultPath) -> core::result::Result<kimun_core::CardStatus, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::note_source_hash(&self, &kimun_core::nfs::VaultPath) -> core::result::Result<alloc::string::String, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::read_card(&self, &kimun_core::nfs::VaultPath) -> core::result::Result<core::option::Option<kimun_core::CardFile>, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::write_card(&self, &kimun_core::nfs::VaultPath, &str, kimun_core::Card, kimun_core::CardStamp) -> core::result::Result<(), kimun_core::CardError>
+impl kimun_core::NoteVault
+pub async fn kimun_core::NoteVault::card_summary(&self, &kimun_core::nfs::VaultPath) -> core::option::Option<alloc::string::String>
+pub fn kimun_core::NoteVault::takes_card_file(&self, &kimun_core::nfs::VaultPath) -> bool
+impl kimun_core::NoteVault
+pub async fn kimun_core::NoteVault::check_date_source(&self, &kimun_core::DateSource) -> core::result::Result<(), kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::child_note_counts(&self, &kimun_core::nfs::VaultPath) -> core::result::Result<std::collections::hash::map::HashMap<kimun_core::nfs::VaultPath, usize>, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::get_all_notes(&self) -> core::result::Result<alloc::vec::Vec<(kimun_core::nfs::NoteEntryData, kimun_core::note::NoteContentData)>, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::get_notes(&self, &kimun_core::nfs::VaultPath, bool) -> core::result::Result<alloc::vec::Vec<(kimun_core::nfs::NoteEntryData, kimun_core::note::NoteContentData)>, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::get_tags(&self, &kimun_core::nfs::VaultPath) -> core::result::Result<alloc::vec::Vec<alloc::string::String>, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::label_counts(&self) -> core::result::Result<alloc::vec::Vec<(alloc::string::String, usize)>, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::list_labels(&self) -> core::result::Result<alloc::vec::Vec<alloc::string::String>, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::notes_with_label<S: core::convert::AsRef<str>>(&self, S) -> core::result::Result<alloc::vec::Vec<kimun_core::nfs::VaultPath>, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::search_notes<S: core::convert::AsRef<str>>(&self, S) -> core::result::Result<alloc::vec::Vec<(kimun_core::nfs::NoteEntryData, kimun_core::note::NoteContentData)>, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::search_notes_dated(&self, &str, &kimun_core::DateFilter) -> core::result::Result<alloc::vec::Vec<(kimun_core::nfs::NoteEntryData, kimun_core::note::NoteContentData)>, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::suggest_notes_by_prefix(&self, &str, usize) -> core::result::Result<alloc::vec::Vec<kimun_core::NoteSuggestion>, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::suggest_tags_by_prefix(&self, &str, usize) -> core::result::Result<alloc::vec::Vec<kimun_core::TagSuggestion>, kimun_core::error::VaultError>
+impl kimun_core::NoteVault
+pub async fn kimun_core::NoteVault::clear_undo_record(&self) -> core::result::Result<(), kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::load_undo_record(&self) -> core::result::Result<core::option::Option<kimun_core::UndoRecord>, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::record_created_note(&self, &mut kimun_core::UndoRecord, &kimun_core::nfs::VaultPath)
+pub async fn kimun_core::NoteVault::save_undo_record(&self, &kimun_core::UndoRecord) -> core::result::Result<(), kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::undo(&self, &kimun_core::UndoRecord) -> core::result::Result<kimun_core::UndoReport, kimun_core::error::VaultError>
+impl kimun_core::NoteVault
+pub async fn kimun_core::NoteVault::date_keys(&self) -> core::result::Result<alloc::vec::Vec<alloc::string::String>, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::date_property_keys(&self) -> core::result::Result<alloc::vec::Vec<alloc::string::String>, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::has_journal_dates(&self) -> core::result::Result<bool, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::note_dates(&self, &kimun_core::nfs::VaultPath) -> core::result::Result<alloc::vec::Vec<kimun_core::NoteDate>, kimun_core::error::VaultError>
+impl kimun_core::NoteVault
+pub fn kimun_core::NoteVault::default_attachments_path(&self) -> kimun_core::nfs::VaultPath
+pub async fn kimun_core::NoteVault::delete_attachment(&self, &kimun_core::nfs::VaultPath) -> core::result::Result<(), kimun_core::error::VaultError>
+pub fn kimun_core::NoteVault::generate_attachment_path(&self, &str, &str) -> kimun_core::nfs::VaultPath
+pub async fn kimun_core::NoteVault::get_attachment_details(&self, &kimun_core::nfs::VaultPath) -> core::result::Result<kimun_core::AttachmentDetails, kimun_core::error::VaultError>
+pub fn kimun_core::NoteVault::list_attachments(&self) -> alloc::vec::Vec<kimun_core::nfs::VaultPath>
+pub async fn kimun_core::NoteVault::rename_attachment(&self, &kimun_core::nfs::VaultPath, &kimun_core::nfs::VaultPath) -> core::result::Result<(), kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::save_attachment(&self, &kimun_core::nfs::VaultPath, &[u8]) -> core::result::Result<(), kimun_core::error::VaultError>
+impl kimun_core::NoteVault
+pub async fn kimun_core::NoteVault::delete_directory(&self, &kimun_core::nfs::VaultPath) -> core::result::Result<(), kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::delete_entry(&self, &kimun_core::nfs::VaultPath) -> core::result::Result<(), kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::delete_note(&self, &kimun_core::nfs::VaultPath) -> core::result::Result<(), kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::entry_kind(&self, &kimun_core::nfs::VaultPath) -> core::result::Result<kimun_core::nfs::EntryKind, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::rename_directory(&self, &kimun_core::nfs::VaultPath, &kimun_core::nfs::VaultPath) -> core::result::Result<(), kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::rename_entry(&self, &kimun_core::nfs::VaultPath, &kimun_core::nfs::VaultPath) -> core::result::Result<kimun_core::RenameOutcome, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::rename_note(&self, &kimun_core::nfs::VaultPath, &kimun_core::nfs::VaultPath) -> core::result::Result<(), kimun_core::error::VaultError>
+impl kimun_core::NoteVault
+pub async fn kimun_core::NoteVault::delete_saved_search(&self, &str) -> core::result::Result<(), kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::list_saved_searches(&self) -> core::result::Result<alloc::vec::Vec<kimun_core::SavedSearch>, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::rename_saved_search(&self, &str, &str) -> core::result::Result<(), kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::save_search(&self, &str, &str) -> core::result::Result<(), kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::suggest_saved_searches_by_prefix(&self, &str, usize) -> core::result::Result<alloc::vec::Vec<kimun_core::SavedSearch>, kimun_core::error::VaultError>
+impl kimun_core::NoteVault
+pub async fn kimun_core::NoteVault::ensure_not_hand_edited(&self, &kimun_core::nfs::VaultPath) -> core::result::Result<(), kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::is_hand_edited(&self, &kimun_core::nfs::VaultPath) -> core::result::Result<bool, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::save_source(&self, &kimun_core::SaveSourceRequest) -> core::result::Result<kimun_core::nfs::VaultPath, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::wiki_add_log_entry(&self, &str) -> core::result::Result<(), kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::wiki_catalogue(&self, core::option::Option<&kimun_core::nfs::VaultPath>, usize) -> core::result::Result<kimun_core::CatalogueView, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::wiki_check(&self) -> core::result::Result<kimun_core::WikiReport, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::wiki_cite_source(&self, &kimun_core::nfs::VaultPath, &kimun_core::nfs::VaultPath) -> core::result::Result<(), kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::wiki_configure(&self, kimun_core::nfs::wiki_declaration::WikiDeclaration) -> core::result::Result<kimun_core::WikiInitReport, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::wiki_declaration(&self) -> core::result::Result<core::option::Option<kimun_core::nfs::wiki_declaration::WikiDeclaration>, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::wiki_init(&self, kimun_core::WikiInitOptions) -> core::result::Result<kimun_core::WikiInitReport, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::wiki_stamp(&self) -> core::result::Result<kimun_core::StampReport, kimun_core::error::VaultError>
+impl kimun_core::NoteVault
+pub async fn kimun_core::NoteVault::get_backlinks(&self, &kimun_core::nfs::VaultPath) -> core::result::Result<alloc::vec::Vec<(kimun_core::nfs::NoteEntryData, kimun_core::note::NoteContentData)>, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::get_markdown_and_links(&self, &kimun_core::nfs::VaultPath) -> core::result::Result<kimun_core::note::MarkdownNote, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::resolve_note_target(&self, &kimun_core::note::NoteTarget) -> core::result::Result<kimun_core::LinkResolution, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::wikilink_target_for(&self, &kimun_core::nfs::VaultPath) -> core::result::Result<alloc::string::String, kimun_core::error::VaultError>
+impl kimun_core::NoteVault
+pub fn kimun_core::NoteVault::inbox_path(&self) -> &kimun_core::nfs::VaultPath
+pub fn kimun_core::NoteVault::journal_date(&self, &kimun_core::nfs::VaultPath) -> core::option::Option<chrono::naive::date::NaiveDate>
+pub async fn kimun_core::NoteVault::journal_entry(&self) -> core::result::Result<(kimun_core::note::NoteDetails, alloc::string::String, bool), kimun_core::error::VaultError>
+pub fn kimun_core::NoteVault::journal_entry_path(&self, core::option::Option<&str>) -> core::result::Result<(alloc::string::String, kimun_core::nfs::VaultPath), kimun_core::error::VaultError>
+pub fn kimun_core::NoteVault::journal_path(&self) -> &kimun_core::nfs::VaultPath
+pub async fn kimun_core::NoteVault::quick_note(&self, &str) -> core::result::Result<kimun_core::note::NoteDetails, kimun_core::error::VaultError>
+impl kimun_core::NoteVault
+pub async fn kimun_core::NoteVault::list_all_pinned_notes(&self) -> core::result::Result<alloc::vec::Vec<kimun_core::nfs::VaultPath>, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::list_pinned_notes(&self) -> core::result::Result<alloc::vec::Vec<kimun_core::nfs::VaultPath>, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::move_pinned_note(&self, &kimun_core::nfs::VaultPath, isize) -> core::result::Result<bool, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::pin_note(&self, &kimun_core::nfs::VaultPath) -> core::result::Result<kimun_core::nfs::pinned_notes::PinOutcome, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::toggle_pinned_note(&self, &kimun_core::nfs::VaultPath) -> core::result::Result<kimun_core::nfs::pinned_notes::PinToggle, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::unpin_note(&self, &kimun_core::nfs::VaultPath) -> core::result::Result<bool, kimun_core::error::VaultError>
+impl kimun_core::NoteVault
+pub async fn kimun_core::NoteVault::note_by_source_url(&self, &str) -> core::result::Result<core::option::Option<kimun_core::nfs::VaultPath>, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::note_by_text_property(&self, &str, &str) -> core::result::Result<core::option::Option<kimun_core::nfs::VaultPath>, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::save_clip_note(&self, &kimun_core::nfs::VaultPath, &kimun_core::SaveClipRequest) -> core::result::Result<kimun_core::nfs::VaultPath, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::save_file_note(&self, &kimun_core::nfs::VaultPath, &str, &str, &str) -> core::result::Result<kimun_core::nfs::VaultPath, kimun_core::error::VaultError>
+impl kimun_core::NoteVault
+pub async fn kimun_core::NoteVault::preview_replace(&self, &kimun_core::nfs::VaultPath, &str, &str, bool, bool) -> core::result::Result<kimun_core::ReplacePreview, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::replace_in_note(&self, &kimun_core::nfs::VaultPath, &str, &str, bool, bool) -> core::result::Result<usize, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::toggle_task(&self, &kimun_core::nfs::VaultPath, usize, &str) -> core::result::Result<(), kimun_core::error::VaultError>
+impl kimun_core::NoteVault
+pub async fn kimun_core::NoteVault::read_source_file(&self, &kimun_core::system::SystemPath) -> core::result::Result<alloc::string::String, kimun_core::ExtractError>
+impl kimun_core::NoteVault
+pub async fn kimun_core::NoteVault::regroup(&self, &kimun_core::RegroupPlan, &str) -> core::result::Result<(), kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::regroup_preview(&self, &kimun_core::RegroupPlan) -> core::result::Result<kimun_core::RegroupPreview, kimun_core::error::VaultError>
+impl kimun_core::NoteVault
+pub async fn kimun_core::NoteVault::retrieval_settings(&self) -> core::result::Result<kimun_core::RetrievalSettings, kimun_core::error::FSError>
+impl kimun_core::NoteVault
+pub async fn kimun_core::NoteVault::search_fused(&self, &[alloc::string::String], usize) -> core::result::Result<kimun_core::FusedResults, kimun_core::error::VaultError>
+impl kimun_core::NoteVault
+pub async fn kimun_core::NoteVault::wiki_answer_page(&self, &kimun_core::WikiAnswer) -> core::result::Result<kimun_core::VaultAction, kimun_core::error::VaultError>
+impl kimun_core::NoteVault
+pub async fn kimun_core::NoteVault::wiki_index(&self) -> core::result::Result<kimun_core::WikiIndexReport, kimun_core::error::VaultError>
+pub async fn kimun_core::NoteVault::wiki_refresh_index(&self, &[kimun_core::nfs::VaultPath]) -> core::result::Result<(), kimun_core::error::VaultError>
+impl kimun_core::NoteVault
+pub async fn kimun_core::NoteVault::zone_of(&self, &kimun_core::nfs::VaultPath) -> core::result::Result<kimun_core::Zone, kimun_core::error::VaultError>
+impl core::clone::Clone for kimun_core::NoteVault
+pub fn kimun_core::NoteVault::clone(&self) -> Self
+impl core::cmp::PartialEq for kimun_core::NoteVault
+pub fn kimun_core::NoteVault::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::NoteVault
+pub fn kimun_core::NoteVault::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct kimun_core::NoteVersion(_)
+impl core::clone::Clone for kimun_core::NoteVersion
+pub fn kimun_core::NoteVersion::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::NoteVersion
+impl core::cmp::PartialEq for kimun_core::NoteVersion
+pub fn kimun_core::NoteVersion::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::NoteVersion
+pub fn kimun_core::NoteVersion::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for kimun_core::NoteVersion
+pub fn kimun_core::NoteVersion::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::Copy for kimun_core::NoteVersion
+impl core::marker::StructuralPartialEq for kimun_core::NoteVersion
+pub struct kimun_core::PropertyFilter
+pub kimun_core::PropertyFilter::key: alloc::string::String
+pub kimun_core::PropertyFilter::test: kimun_core::PropertyTest
+impl kimun_core::PropertyFilter
+pub fn kimun_core::PropertyFilter::compare(&str, kimun_core::PropertyOp, &str) -> core::option::Option<Self>
+pub fn kimun_core::PropertyFilter::exists(&str) -> core::option::Option<Self>
+pub fn kimun_core::PropertyFilter::parse(&str) -> core::option::Option<Self>
+impl core::clone::Clone for kimun_core::PropertyFilter
+pub fn kimun_core::PropertyFilter::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::PropertyFilter
+impl core::cmp::PartialEq for kimun_core::PropertyFilter
+pub fn kimun_core::PropertyFilter::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::PropertyFilter
+pub fn kimun_core::PropertyFilter::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for kimun_core::PropertyFilter
+pub fn kimun_core::PropertyFilter::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::StructuralPartialEq for kimun_core::PropertyFilter
+pub struct kimun_core::RegroupFolder
+pub kimun_core::RegroupFolder::description: alloc::string::String
+pub kimun_core::RegroupFolder::folder: kimun_core::nfs::VaultPath
+pub kimun_core::RegroupFolder::pages: alloc::vec::Vec<kimun_core::nfs::VaultPath>
+impl core::clone::Clone for kimun_core::RegroupFolder
+pub fn kimun_core::RegroupFolder::clone(&self) -> Self
+impl core::cmp::PartialEq for kimun_core::RegroupFolder
+pub fn kimun_core::RegroupFolder::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::RegroupFolder
+pub fn kimun_core::RegroupFolder::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::RegroupFolder
+pub struct kimun_core::RegroupParent
+pub kimun_core::RegroupParent::description: alloc::string::String
+pub kimun_core::RegroupParent::group_page: kimun_core::nfs::VaultPath
+impl core::clone::Clone for kimun_core::RegroupParent
+pub fn kimun_core::RegroupParent::clone(&self) -> Self
+impl core::cmp::PartialEq for kimun_core::RegroupParent
+pub fn kimun_core::RegroupParent::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::RegroupParent
+pub fn kimun_core::RegroupParent::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::RegroupParent
+pub struct kimun_core::RegroupPlan
+pub kimun_core::RegroupPlan::folders: alloc::vec::Vec<kimun_core::RegroupFolder>
+pub kimun_core::RegroupPlan::parent: core::option::Option<kimun_core::RegroupParent>
+impl core::clone::Clone for kimun_core::RegroupPlan
+pub fn kimun_core::RegroupPlan::clone(&self) -> Self
+impl core::cmp::PartialEq for kimun_core::RegroupPlan
+pub fn kimun_core::RegroupPlan::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::RegroupPlan
+pub fn kimun_core::RegroupPlan::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::RegroupPlan
+pub struct kimun_core::RegroupPreview
+pub kimun_core::RegroupPreview::folders: usize
+pub kimun_core::RegroupPreview::lines: alloc::vec::Vec<alloc::string::String>
+pub kimun_core::RegroupPreview::outside_notes: usize
+pub kimun_core::RegroupPreview::pages: usize
+impl core::clone::Clone for kimun_core::RegroupPreview
+pub fn kimun_core::RegroupPreview::clone(&self) -> Self
+impl core::cmp::PartialEq for kimun_core::RegroupPreview
+pub fn kimun_core::RegroupPreview::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::RegroupPreview
+pub fn kimun_core::RegroupPreview::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::RegroupPreview
+pub struct kimun_core::RenameOutcome
+pub kimun_core::RenameOutcome::declaration_changes: alloc::vec::Vec<kimun_core::nfs::wiki_declaration::DeclarationChange>
+impl kimun_core::RenameOutcome
+pub fn kimun_core::RenameOutcome::declaration_changed(&self) -> bool
+impl core::clone::Clone for kimun_core::RenameOutcome
+pub fn kimun_core::RenameOutcome::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::RenameOutcome
+impl core::cmp::PartialEq for kimun_core::RenameOutcome
+pub fn kimun_core::RenameOutcome::eq(&self, &Self) -> bool
+impl core::default::Default for kimun_core::RenameOutcome
+pub fn kimun_core::RenameOutcome::default() -> Self
+impl core::fmt::Debug for kimun_core::RenameOutcome
+pub fn kimun_core::RenameOutcome::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::RenameOutcome
+pub struct kimun_core::RenamedNote
+pub kimun_core::RenamedNote::from: kimun_core::nfs::VaultPath
+pub kimun_core::RenamedNote::rewritten: alloc::vec::Vec<kimun_core::nfs::VaultPath>
+pub kimun_core::RenamedNote::to: kimun_core::nfs::VaultPath
+impl core::clone::Clone for kimun_core::RenamedNote
+pub fn kimun_core::RenamedNote::clone(&self) -> Self
+impl core::cmp::PartialEq for kimun_core::RenamedNote
+pub fn kimun_core::RenamedNote::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::RenamedNote
+pub fn kimun_core::RenamedNote::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::RenamedNote
+impl serde_core::ser::Serialize for kimun_core::RenamedNote
+pub fn kimun_core::RenamedNote::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for kimun_core::RenamedNote
+pub fn kimun_core::RenamedNote::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+pub struct kimun_core::ReplacePreview
+pub kimun_core::ReplacePreview::content: alloc::string::String
+pub kimun_core::ReplacePreview::count: usize
+impl core::clone::Clone for kimun_core::ReplacePreview
+pub fn kimun_core::ReplacePreview::clone(&self) -> Self
+impl core::fmt::Debug for kimun_core::ReplacePreview
+pub fn kimun_core::ReplacePreview::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct kimun_core::RetrievalSettings
+pub kimun_core::RetrievalSettings::write_cards: bool
+impl kimun_core::RetrievalSettings
+pub fn kimun_core::RetrievalSettings::from_toml(&str) -> core::result::Result<Self, kimun_core::error::FSError>
+impl core::clone::Clone for kimun_core::RetrievalSettings
+pub fn kimun_core::RetrievalSettings::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::RetrievalSettings
+impl core::cmp::PartialEq for kimun_core::RetrievalSettings
+pub fn kimun_core::RetrievalSettings::eq(&self, &Self) -> bool
+impl core::default::Default for kimun_core::RetrievalSettings
+pub fn kimun_core::RetrievalSettings::default() -> Self
+impl core::fmt::Debug for kimun_core::RetrievalSettings
+pub fn kimun_core::RetrievalSettings::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::RetrievalSettings
+impl<'de> serde_core::de::Deserialize<'de> for kimun_core::RetrievalSettings where kimun_core::RetrievalSettings: core::default::Default
+pub fn kimun_core::RetrievalSettings::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+pub struct kimun_core::SaveClipRequest
+pub kimun_core::SaveClipRequest::markdown: alloc::string::String
+pub kimun_core::SaveClipRequest::title: core::option::Option<alloc::string::String>
+pub kimun_core::SaveClipRequest::url: alloc::string::String
+impl core::clone::Clone for kimun_core::SaveClipRequest
+pub fn kimun_core::SaveClipRequest::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::SaveClipRequest
+impl core::cmp::PartialEq for kimun_core::SaveClipRequest
+pub fn kimun_core::SaveClipRequest::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::SaveClipRequest
+pub fn kimun_core::SaveClipRequest::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::SaveClipRequest
+pub struct kimun_core::SaveSourceRequest
+pub kimun_core::SaveSourceRequest::content_type: alloc::string::String
+pub kimun_core::SaveSourceRequest::markdown: alloc::string::String
+pub kimun_core::SaveSourceRequest::title: core::option::Option<alloc::string::String>
+pub kimun_core::SaveSourceRequest::url: alloc::string::String
+impl core::clone::Clone for kimun_core::SaveSourceRequest
+pub fn kimun_core::SaveSourceRequest::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::SaveSourceRequest
+impl core::cmp::PartialEq for kimun_core::SaveSourceRequest
+pub fn kimun_core::SaveSourceRequest::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::SaveSourceRequest
+pub fn kimun_core::SaveSourceRequest::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::SaveSourceRequest
+pub struct kimun_core::SavedSearch
+pub kimun_core::SavedSearch::name: alloc::string::String
+pub kimun_core::SavedSearch::query: alloc::string::String
+impl core::clone::Clone for kimun_core::SavedSearch
+pub fn kimun_core::SavedSearch::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::SavedSearch
+impl core::cmp::PartialEq for kimun_core::SavedSearch
+pub fn kimun_core::SavedSearch::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::SavedSearch
+pub fn kimun_core::SavedSearch::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::SavedSearch
+impl serde_core::ser::Serialize for kimun_core::SavedSearch
+pub fn kimun_core::SavedSearch::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for kimun_core::SavedSearch
+pub fn kimun_core::SavedSearch::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+pub struct kimun_core::SearchResult
+pub kimun_core::SearchResult::path: kimun_core::nfs::VaultPath
+pub kimun_core::SearchResult::rtype: kimun_core::ResultType
+impl kimun_core::SearchResult
+pub fn kimun_core::SearchResult::attachment(&kimun_core::nfs::VaultPath) -> Self
+pub fn kimun_core::SearchResult::directory(&kimun_core::nfs::VaultPath) -> Self
+pub fn kimun_core::SearchResult::note(&kimun_core::nfs::VaultPath, &kimun_core::note::NoteContentData) -> Self
+impl core::clone::Clone for kimun_core::SearchResult
+pub fn kimun_core::SearchResult::clone(&self) -> Self
+impl core::cmp::PartialEq for kimun_core::SearchResult
+pub fn kimun_core::SearchResult::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::SearchResult
+pub fn kimun_core::SearchResult::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::SearchResult
+pub struct kimun_core::SearchTerms
+impl kimun_core::SearchTerms
+pub fn kimun_core::SearchTerms::filters(&self) -> &[kimun_core::Filter]
+pub fn kimun_core::SearchTerms::from_query_string<S: core::convert::AsRef<str>>(S) -> Self
+pub fn kimun_core::SearchTerms::is_ranked(&self) -> bool
+pub fn kimun_core::SearchTerms::new(impl core::iter::traits::collect::IntoIterator<Item = kimun_core::Filter>, alloc::vec::Vec<kimun_core::OrderBy>, alloc::vec::Vec<alloc::string::String>) -> Self
+pub fn kimun_core::SearchTerms::of_kind(&self, kimun_core::FilterKind, bool) -> impl core::iter::traits::iterator::Iterator<Item = &kimun_core::Filter>
+pub fn kimun_core::SearchTerms::order_by(&self) -> &[kimun_core::OrderBy]
+pub fn kimun_core::SearchTerms::to_query_string(&self) -> alloc::string::String
+pub fn kimun_core::SearchTerms::unparsed(&self) -> &[alloc::string::String]
+impl core::clone::Clone for kimun_core::SearchTerms
+pub fn kimun_core::SearchTerms::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::SearchTerms
+impl core::cmp::PartialEq for kimun_core::SearchTerms
+pub fn kimun_core::SearchTerms::eq(&self, &Self) -> bool
+impl core::default::Default for kimun_core::SearchTerms
+pub fn kimun_core::SearchTerms::default() -> Self
+impl core::fmt::Debug for kimun_core::SearchTerms
+pub fn kimun_core::SearchTerms::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::SearchTerms
+pub struct kimun_core::SkippedSource
+pub kimun_core::SkippedSource::path: kimun_core::nfs::VaultPath
+pub kimun_core::SkippedSource::reason: alloc::string::String
+impl core::clone::Clone for kimun_core::SkippedSource
+pub fn kimun_core::SkippedSource::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::SkippedSource
+impl core::cmp::PartialEq for kimun_core::SkippedSource
+pub fn kimun_core::SkippedSource::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::SkippedSource
+pub fn kimun_core::SkippedSource::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::SkippedSource
+impl serde_core::ser::Serialize for kimun_core::SkippedSource
+pub fn kimun_core::SkippedSource::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+pub struct kimun_core::StampReport
+pub kimun_core::StampReport::skipped: alloc::vec::Vec<kimun_core::SkippedSource>
+pub kimun_core::StampReport::stamped: alloc::vec::Vec<kimun_core::nfs::VaultPath>
+impl core::clone::Clone for kimun_core::StampReport
+pub fn kimun_core::StampReport::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::StampReport
+impl core::cmp::PartialEq for kimun_core::StampReport
+pub fn kimun_core::StampReport::eq(&self, &Self) -> bool
+impl core::default::Default for kimun_core::StampReport
+pub fn kimun_core::StampReport::default() -> Self
+impl core::fmt::Debug for kimun_core::StampReport
+pub fn kimun_core::StampReport::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::StampReport
+impl serde_core::ser::Serialize for kimun_core::StampReport
+pub fn kimun_core::StampReport::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+pub struct kimun_core::SystemPath(_)
+impl kimun_core::system::SystemPath
+pub fn kimun_core::system::SystemPath::as_path(&self) -> &std::path::Path
+pub fn kimun_core::system::SystemPath::canonical<P: core::convert::AsRef<std::path::Path>>(P) -> core::result::Result<Self, kimun_core::system::SystemError>
+pub fn kimun_core::system::SystemPath::exists(&self) -> bool
+pub fn kimun_core::system::SystemPath::into_path_buf(self) -> std::path::PathBuf
+pub fn kimun_core::system::SystemPath::is_dir(&self) -> bool
+pub fn kimun_core::system::SystemPath::join<S: core::convert::AsRef<std::path::Path>>(&self, S) -> Self
+pub fn kimun_core::system::SystemPath::parent(&self) -> core::option::Option<Self>
+pub fn kimun_core::system::SystemPath::resolve<P: core::convert::AsRef<std::path::Path>>(P, &kimun_core::system::SystemPath) -> Self
+pub fn kimun_core::system::SystemPath::resolve_with_home<P: core::convert::AsRef<std::path::Path>>(P, &kimun_core::system::SystemPath, core::option::Option<&kimun_core::system::SystemPath>) -> Self
+pub fn kimun_core::system::SystemPath::try_absolute<P: core::convert::AsRef<std::path::Path>>(P) -> core::result::Result<Self, kimun_core::system::SystemError>
+pub fn kimun_core::system::SystemPath::with_name_suffix(&self, &str) -> Self
+impl core::clone::Clone for kimun_core::system::SystemPath
+pub fn kimun_core::system::SystemPath::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::system::SystemPath
+impl core::cmp::Ord for kimun_core::system::SystemPath
+pub fn kimun_core::system::SystemPath::cmp(&self, &Self) -> core::cmp::Ordering
+impl core::cmp::PartialEq for kimun_core::system::SystemPath
+pub fn kimun_core::system::SystemPath::eq(&self, &Self) -> bool
+impl core::cmp::PartialOrd for kimun_core::system::SystemPath
+pub fn kimun_core::system::SystemPath::partial_cmp(&self, &Self) -> core::option::Option<core::cmp::Ordering>
+impl core::convert::AsRef<std::path::Path> for kimun_core::system::SystemPath
+pub fn kimun_core::system::SystemPath::as_ref(&self) -> &std::path::Path
+impl core::fmt::Debug for kimun_core::system::SystemPath
+pub fn kimun_core::system::SystemPath::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for kimun_core::system::SystemPath
+pub fn kimun_core::system::SystemPath::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for kimun_core::system::SystemPath
+pub fn kimun_core::system::SystemPath::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::StructuralPartialEq for kimun_core::system::SystemPath
+pub struct kimun_core::TagSuggestion
+pub kimun_core::TagSuggestion::label: alloc::string::String
+pub kimun_core::TagSuggestion::usage_count: u32
+impl core::clone::Clone for kimun_core::TagSuggestion
+pub fn kimun_core::TagSuggestion::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::TagSuggestion
+impl core::cmp::PartialEq for kimun_core::TagSuggestion
+pub fn kimun_core::TagSuggestion::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::TagSuggestion
+pub fn kimun_core::TagSuggestion::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::TagSuggestion
+pub struct kimun_core::UndoRecord
+pub kimun_core::UndoRecord::changed: alloc::vec::Vec<kimun_core::BackupRef>
+pub kimun_core::UndoRecord::created: alloc::vec::Vec<kimun_core::nfs::VaultPath>
+pub kimun_core::UndoRecord::hashes: alloc::vec::Vec<(kimun_core::nfs::VaultPath, alloc::string::String)>
+pub kimun_core::UndoRecord::partial: bool
+pub kimun_core::UndoRecord::renames: alloc::vec::Vec<kimun_core::RenamedNote>
+impl kimun_core::UndoRecord
+pub fn kimun_core::UndoRecord::is_empty(&self) -> bool
+impl core::clone::Clone for kimun_core::UndoRecord
+pub fn kimun_core::UndoRecord::clone(&self) -> Self
+impl core::cmp::PartialEq for kimun_core::UndoRecord
+pub fn kimun_core::UndoRecord::eq(&self, &Self) -> bool
+impl core::default::Default for kimun_core::UndoRecord
+pub fn kimun_core::UndoRecord::default() -> Self
+impl core::fmt::Debug for kimun_core::UndoRecord
+pub fn kimun_core::UndoRecord::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::UndoRecord
+pub struct kimun_core::UndoReport
+pub kimun_core::UndoReport::partial: bool
+pub kimun_core::UndoReport::removed: alloc::vec::Vec<kimun_core::nfs::VaultPath>
+pub kimun_core::UndoReport::renamed: alloc::vec::Vec<(kimun_core::nfs::VaultPath, kimun_core::nfs::VaultPath)>
+pub kimun_core::UndoReport::restored: alloc::vec::Vec<kimun_core::nfs::VaultPath>
+pub kimun_core::UndoReport::skipped: alloc::vec::Vec<(kimun_core::nfs::VaultPath, alloc::string::String)>
+impl core::clone::Clone for kimun_core::UndoReport
+pub fn kimun_core::UndoReport::clone(&self) -> Self
+impl core::cmp::PartialEq for kimun_core::UndoReport
+pub fn kimun_core::UndoReport::eq(&self, &Self) -> bool
+impl core::default::Default for kimun_core::UndoReport
+pub fn kimun_core::UndoReport::default() -> Self
+impl core::fmt::Debug for kimun_core::UndoReport
+pub fn kimun_core::UndoReport::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::UndoReport
+pub struct kimun_core::VaultBrowseOptions
+impl core::clone::Clone for kimun_core::VaultBrowseOptions
+pub fn kimun_core::VaultBrowseOptions::clone(&self) -> Self
+impl core::cmp::PartialEq for kimun_core::VaultBrowseOptions
+pub fn kimun_core::VaultBrowseOptions::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::VaultBrowseOptions
+pub fn kimun_core::VaultBrowseOptions::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for kimun_core::VaultBrowseOptions
+pub fn kimun_core::VaultBrowseOptions::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::VaultBrowseOptions
+pub struct kimun_core::VaultBrowseOptionsBuilder
+impl kimun_core::VaultBrowseOptionsBuilder
+pub fn kimun_core::VaultBrowseOptionsBuilder::build(self) -> kimun_core::VaultBrowseOptions
+pub fn kimun_core::VaultBrowseOptionsBuilder::new(&kimun_core::nfs::VaultPath) -> Self
+pub fn kimun_core::VaultBrowseOptionsBuilder::path(self, kimun_core::nfs::VaultPath) -> Self
+pub fn kimun_core::VaultBrowseOptionsBuilder::recursive(self, bool) -> Self
+pub fn kimun_core::VaultBrowseOptionsBuilder::validation(self, kimun_core::NotesValidation) -> Self
+impl core::default::Default for kimun_core::VaultBrowseOptionsBuilder
+pub fn kimun_core::VaultBrowseOptionsBuilder::default() -> Self
+pub struct kimun_core::VaultConfig
+pub kimun_core::VaultConfig::inbox: kimun_core::nfs::VaultPath
+pub kimun_core::VaultConfig::index: kimun_core::IndexFile
+pub kimun_core::VaultConfig::origin: kimun_core::EditOrigin
+pub kimun_core::VaultConfig::workspace_path: kimun_core::system::SystemPath
+impl kimun_core::VaultConfig
+pub fn kimun_core::VaultConfig::new(kimun_core::system::SystemPath, kimun_core::IndexFile, kimun_core::EditOrigin) -> Self
+pub fn kimun_core::VaultConfig::with_inbox(self, kimun_core::nfs::VaultPath) -> Self
+impl core::clone::Clone for kimun_core::VaultConfig
+pub fn kimun_core::VaultConfig::clone(&self) -> Self
+impl core::fmt::Debug for kimun_core::VaultConfig
+pub fn kimun_core::VaultConfig::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+pub struct kimun_core::VaultId(_)
+impl kimun_core::VaultId
+pub fn kimun_core::VaultId::new_random() -> Self
+impl core::clone::Clone for kimun_core::VaultId
+pub fn kimun_core::VaultId::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::VaultId
+impl core::cmp::PartialEq for kimun_core::VaultId
+pub fn kimun_core::VaultId::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::VaultId
+pub fn kimun_core::VaultId::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::fmt::Display for kimun_core::VaultId
+pub fn kimun_core::VaultId::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::hash::Hash for kimun_core::VaultId
+pub fn kimun_core::VaultId::hash<__H: core::hash::Hasher>(&self, &mut __H)
+impl core::marker::Copy for kimun_core::VaultId
+impl core::marker::StructuralPartialEq for kimun_core::VaultId
+pub struct kimun_core::WikiAnswer
+pub kimun_core::WikiAnswer::answer: alloc::string::String
+pub kimun_core::WikiAnswer::citations: alloc::vec::Vec<kimun_core::AnswerCitation>
+pub kimun_core::WikiAnswer::question: alloc::string::String
+pub kimun_core::WikiAnswer::sources: alloc::vec::Vec<kimun_core::nfs::VaultPath>
+impl core::clone::Clone for kimun_core::WikiAnswer
+pub fn kimun_core::WikiAnswer::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::WikiAnswer
+impl core::cmp::PartialEq for kimun_core::WikiAnswer
+pub fn kimun_core::WikiAnswer::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::WikiAnswer
+pub fn kimun_core::WikiAnswer::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::WikiAnswer
+pub struct kimun_core::WikiDeclaration
+pub kimun_core::WikiDeclaration::log: alloc::string::String
+pub kimun_core::WikiDeclaration::required_properties: alloc::vec::Vec<alloc::string::String>
+pub kimun_core::WikiDeclaration::schema: alloc::string::String
+pub kimun_core::WikiDeclaration::sources: alloc::string::String
+pub kimun_core::WikiDeclaration::wiki: alloc::string::String
+impl kimun_core::nfs::wiki_declaration::WikiDeclaration
+pub fn kimun_core::nfs::wiki_declaration::WikiDeclaration::defaults() -> Self
+pub fn kimun_core::nfs::wiki_declaration::WikiDeclaration::log_path(&self) -> kimun_core::nfs::VaultPath
+pub fn kimun_core::nfs::wiki_declaration::WikiDeclaration::schema_path(&self) -> kimun_core::nfs::VaultPath
+pub fn kimun_core::nfs::wiki_declaration::WikiDeclaration::sources_path(&self) -> kimun_core::nfs::VaultPath
+pub fn kimun_core::nfs::wiki_declaration::WikiDeclaration::validate(&self) -> core::result::Result<(), alloc::string::String>
+pub fn kimun_core::nfs::wiki_declaration::WikiDeclaration::wiki_path(&self) -> kimun_core::nfs::VaultPath
+pub fn kimun_core::nfs::wiki_declaration::WikiDeclaration::with_folders(&kimun_core::nfs::VaultPath, &kimun_core::nfs::VaultPath) -> Self
+impl core::clone::Clone for kimun_core::nfs::wiki_declaration::WikiDeclaration
+pub fn kimun_core::nfs::wiki_declaration::WikiDeclaration::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::nfs::wiki_declaration::WikiDeclaration
+impl core::cmp::PartialEq for kimun_core::nfs::wiki_declaration::WikiDeclaration
+pub fn kimun_core::nfs::wiki_declaration::WikiDeclaration::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::nfs::wiki_declaration::WikiDeclaration
+pub fn kimun_core::nfs::wiki_declaration::WikiDeclaration::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::nfs::wiki_declaration::WikiDeclaration
+impl serde_core::ser::Serialize for kimun_core::nfs::wiki_declaration::WikiDeclaration
+pub fn kimun_core::nfs::wiki_declaration::WikiDeclaration::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+impl<'de> serde_core::de::Deserialize<'de> for kimun_core::nfs::wiki_declaration::WikiDeclaration
+pub fn kimun_core::nfs::wiki_declaration::WikiDeclaration::deserialize<__D>(__D) -> core::result::Result<Self, <__D as serde_core::de::Deserializer>::Error> where __D: serde_core::de::Deserializer<'de>
+pub struct kimun_core::WikiFinding
+pub kimun_core::WikiFinding::message: alloc::string::String
+pub kimun_core::WikiFinding::path: kimun_core::nfs::VaultPath
+pub kimun_core::WikiFinding::rule: kimun_core::WikiRule
+pub kimun_core::WikiFinding::severity: kimun_core::Severity
+impl core::clone::Clone for kimun_core::WikiFinding
+pub fn kimun_core::WikiFinding::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::WikiFinding
+impl core::cmp::PartialEq for kimun_core::WikiFinding
+pub fn kimun_core::WikiFinding::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::WikiFinding
+pub fn kimun_core::WikiFinding::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::WikiFinding
+impl serde_core::ser::Serialize for kimun_core::WikiFinding
+pub fn kimun_core::WikiFinding::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+pub struct kimun_core::WikiIndexReport
+pub kimun_core::WikiIndexReport::removed: alloc::vec::Vec<kimun_core::nfs::VaultPath>
+pub kimun_core::WikiIndexReport::unchanged: usize
+pub kimun_core::WikiIndexReport::written: alloc::vec::Vec<kimun_core::nfs::VaultPath>
+impl core::clone::Clone for kimun_core::WikiIndexReport
+pub fn kimun_core::WikiIndexReport::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::WikiIndexReport
+impl core::cmp::PartialEq for kimun_core::WikiIndexReport
+pub fn kimun_core::WikiIndexReport::eq(&self, &Self) -> bool
+impl core::default::Default for kimun_core::WikiIndexReport
+pub fn kimun_core::WikiIndexReport::default() -> Self
+impl core::fmt::Debug for kimun_core::WikiIndexReport
+pub fn kimun_core::WikiIndexReport::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::WikiIndexReport
+impl serde_core::ser::Serialize for kimun_core::WikiIndexReport
+pub fn kimun_core::WikiIndexReport::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+pub struct kimun_core::WikiInitEntry
+pub kimun_core::WikiInitEntry::created: bool
+pub kimun_core::WikiInitEntry::what: alloc::string::String
+impl core::clone::Clone for kimun_core::WikiInitEntry
+pub fn kimun_core::WikiInitEntry::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::WikiInitEntry
+impl core::cmp::PartialEq for kimun_core::WikiInitEntry
+pub fn kimun_core::WikiInitEntry::eq(&self, &Self) -> bool
+impl core::fmt::Debug for kimun_core::WikiInitEntry
+pub fn kimun_core::WikiInitEntry::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::WikiInitEntry
+impl serde_core::ser::Serialize for kimun_core::WikiInitEntry
+pub fn kimun_core::WikiInitEntry::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+pub struct kimun_core::WikiInitOptions
+pub kimun_core::WikiInitOptions::sources: core::option::Option<kimun_core::nfs::VaultPath>
+pub kimun_core::WikiInitOptions::wiki: core::option::Option<kimun_core::nfs::VaultPath>
+impl core::clone::Clone for kimun_core::WikiInitOptions
+pub fn kimun_core::WikiInitOptions::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::WikiInitOptions
+impl core::cmp::PartialEq for kimun_core::WikiInitOptions
+pub fn kimun_core::WikiInitOptions::eq(&self, &Self) -> bool
+impl core::default::Default for kimun_core::WikiInitOptions
+pub fn kimun_core::WikiInitOptions::default() -> Self
+impl core::fmt::Debug for kimun_core::WikiInitOptions
+pub fn kimun_core::WikiInitOptions::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::WikiInitOptions
+pub struct kimun_core::WikiInitReport
+pub kimun_core::WikiInitReport::entries: alloc::vec::Vec<kimun_core::WikiInitEntry>
+impl core::clone::Clone for kimun_core::WikiInitReport
+pub fn kimun_core::WikiInitReport::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::WikiInitReport
+impl core::cmp::PartialEq for kimun_core::WikiInitReport
+pub fn kimun_core::WikiInitReport::eq(&self, &Self) -> bool
+impl core::default::Default for kimun_core::WikiInitReport
+pub fn kimun_core::WikiInitReport::default() -> Self
+impl core::fmt::Debug for kimun_core::WikiInitReport
+pub fn kimun_core::WikiInitReport::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::WikiInitReport
+impl serde_core::ser::Serialize for kimun_core::WikiInitReport
+pub fn kimun_core::WikiInitReport::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+pub struct kimun_core::WikiReport
+pub kimun_core::WikiReport::declared: bool
+pub kimun_core::WikiReport::findings: alloc::vec::Vec<kimun_core::WikiFinding>
+pub kimun_core::WikiReport::notes_checked: usize
+impl kimun_core::WikiReport
+pub fn kimun_core::WikiReport::problems(&self) -> usize
+impl core::clone::Clone for kimun_core::WikiReport
+pub fn kimun_core::WikiReport::clone(&self) -> Self
+impl core::cmp::Eq for kimun_core::WikiReport
+impl core::cmp::PartialEq for kimun_core::WikiReport
+pub fn kimun_core::WikiReport::eq(&self, &Self) -> bool
+impl core::default::Default for kimun_core::WikiReport
+pub fn kimun_core::WikiReport::default() -> Self
+impl core::fmt::Debug for kimun_core::WikiReport
+pub fn kimun_core::WikiReport::fmt(&self, &mut core::fmt::Formatter<'_>) -> core::fmt::Result
+impl core::marker::StructuralPartialEq for kimun_core::WikiReport
+impl serde_core::ser::Serialize for kimun_core::WikiReport
+pub fn kimun_core::WikiReport::serialize<__S>(&self, __S) -> core::result::Result<<__S as serde_core::ser::Serializer>::Ok, <__S as serde_core::ser::Serializer>::Error> where __S: serde_core::ser::Serializer
+pub const kimun_core::CARD_PROMPT_VERSION: u32
+pub const kimun_core::CATALOGUE_CAP: usize
+pub const kimun_core::CATALOGUE_DESCRIPTION_CHARS: usize
+pub const kimun_core::DEFAULT_JOURNAL_PATH: &str
+pub const kimun_core::MAX_QUERIES: usize
+pub const kimun_core::MAX_QUERY_LEN: usize
+pub const kimun_core::PINNED_NOTES_CAP: usize
+pub const kimun_core::SOURCE_DATE_PROPERTY: &str
+pub const kimun_core::SOURCE_PROPERTY: &str
+pub const kimun_core::SOURCE_URL: &str
+pub const kimun_core::WIKI_DECLARATION_LABEL: &str
+pub fn kimun_core::label_query_term(&str) -> alloc::string::String
+pub fn kimun_core::normalize_path_text(&str) -> alloc::string::String
+pub fn kimun_core::note_text_hash(&str) -> alloc::string::String
+pub fn kimun_core::quote_query_term(&str) -> alloc::string::String
+pub fn kimun_core::read_retrieval_settings_blocking(&kimun_core::system::SystemPath) -> core::result::Result<kimun_core::RetrievalSettings, kimun_core::error::FSError>
+pub fn kimun_core::saved_search_name_matches(&str, &str) -> bool
+pub fn kimun_core::source_file_content_type(&str) -> &'static str
+pub fn kimun_core::strip_order_directive(&str) -> alloc::string::String
+pub fn kimun_core::with_order_directive(&str, kimun_core::OrderField, bool) -> alloc::string::String
+pub fn kimun_core::with_source_properties(&str, &str, chrono::naive::date::NaiveDate) -> core::result::Result<alloc::string::String, kimun_core::error::VaultError>
+pub fn kimun_core::write_write_cards(&kimun_core::system::SystemPath, bool) -> core::result::Result<(), kimun_core::error::FSError>

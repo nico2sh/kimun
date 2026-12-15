@@ -104,7 +104,7 @@ pub enum PropertyOp {
 
 impl PropertyOp {
     /// The SQL comparison operator.
-    pub fn sql(self) -> &'static str {
+    pub(crate) fn sql(self) -> &'static str {
         match self {
             PropertyOp::Eq => "=",
             PropertyOp::Ne => "!=",

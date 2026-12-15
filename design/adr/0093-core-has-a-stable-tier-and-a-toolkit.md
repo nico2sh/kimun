@@ -64,3 +64,16 @@ Most of the screen-shaped code is also used by stable code inside core. For exam
 - The TUI owns its updater code again, with an exemption in `check-host-fs.py` for one folder.
 - The snapshot job needs a nightly toolchain, because `cargo public-api` reads rustdoc JSON.
 - `CONTEXT.md` gets the term Toolkit.
+
+## Amendment, 2026-12-15: facts found during the build
+
+The decision stands. The build found these facts, which change the details of some rules.
+
+1. Rule 4: the feature removes more code than the rule lists. With the feature off, much of the toolkit code had no caller in core and was dead code. So that code is gated too. Examples are `expand_bare_note_prefixes`, the `container_prefix` module, the link spans, `Footnotes` and `PlacedTags`. Code that stable code uses still compiles always.
+2. Rules 5 and 9: the TUI calls `TagPlacement::step`, so `step` stays public. Instead, `TagPlacement` moves into the toolkit, at `toolkit::TagPlacement` and `toolkit::scan::TagPlacement`. So `pulldown_cmark` still leaves the stable tier.
+3. Rule 8: `write_wiki_declaration` stays public, because a TUI integration test writes a declaration with no open vault. `NoteVault::wiki_configure` needs an open vault and creates folders.
+4. Rule 8: items that only core tests use become `#[cfg(test)] pub(crate)` and are not deleted. Examples are `restore_backup`, `note_tags` and `wikilink_targets`.
+5. Rule 8: `PropertyOp::sql` becomes `pub(crate)`. It returns an SQL operator, and no frontend calls it.
+6. Rule 12: a failed swap rename now names the file that `move_file` moves, for example `<target>.new`, and not the target.
+7. Rule 14: the snapshot command is `cargo +nightly-2026-11-21 public-api -p kimun_core --no-default-features -ss`, with cargo-public-api 0.53.0. CI pins both versions, because a newer version can print the list differently. A dependency update can also change the paths in the snapshot. In both cases, you run the command again and commit the new file.
+8. Rule 15: CI also runs the core doctests with the feature on, because the test runner of the workspace skips doctests.

@@ -28,6 +28,24 @@
 //! An app that stores named workspaces in a config file opens one with
 //! [`workspace::Workspace`] and does not build a [`VaultConfig`] itself.
 //!
+//! # Where to find things
+//!
+//! - **Opening a vault.** [`NoteVault`], [`VaultConfig`], [`EditOrigin`],
+//!   [`IndexFile`] and [`workspace::Workspace`].
+//! - **Notes.** The [`note`] module (parsed details, chunks, tags) and the
+//!   note operations on [`NoteVault`]: create, read, save, rename, delete.
+//! - **Search.** [`SearchTerms`], [`Filter`] and the other query types, run
+//!   with [`NoteVault::search_notes`].
+//! - **Links and labels.** Backlinks, link targets and labels, in the
+//!   [`note`] module and on [`NoteVault`].
+//! - **Wiki.** [`WikiDeclaration`] and the wiki operations on [`NoteVault`].
+//! - **Cards.** [`Card`], [`CardFile`], [`Entity`] and [`NoteType`].
+//! - **Errors.** The [`error`] module: `VaultError`, `FSError`, `DBError`.
+//! - **Paths.** [`VaultPath`] and [`nfs`] inside a vault, [`SystemPath`] and
+//!   [`system`] for the host machine.
+//! - **Toolkit.** The `toolkit` feature adds a `toolkit` module for Kimün's
+//!   own apps. It is off by default, and it can change in any release.
+//!
 //! # Example
 //!
 //! Create a vault in a temporary directory, write a note, and read it back.

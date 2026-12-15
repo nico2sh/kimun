@@ -56,6 +56,16 @@ Core runs on any async executor. It needs no tokio runtime: tokio, smol, gpui's 
 
 The threads of that pool end with the process. If your app exits during a save, the save can stop halfway. Await every save before the app exits.
 
+### Stable API and toolkit
+
+The stable tier is the vault library: opening a vault, notes, search, links and labels, the wiki, cards, errors and paths. It follows normal semver rules. The file `public-api.txt` in this folder lists every item of it, and CI fails when the public API of the code no longer matches that file.
+
+The toolkit is a second tier for Kimün's own apps. It holds what an app needs to draw and edit note text. It lives behind the `toolkit` feature, which is off by default, and it can change in any release. Most callers do not need it. To turn it on:
+
+```toml
+kimun_core = { version = "0.13", features = ["toolkit"] }
+```
+
 ### Open a Workspace
 
 An app that keeps a `config.toml` of named workspaces does not build a `VaultConfig` itself. It reads a `WorkspaceEntry`, resolves it, and opens it.

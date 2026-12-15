@@ -12,10 +12,14 @@
 //! - [`scan`]: live text analysis over the editor buffer.
 //! - The editor helpers: [`toggle_task`], [`wikilink_target_spans`],
 //!   [`markdown_attachment`] and [`TagPlacement`].
-//! - The query lexer, for syntax coloring and the cursor in a query box.
+//! - The query lexer, for syntax coloring and the cursor in a query box:
+//!   [`lex_query`], [`query_token_at`] and [`query_token_spans`].
 //! - The facet view and the facet family, with [`NoteFacets`] and
 //!   [`note_facets`].
 //! - The image embeds and [`ImageCache`].
+//! - [`NoteTarget::from_span`](crate::note::NoteTarget::from_span). It is an
+//!   inherent method on a stable type, and it is visible only with the
+//!   feature on.
 //!
 //! See `design/adr/0093-core-has-a-stable-tier-and-a-toolkit.md`.
 
