@@ -662,8 +662,9 @@ fn moving_a_folder_follows_the_open_note(cx: &mut TestAppContext) {
 
 // ── other entries ───────────────────────────────────────────────────────
 
-/// Renaming, moving and deleting other entries leaves the open note, its
-/// unsaved edits and the file under it alone.
+/// Renaming, moving and deleting other entries leaves the open note open,
+/// with its text and the keyboard. A rename or a move saves its edits
+/// first, because core can rewrite its links.
 #[gpui_kit::test]
 fn other_entries_leave_the_open_note_alone(cx: &mut TestAppContext) {
     let rt = runtime();
@@ -706,9 +707,9 @@ fn other_entries_leave_the_open_note_alone(cx: &mut TestAppContext) {
     assert!(!exists(&rt, &v, "bb.md"));
 
     assert_eq!(started.note_open(cx), Some(path("a.md")));
-    assert!(started.is_dirty(cx), "the edits are still unsaved");
+    assert!(!started.is_dirty(cx), "the rename saved the edits");
     assert_eq!(started.text(cx), "Xalpha");
-    assert_eq!(disk(&rt, &v, "a.md").as_deref(), Some("alpha"));
+    assert_eq!(disk(&rt, &v, "a.md").as_deref(), Some("Xalpha"));
     assert!(started.editor_focused(cx));
 }
 

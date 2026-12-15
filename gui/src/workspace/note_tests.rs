@@ -1300,6 +1300,46 @@ fn a_second_groups_conflict_asks_after_the_first(cx: &mut TestAppContext) {
     assert_eq!(open, 1);
 }
 
+/// A rename of note B rewrites the link in the open note A. A is saved
+/// before the rename and reloaded after it, so it shows the rewritten link,
+/// and a later save of A meets no conflict.
+#[gpui_kit::test]
+fn renaming_a_linked_note_reloads_the_open_note(cx: &mut TestAppContext) {
+    use super::file_ops::FileOpRequest;
+
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (v, started) = started_on(cx, &rt, &[("a.md", "see [[b]]"), ("b.md", "bee")], "a.md");
+    started.type_text("X", cx);
+    let workspace = started.workspace.clone();
+    cx.update_window(started.handle, |_, window, cx| {
+        workspace.update(cx, |w, cx| {
+            w.request_file_op(
+                FileOpRequest::Rename {
+                    from: path("b.md"),
+                    to: path("c.md"),
+                },
+                window,
+                cx,
+            )
+        })
+    })
+    .unwrap();
+    drive(&rt, cx, |cx| {
+        cx.read(|cx| !started.workspace.read(cx).note_held()) && started.text(cx) == "Xsee [[c]]"
+    });
+    assert_eq!(disk(&rt, &v, "a.md").as_deref(), Some("Xsee [[c]]"));
+    assert!(!started.dirty(cx));
+
+    started.type_text("Y", cx);
+    started.press("ctrl-s", cx);
+    drive(&rt, cx, |cx| !started.dirty(cx));
+    assert_eq!(started.conflict(cx), None);
+    assert_eq!(started.shown_modal(cx), None);
+    assert_eq!(disk(&rt, &v, "a.md"), Some(started.text(cx)));
+    assert!(started.text(cx).contains("[[c]]"));
+}
+
 /// A switch whose flush meets a conflict stays on the open note, its text
 /// kept, and asks.
 #[gpui_kit::test]
