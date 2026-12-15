@@ -7,6 +7,43 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.27.0](https://github.com/nico2sh/kimun/compare/kimun-notes-v0.26.2...kimun-notes-v0.27.0) - 2026-12-15
+
+### Added
+
+- *(core)* [**breaking**] screen helpers move into the toolkit feature
+- *(core)* [**breaking**] core opens a Workspace and names its edit origin
+
+### Fixed
+
+- *(tui)* reload the open note after a rename rewrites its links
+- *(tui)* a broken workspace table never empties the registry
+- *(tui)* Preferences judges a delete by the open workspace
+- fix bug on the workspace switcher when two apps have the vault open
+- bug in vim visual mode for checkbox cllick
+- fixed cursor move at the end of a quote
+- proper rendering of tabbed sub-lists
+
+### Other
+
+- *(skill)* say which CLI commands sync the index
+- docs fixes
+- [**breaking**] the TUI owns its updater and skill installer
+- updated documentation
+- Check note external changes on save
+- Workspace management in core now
+- Added tests fixed docs
+- Single title check
+- ctrl clicking on checkboxes flip them
+- core and editor agree on what a task is
+- document confusing renders on quotes and nested list
+- nested items in list and quotes
+- expanded list item elements support and core rule for all markdown markers
+
+### Removed
+
+- removed unused test
+
 ## [0.26.2](https://github.com/nico2sh/kimun/compare/kimun-notes-v0.26.1...kimun-notes-v0.26.2) - 2026-12-12
 
 ### Added
