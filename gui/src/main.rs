@@ -58,6 +58,8 @@ mod status_row;
 mod tasks;
 #[cfg(test)]
 mod test_vault;
+#[cfg(test)]
+mod test_window;
 mod theme;
 mod ui_font;
 #[cfg(test)]
@@ -231,7 +233,7 @@ fn main() {
         workspace::init_facet_keys(cx);
         keymap::init(cx, keymap);
         dock::install(cx, &launch);
-        open_main_window(&launch, start, theme, layout, cx);
+        open_main_window(&launch, start, theme, layout, cx).detach();
     });
 }
 
@@ -246,14 +248,17 @@ pub(crate) struct Launch {
     chrome: titlebar::Chrome,
 }
 
-/// Open the main window on `start`, in `theme`, with `layout`.
+/// Open the main window on `start`, in `theme`, with `layout`. The window opens on a
+/// later turn of the event loop: the task ends once it is open. If it cannot open and
+/// no other window is open, the app prints the error and quits with a non-zero status,
+/// because nothing is left to show.
 fn open_main_window(
     launch: &Launch,
     start: startup::Start,
     theme: Theme,
     layout: LayoutTree<DrawerView>,
     cx: &mut App,
-) {
+) -> Task<()> {
     let title: SharedString = startup::window_title(&start).into();
     let options = WindowOptions {
         // The X11 icon, decoded from the embedded PNG before the event loop.
@@ -271,7 +276,7 @@ fn open_main_window(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .editor_backend,
     );
-    gpui_kit::open_window(options, cx, move |window, cx| {
+    let opening = gpui_kit::open_window(options, cx, move |window, cx| {
         // The window's one app channel: the editor reports on it, the
         // workspace drains it.
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
@@ -296,8 +301,21 @@ fn open_main_window(
         });
         dock::set_main(cx, window.window_handle(), workspace.downgrade());
         workspace
+    });
+    cx.spawn(async move |cx| {
+        if let Err(e) = opening.await {
+            tracing::error!("failed to open window: {e:#}");
+            eprintln!("kimun: failed to open window: {e:#}");
+            cx.update(|cx| {
+                if cx.windows().is_empty() {
+                    // The exit code comes from a quit handler: every platform runs them,
+                    // but on macOS `run` never returns, because `terminate:` exits there.
+                    cx.on_app_quit(|_| async { std::process::exit(1) }).detach();
+                    cx.quit();
+                }
+            });
+        }
     })
-    .expect("failed to open window");
 }
 
 /// The app was opened again while it runs (macOS: the dock icon clicked, or File > New
@@ -332,20 +350,24 @@ pub(crate) fn reopen(launch: &Launch, cx: &mut App) {
     let launch = launch.clone();
     cx.spawn(async move |cx| {
         let opened = opening.await;
-        cx.update(|cx| {
-            REOPENING.store(false, std::sync::atomic::Ordering::SeqCst);
+        let window = cx.update(|cx| {
             // A window opened some other way while the vault was opening is the one.
             if !cx.windows().is_empty() {
-                return;
+                return None;
             }
             let opened = match opened {
                 Ok(opened) => opened,
                 Err(e) => kimun_notes::logic::startup::VaultOpen::Failed(e.to_string()),
             };
             let start = startup::decide(opened, name, None, current_dir().as_ref());
-            open_main_window(&launch, start, theme, layout, cx);
-            cx.activate(true);
+            Some(open_main_window(&launch, start, theme, layout, cx))
         });
+        // The guard holds until the window exists: a click meanwhile finds it open.
+        if let Some(window) = window {
+            window.await;
+            cx.update(|cx| cx.activate(true));
+        }
+        REOPENING.store(false, std::sync::atomic::Ordering::SeqCst);
     })
     .detach();
 }

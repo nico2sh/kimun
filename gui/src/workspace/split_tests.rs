@@ -26,7 +26,7 @@ use super::modal::ModalKind;
 use super::note::NoteHost;
 use super::start_tests::{Started, chords, drive, open_started, runtime, send, vault_start};
 use super::tab_strip::{TAB_CLOSING, TAB_STRIP_ID};
-use super::tree_view::group_divider_id;
+use super::tree_view::{LEAF_BORDER, LEAF_MARGIN, group_divider_id};
 use crate::shell_layout::EDITOR_MIN_REMS;
 use crate::startup::FirstNote;
 use crate::test_vault::{TestVault, test_vault};
@@ -696,10 +696,10 @@ fn every_group_draws_its_own_note_side_by_side(cx: &mut TestAppContext) {
         f32::from(left.size.height),
         f32::from(right.size.height)
     ));
-    // The Panel's margin (4) and border (1) on each side.
+    // The Panel's margin and border on each side.
     assert!(close(
         f32::from(left.size.width + right.size.width) + 1.0,
-        f32::from(panel.size.width) - 10.0
+        f32::from(panel.size.width - 2. * (LEAF_MARGIN + LEAF_BORDER))
     ));
     assert!(started.drawn(group_divider_id(0), cx));
 

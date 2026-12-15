@@ -182,7 +182,7 @@ fn enters_and_leaves(
     settle(cx, &shell);
     let id = view_id(leaf, &shell, cx);
     let cell = bounds(cx, &shell, id.clone()).expect("the view is drawn");
-    let area = bounds(cx, &shell, "layout-tree").expect("the tree is drawn");
+    let area = bounds(cx, &shell, super::tree_view::TREE_AREA_ID).expect("the tree is drawn");
     ws_update(cx, &shell, |w, window, cx| w.toggle_zoom(window, cx));
     // At 0 ms, the view is at its cell.
     frame(cx, &shell);
@@ -711,7 +711,7 @@ fn a_zoom_on_the_first_frame_is_at_rest(cx: &mut TestAppContext) {
     assert_eq!(zoom_presence(cx, &shell), (1.0, 1.0));
     let id = view_id(slot, &shell, cx);
     let at = bounds(cx, &shell, id).expect("the zoomed view is drawn");
-    let area = bounds(cx, &shell, "layout-tree").expect("the tree is drawn");
+    let area = bounds(cx, &shell, super::tree_view::TREE_AREA_ID).expect("the tree is drawn");
     assert!(near(at.size.width, area.size.width), "{at:?} in {area:?}");
 }
 

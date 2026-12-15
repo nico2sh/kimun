@@ -21,6 +21,17 @@ use crate::keymap::{self, Keymap, Platform};
 use crate::{shell_layout, shell_tree};
 
 pub(super) const HEIGHT: f32 = 480.;
+/// The window background around the layout tree, on each side: the leaves
+/// sit this far inside the area beside the rail.
+pub(super) const EDGE: f32 = super::tree_view::TREE_MARGIN_PX;
+/// The tree's height in a window [`HEIGHT`] tall.
+pub(super) const TREE_HEIGHT: f32 = HEIGHT - 2. * EDGE;
+/// The px leaves share across a 1000 px window with `gaps` 1 px gaps
+/// between them: less the rail (at the default 16 px rem) and the tree's
+/// margin on both sides.
+pub(super) const fn leaves_px(gaps: f32) -> f32 {
+    1000. - shell_layout::RAIL_REMS * 16. - 2. * EDGE - gaps
+}
 /// The left slot in the default layout, showing FILES.
 const FILES_SLOT: &str = "slot-files";
 
@@ -156,28 +167,23 @@ pub(super) fn open_shell_layout(
         cx.set_reduce_motion(reduce);
     });
     let text = text.to_string();
-    let (handle, workspace) = cx
-        .update(|cx| {
-            gpui_kit::open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                        Default::default(),
-                        size(px(width), px(HEIGHT)),
-                    ))),
-                    ..Default::default()
-                },
-                cx,
-                |window, cx| {
-                    let editor = cx.new(|cx| EditorView::new(Some(text), vim, cx));
-                    let workspace = cx.new(|cx| {
-                        Workspace::new(editor, Theme::default(), layout, store, window, cx)
-                    });
-                    workspace.update(cx, |w, cx| w.apply_focus(window, cx));
-                    workspace
-                },
-            )
-        })
-        .expect("open test window");
+    let (handle, workspace) = crate::test_window::open(
+        cx,
+        WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                Default::default(),
+                size(px(width), px(HEIGHT)),
+            ))),
+            ..Default::default()
+        },
+        move |window, cx| {
+            let editor = cx.new(|cx| EditorView::new(Some(text), vim, cx));
+            let workspace =
+                cx.new(|cx| Workspace::new(editor, Theme::default(), layout, store, window, cx));
+            workspace.update(cx, |w, cx| w.apply_focus(window, cx));
+            workspace
+        },
+    );
     Shell { handle, workspace }
 }
 
@@ -248,16 +254,19 @@ fn the_shell_composes_at_several_window_widths(cx: &mut TestAppContext) {
             let editor = window.find("editor-panel").bounds();
             assert!(close(rail.left(), 0.0));
             assert!(close(rail.size.width, shell_layout::RAIL_REMS * rem));
-            assert!(close(slot_b.left(), f32::from(rail.right())));
-            let rest = width - shell_layout::RAIL_REMS * rem;
+            assert!(close(slot_b.left(), f32::from(rail.right()) + EDGE));
+            let rest = width - shell_layout::RAIL_REMS * rem - 2. * EDGE;
             assert!(
                 close(slot_b.size.width, (rest - 1.) * 0.25),
                 "{width}: slot {:?}",
                 slot_b.size.width
             );
             assert!(close(editor.left(), f32::from(slot_b.right()) + 1.));
-            assert!(close(editor.right(), width), "{width}: editor {editor:?}");
-            assert!(close(editor.size.height, HEIGHT));
+            assert!(
+                close(editor.right(), width - EDGE),
+                "{width}: editor {editor:?}"
+            );
+            assert!(close(editor.size.height, TREE_HEIGHT));
         })
         .unwrap();
     }
@@ -310,8 +319,11 @@ fn the_toggle_gives_the_slot_width_to_the_editor(cx: &mut TestAppContext) {
         assert!(window.try_find(FILES_SLOT).is_none());
         let rail = window.find("rail").bounds();
         let editor = window.find("editor-panel").bounds();
-        assert!(close(editor.left(), f32::from(rail.right())));
-        assert!(close(editor.size.width, 1000. - f32::from(rail.size.width)));
+        assert!(close(editor.left(), f32::from(rail.right()) + EDGE));
+        assert!(close(
+            editor.size.width,
+            1000. - f32::from(rail.size.width) - 2. * EDGE
+        ));
         assert!(!saved_left_shows(&path));
         // The editor kept the keyboard and its text.
         assert_eq!(shell.focused(cx), Panel::Editor);
@@ -321,7 +333,7 @@ fn the_toggle_gives_the_slot_width_to_the_editor(cx: &mut TestAppContext) {
         window.render_frame(cx);
         assert!(close(
             window.find(FILES_SLOT).bounds().size.width,
-            951.0 * 0.25
+            leaves_px(1.) * 0.25
         ));
         assert_eq!(shell.focused(cx), Panel::Drawer(Side::Left));
         assert_eq!(window.find(FILES_SLOT).focused(), Some(true));

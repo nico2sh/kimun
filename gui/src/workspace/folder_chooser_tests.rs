@@ -90,23 +90,20 @@ fn open(cx: &mut TestAppContext, start: &Path, files: Option<&'static str>) -> O
         keymap::init(cx, Keymap::defaults(Platform::LinuxWindows));
     });
     let start = SystemPath::try_absolute(start).unwrap();
-    let (handle, host) = cx
-        .update(|cx| {
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-                cx.new(|cx| {
-                    let focus = cx.focus_handle();
-                    let chooser = cx.new(|cx| {
-                        let chooser = FolderChooser::new(PREFIX, start, window, cx);
-                        match files {
-                            Some(ext) => chooser.files(ext),
-                            None => chooser,
-                        }
-                    });
-                    Host { chooser, focus }
-                })
+    let (handle, host) =
+        crate::test_window::open(cx, WindowOptions::default(), move |window, cx| {
+            cx.new(|cx| {
+                let focus = cx.focus_handle();
+                let chooser = cx.new(|cx| {
+                    let chooser = FolderChooser::new(PREFIX, start, window, cx);
+                    match files {
+                        Some(ext) => chooser.files(ext),
+                        None => chooser,
+                    }
+                });
+                Host { chooser, focus }
             })
-        })
-        .expect("open test window");
+        });
     let chooser = cx.read(|cx| host.read(cx).chooser.clone());
     let events: Rc<RefCell<Vec<String>>> = Rc::default();
     let log = events.clone();

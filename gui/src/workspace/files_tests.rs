@@ -932,14 +932,11 @@ fn mixed_line(dir: VaultPath, name: &str, cx: &mut TestAppContext) -> String {
         path: dir,
         name: name.into(),
     };
-    let handle = cx
-        .update(|cx| {
-            cx.open_window(gpui_kit::WindowOptions::default(), |_, cx| {
-                cx.new(|_| OneRow(row))
-            })
-        })
-        .unwrap();
-    cx.update_window(handle.into(), |_, window, cx| {
+    let (handle, _) =
+        crate::test_window::open(cx, gpui_kit::WindowOptions::default(), move |_, cx| {
+            cx.new(|_| OneRow(row))
+        });
+    cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         window.find("row-detail").label().unwrap_or("").to_string()
     })

@@ -121,7 +121,7 @@ not a crate).
 - The find bar and autocomplete are decoupled just before M4 and in their own milestone; `Editor::buffer_mut` + `finish_external_edit` + `EditorRequest` are their seam.
 - nvim death recovery hands its session to a fresh `Editor`.
 - GPUI's executor is not tokio, and `SingleSlotTask` is `tokio::spawn`. Decided (M0d): the GUI owns a multi-thread tokio runtime and keeps it entered (`Runtime::enter`) on the main thread; the redraw `Notifier` is wired to GPUI. A neutral injected spawner was rejected for now: it touches every `SingleSlotTask` user (autosave, autocomplete, jobs) for no GUI benefit.
-- gpui-kit pulls GPUI as the `gpui-pre` crates.io package; its version is pinned by `gui/Cargo.lock`.
+- gpui-kit pulls GPUI as the official `gpui` 0.3.0 crate on crates.io. The workspace `Cargo.lock` at the repository root pins its version. See the amendment of 2026-12-15.
 
 ## Amendment, 2026-12-14: core owns the Workspace entries
 
@@ -130,3 +130,7 @@ Decision 6 stays: the TUI and the GUI read and write one `config.toml`. But core
 ## Amendment, 2026-12-14: workspace changes are not lost
 
 The TUI and the GUI no longer lose each other's workspace changes. Core owns the Workspace registry as a plain value, and kimün writes each registry change at once: one helper reads `config.toml` again, applies the change and writes the file. A save of the whole configuration takes the registry from the file on disk, as it keeps the `[gui]` table. Last-writer-wins now applies only to the other keys. See `design/adr/0090-the-workspace-registry-is-a-core-value.md`.
+
+## Amendment, 2026-12-15: gpui-kit 1.0 uses the official gpui crate
+
+Before gpui-kit 1.0, the kit pulled GPUI as the `gpui-pre` crates.io package. Since gpui-kit 1.0, the kit uses the official `gpui` 0.3.0 crate. The GUI has no `Cargo.lock` of its own: the workspace `Cargo.lock` at the repository root pins the version. The decision does not change.
