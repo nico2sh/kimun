@@ -250,7 +250,8 @@ pub(crate) struct Launch {
 
 /// Open the main window on `start`, in `theme`, with `layout`. The window opens on a
 /// later turn of the event loop: the task ends once it is open. If it cannot open and
-/// no other window is open, the app quits, because nothing is left to show.
+/// no other window is open, the app prints the error and quits with a non-zero status,
+/// because nothing is left to show.
 fn open_main_window(
     launch: &Launch,
     start: startup::Start,
@@ -304,8 +305,12 @@ fn open_main_window(
     cx.spawn(async move |cx| {
         if let Err(e) = opening.await {
             tracing::error!("failed to open window: {e:#}");
+            eprintln!("kimun: failed to open window: {e:#}");
             cx.update(|cx| {
                 if cx.windows().is_empty() {
+                    // The exit code comes from a quit handler: every platform runs them,
+                    // but on macOS `run` never returns, because `terminate:` exits there.
+                    cx.on_app_quit(|_| async { std::process::exit(1) }).detach();
                     cx.quit();
                 }
             });
