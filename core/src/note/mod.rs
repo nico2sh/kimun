@@ -1,16 +1,26 @@
+// The facet family and the image embeds are toolkit code: only Kimün's own
+// apps use them, so the `toolkit` feature removes them from the build
+// (design/adr/0093). Their public items are re-exported by `crate::toolkit`.
+#[cfg(feature = "toolkit")]
 pub(crate) mod blocks;
+#[cfg(feature = "toolkit")]
 pub(crate) mod collection;
+#[cfg(any(test, feature = "toolkit"))]
 mod container_prefix;
 pub(crate) mod content_extractor;
+#[cfg(feature = "toolkit")]
 pub(crate) mod facet_counts;
+#[cfg(feature = "toolkit")]
 pub(crate) mod facet_view;
+#[cfg(feature = "toolkit")]
 pub(crate) mod facets;
 mod footnotes;
+#[cfg(feature = "toolkit")]
 pub(crate) mod image_embed;
 pub(crate) mod link_target;
 mod list_marker;
 pub(crate) mod properties;
-mod property_links;
+pub(crate) mod property_links;
 mod rendered_match;
 pub(crate) mod stemming;
 mod tag_placement;
@@ -22,25 +32,11 @@ pub use properties::{
     PropertyDateTime, PropertyEntry, PropertyInput, PropertyKind, PropertyValue,
 };
 
-// Facets: what a user can pick to narrow a note to the blocks tied to it
-// (see `CONTEXT.md`, **Facet**). Pure functions over note text.
-pub use blocks::{BlockKind, NoteBlock};
-pub use collection::{merge_entries, plan_collection, select_collection, NotePlan};
-pub use facet_counts::{in_view_count, in_view_counts};
-pub use facet_view::{
-    plan_chunks, reveal, reveal_gap, ChunkPlan, Crumb, Reveal, GAP_SHOW_ALL_MAX, MAX_RANGES,
-};
-pub use facets::{note_facets, select_blocks, Facet, FacetEntry, FacetKind, NoteFacets};
-pub use image_embed::{
-    all_image_embeds, allow_host, forget_host, host_listed, host_matches, host_of,
-    normalize_image_url, resolve_image_embed, AllowedHosts, FoundEmbed, ImageEmbed,
-    RemoteImageEmbed,
-};
-pub use property_links::{property_link_targets, wikilink_target_spans};
-pub use tasks::toggle_task;
+pub use property_links::property_link_targets;
+pub(crate) use tasks::toggle_task;
 
 pub(crate) use link_target::unique_wikilink;
-pub use link_target::{markdown_attachment, NoteTarget};
+pub use link_target::NoteTarget;
 pub(crate) use rendered_match::{rendered_span, RenderedMatch};
 
 use std::fmt::Display;
@@ -61,8 +57,11 @@ use crate::note_version::NoteVersion;
 /// chunks, links) goes through [`NoteDetails`] instead.
 pub(crate) mod diacritics;
 
-pub mod scan {
+/// Re-exported as `crate::toolkit::scan` (design/adr/0093).
+pub(crate) mod scan {
+    #[cfg(feature = "toolkit")]
     pub use super::container_prefix::{container_prefix, Container, ContainerPrefix};
+    #[cfg(feature = "toolkit")]
     pub use super::content_extractor::{
         frontmatter_lines, heading_display_text, heading_section_range,
         is_inside_code_link_or_frontmatter, is_inside_exclusion_zone, is_remote_url,
@@ -71,11 +70,14 @@ pub mod scan {
         url_with_allowed_scheme, wikilink_char_spans, ExclusionZones, FrontmatterLines, LinkSpan,
         LinkSpanKind,
     };
+    #[cfg(feature = "toolkit")]
     pub use super::footnotes::{
         footnote_definition_span, footnote_label_key, footnote_marker_spans, FootnoteDefinition,
         FootnoteIndex, FootnoteMarker, FootnoteSpan, Footnotes,
     };
+    #[cfg(feature = "toolkit")]
     pub use super::list_marker::{item_list_marker, line_list_marker, ListMarker, MarkerKind};
+    #[cfg(feature = "toolkit")]
     pub use super::tag_placement::{PlacedTags, TagPlacement};
 
     /// A label token detected in note text, with byte-offset range and the

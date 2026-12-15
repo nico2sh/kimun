@@ -20,7 +20,7 @@ use crate::logic::editor::rope_buffer::RopeBuffer;
 #[cfg(test)]
 use crate::ropetext::Metrics;
 use crate::ropetext::{Column, Layout, Viewport, VisualLine, motion};
-use kimun_core::note::scan::Footnotes;
+use kimun_core::toolkit::scan::Footnotes;
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
@@ -2267,7 +2267,7 @@ pub(crate) mod tests {
 
     /// The footnote model of the whole note `text`, as a facet view hands
     /// it to a chunk.
-    fn source(text: &str) -> Option<std::sync::Arc<kimun_core::note::scan::Footnotes>> {
+    fn source(text: &str) -> Option<std::sync::Arc<kimun_core::toolkit::scan::Footnotes>> {
         Some(std::sync::Arc::new(
             crate::logic::editor::footnote::note_footnotes(text),
         ))
@@ -2275,7 +2275,7 @@ pub(crate) mod tests {
 
     /// A whole note where label `c` takes number `n`: `n - 1` other labels
     /// come first, and `c` has a definition.
-    fn numbered_c(n: usize) -> Option<std::sync::Arc<kimun_core::note::scan::Footnotes>> {
+    fn numbered_c(n: usize) -> Option<std::sync::Arc<kimun_core::toolkit::scan::Footnotes>> {
         let before: String = (1..n).map(|i| format!("[^o{i}] ")).collect();
         source(&format!("{before}see [^c]\n\n[^c]: d"))
     }
@@ -2884,7 +2884,7 @@ pub(crate) mod tests {
             update_view(&mut v, &lines, (0, 0), rect(40), 1, None);
             for (row, line) in lines.iter().enumerate() {
                 // The box core flips: the char of the line that changes.
-                let core = kimun_core::note::toggle_task(&text, row, line).map(|flipped| {
+                let core = kimun_core::toolkit::toggle_task(&text, row, line).map(|flipped| {
                     let new = flipped.lines().nth(row).unwrap_or_default().to_string();
                     let at = line
                         .chars()

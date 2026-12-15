@@ -13,7 +13,7 @@ use gpui_kit::{
     Subscription, TestAppContext, VisualTestContext, point, px,
 };
 use kimun_core::nfs::VaultPath;
-use kimun_core::note::{Facet, FacetKind, MAX_RANGES};
+use kimun_core::toolkit::{Facet, FacetKind, MAX_RANGES};
 use kimun_notes::logic::editor::claim::FollowTarget;
 
 use super::facet::{
@@ -2236,8 +2236,8 @@ pub(super) mod in_a_group {
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{AppContext as _, Entity, Focusable as _, TestAppContext};
     use kimun_core::nfs::VaultPath;
-    use kimun_core::note::scan::LinkSpanKind;
-    use kimun_core::note::{Facet, FacetKind};
+    use kimun_core::toolkit::scan::LinkSpanKind;
+    use kimun_core::toolkit::{Facet, FacetKind};
     use kimun_notes::logic::editor::claim::FollowTarget;
     use kimun_notes::logic::layout_tree::GroupId;
     use tokio::runtime::Runtime;
@@ -3845,7 +3845,7 @@ mod footnotes {
         cx: &mut TestAppContext,
         rt: &Runtime,
         note: &'static str,
-        picks: Vec<kimun_core::note::Facet>,
+        picks: Vec<kimun_core::toolkit::Facet>,
     ) -> (TestVault, Started, GroupId) {
         let (v, s) = started(cx, rt, &[("a.md", note)], "a.md");
         let group = active(&s, cx);

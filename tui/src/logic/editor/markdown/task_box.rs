@@ -4,7 +4,7 @@
 
 use std::ops::Range;
 
-use kimun_core::note::scan::{Container, container_prefix};
+use kimun_core::toolkit::scan::{Container, container_prefix};
 
 /// The char columns of the `[ ]`, `[x]` or `[X]` of a task line: the line's
 /// last container is a list item with a gap, and the box starts at the

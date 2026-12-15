@@ -2462,7 +2462,7 @@ fn col_of(view: &Entity<EditorView>, row: usize, needle: &str, cx: &gpui_kit::Ap
 fn wikilink(target: &str) -> kimun_notes::logic::editor::claim::FollowTarget {
     kimun_notes::logic::editor::claim::FollowTarget::Link {
         target: target.to_string(),
-        kind: kimun_core::note::scan::LinkSpanKind::WikiLink,
+        kind: kimun_core::toolkit::scan::LinkSpanKind::WikiLink,
     }
 }
 

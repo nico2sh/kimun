@@ -433,7 +433,7 @@ fn a_drag_from_an_image_row_selects(cx: &mut TestAppContext) {
 /// other folder's file.
 #[gpui_kit::test]
 fn a_chunk_editor_reused_for_another_note_resolves_from_its_new_note(cx: &mut TestAppContext) {
-    use kimun_core::note::{Facet, FacetKind};
+    use kimun_core::toolkit::{Facet, FacetKind};
     let (red, blue) = ("# Red\n![[same.png]]", "# Blue\n![[same.png]]");
     let v = vault_with(
         &[("a/n.md", red), ("b/n.md", blue)],

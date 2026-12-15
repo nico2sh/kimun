@@ -16,7 +16,7 @@ fake-update = ["kimun-notes/scripted-updates"]
 [dependencies]
 chrono = { workspace = true }
 kimun-notes = { path = "../tui" }
-kimun_core = { path = "../core" }
+kimun_core = { path = "../core", features = ["toolkit"] }
 gpui-kit = "0.12.0"
 open = "5"
 tokio = { workspace = true }

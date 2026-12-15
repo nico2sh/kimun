@@ -1,5 +1,5 @@
 use kimun_core::nfs::VaultPath;
-use kimun_core::note::{Facet, FacetKind};
+use kimun_core::toolkit::{Facet, FacetKind};
 use kimun_notes::settings::AppSettings;
 use kimun_notes::settings::history::HistoryFile;
 use kimun_notes::settings::session::{

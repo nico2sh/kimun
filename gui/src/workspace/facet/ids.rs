@@ -6,7 +6,7 @@
 //! code and the view do that.
 
 use gpui_kit::SharedString;
-use kimun_core::note::{Facet, FacetKind};
+use kimun_core::toolkit::{Facet, FacetKind};
 
 use super::ListKind;
 
@@ -147,7 +147,7 @@ pub(crate) fn gap_up_id(g: usize) -> SharedString {
 }
 
 /// Gap `g`'s `Show all` button, while it hides
-/// [`kimun_core::note::GAP_SHOW_ALL_MAX`] blocks or fewer.
+/// [`kimun_core::toolkit::GAP_SHOW_ALL_MAX`] blocks or fewer.
 pub(crate) fn show_all_id(g: usize) -> SharedString {
     format!("facet-show-all:{g}").into()
 }

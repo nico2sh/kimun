@@ -15,8 +15,9 @@
 use std::path::PathBuf;
 
 use kimun_core::nfs::{NoteEntryData, VaultPath};
-use kimun_core::note::scan::{LinkSpanKind, is_remote_url, target_looks_like_image};
-use kimun_core::note::{NoteContentData, NoteTarget, markdown_attachment};
+use kimun_core::note::{NoteContentData, NoteTarget};
+use kimun_core::toolkit::markdown_attachment;
+use kimun_core::toolkit::scan::{LinkSpanKind, is_remote_url, target_looks_like_image};
 use kimun_core::{LinkResolution, NoteVault};
 
 /// Where a followed link leads.

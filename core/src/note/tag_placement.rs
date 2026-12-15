@@ -8,11 +8,14 @@ use std::ops::Range;
 
 use pulldown_cmark::{Event, Tag, TagEnd};
 
-use super::content_extractor::{label_matches_inner, ExclusionZones};
+use super::content_extractor::label_matches_inner;
+#[cfg(any(test, feature = "toolkit"))]
+use super::content_extractor::ExclusionZones;
 use super::scan::LabelMatch;
+#[cfg(any(test, feature = "toolkit"))]
+use super::walk::body_start;
 use super::walk::{
-    body_start, events_and_definitions, footnote_marker_ranges, overlaps_any, TextBlocks, WalkLink,
-    Wiki,
+    events_and_definitions, footnote_marker_ranges, overlaps_any, TextBlocks, WalkLink, Wiki,
 };
 
 /// The fold. If all of these are true, a match of `label_matches(src)` is a
@@ -79,6 +82,7 @@ impl ZoneLists {
 
 /// What the fold placed.
 #[derive(Debug)]
+#[cfg(any(test, feature = "toolkit"))]
 pub struct PlacedTags<'s> {
     /// The tags in document order, as byte ranges of `src`.
     pub tags: Vec<LabelMatch<'s>>,
@@ -90,6 +94,7 @@ pub struct PlacedTags<'s> {
 impl<'s> TagPlacement<'s> {
     /// A fold over `src`, the text the event ranges index. No tag starts
     /// before `body_start`.
+    #[cfg(any(test, feature = "toolkit"))]
     pub fn new(src: &'s str, body_start: usize) -> Self {
         Self::with_link_offset(src, body_start, 0, true)
     }
@@ -219,6 +224,7 @@ impl<'s> TagPlacement<'s> {
     }
 
     /// The tags and the zones.
+    #[cfg(any(test, feature = "toolkit"))]
     pub fn finish(self) -> PlacedTags<'s> {
         let (text_len, body_start) = (self.src.len(), self.body_start);
         let out = self.finish_inner();
@@ -325,6 +331,7 @@ fn place(text: &str, want_zones: bool, want_tags: bool) -> FoldOut<'_> {
 
 /// The zones of a whole note `text` (adr/0082): the frontmatter, then the
 /// zones of the body, parsed once with the walk's options.
+#[cfg(any(test, feature = "toolkit"))]
 pub(in crate::note) fn note_zones(text: &str) -> ExclusionZones {
     let (body_start, _) = body_start(text);
     let body = &text[body_start..];

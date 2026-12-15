@@ -9,9 +9,10 @@ use std::borrow::Cow;
 use crate::nfs::VaultPath;
 
 use super::content_extractor::{
-    is_remote_url, link_target_filename, split_link_fragment, target_looks_like_image, LinkSpan,
-    LinkSpanKind,
+    is_remote_url, link_target_filename, split_link_fragment, target_looks_like_image,
 };
+#[cfg(any(test, feature = "toolkit"))]
+use super::content_extractor::{LinkSpan, LinkSpanKind};
 
 /// Extensions that make a wikilink target a file other than a note
 /// (`![[pic.png]]`, `[[doc.pdf]]`), lowercase. Images come from
@@ -125,6 +126,7 @@ impl NoteTarget {
     /// Reads a link span the editor found (`link_char_spans`) in
     /// `from_note`: a wikilink as [`Self::from_wikilink`], a markdown link
     /// as [`Self::from_markdown`]; `None` for an image.
+    #[cfg(any(test, feature = "toolkit"))]
     pub fn from_span(span: &LinkSpan, from_note: &VaultPath) -> Option<Self> {
         match span.kind {
             LinkSpanKind::WikiLink => Self::from_wikilink(&span.target, from_note),
@@ -202,7 +204,7 @@ pub(crate) fn unique_wikilink(note: &VaultPath, min_parts: usize, others: &[Vaul
 /// valid vault path, or a note (that is a [`NoteTarget`]).
 ///
 /// ```
-/// use kimun_core::{nfs::VaultPath, note::markdown_attachment};
+/// use kimun_core::{nfs::VaultPath, toolkit::markdown_attachment};
 /// let at = VaultPath::new("/journal/today.md");
 /// assert_eq!(
 ///     markdown_attachment("../files/doc.pdf", &at),
@@ -210,6 +212,7 @@ pub(crate) fn unique_wikilink(note: &VaultPath, min_parts: usize, others: &[Vaul
 /// );
 /// assert_eq!(markdown_attachment("dup.md", &at), None);
 /// ```
+#[cfg(any(test, feature = "toolkit"))]
 pub fn markdown_attachment(dest: &str, from_note: &VaultPath) -> Option<VaultPath> {
     let path = markdown_decoded_path(dest)?;
     (!path.is_note()).then(|| resolve_in_folder_of(&path, from_note))
@@ -217,6 +220,7 @@ pub fn markdown_attachment(dest: &str, from_note: &VaultPath) -> Option<VaultPat
 
 /// A markdown destination as a vault path, as written: `<…>` unwrapped, the
 /// `#fragment` cut. `None` for a URL, an empty or invalid path.
+#[cfg(feature = "toolkit")]
 pub(super) fn markdown_path(dest: &str) -> Option<VaultPath> {
     let written = markdown_written(dest)?;
     is_valid_written(written).then(|| VaultPath::new(written))
@@ -318,7 +322,7 @@ pub(super) fn resolve_in_folder_of(path: &VaultPath, from_note: &VaultPath) -> V
 pub(crate) mod tests {
     use super::NoteTarget;
     use crate::nfs::VaultPath;
-    use crate::note::scan::{LinkSpan, LinkSpanKind};
+    use crate::note::content_extractor::{LinkSpan, LinkSpanKind};
 
     fn name(p: &str) -> Option<NoteTarget> {
         Some(NoteTarget::Name(VaultPath::new(p)))

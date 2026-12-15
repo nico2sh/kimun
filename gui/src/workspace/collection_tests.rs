@@ -6,7 +6,7 @@
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{Entity, Role, SharedString, TestAppContext, VisualTestContext};
 use kimun_core::nfs::VaultPath;
-use kimun_core::note::{Facet, MAX_RANGES};
+use kimun_core::toolkit::{Facet, MAX_RANGES};
 use kimun_notes::logic::editor::claim::FollowTarget;
 
 use super::facet::{
@@ -635,7 +635,7 @@ fn a_follow_resolves_from_the_pieces_own_note(cx: &mut TestAppContext) {
             from: p(B),
             target: FollowTarget::Link {
                 target: "plan.md".into(),
-                kind: kimun_core::note::scan::LinkSpanKind::Markdown,
+                kind: kimun_core::toolkit::scan::LinkSpanKind::Markdown,
             },
         }]
     );
@@ -1044,8 +1044,8 @@ fn a_capped_load_with_an_unreadable_note_reads_first_of_total(cx: &mut TestAppCo
 mod in_a_group {
     use gpui_kit::TestAppContext;
     use kimun_core::nfs::VaultPath;
-    use kimun_core::note::scan::LinkSpanKind;
-    use kimun_core::note::{Facet, FacetKind};
+    use kimun_core::toolkit::scan::LinkSpanKind;
+    use kimun_core::toolkit::{Facet, FacetKind};
     use kimun_notes::logic::actions::ActionShortcuts;
     use kimun_notes::logic::editor::claim::FollowTarget;
     use kimun_notes::logic::layout::Panel;

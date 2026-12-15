@@ -6,7 +6,7 @@
 use gpui_kit::{
     Context, Div, ParentElement as _, Role, StatefulInteractiveElement as _, Styled as _, div,
 };
-use kimun_core::note::Facet;
+use kimun_core::toolkit::Facet;
 use kimun_notes::settings::themes::Theme;
 
 use super::keys::Stop;

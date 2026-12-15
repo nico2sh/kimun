@@ -923,7 +923,7 @@ fn a_label_opens_the_search_browser_on_it(cx: &mut TestAppContext) {
 
 mod open_at {
     use gpui_kit::TestAppContext;
-    use kimun_core::note::scan::LinkSpanKind;
+    use kimun_core::toolkit::scan::LinkSpanKind;
     use kimun_notes::logic::layout_tree::{Axis, GroupId};
 
     use super::super::modal::ModalKind;

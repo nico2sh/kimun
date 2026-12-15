@@ -9,7 +9,7 @@ use std::time::Duration;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{Bounds, Entity, Pixels, SharedString, TestAppContext, VisualTestContext, px};
 use kimun_core::nfs::VaultPath;
-use kimun_core::note::Facet;
+use kimun_core::toolkit::Facet;
 
 use super::facet::{
     BAR_FRAME_ID, CLEAR_ID, COLUMN_ID, FACET_BAR_ID, FacetView, HINT_FRAME_ID, HINT_ID, UNDO_ID,

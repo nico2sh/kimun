@@ -79,7 +79,7 @@ impl NoteVault {
         // We need the full path of the image links, so any markdown processor can find the image,
         // the full path can only be resolved from here as we have the vault path
         let (md_text, image_links) = note::process_image_links(&md_text, |alt_text, raw_path| {
-            let resolved = if note::scan::is_remote_url(raw_path) {
+            let resolved = if note::content_extractor::is_remote_url(raw_path) {
                 raw_path.to_string()
             } else {
                 let image_vault_path = if raw_path.starts_with('/') {

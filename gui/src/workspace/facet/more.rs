@@ -7,7 +7,7 @@ use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
     App, AppContext as _, Context, Entity, Focusable as _, ScrollHandle, Subscription, Window, px,
 };
-use kimun_core::note::Facet;
+use kimun_core::toolkit::Facet;
 
 use super::keys::Stop;
 use super::{FacetView, ListKind, line};

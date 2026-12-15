@@ -14,9 +14,11 @@ use super::PropertyValue;
 /// empty link is skipped. A repeated target appears once per occurrence.
 ///
 /// ```
-/// use kimun_core::note::wikilink_target_spans;
+/// # #[cfg(feature = "toolkit")] {
+/// use kimun_core::toolkit::wikilink_target_spans;
 /// let spans = wikilink_target_spans("é [[a|text]]");
 /// assert_eq!(spans, [(3..13, "a".to_string())]);
+/// # }
 /// ```
 pub fn wikilink_target_spans(text: &str) -> Vec<(Range<usize>, String)> {
     wikilink_matches(text)

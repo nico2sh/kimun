@@ -1329,7 +1329,7 @@ fn a_restored_session_is_drawn_in_place(cx: &mut TestAppContext) {
 // ── Facet views (ADR-0061) ────────────────────────────────────────────────
 
 mod facets {
-    use kimun_core::note::{Facet, FacetKind};
+    use kimun_core::toolkit::{Facet, FacetKind};
     use kimun_notes::settings::session::FacetPick;
 
     use super::*;
@@ -1546,7 +1546,7 @@ mod facets {
 }
 
 mod collections {
-    use kimun_core::note::{Facet, FacetKind};
+    use kimun_core::toolkit::{Facet, FacetKind};
     use kimun_notes::settings::session::{CollectionRecord, FacetPick};
 
     use super::*;

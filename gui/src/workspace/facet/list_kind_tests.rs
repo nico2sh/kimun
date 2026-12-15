@@ -6,7 +6,7 @@
 
 use gpui_kit::TestAppContext;
 use gpui_kit::test::TestWindowExt as _;
-use kimun_core::note::FacetKind;
+use kimun_core::toolkit::FacetKind;
 
 use super::{ListKind, MORE_LIST_ID, list_group_id, menu_id};
 use crate::workspace::facet_tests::{click, label, list_open, open, tag};
@@ -70,7 +70,7 @@ fn list_holds_and_list_drawable_agree_with_the_facet_kinds_of_each_list(cx: &mut
         let picks = view.bar.picks();
         for kind in ListKind::chip_order().into_iter().chain([ListKind::All]) {
             let held =
-                |e: &&kimun_core::note::FacetEntry| kind.facet_kinds().contains(&e.facet.kind);
+                |e: &&kimun_core::toolkit::FacetEntry| kind.facet_kinds().contains(&e.facet.kind);
             let holds = entries.iter().any(|e| held(&e));
             let unpicked = entries
                 .iter()

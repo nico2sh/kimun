@@ -11,7 +11,7 @@ use gpui_kit::{
     Context, Div, InteractiveElement as _, IntoElement, ParentElement as _, Role, SharedString,
     Stateful, StatefulInteractiveElement as _, Styled as _, div,
 };
-use kimun_core::note::GAP_SHOW_ALL_MAX;
+use kimun_core::toolkit::GAP_SHOW_ALL_MAX;
 use kimun_notes::settings::themes::Theme;
 
 use super::body::count_in_up_row;

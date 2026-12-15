@@ -18,8 +18,8 @@
 //! history's `<workspace>.txt`.
 
 use kimun_core::nfs::VaultPath;
-use kimun_core::note::{Facet, FacetKind};
 use kimun_core::system::{self, SystemError, SystemPath};
+use kimun_core::toolkit::{Facet, FacetKind};
 use serde::{Deserialize, Serialize};
 
 use super::history::HistoryFile;

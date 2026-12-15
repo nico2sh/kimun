@@ -208,7 +208,7 @@ impl PeekRules {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kimun_core::note::scan::LinkSpanKind;
+    use kimun_core::toolkit::scan::LinkSpanKind;
 
     fn revision(n: u64) -> NonZeroU64 {
         NonZeroU64::new(n).unwrap()

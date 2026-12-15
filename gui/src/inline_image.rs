@@ -23,7 +23,7 @@ use image::codecs::gif::GifDecoder;
 use image::codecs::webp::WebPDecoder;
 use image::metadata::Orientation;
 use image::{AnimationDecoder, ImageDecoder as _};
-use kimun_core::ImageCache;
+use kimun_core::toolkit::ImageCache;
 
 /// The largest file we read: 20 MB.
 const MAX_FILE_BYTES: u64 = 20 * 1024 * 1024;

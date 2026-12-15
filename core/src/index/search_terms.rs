@@ -1,8 +1,9 @@
 use std::vec;
 
+#[cfg(any(test, feature = "toolkit"))]
+use super::query_lexer::QueryToken;
 use super::query_lexer::{
-    lex_query, quoted_len, token_head, QueryField, QueryToken, OPERATOR_CHARS, ORDER_CHAR,
-    ORDER_LETTER,
+    lex_query, quoted_len, token_head, QueryField, OPERATOR_CHARS, ORDER_CHAR, ORDER_LETTER,
 };
 use super::search_filter::{Filter, FilterKind, FilterValue, SCORED_KINDS};
 use crate::note::properties::{search_form, search_key};
@@ -299,6 +300,7 @@ pub fn quote_query_term(term: &str) -> String {
 /// links or name match (`<`, `lk:`, `>`, `fwd:`, `=`, `name:`, and their `-`
 /// forms) with an empty, unquoted value. Callers may expand it to a
 /// current-note target.
+#[cfg(any(test, feature = "toolkit"))]
 fn is_bare_note_prefix(token: &QueryToken) -> bool {
     matches!(
         token.field,
@@ -318,6 +320,7 @@ fn is_bare_note_prefix(token: &QueryToken) -> bool {
 /// This lives in core so the TUI's input-layer sugar (a bare `<` standing for
 /// "backlinks of the current note") never re-implements the DSL's
 /// tokenization.
+#[cfg(any(test, feature = "toolkit"))]
 pub fn expand_bare_note_prefixes(query: &str, target: &str) -> String {
     let mut out = String::with_capacity(query.len() + target.len());
     let mut copied = 0;
@@ -768,6 +771,7 @@ fn order_directive(field: &OrderField, asc: bool, short: bool) -> String {
 /// Token class of a span in a query string, for syntax highlighting. The
 /// spans come from the query lexer (`lex_query`), so they follow the
 /// parser's tokens.
+#[cfg(any(test, feature = "toolkit"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QueryTokenClass {
     /// A leading `-` (exclusion).
@@ -794,6 +798,7 @@ pub enum QueryTokenClass {
 
 /// One classified span of a query string. `range` indexes the original
 /// string (byte offsets), so spans can be styled in place.
+#[cfg(any(test, feature = "toolkit"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryTokenSpan {
     /// Byte range of the span in the query string.
@@ -803,6 +808,7 @@ pub struct QueryTokenSpan {
 }
 
 /// True if `term` looks like a `YYYY-MM-DD` date.
+#[cfg(any(test, feature = "toolkit"))]
 fn is_date_like(term: &str) -> bool {
     let b = term.as_bytes();
     b.len() == 10
@@ -814,6 +820,7 @@ fn is_date_like(term: &str) -> bool {
 }
 
 /// Value class for the span after a field prefix (or a bare term).
+#[cfg(any(test, feature = "toolkit"))]
 fn value_class(field: QueryField, term: &str) -> QueryTokenClass {
     match field {
         QueryField::Label => QueryTokenClass::TagValue,
@@ -839,6 +846,7 @@ fn value_class(field: QueryField, term: &str) -> QueryTokenClass {
 /// its quotes. An unterminated token runs to the end of the query and is
 /// classified [`QueryTokenClass::Unterminated`]. An empty unquoted value
 /// (a bare prefix) gets no span; an empty quoted value (`""`) is `Quoted`.
+#[cfg(any(test, feature = "toolkit"))]
 pub fn query_token_spans(query: &str) -> Vec<QueryTokenSpan> {
     let mut spans = Vec::new();
     for token in lex_query(query) {
@@ -882,6 +890,7 @@ pub fn query_token_spans(query: &str) -> Vec<QueryTokenSpan> {
 /// True if `query` ends in an unterminated quoted value — the only real
 /// parse error the lenient grammar produces (the parser silently drops the
 /// rest of the string).
+#[cfg(any(test, feature = "toolkit"))]
 pub fn query_has_unterminated_quote(query: &str) -> bool {
     lex_query(query).last().is_some_and(|t| t.unterminated)
 }

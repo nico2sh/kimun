@@ -8,7 +8,7 @@ use super::table::{self, Align, TableRowRole, scan_row};
 use super::{Element, ElementKind, PARSER_OPTIONS, ParsedLine, tag_to_kind};
 use crate::logic::editor::parse_incremental::LineConstructKind;
 use crate::logic::editor::text_coords::byte_col_to_char_col;
-use kimun_core::note::scan::{Container, TagPlacement, container_prefix, item_list_marker};
+use kimun_core::toolkit::scan::{Container, TagPlacement, container_prefix, item_list_marker};
 use pulldown_cmark::{BrokenLink, CodeBlockKind, CowStr, Event, Options, Parser, Tag, TagEnd};
 use std::collections::HashSet;
 use std::ops::Range;

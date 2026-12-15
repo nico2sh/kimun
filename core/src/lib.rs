@@ -20,6 +20,10 @@
 //!   work (notes, addressed by [`VaultPath`]) and [`system`]
 //!   for host-scoped work (the app's own directories, cross-volume moves).
 //!   The rest of the crate goes through them.
+//! - **A stable tier and a toolkit.** The vault library is the stable API.
+//!   What Kimün's own apps need to draw and edit note text lives in the
+//!   `toolkit` module, behind the `toolkit` feature, and can change in any
+//!   release (design/adr/0093).
 //!
 //! An app that stores named workspaces in a config file opens one with
 //! [`workspace::Workspace`] and does not build a [`VaultConfig`] itself.
@@ -49,6 +53,8 @@
 //! });
 //! ```
 
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
 mod action_effect;
 mod blocking_work;
 pub(crate) mod card;
@@ -73,6 +79,9 @@ pub(crate) mod sync;
 /// Host-scoped paths and file operations: the machine kimün runs on, its
 /// directories, and the file operations carrying OS-specific knowledge.
 pub mod system;
+#[cfg(feature = "toolkit")]
+#[cfg_attr(docsrs, doc(cfg(feature = "toolkit")))]
+pub mod toolkit;
 mod vault_actions;
 mod vault_attachments;
 mod vault_browse;
@@ -113,13 +122,10 @@ pub use card::{
 pub use chrono;
 pub use extract::{source_file_content_type, ExtractError};
 pub use index::file::IndexFile;
-pub use index::query_lexer::{lex_query, query_token_at, QueryField, QueryToken, QueryTokenAt};
 pub use index::search_filter::{Filter, FilterKind, FilterValue, MatchMode};
 pub use index::search_terms::{
-    expand_bare_note_prefixes, label_query_term, query_has_unterminated_quote, query_token_spans,
-    quote_query_term, strip_order_directive, with_order_directive, LabelFilter, OrderBy,
-    OrderField, PropertyFilter, PropertyOp, PropertyTest, QueryTokenClass, QueryTokenSpan,
-    SearchTerms, MAX_QUERY_LEN,
+    label_query_term, quote_query_term, strip_order_directive, with_order_directive, LabelFilter,
+    OrderBy, OrderField, PropertyFilter, PropertyOp, PropertyTest, SearchTerms, MAX_QUERY_LEN,
 };
 pub use index::{NoteSuggestion, PropertySortValue, TagSuggestion};
 pub use nfs::pinned_notes::{PinOutcome, PinToggle, PINNED_NOTES_CAP};
@@ -134,7 +140,7 @@ pub use nfs::wiki_declaration::{
 };
 pub use nfs::{BackupRef, EntryKind};
 pub use note_version::NoteVersion;
-pub use system::{image_extension, Host, ImageCache, SystemPath, IMAGE_CACHE_CAP};
+pub use system::{Host, SystemPath};
 pub use vault_actions::{
     note_text_hash, with_source_properties, ActionTarget, VaultAction, SOURCE_DATE_PROPERTY,
     SOURCE_PROPERTY,

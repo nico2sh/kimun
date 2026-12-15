@@ -219,7 +219,7 @@ pub fn reveal_gap(shown: &[Range<usize>], gap: usize, block_count: usize) -> Vec
 mod tests {
     use super::*;
     use crate::nfs::VaultPath;
-    use crate::note::note_facets;
+    use crate::note::facets::note_facets;
 
     fn facets(text: &str) -> NoteFacets {
         note_facets(text, &VaultPath::new("/n.md"))

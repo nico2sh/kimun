@@ -6,7 +6,7 @@
 #![cfg(test)]
 
 use gpui_kit::{Entity, TestAppContext, VisualTestContext, px, size};
-use kimun_core::note::Facet;
+use kimun_core::toolkit::Facet;
 
 use super::facet::{FacetView, SHOW_MORE_ID, gap_down_id, show_all_id};
 use super::facet_motion_tests::{

@@ -77,7 +77,7 @@ fn a_task_after_a_tab_quote_keeps_its_box() {
 
 #[test]
 fn a_quoted_task_with_a_tab_gap_off_a_tab_stop_has_no_box() {
-    use kimun_core::note::toggle_task;
+    use kimun_core::toolkit::toggle_task;
 
     // The gap counts from the line start: 5 columns, so it is 1 and the
     // tab is content. The old click target here toggled nothing.
@@ -177,7 +177,7 @@ fn the_quote_depth_counts_the_quotes_before_the_first_item() {
 
 #[test]
 fn the_task_toggle_flips_the_box_the_task_cols_report() {
-    use kimun_core::note::toggle_task;
+    use kimun_core::toolkit::toggle_task;
 
     // (note, line index of the task line)
     let notes: &[(&str, usize)] = &[

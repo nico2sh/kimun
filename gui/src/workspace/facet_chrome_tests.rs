@@ -11,7 +11,7 @@ use chrono::NaiveTime;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{Entity, Role, TestAppContext, VisualTestContext};
 use kimun_core::nfs::VaultPath;
-use kimun_core::note::Facet;
+use kimun_core::toolkit::Facet;
 use kimun_notes::settings::themes::Theme;
 
 use super::facet::{

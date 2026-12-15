@@ -33,7 +33,7 @@ use std::rc::Rc;
 
 use gpui_kit::Context;
 use kimun_core::nfs::VaultPath;
-use kimun_core::note::scan::LinkSpanKind;
+use kimun_core::toolkit::scan::LinkSpanKind;
 use kimun_notes::logic::editor::claim::FollowTarget;
 use kimun_notes::logic::follow::{FollowOutcome, resolve};
 use tokio::task::JoinError;

@@ -102,7 +102,7 @@ impl NoteVault {
     /// Flips the checkbox of the task on source line `line` (0-based) of the
     /// note at `path`, writing the result. `seen` is the line as the caller
     /// read it; the note is left alone and [`VaultError::TaskChanged`] is
-    /// returned when that line is no longer that task (see [`note::toggle_task`]).
+    /// returned when that line is no longer that task (see `toolkit::toggle_task`).
     pub async fn toggle_task(
         &self,
         path: &VaultPath,

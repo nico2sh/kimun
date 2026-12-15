@@ -23,11 +23,11 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use gpui_kit::{App, Global};
-use kimun_core::ImageCache;
-use kimun_core::image_extension;
+use kimun_core::toolkit::ImageCache;
+use kimun_core::toolkit::image_extension;
 
 use crate::inline_image::header_over_pixel_limit;
-use kimun_core::note::{AllowedHosts, host_matches, host_of, normalize_image_url};
+use kimun_core::toolkit::{AllowedHosts, host_matches, host_of, normalize_image_url};
 
 /// The largest image we download: 20 MB.
 pub(crate) const MAX_BYTES: u64 = 20 * 1024 * 1024;

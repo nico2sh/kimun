@@ -36,7 +36,7 @@ use gpui_kit::{
     Styled as _, Window, div,
 };
 use kimun_core::nfs::VaultPath;
-use kimun_core::note::Facet;
+use kimun_core::toolkit::Facet;
 use kimun_notes::logic::layout_tree::GroupId;
 use kimun_notes::logic::message::FileOp;
 use kimun_notes::logic::query::{CollectionLoad, load_collection};

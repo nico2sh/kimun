@@ -1785,7 +1785,7 @@ mod tests {
     fn without_an_editor_a_link_and_a_tag_follow_and_a_footnote_does_nothing() {
         let link = FollowTarget::Link {
             target: "other".into(),
-            kind: kimun_core::note::scan::LinkSpanKind::WikiLink,
+            kind: kimun_core::toolkit::scan::LinkSpanKind::WikiLink,
         };
         let tag = FollowTarget::Label("rust".into());
         let marker = FollowTarget::FootnoteMarker {

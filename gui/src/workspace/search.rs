@@ -93,7 +93,7 @@ use gpui_kit::{
 };
 use kimun_core::NoteVault;
 use kimun_core::nfs::VaultPath;
-use kimun_core::system::ImageCache;
+use kimun_core::toolkit::ImageCache;
 use kimun_notes::ask::locate;
 use kimun_notes::logic::layout_tree::GroupId;
 use kimun_notes::logic::preview::{split_ranges, wrap_ranges};

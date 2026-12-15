@@ -630,19 +630,19 @@ impl AppSettings {
     /// Whether the reader allowed remote images from `host`. The rule is the
     /// core one: an exact match, so a parent domain never allows a subdomain.
     pub fn host_allowed(&self, host: &str) -> bool {
-        kimun_core::note::host_listed(&self.remote_image_hosts, host)
+        kimun_core::toolkit::host_listed(&self.remote_image_hosts, host)
     }
 
     /// Allow remote images from `host`. Stores the normalized name. Returns
     /// true when the list changed. A blank or invalid host is ignored.
     pub fn allow_host(&mut self, host: &str) -> bool {
-        kimun_core::note::allow_host(&mut self.remote_image_hosts, host)
+        kimun_core::toolkit::allow_host(&mut self.remote_image_hosts, host)
     }
 
     /// Stop allowing remote images from `host`. Returns true when the list
     /// changed.
     pub fn forget_host(&mut self, host: &str) -> bool {
-        kimun_core::note::forget_host(&mut self.remote_image_hosts, host)
+        kimun_core::toolkit::forget_host(&mut self.remote_image_hosts, host)
     }
 
     pub fn theme_list(&self) -> Vec<Theme> {

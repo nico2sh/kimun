@@ -6,7 +6,7 @@
 
 use gpui_kit::{Bounds, Entity, Pixels, SharedString, TestAppContext, VisualTestContext, px, size};
 use kimun_core::nfs::VaultPath;
-use kimun_core::note::Facet;
+use kimun_core::toolkit::Facet;
 
 use super::facet::{
     CLEAR_ID, COLUMN_ID, FACET_BAR_ID, FacetView, MemberInit, SHOW_MORE_ID, chunk_id, gap_down_id,

@@ -45,8 +45,9 @@ use gpui_kit::{
 };
 use kimun_core::NoteVault;
 use kimun_core::nfs::VaultPath;
-use kimun_core::note::scan::LinkSpanKind;
-use kimun_core::note::{PropertyEntry, PropertyKind, PropertyValue, wikilink_target_spans};
+use kimun_core::note::{PropertyEntry, PropertyKind, PropertyValue};
+use kimun_core::toolkit::scan::LinkSpanKind;
+use kimun_core::toolkit::wikilink_target_spans;
 use kimun_notes::logic::input::{Key, KeyInput, Mods};
 use kimun_notes::logic::layout_tree::GroupId;
 use kimun_notes::logic::message::{AppTx, OverlayData};

@@ -185,11 +185,11 @@ impl BuilderRow {
 /// parser would drop what follows.
 fn text_terms(value: &str) -> Option<Vec<(String, bool)>> {
     let mut terms = Vec::new();
-    for token in kimun_core::lex_query(value) {
+    for token in kimun_core::toolkit::lex_query(value) {
         if token.unterminated {
             return None;
         }
-        if token.field == kimun_core::QueryField::Term && !token.negated && token.quoted {
+        if token.field == kimun_core::toolkit::QueryField::Term && !token.negated && token.quoted {
             if !token.value.is_empty() {
                 terms.push((value[token.value].to_string(), true));
             }
@@ -419,7 +419,7 @@ impl BuilderModel {
             .iter()
             .filter(|r| r.kind == RowKind::Raw && r.is_complete())
             .map(|r| r.value.trim())
-            .partition(|v| kimun_core::query_has_unterminated_quote(v));
+            .partition(|v| kimun_core::toolkit::query_has_unterminated_quote(v));
         std::iter::once(text.as_str())
             .chain(closed)
             .chain(open)

@@ -14,7 +14,7 @@
 //! costs one harmless full rebuild, and the post-slice verify is the
 //! correctness backstop if the heuristic ever diverges from pulldown.
 
-use kimun_core::note::scan::line_list_marker;
+use kimun_core::toolkit::scan::line_list_marker;
 
 /// Maximum leading-space indent before a block marker. CommonMark §4: a
 /// construct marker indented 4+ spaces is instead indented code.

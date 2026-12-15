@@ -61,7 +61,7 @@ use std::time::Duration;
 
 use gpui_kit::{App, Context, Subscription, Task};
 use kimun_core::nfs::VaultPath;
-use kimun_core::note::Facet;
+use kimun_core::toolkit::Facet;
 use kimun_notes::logic::editor_region::{EditorRegion, GroupHeld};
 use kimun_notes::logic::layout_tree::{Axis, GroupId};
 use kimun_notes::logic::startup::RestoreTarget;

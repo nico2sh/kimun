@@ -3,7 +3,7 @@
 
 use std::ops::Range;
 
-use kimun_core::note::scan::{Footnotes, frontmatter_lines};
+use kimun_core::toolkit::scan::{Footnotes, frontmatter_lines};
 
 use super::markdown::ParsedBuffer;
 

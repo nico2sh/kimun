@@ -1,6 +1,7 @@
 use criterion::{black_box, criterion_group, criterion_main, BenchmarkId, Criterion, Throughput};
 use kimun_core::nfs::VaultPath;
-use kimun_core::note::{extract_labels, scan::label_matches, NoteDetails};
+use kimun_core::note::{extract_labels, NoteDetails};
+use kimun_core::toolkit::scan::label_matches;
 
 const SMALL: &str = include_str!("fixtures/small_note.md");
 const MEDIUM: &str = include_str!("fixtures/medium_note.md");

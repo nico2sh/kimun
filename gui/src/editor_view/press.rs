@@ -344,7 +344,7 @@ pub(crate) fn press_counted(
 mod tests {
     use super::*;
     use gpui_kit::{point, px};
-    use kimun_core::note::scan::LinkSpanKind;
+    use kimun_core::toolkit::scan::LinkSpanKind;
 
     use crate::remote_placeholder::RemoteAction;
 

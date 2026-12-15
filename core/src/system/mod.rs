@@ -23,8 +23,11 @@
 //!   OS itself — `std::path` parses per target — stay behind `cfg` and are
 //!   verified on that OS's CI leg.
 
-mod image_cache;
-pub use image_cache::{image_extension, ImageCache, IMAGE_CACHE_CAP};
+// Toolkit code (design/adr/0093): only Kimün's own apps cache images, so the
+// `toolkit` feature removes the cache from the build. Re-exported by
+// `crate::toolkit`.
+#[cfg(feature = "toolkit")]
+pub(crate) mod image_cache;
 
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};

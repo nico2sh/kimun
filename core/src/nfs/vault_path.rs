@@ -394,6 +394,7 @@ impl VaultPath {
 
     /// Whether [`Self::get_name`] is `name`, without building the flattened
     /// path when the last component is a name (flattening keeps it last).
+    #[cfg(any(test, feature = "toolkit"))]
     pub(crate) fn name_is(&self, name: &str) -> bool {
         match self.slices.last() {
             Some(VaultPathSlice::PathSlice(last)) => last == name,

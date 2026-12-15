@@ -7,7 +7,7 @@
 
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{SharedString, TestAppContext, VisualTestContext, px};
-use kimun_core::note::{Facet, FacetKind};
+use kimun_core::toolkit::{Facet, FacetKind};
 
 use super::facet::{
     CLEAR_ID, COLUMN_ID, EMPTY_ID, FACET_BAR_ID, FACET_VIEW_ID, LINE_ID, LIST_EMPTY_ID,

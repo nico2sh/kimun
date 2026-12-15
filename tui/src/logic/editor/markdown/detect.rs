@@ -14,7 +14,7 @@ use super::{Element, ElementKind, ImagePlaceholder, string_display_width};
 /// span. Skips spans that fall entirely inside an existing element
 /// (e.g. `[[icon]]` inside a markdown link's display text).
 pub(crate) fn detect_wikilinks(line: &str, content_vis: &mut [bool], elements: &mut Vec<Element>) {
-    for span in kimun_core::note::scan::wikilink_char_spans(line) {
+    for span in kimun_core::toolkit::scan::wikilink_char_spans(line) {
         // Skip spans nested inside a markdown link's display text (e.g.
         // `[[icon]]` in `[[[icon]]](url)`). Block-level elements such as
         // headings and blockquotes wrap their whole inline content, so they
@@ -58,9 +58,11 @@ pub(crate) fn detect_footnotes(
     in_code_block: bool,
     content_vis: &mut [bool],
     elements: &mut Vec<Element>,
-    spans: &mut Vec<(kimun_core::note::scan::FootnoteSpan, bool)>,
+    spans: &mut Vec<(kimun_core::toolkit::scan::FootnoteSpan, bool)>,
 ) {
-    use kimun_core::note::scan::{FootnoteSpan, footnote_definition_span, footnote_marker_spans};
+    use kimun_core::toolkit::scan::{
+        FootnoteSpan, footnote_definition_span, footnote_marker_spans,
+    };
 
     if in_code_block || !line.contains("[^") {
         return;
@@ -133,7 +135,7 @@ pub(super) fn detect_image_placeholders(
     content_vis: &mut [bool],
     elements: &mut Vec<Element>,
 ) -> Vec<ImagePlaceholder> {
-    use kimun_core::note::scan::{LinkSpanKind, link_char_spans, link_target_filename};
+    use kimun_core::toolkit::scan::{LinkSpanKind, link_char_spans, link_target_filename};
 
     let mut out = Vec::new();
     for span in link_char_spans(line) {

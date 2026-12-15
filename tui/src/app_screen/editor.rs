@@ -3,7 +3,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use kimun_core::NoteVault;
 use kimun_core::nfs::VaultPath;
-use kimun_core::note::scan::LinkSpanKind;
+use kimun_core::toolkit::scan::LinkSpanKind;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::Style;
 use ratatui::widgets::Paragraph;

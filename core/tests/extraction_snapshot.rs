@@ -116,10 +116,12 @@ fn extraction_snapshot() {
     }
 }
 
+// `heading_display_text` is a toolkit item (design/adr/0093).
+#[cfg(feature = "toolkit")]
 #[test]
 fn every_extractor_agrees_with_the_others() {
-    use kimun_core::note::scan::heading_display_text;
     use kimun_core::note::LinkType;
+    use kimun_core::toolkit::scan::heading_display_text;
 
     // A vault-root note: there the rendered markdown's note-relative wikilink
     // resolution and the index's root resolution coincide. Below the root

@@ -3,7 +3,8 @@
 //!). Core's query language never sees these.
 
 use kimun_core::nfs::VaultPath;
-use kimun_core::{expand_bare_note_prefixes, quote_query_term, strip_order_directive};
+use kimun_core::toolkit::expand_bare_note_prefixes;
+use kimun_core::{quote_query_term, strip_order_directive};
 
 /// The current-note variable. A bare note operator (`<`, `>`, `=`, their long
 /// forms and `-` exclusion variants) typed in the query panel is sugar for
@@ -69,7 +70,7 @@ pub fn query_is_unresolvable(template: &str, ctx: &QueryContext) -> bool {
     let stripped = strip_order_directive(&expanded);
     // The query's own tokens, so a quoted phrase is one token.
     expanded.contains(VAR_NOTE)
-        && kimun_core::lex_query(&stripped)
+        && kimun_core::toolkit::lex_query(&stripped)
             .into_iter()
             .all(|token| stripped[token.span].contains(VAR_NOTE))
 }

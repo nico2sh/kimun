@@ -8,6 +8,10 @@ license = "MIT"
 repository = "https://github.com/nico2sh/kimun"
 readme = "README.md"
 
+[package.metadata.docs.rs]
+features = ["toolkit"]
+rustdoc-args = ["--cfg", "docsrs"]
+
 [dependencies]
 ##############
 # Core Notes #
@@ -69,6 +73,11 @@ windows-sys = { version = "0.61", features = [
 # model. Only the eval runner loads a model today, the app does not. Off in
 # release builds. See design/adr/0072.
 embeddings = ["dep:model2vec-rs"]
+# The toolkit: what Kimün's own apps need to draw and edit note text (the
+# editor scan helpers, query token spans, the facet view, image embeds). Not
+# part of the stable API; it can change in any release. The TUI and the GUI
+# each turn it on. See design/adr/0093.
+toolkit = []
 
 [dev-dependencies]
 tempfile = "3.27"
@@ -79,3 +88,5 @@ criterion = { version = "0.5", features = ["html_reports"] }
 [[bench]]
 name = "indexing"
 harness = false
+# Benches `toolkit::scan::label_matches` (design/adr/0093).
+required-features = ["toolkit"]

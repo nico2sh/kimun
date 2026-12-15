@@ -330,7 +330,7 @@ impl EditorView {
     /// text.
     pub(crate) fn set_footnote_source(
         &mut self,
-        source: Option<std::sync::Arc<kimun_core::note::scan::Footnotes>>,
+        source: Option<std::sync::Arc<kimun_core::toolkit::scan::Footnotes>>,
         cx: &mut Context<Self>,
     ) {
         // The row cache is keyed by the runs, and a new number or color

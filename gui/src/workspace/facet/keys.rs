@@ -49,7 +49,7 @@ use gpui_kit::{
     App, Context, Div, FocusHandle, Focusable as _, InteractiveElement, KeyBinding, KeyDownEvent,
     ParentElement, Stateful, Styled, Window, actions, point, px,
 };
-use kimun_core::note::{Facet, Reveal};
+use kimun_core::toolkit::{Facet, Reveal};
 use kimun_notes::logic::input::{Key, Mods};
 use kimun_notes::settings::themes::Theme;
 

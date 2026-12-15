@@ -2,7 +2,7 @@
 //! exclusion zones and the editor parse must place tags at the same spots.
 //! The walk is the reference, and the case table holds its expected answer.
 
-use kimun_core::note::scan::{ExclusionZones, label_matches};
+use kimun_core::toolkit::scan::{ExclusionZones, label_matches};
 
 use super::{ElementKind, ParsedBuffer};
 

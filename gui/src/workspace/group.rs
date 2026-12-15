@@ -8,7 +8,7 @@ use std::sync::Arc;
 use gpui_kit::{AnyView, AppContext as _, Context, Entity, Subscription, Task};
 use kimun_core::NoteVault;
 use kimun_core::nfs::VaultPath;
-use kimun_core::note::Facet;
+use kimun_core::toolkit::Facet;
 use kimun_notes::logic::autocomplete::VaultSuggestions;
 use kimun_notes::logic::layout_tree::{Focus, GroupId, LayoutTree, Leaf};
 use kimun_notes::logic::nav::DrawerView;

@@ -94,7 +94,8 @@ pub fn plan_collection(
 mod tests {
     use super::*;
     use crate::nfs::VaultPath;
-    use crate::note::{note_facets, ChunkPlan, FacetKind};
+    use crate::note::facet_view::ChunkPlan;
+    use crate::note::facets::{note_facets, FacetKind};
     use std::ops::Range;
 
     fn nf(text: &str) -> NoteFacets {

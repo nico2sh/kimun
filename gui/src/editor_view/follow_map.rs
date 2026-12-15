@@ -168,7 +168,7 @@ fn image_follow(embed: &EmbedFollow, link: Option<FollowTarget>) -> Option<Follo
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kimun_core::note::scan::LinkSpanKind;
+    use kimun_core::toolkit::scan::LinkSpanKind;
 
     const ORIGIN: (f32, f32) = (100.0, 50.0);
 

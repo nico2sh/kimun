@@ -8,6 +8,7 @@
 //! tagged ([`Footnotes::from_spans`]): the parse decides what is code. It
 //! pairs each marker with its definition by [`footnote_label_key`].
 
+#[cfg(any(test, feature = "toolkit"))]
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 
@@ -15,8 +16,10 @@ use std::ops::Range;
 /// labels: trimmed, each whitespace run collapsed to one space, lowercase.
 ///
 /// ```
-/// use kimun_core::note::scan::footnote_label_key;
+/// # #[cfg(feature = "toolkit")] {
+/// use kimun_core::toolkit::scan::footnote_label_key;
 /// assert_eq!(footnote_label_key("  Woz \t Mem "), "woz mem");
+/// # }
 /// ```
 pub fn footnote_label_key(label: &str) -> String {
     label
@@ -81,10 +84,12 @@ fn span(chars: &[char], start: usize, close: usize, end: usize) -> FootnoteSpan 
 /// line is not a marker.
 ///
 /// ```
-/// use kimun_core::note::scan::footnote_marker_spans;
+/// # #[cfg(feature = "toolkit")] {
+/// use kimun_core::toolkit::scan::footnote_marker_spans;
 /// let spans = footnote_marker_spans("see [^woz] and [^x](url)");
 /// assert_eq!(spans.len(), 1);
 /// assert_eq!((spans[0].start, spans[0].end), (4, 10));
+/// # }
 /// ```
 pub fn footnote_marker_spans(line: &str) -> Vec<FootnoteSpan> {
     let chars: Vec<char> = line.chars().collect();
@@ -113,10 +118,12 @@ pub fn footnote_marker_spans(line: &str) -> Vec<FootnoteSpan> {
 /// quote or a list item, such as `> [^x]: y` or `- [^x]: y`, is not one.
 ///
 /// ```
-/// use kimun_core::note::scan::footnote_definition_span;
+/// # #[cfg(feature = "toolkit")] {
+/// use kimun_core::toolkit::scan::footnote_definition_span;
 /// let def = footnote_definition_span("[^Woz]: Wozniak").unwrap();
 /// assert_eq!((def.start, def.end, def.key.as_str()), (0, 7, "woz"));
 /// assert!(footnote_definition_span("    [^woz]: code").is_none());
+/// # }
 /// ```
 pub fn footnote_definition_span(line: &str) -> Option<FootnoteSpan> {
     let chars: Vec<char> = line.chars().collect();
@@ -130,6 +137,7 @@ pub fn footnote_definition_span(line: &str) -> Option<FootnoteSpan> {
 
 /// A marker in a note: its line and its span on that line.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(any(test, feature = "toolkit"))]
 pub struct FootnoteMarker {
     /// 0-based line in the note text, front matter included.
     pub line: usize,
@@ -139,6 +147,7 @@ pub struct FootnoteMarker {
 
 /// A definition in a note, with its continuation lines.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(any(test, feature = "toolkit"))]
 pub struct FootnoteDefinition {
     /// 0-based line of the definition start, front matter included.
     pub line: usize,
@@ -162,6 +171,7 @@ pub struct FootnoteDefinition {
 /// marker in code or in the front matter is never one (see
 /// [`Footnotes::from_spans`]).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg(any(test, feature = "toolkit"))]
 pub struct Footnotes {
     markers: Vec<FootnoteMarker>,
     definitions: Vec<FootnoteDefinition>,
@@ -171,11 +181,13 @@ pub struct Footnotes {
 
 /// A continuation line: indented by 4 or more spaces or by a tab. Returns
 /// the line with that indent removed.
+#[cfg(any(test, feature = "toolkit"))]
 fn continuation(line: &str) -> Option<&str> {
     line.strip_prefix('\t')
         .or_else(|| line.strip_prefix("    "))
 }
 
+#[cfg(any(test, feature = "toolkit"))]
 impl Footnotes {
     /// The model of a note from the footnote spans that a parse found:
     /// each item is a line number, a span on that line, and whether the
@@ -188,7 +200,7 @@ impl Footnotes {
     /// the spans that count.
     ///
     /// ```
-    /// use kimun_core::note::scan::{Footnotes, footnote_definition_span, footnote_marker_spans};
+    /// use kimun_core::toolkit::scan::{Footnotes, footnote_definition_span, footnote_marker_spans};
     /// let lines = ["see [^Woz]", "", "[^woz]: Wozniak"];
     /// let mut spans = Vec::new();
     /// for (n, line) in lines.iter().enumerate() {
@@ -279,6 +291,7 @@ impl Footnotes {
     }
 
     /// Every definition, in document order, repeated labels included.
+    #[cfg(feature = "toolkit")]
     pub fn definitions(&self) -> &[FootnoteDefinition] {
         &self.definitions
     }
@@ -333,11 +346,13 @@ impl Footnotes {
 /// [`footnote_label_key`]): the keys that have a definition, and the number
 /// of each key that a marker uses, from 1, in the order of first use.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[cfg(any(test, feature = "toolkit"))]
 pub struct FootnoteIndex {
     pub defined: BTreeSet<String>,
     pub numbers: BTreeMap<String, usize>,
 }
 
+#[cfg(any(test, feature = "toolkit"))]
 impl FootnoteIndex {
     /// The index of `labels`: label keys in document order, each with
     /// whether it is a marker (else a definition). A definition adds its
@@ -345,7 +360,7 @@ impl FootnoteIndex {
     /// from 1. Every caller numbers through here, so the rule lives once.
     ///
     /// ```
-    /// use kimun_core::note::scan::FootnoteIndex;
+    /// use kimun_core::toolkit::scan::FootnoteIndex;
     /// let labels = [("b", true), ("a", false), ("a", true), ("b", true)];
     /// let index = FootnoteIndex::from_labels(labels.map(|(k, m)| (k.to_string(), m)));
     /// assert_eq!(index.numbers["b"], 1);

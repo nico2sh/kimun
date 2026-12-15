@@ -256,6 +256,7 @@ pub fn lex_query(query: &str) -> Vec<QueryToken> {
 
 /// The query token whose value holds a cursor: what the query-box
 /// completion needs. All ranges are byte ranges of the query.
+#[cfg(any(test, feature = "toolkit"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueryTokenAt {
     /// What the token filters on.
@@ -278,6 +279,7 @@ pub struct QueryTokenAt {
 /// and so is a cursor in the whitespace between tokens. The value of an
 /// unterminated quote runs to the end of the query, trailing spaces
 /// included, because the user is still typing inside it.
+#[cfg(any(test, feature = "toolkit"))]
 pub fn query_token_at(query: &str, cursor: usize) -> Option<QueryTokenAt> {
     if cursor > query.len() || !query.is_char_boundary(cursor) {
         return None;

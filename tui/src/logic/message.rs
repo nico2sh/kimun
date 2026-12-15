@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use tokio::sync::mpsc::UnboundedSender;
 
-use kimun_core::note::scan::LinkSpanKind;
+use kimun_core::toolkit::scan::LinkSpanKind;
 use kimun_core::{NoteVault, nfs::VaultPath};
 
 use crate::logic::nav::{DrawerView, HeadingTarget};
