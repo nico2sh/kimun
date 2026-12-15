@@ -217,6 +217,12 @@ jobs:
         if: matrix.lint
         run: python3 .github/scripts/check-host-fs.py
 
+      # Core runs on any executor (design/adr/0092): tokio and sqlx must not be
+      # normal dependencies of kimun_core. Tokio may stay a dev-dependency.
+      - name: Core has no tokio or sqlx dependency
+        if: matrix.lint
+        run: bash .github/scripts/check-core-deps.sh
+
       # ADRs, specs and plans live in design/, never in the user docs site
       # (CLAUDE.md, "Design records"). Its tests run with the release-notes
       # script tests below.

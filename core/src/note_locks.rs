@@ -11,28 +11,28 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use tokio::sync::OwnedMutexGuard;
+use async_lock::{Mutex, MutexGuardArc};
 
 use crate::nfs::VaultPath;
 
 /// The lock table. Cheap to clone: clones share the same table.
 #[derive(Clone, Default, Debug)]
 pub(crate) struct NoteLocks {
-    map: Arc<std::sync::Mutex<HashMap<VaultPath, Arc<tokio::sync::Mutex<()>>>>>,
+    map: Arc<std::sync::Mutex<HashMap<VaultPath, Arc<Mutex<()>>>>>,
 }
 
 impl NoteLocks {
     /// Acquires the per-note write lock for `path`, serializing content
     /// mutations to it within this process.
-    pub(crate) async fn lock_note(&self, path: &VaultPath) -> OwnedMutexGuard<()> {
+    pub(crate) async fn lock_note(&self, path: &VaultPath) -> MutexGuardArc<()> {
         let key = path.flatten();
         let lock = {
             let mut map = self.map.lock().expect("note lock map poisoned");
             map.entry(key)
-                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .or_insert_with(|| Arc::new(Mutex::new(())))
                 .clone()
         };
-        lock.lock_owned().await
+        lock.lock_arc().await
     }
 
     /// Acquires the per-note locks for several notes at once, in a stable
@@ -42,7 +42,7 @@ impl NoteLocks {
     pub(crate) async fn lock_notes<'a>(
         &self,
         paths: impl IntoIterator<Item = &'a VaultPath>,
-    ) -> Vec<OwnedMutexGuard<()>> {
+    ) -> Vec<MutexGuardArc<()>> {
         let mut keys: Vec<VaultPath> = paths.into_iter().map(|p| p.flatten()).collect();
         keys.sort();
         keys.dedup();

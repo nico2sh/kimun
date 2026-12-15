@@ -7,10 +7,9 @@
 //! *this* artifact, so it lives next to the index rather than in whichever
 //! caller happens to be renaming a workspace.
 //!
-//! Which sibling that is depends on the journal mode, and nothing here sets
-//! one: the index asks sqlx for no `journal_mode` pragma and sqlx leaves it
-//! unset, so an index this version creates runs in SQLite's default rollback
-//! mode and its sibling is `-journal`. WAL's `-wal`/`-shm` pair is carried
+//! Which sibling that is depends on the journal mode. The Index pool sets
+//! `journal_mode = DELETE` on every connection, so an index this version
+//! creates runs in SQLite's rollback mode and its sibling is `-journal`. WAL's `-wal`/`-shm` pair is carried
 //! along regardless — an index that arrived in WAL mode is not a reason to
 //! strand two files.
 

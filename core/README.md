@@ -16,7 +16,7 @@ kimun_core = "0.13"
 
 ## Overview
 
-The library revolves around `NoteVault`, the main entry point. A vault is a directory of Markdown files. `kimun_core` maintains a SQLite index for fast search and metadata queries. The index lives in a file that the caller names. There is no default location. A good choice is a cache directory outside the notes folder, such as one under `kimun_core::system::app_dir()`.
+The library revolves around `NoteVault`, the main entry point. A vault is a directory of Markdown files. `kimun_core` maintains a SQLite index for fast search and metadata queries. The index uses SQLite through rusqlite, and no SQLite type appears in the API. The index lives in a file that the caller names. There is no default location. A good choice is a cache directory outside the notes folder, such as one under `kimun_core::system::app_dir()`.
 
 ```rust
 use kimun_core::{EditOrigin, IndexFile, NoteVault, SystemPath, VaultConfig};
@@ -44,6 +44,12 @@ let path = VaultPath::new("/projects/ideas.md");
 vault.create_note(&path, "# Ideas\n").await?;
 let results = vault.search_notes("ideas").await?;
 ```
+
+### Any executor
+
+Core runs on any async executor. It needs no tokio runtime: tokio, smol, gpui's own executor or a plain `futures_executor::block_on` all work. Core does its file and SQLite work on its own thread pool.
+
+The threads of that pool end with the process. If your app exits during a save, the save can stop halfway. Await every save before the app exits.
 
 ### Open a Workspace
 
@@ -164,6 +170,5 @@ Any prefix can be negated with a leading `-` (`-#draft`), and values can be quot
 
 ## Notes
 
-- Requires Tokio async runtime
 - The caller names the index file, for example with `IndexFile::in_dir`. The library creates it on first use. It is a cache and can be deleted at any time
 - Notes must be Markdown files; other files are treated as attachments

@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
+use crate::blocking_work::run_io;
 use crate::error::FSError;
 use crate::nfs::VaultPath;
 use crate::system::{self, SystemPath};
@@ -72,8 +73,8 @@ fn pinned_notes_path(workspace_path: &SystemPath) -> PathBuf {
 /// in this process — each `NoteVault` clone's toggle/unpin/move and the
 /// rename/delete hooks — serializes on the same lock. Cross-process writers
 /// are not covered, the same stance `NoteLocks` takes for note content.
-fn file_lock(path: &Path) -> Arc<tokio::sync::Mutex<()>> {
-    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+fn file_lock(path: &Path) -> Arc<async_lock::Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<async_lock::Mutex<()>>>>> = OnceLock::new();
     let map = LOCKS.get_or_init(Default::default);
     map.lock()
         .expect("pinned notes lock map poisoned")
@@ -96,15 +97,18 @@ fn file_lock(path: &Path) -> Arc<tokio::sync::Mutex<()>> {
 /// display instead.
 pub async fn read_pinned_notes(workspace_path: &SystemPath) -> Result<Vec<VaultPath>, FSError> {
     let path = pinned_notes_path(workspace_path);
-    match tokio::fs::read_to_string(&path).await {
-        Ok(body) => {
-            let parsed: PinnedNotesFile =
-                toml::from_str(&body).map_err(|e| FSError::SerializationError(e.to_string()))?;
-            Ok(parsed.notes.into_iter().map(|n| n.canonical()).collect())
+    run_io("pinned notes read", move || {
+        match std::fs::read_to_string(&path) {
+            Ok(body) => {
+                let parsed: PinnedNotesFile = toml::from_str(&body)
+                    .map_err(|e| FSError::SerializationError(e.to_string()))?;
+                Ok(parsed.notes.into_iter().map(|n| n.canonical()).collect())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(FSError::ReadFileError(e)),
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(FSError::ReadFileError(e)),
-    }
+    })
+    .await
 }
 
 /// Write the whole list, creating `.kimun/` if needed. Entries are
@@ -123,10 +127,11 @@ pub async fn write_pinned_notes(
     };
     let body =
         toml::to_string_pretty(&file).map_err(|e| FSError::SerializationError(e.to_string()))?;
-    tokio::task::spawn_blocking(move || system::replace_atomically(&path, body.as_bytes()))
-        .await
-        .map_err(|e| FSError::ReadFileError(std::io::Error::other(e)))??;
-    Ok(())
+    run_io("pinned notes write", move || {
+        system::replace_atomically(&path, body.as_bytes())?;
+        Ok(())
+    })
+    .await
 }
 
 /// The one read-modify-write seam. Takes the pin file's lock, reads the

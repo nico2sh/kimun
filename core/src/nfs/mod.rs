@@ -21,6 +21,7 @@ use twox_hash::XxHash64;
 
 use super::{error::FSError, DirectoryDetails, NoteDetails};
 
+use crate::blocking_work::{run_blocking, run_io};
 use crate::system::path_to_string;
 use crate::system::SystemPath;
 
@@ -109,11 +110,6 @@ impl NoteEntryData {
         let bytes = std::fs::read(os_path)?;
         let text = String::from_utf8(bytes)?;
         Ok(NoteDetails::new(&self.path, text))
-    }
-
-    async fn from_os_path(path: &VaultPath, file_path: &Path) -> Result<NoteEntryData, FSError> {
-        let metadata = tokio::fs::metadata(file_path).await?;
-        Ok(Self::from_metadata(path, &metadata))
     }
 
     fn from_metadata(path: &VaultPath, metadata: &std::fs::Metadata) -> NoteEntryData {
@@ -274,25 +270,43 @@ pub(crate) async fn resolve_path_on_disk(
     workspace_path: &SystemPath,
     vault_path: &VaultPath,
 ) -> PathBuf {
+    let (workspace, path) = (workspace_path.clone(), vault_path.clone());
+    match run_blocking("path resolution", move || {
+        resolve_path_on_disk_blocking(&workspace, &path)
+    })
+    .await
+    {
+        Ok(resolved) => resolved,
+        // The function has no error to give. The stored name is what it answers when no
+        // directory read finds a better one.
+        Err(e) => {
+            log::error!("Resolving {vault_path} failed: {e}");
+            vault_path.to_pathbuf(workspace_path)
+        }
+    }
+}
+
+/// [`resolve_path_on_disk`] for code that already runs on a blocking thread.
+fn resolve_path_on_disk_blocking(workspace_path: &SystemPath, vault_path: &VaultPath) -> PathBuf {
     if !CASE_INSENSITIVE_FS {
         let canonical = vault_path.to_pathbuf(workspace_path);
-        if matches!(tokio::fs::try_exists(&canonical).await, Ok(true)) {
+        if matches!(std::fs::exists(&canonical), Ok(true)) {
             return canonical;
         }
     }
     let mut current = workspace_path.as_ref().to_path_buf();
     for slice in &vault_path.flatten().slices {
         let name = slice.to_string();
-        let real_name = async {
-            let mut entries = tokio::fs::read_dir(&current).await.ok()?;
-            while let Ok(Some(entry)) = entries.next_entry().await {
+        let real_name = (|| {
+            let entries = std::fs::read_dir(&current).ok()?;
+            for entry in entries {
+                let Ok(entry) = entry else { break };
                 if entry.file_name().to_string_lossy().to_lowercase() == name {
                     return Some(entry.file_name().to_string_lossy().into_owned());
                 }
             }
             None
-        }
-        .await
+        })()
         .unwrap_or(name);
         current = current.join(real_name);
     }
@@ -396,19 +410,21 @@ pub(crate) async fn load_note(
     workspace_path: &SystemPath,
     path: &VaultPath,
 ) -> Result<String, FSError> {
-    let os_path = resolve_path_on_disk(workspace_path, path).await;
-    match tokio::fs::read(&os_path).await {
-        Ok(file) => {
-            let text = String::from_utf8(file)?;
-            Ok(text)
+    let (workspace, path) = (workspace_path.clone(), path.clone());
+    run_io("note read", move || {
+        let os_path = resolve_path_on_disk_blocking(&workspace, &path);
+        match std::fs::read(&os_path) {
+            Ok(file) => {
+                let text = String::from_utf8(file)?;
+                Ok(text)
+            }
+            Err(e) => match e.kind() {
+                std::io::ErrorKind::NotFound => Err(FSError::VaultPathNotFound { path }),
+                _ => Err(FSError::ReadFileError(e)),
+            },
         }
-        Err(e) => match e.kind() {
-            std::io::ErrorKind::NotFound => Err(FSError::VaultPathNotFound {
-                path: path.to_owned(),
-            }),
-            _ => Err(FSError::ReadFileError(e)),
-        },
-    }
+    })
+    .await
 }
 
 /// Creates a new directory at `path`. Returns `FSError::AlreadyExists` if the
@@ -419,19 +435,21 @@ pub(crate) async fn create_directory(
 ) -> Result<DirectoryEntryData, FSError> {
     path.ensure_directory()?;
 
-    let full_path = resolve_path_on_disk(workspace_path, path).await;
-    if let Some(parent) = full_path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    match tokio::fs::create_dir(&full_path).await {
-        Ok(()) => Ok(DirectoryEntryData {
-            path: path.to_owned(),
-        }),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(FSError::AlreadyExists {
-            path: path.to_owned(),
-        }),
-        Err(e) => Err(FSError::ReadFileError(e)),
-    }
+    let (workspace, path) = (workspace_path.clone(), path.clone());
+    run_io("create directory", move || {
+        let full_path = resolve_path_on_disk_blocking(&workspace, &path);
+        if let Some(parent) = full_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        match std::fs::create_dir(&full_path) {
+            Ok(()) => Ok(DirectoryEntryData { path }),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                Err(FSError::AlreadyExists { path })
+            }
+            Err(e) => Err(FSError::ReadFileError(e)),
+        }
+    })
+    .await
 }
 
 /// Writes raw bytes (e.g. an image attachment) at `path` under the workspace,
@@ -443,11 +461,15 @@ pub(crate) async fn save_attachment(
     bytes: &[u8],
 ) -> Result<(), FSError> {
     let full_path = path.flatten().to_pathbuf(workspace_path);
-    if let Some(parent) = full_path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
-    }
-    tokio::fs::write(&full_path, bytes).await?;
-    Ok(())
+    let bytes = bytes.to_vec();
+    run_io("attachment write", move || {
+        if let Some(parent) = full_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&full_path, bytes)?;
+        Ok(())
+    })
+    .await
 }
 
 /// Largest text-attachment preview read into memory. Files past this are
@@ -516,10 +538,21 @@ pub(crate) async fn read_attachment(
     workspace_path: &SystemPath,
     path: &VaultPath,
 ) -> Result<AttachmentRead, FSError> {
-    use tokio::io::AsyncReadExt;
+    let (workspace, path) = (workspace_path.clone(), path.clone());
+    run_io("attachment read", move || {
+        read_attachment_blocking(&workspace, &path)
+    })
+    .await
+}
 
-    let os_path = resolve_path_on_disk(workspace_path, path).await;
-    let meta = match tokio::fs::metadata(&os_path).await {
+fn read_attachment_blocking(
+    workspace_path: &SystemPath,
+    path: &VaultPath,
+) -> Result<AttachmentRead, FSError> {
+    use std::io::Read;
+
+    let os_path = resolve_path_on_disk_blocking(workspace_path, path);
+    let meta = match std::fs::metadata(&os_path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             return Err(FSError::VaultPathNotFound {
@@ -530,9 +563,7 @@ pub(crate) async fn read_attachment(
     };
     let (size, modified_secs) = size_and_mtime(&meta);
 
-    let file = tokio::fs::File::open(&os_path)
-        .await
-        .map_err(FSError::ReadFileError)?;
+    let file = std::fs::File::open(&os_path).map_err(FSError::ReadFileError)?;
 
     // Phase 1: sniff the first window. A binary file reveals itself here, so we
     // never read the full cap just to reject it.
@@ -540,7 +571,6 @@ pub(crate) async fn read_attachment(
     let mut buf = Vec::new();
     reader
         .read_to_end(&mut buf)
-        .await
         .map_err(FSError::ReadFileError)?;
     if sniff_is_binary(&buf) {
         return Ok(AttachmentRead {
@@ -557,7 +587,6 @@ pub(crate) async fn read_attachment(
         .into_inner()
         .take(remaining as u64)
         .read_to_end(&mut buf)
-        .await
         .map_err(FSError::ReadFileError)?;
     let truncated = buf.len() > ATTACHMENT_PREVIEW_CAP;
     buf.truncate(ATTACHMENT_PREVIEW_CAP);
@@ -581,14 +610,18 @@ pub(crate) async fn metadata_at(
     workspace_path: &SystemPath,
     path: &VaultPath,
 ) -> Result<std::fs::Metadata, FSError> {
-    let os_path = resolve_path_on_disk(workspace_path, path).await;
-    match tokio::fs::metadata(&os_path).await {
-        Ok(m) => Ok(m),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(FSError::VaultPathNotFound {
-            path: path.to_owned(),
-        }),
-        Err(e) => Err(FSError::ReadFileError(e)),
-    }
+    let (workspace, path) = (workspace_path.clone(), path.clone());
+    run_io("metadata", move || {
+        let os_path = resolve_path_on_disk_blocking(&workspace, &path);
+        match std::fs::metadata(&os_path) {
+            Ok(m) => Ok(m),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                Err(FSError::VaultPathNotFound { path })
+            }
+            Err(e) => Err(FSError::ReadFileError(e)),
+        }
+    })
+    .await
 }
 
 /// The on-disk facts about one note — size and modification time — without
@@ -614,25 +647,27 @@ async fn rename_path(
     from: &VaultPath,
     to: &VaultPath,
 ) -> Result<(), FSError> {
-    let full_from_path = resolve_path_on_disk(workspace_path, from).await;
-    let (to_parent, to_name) = to.get_parent_path();
-    let to_base = resolve_path_on_disk(workspace_path, &to_parent).await;
-    let full_to_path = to_base.join(&to_name);
+    let (workspace, from, to) = (workspace_path.clone(), from.clone(), to.clone());
+    run_io("rename", move || {
+        let full_from_path = resolve_path_on_disk_blocking(&workspace, &from);
+        let (to_parent, to_name) = to.get_parent_path();
+        let to_base = resolve_path_on_disk_blocking(&workspace, &to_parent);
+        let full_to_path = to_base.join(&to_name);
 
-    if matches!(tokio::fs::try_exists(&full_to_path).await, Ok(true)) {
-        return Err(FSError::AlreadyExists {
-            path: to.to_owned(),
-        });
-    }
-
-    match tokio::fs::metadata(&to_base).await {
-        Ok(m) if m.is_dir() => {}
-        _ => {
-            tokio::fs::create_dir_all(&to_base).await?;
+        if matches!(std::fs::exists(&full_to_path), Ok(true)) {
+            return Err(FSError::AlreadyExists { path: to });
         }
-    }
-    tokio::fs::rename(full_from_path, full_to_path).await?;
-    Ok(())
+
+        match std::fs::metadata(&to_base) {
+            Ok(m) if m.is_dir() => {}
+            _ => {
+                std::fs::create_dir_all(&to_base)?;
+            }
+        }
+        std::fs::rename(full_from_path, full_to_path)?;
+        Ok(())
+    })
+    .await
 }
 
 /// Renames/moves an attachment (any non-note file) on disk. Plain filesystem
@@ -727,9 +762,9 @@ pub fn to_lf(text: &str) -> String {
 /// A file with no break anywhere is LF, and correctly so: there is no ending to
 /// preserve. Reading stops at the first `\n` either way, so the cost is the
 /// length of the first line and not of the note.
-async fn existing_line_ending(full_path: &Path) -> LineEnding {
-    use tokio::io::AsyncReadExt;
-    let Ok(mut file) = tokio::fs::File::open(full_path).await else {
+fn existing_line_ending(full_path: &Path) -> LineEnding {
+    use std::io::Read;
+    let Ok(mut file) = std::fs::File::open(full_path) else {
         return LineEnding::Lf;
     };
     let mut chunk = vec![0u8; 8192];
@@ -739,7 +774,7 @@ async fn existing_line_ending(full_path: &Path) -> LineEnding {
     loop {
         // `read` may return short of the buffer without being at EOF, so only a
         // zero-length read means the file is exhausted.
-        let read = match file.read(&mut chunk).await {
+        let read = match file.read(&mut chunk) {
             Ok(0) => return LineEnding::Lf,
             Ok(read) => read,
             Err(_) => return LineEnding::Lf,
@@ -770,19 +805,28 @@ pub(crate) async fn save_note<S: AsRef<str>>(
     path.ensure_note()?;
     // Resolve the full path case-insensitively so an existing `MyNote.md` is
     // written in place rather than creating a new lowercase `mynote.md` alongside it.
-    let full_path = resolve_path_on_disk(workspace_path, path).await;
-    if let Some(base_path) = full_path.parent() {
-        tokio::fs::create_dir_all(base_path).await?;
-    }
-    // The note keeps the endings it had. The editor hands over LF because that is
-    // the only break its text can contain; a note written on Windows must not be
-    // rewritten line-for-line on its first save here.
-    let ending = existing_line_ending(&full_path).await;
-    let body = ending.apply(&to_lf(text.as_ref()));
-    tokio::fs::write(&full_path, body.as_bytes()).await?;
+    let (workspace, path, text) = (
+        workspace_path.clone(),
+        path.clone(),
+        text.as_ref().to_owned(),
+    );
+    run_io("note save", move || {
+        let full_path = resolve_path_on_disk_blocking(&workspace, &path);
+        if let Some(base_path) = full_path.parent() {
+            std::fs::create_dir_all(base_path)?;
+        }
+        // The note keeps the endings it had. The editor hands over LF because that is
+        // the only break its text can contain; a note written on Windows must not be
+        // rewritten line-for-line on its first save here.
+        let ending = existing_line_ending(&full_path);
+        let body = ending.apply(&to_lf(&text));
+        std::fs::write(&full_path, body.as_bytes())?;
 
-    let entry = NoteEntryData::from_os_path(path, &full_path).await?;
-    Ok((entry, body))
+        let metadata = std::fs::metadata(&full_path)?;
+        let entry = NoteEntryData::from_metadata(&path, &metadata);
+        Ok((entry, body))
+    })
+    .await
 }
 
 /// Creates a new note at `path` exclusively. Returns `FSError::AlreadyExists` if
@@ -793,30 +837,36 @@ pub(crate) async fn create_note_exclusive<S: AsRef<str>>(
     text: S,
 ) -> Result<NoteEntryData, FSError> {
     path.ensure_note()?;
-    let full_path = resolve_path_on_disk(workspace_path, path).await;
-    if let Some(base_path) = full_path.parent() {
-        tokio::fs::create_dir_all(base_path).await?;
-    }
-    let mut file = match tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&full_path)
-        .await
-    {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            return Err(FSError::AlreadyExists {
-                path: path.to_owned(),
-            });
+    let (workspace, path, text) = (
+        workspace_path.clone(),
+        path.clone(),
+        text.as_ref().to_owned(),
+    );
+    run_io("note create", move || {
+        use std::io::Write;
+        let full_path = resolve_path_on_disk_blocking(&workspace, &path);
+        if let Some(base_path) = full_path.parent() {
+            std::fs::create_dir_all(base_path)?;
         }
-        Err(e) => return Err(FSError::ReadFileError(e)),
-    };
-    use tokio::io::AsyncWriteExt;
-    file.write_all(text.as_ref().as_bytes()).await?;
-    file.flush().await?;
-    drop(file);
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&full_path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                return Err(FSError::AlreadyExists { path });
+            }
+            Err(e) => return Err(FSError::ReadFileError(e)),
+        };
+        file.write_all(text.as_bytes())?;
+        file.flush()?;
+        drop(file);
 
-    NoteEntryData::from_os_path(path, &full_path).await
+        let metadata = std::fs::metadata(&full_path)?;
+        Ok(NoteEntryData::from_metadata(&path, &metadata))
+    })
+    .await
 }
 
 pub(crate) async fn rename_note(
@@ -850,9 +900,13 @@ pub(crate) async fn delete_note(
 /// attachment deletion, which differ only in their lib-level index/backup
 /// handling, not in the filesystem step.
 async fn remove_file_at(workspace_path: &SystemPath, path: &VaultPath) -> Result<(), FSError> {
-    let full_path = resolve_path_on_disk(workspace_path, path).await;
-    tokio::fs::remove_file(full_path).await?;
-    Ok(())
+    let (workspace, path) = (workspace_path.clone(), path.clone());
+    run_io("file removal", move || {
+        let full_path = resolve_path_on_disk_blocking(&workspace, &path);
+        std::fs::remove_file(full_path)?;
+        Ok(())
+    })
+    .await
 }
 
 /// Returns true if anything (file or directory) exists at the resolved
@@ -862,8 +916,12 @@ pub(crate) async fn path_exists(
     workspace_path: &SystemPath,
     path: &VaultPath,
 ) -> Result<bool, FSError> {
-    let full_path = resolve_path_on_disk(workspace_path, path).await;
-    Ok(tokio::fs::try_exists(&full_path).await?)
+    let (workspace, path) = (workspace_path.clone(), path.clone());
+    run_io("existence check", move || {
+        let full_path = resolve_path_on_disk_blocking(&workspace, &path);
+        Ok(std::fs::exists(&full_path)?)
+    })
+    .await
 }
 
 /// Returns true if `path` resolves to a directory on disk.
@@ -871,11 +929,14 @@ pub(crate) async fn is_directory(
     workspace_path: &SystemPath,
     path: &VaultPath,
 ) -> Result<bool, FSError> {
-    let full_path = resolve_path_on_disk(workspace_path, path).await;
-    Ok(tokio::fs::metadata(&full_path)
-        .await
-        .map(|m| m.is_dir())
-        .unwrap_or(false))
+    let (workspace, path) = (workspace_path.clone(), path.clone());
+    run_io("directory check", move || {
+        let full_path = resolve_path_on_disk_blocking(&workspace, &path);
+        Ok(std::fs::metadata(&full_path)
+            .map(|m| m.is_dir())
+            .unwrap_or(false))
+    })
+    .await
 }
 
 /// Removes the directory at `path` only when it is empty on disk, hidden
@@ -885,21 +946,29 @@ pub(crate) async fn delete_empty_directory(
     workspace_path: &SystemPath,
     path: &VaultPath,
 ) -> Result<bool, FSError> {
-    let full_path = resolve_path_on_disk(workspace_path, path).await;
-    match tokio::fs::remove_dir(full_path).await {
-        Ok(()) => Ok(true),
-        Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(false),
-        Err(e) => Err(e.into()),
-    }
+    let (workspace, path) = (workspace_path.clone(), path.clone());
+    run_io("directory removal", move || {
+        let full_path = resolve_path_on_disk_blocking(&workspace, &path);
+        match std::fs::remove_dir(full_path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::DirectoryNotEmpty => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    })
+    .await
 }
 
 pub(crate) async fn delete_directory(
     workspace_path: &SystemPath,
     path: &VaultPath,
 ) -> Result<(), FSError> {
-    let full_path = resolve_path_on_disk(workspace_path, path).await;
-    tokio::fs::remove_dir_all(full_path).await?;
-    Ok(())
+    let (workspace, path) = (workspace_path.clone(), path.clone());
+    run_io("directory removal", move || {
+        let full_path = resolve_path_on_disk_blocking(&workspace, &path);
+        std::fs::remove_dir_all(full_path)?;
+        Ok(())
+    })
+    .await
 }
 
 fn filter_files(dir: &ignore::DirEntry) -> bool {

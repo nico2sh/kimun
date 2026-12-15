@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use futures_util::{stream, Stream, StreamExt, TryStreamExt};
 use log::{debug, warn};
 
+use crate::blocking_work::catch_panic;
 use crate::error::VaultError;
 use crate::nfs::{self, VaultPath};
 use crate::sync::VaultSync;
@@ -22,7 +23,7 @@ impl NoteVault {
     /// Walks the vault per `options` and yields every entry it finds — note,
     /// directory or attachment — as a [`SearchResult`], in discovery order,
     /// as soon as the walker has processed it. Nothing happens until the
-    /// stream is first polled; from then on the walk runs on its own task to
+    /// stream is first polled; from then on the walk runs on its own thread to
     /// completion, even if the stream is dropped early (the index sync must
     /// not be left half-applied). A sync error surfaces as the stream's final
     /// `Err` item. A recursive browse from the root doubles as a full index
@@ -40,14 +41,30 @@ impl NoteVault {
         // the stream needs no runtime and an unpolled stream walks nothing.
         stream::once(async move {
             let (sender, receiver) = futures_channel::mpsc::unbounded();
-            // `sender` moves into the task and drops when the walk ends, which
-            // is what closes `receiver` and lets `outcome` be polled.
-            let walk = tokio::spawn(async move { vault.browse_into(options, sender).await });
+            let (outcome_sender, outcome_receiver) = futures_channel::oneshot::channel();
+            // The walk runs on a `blocking` thread, which drives it with its own
+            // `block_on`, so no async runtime is needed. `sender` moves into the
+            // walk and drops when the walk ends, which is what closes `receiver`
+            // and lets `outcome` be polled.
+            let walk = blocking::unblock(move || {
+                let outcome =
+                    catch_panic(|| futures_executor::block_on(vault.browse_into(options, sender)))
+                        .unwrap_or_else(|message| {
+                            Err(VaultError::TaskJoin(format!("vault browse: {message}")))
+                        });
+                // The stream may be gone; then nobody wants the outcome.
+                let _ = outcome_sender.send(outcome);
+            });
+            // Dropping a `blocking::Task` cancels it. Detached, the walk runs to
+            // the end even when the consumer drops the stream.
+            walk.detach();
             let outcome = stream::once(async move {
-                match walk.await {
+                match outcome_receiver.await {
                     Ok(Ok(())) => None,
                     Ok(Err(e)) => Some(Err(e)),
-                    Err(e) => Some(Err(VaultError::TaskJoin(format!("vault browse: {}", e)))),
+                    Err(futures_channel::oneshot::Canceled) => Some(Err(VaultError::TaskJoin(
+                        "vault browse: the walk ended without an outcome".to_string(),
+                    ))),
                 }
             })
             .filter_map(std::future::ready);
@@ -220,5 +237,58 @@ impl Display for NotesValidation {
                 NotesValidation::None => "None",
             }
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use futures_util::StreamExt;
+    use tempfile::TempDir;
+
+    use crate::nfs::VaultPath;
+    use crate::{NoteVault, VaultBrowseOptionsBuilder, VaultConfig};
+
+    /// A consumer that drops the stream after one row must not stop the walk:
+    /// the index sync runs to the end on its own and marks the index ready.
+    /// Runs under `futures_executor::block_on`, so no tokio runtime is there.
+    #[test]
+    fn a_dropped_browse_stream_still_syncs_the_index() {
+        let dir = TempDir::new().unwrap();
+        for i in 0..300 {
+            std::fs::write(
+                dir.path().join(format!("note{i:03}.md")),
+                format!("# Note {i}\nmarker{i:03}\n"),
+            )
+            .unwrap();
+        }
+
+        futures_executor::block_on(async {
+            let vault = NoteVault::new(VaultConfig::for_test(crate::system::sys(dir.path())))
+                .await
+                .unwrap();
+            let options = VaultBrowseOptionsBuilder::new(&VaultPath::root())
+                .recursive(true)
+                .build();
+            let mut stream = Box::pin(vault.browse_vault_stream(options));
+            let first = stream.next().await;
+            assert!(matches!(first, Some(Ok(_))), "one row: {first:?}");
+            drop(stream);
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !vault.index_ready() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(vault.index_ready(), "the walk ran on after the drop");
+
+            let found = vault.search_notes("marker299").await.unwrap();
+            assert!(
+                found
+                    .iter()
+                    .any(|(entry, _)| entry.path.is_like(&VaultPath::note_path_from("note299.md"))),
+                "the last note is indexed: {found:?}"
+            );
+        });
     }
 }

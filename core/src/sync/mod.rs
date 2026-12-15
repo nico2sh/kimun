@@ -99,11 +99,10 @@ async fn run_walker_blocking(
     walker: ignore::WalkParallel,
     builder: NoteListVisitorBuilder,
 ) -> Result<NoteListVisitorBuilder, VaultError> {
-    tokio::task::spawn_blocking(move || {
+    crate::blocking_work::run_blocking("vault walker", move || {
         let mut builder = builder;
         walker.visit(&mut builder);
         builder
     })
     .await
-    .map_err(|e| VaultError::TaskJoin(format!("vault walker: {}", e)))
 }

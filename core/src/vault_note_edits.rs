@@ -94,7 +94,7 @@ impl NoteVault {
         let (count, updated) =
             Self::compute_replacement(&text, pattern, replacement, all, regex, path)?;
         // Already holding the per-note lock; use the unlocked save so we don't
-        // re-acquire it (the tokio Mutex is not reentrant).
+        // re-acquire it (the per-note Mutex is not reentrant).
         self.save_note_unlocked(path, updated).await?;
         Ok(count)
     }

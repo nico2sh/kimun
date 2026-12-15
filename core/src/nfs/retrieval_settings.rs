@@ -12,6 +12,7 @@
 
 use serde::Deserialize;
 
+use crate::blocking_work::run_io;
 use crate::error::FSError;
 use crate::system::{self, SystemPath};
 
@@ -54,11 +55,11 @@ fn retrieval_path(workspace_path: &SystemPath) -> std::path::PathBuf {
 pub(crate) async fn read_retrieval_settings(
     workspace_path: &SystemPath,
 ) -> Result<RetrievalSettings, FSError> {
-    match tokio::fs::read_to_string(retrieval_path(workspace_path)).await {
-        Ok(body) => RetrievalSettings::from_toml(&body),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(RetrievalSettings::default()),
-        Err(e) => Err(FSError::ReadFileError(e)),
-    }
+    let workspace = workspace_path.clone();
+    run_io("retrieval settings read", move || {
+        read_retrieval_settings_blocking(&workspace)
+    })
+    .await
 }
 
 fn read_body_blocking(workspace_path: &SystemPath) -> Result<Option<String>, FSError> {

@@ -160,12 +160,6 @@ pub enum VaultError {
     TaskJoin(String),
 }
 
-impl From<sqlx::Error> for VaultError {
-    fn from(e: sqlx::Error) -> Self {
-        VaultError::DBError(DBError::from(e))
-    }
-}
-
 impl VaultError {
     /// `true` when the failure means the requested note/path was not found.
     pub fn is_not_found(&self) -> bool {
@@ -331,13 +325,14 @@ impl FSError {
 
 /// Error at the index boundary, raised when interacting with the SQLite store.
 ///
-/// Wraps `sqlx` failures and the index-specific conditions the vault layer
+/// Wraps SQLite failures and the index-specific conditions the vault layer
 /// can encounter while caching and querying note metadata.
 #[derive(Error, Debug)]
 pub enum DBError {
-    /// An underlying `sqlx` operation against the SQLite database failed.
+    /// An operation on the SQLite index failed. The SQLite error stays reachable as the
+    /// source, boxed so that no SQLite library type appears in core's public API.
     #[error("Database Error: {0}")]
-    DBError(#[from] sqlx::Error),
+    Sqlite(#[source] Box<dyn std::error::Error + Send + Sync + 'static>),
     /// An operation was attempted after the database connection was closed.
     #[error("Error DB Connection Closed")]
     DBConnectionClosed,
@@ -371,10 +366,25 @@ pub enum DBError {
     PoolError(String),
 }
 
+impl DBError {
+    /// Wraps a rusqlite error. Crate-private, so a rusqlite upgrade never breaks a caller of
+    /// core (design/adr/0092, rule 10).
+    pub(crate) fn sqlite(e: rusqlite::Error) -> Self {
+        DBError::Sqlite(Box::new(e))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::nfs::VaultPath;
+
+    #[test]
+    fn a_sqlite_error_keeps_its_source_and_message() {
+        let e = DBError::sqlite(rusqlite::Error::QueryReturnedNoRows);
+        assert!(e.to_string().starts_with("Database Error: "), "got {e}");
+        assert!(std::error::Error::source(&e).is_some());
+    }
 
     #[test]
     fn a_newer_index_is_a_user_error_that_names_no_frontend_command() {

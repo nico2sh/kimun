@@ -4,6 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::blocking_work::run_io;
 use crate::error::FSError;
 use crate::nfs::VaultPath;
 use crate::system::{self, SystemPath};
@@ -307,13 +308,17 @@ pub async fn read_wiki_declaration(
     workspace_path: &SystemPath,
 ) -> Result<Option<WikiDeclaration>, FSError> {
     let path = wiki_declaration_path(workspace_path);
-    match tokio::fs::read_to_string(&path).await {
-        Ok(body) => toml::from_str(&body)
-            .map(Some)
-            .map_err(|e| FSError::SerializationError(e.to_string())),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(FSError::ReadFileError(e)),
-    }
+    run_io(
+        "wiki declaration read",
+        move || match std::fs::read_to_string(&path) {
+            Ok(body) => toml::from_str(&body)
+                .map(Some)
+                .map_err(|e| FSError::SerializationError(e.to_string())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(FSError::ReadFileError(e)),
+        },
+    )
+    .await
 }
 
 /// Write the declaration, creating `.kimun/` if needed. The write is an
@@ -326,10 +331,11 @@ pub async fn write_wiki_declaration(
     let path = wiki_declaration_path(workspace_path);
     let body = toml::to_string_pretty(declaration)
         .map_err(|e| FSError::SerializationError(e.to_string()))?;
-    tokio::task::spawn_blocking(move || system::replace_atomically(&path, body.as_bytes()))
-        .await
-        .map_err(|e| FSError::ReadFileError(std::io::Error::other(e)))??;
-    Ok(())
+    run_io("wiki declaration write", move || {
+        system::replace_atomically(&path, body.as_bytes())?;
+        Ok(())
+    })
+    .await
 }
 
 #[cfg(test)]

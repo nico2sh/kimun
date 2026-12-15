@@ -68,3 +68,11 @@ The index runs in SQLite's default rollback journal mode. sqlx does not set the 
 - A panic in blocking work still becomes `VaultError::TaskJoin`, not a crash of the caller.
 - Core keeps about 150 to 250 lines of pool code that a library gave before, with its own tests.
 - The core build no longer compiles tokio's full feature set or sqlx. The SQLite C library is still compiled from source, as before.
+
+## Amendment, 2026-12-14: exits during a write, and panic errors
+
+The build of the plan showed two facts that the decision above does not record.
+
+When a tokio runtime shut down, it waited for its blocking work, so a file write that had started always finished. The threads of the `blocking` crate end with the process. If the app exits during a write, the write can stop halfway. The TUI and the GUI save the open note before they exit. That save takes the per-note lock, so it also waits for an autosave that is still running. An app on core that exits during a save must wait for that save itself.
+
+A panic in blocking work does not always become `VaultError::TaskJoin`. A panic in work that `run_blocking` runs becomes `TaskJoin`. A panic in file work becomes an `io::Error`, as with `tokio::fs`. A panic in the index becomes `DBError::Other` with the text "index task failed". All three are internal errors with no message for the user.

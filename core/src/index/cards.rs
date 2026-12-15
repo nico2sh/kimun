@@ -4,9 +4,13 @@
 
 use std::collections::HashMap;
 
-use sqlx::{Sqlite, Transaction};
+use rusqlite::types::{ToSql, ToSqlOutput};
+use rusqlite::{params_from_iter, Transaction};
 
-use super::{bulk_insert, ChunkRow, ImplicitProps, NoteBatch, SQLITE_PARAM_BUDGET};
+use super::{
+    bulk_insert, execute_cached, query_rows_uncached, ChunkRow, ImplicitProps, NoteBatch,
+    SQLITE_PARAM_BUDGET,
+};
 use crate::card::Card;
 use crate::error::DBError;
 use crate::nfs::VaultPath;
@@ -28,6 +32,13 @@ impl RowKind {
             RowKind::Section => "",
             RowKind::Card => "card",
         }
+    }
+}
+
+/// Binds a row kind as the text [`RowKind::as_str`] gives.
+impl ToSql for RowKind {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        Ok(ToSqlOutput::from(self.as_str()))
     }
 }
 
@@ -115,8 +126,8 @@ pub(super) fn card_slot(
 /// orphan card) is left out. Every step is one statement per chunk of
 /// paths, never one per card: a statement that filters `notesContent` by
 /// path scans the whole table.
-pub(super) async fn replace_cards(
-    tx: &mut Transaction<'_, Sqlite>,
+pub(super) fn replace_cards(
+    tx: &Transaction<'_>,
     cards: &[(&VaultPath, Option<&IndexedCard>)],
 ) -> Result<(), DBError> {
     if cards.is_empty() {
@@ -130,11 +141,9 @@ pub(super) async fn replace_cards(
     for chunk in wanted.chunks(SQLITE_PARAM_BUDGET) {
         let ph = vec!["?"; chunk.len()].join(", ");
         let sql = format!("SELECT path FROM notes WHERE path IN ({ph})");
-        let mut q = sqlx::query_scalar::<_, String>(&sql);
-        for path in chunk {
-            q = q.bind(path);
-        }
-        existing.extend(q.fetch_all(&mut **tx).await?);
+        let found: Vec<String> =
+            query_rows_uncached(tx, &sql, params_from_iter(chunk), |row| row.get(0))?;
+        existing.extend(found);
     }
     let mut paths = Vec::with_capacity(existing.len());
     let mut kept = Vec::with_capacity(existing.len());
@@ -147,31 +156,34 @@ pub(super) async fn replace_cards(
     if paths.is_empty() {
         return Ok(());
     }
-    bulk_delete_content(tx, RowKind::Card, &paths).await?;
+    bulk_delete_content(tx, RowKind::Card, &paths)?;
     let terms: Vec<String> = kept
         .iter()
         .map(|card| card.map(|c| section_keywords(&c.card)).unwrap_or_default())
         .collect();
     let mut rows = Vec::new();
     for (idx, card) in kept.iter().enumerate() {
-        sqlx::query("UPDATE notes SET card_hash = ?, card_terms = ? WHERE path = ?")
-            .bind(card.map(|c| c.file_hash.to_string()))
-            .bind(card.map(|_| terms[idx].as_str()))
-            .bind(&paths[idx])
-            .execute(&mut **tx)
-            .await?;
+        execute_cached(
+            tx,
+            "UPDATE notes SET card_hash = ?, card_terms = ? WHERE path = ?",
+            rusqlite::params![
+                card.map(|c| c.file_hash.to_string()),
+                card.map(|_| terms[idx].as_str()),
+                paths[idx],
+            ],
+        )?;
         if let Some(card) = card {
             rows.push(ChunkRow::card(idx, &card.card));
         }
     }
-    bulk_insert(tx, &rows, &paths).await?;
-    set_section_keywords(tx, &paths, &terms).await
+    bulk_insert(tx, &rows, &paths)?;
+    set_section_keywords(tx, &paths, &terms)
 }
 
 /// Sets the `keywords` column of every section row of each note in `paths`
 /// to the matching entry of `terms`, one `UPDATE … CASE` per chunk.
-async fn set_section_keywords(
-    tx: &mut Transaction<'_, Sqlite>,
+fn set_section_keywords(
+    tx: &Transaction<'_>,
     paths: &[String],
     terms: &[String],
 ) -> Result<(), DBError> {
@@ -184,34 +196,34 @@ async fn set_section_keywords(
             "UPDATE notesContent SET keywords = CASE path {cases} ELSE '' END \
              WHERE kind = ? AND path IN ({ph})"
         );
-        let mut q = sqlx::query(&sql);
+        let mut values: Vec<&dyn ToSql> = Vec::with_capacity(paths.len() * 3 + 1);
         for (path, term) in paths.iter().zip(terms) {
-            q = q.bind(path).bind(term);
+            values.push(path);
+            values.push(term);
         }
-        q = q.bind(RowKind::Section.as_str());
+        values.push(&RowKind::Section);
         for path in paths {
-            q = q.bind(path);
+            values.push(path);
         }
-        q.execute(&mut **tx).await?;
+        tx.execute(&sql, &*values).map_err(DBError::sqlite)?;
     }
     Ok(())
 }
 
 /// `DELETE FROM notesContent WHERE kind = <kind> AND path IN (…)`, chunked
 /// by parameter budget: the section rows or the card rows of the notes.
-pub(super) async fn bulk_delete_content(
-    tx: &mut Transaction<'_, Sqlite>,
+pub(super) fn bulk_delete_content(
+    tx: &Transaction<'_>,
     kind: RowKind,
     paths: &[String],
 ) -> Result<(), DBError> {
     for chunk in paths.chunks(SQLITE_PARAM_BUDGET - 1) {
         let ph = vec!["?"; chunk.len()].join(", ");
         let sql = format!("DELETE FROM notesContent WHERE kind = ? AND path IN ({ph})");
-        let mut q = sqlx::query(&sql).bind(kind.as_str());
-        for path in chunk {
-            q = q.bind(path);
-        }
-        q.execute(&mut **tx).await?;
+        let values =
+            std::iter::once(&kind as &dyn ToSql).chain(chunk.iter().map(|p| p as &dyn ToSql));
+        tx.execute(&sql, params_from_iter(values))
+            .map_err(DBError::sqlite)?;
     }
     Ok(())
 }
@@ -248,10 +260,7 @@ impl NoteBatch {
     /// Gives the section rows of every note whose card row stays the card
     /// words stored in `notes.card_terms`, so a save keeps the card's words
     /// on the note's sections.
-    pub(super) async fn fill_kept_card_terms(
-        &mut self,
-        tx: &mut Transaction<'_, Sqlite>,
-    ) -> Result<(), DBError> {
+    pub(super) fn fill_kept_card_terms(&mut self, tx: &Transaction<'_>) -> Result<(), DBError> {
         let mut terms: HashMap<usize, String> = HashMap::new();
         let by_path: HashMap<&str, usize> = self
             .kept_cards
@@ -265,11 +274,11 @@ impl NoteBatch {
                 "SELECT path, card_terms FROM notes \
                  WHERE card_terms IS NOT NULL AND path IN ({ph})"
             );
-            let mut q = sqlx::query_as::<_, (String, String)>(&sql);
-            for path in chunk {
-                q = q.bind(*path);
-            }
-            for (path, card_terms) in q.fetch_all(&mut **tx).await? {
+            let rows: Vec<(String, String)> =
+                query_rows_uncached(tx, &sql, params_from_iter(chunk), |row| {
+                    Ok((row.get(0)?, row.get(1)?))
+                })?;
+            for (path, card_terms) in rows {
                 if let Some(&idx) = by_path.get(path.as_str()) {
                     terms.insert(idx, card_terms);
                 }

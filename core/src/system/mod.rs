@@ -614,16 +614,18 @@ pub fn is_locked_for(host: Host, err: &std::io::Error) -> bool {
 /// process as the holder. Three dead ends, recorded so the next investigation
 /// does not walk them again:
 ///
-/// - sqlx's close *is* synchronous — `SqliteConnection::close` drops the
-///   connection state and awaits the worker thread's ack, so `sqlite3_close`
-///   has run by the time `Pool::close` returns (read from sqlx 0.8.6's source,
-///   not measured on Windows).
+/// - sqlx's close *was* synchronous — `SqliteConnection::close` dropped the
+///   connection state and awaited the worker thread's ack, so `sqlite3_close`
+///   had run by the time `Pool::close` returned (read from sqlx 0.8.6's source
+///   before the index moved to rusqlite, not measured on Windows). The index
+///   now closes through `IndexPool::close`, which waits for every borrowed
+///   connection and closes all of them before it returns.
 /// - the `/proc/self/fd` probe that found nothing open across 25 rounds ran on
 ///   Linux — the platform this function never even waits on (see
 ///   [`is_locked_for`]). It says nothing about the one with the bug.
-/// - it is not WAL, whose Windows locking is a known trap: the index asks for
-///   no `journal_mode`, and sqlx leaves the pragma unset, so a fresh index is
-///   in SQLite's default rollback mode.
+/// - it is not WAL, whose Windows locking is a known trap: the index sets
+///   `journal_mode = DELETE` explicitly on every connection, so it runs in
+///   SQLite's rollback mode.
 ///
 /// Evidence has to come from Windows itself: [`retry_while_locked`] logs every
 /// wait and names the holder, so the next attempt starts from data.
@@ -910,19 +912,29 @@ pub(crate) async fn read_host_file_capped(
     file: &SystemPath,
     max: u64,
 ) -> Result<HostRead, SystemError> {
-    use tokio::io::AsyncReadExt;
+    let owned = file.clone();
+    crate::blocking_work::run_catching(move || read_host_file_capped_blocking(&owned, max))
+        .await
+        .unwrap_or_else(|message| {
+            Err(SystemError::io(
+                "read",
+                file.as_path(),
+                std::io::Error::other(message),
+            ))
+        })
+}
+
+fn read_host_file_capped_blocking(file: &SystemPath, max: u64) -> Result<HostRead, SystemError> {
+    use std::io::Read;
     let path = file.as_path();
     // Windows refuses to open a directory at all, so it is checked first.
     // The open below checks again, for a path that changed in between.
-    if tokio::fs::metadata(path).await.is_ok_and(|m| !m.is_file()) {
+    if std::fs::metadata(path).is_ok_and(|m| !m.is_file()) {
         return Ok(HostRead::NotAFile);
     }
-    let handle = tokio::fs::File::open(path)
-        .await
-        .map_err(|e| SystemError::io("read", path, e))?;
+    let handle = std::fs::File::open(path).map_err(|e| SystemError::io("read", path, e))?;
     let meta = handle
         .metadata()
-        .await
         .map_err(|e| SystemError::io("read", path, e))?;
     if !meta.is_file() {
         return Ok(HostRead::NotAFile);
@@ -934,7 +946,6 @@ pub(crate) async fn read_host_file_capped(
     handle
         .take(max + 1)
         .read_to_end(&mut data)
-        .await
         .map_err(|e| SystemError::io("read", path, e))?;
     if data.len() as u64 > max {
         return Ok(HostRead::TooLarge(data.len() as u64));

@@ -698,7 +698,7 @@ The connections that an open **NoteIndex** holds to its **Index file**: one writ
 _Avoid_: connection pool, sqlx pool (the superseded implementation), db pool
 
 **Index file**:
-A workspace's index as an artifact on disk (`IndexFile`), as opposed to the open **NoteIndex** that reads it. It is not one file: SQLite keeps `-wal`/`-shm` siblings beside it whenever the index is open or was not closed cleanly, so moving or deleting the index means moving or deleting the set — all of it or none, never half. The naming rule (`<workspace>.kimuncache` in the cache directory) belongs to this type, so a workspace resolves to the same file from every caller. Moving one requires that no vault holds it open; on Windows the OS enforces that.
+A workspace's index as an artifact on disk (`IndexFile`), as opposed to the open **NoteIndex** that reads it. It is not one file: SQLite keeps a `-journal` sibling beside it during a write or after a crash (and `-wal`/`-shm` siblings for a file that an older build left in WAL mode), so moving or deleting the index means moving or deleting the set — all of it or none, never half. The naming rule (`<workspace>.kimuncache` in the cache directory) belongs to this type, so a workspace resolves to the same file from every caller. Moving one requires that no vault holds it open; on Windows the OS enforces that.
 _Avoid_: cache file, db file, sqlite file (they name the implementation), cache path (it is the artifact, not a path)
 
 **Index self-heal**:

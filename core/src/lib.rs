@@ -16,7 +16,7 @@
 //!   are served from a SQLite index that mirrors the notes on disk. It can be
 //!   rebuilt at any time from the files, which remain the source of truth.
 //! - **`nfs` and `system` own the filesystem.** Every direct
-//!   `std::fs`/`tokio::fs` call lives in one of them: [`nfs`] for vault-scoped
+//!   `std::fs` call lives in one of them: [`nfs`] for vault-scoped
 //!   work (notes, addressed by [`VaultPath`]) and [`system`]
 //!   for host-scoped work (the app's own directories, cross-volume moves).
 //!   The rest of the crate goes through them.
@@ -29,7 +29,7 @@
 //! Create a vault in a temporary directory, write a note, and read it back.
 //! The index lives in a second temporary directory, outside the notes:
 //!
-//! ```no_run
+//! ```
 //! use kimun_core::{EditOrigin, IndexFile, NoteVault, SystemPath, VaultConfig};
 //! use kimun_core::nfs::VaultPath;
 //!
@@ -37,8 +37,8 @@
 //! let cache = tempfile::tempdir().unwrap();
 //! let root = SystemPath::try_absolute(dir.path()).unwrap();
 //! let cache_dir = SystemPath::try_absolute(cache.path()).unwrap();
-//! let rt = tokio::runtime::Runtime::new().unwrap();
-//! rt.block_on(async {
+//! // Any executor runs core; this example uses a plain `block_on`.
+//! futures_executor::block_on(async {
 //!     let index = IndexFile::in_dir(&cache_dir, "demo");
 //!     let config = VaultConfig::new(root, index, EditOrigin::Person);
 //!     let vault = NoteVault::new(config).await.unwrap();
@@ -50,6 +50,7 @@
 //! ```
 
 mod action_effect;
+mod blocking_work;
 pub(crate) mod card;
 pub(crate) mod dates;
 /// Optional section embeddings for the fused search (feature `embeddings`).
@@ -235,14 +236,14 @@ pub struct NoteVault {
     /// The vault id, read from disk once and then served from memory. Shared
     /// across clones; the id is stable
     /// for the life of the vault, so caching cannot go stale.
-    vault_id: Arc<tokio::sync::OnceCell<nfs::vault_id::VaultId>>,
+    vault_id: Arc<async_lock::OnceCell<nfs::vault_id::VaultId>>,
     /// When set, every backup this handle (and its clones) writes is added
     /// here. Only the handle `apply_action_*` builds for one action sets
     /// it.
     backup_log: Option<nfs::BackupLog>,
 }
 
-// SqlitePool doesn't implement PartialEq; two vaults are equivalent when they
+// The index pool doesn't implement PartialEq; two vaults are equivalent when they
 // point at the same workspace.
 impl PartialEq for NoteVault {
     fn eq(&self, other: &Self) -> bool {
@@ -299,7 +300,7 @@ impl NoteVault {
             backup,
             protect_sources,
             note_locks: NoteLocks::default(),
-            vault_id: Arc::new(tokio::sync::OnceCell::new()),
+            vault_id: Arc::new(async_lock::OnceCell::new()),
             backup_log: None,
         };
         Ok(note_vault)
@@ -335,9 +336,10 @@ impl NoteVault {
     /// Runs on a blocking thread because it does synchronous filesystem I/O.
     async fn fail_on_case_conflicts(&self) -> Result<(), VaultError> {
         let workspace = self.workspace_path.clone();
-        let conflicts = tokio::task::spawn_blocking(move || nfs::check_case_conflicts(&workspace))
-            .await
-            .map_err(|e| VaultError::TaskJoin(format!("case-conflict scan: {}", e)))?;
+        let conflicts = blocking_work::run_blocking("case-conflict scan", move || {
+            nfs::check_case_conflicts(&workspace)
+        })
+        .await?;
         if !conflicts.is_empty() {
             return Err(VaultError::CaseConflict { conflicts });
         }
@@ -507,17 +509,19 @@ impl NoteVault {
     }
 
     /// Ends this vault, releasing the index file's handles now instead of
-    /// leaving it to whenever the last clone of the connection pool drops.
+    /// leaving it to whenever the last clone of the index pool drops.
     ///
     /// Call this before renaming, moving or deleting a workspace's index —
     /// Windows refuses to touch a file that any handle still holds open, and
-    /// dropping a pool only *schedules* the close. A vault opened purely to
+    /// dropping a vault does not close the file while any clone, or any
+    /// index work still running, holds the pool. `close` waits for every
+    /// borrowed connection to come back, then closes them all. A vault opened purely to
     /// create or migrate a database should close it before the caller goes on
     /// to move that file around.
     ///
     /// Takes `self` because this is not a per-handle release: clones share one
-    /// connection pool, so closing ends the index for *every* clone, which
-    /// then fails with a closed-pool error on its next query. Consuming the
+    /// index pool, so closing ends the index for *every* clone, which
+    /// then fails with `DBError::DBConnectionClosed` on its next query. Consuming the
     /// receiver keeps that an explicit end-of-life for a vault the caller owns
     /// rather than something a stray clone can do to everyone else — clone
     /// first and close the clone and the same damage is back, so a vault
@@ -615,7 +619,7 @@ impl NoteVault {
     }
 
     /// Acquires the per-note write lock for `path`; see [`NoteLocks::lock_note`].
-    async fn lock_note(&self, path: &VaultPath) -> tokio::sync::OwnedMutexGuard<()> {
+    async fn lock_note(&self, path: &VaultPath) -> async_lock::MutexGuardArc<()> {
         self.note_locks.lock_note(path).await
     }
 

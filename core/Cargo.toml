@@ -20,8 +20,9 @@ toml = { workspace = true }
 log = { workspace = true }
 ## Error Handling
 thiserror = "2.0"
-## DB Stuff
-sqlx = { version = "0.8", features = ["runtime-tokio", "sqlite"] }
+## DB Stuff: the Index pool. 0.32 builds on libsqlite3-sys 0.30.1; keep it there until an
+## upgrade of its own (design/adr/0092).
+rusqlite = { version = "0.32", features = ["bundled"] }
 ## Vault identity (names the embeddings cache, persisted in .kimun/)
 uuid = { version = "1", features = ["v4"] }
 ## Browse files
@@ -37,8 +38,12 @@ pulldown-cmark = { workspace = true }
 chrono = { workspace = true }
 futures-channel = "0.3"
 futures-util = "0.3"
-## Async stuff
-tokio = { workspace = true }
+## Blocking work (file I/O, SQLite) runs on this crate's thread pool, under any executor
+blocking = "1"
+## Executor-neutral async locks and the vault id cell (design/adr/0092)
+async-lock = "3"
+## Drives the browse walk on a `blocking` thread (design/adr/0092)
+futures-executor = "0.3"
 toml_edit = "0.25.20"
 ## Stemmed search column: language detection and Snowball stemmers
 whatlang = "0.18"
@@ -67,6 +72,8 @@ embeddings = ["dep:model2vec-rs"]
 
 [dev-dependencies]
 tempfile = "3.27"
+## Tests only: core itself runs on any executor (design/adr/0092)
+tokio = { workspace = true }
 criterion = { version = "0.5", features = ["html_reports"] }
 
 [[bench]]

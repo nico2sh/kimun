@@ -11,6 +11,7 @@ use std::str::FromStr;
 
 use uuid::Uuid;
 
+use crate::blocking_work::run_io;
 use crate::error::FSError;
 
 /// A vault's stable identity — a UUID generated once and kept in `.kimun/`.
@@ -46,16 +47,17 @@ pub async fn read_or_create_vault_id(workspace_path: &SystemPath) -> Result<Vaul
     // Fast path, no locking: [`settle_vault_id`] publishes atomically (temp
     // file + rename), so a reader sees either the previous or the new
     // complete content — never a partial write.
-    if let Ok(body) = tokio::fs::read_to_string(&path).await {
-        if let Ok(uuid) = Uuid::from_str(body.trim()) {
-            return Ok(VaultId(uuid));
-        }
-    }
-    // Missing, empty, or corrupt — settle it on a blocking thread (std fs +
+    // Missing, empty, or corrupt — settle it. All on a blocking thread (std fs +
     // a blocking OS lock).
-    tokio::task::spawn_blocking(move || settle_vault_id(&path))
-        .await
-        .map_err(|e| FSError::ReadFileError(std::io::Error::other(e)))?
+    run_io("vault id", move || {
+        if let Ok(body) = std::fs::read_to_string(&path) {
+            if let Ok(uuid) = Uuid::from_str(body.trim()) {
+                return Ok(VaultId(uuid));
+            }
+        }
+        settle_vault_id(&path)
+    })
+    .await
 }
 
 /// Decides the vault id when the file is missing, empty, or corrupt.
