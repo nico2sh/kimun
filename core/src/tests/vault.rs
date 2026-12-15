@@ -71,6 +71,35 @@ async fn vault_id_is_stable_across_reopen_and_persisted() {
     );
 }
 
+#[tokio::test]
+async fn opening_a_vault_indexes_a_note_edited_while_it_was_closed() {
+    let dir = TempDir::new().unwrap();
+    {
+        let vault = make_vault(dir.path()).await;
+        vault
+            .create_note(&VaultPath::new("note.md"), "old words")
+            .await
+            .unwrap();
+        vault.close().await;
+    }
+
+    // Another app edits the note while no vault has it open. The new text has
+    // a different size, so the check does not hang on the modified time.
+    std::fs::write(dir.path().join("note.md"), "brand new marmalade words").unwrap();
+
+    let vault = make_vault(dir.path()).await;
+    vault.validate_and_init().await.unwrap();
+
+    let hits = vault.search_notes("marmalade").await.unwrap();
+    assert_eq!(
+        hits.len(),
+        1,
+        "the outside edit must be searchable after open"
+    );
+    let stale = vault.search_notes("old").await.unwrap();
+    assert!(stale.is_empty(), "the old text must leave the index");
+}
+
 // ---- attachments ----
 
 #[tokio::test]

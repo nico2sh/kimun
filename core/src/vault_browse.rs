@@ -220,7 +220,8 @@ pub enum NotesValidation {
     /// Compares a content hash — detects any change, at the cost of reading
     /// each file.
     Full,
-    /// Compares the file size — cheaper, but misses same-size edits.
+    /// Compares the file size and modified time. Cheaper, but misses an
+    /// edit that keeps both.
     Fast,
     /// Only checks whether the note exists.
     None,

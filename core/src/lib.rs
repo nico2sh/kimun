@@ -374,14 +374,15 @@ impl NoteVault {
     }
     /// Brings the index in step with the vault on disk. Opening the vault
     /// already self-healed the index schema, so all that remains
-    /// is a sync pass: a quick existence scan when the index was already
-    /// current, or a full scan when it was just healed (and is thus empty).
+    /// is a sync pass: a fast scan when the index was already current, or a
+    /// full scan when it was just healed (and is thus empty). The fast scan
+    /// reads again every note whose size or modified time changed, so an
+    /// edit made by another app while the vault was closed reaches the index.
     /// This can be slow on large vaults.
     pub async fn validate_and_init(&self) -> Result<IndexReport, VaultError> {
         self.fail_on_case_conflicts().await?;
         if self.index.ready() {
-            // We only check if there are new notes
-            self.index_notes(NotesValidation::None).await
+            self.index_notes(NotesValidation::Fast).await
         } else {
             debug!("Index was healed on open — running a full sync");
             self.index_notes(NotesValidation::Full).await
@@ -406,7 +407,7 @@ impl NoteVault {
     ///
     /// NotesValidation::Full Checks the content of the note by comparing a hash based on the text
     /// conatined in the file.
-    /// NotesValidation::Fast Checks the size of the file to identify if the note has changed and
+    /// NotesValidation::Fast Checks the size and modified time of the file to identify if the note has changed and
     /// then update the DB entry.
     /// NotesValidation::None Checks if the note exists or not.
     pub async fn index_notes(
