@@ -711,7 +711,7 @@ impl EditorScreen {
             .on_renamed(&from, &to, self.panels.editor_mut(), tx)
             .await
         {
-            RenameOutcome::NotOpen => {}
+            RenameOutcome::NotOpen => self.reload_after_link_rewrite(&from, tx).await,
             RenameOutcome::Retargeted(path) => {
                 self.panels.sidebar_mut().set_open_note(Some(path.clone()));
                 self.doc_meta.note_opened(&path, tx);
@@ -1448,19 +1448,19 @@ impl EditorScreen {
                 )));
             }
             FileOp::ShowDelete(path) => {
-                if !self.flush_before_op(&path, "not deleted", tx).await {
+                if !self.flush_before_op(&path, false, "not deleted", tx).await {
                     return;
                 }
                 self.present_overlay(Box::new(ActiveDialog::delete(path, self.vault.clone())));
             }
             FileOp::ShowRename(path) => {
-                if !self.flush_before_op(&path, "not renamed", tx).await {
+                if !self.flush_before_op(&path, true, "not renamed", tx).await {
                     return;
                 }
                 self.present_overlay(Box::new(ActiveDialog::rename(path, self.vault.clone())));
             }
             FileOp::ShowMove(path) => {
-                if !self.flush_before_op(&path, "not moved", tx).await {
+                if !self.flush_before_op(&path, true, "not moved", tx).await {
                     return;
                 }
                 self.present_overlay(Box::new(ActiveDialog::move_to(
@@ -1534,11 +1534,13 @@ impl EditorScreen {
                 if from.is_note() {
                     self.on_note_renamed(from, to, tx).await;
                 } else {
-                    self.on_entry_op(from, tx).await;
+                    self.on_entry_op(from.clone(), tx).await;
+                    self.reload_after_link_rewrite(&from, tx).await;
                 }
             }
             FileOp::Moved { from, .. } => {
-                self.on_entry_op(from, tx).await;
+                self.on_entry_op(from.clone(), tx).await;
+                self.reload_after_link_rewrite(&from, tx).await;
             }
         }
     }
@@ -1546,10 +1548,20 @@ impl EditorScreen {
     /// Before a delete, rename or move of `path`: when it is the open note
     /// or a folder holding it, save the typing first, because after the
     /// operation the session drops the buffer or reloads it from disk.
+    /// With `rewrites_links` (a rename or a move), save any open note: core
+    /// rewrites the links in every note that links to `path`, and the open
+    /// note is reloaded after it ([`Self::reload_after_link_rewrite`]).
     /// `false` (the operation must not run) when a conflict opened its
     /// dialog or the buffer is still dirty (the footer says `refused`).
-    async fn flush_before_op(&mut self, path: &VaultPath, refused: &str, tx: &AppTx) -> bool {
-        if !self.session.affects_open_note(path) {
+    async fn flush_before_op(
+        &mut self,
+        path: &VaultPath,
+        rewrites_links: bool,
+        refused: &str,
+        tx: &AppTx,
+    ) -> bool {
+        let open = self.session.path().is_note() && self.panels.editor().is_some();
+        if !self.session.affects_open_note(path) && !(rewrites_links && open) {
             return true;
         }
         if !self.try_save(tx).await {
@@ -1560,6 +1572,29 @@ impl EditorScreen {
             return false;
         }
         true
+    }
+
+    /// After a rename or move of `from`: core rewrote the links in every
+    /// note that links to it, and the open note can be one of them. It was
+    /// saved before the operation ([`Self::flush_before_op`]), so it takes
+    /// the disk text. Else its next save would meet the rewrite and report
+    /// a false conflict. Unsaved typing is kept, as for a property write.
+    /// Nothing to do when the operation moved the open note itself.
+    async fn reload_after_link_rewrite(&mut self, from: &VaultPath, tx: &AppTx) {
+        let path = self.session.path().clone();
+        if !path.is_note() || self.session.affects_open_note(from) {
+            return;
+        }
+        let outcome = self
+            .session
+            .on_reload_from_disk(&path, self.panels.editor_mut())
+            .await;
+        if outcome == ReloadOutcome::Failed {
+            self.footer.flash(
+                "reload failed — reopen the note before editing".to_string(),
+                tx,
+            );
+        }
     }
 
     /// One owner for the saved-search save/select flow.
@@ -4724,6 +4759,52 @@ mod tests {
             !screen.panels.editor().unwrap().is_dirty(),
             "reloaded buffer is clean (won't clobber the renamed file)"
         );
+    }
+
+    /// A rename of note B rewrites the link in the open note A. A is saved
+    /// before the rename and reloaded after it, so it shows the rewritten
+    /// link, and a later save of A meets no conflict.
+    #[tokio::test]
+    async fn renaming_a_linked_note_reloads_the_open_note() {
+        let (mut screen, vault, _settings, _dir) = test_screen().await;
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let a = VaultPath::new("a.md");
+        let b = VaultPath::new("b.md");
+        let c = VaultPath::new("c.md");
+        vault.create_note(&a, "see [[b]]").await.unwrap();
+        vault.create_note(&b, "bee").await.unwrap();
+        screen.open_path(a.clone(), None, &tx).await;
+        screen.handle_input(&chr('x'), &tx);
+
+        screen
+            .handle_file_op(FileOp::ShowRename(b.clone()), &tx)
+            .await;
+        assert_eq!(
+            vault.get_note_text(&a).await.unwrap(),
+            "xsee [[b]]",
+            "the open note is saved before the rename"
+        );
+        screen.dismiss_all_overlays();
+        vault.rename_note(&b, &c).await.unwrap();
+        assert_eq!(vault.get_note_text(&a).await.unwrap(), "xsee [[c]]");
+        screen
+            .handle_app_message(
+                AppMessage::FileOp(FileOp::Renamed {
+                    from: b.clone(),
+                    to: c.clone(),
+                }),
+                &tx,
+            )
+            .await;
+
+        let editor = screen.panels.editor().unwrap();
+        assert_eq!(editor.get_text(), "xsee [[c]]");
+        assert!(!editor.is_dirty());
+        screen.handle_input(&chr('y'), &tx);
+        save_and_report(&mut screen, &mut rx, &tx).await;
+        assert_eq!(screen.overlays.active_save_conflict(), None);
+        assert_eq!(screen.session.conflict(), None);
+        assert_eq!(vault.get_note_text(&a).await.unwrap(), "yxsee [[c]]");
     }
 
     /// The OUTLINE follows the editor buffer, not the file: it catches up
