@@ -191,7 +191,13 @@ impl Inner {
 
     /// Takes a free connection of `role`, waiting up to `ACQUIRE_TIMEOUT` for one to come back.
     fn borrow(&self, role: Role) -> Result<Borrowed<'_>, DBError> {
-        let deadline = Instant::now() + ACQUIRE_TIMEOUT;
+        self.borrow_within(role, ACQUIRE_TIMEOUT)
+    }
+
+    /// Takes a free connection of `role`, waiting up to `timeout` for one to come back. A
+    /// timeout gives `DBError::PoolError`.
+    fn borrow_within(&self, role: Role, timeout: Duration) -> Result<Borrowed<'_>, DBError> {
+        let deadline = Instant::now() + timeout;
         let mut slots = self.lock();
         loop {
             if slots.closed {
@@ -211,9 +217,8 @@ impl Inner {
             }
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Err(DBError::Other(format!(
-                    "no index connection was free after {} seconds",
-                    ACQUIRE_TIMEOUT.as_secs()
+                return Err(DBError::PoolError(format!(
+                    "no index connection was free after {timeout:?}, because other index tasks hold every connection"
                 )));
             }
             slots = self
@@ -399,6 +404,26 @@ mod tests {
             get_i("busy_timeout")?,
             get_i("query_only")?,
         ))
+    }
+
+    #[test]
+    fn a_borrow_that_times_out_is_a_pool_error() {
+        let (_dir, _path, pool) = open_pool();
+        let _held = pool.inner.borrow(Role::Writer).unwrap();
+
+        let result = pool
+            .inner
+            .borrow_within(Role::Writer, Duration::from_millis(20));
+        match result {
+            Err(DBError::PoolError(message)) => {
+                assert!(
+                    message.contains("no index connection was free"),
+                    "{message}"
+                )
+            }
+            Err(other) => panic!("expected a pool error, got {other:?}"),
+            Ok(_) => panic!("expected a pool error, got a connection"),
+        }
     }
 
     #[tokio::test]
