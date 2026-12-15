@@ -2,6 +2,10 @@
 //! `build.yml`. Returns `None` on a target kimün does not
 //! publish binaries for, which forces notify-only with no self-update path.
 
+use std::path::Path;
+
+use kimun_core::system::{Host, SystemError, path_to_string};
+
 /// The release platform string for this build (`linux-x64`, `linux-arm64`,
 /// `macos-x64`, `macos-arm64`, `windows-x64`), or `None` if kimün publishes no binary for
 /// this target.
@@ -18,6 +22,45 @@ pub fn platform() -> Option<&'static str> {
         Some("windows-x64")
     } else {
         None
+    }
+}
+
+/// The name an executable goes by on `host` — `kimun` against `kimun.exe`.
+pub fn exe_name_for(host: Host, stem: &str) -> String {
+    match host {
+        Host::Unix => stem.to_string(),
+        Host::Windows => format!("{stem}.exe"),
+    }
+}
+
+/// Marks a file executable.
+///
+/// A unix permission bit and nothing at all on Windows, where executability
+/// comes from the extension. The updater replaces its own binaries, which is
+/// host work with no vault content, so it lives here and not in core
+/// (design/adr/0093).
+pub fn make_executable(path: &Path) -> Result<(), SystemError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(path)
+            .map_err(|e| io_error("read permissions of", path, e))?
+            .permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(path, perms)
+            .map_err(|e| io_error("set permissions on", path, e))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+/// A [`SystemError::Io`] for a failed filesystem call on `path`.
+pub(super) fn io_error(action: &'static str, path: &Path, source: std::io::Error) -> SystemError {
+    SystemError::Io {
+        action,
+        path: path_to_string(path),
+        source,
     }
 }
 
@@ -43,7 +86,7 @@ impl Product {
     /// The executable's file name on this host: the stem, with `.exe` on
     /// Windows.
     pub fn exe_name(self) -> String {
-        kimun_core::system::exe_name_for(kimun_core::system::HOST, self.stem())
+        exe_name_for(kimun_core::system::HOST, self.stem())
     }
 }
 
@@ -99,6 +142,28 @@ pub(crate) fn package_asset_name(version: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exe_name_follows_the_host() {
+        assert_eq!(exe_name_for(Host::Unix, "nvim"), "nvim");
+        assert_eq!(exe_name_for(Host::Windows, "nvim"), "nvim.exe");
+    }
+
+    #[test]
+    fn make_executable_is_ok_on_every_host() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("kimun");
+        std::fs::write(&file, b"#!/bin/sh\n").unwrap();
+
+        make_executable(&file).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o755, "got {:o}", mode & 0o777);
+        }
+    }
 
     #[test]
     fn the_package_asset_is_the_desktop_archive() {

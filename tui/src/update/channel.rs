@@ -443,7 +443,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let bin = tmp.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        let kimun = bin.join(kimun_core::system::exe_name_for(
+        let kimun = bin.join(crate::update::platform::exe_name_for(
             kimun_core::system::HOST,
             "kimun",
         ));
@@ -459,7 +459,7 @@ mod tests {
         let tmp = tempfile::TempDir::new().unwrap();
         let bin = tmp.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
-        let gui = bin.join(kimun_core::system::exe_name_for(
+        let gui = bin.join(crate::update::platform::exe_name_for(
             kimun_core::system::HOST,
             "kimun-gui",
         ));
@@ -474,7 +474,7 @@ mod tests {
         let (bin, other) = (tmp.path().join("bin"), tmp.path().join("other"));
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::create_dir_all(&other).unwrap();
-        let kimun = other.join(kimun_core::system::exe_name_for(
+        let kimun = other.join(crate::update::platform::exe_name_for(
             kimun_core::system::HOST,
             "kimun",
         ));

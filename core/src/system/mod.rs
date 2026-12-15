@@ -18,15 +18,11 @@
 //!   convention or by comment: the type cannot be constructed otherwise, so
 //!   "did anybody resolve this?" stops being a question callers can get wrong.
 //! - [`Host`] makes the platform a *value* where the rule is pure policy
-//!   (directory layout, error classification, executable naming), so both
+//!   (directory layout, error classification), so both
 //!   branches compile and are tested on every platform. Rules that need the
 //!   OS itself — `std::path` parses per target — stay behind `cfg` and are
 //!   verified on that OS's CI leg.
 
-mod file_swap;
-pub use file_swap::{swap_files, FileSwap, SwapContent};
-mod folder_install;
-pub use folder_install::{install_files, FolderInstall};
 mod image_cache;
 pub use image_cache::{image_extension, ImageCache, IMAGE_CACHE_CAP};
 
@@ -1127,35 +1123,6 @@ pub fn plain_path(path: &Path) -> PathBuf {
         // Only a drive path: `\\?\GLOBALROOT\…` and the like have no plain form.
         Some(rest) if rest.as_bytes().get(1) == Some(&b':') => PathBuf::from(rest),
         _ => path.to_path_buf(),
-    }
-}
-
-/// Marks a file executable.
-///
-/// A unix permission bit and nothing at all on Windows, where executability
-/// comes from the extension. Kept here rather than beside its one caller so
-/// the `cfg` split lives with the other host rules.
-pub fn make_executable(path: &Path) -> Result<(), SystemError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(path)
-            .map_err(|e| SystemError::io("read permissions of", path, e))?
-            .permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(path, perms)
-            .map_err(|e| SystemError::io("set permissions on", path, e))?;
-    }
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
-}
-
-/// The name an executable goes by on `host` — `nvim` against `nvim.exe`.
-pub fn exe_name_for(host: Host, stem: &str) -> String {
-    match host {
-        Host::Unix => stem.to_string(),
-        Host::Windows => format!("{stem}.exe"),
     }
 }
 

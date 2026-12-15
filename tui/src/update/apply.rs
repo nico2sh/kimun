@@ -38,8 +38,7 @@ pub fn self_update(version: &str, product: Product) -> Result<(), UpdateError> {
     let staged = dir.join(format!(".{asset_name}.new"));
     kimun_core::system::replace_atomically(&staged, &bytes)
         .map_err(|e| std::io::Error::other(e.to_string()))?;
-    kimun_core::system::make_executable(&staged)
-        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    super::platform::make_executable(&staged).map_err(|e| std::io::Error::other(e.to_string()))?;
 
     let result = self_replace::self_replace(&staged).map_err(UpdateError::Replace);
     // Clean up the staging file regardless of outcome.
@@ -75,14 +74,9 @@ pub(crate) fn apply_package_with(
     let entries = package_entries(&package, &exe, read_marker(config_dir).as_ref());
     let swap_entries: Vec<_> = entries
         .iter()
-        .map(|(path, bytes)| {
-            (
-                path.as_path(),
-                kimun_core::system::SwapContent::Bytes(bytes),
-            )
-        })
+        .map(|(path, bytes)| (path.as_path(), super::file_swap::SwapContent::Bytes(bytes)))
         .collect();
-    kimun_core::system::swap_files(&swap_entries)
+    super::file_swap::swap_files(&swap_entries)
         .map_err(|e| UpdateError::Replace(std::io::Error::other(e)))?
         .commit();
     Ok(())
@@ -146,7 +140,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     fn exe(stem: &str) -> String {
-        kimun_core::system::exe_name_for(kimun_core::system::HOST, stem)
+        super::platform::exe_name_for(kimun_core::system::HOST, stem)
     }
 
     /// A folder holding the desktop app and, when `with_kimun`, a terminal app.

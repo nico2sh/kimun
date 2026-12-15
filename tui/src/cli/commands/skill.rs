@@ -2,7 +2,7 @@
 //
 // Skill CLI commands: `install` copies the Kimün agent skills into the skill
 // folders of agent apps. It writes only the skill folders, through
-// `kimun_core::system::install_files`, and keeps no record of what it did
+// `install_files`, and keeps no record of what it did
 // (ADR 0066).
 
 use std::io::Write;
@@ -11,8 +11,9 @@ use std::path::PathBuf;
 use clap::{Subcommand, ValueEnum};
 use color_eyre::eyre::{Result, eyre};
 use kimun_core::SystemPath;
-use kimun_core::system::{self, FolderInstall, SystemError};
+use kimun_core::system::{self, SystemError};
 
+use super::folder_install::{FolderInstall, install_files};
 use super::mcp::GUIDANCE;
 use crate::cli::UserError;
 
@@ -164,7 +165,7 @@ pub fn install(
                 .iter()
                 .map(|(n, b)| (*n, b.as_slice()))
                 .collect();
-            match system::install_files(&folder, &files, opts.force) {
+            match install_files(&folder, &files, opts.force) {
                 Ok(FolderInstall::Created) => writeln!(out, "{prefix}{shown} written")?,
                 Ok(FolderInstall::Unchanged) => writeln!(out, "{prefix}{shown} unchanged")?,
                 Ok(FolderInstall::Replaced(names)) => {
@@ -316,7 +317,7 @@ mod tests {
     fn a_differing_folder_is_kept_without_force() {
         let tmp = TempDir::new().unwrap();
         let dir = abs(tmp.path());
-        system::install_files(&dir.join("kimun-ask"), &[("SKILL.md", b"mine")], false).unwrap();
+        install_files(&dir.join("kimun-ask"), &[("SKILL.md", b"mine")], false).unwrap();
         let (ok, text) = run_install(None, &opts(&dir, Some(SkillName::Ask), false));
         assert!(!ok);
         assert!(text.contains("kept"), "{text}");
@@ -329,7 +330,7 @@ mod tests {
     fn force_replaces_it_and_names_the_files() {
         let tmp = TempDir::new().unwrap();
         let dir = abs(tmp.path());
-        system::install_files(&dir.join("kimun-ask"), &[("SKILL.md", b"mine")], false).unwrap();
+        install_files(&dir.join("kimun-ask"), &[("SKILL.md", b"mine")], false).unwrap();
         let (ok, text) = run_install(None, &opts(&dir, Some(SkillName::Ask), true));
         assert!(ok, "{text}");
         assert!(text.contains("replaced"), "{text}");
@@ -344,7 +345,7 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let dir = abs(tmp.path());
         let real = dir.join("elsewhere");
-        system::install_files(&real, &[("other.md", b"x")], false).unwrap();
+        install_files(&real, &[("other.md", b"x")], false).unwrap();
         std::os::unix::fs::symlink(real.as_path(), dir.join("kimun-ask").as_path()).unwrap();
         let (ok, text) = run_install(None, &opts(&dir, Some(SkillName::Ask), true));
         assert!(!ok);
