@@ -1230,6 +1230,76 @@ fn an_outside_change_opens_the_conflict_modal(cx: &mut TestAppContext) {
     drive(&rt, cx, |cx| started.conflict_shown(cx));
 }
 
+impl Started {
+    /// The open conflict of `group`'s note session.
+    fn conflict_in(
+        &self,
+        group: kimun_notes::logic::layout_tree::GroupId,
+        cx: &TestAppContext,
+    ) -> Option<SaveConflict> {
+        cx.read(|cx| {
+            self.workspace
+                .read(cx)
+                .state(group)
+                .and_then(|s| s.notes.as_ref())
+                .and_then(|h| h.session.conflict())
+        })
+    }
+}
+
+/// Two split groups, both in conflict: the modal asks about one, and once
+/// it closes, by Cancel or by a choice, it asks about the other.
+#[gpui_kit::test]
+fn a_second_groups_conflict_asks_after_the_first(cx: &mut TestAppContext) {
+    let rt = runtime();
+    let _guard = rt.enter();
+    let (v, started) = started_on(cx, &rt, &[("a.md", "alpha"), ("b.md", "beta")], "a.md");
+    let left = cx.read(|cx| started.workspace.read(cx).layout.active_group());
+    started.type_text("X", cx);
+    started.press("alt-shift-r", cx);
+    let right = cx.read(|cx| started.workspace.read(cx).layout.active_group());
+    assert_ne!(left, right);
+    send(&started, AppMessage::open(path("b.md")), cx);
+    drive(&rt, cx, |cx| started.text(cx) == "beta");
+    started.type_text("Y", cx);
+    outside_write(&v, "a.md", "outside a");
+    outside_write(&v, "b.md", "outside b");
+
+    started.workspace.update(cx, |w, cx| w.autosave(cx));
+    drive(&rt, cx, |cx| {
+        started.conflict_in(left, cx).is_some()
+            && started.conflict_in(right, cx).is_some()
+            && started.conflict_shown(cx)
+    });
+
+    // Cancel: the other group's conflict asks.
+    click_on(&started, CONFLICT_CANCEL_ID, cx);
+    started.settle_dialog(cx);
+    drive(&rt, cx, |cx| started.conflict_shown(cx));
+
+    // A choice: Reload settles one group, and the other group asks again.
+    click_on(&started, choice_id(ConflictChoice::Reload), cx);
+    drive(&rt, cx, |cx| {
+        let open = [left, right]
+            .iter()
+            .filter(|g| started.conflict_in(**g, cx).is_some())
+            .count();
+        open == 1
+    });
+    started.settle_dialog(cx);
+    drive(&rt, cx, |cx| started.conflict_shown(cx));
+
+    // Escape closes the last one as Cancel does: its conflict stays open.
+    started.press("escape", cx);
+    started.settle_dialog(cx);
+    assert_eq!(started.shown_modal(cx), None);
+    let open = [left, right]
+        .iter()
+        .filter(|g| started.conflict_in(**g, cx).is_some())
+        .count();
+    assert_eq!(open, 1);
+}
+
 /// A switch whose flush meets a conflict stays on the open note, its text
 /// kept, and asks.
 #[gpui_kit::test]

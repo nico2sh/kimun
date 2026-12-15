@@ -10,6 +10,8 @@
 //! autosave tick stays quiet, and the next save the person asks for (the
 //! Save chord, a switch, a close, a file operation, leaving the note) asks
 //! again. The modal is the window's one modal: another one gives way to it.
+//! When two groups have a conflict, the second one asks once the first
+//! one's modal closes, by a choice or by Cancel.
 //!
 //! A choice runs as a switch's flush does: the session prepares it
 //! ([`NoteSession::begin_resolve`]), its I/O runs on tokio, and the result
@@ -136,11 +138,14 @@ impl Workspace {
                 let t = theme::current(cx);
                 let enter = workspace.clone();
                 let cancel = workspace.clone();
+                let escape = workspace.clone();
                 let mut footer =
                     footer_row().child(Button::new(CONFLICT_CANCEL_ID).label("Cancel").on_click(
                         move |_, window, cx| {
                             cancel
-                                .update(cx, |workspace, cx| workspace.close_modal(window, cx))
+                                .update(cx, |workspace, cx| {
+                                    workspace.cancel_conflict_in(group, window, cx)
+                                })
                                 .ok();
                         },
                     ));
@@ -163,6 +168,15 @@ impl Workspace {
                 }
                 dialog
                     .title(title(kind))
+                    // Escape and a click outside: as Cancel.
+                    .on_cancel(move |_, window, cx| {
+                        escape
+                            .update(cx, |workspace, cx| {
+                                workspace.cancel_conflict_in(group, window, cx)
+                            })
+                            .ok();
+                        false
+                    })
                     // Enter: the choice that loses nothing.
                     .on_ok(move |_, window, cx| {
                         enter
@@ -196,6 +210,33 @@ impl Workspace {
             window,
             cx,
         );
+    }
+
+    /// Cancel on the conflict modal of `group`: it closes, the conflict
+    /// stays open, and the open conflict of another group asks next.
+    fn cancel_conflict_in(&mut self, group: GroupId, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_modal(window, cx);
+        self.ask_next_conflict(group, cx);
+    }
+
+    /// Ask about the open conflict of a group other than `done`, the active
+    /// group first. The modal is the window's one modal, so a second
+    /// group's conflict waits for the first one's modal to close.
+    fn ask_next_conflict(&mut self, done: GroupId, cx: &mut Context<Self>) {
+        let next = self
+            .group_ids_active_first()
+            .into_iter()
+            .filter(|group| *group != done)
+            .find_map(|group| {
+                let host = self.host_in(group)?;
+                if host.is_resolving() {
+                    return None;
+                }
+                host.session.conflict().map(|kind| (group, kind))
+            });
+        if let Some((group, kind)) = next {
+            self.show_conflict_in(group, kind, cx);
+        }
     }
 
     /// Run the person's `choice` on the conflict of `group`'s note: the
@@ -234,10 +275,23 @@ impl Workspace {
         cx.notify();
     }
 
-    /// A choice landed: show what it did. Keep both names the copy and
-    /// FILES lists it; Discard leaves the group empty; a failure is flashed
-    /// and the conflict stays open.
+    /// A choice landed: show what it did, then ask about the open conflict
+    /// of another group. Keep both names the copy and FILES lists it;
+    /// Discard leaves the group empty; a failure is flashed and the
+    /// conflict stays open.
     fn conflict_resolved(
+        &mut self,
+        group: GroupId,
+        done: Result<Resolved, JoinError>,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_resolved(group, done, cx);
+        self.ask_next_conflict(group, cx);
+        cx.notify();
+    }
+
+    /// What [`Self::conflict_resolved`] shows of one choice.
+    fn show_resolved(
         &mut self,
         group: GroupId,
         done: Result<Resolved, JoinError>,
@@ -282,7 +336,6 @@ impl Workspace {
                 self.flash_error(format!("Couldn't save {note}: {e}"), cx);
             }
         }
-        cx.notify();
     }
 
     /// The buffer of `group` holds what is on disk at `note` now: FILES
