@@ -9,7 +9,7 @@ use super::PropertyValue;
 /// Each `[[wikilink]]` in `text`, in order: its byte range (the whole
 /// `[[…]]`, so `&text[range]` is the raw link) and its target.
 ///
-/// The target follows the rules of [`wikilink_targets`]: the alias after
+/// The target follows the rules of `wikilink_targets`: the alias after
 /// `|` is dropped, a `#heading` is kept, the target is trimmed, and an
 /// empty link is skipped. A repeated target appears once per occurrence.
 ///
@@ -39,7 +39,8 @@ pub fn wikilink_target_spans(text: &str) -> Vec<(Range<usize>, String)> {
 /// use kimun_core::note::wikilink_targets;
 /// assert_eq!(wikilink_targets("[[a|text]] and [[b#Part]]"), ["a", "b#Part"]);
 /// ```
-pub fn wikilink_targets(text: &str) -> Vec<String> {
+#[cfg(test)]
+pub(crate) fn wikilink_targets(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for (_, target) in wikilink_target_spans(text) {
         if !out.contains(&target) {

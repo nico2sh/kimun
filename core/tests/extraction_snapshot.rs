@@ -81,7 +81,7 @@ fn render(name: &str, text: &str) -> String {
     for l in lines {
         writeln!(out, "{l}").unwrap();
     }
-    writeln!(out, "-- tags {:?}", note::note_tags(text)).unwrap();
+    writeln!(out, "-- tags {:?}", note::NoteMetadata::of(text).tags).unwrap();
     let (md, md_links) = details.get_markdown_and_links();
     writeln!(out, "-- markdown links").unwrap();
     for l in &md_links {

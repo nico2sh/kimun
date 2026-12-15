@@ -14,7 +14,11 @@ use super::{resolve_path_on_disk, BackupRef};
 /// reference can be restored again. A missing folder on the note's path is
 /// made again. A backup file that is gone (the 30-day purge took it) gives
 /// [`FSError::NoFileOrDirectoryFound`] naming that file.
-pub async fn restore_backup(workspace: &SystemPath, backup: &BackupRef) -> Result<(), FSError> {
+#[cfg(test)]
+pub(crate) async fn restore_backup(
+    workspace: &SystemPath,
+    backup: &BackupRef,
+) -> Result<(), FSError> {
     restore(workspace, backup, false).await
 }
 

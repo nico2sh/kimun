@@ -10,7 +10,7 @@ use crate::note::{PropertyKind, PropertyValue};
 use crate::NoteVault;
 
 /// The source name of a journal note's date.
-pub const JOURNAL_DATE_SOURCE: &str = "journal";
+pub(crate) const JOURNAL_DATE_SOURCE: &str = "journal";
 
 /// One day a note carries, and where it came from.
 #[derive(Debug, Clone, PartialEq, Eq)]

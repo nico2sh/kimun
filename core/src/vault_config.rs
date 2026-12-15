@@ -7,10 +7,10 @@ use crate::{IndexFile, SystemPath};
 /// Default directory for journal entries, one note per day.
 pub const DEFAULT_JOURNAL_PATH: &str = "/journal";
 /// Default directory for quick-capture notes (see [`NoteVault::quick_note`](crate::NoteVault::quick_note)).
-pub const DEFAULT_INBOX_PATH: &str = "/inbox";
+pub(crate) const DEFAULT_INBOX_PATH: &str = "/inbox";
 /// Default directory for attachments (see
 /// [`NoteVault::default_attachments_path`](crate::NoteVault::default_attachments_path)).
-pub const DEFAULT_ASSETS_PATH: &str = "/assets";
+pub(crate) const DEFAULT_ASSETS_PATH: &str = "/assets";
 
 /// Who is making the edits through a vault, which decides how careful the
 /// vault is with the notes it changes.
@@ -38,7 +38,7 @@ pub struct VaultConfig {
     pub index: IndexFile,
     /// Who edits through this vault (see [`EditOrigin`]).
     pub origin: EditOrigin,
-    /// The directory quick-capture notes go to. [`DEFAULT_INBOX_PATH`] unless
+    /// The directory quick-capture notes go to. `DEFAULT_INBOX_PATH` unless
     /// set with [`with_inbox`](Self::with_inbox).
     pub inbox: VaultPath,
 }
@@ -62,7 +62,7 @@ impl VaultConfig {
     }
 
     /// Sets the directory quick-capture notes go to, instead of
-    /// [`DEFAULT_INBOX_PATH`].
+    /// `DEFAULT_INBOX_PATH`.
     pub fn with_inbox(mut self, inbox: VaultPath) -> Self {
         self.inbox = inbox;
         self

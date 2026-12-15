@@ -75,14 +75,14 @@ pub struct DeclarationChange {
 
 /// The names of the properties a wiki page can carry with its own text.
 /// Every other file refers to these, so a name is spelled once.
-pub const PROP_TYPE: &str = "type";
-pub const PROP_TITLE: &str = "title";
-pub const PROP_DESCRIPTION: &str = "description";
-pub const PROP_GENERATED: &str = "generated";
-pub const PROP_SOURCES: &str = "sources";
+pub(crate) const PROP_TYPE: &str = "type";
+pub(crate) const PROP_TITLE: &str = "title";
+pub(crate) const PROP_DESCRIPTION: &str = "description";
+pub(crate) const PROP_GENERATED: &str = "generated";
+pub(crate) const PROP_SOURCES: &str = "sources";
 
 /// The frontmatter key of the root index note that names the OKF version.
-pub const PROP_OKF_VERSION: &str = "okf_version";
+pub(crate) const PROP_OKF_VERSION: &str = "okf_version";
 
 /// File name of an index note, without extension.
 pub(crate) const INDEX_NOTE: &str = "index";
@@ -99,7 +99,7 @@ pub(crate) fn is_reserved_note(path: &VaultPath) -> bool {
 }
 
 /// The properties a new wiki requires on every page, in order.
-pub const DEFAULT_REQUIRED_PROPERTIES: [&str; 4] =
+pub(crate) const DEFAULT_REQUIRED_PROPERTIES: [&str; 4] =
     [PROP_TYPE, PROP_DESCRIPTION, PROP_SOURCES, PROP_GENERATED];
 
 impl WikiDeclaration {
@@ -304,7 +304,7 @@ fn wiki_declaration_path(workspace_path: &SystemPath) -> std::path::PathBuf {
 }
 
 /// Read the declaration. A missing file gives `None`.
-pub async fn read_wiki_declaration(
+pub(crate) async fn read_wiki_declaration(
     workspace_path: &SystemPath,
 ) -> Result<Option<WikiDeclaration>, FSError> {
     let path = wiki_declaration_path(workspace_path);

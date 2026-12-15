@@ -19,7 +19,7 @@ const NOTE_EXTENSION: &str = ".md";
 /// leaves wildcards and other non-path characters intact, so search patterns
 /// (e.g. `proj*`) keep their meaning. Use it only for building match patterns,
 /// never for constructing real vault paths.
-pub fn with_note_extension<S: AsRef<str>>(name: S) -> String {
+pub(crate) fn with_note_extension<S: AsRef<str>>(name: S) -> String {
     let name = name.as_ref();
     if name.ends_with(NOTE_EXTENSION) {
         name.to_string()
@@ -176,7 +176,7 @@ impl VaultPath {
 
     /// Builds a sanitized note path from `path`, ensuring it ends with the note
     /// extension. A trailing separator is dropped before the extension is added,
-    /// so `notes/` becomes `notes.md`. Unlike [`with_note_extension`], the rest
+    /// so `notes/` becomes `notes.md`. Unlike `with_note_extension`, the rest
     /// of the string is sanitized through [`VaultPath::new`], so this is the
     /// correct constructor for real note paths (not search patterns).
     ///

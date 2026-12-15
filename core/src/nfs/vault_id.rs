@@ -42,7 +42,9 @@ fn vault_id_path(workspace_path: &SystemPath) -> std::path::PathBuf {
 /// `.kimun/vault-id` when none exists yet. A malformed or orphaned-empty
 /// stored id is replaced, so the file self-heals rather than wedging the
 /// vault.
-pub async fn read_or_create_vault_id(workspace_path: &SystemPath) -> Result<VaultId, FSError> {
+pub(crate) async fn read_or_create_vault_id(
+    workspace_path: &SystemPath,
+) -> Result<VaultId, FSError> {
     let path = vault_id_path(workspace_path);
     // Fast path, no locking: [`settle_vault_id`] publishes atomically (temp
     // file + rename), so a reader sees either the previous or the new

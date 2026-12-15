@@ -107,6 +107,10 @@ pub use card::{
     Card, CardError, CardFile, CardStamp, CardStatus, Entity, EntityKind, NoteType,
     CARD_PROMPT_VERSION,
 };
+/// The date and time types in this crate's API (`NoteDate`, search date
+/// filters, journal dates) are `chrono` types; this re-export lets a caller use
+/// the same version without a dependency of its own.
+pub use chrono;
 pub use extract::{source_file_content_type, ExtractError};
 pub use index::file::IndexFile;
 pub use index::query_lexer::{lex_query, query_token_at, QueryField, QueryToken, QueryTokenAt};
@@ -128,7 +132,7 @@ pub use nfs::wiki_declaration::{
     normalize_path_text, DeclarationChange, WikiDeclaration, WikiDeclarationKey,
     WIKI_DECLARATION_LABEL,
 };
-pub use nfs::{restore_backup, BackupRef, EntryKind};
+pub use nfs::{BackupRef, EntryKind};
 pub use note_version::NoteVersion;
 pub use system::{image_extension, Host, ImageCache, SystemPath, IMAGE_CACHE_CAP};
 pub use vault_actions::{
@@ -136,10 +140,10 @@ pub use vault_actions::{
     SOURCE_PROPERTY,
 };
 pub use vault_browse::{NotesValidation, VaultBrowseOptions, VaultBrowseOptionsBuilder};
-pub use vault_config::{
-    EditOrigin, VaultConfig, DEFAULT_ASSETS_PATH, DEFAULT_INBOX_PATH, DEFAULT_JOURNAL_PATH,
-};
-pub use vault_dates::{NoteDate, JOURNAL_DATE_SOURCE};
+pub use vault_config::{EditOrigin, VaultConfig, DEFAULT_JOURNAL_PATH};
+pub(crate) use vault_config::{DEFAULT_ASSETS_PATH, DEFAULT_INBOX_PATH};
+pub use vault_dates::NoteDate;
+pub(crate) use vault_dates::JOURNAL_DATE_SOURCE;
 pub use vault_fused::{FusedHit, FusedResults, MatchedBy, MAX_QUERIES};
 pub use vault_regroup::{RegroupFolder, RegroupParent, RegroupPlan, RegroupPreview};
 pub use vault_results::{
@@ -150,13 +154,12 @@ pub use vault_search::{DateFilter, DateSource};
 pub use vault_undo::{RenamedNote, UndoRecord, UndoReport};
 pub use vault_zone::Zone;
 pub use wiki::{
-    group_page_path, regroup_target, source_slug, split_parent_target, Catalogue, CatalogueEntry,
-    CatalogueGroup, CatalogueView, RenameOutcome, SaveClipRequest, SaveSourceRequest, Severity,
-    SkippedSource, StampReport, WikiFinding, WikiIndexReport, WikiInitEntry, WikiInitOptions,
-    WikiInitReport, WikiReport, WikiRule, CATALOGUE_CAP, CATALOGUE_DESCRIPTION_CHARS,
-    OVERVIEW_SAMPLE_TITLES, SOURCE_URL,
+    Catalogue, CatalogueEntry, CatalogueGroup, CatalogueView, RenameOutcome, SaveClipRequest,
+    SaveSourceRequest, Severity, SkippedSource, StampReport, WikiFinding, WikiIndexReport,
+    WikiInitEntry, WikiInitOptions, WikiInitReport, WikiReport, WikiRule, CATALOGUE_CAP,
+    CATALOGUE_DESCRIPTION_CHARS, SOURCE_URL,
 };
-pub use wiki_answer::{AnswerCitation, WikiAnswer, ANSWER_PAGE_TYPE};
+pub use wiki_answer::{AnswerCitation, WikiAnswer};
 
 use std::{
     collections::HashMap,
@@ -181,7 +184,7 @@ use crate::nfs::DirectoryEntryData;
 /// (a name every increment collides with) would otherwise spin forever. Shared
 /// by [`NoteVault::free_note_path`] and
 /// [`NoteVault::create_note_avoiding_conflicts`] so the name they pick agrees.
-pub const MAX_CONFLICT_ATTEMPTS: usize = 100;
+pub(crate) const MAX_CONFLICT_ATTEMPTS: usize = 100;
 
 /// Timing summary of an indexing pass.
 pub struct IndexReport {
@@ -539,7 +542,7 @@ impl NoteVault {
     /// before the caller gets to it. It answers "what name would this note
     /// get?" for display — the write-side guarantee is
     /// [`Self::create_note_avoiding_conflicts`], which resolves the same way
-    /// but atomically. When every one of [`MAX_CONFLICT_ATTEMPTS`] candidates
+    /// but atomically. When every one of `MAX_CONFLICT_ATTEMPTS` candidates
     /// is taken, the last one is returned and the caller's create reports the
     /// real error.
     pub async fn free_note_path(&self, path: &VaultPath) -> VaultPath {
@@ -555,7 +558,7 @@ impl NoteVault {
 
     /// Creates a note at `path` with `text`, falling back to
     /// [`VaultPath::get_name_on_conflict`] (and further increments) for up to
-    /// [`MAX_CONFLICT_ATTEMPTS`] if the name is already taken. Unlike
+    /// `MAX_CONFLICT_ATTEMPTS` if the name is already taken. Unlike
     /// [`Self::create_note`], this never fails on collision — it never loads
     /// or overwrites an existing note either, so content that must not be
     /// silently dropped (e.g. a saved Ask answer) always lands in a fresh

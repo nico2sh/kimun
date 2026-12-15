@@ -2,11 +2,11 @@ mod backup;
 pub(crate) mod cards;
 pub mod filename;
 pub mod pinned_notes;
-pub mod retrieval_settings;
-pub mod saved_searches;
+pub(crate) mod retrieval_settings;
+pub(crate) mod saved_searches;
 pub(crate) mod synonyms;
 mod undo;
-pub mod vault_id;
+pub(crate) mod vault_id;
 mod vault_path;
 pub mod wiki_declaration;
 use std::{
@@ -27,12 +27,12 @@ use crate::system::SystemPath;
 
 pub use backup::BackupRef;
 pub(crate) use backup::{backup_note, BackupLog, BACKUP_RETENTION_DAYS};
-pub use undo::restore_backup;
 pub(crate) use undo::{
     read_backup_text, read_group_record, remove_group_record, restore_backup_saving_current,
     write_group_record,
 };
-pub use vault_path::{with_note_extension, VaultPath, PATH_SEPARATOR};
+pub(crate) use vault_path::with_note_extension;
+pub use vault_path::{VaultPath, PATH_SEPARATOR};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct VaultEntry {

@@ -25,20 +25,18 @@ pub use properties::{
 // Facets: what a user can pick to narrow a note to the blocks tied to it
 // (see `CONTEXT.md`, **Facet**). Pure functions over note text.
 pub use blocks::{BlockKind, NoteBlock};
-pub use collection::{
-    in_view_count_collection, merge_entries, plan_collection, select_collection, NotePlan,
-};
+pub use collection::{merge_entries, plan_collection, select_collection, NotePlan};
 pub use facet_counts::{in_view_count, in_view_counts};
 pub use facet_view::{
     plan_chunks, reveal, reveal_gap, ChunkPlan, Crumb, Reveal, GAP_SHOW_ALL_MAX, MAX_RANGES,
 };
 pub use facets::{note_facets, select_blocks, Facet, FacetEntry, FacetKind, NoteFacets};
 pub use image_embed::{
-    all_image_embeds, allow_host, forget_host, host_listed, host_matches, host_of, normalize_host,
+    all_image_embeds, allow_host, forget_host, host_listed, host_matches, host_of,
     normalize_image_url, resolve_image_embed, AllowedHosts, FoundEmbed, ImageEmbed,
     RemoteImageEmbed,
 };
-pub use property_links::{property_link_targets, wikilink_target_spans, wikilink_targets};
+pub use property_links::{property_link_targets, wikilink_target_spans};
 pub use tasks::toggle_task;
 
 pub(crate) use link_target::unique_wikilink;
@@ -136,12 +134,8 @@ pub fn is_hashtag_label(label: &str) -> bool {
 /// `#hashtags` (see [`extract_labels`]) plus the items of its frontmatter
 /// `tags` property, in either frontmatter format. Lowercased, deduplicated,
 /// sorted.
-///
-/// ```
-/// let text = "+++\ntags = [\"Project\", \"q1\"]\n+++\nNotes #q1 #draft";
-/// assert_eq!(kimun_core::note::note_tags(text), ["draft", "project", "q1"]);
-/// ```
-pub fn note_tags(text: &str) -> Vec<String> {
+#[cfg(test)]
+pub(crate) fn note_tags(text: &str) -> Vec<String> {
     tags_with(
         walk::walk(text).tag_names(),
         &NoteDetails::property_set_of(text),
@@ -170,14 +164,8 @@ fn tags_with(labels: Vec<String>, frontmatter: &properties::PropertySet) -> Vec<
 /// (e.g. [`VaultPath::note_path_from`] and [`VaultPath::resolve_link_in_note`])
 /// or read the note's links from the index.
 ///
-/// ```
-/// let text = "[[Plan#Goals|goals]] [doc](../doc.md) <https://x.y>";
-/// assert_eq!(
-///     kimun_core::note::note_link_targets(text),
-///     ["Plan#Goals", "../doc.md", "https://x.y"]
-/// );
-/// ```
-pub fn note_link_targets(text: &str) -> Vec<String> {
+#[cfg(test)]
+pub(crate) fn note_link_targets(text: &str) -> Vec<String> {
     walk::walk(text).link_targets()
 }
 
@@ -195,9 +183,9 @@ pub struct NoteHeading {
 }
 
 /// What a note's own text declares about it, read in one pass over its
-/// frontmatter and one walk over the note: its labels (as [`note_tags`]),
+/// frontmatter and one walk over the note: its labels (as `note_tags`),
 /// its frontmatter properties, its headings and its link targets (as
-/// [`note_link_targets`]; frontmatter and code skipped).
+/// `note_link_targets`; frontmatter and code skipped).
 ///
 /// ```
 /// let text = "---\n# a comment, not a heading\nstatus: done\n---\n# Title\n```\n# code\n```\n#todo [[other]]";
@@ -219,7 +207,7 @@ pub struct NoteMetadata {
     /// Headings in order.
     pub headings: Vec<NoteHeading>,
     /// Link targets in document order, as written — strings mixing vault
-    /// targets and URLs, not resolved vault paths; see [`note_link_targets`].
+    /// targets and URLs, not resolved vault paths; see `note_link_targets`.
     pub links: Vec<String>,
 }
 

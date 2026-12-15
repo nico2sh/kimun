@@ -450,7 +450,7 @@ fn home_from<const N: usize>(
 ///
 /// Takes both as parameters so the layout rule is testable for either host
 /// from either host — the whole reason [`Host`] is a value.
-pub fn app_dir_under(home: &SystemPath, host: Host) -> SystemPath {
+pub(crate) fn app_dir_under(home: &SystemPath, host: Host) -> SystemPath {
     match host {
         // `~/.config/<app>`, the XDG-shaped location this app has always used
         // on unix — including macOS, where moving it to
@@ -585,7 +585,7 @@ pub fn create_dir<P: AsRef<Path>>(path: P) -> Result<SystemPath, SystemError> {
 ///
 /// Selected by `host` rather than by `cfg`, like [`is_cross_device_for`], so
 /// both answers are exercised from whichever platform runs the suite.
-pub fn is_locked_for(host: Host, err: &std::io::Error) -> bool {
+pub(crate) fn is_locked_for(host: Host, err: &std::io::Error) -> bool {
     match host {
         Host::Unix => false,
         Host::Windows => matches!(
@@ -800,7 +800,7 @@ fn holders_of(path: &Path) -> Vec<String> {
 /// over a permissions error.
 ///
 /// A destination still held open by another handle is waited out rather than
-/// reported; see [`is_locked_for`] for why that is a Windows-only wait.
+/// reported; see `is_locked_for` for why that is a Windows-only wait.
 ///
 /// The fallback is all-or-nothing like the rename it stands in for: if the
 /// unlink fails, the copy is undone. Leaving it meant a failed move reported an
@@ -852,7 +852,7 @@ fn copy_then_unlink(from: &Path, to: &Path) -> Result<(), SystemError> {
 /// `ERROR_NOT_SAME_DEVICE`. Matching only the unix errno once left the
 /// fallback dead on Windows, where a vault on `D:` with its cache under `C:`
 /// hit exactly this path.
-pub fn is_cross_device_for(host: Host, err: &std::io::Error) -> bool {
+pub(crate) fn is_cross_device_for(host: Host, err: &std::io::Error) -> bool {
     let expected = match host {
         Host::Unix => 18,    // EXDEV
         Host::Windows => 17, // ERROR_NOT_SAME_DEVICE
@@ -1023,7 +1023,7 @@ fn sync_dir(dir: &Path) {
 /// reach for this to make something absent, and it is.
 ///
 /// A file another handle still holds open is waited out rather than reported,
-/// for the reason on [`is_locked_for`]: `workspace remove`'s delete is
+/// for the reason on `is_locked_for`: `workspace remove`'s delete is
 /// best-effort, so a transient lock there does not fail the command — it
 /// silently leaves the index behind forever.
 pub fn remove_file(path: &Path) -> Result<(), SystemError> {

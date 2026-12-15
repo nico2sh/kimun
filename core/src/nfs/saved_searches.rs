@@ -45,7 +45,9 @@ pub fn saved_search_name_matches(a: &str, b: &str) -> bool {
 
 /// Read all saved searches. Returns an empty list if the file does not
 /// exist yet (a fresh vault has none).
-pub async fn read_saved_searches(workspace_path: &SystemPath) -> Result<Vec<SavedSearch>, FSError> {
+pub(crate) async fn read_saved_searches(
+    workspace_path: &SystemPath,
+) -> Result<Vec<SavedSearch>, FSError> {
     let path = saved_searches_path(workspace_path);
     run_io(
         "saved searches read",
@@ -63,7 +65,7 @@ pub async fn read_saved_searches(workspace_path: &SystemPath) -> Result<Vec<Save
 }
 
 /// Write the full saved-search list, creating `.kimun/` if needed.
-pub async fn write_saved_searches(
+pub(crate) async fn write_saved_searches(
     workspace_path: &SystemPath,
     searches: &[SavedSearch],
 ) -> Result<(), FSError> {

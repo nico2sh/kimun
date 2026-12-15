@@ -10,6 +10,7 @@ use crate::system::SystemError;
 /// in terms of vault operations, such as note/directory collisions and
 /// in-note text replacement failures.
 #[derive(Error, Debug)]
+#[non_exhaustive]
 pub enum VaultError {
     /// The requested vault path does not exist (e.g. opening a vault rooted at
     /// a missing location).
@@ -252,6 +253,7 @@ impl VaultError {
 /// existence conflicts. The vault layer translates these into the
 /// higher-level [`VaultError`] before they reach the public API.
 #[derive(Error, Debug)]
+#[non_exhaustive]
 pub enum FSError {
     /// An underlying `std::io` operation (read, write, create, rename) failed.
     #[error("IO Error: {0}")]
@@ -328,6 +330,7 @@ impl FSError {
 /// Wraps SQLite failures and the index-specific conditions the vault layer
 /// can encounter while caching and querying note metadata.
 #[derive(Error, Debug)]
+#[non_exhaustive]
 pub enum DBError {
     /// An operation on the SQLite index failed. The SQLite error stays reachable as the
     /// source, boxed so that no SQLite library type appears in core's public API.

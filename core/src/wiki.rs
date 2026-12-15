@@ -53,7 +53,7 @@ const SLUG_DEFAULT: &str = "source";
 /// `-`, and `-` is trimmed at both ends. The result has at most 60 characters.
 /// When it is empty, the same is done with `fallback`. When that is empty too,
 /// the result is `source`.
-pub fn source_slug(title: &str, fallback: &str) -> String {
+pub(crate) fn source_slug(title: &str, fallback: &str) -> String {
     let slug = clean_slug(title);
     if !slug.is_empty() {
         return slug;
@@ -147,18 +147,18 @@ pub struct WikiIndexReport {
 
 /// The group page of a wiki group folder: the note in `folder` with the
 /// folder's name, `<folder>/<name>`.
-pub fn group_page_path(folder: &VaultPath) -> VaultPath {
+pub(crate) fn group_page_path(folder: &VaultPath) -> VaultPath {
     folder.append(&VaultPath::note_path_from(folder.get_name()))
 }
 
 /// Where a regroup moves `page` into `folder`: the same name, inside `folder`.
-pub fn regroup_target(folder: &VaultPath, page: &VaultPath) -> VaultPath {
+pub(crate) fn regroup_target(folder: &VaultPath, page: &VaultPath) -> VaultPath {
     folder.append(&VaultPath::new(page.get_name()))
 }
 
 /// Where a split moves its old group page: the same name, one folder up, at
 /// the top of the wiki.
-pub fn split_parent_target(group_page: &VaultPath) -> VaultPath {
+pub(crate) fn split_parent_target(group_page: &VaultPath) -> VaultPath {
     let (folder, _) = group_page.get_parent_path();
     regroup_target(&folder.get_parent_path().0, group_page)
 }
@@ -188,7 +188,7 @@ pub const CATALOGUE_CAP: usize = 200;
 /// and ends with `...`.
 pub const CATALOGUE_DESCRIPTION_CHARS: usize = 200;
 /// How many page titles an overview shows for a group with no description.
-pub const OVERVIEW_SAMPLE_TITLES: usize = 5;
+pub(crate) const OVERVIEW_SAMPLE_TITLES: usize = 5;
 
 /// `text`, or its first characters and `...` when it has more than `max`
 /// characters, so the result has at most `max`. The cut is on a character

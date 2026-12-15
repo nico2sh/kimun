@@ -229,7 +229,7 @@ pub struct AllowedHosts(Vec<String>);
 
 /// The stored name of `host` as written (a name, with or without a port,
 /// any case): `None` for a blank or invalid one.
-pub fn normalize_host(host: &str) -> Option<String> {
+pub(crate) fn normalize_host(host: &str) -> Option<String> {
     host_of(&format!("https://{}", host.trim()))
 }
 
